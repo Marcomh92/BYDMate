@@ -1,5 +1,6 @@
 package com.bydmate.app.split
 
+import com.bydmate.app.data.vehicle.FreeformLaunchOutcome
 import com.bydmate.app.data.vehicle.FreeformLaunchResult
 import com.bydmate.app.data.vehicle.HelperClient
 import com.bydmate.app.data.vehicle.SplitTaskState
@@ -44,8 +45,12 @@ private class ListSplitJournal : SplitJournal {
 private fun HelperClient.stubModeLaunch(vararg pkgs: String) {
     coEvery { forceStop(any()) } returns true
     pkgs.forEach { pkg ->
-        coEvery { launchFreeform(pkg, any(), any(), any(), any(), any(), any()) } returns
-            FreeformLaunchResult.OK
+        // Phase 3: the split caller goes through the tracked variant. The stub reports
+        // taskId 0 (old-daemon shape), so the placement falls back to the confirming poll
+        // the task stubs satisfy.
+        coEvery {
+            launchFreeformTracked(pkg, any(), any(), any(), any(), any(), any(), any())
+        } returns FreeformLaunchOutcome(FreeformLaunchResult.OK)
     }
 }
 
@@ -61,7 +66,7 @@ private const val RESOLUTION_UNKNOWN = "BYD/SongL/eng.build.20260320:12/user/rel
  * [SplitPaneMode] at every start — AUTO keeps the [PaneTypePolicy] result, TAP_FOCUS forces
  * STANDARD, RAISE_OTHER forces RECENTS — and journals the choice.
  *
- * Seam: [HelperClient.launchFreeform]'s activityType argument plus the session journal.
+ * Seam: [HelperClient.launchFreeformTracked]'s activityType argument plus the session journal.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class SplitPaneModeResolutionTest {
@@ -75,7 +80,7 @@ class SplitPaneModeResolutionTest {
         policy: PaneTypePolicy,
     ): SplitSessionManager {
         // The expected geometry comes from the prefs the manager will read, coerced the same
-        // way production coerces it (SplitSessionManager.kt:1702-1703): one source of truth.
+        // way production coerces it ([junctionXFor]): one source of truth.
         val expectedFraction =
             prefs.getNarrowFraction().coerceIn(MIN_NARROW_FRACTION, MAX_NARROW_FRACTION)
         val (wide, narrow) = boundsFor(pair.narrowSide, expectedFraction)
@@ -97,8 +102,18 @@ class SplitPaneModeResolutionTest {
         val journal = ListSplitJournal()
         startWith(helper, ModeResolutionPrefs(SplitPaneMode.AUTO), journal, PaneTypePolicy(RESOLUTION_KNOWN_GOOD))
 
-        coVerify { helper.launchFreeform("pkg.wide", any(), any(), any(), any(), any(), HelperBinderProtocol.PANE_TYPE_STANDARD) }
-        coVerify { helper.launchFreeform("pkg.narrow", any(), any(), any(), any(), any(), HelperBinderProtocol.PANE_TYPE_STANDARD) }
+        coVerify {
+            helper.launchFreeformTracked(
+                "pkg.wide", any(), any(), any(), any(), any(), HelperBinderProtocol.PANE_TYPE_STANDARD,
+                HelperBinderProtocol.LAUNCH_FLAG_ATOMIC_BOUNDS,
+            )
+        }
+        coVerify {
+            helper.launchFreeformTracked(
+                "pkg.narrow", any(), any(), any(), any(), any(), HelperBinderProtocol.PANE_TYPE_STANDARD,
+                HelperBinderProtocol.LAUNCH_FLAG_ATOMIC_BOUNDS,
+            )
+        }
         assertTrue(journal.lines.any { it.contains("mode=AUTO") && it.contains("standard(known-good)") })
     }
 
@@ -107,8 +122,18 @@ class SplitPaneModeResolutionTest {
         val journal = ListSplitJournal()
         startWith(helper, ModeResolutionPrefs(SplitPaneMode.AUTO), journal, PaneTypePolicy(RESOLUTION_UNKNOWN))
 
-        coVerify { helper.launchFreeform("pkg.wide", any(), any(), any(), any(), any(), HelperBinderProtocol.PANE_TYPE_RECENTS) }
-        coVerify { helper.launchFreeform("pkg.narrow", any(), any(), any(), any(), any(), HelperBinderProtocol.PANE_TYPE_RECENTS) }
+        coVerify {
+            helper.launchFreeformTracked(
+                "pkg.wide", any(), any(), any(), any(), any(), HelperBinderProtocol.PANE_TYPE_RECENTS,
+                HelperBinderProtocol.LAUNCH_FLAG_ATOMIC_BOUNDS,
+            )
+        }
+        coVerify {
+            helper.launchFreeformTracked(
+                "pkg.narrow", any(), any(), any(), any(), any(), HelperBinderProtocol.PANE_TYPE_RECENTS,
+                HelperBinderProtocol.LAUNCH_FLAG_ATOMIC_BOUNDS,
+            )
+        }
         assertTrue(journal.lines.any { it.contains("mode=AUTO") && it.contains("recents(fallback)") })
     }
 
@@ -119,8 +144,18 @@ class SplitPaneModeResolutionTest {
         val journal = ListSplitJournal()
         startWith(helper, ModeResolutionPrefs(SplitPaneMode.TAP_FOCUS), journal, PaneTypePolicy(RESOLUTION_UNKNOWN))
 
-        coVerify { helper.launchFreeform("pkg.wide", any(), any(), any(), any(), any(), HelperBinderProtocol.PANE_TYPE_STANDARD) }
-        coVerify { helper.launchFreeform("pkg.narrow", any(), any(), any(), any(), any(), HelperBinderProtocol.PANE_TYPE_STANDARD) }
+        coVerify {
+            helper.launchFreeformTracked(
+                "pkg.wide", any(), any(), any(), any(), any(), HelperBinderProtocol.PANE_TYPE_STANDARD,
+                HelperBinderProtocol.LAUNCH_FLAG_ATOMIC_BOUNDS,
+            )
+        }
+        coVerify {
+            helper.launchFreeformTracked(
+                "pkg.narrow", any(), any(), any(), any(), any(), HelperBinderProtocol.PANE_TYPE_STANDARD,
+                HelperBinderProtocol.LAUNCH_FLAG_ATOMIC_BOUNDS,
+            )
+        }
         assertTrue(journal.lines.any { it.contains("mode=TAP_FOCUS") && it.contains("standard(selected)") })
     }
 
@@ -129,8 +164,18 @@ class SplitPaneModeResolutionTest {
         val journal = ListSplitJournal()
         startWith(helper, ModeResolutionPrefs(SplitPaneMode.RAISE_OTHER), journal, PaneTypePolicy(RESOLUTION_KNOWN_GOOD))
 
-        coVerify { helper.launchFreeform("pkg.wide", any(), any(), any(), any(), any(), HelperBinderProtocol.PANE_TYPE_RECENTS) }
-        coVerify { helper.launchFreeform("pkg.narrow", any(), any(), any(), any(), any(), HelperBinderProtocol.PANE_TYPE_RECENTS) }
+        coVerify {
+            helper.launchFreeformTracked(
+                "pkg.wide", any(), any(), any(), any(), any(), HelperBinderProtocol.PANE_TYPE_RECENTS,
+                HelperBinderProtocol.LAUNCH_FLAG_ATOMIC_BOUNDS,
+            )
+        }
+        coVerify {
+            helper.launchFreeformTracked(
+                "pkg.narrow", any(), any(), any(), any(), any(), HelperBinderProtocol.PANE_TYPE_RECENTS,
+                HelperBinderProtocol.LAUNCH_FLAG_ATOMIC_BOUNDS,
+            )
+        }
         assertTrue(journal.lines.any { it.contains("mode=RAISE_OTHER") && it.contains("recents(selected)") })
     }
 
@@ -145,8 +190,18 @@ class SplitPaneModeResolutionTest {
         val active = mgr.state.value as SplitSessionState.Active
         assertEquals(0.5f, active.narrowFraction, 0.0f)
         // Half split: wide [0,84,960,990], narrow [960,84,1920,990].
-        coVerify { helper.launchFreeform("pkg.wide", any(), 0, 84, 960, 990, any()) }
-        coVerify { helper.launchFreeform("pkg.narrow", any(), 960, 84, 1920, 990, any()) }
+        coVerify {
+            helper.launchFreeformTracked(
+                "pkg.wide", any(), 0, 84, 960, 990, any(),
+                HelperBinderProtocol.LAUNCH_FLAG_ATOMIC_BOUNDS,
+            )
+        }
+        coVerify {
+            helper.launchFreeformTracked(
+                "pkg.narrow", any(), 960, 84, 1920, 990, any(),
+                HelperBinderProtocol.LAUNCH_FLAG_ATOMIC_BOUNDS,
+            )
+        }
         assertTrue(journal.lines.any { it.contains("fraction=0.5") })
     }
 
@@ -169,7 +224,7 @@ class SplitPaneModeResolutionTest {
         val mgr = startWith(helper, prefs, journal, PaneTypePolicy(RESOLUTION_KNOWN_GOOD))
         // Known-good firmware + AUTO launched STANDARD; flip to the safe mode and start a
         // different pair (a same-pair restart inside the double-tap window is suppressed
-        // without launching, SplitSessionManager.kt:775-778). The running session exits
+        // without launching — see `withinDoubleTapWindow`). The running session exits
         // implicitly and the new session must resolve the current mode.
         prefs.mode = SplitPaneMode.RAISE_OTHER
         val pair2 = SplitPair("pkg.narrow2", "pkg.wide2", SplitSide.RIGHT)
@@ -182,9 +237,9 @@ class SplitPaneModeResolutionTest {
         // RECENTS never appeared in the first start, so it proves the second start
         // re-resolved the mode instead of reusing the first session's pane type.
         coVerify(atLeast = 1) {
-            helper.launchFreeform(
+            helper.launchFreeformTracked(
                 any(), any(), any(), any(), any(), any(),
-                HelperBinderProtocol.PANE_TYPE_RECENTS,
+                HelperBinderProtocol.PANE_TYPE_RECENTS, any(),
             )
         }
         assertTrue(journal.lines.any { it.contains("mode=RAISE_OTHER") && it.contains("recents(selected)") })

@@ -1,5 +1,6 @@
 package com.bydmate.app.split
 
+import com.bydmate.app.data.vehicle.FreeformLaunchOutcome
 import com.bydmate.app.data.vehicle.FreeformLaunchResult
 import com.bydmate.app.data.vehicle.HelperClient
 import com.bydmate.app.data.vehicle.SplitTaskState
@@ -209,7 +210,10 @@ class MediaKeyRerouterIntegrationTest {
         // forceStop and the restart path added in W6-F1 bails out instead of placing the pane.
         coEvery { forceStop(any()) } returns true
         pkgs.forEach { pkg ->
-            coEvery { launchFreeform(pkg, any(), any(), any(), any(), any(), any()) } returns FreeformLaunchResult.OK
+            // Phase 3: pane placement goes through the tracked variant.
+            coEvery {
+                launchFreeformTracked(pkg, any(), any(), any(), any(), any(), any(), any())
+            } returns FreeformLaunchOutcome(FreeformLaunchResult.OK)
         }
     }
 

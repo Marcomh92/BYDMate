@@ -673,8 +673,13 @@ fun main(args: Array<String>) {
                         logDisplayId = displayId
                         val l = data.readInt(); val t = data.readInt()
                         val r = data.readInt(); val b = data.readInt()
-                        val status = launchFreeform(pkg, displayId, l, t, r, b, readTrailingPaneType(data))
-                        reply?.writeInt(status); reply?.writeInt(0)
+                        val paneType = readTrailingPaneType(data)
+                        // Additive trailing flags int: absent on old clients → no flags.
+                        val flags = if (data.dataAvail() >= 4) data.readInt() else 0
+                        val launch = launchFreeform(
+                            pkg, displayId, l, t, r, b, paneType, flags, daemonUserId,
+                        )
+                        reply?.writeInt(launch.status); reply?.writeInt(launch.taskId)
                         true
                     }.getOrElse { t ->
                         android.util.Log.w(

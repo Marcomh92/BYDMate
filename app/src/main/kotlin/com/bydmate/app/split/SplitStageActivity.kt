@@ -35,6 +35,18 @@ internal fun shouldReassertPanes(wasStopped: Boolean, sessionActive: Boolean): B
     wasStopped && sessionActive
 
 /**
+ * Whether a resume of the backdrop means "the app that covered a COVERED session went away" and the
+ * split should be restored. A COVERED dormancy deliberately keeps the backdrop alive as the z-order
+ * anchor (see SplitSessionManager.enterDormantLocked), so this resume is the only signal that the
+ * cover closed. An explicit Home press never resumes the stopped backdrop, so the launcher is not
+ * hijacked; a MAXIMIZED dormancy hid the backdrop, so it can never reach this path.
+ */
+internal fun shouldRestoreCoveredSession(
+    wasStopped: Boolean,
+    state: SplitSessionState,
+): Boolean = wasStopped && state is SplitSessionState.Dormant && state.reason == EndReason.COVERED
+
+/**
  * Fullscreen dark backdrop for a split-screen session.
  *
  * Shows NavyDark with a tiny muted "BYDMate" watermark — fills the gap between
@@ -108,12 +120,17 @@ class SplitStageActivity : ComponentActivity() {
 
         // Hotfix 390-2: we were covered by a fullscreen Activity of our own package and are back
         // on top — but so are the panes' windows, hidden behind us. Re-raise them.
+        val state = sessionManager.state.value
         val resurfaced = shouldReassertPanes(
             wasStopped = wasStopped,
-            sessionActive = sessionManager.state.value is SplitSessionState.Active,
+            sessionActive = state is SplitSessionState.Active,
         )
+        // A COVERED session kept this backdrop as its z-order anchor; the cover closing resumes it
+        // and the split comes back instead of the launcher's controls showing above the panes.
+        val restoreCovered = shouldRestoreCoveredSession(wasStopped = wasStopped, state = state)
         wasStopped = false
         if (resurfaced) lifecycleScope.launch { sessionManager.onBackdropResurfaced() }
+        if (restoreCovered) lifecycleScope.launch { sessionManager.restoreSplit(alreadyResumed = true) }
     }
 
     override fun onStop() {

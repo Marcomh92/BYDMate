@@ -3,6 +3,7 @@ package com.bydmate.app.split
 import android.content.Context
 import com.bydmate.app.data.vehicle.HelperClient
 import com.bydmate.app.data.vehicle.SplitTaskState
+import com.bydmate.app.helper.HelperBinderProtocol
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
@@ -107,13 +108,15 @@ class SplitPhase2PrefsTest {
         val active = mgr.state.value as? SplitSessionState.Active
         assertEquals(SplitSide.LEFT, active?.pair?.narrowSide)
         coVerify {
-            helper.launchFreeform(
+            helper.launchFreeformTracked(
                 "pkg.narrow", 0, narrowL.left, narrowL.top, narrowL.right, narrowL.bottom, any(),
+                HelperBinderProtocol.LAUNCH_FLAG_ATOMIC_BOUNDS,
             )
         }
         coVerify {
-            helper.launchFreeform(
+            helper.launchFreeformTracked(
                 "pkg.wide", 0, wideL.left, wideL.top, wideL.right, wideL.bottom, any(),
+                HelperBinderProtocol.LAUNCH_FLAG_ATOMIC_BOUNDS,
             )
         }
     }

@@ -1,6 +1,7 @@
 package com.bydmate.app.split
 
 import app.cash.turbine.test
+import com.bydmate.app.data.vehicle.FreeformLaunchOutcome
 import com.bydmate.app.data.vehicle.FreeformLaunchResult
 import com.bydmate.app.data.vehicle.HelperClient
 import com.bydmate.app.data.vehicle.RaiseOutcome
@@ -109,7 +110,12 @@ private fun HelperClient.stubLaunch(vararg pkgs: String, result: FreeformLaunchR
     // explicitly AFTER calling stubLaunch.
     coEvery { forceStop(any()) } returns true
     pkgs.forEach { pkg ->
-        coEvery { launchFreeform(pkg, any(), any(), any(), any(), any(), any()) } returns result
+        // Phase 3: the split caller goes through the tracked variant (atomic-bounds flags,
+        // daemon reports the placed task id). The stub reports taskId 0 (old-daemon shape),
+        // so each placement falls back to the confirming poll its task stubs satisfy.
+        coEvery {
+            launchFreeformTracked(pkg, any(), any(), any(), any(), any(), any(), any())
+        } returns FreeformLaunchOutcome(result)
     }
 }
 
@@ -527,28 +533,51 @@ class SplitSessionManagerTest {
 
     // ── exit() ────────────────────────────────────────────────────────────────
 
-    @Test fun `exit sets both tasks fullscreen, hides backdrop, emits SessionEnded EXIT`() = runTest {
+    @Test fun `exit releases freeform panes without flips or kills and raises the pre-split target last`() = runTest {
         val helper = mockk<HelperClient>(relaxed = true)
-        val backdrop = FakeSplitBackdrop()
+        val backdrop = mockk<SplitBackdrop>()
+        coEvery { backdrop.show() } returns true
+        every { backdrop.hide() } just runs
         val (wide, narrow) = boundsFor(SplitSide.RIGHT)
         helper.stubLaunch("pkg.wide", "pkg.narrow")
         helper.stubTask("pkg.wide", 10, 5, wide)
         helper.stubTask("pkg.narrow", 11, 5, narrow)
+        coEvery { helper.getTopTask() } returns TopTaskInfo("pkg.pre", 7, 1, 0, 0)
+        coEvery { helper.setFocusedTask(7) } returns true
+        val store = CountingJournalStore()
 
-        val mgr = SplitSessionManager(helper, FakeSplitPreferences(), backdrop, backgroundScope, 60_000)
+        val mgr = SplitSessionManager(
+            helper, FakeSplitPreferences(), backdrop, backgroundScope, 60_000,
+            journal = SplitJournalImpl(store) { 1_700_000_000_000L },
+        )
         mgr.start(SplitPair("pkg.narrow", "pkg.wide", SplitSide.RIGHT))
+        // Forget the start's calls: everything recorded from here is the exit's own doing.
+        clearMocks(helper, answers = false)
 
         mgr.events.test {
             mgr.exit()
 
-            coVerify { helper.setTaskWindowingMode(11, 1) }
-            coVerify { helper.setTaskWindowingMode(10, 1) }
-            coVerify { helper.setFocusedTask(10) }
-            assertEquals(false, backdrop.shown)
+            // The pane tasks stay live freeform windows in the background: the teardown
+            // performs no windowing-mode flip and kills nothing.
+            coVerify(exactly = 0) { helper.setTaskWindowingMode(any(), any(), any()) }
+            coVerify(exactly = 0) { helper.forceStop(any()) }
+            // The pre-split target is raised last, after the backdrop is out and Idle is out.
+            coVerifyOrder {
+                backdrop.hide()
+                helper.setFocusedTask(7)
+            }
+            coVerify(exactly = 0) { helper.pressHome() }
+            coVerify(exactly = 0) { helper.launchApp(any()) }
             assertEquals(SplitSessionState.Idle, mgr.state.value)
-            val event = awaitItem()
-            assertEquals(SplitEvent.SessionEnded(EndReason.EXIT), event)
+            assertEquals(SplitEvent.SessionEnded(EndReason.EXIT), awaitItem())
+            cancelAndIgnoreRemainingEvents()
         }
+        // Only the contract-named lines: session end, then timing. The middle restore line's
+        // wording is not load-bearing for this test.
+        val text = store.value
+        val endAt = text.indexOf("end EXIT")
+        val tookAt = text.indexOf("exit took")
+        assertTrue("journal order wrong, journal was $text", endAt >= 0 && tookAt > endAt)
     }
 
     @Test fun `exit preserves last saved pair`() = runTest {
@@ -812,7 +841,9 @@ class SplitSessionManagerTest {
         }
         // Cosmetic only.
         coVerify(exactly = 0) { helper.forceStop(any()) }
-        coVerify(exactly = 0) { helper.launchFreeform(any(), any(), any(), any(), any(), any(), any()) }
+        coVerify(exactly = 0) {
+            helper.launchFreeformTracked(any(), any(), any(), any(), any(), any(), any(), any())
+        }
     }
 
     /**
@@ -873,7 +904,9 @@ class SplitSessionManagerTest {
         mgr.onBackdropResurfaced()
 
         coVerify(exactly = 0) { helper.raiseFreeformTaskDetailed("pkg.narrow", 0, any()) }
-        coVerify(exactly = 0) { helper.launchFreeform("pkg.narrow", any(), any(), any(), any(), any(), any()) }
+        coVerify(exactly = 0) {
+            helper.launchFreeformTracked("pkg.narrow", any(), any(), any(), any(), any(), any(), any())
+        }
         coVerify(exactly = 0) { helper.forceStop("pkg.narrow") }
     }
 
@@ -1090,7 +1123,9 @@ class SplitSessionManagerTest {
             coVerify(exactly = 0) { helper.setTaskWindowingMode(any(), any(), any()) }
             coVerify(exactly = 0) { helper.setFocusedTask(any()) }
             coVerify(exactly = 0) { helper.forceStop(any()) }
-            coVerify(exactly = 0) { helper.launchFreeform(any(), any(), any(), any(), any(), any(), any()) }
+            coVerify(exactly = 0) {
+                helper.launchFreeformTracked(any(), any(), any(), any(), any(), any(), any(), any())
+            }
             assertEquals(false, backdrop.shown)
             assertEquals(
                 SplitSessionState.Dormant(
@@ -1423,9 +1458,9 @@ class SplitSessionManagerTest {
         runCurrent()
         collector.cancel()
 
-        // Old narrow (11) and wide (10) tasks must have been dismissed.
-        coVerify { helper.setTaskWindowingMode(11, 1) }
-        coVerify { helper.setTaskWindowingMode(10, 1) }
+        // Phase 3: the implicit teardown releases the old panes without touching them —
+        // the old freeform tasks stay live in the background, no fullscreen flip.
+        coVerify(exactly = 0) { helper.setTaskWindowingMode(any(), any(), any()) }
 
         // An EXIT event must have been emitted for the old session.
         val exits = collectedEvents.filterIsInstance<SplitEvent.SessionEnded>()
@@ -1486,7 +1521,9 @@ class SplitSessionManagerTest {
         assertEquals(SplitStartResult.DISABLED, result)
         assertEquals(SplitSessionState.Idle, mgr.state.value)
         // No launch attempts when the gate fires.
-        coVerify(exactly = 0) { helper.launchFreeform(any(), any(), any(), any(), any(), any(), any()) }
+        coVerify(exactly = 0) {
+            helper.launchFreeformTracked(any(), any(), any(), any(), any(), any(), any(), any())
+        }
     }
 
     @Test fun `startLastPair returns DISABLED when feature is off`() = runTest {
@@ -1498,7 +1535,9 @@ class SplitSessionManagerTest {
         val result = mgr.startLastPair()
 
         assertEquals(SplitStartResult.DISABLED, result)
-        coVerify(exactly = 0) { helper.launchFreeform(any(), any(), any(), any(), any(), any(), any()) }
+        coVerify(exactly = 0) {
+            helper.launchFreeformTracked(any(), any(), any(), any(), any(), any(), any(), any())
+        }
     }
 
     // ── Fix 4: partial-failure cleanup ────────────────────────────────────────
@@ -1508,7 +1547,9 @@ class SplitSessionManagerTest {
         val (wide, _) = boundsFor(SplitSide.RIGHT)
         // Wide launches OK; narrow fails.
         helper.stubLaunch("pkg.wide")
-        coEvery { helper.launchFreeform("pkg.narrow", any(), any(), any(), any(), any(), any()) } returns FreeformLaunchResult.FAILED
+        coEvery {
+            helper.launchFreeformTracked("pkg.narrow", any(), any(), any(), any(), any(), any(), any())
+        } returns FreeformLaunchOutcome(FreeformLaunchResult.FAILED)
         // Wide task is resolvable for the revert call.
         helper.stubTask("pkg.wide", taskId = 10, mode = 5, b = wide)
 
@@ -1559,17 +1600,19 @@ class SplitSessionManagerTest {
         // Step 2: flip failed → forceStop called as fallback.
         coVerify { helper.forceStop("pkg.wide") }
         coVerify { helper.forceStop("pkg.narrow") }
-        // Order per pane: mode-flip → forceStop → launch.
+        // Order per pane: mode-flip → forceStop → tracked launch.
         coVerifyOrder {
             helper.setTaskWindowingMode(10, 5, HelperBinderProtocol.PANE_TYPE_STANDARD)
             helper.forceStop("pkg.wide")
-            helper.launchFreeform(
+            helper.launchFreeformTracked(
                 "pkg.wide", any(), any(), any(), any(), any(), HelperBinderProtocol.PANE_TYPE_STANDARD,
+                HelperBinderProtocol.LAUNCH_FLAG_ATOMIC_BOUNDS,
             )
             helper.setTaskWindowingMode(11, 5, HelperBinderProtocol.PANE_TYPE_STANDARD)
             helper.forceStop("pkg.narrow")
-            helper.launchFreeform(
+            helper.launchFreeformTracked(
                 "pkg.narrow", any(), any(), any(), any(), any(), HelperBinderProtocol.PANE_TYPE_STANDARD,
+                HelperBinderProtocol.LAUNCH_FLAG_ATOMIC_BOUNDS,
             )
         }
     }
@@ -1605,7 +1648,7 @@ class SplitSessionManagerTest {
         // Flip succeeded → forceStop must NOT be called (app process survives, media keeps playing).
         coVerify(exactly = 0) { helper.forceStop(any()) }
         // After the flip the task exists in freeform on display 0, so W6-F1 places it by raising it
-        // (bounds stamped explicitly) instead of going through launchFreeform. The raise carries
+        // (bounds stamped explicitly) instead of going through launchFreeformTracked. The raise carries
         // STANDARD so the pane keeps its own root task.
         coVerify { helper.raiseFreeformTaskDetailed("pkg.wide", 0, HelperBinderProtocol.PANE_TYPE_STANDARD) }
         coVerify { helper.raiseFreeformTaskDetailed("pkg.narrow", 0, HelperBinderProtocol.PANE_TYPE_STANDARD) }
@@ -1638,7 +1681,7 @@ class SplitSessionManagerTest {
 
         // Fast path: no task → neither forceStop nor setTaskWindowingMode→5 called.
         coVerify(exactly = 0) { helper.forceStop(any()) }
-        // setTaskWindowingMode→5 is not called in the fast path (only in tearDown for →1).
+        // setTaskWindowingMode→5 is not called in the fast path.
         coVerify(exactly = 0) { helper.setTaskWindowingMode(any(), 5, any()) }
     }
 
@@ -1686,13 +1729,15 @@ class SplitSessionManagerTest {
         // recents-typed pane nests as a leaf under a shared root and inherits that root's
         // fullscreen input shield, which swallows touches on the lower pane (on-car 391).
         coVerify {
-            helper.launchFreeform(
+            helper.launchFreeformTracked(
                 "pkg.wide", any(), any(), any(), any(), any(), HelperBinderProtocol.PANE_TYPE_STANDARD,
+                HelperBinderProtocol.LAUNCH_FLAG_ATOMIC_BOUNDS,
             )
         }
         coVerify {
-            helper.launchFreeform(
+            helper.launchFreeformTracked(
                 "pkg.narrow", any(), any(), any(), any(), any(), HelperBinderProtocol.PANE_TYPE_STANDARD,
+                HelperBinderProtocol.LAUNCH_FLAG_ATOMIC_BOUNDS,
             )
         }
     }
@@ -1716,17 +1761,21 @@ class SplitSessionManagerTest {
         // On eng.build.20260320 (Song L, Sea Lion 07) a STANDARD pane finishes on the first tap,
         // so the panes are launched the v3.9 way instead.
         coVerify {
-            helper.launchFreeform(
+            helper.launchFreeformTracked(
                 "pkg.wide", any(), any(), any(), any(), any(), HelperBinderProtocol.PANE_TYPE_RECENTS,
+                HelperBinderProtocol.LAUNCH_FLAG_ATOMIC_BOUNDS,
             )
         }
         coVerify {
-            helper.launchFreeform(
+            helper.launchFreeformTracked(
                 "pkg.narrow", any(), any(), any(), any(), any(), HelperBinderProtocol.PANE_TYPE_RECENTS,
+                HelperBinderProtocol.LAUNCH_FLAG_ATOMIC_BOUNDS,
             )
         }
         coVerify(exactly = 0) {
-            helper.launchFreeform(any(), any(), any(), any(), any(), any(), HelperBinderProtocol.PANE_TYPE_STANDARD)
+            helper.launchFreeformTracked(
+                any(), any(), any(), any(), any(), any(), HelperBinderProtocol.PANE_TYPE_STANDARD, any(),
+            )
         }
     }
 
@@ -1774,8 +1823,12 @@ class SplitSessionManagerTest {
         assertEquals(SplitStartResult.OK, result)
         assertEquals(true, mgr.state.value is SplitSessionState.Active)
         // Windows launched even though the backdrop signal was not received.
-        coVerify { helper.launchFreeform("pkg.wide", any(), any(), any(), any(), any(), any()) }
-        coVerify { helper.launchFreeform("pkg.narrow", any(), any(), any(), any(), any(), any()) }
+        coVerify {
+            helper.launchFreeformTracked("pkg.wide", any(), any(), any(), any(), any(), any(), any())
+        }
+        coVerify {
+            helper.launchFreeformTracked("pkg.narrow", any(), any(), any(), any(), any(), any(), any())
+        }
     }
 
     // ── Fix D: start must survive caller-scope cancellation (widget bare-backdrop bug) ──
@@ -1807,8 +1860,12 @@ class SplitSessionManagerTest {
         // The session must have reached Active despite the caller being cancelled —
         // work continued in the manager's own scope.
         assertEquals(SplitSessionState.Active(pair, 11, 10), mgr.state.value)
-        coVerify { helper.launchFreeform("pkg.wide", any(), any(), any(), any(), any(), any()) }
-        coVerify { helper.launchFreeform("pkg.narrow", any(), any(), any(), any(), any(), any()) }
+        coVerify {
+            helper.launchFreeformTracked("pkg.wide", any(), any(), any(), any(), any(), any(), any())
+        }
+        coVerify {
+            helper.launchFreeformTracked("pkg.narrow", any(), any(), any(), any(), any(), any(), any())
+        }
     }
 
     @Test fun `backdrop hidden via try-finally when start fails after backdrop shown`() = runTest {
@@ -1895,8 +1952,12 @@ class SplitSessionManagerTest {
         assertEquals(SplitStartResult.OK, result2)
 
         // Guard must have suppressed the second launch — each app launched exactly once.
-        coVerify(exactly = 1) { helper.launchFreeform("pkg.wide", any(), any(), any(), any(), any(), any()) }
-        coVerify(exactly = 1) { helper.launchFreeform("pkg.narrow", any(), any(), any(), any(), any(), any()) }
+        coVerify(exactly = 1) {
+            helper.launchFreeformTracked("pkg.wide", any(), any(), any(), any(), any(), any(), any())
+        }
+        coVerify(exactly = 1) {
+            helper.launchFreeformTracked("pkg.narrow", any(), any(), any(), any(), any(), any(), any())
+        }
     }
 
     @Test fun `same-pair start after time window expires triggers full relaunch`() = runTest {
@@ -1925,8 +1986,12 @@ class SplitSessionManagerTest {
         assertEquals(SplitStartResult.OK, mgr.start(pair))
 
         // Each app must have been launched twice (once per start cycle).
-        coVerify(exactly = 2) { helper.launchFreeform("pkg.wide", any(), any(), any(), any(), any(), any()) }
-        coVerify(exactly = 2) { helper.launchFreeform("pkg.narrow", any(), any(), any(), any(), any(), any()) }
+        coVerify(exactly = 2) {
+            helper.launchFreeformTracked("pkg.wide", any(), any(), any(), any(), any(), any(), any())
+        }
+        coVerify(exactly = 2) {
+            helper.launchFreeformTracked("pkg.narrow", any(), any(), any(), any(), any(), any(), any())
+        }
         assertEquals(true, mgr.state.value is SplitSessionState.Active)
     }
 
@@ -1957,13 +2022,17 @@ class SplitSessionManagerTest {
         assertEquals(SplitStartResult.OK, mgr.start(pair))
 
         // Full relaunch must have happened.
-        coVerify(exactly = 2) { helper.launchFreeform("pkg.wide", any(), any(), any(), any(), any(), any()) }
-        coVerify(exactly = 2) { helper.launchFreeform("pkg.narrow", any(), any(), any(), any(), any(), any()) }
+        coVerify(exactly = 2) {
+            helper.launchFreeformTracked("pkg.wide", any(), any(), any(), any(), any(), any(), any())
+        }
+        coVerify(exactly = 2) {
+            helper.launchFreeformTracked("pkg.narrow", any(), any(), any(), any(), any(), any(), any())
+        }
     }
 
     // ── changeApp: same-task-id guard (pane-closed restore path) ─────────────
     //
-    // When restoring the just-closed app via changeApp, launchFreeform returns the app's
+    // When restoring the just-closed app via changeApp, launchFreeformTracked returns the app's
     // EXISTING task id (the app was alive but dismissed from freeform). oldTaskId == newTaskId.
     // Before the fix, dismissReplacedTask would flip that task to FULLSCREEN → the watchdog
     // classifies it as MAXIMIZED on the next tick → SessionEnded (split collapses).
@@ -1985,7 +2054,7 @@ class SplitSessionManagerTest {
 
         // Simulate restore: changeApp for NARROW pane with the same package (pkg.narrow).
         // forceStopIfNeeded: getTaskState returns mode=5 (already freeform) → fast-path, no flip.
-        // launchFreeform: OK. getTaskState returns same taskId=11.
+        // launchFreeformTracked: OK. getTaskState returns same taskId=11.
         // oldTaskId (11) == newTaskId (11) → dismissReplacedTask must NOT be called.
         helper.stubLaunch("pkg.narrow")
         coEvery { helper.getTaskState("pkg.narrow") } returns
@@ -2031,17 +2100,51 @@ class SplitSessionManagerTest {
         coVerify { helper.setTaskWindowingMode(20, 5, HelperBinderProtocol.PANE_TYPE_STANDARD) }
         // Step 2: flip failed → forceStop called.
         coVerify { helper.forceStop("pkg.new") }
-        // Order: flip → forceStop → launch. The replacement pane is launched as STANDARD too.
+        // Order: flip → forceStop → tracked launch. The replacement pane is launched as STANDARD too.
         coVerifyOrder {
             helper.setTaskWindowingMode(20, 5, HelperBinderProtocol.PANE_TYPE_STANDARD)
             helper.forceStop("pkg.new")
-            helper.launchFreeform(
+            helper.launchFreeformTracked(
                 "pkg.new", any(), any(), any(), any(), any(), HelperBinderProtocol.PANE_TYPE_STANDARD,
+                HelperBinderProtocol.LAUNCH_FLAG_ATOMIC_BOUNDS,
             )
         }
         // Session updated to use pkg.new in the narrow pane.
         val active = mgr.state.value as? SplitSessionState.Active
         assertEquals("pkg.new", active?.pair?.narrowPkg)
+    }
+
+    @Test fun `changeApp trusts a positive tracked task id and skips the confirming poll`() = runTest {
+        val helper = mockk<HelperClient>(relaxed = true)
+        val (wide, narrow) = boundsFor(SplitSide.RIGHT)
+
+        // Start an active session first.
+        helper.stubTask("pkg.wide", taskId = 10, mode = 5, b = wide)
+        helper.stubTask("pkg.narrow", taskId = 11, mode = 5, b = narrow)
+        helper.stubLaunch("pkg.wide", "pkg.narrow")
+        val mgr = SplitSessionManager(
+            helper, FakeSplitPreferences(), FakeSplitBackdrop(), backgroundScope, tickDelayMs = 60_000,
+            paneTypePolicy = standardPanes,
+        )
+        mgr.start(SplitPair("pkg.narrow", "pkg.wide", SplitSide.RIGHT))
+        assertEquals(true, mgr.state.value is SplitSessionState.Active)
+
+        // pkg.new has no task at all: forceStopIfNeeded fast-returns, the tracked launch reports
+        // taskId 42, and the getTaskState fallback would have rejected it (-1 means "no task").
+        // The daemon id is trusted, so the replacement lands with id 42.
+        helper.stubLaunch("pkg.new")
+        coEvery {
+            helper.launchFreeformTracked("pkg.new", any(), any(), any(), any(), any(), any(), any())
+        } returns FreeformLaunchOutcome(FreeformLaunchResult.OK, 42)
+        coEvery { helper.getTaskState("pkg.new") } returns phase2Dead()
+
+        val result = mgr.changeApp(Pane.NARROW, "pkg.new")
+
+        assertEquals(SplitStartResult.OK, result)
+        assertEquals(
+            SplitSessionState.Active(SplitPair("pkg.new", "pkg.wide", SplitSide.RIGHT), 42, 10),
+            mgr.state.value,
+        )
     }
 
     // ── Task G: changeApp Z-order fix — old task must not surface above backdrop ──────────────
@@ -2223,14 +2326,16 @@ class SplitSessionManagerTest {
         mgr.exit(); runCurrent()
 
         // Re-start 100 ms after the first launch — inside the window. Without CX2 the guard
-        // would suppress this and return OK with no backdrop or launchFreeform calls.
+        // would suppress this and return OK with no backdrop or tracked-launch calls.
         fakeNow = 1_100L
         val result = mgr.start(pair)
 
         assertEquals(SplitStartResult.OK, result)
         assertEquals(true, mgr.state.value is SplitSessionState.Active)
-        // launchFreeform must have been called a second time (first start + this start).
-        coVerify(exactly = 2) { helper.launchFreeform("pkg.wide", any(), any(), any(), any(), any(), any()) }
+        // launchFreeformTracked must have been called a second time (first start + this start).
+        coVerify(exactly = 2) {
+            helper.launchFreeformTracked("pkg.wide", any(), any(), any(), any(), any(), any(), any())
+        }
     }
 
     @Test fun `start with the same pair after MAXIMIZED restores the dormant session`() = runTest {
@@ -2280,7 +2385,9 @@ class SplitSessionManagerTest {
         assertEquals(SplitSessionState.Active(pair, 11, 10), mgr.state.value)
         // No cold launch on the restore path: the panes are re-attached, not relaunched.
         coVerify(exactly = 0) { helper.forceStop(any()) }
-        coVerify(exactly = 0) { helper.launchFreeform(any(), any(), any(), any(), any(), any(), any()) }
+        coVerify(exactly = 0) {
+            helper.launchFreeformTracked(any(), any(), any(), any(), any(), any(), any(), any())
+        }
         // The restore raised each live pane exactly once (forceStopIfNeeded returns early on
         // freeform panes; the raise path verifies on the first attempt).
         coVerify(exactly = 1) { helper.raiseFreeformTaskDetailed("pkg.narrow", any(), any()) }
@@ -2451,7 +2558,7 @@ class SplitSessionManagerTest {
         )
         mgr.start(SplitPair("pkg.narrow", "pkg.wide", SplitSide.RIGHT))
 
-        // launchFreeform returns the same task; getTaskState returns same taskId=11.
+        // launchFreeformTracked returns the same task; getTaskState returns same taskId=11.
         helper.stubLaunch("pkg.narrow")
         coEvery { helper.getTaskState("pkg.narrow") } returns
             SplitTaskState(taskId = 11, windowingMode = 5, narrow.left, narrow.top, narrow.right, narrow.bottom)
@@ -2902,7 +3009,7 @@ class SplitSessionManagerTest {
             true,
             (mgr.state.value as? SplitSessionState.Dormant)?.reason == EndReason.COVERED,
         )
-        assertFalse("backdrop must be hidden after COVERED dormancy", backdrop.shown)
+        assertTrue("COVERED keeps the backdrop as its z-order anchor", backdrop.shown)
 
         collectJob.cancel()
     }
@@ -3598,10 +3705,11 @@ class SplitSessionManagerTest {
         pkg = pkg, taskId = 99, windowingMode = 1 /* FULLSCREEN */, activityType = 1, displayId = 0,
     )
 
-    @Test fun `Q3 foreign fullscreen for 2 ticks parks dormant and hides backdrop`() = runTest {
+    @Test fun `Q3 foreign fullscreen for 2 ticks parks dormant and keeps the backdrop`() = runTest {
         // F-3 plus phase 2: foreign fullscreen app covering the split parks the session dormant
         // (SessionDormant, not SessionEnded). Pane tasks must NOT be touched (setTaskWindowingMode
-        // not called). Backdrop is hidden.
+        // not called). Phase 3: the backdrop stays up as the z-order anchor, so the cover closing
+        // resumes it and the split is restored instead of the launcher's controls.
         val backdrop = FakeSplitBackdrop()
         val helper = mockk<HelperClient>(relaxed = true)
         val (wide, narrow) = boundsFor(SplitSide.RIGHT)
@@ -3625,7 +3733,7 @@ class SplitSessionManagerTest {
             assertEquals(SplitEvent.SessionDormant(EndReason.COVERED, null), awaitItem())
         }
 
-        assertFalse("backdrop must be hidden after COVERED", backdrop.shown)
+        assertTrue("COVERED keeps the backdrop as its z-order anchor", backdrop.shown)
         // Pane tasks must NOT be flipped to fullscreen — music lives.
         coVerify(exactly = 0) { helper.setTaskWindowingMode(10, 1) }
         coVerify(exactly = 0) { helper.setTaskWindowingMode(11, 1) }
@@ -4285,7 +4393,7 @@ class SplitSessionManagerTest {
     /**
      * endClusterSend() clears the departure grace immediately so swapApps is unblocked.
      * This models the UNAVAILABLE/FAILED path in ClusterProjectionManager (D-3): grace was
-     * armed by beginClusterSend before launchFreeform, but the task was not moved, so the
+     * armed by beginClusterSend before the tracked launch, but the task was not moved, so the
      * 8-second window must not unnecessarily block the split session.
      *
      * Anti-vacuity: removing [SplitSessionManager.endClusterSend] (or not calling it from CPM)
@@ -4329,23 +4437,23 @@ class SplitSessionManagerTest {
     // ── W6-F1: restart with pane apps still alive in the background ───────────
     //
     // After a COVERED teardown the pane apps keep running as background tasks. On the next
-    // start the daemon's launchFreeform path resolves those live (recents-leaf) task ids and
+    // start the daemon's launch path resolves those live (recents-leaf) task ids and
     // hands them to moveRootTaskToDisplay/setFocusedRootTask, which ATMS rejects
     // ("moveRootTaskToTaskDisplayArea: Unknown rootTaskId") — the panes stay behind the
     // backdrop: black backdrop + pill, no panes (on-car 389).
 
     /**
-     * Anti-vacuity: reverting placePaneLocked to the plain `helper.launchFreeform` call (the
-     * move-TX path) makes `coVerify(exactly = 0) { launchFreeform(...) }` fail.
+     * Anti-vacuity: reverting placePaneLocked to a direct launch call (bypassing the Task N
+     * raise path) makes the `exactly 0` launch verifications below fail.
      */
-    @Test fun `start raises existing background panes via raiseFreeformTask instead of launchFreeform`() = runTest {
+    @Test fun `start raises existing background panes via raiseFreeformTask instead of relaunching`() = runTest {
         val helper = mockk<HelperClient>(relaxed = true)
         val backdrop = FakeSplitBackdrop()
         val (wide, narrow) = boundsFor(SplitSide.RIGHT)
         // Both pane apps survived a previous COVERED teardown: tasks alive, freeform, display 0.
         helper.stubTask("pkg.wide", 10, 5, wide)
         helper.stubTask("pkg.narrow", 11, 5, narrow)
-        // launchFreeform would report OK — it must not be used on this path at all.
+        // A fresh launch would report OK — it must not be used on this path at all.
         helper.stubLaunch("pkg.wide", "pkg.narrow")
         coEvery { helper.raiseFreeformTaskDetailed(any(), any(), any()) } returns RaiseOutcome.RAISED
 
@@ -4367,8 +4475,12 @@ class SplitSessionManagerTest {
         coVerify(exactly = 1) {
             helper.raiseFreeformTaskDetailed("pkg.narrow", 0, HelperBinderProtocol.PANE_TYPE_STANDARD)
         }
-        // move-TX path (daemon moveRootTaskToDisplay + setFocusedRootTask by leaf id) must not run.
+        // move-TX path (daemon moveRootTaskToDisplay + setFocusedRootTask by leaf id) must not run:
+        // neither the legacy plain launch nor the tracked one.
         coVerify(exactly = 0) { helper.launchFreeform(any(), any(), any(), any(), any(), any(), any()) }
+        coVerify(exactly = 0) {
+            helper.launchFreeformTracked(any(), any(), any(), any(), any(), any(), any(), any())
+        }
         // Pane geometry is stamped explicitly on the raise path.
         coVerify { helper.setTaskBounds(10, wide.left, wide.top, wide.right, wide.bottom) }
         coVerify { helper.setTaskBounds(11, narrow.left, narrow.top, narrow.right, narrow.bottom) }
@@ -4383,11 +4495,14 @@ class SplitSessionManagerTest {
         val helper = mockk<HelperClient>(relaxed = true)
         val backdrop = FakeSplitBackdrop()
         val (wide, _) = boundsFor(SplitSide.RIGHT)
-        // Wide pane task exists in freeform (so forceStopIfNeeded fast-paths and the raise path is
-        // entered), but the raise never lands: every post-raise read still shows fullscreen.
+        // Wide pane task exists in freeform (so forceStopIfNeeded fast-paths on a single
+        // snapshot read and the raise path is entered), but the raise never lands: every
+        // post-raise read still shows fullscreen.
         val liveFreeform = SplitTaskState(10, 5, wide.left, wide.top, wide.right, wide.bottom)
         val neverRaised = SplitTaskState(10, 1, wide.left, wide.top, wide.right, wide.bottom)
-        coEvery { helper.getTaskState("pkg.wide") } returnsMany listOf(liveFreeform, liveFreeform, neverRaised)
+        // Snapshot (live) + one read per raise attempt (both fullscreen): placePaneLocked reuses
+        // the prepared snapshot, so no extra classification read happens in between.
+        coEvery { helper.getTaskState("pkg.wide") } returnsMany listOf(liveFreeform, neverRaised, neverRaised)
         coEvery { helper.raiseFreeformTaskDetailed(any(), any(), any()) } returns RaiseOutcome.RAISED
         coEvery { helper.forceStop(any()) } returns true
         // Fresh relaunch also fails → the session must end honestly instead of going zombie.
@@ -4407,7 +4522,10 @@ class SplitSessionManagerTest {
         coVerify(exactly = 2) { helper.raiseFreeformTaskDetailed("pkg.wide", 0, any()) }
         coVerify(exactly = 1) { helper.forceStop("pkg.wide") }
         coVerify(exactly = 1) {
-            helper.launchFreeform("pkg.wide", 0, wide.left, wide.top, wide.right, wide.bottom, any())
+            helper.launchFreeformTracked(
+                "pkg.wide", 0, wide.left, wide.top, wide.right, wide.bottom, any(),
+                HelperBinderProtocol.LAUNCH_FLAG_ATOMIC_BOUNDS,
+            )
         }
     }
 
@@ -4467,10 +4585,10 @@ class SplitSessionManagerTest {
 
     /**
      * FIX round 3: forceStop itself failed and the task is still alive. Launching now would hand
-     * launchFreeform the SAME live recents leaf that the raise could not lift — the silent false OK
-     * this whole fix exists to prevent. The pane must fail honestly instead.
+     * the tracked launch the SAME live recents leaf that the raise could not lift — the silent
+     * false OK this whole fix exists to prevent. The pane must fail honestly instead.
      *
-     * Anti-vacuity: ignoring the forceStop result makes launchFreeform run and the coVerify below
+     * Anti-vacuity: ignoring the forceStop result makes the launch run and the coVerify below
      * fails.
      */
     @Test fun `start fails the pane when forceStop fails and the task survives`() = runTest {
@@ -4487,7 +4605,9 @@ class SplitSessionManagerTest {
 
         assertEquals(SplitStartResult.LAUNCH_FAILED, result)
         coVerify(exactly = 1) { helper.forceStop("pkg.wide") }
-        coVerify(exactly = 0) { helper.launchFreeform("pkg.wide", any(), any(), any(), any(), any(), any()) }
+        coVerify(exactly = 0) {
+            helper.launchFreeformTracked("pkg.wide", any(), any(), any(), any(), any(), any(), any())
+        }
     }
 
     /**
@@ -4500,11 +4620,12 @@ class SplitSessionManagerTest {
         val backdrop = FakeSplitBackdrop()
         val (wide, narrow) = boundsFor(SplitSide.RIGHT)
         val liveWide = SplitTaskState(10, 5, wide.left, wide.top, wide.right, wide.bottom)
-        // forceStopIfNeeded and the placePane classification see the live task; the post-forceStop
-        // re-read positively reports "no task" (taskId == -1, NOT null — null means the daemon was
-        // unreachable); the post-launch read reports the placed pane.
+        // forceStopIfNeeded snapshot (live) and the post-forceStop re-read (gone, taskId -1,
+        // NOT null — null means the daemon was unreachable); the post-launch poll then sees
+        // the placed pane. placePaneLocked reuses the prepared snapshot: no extra read between
+        // the snapshot and the survivor check.
         val goneWide = SplitTaskState(-1, 0, 0, 0, 0, 0)
-        coEvery { helper.getTaskState("pkg.wide") } returnsMany listOf(liveWide, liveWide, goneWide, liveWide)
+        coEvery { helper.getTaskState("pkg.wide") } returnsMany listOf(liveWide, goneWide, liveWide)
         // The narrow pane has no task at all — plain clean start, untouched by this path.
         coEvery { helper.getTaskState("pkg.narrow") } returnsMany listOf(
             null, null, SplitTaskState(11, 5, narrow.left, narrow.top, narrow.right, narrow.bottom),
@@ -4518,14 +4639,17 @@ class SplitSessionManagerTest {
 
         assertEquals(SplitStartResult.OK, result)
         coVerify(exactly = 1) {
-            helper.launchFreeform("pkg.wide", 0, wide.left, wide.top, wide.right, wide.bottom, any())
+            helper.launchFreeformTracked(
+                "pkg.wide", 0, wide.left, wide.top, wide.right, wide.bottom, any(),
+                HelperBinderProtocol.LAUNCH_FLAG_ATOMIC_BOUNDS,
+            )
         }
     }
 
     /**
      * FIX round 4: forceStop failed AND the task state came back null. Per HelperClient's contract
      * null means "the daemon was unreachable / the call failed" — not "no task". That is exactly
-     * the unreachable-daemon scenario the guard exists for: the next launchFreeform could reconnect
+     * the unreachable-daemon scenario the guard exists for: the next tracked launch could reconnect
      * to a revived daemon and meet the same live recents leaf. So null is terminal.
      *
      * Anti-vacuity: restoring the old `survivor != null && survivor.taskId != -1` condition lets
@@ -4546,15 +4670,17 @@ class SplitSessionManagerTest {
         val result = mgr.start(SplitPair("pkg.narrow", "pkg.wide", SplitSide.RIGHT))
 
         assertEquals(SplitStartResult.LAUNCH_FAILED, result)
-        coVerify(exactly = 0) { helper.launchFreeform("pkg.wide", any(), any(), any(), any(), any(), any()) }
+        coVerify(exactly = 0) {
+            helper.launchFreeformTracked("pkg.wide", any(), any(), any(), any(), any(), any(), any())
+        }
     }
 
     /**
      * FIX-A (1): the daemon REFUSES the raise on the first attempt (it handled the TX but `am start`
-     * did not run cleanly). Handing the same recents-leaf task to launchFreeform would reproduce
+     * did not run cleanly). Handing the same recents-leaf task to the tracked launch would reproduce
      * the silent false OK, so the pane must be force-stopped and launched fresh.
      *
-     * Anti-vacuity: treating REFUSED as "unsupported → plain launchFreeform" skips the force-stop
+     * Anti-vacuity: treating REFUSED as "unsupported → plain tracked launch" skips the force-stop
      * and the coVerify below fails.
      */
     @Test fun `start force-stops and relaunches when the daemon refuses the raise`() = runTest {
@@ -4574,14 +4700,17 @@ class SplitSessionManagerTest {
         coVerify(exactly = 1) { helper.raiseFreeformTaskDetailed("pkg.wide", 0, any()) }
         coVerify(exactly = 1) { helper.forceStop("pkg.wide") }
         coVerify(exactly = 1) {
-            helper.launchFreeform("pkg.wide", 0, wide.left, wide.top, wide.right, wide.bottom, any())
+            helper.launchFreeformTracked(
+                "pkg.wide", 0, wide.left, wide.top, wide.right, wide.bottom, any(),
+                HelperBinderProtocol.LAUNCH_FLAG_ATOMIC_BOUNDS,
+            )
         }
     }
 
     /**
      * FIX-A (2): NO_REPLY — the daemon never answered (unknown TX on a build predating Task N,
-     * timeout, dead binder). The old "386 parity: plain launchFreeform, no force-stop" branch was
-     * removed on purpose: that parity preserved exactly the broken path (launchFreeform on a live
+     * timeout, dead binder). The old "386 parity: plain launch, no force-stop" branch was
+     * removed on purpose: that parity preserved exactly the broken path (launch on a live
      * recents leaf = silent false OK). Force-stop + fresh launch works on every daemon generation.
      *
      * Anti-vacuity: restoring the unsupported branch makes the force-stop coVerify fail.
@@ -4609,17 +4738,23 @@ class SplitSessionManagerTest {
         coVerify(exactly = 1) { helper.forceStop("pkg.wide") }
         coVerify(exactly = 1) { helper.forceStop("pkg.narrow") }
         coVerify(exactly = 1) {
-            helper.launchFreeform("pkg.wide", 0, wide.left, wide.top, wide.right, wide.bottom, any())
+            helper.launchFreeformTracked(
+                "pkg.wide", 0, wide.left, wide.top, wide.right, wide.bottom, any(),
+                HelperBinderProtocol.LAUNCH_FLAG_ATOMIC_BOUNDS,
+            )
         }
         coVerify(exactly = 1) {
-            helper.launchFreeform("pkg.narrow", 0, narrow.left, narrow.top, narrow.right, narrow.bottom, any())
+            helper.launchFreeformTracked(
+                "pkg.narrow", 0, narrow.left, narrow.top, narrow.right, narrow.bottom, any(),
+                HelperBinderProtocol.LAUNCH_FLAG_ATOMIC_BOUNDS,
+            )
         }
     }
 
     /**
      * FIX-2 / FIX-B (no hook wired): the pane app is on the cluster (displayId 2) when the session
      * starts. raiseFreeformTask must NOT be used (`am start --display 0` would yank the task off the
-     * cluster), and the task must not be handed to launchFreeform as-is (its move-by-leaf-id failure
+     * cluster), and the task must not be handed to the tracked launch as-is (its move-by-leaf-id failure
      * path resolves to `am stack remove` + relaunch, i.e. the same eviction, non-deterministically).
      * Deterministic force-stop + fresh launch instead.
      */
@@ -4647,7 +4782,10 @@ class SplitSessionManagerTest {
         assertEquals(SplitStartResult.OK, result)
         coVerify(exactly = 1) { helper.forceStop("pkg.wide") }
         coVerify(exactly = 1) {
-            helper.launchFreeform("pkg.wide", 0, wide.left, wide.top, wide.right, wide.bottom, any())
+            helper.launchFreeformTracked(
+                "pkg.wide", 0, wide.left, wide.top, wide.right, wide.bottom, any(),
+                HelperBinderProtocol.LAUNCH_FLAG_ATOMIC_BOUNDS,
+            )
         }
         coVerify(exactly = 0) { helper.raiseFreeformTaskDetailed("pkg.wide", 0, any()) }
         // The clean-start pane is untouched by both the cluster and the raise branch.
@@ -4690,9 +4828,10 @@ class SplitSessionManagerTest {
         // Hook said "not ours" → deterministic force-stop + fresh launch, as in the unit test.
         coVerify(exactly = 1) { helper.forceStop("pkg.wide") }
         coVerify(exactly = 1) {
-            helper.launchFreeform(
+            helper.launchFreeformTracked(
                 "pkg.wide", 0, wide.left, wide.top, wide.right, wide.bottom,
                 HelperBinderProtocol.PANE_TYPE_STANDARD,
+                HelperBinderProtocol.LAUNCH_FLAG_ATOMIC_BOUNDS,
             )
         }
     }
@@ -4736,11 +4875,12 @@ class SplitSessionManagerTest {
         val helper = mockk<HelperClient>(relaxed = true)
         val backdrop = FakeSplitBackdrop()
         val (wide, narrow) = boundsFor(SplitSide.RIGHT)
-        // Read 1 (forceStopIfNeeded) + read 2 (placePane classification): on the cluster.
-        // Read 3 (after the projection ended) and later: back home on display 0.
+        // Read 1 (forceStopIfNeeded snapshot): on the cluster. Read 2 (after the projection
+        // ended): back home on display 0. placePaneLocked reuses the prepared snapshot, so the
+        // classification itself costs no extra read.
         val onCluster = SplitTaskState(10, 5, 0, 0, 1280, 480, displayId = 2)
         val atHome = SplitTaskState(10, 5, wide.left, wide.top, wide.right, wide.bottom, displayId = 0)
-        coEvery { helper.getTaskState("pkg.wide") } returnsMany listOf(onCluster, onCluster, atHome)
+        coEvery { helper.getTaskState("pkg.wide") } returnsMany listOf(onCluster, atHome)
         coEvery { helper.getTaskState("pkg.narrow") } returns
             SplitTaskState(11, 5, narrow.left, narrow.top, narrow.right, narrow.bottom)
         helper.stubLaunch("pkg.wide", "pkg.narrow")
@@ -4761,7 +4901,9 @@ class SplitSessionManagerTest {
         // Projection ended → task at home → raise path, app process preserved.
         coVerify(exactly = 1) { helper.raiseFreeformTaskDetailed("pkg.wide", 0, any()) }
         coVerify(exactly = 0) { helper.forceStop("pkg.wide") }
-        coVerify(exactly = 0) { helper.launchFreeform("pkg.wide", any(), any(), any(), any(), any(), any()) }
+        coVerify(exactly = 0) {
+            helper.launchFreeformTracked("pkg.wide", any(), any(), any(), any(), any(), any(), any())
+        }
     }
 
     /**
@@ -4788,7 +4930,10 @@ class SplitSessionManagerTest {
 
         coVerify(exactly = 1) { helper.forceStop("pkg.wide") }
         coVerify(exactly = 1) {
-            helper.launchFreeform("pkg.wide", 0, wide.left, wide.top, wide.right, wide.bottom, any())
+            helper.launchFreeformTracked(
+                "pkg.wide", 0, wide.left, wide.top, wide.right, wide.bottom, any(),
+                HelperBinderProtocol.LAUNCH_FLAG_ATOMIC_BOUNDS,
+            )
         }
         coVerify(exactly = 0) { helper.raiseFreeformTaskDetailed("pkg.wide", 0, any()) }
     }
@@ -4818,7 +4963,10 @@ class SplitSessionManagerTest {
         assertEquals(SplitStartResult.OK, result)
         coVerify(exactly = 1) { helper.forceStop("pkg.wide") }
         coVerify(exactly = 1) {
-            helper.launchFreeform("pkg.wide", 0, wide.left, wide.top, wide.right, wide.bottom, any())
+            helper.launchFreeformTracked(
+                "pkg.wide", 0, wide.left, wide.top, wide.right, wide.bottom, any(),
+                HelperBinderProtocol.LAUNCH_FLAG_ATOMIC_BOUNDS,
+            )
         }
     }
 
@@ -4836,9 +4984,11 @@ class SplitSessionManagerTest {
         val (wide, narrow) = boundsFor(SplitSide.RIGHT)
         val reparenting = SplitTaskState(10, 5, wide.left, wide.top, wide.right, wide.bottom, displayId = -1)
         val settled = SplitTaskState(10, 5, wide.left, wide.top, wide.right, wide.bottom, displayId = 0)
-        // forceStopIfNeeded, placePane classification (-1), one re-read (-1), second re-read (0).
+        // forceStopIfNeeded snapshot (-1), then the two bounded re-reads (-1, then 0):
+        // placePaneLocked reuses the prepared snapshot, so the classification itself costs
+        // no extra read and the settled display is the loop's last answer.
         coEvery { helper.getTaskState("pkg.wide") } returnsMany
-            listOf(reparenting, reparenting, reparenting, settled)
+            listOf(reparenting, reparenting, settled)
         coEvery { helper.getTaskState("pkg.narrow") } returns
             SplitTaskState(11, 5, narrow.left, narrow.top, narrow.right, narrow.bottom)
         helper.stubLaunch("pkg.wide", "pkg.narrow")
@@ -4851,12 +5001,14 @@ class SplitSessionManagerTest {
         assertEquals(SplitStartResult.OK, result)
         coVerify(exactly = 1) { helper.raiseFreeformTaskDetailed("pkg.wide", 0, any()) }
         coVerify(exactly = 0) { helper.forceStop("pkg.wide") }
-        coVerify(exactly = 0) { helper.launchFreeform("pkg.wide", any(), any(), any(), any(), any(), any()) }
+        coVerify(exactly = 0) {
+            helper.launchFreeformTracked("pkg.wide", any(), any(), any(), any(), any(), any(), any())
+        }
     }
 
     /**
      * FIX-C: the display never resolves within the bounded re-reads → conservative force-stop +
-     * fresh launch. The live task is never handed to launchFreeform (that is the silent-false-OK
+     * fresh launch. The live task is never handed to the tracked launch (that is the silent-false-OK
      * path this whole fix exists to avoid).
      */
     @Test fun `start relaunches a pane whose display never resolves`() = runTest {
@@ -4876,7 +5028,10 @@ class SplitSessionManagerTest {
 
         coVerify(exactly = 1) { helper.forceStop("pkg.wide") }
         coVerify(exactly = 1) {
-            helper.launchFreeform("pkg.wide", 0, wide.left, wide.top, wide.right, wide.bottom, any())
+            helper.launchFreeformTracked(
+                "pkg.wide", 0, wide.left, wide.top, wide.right, wide.bottom, any(),
+                HelperBinderProtocol.LAUNCH_FLAG_ATOMIC_BOUNDS,
+            )
         }
         coVerify(exactly = 0) { helper.raiseFreeformTaskDetailed("pkg.wide", 0, any()) }
     }

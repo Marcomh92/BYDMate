@@ -218,6 +218,13 @@ private fun visibilityFlag(value: Int): Boolean? = when (value) {
 enum class FreeformLaunchResult { OK, UNAVAILABLE, FAILED }
 
 /**
+ * Tracked result of a freeform launch: [taskId] is the task the daemon placed, or 0 when the
+ * daemon predates the tracked reply (or the launch failed). A positive id lets the caller skip its
+ * confirming poll.
+ */
+data class FreeformLaunchOutcome(val result: FreeformLaunchResult, val taskId: Int = 0)
+
+/**
  * Outcome of TX_RAISE_FREEFORM_TASK, distinguishing the two failure modes the plain Boolean
  * [HelperClient.raiseFreeformTask] collapses into `false` (W6-F1 FIX-A):
  *
@@ -496,6 +503,21 @@ interface HelperClient {
         packageName: String, displayId: Int, left: Int, top: Int, right: Int, bottom: Int,
         activityType: Int,
     ): FreeformLaunchResult
+
+    /**
+     * Tracked variant of [launchFreeform]: the daemon reports the task id it placed so the caller
+     * can skip its confirming poll. [flags] carries [HelperBinderProtocol.LAUNCH_FLAG_ATOMIC_BOUNDS]
+     * when the caller wants the task born at its final bounds; the default implementation ignores it
+     * and keeps older clients and test fakes working (they report no id).
+     */
+    @Suppress("LongParameterList") // mirrors launchFreeform's wire shape plus the flags int
+    suspend fun launchFreeformTracked(
+        packageName: String, displayId: Int, left: Int, top: Int, right: Int, bottom: Int,
+        activityType: Int,
+        flags: Int = 0,
+    ): FreeformLaunchOutcome = FreeformLaunchOutcome(
+        launchFreeform(packageName, displayId, left, top, right, bottom, activityType),
+    )
 
     /** `wm density` override on a NON-default display via the daemon; [density] 0 = reset.
      *  Maps the projection scale regulator onto the real cluster display in direct mode.
@@ -1005,19 +1027,27 @@ open class HelperClientImpl @Inject constructor() : HelperClient {
         }
 
     // Two-stage budget instead of the single transactParsed timeout: the daemon plans its own work
-    // against FORCE_TIMEOUT_MS (~9.5s cold-start launch retry loop, then the pin loop, the grace
-    // poll and a fullscreen restore), so the queue wait behind another slow call must not eat into
-    // it — a launch that waited 4s for the channel would otherwise leave the daemon 11s and time
-    // out mid-placement. Waiting for the channel gets MUTEX_WAIT_MS, the transact gets the full
-    // FORCE_TIMEOUT_MS from the moment the daemon can start; worst case for the caller is the sum.
+    // against FORCE_TIMEOUT_MS — resolution capped at RESOLUTION_DEADLINE_MS (atomic probe 1.5s +
+    // plain poll 7.5s, LaunchFreeform.kt), then >=2s of core work (one poll tick of slack) inside
+    // GRACE_DEADLINE_MS 11.5s for the pin loop, the grace poll and a failure-path fullscreen
+    // restore — so the queue wait behind another slow call must not eat into it. Waiting for the
+    // channel gets MUTEX_WAIT_MS, the transact gets the full FORCE_TIMEOUT_MS from the moment the
+    // daemon can start; worst case for the caller is the sum.
     override suspend fun launchFreeform(
         packageName: String, displayId: Int, left: Int, top: Int, right: Int, bottom: Int,
         activityType: Int,
     ): FreeformLaunchResult =
+        launchFreeformTracked(packageName, displayId, left, top, right, bottom, activityType).result
+
+    override suspend fun launchFreeformTracked(
+        packageName: String, displayId: Int, left: Int, top: Int, right: Int, bottom: Int,
+        activityType: Int,
+        flags: Int,
+    ): FreeformLaunchOutcome =
         withContext(Dispatchers.IO) {
             if (withTimeoutOrNull(MUTEX_WAIT_MS) { mutex.lock() } == null) {
                 Log.w(TAG, "launchFreeform: helper channel busy for ${MUTEX_WAIT_MS}ms, giving up")
-                return@withContext FreeformLaunchResult.FAILED
+                return@withContext FreeformLaunchOutcome(FreeformLaunchResult.FAILED)
             }
             try {
                 withTimeoutOrNull(FORCE_TIMEOUT_MS) {
@@ -1025,15 +1055,23 @@ open class HelperClientImpl @Inject constructor() : HelperClient {
                         d.writeString(packageName); d.writeInt(displayId)
                         d.writeInt(left); d.writeInt(top); d.writeInt(right); d.writeInt(bottom)
                         d.writeInt(activityType)
+                        // Additive trailing int: an old daemon ignores it, a new one attempts the
+                        // atomic launch-at-bounds path before falling back to `am start`.
+                        d.writeInt(flags)
                     }) { reply ->
-                        if (reply.dataAvail() < 4) return@transactBodyUnlocked FreeformLaunchResult.FAILED
-                        when (reply.readInt()) {
+                        if (reply.dataAvail() < 4) {
+                            return@transactBodyUnlocked FreeformLaunchOutcome(FreeformLaunchResult.FAILED)
+                        }
+                        val result = when (reply.readInt()) {
                             0 -> FreeformLaunchResult.OK
                             -2 -> FreeformLaunchResult.UNAVAILABLE
                             else -> FreeformLaunchResult.FAILED
                         }
+                        // Additive: an old daemon writes 0 here, a new one the placed task id.
+                        val taskId = if (reply.dataAvail() >= 4) reply.readInt() else 0
+                        FreeformLaunchOutcome(result, taskId)
                     }
-                } ?: FreeformLaunchResult.FAILED
+                } ?: FreeformLaunchOutcome(FreeformLaunchResult.FAILED)
             } finally {
                 mutex.unlock()
             }

@@ -42,7 +42,7 @@ class ClusterProjectionAlignTest {
 
     private val context: Context = ApplicationProvider.getApplicationContext()
     private val written = mutableListOf<Int>()
-    private val helper = mockk<HelperClient>()
+    private val helper = mockk<HelperClient>(relaxed = true)
 
     @Before
     fun setUp() {

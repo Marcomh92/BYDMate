@@ -3,6 +3,7 @@ package com.bydmate.app.split
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import com.bydmate.app.cluster.ClusterProjectionManager
+import com.bydmate.app.data.vehicle.FreeformLaunchOutcome
 import com.bydmate.app.data.vehicle.FreeformLaunchResult
 import com.bydmate.app.data.vehicle.HelperClient
 import com.bydmate.app.data.vehicle.RaiseOutcome
@@ -113,8 +114,8 @@ class SplitSessionManagerVerdictTest {
         val helper = mockk<HelperClient>(relaxed = true)
         coEvery { helper.getTaskState(any()) } returns null
         coEvery {
-            helper.launchFreeform(any(), any(), any(), any(), any(), any(), any())
-        } returns FreeformLaunchResult.UNAVAILABLE
+            helper.launchFreeformTracked(any(), any(), any(), any(), any(), any(), any(), any())
+        } returns FreeformLaunchOutcome(FreeformLaunchResult.UNAVAILABLE)
         val backdrop = VerdictFakeBackdrop()
         val journal = RecordingJournal()
         val verdict = latchedVerdict()
@@ -130,7 +131,9 @@ class SplitSessionManagerVerdictTest {
         val result = mgr.start(pair)
 
         assertEquals(SplitStartResult.FREEFORM_UNAVAILABLE, result)
-        coVerify { helper.launchFreeform(any(), any(), any(), any(), any(), any(), any()) }
+        coVerify {
+            helper.launchFreeformTracked(any(), any(), any(), any(), any(), any(), any(), any())
+        }
         assertEquals("the backdrop ran, so this was a real attempt", 1, backdrop.showCalls)
         assertFalse(
             "journal was ${journal.lines}",
@@ -157,8 +160,8 @@ class SplitSessionManagerVerdictTest {
             calls += "raise"; RaiseOutcome.REFUSED
         }
         coEvery {
-            helper.launchFreeform(any(), any(), any(), any(), any(), any(), any())
-        } answers { calls += "launch"; FreeformLaunchResult.UNAVAILABLE }
+            helper.launchFreeformTracked(any(), any(), any(), any(), any(), any(), any(), any())
+        } answers { calls += "launch"; FreeformLaunchOutcome(FreeformLaunchResult.UNAVAILABLE) }
         return helper
     }
 
@@ -250,14 +253,18 @@ class SplitSessionManagerVerdictTest {
      * teardown in between suspends on the outgoing session's task ops. A toggle-off landing in that
      * window has already written the flag back to 0 through the settings path, so re-asserting 1
      * here would leave system-wide freeform on against the user's last word.
+     *
+     * Phase 3: the teardown releases the panes without touching windowing modes, so the parked
+     * point is the second start's pre-split capture (the first start saw no top task, leaving no
+     * snapshot to reuse) — still strictly between the top gate and the startLocked re-read.
      */
     @Test fun `a start that loses the feature during teardown neither writes the flag nor launches`() = runTest {
         val (wideBounds, narrowBounds) = boundsFor(SplitSide.RIGHT)
         val helper = mockk<HelperClient>(relaxed = true)
         coEvery { helper.forceStop(any()) } returns true
         coEvery {
-            helper.launchFreeform(any(), any(), any(), any(), any(), any(), any())
-        } returns FreeformLaunchResult.OK
+            helper.launchFreeformTracked(any(), any(), any(), any(), any(), any(), any(), any())
+        } returns FreeformLaunchOutcome(FreeformLaunchResult.OK)
         coEvery { helper.getTaskState("pkg.wide") } returns SplitTaskState(
             taskId = 10, windowingMode = 5,
             left = wideBounds.left, top = wideBounds.top, right = wideBounds.right, bottom = wideBounds.bottom,
@@ -278,17 +285,20 @@ class SplitSessionManagerVerdictTest {
             journal = journal,
         )
 
+        // No top task on the first start: no pre-split snapshot is captured, so the second
+        // start below must capture and can be parked there.
+        coEvery { helper.getTopTask() } returns null
         assertEquals(SplitStartResult.OK, mgr.start(pair))
 
         // A second start (different pair, so the double-tap guard is out of the picture) parks in
-        // the implicit teardown of the session above.
+        // its pre-split capture — past the top gate, before the teardown and the re-read.
         //
         // runCurrent(), NOT advanceUntilIdle(): the clock must stand still. Advancing it lets the
         // watchdog of the first session tick, take the mutex and eat this gate, so the start under
         // test only reaches start() after the toggle-off and bails at its top gate — the whole
         // point of the test (the re-read inside startLocked) then never runs.
         val gate = CompletableDeferred<Unit>()
-        coEvery { helper.setTaskWindowingMode(any(), any(), any()) } coAnswers { gate.await(); true }
+        coEvery { helper.getTopTask() } coAnswers { gate.await(); null }
         val second = async { mgr.start(SplitPair("pkg.other", "pkg.wide", SplitSide.RIGHT)) }
         runCurrent()
 

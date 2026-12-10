@@ -49,7 +49,8 @@ Not green by default; only failures beyond this list block a change (`docs/FORK_
 
 - `RuleShareTest` / `BackupManagerRestoreTest` (`data/automation/`, `data/backup/`): 3 known failures on Windows (POSIX permission semantics and timing-sensitive latches).
 - `WebhookTelemetryClientTest` (`data/remote/`): hangs here — `takeRequest()` blocks with no timeout, so anything breaking loopback turns a failure into a hang.
+- `PendingReportsTest` (`helper/offreport/`): fails on `Files.getPosixFilePermissions` on Windows — environmental, file untouched.
 
 ## Split-screen contract tests
 
-Split behavior is pinned by `SplitPhase2ContractTest` plus `SplitSessionManagerTest`, `SplitSessionManager37Test`, `WidgetSplitTapTest`, and `ActionDispatcherSplitToggleTest` (`app/src/test/.../split/`, `ui/widget/`, `data/automation/`). The focused split/entry-point set (537 tests) is green in this environment; compare any other post-change failures against the baseline above instead of assuming a green suite.
+Split behavior is pinned by `SplitPhase3ContractTest`, `SplitPhase2ContractTest` plus `SplitSessionManagerTest`, `SplitSessionManager37Test`, `WidgetSplitTapTest`, and `ActionDispatcherSplitToggleTest` (`app/src/test/.../split/`, `ui/widget/`, `data/automation/`). The focused `split.*` + `helper.*` set (1203 tests) has 1 failure: the `PendingReportsTest` baseline entry above; detekt + lint are green. Compare any other post-change failures against the baseline above instead of assuming a green suite.

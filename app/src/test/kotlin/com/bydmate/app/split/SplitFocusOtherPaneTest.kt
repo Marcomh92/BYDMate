@@ -1,5 +1,6 @@
 package com.bydmate.app.split
 
+import com.bydmate.app.data.vehicle.FreeformLaunchOutcome
 import com.bydmate.app.data.vehicle.FreeformLaunchResult
 import com.bydmate.app.data.vehicle.HelperClient
 import com.bydmate.app.data.vehicle.RaiseOutcome
@@ -48,8 +49,9 @@ private class FocusJournal : SplitJournal {
 
 private fun HelperClient.stubFocusLaunch() {
     coEvery { forceStop(any()) } returns true
-    coEvery { launchFreeform(any(), any(), any(), any(), any(), any(), any()) } returns
-        FreeformLaunchResult.OK
+    // Phase 3: pane placement goes through the tracked variant.
+    coEvery { launchFreeformTracked(any(), any(), any(), any(), any(), any(), any(), any()) } returns
+        FreeformLaunchOutcome(FreeformLaunchResult.OK)
 }
 
 private const val FOCUS_KNOWN_GOOD = "BYD/Leopard3/eng.build.20260106:12/user/release-keys"

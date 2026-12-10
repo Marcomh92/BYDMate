@@ -132,10 +132,18 @@ object HelperBinderProtocol {
     val TX_READ_BATCH: Int = IBinder.FIRST_CALL_TRANSACTION + 20
 
     /** Direct freeform launch for cluster projection and split panes: [String pkg, int displayId,
-     *  int left, int top, int right, int bottom, int activityType] -> [int status (0 ok, -2 freeform
-     *  unavailable, -1 failed), int 0]. activityType = trailing int, absent on old clients →
-     *  RECENTS (see PANE_TYPE_*). */
+     *  int left, int top, int right, int bottom, int activityType, int flags] -> [int status (0 ok,
+     *  -2 freeform unavailable, -1 failed), int taskId]. activityType and flags are trailing ints,
+     *  absent on old clients → RECENTS / no flags (see PANE_TYPE_*). A daemon that predates the
+     *  tracked reply writes 0 for taskId, so an old daemon keeps today's polling behavior and a
+     *  positive taskId lets the caller skip its confirming poll. */
     val TX_LAUNCH_FREEFORM: Int = IBinder.FIRST_CALL_TRANSACTION + 21          // 22
+
+    /** Trailing `flags` int of TX_LAUNCH_FREEFORM: ask the daemon to try the atomic
+     *  launch-at-bounds path (ActivityOptions launch bounds/mode/display through
+     *  IActivityManager) so the pane never draws at the platform's centered default first.
+     *  A daemon that cannot use it falls back to `am start` plus an immediate resize. */
+    const val LAUNCH_FLAG_ATOMIC_BOUNDS: Int = 1
 
     /** `wm density` override on a NON-default display: [int displayId, int density
      *  (0 = reset)] -> [int status, int 0, String readback]. Maps the projection scale regulator

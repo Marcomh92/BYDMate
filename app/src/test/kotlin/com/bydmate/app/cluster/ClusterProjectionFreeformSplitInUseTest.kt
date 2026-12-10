@@ -41,7 +41,7 @@ class ClusterProjectionFreeformSplitInUseTest {
 
     private val context: Context = ApplicationProvider.getApplicationContext()
     private val written = mutableListOf<Int>()
-    private val helper = mockk<HelperClient>()
+    private val helper = mockk<HelperClient>(relaxed = true)
     private val bootstrap = mockk<HelperBootstrap>()
 
     @Before

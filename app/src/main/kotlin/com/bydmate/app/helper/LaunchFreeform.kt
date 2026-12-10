@@ -2,11 +2,18 @@ package com.bydmate.app.helper
 
 // Budget for the placement part of a TX_LAUNCH_FREEFORM, measured from before the launch retry
 // loop. The client starts its FORCE_TIMEOUT_MS = 15s only once it holds the channel, so the whole
-// TX has 15s of daemon time. Worst case inside it: resolveOrLaunchTask ~9.5s on a cold start, the
-// pin loop, the grace poll (cut off here), and — only when placement fails — a fullscreen restore
-// that runs outside the deadline and costs ~2.5-3s on the shell compat path. 11.5s + 3s = ~14.5s
-// leaves ~0.5s for the binder return and for the unbudgeted tail of the last grace poll.
+// TX has 15s of daemon time. Resolution is capped separately at RESOLUTION_DEADLINE_MS (atomic
+// probe 1.5s + plain poll 7.5s), leaving the core >=2s of its 11.5s deadline (one 500ms poll tick
+// of slack) for the pin loop and the grace poll (cut off here). The unbudgeted tail is the
+// failure-path fullscreen restore, which runs outside the deadline and costs ~2.5-3s on the shell
+// compat path: 11.5s + 3s = ~14.5s leaves ~0.5s for the binder return and for the last grace poll's
+// own tail.
 private const val GRACE_DEADLINE_MS = 11_500L
+
+// Hard cap on the resolution stage (find-or-launch + task-id polling) so a firmware that silently
+// ignores the atomic options cannot spend the core's share of the TX budget. 1.5s atomic window +
+// 7.5s plain window = 9s worst case, matching the pre-atomic resolve loop (15 x 500ms + 1.5s).
+private const val RESOLUTION_DEADLINE_MS = 9_000L
 
 // One mid-relaunch grace poll: sleep, re-resolve, re-read. The deadline check reserves the sleep,
 // so a sleep never straddles GRACE_DEADLINE_MS; the tail after it (re-resolve, at most one re-pin,
@@ -237,31 +244,101 @@ internal fun ensureTypedFreeform(
     }
 }
 
+// Launch-resolution poll cadence and windows. The plain `am start` path keeps the pre-existing
+// ~7.5 s budget (the old loop was 15 x 500 ms); the atomic attempt gets a short window because
+// startActivityAsUser creates the task within a few hundred ms, and a longer dead wait would be
+// paid on every launch by a ROM that silently ignores the options.
+private const val LAUNCH_POLL_EARLY_MS = 50L
+private const val LAUNCH_POLL_LATE_MS = 500L
+private const val LAUNCH_POLL_EARLY_WINDOW_MS = 2_000L
+private const val LAUNCH_POLL_ATOMIC_WINDOW_MS = 1_500L
+private const val LAUNCH_POLL_PLAIN_WINDOW_MS = 7_500L
+
 /**
- * Finds [packageName]'s task id, launching the app and polling (16 x 500ms + settle pause)
- * when it is not running yet. Shared by launchAndForce and launchFreeform. Blocking.
+ * Polls [findTaskId] until the task appears, [windowMs] elapses or [deadlineMs] passes; -1 on
+ * timeout. The deadline is shared with the caller's own budget (see [RESOLUTION_DEADLINE_MS]).
+ */
+private fun pollForTask(packageName: String, windowMs: Long, deadlineMs: Long): Int {
+    val start = monotonicMs()
+    while (true) {
+        val taskId = findTaskId(packageName)
+        if (taskId > 0) return taskId
+        val now = monotonicMs()
+        if (now - start >= windowMs || now >= deadlineMs) return -1
+        Thread.sleep(if (now - start < LAUNCH_POLL_EARLY_WINDOW_MS) LAUNCH_POLL_EARLY_MS else LAUNCH_POLL_LATE_MS)
+    }
+}
+
+/**
+ * Finds [packageName]'s task id, launching the app when it is not running yet. Shared by
+ * launchAndForce and launchFreeform. Blocking.
+ *
+ * The launch is placed as early as possible: when [bounds] is given (freeform split path) the task
+ * is started through [startActivityAtBounds] so it is BORN at its final geometry, and the first
+ * polled id is pinned (move/bounds/focus) before the app can draw — the platform default is a
+ * centered window, and every frame drawn there is a visible jump the user pays for. A firmware that
+ * ignores the launch options is latched off and falls back to `am start` inside the same budget.
+ *
  * [windowingMode] non-null (freeform path only) passes the mode and [activityType] to the launch
  * command so the task is born freeform with the right type; null (plain path, launchAndForce)
  * ignores [activityType] and, when [displayId] != 0, births the task on that display without the
- * monkey fallback (see [launchAppCore]).
+ * monkey fallback (see [launchAppCore]). The 1.5 s settle pause is kept for callers without
+ * [bounds] (plain launches and the cluster projection path); the split caller re-reads and pins the
+ * task itself.
+ *
+ * [deadlineMs] bounds the whole resolution stage, so a slow or silently-ignored atomic attempt can
+ * never consume the placement budget the caller reserved for [launchFreeformCore].
  */
+@Suppress("LongParameterList") // the daemon launch surface: every knob is explicit by design
 private fun resolveOrLaunchTask(
     packageName: String,
     windowingMode: Int? = null,
     displayId: Int = 0,
     activityType: Int,
+    bounds: LaunchBounds? = null,
+    userId: Int = 0,
+    deadlineMs: Long = Long.MAX_VALUE,
 ): Int {
     var taskId = findTaskId(packageName)
     if (taskId <= 0) {
-        launchAppCore(packageName, windowingMode, displayId, activityType, ::resolveLaunchComponent, amShell)
-        var attempt = 1
-        while (attempt < 16) {
-            taskId = findTaskId(packageName)
-            if (taskId > 0) break
-            Thread.sleep(500L)
-            attempt++
+        // The atomic path can only be born with the type `am start` assigns at creation (STANDARD):
+        // ActivityOptions has no activityType. A RECENTS configuration would be retyped later
+        // (remove + relaunch), so it starts through `am start --activityType 3` instead.
+        val atomic = bounds != null && activityType == ACTIVITY_TYPE_STANDARD &&
+            startActivityAtBounds(
+                packageName, bounds.left, bounds.top, bounds.right, bounds.bottom, displayId, userId,
+            )
+        if (atomic) {
+            taskId = pollForTask(packageName, LAUNCH_POLL_ATOMIC_WINDOW_MS, deadlineMs)
+            if (taskId <= 0) {
+                // The call completed without throwing but placed nothing: the ROM accepted the
+                // request and ignored the options. Latch it off so the next launch does not pay
+                // this window again, then continue through the plain path.
+                markAtomicLaunchUnusable("reported success but placed no task")
+            }
         }
-        Thread.sleep(1500L)
+        if (taskId <= 0) {
+            launchAppCore(packageName, windowingMode, displayId, activityType, ::resolveLaunchComponent, amShell)
+            val remaining = deadlineMs - monotonicMs()
+            if (remaining > 0) {
+                taskId = pollForTask(packageName, minOf(LAUNCH_POLL_PLAIN_WINDOW_MS, remaining), deadlineMs)
+            } else {
+                // The app is launched but the resolution budget is gone: say so, or the client's
+                // FAILED verdict is unattributable and the freeform window it left on screen looks
+                // like a placement bug.
+                android.util.Log.w("bydmate_helper", "resolve deadline exhausted after launch ($packageName); not polling")
+            }
+        }
+        if (taskId > 0 && bounds != null) {
+            // Early pin (split panes only — the atomic launch-at-bounds path): the task exists now,
+            // so place it before its first frame where possible. The cluster projection path keeps
+            // its previous behaviour — no pin here, placement by the core's own loop, and the settle
+            // pause below.
+            runCatching { moveTaskToDisplayReflect(taskId, displayId) }
+            runCatching { setTaskBoundsReflect(taskId, bounds.left, bounds.top, bounds.right, bounds.bottom) }
+            runCatching { setFocusedTaskReflect(taskId) }
+        }
+        if (bounds == null) Thread.sleep(1500L)
     }
     return taskId
 }
@@ -423,6 +500,12 @@ internal const val ACTIVITY_TYPE_STANDARD = 1
 
 /** Live (windowingMode, displayId) of a task as reported by ATMS; null = unknown. */
 internal data class TaskModeState(val windowingMode: Int, val displayId: Int)
+
+/** Final freeform bounds a launch should be born at (atomic path) and pinned to. */
+internal data class LaunchBounds(val left: Int, val top: Int, val right: Int, val bottom: Int)
+
+/** Result of [launchFreeform]: the placement status plus the task the daemon placed (0 = none). */
+internal data class FreeformLaunch(val status: Int, val taskId: Int = 0)
 
 /**
  * Does this throwable chain look like "freeform windowing is not enabled on this boot"
@@ -801,22 +884,37 @@ internal fun launchFreeformCore(
 }
 
 /**
- * Direct freeform launch used by cluster projection: find-or-launch [packageName], switch its
- * task to freeform, move it to [displayId], apply the window bounds and focus it. Blocking
- * (launch retry loop) — binder threadpool thread; the app side gives this TX 15s counted from the
- * moment it holds the channel, which [GRACE_DEADLINE_MS] splits between the placement and the
- * failure-path fullscreen restore.
+ * Direct freeform launch used by cluster projection and split panes: find-or-launch [packageName],
+ * switch its task to freeform, move it to [displayId], apply the window bounds and focus it.
+ * Blocking — binder threadpool thread; the app side gives this TX 15s counted from the moment it
+ * holds the channel, which [GRACE_DEADLINE_MS] splits between the placement and the failure-path
+ * fullscreen restore.
+ *
+ * [flags] carries [HelperBinderProtocol.LAUNCH_FLAG_ATOMIC_BOUNDS] when the caller wants the task
+ * born at [left]/[top]/[right]/[bottom] instead of the platform's centered default; [userId] is the
+ * user that atomic start runs as (the daemon's own user). Returns the status plus the task id
+ * resolved AFTER placement (0 when nothing was placed or the task is momentarily invisible), so the
+ * caller can skip its confirming poll.
  */
+@Suppress("LongParameterList") // TX_LAUNCH_FREEFORM wire arguments, one per field of the transaction
 internal fun launchFreeform(
     packageName: String,
     displayId: Int,
     left: Int, top: Int, right: Int, bottom: Int,
     activityType: Int,
-): Int {
+    flags: Int = 0,
+    userId: Int = 0,
+): FreeformLaunch {
     // The budget starts before the launch retry loop: it, not just the core, eats the client's 15s.
     val startMs = monotonicMs()
-    val taskId = resolveOrLaunchTask(packageName, WINDOWING_MODE_FREEFORM, displayId, activityType)
-    return launchFreeformCore(
+    val atomic = flags and HelperBinderProtocol.LAUNCH_FLAG_ATOMIC_BOUNDS != 0
+    val taskId = resolveOrLaunchTask(
+        packageName, WINDOWING_MODE_FREEFORM, displayId, activityType,
+        bounds = if (atomic) LaunchBounds(left, top, right, bottom) else null,
+        userId = userId,
+        deadlineMs = startMs + RESOLUTION_DEADLINE_MS,
+    )
+    val status = launchFreeformCore(
         taskId, displayId, left, top, right, bottom, activityType,
         setMode = { t, m ->
             setWindowingModeCompat(
@@ -849,4 +947,18 @@ internal fun launchFreeform(
         deadlineMs = startMs + GRACE_DEADLINE_MS,
         now = { monotonicMs() },
     ) { Thread.sleep(it) }
+    // The placement may have RECREATED the task (setMode's retype path removes and relaunches it),
+    // so the resolve-time id is not authoritative. Re-resolve with the same query the core uses,
+    // then VALIDATE it: findTaskState is MRU-first by package, so a second task of the same package
+    // (e.g. the same navigator on the cluster display) can win the query. Only a freeform task on
+    // the target display is reported; anything else reports 0 and the caller polls.
+    val placedTaskId = if (status == FreeformResultCodes.OK) {
+        findTaskState(packageName)
+            ?.takeIf { it.taskId > 0 && it.displayId == displayId && it.windowingMode == WINDOWING_MODE_FREEFORM }
+            ?.taskId
+            ?: 0
+    } else {
+        0
+    }
+    return FreeformLaunch(status, placedTaskId)
 }

@@ -1,5 +1,6 @@
 package com.bydmate.app.split
 
+import com.bydmate.app.data.vehicle.FreeformLaunchOutcome
 import com.bydmate.app.data.vehicle.FreeformLaunchResult
 import com.bydmate.app.data.vehicle.HelperClient
 import com.bydmate.app.data.vehicle.SplitTaskState
@@ -54,8 +55,8 @@ class SplitSessionManagerOldAndroidTest {
     private fun HelperClient.stubUnavailableLaunch() {
         coEvery { getTaskState(any()) } returns null
         coEvery {
-            launchFreeform(any(), any(), any(), any(), any(), any(), any())
-        } returns FreeformLaunchResult.UNAVAILABLE
+            launchFreeformTracked(any(), any(), any(), any(), any(), any(), any(), any())
+        } returns FreeformLaunchOutcome(FreeformLaunchResult.UNAVAILABLE)
     }
 
     private fun TestScope.freeformManager(helper: HelperClient, sdk: Int) = SplitSessionManager(
@@ -101,7 +102,9 @@ class SplitSessionManagerOldAndroidTest {
 
         val oldResult = old.start(pair)
 
-        coVerify(atLeast = 1) { helper.launchFreeform(any(), any(), any(), any(), any(), any(), any()) }
+        coVerify(atLeast = 1) {
+            helper.launchFreeformTracked(any(), any(), any(), any(), any(), any(), any(), any())
+        }
         val newHelper = mockk<HelperClient>(relaxed = true)
         newHelper.stubUnavailableLaunch()
         assertEquals(freeformManager(newHelper, 31).start(pair), oldResult)
@@ -124,7 +127,9 @@ class SplitSessionManagerOldAndroidTest {
         assertEquals(SplitStartResult.FREEFORM_UNAVAILABLE, old.start(pair))
         assertEquals(SplitStartResult.FREEFORM_UNAVAILABLE, new.start(pair))
 
-        coVerify(atLeast = 1) { oldHelper.launchFreeform(any(), any(), any(), any(), any(), any(), any()) }
+        coVerify(atLeast = 1) {
+            oldHelper.launchFreeformTracked(any(), any(), any(), any(), any(), any(), any(), any())
+        }
         assertTrue("the hint must say unsupported, not «after a reboot»", old.freeformUnsupported())
         assertFalse("android 12 without a verdict keeps today's behaviour", new.freeformUnsupported())
     }
@@ -134,8 +139,8 @@ class SplitSessionManagerOldAndroidTest {
         val (wide, narrow) = boundsFor(SplitSide.RIGHT)
         coEvery { helper.forceStop(any()) } returns true
         coEvery {
-            helper.launchFreeform(any(), any(), any(), any(), any(), any(), any())
-        } returns FreeformLaunchResult.OK
+            helper.launchFreeformTracked(any(), any(), any(), any(), any(), any(), any(), any())
+        } returns FreeformLaunchOutcome(FreeformLaunchResult.OK)
         coEvery { helper.getTaskState("pkg.wide") } returns
             SplitTaskState(10, 5, wide.left, wide.top, wide.right, wide.bottom)
         coEvery { helper.getTaskState("pkg.narrow") } returns
@@ -150,8 +155,8 @@ class SplitSessionManagerOldAndroidTest {
         val helper = mockk<HelperClient>(relaxed = true)
         coEvery { helper.getTaskState(any()) } returns null
         coEvery {
-            helper.launchFreeform(any(), any(), any(), any(), any(), any(), any())
-        } returns FreeformLaunchResult.UNAVAILABLE
+            helper.launchFreeformTracked(any(), any(), any(), any(), any(), any(), any(), any())
+        } returns FreeformLaunchOutcome(FreeformLaunchResult.UNAVAILABLE)
         val mgr = SplitSessionManager(
             helper, OldAndroidFakePreferences(native = false), OldAndroidFakeBackdrop(), backgroundScope,
             tickDelayMs = 60_000,
@@ -159,7 +164,9 @@ class SplitSessionManagerOldAndroidTest {
         )
 
         mgr.start(pair)
-        coVerify(atLeast = 1) { helper.launchFreeform(any(), any(), any(), any(), any(), any(), any()) }
+        coVerify(atLeast = 1) {
+            helper.launchFreeformTracked(any(), any(), any(), any(), any(), any(), any(), any())
+        }
     }
 
     // ── Native mode ───────────────────────────────────────────────────────────

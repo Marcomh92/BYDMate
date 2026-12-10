@@ -1,6 +1,7 @@
 package com.bydmate.app.split
 
 import app.cash.turbine.test
+import com.bydmate.app.data.vehicle.FreeformLaunchOutcome
 import com.bydmate.app.data.vehicle.FreeformLaunchResult
 import com.bydmate.app.data.vehicle.HelperClient
 import com.bydmate.app.data.vehicle.Split37Root
@@ -78,8 +79,12 @@ class SplitSessionManager37Test {
     private fun HelperClient.stubFreeformPath() {
         val (wide, narrow) = boundsFor(SplitSide.RIGHT)
         coEvery { forceStop(any()) } returns true
-        coEvery { launchFreeform(any(), any(), any(), any(), any(), any(), any()) } returns
-            FreeformLaunchResult.OK
+        // Phase 3: the split caller goes through the tracked variant (atomic-bounds flags, the
+        // daemon reports the placed task id). The stub reports taskId 0 (old-daemon shape),
+        // so the fall-through path polls the task stubs below.
+        coEvery {
+            launchFreeformTracked(any(), any(), any(), any(), any(), any(), any(), any())
+        } returns FreeformLaunchOutcome(FreeformLaunchResult.OK)
         coEvery { getTaskState("pkg.wide") } returns
             SplitTaskState(10, 5, wide.left, wide.top, wide.right, wide.bottom)
         coEvery { getTaskState("pkg.narrow") } returns
@@ -109,7 +114,9 @@ class SplitSessionManager37Test {
         assertEquals(pair, prefs.getLastPair())
         // Nothing of the freeform session may be set up over the firmware's own panes.
         assertEquals(false, backdrop.shown)
-        coVerify(exactly = 0) { helper.launchFreeform(any(), any(), any(), any(), any(), any(), any()) }
+        coVerify(exactly = 0) {
+            helper.launchFreeformTracked(any(), any(), any(), any(), any(), any(), any(), any())
+        }
         coVerify(exactly = 1) { engine.place(pair) }
     }
 
@@ -131,8 +138,12 @@ class SplitSessionManager37Test {
         assertEquals(SplitSessionState.Active(pair, 11, 10, nativePanes = false), mgr.state.value)
         assertEquals(pair, prefs.getLastPair())
         assertEquals(true, backdrop.shown)
-        coVerify { helper.launchFreeform("pkg.wide", any(), any(), any(), any(), any(), any()) }
-        coVerify { helper.launchFreeform("pkg.narrow", any(), any(), any(), any(), any(), any()) }
+        coVerify {
+            helper.launchFreeformTracked("pkg.wide", any(), any(), any(), any(), any(), any(), any())
+        }
+        coVerify {
+            helper.launchFreeformTracked("pkg.narrow", any(), any(), any(), any(), any(), any(), any())
+        }
     }
 
     @Test fun `firmware without the native split is never asked to place a pair`() = runTest {
@@ -169,7 +180,9 @@ class SplitSessionManager37Test {
         assertEquals(SplitSessionState.Idle, mgr.state.value)
         assertEquals(false, backdrop.shown)
         // A failure of the firmware's own split says nothing about freeform, so no fall-through.
-        coVerify(exactly = 0) { helper.launchFreeform(any(), any(), any(), any(), any(), any(), any()) }
+        coVerify(exactly = 0) {
+            helper.launchFreeformTracked(any(), any(), any(), any(), any(), any(), any(), any())
+        }
         assertEquals(null, prefs.getLastPair())
     }
 
@@ -206,13 +219,14 @@ class SplitSessionManager37Test {
     @Test fun `exit hands the panes back through the engine`() = runTest {
         val helper = mockk<HelperClient>(relaxed = true)
         val engine = engineMock()
+        val journal = Fake37Journal()
         val live = session()
         coEvery { engine.place(pair) } returns Split37Engine.PlaceOutcome.Placed(live)
         coEvery { engine.exit(live) } returns true
 
         val mgr = SplitSessionManager(
             helper, Fake37Preferences(), Fake37Backdrop(), backgroundScope,
-            tickDelayMs = 60_000, split37 = engine,
+            tickDelayMs = 60_000, split37 = engine, journal = journal,
         )
         mgr.start(pair)
 
@@ -224,6 +238,18 @@ class SplitSessionManager37Test {
         coVerify(exactly = 1) { engine.exit(live) }
         // The freeform teardown must not run over the firmware's windows.
         coVerify(exactly = 0) { helper.setTaskWindowingMode(any(), any()) }
+        // Phase 3: a native exit journals its own two lines — the whole end-EXIT line, so a
+        // dropped pair label would fail this pin.
+        assertTrue(
+            journal.lines.toString(),
+            journal.lines.any {
+                it == "end EXIT narrow=pkg.narrow wide=pkg.wide side=RIGHT (native)"
+            },
+        )
+        assertTrue(
+            journal.lines.toString(),
+            journal.lines.any { it.contains("exit took") && it.contains("ms (native)") },
+        )
     }
 
     @Test fun `an exit the engine refused ends the session and says so in the journal`() = runTest {
@@ -370,7 +396,9 @@ class SplitSessionManager37Test {
         )
         assertEquals(replaced, prefs.getLastPair())
         // No force-stop, no freeform launch, no dismissal of the replaced task.
-        coVerify(exactly = 0) { helper.launchFreeform(any(), any(), any(), any(), any(), any(), any()) }
+        coVerify(exactly = 0) {
+            helper.launchFreeformTracked(any(), any(), any(), any(), any(), any(), any(), any())
+        }
         coVerify(exactly = 0) { helper.forceStop(any()) }
     }
 

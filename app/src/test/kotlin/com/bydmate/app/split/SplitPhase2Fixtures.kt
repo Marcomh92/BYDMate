@@ -1,5 +1,6 @@
 package com.bydmate.app.split
 
+import com.bydmate.app.data.vehicle.FreeformLaunchOutcome
 import com.bydmate.app.data.vehicle.FreeformLaunchResult
 import com.bydmate.app.data.vehicle.HelperClient
 import com.bydmate.app.data.vehicle.RaiseOutcome
@@ -89,7 +90,12 @@ internal fun HelperClient.phase2StubLaunch(
 ) {
     coEvery { forceStop(any()) } returns true
     pkgs.forEach { pkg ->
-        coEvery { launchFreeform(pkg, any(), any(), any(), any(), any(), any()) } returns result
+        // Phase 3: the split caller goes through the tracked variant (atomic-bounds flags,
+        // daemon reports the placed task id). The stub reports taskId 0 (old-daemon shape),
+        // so each placement falls back to the confirming poll its task stubs satisfy.
+        coEvery {
+            launchFreeformTracked(pkg, any(), any(), any(), any(), any(), any(), any())
+        } returns FreeformLaunchOutcome(result)
     }
 }
 

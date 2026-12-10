@@ -42,6 +42,15 @@ internal fun activityTaskManager(): Any =
     Class.forName("android.app.ActivityTaskManager").getMethod("getService").invoke(null)
         ?: throw IllegalStateException("ActivityTaskManager.getService() returned null")
 
+/**
+ * Resolves IActivityManager via ActivityManager.getService() (hidden API, ok under app_process).
+ * Separate from [activityTaskManager] because the start-activity verb lives only on this interface;
+ * the service object is re-fetched per launch (cheap binder lookup) while the Method is cached.
+ */
+internal fun iActivityManager(): Any =
+    Class.forName("android.app.ActivityManager").getMethod("getService").invoke(null)
+        ?: error("ActivityManager.getService() returned null")
+
 /** Walks the superclass chain for a declared field [name] (mirrors CarControlImpl.findField). */
 internal fun fieldByName(target: Any, name: String): java.lang.reflect.Field? {
     var cls: Class<*>? = target.javaClass
@@ -494,4 +503,140 @@ internal fun setFocusedTaskReflect(taskId: Int) {
         atmSetFocusedTaskMethod = m
     }
     m.invoke(iAtm, taskId)
+}
+
+// --- Atomic launch-at-bounds (best effort) ---------------------------------------------------
+// API 29's `am start` has no bounds flag, so a freeform task is born at AOSP's centered default
+// and only a later resize moves it — the visible jump a split start pays for. This path builds the
+// ActivityOptions the platform's own freeform launcher uses (launch bounds + windowing mode +
+// display) and hands them to IActivityManager.startActivityAsUser, which is what `am` itself calls.
+// Reflection-only and capability-probed: any failure latches the path off for the daemon's lifetime
+// and the caller falls back to `am start` plus an immediate resize.
+
+@Volatile private var atmStartActivityMethod: java.lang.reflect.Method? = null
+@Volatile private var atmStartActivityUnavailable = false
+
+/**
+ * Latches the atomic launch path off for the daemon's lifetime. Called when the path throws AND
+ * when it completes without throwing but places no task: a ROM that accepts the call and ignores
+ * the options would otherwise pay the atomic poll window on every launch, forever.
+ */
+internal fun markAtomicLaunchUnusable(reason: String) {
+    if (atmStartActivityUnavailable) return
+    atmStartActivityUnavailable = true
+    android.util.Log.w("bydmate_helper", "atomic launch latched off: $reason")
+}
+
+/**
+ * Starts [packageName]'s launcher activity in freeform at the given bounds on [displayId], as
+ * [userId]. Returns true only when the binder call completed without throwing; the caller still
+ * polls for the task, and latches this path off via [markAtomicLaunchUnusable] when none appears.
+ */
+@Suppress("LongParameterList") // the launch rect is four ints on the wire, like the protocol
+internal fun startActivityAtBounds(
+    packageName: String,
+    left: Int, top: Int, right: Int, bottom: Int,
+    displayId: Int,
+    userId: Int,
+): Boolean {
+    if (atmStartActivityUnavailable) return false
+    // resolveLaunchComponent() regex-gates the package name before any shell command runs.
+    val component = resolveLaunchComponent(packageName) ?: return false
+    val componentName = android.content.ComponentName.unflattenFromString(component) ?: return false
+    return runCatching {
+        val options = android.app.ActivityOptions.makeBasic()
+        options.setLaunchBounds(Rect(left, top, right, bottom))
+        // setLaunchWindowingMode is a hidden platform API (absent from the public SDK stub), so it
+        // is resolved reflectively. Without it an atomic start would launch FULLSCREEN at the pane
+        // bounds, so its absence falls back to `am start --windowingMode 5` instead.
+        val setWindowingMode = runCatching {
+            options.javaClass.getMethod("setLaunchWindowingMode", Int::class.javaPrimitiveType)
+        }.getOrNull() ?: return@runCatching false
+        setWindowingMode.invoke(options, WINDOWING_MODE_FREEFORM)
+        options.setLaunchDisplayId(displayId)
+        val intent = android.content.Intent(android.content.Intent.ACTION_MAIN)
+            .addCategory(android.content.Intent.CATEGORY_LAUNCHER)
+            .setComponent(componentName)
+            .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+        val am = iActivityManager()
+        val method = atmStartActivityMethod ?: resolveStartActivity(am.javaClass)?.also {
+            atmStartActivityMethod = it
+        } ?: return@runCatching false
+        @Suppress("SpreadOperator")
+        method.invoke(am, *startActivityArgs(method, intent, options.toBundle(), userId))
+        true
+    }.getOrElse { t ->
+        markAtomicLaunchUnusable("startActivityAsUser threw: ${t.message}")
+        false
+    }
+}
+
+/** startActivityAsUser preferred; startActivity covers ROMs that renamed the verb. */
+private fun resolveStartActivity(cls: Class<*>): java.lang.reflect.Method? {
+    val candidates = cls.methods.filter {
+        (it.name == "startActivityAsUser" || it.name == "startActivity") &&
+            it.parameterTypes.contains(android.content.Intent::class.java) &&
+            it.parameterTypes.contains(android.os.Bundle::class.java)
+    }
+    // Several overloads exist across API levels (and some ROMs add their own). Prefer the verb `am`
+    // itself uses, then the shortest signature: every extra parameter is another positional default
+    // the argument builder has to guess. The tie-break keeps the choice deterministic.
+    return candidates.minWithOrNull(
+        compareBy<java.lang.reflect.Method> { it.name != "startActivityAsUser" }
+            .thenBy { it.parameterTypes.size }
+            .thenBy { it.toGenericString() },
+    )
+}
+
+/**
+ * Positional argument array for the resolved [method]: the first String is the calling package
+ * (must be non-null), every other String is null; the Intent and the Bundle are placed by type;
+ * every other primitive gets its zero value and every remaining reference parameter (caller thread,
+ * result receiver, ProfilerInfo, …) is null.
+ *
+ * [userId] goes into the LAST int only for `startActivityAsUser`, where that parameter is the target
+ * user. The `startActivity` fallback has no user parameter — its last int is `startFlags` — so the
+ * user id is left out rather than written into a flags field.
+ */
+private fun startActivityArgs(
+    method: java.lang.reflect.Method,
+    intent: android.content.Intent,
+    bundle: android.os.Bundle,
+    userId: Int,
+): Array<Any?> {
+    val types = method.parameterTypes
+    val userIdIndex = if (method.name == "startActivityAsUser") {
+        types.indexOfLast { it == Int::class.javaPrimitiveType }
+    } else {
+        -1
+    }
+    var firstString = true
+    return Array(types.size) { i ->
+        val type = types[i]
+        when {
+            type == android.content.Intent::class.java -> intent
+            type == android.os.Bundle::class.java -> bundle
+            type == String::class.java -> if (firstString) {
+                firstString = false
+                "com.android.shell"
+            } else {
+                null
+            }
+            type == Int::class.javaPrimitiveType -> if (i == userIdIndex) userId else 0
+            type.isPrimitive -> primitiveZero(type)
+            else -> null
+        }
+    }
+}
+
+/** Boxed zero value for a primitive parameter, so [startActivityArgs] stays a flat mapping. */
+private fun primitiveZero(type: Class<*>): Any = when (type) {
+    Boolean::class.javaPrimitiveType -> false
+    Long::class.javaPrimitiveType -> 0L
+    Short::class.javaPrimitiveType -> 0.toShort()
+    Byte::class.javaPrimitiveType -> 0.toByte()
+    Char::class.javaPrimitiveType -> '\u0000'
+    Float::class.javaPrimitiveType -> 0f
+    Double::class.javaPrimitiveType -> 0.0
+    else -> error("unexpected primitive parameter type $type")
 }

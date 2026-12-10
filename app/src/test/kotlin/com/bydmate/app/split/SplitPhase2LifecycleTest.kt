@@ -115,6 +115,9 @@ class SplitPhase2LifecycleTest {
         coVerify(exactly = 0) { helper.setFocusedTask(any()) }
         coVerify(exactly = 0) { helper.forceStop(any()) }
         coVerify(exactly = 0) { helper.launchFreeform(any(), any(), any(), any(), any(), any(), any()) }
+        coVerify(exactly = 0) {
+            helper.launchFreeformTracked(any(), any(), any(), any(), any(), any(), any(), any())
+        }
         coVerify(exactly = 0) { helper.raiseFreeformTaskDetailed(any(), any(), any()) }
         coVerify(exactly = 0) { helper.setTaskBounds(any(), any(), any(), any(), any()) }
         coVerify(exactly = 0) { helper.pressHome() }
@@ -141,13 +144,15 @@ class SplitPhase2LifecycleTest {
         fakeNow = 2_000L
         mgr.start(pair)
 
-        // Order is load-bearing: capture reads the top task BEFORE the implicit teardown flips
-        // the old panes, and backdrop.show() runs only after the teardown.
+        // Order is load-bearing: capture reads the top task BEFORE the implicit teardown, the
+        // teardown hides the backdrop and goes Idle without touching the panes (no fullscreen
+        // revert flip since phase 3), and backdrop.show() runs only after the teardown.
         coVerifyOrder {
             helper.getTopTask()
-            helper.setTaskWindowingMode(11, 1)
+            backdrop.hide()
             backdrop.show()
         }
+        coVerify(exactly = 0) { helper.setTaskWindowingMode(any(), any(), any()) }
     }
 
     @Test fun `exit restores the fresh pre-split app by focusing its task`() = runTest {

@@ -101,11 +101,19 @@ class SplitPhase2RestoreTest {
         // Forgetting is task-free: the dormant panes were never flipped or relaunched.
         coVerify(exactly = 0) { helper.setTaskWindowingMode(11, any(), any()) }
         coVerify(exactly = 0) { helper.setTaskWindowingMode(10, any(), any()) }
-        coVerify(exactly = 0) { helper.launchFreeform("pkg.narrow", any(), any(), any(), any(), any(), any()) }
-        coVerify(exactly = 0) { helper.launchFreeform("pkg.wide", any(), any(), any(), any(), any(), any()) }
+        coVerify(exactly = 0) {
+            helper.launchFreeformTracked("pkg.narrow", any(), any(), any(), any(), any(), any(), any())
+        }
+        coVerify(exactly = 0) {
+            helper.launchFreeformTracked("pkg.wide", any(), any(), any(), any(), any(), any(), any())
+        }
         // ...while the new pair actually launched.
-        coVerify { helper.launchFreeform("pkg.new.wide", any(), any(), any(), any(), any(), any()) }
-        coVerify { helper.launchFreeform("pkg.new.narrow", any(), any(), any(), any(), any(), any()) }
+        coVerify {
+            helper.launchFreeformTracked("pkg.new.wide", any(), any(), any(), any(), any(), any(), any())
+        }
+        coVerify {
+            helper.launchFreeformTracked("pkg.new.narrow", any(), any(), any(), any(), any(), any(), any())
+        }
     }
 
     // ── restore failure paths ─────────────────────────────────────────────────
@@ -267,12 +275,16 @@ class SplitPhase2RestoreTest {
         assertEquals(SplitStartResult.OK, mgr.restoreSplit())
         assertEquals(SplitSessionState.Active(pair, 11, 10), mgr.state.value)
         // Dead pane: clean-started with exactly one launch and no force-stop.
-        coVerify(exactly = 1) { helper.launchFreeform("pkg.narrow", any(), any(), any(), any(), any(), any()) }
+        coVerify(exactly = 1) {
+            helper.launchFreeformTracked("pkg.narrow", any(), any(), any(), any(), any(), any(), any())
+        }
         coVerify(exactly = 0) { helper.forceStop("pkg.narrow") }
         // Live pane: raised, never force-stopped or launched.
         coVerify(atLeast = 1) { helper.raiseFreeformTaskDetailed("pkg.wide", any(), any()) }
         coVerify(exactly = 0) { helper.forceStop("pkg.wide") }
-        coVerify(exactly = 0) { helper.launchFreeform("pkg.wide", any(), any(), any(), any(), any(), any()) }
+        coVerify(exactly = 0) {
+            helper.launchFreeformTracked("pkg.wide", any(), any(), any(), any(), any(), any(), any())
+        }
         // A clean start is not a relaunch: no force-stop journal line for the narrow pane.
         assertFalse(
             "a clean-started pane must not be journaled as force-stopped, was ${journal.lines}",

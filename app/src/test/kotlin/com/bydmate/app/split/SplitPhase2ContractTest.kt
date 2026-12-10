@@ -103,9 +103,9 @@ class SplitPhase2ContractTest {
             assertEquals(SplitEvent.SessionEnded(EndReason.EXIT), awaitItem())
             expectNoEvents()
         }
-        // Teardown flipped both panes; the fresh session is live again with the same pair.
-        coVerify { helper.setTaskWindowingMode(11, 1) }
-        coVerify { helper.setTaskWindowingMode(10, 1) }
+        // Phase 3: the teardown releases the panes without flipping them; the fresh
+        // session is live again with the same pair.
+        coVerify(exactly = 0) { helper.setTaskWindowingMode(any(), any(), any()) }
         assertEquals(SplitSessionState.Active(pair, 11, 10), mgr.state.value)
     }
 
@@ -127,7 +127,9 @@ class SplitPhase2ContractTest {
         assertEquals(SplitSessionState.Active(pair, 11, 10), mgr.state.value)
         // Re-attach only: no force-stop, no cold launch on either pane.
         coVerify(exactly = 0) { helper.forceStop(any()) }
-        coVerify(exactly = 0) { helper.launchFreeform(any(), any(), any(), any(), any(), any(), any()) }
+        coVerify(exactly = 0) {
+            helper.launchFreeformTracked(any(), any(), any(), any(), any(), any(), any(), any())
+        }
         coVerify(atLeast = 1) { helper.raiseFreeformTaskDetailed("pkg.narrow", any(), any()) }
         coVerify(atLeast = 1) { helper.raiseFreeformTaskDetailed("pkg.wide", any(), any()) }
         // A re-attached pane is raised *and* re-bounded: one bounds stamp per pane.
@@ -173,7 +175,9 @@ class SplitPhase2ContractTest {
         assertEquals(SplitSessionState.Active(pair, 11, 10), mgr.state.value)
         coVerify(exactly = 0) { helper.setTaskWindowingMode(11, 1) }
         coVerify(exactly = 0) { helper.setTaskWindowingMode(10, 1) }
-        coVerify(exactly = 0) { helper.launchFreeform(any(), any(), any(), any(), any(), any(), any()) }
+        coVerify(exactly = 0) {
+            helper.launchFreeformTracked(any(), any(), any(), any(), any(), any(), any(), any())
+        }
     }
 
     @Test fun `toggle queued behind start plus exit falls back to the saved pair`() = runTest {
@@ -216,7 +220,9 @@ class SplitPhase2ContractTest {
             assertEquals(listOf(SplitEvent.SessionEnded(EndReason.EXIT)), items)
         }
         assertEquals(SplitSessionState.Active(pair, 11, 10), mgr.state.value)
-        coVerify(exactly = 0) { helper.launchFreeform(any(), any(), any(), any(), any(), any(), any()) }
+        coVerify(exactly = 0) {
+            helper.launchFreeformTracked(any(), any(), any(), any(), any(), any(), any(), any())
+        }
     }
 
     @Test fun `toggle on Idle with a saved pair starts it`() = runTest {
