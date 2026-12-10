@@ -13,7 +13,7 @@
 [![GitHub release](https://img.shields.io/github/v/release/AndyShaman/BYDMate?style=flat-square)](https://github.com/AndyShaman/BYDMate/releases)
 [![Sponsor](https://img.shields.io/badge/Sponsor-FF69B4?style=flat-square&logo=githubsponsors&logoColor=white)](SUPPORT.md)
 
-**English** | [中文](README.zh.md) | [Русский](README.md)
+[English](README.md) | [中文](README.zh.md)
 
 **Real consumption, GPS routes, automation, local AI analytics.**
 
@@ -742,7 +742,16 @@ On the first launch the app asks what to show: first you pick the app for the wi
 
 ### The Control Pill
 
-While the split is active, a small pill sits at the bottom of the screen. Tapping it opens a menu: swap sides, swap apps, pick a different app for the left or right pane, or exit to a normal full screen. When the split closes, the pill disappears by itself.
+While the split is active, a small pill sits at the bottom of the screen. Tapping it opens a menu: the first item "Switch window" (raises the other window and gives it focus), then swap sides, swap apps, pick a different app for the left or right pane, or exit to a normal full screen. When the split closes, the pill disappears by itself.
+
+### Window Switching and Narrow Pane Width
+
+BYDMate windows only. The native split and UI7 have neither setting, and their behavior is unchanged.
+
+- **Window switching** — how the two windows share focus: "Auto" (default, behavior as before: on tested firmware both windows are independent, elsewhere the top window is active), "Tap to focus" (both windows receive touches, focus follows the tap), "Button switch" (only the top window is active; the other is raised with the "Switch window" menu item).
+- **Narrow pane width** — 1/4, 1/3 (default), 2/5, or 1/2. Applies the next time the split starts; a running session keeps its current bounds.
+
+Why only one pane is active at a time: on API 31+ both panes share one root task, so touches reach only the top window. "Auto" + 1/3 is the same geometry and pane policy as before. The app does not change the firmware, and there is no simultaneous interaction with both windows.
 
 ### How It Fits With the Rest
 

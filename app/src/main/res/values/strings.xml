@@ -1610,6 +1610,7 @@
     <string name="settings_secret_hide">Скрыть ключ</string>
 
     <!-- Split-screen pill menu -->
+    <string name="split_menu_focus_other">Переключить окно</string>
     <string name="split_menu_mirror">Поменять стороны</string>
     <string name="split_menu_swap">Поменять приложения</string>
     <string name="split_menu_pick_left">Приложение слева…</string>
@@ -1688,6 +1689,19 @@
     <string name="settings_split_mechanism_freeform">Окна BYDMate</string>
     <string name="settings_split_mechanism_native">Родное разделение</string>
     <string name="settings_split_mechanism_native_hint">Разделение выполняет прошивка машины. Вид зависит от прошивки: две панели 1/3 и 2/3 или пополам с выбором второго приложения на экране.</string>
+    <string name="settings_split_interaction_title">Переключение окон</string>
+    <string name="settings_split_interaction_auto">Авто</string>
+    <string name="settings_split_interaction_tap">Тап по окну</string>
+    <string name="settings_split_interaction_raise">По кнопке</string>
+    <string name="settings_split_interaction_auto_hint">На проверенных прошивках оба окна независимы, на остальных активно верхнее. Переключение — пунктом «Переключить окно». Применяется при следующем запуске разделения.</string>
+    <string name="settings_split_interaction_tap_hint">Касания получают оба окна. Если на этой прошивке окно закрывается от первого тапа, выберите «По кнопке». Применяется при следующем запуске разделения.</string>
+    <string name="settings_split_interaction_raise_hint">Активно верхнее окно. Пункт «Переключить окно» в меню поднимает другое окно. Применяется при следующем запуске разделения.</string>
+    <string name="settings_split_ratio_title">Ширина узкой части</string>
+    <string name="settings_split_ratio_quarter">1/4</string>
+    <string name="settings_split_ratio_third">1/3</string>
+    <string name="settings_split_ratio_two_fifths">2/5</string>
+    <string name="settings_split_ratio_half">1/2</string>
+    <string name="settings_split_ratio_hint">Применяется при следующем запуске разделения.</string>
     <string name="settings_split_mechanism_platformized_hint">На этой прошивке экран делит сама машина: панели 1/3 и 2/3, разделитель и жест обмена родные. BYDMate только запускает выбранную пару и возвращает приложение в его панель.</string>
     <string name="settings_split_try_native_hint">Попробуйте режим Родное разделение.</string>
     <string name="settings_split_launch_header">Как запускать</string>

@@ -64,3 +64,5 @@ docs/superpowers/**/handoff-*
 # Owner's private notes, kept out of the public repo.
 PHILOSOPHY.md
 CONTEXT.md
+.opencode/temp/
+.agents/sessions/

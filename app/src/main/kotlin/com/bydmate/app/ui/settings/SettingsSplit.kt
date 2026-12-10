@@ -48,9 +48,18 @@ import com.bydmate.app.ui.theme.*
 import com.bydmate.app.split.Split37Engine
 import com.bydmate.app.split.SplitFreeformVerdict
 import com.bydmate.app.split.SplitKeyRuleVerdict
+import com.bydmate.app.split.SplitPaneMode
 import com.bydmate.app.split.SplitRole
 import com.bydmate.app.split.splitKeyRuleVerdict
 import com.bydmate.app.split.applyPick
+import kotlin.math.abs
+
+private val PANE_MODES = listOf(
+    SplitPaneMode.AUTO,
+    SplitPaneMode.TAP_FOCUS,
+    SplitPaneMode.RAISE_OTHER,
+)
+private val RATIO_PRESETS = listOf(0.25f, 1f / 3f, 0.4f, 0.5f)
 
 /**
  * «Разделение экрана» settings section.
@@ -63,6 +72,7 @@ import com.bydmate.app.split.applyPick
  *   3. Clear-last-pair row — lets the user discard the saved pair so the next launch
  *      opens the picker instead of the saved apps.
  *   4. «Как запускать» — see [SplitLaunchBlock].
+ *   5. Interaction mode and narrow-pane width — freeform mechanism only, applied on the next start.
  *
  * The app rows edit the MENU pair; a launch with other apps changes only the session pair, which
  * the next process (car power cycle) forgets (SplitPreferences).
@@ -80,6 +90,8 @@ internal fun SplitSection(viewModel: SettingsViewModel) {
 
     var splitEnabled by remember { mutableStateOf(splitPrefs.isFeatureEnabled()) }
     var nativeMode by remember { mutableStateOf(splitPrefs.isNativeModeEnabled()) }
+    var paneMode by remember { mutableStateOf(splitPrefs.getPaneMode()) }
+    var narrowFraction by remember { mutableStateOf(splitPrefs.getNarrowFraction()) }
     var hasLastPair by remember { mutableStateOf(splitPrefs.getMenuPair() != null) }
     var splitRebootPending by remember {
         mutableStateOf(clusterPrefs.getBoolean(ClusterProjectionManager.KEY_SPLIT_FREEFORM_REBOOT_PENDING, false))
@@ -115,7 +127,10 @@ internal fun SplitSection(viewModel: SettingsViewModel) {
             // How-to text lives inside the card (like every other SettingHint) even though the
             // "?" that toggles it sits on the section header just above.
             if (howToOpen) {
-                SettingHint(text = stringResource(R.string.settings_split_howto_body))
+                SettingHint(
+                    text = stringResource(R.string.settings_split_howto_body),
+                    color = TextSecondary,
+                )
                 SettingDivider()
             }
             SettingToggleRow(
@@ -146,7 +161,10 @@ internal fun SplitSection(viewModel: SettingsViewModel) {
             )
             if (splitEnabled && split37Firmware) {
                 SettingDivider()
-                SettingHint(text = stringResource(R.string.settings_split_mechanism_platformized_hint))
+                SettingHint(
+                    text = stringResource(R.string.settings_split_mechanism_platformized_hint),
+                    color = TextSecondary,
+                )
             } else if (splitEnabled) {
                 SettingDivider()
                 // Mechanism selector: our own freeform panes vs handing the pair to the
@@ -165,9 +183,70 @@ internal fun SplitSection(viewModel: SettingsViewModel) {
                             nativeMode = native
                         }
                     },
+                    selectedLabelColor = NavyDark,
                 )
                 if (nativeMode) {
-                    SettingHint(text = stringResource(R.string.settings_split_mechanism_native_hint))
+                    SettingHint(
+                        text = stringResource(R.string.settings_split_mechanism_native_hint),
+                        color = TextSecondary,
+                    )
+                }
+                if (!nativeMode) {
+                    // AC5: freeform-only; the enclosing branch already excludes split37Firmware.
+                    SettingDivider()
+                    SettingChipRow(
+                        title = stringResource(R.string.settings_split_interaction_title),
+                        options = listOf(
+                            stringResource(R.string.settings_split_interaction_auto),
+                            stringResource(R.string.settings_split_interaction_tap),
+                            stringResource(R.string.settings_split_interaction_raise),
+                        ),
+                        selectedIndex = PANE_MODES.indexOf(paneMode),
+                        onSelect = { index ->
+                            val selected = PANE_MODES[index]
+                            if (selected != paneMode) {
+                                splitPrefs.setPaneMode(selected)
+                                paneMode = selected
+                            }
+                        },
+                        selectedLabelColor = NavyDark,
+                    )
+                    SettingHint(
+                        text = stringResource(
+                            when (paneMode) {
+                                SplitPaneMode.AUTO -> R.string.settings_split_interaction_auto_hint
+                                SplitPaneMode.TAP_FOCUS -> R.string.settings_split_interaction_tap_hint
+                                SplitPaneMode.RAISE_OTHER -> R.string.settings_split_interaction_raise_hint
+                            }
+                        ),
+                        color = TextSecondary,
+                    )
+                    SettingDivider()
+                    val ratioLabels = listOf(
+                        stringResource(R.string.settings_split_ratio_quarter),
+                        stringResource(R.string.settings_split_ratio_third),
+                        stringResource(R.string.settings_split_ratio_two_fifths),
+                        stringResource(R.string.settings_split_ratio_half),
+                    )
+                    val ratioIndex = RATIO_PRESETS.indices
+                        .minBy { abs(RATIO_PRESETS[it] - narrowFraction) }
+                    SettingChipRow(
+                        title = stringResource(R.string.settings_split_ratio_title),
+                        options = ratioLabels,
+                        selectedIndex = ratioIndex,
+                        onSelect = { index ->
+                            val fraction = RATIO_PRESETS[index]
+                            if (fraction != narrowFraction) {
+                                splitPrefs.setNarrowFraction(fraction)
+                                narrowFraction = fraction
+                            }
+                        },
+                        selectedLabelColor = NavyDark,
+                    )
+                    SettingHint(
+                        text = stringResource(R.string.settings_split_ratio_hint),
+                        color = TextSecondary,
+                    )
                 }
             }
             // Reboot hint: shown when split was enabled while freeform was not yet active.
@@ -184,7 +263,7 @@ internal fun SplitSection(viewModel: SettingsViewModel) {
                 } else {
                     stringResource(R.string.split_freeform_reboot_hint)
                 }
-                SettingHint(text = hint)
+                SettingHint(text = hint, color = TextSecondary)
             }
             if (splitEnabled) {
                 SettingDivider()
@@ -378,10 +457,13 @@ private fun SplitLaunchBlock(viewModel: SettingsViewModel) {
                 },
             )
             // The widget itself is switched on only in its own section.
-            if (!widgetOn) SettingHint(text = stringResource(R.string.settings_split_tap_widget_off_hint))
+            if (!widgetOn) SettingHint(
+                text = stringResource(R.string.settings_split_tap_widget_off_hint),
+                color = TextSecondary,
+            )
             SettingDivider()
-            SettingHint(text = stringResource(R.string.settings_split_voice_line))
-            SettingHint(text = stringResource(R.string.settings_split_automation_line))
+            SettingHint(text = stringResource(R.string.settings_split_voice_line), color = TextSecondary)
+            SettingHint(text = stringResource(R.string.settings_split_automation_line), color = TextSecondary)
         }
     }
 

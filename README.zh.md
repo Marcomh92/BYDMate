@@ -13,7 +13,7 @@
 [![GitHub release](https://img.shields.io/github/v/release/AndyShaman/BYDMate?style=flat-square)](https://github.com/AndyShaman/BYDMate/releases)
 [![Sponsor](https://img.shields.io/badge/赞助-FF69B4?style=flat-square&logo=githubsponsors&logoColor=white)](SUPPORT.md)
 
-**中文** | [English](README.en.md) | [Русский](README.md)
+**中文** | [English](README.md)
 
 **真实能耗、GPS 路线、自动化、本地 AI 分析。**
 
@@ -739,7 +739,16 @@ Gemini 的声音支持全部十种语言。Seed 的声音里，除俄语外还�
 
 ### 控制胶囊
 
-分屏激活时，屏幕底部会有一个小小的胶囊按钮。点击它会打开菜单：交换两侧位置、交换应用、给左侧或右侧面板换一个应用、退出到普通全屏。分屏关闭后，胶囊会自动消失。
+分屏激活时，屏幕底部会有一个小小的胶囊按钮。点击它会打开菜单：第一项切换窗口（把另一个窗口升到上层并获得焦点，目前显示俄文 "Переключить окно"），然后是交换两侧位置、交换应用、给左侧或右侧面板换一个应用、退出到普通全屏。分屏关闭后，胶囊会自动消失。
+
+### 窗口切换与窄栏宽度
+
+仅适用于 BYDMate 窗口。原生分屏和 UI7 没有这两个设置，行为保持不变。
+
+- **窗口切换**：决定两个窗口如何共享焦点：「自动」（默认，和以前一样：在验证过的固件上两个窗口都独立，其余固件只有顶部窗口可操作）、「点击聚焦」（两个窗口都接收触摸，点击哪个窗口焦点就在哪）、「按钮切换」（只有顶部窗口可操作，用菜单里的切换窗口项升起另一个窗口）。
+- **窄栏宽度**：1/4、1/3（默认）、2/5 或 1/2。下次启动分屏时生效；已在运行的分屏保持当前边界不变。
+
+一次只有一个面板处于活动状态：在 API 31+ 上两个面板共享同一个根任务，触摸只能到达顶部窗口。「自动」+ 1/3 与之前的几何布局和面板策略完全一致。应用不会修改固件，也不支持同时操作两个窗口。
 
 ### 和其他功能如何共存
 
@@ -1477,4 +1486,4 @@ Copyright (C) 2026 [AndyShaman](https://github.com/AndyShaman)
 
 ---
 
-English version: [README.en.md](README.en.md)
+English version: [README.md](README.md)

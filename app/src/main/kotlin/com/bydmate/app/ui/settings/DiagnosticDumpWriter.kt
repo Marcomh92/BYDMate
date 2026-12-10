@@ -842,7 +842,13 @@ class DiagnosticDumpWriter @Inject @Suppress("LongParameterList") constructor( /
 
             appendLine("--- split ---")
             try {
-                appendLine("feature_enabled: ${splitPreferences.isFeatureEnabled()}")
+                appendLine(
+                    "feature_enabled: ${splitPreferences.isFeatureEnabled()} " +
+                        "selected_pane_mode=${splitPreferences.getPaneMode().name.lowercase(Locale.US)} " +
+                        "selected_narrow_fraction=${
+                            String.format(Locale.US, "%.3f", splitPreferences.getNarrowFraction())
+                        }"
+                )
                 // The freeform flag is read once at boot, so its value next to BOOT_COUNT and the
                 // verdict state is what tells a firmware that ignores the flag apart from one that
                 // simply has not been rebooted yet (#147).
@@ -883,7 +889,10 @@ class DiagnosticDumpWriter @Inject @Suppress("LongParameterList") constructor( /
                         appendLine(
                             "session: active narrow=${session.pair.narrowPkg}#${session.narrowTaskId} " +
                                 "wide=${session.pair.widePkg}#${session.wideTaskId} " +
-                                "side=${session.pair.narrowSide} native=${session.nativePanes}"
+                                "side=${session.pair.narrowSide} native=${session.nativePanes} " +
+                                "fraction=${
+                                    String.format(Locale.US, "%.3f", session.narrowFraction)
+                                }"
                         )
                         val departed = splitSessionManager.departedPanePkgs()
                         appendLine("departed_panes: " + if (departed.isEmpty()) "(none)" else departed.joinToString(","))

@@ -29,7 +29,7 @@ fun pickerTitleRes(mode: PickerMode?, narrowSide: SplitSide): Int = when (mode) 
  * Actions the user can trigger from the split-screen pill menu.
  * The order matches the visual order of items in the menu (top to bottom).
  */
-enum class MenuAction { MIRROR, SWAP, PICK_LEFT, PICK_RIGHT, EXIT }
+enum class MenuAction { FOCUS_OTHER, MIRROR, SWAP, PICK_LEFT, PICK_RIGHT, EXIT }
 
 /**
  * Picker modes: either replacing one pane in an active split, or picking
@@ -59,6 +59,7 @@ sealed class PickerMode {
  */
 sealed class MenuCmd {
     object None : MenuCmd()
+    object FocusOther : MenuCmd()
     object Mirror : MenuCmd()
     object SwapApps : MenuCmd()
     data class ChangeApp(val pane: Pane, val pkg: String) : MenuCmd()
@@ -109,6 +110,7 @@ class SplitMenuLogic(
         isMenuVisible = false
         menuHideDeadline = 0L
         return when (action) {
+            MenuAction.FOCUS_OTHER -> MenuCmd.FocusOther
             MenuAction.MIRROR -> MenuCmd.Mirror
             MenuAction.SWAP -> MenuCmd.SwapApps
             MenuAction.PICK_LEFT -> {

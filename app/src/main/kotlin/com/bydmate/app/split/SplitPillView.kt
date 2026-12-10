@@ -77,8 +77,8 @@ private const val HAMBURGER_GAP_PX = 7      // gap between lines
 
 // Menu window (wider to fit Russian menu labels; on-car-adjust).
 private const val MENU_WIN_W = 360
-// circle-area height + 5 items × ~64 px + top/bottom margin; on-car-adjust.
-private const val MENU_WIN_H = CIRCLE_WIN_SIZE + 64 * 5 + 48
+// circle-area height + 6 items × ~64 px + top/bottom margin; on-car-adjust.
+private const val MENU_WIN_H = CIRCLE_WIN_SIZE + 64 * 6 + 48
 
 // Picker window (full-screen).
 private const val PICKER_WIN_W = WindowManager.LayoutParams.MATCH_PARENT
@@ -396,6 +396,8 @@ private fun PillAndMenuContent(
                     .background(CardSurface, RoundedCornerShape(10.dp))
                     .border(1.dp, CardBorder, RoundedCornerShape(10.dp)),
             ) {
+                MenuItem(stringResource(R.string.split_menu_focus_other), onClick = { onMenuAction(MenuAction.FOCUS_OTHER) })
+                MenuDivider()
                 MenuItem(stringResource(R.string.split_menu_mirror), onClick = { onMenuAction(MenuAction.MIRROR) })
                 MenuDivider()
                 MenuItem(stringResource(R.string.split_menu_swap), onClick = { onMenuAction(MenuAction.SWAP) })

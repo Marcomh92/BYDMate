@@ -211,7 +211,7 @@ class SplitOverlayController @Inject constructor(
                         // replaced in place, with no Idle in between — goes away here.
                         tearDownPill()
                     } else {
-                        val junctionX = junctionXForSide(state.pair.narrowSide)
+                        val junctionX = junctionXFor(state.pair.narrowSide, state.narrowFraction)
                         // Keep pill at the correct junction when narrowSide changes. While our own
                         // app is in the foreground the pill stays away (390-4): a state emission
                         // there (mirror, pane change) must not float it back over our UI.
@@ -410,6 +410,7 @@ class SplitOverlayController @Inject constructor(
     private fun executeCommand(cmd: MenuCmd) {
         when (cmd) {
             is MenuCmd.None -> Unit
+            is MenuCmd.FocusOther -> controllerScope.launch { sessionManager.focusOtherPane() }
             is MenuCmd.Mirror -> controllerScope.launch { sessionManager.mirror() }
             is MenuCmd.SwapApps -> controllerScope.launch { sessionManager.swapApps() }
             is MenuCmd.ChangeApp -> controllerScope.launch {
@@ -628,14 +629,7 @@ class SplitOverlayController @Inject constructor(
 
     private fun junctionXFromCurrentState(): Int {
         val active = sessionManager.state.value as? SplitSessionState.Active
-        return if (active != null) junctionXForSide(active.pair.narrowSide)
-        else X_JUNCTION_NARROW_RIGHT
-    }
-
-    companion object {
-        internal fun junctionXForSide(side: SplitSide): Int = when (side) {
-            SplitSide.RIGHT -> X_JUNCTION_NARROW_RIGHT
-            SplitSide.LEFT -> X_JUNCTION_NARROW_LEFT
-        }
+        return if (active != null) junctionXFor(active.pair.narrowSide, active.narrowFraction)
+        else junctionXFor(SplitSide.RIGHT)
     }
 }

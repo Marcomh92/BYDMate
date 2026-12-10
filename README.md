@@ -11,1387 +11,1399 @@
 [![Jetpack Compose](https://img.shields.io/badge/Jetpack_Compose-Material3-4285F4?style=flat-square&logo=jetpackcompose&logoColor=white)](https://developer.android.com/jetpack/compose)
 [![License](https://img.shields.io/badge/License-PolyForm_Noncommercial-blue?style=flat-square)](LICENSE)
 [![GitHub release](https://img.shields.io/github/v/release/AndyShaman/BYDMate?style=flat-square)](https://github.com/AndyShaman/BYDMate/releases)
-[![Sponsor](https://img.shields.io/badge/Поддержать-FF69B4?style=flat-square&logo=githubsponsors&logoColor=white)](SUPPORT.md)
+[![Sponsor](https://img.shields.io/badge/Sponsor-FF69B4?style=flat-square&logo=githubsponsors&logoColor=white)](SUPPORT.md)
 
-[English](README.en.md) | [中文](README.zh.md) | **Русский**
+**English** | [中文](README.zh.md)
 
-**Реальный расход, GPS-маршруты, автоматизация, локальная AI-аналитика.**
+**Real consumption, GPS routes, automation, local AI analytics.**
 
-Разделение экрана 1/3 и 2/3, навигация на приборной панели, подсказки Яндекс Навигатора на лобовом стекле, камеры слепых зон по поворотнику, голосовой помощник на десяти языках, телеметрия в ABRP.
+Split screen 1/3 and 2/3, navigation on the instrument cluster, Yandex Navigator guidance on the windshield, turn-signal blind-spot cameras, a voice assistant in ten languages, ABRP telemetry.
 
-Проверено на Leopard 3 (方程豹豹3), есть поддержка Sea Lion 07, Song, Atto 3, Seal, Han и гибридов DM-i и DM-o (Song Pro DM-i, Leopard 5, Leopard 8, Sealion 06). DiLink 3.0, 4.0, 5.0, 5.1 и прошивки с новым интерфейсом UI7 (OTA V1.6).
+Tested on Leopard 3 (Fangchengbao Tai 3), with support for Sea Lion 07, Song, Atto 3, Seal, Han and the DM-i and DM-o hybrids (Song Pro DM-i, Leopard 5, Leopard 8, Sealion 06). DiLink 3.0, 4.0, 5.0, 5.1, and firmware with the new UI7 interface (OTA V1.6).
 
-[Безопасность](#безопасность-не-навреди) | [Возможности](#возможности) | [Скриншоты](#скриншоты) | [Автоматизация](#автоматизация) | [Вывод на приборку](#вывод-на-приборку) | [HUD](#hud) | [Разделение экрана](#разделение-экрана) | [Голосовой агент](#голосовой-ai-агент) | [Машина](#экран-машина) | [Диагностика](#диагностика-ошибки-в-блоках) | [Прошивки](#прошивки-блоков) | [Датчики колёс](#датчики-колёс) | [AI Инсайты](#ai-инсайты) | [ABRP](#abrp--live-телеметрия) | [Установка](#установка) | [Сборка](#сборка-из-исходников) | [Что нового](CHANGELOG.md) | [Релизы](https://github.com/AndyShaman/BYDMate/releases) | [Поддержать](SUPPORT.md)
+[Safety](#safety-do-no-harm) | [Features](#features) | [Screenshots](#screenshots) | [Automation](#automation) | [Projection to cluster](#projection-to-cluster) | [HUD](#hud) | [Split screen](#split-screen) | [Voice AI Agent](#voice-ai-agent) | [Car](#the-car-screen) | [Diagnostics](#diagnostics-module-faults) | [Firmware](#ecu-firmware) | [Tyre sensors](#tyre-sensors) | [AI Insights](#ai-insights) | [ABRP](#abrp-live-telemetry) | [Install](#install) | [Build](#build-from-source) | [What's new](CHANGELOG.md) | [Releases](https://github.com/AndyShaman/BYDMate/releases) | [Sponsor](SUPPORT.md)
 
 </div>
 
 ---
 
-## Зачем это нужно
+## Why This Matters
 
-Штатный бортовой компьютер BYD **занижает расход на 10-30%**. BYDMate берёт данные напрямую из BMS (energydata) и показывает реальное потребление. Плюс данные, которых нет в штатной системе: расход на стоянке, баланс ячеек, стоимость поездок, AI-аналитика.
+The stock BYD onboard computer **underestimates consumption by 10-30%**. BYDMate reads data straight from the BMS (energydata) and shows the real consumption. Plus data the stock system does not have at all: idle drain, cell balance, trip cost, AI analytics.
 
-Все основные функции (поездки, зарядки, автоматизации, локальные инсайты, офлайн голосовой агент) работают локально на DiLink и не требуют интернета. Облачные функции выключены по умолчанию и включаются только вручную вводом ключа. Что именно и когда уходит в сеть, описано в разделе [«Данные и сеть»](#данные-и-сеть).
+All core features (trips, charges, automations, local insights, offline voice agent) run locally on DiLink and need no internet. Cloud features are off by default and turn on only when you enter a key by hand. What exactly leaves the device and when is described in the [Data & Network](#data--network) section.
 
 ---
 
-## Безопасность: не навреди
+## Safety: Do No Harm
 
-Главное правило BYDMate - не навреди. Оно важнее любой функции.
+The main rule of BYDMate is: do no harm. It matters more than any feature.
 
-**Чего приложение не трогает.** Тормоза, руль, круиз, помощники водителя (ADAS) и подушки безопасности. Команд для них в приложении нет. Эти системы работают сами по себе, как с завода, с BYDMate и без него.
+**What the app does not touch.** Brakes, steering, cruise control, driver assistance (ADAS) and airbags. The app has no commands for them. These systems work on their own, as they did from the factory, with or without BYDMate.
 
-**Чем приложение управляет.** Тем, чем водитель управляет с экрана машины: окна, люк и шторка, замки, багажники, климат, сиденья, подогрев руля, свет и аварийка, зеркала, холодильник, режим движения, спойлер, подогрев батареи, режим охраны, HUD. И функциями самой магнитолы: точка доступа Wi-Fi, подсветка экрана, громкость, запуск и закрытие приложений. Команда уходит в машину, только если она есть в закрытом списке внутри приложения. Команда не из списка не выполняется, и приложение пишет об этом.
+**What the app controls.** The things the driver controls from the car's screen: windows, sunroof and shade, locks, trunks, climate, seats, steering wheel heating, lights and hazard lights, mirrors, fridge, drive mode, spoiler, battery preheating, sentry mode, HUD. And functions of the head unit itself: Wi-Fi hotspot, screen backlight, volume, launching and closing apps. A command goes to the car only if it is in a closed list inside the app. A command that is not on the list does not run, and the app says so.
 
-**Что ограничено.**
+**What is limited.**
 
-- Окна не открываются на скорости выше 120 км/ч, люк выше 80 км/ч.
-- Двери не отпираются на скорости выше 30 км/ч.
-- Передний багажник открывается только на стоящей машине.
-- Режимы бездорожья (Снег, Песок, Грязь, Горы, Камни и умный режим) включаются только до 15 км/ч.
-- Если приложение не знает скорость, правило, голосовой агент и быстрая голосовая команда ни одно из этих действий не выполнят.
-- Правило и агент не могут выключить питание машины, отправить команду в шину CAN или команду оболочки (shell): такие команды заблокированы.
-- Коды ошибок в блоках читаются и стираются только на P и только по вашему нажатию.
+- Windows do not open above 120 km/h, the sunroof above 80 km/h.
+- Doors do not unlock above 30 km/h.
+- The front trunk opens only while the car is standing still.
+- Off-road modes (Snow, Sand, Mud, Mountain, Rock and the smart mode) turn on only below 15 km/h.
+- If the app does not know the speed, a rule, the voice agent and a quick voice command will not run any of these actions.
+- A rule or the agent cannot turn off the car's power, send a CAN bus command or a shell command: such commands are blocked.
+- Module fault codes are read and erased only in P and only when you press the button.
 
-Ограничения одни и те же для автоматизации, голосового агента и быстрых голосовых команд. Одна оговорка: зелёный значок у отдельной команды в редакторе правила, см. «Тестовый запуск» в разделе [«Автоматизация»](#автоматизация).
+The limits are the same for automation, the voice agent and quick voice commands. One exception: the green icon next to a single command in the rule editor, see "Test run" in [Automation](#automation).
 
-**О чём приложение переспрашивает.** Перед тем как отпереть двери, открыть задний багажник, выключить режим охраны или позвонить, голосовой агент показывает окно «Отмена / Выполнить» и ждёт вашего ответа. Если показ поверх других приложений не разрешён, окно показать негде, и агент такое действие не выполнит. В правиле автоматизации такое же окно включается настройкой «Спрашивать перед выполнением»; правило с такими действиями, которое агент собрал сам, создаётся сразу с этой настройкой. Быстрые голосовые команды без агента («открой машину», «открой багажник») выполняются сразу, без окна, с теми же ограничениями по скорости.
+**What the app asks about first.** Before unlocking the doors, opening the rear trunk, turning off sentry mode or making a call, the voice agent shows a "Cancel / Run" window and waits for your answer. If display over other apps is not allowed, there is nowhere to show the window, and the agent will not run such an action. In an automation rule the same window is turned on with the "Ask before running" setting; a rule with such actions that the agent built itself is created with this setting on. Quick voice commands without the agent ("открой машину" - unlock the car, "открой багажник" - open the trunk) run right away, without the window, with the same speed limits.
 
-**Что приложение меняет в системе машины и как это вернуть.** Каждая настройка из таблицы работает, только когда вы сами включили её или функцию, к которой она относится. Перед удалением BYDMate выключите всё, что включали из этой таблицы: после удаления приложение уже ничего не вернёт.
+**What the app changes in the car's system and how to undo it.** Each setting in the table works only when you turned it on yourself, or the feature it belongs to. Before uninstalling BYDMate, turn off everything you turned on from this table: after the uninstall the app can no longer restore anything.
 
-| Что включили | Что меняется | Как вернуть |
+| What you turned on | What changes | How to undo it |
 |---|---|---|
-| Режим вывода на приборку «Расширенный», разделение экрана | системная настройка оконного режима | переключить режим на «Заводской», выключить разделение экрана и перезагрузить головное устройство. На машинах, где работает только «Расширенный», из приложения её не выключить, см. ниже |
-| «Автопереключение приборки» (работает при выводе на приборку и при показе камер слепых зон на приборке) | приборка сама переходит в режим проекции | выключить тумблер, если с приборки пропадает ADAS или штатный виджет |
-| HUD, способы 2 и 3 | на время маршрута в машине включается режим навигации | закончить маршрут или выключить вывод на стекло |
-| «Отключить штатный голосовой помощник» | штатный помощник BYD отключается, вместе с ним пропадает приложение Shortcuts (быстрые команды) | выключить тумблер и перезагрузить головное устройство. Сделайте это до удаления BYDMate |
-| «Восстанавливать ADB после перезагрузки» | после перезагрузки приложение само включает отладку по ADB, беспроводную отладку и свой сервис специальных возможностей, который нажимает окно разрешения беспроводной отладки | выключить тумблер: беспроводная отладка выключится. Обычная отладка по ADB и сервис специальных возможностей остаются включёнными |
-| «Колёсико громкости на руле» | нажатие на колёсико ставит музыку на паузу | выключить тумблер |
-| «Не менять часовой пояс по сети» | машина перестаёт сама менять часовой пояс | выключить тумблер |
-| «Облако BYD через Wi-Fi» | настройки связи машины с облаком BYD | выключить тумблер, прежние настройки вернутся |
-| Кнопка «Язык интерфейса машины» (только UI7) | язык меняет сама прошивка. У части владельцев на русском перестаёт работать автопарковка | вернуть English той же кнопкой |
+| The "Extended" cluster output mode, split screen | a system window-mode setting | switch the mode to "Factory", turn off split screen and reboot the head unit. On cars where only "Extended" works, the app cannot turn it off, see below |
+| "Auto-switch the cluster" (works for projection to cluster and for blind-spot cameras shown on the cluster) | the cluster switches to projection mode by itself | turn the toggle off if ADAS or the stock widget disappears from the cluster |
+| HUD, methods 2 and 3 | the car's navigation mode is on while a route runs | end the route or turn off the windshield output |
+| "Disable built-in voice assistant" | the stock BYD assistant is disabled, and the Shortcuts app (quick commands) disappears with it | turn the toggle off and reboot the head unit. Do this before uninstalling BYDMate |
+| "Restore ADB after a reboot" | after a reboot the app turns on ADB debugging, wireless debugging and its own accessibility service, which presses the wireless debugging permission window | turn the toggle off: wireless debugging turns off. Regular ADB debugging and the accessibility service stay on |
+| "Steering wheel volume knob" | pressing the knob pauses the music | turn the toggle off |
+| "Don't change the time zone from the network" | the car stops changing the time zone by itself | turn the toggle off |
+| "BYD cloud over Wi-Fi" | the car's settings for the link to the BYD cloud | turn the toggle off, the previous settings come back |
+| The "Car interface language" button (UI7 only) | the firmware itself changes the language. For some owners, auto-parking stops working in Russian | switch back to English with the same button |
 
-**Что вернуть нельзя.** Стёртые коды ошибок в блоках. Поэтому стирание идёт только вручную, только на P, не позже 10 минут после сканирования и через окно подтверждения. Подробно в разделе [«Диагностика: ошибки в блоках»](#диагностика-ошибки-в-блоках). И одна системная настройка: на машинах, где вывод на приборку работает только в режиме «Расширенный», настройка оконного режима остаётся включённой и после выключения вывода на приборку, из приложения её не выключить.
+**What cannot be undone.** Erased module fault codes. That is why erasing is manual only, only in P, no later than 10 minutes after a scan, and through a confirmation window. Details in [Diagnostics: Module Faults](#diagnostics-module-faults). And one system setting: on cars where projection to cluster works only in "Extended" mode, the window-mode setting stays on even after projection to cluster is turned off, and the app cannot turn it off.
 
-**Чего приложение не делает само.** Не сканирует блоки и не стирает ошибки без вашего нажатия. Облачные функции выключены, пока вы не ввели свой ключ или токен. Что и куда уходит в интернет, расписано в разделе [«Данные и сеть»](#данные-и-сеть).
-
----
-
-## Возможности
-
-| | Функция | Описание |
-|---|---------|----------|
-| **BMS** | Реальный расход | Данные BMS (energydata), не бортовой компьютер. Тренд по скользящему окну 25 км |
-| **GPS** | Трекинг поездок | GPS-маршруты, дистанция, скорость |
-| **Charge** | Зарядки | Автоматическая запись AC/DC, статистика за период и за всё время, ручное добавление и редактирование |
-| **AI** | Инсайты | Анализ вождения: локальные правила на устройстве, без интернета |
-| **TRIP** | Счётчики TRIP 1/2 | Пробег, расход, время и стоимость с момента сброса (как в машине); сброс долгим нажатием, подробности по касанию |
-| **Bat** | Здоровье батареи и экран «Машина» | Карточка: SoH (Leopard 3, DiLink 3.0), температура, 12V, разброс ячеек, изоляция. Вкладка «Машина» (открывается и тапом по карточке) с живыми параметрами батареи, моторов, климата и шин, включая долю мощности перед/зад в процентах |
-| **DTC** | Ошибки в блоках | Карточка «Диагностика» на экране «Машина»: коды ошибок блоков машины с расшифровкой из мануалов BYD, предупреждения приборки, срок до ТО. Сканирование только на P и только по нажатию, ничего в машине не меняет. Стереть коды можно вручную, это необратимо |
-| **DM-i** | Гибриды | Приложение само понимает, что машина гибрид, по её счётчикам. Запас хода на батарее и на топливе от машины, карточка «Топливо» (бак, запас, обороты, пробег на ДВС и на батарее), литры и бензиновые километры в поездках по счётчику машины, цена литра в тарифных периодах. На электромобилях ничего не меняется |
-| **Map** | Карта маршрута | osmdroid (OpenStreetMap) в деталях поездки |
-| **Rules** | Автоматизация | Правила WHEN→THEN: триггеры по параметрам → команды управления машиной |
-| **Cluster** | Вывод на приборку | Вывод выбранного приложения на приборную панель кнопкой руля (по умолчанию правая звезда) |
-| **HUD** | Проекция на лобовое | Манёвры, дистанция и знак ограничения скорости из Яндекс Навигатора на заводском проекционном дисплее |
-| **Split** | Разделение экрана | Два приложения сразу: окнами BYDMate в пропорции 1/3 и 2/3 либо штатным разделением прошивки |
-| **Cam** | Камеры слепых зон | Камера нужной стороны по включённому поворотнику: на приборке или в окошке на экране |
-| **Voice** | Голосовой агент | Ассистент на десяти языках, на русском и английском без интернета: распознавание речи на устройстве, AI-агент (больше 30 инструментов), нейросетевая озвучка |
-| **Widget** | Плавающий виджет | 7 полей поверх других приложений: SOC, запас хода, расход + тренд, время, t° салона, t° батареи, 12V; на гибриде вместо расхода запас на топливе и уровень бака |
-| **Auto** | Автозапуск | WorkManager, запускается при включении |
-| **Backup** | Сохранение конфигурации | Поездки, зарядки, настройки и ключи в одном архиве в Download, восстановление по частям, автосохранение по расписанию с копией в ваш Telegram-бот |
-| **Share** | Обмен автоматизациями | Правило в файл без номеров, контактов и ваших мест; импорт чужого правила с предпросмотром |
-| **Aa** | Размер текста | Обычный, крупный или очень крупный текст на экранах приложения и в окнах голосового агента |
+**What the app does not do by itself.** It does not scan the modules or erase faults without your press. Cloud features stay off until you enter your own key or token. What goes to the internet and where is listed in [Data & Network](#data--network).
 
 ---
 
-## Скриншоты
+## Features
+
+| | Feature | Description |
+|---|---------|-------------|
+| **BMS** | Real consumption | BMS data (energydata), not the onboard computer. Trend over a 25 km rolling window |
+| **GPS** | Trip tracking | GPS routes, distance, speed |
+| **Charge** | Charges | Automatic AC/DC logging, period and lifetime stats, manual add and edit |
+| **AI** | Insights | Driving analysis: on-device rules, no internet |
+| **TRIP** | TRIP 1/2 counters | Distance, consumption, time, and cost since the last reset (like in the car); long-press to reset, tap for details |
+| **Bat** | Battery health and "Car" | Card: SoH (Leopard 3, DiLink 3.0), temperature, 12V, cell balance, insulation. The "Car" tab (a tap on the card opens it too) with live battery, motor, climate, and tire parameters, including the front/rear power split in percent |
+| **DTC** | Module faults | "Diagnostics" card on the "Car" screen: fault codes from the car's modules with descriptions from BYD manuals, cluster warnings, time until the next service. Scanning only in P and only on a press, it changes nothing in the car. You can erase the codes by hand, this cannot be undone |
+| **DM-i** | Hybrids | The app detects a hybrid from the car's own counters. Battery and fuel range from the car, a «Fuel» card (tank, range, rpm, engine and battery mileage), litres and engine kilometres per trip from the car's counter, litre price per tariff period. Nothing changes on EVs |
+| **Map** | Route map | osmdroid (OpenStreetMap) in trip details |
+| **Rules** | Automation | WHEN→THEN rules: parameter triggers → vehicle control commands |
+| **Cluster** | Projection to cluster | Mirrors the chosen app onto the instrument cluster with a steering-wheel button (right star by default) |
+| **HUD** | Windshield projection | Maneuvers, distance, and the speed limit sign from Yandex Navigator on the factory head-up display |
+| **Split** | Split screen | Two apps at once: BYDMate windows in a 1/3 and 2/3 layout, or the firmware's own split |
+| **Cam** | Blind-spot cameras | The camera of the matching side while the turn signal is on: on the cluster or in a small window on the screen |
+| **Voice** | Voice agent | Assistant in ten languages, offline in Russian and English: on-device speech recognition, AI agent (over 30 tools), neural TTS |
+| **Widget** | Floating widget | 7 fields over other apps: SOC, range, consumption + trend, time, cabin t°, battery t°, 12V; on a hybrid the fuel range and tank level replace consumption |
+| **Auto** | Autostart | WorkManager, starts on boot |
+| **Backup** | Configuration backup | Trips, charges, settings, and keys in one archive in Download, restore by parts, scheduled auto-save with a copy in your Telegram bot |
+| **Share** | Automation sharing | A rule saved to a file without phone numbers, contacts, or your places; import someone else's rule with a preview |
+| **Aa** | Text size | Normal, large, or extra large text on the app screens and in the voice agent windows |
+
+---
+
+## Screenshots
 
 **Dashboard**
 
 <img src="docs/screenshots/dashboard.jpg" alt="Dashboard" width="800">
 
-Вокруг SOC-кольца расположены четыре значения в стиле плавающего виджета: сверху длительность поездки, одометр и температура - в салоне и за бортом в одном слоте (если машина не сообщает наружную температуру, слот показывает только температуру в салоне, как раньше); снизу пробег текущей поездки, расчётный запас хода и расход текущей поездки со стрелкой тренда. Цвета и логика тренда такие же, как в плавающем виджете, поэтому информация читается одинаково и на главном экране, и поверх других приложений. На гибриде под кольцом стоит запас хода на батарее от машины, своего расчёта там нет, а ниже карточка «Топливо»: уровень бака и запас на топливе, по тапу обороты двигателя, пробег на ДВС и на батарее, литры за всё время и цена литра действующего периода. Расход за период на гибриде показывается как л/100 и кВт·ч/100 на все километры, как на приборке.
+Around the SOC ring there are four fields laid out like the floating widget: at the top, trip duration, odometer, and temperature (cabin and outside temperature share one slot; if the car does not report outside temperature, the slot shows only cabin temperature, as before); at the bottom, the current trip's distance, the estimated range, and the current trip's consumption with a trend arrow. The colors and trend logic are the same as in the floating widget, so the information reads the same on the home screen and over other apps. On a hybrid, the car's own battery range sits under the ring, with no calculation of ours, and below it is a “Fuel” card: the tank level and the fuel range; a tap shows engine rpm, engine and battery mileage, litres for all time and the litre price of the current period. Consumption for a period on a hybrid is shown as l/100 and kWh/100 over all kilometres, as on the instrument cluster.
 
-Ниже кольца: AI-инсайт, малая карточка здоровья батареи (SoH на Leopard 3 и DiLink 3.0, температура, 12V), два счётчика TRIP 1 и TRIP 2, последние поездки, фильтр периода. Каждый счётчик показывает пробег, расход в кВт·ч (включая стоянку), время в пути и стоимость с момента сброса. Долгое нажатие сбрасывает счётчик, касание открывает детали. В окне счётчика можно включить сброс после зарядки: после любой, только AC, только DC или только после зарядки до 100%.
+Below the ring: an AI insight, a small battery health card (SoH on Leopard 3 and DiLink 3.0, temperature, 12V), the two TRIP 1 and TRIP 2 counters, recent trips, a period filter. Each counter shows distance, consumption in kWh (including parked drain), time on the road, and cost since the last reset. A long press resets the counter, a tap opens the details. In the counter's window you can turn on reset after charging: after any charge, AC only, DC only, or only after charging to 100%.
 
-**AI Инсайты**
+**AI Insights**
 
 <img src="docs/screenshots/dashboard-insight-expanded.jpg" alt="AI Insight expanded" width="800">
 
-*Анализ эффективности вождения — расход, тренды, батарея, рекомендации (считается на устройстве)*
+*Driving efficiency analysis: consumption, trends, battery, recommendations (computed on the device)*
 
-**Машина**
+**Car**
 
-<img src="docs/screenshots/tech-screen.jpg" alt="Экран «Машина»" width="800">
+<img src="docs/screenshots/tech-screen-en.jpg" alt="The Car screen" width="800">
 
-*Батарея, моторы, лимиты BMS, ячейки, история батареи, климат, шины, диагностика. Открывается вкладкой «Машина» или тапом по карточке батареи на Главной*
+*Battery, motors, BMS limits, cells, battery history, climate, tyres, diagnostics. Opens from the "Car" tab or with a tap on the battery card on the Dashboard*
 
-**Датчики колёс**
+**Tyre sensors**
 
-<img src="docs/screenshots/tyre-ids.jpg" alt="Окно «Датчики колёс»" width="800">
+<img src="docs/screenshots/tyre-ids.jpg" alt="The tyre sensors window" width="800">
 
-*Номера датчиков шин, комплекты «Зима» и «Лето», запись в машину без сервиса. Открывается тапом по машинке с давлением в шинах*
+*Tyre sensor IDs, Winter and Summer sets, writing them into the car without a service visit. Opens with a tap on the car with tyre pressures*
 
-**Поездки**
+**Trips**
 
 <img src="docs/screenshots/trips.jpg" alt="Trips accordion" width="800">
 
-*Аккордеон Месяц > День > Поездка с фильтрами и цветовой индикацией расхода*
+*Month > Day > Trip accordion with filters and color-coded consumption*
 
-Чип **«Температура»** над списком открывает экран «Расход и температура»: точка на каждую поездку длиннее 5 км, линия медиан по 5-градусным полосам, медианы по холоду (ниже 0 °C), межсезонью (0…15 °C) и теплу (выше 15 °C) и вывод, на сколько процентов расход в холод выше. Поездки короче 5 км в график не попадают: там всё съедает прогрев. Нужно 8 поездок с температурой и разброс хотя бы в 15 °C, иначе экран честно скажет, чего не хватает.
+The **"Temperature"** chip above the list opens the "Consumption and Temperature" screen: a dot for every trip longer than 5 km, a median line over 5-degree bands, medians for cold (below 0 °C), mid-season (0 to 15 °C), and warm (above 15 °C), and a note on how many percent higher consumption is in the cold. Trips under 5 km never make it into the chart, warm-up eats up everything there. It takes 8 trips with temperature data and a spread of at least 15 °C, otherwise the screen honestly says what is missing.
 
-В окне поездки видно одометр на старте и на финише, время в движении, стоимость на 100 км, изменение заряда в процентах и температуру за бортом в начале и в конце. Одометр пишется только для поездок после обновления.
+The trip window shows the odometer at the start and finish, time in motion, cost per 100 km, the charge change in percent, and the outside temperature at the start and end. The odometer is recorded only for trips after the update.
 
-Под картой в окне поездки есть график. Ведите по нему пальцем, и точка на карте покажет, где вы были, со скоростью и расходом в этом месте. Переключатель «Скорость» / «Расход» красит трек, график показывает скорость или мощность батареи. Есть высота, участок поездки со своей статистикой, кнопка «Проиграть» и стрелка направления. Расход в точке считается от батареи, поэтому он есть только у поездок, записанных с версии 4.3. Точки маршрута хранятся полностью 30 дней, потом остаётся одна точка в 5 секунд.
+Under the map in the trip window there is a chart. Slide a finger along it, and a dot on the map shows where you were, with the speed and consumption at that spot. The "Speed" / "Consumption" switch colors the track, and the chart shows speed or battery power. There is also altitude, a stretch of the trip with its own stats, a "Play" button and a direction arrow. Consumption at a point is figured from the battery, so it exists only for trips recorded since version 4.3. Route points are kept in full for 30 days, after that one point per 5 seconds remains.
 
-На гибриде в списке есть колонка «л». В колонке «/100» у поездки с бензином стоят литры на 100 км с пометкой «л» и без цвета, у электрической как раньше кВт·ч/100 с цветом. Литры берутся как разница показаний счётчика топлива машины на границах поездки, шаг 0,1 л; нет снимка на одной из границ, значит прочерк, чужой бензин поездке не приписывается. В окне поездки литры, километры на ДВС и на батарее и стоимость топлива идут отдельными строками.
+On a hybrid the list has an “l” column. In the “/100” column a trip with petrol shows litres per 100 km with an “l” mark and no color, an electric trip shows kWh/100 with color as before. Litres are the difference of the car's fuel counter at the trip boundaries, in 0.1 l steps; if one of the boundaries has no snapshot, a dash is shown, and someone else's petrol is never put on the trip. In the trip window litres, engine and battery kilometres and fuel cost are separate rows.
 
-**Автоматизация**
+**Automation**
 
-<img src="docs/screenshots/automation.jpg" alt="Automation" width="800">
+<img src="docs/screenshots/automation-en.jpg" alt="Automation" width="800">
 
-*Правила КОГДА→ТОГДА, редактор условий и действий, настройки срабатывания*
+*WHEN→THEN rules, condition and action editor, trigger settings*
 
-**Настройки**
+**Settings**
 
 <img src="docs/screenshots/settings.jpg" alt="Settings" width="800">
 
-*Разделы: Помощник, Виджет, Дисплей, Разделение экрана, Авто и батарея, Интеграции, Сервис и данные, Приложение*
+*Sections: Assistant, Widget, Display, Split screen, Car and battery, Integrations, Service & Data, App*
 
-**Разделение экрана**
+**Split Screen**
 
-<img src="docs/screenshots/split-screen.jpg" alt="Разделение экрана: Яндекс Музыка слева, Яндекс Навигатор справа" width="800">
+<img src="docs/screenshots/split-screen.jpg" alt="Split screen: Yandex Music on the left, Yandex Navigator on the right" width="800">
 
-*Две панели 1/3 и 2/3, виджет BYDMate поверх*
-
-
----
-
-## Автоматизация
-
-Вкладка **Автоматизация** позволяет создавать правила для автоматического управления автомобилем напрямую через системный интерфейс машины.
-
-### Принцип работы
-
-**КОГДА** условие выполняется **→ ТОГДА** выполнить команду.
-
-Примеры:
-- SOC < 20% → включить внутреннюю циркуляцию
-- Скорость > 0 → закрыть шторку
-- Температура за бортом < 0 → включить подогрев зеркал
-
-### Возможности
-
-| | Описание |
-|---|----------|
-| **Триггеры** | SOC, скорость, температура, поворотник, передача, двери, окна, люк, багажники, давление шин, режим езды, точки-геозоны, время суток, точное время и промежуток с днями недели, клавиша руля (одно или двойное нажатие), подключение и отключение устройства Bluetooth, круиз, тап по виджету, голосовая фраза, запуск сервиса, появление интернета, ремни и занятость сидений, дождь, батарейка ключа, фары и освещённость, статус зарядки, климат и др. Поворотники, передача, двери, окна, багажники и датчики слепых зон приходят в приложение в момент события, а не по опросу |
-| **Команды машине** | Разделы в окне выбора: Окна (все, передние, задние и каждое отдельно), Климат (включая направление обдува, рециркуляцию и обдув лобового стекла), Сиденья, Люк (люк и шторка), Замки, Кузов (багажники и спойлер), Свет (салон, подсветка, ДХО, аварийка, подсветка заднего логотипа, HUD), Зеркала, Режим движения, Холодильник. Подогрев руля (и его уровень, где машина даёт выбор) и задних сидений на машинах, где они есть. Подогрева батареи в окне выбора нет: добавьте любую команду машины и выберите подогрев батареи в её выпадающем списке |
-| **Остальные действия** | Кроме команд машине в окне выбора есть разделы. **Сообщения**: уведомление, озвучить текст, запрос агенту, отправить отчёт в Telegram. **Приложения**: запуск приложения, закрыть приложение, Яндекс.Музыка, медиа играть, пауза и «играть / пауза», звонок, маршрут в Я.Навигаторе, открыть URL. **Экран**: вывод на приборку, разделение экрана (запуск, закрытие, переключение). **Система**: режим охраны, точка доступа Wi-Fi, центральный экран выключить и включить, громкость медиа, «Назад» (системная кнопка «Назад»), «Домой» (главный экран машины). **Пауза** между действиями, до 24 часов. У команд машины, режима охраны и вывода на приборку есть вариант «Переключить». В правилах, которые собирает голосовой агент, бывает ещё ролик на YouTube, в окне выбора его нет |
-| **Edge trigger** | Срабатывает только при переходе false→true (не повторяется каждые 3 сек) |
-| **Не чаще, чем раз в** | Настраиваемый промежуток между срабатываниями правила (не путать с действием «Пауза» между командами) |
-| **Спрашивать перед выполнением** | Всплывающее окно «Отмена / Выполнить» перед действием, через 15 секунд без ответа действие отменяется. Если показ поверх других приложений не разрешён, вопрос приходит уведомлением и ждёт 30 секунд |
-| **Безопасность** | Окна не открываются на скорости выше 120 км/ч, люк выше 80 км/ч, двери не отпираются выше 30 км/ч, передний багажник открывается только на стоящей машине, режимы бездорожья включаются до 15 км/ч. Если скорость неизвестна, правило эти действия не выполняет. Выключить питание, отправить команду в шину CAN или команду оболочки (shell) правило не может. Подробно в разделе [«Безопасность: не навреди»](#безопасность-не-навреди) |
-| **Журнал** | Лог всех срабатываний с результатами |
-| **Шаблоны** | 8 готовых правил для быстрого старта, два из них про отчёт в Telegram. Все добавляются выключенными |
-| **Сколько правил** | До 50 |
-| **Тестовый запуск** | Кнопка в редакторе: выполняет все действия правила сразу, мимо триггеров и ограничения «Не чаще, чем раз в». У отдельной команды машины есть зелёный значок со стрелкой, он выполняет только её. Значок проверяет скорость по последним данным машины; если данных нет или они устарели (сервис приложения остановлен), команда может уйти без проверки скорости, поэтому нажимайте его только на стоящей машине |
-
-**«Переключить» стоит третьим вариантом рядом с самим действием, отдельного пункта для него нет.** В списке команд под парой «открыть / закрыть» стоит строка вида «Багажник: переключить», а у режима охраны и вывода на приборку к кнопкам «Включить» и «Отключить» добавилась кнопка «Переключить».
-
-Переключать умеют: багажник, передний багажник, люк, замки, аварийку, климат, подогрев и обдув сидений водителя и пассажира, подогрев руля, вывод на приборку и режим охраны. Состояние берётся из машины: что открыто — закроется, что выключено — включится. Сиденье, которое сейчас работает, выключится, а выключенное вернётся на ту ступень, которую вы задавали последней (по умолчанию третью). Если машина не сообщает состояние, действие честно откажется и напишет об этом, а не будет угадывать.
-
-Правила, созданные в прошлых версиях, продолжают работать и открываются на редактирование как раньше — менять ничего не нужно.
-
-**Списки команд и параметров свёрнуты по разделам.** Открыт только раздел с текущим выбором, остальные разворачиваются тапом по заголовку.
-
-**Тестовый запуск.** В редакторе правила кнопка «Тестовый запуск» сразу выполняет все действия, как будто сработало условие. Срабатывание при этом не засчитывается. Открытие окон, люка и переднего багажника и отпирание дверей пропускаются, если нет свежих данных о скорости: не старше 10 секунд при работающем сервисе. Нераспознанная команда тоже пропускается, с пояснением. Закрыли редактор, и запуск останавливается.
-
-**Списком или карточками.** Переключатель в шапке вкладки показывает правила компактным списком или карточками в три колонки, выбор запоминается. У каждого правила видно, сколько раз и когда оно срабатывало.
-
-**Места.** Кнопка «Места» переехала из Настроек в шапку вкладки «Автоматизация», рядом с «Журналом». Добавлять и править точки можно прямо там.
-
-**Подогрев руля.** Действие «Подогрев руля» включает, выключает и переключает подогрев. Результат проверяется по состоянию машины, а на машине без подогрева руля действие честно сообщит, что его нет. На машине с подогревом руля команда пока не проверена, ждём отзывов.
-
-**Подогрев задних сидений.** Левое и правое отдельно: выкл, 1 или 2. Действия видны только на машинах, которые сами сообщают, что такой подогрев есть.
-
-**Спойлер.** Действия «Спойлер: поднять», «Спойлер: опустить» и «Спойлер: включить авторежим» лежат в разделе «Кузов» и работают только на машине со спойлером. На стоящей машине с поднятым спойлером приложение его не опустит и авторежим не включит: так же ведёт себя штатный голосовой помощник BYD. Команда не уйдёт и тогда, когда сама машина её запрещает: режим ремонта спойлера, предупреждение по спойлеру, защита мотора или включённый навигационный пилот.
-
-**Подогрев батареи.** Действие не включит подогрев, если подключён зарядный кабель, если машина сама считает подогрев ненужным (батарея тёплая) или если это гибрид.
-
-**Режим охраны.** Действие включает или отключает охранный режим BYD напрямую через системную настройку, без окна подтверждения штатного приложения.
-
-**Закрыть приложение.** Приложение закрывается полностью: маршрут или музыка, которые в нём не сохранены, пропадут.
-
-### Логика
-
-- **AND** — все условия должны выполняться
-- **OR** — достаточно одного условия
-- **Только на парковке (P)** — правило срабатывает только когда авто на паркинге
-
-### Проверка условия при каждом включении
-
-Правило срабатывает в момент, когда значение переходит через порог, пока приложение работает. Если вы сели в машину, где в салоне уже 32 градуса, а порог 29, перехода не было, и правило не сработает. Чтобы условие проверялось при каждом включении, сделайте рядом с первым правилом второе:
-
-1. Первое условие: **«Запуск BYDMate»**.
-2. Второе условие: **«Темп. салона»** больше 29.
-3. Выберите **«Все условия»**.
-4. Действия те же, что в первом правиле.
-
-**«Любое условие»** не ставьте: правило будет срабатывать при каждом запуске, какая бы температура ни была.
-
-### Поделиться автоматизацией и импорт
-
-Готовое правило можно отдать другому владельцу, а чужое добавить себе.
-
-**Как поделиться**
-
-1. Нажмите **«Поделиться»** на карточке правила или в редакторе.
-2. Посмотрите, что попадёт в файл: окно показывает это до сохранения.
-3. Нажмите **«Продолжить»**. Правило сохранится в папку Download в файл `bydmate_rule_<имя>.json`, имя файла покажется во всплывающем сообщении, и откроется системное окно «Поделиться».
-
-Что приложение убирает из файла:
-
-- номера телефонов и имена контактов;
-- привязки к вашим местам;
-- логин и пароль из ссылок и параметры ссылок, похожие на ключи (token, api_key и подобные). Обычные параметры остаются.
-
-Что остаётся в файле: адрес ссылки, тексты уведомлений и фраз, запросы агенту и точки маршрутов. Проверьте их перед отправкой.
-
-**Как добавить чужое правило**
-
-1. Положите файл `bydmate_rule_*.json` в папку Download или её подпапку (например, Download/Telegram) на DiLink.
-2. На вкладке «Автоматизация» нажмите **«Импорт»** в шапке и выберите файл из списка.
-3. Проверьте правило в окне предпросмотра. Там видны настоящие параметры: все условия или любое, номер и автодозвон у звонка, адрес ссылки, команда машине, текст запроса агенту, куда на самом деле поведёт маршрут и нажмёт ли приложение «Поехали» само.
-4. Если места или контакта из правила у вас нет, выберите свои кнопками **«Выбрать место»** и **«Выбрать контакт»**.
-5. Нажмите **«Добавить»**. По умолчанию правило добавится выключенным, отметка «Включить сразу» включит его сразу.
-
-Правило со ссылкой, адрес которой нужно ввести заново, добавляется только выключенным. Если из ссылки удалены параметры, похожие на ключи, окно попросит проверить адрес. Файлы с чрезмерной вложенностью или слишком длинными строками приложение не принимает.
+*Two panes, 1/3 and 2/3, with the BYDMate widget on top*
 
 ---
 
-## Вывод на приборку
+## Automation
 
-BYDMate умеет выводить выбранное приложение (по умолчанию навигацию) на приборную панель за рулём, чтобы карта и манёвры были перед глазами, а центральный экран оставался свободным.
+The **Automation** tab lets you create rules that control the car automatically, straight through the car's system interface.
 
-### Управление кнопкой руля
+### How It Works
 
-- **Короткое нажатие выбранной кнопки** переносит навигацию на приборку.
-- **Повторное короткое нажатие** возвращает её на центральный экран.
-- **Удержание правой звезды** работает штатно (меню машины), BYDMate его не перехватывает.
+**WHEN** the condition holds **→ THEN** run the command.
 
-По умолчанию проекцию включает правая звезда. Кнопку можно переназначить, см. «Выбор кнопки» ниже.
+Examples:
+- SOC < 20% → turn on recirculation
+- Speed > 0 → close the sunshade
+- Outside temperature < 0 → turn on mirror heating
 
-### Включение
+### Capabilities
 
-Откройте **Настройки → Дисплей** и в карточке «Проекция на приборку» включите тумблер «Вывод на приборку кнопкой руля». Приложение само активирует нужный сервис (нужна выполненная активация ADB при установке, см. «Установка») и само переводит приборку в режим проекции: за это отвечает тумблер «Автопереключение приборки», он включён по умолчанию. На головном устройстве вручную ничего настраивать не нужно.
+| | Description |
+|---|-------------|
+| **Triggers** | SOC, speed, temperature, turn signal, gear, doors, windows, sunroof, trunks, tire pressure, drive mode, geofence places, time of day, exact time and a time range with weekdays, steering-wheel key, widget tap, voice phrase, service start, internet available, seat belts and seat occupancy, rain, key fob battery, headlights and ambient light, charging status, climate, and more. Turn signals, gear, doors, windows, trunks, and blind-spot sensors reach the app the moment they happen, not by polling |
+| **Vehicle commands** | Sections in the picker: Windows (all, front, rear, and each one separately), Climate (including airflow direction, recirculation and windshield airflow), Seats, Sunroof (sunroof and shade), Locks, Body (trunks and spoiler), Light (cabin, ambient, DRL, hazard lights, rear logo light, HUD), Mirrors, Drive mode, Fridge. Steering wheel heating and rear seat heating on cars that have them. Battery preheating is not in the picker: add any vehicle command and choose battery preheating in its dropdown |
+| **Other actions** | Besides vehicle commands, the picker has these sections. **Messages**: notification, speak text, ask the agent, send a Telegram report. **Apps**: launch app, close app, Yandex Music, media play and pause, call, route in Yandex Navigator, open URL. **Screen**: projection to cluster, split screen (start, close, toggle). **System**: sentry mode, Wi-Fi hotspot, center screen off and on, media volume, Back (the system Back button), Home (the car's home screen). **Wait** between actions, up to 24 hours. Vehicle commands, sentry mode, and projection to cluster also have a "Toggle" option. Rules built by the voice agent can also have a YouTube video, it is not in the picker |
+| **Edge trigger** | Fires only on a false→true transition (not every 3 seconds) |
+| **Cooldown** | Configurable delay between firings |
+| **Ask before running** | A "Cancel / Run" popup before the action, with no answer in 15 seconds the action is canceled. If drawing over other apps is not allowed, the question comes as a notification and waits 30 seconds |
+| **Safety** | Windows do not open above 120 km/h, the sunroof above 80 km/h, doors do not unlock above 30 km/h, the front trunk opens only while the car is standing still, off-road modes turn on only below 15 km/h. If the speed is unknown, a rule does not run these actions. A rule cannot turn off the power, send a CAN bus command or a shell command. Details in [Safety: Do No Harm](#safety-do-no-harm) |
+| **Log** | Full trigger history with outcomes |
+| **Templates** | 8 ready-made rules for a quick start, two of them about the Telegram report. All are added turned off |
+| **How many rules** | Up to 50 |
+| **Test run** | A button in the editor: runs all the rule's actions right away, bypassing triggers and cooldown. A single vehicle command has a green arrow icon that runs only that command. The icon checks the speed against the last data from the car; if there is no data or it is stale (the app's service is stopped), the command can go out without a speed check, so press it only while the car is standing still |
 
-После этого короткое нажатие выбранной кнопки руля (по умолчанию правая звезда) переносит выбранное приложение на приборку и обратно.
+**"Toggle" is a third option next to the action itself, there is no separate item for it.** In the command list, under the "open / close" pair there is a line like "Trunk: toggle", and sentry mode and projection to cluster gained a "Toggle" button next to "Enable" and "Disable".
 
-Если «Автопереключение приборки» выключить, приборку придётся один раз перевести в режим проекции самому: иконка проекции на главном экране головного устройства, затем кнопка **IPC** на появившейся карте. Выключать стоит, если после вывода на приборку с неё пропадает ADAS или штатный виджет и не возвращается сам (на части прошивок DiLink 5.0 экран проекции живёт внутри штатной мини-карты): с выключенным тумблером приложение не трогает режим приборки, это касается и камер слепых зон, а картинка видна в мини-карте.
+Toggle works for: trunk, front trunk, sunroof, locks, hazard lights, climate, driver and passenger seat heating and ventilation, steering wheel heating, projection to cluster, and sentry mode. The state comes from the car: whatever is open closes, whatever is off turns on. A seat that is currently running turns off, and one that is off returns to the level you last set (level 3 by default). If the car does not report the state, the action honestly declines and says so instead of guessing.
 
-<img src="docs/screenshots/settings-display.jpg" alt="Настройки → Дисплей: проекция на приборку, что за что отвечает" width="800">
+Rules created in earlier versions keep working and open for editing as before, nothing needs to change.
 
-### Режим вывода на приборку: «Заводской» и «Расширенный»
+**Command and parameter lists are collapsed by section.** Only the section with the current choice is open, the rest expand with a tap on the header.
 
-В **Настройки → Дисплей**, рядом с тумблером проекции, в строке «Режим вывода на приборку» выбирается режим. Их два, и отличаются они тем, трогает ли приложение системные настройки машины.
+**Test run.** In the rule editor, the "Test run" button runs all the actions right away, as if the condition had fired. This does not count as a real trigger. Opening windows, the sunroof, or the front trunk, and unlocking doors, are skipped if there is no fresh speed data: no older than 10 seconds while the service is running. An unrecognized command is skipped too, with an explanation. Closing the editor stops the run.
 
-**«Заводской» (по умолчанию).** Приложение не меняет ни одной системной настройки: проекция работает через виртуальный дисплей (картинка зеркалится на приборку), ползунки подстройки окна работают точнее. Ставится и удаляется бесследно. Ограничение: голосовой агент и HUD не видят экран навигатора во время проекции, подсказки о манёврах агент берёт только из уведомления Навигатора.
+**List or cards.** A toggle in the tab header shows rules as a compact list or as cards in three columns, the choice is remembered. Each rule shows how many times and when it last fired.
 
-**«Расширенный».** Навигатор запускается отдельным окном прямо на дисплее приборки, поэтому голосовой агент и HUD видят маршрут во время проекции. Для этого приложение включает системную настройку оконного режима (enable_freeform_support). Режим включается только через диалог с объяснением, после включения нужна однократная перезагрузка головного устройства (долгое зажатие колёсика громкости). Новый режим применяется при следующем выводе на приборку.
+**Places.** The "Places" button moved from Settings to the header of the "Automation" tab, next to "Journal". You can add and edit points right there.
 
-На части прошивок (DiLink 4.0, Song Plus 2021 и похожие) экран приборки скрыт от приложений, и «Заводской» режим там работать не может: приложение само находит приборку через служебный канал и выводит навигатор «Расширенным» режимом. Выбора там нет: в строке «Режим вывода на приборку» написано «На этой машине работает только «Расширенный»». На DiLink 4.0 это проверено на машине. Системная настройка оконного режима на таких машинах включается сама, без выбора режима, и остаётся включённой и после выключения вывода на приборку: вернуться на «Заводской» там нельзя, из приложения эту настройку не выключить. В этом режиме не работает ползунок «Масштаб» в настройке «Окно на приборке».
+**Steering wheel heating.** The "Steering wheel heating" action turns heating on, off, and toggles it. The result is checked against the car's state, and on a car without steering wheel heating the action honestly says it is not there. On a car that has it, the command is not yet field-confirmed, we are waiting for reports.
 
-**Как вернуть заводские настройки.** Переключите режим обратно на «Заводской»: приложение сразу вернёт системную настройку к заводскому значению, а перезагрузка ДиЛинка полностью завершит возврат. После этого система в том же состоянии, что и до установки BYDMate.
+**Rear seat heating.** Left and right separately: off, 1 or 2. The actions show only on cars that report having this heating.
 
-Там же, под выбором режима, есть тумблер «Полный экран приборки»: карта на всю приборку, без нижней полосы со скоростью. Включите его, если карта занимает только узкую полосу сверху. Применяется при следующем выводе на приборку.
+**Spoiler.** The "Spoiler: raise", "Spoiler: lower" and "Spoiler: automatic mode on" actions are in the "Body" section and work only on a car with a spoiler. On a standing car with the spoiler raised, the app does not lower it and does not turn on the automatic mode: the stock BYD voice assistant behaves the same way. The command is also not sent when the car itself forbids it: spoiler repair mode, a spoiler warning, motor protection, or navigation pilot on.
 
-Если вы пользовались проекцией в версиях до 3.7, при обновлении прежнее поведение сохранится автоматически: режим останется «Расширенный». У тех, кто проекцию не включал, приложение системные настройки не трогает вообще.
+**Battery warm-up.** The action does not turn on warm-up if the charging cable is connected, if the car itself decides warm-up is not needed (the battery is warm), or if the car is a hybrid.
 
-### Выбор кнопки
+**Sentry mode.** The action turns BYD's sentry mode on or off directly through the system setting, without the stock app's confirmation dialog.
 
-По умолчанию проекцию включает правая звезда руля. Если этой кнопки нет или удобнее другая, под тумблером нажмите на строку «Кнопка запуска» и нажмите нужную кнопку на руле, приложение её запомнит. Назначить можно любую кнопку руля, которую видит система. Системные кнопки (громкость, питание и т.п.), обзор 360 и карусель приборки назначить нельзя.
+**Close app.** The app closes completely: a route or music in it that is not saved will be lost.
 
-### Какое приложение проецировать
+### Logic
 
-По умолчанию на приборку выводится Яндекс.Навигатор. Под тумблером включения есть строка «Приложение на приборку»: можно указать любое установленное (другой навигатор, медиаплеер и т.д.). Новый выбор применяется при следующем нажатии кнопки.
+- **AND**: every condition must hold
+- **OR**: any one condition is enough
+- **Only in Park (P)**: the rule fires only when the car is in Park
 
-### Размер и положение окна
+### Checking a Condition Every Time the Car Is Turned On
 
-В разделе **Настройки → Дисплей → «Окно на приборке»** пять ползунков. Если на вашей машине проекция и так занимает всю приборку (например, Leopard 3), настраивать ничего не нужно: значения по умолчанию дают прежний полноэкранный режим.
+A rule fires at the moment a value crosses its threshold while the app is running. If you get into a car where the cabin is already at 32 degrees and the threshold is 29, nothing crossed the threshold, so the rule does not fire. To have the condition checked every time the car is turned on, add a second rule next to the first one:
 
-- **Ширина** и **Высота** (20-100%) - размер окна в процентах от приборки. Уменьшенное окно освобождает место, штатная приборка просвечивает вокруг.
-- **Сдвиг по горизонтали** (0-100%) - положение окна: 0 - левый край, 50 - центр, 100 - правый край. Действует, только когда ширина меньше 100%.
-- **Сдвиг по вертикали** (0-100%) - то же по вертикали: 0 - верх, 50 - центр, 100 - низ.
-- **Масштаб** (50-150%) - крупность интерфейса проецируемого приложения: чем меньше значение, тем мельче надписи и тем больше карты помещается в окне.
+1. First condition: **"BYDMate startup"**.
+2. Second condition: **"Cabin Temp"** above 29.
+3. Choose **"All conditions"**.
+4. Same actions as in the first rule.
 
-Изменения применяются сразу, прямо во время проекции - двигайте ползунок и смотрите на приборку.
+Do not choose **"Any condition"**: the rule would then fire on every startup, whatever the temperature.
 
-### Трек на приборке
+### Share and Import an Automation
 
-Тумблер «Трек на приборке» в **Настройки → Дисплей** показывает название и исполнителя в карточке музыки на приборке для плееров, которые штатная прошивка пропускает: Яндекс Навигатор (Алиса), Яндекс Музыка, Spotify, интернет-радио и другие. Штатные плееры и Bluetooth прошивка заполняет сама.
+A finished rule can be handed to another owner, and someone else's rule can be added to yours.
 
-Если плеер отдаёт обложку трека, она тоже видна в карточке, вместо штатной ноты. Обложка берётся из самого плеера, интернет не нужен. У трека без обложки остаётся нота.
+**How to share**
 
-### Машины с мини-окном на приборке (Sea Lion 07 и похожие)
+1. Tap **"Share"** on the rule card or in the editor.
+2. Check what will go into the file: the window shows this before saving.
+3. Tap **"Continue"**. The rule is saved to the Download folder as `bydmate_rule_<name>.json`, the file name shows up in a popup message, and the system "Share" window opens.
 
-На части моделей штатная приборка показывает проекцию не на весь экран, а в фиксированной зоне (на Sea Lion 07 - правая треть). Полноэкранное окно там обрезается. Решение: уменьшить окно и сдвинуть его в видимую зону ползунками выше.
+What the app strips from the file:
 
-Проверенные владельцем Sea Lion 07 значения: **ширина 32%, высота 92%, сдвиг по горизонтали 100%, сдвиг по вертикали 6%, масштаб 90%**.
+- phone numbers and contact names;
+- links to your places;
+- the login and password from URLs, and URL parameters that look like keys (token, api_key, and similar). Regular parameters stay.
 
-<img src="docs/screenshots/cluster-mini-settings.jpg" alt="Настройки окна для Sea Lion 07" width="800">
+What stays in the file: the URL itself, notification and phrase texts, agent query prompts, and route points. Check them before sending.
 
-<img src="docs/screenshots/cluster-mini-view.jpg" alt="Яндекс.Навигатор в мини-зоне приборки Sea Lion 07" width="800">
+**How to add someone else's rule**
 
-Вывести окно на весь экран приборки на таких машинах не получится: зону показа задаёт прошивка панели, и она не управляется.
+1. Put the `bydmate_rule_*.json` file into the Download folder on DiLink.
+2. On the "Automation" tab tap **"Import"** in the header and pick the file from the list.
+3. Check the rule in the preview window. The real parameters are visible there: all conditions or any, the phone number and auto-dial for a call, the URL, the vehicle command, the agent query text, where the route will actually go, and whether the app will tap "Go" by itself.
+4. If you do not have the place or contact used in the rule, pick your own with the **"Choose place"** and **"Choose contact"** buttons.
+5. Tap **"Add"**. The rule is added turned off by default; the "Turn on right away" checkbox turns it on immediately.
 
-### Как это устроено
+A rule with a URL whose address needs to be re-entered is added turned off only. If key-like parameters were stripped from the URL, the window asks you to check the address. The app rejects files with excessive nesting or very long strings.
 
-Проекция работает в одном из двух режимов, описанных выше. В «Заводском» BYDMate создаёт виртуальный дисплей и зеркалит в него выбранное приложение, не меняя настроек системы. В «Расширенном» приложение запускается отдельным окном прямо на дисплее приборной панели, поэтому голосовой агент и HUD видят маршрут во время проекции. Чтобы перехватывать кнопки руля, приложение включает собственный сервис специальных возможностей (accessibility). Кнопку руля он перехватывает только при включённом тумблере. Этот же сервис нужен ещё двум функциям: «Восстанавливать ADB после перезагрузки» (нажимает окно разрешения беспроводной отладки) и построению маршрута голосовым агентом при включённом разделении экрана. Прошивку и саму машину это не меняет.
+---
+
+## Projection to Cluster
+
+BYDMate can mirror the chosen app (navigation by default) onto the instrument cluster in front of the driver, so the map and maneuvers stay in view while the center screen remains free.
+
+### Steering-Wheel Button Control
+
+- **A short press of the chosen button** moves the app to the cluster.
+- **Another short press** brings it back to the center screen.
+- **Holding the right star** works as usual (the car's menu), BYDMate does not intercept it.
+
+The right star turns on the projection by default. You can reassign the button, see "Choosing the Button" below.
+
+### Enabling
+
+Open **Settings → Display** and in the "Cluster projection" card turn on the "Projection to cluster via wheel button" toggle. The app enables the needed service itself (this requires the ADB activation done during install, see "Install") and switches the cluster into projection mode by itself: that is what the "Auto-switch the cluster" toggle does, on by default. Nothing needs to be set up by hand on the head unit.
+
+After that, a short press of the chosen steering-wheel button (right star by default) moves the chosen app to the cluster and back.
+
+If you turn "Auto-switch the cluster" off, you will need to put the cluster into projection mode once yourself: the projection icon on the head unit's home screen, then the **IPC** button on the map that appears. It is worth turning off if, after projecting, ADAS or the native widget disappears from the cluster and does not come back by itself (on some DiLink 5.0 firmware the projection screen lives inside the native mini-map): with the toggle off the app does not touch the cluster mode at all, including for blind-spot cameras, and the picture is visible in the mini-map.
+
+<img src="docs/screenshots/settings-display-en.jpg" alt="Settings → Display: cluster projection, what each option does" width="800">
+
+### Cluster Output Modes: Factory and Extended
+
+In **Settings → Display**, next to the projection toggle, you choose the cluster output mode. There are two, and they differ in whether the app touches the car's system settings.
+
+**"Factory" (default).** The app does not change a single system setting: the projection works through a virtual display (the picture is mirrored onto the cluster), and the window adjustment sliders work more precisely. Installs and uninstalls without a trace. Limitation: the voice agent and the HUD cannot see the navigator screen during projection, the agent gets maneuver hints only from the Navigator notification.
+
+**"Extended".** The navigator launches as a separate window right on the cluster display, so the voice agent and the HUD see the route during projection. To do this, the app turns on a system window-mode setting (enable_freeform_support). The mode turns on only through a dialog that explains it, and after turning it on you need a one-time head-unit reboot (long-press the volume wheel). The new mode applies the next time you project.
+
+On some firmware (DiLink 4.0, Song Plus 2021, and similar) the cluster screen is hidden from apps, and "Factory" mode cannot work there: the app finds the cluster through a service channel by itself and projects the navigator in "Extended" mode. There is no choice there: the "Cluster output mode" line says "Only “Extended” works on this car". This is confirmed on a car with DiLink 4.0. On these cars the system window-mode setting turns on by itself, without choosing a mode, and stays on even after projection to cluster is turned off: you cannot go back to "Factory" there, and the app cannot turn this setting off. In this mode, the "Scale" slider in the "Cluster window" setting does not work.
+
+**How to restore factory settings.** Switch the mode back to "Factory": the app immediately restores the system setting to its factory value, and rebooting DiLink completes the rollback. After that the system is in the same state as before BYDMate was installed.
+
+In the same place, under the mode choice, there is a "Full cluster screen" toggle. By default the map takes up the top of the cluster, and the native strip with speed and key readings stays at the bottom. Turn the toggle on if you want the map to fill the whole cluster without that strip. It only works on firmware with the new interface, on the rest it changes nothing; it applies the next time you project.
+
+If you used the projection in versions before 3.7, updating keeps the old behavior automatically: the mode stays "Extended". For those who never turned the projection on, the app never touches system settings at all.
+
+### Choosing the Button
+
+The right star on the wheel turns on the projection by default. If your car does not have this button or another one is more convenient, tap the "Trigger button" line under the toggle and press the button you want on the wheel, the app remembers it. You can assign any steering-wheel button the system can see. System buttons (volume, power, and so on), the 360 view, and the cluster carousel cannot be assigned.
+
+### Which App to Project
+
+Yandex Navigator projects to the cluster by default. Below the enable toggle there is the "App on cluster" line: you can choose any installed app (another navigator, a media player, and so on). The new choice applies the next time you press the button.
+
+### Window Size and Position
+
+**Settings → Display → "Cluster window"** has five sliders. If the projection already fills the whole cluster on your car (Leopard 3, for example), there is nothing to adjust: the defaults give the same full-screen behavior as before.
+
+- **Width** and **Height** (20-100%): the window size as a percentage of the cluster. A smaller window frees up space, and the native cluster shows through around it.
+- **Horizontal offset** (0-100%): window position: 0 = left edge, 50 = center, 100 = right edge. Only applies when width is below 100%.
+- **Vertical offset** (0-100%): the same for the vertical axis: 0 = top, 50 = center, 100 = bottom.
+- **Scale** (50-150%): the size of the projected app's interface, the lower the value, the smaller the text and the more of the map fits in the window.
+
+Changes apply right away, during the projection itself: move a slider and watch the cluster.
+
+### Track on the Cluster
+
+The "Track on the cluster" toggle in **Settings → Display** shows the title and artist on the cluster music card for players the stock firmware skips: Yandex Navigator (Alice), Yandex Music, Spotify, internet radio and others. The firmware fills in the stock players and Bluetooth by itself.
+
+If the player provides the track's cover, the card shows it instead of the stock note. The cover comes from the player itself, no internet needed. A track without a cover keeps the note.
+
+### Cars With a Mini Cluster Window (Sea Lion 07 and Similar)
+
+On some models the stock cluster shows the projection not full screen but in a fixed zone (on Sea Lion 07, the right third). A full-screen window gets cropped there. Fix: shrink the window and move it into the visible zone with the sliders above.
+
+Values confirmed by a Sea Lion 07 owner: **width 32%, height 92%, horizontal offset 100%, vertical offset 6%, scale 90%**.
+
+<img src="docs/screenshots/cluster-mini-settings.jpg" alt="Window settings for Sea Lion 07" width="800">
+
+<img src="docs/screenshots/cluster-mini-view.jpg" alt="Yandex Navigator in the Sea Lion 07 mini cluster zone" width="800">
+
+You cannot make the window fill the whole cluster on these cars: the display zone is set by the cluster's own firmware and cannot be controlled.
+
+### Under the Hood
+
+The projection runs in one of the two modes described above. In "Factory" mode, BYDMate creates a virtual display and mirrors the chosen app into it, without changing any system settings. In "Extended" mode, the app launches as a separate window right on the instrument-cluster display, so the voice agent and the HUD see the route during projection. To catch steering-wheel button presses, the app turns on its own accessibility service. It catches the steering-wheel button only while the toggle is on. Two more features need the same service: "Restore ADB after a reboot" (it presses the wireless debugging permission window) and route building by the voice agent while split screen is on. It does not change the firmware or the car itself.
 
 ---
 
 ## HUD
 
-Если в машине есть заводской проекционный дисплей, BYDMate выводит на лобовое стекло подсказки Яндекс Навигатора: значок манёвра, дистанцию до него, название улицы и время прибытия. Отдельным тумблером включается знак ограничения скорости, он передаётся числом. Пока Навигатор предупреждает о камере, вместо стрелки манёвра показывается значок камеры и расстояние до неё. Ведение продолжается, даже когда Навигатор свёрнут или выведен на приборку; Яндекс Карты работают источником подсказок наравне с Навигатором.
+If the car has a factory head-up display, BYDMate draws Yandex Navigator guidance on the windshield: the maneuver icon, the distance to it, the street name and the arrival time. A separate toggle adds the speed limit sign, sent as a number. While the Navigator warns about a speed camera, the camera icon and the distance to it replace the maneuver arrow. Guidance keeps running even when the Navigator is minimized or projected to the cluster; Yandex Maps works as a guidance source alongside the Navigator.
 
-Включается в **Настройки → Дисплей**, карточка «Проекция на лобовое (HUD)»: тумблер на самой карточке и отдельно «Знак скорости под стрелкой». Там же в строке «Способ вывода на стекло» выбирается способ: способ 1 по умолчанию, способы 2 и 3 для машин, у которых в способе 1 стекло пустое. Подсказки идут по штатному каналу самого HUD, поэтому нужна комплектация с проекционным дисплеем. Если проекционного дисплея в машине нет, приложение пишет об этом в карточке. На части таких машин подсказки при включённом тумблере идут в штатную карточку навигации на приборке, статус так и говорит: «HUD в этой машине нет: подсказки идут в штатную карточку навигации на приборке». Где нет и этого пути, функция не включается.
+Enable it in **Settings → Display**, the "Windshield projection (HUD)" card: the toggle on the card itself and, separately, "Speed sign under the arrow". In the same card, the "Glass output method" line picks the method: Method 1 is the default, Methods 2 and 3 are for cars where the glass is empty in Method 1. Guidance travels over the HUD's own factory channel, so a car equipped with a head-up display is required. If the car has no head-up display, the app says so in the card. On some of these cars, with the toggle on, the hints go to the stock navigation card on the cluster, and the status says so: "This car has no HUD: hints go to the stock navigation card on the cluster". Where there is no such path either, the feature does not turn on.
 
-**Что приложение меняет в машине.** В способе 1 ничего: подсказки идут по каналу самого HUD. В способах 2 и 3, пока вывод на стекло включён и навигатор ведёт по маршруту, BYDMate включает в машине режим навигации и пишет стрелку, метры и улицу в карточку навигации на приборке. В способе 3 туда же передаются оставшееся время и расстояние до конца маршрута и время прибытия. Когда маршрут закончен, способ сменён или тумблер выключен, всё возвращается в прежнее состояние. При выключенном тумблере приложение ничего в машине не трогает.
+**What the app changes in the car.** In Method 1, nothing: hints go over the HUD's own channel. In Methods 2 and 3, while the windshield output is on and the navigator is guiding a route, BYDMate turns on the car's navigation mode and writes the arrow, the meters and the street to the navigation card on the cluster. In Method 3 the remaining time and distance to the end of the route and the arrival time go there too. Once the route ends, the method is changed or the toggle is off, everything returns to how it was. With the toggle off, the app does not touch anything in the car.
 
-**Если на стекле ничего не появляется.** Откройте **Настройки → Дисплей**, карточку «Проекция на лобовое (HUD)», и нажмите **«Запустить»** в строке «Проверка HUD». Машина должна стоять, маршрут в навигаторе не запущен. Проверка идёт около полутора минут и по очереди показывает на стекле числа 111, 222, 333 и 444: 111 это способ 1, 222 и 333 способ 2, 444 способ 3. В конце она спросит, какое число вы увидели, и сама поставит нужный способ. Если стекло ничего не показало, запишите лог кнопкой записи логов и пришлите его в issue на GitHub вместе с моделью машины.
+**If nothing shows up on the glass.** Open **Settings → Display**, the "Windshield projection (HUD)" card, and tap **"Start"** in the "HUD check" line. The car needs to be parked, with no route running in the navigator. The check takes about a minute and a half and shows the numbers 111, 222, 333 and 444 on the glass one after another: 111 is Method 1, 222 and 333 are Method 2, 444 is Method 3. At the end it asks which number you saw and sets the right method itself. If the glass showed nothing, record a log with the log recording button and send it in a GitHub issue along with your car model.
 
-**Какой навигатор нужен.** Стрелку манёвра отдаёт Яндекс Навигатор версии 31.0.2 и новее. На старых версиях (24.5.1) приходят только метры и улица, без стрелки. Яндекс Карты отдают стрелку с перебоями, поэтому для HUD и приборки лучше Навигатор.
-
----
-
-## Камеры слепых зон
-
-При включённом поворотнике BYDMate сам показывает картинку с боковой камеры: левый поворотник выводит левую камеру на приборку, правый показывает окошко на главном экране. Если датчик видит машину сзади-сбоку, окно подсвечивается оранжевой рамкой.
-
-<img src="docs/screenshots/settings-blindspot.jpg" alt="Настройки → Дисплей → Слепые зоны" width="800">
-
-Включается в **Настройки → Дисплей**, раздел «Слепые зоны» (по умолчанию выключено). Там же настраиваются порог скорости, ниже которого камера не показывается, ширина окошка и его положение: кнопка «Настроить положение» показывает пустое окошко, которое перетаскивается пальцем туда, где будет камера. Ползунок «Убирать камеру через» (от 5 до 60 секунд, по умолчанию «без лимита») нужен, если поворотник горит долго: камера уйдёт с экрана через это время и вернётся при следующем включении поворотника, рамка-предупреждение уйдёт вместе с ней. Если левая камера на приборке мешает, включите там же «Обе камеры на главный экран»: обе картинки будут показываться на планшете, приборка не трогается. Обратный вариант: «Обе камеры на приборку», тогда левая и правая камеры показываются на приборке, а главный экран свободен. Оранжевая рамка включается тумблером «Подсветка при объекте в слепой зоне». Левое окошко по умолчанию стоит зеркально правому, а кнопка «Положение левой камеры» под тумблером задаёт ему своё место. Тумблер «Окно камеры вертикально» ставит окошко вертикально и поворачивает картинку на 90 градусов, как в зеркале: если после включения картинка повёрнута не в ту сторону, напишите в issue. Окошкам камер нужно разрешение «Поверх других окон»: при включении функции приложение выдаёт его себе само, а если не может, открывает экран этого разрешения. Нужна комплектация с круговым обзором. На некоторых машинах с DiLink 4.0 прошивка не даёт приложениям доступ к камерам, там функция не работает.
+**Which navigator.** The maneuver arrow comes from Yandex Navigator 31.0.2 or newer. Older versions (24.5.1) give only the distance and the street, without the arrow. Yandex Maps gives the arrow intermittently, so use Navigator for the HUD and the cluster.
 
 ---
 
-## Голосовой AI-агент
+## Blind-Spot Cameras
 
-Голосовой помощник внутри BYDMate на десяти языках. На русском и английском речь распознаётся прямо на головном устройстве, без интернета: обе слушает одна нейросеть GigaAM v4. На остальных восьми языках речь распознаётся в облаке по ключу OpenRouter. Простые команды исполняются мгновенно локальным разбором, всё остальное решает AI-агент: языковая модель с набором инструментов (их больше 30), которая сама читает данные машины, управляет функциями кузова, строит маршруты, запускает сценарии и отвечает голосом.
+With the turn signal on, BYDMate shows the side camera picture by itself: the left turn signal puts the left camera on the cluster, the right one shows a small window on the main screen. If the sensor sees a car behind and to the side, the window lights up with an orange frame.
 
-### Языки
+<img src="docs/screenshots/settings-blindspot-en.jpg" alt="Settings → Display → Blind spots" width="800">
 
-Язык помощника выбирается первым шагом мастера или плиткой «Язык» в разделе **Настройки → Помощник**, по умолчанию русский. Он не зависит от языка интерфейса.
+Enable it in **Settings → Display**, "Blind spots" section (off by default). The same place has the speed threshold below which the camera does not show, the window width, and its position: the "Adjust position" button shows an empty window you drag with a finger to where the camera should be. The "Hide the camera after" slider (5 to 60 seconds, "no limit" by default) is for a turn signal that stays on for a long time: the camera leaves the screen after that time and comes back the next time the turn signal goes on, and the warning frame leaves with it. If the left camera on the cluster gets in the way, turn on "Both cameras on the main screen" there too: both pictures show on the tablet, the cluster is left alone. The opposite option is "Both cameras on the instrument cluster": the left and right cameras show on the cluster, and the main screen stays free. The orange frame is turned on with the "Highlight when an object is in the blind spot" toggle. The left window mirrors the right one by default, and the "Left camera position" button under the toggle gives it its own spot. The "Vertical camera window" toggle turns the window vertical and rotates the picture 90 degrees, like a mirror: if the picture ends up facing the wrong way after turning it on, open an issue. Requires a car equipped with a surround-view system. On some cars with DiLink 4.0 the firmware does not let apps access the cameras, the feature does not work there.
 
-| Язык | Без интернета | Где распознаётся речь | Сколько ждать распознавания |
-|------|---------------|-----------------------|-----------------------------|
-| Русский, English | да | в машине, одна модель на оба языка, 153 МБ | сеть не нужна |
-| Polski, Română, Deutsch, Türkçe, العربية | нет | в облаке, через ключ OpenRouter | около 1,5 секунды |
-| Українська, Қазақша, Oʻzbekcha | нет | в облаке, через ключ OpenRouter | около 3 секунд |
+---
 
-- На русском и английском частые команды машине выполняются без интернета, по своему списку фраз для каждого языка (см. [«Быстрые команды»](#быстрые-команды-без-агента-и-без-интернета)). Всё остальное делает агент.
-- На восьми языках через интернет своего списка команд нет: распознанная фраза сразу уходит агенту. Украинский, казахский и узбекский распознаёт более медленная модель: на этих языках она ошибается заметно реже быстрой.
-- Если облако не распознало фразу, звучит сигнал ошибки, а разговор продолжается: фразу можно повторить.
-- На узбекском облако иногда путает похожие слова, например «yoq» (включи) и «yoʻq» (нет). Если команда выполнилась не так, скажите её другими словами.
-- Агент отвечает на языке помощника. В списках голосов только те, что говорят на этом языке (см. [«Голоса»](#голоса)).
+## Voice AI Agent
 
-### Что нужно для работы
+A voice assistant built into BYDMate that speaks ten languages. In Russian and English, speech is recognized right on the head unit, with no internet: one neural network, GigaAM v4, listens in both. In the other eight languages, speech is recognized in the cloud with an OpenRouter key. Simple commands run instantly through local parsing, the AI agent handles everything else: a language model with a set of tools (over 30 of them) that reads the car's data itself, controls body functions, builds routes, runs automations, and answers by voice.
 
-| Как хотите пользоваться | Что нужно |
-|-------------------------|-----------|
-| Русский или английский, только команды машине: окна, климат, подогрев, музыка | Ничего, кроме модели распознавания (153 МБ, скачивается один раз). Ни ключа, ни интернета |
-| Русский или английский, умный помощник: любые вопросы, маршруты, зарядки, погода | Интернет и один ключ: OpenRouter (рекомендуем), Google напрямую или своё подключение |
-| Любой из восьми других языков | Интернет и ключ OpenRouter. Без него помощник на этом языке не работает, даже если агент подключён через Google или свой сервер: речь распознаётся только через OpenRouter |
+### Languages
 
-### Где взять ключ OpenRouter
+The assistant language is picked in the first wizard step or with the "Language" tile in **Settings → Assistant**, Russian by default. It does not depend on the interface language.
 
-1. Откройте на телефоне или компьютере [openrouter.ai/keys](https://openrouter.ai/keys) и зарегистрируйтесь. В мастере эту страницу открывает подсказка «Нет ключа?» на шаге «Подключение»: на экране появится QR-код, наведите на него камеру телефона.
-2. Пополните баланс в разделе Credits. Вопрос к помощнику стоит доли цента, деньги списываются только за ваши запросы.
-3. На странице Keys создайте ключ (Create Key) и скопируйте его. Ключ начинается с `sk-or-`.
+| Language | Offline | Where speech is recognized | Wait for recognition |
+|----------|---------|----------------------------|----------------------|
+| Русский, English | yes | in the car, one model for both languages, 153 MB | no network needed |
+| Polski, Română, Deutsch, Türkçe, العربية | no | in the cloud, with an OpenRouter key | about 1.5 seconds |
+| Українська, Қазақша, Oʻzbekcha | no | in the cloud, with an OpenRouter key | about 3 seconds |
 
-Один этот ключ работает и для агента, и для онлайн-голосов Gemini и Seed, и для распознавания речи на восьми языках через интернет.
+- In Russian and English frequent car commands run offline, from a phrase list of their own for each language (see [Quick Commands](#quick-commands-without-the-agent-and-without-internet)). Everything else goes to the agent.
+- The eight online languages have no phrase list: the recognized phrase goes straight to the agent. Ukrainian, Kazakh and Uzbek are recognized by a slower model: in these languages it makes far fewer mistakes than the fast one.
+- If the cloud could not recognize a phrase, an error tone plays and the conversation goes on: just say it again.
+- In Uzbek the cloud sometimes mixes up similar words, for example "yoq" (turn on) and "yoʻq" (no). If a command did the wrong thing, say it in other words.
+- The agent answers in the assistant language. The voice lists show only voices that speak it (see [Voices](#voices)).
 
-### Настройка через мастер
+### What You Need
 
-Мастер по шагам доводит до работающего помощника. Слева список шагов, справа текущий шаг. Шаг можно пройти заново кнопкой «Назад».
+| How you want to use it | What you need |
+|------------------------|---------------|
+| Russian or English, car commands only: windows, climate, heating, music | Nothing but the recognition model (153 MB, downloaded once). No key, no internet |
+| Russian or English, smart assistant: any questions, routes, chargers, weather | Internet and one key: OpenRouter (recommended), Google direct or a custom connection |
+| Any of the other eight languages | Internet and an OpenRouter key. Without it the assistant does not work in that language, even if the agent is connected through Google or your own server: speech is recognized only through OpenRouter |
 
-1. **Откройте мастер.** **Настройки → Помощник → «Настроить заново»**. При первом запуске то же самое предлагает последний шаг приветствия: кнопка **«Настроить помощника»**.
-2. **Язык.** Выберите язык, на котором будете говорить. У каждого языка пометка «без интернета» или «через интернет».
+### Getting an OpenRouter Key
 
-   <img src="docs/screenshots/assistant-setup-language.jpg" alt="Мастер настройки помощника, шаг «Язык»: десять языков с пометками «без интернета» и «через интернет»" width="800">
+1. On your phone or computer open [openrouter.ai/keys](https://openrouter.ai/keys) and sign up. In the wizard the "No key yet?" hint on the "Connection" step opens this page: a QR code appears on the screen, point your phone camera at it.
+2. Top up your balance under Credits. A question to the assistant costs a fraction of a cent, you pay only for your own requests.
+3. On the Keys page create a key (Create Key) and copy it. The key starts with `sk-or-`.
 
-3. **Как работать.** «Только команды машине» работает без интернета и бесплатно. «Умный помощник» понимает любые фразы и отвечает на вопросы, ему нужны ключ и интернет. Для языка «через интернет» мастер сразу выбирает умного помощника: другого варианта у таких языков нет.
-4. **Подключение.** Выберите, через кого работает агент. Рекомендуем OpenRouter. Google напрямую даёт бесплатный дневной лимит, но работает не во всех странах: где Google закрыл доступ, ключ не подключится. «Своё подключение» для опытных: адрес OpenAI-совместимого сервера, ключ и модель. Для языка «через интернет» выбран OpenRouter, сменить его в мастере нельзя.
+This one key works for the agent, for the Gemini and Seed online voices, and for speech recognition in the eight online languages.
 
-   <img src="docs/screenshots/assistant-setup-connection.jpg" alt="Шаг «Подключение»: OpenRouter, Google напрямую, своё подключение и подсказка «Нет ключа?»" width="800">
+### Setup with the Wizard
 
-5. **Ключ.** Передайте ключ одним из двух способов.
-   - **С телефона.** Машина и телефон должны быть в одной сети Wi-Fi, подойдёт и точка доступа машины. Наведите камеру телефона на QR-код, на открывшейся странице вставьте ключ и нажмите «Отправить в машину».
-   - **В машине.** Нажмите «Вставить», если ключ уже скопирован на магнитоле, или наберите его в поле «Ввести ключ», затем нажмите «Проверить».
+The wizard walks you step by step to a working assistant. The list of steps is on the left, the current step on the right. You can go back to a step with "Back".
 
-   *Что должно произойти:* появится «Ключ работает». Если ключ неверный, на экране и на телефоне будет причина, и ключ не сохранится. Если проверить не удалось, например нет связи, ключ сохранится вместе с причиной, проверить его снова можно на странице «Подключение». На русском и английском шаг можно пропустить и вернуться к нему позже, на остальных языках нельзя.
+1. **Open the wizard.** **Settings → Assistant → "Set up again"**. On first launch the last welcome step offers the same: the **"Set up assistant"** button.
+2. **Language.** Pick the language you will speak. Each language is marked "offline" or "online".
 
-   <img src="docs/screenshots/assistant-setup-key.jpg" alt="Шаг «Ключ»: QR-код для передачи ключа с телефона и поле для ввода ключа в машине" width="800">
+   <img src="docs/screenshots/assistant-setup-language-en.jpg" alt="Assistant setup wizard, Language step: ten languages marked offline and online" width="800">
 
-6. **Голос.** Переключатель «Мужской / Женский». Слева голоса без интернета, они скачиваются один раз. Справа онлайн-голоса, они звучат живее, но нужны интернет и ключ. В списках только голоса, которые говорят на выбранном языке. Кнопка справа от голоса включает пример.
+3. **Mode.** "Car commands only" works offline and for free. "Smart assistant" understands any phrase and answers questions, it needs a key and internet. For an online language the wizard picks the smart assistant right away: such languages have no other option.
+4. **Connection.** Choose what the agent runs through. We recommend OpenRouter. Google direct has a free daily limit but does not work in every country: where Google closed access, the key will not connect. "Custom connection" is for experienced users: the address of an OpenAI-compatible server, a key and a model. For an online language OpenRouter is selected and cannot be changed in the wizard.
 
-   <img src="docs/screenshots/assistant-setup-voice.jpg" alt="Шаг «Голос»: голоса без интернета слева, онлайн-голоса справа, у каждого кнопка примера" width="800">
+   <img src="docs/screenshots/assistant-setup-connection-en.jpg" alt="Connection step: OpenRouter, Google direct, custom connection and the No key yet hint" width="800">
 
-7. **Распознавание.** Для русского и английского скачивается модель на 153 МБ, лучше по Wi-Fi. Для остальных языков только детектор речи на 2 МБ: он слышит начало и конец фразы. Можно идти дальше, загрузка продолжится сама.
-8. **Кнопка.** Разрешите микрофон и нажмите на руле кнопку, которой будете звать помощника. На Leopard 3 голосовая кнопка уже назначена.
-9. **Проверка.** Нажмите кнопку на руле и скажите пробную фразу, мастер показывает её на языке помощника. По-русски это «Какой заряд батареи?». *Что должно произойти:* на экране появится, что услышал помощник, и его ответ.
+5. **Key.** Send the key one of two ways.
+   - **From phone.** The car and the phone must be on the same Wi-Fi network, the car's hotspot works too. Point the phone camera at the QR code, paste the key on the page that opens and tap "Send to car".
+   - **In the car.** Tap "Paste" if the key is already copied on the head unit, or type it into the "Enter key" field, then tap "Check".
 
-Всё, что выбрано в мастере, видно в разделе **Настройки → Помощник**. Плитки «Язык», «Подключение», «Голос» и «Кнопка» открывают свои страницы, мастер для правок не нужен. Страница «Язык помощника» показывает, чего не хватает выбранному языку: модели распознавания, детектора речи, ключа OpenRouter или голоса, у каждого пункта своя кнопка. На странице «Подключение» можно выбрать резервную модель: при сбое основной агент сам переключится на неё. Редкие настройки лежат в **«Дополнительно»**: тест модели и текстовый чат с агентом для проверки без микрофона, журнал голоса, отключение штатного помощника BYD.
+   *What should happen:* you see "Key works". If the key is wrong, the reason shows on the screen and on the phone, and the key is not saved. If the check could not run, for example with no connection, the key is saved together with the reason, and you can check it again on the "Connection" page. In Russian and English the step can be skipped and done later, in the other languages it cannot.
 
-<img src="docs/screenshots/settings-assistant.jpg" alt="Настройки → Помощник: состояние, язык, подключение, голос и кнопка" width="800">
+   <img src="docs/screenshots/assistant-setup-key-en.jpg" alt="Key step: a QR code to send the key from a phone and a field to enter the key in the car" width="800">
 
-### Если не получилось
+6. **Voice.** A "Male / Female" switch. Offline voices on the left, downloaded once. Online voices on the right sound livelier but need internet and a key. The lists show only voices that speak the chosen language. The button next to a voice plays a sample.
 
-- **QR-код не открывается на телефоне.** Проверьте, что телефон и машина в одной сети Wi-Fi, и выключите VPN на телефоне. Если телефон подключён к точке доступа машины, на минуту выключите на нём мобильный интернет. Если машина не подключена к Wi-Fi, подключите её или включите на ней точку доступа. Ключ можно и просто вставить или набрать в машине.
-- **«Время кода вышло» или «Слишком много неверных попыток».** Нажмите «Новый код» и отсканируйте его заново.
-- **Ключ не работает.** Причина написана под полем. Проверьте, что ключ скопирован целиком и на балансе OpenRouter есть деньги.
-- **Помощник молчит на языке «через интернет».** Проверьте интернет в машине. Страница «Язык помощника» покажет, чего не хватает: ключа OpenRouter или детектора речи.
-- **Ответ слишком тихий или громкий.** Голос помощника идёт через голосовой канал машины, его громкость меняется системной настройкой громкости голоса, а не громкостью музыки.
+   <img src="docs/screenshots/assistant-setup-voice-en.jpg" alt="Voice step: offline voices on the left, online voices on the right, each with a sample button" width="800">
 
-### Как разговаривать
+7. **Recognition.** Russian and English download a 153 MB model, Wi-Fi is better. Other languages download only the 2 MB speech detector: it hears where a phrase starts and ends. You can move on, the download continues by itself.
+8. **Button.** Allow the microphone and press the wheel button you will use to call the assistant. On Leopard 3 the voice button is already assigned.
+9. **Test.** Press the wheel button and say the test phrase, the wizard shows it in the assistant language. In English it is "What is the battery charge?". *What should happen:* the screen shows what the assistant heard and its answer.
 
-- Нажмите голосовую кнопку на руле. На Leopard 3 она распознаётся из коробки, на других моделях любую кнопку можно обучить в настройках (перехват кнопки требует службы специальных возможностей, она включается автоматически).
-- На экране появляется пилюля-индикатор «Слушаю». Её можно перетащить в любое место экрана, позиция запоминается. В пилюле видны последние реплики: «Ты:» и «Агент:».
-- Говорите обычными фразами. Сессия непрерывная: после ответа агента можно сразу говорить дальше, кнопку повторно нажимать не нужно.
-- Сессия завершается сама после 30 секунд тишины, с отдельным звуковым сигналом. Ограничения на длительность разговора нет: пока идёт диалог, агент слушает. Короткие сигналы подтверждают приём команды и сообщают об ошибке.
-- **Имя агента.** Если задать агенту имя (поле «Имя агента» в настройках), имя в начале фразы отбрасывается («Штурман, открой окна» понимается как «открой окна»). Это не «горячее слово» как у Алисы: без нажатия кнопки агент микрофон не слушает.
-- **Остановить ответ.** Нажмите кнопку на руле ещё раз: агент замолчит, сессия закончится.
+Everything chosen in the wizard shows up in **Settings → Assistant**. The "Language", "Connection", "Voice" and "Button" tiles open their own pages, you do not need the wizard for changes. The "Assistant language" page shows what the chosen language still lacks: the recognition model, the speech detector, the OpenRouter key or the voice, each with its own button. On the "Connection" page you can pick a fallback model: if the main one fails, the agent switches to it by itself. Rare settings live under **"More"**: model test and a text chat with the agent to check it without the microphone, the voice journal, disabling BYD's built-in assistant.
 
-### Что умеет агент
+<img src="docs/screenshots/settings-assistant-en.jpg" alt="Settings → Assistant: status, language, connection, voice and button" width="800">
 
-У агента больше 30 инструментов. Примеры фраз:
+### If Something Goes Wrong
 
-**Машина и климат**
-- «Сколько заряда?», «Какая температура за бортом?», «Какой запас хода?» (живое состояние машины)
-- «Открой окна», «Включи подогрев сиденья», «Поставь климат на 22» (в каталоге больше 100 команд, см. ниже)
-- «Сделай музыку громче», «Потише» (громкость медиа)
+- **The QR code does not open on the phone.** Make sure the phone and the car are on the same Wi-Fi network and turn off VPN on the phone. If the phone is connected to the car's hotspot, turn off its mobile data for a minute. If the car is not on Wi-Fi, connect it or turn on its hotspot. You can also just paste or type the key in the car.
+- **"Code expired" or "Too many invalid attempts".** Tap "New code" and scan it again.
+- **The key does not work.** The reason is written under the field. Check that the whole key was copied and that your OpenRouter balance is not empty.
+- **The assistant is silent in an online language.** Check the car's internet. The "Assistant language" page shows what is missing: the OpenRouter key or the speech detector.
+- **The answer is too quiet or too loud.** The assistant speaks through the car's voice channel, its volume follows the system voice volume, not the music volume.
 
-**Поездки, зарядки, статистика**
-- «Покажи поездки за неделю», «Сколько я проехал за месяц?»
-- «Когда я последний раз заряжался?»
-- «Запиши зарядку на 30 киловатт-часов за 200 рублей» (ручная запись в журнал зарядок)
-- «Какой у меня средний расход?»
+### How to Talk to It
 
-**Навигация и места**
-- «Поехали домой», «Поехали на работу», «Поехали на дачу» (сохранённые места). На «поехали» ассистент нажимает «Поехали» в Яндекс Навигаторе сам, на «построй маршрут домой» только строит маршрут
-- При включённом разделении экрана ассистент сначала свернёт его, построит маршрут и вернёт панели на место: иначе прошивка пересоздаёт Навигатор и маршрут теряется. Нужен включённый сервис специальных возможностей BYDMate
-- Скажите «в картах»: «поехали домой в картах», «найди заправку в яндекс картах» — маршрут, поиск и показ точки уйдут в Яндекс Карты, без этих слов маршрут идёт в навигатор, выбранный в настройке «Навигатор для маршрутов» (Настройки → Помощник), по умолчанию это Яндекс Навигатор, на выбор также 2ГИС, Яндекс Карты и Waze
-- «Найди зарядки рядом»
-- «Хватит ли заряда до Казани?», «Сколько ехать до аэропорта?»
-- «Запомни это место как дача», «Какие места сохранены?»
-- «Выведи навигацию на приборку», «Убери с приборки» (проекция Яндекс Навигатора)
+- Press the voice button on the wheel. On Leopard 3 it is recognized out of the box, on other models you can teach any button in Settings (catching the button press needs the accessibility service, which turns on automatically).
+- A "Listening" pill indicator appears on the screen. You can drag it anywhere, the position is remembered. The pill shows the last lines: "You:" and "Agent:".
+- Speak in normal phrases. The session stays open: after the agent answers, you can keep talking right away, no need to press the button again.
+- The session ends by itself after 30 seconds of silence, with its own sound cue. There is no limit on how long the conversation runs: while the dialog continues, the agent keeps listening. Short beeps confirm a command was received and signal an error.
+- **Agent name.** If you give the agent a name (the "Agent name" field in Settings), a name at the start of a phrase is dropped ("Штурман, открой окна" is understood as "открой окна", open the windows). This is not a wake word like Alice's: the agent does not listen to the microphone without a button press.
+- **Stopping an answer.** Press the wheel button again: the agent goes quiet and the session ends.
 
-**Медиа и приложения**
-- «Включи мою волну», «Включи джаз» (Яндекс Музыка)
-- «Включи на ютубе лекции по истории»
-- «Открой навигатор», «Открой камеры», «Открой регистратор», «Открой браузер» и другие приложения по русским именам
+### What the Agent Can Do
 
-**Автоматизация**
-- «Запусти сценарий домой», «Какие у меня сценарии?»
-- «Выключи автоматизацию прогрева»
-- «Создай сценарий: когда приезжаю домой, открывай окна» (агент сам собирает правило из триггера и действий)
+The agent has over 30 tools. Example phrases:
 
-**Интернет**
-- «Какая погода?», «Какая погода в Москве завтра?»
-- «Поищи в интернете, когда выйдет обновление DiLink»
+**Car and climate**
+- "Сколько заряда?" (How much charge is left?), "Какая температура за бортом?" (What's the temperature outside?), "Какой запас хода?" (What's my range?) (live vehicle status)
+- "Открой окна" (Open the windows), "Включи подогрев сиденья" (Turn on seat heating), "Поставь климат на 22" (Set the climate to 22) (the catalog has over 100 commands, see below)
+- "Сделай музыку громче" (Turn the music up), "Потише" (Quieter) (media volume)
 
-**Звонки, охрана и система**
-- «Где я?» (ближайшие населённые пункты и расстояние до них)
-- «Поставь на охрану», «Сними с охраны» (режим охраны BYD). Перед снятием с охраны агент покажет окно подтверждения
-- «Включи точку доступа», «Выключи раздачу» (раздача интернета с машины)
-- «Погаси экран», «Включи экран» (гаснет только подсветка центрального экрана, музыка и приложения работают, касание зажигает экран снова)
-- «Назад», «Вернись» (системная кнопка «Назад»: предыдущий экран приложения)
+**Trips, charges, statistics**
+- "Покажи поездки за неделю" (Show my trips for the week), "Сколько я проехал за месяц?" (How far did I drive this month?)
+- "Когда я последний раз заряжался?" (When did I last charge?)
+- "Запиши зарядку на 30 киловатт-часов за 200 рублей" (Log a charge of 30 kWh for 200 rubles) (manual entry in the charging log)
+- "Какой у меня средний расход?" (What's my average consumption?)
 
-### Управление машиной: каталог команд
+**Navigation and places**
+- "Поехали домой" (Let's go home), "Поехали на работу" (Let's go to work), "Поехали на дачу" (Let's go to the dacha) (saved places). On "поехали" (let's go) the assistant taps "Go" in Yandex Navigator by itself, on "построй маршрут домой" (build a route home) it only builds the route
+- With split screen on, the assistant first collapses it, builds the route, and puts the panes back: otherwise the firmware recreates the Navigator and the route is lost. Requires the BYDMate accessibility service to be on
+- Say "в картах" (in Maps): "поехали домой в картах" (let's go home in Maps), "найди заправку в яндекс картах" (find a gas station in Yandex Maps); the route, search, or point display go to Yandex Maps, without these words the route goes to the navigator chosen in the "Navigator for routes" setting (Settings → Assistant), Yandex Navigator by default; 2GIS, Yandex Maps and Waze are the other choices
+- "Найди зарядки рядом" (Find charging stations nearby)
+- "Хватит ли заряда до Казани?" (Is there enough charge to reach Kazan?), "Сколько ехать до аэропорта?" (How long to the airport?)
+- "Запомни это место как дача" (Remember this place as dacha), "Какие места сохранены?" (What places are saved?)
+- "Выведи навигацию на приборку" (Put navigation on the cluster), "Убери с приборки" (Take it off the cluster) (Yandex Navigator projection)
 
-В каталоге больше 100 команд. Агент выбирает из закрытого списка команд приложения, произвольную команду в машину он отправить не может.
+**Media and apps**
+- "Включи мою волну" (Turn on my wave), "Включи джаз" (Play jazz) (Yandex Music)
+- "Включи на ютубе лекции по истории" (Play history lectures on YouTube)
+- "Открой навигатор" (Open the navigator), "Открой камеры" (Open the cameras), "Открой регистратор" (Open the dash cam app), "Открой браузер" (Open the browser), and other apps by their Russian names
 
-| Группа | Что доступно |
+**Automation**
+- "Запусти сценарий домой" (Run the "home" automation), "Какие у меня сценарии?" (What automations do I have?)
+- "Выключи автоматизацию прогрева" (Turn off the warm-up automation)
+- "Создай сценарий: когда приезжаю домой, открывай окна" (Create an automation: when I get home, open the windows) (the agent assembles the rule from a trigger and actions itself)
+
+**Internet**
+- "Какая погода?" (What's the weather?), "Какая погода в Москве завтра?" (What's the weather in Moscow tomorrow?)
+- "Поищи в интернете, когда выйдет обновление DiLink" (Search the web for when the DiLink update comes out)
+
+**Calls, sentry and system**
+- "Где я?" (Where am I?) (the nearest towns and the distance to them)
+- "Поставь на охрану" (Arm the car), "Сними с охраны" (Disarm the car) (BYD sentry mode). Before disarming the agent shows a confirmation window
+- "Включи точку доступа" (Turn on the hotspot), "Выключи раздачу" (Turn off internet sharing) (sharing the internet from the car)
+- "Погаси экран" (Turn off the screen), "Включи экран" (Turn on the screen) (only the center screen backlight goes off, music and apps keep running, a touch lights the screen up again)
+- "Назад", "Вернись" (Back) (the system Back button: the app's previous screen)
+
+### Vehicle Control: Command Catalog
+
+The catalog has over 100 commands. The agent picks from the app's closed list of commands and cannot send an arbitrary command to the car.
+
+| Group | What's available |
 |--------|--------------|
-| Окна | все, передние, задние, водителя, пассажира, задние левое и правое; открыть, закрыть, наполовину, проветривание, для группы и для каждого окна по отдельности |
-| Климат | включить, выключить, авторежим, температура от 16 до 33, скорость вентилятора от 1 до 7, направление обдува (лицо, ноги, стекло), рециркуляция, обдув лобового стекла |
-| Подогрев сидений | водитель и пассажир, уровни 1-5 и выключение |
-| Вентиляция сидений | водитель и пассажир, уровни 1-5 и выключение |
-| Зеркала | обогрев зеркал и заднего стекла вкл/выкл |
-| Руль | подогрев вкл/выкл, на машинах с подогревом руля |
-| Свет | плафон в салоне, атмосферная подсветка, дневные ходовые огни, подсветка заднего логотипа: включить, выключить |
-| Замки | запереть, отпереть |
-| Люк и шторка | люк: открыть, закрыть, наполовину, приподнять для проветривания, комфортное положение, стоп; шторка: открыть, закрыть, наполовину, стоп |
-| Багажник | открыть, закрыть |
-| Передний багажник | открыть, закрыть |
-| Спойлер | поднять, опустить, включить авторежим; на машинах со спойлером. На стоящей машине с поднятым спойлером опустить его и включить авторежим нельзя |
-| Холодильник | охлаждение от -6 до +6, нагрев от 35 до 50, выключение |
-| Аварийка | включить, выключить |
-| Режим движения | ЭКО, Норма, Спорт; Снег, Песок, Грязь, Горы, Камни и умный режим только до 15 км/ч |
-| HUD | вывод на стекло: включить, выключить |
-| Подогрев батареи | включить, выключить. Не включится с подключённым зарядным кабелем, на тёплой батарее и на гибриде |
+| Windows | all, front, rear, driver, passenger, rear left and rear right; open, close, halfway, vent, per group and per individual window |
+| Climate | on, off, auto mode, temperature from 16 to 33, fan speed from 1 to 7, airflow direction (face, feet, windshield), recirculation, windshield airflow |
+| Seat heating | driver and passenger, levels 1-5 and off |
+| Seat ventilation | driver and passenger, levels 1-5 and off |
+| Mirrors | mirror and rear window heating on/off |
+| Steering wheel | heating on/off, on cars with steering wheel heating |
+| Lights | cabin dome light, ambient lighting, daytime running lights, rear logo light: on, off |
+| Locks | lock, unlock |
+| Sunroof and shade | sunroof: open, close, halfway, tilt to vent, comfort position, stop; shade: open, close, halfway, stop |
+| Trunk | open, close |
+| Front trunk | open, close |
+| Spoiler | raise, lower, turn on auto mode; on cars with a spoiler. While the car stands still with the spoiler up, it cannot be lowered and auto mode cannot be turned on |
+| Fridge | cooling from -6 to +6, heating from 35 to 50, off |
+| Hazard lights | on, off |
+| Drive mode | ECO, Normal, Sport; Snow, Sand, Mud, Mountain, Rock and the smart mode only below 15 km/h |
+| HUD | windshield projection: on, off |
+| Battery preheating | on, off. Does not turn on with the charging cable connected, on a warm battery, or on a hybrid |
 
-Безопасность: открытие окон блокируется на скорости выше 120 км/ч, люка выше 80 км/ч, отпирание дверей выше 30 км/ч; передний багажник открывается только на стоящей машине. Если скорость неизвестна, эти действия агент не выполняет. Перед отпиранием дверей, открытием заднего багажника, снятием с охраны и звонком агент показывает на экране окно «Отмена / Выполнить» и ждёт ответа: без него действие не выполнится. Все правила в разделе [«Безопасность: не навреди»](#безопасность-не-навреди).
+Safety: window opening is blocked above 120 km/h, the sunroof above 80 km/h, door unlocking above 30 km/h; the front trunk only opens while the car is parked. If the speed is unknown, the agent does not run these actions. Before unlocking the doors, opening the rear trunk, disarming sentry mode and making a call, the agent shows a "Cancel / Run" window on the screen and waits for an answer: without one the action does not run. All the rules are in [Safety: Do No Harm](#safety-do-no-harm).
 
-### Быстрые команды без агента и без интернета
+### Quick Commands Without the Agent and Without Internet
 
-Частые команды исполняются мгновенно, без языковой модели и без сети. Для этого в приложении есть закреплённые списки фраз на русском и английском: окна и люк, подогрев и вентиляция сидений, подогрев руля, зеркала, климат, вентилятор, громкость, замки, багажник, спойлер, свет и навигация.
+Frequent commands run instantly, without the language model and without the network. For this, the app has fixed phrase lists in Russian and English: windows and sunroof, seat heating and ventilation, steering wheel heating, mirrors, climate, fan, volume, locks, trunk, spoiler, lights, and navigation.
 
-Как это работает:
+How it works:
 
-- Фраза выполняется офлайн, только если сказана целиком и так, как в списке. Другая формулировка того же уходит агенту.
-- Вежливые слова не мешают: «пожалуйста», «можешь», «слушай», «спасибо» просто отбрасываются.
-- «A и B» выполняет обе команды, если каждая из них есть в списке: «открой окно водителя и закрой люк».
-- Окна и люк открываются на долю: «наполовину», «на 50 процентов», «чуть-чуть», «полностью», «на треть». Процент приводится к ближайшему поддерживаемому положению вниз, окно никогда не откроется шире названного.
-- Всё остальное уходит облачному AI-агенту, если он включён. Без агента такая фраза получает ответ «не понял», а фразы из списка продолжают работать.
+- A phrase runs offline only if said in full and exactly as in the list. A different wording of the same thing goes to the agent.
+- Polite words do not get in the way: "пожалуйста" (please), "можешь" (can you), "слушай" (listen), "спасибо" (thanks) are simply dropped.
+- "A and B" runs both commands if each one is in the list: "открой окно водителя и закрой люк" (open the driver's window and close the sunroof).
+- Windows and the sunroof open by a fraction: "наполовину" (halfway), "на 50 процентов" (at 50 percent), "чуть-чуть" (just a bit), "полностью" (all the way), "на треть" (a third). The percent is rounded down to the nearest supported position, the window never opens wider than asked.
+- Everything else goes to the cloud AI agent, if it is on. Without the agent, such a phrase gets "didn't understand" as the answer, while the phrases from the list keep working.
 
-Примеры фраз из списка. Полный список с вариантами формулировок: [docs/VOICE_COMMANDS.md](docs/VOICE_COMMANDS.md).
+Examples from the list. Full list with wording variants: [docs/VOICE_COMMANDS.md](docs/VOICE_COMMANDS.md).
 
-| Фраза | Что произойдёт |
+| Phrase | What happens |
 |-------|----------------|
-| «Открой окна» | все окна откроются полностью |
-| «Открой окно на 50 процентов» | окно водителя наполовину |
-| «Приоткрой окно водителя» | окно водителя на проветривание |
-| «Режим проветривания» | все окна на проветривание, люк приподнимется |
-| «Выключи режим проветривания» | окна и люк закроются |
-| «Открой люк наполовину» | люк откроется наполовину |
-| «Включи подогрев сиденья пассажира на второй уровень» | подогрев сиденья пассажира, уровень 2 |
-| «Включи подогрев руля» | подогрев руля |
-| «Поставь температуру 22» | климат на 22 градуса |
-| «Громкость 20» | громкость музыки 20 |
-| «Включи Яндекс Музыку», «Яндекс Музыка» | включает «Мою волну» в Яндекс Музыке |
-| «Поехали домой», «Маршрут на работу» | маршрут к Месту «Дом» или «Работа» из BYDMate, а если его нет, к дому или работе из навигатора |
-| «Открой навигатор», «Навигация» | открывает навигатор, выбранный для маршрутов |
-| «Запри машину» | двери заперты |
+| "Открой окна" (Open the windows) | all windows open all the way |
+| "Открой окно на 50 процентов" (Open the window 50 percent) | the driver's window opens halfway |
+| "Приоткрой окно водителя" (Crack the driver's window) | the driver's window opens to vent |
+| "Режим проветривания" (Airing mode) | all windows go to vent, the sunroof lifts |
+| "Выключи режим проветривания" (Turn off airing mode) | the windows and sunroof close |
+| "Открой люк наполовину" (Open the sunroof halfway) | the sunroof opens halfway |
+| "Включи подогрев сиденья пассажира на второй уровень" (Turn on the passenger seat heater, level two) | passenger seat heating, level 2 |
+| "Включи подогрев руля" (Turn on the steering wheel heater) | steering wheel heating |
+| "Поставь температуру 22" (Set the temperature to 22) | climate set to 22 degrees |
+| "Громкость 20" (Volume 20) | media volume set to 20 |
+| "Включи Яндекс Музыку", "Яндекс Музыка" (Turn on Yandex Music, Yandex Music) | starts "My Wave" in Yandex Music |
+| "Поехали домой", "Маршрут на работу" (Let's go home, Route to work) | a route to the BYDMate Place "Дом" (Home) or "Работа" (Work), or, without one, to the home or work saved in the navigator |
+| "Открой навигатор", "Навигация" (Open the navigator, Navigation) | opens the navigator chosen for routes |
+| "Запри машину" (Lock the car) | doors lock |
 
-Список выбирается по языку помощника, а не по языку интерфейса. Английский устроен так же, со своими вежливыми словами («please», «can you», «thanks») и связками «and», «and then»: «open the driver's window and close the sunroof». На остальных восьми языках списка нет, каждая фраза уходит агенту.
+The list follows the assistant's language, not the interface language. The English list works the same way, with its own polite words ("please", "can you", "thanks") and the joins "and", "and then": "open the driver's window and close the sunroof". The other eight languages have no list, every phrase goes to the agent.
 
-### Ключи: что вводить, а что не обязательно
+### Keys: What to Enter and What's Optional
 
-| Ключ | Обязателен | Зачем |
+| Key | Required | Why |
 |------|------------|-------|
-| OpenRouter | Достаточно одного любого LLM-ключа; для скорости рекомендуется OpenRouter | Мозг агента. Быстрые модели (например, Gemini Flash) отвечают почти мгновенно, цена: доли цента за запрос. Для языков, которые работают только с интернетом, обязателен: через него распознаётся речь |
-| Google | Альтернатива | Мозг агента напрямую через Google, есть бесплатный дневной лимит. Работает не во всех странах: где Google закрыл доступ, ключ не подключится |
-| Свой сервер | Альтернатива | Любой OpenAI-совместимый эндпоинт: URL, ключ, модель |
-| Exa | Нет | Улучшенный веб-поиск. Без него «поищи в интернете» работает через встроенный поиск OpenRouter; у Google напрямую и своего подключения встроенного поиска нет, им нужен Exa |
-| MiniMax | Нет | Только для онлайн-голоса MiniMax, на работу агента не влияет |
+| OpenRouter | Any one LLM key is enough; OpenRouter is recommended for speed | The agent's brain. Fast models (Gemini Flash, for example) answer almost instantly, price: fractions of a cent per request. Required for the online-only languages: speech is recognized through it |
+| Google | Alternative | The agent's brain directly through Google, with a free daily limit. Does not work in every country: where Google closed access, the key will not connect |
+| Your own server | Alternative | Any OpenAI-compatible endpoint: URL, key, model |
+| Exa | No | Better web search. Without it, "search the web" runs through OpenRouter's built-in search; Google direct and your own connection have no built-in search, they need Exa |
+| MiniMax | No | Only for the MiniMax online voice, does not affect the agent |
 
-Все ключи вводятся в приложении и хранятся локально, в коде и в репозитории секретов нет.
+All keys are entered in the app and stored locally, there are none in the code or in the secrets repository.
 
-### Голоса
+### Voices
 
-Офлайн-голоса (работают без интернета, скачиваются по одному):
+Offline voices (work without internet, downloaded one at a time):
 
-| Голос | Род | Размер | Качество | Языки |
-|-------|-----|--------|----------|-------|
-| Дмитрий (по умолчанию) | мужской | 21 МБ | обычное | русский |
-| Алёна | женский | 18 МБ | обычное | русский |
-| Руслан | мужской | 21 МБ | обычное | русский |
-| Ирина | женский | 21 МБ | обычное | русский |
-| Марк | мужской | 145 МБ | улучшенное | все, кроме казахского и узбекского |
-| Софья | женский | 145 МБ | улучшенное | все, кроме казахского и узбекского |
+| Voice | Gender | Size | Quality | Languages |
+|-------|-----|--------|----------|-----------|
+| Dmitri (default) | male | 21 MB | standard | Russian |
+| Alyona | female | 18 MB | standard | Russian |
+| Ruslan | male | 21 MB | standard | Russian |
+| Irina | female | 21 MB | standard | Russian |
+| Mark | male | 145 MB | improved | all but Kazakh and Uzbek |
+| Sofia | female | 145 MB | improved | all but Kazakh and Uzbek |
 
-Марк и Софья (движок Supertonic) звучат заметно естественнее обычных, но весят больше и делят один архив: скачав любого, второго уже не докачиваете. Скорость и живость интонации настраиваются слайдерами, рядом кнопка «Прослушать пример».
+Mark and Sofia (the Supertonic engine) sound noticeably more natural than the standard voices, but weigh more and share one download: once you get either one, the other needs no extra download. Speed and intonation liveliness are set with sliders, with a "Play a sample" button next to them.
 
-Онлайн-голоса (опционально, звучат естественнее): Gemini и Seed через ключ OpenRouter (на странице «Голос» можно выбрать конкретный голос и послушать его), MiniMax через свой ключ (три способа подключения: официальный API, fal.run, replicate). Если онлайн-голос не ответил, реплика звучит локальным голосом, а на экране появляется причина. На казахском и узбекском своих локальных голосов нет, запасной голос там звучит неразборчиво или молчит.
+Online voices (optional, sound more natural): Gemini and Seed through the OpenRouter key (on the "Voice" page you can pick a specific voice and listen to a sample), MiniMax through its own key (three connection methods: the official API, fal.run, replicate). If the online voice does not answer, the reply is spoken with the local voice, and the reason is shown on the screen. Kazakh and Uzbek have no local voice of their own, so there the fallback sounds unclear or stays silent.
 
-Голоса Gemini говорят на всех десяти языках. Из голосов Seed на других языках, кроме русского, говорят Павел и Олена (все, кроме казахского и узбекского), MiniMax только по-русски. Для казахского и узбекского остаётся Gemini. При смене языка помощник сам берёт голос, который на нём говорит, а «Прослушать» играет образец на этом языке.
+Gemini voices speak all ten languages. Of the Seed voices, Pavel and Olena speak the other languages besides Russian (all but Kazakh and Uzbek); MiniMax speaks only Russian. Kazakh and Uzbek are left with Gemini. When the language changes, the assistant picks a voice that speaks it, and "Play a sample" plays a sample in that language.
 
-Про громкость: ответы агента идут через голосовой канал BYD (тот же, что у штатных подсказок), его громкость регулируется системной настройкой голоса. Команда «сделай громче» меняет громкость музыки, а не голоса агента. Если агент кажется тихим или громким, крутите системную громкость голоса.
+About volume: agent replies go through BYD's own voice channel (the same one native prompts use), its volume is set by the car's system voice setting. The "turn it up" command changes the music volume, not the agent's voice. If the agent sounds too quiet or too loud, adjust the system voice volume.
 
-### От чего зависит скорость ответа
+### What Determines Response Speed
 
-Ответ складывается из трёх шагов, и задержка копится на каждом.
+An answer is made of three steps, and the delay adds up on each.
 
-1. **Речь в текст.** На русском и английском фраза распознаётся прямо в машине, сеть не нужна. На остальных языках фраза уходит в облако: на польском, румынском, немецком, турецком и арабском распознавание занимает около 1,5 секунды, на украинском, казахском и узбекском около 3 секунд.
-2. **Понимание фразы.** Быстрые команды на русском и английском выполняются сразу, без агента. Всё остальное решает языковая модель: Gemini 3.5 Flash Lite через OpenRouter отвечает примерно за секунду. После выполненной команды машине помощник сразу говорит «Готово», второй раз модель не спрашивает.
-3. **Озвучка ответа.** Голоса без интернета начинают говорить почти сразу. Онлайн-голоса добавляют время на связь с сервером.
+1. **Speech to text.** In Russian and English the phrase is recognized right in the car, no network needed. In the other languages the phrase goes to the cloud: in Polish, Romanian, German, Turkish and Arabic recognition takes about 1.5 seconds, in Ukrainian, Kazakh and Uzbek about 3 seconds.
+2. **Understanding the phrase.** Quick commands in Russian and English run at once, without the agent. Everything else is handled by the language model: Gemini 3.5 Flash Lite through OpenRouter answers in about a second. After a car command the assistant confirms it right away and does not ask the model a second time.
+3. **Speaking the answer.** Offline voices start speaking almost at once. Online voices add the time to reach their server.
 
-Например, «включи подогрев руля» по-немецки при хорошем интернете проходит примерно за 3 секунды до «Готово», по-украински примерно за 4 секунды. Все цифры замерены при хорошей связи, при слабом интернете ответ дольше.
+For example, "turn on the steering wheel heating" in German takes about 3 seconds until the confirmation on good internet, in Ukrainian about 4 seconds. All figures were measured on a good connection, on weak internet the answer takes longer.
 
-Нужна максимальная скорость: выключите тумблер «Озвучивать ответы агента». Озвучки не будет, реплика останется текстом на экране. Быстрые команды при этом выполняются вообще без интернета.
+For maximum speed, turn off the "Speak agent replies aloud" toggle. There is no speech then, the reply stays as text on the screen. Quick commands run with no internet at all.
 
-### Ещё настройки
+### More Settings
 
-- **«Закрывать агента после выполненной команды»** (Настройки → Помощник → Дополнительно): после выполненной команды или ответа агент закрывается сам. Если агент задал вопрос, он дождётся ответа.
+- **"Close the agent after a completed command"** (Settings → Assistant → More): after a completed command or answer the agent closes by itself. If the agent asked a question, it waits for the answer.
 
-### Характер агента
+### Agent Personality
 
-В настройках выбирается один из трёх характеров ответов (по умолчанию «Штурман») и пол агента (мужской или женский), от этого зависят формулировки и устные реплики. Там же задаётся имя агента.
+In Settings you pick one of three response personalities (Navigator by default) and the agent gender (male or female), which shapes the wording and spoken lines. The agent name is also set there.
 
-### Приватность
+### Privacy
 
-- На русском и английском звук с микрофона не покидает машину: распознавание речи офлайн. На остальных восьми языках каждая сказанная помощнику фраза уходит на распознавание в OpenRouter, пока помощник слушает.
-- В облако (к LLM-провайдеру) уходит только текст: ваша фраза и данные, которые агент достал инструментами для ответа.
-- Голосовой журнал (последние 50 распознаваний с результатами, для самодиагностики) хранится только на головном устройстве и сохраняется между перезапусками. Он попадает в файл записи логов: что услышала магнитола, какой командой это стало и почему отказано. Экран журнала: Настройки → Помощник → Дополнительно → «Журнал голоса», там видно, как фраза была распознана, куда ушла и чем закончилась.
-- Для проверки агента без микрофона есть текстовый чат (отладочный экран в настройках).
+- In Russian and English, microphone audio never leaves the car: speech recognition is offline. In the other eight languages, every phrase said to the assistant goes to OpenRouter to be recognized, while the assistant is listening.
+- Only text goes to the cloud (to the LLM provider): your phrase and the data the agent fetched with its tools to answer it.
+- The voice journal (the last 50 recognitions with their outcomes, for self-diagnosis) is stored only on the head unit and survives restarts. It ends up in the log recording file: what the head unit heard, what command it became, and why it was declined. Journal screen: Settings → Assistant → More → "Voice journal", it shows how a phrase was recognized, where it went, and how it ended.
+- To check the agent without a microphone there is a text chat (a debug screen in Settings).
 
-### Отключение штатного помощника BYD
+### Turning Off BYD's Built-In Assistant
 
-Внизу страницы Настройки → Помощник → Дополнительно есть тумблер «Отключить штатный голосовой помощник»: он отключает штатный голосовой помощник BYD, чтобы тот не просыпался параллельно с агентом. Вместе с помощником пропадает приложение Shortcuts (быстрые команды), это его часть. Полностью обратимо: выключите тумблер и перезагрузите головное устройство, оба вернутся. Применяется после перезагрузки (и включение, и выключение). По умолчанию выключено.
+At the bottom of Settings → Assistant → More there is the "Disable built-in voice assistant" toggle: it disables BYD's built-in voice assistant, so it does not wake up alongside the agent. The Shortcuts app (quick commands) disappears together with the assistant, it is part of it. Fully reversible: turn the toggle off and reboot the head unit, both come back. Applies after a reboot (both turning it on and off). Off by default.
 
-Штатный помощник отключается в системе машины, поэтому перед удалением BYDMate выключите этот тумблер, иначе штатный помощник останется отключённым. Как вернуть штатного помощника, если BYDMate уже удалён: установите BYDMate снова, выключите тумблер и перезагрузите мультимедиа.
+The stock assistant is disabled in the car's system, so turn this toggle off before uninstalling BYDMate, otherwise the stock assistant stays disabled. How to bring the stock assistant back if BYDMate is already uninstalled: install BYDMate again, turn the toggle off, and restart the head unit.
 
-### Требования
+### Requirements
 
-- Место на диске: для русского и английского модель распознавания, одна на оба языка: скачивается 153 МБ, на диске около 230 МБ. Плюс голос озвучки: по-русски обычный 18-21 МБ либо улучшенный Марк/Софья 145 МБ на двоих, по-английски Марк или Софья. Итого примерно от 250 до 380 МБ. Для остальных языков только детектор речи, 2 МБ.
-- Интернет: на русском и английском нужен только AI-агенту (языковая модель), погоде, поиску и онлайн-голосам; распознавание речи, быстрые команды и офлайн-голоса работают без сети. На остальных языках без интернета помощник не работает.
-- Разрешения: микрофон (запрашивается при включении) и служба специальных возможностей для кнопки руля (включается автоматически, когда работает ADB).
-- Проверено на Leopard 3 (DiLink 5.0). Голосовая кнопка руля из коробки настроена под Leopard 3, на других моделях обучите свою кнопку в настройках.
+- Disk space: for Russian and English, one recognition model for both languages: a 153 MB download, about 230 MB on disk. Plus a TTS voice: in Russian a regular one is 18-21 MB or the improved Mark/Sofia share a 145 MB download, in English Mark or Sofia. Roughly 250 to 380 MB in total. Other languages need only the 2 MB speech detector.
+- Internet: in Russian and English, needed only by the AI agent (language model), weather, search, and online voices; speech recognition, quick commands, and offline voices work without the network. In the other languages the assistant does not work without the internet.
+- Permissions: the microphone (requested when you turn it on) and the accessibility service for the wheel button (turns on automatically).
+- Confirmed on Leopard 3 (DiLink 5.0). The voice wheel button is set up for Leopard 3 out of the box, on other models teach your own button in Settings.
 
-### Память о водителе
+### Memory About the Driver
 
-Скажите агенту, как вас зовут или что вы обычно предпочитаете, и он будет помнить это между разговорами. «Забудь …» убирает один факт. Список фактов и кнопка «Забыть всё»: Настройки → Помощник, блок «Память о водителе». Факты хранятся только на головном устройстве и уходят лишь в запрос к выбранной вами языковой модели.
-
----
-
-## Плавающий виджет
-
-Компактный overlay 260×108 dp поверх других приложений — видно на карте, в медиа, в BYD-приложениях.
-
-<img src="docs/screenshots/widget-infographic.jpg" alt="Расшифровка виджета: что где показано" width="900">
-
-### Что показано
-
-Семь полей в 3 строки. Цвета: иконки серые, значения белые. Рамка и SOC% подсвечиваются цветом статуса (SOC или 12V — что хуже).
-
-**Верхняя строка** (мелким, 13sp):
-- ⏱ **Длительность текущей поездки** — `N мин` или `X ч Y мин` (напр. `47 мин`, `1 ч 12 мин`). Старт — момент включения зажигания, конец — выключение. Простои с включённой машиной (стоишь с кондиционером, пассажир вышел купить воды, светофор) входят в поездку — пока электрика жива, счётчик не сбрасывается
-- 🚗 **Температура в салоне** — °C
-
-**Центральная строка** (крупно, главные значения):
-- **SOC %** (18sp bold, цветной) — заряд тяговой батареи. Зелёный от 20%, жёлтый ниже 20%, красный ниже 10%
-- **~N км** (28sp белым) — расчётный запас хода: `SOC × ёмкость батареи ÷ baseline-расход × 100`. Тильда подчёркивает что это оценка, не показания БК. Подробнее про то, как считается baseline-расход, ниже в разделе «Запас хода»
-- **На гибриде**: `~N км` это запас на батарее от машины, а не наш расчёт, вместо расхода стоит запас на топливе от машины, а уровень бака показан в верхней строке.
-- **X.X ↓** (18sp, цветной по тренду) — **расход текущей поездки**, кВт·ч/100км, со стрелкой тренда (см. ниже)
-
-**Нижняя строка** (мелким, 13sp):
-- 🔋 **Температура батареи** — °C
-- ⚡ **12V** — напряжение бортовой сети, В. Ниже 12.5 В рамка виджета жёлтая, ниже 12.0 В красная, сама цифра остаётся белой
-
-### Расход и стрелка тренда (правый блок)
-
-Цифра справа — расход текущей поездки в кВт·ч/100км. Считается как энергия, потраченная с момента включения зажигания, делённая на пройденные с того же момента километры. По мере движения цифра сходится к тому значению, которое в итоге запишется в историю поездок: что видно в виджете в момент остановки, то и попадёт в карточку поездки.
-
-**Первые 2 километра** виджет плавно переходит со среднего расхода прошлой поездки на расход текущей: до 300 м показывает прошлое значение, с 300 м до 2 км линейно подмешивает текущее, после 2 км показывает только текущее. Так не пугают резкие 50–60 кВт·ч/100км из холодного старта и разгона: пока поездка короткая, за основу берётся уже устоявшийся средний расход прошлой поездки, и только когда дистанция становится представительной, цифра уходит на собственный расход.
-
-**На стоянке** (зажигание выключено) показывается средний расход прошлой завершённой поездки — то же значение, что было видно в её последний момент.
-
-**Запас хода** `~N км` считается по смеси: 50% веса берётся от последней завершённой поездки, 30% от предпоследней и 20% от той, что была до неё (короткие поездки до 3 км в расчёт не идут — это не репрезентативный пробег). Когда едешь длинную дорогу, к этой смеси добавляется ещё расход за последние 10 км текущей поездки: его доля растёт от нуля на первых трёх километрах до половины к 25 километрам. Так прогноз быстро подхватывает смену стиля (городской хвост перед трассой, обратно с трассы в город), но не дёргается на коротких заездах и стоянках с климатом.
-
-Это автоматический расчёт. Если он вам не подходит, в **Настройки → Авто и батарея → «Способ расчёта запаса хода»** есть метод «Ручной»: своя таблица из 5 точек, температура батареи от +20 до -20 °C и расход при ней, опционально с запасом хода на 100% заряда.
-
-**Стрелка тренда** появляется после 2 км пробега и сравнивает скользящее 25-километровое среднее с твоим обычным стилем (среднее по последним 10 поездкам):
-
-- **↓ зелёная** — едешь экономнее обычного
-- **→ белая** (стрелка прямая) — в пределах обычного
-- **↑ жёлтая** — расход выше обычного
-
-Стрелка не дёргается от каждой остановки на светофоре, у неё есть небольшая инерция: чтобы стрелка сменила цвет, расход должен заметно отличаться от обычного и держаться так полминуты.
-
-**Что такое «поездка»** для этой цифры. Один цикл зажигания: включил → выключил. Стоянка с включённым кондиционером внутри поездки учитывается естественно — лишние кВт·ч попадают в общий знаменатель. Короткие блипы (светофор, переподключение) не раскалывают поездку на две. Если DiLink прибьёт приложение посреди трассы — после рестарта счёт продолжается с реального момента включения зажигания, а не с нуля.
-
-### Управление
-
-- **Обычный тап** — открыть BYDMate
-- **Долгий тап (1.5 сек)** — скрыть до следующего открытия BYDMate
-- **Перетащить в корзину** — выключить совсем
-
-Всё остальное в **Настройки → Виджет**:
-
-- **«Показывать виджет SOC»**: включает и выключает виджет. Рядом «Прозрачность», «Размер» и «Сбросить позицию».
-- **«Зонирование тапов»**: тап по левой трети виджета открывает выбранное приложение или разделение экрана (пункт «Действие левого тапа»), тап по остальной части открывает BYDMate. По умолчанию выключено, а приложение слева по умолчанию Яндекс Навигатор.
-- **«Кнопки на виджете»**: по умолчанию выключено. Когда включено, один тап выдвигает панель кнопок, а BYDMate открывается двойным тапом. Кнопка запускает правило автоматизации с триггером «Нажатие кнопки»; если правила для кнопки нет, приложение так и напишет. Иконку кнопки выбираете в самом правиле.
-- **«Скрывать при YouTube»**, **«Показывать только на главном экране»**, **«Скрывать в приложениях»**: когда панель кнопок прячется сама.
+Tell the agent your name or what you usually prefer, and it remembers this between conversations. Saying "Забудь ..." ("Forget ...") removes one fact. The list of facts and the "Forget everything" button: Settings → Assistant, the "Driver memory" block. Facts are stored only on the head unit and only go out in the request to the language model you chose.
 
 ---
 
-## Разделение экрана
+## Floating Widget
 
-Два приложения на экране одновременно: одно занимает две трети, второе треть. Типичная пара - навигатор пошире, музыка или мессенджер поуже. Стороны меняются местами, приложения - на ходу, выбранная пара запоминается.
+A compact 260×108 dp overlay over other apps, visible on the map, in media, and inside BYD apps.
 
-<img src="docs/screenshots/split-screen.jpg" alt="Разделение экрана 1/3 + 2/3" width="800">
+<img src="docs/screenshots/widget-infographic.jpg" alt="Widget legend: what is shown where" width="900">
 
-### Включение
+### What Is Shown
 
-1. Откройте **Настройки → Разделение экрана** и включите тумблер «Разделение экрана 1/3 + 2/3».
-2. Если под тумблером появилась надпись про перезагрузку - один раз перезагрузите головное устройство (долгое зажатие колёсика громкости). А если у вас уже включён режим вывода на приборку «Расширенный», перезагрузка не нужна: всё необходимое уже работает.
+Seven fields across 3 rows. Colors: icons gray, values white. The frame and SOC% glow with the status color (whichever of SOC or 12V is worse).
 
-Пока функция выключена, приложение системных настроек машины не трогает. Выключение тумблера возвращает настройку к заводскому значению - если только оконный режим не нужен ещё и проекции «Расширенный»: тогда настройка вернётся к заводской, когда выключите и её.
+**Top row** (small, 13sp):
+- ⏱ **Current trip duration**: `N min` or `X h Y min` (e.g. `47 min`, `1 h 12 min`). Start is ignition on, end is ignition off. Standstills with the car running (parked with the AC on, a passenger stepping out for water, a red light) belong to the trip: as long as the electrical system is alive, the counter does not reset
+- 🚗 **Cabin temperature**: °C
 
-<img src="docs/screenshots/settings-split.jpg" alt="Настройки → Разделение экрана" width="800">
+**Center row** (large, key values):
+- **SOC %** (18sp bold, colored): traction battery charge. Green from 20%, yellow below 20%, red below 10%
+- **~N km** (28sp white): estimated range, `SOC × battery capacity ÷ baseline consumption × 100`. The tilde marks it as an estimate, not the onboard computer's reading. More on how baseline consumption is figured is below, in "Range"
+- **On a hybrid**: `~N km` is the car's own battery range, not our calculation; the fuel range from the car stands instead of consumption, and the tank level is shown in the top row.
+- **X.X ↓** (18sp, colored by trend): **current trip consumption**, kWh/100km, with a trend arrow (see below)
 
-### Механизм разделения
+**Bottom row** (small, 13sp):
+- 🔋 **Battery temperature**: °C
+- ⚡ **12V**: onboard network voltage, V. Below 12.5 V the widget frame is yellow, below 12.0 V red; the number itself stays white
 
-В настройках, под тумблером, выбирается, чем делить экран: «Окна BYDMate» (по умолчанию) или «Родное разделение».
+### Consumption and the Trend Arrow (Right Block)
 
-- **Окна BYDMate** - те самые 1/3 и 2/3 с пилюлей управления, описанные ниже.
-- **Родное разделение** - делит экран сама прошивка машины. Этот вариант работает и там, где окна BYDMate недоступны (DiLink 5.1). Вид зависит от прошивки: где поддерживаются трети, открываются панели 1/3 и 2/3, на остальных экран делится пополам, а второе приложение выбирается системным окном.
+The number on the right is the current trip's consumption in kWh/100km. It is the energy spent since ignition on, divided by the kilometers covered since the same moment. As you drive, the figure converges to what will end up recorded in the trip history: whatever the widget shows the moment you stop is what lands in the trip card.
 
-На прошивках с новым интерфейсом UI7 выбор механизма не появляется: там разделение выполняет сама машина, панели 1/3 и 2/3 родные, перезагрузка головного устройства для включения не нужна.
+**For the first 2 kilometers** the widget blends smoothly from the previous trip's average consumption to the current one: up to 300 m it shows the previous value, from 300 m to 2 km it mixes in the current value linearly, after 2 km it shows only the current value. This avoids scary 50-60 kWh/100km numbers from a cold start and acceleration: while the trip is still short, the already-settled average from the previous trip is used as the base, and only once the distance becomes representative does the figure switch to the trip's own consumption.
 
-### Запуск
+**When parked** (ignition off) the widget shows the average consumption of the last completed trip, the same value it showed at its last moment.
 
-Три способа. Значок «?» рядом с заголовком секции в настройках напоминает о них прямо в машине.
+**Range** `~N km` is figured from a blend: 50% weight from the last completed trip, 30% from the one before it, and 20% from the one before that (trips under 3 km do not count, they are not representative mileage). On a long drive, consumption over the last 10 km of the current trip is added to this blend: its share grows from zero in the first three kilometers to half by 25 kilometers. This way the forecast quickly picks up a change in driving style (a city tail before the highway, or back from the highway into the city), but does not jump around on short trips or on standstills with the climate running.
 
-- **С виджета** (самый удобный). В настройках, в разделе «Тап по виджету», включите «Зонирование тапов», а в пункте «Действие левого тапа» выберите «Запускать разделение экрана». Теперь тап по левой трети виджета открывает разделение, повторный тап закрывает.
-- **Из автоматизаций.** В правилах есть три действия: «Разделение экрана», «Закрыть разделение экрана» и «Переключить разделение экрана». Можно, например, включать разделение при старте навигации.
-- **Голосом.** Скажите агенту «включи разделение экрана».
+This is the automatic calculation. If it does not suit you, **Settings → Car and Battery → "Range calculation method"** has a "Manual" method: your own table of 5 points, battery temperature from +20 to -20 °C and the consumption at each, optionally with the range at 100% charge.
 
-### Первый запуск и выбор приложений
+**The trend arrow** appears after 2 km of driving and compares a rolling 25-kilometer average against your usual style (the average of your last 10 trips):
 
-При первом запуске приложение спросит, что показывать: сначала выбирается приложение для широкой части (2/3), затем для узкой (1/3). Пара запоминается, следующий запуск открывает её сразу. Сменить приложения можно через пилюлю или в настройках; там же есть «Сбросить последнюю пару».
+- **↓ green**: driving more efficiently than usual
+- **→ white** (straight): within your usual range
+- **↑ yellow**: consumption higher than usual
 
-### Пилюля управления
+The arrow does not jump around at every red light, there is some inertia built in: for the arrow to change color, consumption has to clearly differ from your usual and hold that way for half a minute.
 
-Пока разделение активно, внизу экрана висит маленькая пилюля. Тап по ней открывает меню: поменять стороны, поменять приложения, выбрать другое приложение для левой или правой панели, выход в обычный полный экран. Когда разделение закрывается, пилюля исчезает сама.
+**What counts as a "trip"** for this number: one ignition cycle, from on to off. A standstill with the AC running inside the trip is accounted for naturally, the extra kWh land in the shared denominator. Short blips (a red light, a reconnect) do not split a trip into two. If DiLink kills the app in the middle of a highway drive, after a restart the count continues from the real ignition-on moment, not from zero.
 
-### Как это уживается с остальным
+### Controls
 
-- Если поверх разворачивается что-то полноэкранное (задний ход, камеры, видео), разделение закрывается само. Вернуть его можно любым обычным способом - тапом по виджету или голосом.
-- Кнопка «Назад» из BYDMate возвращает к разделению.
-- Если запустить штатное разделение экрана DiLink, наше корректно завершится - два разделения одновременно не работают.
+- **Regular tap**: open BYDMate
+- **Long tap (1.5 sec)**: hide until BYDMate opens next
+- **Drag to the trash**: turn off completely
 
----
+Everything else is in **Settings → Widget**:
 
-## Зарядки
-
-Вкладка **Зарядки** автоматически ведёт журнал реальных пополнений заряда: список зарядок по месяцам, статистика за период и за всё время, фильтры AC и DC. Не каждое подключение пистолета становится записью: запись создаётся только если SoC реально вырос. Если кто-то ткнул пистолет и вынул через минуту, в журнал ничего не попадёт.
-
-### Что засчитывается как зарядка
-
-Запись пишется, если за время сессии у машины выросла либо ёмкость батареи, либо SoC. BYDMate пробует три источника данных по очереди и берёт первое пригодное значение:
-
-1. **Прирост ёмкости** в кВт·ч, если бортовая система сообщила обновлённое значение.
-2. **Прирост SoC** за активную сессию, переведённый в кВт·ч по текущей ёмкости батареи.
-3. **Грубая оценка** по дельте SoC от полной номинальной ёмкости, если первые два варианта пустые.
-
-Если BYDMate работает в момент зарядки, запись появляется сразу. Если подключение случилось до запуска приложения или машина уехала в глубокий сон, BYDMate догоняет запись на следующем старте, как только увидит, что SoC прыгнул вверх по сравнению с тем, что было до зарядки. Поэтому даже offline-зарядки в гараже попадают в журнал.
-
-### Как определяется AC или DC
-
-Тип зарядки определяется по двум сигналам, по приоритету:
-
-1. **Тип разъёма** от бортовой системы: gun-state 2 = AC, 3 или 4 = DC. На некоторых моделях BYD значение приходит не всегда, тогда работает следующий пункт.
-2. **Средняя мощность сессии**: больше 15 кВт = DC, иначе AC. AC-зарядка физически не выдаёт больше 11 кВт, DC-станции стартуют от 22 кВт (CCS slow), поэтому порог 15 кВт уверенно разделяет два режима.
-
-На вкладке Зарядки три фильтра: «Все», «AC», «DC».
-
-### Ручное добавление и редактирование
-
-Если запись не появилась автоматически или цифры выглядят странно:
-
-- **Кнопка `+ зарядка`** в шапке вкладки: добавить сессию вручную с указанием даты, длительности, кВт·ч, тарифа.
-- **Долгое нажатие на запись**: открывается меню «Изменить» / «Удалить». В режиме редактирования можно поправить любое поле уже сохранённой зарядки.
-
-> Функция в активном тестировании. На Leopard 3 пишется стабильно. На других моделях BYD автоматика может сработать неточно: например, бортовая система не сообщит мощность или тип разъёма, тогда AC и DC может определиться неправильно. В таких случаях правьте записи вручную и при возможности присылайте логи в [Issues](https://github.com/AndyShaman/BYDMate/issues).
+- **"Show SOC widget"**: turns the widget on and off. Next to it are "Opacity", "Size" and "Reset position".
+- **"Tap zoning"**: a tap on the left third of the widget opens the chosen app or split screen (the "Left tap action" item), a tap on the rest opens BYDMate. Off by default; the default app on the left is Yandex Navigator.
+- **"Widget buttons"**: off by default. When on, a single tap slides out a button panel, and BYDMate opens with a double tap. A button runs an automation rule with the "Button press" trigger; if there is no rule for the button, the app says so. You pick the button icon in the rule itself.
+- **"Hide over YouTube"**, **"Show only on the home screen"**, **"Hide in apps"**: when the button panel hides by itself.
 
 ---
 
-## Тарифы и стоимость
+## Split Screen
 
-Стоимость каждой зарядки и каждой поездки BYDMate считает сам. Чтобы цифры были честными, ему нужны две вещи: ваша цена киловатт-часа и дата, с которой эта цена действует. На гибриде ещё цена литра.
+Two apps on screen at once: one takes two thirds, the other takes a third. A typical pair is a wider navigator and narrower music or a messenger. The sides can be swapped, the apps changed on the fly, and the chosen pair is remembered.
 
-### Где задать тариф
+<img src="docs/screenshots/split-screen.jpg" alt="Split screen 1/3 + 2/3" width="800">
 
-**Настройки → Авто и батарея → «Тарифы и периоды» → «Открыть»**. Откроется отдельное окно со списком периодов, настройки им не забиваются.
+### Enabling
 
-Период — это «с какой даты действует цена». У периода есть дата начала, цена дома (AC), цена на быстрых зарядках (DC), на гибриде цена литра, потери и правило расчёта поездок. Конца у периода нет: он действует до следующего периода или до сегодня, если следующего нет. Самый первый период покрывает всю историю до себя, поэтому старые поездки не остаются без цены.
+1. Open **Settings → Split screen** and turn on the "Split screen 1/3 + 2/3" toggle.
+2. If a note about rebooting shows up under the toggle, reboot the head unit once (long-press the volume wheel). If you already use "Extended" output mode, no reboot is needed: everything required is already running.
 
-Когда вы ставите тариф в первый раз (или обновляетесь со старой версии), BYDMate заводит один период «с начала истории» с вашими текущими цифрами. Пока вы не добавите второй период, всё работает как раньше.
+While the feature is off, the app does not touch the car's system settings. Turning the toggle off restores the setting to its factory value, unless the window mode is also needed by "Extended" projection: then it returns to factory once you turn that off too.
 
-### Как поменять тариф задним числом
+<img src="docs/screenshots/settings-split-en.jpg" alt="Settings → Split screen" width="800">
 
-Цена выросла с 1 сентября, а вспомнили вы об этом 16-го? Ничего страшного.
+### Split Mechanism
 
-1. Откройте «Тарифы и периоды» и нажмите **«Добавить период»**.
-2. В поле **«Действует с»** выберите 1 сентября.
-3. Впишите новые цены и сохраните.
+Under the toggle you choose what splits the screen: "BYDMate windows" (default) or "Native split".
 
-Всё, что произошло 1 сентября и позже, пересчитается автоматически: и зарядки, и поездки. Август останется по старой цене. Отдельной кнопки «пересчитать» нет и не нужно, пересчёт запускается сам при сохранении периода.
+- **BYDMate windows**: the same 1/3 and 2/3 layout with the control pill described below.
+- **Native split**: the car's own firmware splits the screen. This works even where BYDMate windows are not available (DiLink 5.1). The look depends on the firmware: where thirds are supported it opens 1/3 and 2/3 panes, on the rest the screen splits in half and the second app is picked in a system window.
 
-С бензином так же. Заправились по новой цене: добавьте период с даты заправки и впишите цену литра. Поездки до этой даты останутся по прежней цене, поездки с неё посчитаются по новой. История не переписывается.
+On firmware with the new UI7 interface the mechanism choice does not appear: the car does the split itself there, the 1/3 and 2/3 panes are native, and no head-unit reboot is needed to turn it on.
 
-Так же работает и правка: если поменять цену в уже существующем периоде, пересчитается всё от его даты и до конца истории.
+### Launching
 
-### Потери на зарядке
+Three ways. The "?" badge next to the section header in Settings reminds you of them right in the car.
 
-В машину влилось 50 кВт·ч, а счётчик дома намотал 55. Разница уходит в зарядное устройство и нагрев: часть энергии до батареи просто не доезжает. Платите вы за 55, а BYDMate видит только 50, поэтому без поправки стоимость получается заниженной.
+- **From the widget** (the most convenient). In Settings, "Widget tap" section, turn on "Tap zoning", and set "Left tap action" to "Launch split screen". A tap on the left third of the widget now opens the split, tapping again closes it.
+- **From automations.** Rules have three actions: "Split Screen", "Close Split Screen", and "Toggle Split Screen". You can, for example, turn on the split whenever navigation starts.
+- **By voice.** Tell the agent "включи разделение экрана" (turn on split screen).
 
-В каждом периоде есть два поля: **потери AC** и **потери DC**. По умолчанию 10% для домашней (AC) и 5% для быстрой (DC) зарядки — это типичные значения из замеров ADAC и исследований DLR: на медленной зарядке через бортовое зарядное устройство теряется порядка 10%, на быстрой постоянным током меньше, порядка 5%. Ток в машину идёт напрямую, поэтому и потерь меньше.
+### First Launch and Choosing Apps
 
-Стоимость считается так: сколько влилось в батарею, делим на (1 − потери) и умножаем на цену киловатт-часа. 50 кВт·ч при потерях 10% — это 55,6 кВт·ч оплаченных.
+On the first launch the app asks what to show: first you pick the app for the wide part (2/3), then for the narrow one (1/3). The pair is remembered, and the next launch opens it right away. You can change the apps through the pill or in Settings; "Reset last pair" is there too.
 
-**Как уточнить под себя.** Запишите показания домашнего счётчика до и после зарядки, откройте карточку этой зарядки (долгое нажатие на запись → «Изменить») и впишите разницу в поле **«Счётчик»**. Для этой зарядки BYDMate возьмёт вашу цифру вместо оценки. Когда таких зарядок наберётся несколько, в окне тарифов появится строка «Ваши потери по счётчику: AC …% , DC …%» — это средний процент по вашим замерам. Впишите его в поля потерь, и дальше все зарядки будут считаться по вашей реальной цифре.
+### The Control Pill
 
-### Как считается стоимость поездки
+While the split is active, a small pill sits at the bottom of the screen. Tapping it opens a menu: the first item "Switch window" (raises the other window and gives it focus), then swap sides, swap apps, pick a different app for the left or right pane, or exit to a normal full screen. When the split closes, the pill disappears by itself.
 
-В поездке нет чека, поэтому цену её киловатт-часов надо откуда-то взять. В периоде есть четыре правила на выбор:
+### Window Switching and Narrow Pane Width
 
-| Правило | Как считает | Кому подходит |
+BYDMate windows only. The native split and UI7 have neither setting, and their behavior is unchanged.
+
+- **Window switching** — how the two windows share focus: "Auto" (default, behavior as before: on tested firmware both windows are independent, elsewhere the top window is active), "Tap to focus" (both windows receive touches, focus follows the tap), "Button switch" (only the top window is active; the other is raised with the "Switch window" menu item).
+- **Narrow pane width** — 1/4, 1/3 (default), 2/5, or 1/2. Applies the next time the split starts; a running session keeps its current bounds.
+
+Why only one pane is active at a time: on API 31+ both panes share one root task, so touches reach only the top window. "Auto" + 1/3 is the same geometry and pane policy as before. The app does not change the firmware, and there is no simultaneous interaction with both windows.
+
+### How It Fits With the Rest
+
+- If something fullscreen opens on top (reverse gear, cameras, video), the split closes by itself. Bring it back the usual way: a widget tap or by voice.
+- The Back button from BYDMate returns you to the split.
+- If you start DiLink's own split screen, ours closes cleanly: two splits do not run at once.
+
+---
+
+## Charges
+
+The **Charges** tab automatically logs every real charge: a list of charges by month, stats for a period and for all time, AC and DC filters. Not every plug-in becomes a record: a record is created only if SoC actually went up. If someone just touches the plug and pulls it out a minute later, nothing gets logged.
+
+### What Counts as a Charge
+
+A record is written if either the battery capacity or the SoC rose during the session. BYDMate tries three data sources in order and takes the first usable one:
+
+1. **Capacity gain** in kWh, if the onboard system reports an updated value.
+2. **SoC gain** over the active session, converted to kWh using the current battery capacity.
+3. **A rough estimate** from the SoC delta against the full rated capacity, if the first two are empty.
+
+If BYDMate is running during the charge, the record shows up right away. If the plug-in happened before the app started, or the car went into deep sleep, BYDMate catches up on the record at the next start, as soon as it sees the SoC jumped up compared to before the charge. That is why even offline garage charges make it into the log.
+
+### How AC or DC Is Determined
+
+The charge type is determined from two signals, in priority order:
+
+1. **Connector type** from the onboard system: gun-state 2 is AC, 3 or 4 is DC. On some BYD models this value does not always arrive, in which case the next point applies.
+2. **Average session power**: above 15 kW is DC, otherwise AC. AC charging physically cannot exceed 11 kW, DC stations start at 22 kW (CCS slow), so the 15 kW threshold reliably splits the two modes.
+
+The Charges tab has three filters: "All", "AC", "DC".
+
+### Manual Add and Edit
+
+If a record did not appear automatically, or the numbers look off:
+
+- **The `+ charge` button** in the tab header: add a session manually with the date, duration, kWh, and tariff.
+- **Long-press a record**: an "Edit" / "Delete" menu opens. In edit mode you can fix any field of an already saved charge.
+
+> The feature is under active testing. It logs reliably on Leopard 3. On other BYD models the automation may be off: for example, the onboard system may not report power or connector type, and AC/DC may then be detected wrong. In such cases edit records manually and, if you can, send logs to [Issues](https://github.com/AndyShaman/BYDMate/issues).
+
+---
+
+## Tariffs and Cost
+
+BYDMate figures the cost of every charge and every trip itself. For the numbers to be honest, it needs two things: your price per kilowatt-hour, and the date that price started applying. On a hybrid, also the litre price.
+
+### Where to Set the Tariff
+
+**Settings → Car and Battery → "Tariffs and periods" → "Open"**. A separate window opens with the list of periods, it does not clutter Settings.
+
+A period is "the date a price starts applying". A period has a start date, a home (AC) price, a fast-charging (DC) price, on a hybrid the litre price, losses, and a trip cost rule. A period has no end: it applies until the next period, or until today if there is no next one. The very first period covers all the history before it, so old trips never end up without a price.
+
+When you set a tariff for the first time (or update from an older version), BYDMate creates one period "from the start of history" with your current numbers. Until you add a second period, everything works as before.
+
+### How to Change a Tariff Retroactively
+
+The price went up on September 1, but you only remembered on the 16th? No problem.
+
+1. Open "Tariffs and periods" and tap **"Add period"**.
+2. In the **"Applies from"** field pick September 1.
+3. Enter the new prices and save.
+
+Everything that happened on September 1 and later recalculates automatically: both charges and trips. August stays at the old price. There is no separate "recalculate" button, and none is needed, the recalculation runs by itself when you save the period.
+
+It works the same with petrol. You refuelled at a new price: add a period from the refuelling date and enter the litre price. Trips before that date stay at the old price, trips from it on are counted at the new one. History is not rewritten.
+
+Editing works the same way: changing the price in an existing period recalculates everything from its date to the end of history.
+
+### Charging Losses
+
+50 kWh went into the car, but the meter at home counted 55. The difference goes into the charger and heat: some of the energy simply never reaches the battery. You pay for 55, but BYDMate only sees 50, so without a correction the cost comes out too low.
+
+Every period has two fields: **AC losses** and **DC losses**. The defaults are 10% for home (AC) and 5% for fast (DC) charging, typical figures from ADAC measurements and DLR research: slow charging through the onboard charger loses around 10%, fast DC charging loses less, around 5%. The current goes into the car directly, so the losses are smaller.
+
+The cost is figured like this: how much went into the battery, divided by (1 minus the losses), times the price per kilowatt-hour. 50 kWh at 10% losses is 55.6 kWh paid for.
+
+**How to fine-tune it for your car.** Note your home meter's reading before and after charging, open that charge's card (long-press the record, then "Edit"), and enter the difference in the **"Meter"** field. For that charge, BYDMate uses your figure instead of an estimate. Once you have a few such charges, the tariffs window shows a line, "Your losses by meter: AC ...%, DC ...%", the average percent from your own measurements. Enter it into the loss fields, and from then on every charge is figured using your real number.
+
+### How Trip Cost Is Calculated
+
+A trip has no receipt, so its kilowatt-hour price has to come from somewhere. A period offers four rules to choose from:
+
+| Rule | How it's figured | Who it fits |
 |---------|-------------|---------------|
-| **Дом** | По домашней цене периода | Заряжаетесь в основном дома. Это значение по умолчанию |
-| **DC** | По цене быстрой зарядки периода | Дома не заряжаетесь вообще |
-| **Свой** | По числу, которое вы вписали | Знаете свою среднюю цену и хотите зафиксировать её |
-| **По зарядкам** | По фактической цене того, что залито в батарею | Заряжаетесь и дома, и на трассе, и хотите точности |
+| **Home** | By the period's home price | You mostly charge at home. This is the default |
+| **DC** | By the period's fast-charging price | You never charge at home at all |
+| **Custom** | By the number you enter | You know your own average price and want to fix it |
+| **By charges** | By the actual price of what went into the battery | You charge both at home and on the road and want accuracy |
 
-Правило «По зарядкам» ведёт цену энергии в батарее: после каждой зарядки новая энергия смешивается с остатком, и цена становится средневзвешенной. Дешёвая ночная зарядка удешевляет киловатт-час, дорогая быстрая делает его дороже. Если перед поездкой зарядок ещё не было или последняя была больше 60 дней назад, BYDMate берёт домашнюю цену периода, чтобы поездка не осталась без стоимости.
+The "By charges" rule tracks the price of the energy in the battery: after every charge the new energy mixes with what is left, and the price becomes a weighted average. A cheap night charge makes the kilowatt-hour cheaper, an expensive fast charge makes it more expensive. If there were no charges before a trip, or the last one was more than 60 days ago, BYDMate uses the period's home price so the trip is never left without a cost.
 
-На гибриде к электричеству прибавляется топливо: литры поездки умножаются на цену литра того периода, в который попала поездка. Если в периоде цены литра нет, топливная часть не считается и стоимость поездки только за электричество; если у поездки нет литров, она считается как на электромобиле.
+On a hybrid, fuel is added to electricity: the trip's litres are multiplied by the litre price of the period the trip falls into. If the period has no litre price, the fuel part is not counted and the trip cost is for electricity only; if the trip has no litres, it is counted as on an EV.
 
-### Что не пересчитывается
+### What Never Gets Recalculated
 
-Пересчёт никогда не трогает зарядки, где цену вы задали руками:
+A recalculation never touches charges where you set the price by hand:
 
-- зарядка, добавленная кнопкой **«+ зарядка»** с указанием тарифа;
-- зарядка, у которой вы в карточке поправили тариф вручную;
-- зарядка, где вы вписали показание счётчика.
+- a charge added with the **"+ charge"** button with a tariff entered;
+- a charge where you edited the tariff by hand in its card;
+- a charge where you entered a meter reading.
 
-Это сделано специально: вы видели чек и счётчик, приложение нет. Такие записи остаются как есть при любой смене тарифов.
+This is deliberate: you saw the receipt and the meter, the app did not. Such records stay as they are through any tariff change.
 
-**Как вернуть запись в общий расчёт.** Откройте её карточку и нажмите **«Считать по периоду»**. Показание счётчика и ручная пометка снимутся, стоимость пересчитается по тарифу и потерям периода, и дальше запись будет меняться вместе с остальными.
-
-## Сохранение конфигурации и Telegram-бот
-
-Всё, что вы настроили и накопили, сохраняется одним архивом. Им можно вернуть данные после переустановки, перенести BYDMate на другую магнитолу или просто держать копию в Telegram.
-
-Всё находится в **Настройки → Сервис и данные → Данные → «Конфигурация»**.
-
-### Сохранить конфигурацию
-
-1. В строке «Сохранить конфигурацию» нажмите **«Сохранить»**.
-2. В окне «Что сохранить» отметьте части:
-   - **Таблицы**: поездки, зарядки, статистика.
-   - **Настройки машины и приложения**: настройки, тарифы, автоматизации, места, виджет, голос.
-   - **Ключи и токены**: OpenRouter, ABRP, Telegram-бот и другие. По умолчанию не отмечены. Не отмечайте их, если отдаёте файл другому человеку.
-3. Нажмите **«Сохранить»**. Архив `bydmate_backup_<дата>.zip` появится в папке Download. Если подключён Telegram-бот, копия уйдёт и туда.
-4. В окне «Сохранено» можно сразу нажать **«Поделиться»**. В архиве история поездок, поэтому делитесь только с тем, кому доверяете.
-
-### Восстановить конфигурацию
-
-1. В строке «Восстановить конфигурацию» нажмите **«Выбрать файл»**. Откроется список архивов `bydmate_backup_*.zip` из папки Download, автоматические копии тоже там. Это свой список приложения, а не системный выбор файла, поэтому он работает и на прошивках, где системный выбор не даёт доступа к файлу.
-2. Выберите архив.
-3. В окне «Что восстановить» отметьте нужные части. Части, которых в архиве нет, выбрать нельзя. Неотмеченные части останутся как есть.
-4. Нажмите **«Восстановить»**. Выбранные данные заменятся содержимым архива, приложение перезапустится.
-
-**На чистой установке** всё так же: поставьте BYDMate, положите архив в Download и восстановите его. Право показывать виджет поверх других приложений приложение вернёт само, если работает ADB. Что осталось сделать вручную, оно покажет в одном окне «После восстановления»: микрофон, модель распознавания речи, голос озвучки, перезагрузка магнитолы. Рядом с пунктами есть кнопки «Разрешить» и «Скачать».
-
-### Автосохранение
-
-1. В строке **«Автосохранение»** выберите частоту: «Ежедневно», «Еженедельно» или «Ежемесячно». «Выкл» отключает автосохранение.
-2. Чипами «Таблицы», «Настройки» и «Ключи» выберите, что попадёт в копию. По умолчанию таблицы и настройки, без ключей.
-
-Копия делается при запуске машины, если с прошлой прошло больше выбранного срока. «Ежедневно» значит: при первом запуске машины, когда с прошлой копии прошли сутки. В Download хранятся 5 последних автоматических копий, более старые удаляются. Архивы, сохранённые кнопкой вручную, не трогаются.
-
-Если подключён Telegram-бот, каждая копия приходит в ваш чат с ботом. Не получилось отправить из-за сети, приложение повторит отправку позже. Под строкой видно время последней копии и результат: отправлено в Telegram, сохранено локально или ошибка.
-
-### Как подключить Telegram-бот
-
-Бот нужен свой: копии приходят только в ваш чат с ботом или в вашу группу, куда вы его добавили.
-
-1. В Telegram откройте **@BotFather**, отправьте ему `/newbot`, придумайте имя и адрес бота. BotFather пришлёт токен: длинную строку вида `123456789:AA…`.
-2. В BYDMate откройте **Настройки → Сервис и данные → Данные**, блок **«Telegram-бот»**. Вставьте токен в поле «Токен бота» и нажмите **«Проверить»**.
-3. Приложение покажет короткий код из цифр. Откройте в Telegram чат со своим ботом и отправьте ему этот код. Код можно скопировать кнопкой «Скопировать код». Чтобы отчёты и копии приходили в общий чат, например всем, кто ездит на машине, добавьте бота в свою закрытую группу и отправьте там `/start@имя_бота КОД`.
-4. Вернитесь в BYDMate и снова нажмите **«Проверить»**. Бот пришлёт в чат сообщение «BYDMate подключён. Сюда будут приходить бэкапы.», а в блоке появится отметка «Подключён» с именем бота и чата.
-
-Ошибки видны сразу под кнопкой: неверный токен, нет сети, код ещё не пришёл, файл больше 50 МБ и другие. Кнопка «Назад» на шаге с кодом возвращает к токену, «Отключить» забывает бота, и копии остаются только в Download.
-
-Архив не зашифрован. Бот и чат должны быть только вашими. Если бот уже подключён к вебхуку или другой программе, Telegram не отдаст приложению сообщения с кодом: отключите вебхук.
-
-### Отчёт в Telegram при выключении машины
-
-Тот же бот может присылать короткий отчёт каждый раз, когда вы выключаете машину. Удобно, чтобы видеть, где она стоит, сколько заряда осталось и всё ли закрыто.
-
-Включается там же, в блоке **«Telegram-бот»**: переключатель **«Отчёт при выключении машины»**. Ниже галочками выбираете, что попадёт в отчёт:
-
-- **Место на карте**: ссылка «Открыть на карте» в конце сообщения;
-- **Заряд** и **Запас хода**, как на Главной;
-- **Пробег**: общий пробег машины;
-- **Поездка**: километры, расход и время в пути последней поездки. Отдельными галочками идут **Время поездки** (во сколько началась и закончилась), **Энергия поездки** (сколько кВт·ч потрачено) и **Стоимость поездки** (по вашему тарифу);
-- **TRIP 1** и **TRIP 2**: счётчики с Главной, каждый отдельной галочкой. Счётчик, который ни разу не сбрасывали, идёт с пометкой «за всё время»;
-- **Температура**: снаружи и в салоне;
-- **Температура батареи**: средняя температура батареи отдельной строкой, а если машина отдаёт самую низкую и самую высокую, то и они;
-- **Что открыто**: двери, окна, люк, багажник, капот. Если всё закрыто, так и написано;
-- **Давление в шинах**: все четыре колеса.
-
-Отчёт уходит в первые секунды после выключения через мобильный интернет машины. Если связи нет, он придёт при следующем включении, с пометкой, когда данные записаны. Отчёты, которые ждали сети, приходят по порядку: сначала отчёты о выключении машины.
-
-Тот же отчёт можно отправлять из автоматизации: действие **«Отправить отчёт в Telegram»**. В нём свой набор пунктов и, по желанию, свой текст под заголовком. Например, правило «въезд в зону Дом» может присылать заряд и что открыто.
+**How to put a record back into the shared calculation.** Open its card and tap **"Use period rate"**. The meter reading and the manual mark are cleared, the cost is recalculated using the period's tariff and losses, and from then on the record changes along with the rest.
 
 ---
 
-## Здоровье батареи (SoH)
+## Configuration Backup and Telegram Bot
 
-SoH (State of Health) — это процент «здоровья» тяговой батареи, который рассчитывает сама бортовая система автомобиля по своим внутренним алгоритмам.
+Everything you set up and collected is saved as one archive. It can bring your data back after a reinstall, move BYDMate to another head unit, or just keep a copy in Telegram.
 
-На **BYD Leopard 3 (Fangchengbao Bao 3)** BYDMate берёт это значение напрямую из бортовой системы и показывает в карточке батареи на Главной. Это **реальный SoH от машины**, а не оценка по разнице SoC: BYDMate просто читает то, что пишет себе сама машина.
+Everything is in **Settings → Service & Data → Data → "Configuration"**.
 
-SoH подтверждён на Leopard 3 и на DiLink 3.0 (Yuan UP). На остальных моделях BYD доступ к этому значению пока не подтверждён, и поля SoH в карточке нет. Остальные ячейки карточки (температура батареи, 12V, разброс ячеек, сопротивление изоляции) работают на всех поддерживаемых моделях.
+### Save Configuration
 
-Тап по карточке открывает вкладку **«Машина»** с подробными данными батареи, моторов, климата, шин и диагностикой, подробно в разделе [«Экран «Машина»»](#экран-машина).
+1. In the "Save configuration" line, tap **"Save"**.
+2. In the "What to save" window, check the parts you want:
+   - **Tables**: trips, charges, statistics.
+   - **Car and app settings**: settings, tariffs, automations, places, widget, voice.
+   - **Keys and tokens**: OpenRouter, ABRP, Telegram bot, and others. Unchecked by default. Leave them unchecked if you are giving the file to someone else.
+3. Tap **"Save"**. The archive `bydmate_backup_<date>.zip` appears in the Download folder. If a Telegram bot is connected, a copy goes there too.
+4. In the "Saved" window you can tap **"Share"** right away. The archive holds your trip history, so only share it with someone you trust.
 
-Если в вашей машине SoH доступен и вы хотите помочь добавить поддержку, заведите [Issue](https://github.com/AndyShaman/BYDMate/issues) с указанием модели и года выпуска.
+### Restore Configuration
 
----
+1. In the "Restore config" line, tap **"Choose file"**. A list of `bydmate_backup_*.zip` archives from the Download folder opens, automatic copies are there too. This is the app's own list, not the system file picker, so it works even on firmware where the system picker cannot reach the file.
+2. Pick an archive.
+3. In the "What to restore" window, check the parts you need. Parts that are not in the archive cannot be picked. Unchecked parts stay as they are.
+4. Tap **"Restore"**. The chosen data is replaced with the archive's contents, and the app restarts.
 
-## SoH и автоматическая запись зарядок (Leopard 3)
+**On a clean install** it works the same way: install BYDMate, put the archive in Download, and restore it. The app restores the permission to draw over other apps by itself, if ADB works. What is left to do by hand is shown in one "After restore" window: microphone, the speech recognition model, the TTS voice, a head-unit reboot. There are "Allow" and "Download" buttons next to the items.
 
-SoH и автоматическая запись зарядок на Leopard 3 работают автоматически, отдельно ничего включать не нужно. BYDMate читает значения напрямую от бортовой системы автомобиля, как только активна беспроводная ADB-отладка.
+### Auto-Save
 
-1. Убедитесь, что ADB-отладка активна (см. раздел «Установка»).
-2. SoH появится в карточке батареи на Главной, а зарядки начнут записываться автоматически с реальными значениями кВт·ч.
+1. In the **"Auto-save"** line, pick a frequency: "Daily", "Weekly", or "Monthly". "Off" turns auto-save off.
+2. Use the "Tables", "Settings", and "Keys" chips to choose what goes into the copy. Tables and settings by default, without keys.
 
-> На Leopard 3 эти функции протестированы, SoH подтверждён ещё и на DiLink 3.0 (Yuan UP). На остальных моделях BYD доступ к этим данным не подтверждён: SoH и точная мощность зарядок могут не появиться, остальные функции BYDMate работают как обычно.
+A copy is made when the car starts, if more than the chosen interval has passed since the last one. "Daily" means: at the first start of the day, once 24 hours have passed since the last copy. Download keeps the 5 most recent automatic copies, older ones are deleted. Archives saved with the manual button are left alone.
 
----
+If a Telegram bot is connected, every copy is sent to your chat with the bot. If sending fails because of the network, the app retries later. Under the line you can see the time of the last copy and the outcome: sent to Telegram, saved locally, or an error.
 
-## Экран «Машина»
+### How to Connect a Telegram Bot
 
-«Машина» - экран с подробными данными машины: батарея, моторы, лимиты батареи, климат, шины и диагностика. Значения приходят от самой машины и всё время обновляются.
+You need your own bot: copies arrive only in your chat with the bot or in your group where you added it.
 
-### Как открыть
+1. In Telegram, open **@BotFather**, send it `/newbot`, and pick a name and address for the bot. BotFather sends back a token, a long string like `123456789:AA...`.
+2. In BYDMate open **Settings → Service & Data → Data**, the **"Telegram bot"** block. Paste the token into the "Bot token" field and tap **"Check"**.
+3. The app shows a short code made of digits. Open the chat with your bot in Telegram and send it this code. You can copy the code with the "Copy code" button. To get reports and copies in a shared chat, for example for everyone who drives the car, add the bot to your private group and send `/start@your_bot CODE` there.
+4. Go back to BYDMate and tap **"Check"** again. The bot sends a message to the chat, "BYDMate connected. Backups will arrive here.", and the block shows a "Connected" mark with the bot's and chat's name.
 
-Есть два пути:
+Errors show up right under the button: a wrong token, no network, the code has not arrived yet, a file over 50 MB, and others. The "Back" button on the code step returns you to the token, "Disconnect" forgets the bot, and copies stay in Download only.
 
-- вкладка **«Машина»** в нижней панели, вторая после «Главной»;
-- на вкладке **«Главная»** нажмите на карточку батареи: строку с SoH, температурой батареи, бортовой сетью, разницей ячеек и изоляцией. На картинке она обведена жёлтым. Откроется та же вкладка «Машина».
+The archive is not encrypted. The bot and the chat should be yours alone. If the bot is already connected to a webhook or another program, Telegram will not deliver the code message to the app: turn off the webhook.
 
-<img src="docs/screenshots/tech-entry.jpg" alt="Главная: карточка батареи, по которой открывается «Машина»" width="400">
+### Telegram Report When the Car Is Turned Off
 
-### Что на экране
+The same bot can send a short report every time you turn off the car. Handy for seeing where it is parked, how much charge is left, and whether everything is closed.
 
-<img src="docs/screenshots/tech-screen.jpg" alt="Экран «Машина» целиком" width="900">
+It is turned on in the same **"Telegram bot"** block: the **"Report when the car is turned off"** switch. Below it, checkboxes pick what goes into the report:
 
-Шесть карточек, по три в ряд. Порядок можно поменять: удерживайте карточку и перетащите её.
+- **Location on the map**: an "Open on the map" link at the end of the message;
+- **Charge** and **Range**, as on the Dashboard;
+- **Odometer**: the car's total distance;
+- **Trip**: kilometers, consumption and driving time of the last trip. Separate checkboxes are **Trip time** (when it started and ended), **Trip energy** (how many kWh were used) and **Trip cost** (at your tariff);
+- **TRIP 1** and **TRIP 2**: the Dashboard counters, each with its own checkbox. A counter that was never reset is marked "all time";
+- **Temperature**: outside and in the cabin;
+- **Battery temperature**: the average battery temperature on its own line, plus the lowest and highest if the car reports them;
+- **What is open**: doors, windows, sunroof, trunk, hood. If everything is closed, the report says so;
+- **Tire pressure**: all four wheels.
 
-- **Батарея · сейчас**: заряд (SoC), остаток энергии в кВт·ч по оценке самой батареи, SoH, температура батареи, напряжение тяговой батареи, сколько батарея отдаёт прямо сейчас и сколько процентов заряда в час это съедает, бортовая сеть 12 В, сопротивление изоляции.
-- **Моторы и инверторы**: сверху мощность на моторах, ниже перед и зад отдельно. Температура моторов и инверторов со шкалой, обороты, нажатие педалей газа и тормоза, мощность.
-- **Лимиты BMS**: какую мощность заряда и разряда сейчас разрешает контроллер батареи (BMS) и сколько мощности батарея может отдать. Ниже ячейки: самая слабая, самая сильная и разница между ними.
-- **Батарея · история**: когда была последняя полная зарядка до 100 % и калибровка, пробег по данным батареи, сколько энергии прошло через батарею за всё время, число полных циклов (под ним видно, из каких чисел оно посчитано), средний заряд с последней зарядки и за всё время.
-- **Состояние машины**: сколько потребляет компрессор кондиционера, включён ли климат, температура в салоне и на улице. Ниже давление и температура каждой шины на рисунке машины. Если в машине есть датчик PM2.5, показан и он.
-- **Диагностика**: предупреждения приборки, сколько осталось до ТО, и коды ошибок в блоках по кнопке **«Сканировать»**. Подробно в разделе [«Диагностика: ошибки в блоках»](#диагностика-ошибки-в-блоках).
+The report goes out in the first seconds after you turn the car off, over the car's mobile internet. If there is no connection, it arrives the next time the car is turned on, with a note on when the data was recorded. Reports that waited for the network arrive in order: car turn-off reports first.
 
-У гибридов есть седьмая карточка **«Топливо»**.
-
-### Как читать
-
-- Рядом с параметрами стоит значок **«?»**. Нажмите на него, и откроется подсказка простым языком: что это за число и какое значение нормальное.
-- Если машина не отдаёт параметр, в строке стоит «-». Карточка без данных скрывается.
-- Набор параметров зависит от модели. Всё на экране проверено на Leopard 3, на других машинах часть строк может быть пустой.
-- Экран только читает данные и ничего в машине не меняет. Одно исключение: стирание кодов ошибок в карточке «Диагностика», оно делается только вручную (раздел ниже). Нужна активная беспроводная ADB-отладка, как для остальных данных машины (раздел «Установка»).
-
----
-
-## Диагностика: ошибки в блоках
-
-В машине десятки электронных блоков: батарея, тормоза, руль, подушки, ассистенты и другие. Когда блок замечает неполадку, он записывает у себя код ошибки. Сервис читает эти коды сканером. С версии 4.1 их может прочитать и BYDMate, прямо на экране машины, без сканера и без интернета.
-
-<img src="docs/screenshots/tech-diagnostics.jpg" alt="Карточки «Состояние машины» и «Диагностика» на экране «Машина»" width="800">
-
-### Где это
-
-Вкладка **«Машина»** (или Главная → тап по карточке батареи) → карточка **«Диагностика»**. В карточке три вещи:
-
-- **Предупреждения приборки**: то, что машина сама показывает на приборке. «нет» значит, что приборка сейчас ничего не показывает.
-- **До ТО**: сколько дней и км осталось до планового ТО. Строка есть, только если напоминание о ТО включено в самой машине. На Leopard 3 оно включается в настройках машины: Vehicle → Maintenance → Maintenance Interval или Maintenance Mileage.
-- **Ошибки в блоках**: результат последнего сканирования и кнопка **«Сканировать»**.
-
-### Как сканировать
-
-1. Остановитесь и включите **P**. На ходу кнопка неактивна и пишет «Сканировать можно только на P».
-2. Нажмите **«Сканировать»**. Приложение по очереди опрашивает блоки, на экране видно, сколько уже опрошено.
-3. Откроется окно с результатом. Его можно закрыть и открыть снова тапом по списку в карточке, повторно машина при этом не опрашивается.
-
-Нужна активная беспроводная ADB-отладка, как для остальных данных машины (раздел «Установка»). Приложение само никогда не сканирует: ни при включении машины, ни по расписанию, ни перед отчётом в Telegram. Только когда вы нажали кнопку.
-
-### Как читать результат
-
-<img src="docs/screenshots/dtc-window.jpg" alt="Окно «Диагностика · ошибки в блоках»" width="800">
-
-- **Наверху** время проверки и сколько блоков ответило, например «ответили 30 блоков из 38». Это нормально: не каждый блок есть в каждой модели, а часть блоков отвечает не всегда.
-- **«Есть сейчас»**: ошибка активна прямо сейчас. Такие коды показаны жёлтым.
-- **«Старые»**: ошибка была раньше, а блок её запомнил. Показаны серым. Старые коды есть почти в любой машине, блок помнит даже короткую потерю связи. Если на приборке нет предупреждений и машина ведёт себя как обычно, повода для тревоги обычно нет.
-- **Коды сгруппированы по блокам**: адрес блока (например 0x712) и его название (на Leopard 3; на других моделях часть блоков будет подписана только адресом).
-- **Код** записан так же, как в мануалах BYD и в сервисных сканерах: **U1166-87**. Первая буква говорит, где неполадка: P - силовая часть (мотор, батарея, зарядка), C - шасси (тормоза, руль, подвеска), B - кузов и салон, U - связь между блоками. Цифры после дефиса уточняют тип неисправности.
-- **Расшифровка** стоит рядом с кодом. Под ней строка, откуда она взята:
-  - «по мануалу BYD для этой модели»: текст из диагностического мануала BYD именно для вашей модели;
-  - «по данным похожих моделей BYD»: мануала для вашей модели у нас нет, а в мануалах других моделей BYD у этого кода в этом блоке одна и та же расшифровка;
-  - «Описания этого кода нет в базе»: показываем только код, его можно найти в интернете или показать сервису.
-- **Язык расшифровок**: английский на всех языках приложения, на китайском оригинал из мануала. Мануалы BYD написаны по-китайски, английский перевод сделан для BYDMate.
-- **Подсказка у U1166-87** в блоке ассистентов (ADAS): машина не видела ключ. Так бывает при удалённом запуске с телефона. Если код пропадает, когда ключ рядом, это не поломка.
-
-Расшифровки лежат внутри приложения, интернет для них не нужен. Они собраны из 54 диагностических мануалов BYD, Denza и Fangchengbao: около 8,5 тысячи разных кодов с описанием для каждого блока.
-
-### Отправить себе в Telegram
-
-Кнопка **«Отправить в Telegram»** в окне отправляет коды с расшифровками вашему боту, удобно показать мастеру или переслать в чат. Сначала подключите бота (раздел «Как подключить Telegram-бот»), иначе приложение напишет «Бот Telegram не подключён». Само приложение коды никуда не отправляет.
-
-### Важно знать
-
-- **Сканирование только читает.** Оно ничего не меняет в машине, не стирает ошибки и не меняет настройки блоков. Приложение отправляет блокам только запросы на чтение.
-- **Стереть ошибки можно, функция экспериментальная.** Кнопка «Стереть все» в окне или «стереть ›» у одного блока. Работает только на P и не позже 10 минут после сканирования: если прошло больше, приложение попросит сканировать заново. Перед стиранием приложение спрашивает подтверждение. Стёртые коды вернуть нельзя, это единственное действие BYDMate, которое не отменить. Само приложение коды никогда не стирает. После стирания приложение само перечитывает блоки и пишет результат у каждого. Ошибка, которая есть сейчас, вернётся сразу, пока её причина не ушла. Стираете на свой риск; если собираетесь в сервис, сначала отправьте коды в Telegram.
-- **Это не ремонт и не диагноз.** Код говорит, что блок заметил, а не что сломалось и что менять. Решение принимает сервис: покажите ему коды.
-- **Проверено только на Leopard 3** (Fangchengbao Bao 3). На других моделях BYD сканирование может не заработать и показать «Недоступно на этой машине», может ответить меньше блоков, а названия блоков будут показаны адресом. Если у вас другая модель, расскажите в [Issue](https://github.com/AndyShaman/BYDMate/issues), что показало сканирование, и приложите запись логов.
-- **Только на P и только по нажатию.** На ходу опрашивать блоки машины мы не стали намеренно.
-- **«Не удалось проверить»** бывает, если во время сканирования переключили передачу с P или у приложения пропала связь с машиной. Нажмите «Сканировать» ещё раз. Если повторяется, пришлите в [Issue](https://github.com/AndyShaman/BYDMate/issues) запись логов.
-
-Внизу окна есть строка про поддержку проекта. Приложения для диагностики обычно платные, а BYDMate бесплатный, и все расшифровки открыты без доната.
+The same report can be sent from an automation: the **"Send a Telegram report"** action. It has its own set of items and, if you want, your own text under the title. For example, a rule for "entering the Home zone" can send the charge and what is open.
 
 ---
 
-## Прошивки блоков
+## Battery Health (SoH)
 
-Версии и даты прошивок всех блоков машины. Помогает понять, что поменяло обновление: после него видно, какие блоки перепрошиты, было → стало.
+SoH (State of Health) is the percentage "health" of the traction battery, calculated by the car's own onboard system with its own internal algorithms.
 
-<img src="docs/screenshots/ecu-firmware.jpg" alt="Окно «Прошивки блоков»" width="800">
+On **BYD Leopard 3 (Fangchengbao Tai 3)** BYDMate reads this value directly from the onboard system and shows it in the battery card on Home. This is the **real SoH from the car**, not an estimate from the SoC difference: BYDMate simply reads what the car writes about itself.
 
-1. Вкладка **«Машина»** → карточка **«Диагностика»** → строка **«Прошивки блоков»**.
-2. Остановитесь и включите **P**, нажмите **«Проверить сейчас»**. Опрос всех блоков занимает пару минут.
-3. Наверху обновлённые блоки с датой проверки, ниже без изменений. При первой проверке все блоки попадут в «Прочитаны впервые».
+SoH is confirmed on Leopard 3 and on DiLink 3.0 (Yuan UP). On other BYD models, access to this value is not yet confirmed, and the card has no SoH field. The rest of the card (battery temperature, 12V, cell balance, insulation resistance) works on every supported model.
 
-- **Только чтение.** В блоки ничего не записывается.
-- **Само приложение блоки не опрашивает.** Оно только замечает, что обновилась прошивка магнитолы, и тогда в карточке появляется строка **«Магнитола обновилась · проверить прошивки»**.
-- **«Отправить в Telegram»** отправляет результат вашему боту одним сообщением.
-- Блоки, которых нет в нашем списке названий, показаны только адресом.
+Tapping the card opens the **"Car"** tab with detailed battery, motor, climate and tyre data plus diagnostics, see [The "Car" Screen](#the-car-screen).
 
-## Датчики колёс
-
-Номера датчиков давления в шинах и комплекты «Зима» и «Лето». Переобулись - прописали нужный комплект в машину сами, без сервиса.
-
-<img src="docs/screenshots/tyre-ids.jpg" alt="Окно «Датчики колёс»" width="800">
-
-### Как открыть
-
-Вкладка **«Машина»** → нажмите на машинку с давлением в шинах. Если машина на **P**, окно читает номера датчиков прямо из блока. На ходу показаны номера с последнего чтения.
-
-### Что в окне
-
-- **Слева** машинка: у каждого колеса давление, температура, номер датчика и батарейка. **OK** - батарея в порядке, жёлтая батарейка - блок прямо сейчас видит у этого датчика низкий заряд, **«нет сигнала»** - блок не слышит датчик.
-- **Справа** таблица комплектов «Зима» и «Лето» по местам: ЛП, ПП, ЛЗ, ПЗ. Номера можно вписать руками или нажать **«Взять с машины»**, потом **«Сохранить»**. Комплекты входят в резервную копию приложения.
-
-### Как прописать комплект
-
-1. Машина заведена, стоит на **P**.
-2. Нажмите **«Прописать зимний»** или **«Прописать летний»**. Переставляли колёса местами - перетащите плашку на другую, они поменяются.
-3. Поставьте галочку «понимаю, функция экспериментальная», нажмите «Далее».
-4. Проверьте «было → станет» и нажмите **«Прописать»**.
-
-Записываются только те колёса, номер которых меняется. После записи приложение перечитывает блок и показывает результат по каждому колесу. Кнопка **«Вернуть как было»** возвращает прежние номера, тоже через оба подтверждения.
-
-<img src="docs/screenshots/tyre-confirm.jpg" alt="Подтверждение записи одного колеса" width="800">
-
-**Поменяли один датчик?** Нажмите на это колесо в окне и подержите, впишите новый номер. Номер из 8 знаков, цифры и буквы A-F, он есть на корпусе датчика или в окне сервисного прибора.
-
-### Важно знать
-
-- **Функция экспериментальная.** Проверена на Leopard 3. На другой машине запись включается, только если блок шин отвечает так же, как на Leopard 3. Иначе окно только показывает номера.
-- **Только на P.** Если машину сняли с P во время записи, приложение всё равно корректно выходит из режима записи блока.
-- **Один номер на два колеса записать нельзя**, приложение не даст.
-- После записи нового номера плашка остаётся зелёной, пока блок не услышит датчик. Обычно для этого нужно проехать. Если номер вписан с ошибкой, машина покажет ошибку датчика.
-- Если запись прервалась, окно при возврате на P само перечитает блок и предложит «Вернуть как было».
+If SoH is available on your car and you want to help add support, open an [Issue](https://github.com/AndyShaman/BYDMate/issues) with your model and year.
 
 ---
 
-## Если у вас не Leopard 3
+## SoH and Automatic Charge Logging (Leopard 3)
 
-BYDMate разрабатывается и тестируется на BYD Leopard 3 (Fangchengbao Bao 3). На других моделях BYD большинство функций тоже работает, но есть отличия. Перед первым запуском проверьте:
+SoH and automatic charge logging on Leopard 3 work automatically, there is nothing separate to turn on. BYDMate reads the values directly from the car's onboard system as soon as wireless ADB debugging is active.
 
-- **История поездок**: на Leopard 3 (Fangchengbao Bao 3) BYDMate читает поездки из встроенной BMS-базы `energydata`. На моделях без этой базы (Song, Yuan и аналоги) поездки теперь записываются нативно, фоновым опросом параметров машины (источник NATIVE_POLLING), так что список больше не пустой. Расход в таких поездках считается по дельте SoC, поэтому он чуть грубее, чем на Leopard 3, где данные берутся из BMS.
-- **Гибриды DM-i и DM-o**: приложение определяет их само по пробегу на ДВС и уровню бака, настроек нет, пока тип не подтверждён, экран как на электромобиле. Поддержка первая, собрана по дампам двух машин: часть величин может показывать прочерк. Если видите прочерк там, где машина цифру знает, приложите к Issue каталог параметров (ниже) и фото приборки с запасами хода на батарее и на топливе.
-- **Ёмкость батареи**: по умолчанию 72.9 кВт·ч под Leopard 3. Зайдите в **Настройки → Авто и батарея** и поставьте свою ёмкость. Например, Atto 3 = 60.5 кВт·ч, Seal AWD = 82.5 кВт·ч, Han EV = 85.4 кВт·ч. Без этого расчёт запаса хода и стоимости поездок будет неточным.
-- **SoH**: подтверждён на Leopard 3 и на DiLink 3.0 (Yuan UP). На остальных моделях карточка «Здоровье батареи» работает без поля SoH.
-- **Зарядки**: алгоритм AC и DC проектировался под Leopard 3. На других моделях запись может появиться с задержкой или с неточной мощностью, особенно для DC. Используйте ручное добавление и редактирование, если автоматика промахнулась.
-- **Автоматизация и плавающий виджет**: работают одинаково на любой модели, потому что используют системный интерфейс машины.
+1. Make sure ADB debugging is active (see the "Install" section).
+2. SoH shows up in the battery card on Home, and charges start logging automatically with real kWh values.
 
-Если что-то не работает или показывает странное, заведите [Issue](https://github.com/AndyShaman/BYDMate/issues) с указанием модели машины и версии прошивки DiLink - и приложите каталог параметров вашей машины: **Настройки → Сервис и данные → «Сохранить каталог fid'ов»**. Файл `fid-dump-….txt` появится в папке Download. Внутри только технические идентификаторы параметров - без VIN, без геолокации, без личных данных.
-
-Зачем это нужно. У разных моделей BYD наборы параметров различаются: команда, которая на Leopard 3 включает обдув сиденья, на Song может иметь другой номер или отсутствовать. Именно поэтому часть функций на других машинах не срабатывает. Каталог с вашей машины показывает, как параметры называются и нумеруются именно на вашей прошивке - и мы чиним по этим данным, а не вслепую.
+> These features are confirmed on Leopard 3, and SoH is also confirmed on DiLink 3.0 (Yuan UP). On other BYD models access to this data is not confirmed: SoH and precise charge power may not show up, the rest of BYDMate works as usual.
 
 ---
 
-## Целевое устройство
+## The "Car" Screen
 
-| Параметр | Значение |
+"Car" is the screen with the car's detailed data: battery, motors, battery limits, climate, tyres and diagnostics. The values come from the car itself and update live.
+
+### How to Open It
+
+There are two ways:
+
+- the **"Car"** tab in the bottom bar, the second one after "Dashboard";
+- on the **"Dashboard"** tab, tap the battery card: the row with SoH, battery temperature, 12V system, cell delta and insulation. It has a yellow outline in the picture. The same "Car" tab opens.
+
+<img src="docs/screenshots/tech-entry-en.jpg" alt="Dashboard: the battery card that opens Car" width="400">
+
+### What Is on the Screen
+
+<img src="docs/screenshots/tech-screen-en.jpg" alt="The whole Car screen" width="900">
+
+Six cards, three per row. You can change their order: hold a card and drag it.
+
+- **Battery · now**: charge (SoC), remaining energy in kWh as the battery itself estimates it, SoH, battery temperature, traction battery voltage, how much the battery is giving out right now and how many percent of charge per hour that eats, the 12V system, insulation resistance.
+- **Motors and inverters**: power at the motors on top, then front and rear separately. Motor and inverter temperatures on a scale, rpm, accelerator and brake pedal, power.
+- **BMS limits**: the charge and discharge power the battery controller (BMS) allows right now and how much power the battery can give. Below are the cells: the weakest, the strongest and the difference between them.
+- **Battery · history**: when the last full charge to 100 % and the last calibration happened, mileage by battery data, how much energy has passed through the battery in total, the number of full cycles (with the numbers it is figured from), average charge since the last charge and over all time.
+- **Car status**: how much the A/C compressor draws, whether climate is on, cabin and outside temperature. Below are the pressure and temperature of each tyre on a picture of the car. If the car has a PM2.5 sensor, it is shown too.
+- **Diagnostics**: cluster warnings, time left until the next service, and module fault codes with the **"Scan"** button. Details in [Diagnostics: Module Faults](#diagnostics-module-faults).
+
+Hybrids get a seventh card, **"Fuel"**.
+
+### How to Read It
+
+- Parameters have a **"?"** badge next to them. Tap it for a plain-language tip: what the number means and what value is normal.
+- If the car does not report a parameter, the line shows "-". A card with no data is hidden.
+- The set of parameters depends on the model. Everything on the screen is tested on Leopard 3; on other cars some lines may be empty.
+- The screen only reads data and changes nothing in the car. One exception: erasing fault codes in the "Diagnostics" card, which is done only by hand (see the section below). It needs active wireless ADB debugging, like the rest of the car data (see "Install").
+
+---
+
+## Diagnostics: Module Faults
+
+A car has dozens of electronic modules: battery, brakes, steering, airbags, driver assistance and more. When a module notices a problem, it stores a fault code. A service shop reads these codes with a scanner. Since version 4.1 BYDMate can read them too, right on the car's screen, with no scanner and no internet.
+
+<img src="docs/screenshots/tech-diagnostics.jpg" alt="The Car status and Diagnostics cards on the Car screen" width="800">
+
+The screenshots show the app in Russian; in English the labels are the ones quoted below.
+
+### Where to find it
+
+The **"Car"** tab (or Dashboard → tap the battery card) → the **"Diagnostics"** card. The card has three parts:
+
+- **Cluster warnings**: what the car itself shows on the instrument cluster. "none" means the cluster shows nothing right now.
+- **Next service**: days and km left until the scheduled service. The row shows only if the service reminder is on in the car. On Leopard 3 it is turned on in the car settings: Vehicle → Maintenance → Maintenance Interval or Maintenance Mileage.
+- **Module faults**: the result of the last scan and the **"Scan"** button.
+
+### How to scan
+
+1. Stop and shift to **P**. While driving the button is inactive and says "Scanning only in P".
+2. Press **"Scan"**. The app asks the modules one by one, and the screen shows how many are done.
+3. A window with the result opens. You can close it and open it again by tapping the list in the card; the car is not asked again.
+
+Wireless ADB debugging has to be active, as for the rest of the car data (see "Install"). The app never scans on its own: not when the car turns on, not on a schedule, not before a Telegram report. Only when you press the button.
+
+### How to read the result
+
+<img src="docs/screenshots/dtc-window.jpg" alt="The Diagnostics · module faults window" width="800">
+
+- **At the top**: when the check ran and how many modules answered, for example "30 of 38 modules answered". That is normal: not every module exists on every model, and some modules do not always answer.
+- **"Present now"**: the fault is active right now. These codes are yellow.
+- **"Old"**: the fault happened before and the module remembers it. These are gray. Almost every car has old codes, a module remembers even a short loss of communication. If the cluster shows no warnings and the car behaves as usual, there is usually nothing to worry about.
+- **Codes are grouped by module**: the module address (for example 0x712) and its name (on Leopard 3; on other models some modules are labelled with the address only).
+- **The code** is written the same way as in BYD manuals and service scanners: **U1166-87**. The first letter tells where the problem is: P is the powertrain (motor, battery, charging), C is the chassis (brakes, steering, suspension), B is the body and cabin, U is communication between modules. The digits after the dash say what kind of fault it is.
+- **The description** sits next to the code, with a line under it saying where it comes from:
+  - "from the BYD manual for this model": text from the BYD diagnostic manual for your exact model;
+  - "from similar BYD models": we have no manual for your model, but in the manuals of other BYD models this code in this module has the same description;
+  - "No description of this code in the database": only the code is shown; you can look it up online or show it to a service.
+- **Description language**: English in every app language, the manual's Chinese original in Chinese. BYD manuals are written in Chinese; the English translation was made for BYDMate.
+- **A hint at U1166-87** in the driver assistance (ADAS) module: the car did not see the key. This happens after a remote start from the phone. If the code goes away when the key is near, nothing is broken.
+
+The descriptions are stored inside the app, no internet needed. They come from 54 diagnostic manuals of BYD, Denza and Fangchengbao: about 8,500 distinct codes, with a description for each module.
+
+### Send to yourself in Telegram
+
+The **"Send to Telegram"** button in the window sends the codes with their descriptions to your bot, handy to show a mechanic or forward to a chat. Connect the bot first (see "How to Connect a Telegram Bot"), otherwise the app says "No Telegram bot connected". The app never sends the codes anywhere by itself.
+
+### Good to know
+
+- **Scanning only reads.** It changes nothing in the car, does not erase faults and does not change module settings. The app sends the modules read requests only.
+- **Faults can be erased, the feature is experimental.** "Erase all" in the window or "erase ›" next to one module. It works only in P and no later than 10 minutes after the scan: if more time has passed, the app asks you to scan again. Before erasing, the app asks for confirmation. Erased codes cannot be brought back, this is the only BYDMate action that cannot be undone. The app never erases codes by itself. After the erase the app re-reads the modules and shows the result for each. A fault that is present right now comes back at once while its cause remains. You erase at your own risk; if you are going to a service, send the codes to Telegram first.
+- **This is not a repair or a diagnosis.** A code says what a module noticed, not what broke or what to replace. The service decides: show them the codes.
+- **Tested only on Leopard 3** (Fangchengbao Tai 3). On other BYD models the scan may not work and show "Not available on this car", fewer modules may answer, and module names will show as addresses. If you have another model, tell us in an [Issue](https://github.com/AndyShaman/BYDMate/issues) what the scan showed and attach a log recording.
+- **Only in P and only on a press.** We chose not to query the car's modules while driving.
+- **"Could not check"** happens if the gear left P during the scan or the app lost its connection to the car. Press "Scan" again. If it keeps happening, send a log recording in an [Issue](https://github.com/AndyShaman/BYDMate/issues).
+
+At the bottom of the window there is a line about supporting the project. Diagnostic apps are usually paid, BYDMate is free, and every description is available without a donation.
+
+---
+
+## ECU Firmware
+
+Versions and dates of the firmware of all the car's modules. It helps to see what an update changed: afterwards you can see which modules were reflashed, was → now.
+
+<img src="docs/screenshots/ecu-firmware.jpg" alt="The Module firmware window" width="800">
+
+1. The **"Car"** tab → the **"Diagnostics"** card → the **"Module firmware"** row.
+2. Stop and shift to **P**, press **"Check now"**. Asking all the modules takes a couple of minutes.
+3. At the top are the modules that were updated, with the date of the check, below are the ones that did not change. On the first check all modules go to "Read for the first time".
+
+- **Read only.** Nothing is written to the modules.
+- **The app does not ask the modules on its own.** It only notices that the head unit firmware was updated, and then the card shows the row **"Head unit updated · check firmware"**.
+- **"Send to Telegram"** sends the result to your bot in one message.
+- Modules that are not in our list of names are shown by address only.
+
+## Tyre Sensors
+
+Tyre pressure sensor IDs and the "Winter" and "Summer" sets. Changed tyres: write the right set into the car yourself, without a service.
+
+<img src="docs/screenshots/tyre-ids.jpg" alt="The Tyre sensors window" width="800">
+
+### How to open
+
+The **"Car"** tab → tap the car picture with the tyre pressure. If the car is in **P**, the window reads the sensor IDs straight from the module. While driving it shows the IDs from the last read.
+
+### What is in the window
+
+- **On the left** is the car picture: each wheel shows pressure, temperature, the sensor ID and the battery. **OK** means the battery is fine, a yellow battery means the module sees a low charge in this sensor right now, **"no signal"** means the module does not hear the sensor.
+- **On the right** is the table of the "Winter" and "Summer" sets by wheel: FL, FR, RL, RR. You can type the IDs by hand or press **"Take from car to Winter"** (or "Summer"), then **"Save"**. The sets are included in the app's backup.
+
+### How to write a set
+
+1. The car is on and in **P**.
+2. Press **"Write winter"** or **"Write summer"**. If you swapped the wheels around, drag a tile onto another one and they swap.
+3. Tick "I understand the feature is experimental and write at my own risk", press "Next".
+4. Check "what will change" and press **"Write"**.
+
+Only the wheels whose ID changes are written. After writing, the app re-reads the module and shows the result for each wheel. The **"Undo"** button brings the previous IDs back, also with both confirmations.
+
+<img src="docs/screenshots/tyre-confirm.jpg" alt="Confirmation of writing one wheel" width="800">
+
+**Replaced one sensor?** Press and hold that wheel in the window and type the new ID. The ID is 8 characters, digits and letters A-F, it is on the sensor body or in the window of a service tool.
+
+### Good to know
+
+- **The feature is experimental.** Tested on Leopard 3. On another car, writing turns on only if the tyre module answers the same way as on Leopard 3. Otherwise the window only shows the IDs.
+- **Only in P.** If the car was taken out of P during the write, the app still exits the module's write mode correctly.
+- **One ID cannot be written to two wheels**, the app will not allow it.
+- After a new ID is written, the tile stays green until the module hears the sensor. Usually you need to drive for that. If the ID is typed wrong, the car shows a sensor error.
+- If the write was interrupted, the window re-reads the module by itself when you return to P and offers "Undo".
+
+---
+
+## If You Don't Have a Leopard 3
+
+BYDMate is developed and tested on BYD Leopard 3 (Fangchengbao Tai 3). On other BYD models most features work too, but there are differences. Before the first launch, check:
+
+- **Trip history**: on Leopard 3 (Fangchengbao Tai 3) BYDMate reads trips from the built-in BMS database `energydata`. On models without this database (Song, Yuan, and similar) trips are now recorded natively, by polling the car's parameters in the background (source NATIVE_POLLING), so the list is no longer empty. Consumption in such trips is figured from the SoC delta, so it is a bit coarser than on Leopard 3, where the data comes from the BMS.
+- **DM-i and DM-o hybrids**: the app detects them by itself from the engine mileage and the tank level, there are no settings; until the type is confirmed, the screen is the same as on an EV. This is the first version of the support, built from the dumps of two cars: some values may show a dash. If you see a dash where the car knows the number, attach the parameter catalog (below) to the Issue, and a photo of the cluster with the battery and fuel ranges.
+- **Battery capacity**: defaults to 72.9 kWh for Leopard 3. Go to **Settings → Car and Battery** and set your own capacity. For example, Atto 3 is 60.5 kWh, Seal AWD is 82.5 kWh, Han EV is 85.4 kWh. Without this, range and trip cost calculations will be off.
+- **SoH**: confirmed on Leopard 3 and on DiLink 3.0 (Yuan UP). On other models the "Battery health" card works without the SoH field.
+- **Charges**: the AC and DC algorithm was designed around Leopard 3. On other models a record may appear late or with imprecise power, especially for DC. Use manual add and edit when the automation misses.
+- **Automation and the floating widget**: work the same on any model, because they use the car's system interface.
+
+If something does not work or shows something odd, open an [Issue](https://github.com/AndyShaman/BYDMate/issues) with your car model and DiLink firmware version, and attach your car's parameter catalog: **Settings → Service & Data → "Save fid catalog"**. A `fid-dump-….txt` file appears in the Download folder. It only holds technical parameter identifiers, no VIN, no location, no personal data.
+
+Why this matters. Different BYD models have different parameter sets: a command that turns on seat ventilation on a Leopard 3 may have a different number on a Song, or may not exist at all. That is exactly why some features fail on other cars. The catalog from your car shows how the parameters are named and numbered on your exact firmware, and we fix things using that data instead of guessing.
+
+---
+
+## Target Device
+
+| Parameter | Value |
 |----------|----------|
-| Платформа | DiLink 5.0 (Android 12, API 32) |
-| Процессор | Snapdragon 780G |
-| Экран | 15.6" landscape, 1920x1200 |
-| GMS | Нет (AOSP без Google Play Services) |
-| Протестировано | BYD Leopard 3 (Fangchengbao Bao 3) |
+| Platform | DiLink 5.0 (Android 12, API 32) |
+| Processor | Snapdragon 780G |
+| Screen | 15.6" landscape, 1920x1200 |
+| GMS | None (AOSP without Google Play Services) |
+| Tested on | BYD Leopard 3 (Fangchengbao Tai 3) |
 
 ---
 
-## Как работает
+## How It Works
 
 ```
 BYD energydata (BMS SQLite)  →  HistoryImporter    →  Room DB  →  Compose UI
-autoservice (системный Binder) →  TrackingService   ↗     ↓
-Android LocationManager     →  TripTracker (GPS)    ↗   LocalInsightEngine
-autoservice (запись команд)  ←  AutomationEngine   ←  Rules (Room DB)
+autoservice (system Binder)  →  TrackingService     ↗     ↓
+Android LocationManager      →  TripTracker (GPS)   ↗   LocalInsightEngine
+autoservice (command writes) ←  AutomationEngine   ←  Rules (Room DB)
 ```
 
-| Данные | Источник |
-|--------|----------|
-| Расход, пробег, длительность | BYD energydata (BMS) |
-| SOC, скорость, температуры | Системный сервис машины (autoservice Binder) |
-| Напряжение ячеек, 12V, SoH | Системный сервис машины (autoservice Binder) |
-| GPS координаты | Android LocationManager |
-| AI-аналитика | Локальные правила на устройстве, без интернета |
-| Управление авто | Системный сервис машины (запись команд) |
+| Data | Source |
+|------|--------|
+| Consumption, mileage, duration | BYD energydata (BMS) |
+| SOC, speed, temperatures | Car system service (autoservice Binder) |
+| Cell voltage, 12V, SoH | Car system service (autoservice Binder) |
+| GPS coordinates | Android LocationManager |
+| AI analytics | On-device rules, no internet |
+| Vehicle control | Car system service (command writes) |
 
-**Без OBD-адаптера** и **без стороннего D+**. BYDMate читает данные и управляет машиной напрямую через системный сервис autoservice (тот же, что использует штатная система BYD) под shell-доступом по беспроводной ADB.
+**No OBD adapter** and **no third-party D+**. BYDMate reads data and controls the car directly through the `autoservice` system service (the same one BYD's own system uses), under shell access over wireless ADB.
 
 ---
 
-## Данные и сеть
+## Data & Network
 
-| Функция | Куда уходит | Что уходит | Когда активно |
+| Feature | Destination | What is sent | When active |
 |---|---|---|---|
-| Голосовой агент (LLM) | OpenRouter / Google / свой сервер | текст команды, состояние автомобиля (SOC, климат и т.п.), при навигационных запросах GPS-координаты | только после настройки провайдера |
-| Веб-поиск агента | Exa / OpenRouter | текст поискового запроса | ключ введён и агент вызвал инструмент |
-| Погода (агент) | Open-Meteo | GPS-координаты или название места (геокодинг) | агент вызвал инструмент |
-| Зарядные станции (агент) | Overpass (overpass-api.de, overpass.openstreetmap.fr); для Беларуси ещё beta.by и Malanka | в Overpass уходят GPS-координаты; с beta.by и Malanka скачивается общий список станций, координаты туда не уходят | агент вызвал инструмент |
-| «Где я» (агент) | Overpass; если он не отвечает, Nominatim (nominatim.openstreetmap.org) | GPS-координаты | агент вызвал инструмент |
-| Онлайн-голоса озвучки | MiniMax / fal.ai / Replicate / OpenRouter | текст озвучиваемого ответа | только если выбран онлайн-голос |
-| Карта в деталях поездки | тайл-серверы OpenStreetMap (или Amap, если выбран в настройках) | координаты видимой области карты | при открытии карты поездки или редактора мест |
-| Проверка обновлений | GitHub API | ничего о вас и машине: запрос списка релизов, версии сравниваются на устройстве. Файл обновления скачивается с GitHub только по кнопке «Скачать и установить» | при открытии приложения, не чаще раза в 10 минут; отключается тумблером «Проверять обновления» в Настройки → Приложение |
-| Проверка, есть ли интернет | DNS-серверы Яндекса и Quad9 (77.88.8.8, 77.88.8.1, 9.9.9.9, порт 53) | ничего, только попытка соединения | когда у машины появляется сеть; нужна для триггера автоматизации про появление интернета и для отчётов в Telegram, которые ждали сети |
-| ABRP live-телеметрия | api.iternio.com (сервер ABRP) | SOC, мощность, скорость, температуры, одометр, давление шин, статус зарядки, ёмкость батареи, SoH, кВт·ч текущей сессии зарядки, модель автомобиля (координаты только по отдельному тумблеру, для слежения за машиной с телефона) | только после ввода токена |
-| Telegram-бот | api.telegram.org, ваш бот | копии конфигурации выбранного состава; отчёт при выключении машины и отчёты из автоматизации (со ссылкой на карту, если отмечено «Место на карте»); коды ошибок по кнопке «Отправить в Telegram»; записанный лог, если включено «Отправлять записанный лог в Telegram» | только после подключения бота |
-| Вебхук телеметрии | Настройки → Интеграции → Вебхук | тот же JSON, что в ABRP, POST на ваш URL раз в 1/8/30 с (движение/зарядка/стоянка); координаты только по отдельному тумблеру | выключен по умолчанию |
+| Voice agent (LLM) | OpenRouter / Google / your own server | command text, vehicle state (SOC, climate, etc.), GPS coordinates for navigation requests | only after setting up a provider |
+| Agent web search | Exa / OpenRouter | search query text | a key is entered and the agent called the tool |
+| Weather (agent) | Open-Meteo | GPS coordinates or a place name (geocoding) | the agent called the tool |
+| Charging stations (agent) | Overpass (overpass-api.de, overpass.openstreetmap.fr); for Belarus also beta.by and Malanka | GPS coordinates go to Overpass; from beta.by and Malanka the common station list is downloaded, coordinates do not go there | the agent called the tool |
+| "Where am I" (agent) | Overpass; if it does not answer, Nominatim (nominatim.openstreetmap.org) | GPS coordinates | the agent called the tool |
+| Online TTS voices | MiniMax / fal.ai / Replicate / OpenRouter | text of the spoken reply | only if an online voice is chosen |
+| Map in trip details | OpenStreetMap tile servers (or Amap, if chosen in Settings) | coordinates of the visible map area | when the trip map or the places editor is opened |
+| Update check | GitHub API | nothing about you or the car: a request for the release list, versions are compared on the device. The update file is downloaded from GitHub only with the "Download and install" button | when the app is opened, at most once every 10 minutes; turned off with the "Check for updates" toggle in Settings → Application |
+| Internet check | Yandex and Quad9 DNS servers (77.88.8.8, 77.88.8.1, 9.9.9.9, port 53) | nothing, only a connection attempt | when the car gets a network; needed for the "internet available" automation trigger and for Telegram reports that waited for the network |
+| ABRP live telemetry | api.iternio.com (the ABRP server) | SOC, power, speed, temperatures, odometer, tire pressure, charging status, battery capacity, SoH, kWh of the current charging session, car model (coordinates only with a separate toggle, for following the car from a phone) | only after entering a token |
+| Telegram bot | api.telegram.org, your bot | configuration copies with the chosen parts; the report when the car is turned off and reports from automations (with a map link, if "Location on the map" is checked); fault codes with the "Send to Telegram" button; the recorded log, if "Send the recorded log to Telegram" is on | only after connecting a bot |
+| Telemetry webhook | Settings → Integrations → Webhook | the same JSON as ABRP, POST to your URL every 1/8/30 s (driving/charging/parked); coordinates only with a separate toggle | off by default |
 
-Без введённых ключей и без подключённого бота наружу уходят: проверка обновлений (GitHub), тайлы карты при просмотре маршрута поездки, проверка, есть ли интернет, и скачивание голосовых моделей по вашей кнопке (github.com). API-ключи хранятся локально в базе приложения и никуда не передаются, кроме самого провайдера.
+Without any keys entered and without a connected bot, these leave the device: the update check (GitHub), map tiles when viewing a trip route, the internet check, and voice model downloads on your button press (github.com). API keys are stored locally in the app's database and are never sent anywhere except the provider itself.
 
 ---
 
-## Установка
+## Install
 
-### 1. Активация ADB
+### 1. Enable ADB
 
-Без ADB BYDMate работает как офлайн-журнал поездок: история из штатной базы, карта маршрута, сохранение конфигурации, AI-инсайты по уже накопленным данным.
+Without ADB, BYDMate works as an offline trip logger: history from the stock database, the route map, configuration backup, AI insights on data already collected.
 
-Включённая ADB-отладка нужна для всего, что читает или пишет параметры машины: живые показатели в виджете и на дашборде (SOC, запас хода, температуры, 12V), SoH, автоматический журнал зарядок, автоматизация, вывод на приборку, разделение экрана, подсказки на HUD, камеры слепых зон, управление машиной голосом и запись логов.
+Enabled ADB debugging is needed for everything that reads or writes vehicle parameters: live figures in the widget and on the dashboard (SOC, range, temperatures, 12V), SoH, automatic charge logging, automation, projection to cluster, split screen, HUD guidance, blind-spot cameras, voice control of the car, and log recording.
 
-**Строка состояния ADB.** На Главной и в Настройках строка состояния показывает, почему не работает управление машиной: ADB не включён, ADB выключился после перезагрузки, нет доступа к ADB или не запустился помощник. По нажатию открывается подсказка с действием. В мастере первого запуска есть шаг «ADB» с кнопкой «Проверить».
+**ADB status line.** On Home and in Settings, a status line shows why vehicle control does not work: ADB is not enabled, ADB turned off after a reboot, there is no access to ADB, or the helper did not start. Tapping it opens a tip with an action. The first-run wizard has an "ADB" step with a "Check" button.
 
-Эти фичи включаются автоматически, отдельный переключатель не нужен. При первом запуске BYDMate DiLink один раз покажет диалог «Allow ADB debugging» — нажмите **Allow** и поставьте галочку **«Always allow from this computer»**, чтобы он не спрашивал заново.
+These features turn on automatically, no separate switch is needed. The first time BYDMate starts, DiLink shows the "Allow ADB debugging" dialog once, tap **Allow** and check **"Always allow from this computer"** so it does not ask again.
 
-- **DiLink 3 / 4** — ADB можно активировать самостоятельно через инженерное приложение BydDevelopmentTools: зайдите в *Настройки → Version Management*, 10 раз тапните по тексту *Reset to factory default*, активируйте *Debug Mode when USB is Connected* и *Wireless adb debug switch*. На обновлённых прошивках DiLink 3/4 ADB может быть так же закрыт, как на DiLink 5 — тогда придётся идти по пути ниже.
-- **DiLink 5.0** — ADB-отладка **заблокирована** и открывается только удалённо: инженерное меню открывают по QR-коду с экрана машины, после чего ADB включается штатно.
+- **DiLink 3 / 4**: you can enable ADB yourself with the BydDevelopmentTools engineering app: go to *Settings → Version Management*, tap *Reset to factory default* 10 times, then turn on *Debug Mode when USB is Connected* and *Wireless adb debug switch*. On updated DiLink 3/4 firmware ADB may be locked the same way as on DiLink 5, then follow the path below.
+- **DiLink 5.0**: ADB debugging is **locked** and can only be unlocked remotely: the engineering menu is opened using a QR code from the car's screen, after which ADB turns on as usual.
 
-  Пошаговая инструкция: [PDF-гайд (русский)](docs/guides/dilink5-adb-activation-ru.pdf) — приложен в репозитории.
+  Step-by-step guide: [PDF guide (Russian)](docs/guides/dilink5-adb-activation-ru.pdf), included in the repository.
 
-#### ADB отключается после каждой перезагрузки
+#### ADB Turns Off After Every Reboot
 
-На прошивках DiLink с лета 2026 (сборки «2606») порт ADB закрывается при каждой перезагрузке головного устройства, и все функции управления машиной перестают работать до ручного включения ADB. Для таких машин в **Настройки → Сервис и данные → Система машины** есть тумблер **«Восстанавливать ADB после перезагрузки»** (по умолчанию выключен): приложение поднимает ADB заново через встроенную в Android беспроводную отладку. Рядом с тумблером есть значок «?» с подробным объяснением, а под ним строка состояния.
+On DiLink firmware from summer 2026 ("2606" builds), the ADB port closes at every head-unit reboot, and every vehicle control feature stops working until ADB is turned on by hand. For these cars, **Settings → Service & Data → Car system** has a **"Restore ADB after a reboot"** toggle (off by default): the app brings ADB back up through Android's own built-in wireless debugging. A "?" badge next to the toggle has a detailed explanation, and there is a status line under it.
 
-Что нужно знать:
+Things to know:
 
-- **Wi-Fi в машине должен быть включён и подключён к сети** (домашней, к раздаче с телефона, любой). Без Wi-Fi Android не даёт включить беспроводную отладку, обойти это нельзя.
-- Когда тумблер включён, приложение сначала само пробует включить обычный ADB обратно, без всяких окон. Если не вышло и появилось окно «Allow wireless debugging on this network?», приложение нажимает его само, но только после своей попытки и только в окне беспроводной отладки для той сети, к которой подключена машина. Включать для этого ничего не нужно, геолокацию тоже. Если окно всё же осталось на экране, отметьте «Always allow on this network» и нажмите ALLOW.
-- Один раз, пока ADB ещё работает, приложение выдаёт себе системное разрешение `WRITE_SECURE_SETTINGS` (одной командой через ADB). Без него включить беспроводную отладку нельзя: строка состояния покажет «Нужна активация».
-- После загрузки приложение само повторяет попытки, пока Wi-Fi подключён, и реагирует на разблокировку экрана. Обычно ADB возвращается через 10–30 секунд после того, как машина подключилась к Wi-Fi. Удобнее всего, если раздача с телефона уже включена к моменту запуска машины.
-- Если на вашей прошивке ADB и так переживает перезагрузку, включать тумблер не нужно: строка состояния покажет «Не требуется».
-- Проверено на DiLink 5.0 (Song L) с прошивкой августа 2026.
-- На магнитолах с Android 10 такого способа нет: строка состояния покажет «На Android 10 недоступно».
+- **Wi-Fi in the car must be on and connected to a network** (home, a phone's hotspot, any). Without Wi-Fi, Android does not let you turn on wireless debugging, and there is no way around this.
+- With the toggle on, the app first tries to switch regular ADB back on by itself, without any dialog. If that does not work and the "Allow wireless debugging on this network?" dialog appears, the app taps it by itself, but only after its own attempt and only in the wireless debugging dialog for the network the car is connected to. Nothing has to be switched on for this, location included. If the dialog stays on screen anyway, check "Always allow on this network" and tap ALLOW.
+- Once, while ADB still works, the app grants itself the `WRITE_SECURE_SETTINGS` system permission (a single command over ADB). Without it, wireless debugging cannot be turned on: the status line shows "Activation needed".
+- After booting, the app keeps retrying by itself as long as Wi-Fi is connected, and reacts to the screen unlocking. ADB usually comes back 10 to 30 seconds after the car connects to Wi-Fi. It works best if the phone's hotspot is already on by the time the car starts.
+- If ADB on your firmware survives a reboot anyway, there is no need to turn the toggle on: the status line shows "Not needed".
+- Confirmed on DiLink 5.0 (Song L) with August 2026 firmware.
+- Head units with Android 10 do not have this method: the status line shows "Not available on Android 10".
 
-### 2. DiPlus (D+) больше не нужен
+### 2. DiPlus (D+) Is No Longer Needed
 
-Начиная с версии 3.0.0 BYDMate работает напрямую с системой машины и **не требует** стороннего приложения D+ (迪加). Все данные читаются и команды отправляются через системный сервис автомобиля.
+Starting with version 3.0.0, BYDMate works directly with the car's system and **does not require** the third-party D+ (迪加) app. All data is read and every command is sent through the car's system service.
 
-Если вы пользовались прежними версиями и устанавливали D+, после проверки работы BYDMate его можно удалить с DiLink.
+If you used earlier versions and installed D+, you can remove it from DiLink once you have checked that BYDMate works.
 
-### 3. Установка BYDMate
+### 3. Install BYDMate
 
-1. Скачайте BYDMate APK из [**Releases**](https://github.com/AndyShaman/BYDMate/releases)
-2. Перенесите на DiLink: через USB-флешку, по сети, или через ADB (`adb install BYDMate.apk`)
-3. Разрешите установку из неизвестных источников, если потребуется
+1. Download the BYDMate APK from [**Releases**](https://github.com/AndyShaman/BYDMate/releases)
+2. Move it onto DiLink: over USB flash drive, over the network, or with ADB (`adb install BYDMate.apk`)
+3. Allow installing from unknown sources if asked
 
-### 4. Первый запуск
+### 4. First Launch
 
-1. Откройте BYDMate, появится мастер первого запуска из четырёх шагов: язык приложения, батарея и тарифы, проверка ADB, автозапуск.
-2. Выдайте разрешения на **локацию** и **хранилище**. По мере включения функций приложение попросит ещё: микрофон для голосового агента, камеру для камер слепых зон, показ поверх других приложений для виджета, уведомлений и камер слепых зон (обычно приложение выдаёт его себе само через помощник, без него откроет экран этого разрешения), доступ к статистике использования для определения активного приложения. Доступ к уведомлениям приложение выдаёт себе само через ADB: по нему оно узнаёт, какая музыка играет (трек на приборке), и читает подсказки поворотов из уведомления Яндекс Навигатора и Яндекс Карт (HUD). Уведомления других приложений BYDMate не читает и не хранит. Постоянное уведомление BYDMate в шторке убрать нельзя (Android требует его для работы в фоне), но его можно сделать тихим: Настройки → Сервис и данные → «Тихое уведомление в шторке».
-3. Укажите **тарифы** на электроэнергию (для расчёта стоимости поездок). Позже их можно поменять задним числом, см. раздел [«Тарифы и стоимость»](#тарифы-и-стоимость)
+1. Open BYDMate, a first-run wizard with four steps appears: app language, battery and tariffs, ADB check, autostart.
+2. Grant **location** and **storage** permissions. As you turn features on, the app asks for more: microphone for the voice agent, camera for blind-spot cameras, drawing over other apps for the widget and notifications, and usage access to detect the active app. The app grants itself notification access over ADB: with it, the app learns which music is playing (track on the cluster) and reads turn hints from the Yandex Navigator and Yandex Maps notification (HUD). BYDMate does not read or store notifications from other apps. BYDMate's persistent notification in the shade cannot be removed (Android requires it to run in the background), but it can be made silent: Settings → Service & Data → "Quiet tracking notification".
+3. Set your **electricity tariffs** (for figuring trip cost). You can change them retroactively later, see [Tariffs and Cost](#tariffs-and-cost)
 
-### 5. Фоновая работа
+### 5. Background Work
 
-**Важно:** отключите "Disable background Apps" для BYDMate, иначе DiLink будет убивать приложение:
+**Important:** turn off "Disable background Apps" for BYDMate, otherwise DiLink kills the app:
 
-<img src="docs/screenshots/dilink-whitelist.jpg" alt="Disable background apps — toggle OFF for BYDMate" width="600">
+<img src="docs/screenshots/dilink-whitelist.jpg" alt="Disable background apps: toggle OFF for BYDMate" width="600">
 
 *DiLink > Settings > General > Disable background Apps > BYDMate = **OFF***
 
-### 6. Настройка (опционально)
+### 6. Configuration (Optional)
 
-В **Настройках** можно изменить:
-- **Ёмкость батареи** — по умолчанию 72.9 кВт·ч (Leopard 3)
-- **Тарифы и периоды** — цена дома (AC) и на быстрых зарядках (DC), потери, правило расчёта поездок и валюта. Подробно в разделе [«Тарифы и стоимость»](#тарифы-и-стоимость)
-- **Пороги расхода** — границы для цветовой индикации (зелёный/жёлтый/красный)
-- **Разъём для зарядки** (Настройки → Авто и батарея): голосовой агент ищет зарядки с этим разъёмом.
-- **Единицы и валюта** (Настройки → Приложение): «Расстояние» в километрах или милях, «Давление в шинах» в барах или psi и «Валюта».
-- **Источник карты** (Настройки → Приложение): OpenStreetMap или Amap для карты в окне поездки.
-- **Обновления** (Настройки → Приложение): тумблер «Проверять обновления» и кнопка «Проверить обновления сейчас». Новую версию приложение предлагает, а скачивает и ставит только по вашей кнопке «Скачать и установить».
-- **Язык** и **Размер текста** (Настройки → Приложение).
-- **Автозапуск** (Настройки → Сервис и данные): BYDMate стартует вместе с машиной. Если после обновления прошивки автозапуск перестал работать, кнопка «Настройка автозапуска» открывает системную настройку, где его включают.
-- **Сбросить канал сидений** (Настройки → Сервис и данные → Данные): если подогрев или вентиляция сидений не срабатывают после смены машины.
-- **Сбросить определение источника поездок** (там же): если поездки не записываются. Приложение заново проверит, ведёт ли машина свою базу поездок, и при необходимости включит собственную запись.
-- **Отправлять записанный лог в Telegram** (там же): после остановки записи логов файл уходит вашему боту.
-
----
-
-## Система машины
-
-В **Настройки → Сервис и данные → Система машины** пункты, которые меняют поведение самой машины, а не приложения.
-
-**Колёсико громкости на руле.** Нажатие на колёсико ставит музыку на паузу и продолжает. Без этой настройки машина по нажатию меняет источник или выключает звук. По умолчанию выключено.
-
-**Облако BYD через Wi-Fi.** Подключает машину к облаку BYD через Wi-Fi, чтобы приложение BYD на телефоне видело машину, приходили обновления по воздуху и работал NFC-ключ. Машинам на новых серверах BYD нужен китайский VPN: сервер пускает только с китайского адреса. Лучше всего VPN на роутере, к которому подключена машина, он не зависит от магнитолы. Второй вариант: VPN-приложение на самой магнитоле, оно работает, только пока магнитола включена. Нужен ADB. Если у машины своя мобильная связь, настройка ничего не меняет, при выключении возвращает прежние настройки связи.
-
-**Не менять часовой пояс по сети.** Для машин у границы, где часовой пояс сам сбрасывается на пекинский. Сначала выберите нужный пояс в настройках машины, затем включите тумблер: приложение отключит в системе автоматический выбор пояса по сети. По умолчанию выключено. Когда тумблер выключают, прежнее значение системной настройки возвращается.
-
-**Язык интерфейса машины.** Только на прошивках UI7. Кнопка открывает скрытый штатный диалог BYD с полным списком языков, включая русский, украинский и польский. Язык меняет сама прошивка, приложение ничего не записывает. У части владельцев на русском перестаёт работать автопарковка, тогда верните English той же кнопкой.
+In **Settings** you can change:
+- **Battery capacity**: 72.9 kWh by default (Leopard 3)
+- **Tariffs and periods**: home (AC) and fast-charging (DC) prices, losses, the trip cost rule, and currency. Details in [Tariffs and Cost](#tariffs-and-cost)
+- **Consumption thresholds**: the bounds for color coding (green/yellow/red)
+- **Charging connector** (Settings → Car and battery): the voice agent looks for chargers with this connector.
+- **Units and currency** (Settings → Application): "Distance" in kilometers or miles, and "Currency".
+- **Map tile source** (Settings → Application): OpenStreetMap or Amap for the map in the trip window.
+- **Updates** (Settings → Application): the "Check for updates" toggle and the "Check for updates now" button. The app offers a new version, but downloads and installs it only with your "Download and install" button.
+- **Language** and **Text size** (Settings → Application).
+- **Autostart** (Settings → Service & Data): BYDMate starts together with the car. If autostart stopped working after a firmware update, the "Autostart setting" button opens the system setting where you turn it on.
+- **Reset seat channel** (Settings → Service & Data → Data): if seat heating or ventilation does not work after changing cars.
+- **Reset trip source detection** (same place): if trips are not recorded. The app checks again whether the car keeps its own trip database and turns on its own recording if needed.
+- **Send the recorded log to Telegram** (same place): after log recording stops, the file goes to your bot.
 
 ---
 
-## AI Инсайты
+## Vehicle System
 
-Карточка на дашборде анализирует вашу статистику за последние 7 дней (сравнение с предыдущими 7) и показывает заголовок, краткий вывод, таблицу метрик и до **5 рекомендаций**. Работает **без интернета**.
+**Settings → Service & Data → Car system** has items that change the car's own behavior, not the app's.
 
-Всё считается прямо на устройстве по данным поездок и батареи. Обновляется сама раз в день, результат кэшируется. В развёрнутом окне карточки период переключается между неделей и месяцем.
+**Steering wheel volume knob.** A toggle that makes a press pause and resume playback instead of switching the audio source. Needed after a firmware update that made the press switch the source. Off by default.
 
-### Откуда берутся данные
+**BYD cloud over Wi-Fi.** Connects the car to the BYD cloud over Wi-Fi, so the BYD phone app sees the car, over-the-air updates arrive and the NFC key works. Cars on the new BYD servers need a Chinese VPN: the server only lets in connections from a Chinese address. A VPN on the router the car connects to is best, because it does not depend on the head unit. The other option is a VPN app on the head unit itself, it works only while the head unit is on. Needs ADB. If the car has its own mobile data, the setting changes nothing; switching it off returns the previous connection settings.
 
-Всё считается из локальной базы Room — **без GPS, маршрутов и персональных идентификаторов**:
+**Don't change the time zone from the network.** For cars near a border, where the time zone keeps resetting to Beijing time. First pick the right time zone in the car settings, then turn on the toggle: the app turns off the system's automatic time zone from the network. Off by default. When the toggle is turned off, the previous value of the system setting comes back.
 
-- **Поездки** — км, кВт·ч, средний расход, скорость, короткие поездки (&lt; 5 км), лучшая/худшая по расходу, стоимость
-- **Простой с мотором** — кВт·ч и часы (`idle_drains`)
-- **Ночной простой** — сессии, начавшиеся в **22:00–06:00**
-- **Зарядки** — AC/DC кВт·ч, число сессий, цена за кВт·ч, общая стоимость за неделю
-- **12V** — текущее напряжение и тренд за неделю (история до 7 дней)
-- **Ячейки** — разброс max−min в мВ из live-данных машины
-- **Температура** — средняя наружная по поездкам
+**Car interface language.** UI7 firmware only. The button opens BYD's hidden stock dialog with the full list of languages, including Russian, Ukrainian, and Polish. The firmware itself changes the language, the app writes nothing. For some owners, auto-parking stops working in Russian, then switch back to English with the same button.
 
-**Минимум для анализа:** не менее **5 поездок** за последние 7 дней. Иначе карточка покажет «Мало данных для анализа».
+---
 
-### Как устроена карточка
+## AI Insights
 
-1. **Заголовок и summary** — одно главное сообщение недели. Выбирается правилом с наивысшим приоритетом (см. ниже).
-2. **Dynamics** — таблица «неделя к неделе»: расход, поездки, % коротких поездок, средняя дистанция, простой с мотором, ночной простой.
-3. **Рекомендации** — до 5 bullets из подходящих правил, отсортированных по важности.
+The dashboard card analyzes your stats for the last 7 days (compared with the previous 7) and shows a title, a short summary, a metrics table, and up to **5 recommendations**. It works **without internet**.
 
-Логика движка — `LocalInsightEngine.kt`: детерминированные пороги + шаблоны строк (`local_insight_*` в `strings.xml`). Тексты локализованы на 6 языков (ru / en / zh / pt / pl / be).
+Everything is figured right on the device from trip and battery data. It refreshes itself once a day, and the result is cached. In the card's expanded window, the period switches between week and month.
 
-### Приоритет заголовка
+### Where the Data Comes From
 
-Что важнее — то и в заголовке. Первое сработавшее правило с большим priority:
+Everything is figured from the local Room database, **with no GPS, routes, or personal identifiers**:
 
-| Приоритет | Условие | Пример заголовка |
+- **Trips**: km, kWh, average consumption, speed, short trips (under 5 km), best/worst by consumption, cost
+- **Idle drain with the motor running**: kWh and hours (`idle_drains`)
+- **Night idle**: sessions that started between **10pm and 6am**
+- **Charges**: AC/DC kWh, session count, price per kWh, total cost for the week
+- **12V**: current voltage and the weekly trend (up to 7 days of history)
+- **Cells**: max-min spread in mV from the car's live data
+- **Temperature**: average outside temperature across trips
+
+**Minimum for analysis:** at least **5 trips** in the last 7 days. Otherwise the card shows "Not enough data to analyze".
+
+### How the Card Is Built
+
+1. **Title and summary**: one main message for the week, chosen by the highest-priority rule (see below).
+2. **Dynamics**: a week-over-week table: consumption, trips, % of short trips, average distance, idle drain with the motor running, night idle.
+3. **Recommendations**: up to 5 bullets from matching rules, sorted by importance.
+
+The local engine's logic lives in `LocalInsightEngine.kt`: deterministic thresholds plus string templates (`local_insight_*` in `strings.xml`). The text is localized into 6 languages (ru / en / zh / pt / pl / be).
+
+### Title Priority
+
+Whatever matters most goes in the title. The first rule to fire with the highest priority wins:
+
+| Priority | Condition | Example title |
 |-----------|---------|------------------|
-| 90 | 12V ниже 12.0 В | «12V критично низкий» |
-| 85 | Разброс ячеек от 90 мВ | «Большой разброс банок» |
-| 80 | Расход ↑ &gt; 15% к прошлой неделе | «Расход ▲15% за неделю» |
-| 78 | Ночной drain ≥ 4 кВт·ч и ≥ 35% простоя | «Ночной расход на стоянке» |
-| 70 | Расход ↑ &gt; 5% | «Расход ▲8% за неделю» |
-| 60 | Расход ↓ &gt; 5% | «Расход ▼10%» |
-| 10 | Иначе | «Расход стабилен» |
+| 90 | 12V under 12.0 V | "12V critically low" |
+| 85 | Cell spread of 90 mV or more | "Large cell spread" |
+| 80 | Consumption up over 15% vs. last week | "Consumption up 15% this week" |
+| 78 | Night drain of 4+ kWh and 35%+ of idle | "Night idle drain" |
+| 70 | Consumption up over 5% | "Consumption up 8% this week" |
+| 60 | Consumption down over 5% | "Consumption down 10%" |
+| 10 | Otherwise | "Consumption is stable" |
 
-### Рекомендации (bullets)
+### Recommendations (Bullets)
 
-Параллельно проверяется набор правил; в карточку попадают **до 5** самых приоритетных. Примеры тем:
+A set of rules is checked in parallel, and the **top 5** by priority land in the card. Example topics:
 
-| Тема | Когда срабатывает |
+| Topic | When it fires |
 |------|-------------------|
-| Ночной простой | Ночью ушло ≥ 0.3 кВт·ч с мотором |
-| DC дороже AC | Оба типа зарядки ≥ 3 кВт·ч, DC на 15%+ дороже |
-| Много DC | ≥ 2 DC-сессий, DC &gt; AC×1.5 |
-| Короткие поездки | ≥ 40% поездок короче 5 км |
-| Простой с мотором | ≥ 2 кВт·ч на стоянке |
-| 12V низкий / падает | от 12.0 до 12.5 В или тренд вниз за неделю |
-| Разброс ячеек | 50–89 мВ |
-| Зима + рост расхода | ≤ 5°C и расход вырос |
-| Лучшая / худшая поездка | Разброс ≥ 5 кВт·ч/100 |
-| Снижение расхода | ↓ &gt; 5% к прошлой неделе |
-| Трасса | Средняя скорость ≥ 75 км/ч |
-| Высокий / низкий расход | ≥ 28 или ≤ 16 кВт·ч/100 |
-| Рост пробега / поездок | +20% к прошлой неделе |
-| Жара + кондиционер | ≥ 25°C, расход ≥ 22 |
-| Смешанная зарядка | AC и DC в одну неделю |
-| Стоимость | Руб/100 км или зарядки за неделю |
-| Хорошие привычки | Мало ночного или дневного простоя, 12V/баланс в норме |
+| Night idle | 0.3+ kWh spent overnight with the motor running |
+| DC costs more than AC | Both types are 3+ kWh, DC is 15%+ pricier |
+| Heavy DC use | 2+ DC sessions, DC over AC × 1.5 |
+| Short trips | 40%+ of trips are under 5 km |
+| Idle with the motor running | 2+ kWh while parked |
+| 12V low / falling | 12.0 to 12.5 V, or a downward weekly trend |
+| Cell spread | 50-89 mV |
+| Winter plus higher consumption | 5 °C or below and consumption rose |
+| Best vs. worst trip | Spread of 5+ kWh/100 |
+| Consumption improved | Down over 5% vs. last week |
+| Highway driving | Average speed of 75+ km/h |
+| High / low consumption | 28+ or 16 or under kWh/100 |
+| More mileage / trips | +20% vs. last week |
+| Heat plus AC | 25 °C or above, consumption of 22+ |
+| Mixed charging | Both AC and DC in the same week |
+| Cost | Currency per 100 km, or the week's charging cost |
+| Good habits | Low night/day idle share, healthy 12V/cell balance |
 
-Полный список правил и порогов — в `LocalInsightEngine.kt` и тестах `LocalInsightEngineTest.kt`.
+Full rules and thresholds are in `LocalInsightEngine.kt` and the `LocalInsightEngineTest.kt` tests.
 
 ---
 
-## ABRP — Live телеметрия
+## ABRP: Live Telemetry
 
-BYDMate может отправлять живые показатели машины в [A Better Route Planner](https://abetterrouteplanner.com/) (ABRP) через официальный Iternio Telemetry API. ABRP использует эти данные, чтобы план маршрута и оценка остатка хода обновлялись по реальному состоянию батареи, а не по средним табличным значениям.
+BYDMate can send live vehicle data to [A Better Route Planner](https://abetterrouteplanner.com/) (ABRP) through the official Iternio Telemetry API. ABRP uses this data so the route plan and the remaining-range estimate update from your battery's real state, instead of average book values.
 
-<img src="docs/screenshots/settings-integrations.jpg" alt="Настройки → Интеграции: ABRP" width="800">
+<img src="docs/screenshots/settings-integrations-en.jpg" alt="Settings → Integrations: ABRP" width="800">
 
-Функция **опциональная**, выключена по умолчанию и включается вручную в Настройках.
+The feature is **optional**, off by default, and turned on by hand in Settings.
 
-Версия ABRP на магнитоле: ставьте 7.1.2 или ниже, например с [APKMirror](https://www.apkmirror.com/apk/iternio-planning-ab/a-better-routeplanner-abrp/a-better-routeplanner-abrp-7-1-2-release/). В 7.1.4 и новее метка машины на карте обновляется рывками или замирает, это ошибка самого ABRP, BYDMate на неё не влияет.
+ABRP version on the head unit: install 7.1.2 or older, for example from [APKMirror](https://www.apkmirror.com/apk/iternio-planning-ab/a-better-routeplanner-abrp/a-better-routeplanner-abrp-7-1-2-release/). In 7.1.4 and newer the car marker on the map moves in jumps or freezes. This is a bug in ABRP itself, BYDMate does not affect it.
 
-### Как получить токен
+### How to Get the Token
 
-ABRP использует «Generic Live Data Token» — отдельный токен на каждую машину в гараже:
+ABRP uses a "Generic Live Data Token", a separate token for each car in the garage:
 
-1. Откройте [abetterrouteplanner.com](https://abetterrouteplanner.com/) и войдите в аккаунт.
-2. Перейдите в гараж и откройте машину, на которой хотите видеть live-данные. Машина должна быть **сохранена в гараж**, иначе токен не появится.
-3. Шестерёнка **«Настройки автомобиля»** → раздел **«Данные»** → кнопка **«Подключить актуальные данные»**.
-4. В списке провайдеров выберите **«Generic»** и нажмите **«Привязать»**. Появится длинная строка-токен — это и есть `User Token`.
+1. Open [abetterrouteplanner.com](https://abetterrouteplanner.com/) and sign in.
+2. Go to your garage and open the car you want live data for. The car must be **saved in the garage**, otherwise the token does not appear.
+3. The gear icon, **"Car settings"** → **"Data"** → **"Connect live data"**.
+4. Pick **"Generic"** from the provider list and tap **"Link"**. A long token string appears, this is the `User Token`.
 
-**Если в списке нет «Generic»**: смените код модели машины в гараже ABRP на любую популярную модель BYD (например, BYD Atto 3 или BYD Seal), сохраните, и Generic появится. После привязки токена код модели можно вернуть обратно.
+**If "Generic" is not in the list**: switch the car model code in the ABRP garage to any popular BYD model (BYD Atto 3 or BYD Seal, for example), save, and Generic appears. After linking the token, you can switch the model code back.
 
-### Настройка в BYDMate
+### Setup in BYDMate
 
-1. **Настройки → Интеграции** → раздел **«ABRP - телеметрия»**.
-2. Вставьте полученный токен в поле **«Токен живых данных из ABRP»**.
-3. Больше ничего настраивать не нужно: интервал отправки подбирается сам, секунда в движении, 8 секунд на зарядке, 30 секунд на стоянке. Полей «интервал» и «код модели» из старых версий больше нет.
-4. Нажмите **«Сохранить ABRP»**, затем включите переключатель **«Живые данные -> A Better Route Planner»**. Без сохранённого токена переключатель остаётся неактивным.
-5. ABRP-приложение на DiLink (или браузер на телефоне) теперь будет видеть актуальный SOC, мощность, температуры, заряд.
+1. **Settings → Integrations** → the **"ABRP - telemetry"** block.
+2. Paste the token you got into the **"Live data token from ABRP"** field.
+3. There is nothing else to set up: the send interval picks itself, once a second while driving, every 8 seconds while charging, every 30 seconds while parked. The old "interval" and "model code" fields from earlier versions are gone.
+4. Tap **"Save ABRP"**, then turn on the **"Live data -> A Better Route Planner"** toggle. Without a saved token the toggle stays off and unusable.
+5. The ABRP app on DiLink (or a browser on your phone) will now see live SOC, power, temperatures, and charge.
 
-### Что отправляется
+### What Is Sent
 
-Только агрегированные показатели машины, без идентификаторов:
+Only aggregated vehicle figures, no identifiers:
 
-- **SOC** — текущий процент заряда тяговой батареи
-- **Speed** — скорость, км/ч
-- **Power** — текущая мощность тяги; на зарядке — мощность зарядки по напряжению и току со знаком минус, как требует Iternio. На гибриде мощность берётся только по напряжению и току батареи или от зарядки; если машина их не отдаёт, поле не отправляется.
-- **Voltage / current** — напряжение и ток тяговой батареи
-- **HVAC setpoint** — заданная температура климата
-- **Battery / cabin / exterior temp** — температуры батареи, салона и за бортом
-- **Capacity** — номинальная ёмкость батареи
-- **Odometer** — пробег, км
-- **Tire pressures** — давление в шинах (4 колеса)
-- **is_charging / is_parked** — флаги состояния
-- **is_dcfc / kwh_charged** — тип зарядной станции (DC vs AC) и количество кВт·ч в текущей сессии
-- **soh** — реальный SoH батареи, если машина его отдаёт (подтверждён на Leopard 3 и на DiLink 3.0, Yuan UP)
+- **SOC**: current traction battery percent
+- **Speed**: km/h
+- **Power**: current traction power (negative while charging, as Iternio requires). On a hybrid the power is taken only from the battery voltage and current or from charging; if the car does not give them, the field is not sent.
+- **Voltage / current**: traction battery voltage and current
+- **HVAC setpoint**: the set climate temperature
+- **Battery / cabin / exterior temp**: battery, cabin, and outside temperatures
+- **Capacity**: rated battery capacity
+- **Odometer**: mileage, km
+- **Tire pressures**: pressure in all 4 tires
+- **is_charging / is_parked**: state flags
+- **is_dcfc / kwh_charged**: charging station type (DC vs. AC) and the kWh in the current session
+- **soh**: real battery SoH, if the car reports it (confirmed on Leopard 3 and on DiLink 3.0, Yuan UP)
 
-### Что НЕ отправляется
+### What Is NOT Sent
 
-- **GPS-координаты по умолчанию не передаются.** ABRP запускается как отдельное приложение Android прямо на DiLink и читает геопозицию из ОС сам. Когда координаты приходят ещё и от BYDMate, машина на карте ABRP прыгает между двумя источниками. Настройка «Отправлять координаты в ABRP» нужна для одного случая: следить за машиной в ABRP с телефона, когда ABRP в самой машине не запущен. Если ABRP открыт в машине, не включайте её.
-- Не отправляются: VIN, идентификатор устройства, история поездок, маршруты, пользовательские настройки.
+- **No GPS coordinates by default.** ABRP runs as a separate Android app right on DiLink and reads its own location from the OS. When coordinates also come from BYDMate, the car on ABRP's map jumps between the two sources. The "Send coordinates to ABRP" setting is for one case: following the car in ABRP on a phone while ABRP in the car itself is not running. If ABRP is open in the car, leave it off.
+- Also not sent: VIN, device ID, trip history, routes, user settings.
 
-### Как ABRP считает остаток хода
+### How ABRP Figures the Remaining Range
 
-ABRP подбирает прогноз на основе модели машины из своей библиотеки + телеметрии: текущий SOC, температура батареи, скорость движения, ветер, профиль дороги, перепады высот. Свой собственный «расчётный остаток хода» BYDMate в ABRP не передаёт — у ABRP есть собственный, более точный расчёт под конкретный маршрут, в котором учитывается погода и рельеф.
+ABRP picks a forecast from its own model library plus telemetry: current SOC, battery temperature, driving speed, wind, road profile, elevation changes. BYDMate does not send its own "estimated range" to ABRP, ABRP has its own, more accurate estimate for the specific route, which also factors in weather and terrain.
 
-### Вебхук: те же данные на свой сервер
+### Webhook: The Same Data to Your Own Server
 
-Тот же JSON, что уходит в ABRP, можно отправлять POST-запросом на свой адрес: Home Assistant, Node-RED, свой скрипт на VPS. Ничего не хранится в очереди: если сервер недоступен, точка теряется, следующая попытка через минуту.
+The same JSON that goes to ABRP can be POSTed to your own address: Home Assistant, Node-RED, your own script on a VPS. Nothing is queued: if the server is unreachable, that sample is lost, and the next attempt comes a minute later.
 
-**Настройка**
+**Setup**
 
-1. **Настройки → Интеграции** → раздел **«Вебхук - телеметрия»**.
-2. **URL**: только `https://`. Обычный `http://` не пройдёт (Android блокирует незашифрованный трафик, разрешён он только для `localhost`). Если сервер без сертификата, поставьте перед ним Caddy или nginx с Let's Encrypt, либо туннель вроде Cloudflare Tunnel.
-3. **Секрет** (необязательно): строка, которая уйдёт в заголовке `Authorization: Bearer <секрет>`. По нему сервер отличает вашу машину от чужих запросов.
-4. **«Отправлять координаты на вебхук»**: по умолчанию выключено. Включайте только если сервер ваш: в JSON добавятся `lat`, `lon`, `heading`.
-5. Нажмите **«Сохранить вебхук»**, затем включите переключатель **«Живые данные -> свой сервер»**.
+1. **Settings → Integrations** → the **"Webhook - telemetry"** block.
+2. **URL**: `https://` only. Plain `http://` will not work (Android blocks unencrypted traffic, it is allowed only for `localhost`). If your server has no certificate, put Caddy or nginx with Let's Encrypt in front of it, or use a tunnel like Cloudflare Tunnel.
+3. **Secret** (optional): a string sent in the `Authorization: Bearer <secret>` header. It lets your server tell your car apart from someone else's requests.
+4. **"Send coordinates to the webhook"**: off by default. Turn it on only if the server is yours: `lat`, `lon`, `heading` are added to the JSON.
+5. Tap **"Save webhook"**, then turn on the **"Live data -> your own server"** toggle.
 
-**Что приходит**
+**What Arrives**
 
-`POST <ваш URL>`, `Content-Type: application/json`, одна точка в теле:
+`POST <your URL>`, `Content-Type: application/json`, one sample in the body:
 
 ```json
 {"utc":1756040000,"soc":67,"speed":52.0,"power":18.4,"batt_temp":29.0,"ext_temp":24.5,
@@ -1400,18 +1412,18 @@ ABRP подбирает прогноз на основе модели машин
  "is_charging":0,"is_parked":0,"soh":98.5,"car_model":"byd:leopard3"}
 ```
 
-Поля и единицы те же, что в Iternio Telemetry API: `utc` в секундах, `power` в кВт (как отдаёт машина), температуры в °C, давление шин в бар, `odometer` в км. Поля без данных (например, `speed` на стоянке или `kwh_charged` вне зарядки) просто отсутствуют. Ритм: раз в секунду в движении, раз в 8 секунд на зарядке, раз в 30 секунд на стоянке. Ответ сервера не разбирается, важен только статус 2xx; после ошибки следующая попытка через 60 секунд.
+Fields and units follow the Iternio Telemetry API: `utc` in seconds, `power` in kW (as the car reports it), temperatures in °C, tire pressure in bar, `odometer` in km. Fields with no data (`speed` while parked, or `kwh_charged` outside a charging session, for example) are simply missing. Cadence: once a second while driving, every 8 seconds while charging, every 30 seconds while parked. The server's response is not read, only a 2xx status matters; after a failure the next attempt is 60 seconds later.
 
-Вебхук работает независимо от ABRP: можно включить только его, только ABRP или оба.
+The webhook works independently of ABRP: you can turn on just the webhook, just ABRP, or both.
 
-**Home Assistant.** Этот вебхук умеет принимать сторонняя интеграция [byd-leopard3-ha-integration](https://github.com/vasyl127/byd-leopard3-ha-integration): она показывает машину в Home Assistant. Её делает другой автор, мы её код не проверяем и не поддерживаем, вопросы по ней задавайте ему.
+**Home Assistant.** The third-party integration [byd-leopard3-ha-integration](https://github.com/vasyl127/byd-leopard3-ha-integration) can receive this webhook and shows the car in Home Assistant. It is made by another author: we do not review or support its code, so please send questions about it to its author.
 
 ---
 
-## Сборка из исходников
+## Build From Source
 
 ```bash
-# Требуется: JDK 17, Android SDK 34
+# Requires: JDK 17, Android SDK 34
 git clone https://github.com/AndyShaman/BYDMate.git
 cd BYDMate
 ./gradlew assembleDebug
@@ -1419,7 +1431,7 @@ cd BYDMate
 
 ---
 
-## Стек технологий
+## Tech Stack
 
 - **Kotlin** 2.1 + **Jetpack Compose** + Material 3
 - **Room** (SQLite) + **Hilt** (DI) + **OkHttp**
@@ -1428,57 +1440,53 @@ cd BYDMate
 
 ---
 
-## Что делать при ошибках
+## Troubleshooting
 
-Если что-то не работает, действуйте по шагам — в большинстве случаев проблема решается первым же пунктом, а если нет, вы поможете нам быстро её найти.
+If something does not work, go through these steps, most of the time the first one solves it, and if not, you will help us find the cause fast.
 
-**1. Перезагрузите головное устройство.** Зажмите колёсико громкости и держите, пока экран не уйдёт в перезагрузку. Часть функций (например, разделение экрана) включает системный флаг, который применяется только при загрузке — без перезагрузки функция выглядит «сломанной», хотя всё в порядке.
+**1. Reboot the head unit.** Press and hold the volume wheel until the screen reboots. Some features (split screen, for example) flip a system flag that only applies at boot, without a reboot the feature looks "broken" while everything is actually fine.
 
-**2. Запишите логи.** Настройки → раздел «Сервис и данные» → кнопка **«Запись логов»**. Воспроизведите проблему (нажмите то, что не работает), затем нажмите **«Остановить запись»**. Файл `bydmate_logs_<дата>.txt` появится в папке `Download` (запись останавливается сама через 2 часа, если забыли).
+**2. Record logs.** Settings, "Service & Data" section, the **"Record logs"** button. Reproduce the problem (tap whatever does not work), then tap **"Stop recording"**. A `bydmate_logs_<date>.txt` file appears in `Download` (recording stops on its own after 2 hours if you forget).
 
-**3. Сохраните каталог fid'ов.** Настройки → раздел «Сервис и данные» → кнопка **«Сохранить каталог fid'ов»**. Файл `fid-dump-<дата>.txt` появится в `Download`. У разных моделей BYD разные каталоги команд — по этому файлу мы адаптируем приложение под вашу машину.
+**3. Save the fid catalog.** Settings, "Service & Data" section, the **"Save fid catalog"** button. A `fid-dump-<date>.txt` file appears in `Download`. Different BYD models have different command catalogs, this file is how we adapt the app to your car.
 
-**4. Отправьте нам.** Создайте задачу в [GitHub Issues](https://github.com/AndyShaman/BYDMate/issues) и приложите: модель машины и поколение DiLink, версию BYDMate, что нажимали и что ожидали увидеть, файлы из шагов 2–3.
+**4. Send it to us.** Open a ticket in [GitHub Issues](https://github.com/AndyShaman/BYDMate/issues) and attach: your car model and DiLink generation, the BYDMate version, what you tapped and what you expected to see, and the files from steps 2-3.
 
-Типовые случаи:
+Common cases:
 
-- **Не работает разделение экрана или проекция на приборку** — перезагрузите головное устройство (шаг 1).
-- **Команда выполняется, но машина не реагирует** (окна, люк, климат) — скорее всего, у вашей модели другой каталог команд: пришлите логи и каталог fid'ов (шаги 2–4).
-- **После обновления что-то сломалось** — перезагрузите головное устройство; если не помогло, пришлите логи.
-- **Кнопка «Тест модели» серая или в ответе ошибка** — ключ языковой модели не сохранён или сервер не отвечает: проверьте его в Настройки → Помощник → Подключение. Сама кнопка лежит в «Дополнительно».
-- **Кнопка руля не реагирует** — назначьте её заново (Настройки → Помощник → Кнопка) и проверьте, что службе специальных возможностей BYDMate выдано разрешение.
-- **Агент отвечает текстом, а не голосом** — включите тумблер «Озвучивать ответы агента» и скачайте голос (Настройки → Помощник → Голос).
-- **Голос агента еле слышно** — он идёт по системному каналу Voice, его громкость крутится отдельно от музыки: кнопками громкости во время ответа или в настройках звука машины.
-- **«Тест модели» проходит, а в разговоре агент отказывает** — пришлите логи в Issue и укажите, какое подключение и какая модель выбраны.
+- **Split screen or projection to cluster does not work**: reboot the head unit (step 1).
+- **A command runs but the car does not react** (windows, sunroof, climate): your model most likely has a different command catalog, send logs and the fid catalog (steps 2-4).
+- **Something broke after an update**: reboot the head unit; if that does not help, send logs.
+- **The "Test model" button is gray, or the reply is an error**: the language model key was not saved, or the server does not answer, check it in Settings → Assistant → Connection. The button itself is under "More".
+- **The wheel button does not react**: assign it again (Settings → Assistant → Button) and check that BYDMate's accessibility service has permission.
+- **The agent replies with text, not voice**: turn on the "Speak agent replies" toggle and download a voice (Settings → Assistant → Voice).
+- **The agent's voice is barely audible**: it goes through the system Voice channel, its volume is set separately from the music, use the volume buttons during the reply or the car's sound settings.
+- **"Test model" passes, but the agent declines mid-conversation**: send logs in an Issue and note which connection and which model are selected.
 
 ---
 
-## Благодарности
+## Credits
 
-- **[BYD Trip Info](https://www.byd-seal-forum.de/forum/thread/1811-byd-trip-info-app/)** (`org.jayb.bydapp`) by jayb — оригинальное приложение для DiLink, вдохновение для BYDMate
-- **[DiPlus](https://www.dilink.cn/)** (迪加) by Van Design — приложение-мост к данным автомобиля, использовалось в ранних версиях BYDMate (с 3.0.0 больше не требуется)
+- **[BYD Trip Info](https://www.byd-seal-forum.de/forum/thread/1811-byd-trip-info-app/)** (`org.jayb.bydapp`) by jayb: the original DiLink trip app, an inspiration for BYDMate
+- **[DiPlus](https://www.dilink.cn/)** (迪加) by Van Design: the bridge app to vehicle data, used in early BYDMate versions (no longer needed since 3.0.0)
 - Weather data by [Open-Meteo.com](https://open-meteo.com/)
-- **[@klimuts](https://github.com/klimuts)** - подсказал механизм auto_container для вывода навигатора на приборку
-- **@RBGboost** - реверс протокола SOME/IP заводского HUD и исходная реализация YandexHUD. Вывод подсказок Яндекс Навигатора на проекционный дисплей в BYDMate - его код и его заслуга. Поблагодарить можно в Telegram: [@RBGboost](https://t.me/RBGboost)
-- **[byd-turnsignal-cameraview](https://github.com/sunlixWhyNotAvailable/byd-turnsignal-cameraview)** by sunlixWhyNotAvailable — открытое исследование интерфейсов камер и окон DiLink, на котором основана функция камер слепых зон при поворотнике. Реализация в BYDMate написана с нуля, но его разбор сэкономил недели реверс-инжиниринга — спасибо!
-- **[denza-lab](https://github.com/xor777/denza-lab)** by xor777 (лицензия MIT) - способ чтения кодов ошибок блоков машины и разбор их ответов. Ручное сканирование в карточке «Диагностика» построено на его исследовании и коде.
-- **[danijar2000](https://github.com/danijar2000)** — фикс проекции 2GIS на приборку (2GIS завершался при переносе на дисплей приборки)
+- **[@klimuts](https://github.com/klimuts)**: pointed out the auto_container mechanism for projecting the navigator to the cluster
+- **@RBGboost**: reverse-engineered the factory HUD's SOME/IP protocol and built the original YandexHUD implementation. Yandex Navigator guidance on the head-up display in BYDMate is his code and his achievement. You can thank him on Telegram: [@RBGboost](https://t.me/RBGboost)
+- **[byd-turnsignal-cameraview](https://github.com/sunlixWhyNotAvailable/byd-turnsignal-cameraview)** by sunlixWhyNotAvailable: open research into the DiLink camera and window interfaces that the turn-signal blind-spot camera feature is built on. The BYDMate implementation is written from scratch, but this research saved weeks of reverse engineering, thank you!
+- **[denza-lab](https://github.com/xor777/denza-lab)** by xor777 (MIT licence): the way to read the car modules' fault codes and parse their answers. The manual scan in the "Diagnostics" card is built on his research and code.
+- **[danijar2000](https://github.com/danijar2000)**: fix for 2GIS's projection to the cluster (2GIS used to quit when its task moved to the cluster display)
 
 ---
 
-## Поддержать проект
+## Sponsor the Project
 
-Проект некоммерческий, делаю как хобби. Если захочется поблагодарить, реквизиты в [SUPPORT.md](SUPPORT.md). Если нет, всё равно спасибо за доверие.
+The project is non-commercial, built as a hobby. If you want to say thanks, the details are in [SUPPORT.md](SUPPORT.md). If not, thanks anyway for your trust.
 
 ---
 
-## Лицензия
+## License
 
-**PolyForm Noncommercial 1.0.0** — исходный код открыт, только некоммерческое использование.
-См. [LICENSE](LICENSE) для деталей.
+**PolyForm Noncommercial 1.0.0**: source-available, noncommercial use only.
+See [LICENSE](LICENSE) for details.
 
 Copyright (C) 2026 [AndyShaman](https://github.com/AndyShaman)
-
----
-
-English version: [README.en.md](README.en.md)

@@ -302,6 +302,7 @@ fun SettingChipRow(
     onSelect: (Int) -> Unit,
     enabled: Boolean = true,
     onHelp: (() -> Unit)? = null,
+    selectedLabelColor: Color = Color.White,
 ) {
     Row(
         modifier = Modifier
@@ -321,6 +322,7 @@ fun SettingChipRow(
                     label = label,
                     selected = index == selectedIndex,
                     onClick = { if (enabled) onSelect(index) },
+                    selectedLabelColor = selectedLabelColor,
                 )
             }
         }
@@ -372,12 +374,12 @@ fun SettingStatusRow(
     }
 }
 
-/** Muted multi-line hint inside a card (replaces ad-hoc Text hints). */
+/** Multi-line hint inside a card; [color] defaults to the muted body token. */
 @Composable
-fun SettingHint(text: String) {
+fun SettingHint(text: String, color: Color = TextMuted) {
     Text(
         text = text,
-        color = TextMuted,
+        color = color,
         fontSize = 12.sp,
         lineHeight = 16.sp,
         modifier = Modifier
@@ -478,7 +480,8 @@ fun SettingCollapsibleCard(
 internal fun UnitChip(
     label: String,
     selected: Boolean,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    selectedLabelColor: Color = Color.White,
 ) {
     FilterChip(
         selected = selected,
@@ -489,7 +492,7 @@ internal fun UnitChip(
         shape = RoundedCornerShape(8.dp),
         colors = FilterChipDefaults.filterChipColors(
             selectedContainerColor = AccentGreen,
-            selectedLabelColor = Color.White,
+            selectedLabelColor = selectedLabelColor,
             containerColor = CardSurfaceElevated,
             labelColor = TextSecondary
         ),

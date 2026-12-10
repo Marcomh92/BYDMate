@@ -8,6 +8,7 @@ import com.bydmate.app.data.vehicle.HelperClient
 import com.bydmate.app.data.vehicle.RaiseOutcome
 import com.bydmate.app.data.vehicle.SplitTaskState
 import com.bydmate.app.data.vehicle.TopTaskInfo
+import com.bydmate.app.helper.HelperBinderProtocol
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -22,6 +23,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlin.math.roundToInt
 
 private const val TAG = "SplitSessionMgr"
 // Package name of this app — excluded from COVERED detection so BYDMate's own windows
@@ -34,11 +36,8 @@ internal const val SCREEN_W = 1920
 private const val Y_TOP = 84
 internal const val Y_BOT = 990
 
-/** Narrow pane on the right: junction at x=1280 (one-third from the right). */
+/** Default junction for a narrow pane on the right at the default one-third share. */
 internal const val X_JUNCTION_NARROW_RIGHT = 1280
-
-/** Narrow pane on the left: junction at x=640 (one-third from the left). */
-internal const val X_JUNCTION_NARROW_LEFT = 640
 
 private const val WINDOWING_FREEFORM = 5
 private const val WINDOWING_FULLSCREEN = 1
@@ -186,6 +185,12 @@ sealed class SplitSessionState {
          * session the whole fleet runs.
          */
         val nativePanes: Boolean = false,
+        /**
+         * Narrow-pane share of the screen width used by this session. Default 1/3 is the
+         * legacy geometry; the value is fixed at start and used by every bounds/junction
+         * operation for the session.
+         */
+        val narrowFraction: Float = DEFAULT_NARROW_FRACTION,
     ) : SplitSessionState()
 }
 
@@ -204,19 +209,55 @@ enum class SplitStartResult { OK, FREEFORM_UNAVAILABLE, LAUNCH_FAILED, DISABLED 
 data class SplitBounds(val left: Int, val top: Int, val right: Int, val bottom: Int)
 
 /**
- * Returns (wideBounds, narrowBounds) for the requested [side].
+ * Returns (wideBounds, narrowBounds) for [side], with [narrowFraction] of the width in the
+ * narrow pane.
  *
+ * The default 1/3 reproduces the legacy hardcoded layout:
  *   narrow-right → wide [0,84,1280,990]   narrow [1280,84,1920,990]
  *   narrow-left  → wide [640,84,1920,990]  narrow [0,84,640,990]
  */
-internal fun boundsFor(side: SplitSide): Pair<SplitBounds, SplitBounds> = when (side) {
-    SplitSide.RIGHT ->
-        SplitBounds(0, Y_TOP, X_JUNCTION_NARROW_RIGHT, Y_BOT) to
-            SplitBounds(X_JUNCTION_NARROW_RIGHT, Y_TOP, SCREEN_W, Y_BOT)
-    SplitSide.LEFT ->
-        SplitBounds(X_JUNCTION_NARROW_LEFT, Y_TOP, SCREEN_W, Y_BOT) to
-            SplitBounds(0, Y_TOP, X_JUNCTION_NARROW_LEFT, Y_BOT)
+internal fun boundsFor(
+    side: SplitSide,
+    narrowFraction: Float = DEFAULT_NARROW_FRACTION,
+): Pair<SplitBounds, SplitBounds> {
+    val junction = junctionXFor(side, narrowFraction)
+    return when (side) {
+        SplitSide.RIGHT ->
+            SplitBounds(0, Y_TOP, junction, Y_BOT) to
+                SplitBounds(junction, Y_TOP, SCREEN_W, Y_BOT)
+        SplitSide.LEFT ->
+            SplitBounds(junction, Y_TOP, SCREEN_W, Y_BOT) to
+                SplitBounds(0, Y_TOP, junction, Y_BOT)
+    }
 }
+
+/**
+ * X coordinate where the two panes meet, for [side] and [narrowFraction].
+ *
+ * For a narrow-right layout the narrow pane occupies the right share, so the junction moves
+ * left as the share grows; a narrow-left layout puts it on the left share instead.
+ */
+internal fun junctionXFor(
+    side: SplitSide,
+    narrowFraction: Float = DEFAULT_NARROW_FRACTION,
+): Int {
+    val fraction = narrowFraction.coerceIn(MIN_NARROW_FRACTION, MAX_NARROW_FRACTION)
+    val x = if (side == SplitSide.RIGHT) SCREEN_W * (1f - fraction) else SCREEN_W * fraction
+    return x.roundToInt().coerceIn(1, SCREEN_W - 1)
+}
+
+/** Resolves the pane activityType and journal label for the selected interaction mode. */
+private fun resolvePaneType(
+    mode: SplitPaneMode,
+    policy: PaneTypePolicy,
+): Pair<Int, String> = when (mode) {
+    SplitPaneMode.AUTO -> policy.paneType to policy.label
+    SplitPaneMode.TAP_FOCUS -> HelperBinderProtocol.PANE_TYPE_STANDARD to "standard(selected)"
+    SplitPaneMode.RAISE_OTHER -> HelperBinderProtocol.PANE_TYPE_RECENTS to "recents(selected)"
+}
+
+/** The other pane role. */
+private fun Pane.opposite(): Pane = if (this == Pane.NARROW) Pane.WIDE else Pane.NARROW
 
 private fun SplitTaskState.toBounds() = SplitBounds(left, top, right, bottom)
 
@@ -301,10 +342,11 @@ class SplitSessionManager(
      */
     private val verdict: SplitFreeformVerdict? = null,
     /**
-     * Firmware gate for the pane activityType (#130). Read once here and used for every pane
-     * launch / raise / mode flip in this session; the cluster projection keeps its own RECENTS.
+     * Firmware pane-type policy (#130). [resolvePaneType] uses it only for [SplitPaneMode.AUTO];
+     * a user-selected mode overrides it at every start. The cluster projection keeps its own
+     * RECENTS type.
      */
-    paneTypePolicy: PaneTypePolicy = PaneTypePolicy(),
+    private val paneTypePolicy: PaneTypePolicy = PaneTypePolicy(),
     /**
      * Firmware-native split launcher, consulted by [start] only while
      * [SplitPreferences.isNativeModeEnabled] is on (#139). Null (default) means no native launcher
@@ -326,9 +368,17 @@ class SplitSessionManager(
      */
     private val platformSdk: Int = Int.MAX_VALUE,
 ) {
-    /** activityType for PANES on this firmware — see [PaneTypePolicy]. */
-    private val paneType: Int = paneTypePolicy.paneType
-    private val paneTypeLabel: String = paneTypePolicy.label
+    // Resolved at the start of every freeform session from the selected SplitPaneMode.
+    // All reads/writes happen inside [mutex].
+    private var activePaneMode: SplitPaneMode = SplitPaneMode.AUTO
+    private var activePaneType: Int = paneTypePolicy.paneType
+    private var activePaneTypeLabel: String = paneTypePolicy.label
+    /**
+     * Role of the pane expected on top, used only as the fallback when the helper cannot name the
+     * top package. NARROW starts on top because it launches last; updated by the start, swap,
+     * change-app, z-order re-assert, backdrop-resurface and Switch window paths.
+     */
+    private var focusedPane: Pane = Pane.NARROW
 
     private val _state = MutableStateFlow<SplitSessionState>(SplitSessionState.Idle)
     val state: StateFlow<SplitSessionState> = _state.asStateFlow()
@@ -603,34 +653,46 @@ class SplitSessionManager(
         // No backdrop stands under native panes, and a freeform raise would drag the firmware's
         // windows out of their roots.
         if (current.nativePanes) return@withLock
-        val (wideBounds, narrowBounds) = boundsFor(current.pair.narrowSide)
-        reassertPaneLocked(current.pair.widePkg, wideBounds, widePaneDepartedEmitted)
-        reassertPaneLocked(current.pair.narrowPkg, narrowBounds, narrowPaneDepartedEmitted)
+        val (wideBounds, narrowBounds) = boundsFor(current.pair.narrowSide, current.narrowFraction)
+        val wideRaised = reassertPaneLocked(current.pair.widePkg, wideBounds, widePaneDepartedEmitted)
+        val narrowRaised = reassertPaneLocked(current.pair.narrowPkg, narrowBounds, narrowPaneDepartedEmitted)
+        when {
+            narrowRaised -> focusedPane = Pane.NARROW
+            wideRaised -> focusedPane = Pane.WIDE
+        }
     }
 
-    /** Single-pane half of [onBackdropResurfaced]. Must hold [mutex]. */
-    private suspend fun reassertPaneLocked(pkg: String, bounds: SplitBounds, departed: Boolean) {
+    /**
+     * Single-pane half of [onBackdropResurfaced]. Must hold [mutex].
+     *
+     * @return true when the raise landed; false when the pane was skipped or the raise failed.
+     */
+    private suspend fun reassertPaneLocked(
+        pkg: String,
+        bounds: SplitBounds,
+        departed: Boolean,
+    ): Boolean {
         if (departed) {
             Log.d(TAG, "reassertPanes: $pkg has departed — leaving it on its display")
-            return
+            return false
         }
         val state = helper.getTaskState(pkg)
         if (state == null || state.taskId == -1 || state.displayId != DISPLAY_SPLIT) {
             Log.d(TAG, "reassertPanes: skipping $pkg (state=$state)")
-            return
+            return false
         }
         // A pane the user dragged into the NATIVE split (mode 3/4) is no longer ours: the tick
         // detection is about to tear the session down, and a raise from this lifecycle edge would
         // fight it. Only a still-freeform pane is reasserted.
         if (state.windowingMode != WINDOWING_FREEFORM) {
             Log.d(TAG, "reassertPanes: $pkg is in mode ${state.windowingMode}, not ours — skipping")
-            return
+            return false
         }
-        if (helper.raiseFreeformTaskDetailed(pkg, DISPLAY_SPLIT, paneType)
+        if (helper.raiseFreeformTaskDetailed(pkg, DISPLAY_SPLIT, activePaneType)
             != RaiseOutcome.RAISED
         ) {
             Log.w(TAG, "reassertPanes: raise did not land for $pkg — leaving the session as is")
-            return
+            return false
         }
         // The raise may have RECREATED the task: a live task cannot be re-typed in place in either
         // direction of the STANDARD/RECENTS pair (the daemon removes it and relaunches), so the
@@ -638,9 +700,10 @@ class SplitSessionManager(
         val raised = helper.getTaskState(pkg)
         if (raised == null || raised.taskId == -1) {
             Log.w(TAG, "reassertPanes: $pkg has no readable task after the raise — bounds skipped")
-            return
+            return true
         }
         helper.setTaskBounds(raised.taskId, bounds)
+        return true
     }
 
     /**
@@ -735,9 +798,21 @@ class SplitSessionManager(
                 nativeSplitTickCount = 0
                 val result = startLocked(pair)
                 val started = _state.value as? SplitSessionState.Active
+                // startLocked returns DISABLED before resolving the mode; do not print the
+                // previous session's pane type/mode for an attempt that never used them.
+                val resolution = if (result == SplitStartResult.DISABLED) {
+                    ""
+                } else {
+                    " paneType=$activePaneTypeLabel mode=$activePaneMode"
+                }
                 journal.append(
-                    "start ${pair.label()} -> $result paneType=$paneTypeLabel" +
-                        if (started != null) " tasks narrow=${started.narrowTaskId} wide=${started.wideTaskId}" else ""
+                    "start ${pair.label()} -> $result$resolution" +
+                        if (started != null) {
+                            " fraction=${started.narrowFraction}" +
+                                " tasks narrow=${started.narrowTaskId} wide=${started.wideTaskId}"
+                        } else {
+                            ""
+                        }
                 )
                 if (oldAndroid) {
                     when (result) {
@@ -818,21 +893,21 @@ class SplitSessionManager(
         // self-heals: E-1 guarantees calibration retry continues until success, so any incorrect
         // main-display bounds will be overwritten by the next successful calibration tick.
         // This is an acknowledged bounded risk — no tryLock or timeout needed.
-        if (departureGraceDeadlines.values.any { nowMs() < it } || calibrationPendingPkgs.isNotEmpty()) {
+        if (departureGraceActiveLocked()) {
             return@withLock "панели ещё переезжают, повтори через пару секунд"
         }
         // Full no-op when any pane is on the cluster. mirror() assumes both panes are on the
         // main display: stamping main-screen bounds onto a departed (cluster-calibrated) task
         // would corrupt its calibration with no recovery path (the one-shot departed flag is
         // already set, so the watchdog will not re-apply cluster bounds).
-        if (narrowPaneDepartedEmitted || widePaneDepartedEmitted) {
+        if (paneDeparted(Pane.NARROW) || paneDeparted(Pane.WIDE)) {
             return@withLock "одна из панелей сейчас на приборке"
         }
         val newSide = if (current.pair.narrowSide == SplitSide.LEFT) SplitSide.RIGHT else SplitSide.LEFT
-        val (wideBounds, narrowBounds) = boundsFor(newSide)
+        val (wideBounds, narrowBounds) = boundsFor(newSide, current.narrowFraction)
         // E-2: re-check grace/pending immediately before the bounds writes to minimise the TOCTOU
         // window (see comment on the initial gate above).
-        if (departureGraceDeadlines.values.any { nowMs() < it } || calibrationPendingPkgs.isNotEmpty()) {
+        if (departureGraceActiveLocked()) {
             return@withLock "панели ещё переезжают, повтори через пару секунд"
         }
         helper.setTaskBounds(current.narrowTaskId, narrowBounds)
@@ -868,11 +943,11 @@ class SplitSessionManager(
         // a dead task id is harmless but calibratedBounds would apply to the WRONG slot.
         // Swapping after departure: same misalignment of the departed flag.
         // E-2: same TOCTOU rationale as mirror() — see its gate comment for details.
-        if (departureGraceDeadlines.values.any { nowMs() < it } || calibrationPendingPkgs.isNotEmpty()) return@withLock
-        if (narrowPaneDepartedEmitted || widePaneDepartedEmitted) return@withLock
-        val (wideBounds, narrowBounds) = boundsFor(current.pair.narrowSide)
+        if (departureGraceActiveLocked()) return@withLock
+        if (paneDeparted(Pane.NARROW) || paneDeparted(Pane.WIDE)) return@withLock
+        val (wideBounds, narrowBounds) = boundsFor(current.pair.narrowSide, current.narrowFraction)
         // E-2: re-check immediately before writing (same rationale as mirror).
-        if (departureGraceDeadlines.values.any { nowMs() < it } || calibrationPendingPkgs.isNotEmpty()) return@withLock
+        if (departureGraceActiveLocked()) return@withLock
         // Former narrow task → wide bounds; former wide task → narrow bounds.
         helper.setTaskBounds(current.narrowTaskId, wideBounds)
         helper.setTaskBounds(current.wideTaskId, narrowBounds)
@@ -888,7 +963,159 @@ class SplitSessionManager(
             narrowTaskId = current.wideTaskId,
             wideTaskId = current.narrowTaskId,
         )
+        // The task that was on top kept its z-order but changed role.
+        focusedPane = focusedPane.opposite()
     }
+
+    /**
+     * Raises the pane that is not currently on top, so the user can interact with the other app
+     * without simultaneous touch support.
+     *
+     * The top task is read from the helper and mapped to a pane; when that read is unavailable or
+     * returns a foreign (or duplicate-pair) package, [focusedPane] is used as the reference. A
+     * target that has departed to another display, or a session whose panes are mid-transfer or
+     * awaiting cluster calibration, is refused before the raise: [HelperClient.raiseFreeformTaskDetailed]
+     * runs `am start --display 0` and would yank that task off the cluster.
+     *
+     * The raise uses the session's pane activityType and falls back to [HelperClient.setFocusedTask]
+     * when the detailed raise does not land. Success is confirmed by re-reading the top package
+     * when the helper answers; when it cannot answer, the reported raise is trusted. If the raise
+     * re-created the task, its id is republished into [state] and its bounds are re-applied while
+     * the task is freeform on the split display.
+     *
+     * @return true when the switch is confirmed or the confirmation read is unavailable; false
+     * when the target is departed, the panes are moving, the raise fails, or another task stays
+     * on top.
+     */
+    suspend fun focusOtherPane(): Boolean = mutex.withLock {
+        val current = _state.value as? SplitSessionState.Active ?: return@withLock false
+        if (current.nativePanes) return@withLock false
+        val topPkg = topPackageOrNull()
+        val targetPane = resolveFocusTarget(current, topPkg)
+        val targetPkg = if (targetPane == Pane.NARROW) current.pair.narrowPkg else current.pair.widePkg
+        if (paneDeparted(targetPane)) {
+            journal.append("focusOther: ${targetPane.name} $targetPkg is on another display — skipped")
+            return@withLock false
+        }
+        if (departureGraceActiveLocked()) {
+            journal.append("focusOther: panes are moving — skipped")
+            return@withLock false
+        }
+        val targetTaskId = if (targetPane == Pane.NARROW) current.narrowTaskId else current.wideTaskId
+        if (!raisePaneToFrontLocked(targetPkg, targetTaskId)) {
+            journal.append("focusOther: could not raise ${targetPane.name} $targetPkg")
+            return@withLock false
+        }
+        adoptRaisedTaskLocked(current, targetPane, targetPkg)
+        val topAfter = topPackageOrNull()
+        if (topAfter != null && topAfter != targetPkg) {
+            journal.append("focusOther: raise reported OK but top is $topAfter (target ${targetPane.name} $targetPkg)")
+            return@withLock false
+        }
+        focusedPane = targetPane
+        if (topAfter == null) {
+            journal.append("focusOther -> ${targetPane.name} $targetPkg (top read unavailable)")
+        } else {
+            journal.append("focusOther -> ${targetPane.name} $targetPkg")
+        }
+        true
+    }
+
+    /** Reads the helper's top package, returning null when the read fails. */
+    private suspend fun topPackageOrNull(): String? = runCatching { helper.getTopTaskPackage() }
+        .onFailure { if (it is CancellationException) throw it }
+        .getOrNull()
+
+    /**
+     * Picks the pane the Switch window action should raise: the package on top is the primary
+     * signal, [focusedPane] is the fallback when the top read is unavailable or foreign.
+     */
+    private fun resolveFocusTarget(current: SplitSessionState.Active, topPkg: String?): Pane = when {
+        current.pair.narrowPkg == current.pair.widePkg -> focusedPane.opposite()
+        topPkg == current.pair.widePkg -> Pane.NARROW
+        topPkg == current.pair.narrowPkg -> Pane.WIDE
+        else -> focusedPane.opposite()
+    }
+
+    /**
+     * Raises [targetPkg] with the session's pane activity type, falling back to a direct
+     * [HelperClient.setFocusedTask] call when the detailed raise does not land.
+     *
+     * @return true when either raise path succeeded.
+     */
+    private suspend fun raisePaneToFrontLocked(targetPkg: String, targetTaskId: Int): Boolean {
+        val raisedByTask = runCatching {
+            helper.raiseFreeformTaskDetailed(targetPkg, DISPLAY_SPLIT, activePaneType) ==
+                RaiseOutcome.RAISED
+        }.onFailure {
+            if (it is CancellationException) throw it
+        }.getOrDefault(false)
+        if (raisedByTask) return true
+        return runCatching { helper.setFocusedTask(targetTaskId) }
+            .onFailure { if (it is CancellationException) throw it }
+            .getOrDefault(false)
+    }
+
+    /**
+     * Republishes a task id re-created by [raisePaneToFrontLocked] and re-applies [targetPane]'s
+     * bounds while the task is still freeform on the split display.
+     */
+    private suspend fun adoptRaisedTaskLocked(
+        current: SplitSessionState.Active,
+        targetPane: Pane,
+        targetPkg: String,
+    ) {
+        val raisedState = runCatching { helper.getTaskState(targetPkg) }
+            .onFailure { if (it is CancellationException) throw it }
+            .getOrNull()
+        if (raisedState == null || raisedState.taskId == -1) {
+            journal.append("focusOther: ${targetPane.name} has no readable task after raise — bounds skipped")
+            return
+        }
+        val idChanged = if (targetPane == Pane.NARROW) {
+            raisedState.taskId != current.narrowTaskId
+        } else {
+            raisedState.taskId != current.wideTaskId
+        }
+        if (idChanged) {
+            _state.value = if (targetPane == Pane.NARROW) {
+                current.copy(narrowTaskId = raisedState.taskId)
+            } else {
+                current.copy(wideTaskId = raisedState.taskId)
+            }
+            journal.append("focusOther: ${targetPane.name} task re-created id=${raisedState.taskId}")
+        }
+        val (wideBounds, narrowBounds) = boundsFor(current.pair.narrowSide, current.narrowFraction)
+        val targetBounds = if (targetPane == Pane.NARROW) narrowBounds else wideBounds
+        if (raisedState.displayId == DISPLAY_SPLIT &&
+            raisedState.windowingMode == WINDOWING_FREEFORM
+        ) {
+            runCatching { helper.setTaskBounds(raisedState.taskId, targetBounds) }
+                .onFailure {
+                    if (it is CancellationException) throw it
+                    journal.append("focusOther: bounds write failed for ${targetPane.name}: ${it.message}")
+                }
+        } else {
+            journal.append(
+                "focusOther: ${targetPane.name} not freeform on display 0 " +
+                    "(mode=${raisedState.windowingMode} display=${raisedState.displayId}) — bounds skipped"
+            )
+        }
+    }
+
+    /** True when [pane]'s task was observed on another display. Must be called under [mutex]. */
+    private fun paneDeparted(pane: Pane): Boolean = when (pane) {
+        Pane.NARROW -> narrowPaneDepartedEmitted
+        Pane.WIDE -> widePaneDepartedEmitted
+    }
+
+    /**
+     * True while a pane transfer or cluster calibration is in flight. Must be called under [mutex].
+     * A raise in this window can target a task that the transfer is about to re-create.
+     */
+    private fun departureGraceActiveLocked(): Boolean =
+        departureGraceDeadlines.values.any { nowMs() < it } ||
+            calibrationPendingPkgs.isNotEmpty()
 
     /**
      * Replaces one pane with [newPkg]: launches it in the pane's bounds, then
@@ -919,7 +1146,7 @@ class SplitSessionManager(
                     }
                     return@withLock replace37Locked(newPair)
                 }
-                val (wideBounds, narrowBounds) = boundsFor(current.pair.narrowSide)
+                val (wideBounds, narrowBounds) = boundsFor(current.pair.narrowSide, current.narrowFraction)
                 val paneBounds = if (pane == Pane.NARROW) narrowBounds else wideBounds
                 val oldTaskId = if (pane == Pane.NARROW) current.narrowTaskId else current.wideTaskId
 
@@ -929,7 +1156,7 @@ class SplitSessionManager(
                 val result = helper.launchFreeform(
                     newPkg, DISPLAY_SPLIT,
                     paneBounds.left, paneBounds.top, paneBounds.right, paneBounds.bottom,
-                    paneType,
+                    activePaneType,
                 )
                 if (result == FreeformLaunchResult.UNAVAILABLE) {
                     journal.append("changeApp ${pane.name} $newPkg -> freeform unavailable")
@@ -954,6 +1181,9 @@ class SplitSessionManager(
                 // newTaskId would flip the task to FULLSCREEN, triggering a MAXIMIZED watchdog
                 // tick → SessionEnded, collapsing the split.
                 //
+                // The launched app is on top. If dismissReplacedTask runs below, its re-assert
+                // raises narrow and then wide, and overwrites this with the real top afterwards.
+                focusedPane = pane
                 // Also skip when the replaced task lives on another display (displayId != 0):
                 // dismissReplacedTask flips it to FULLSCREEN, which the daemon's compat path
                 // resolves to am-stack-remove + am-start on display 0 — yanking the departed
@@ -973,7 +1203,12 @@ class SplitSessionManager(
                 }
                 prefs.saveLastPair(newPair)
                 // Ordering is load-bearing for the E-4 guarantee: state must be published BEFORE the graceLock cleanup below (see structural note in tests).
-                _state.value = SplitSessionState.Active(newPair, newNarrowTaskId, newWideTaskId)
+                _state.value = SplitSessionState.Active(
+                    pair = newPair,
+                    narrowTaskId = newNarrowTaskId,
+                    wideTaskId = newWideTaskId,
+                    narrowFraction = current.narrowFraction,
+                )
                 // New app is live — clear any stale closed, departed, grace, noise and COVERED-tick
                 // flags for this pane. coveredTickCount is also cleared: changeApp replaces a pane
                 // mid-session, and the partial tick count from before the swap could allow COVERED
@@ -1061,10 +1296,10 @@ class SplitSessionManager(
             // Not on the split display (cluster, or INVALID mid-reparent): leave it to placePane.
             if (splitDisplayOnly && state.displayId != DISPLAY_SPLIT) return@runCatching
             // Step 1: gentle mode flip — preserves the app process (media session survives).
-            // Typed like every other pane placement ([paneType]): on known-good firmware STANDARD,
-            // so the task flipped into freeform ends up with its own root task instead of a leaf
-            // under the shared root (which leaves the pane touch-dead).
-            helper.setTaskWindowingMode(state.taskId, WINDOWING_FREEFORM, paneType)
+            // Typed like every other pane placement ([activePaneType]): on known-good firmware
+            // STANDARD, so the task flipped into freeform ends up with its own root task instead
+            // of a leaf under the shared root (which leaves the pane touch-dead).
+            helper.setTaskWindowingMode(state.taskId, WINDOWING_FREEFORM, activePaneType)
             val afterFlip = helper.getTaskState(pkg)
             if (afterFlip != null && afterFlip.windowingMode == WINDOWING_FREEFORM) return@runCatching
             // Step 2: flip did not land — force-stop so launchFreeform creates a fresh task.
@@ -1180,7 +1415,7 @@ class SplitSessionManager(
     private suspend fun launchPaneLocked(pkg: String, bounds: SplitBounds): FreeformLaunchResult =
         helper.launchFreeform(
             pkg, DISPLAY_SPLIT, bounds.left, bounds.top, bounds.right, bounds.bottom,
-            paneType,
+            activePaneType,
         )
 
     /**
@@ -1251,7 +1486,7 @@ class SplitSessionManager(
      */
     private suspend fun raisePaneLocked(pkg: String, bounds: SplitBounds): FreeformLaunchResult {
         repeat(PANE_RAISE_MAX_ATTEMPTS) { index ->
-            when (helper.raiseFreeformTaskDetailed(pkg, DISPLAY_SPLIT, paneType)) {
+            when (helper.raiseFreeformTaskDetailed(pkg, DISPLAY_SPLIT, activePaneType)) {
                 RaiseOutcome.RAISED -> {
                     val raised = helper.getTaskState(pkg)
                     if (raised != null && raised.taskId != -1 &&
@@ -1459,7 +1694,14 @@ class SplitSessionManager(
         }
             .onFailure { journal.append("freeform flag write threw: ${it.message}") }
             .onSuccess { if (!it) journal.append("freeform flag write failed") }
-        val (wideBounds, narrowBounds) = boundsFor(pair.narrowSide)
+        val paneMode = prefs.getPaneMode()
+        activePaneMode = paneMode
+        val (resolvedPaneType, resolvedPaneTypeLabel) = resolvePaneType(paneMode, paneTypePolicy)
+        activePaneType = resolvedPaneType
+        activePaneTypeLabel = resolvedPaneTypeLabel
+        val narrowFraction = prefs.getNarrowFraction()
+            .coerceIn(MIN_NARROW_FRACTION, MAX_NARROW_FRACTION)
+        val (wideBounds, narrowBounds) = boundsFor(pair.narrowSide, narrowFraction)
         // try/finally starts HERE — before backdrop.show() — so that cancellation landing
         // inside show()'s suspend (the field-confirmed widget bug vector) is also covered.
         // hide() is a regular function and executes safely in a finally during cancellation.
@@ -1513,7 +1755,14 @@ class SplitSessionManager(
                 }
 
             prefs.saveLastPair(pair)
-            _state.value = SplitSessionState.Active(pair, narrowTaskId, wideTaskId)
+            _state.value = SplitSessionState.Active(
+                pair = pair,
+                narrowTaskId = narrowTaskId,
+                wideTaskId = wideTaskId,
+                narrowFraction = narrowFraction,
+            )
+            // Narrow launches last, so it starts on top and receives touch in RECENTS mode.
+            focusedPane = Pane.NARROW
             startWatchdogLocked()
             // Freeform is confirmed live: clear the reboot hint in settings, and drop any
             // unsupported verdict — a working start disproves it whatever latched it (#139).
@@ -1665,19 +1914,10 @@ class SplitSessionManager(
         val narrowDeparted = narrowPaneDepartedEmitted
         val wideDeparted = widePaneDepartedEmitted
         // Try raise via TX_RAISE_FREEFORM_TASK; fall back to setFocusedTask when the daemon
-        // is too old to handle the new TX (returns false) or the raise itself fails.
-        val raise1 = narrowDeparted ||
-            helper.raiseFreeformTask(narrowPkg, activityType = paneType)
-        val raise2 = wideDeparted ||
-            helper.raiseFreeformTask(widePkg, activityType = paneType)
-        // Log raw raise outcomes BEFORE the fallback masks them — critical for on-car diagnosis
-        // if the raise stops working (component resolution fails, am start errors, binder timeout).
-        // A departed pane has raise=true by the departed flag; that path is never logged here.
-        if (!raise1 || !raise2) {
-            Log.w(TAG, "$caller: raiseFreeformTask failed (narrow=$raise1 wide=$raise2) — falling back to setFocusedTask")
-        }
-        val effective1 = raise1 || helper.setFocusedTask(narrowTaskId)
-        val effective2 = raise2 || helper.setFocusedTask(wideTaskId)
+        // is too old to handle the new TX (returns false) or the raise itself fails. A departed
+        // pane is treated as successfully left in place and is never raised here.
+        val effective1 = raiseForZOrder(narrowPkg, narrowTaskId, narrowDeparted, caller)
+        val effective2 = raiseForZOrder(widePkg, wideTaskId, wideDeparted, caller)
         if (!effective1 || !effective2) {
             Log.w(TAG, "$caller: pane raise failed (narrow=$effective1 wide=$effective2)")
         }
@@ -1685,6 +1925,29 @@ class SplitSessionManager(
             Log.w(TAG, "$caller: hiding backdrop — both pane raise calls failed")
             backdrop.hide()
         }
+        // Narrow is raised first, wide second, so a live wide pane ends on top. A departed pane
+        // is not actually raised by the short-circuit above, so it cannot become the top reference.
+        when {
+            !wideDeparted && effective2 -> focusedPane = Pane.WIDE
+            !narrowDeparted && effective1 -> focusedPane = Pane.NARROW
+        }
+    }
+
+    /**
+     * Raises one pane for [reAssertSplitZOrder], falling back to [HelperClient.setFocusedTask]
+     * when the detailed raise fails. A departed pane is not raised and counts as handled; its
+     * raise outcome is never logged because it is deliberately left on its other display.
+     */
+    private suspend fun raiseForZOrder(
+        pkg: String,
+        taskId: Int,
+        departed: Boolean,
+        caller: String,
+    ): Boolean {
+        if (departed) return true
+        if (helper.raiseFreeformTask(pkg, activityType = activePaneType)) return true
+        Log.w(TAG, "$caller: raiseFreeformTask failed for $pkg — falling back to setFocusedTask")
+        return helper.setFocusedTask(taskId)
     }
 
     // ── Media-key reroute poll ─────────────────────────────────────────────────
@@ -2136,7 +2399,7 @@ class SplitSessionManager(
         }
         // ─────────────────────────────────────────────────────────────────────────
 
-        val (wideBounds, narrowBounds) = boundsFor(current.pair.narrowSide)
+        val (wideBounds, narrowBounds) = boundsFor(current.pair.narrowSide, current.narrowFraction)
 
         // Classify narrow pane first.
         val narrowEnded = handlePaneLocked(

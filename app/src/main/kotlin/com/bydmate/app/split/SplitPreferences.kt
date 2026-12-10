@@ -5,10 +5,34 @@ import android.content.SharedPreferences
 import com.bydmate.app.cluster.voiceCompanionsFromCsv
 import com.bydmate.app.cluster.voiceCompanionsToCsv
 
-/** Which side of the screen holds the narrow (one-third) pane. */
+/** Which side of the screen holds the narrow pane. */
 enum class SplitSide { LEFT, RIGHT }
 
-/** An app pair ready to fill the split layout: [narrowPkg] in one-third, [widePkg] in two-thirds. */
+/** Default share of the screen width occupied by the narrow pane (one third). */
+const val DEFAULT_NARROW_FRACTION = 1f / 3f
+
+/** Narrow-share limits that keep both panes usable. */
+const val MIN_NARROW_FRACTION = 0.2f
+const val MAX_NARROW_FRACTION = 0.8f
+
+/**
+ * How the two freeform panes are allowed to share input focus.
+ *
+ * [AUTO] keeps the firmware policy from [PaneTypePolicy]: STANDARD panes (both windows
+ * independently touchable) on known-good firmware, RECENTS panes (only the top window
+ * touchable) everywhere else.
+ *
+ * [TAP_FOCUS] forces STANDARD panes so each pane owns its root task and input region; a tap
+ * on either pane focuses it. This is the desired mode, but firmware that kills a STANDARD
+ * pane on its first tap reports the dead pane through the ordinary PaneClosed path.
+ *
+ * [RAISE_OTHER] forces RECENTS panes: only the top pane receives touch, and the pill menu's
+ * "Switch window" action raises the other pane. The safe fallback when tap-to-focus is
+ * unsupported.
+ */
+enum class SplitPaneMode { AUTO, TAP_FOCUS, RAISE_OTHER }
+
+/** An app pair ready to fill the split layout: [narrowPkg] in the narrow pane, [widePkg] in the wide one. */
 data class SplitPair(
     val narrowPkg: String,
     val widePkg: String,
@@ -60,6 +84,21 @@ interface SplitPreferences {
 
     /** Persists the native-mode switch state. */
     fun setNativeModeEnabled(enabled: Boolean) {}
+
+    /** Selected freeform interaction mode; [SplitPaneMode.AUTO] preserves the firmware policy. */
+    fun getPaneMode(): SplitPaneMode = SplitPaneMode.AUTO
+
+    /** Persists the freeform interaction mode. */
+    fun setPaneMode(mode: SplitPaneMode) {}
+
+    /**
+     * Narrow-pane share of the screen width, clamped to [MIN_NARROW_FRACTION]..[MAX_NARROW_FRACTION].
+     * Non-finite stored values fall back to [DEFAULT_NARROW_FRACTION].
+     */
+    fun getNarrowFraction(): Float = DEFAULT_NARROW_FRACTION
+
+    /** Persists the narrow-pane share; applied by the next split start. */
+    fun setNarrowFraction(fraction: Float) {}
 
     /** Steering-wheel keycode that toggles the split (Settings → Разделение экрана); 0 = none. */
     fun getSteeringKeyCode(): Int = 0
@@ -178,6 +217,40 @@ class SplitPreferencesImpl(context: Context) : SplitPreferences {
         prefs.edit().putBoolean(KEY_NATIVE_MODE, enabled).apply()
     }
 
+    override fun getPaneMode(): SplitPaneMode =
+        when (prefs.getString(KEY_PANE_MODE, null)) {
+            "tap_focus" -> SplitPaneMode.TAP_FOCUS
+            "raise_other" -> SplitPaneMode.RAISE_OTHER
+            else -> SplitPaneMode.AUTO
+        }
+
+    override fun setPaneMode(mode: SplitPaneMode) {
+        val value = when (mode) {
+            SplitPaneMode.AUTO -> "auto"
+            SplitPaneMode.TAP_FOCUS -> "tap_focus"
+            SplitPaneMode.RAISE_OTHER -> "raise_other"
+        }
+        prefs.edit().putString(KEY_PANE_MODE, value).apply()
+    }
+
+    override fun getNarrowFraction(): Float {
+        val stored = prefs.getFloat(KEY_NARROW_FRACTION, DEFAULT_NARROW_FRACTION)
+        return if (stored.isFinite()) {
+            stored.coerceIn(MIN_NARROW_FRACTION, MAX_NARROW_FRACTION)
+        } else {
+            DEFAULT_NARROW_FRACTION
+        }
+    }
+
+    override fun setNarrowFraction(fraction: Float) {
+        val clamped = if (fraction.isFinite()) {
+            fraction.coerceIn(MIN_NARROW_FRACTION, MAX_NARROW_FRACTION)
+        } else {
+            DEFAULT_NARROW_FRACTION
+        }
+        prefs.edit().putFloat(KEY_NARROW_FRACTION, clamped).apply()
+    }
+
     override fun isFreeformSplitInUse(): Boolean = freeformSplitInUse(
         featureEnabled = isFeatureEnabled(),
         nativeMode = isNativeModeEnabled(),
@@ -204,6 +277,8 @@ class SplitPreferencesImpl(context: Context) : SplitPreferences {
         const val KEY_NARROW_SIDE = "narrow_side"
         const val KEY_FEATURE_ENABLED = "feature_enabled"
         const val KEY_NATIVE_MODE = "native_mode"
+        const val KEY_PANE_MODE = "pane_mode"
+        const val KEY_NARROW_FRACTION = "narrow_fraction"
         const val KEY_STEERING_KEYCODE = "steering_keycode"
         const val KEY_STEERING_COMPANIONS = "steering_keycode_companions"
         const val DEFAULT_SIDE = "right"
