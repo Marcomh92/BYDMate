@@ -855,6 +855,8 @@ object AppModule {
         nativeLauncher = com.bydmate.app.split.NativeSplitLauncher(ctx, journal),
         // #385: below Android 12 (DiLink 3/4) a start is attempted and its outcome is checked.
         platformSdk = android.os.Build.VERSION.SDK_INT,
+        // Pre-split restore: a launcher target is re-entered with the HOME key, not by task id.
+        isHomePackage = homePackageMatcher(ctx),
         // The firmware's own 3:7 split (OTA V1.6). isApplicable() is false on every other
         // firmware, so this is inert for the rest of the fleet.
         split37 = com.bydmate.app.split.Split37Engine(
@@ -902,4 +904,17 @@ object AppModule {
         }
     }
 
+}
+
+/**
+ * Predicate answering "is this the launcher/home package?" for the split pre-split restore.
+ * Resolved once: the launcher cannot change while the process lives.
+ */
+private fun homePackageMatcher(ctx: Context): (String) -> Boolean {
+    val home = ctx.packageManager.resolveActivity(
+        android.content.Intent(android.content.Intent.ACTION_MAIN)
+            .addCategory(android.content.Intent.CATEGORY_HOME),
+        android.content.pm.PackageManager.MATCH_DEFAULT_ONLY,
+    )?.activityInfo?.packageName
+    return { pkg -> pkg == home }
 }

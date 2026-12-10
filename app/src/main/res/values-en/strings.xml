@@ -1469,6 +1469,9 @@
     <string name="split_menu_pick_left">App on the left…</string>
     <string name="split_menu_pick_right">App on the right…</string>
     <string name="split_menu_exit">Exit</string>
+    <string name="split_menu_restore">Restore split</string>
+    <string name="split_action_swap_windows">Swap windows</string>
+    <string name="split_pill_menu">Split menu</string>
     <string name="split_picker_title_change">Choose an app</string>
     <string name="split_picker_title_left">Choose an app for the left pane</string>
     <string name="split_picker_title_right">Choose an app for the right pane</string>
@@ -1556,6 +1559,10 @@
     <string name="settings_split_ratio_two_fifths">2/5</string>
     <string name="settings_split_ratio_half">1/2</string>
     <string name="settings_split_ratio_hint">Applies the next time split screen starts.</string>
+    <string name="settings_split_side_title">Narrow pane side</string>
+    <string name="settings_split_side_left">Left</string>
+    <string name="settings_split_side_right">Right</string>
+    <string name="settings_split_side_hint">Applies the next time split screen starts.</string>
     <string name="settings_split_mechanism_platformized_hint">On this firmware the car itself splits the screen: the 1/3 and 2/3 panes, the divider and the swap gesture are native. BYDMate only starts the chosen pair and returns an app to its pane.</string>
     <string name="settings_split_try_native_hint">Try the Native split mode.</string>
     <string name="settings_split_launch_header">How to launch</string>

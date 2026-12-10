@@ -60,6 +60,10 @@ class SplitOverlayController @Inject constructor(
     internal var pillView: SplitPillView? = null
         private set
 
+    // Restore affordance: attached only while a maximized pane hides the split (Dormant MAXIMIZED).
+    internal var restoreView: SplitPillView? = null
+        private set
+
     // App list cache for the picker (populated once per session, cleared on SessionEnded/Idle).
     @Volatile private var launcherApps: List<LauncherAppEntry> = emptyList()
     @Volatile private var appListReady: Boolean = false
@@ -172,10 +176,14 @@ class SplitOverlayController @Inject constructor(
         ownAppForegrounded = foreground
         if (foreground) {
             tearDownPill()
+            tearDownRestore()
         } else {
+            val state = sessionManager.state.value
             // A native 3:7 session is drawn by the firmware and has no pill of ours to restore.
-            val active = sessionManager.state.value as? SplitSessionState.Active
+            val active = state as? SplitSessionState.Active
             if (active != null && !active.nativePanes) ensurePillAttached(junctionXFromCurrentState())
+            val dormant = state as? SplitSessionState.Dormant
+            if (dormant != null && dormant.reason == EndReason.MAXIMIZED) ensureRestoreAttached()
         }
     }
 
@@ -200,10 +208,25 @@ class SplitOverlayController @Inject constructor(
                     tearDownPill()
                     clearAppCache()
                 }
+                is SplitSessionState.Dormant -> {
+                    // The session is off screen. The pill belongs to a live split, so it goes
+                    // away; only a maximized pane leaves a restore affordance the user can press.
+                    unregisterCloseSystemDialogsReceiver()
+                    logic.dismissPicker()
+                    tearDownPill()
+                    if (state.reason == EndReason.MAXIMIZED && !ownAppForegrounded) {
+                        ensureRestoreAttached()
+                    } else {
+                        tearDownRestore()
+                    }
+                }
                 is SplitSessionState.Active -> {
                     // Session is now Active: the pill is owned by the session, not the
                     // first-pair picker. Unregister the Idle-picker receiver if it was armed.
                     unregisterCloseSystemDialogsReceiver()
+                    // A restore affordance belongs to a dormant session only. It must never
+                    // survive into a live split, including a restore that just succeeded.
+                    tearDownRestore()
                     if (state.nativePanes) {
                         // The firmware draws these panes with its own divider: there is no
                         // junction of ours to sit on and no pane we could change from a menu.
@@ -254,7 +277,13 @@ class SplitOverlayController @Inject constructor(
                     // Backdrop is already hidden by the manager; remove pill and reset.
                     logic.dismissPicker()
                     tearDownPill()
+                    tearDownRestore()
                     clearAppCache()
+                }
+                is SplitEvent.SessionDormant -> {
+                    // The state observer owns the Dormant transition (pill out, restore in for
+                    // MAXIMIZED); a picker must not survive it.
+                    logic.dismissPicker()
                 }
             }
         }
@@ -303,12 +332,34 @@ class SplitOverlayController @Inject constructor(
     }
 
     /**
+     * Attaches the restore affordance used while a maximized pane hides the split.
+     * Idempotent: the state observer and the foreground edge may both ask for it.
+     */
+    private fun ensureRestoreAttached() {
+        if (restoreView != null) return
+        val view = SplitPillView(context)
+        view.onRestoreTap = {
+            controllerScope.launch { sessionManager.restoreSplit() }
+        }
+        view.attachRestore()
+        restoreView = view
+    }
+
+    private fun tearDownRestore() {
+        restoreView?.detach()
+        restoreView = null
+    }
+
+    /**
      * Tears down the pill if the session is currently Idle.
      * Called after first-pair picker cancel and after StartSplit failure so a pill
      * attached solely for the picker does not float over other apps with no session.
      */
     private fun tearDownPillIfIdle() {
-        if (sessionManager.state.value is SplitSessionState.Idle) tearDownPill()
+        if (sessionManager.state.value is SplitSessionState.Idle) {
+            tearDownPill()
+            tearDownRestore()
+        }
     }
 
     // ── User-interaction handlers (run on main thread via ComposeView callbacks) ──
@@ -324,7 +375,7 @@ class SplitOverlayController @Inject constructor(
 
     private fun handleMenuAction(action: MenuAction) {
         val state = sessionManager.state.value as? SplitSessionState.Active
-        val narrowSide = state?.pair?.narrowSide ?: SplitSide.RIGHT
+        val narrowSide = state?.pair?.narrowSide ?: splitPrefs.getNarrowSide()
         val cmd = logic.onMenuAction(action, narrowSide)
         pillView?.setMenuVisible(false)
         // When PICK_LEFT / PICK_RIGHT transitions pickerMode to ChangePane, sync the view so
@@ -365,10 +416,19 @@ class SplitOverlayController @Inject constructor(
                 }
             }
         }
-        val cmd = logic.onAppPicked(pkg)
+        val cmd = logic.onAppPicked(pkg, narrowSideForPicker())
         syncLogicToView()
         executeCommand(cmd)
     }
+
+    /**
+     * Side the narrow pane takes for a pick that is not against a live session.
+     * An Active session knows its own side (a session-only swap wins); otherwise the configured
+     * preference decides, so the first launch matches Settings.
+     */
+    private fun narrowSideForPicker(): SplitSide =
+        (sessionManager.state.value as? SplitSessionState.Active)?.pair?.narrowSide
+            ?: splitPrefs.getNarrowSide()
 
     /**
      * System back was pressed while the picker overlay was open.
@@ -436,7 +496,7 @@ class SplitOverlayController @Inject constructor(
         // Header must name the target pane; set before setPickerMode so the picker window
         // is created with the correct title already in state.
         val narrowSide = (sessionManager.state.value as? SplitSessionState.Active)?.pair?.narrowSide
-            ?: SplitSide.RIGHT
+            ?: splitPrefs.getNarrowSide()
         view.setPickerTitleRes(pickerTitleRes(logic.pickerMode, narrowSide))
         view.setPickerMode(logic.pickerMode)
         // Update the displayed app list with per-mode exclusions (Fix 3: same-app guard in data).

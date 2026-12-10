@@ -56,6 +56,7 @@ import com.bydmate.app.split.SplitSessionManager
 import com.bydmate.app.split.SplitSessionState
 import com.bydmate.app.split.SplitSide
 import com.bydmate.app.split.SplitStartResult
+import com.bydmate.app.split.SplitToggleResult
 import com.bydmate.app.util.AppStrings
 import com.bydmate.app.util.appLocalizedContext
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -1057,25 +1058,28 @@ class ActionDispatcher @Inject @Suppress("LongParameterList") constructor( // Hi
     }
 
     /**
-     * "split_screen_toggle": session running → exit, otherwise restore the last pair.
+     * "split_screen_toggle": session running → exit (restoring the pre-split app), dormant
+     * session → re-attach its existing tasks, otherwise start the saved pair.
      * No payload, no speed gate. The first-pair picker is deliberately NOT opened from
      * automation (a rule fires without anyone waiting to answer a dialog), so a pair
      * that was never saved is a plain failure.
      */
     private suspend fun dispatchSplitScreenToggle(): DispatchResult {
-        if (splitSessionManager.state.value is SplitSessionState.Active) {
-            splitSessionManager.exit()
-            return DispatchResult(true)
-        }
-        return when (splitSessionManager.startLastPair()) {
-            null -> DispatchResult(false, appStrings.get(R.string.dispatch_split_pair_not_saved))
-            SplitStartResult.OK -> DispatchResult(true)
-            SplitStartResult.FREEFORM_UNAVAILABLE ->
-                DispatchResult(false, freeformUnavailableHint())
-            SplitStartResult.LAUNCH_FAILED ->
-                DispatchResult(false, appStrings.get(R.string.split_launch_failed))
-            SplitStartResult.DISABLED ->
-                DispatchResult(false, appStrings.get(R.string.split_feature_disabled))
+        return when (val outcome = splitSessionManager.toggleByUser()) {
+            SplitToggleResult.Exited -> DispatchResult(true)
+            // A double tap changed nothing; it is not a failure, and there is nothing to report.
+            SplitToggleResult.Suppressed -> DispatchResult(true)
+            SplitToggleResult.NoPair ->
+                DispatchResult(false, appStrings.get(R.string.dispatch_split_pair_not_saved))
+            is SplitToggleResult.Start -> when (outcome.result) {
+                SplitStartResult.OK -> DispatchResult(true)
+                SplitStartResult.FREEFORM_UNAVAILABLE ->
+                    DispatchResult(false, freeformUnavailableHint())
+                SplitStartResult.LAUNCH_FAILED ->
+                    DispatchResult(false, appStrings.get(R.string.split_launch_failed))
+                SplitStartResult.DISABLED ->
+                    DispatchResult(false, appStrings.get(R.string.split_feature_disabled))
+            }
         }
     }
 

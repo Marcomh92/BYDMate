@@ -750,12 +750,16 @@ BYDMate windows only. The native split and UI7 have neither setting, and their b
 
 - **Window switching** — how the two windows share focus: "Auto" (default, behavior as before: on tested firmware both windows are independent, elsewhere the top window is active), "Tap to focus" (both windows receive touches, focus follows the tap), "Button switch" (only the top window is active; the other is raised with the "Switch window" menu item).
 - **Narrow pane width** — 1/4, 1/3 (default), 2/5, or 1/2. Applies the next time the split starts; a running session keeps its current bounds.
+- **Narrow pane side** — Left or Right. Applies the next time the split starts, together with the saved app pair.
+
+Swapping windows or sides from the pill menu lasts only for the running session and is not saved: the next start always uses the configured pair and side.
 
 Why only one pane is active at a time: on API 31+ both panes share one root task, so touches reach only the top window. "Auto" + 1/3 is the same geometry and pane policy as before. The app does not change the firmware, and there is no simultaneous interaction with both windows.
 
 ### How It Fits With the Rest
 
-- If something fullscreen opens on top (reverse gear, cameras, video), the split closes by itself. Bring it back the usual way: a widget tap or by voice.
+- If something fullscreen opens on top (reverse gear, cameras, video), the split goes dormant instead of closing: bring it back the usual way (a widget tap or by voice) and the same app windows reappear without relaunching. If you maximized a pane with the firmware's own button, a "Restore split" button stays on screen for the same purpose.
+- When the split closes, you return to the app that was open before it.
 - The Back button from BYDMate returns you to the split.
 - If you start DiLink's own split screen, ours closes cleanly: two splits do not run at once.
 

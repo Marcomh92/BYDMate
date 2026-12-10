@@ -2,7 +2,7 @@
 description: Entry point for BYDMate documentation: overview, stack, structure, glossary, and reading path.
 keywords: []
 status: Current
-related: [ARCHITECTURE.md, VOICE_COMMANDS.md]
+related: [ARCHITECTURE.md, VOICE_COMMANDS.md, features/SPLIT_SCREEN.md]
 ---
 # MASTER.md
 
@@ -26,6 +26,7 @@ Kotlin, Jetpack Compose (Material3), Android 10+. Gradle build. Vehicle data is 
 - **Cluster** — projecting the app onto the dashboard while driving
 - **"Advanced" mode** — projection as a separate window on the cluster display (changes the system window-mode setting)
 - **Native split** — split screen provided by the firmware, not by BYDMate windows
+- **Dormant** — a split session off-screen but remembered (pane task ids kept), restorable without relaunching
 - **Allow-list** — the closed set of vehicle commands the app may send; anything else is refused (DPP-002)
 - **Snapshot** — the latest vehicle-data sample held by the service; a missing or stale snapshot blocks gated actions (DPP-003)
 
@@ -36,5 +37,5 @@ Kotlin, Jetpack Compose (Material3), Android 10+. Gradle build. Vehicle data is 
 3. `docs/TESTING.md` — CI gates, commands, baselines, environment quirks
 4. `CHANGELOG.md` — what changed between versions
 5. `docs/VOICE_COMMANDS.md` — offline voice commands
-6. `app/src/main/kotlin/com/bydmate/app/split/` — split screen: `SplitPreferences`, `SplitSessionManager`, the pill and menu
+6. `app/src/main/kotlin/com/bydmate/app/split/` — split screen: `SplitPreferences`, `SplitSessionManager`, the pill and menu (`docs/features/SPLIT_SCREEN.md` is the contract)
 7. `docs/FORK_SYNC.md` — fork maintenance: upstream sync, signed release, signing key

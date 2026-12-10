@@ -46,6 +46,12 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.foundation.Canvas as ComposeCanvas
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.setViewTreeLifecycleOwner
@@ -77,8 +83,12 @@ private const val HAMBURGER_GAP_PX = 7      // gap between lines
 
 // Menu window (wider to fit Russian menu labels; on-car-adjust).
 private const val MENU_WIN_W = 360
-// circle-area height + 6 items × ~64 px + top/bottom margin; on-car-adjust.
-private const val MENU_WIN_H = CIRCLE_WIN_SIZE + 64 * 6 + 48
+// Gap between the stacked swap button and the menu pill.
+private const val SWAP_GAP_PX = 8
+// Collapsed window height: swap button + gap + pill, stacked so the pill keeps its old position.
+private const val STACKED_BUTTONS_H = CIRCLE_WIN_SIZE * 2 + SWAP_GAP_PX
+// stacked button area + 6 items × ~64 px + top/bottom margin; on-car-adjust.
+private const val MENU_WIN_H = STACKED_BUTTONS_H + 64 * 6 + 48
 
 // Picker window (full-screen).
 private const val PICKER_WIN_W = WindowManager.LayoutParams.MATCH_PARENT
@@ -88,6 +98,12 @@ private const val PICKER_WIN_H = WindowManager.LayoutParams.MATCH_PARENT
 
 /** An installed launcher app shown in the picker grid. */
 data class LauncherAppEntry(val pkg: String, val label: String, val icon: Bitmap)
+
+/**
+ * Which control the pill window renders: the normal swap + menu stack while a session is on
+ * screen, or the single restore button offered after the firmware maximises a pane.
+ */
+private enum class PillMode { NORMAL, RESTORE }
 
 // ── SplitPillView ──────────────────────────────────────────────────────────────
 
@@ -107,9 +123,12 @@ class SplitPillView(private val context: Context) {
     private val pickerTitleResState: MutableState<Int> = mutableStateOf(0)
     private val appsState: MutableState<List<LauncherAppEntry>> = mutableStateOf(emptyList())
     private val junctionXState: MutableState<Int> = mutableStateOf(X_JUNCTION_NARROW_RIGHT)
+    private val modeState: MutableState<PillMode> = mutableStateOf(PillMode.NORMAL)
 
     // Callbacks set by the controller:
     var onPillTap: () -> Unit = {}
+    /** Restore-split affordance tapped (rendered only in [PillMode.RESTORE]). */
+    var onRestoreTap: () -> Unit = {}
     var onMenuAction: (MenuAction) -> Unit = {}
     var onAppPicked: (String) -> Unit = {}
     /** System back pressed while the picker overlay is open. */
@@ -128,10 +147,26 @@ class SplitPillView(private val context: Context) {
 
     fun attach(junctionX: Int) {
         if (pillComposeView != null) return
+        modeState.value = PillMode.NORMAL
         junctionXState.value = junctionX
         val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
         wm = windowManager
         attachPillWindow(windowManager, junctionX)
+    }
+
+    /**
+     * Attaches the single restore button shown while a maximised pane hides the split.
+     *
+     * It sits at a fixed bottom-centre position: no junction is visible to anchor to, and the
+     * user must be able to reach it from wherever the firmware put the maximized window.
+     */
+    fun attachRestore() {
+        if (pillComposeView != null) return
+        modeState.value = PillMode.RESTORE
+        junctionXState.value = SCREEN_W / 2
+        val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        wm = windowManager
+        attachPillWindow(windowManager, SCREEN_W / 2)
     }
 
     fun detach() {
@@ -145,6 +180,7 @@ class SplitPillView(private val context: Context) {
         pillParams = null
         menuVisibleState.value = false
         pickerModeState.value = null
+        modeState.value = PillMode.NORMAL
         wm = null
     }
 
@@ -205,8 +241,11 @@ class SplitPillView(private val context: Context) {
             setViewTreeSavedStateRegistryOwner(lifecycle)
             setContent {
                 PillAndMenuContent(
+                    mode = modeState.value,
                     menuVisible = menuVisibleState.value,
                     onPillTap = { this@SplitPillView.onPillTap() },
+                    onSwapTap = { this@SplitPillView.onMenuAction(MenuAction.SWAP) },
+                    onRestoreTap = { this@SplitPillView.onRestoreTap() },
                     onMenuAction = { action -> this@SplitPillView.onMenuAction(action) },
                 )
             }
@@ -225,8 +264,8 @@ class SplitPillView(private val context: Context) {
     }
 
     private fun pillLayoutParams(junctionX: Int, menuOpen: Boolean): WindowManager.LayoutParams {
-        val w = if (menuOpen) MENU_WIN_W else CIRCLE_WIN_SIZE
-        val h = if (menuOpen) MENU_WIN_H else CIRCLE_WIN_SIZE
+        val w = pillWindowWidth(menuOpen)
+        val h = pillWindowHeight(menuOpen)
         return WindowManager.LayoutParams(
             w, h,
             overlayType(),
@@ -240,23 +279,34 @@ class SplitPillView(private val context: Context) {
         }
     }
 
+    private fun pillWindowWidth(menuOpen: Boolean): Int = when {
+        modeState.value == PillMode.RESTORE -> CIRCLE_WIN_SIZE
+        menuOpen -> MENU_WIN_W
+        else -> CIRCLE_WIN_SIZE
+    }
+
+    private fun pillWindowHeight(menuOpen: Boolean): Int = when {
+        modeState.value == PillMode.RESTORE -> CIRCLE_WIN_SIZE
+        menuOpen -> MENU_WIN_H
+        else -> STACKED_BUTTONS_H
+    }
+
     private fun pillWindowX(junctionX: Int, menuOpen: Boolean): Int {
-        val w = if (menuOpen) MENU_WIN_W else CIRCLE_WIN_SIZE
+        val w = pillWindowWidth(menuOpen)
+        if (modeState.value == PillMode.RESTORE) return (SCREEN_W - w) / 2
         return (junctionX - w / 2).coerceIn(0, SCREEN_W - w)
     }
 
-    private fun pillWindowY(menuOpen: Boolean): Int {
-        val h = if (menuOpen) MENU_WIN_H else CIRCLE_WIN_SIZE
-        return Y_BOT - h
-    }
+    private fun pillWindowY(menuOpen: Boolean): Int = Y_BOT - pillWindowHeight(menuOpen)
 
     private fun expandPillWindow() {
+        if (modeState.value == PillMode.RESTORE) return
         val params = pillParams ?: return
         val windowManager = wm ?: return
         val view = pillComposeView ?: return
         val x = junctionXState.value
-        params.width = MENU_WIN_W
-        params.height = MENU_WIN_H
+        params.width = pillWindowWidth(menuOpen = true)
+        params.height = pillWindowHeight(menuOpen = true)
         params.x = pillWindowX(x, menuOpen = true)
         params.y = pillWindowY(menuOpen = true)
         try { windowManager.updateViewLayout(view, params) } catch (e: Exception) {
@@ -265,12 +315,13 @@ class SplitPillView(private val context: Context) {
     }
 
     private fun collapsePillWindow() {
+        if (modeState.value == PillMode.RESTORE) return
         val params = pillParams ?: return
         val windowManager = wm ?: return
         val view = pillComposeView ?: return
         val x = junctionXState.value
-        params.width = CIRCLE_WIN_SIZE
-        params.height = CIRCLE_WIN_SIZE
+        params.width = pillWindowWidth(menuOpen = false)
+        params.height = pillWindowHeight(menuOpen = false)
         params.x = pillWindowX(x, menuOpen = false)
         params.y = pillWindowY(menuOpen = false)
         try { windowManager.updateViewLayout(view, params) } catch (e: Exception) {
@@ -375,17 +426,34 @@ class SplitPillView(private val context: Context) {
  */
 @Composable
 private fun PillAndMenuContent(
+    mode: PillMode,
     menuVisible: Boolean,
     onPillTap: () -> Unit,
+    onSwapTap: () -> Unit,
+    onRestoreTap: () -> Unit,
     onMenuAction: (MenuAction) -> Unit,
 ) {
     val density = LocalDensity.current
     // Convert window pixel dimensions to Compose dp so Compose layout matches window bounds.
     val circleWinSizeDp = with(density) { CIRCLE_WIN_SIZE.toDp() }
     val circleDiameterDp = with(density) { CIRCLE_DIAMETER.toDp() }
+    val swapGapDp = with(density) { SWAP_GAP_PX.toDp() }
 
     Box(modifier = Modifier.fillMaxSize()) {
-        // Menu opens upward from the circle, within the expanded window above the circle area.
+        if (mode == PillMode.RESTORE) {
+            // Single fixed-position affordance: the split is not on screen, so there is no
+            // junction to sit on and no menu to offer.
+            CircleButton(
+                sizeDp = circleWinSizeDp,
+                diameterDp = circleDiameterDp,
+                description = stringResource(R.string.split_menu_restore),
+                onClick = onRestoreTap,
+                modifier = Modifier.align(Alignment.Center),
+            ) { SplitGlyph() }
+            return@Box
+        }
+
+        // Menu opens upward from the circle, within the expanded window above the buttons.
         // On-car-adjust: verify item heights if labels truncate on the actual DiLink density.
         if (menuVisible) {
             Column(
@@ -414,28 +482,108 @@ private fun PillAndMenuContent(
             }
         }
 
-        // Circle touch target: CIRCLE_WIN_SIZE × CIRCLE_WIN_SIZE px at bottom center.
-        // Density conversion keeps px window size and dp Compose size aligned.
+        // Two stacked circle touch targets at the bottom centre: swap above, menu pill below.
+        // The pill keeps its old screen position, so existing muscle memory still works.
+        Column(
+            modifier = Modifier.align(Alignment.BottomCenter),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(swapGapDp),
+        ) {
+            CircleButton(
+                sizeDp = circleWinSizeDp,
+                diameterDp = circleDiameterDp,
+                description = stringResource(R.string.split_action_swap_windows),
+                onClick = onSwapTap,
+            ) { SwapGlyph() }
+            CircleButton(
+                sizeDp = circleWinSizeDp,
+                diameterDp = circleDiameterDp,
+                description = stringResource(R.string.split_pill_menu),
+                onClick = onPillTap,
+            ) { HamburgerIcon() }
+        }
+    }
+}
+
+/**
+ * One circular overlay button: [sizeDp] touch target with a [diameterDp] translucent circle.
+ * [description] becomes the accessibility label; null keeps the button decorative.
+ */
+@Composable
+private fun CircleButton(
+    sizeDp: androidx.compose.ui.unit.Dp,
+    diameterDp: androidx.compose.ui.unit.Dp,
+    description: String?,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit,
+) {
+    val modifierWithSemantics = if (description == null) {
+        Modifier
+    } else {
+        Modifier.semantics { contentDescription = description }
+    }
+    Box(
+        modifier = modifier
+            .size(sizeDp)
+            .then(modifierWithSemantics)
+            .clickable { onClick() },
+        contentAlignment = Alignment.Center,
+    ) {
         Box(
             modifier = Modifier
-                .size(circleWinSizeDp)
-                .align(Alignment.BottomCenter)
-                .clickable { onPillTap() },
+                .size(diameterDp)
+                .background(
+                    Color.White.copy(alpha = 0.25f),
+                    RoundedCornerShape(diameterDp / 2),
+                ),
             contentAlignment = Alignment.Center,
         ) {
-            // Visual circle: translucent white with hamburger icon inside.
-            Box(
-                modifier = Modifier
-                    .size(circleDiameterDp)
-                    .background(
-                        Color.White.copy(alpha = 0.25f),
-                        RoundedCornerShape(circleDiameterDp / 2),
-                    ),
-                contentAlignment = Alignment.Center,
-            ) {
-                HamburgerIcon()
-            }
+            content()
         }
+    }
+}
+
+/** Two opposed arrows: swap which pane each app occupies. */
+@Composable
+private fun SwapGlyph() {
+    val iconSizeDp = with(LocalDensity.current) { (CIRCLE_DIAMETER * 0.55f).toDp() }
+    ComposeCanvas(modifier = Modifier.size(iconSizeDp)) {
+        val stroke = 2.5.dp.toPx()
+        val color = Color.White.copy(alpha = 0.75f)
+        val head = size.width * 0.16f
+        val topY = size.height * 0.32f
+        val bottomY = size.height * 0.68f
+        drawLine(color, Offset(0f, topY), Offset(size.width, topY), strokeWidth = stroke)
+        drawLine(color, Offset(size.width, topY), Offset(size.width - head, topY - head), strokeWidth = stroke)
+        drawLine(color, Offset(size.width, topY), Offset(size.width - head, topY + head), strokeWidth = stroke)
+        drawLine(color, Offset(size.width, bottomY), Offset(0f, bottomY), strokeWidth = stroke)
+        drawLine(color, Offset(0f, bottomY), Offset(head, bottomY - head), strokeWidth = stroke)
+        drawLine(color, Offset(0f, bottomY), Offset(head, bottomY + head), strokeWidth = stroke)
+    }
+}
+
+/** Two panes side by side: bring the split back on screen. */
+@Composable
+private fun SplitGlyph() {
+    val iconSizeDp = with(LocalDensity.current) { (CIRCLE_DIAMETER * 0.55f).toDp() }
+    ComposeCanvas(modifier = Modifier.size(iconSizeDp)) {
+        val stroke = 2.5.dp.toPx()
+        val color = Color.White.copy(alpha = 0.75f)
+        val gap = size.width * 0.14f
+        val paneWidth = (size.width - gap) / 2f
+        drawRect(
+            color,
+            topLeft = Offset(0f, 0f),
+            size = Size(paneWidth, size.height),
+            style = Stroke(stroke),
+        )
+        drawRect(
+            color,
+            topLeft = Offset(paneWidth + gap, 0f),
+            size = Size(paneWidth, size.height),
+            style = Stroke(stroke),
+        )
     }
 }
 

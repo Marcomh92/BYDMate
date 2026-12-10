@@ -463,9 +463,11 @@ class SplitSessionManagerTest {
         coVerify { helper.setTaskBounds(11, narrowL.left, narrowL.top, narrowL.right, narrowL.bottom) }
         coVerify { helper.setTaskBounds(10, wideL.left, wideL.top, wideL.right, wideL.bottom) }
 
+        // Session-only: the configured pair is not persisted, so the next fresh start
+        // reverts to Settings. The live state carries the mirrored sides.
         val newState = mgr.state.value as SplitSessionState.Active
         assertEquals(SplitSide.LEFT, newState.pair.narrowSide)
-        assertEquals(SplitSide.LEFT, prefs.getLastPair()?.narrowSide)
+        assertEquals(SplitPair("pkg.narrow", "pkg.wide", SplitSide.RIGHT), prefs.getLastPair())
     }
 
     @Test fun `mirror without a session reports that the split is not running`() = runTest {
@@ -502,8 +504,9 @@ class SplitSessionManagerTest {
         helper.stubTask("pkg.wide", 10, 5, wide)
         helper.stubTask("pkg.narrow", 11, 5, narrow)
 
+        val pair = SplitPair("pkg.narrow", "pkg.wide", SplitSide.RIGHT)
         val mgr = SplitSessionManager(helper, prefs, FakeSplitBackdrop(), backgroundScope, 60_000)
-        mgr.start(SplitPair("pkg.narrow", "pkg.wide", SplitSide.RIGHT))
+        mgr.start(pair)
 
         mgr.swapApps()
 
@@ -517,7 +520,9 @@ class SplitSessionManagerTest {
         // Task ids follow the apps: formerly wide task (10) is now narrow.
         assertEquals(10, newState.narrowTaskId)
         assertEquals(11, newState.wideTaskId)
-        assertEquals("pkg.wide", prefs.getLastPair()?.narrowPkg)
+        // Session-only: the configured pair is not persisted — the saved pair still
+        // names the original narrow app, so the next fresh start reverts to Settings.
+        assertEquals(pair, prefs.getLastPair())
     }
 
     // ── exit() ────────────────────────────────────────────────────────────────
@@ -595,7 +600,12 @@ class SplitSessionManagerTest {
         helper.stubTask("pkg.wide", 10, 5, wide)
         helper.stubTask("pkg.narrow", 11, 5, narrow)
 
-        val mgr = SplitSessionManager(helper, FakeSplitPreferences(), FakeSplitBackdrop(), backgroundScope, 100)
+        val mgr = SplitSessionManager(
+            helper, FakeSplitPreferences(), FakeSplitBackdrop(), backgroundScope, 100,
+            // Virtual clock: the post-start settle window (2 ticks at tickDelayMs=100, so the
+            // deadline is t=300) is crossed inside this test instead of racing wall-clock time.
+            nowMs = { currentTime },
+        )
         mgr.start(SplitPair("pkg.narrow", "pkg.wide", SplitSide.RIGHT))
 
         // Simulate narrow task bounds drifting to unexpected values.
@@ -604,7 +614,8 @@ class SplitSessionManagerTest {
         // Wide stays correct.
         helper.stubTask("pkg.wide", 10, 5, wide)
 
-        advanceTimeBy(150)
+        // Ticks at t=100,200 are inside the settle window (skipped); the t=300 tick snaps back.
+        advanceTimeBy(350)
         runCurrent()
 
         // Watchdog should snap narrow back to expected bounds.
@@ -620,7 +631,12 @@ class SplitSessionManagerTest {
         helper.stubTask("pkg.wide", 10, 5, wide)
         helper.stubTask("pkg.narrow", 11, 5, narrow)
 
-        val mgr = SplitSessionManager(helper, FakeSplitPreferences(), FakeSplitBackdrop(), backgroundScope, 100)
+        val mgr = SplitSessionManager(
+            helper, FakeSplitPreferences(), FakeSplitBackdrop(), backgroundScope, 100,
+            // Virtual clock: the post-start settle window (2 ticks at tickDelayMs=100, so the
+            // deadline is t=300) is crossed inside this test instead of racing wall-clock time.
+            nowMs = { currentTime },
+        )
         mgr.start(SplitPair("pkg.narrow", "pkg.wide", SplitSide.RIGHT))
 
         // Wide drifts; narrow stays correct.
@@ -628,7 +644,8 @@ class SplitSessionManagerTest {
             SplitTaskState(10, 5, 50, 90, 1260, 985)  // drifted
         helper.stubTask("pkg.narrow", 11, 5, narrow)
 
-        advanceTimeBy(150)
+        // Ticks at t=100,200 are inside the settle window (skipped); the t=300 tick snaps back.
+        advanceTimeBy(350)
         runCurrent()
 
         coVerify { helper.setTaskBounds(10, wide.left, wide.top, wide.right, wide.bottom) }
@@ -686,7 +703,9 @@ class SplitSessionManagerTest {
 
     // ── Watchdog: maximize → session ends ─────────────────────────────────────
 
-    @Test fun `watchdog ends session when narrow task is maximised`() = runTest {
+    @Test fun `watchdog parks the session dormant when narrow task is maximised`() = runTest {
+        // Phase 2: MAXIMIZED leaves the other pane freeform (no fullscreen flip) and parks the
+        // session Dormant with the maximized pane recorded, so the overlay can offer a restore.
         val helper = mockk<HelperClient>(relaxed = true)
         val (wide, narrow) = boundsFor(SplitSide.RIGHT)
         val backdrop = FakeSplitBackdrop()
@@ -694,8 +713,9 @@ class SplitSessionManagerTest {
         helper.stubTask("pkg.wide", 10, 5, wide)
         helper.stubTask("pkg.narrow", 11, 5, narrow)
 
+        val pair = SplitPair("pkg.narrow", "pkg.wide", SplitSide.RIGHT)
         val mgr = SplitSessionManager(helper, FakeSplitPreferences(), backdrop, backgroundScope, 100)
-        mgr.start(SplitPair("pkg.narrow", "pkg.wide", SplitSide.RIGHT))
+        mgr.start(pair)
 
         // Narrow goes fullscreen (user tapped maximize).
         coEvery { helper.getTaskState("pkg.narrow") } returns
@@ -705,16 +725,25 @@ class SplitSessionManagerTest {
         mgr.events.test {
             advanceTimeBy(150)
             runCurrent()
-            // Wide task gets windowing mode 1 (fullscreen).
-            coVerify { helper.setTaskWindowingMode(10, 1) }
+            // The other pane is left freeform: no fullscreen flip, no refocus of any task.
+            coVerify(exactly = 0) { helper.setTaskWindowingMode(any(), any(), any()) }
+            coVerify(exactly = 0) { helper.setFocusedTask(any()) }
             assertEquals(false, backdrop.shown)
-            assertEquals(SplitSessionState.Idle, mgr.state.value)
-            val event = awaitItem()
-            assertEquals(SplitEvent.SessionEnded(EndReason.MAXIMIZED), event)
+            assertEquals(
+                SplitSessionState.Dormant(
+                    pair, narrowTaskId = 11, wideTaskId = 10,
+                    narrowFraction = DEFAULT_NARROW_FRACTION,
+                    reason = EndReason.MAXIMIZED, maximizedPane = Pane.NARROW,
+                ),
+                mgr.state.value,
+            )
+            assertEquals(SplitEvent.SessionDormant(EndReason.MAXIMIZED, Pane.NARROW), awaitItem())
         }
     }
 
-    @Test fun `watchdog ends session when wide task is maximised`() = runTest {
+    @Test fun `watchdog parks the session dormant when wide task is maximised`() = runTest {
+        // Phase 2: MAXIMIZED on the wide pane parks the session Dormant with WIDE recorded;
+        // the narrow pane is left freeform and no task is touched.
         val helper = mockk<HelperClient>(relaxed = true)
         val (wide, narrow) = boundsFor(SplitSide.RIGHT)
         val backdrop = FakeSplitBackdrop()
@@ -722,8 +751,9 @@ class SplitSessionManagerTest {
         helper.stubTask("pkg.wide", 10, 5, wide)
         helper.stubTask("pkg.narrow", 11, 5, narrow)
 
+        val pair = SplitPair("pkg.narrow", "pkg.wide", SplitSide.RIGHT)
         val mgr = SplitSessionManager(helper, FakeSplitPreferences(), backdrop, backgroundScope, 100)
-        mgr.start(SplitPair("pkg.narrow", "pkg.wide", SplitSide.RIGHT))
+        mgr.start(pair)
 
         // Wide goes fullscreen.
         coEvery { helper.getTaskState("pkg.wide") } returns
@@ -733,12 +763,19 @@ class SplitSessionManagerTest {
         mgr.events.test {
             advanceTimeBy(150)
             runCurrent()
-            // Narrow task gets windowing mode 1.
-            coVerify { helper.setTaskWindowingMode(11, 1) }
+            // Neither pane is flipped: the narrow pane stays freeform for the restore.
+            coVerify(exactly = 0) { helper.setTaskWindowingMode(any(), any(), any()) }
+            coVerify(exactly = 0) { helper.setFocusedTask(any()) }
             assertEquals(false, backdrop.shown)
-            assertEquals(SplitSessionState.Idle, mgr.state.value)
-            val event = awaitItem()
-            assertEquals(SplitEvent.SessionEnded(EndReason.MAXIMIZED), event)
+            assertEquals(
+                SplitSessionState.Dormant(
+                    pair, narrowTaskId = 11, wideTaskId = 10,
+                    narrowFraction = DEFAULT_NARROW_FRACTION,
+                    reason = EndReason.MAXIMIZED, maximizedPane = Pane.WIDE,
+                ),
+                mgr.state.value,
+            )
+            assertEquals(SplitEvent.SessionDormant(EndReason.MAXIMIZED, Pane.WIDE), awaitItem())
         }
     }
 
@@ -1023,52 +1060,98 @@ class SplitSessionManagerTest {
 
     // ── MAXIMIZED: refocus the user-maximized pane ────────────────────────────
 
-    @Test fun `MAXIMIZED top matches maximized pane - setFocusedTask called after flip`() = runTest {
+    @Test fun `MAXIMIZED keeps the other pane freeform and parks the session dormant`() = runTest {
+        // Phase 2: the fullscreen flip of the other pane and the refocus of the maximized task
+        // are gone — the session keeps its task ids and parks Dormant for a later restore.
+        // ATMS may assign the maximized pane a fresh task id (12); the session keeps its own
+        // narrowTaskId (11), which is the identity the restore re-attaches.
         val helper = mockk<HelperClient>(relaxed = true)
         val (wide, narrow) = boundsFor(SplitSide.RIGHT)
         val backdrop = FakeSplitBackdrop()
         helper.stubLaunch("pkg.wide", "pkg.narrow")
         helper.stubTask("pkg.wide", 10, 5, wide)
         helper.stubTask("pkg.narrow", 11, 5, narrow)
-        // Dual-stub: both queuing and tryLock variants may be called depending on the code path.
-        coEvery { helper.getTopTaskPackage() } returns "pkg.narrow"
-        coEvery { helper.getTopTaskPackageOrSkip() } returns "pkg.narrow"
-        coEvery { helper.setFocusedTask(any()) } returns true
 
+        val pair = SplitPair("pkg.narrow", "pkg.wide", SplitSide.RIGHT)
         val mgr = SplitSessionManager(helper, FakeSplitPreferences(), backdrop, backgroundScope, 100)
-        mgr.start(SplitPair("pkg.narrow", "pkg.wide", SplitSide.RIGHT))
+        mgr.start(pair)
 
-        // Narrow goes fullscreen (user maximized); ATMS assigned it a new task id (12),
-        // distinct from the session's narrowTaskId (11), so the fresh-id requirement is tested.
+        // Narrow goes fullscreen (user maximized); ATMS assigned it a new task id (12).
         coEvery { helper.getTaskState("pkg.narrow") } returns
             SplitTaskState(12, 1, 0, 0, 1920, 1080)
         helper.stubTask("pkg.wide", 10, 5, wide)
+        // Forget the start's own placement calls: only the dormant transition's calls matter below.
+        clearMocks(helper, answers = false)
 
         mgr.events.test {
             advanceTimeBy(150)
             runCurrent()
-            // Read before flip, flip, then re-front — order is load-bearing.
-            coVerifyOrder {
-                helper.getTopTaskPackage()          // read top BEFORE the flip
-                helper.setTaskWindowingMode(10, 1)  // flip wide pane out of freeform
-                helper.setFocusedTask(12)           // re-front narrow using fresh taskId=12
-            }
+            // No flip of the wide pane out of freeform, no refocus: the transition is task-free.
+            coVerify(exactly = 0) { helper.setTaskWindowingMode(any(), any(), any()) }
+            coVerify(exactly = 0) { helper.setFocusedTask(any()) }
+            coVerify(exactly = 0) { helper.forceStop(any()) }
+            coVerify(exactly = 0) { helper.launchFreeform(any(), any(), any(), any(), any(), any(), any()) }
             assertEquals(false, backdrop.shown)
-            assertEquals(SplitSessionState.Idle, mgr.state.value)
-            val event = awaitItem()
-            assertEquals(SplitEvent.SessionEnded(EndReason.MAXIMIZED), event)
+            assertEquals(
+                SplitSessionState.Dormant(
+                    pair, narrowTaskId = 11, wideTaskId = 10,
+                    narrowFraction = DEFAULT_NARROW_FRACTION,
+                    reason = EndReason.MAXIMIZED, maximizedPane = Pane.NARROW,
+                ),
+                mgr.state.value,
+            )
+            assertEquals(SplitEvent.SessionDormant(EndReason.MAXIMIZED, Pane.NARROW), awaitItem())
         }
     }
 
-    @Test fun `MAXIMIZED top differs from maximized pane - setFocusedTask not called`() = runTest {
+    @Test fun `MAXIMIZED on the wide pane leaves narrow untouched and records WIDE`() = runTest {
+        // The pre-phase-2 branch flipped the narrow pane and refocused the wide task; now the
+        // transition touches no task and records which pane was maximized for the restore cue.
         val helper = mockk<HelperClient>(relaxed = true)
         val (wide, narrow) = boundsFor(SplitSide.RIGHT)
         val backdrop = FakeSplitBackdrop()
         helper.stubLaunch("pkg.wide", "pkg.narrow")
         helper.stubTask("pkg.wide", 10, 5, wide)
         helper.stubTask("pkg.narrow", 11, 5, narrow)
-        coEvery { helper.getTopTaskPackage() } returns "com.android.launcher3"
-        coEvery { helper.getTopTaskPackageOrSkip() } returns "com.android.launcher3"
+
+        val pair = SplitPair("pkg.narrow", "pkg.wide", SplitSide.RIGHT)
+        val mgr = SplitSessionManager(helper, FakeSplitPreferences(), backdrop, backgroundScope, 100)
+        mgr.start(pair)
+
+        // Wide goes fullscreen.
+        coEvery { helper.getTaskState("pkg.wide") } returns
+            SplitTaskState(10, 1, 0, 0, 1920, 1080)
+        helper.stubTask("pkg.narrow", 11, 5, narrow)
+
+        mgr.events.test {
+            advanceTimeBy(150)
+            runCurrent()
+            coVerify(exactly = 0) { helper.setTaskWindowingMode(any(), any(), any()) }
+            coVerify(exactly = 0) { helper.setFocusedTask(any()) }
+            assertEquals(false, backdrop.shown)
+            assertEquals(
+                SplitSessionState.Dormant(
+                    pair, narrowTaskId = 11, wideTaskId = 10,
+                    narrowFraction = DEFAULT_NARROW_FRACTION,
+                    reason = EndReason.MAXIMIZED, maximizedPane = Pane.WIDE,
+                ),
+                mgr.state.value,
+            )
+            assertEquals(SplitEvent.SessionDormant(EndReason.MAXIMIZED, Pane.WIDE), awaitItem())
+        }
+    }
+
+    @Test fun `MAXIMIZED does not read the top task - no refocus is attempted`() = runTest {
+        // The old branch read the top task to refocus the maximized pane. The dormant transition
+        // needs no top read: even a top package matching the maximized pane triggers no focus call.
+        val helper = mockk<HelperClient>(relaxed = true)
+        val (wide, narrow) = boundsFor(SplitSide.RIGHT)
+        val backdrop = FakeSplitBackdrop()
+        helper.stubLaunch("pkg.wide", "pkg.narrow")
+        helper.stubTask("pkg.wide", 10, 5, wide)
+        helper.stubTask("pkg.narrow", 11, 5, narrow)
+        coEvery { helper.getTopTaskPackage() } returns "pkg.narrow"
+        coEvery { helper.getTopTaskPackageOrSkip() } returns "pkg.narrow"
 
         val mgr = SplitSessionManager(helper, FakeSplitPreferences(), backdrop, backgroundScope, 100)
         mgr.start(SplitPair("pkg.narrow", "pkg.wide", SplitSide.RIGHT))
@@ -1082,27 +1165,39 @@ class SplitSessionManagerTest {
             advanceTimeBy(150)
             runCurrent()
             coVerify(exactly = 0) { helper.setFocusedTask(any()) }
+            coVerify(exactly = 0) { helper.getTopTaskPackage() }
+            coVerify(exactly = 0) { helper.getTopTaskPackageOrSkip() }
             assertEquals(false, backdrop.shown)
-            assertEquals(SplitSessionState.Idle, mgr.state.value)
-            val event = awaitItem()
-            assertEquals(SplitEvent.SessionEnded(EndReason.MAXIMIZED), event)
+            assertEquals(
+                SplitSessionState.Dormant(
+                    SplitPair("pkg.narrow", "pkg.wide", SplitSide.RIGHT),
+                    narrowTaskId = 11, wideTaskId = 10,
+                    narrowFraction = DEFAULT_NARROW_FRACTION,
+                    reason = EndReason.MAXIMIZED, maximizedPane = Pane.NARROW,
+                ),
+                mgr.state.value,
+            )
+            assertEquals(SplitEvent.SessionDormant(EndReason.MAXIMIZED, Pane.NARROW), awaitItem())
         }
     }
 
-    @Test fun `MAXIMIZED top null - setFocusedTask not called and branch completes`() = runTest {
+    @Test fun `MAXIMIZED during the post-start settle window still parks the session dormant`() = runTest {
+        // The settle window gates only watchdog bounds snap-back, not classification: a maximize
+        // on the first tick still parks the session dormant.
         val helper = mockk<HelperClient>(relaxed = true)
         val (wide, narrow) = boundsFor(SplitSide.RIGHT)
         val backdrop = FakeSplitBackdrop()
         helper.stubLaunch("pkg.wide", "pkg.narrow")
         helper.stubTask("pkg.wide", 10, 5, wide)
         helper.stubTask("pkg.narrow", 11, 5, narrow)
-        coEvery { helper.getTopTaskPackage() } returns null
-        coEvery { helper.getTopTaskPackageOrSkip() } returns null
 
-        val mgr = SplitSessionManager(helper, FakeSplitPreferences(), backdrop, backgroundScope, 100)
+        val mgr = SplitSessionManager(
+            helper, FakeSplitPreferences(), backdrop, backgroundScope, 100,
+            nowMs = { currentTime },
+        )
         mgr.start(SplitPair("pkg.narrow", "pkg.wide", SplitSide.RIGHT))
 
-        // Narrow goes fullscreen.
+        // Narrow goes fullscreen before the settle deadline (t=300).
         coEvery { helper.getTaskState("pkg.narrow") } returns
             SplitTaskState(11, 1, 0, 0, 1920, 1080)
         helper.stubTask("pkg.wide", 10, 5, wide)
@@ -1110,75 +1205,67 @@ class SplitSessionManagerTest {
         mgr.events.test {
             advanceTimeBy(150)
             runCurrent()
-            coVerify(exactly = 0) { helper.setFocusedTask(any()) }
             assertEquals(false, backdrop.shown)
-            assertEquals(SplitSessionState.Idle, mgr.state.value)
-            val event = awaitItem()
-            assertEquals(SplitEvent.SessionEnded(EndReason.MAXIMIZED), event)
+            assertEquals(
+                SplitSessionState.Dormant(
+                    SplitPair("pkg.narrow", "pkg.wide", SplitSide.RIGHT),
+                    narrowTaskId = 11, wideTaskId = 10,
+                    narrowFraction = DEFAULT_NARROW_FRACTION,
+                    reason = EndReason.MAXIMIZED, maximizedPane = Pane.NARROW,
+                ),
+                mgr.state.value,
+            )
+            assertEquals(SplitEvent.SessionDormant(EndReason.MAXIMIZED, Pane.NARROW), awaitItem())
         }
     }
 
-    @Test fun `MAXIMIZED first setFocusedTask returns false - retried exactly once`() = runTest {
+    @Test fun `dormant session stops the watchdog - further ticks touch no tasks and emit nothing`() = runTest {
+        // Dormancy stops the watchdog structurally: after the transition no further tick reads
+        // task state, touches a task, or emits an event — the session waits for a restore.
         val helper = mockk<HelperClient>(relaxed = true)
         val (wide, narrow) = boundsFor(SplitSide.RIGHT)
-        val backdrop = FakeSplitBackdrop()
         helper.stubLaunch("pkg.wide", "pkg.narrow")
         helper.stubTask("pkg.wide", 10, 5, wide)
         helper.stubTask("pkg.narrow", 11, 5, narrow)
-        coEvery { helper.getTopTaskPackage() } returns "pkg.narrow"
-        coEvery { helper.getTopTaskPackageOrSkip() } returns "pkg.narrow"
-        // First call returns false; second (retry) returns true.
-        coEvery { helper.setFocusedTask(11) } returnsMany listOf(false, true)
 
-        val mgr = SplitSessionManager(helper, FakeSplitPreferences(), backdrop, backgroundScope, 100)
+        val mgr = SplitSessionManager(helper, FakeSplitPreferences(), FakeSplitBackdrop(), backgroundScope, 100)
         mgr.start(SplitPair("pkg.narrow", "pkg.wide", SplitSide.RIGHT))
 
-        // Narrow goes fullscreen.
+        // Narrow goes fullscreen — the t=100 tick parks the session dormant.
         coEvery { helper.getTaskState("pkg.narrow") } returns
             SplitTaskState(11, 1, 0, 0, 1920, 1080)
         helper.stubTask("pkg.wide", 10, 5, wide)
 
-        mgr.events.test {
-            // Advance past tick (100ms) + FOCUS_RETRY_DELAY_MS (300ms).
-            advanceTimeBy(500)
-            runCurrent()
-            // Exactly two calls: original attempt + one retry.
-            coVerify(exactly = 2) { helper.setFocusedTask(11) }
-            assertEquals(false, backdrop.shown)
-            assertEquals(SplitSessionState.Idle, mgr.state.value)
-            val event = awaitItem()
-            assertEquals(SplitEvent.SessionEnded(EndReason.MAXIMIZED), event)
-        }
-    }
+        advanceTimeBy(150); runCurrent()
+        assertEquals(
+            SplitSessionState.Dormant(
+                SplitPair("pkg.narrow", "pkg.wide", SplitSide.RIGHT),
+                narrowTaskId = 11, wideTaskId = 10,
+                narrowFraction = DEFAULT_NARROW_FRACTION,
+                reason = EndReason.MAXIMIZED, maximizedPane = Pane.NARROW,
+            ),
+            mgr.state.value,
+        )
 
-    @Test fun `MAXIMIZED setFocusedTask throws on both attempts - branch still completes`() = runTest {
-        val helper = mockk<HelperClient>(relaxed = true)
-        val (wide, narrow) = boundsFor(SplitSide.RIGHT)
-        val backdrop = FakeSplitBackdrop()
-        helper.stubLaunch("pkg.wide", "pkg.narrow")
-        helper.stubTask("pkg.wide", 10, 5, wide)
-        helper.stubTask("pkg.narrow", 11, 5, narrow)
-        coEvery { helper.getTopTaskPackage() } returns "pkg.narrow"
-        coEvery { helper.getTopTaskPackageOrSkip() } returns "pkg.narrow"
-        coEvery { helper.setFocusedTask(11) } throws RuntimeException("IPC dead")
-
-        val mgr = SplitSessionManager(helper, FakeSplitPreferences(), backdrop, backgroundScope, 100)
-        mgr.start(SplitPair("pkg.narrow", "pkg.wide", SplitSide.RIGHT))
-
-        // Narrow goes fullscreen.
-        coEvery { helper.getTaskState("pkg.narrow") } returns
-            SplitTaskState(11, 1, 0, 0, 1920, 1080)
-        helper.stubTask("pkg.wide", 10, 5, wide)
+        // Forget the transition's calls: anything recorded from here proves the watchdog lived on.
+        clearMocks(helper, answers = false)
 
         mgr.events.test {
             advanceTimeBy(500)
             runCurrent()
-            // Despite both throws, teardown steps must complete.
-            assertEquals(false, backdrop.shown)
-            assertEquals(SplitSessionState.Idle, mgr.state.value)
-            val event = awaitItem()
-            assertEquals(SplitEvent.SessionEnded(EndReason.MAXIMIZED), event)
+            expectNoEvents()
         }
+        assertEquals(
+            SplitSessionState.Dormant(
+                SplitPair("pkg.narrow", "pkg.wide", SplitSide.RIGHT),
+                narrowTaskId = 11, wideTaskId = 10,
+                narrowFraction = DEFAULT_NARROW_FRACTION,
+                reason = EndReason.MAXIMIZED, maximizedPane = Pane.NARROW,
+            ),
+            mgr.state.value,
+        )
+        coVerify(exactly = 0) { helper.getTaskState(any()) }
+        coVerify(exactly = 0) { helper.setTaskWindowingMode(any(), any(), any()) }
     }
 
     // ── Last-pair persistence ─────────────────────────────────────────────────
@@ -1204,7 +1291,7 @@ class SplitSessionManagerTest {
         assertEquals(pair, prefs.getLastPair())
     }
 
-    @Test fun `swapApps updates saved pair`() = runTest {
+    @Test fun `swapApps leaves the saved pair untouched (session-only)`() = runTest {
         val helper = mockk<HelperClient>(relaxed = true)
         val prefs = FakeSplitPreferences()
         val (wide, narrow) = boundsFor(SplitSide.RIGHT)
@@ -1212,14 +1299,14 @@ class SplitSessionManagerTest {
         helper.stubTask("pkg.wide", 10, 5, wide)
         helper.stubTask("pkg.narrow", 11, 5, narrow)
 
+        val pair = SplitPair("pkg.narrow", "pkg.wide", SplitSide.RIGHT)
         val mgr = SplitSessionManager(helper, prefs, FakeSplitBackdrop(), backgroundScope, 60_000)
-        mgr.start(SplitPair("pkg.narrow", "pkg.wide", SplitSide.RIGHT))
+        mgr.start(pair)
         mgr.swapApps()
 
-        val saved = prefs.getLastPair()!!
-        assertEquals("pkg.wide", saved.narrowPkg)
-        assertEquals("pkg.narrow", saved.widePkg)
-        assertEquals(SplitSide.RIGHT, saved.narrowSide)
+        // Session-only: the configured pair is not persisted — the saved pair still
+        // names the original narrow app, so the next fresh start reverts to Settings.
+        assertEquals(pair, prefs.getLastPair())
     }
 
     // ── Idle guard — no-ops when session not Active ───────────────────────────
@@ -1274,7 +1361,10 @@ class SplitSessionManagerTest {
 
     // ── Mutex: exit vs MAXIMIZED tick cannot double-emit SessionEnded ─────────
 
-    @Test fun `exit after MAXIMIZED tick emits SessionEnded exactly once`() = runTest {
+    @Test fun `exit after a MAXIMIZED tick forgets the dormant session with SessionEnded EXIT`() = runTest {
+        // Phase 2: the tick parks the session dormant (SessionDormant), and exit() on a dormant
+        // session forgets it with a single SessionEnded(EXIT) — the pre-split target is not
+        // restored and the (already freeform) panes are not touched.
         val helper = mockk<HelperClient>(relaxed = true)
         val (wide, narrow) = boundsFor(SplitSide.RIGHT)
         helper.stubLaunch("pkg.wide", "pkg.narrow")
@@ -1289,20 +1379,25 @@ class SplitSessionManagerTest {
 
         mgr.start(SplitPair("pkg.narrow", "pkg.wide", SplitSide.RIGHT))
 
-        // Watchdog detects narrow maximised.
+        // Watchdog detects narrow maximised — the session is parked dormant, not ended.
         coEvery { helper.getTaskState("pkg.narrow") } returns
             SplitTaskState(11, 1, 0, 0, 1920, 1080)
         helper.stubTask("pkg.wide", 10, 5, wide)
 
         advanceTimeBy(150); runCurrent()
-        // Session is already Idle — exit() must be a no-op and not emit another SessionEnded.
+        assertEquals(true, mgr.state.value is SplitSessionState.Dormant)
         mgr.exit()
         runCurrent()
         collector.cancel()
 
+        val dormant = collectedEvents.filterIsInstance<SplitEvent.SessionDormant>()
+        assertEquals("SessionDormant must fire exactly once", 1, dormant.size)
+        assertEquals(EndReason.MAXIMIZED, dormant.first().reason)
+        assertEquals(Pane.NARROW, dormant.first().maximizedPane)
         val ended = collectedEvents.filterIsInstance<SplitEvent.SessionEnded>()
         assertEquals("SessionEnded must fire exactly once", 1, ended.size)
-        assertEquals(EndReason.MAXIMIZED, ended.first().reason)
+        assertEquals(EndReason.EXIT, ended.first().reason)
+        assertEquals(SplitSessionState.Idle, mgr.state.value)
     }
 
     // ── start() while Active dismisses previous tasks ─────────────────────────
@@ -2138,14 +2233,15 @@ class SplitSessionManagerTest {
         coVerify(exactly = 2) { helper.launchFreeform("pkg.wide", any(), any(), any(), any(), any(), any()) }
     }
 
-    @Test fun `start after MAXIMIZED within double-tap window still launches (guard cleared by watchdog)`() = runTest {
-        // CX2: the MAXIMIZED path in handlePaneLocked now clears lastStartedPair/lastStartMs
-        // so that an immediate re-start after the user maximises a pane is not suppressed.
+    @Test fun `start with the same pair after MAXIMIZED restores the dormant session`() = runTest {
+        // Phase 2: the tick parks the session dormant (and clears the double-tap guard), so a
+        // start with the same pair restores the existing tasks instead of relaunching them.
         val helper = mockk<HelperClient>(relaxed = true)
         val (wide, narrow) = boundsFor(SplitSide.RIGHT)
         helper.stubLaunch("pkg.wide", "pkg.narrow")
         helper.stubTask("pkg.wide", 10, 5, wide)
         helper.stubTask("pkg.narrow", 11, 5, narrow)
+        coEvery { helper.raiseFreeformTaskDetailed(any(), any(), any()) } returns RaiseOutcome.RAISED
 
         var fakeNow = 1_000L
         val pair = SplitPair("pkg.narrow", "pkg.wide", SplitSide.RIGHT)
@@ -2157,20 +2253,38 @@ class SplitSessionManagerTest {
 
         mgr.start(pair)
 
-        // Narrow task goes fullscreen — watchdog fires the MAXIMIZED teardown path.
+        // Narrow task goes fullscreen — watchdog parks the session dormant, guard cleared.
         coEvery { helper.getTaskState("pkg.narrow") } returns SplitTaskState(11, 1, 0, 0, 1920, 1080)
         helper.stubTask("pkg.wide", 10, 5, wide)
         advanceTimeBy(150); runCurrent()
-        assertEquals(SplitSessionState.Idle, mgr.state.value)
+        assertEquals(
+            SplitSessionState.Dormant(
+                pair, narrowTaskId = 11, wideTaskId = 10,
+                narrowFraction = DEFAULT_NARROW_FRACTION,
+                reason = EndReason.MAXIMIZED, maximizedPane = Pane.NARROW,
+            ),
+            mgr.state.value,
+        )
 
-        // Re-start 100 ms after the first launch — inside the 1500 ms window. Without CX2 the
-        // guard would suppress this because the MAXIMIZED path did not clear the guard.
+        // Both panes are still alive behind the maximized window: re-reads see them freeform.
+        helper.stubTask("pkg.narrow", 11, 5, narrow)
+        // Forget the start's and the transition's raises: each raise below is the restore's.
+        clearMocks(helper, answers = false)
+
+        // Re-start 100 ms after the first launch — inside the 1500 ms window. This must restore
+        // the existing tasks, not relaunch them.
         fakeNow = 1_100L
         val result = mgr.start(pair)
 
         assertEquals(SplitStartResult.OK, result)
-        assertEquals(true, mgr.state.value is SplitSessionState.Active)
-        coVerify(exactly = 2) { helper.launchFreeform("pkg.wide", any(), any(), any(), any(), any(), any()) }
+        assertEquals(SplitSessionState.Active(pair, 11, 10), mgr.state.value)
+        // No cold launch on the restore path: the panes are re-attached, not relaunched.
+        coVerify(exactly = 0) { helper.forceStop(any()) }
+        coVerify(exactly = 0) { helper.launchFreeform(any(), any(), any(), any(), any(), any(), any()) }
+        // The restore raised each live pane exactly once (forceStopIfNeeded returns early on
+        // freeform panes; the raise path verifies on the first attempt).
+        coVerify(exactly = 1) { helper.raiseFreeformTaskDetailed("pkg.narrow", any(), any()) }
+        coVerify(exactly = 1) { helper.raiseFreeformTaskDetailed("pkg.wide", any(), any()) }
     }
 
     // ── Task M: pane departure to the cluster display ──────────────────────────
@@ -2274,6 +2388,9 @@ class SplitSessionManagerTest {
 
         val mgr = SplitSessionManager(
             helper, FakeSplitPreferences(), FakeSplitBackdrop(), backgroundScope, tickDelayMs = 100,
+            // Virtual clock so the post-start settle window (deadline t=300) is crossed
+            // deterministically instead of racing wall-clock time.
+            nowMs = { currentTime },
         )
         mgr.start(SplitPair("pkg.narrow", "pkg.wide", SplitSide.RIGHT))
 
@@ -2282,7 +2399,8 @@ class SplitSessionManagerTest {
             SplitTaskState(taskId = 11, windowingMode = 5, 1300, 100, 1920, 980, displayId = 0)
         helper.stubTask("pkg.wide", 10, 5, wide)
 
-        advanceTimeBy(150); runCurrent()
+        // Ticks at t=100,200 are inside the settle window (skipped); the t=300 tick snaps back.
+        advanceTimeBy(350); runCurrent()
 
         // Snap-back must still happen on display 0.
         coVerify { helper.setTaskBounds(11, narrow.left, narrow.top, narrow.right, narrow.bottom) }
@@ -2366,6 +2484,9 @@ class SplitSessionManagerTest {
         val mgr = SplitSessionManager(
             helper, FakeSplitPreferences(), FakeSplitBackdrop(), backgroundScope, tickDelayMs = 100,
             applyCalibratedBounds = { _, _ -> calibratedCallCount++; true },
+            // Virtual clock so the post-start settle window (deadline t=300) is crossed
+            // deterministically instead of racing wall-clock time.
+            nowMs = { currentTime },
         )
         mgr.start(SplitPair("pkg.narrow", "pkg.wide", SplitSide.RIGHT))
 
@@ -2704,14 +2825,21 @@ class SplitSessionManagerTest {
 
         // Tick 3 (fakeNow=4000, past noise window): deadline=3000, nowMs=4000 → inNoiseWindow=false.
         // No departed-branch tick between tick 1 and tick 3 refreshed the deadline.
-        // FULLSCREEN@display0 is now genuine return → MAXIMIZED fires → session ends.
+        // FULLSCREEN@display0 is now genuine return → MAXIMIZED parks the session dormant.
         fakeNow = 4000L
         advanceTimeBy(60_001); runCurrent()
+        // Phase 2: a genuine maximize parks the session dormant (SessionDormant, not SessionEnded);
+        // the other pane is left freeform — no fullscreen flip.
+        val dormant = mgr.state.value as? SplitSessionState.Dormant
         assertEquals(
-            "FULLSCREEN after noise window expires must end the session (MAXIMIZED)",
-            SplitSessionState.Idle, mgr.state.value,
+            "FULLSCREEN after noise window expires must park the session dormant (MAXIMIZED)",
+            SplitSessionState.Dormant(
+                SplitPair("pkg.narrow", "pkg.wide", SplitSide.RIGHT), 11, 10,
+                DEFAULT_NARROW_FRACTION, EndReason.MAXIMIZED, Pane.NARROW,
+            ),
+            dormant,
         )
-        coVerify(atLeast = 1) { helper.setTaskWindowingMode(10, 1) }
+        coVerify(exactly = 0) { helper.setTaskWindowingMode(10, 1) }
     }
 
     @Test fun `E-1c COVERED suppressed while departure in progress - resumes and fires after success`() = runTest {
@@ -2723,8 +2851,8 @@ class SplitSessionManagerTest {
         // departedEmitted=true, anyDepartureInProgress becomes false and COVERED resumes.
         //
         // Anti-vacuity: removing !anyDepartureInProgress from panesAtLeastOneAliveFreeformOnMain
-        // causes coveredTickCount to reach 2 on ticks 1-2 and SessionEnded(COVERED) fires
-        // before PaneClosed — the session ends while the pane is still calibrating.
+        // causes coveredTickCount to reach 2 on ticks 1-2 and SessionDormant(COVERED) fires
+        // before PaneClosed — the session parks while the pane is still calibrating.
         val backdrop = FakeSplitBackdrop()
         val helper = mockk<HelperClient>(relaxed = true)
         val (wide, narrow) = boundsFor(SplitSide.RIGHT)
@@ -2765,10 +2893,16 @@ class SplitSessionManagerTest {
         assertEquals("one foreign-fullscreen tick must not yet fire COVERED", 1, events.size)
 
         // Tick 5: second consecutive foreign-fullscreen tick → counter = 2 → COVERED fires.
+        // Phase 2: the session is parked dormant instead of ended — the panes stay freeform
+        // for a later restore.
         advanceTimeBy(60_001); runCurrent()
         assertEquals("COVERED must fire after 2 consecutive foreign-fullscreen ticks post-calibration", 2, events.size)
-        assertEquals(SplitEvent.SessionEnded(EndReason.COVERED), events[1])
-        assertFalse("backdrop must be hidden after COVERED teardown", backdrop.shown)
+        assertEquals(SplitEvent.SessionDormant(EndReason.COVERED, null), events[1])
+        assertEquals(
+            true,
+            (mgr.state.value as? SplitSessionState.Dormant)?.reason == EndReason.COVERED,
+        )
+        assertFalse("backdrop must be hidden after COVERED dormancy", backdrop.shown)
 
         collectJob.cancel()
     }
@@ -3286,10 +3420,10 @@ class SplitSessionManagerTest {
         assertEquals("session must still be Active inside noise window", true, mgr.state.value is SplitSessionState.Active)
     }
 
-    @Test fun `Q1 post-departure noise window expired - fullscreen@display0 triggers MAXIMIZED`() = runTest {
-        // F-Q1-1 fix: after the bounded post-departure noise window (3000 ms) expires, a
+    @Test fun `Q1 post-departure noise window expired - fullscreen@display0 parks dormant`() = runTest {
+        // F-Q1-1 fix plus phase 2: after the bounded post-departure noise window (3000 ms) expires, a
         // fullscreen@display0 reading means the pane genuinely returned from the cluster.
-        // MAXIMIZED teardown must fire, emitting SessionEnded and flipping the other pane.
+        // MAXIMIZED parks the session dormant (the other pane stays freeform — no flip).
         val helper = mockk<HelperClient>(relaxed = true)
         val (wide, narrow) = boundsFor(SplitSide.RIGHT)
         helper.stubLaunch("pkg.wide", "pkg.narrow")
@@ -3323,11 +3457,11 @@ class SplitSessionManagerTest {
 
         mgr.events.test {
             advanceTimeBy(60_001); runCurrent()
-            // Noise window expired → pane returned from cluster → MAXIMIZED fires.
-            assertEquals(SplitEvent.SessionEnded(EndReason.MAXIMIZED), awaitItem())
+            // Noise window expired → pane returned from cluster → MAXIMIZED parks dormant.
+            assertEquals(SplitEvent.SessionDormant(EndReason.MAXIMIZED, Pane.NARROW), awaitItem())
         }
-        // Other pane (wide, taskId=10) must have been flipped to FULLSCREEN.
-        coVerify(atLeast = 1) { helper.setTaskWindowingMode(10, 1) }
+        // Other pane (wide, taskId=10) must NOT have been flipped to FULLSCREEN.
+        coVerify(exactly = 0) { helper.setTaskWindowingMode(10, 1) }
     }
 
     @Test fun `Q1 grace expired + fullscreen@display0 triggers MAXIMIZED normally`() = runTest {
@@ -3353,21 +3487,23 @@ class SplitSessionManagerTest {
         mgr.beginClusterSend("pkg.narrow")  // deadline=18000 set synchronously
         fakeNow = 18_001L                   // now: 18001 > 18000 → graceActive=false
 
-        // Tick: narrow pane is fullscreen@display0 — grace is expired, normal MAXIMIZED must fire.
+        // Tick: narrow pane is fullscreen@display0 — grace is expired, normal MAXIMIZED must fire
+        // and park the session dormant (the wide pane stays freeform for a later restore).
         coEvery { helper.getTaskState("pkg.narrow") } returns
             SplitTaskState(taskId = 11, windowingMode = 1, 0, 0, 1920, 1080)
 
         mgr.events.test {
             advanceTimeBy(60_001); runCurrent()
-            assertEquals(SplitEvent.SessionEnded(EndReason.MAXIMIZED), awaitItem())
+            assertEquals(SplitEvent.SessionDormant(EndReason.MAXIMIZED, Pane.NARROW), awaitItem())
         }
+        coVerify(exactly = 0) { helper.setTaskWindowingMode(10, 1) }
     }
 
-    @Test fun `Q1 anti-vacuity - without grace fullscreen@display0 ends the session`() = runTest {
+    @Test fun `Q1 anti-vacuity - without grace fullscreen@display0 parks the session dormant`() = runTest {
         // Mutation evidence: if beginClusterSend is NOT called (or grace suppression is removed),
-        // the same fullscreen@display0 tick fires MAXIMIZED and collapses the split.
+        // the same fullscreen@display0 tick fires MAXIMIZED and parks the session dormant.
         // This test must PASS (it verifies the pre-grace behavior is correct) and proves that
-        // the grace mechanism in the positive test above is what prevents the teardown.
+        // the grace mechanism in the positive test above is what prevents the transition.
         val helper = mockk<HelperClient>(relaxed = true)
         val (wide, narrow) = boundsFor(SplitSide.RIGHT)
         helper.stubLaunch("pkg.wide", "pkg.narrow")
@@ -3389,8 +3525,8 @@ class SplitSessionManagerTest {
 
         mgr.events.test {
             advanceTimeBy(60_001); runCurrent()
-            // Without grace, MAXIMIZED fires and ends the session.
-            assertEquals(SplitEvent.SessionEnded(EndReason.MAXIMIZED), awaitItem())
+            // Without grace, MAXIMIZED fires and parks the session dormant.
+            assertEquals(SplitEvent.SessionDormant(EndReason.MAXIMIZED, Pane.NARROW), awaitItem())
         }
     }
 
@@ -3443,15 +3579,17 @@ class SplitSessionManagerTest {
         )
         coVerify(exactly = 0) { helper.setTaskWindowingMode(10, 1) }
 
-        // Phase 2: backstop — grace expired at t=18000. Tick at t=19000 fires MAXIMIZED.
+        // Phase 2: backstop — grace expired at t=18000. Tick at t=19000 parks dormant.
         fakeNow = 19_000L
         mgr.events.test {
             advanceTimeBy(60_001); runCurrent()
             assertEquals(
-                "backstop: MAXIMIZED must fire at t=19000 after grace expiry (19000 > 18000)",
-                SplitEvent.SessionEnded(EndReason.MAXIMIZED), awaitItem(),
+                "backstop: MAXIMIZED must park dormant at t=19000 after grace expiry (19000 > 18000)",
+                SplitEvent.SessionDormant(EndReason.MAXIMIZED, Pane.NARROW), awaitItem(),
             )
         }
+        // Phase 2: the dormant transition touches no task — the wide pane stays freeform.
+        coVerify(exactly = 0) { helper.setTaskWindowingMode(10, 1) }
     }
 
     // ── Q3: COVERED teardown (F-3) ────────────────────────────────────────────
@@ -3460,9 +3598,10 @@ class SplitSessionManagerTest {
         pkg = pkg, taskId = 99, windowingMode = 1 /* FULLSCREEN */, activityType = 1, displayId = 0,
     )
 
-    @Test fun `Q3 foreign fullscreen for 2 ticks emits COVERED and hides backdrop`() = runTest {
-        // F-3: foreign fullscreen app covering the split → SessionEnded(COVERED). Pane tasks must
-        // NOT be touched (setTaskWindowingMode not called). Backdrop is hidden.
+    @Test fun `Q3 foreign fullscreen for 2 ticks parks dormant and hides backdrop`() = runTest {
+        // F-3 plus phase 2: foreign fullscreen app covering the split parks the session dormant
+        // (SessionDormant, not SessionEnded). Pane tasks must NOT be touched (setTaskWindowingMode
+        // not called). Backdrop is hidden.
         val backdrop = FakeSplitBackdrop()
         val helper = mockk<HelperClient>(relaxed = true)
         val (wide, narrow) = boundsFor(SplitSide.RIGHT)
@@ -3481,16 +3620,18 @@ class SplitSessionManagerTest {
         mgr.events.test {
             // Tick 1 — coveredTickCount=1; no event yet (flicker immunity).
             advanceTimeBy(60_001); runCurrent()
-            // Tick 2 — coveredTickCount=2 ≥ 2 → COVERED fires.
+            // Tick 2 — coveredTickCount=2 ≥ 2 → COVERED fires and parks dormant.
             advanceTimeBy(60_001); runCurrent()
-            assertEquals(SplitEvent.SessionEnded(EndReason.COVERED), awaitItem())
+            assertEquals(SplitEvent.SessionDormant(EndReason.COVERED, null), awaitItem())
         }
 
         assertFalse("backdrop must be hidden after COVERED", backdrop.shown)
         // Pane tasks must NOT be flipped to fullscreen — music lives.
         coVerify(exactly = 0) { helper.setTaskWindowingMode(10, 1) }
         coVerify(exactly = 0) { helper.setTaskWindowingMode(11, 1) }
-        assertEquals("state must be Idle after COVERED", SplitSessionState.Idle, mgr.state.value)
+        val dormant = mgr.state.value as? SplitSessionState.Dormant
+        assertEquals("state must be Dormant after COVERED", EndReason.COVERED, dormant?.reason)
+        assertEquals(null, dormant?.maximizedPane)
     }
 
     @Test fun `Q3 flicker immunity - foreign fullscreen for 1 tick then gone keeps session Active`() = runTest {
@@ -3639,7 +3780,7 @@ class SplitSessionManagerTest {
         //
         // Anti-vacuity (verified by mutation): removing both `!narrowGrace && !wideGrace`
         // conditions from panesBothAliveFreeformOnMain makes COVERED fire during the grace
-        // window, so `mgr.events.test` receives SessionEnded(COVERED) before the grace expires,
+        // window, so `mgr.events.test` receives SessionDormant(COVERED) before the grace expires,
         // failing the no-COVERED assertion below.
         val backdrop = FakeSplitBackdrop()
         val helper = mockk<HelperClient>(relaxed = true)
@@ -3682,9 +3823,9 @@ class SplitSessionManagerTest {
         mgr.events.test {
             // Tick 1 post-grace — coveredTickCount=1.
             advanceTimeBy(60_001); runCurrent()
-            // Tick 2 post-grace — coveredTickCount=2 → COVERED fires.
+            // Tick 2 post-grace — coveredTickCount=2 → COVERED fires and parks dormant.
             advanceTimeBy(60_001); runCurrent()
-            assertEquals(SplitEvent.SessionEnded(EndReason.COVERED), awaitItem())
+            assertEquals(SplitEvent.SessionDormant(EndReason.COVERED, null), awaitItem())
         }
     }
 
@@ -3773,12 +3914,12 @@ class SplitSessionManagerTest {
         mgr.events.test {
             // Tick 1: PaneClosed(NARROW) emitted; coveredTickCount=1 (wide alive, foreign on top).
             advanceTimeBy(60_001); runCurrent()
-            // Tick 2: coveredTickCount=2 → COVERED fires.
+            // Tick 2: coveredTickCount=2 → COVERED fires and parks dormant.
             advanceTimeBy(60_001); runCurrent()
             val received = cancelAndConsumeRemainingEvents()
             val items = received.filterIsInstance<app.cash.turbine.Event.Item<SplitEvent>>()
                 .map { it.value }
-            val hasCovered = items.filterIsInstance<SplitEvent.SessionEnded>()
+            val hasCovered = items.filterIsInstance<SplitEvent.SessionDormant>()
                 .any { it.reason == EndReason.COVERED }
             assertTrue("foreign fullscreen must trigger COVERED when only one pane remains alive", hasCovered)
         }
@@ -3871,11 +4012,11 @@ class SplitSessionManagerTest {
             advanceTimeBy(60_001); runCurrent()
             // Tick 2: narrowPaneDepartedEmitted=true → COVERED detection resumes; coveredTickCount=1.
             advanceTimeBy(60_001); runCurrent()
-            // Tick 3: coveredTickCount=2 → COVERED fires.
+            // Tick 3: coveredTickCount=2 → COVERED fires and parks dormant.
             advanceTimeBy(60_001); runCurrent()
             val received = cancelAndConsumeRemainingEvents()
             val items = received.filterIsInstance<app.cash.turbine.Event.Item<SplitEvent>>().map { it.value }
-            val hasCovered = items.filterIsInstance<SplitEvent.SessionEnded>().any { it.reason == EndReason.COVERED }
+            val hasCovered = items.filterIsInstance<SplitEvent.SessionDormant>().any { it.reason == EndReason.COVERED }
             assertTrue("departed narrow + foreign fullscreen 2 ticks must trigger COVERED (original codex scenario)", hasCovered)
         }
     }

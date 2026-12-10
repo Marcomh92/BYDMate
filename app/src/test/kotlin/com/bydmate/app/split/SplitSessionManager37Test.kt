@@ -267,7 +267,9 @@ class SplitSessionManager37Test {
 
         val expected = pair.copy(narrowSide = SplitSide.LEFT)
         assertEquals(SplitSessionState.Active(expected, 11, 10, nativePanes = true), mgr.state.value)
-        assertEquals(expected, prefs.getLastPair())
+        // Session-only: the configured pair is not persisted — the next fresh start reverts
+        // to the saved sides, even though the live state carries the mirrored sides.
+        assertEquals(pair, prefs.getLastPair())
         coVerify(exactly = 1) { engine.swap(live) }
         coVerify(exactly = 0) { helper.setTaskBounds(any(), any(), any(), any(), any()) }
     }
@@ -407,6 +409,36 @@ class SplitSessionManager37Test {
                 false, Split37Engine.PaneState.IN_PANE, Split37Engine.PaneState.IN_PANE, live,
             ),
         )
+
+        val mgr = SplitSessionManager(
+            helper, Fake37Preferences(), Fake37Backdrop(), backgroundScope,
+            tickDelayMs = 100, split37 = engine,
+        )
+        mgr.start(pair)
+
+        mgr.events.test {
+            advanceTimeBy(250)
+            runCurrent()
+            expectNoEvents()
+        }
+        assertEquals(SplitSessionState.Active(pair, 11, 10, nativePanes = true), mgr.state.value)
+    }
+
+    @Test fun `native panes never park dormant even when the tasks read fullscreen`() = runTest {
+        // Contract: native 3:7 sessions never enter Dormant — the firmware owns its panes.
+        // The freeform classifier would read these fullscreen windows as MAXIMIZED; the
+        // nativePanes guard in tickLocked must keep the session out of Dormant instead.
+        val helper = mockk<HelperClient>(relaxed = true)
+        val engine = engineMock()
+        val live = session()
+        coEvery { engine.place(pair) } returns Split37Engine.PlaceOutcome.Placed(live)
+        coEvery { engine.tick(any()) } returns Split37Engine.TickOutcome(
+            false, Split37Engine.PaneState.IN_PANE, Split37Engine.PaneState.IN_PANE, live,
+        )
+        coEvery { helper.getTaskState("pkg.wide") } returns
+            SplitTaskState(10, 1, 0, 0, 1920, 1080)
+        coEvery { helper.getTaskState("pkg.narrow") } returns
+            SplitTaskState(11, 1, 0, 0, 1920, 1080)
 
         val mgr = SplitSessionManager(
             helper, Fake37Preferences(), Fake37Backdrop(), backgroundScope,

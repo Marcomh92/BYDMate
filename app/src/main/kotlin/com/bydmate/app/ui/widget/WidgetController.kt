@@ -25,8 +25,8 @@ import com.bydmate.app.diagnostics.Trace
 import com.bydmate.app.diagnostics.TraceArea
 import com.bydmate.app.service.TrackingService
 import com.bydmate.app.split.SplitSessionManager
-import com.bydmate.app.split.SplitSessionState
 import com.bydmate.app.split.SplitStartResult
+import com.bydmate.app.split.SplitToggleResult
 import com.bydmate.app.ui.overlay.OverlayLifecycleOwner
 import com.bydmate.app.ui.overlay.OverlayNotificationManager
 import com.bydmate.app.data.nativestack.VehicleKind
@@ -844,6 +844,10 @@ object WidgetController {
      * only ever starts or restores the pair, because a start over a live native session reshuffles
      * the panes in place. Leaving the split there is the firmware's own slider, an automation
      * split_screen_close or the voice agent — never this tap.
+     *
+     * The toggle itself is [SplitSessionManager.toggleByUser]: a live session exits (returning to
+     * the pre-split app), a dormant one restores its own tasks without relaunching them, and only
+     * an idle manager starts the saved pair.
      */
     internal suspend fun runSplitTap(
         manager: SplitSessionManager,
@@ -852,21 +856,21 @@ object WidgetController {
         adbBlocked: suspend () -> Boolean = { false },
         alwaysStart: Boolean = false,
     ) {
-        if (!alwaysStart && manager.state.value is SplitSessionState.Active) {
-            manager.exit()
-            return
-        }
-        when (manager.startLastPair()) {
-            null -> onNoPair()
-            SplitStartResult.OK -> Unit
-            SplitStartResult.FREEFORM_UNAVAILABLE -> onError(
-                if (manager.freeformUnsupported()) R.string.split_freeform_unsupported_hint
-                else R.string.split_freeform_reboot_hint
-            )
-            SplitStartResult.LAUNCH_FAILED -> onError(
-                if (adbBlocked()) R.string.split_launch_failed_adb else R.string.split_launch_failed
-            )
-            SplitStartResult.DISABLED -> onError(R.string.split_feature_disabled)
+        when (val outcome = manager.toggleByUser(alwaysStart)) {
+            SplitToggleResult.Exited -> Unit
+            SplitToggleResult.Suppressed -> Unit
+            SplitToggleResult.NoPair -> onNoPair()
+            is SplitToggleResult.Start -> when (outcome.result) {
+                SplitStartResult.OK -> Unit
+                SplitStartResult.FREEFORM_UNAVAILABLE -> onError(
+                    if (manager.freeformUnsupported()) R.string.split_freeform_unsupported_hint
+                    else R.string.split_freeform_reboot_hint
+                )
+                SplitStartResult.LAUNCH_FAILED -> onError(
+                    if (adbBlocked()) R.string.split_launch_failed_adb else R.string.split_launch_failed
+                )
+                SplitStartResult.DISABLED -> onError(R.string.split_feature_disabled)
+            }
         }
     }
 

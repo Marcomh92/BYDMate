@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<resources>
+<resources xmlns:tools="http://schemas.android.com/tools">
     <string name="app_name">BYDMate</string>
     <string name="cluster_a11y_description">Перехват кнопок руля для проекции навигации на приборную панель. Включается вручную, работает только при включённой функции.</string>
     <string name="settings_language_title">Язык</string>
@@ -1610,12 +1610,17 @@
     <string name="settings_secret_hide">Скрыть ключ</string>
 
     <!-- Split-screen pill menu -->
-    <string name="split_menu_focus_other">Переключить окно</string>
+    <!-- Split-screen strings ship in Russian (default) and English only; the other locales fall
+         back to Russian by project rule, so lint's MissingTranslation is intentionally ignored. -->
+    <string name="split_menu_focus_other" tools:ignore="MissingTranslation">Переключить окно</string>
     <string name="split_menu_mirror">Поменять стороны</string>
     <string name="split_menu_swap">Поменять приложения</string>
     <string name="split_menu_pick_left">Приложение слева…</string>
     <string name="split_menu_pick_right">Приложение справа…</string>
     <string name="split_menu_exit">Выход</string>
+    <string name="split_menu_restore" tools:ignore="MissingTranslation">Вернуть разделение</string>
+    <string name="split_action_swap_windows" tools:ignore="MissingTranslation">Поменять окна</string>
+    <string name="split_pill_menu" tools:ignore="MissingTranslation">Меню разделения</string>
     <string name="split_picker_title_change">Выберите приложение</string>
     <string name="split_picker_title_left">Выберите приложение для левой панели</string>
     <string name="split_picker_title_right">Выберите приложение для правой панели</string>
@@ -1689,19 +1694,23 @@
     <string name="settings_split_mechanism_freeform">Окна BYDMate</string>
     <string name="settings_split_mechanism_native">Родное разделение</string>
     <string name="settings_split_mechanism_native_hint">Разделение выполняет прошивка машины. Вид зависит от прошивки: две панели 1/3 и 2/3 или пополам с выбором второго приложения на экране.</string>
-    <string name="settings_split_interaction_title">Переключение окон</string>
-    <string name="settings_split_interaction_auto">Авто</string>
-    <string name="settings_split_interaction_tap">Тап по окну</string>
-    <string name="settings_split_interaction_raise">По кнопке</string>
-    <string name="settings_split_interaction_auto_hint">На проверенных прошивках оба окна независимы, на остальных активно верхнее. Переключение — пунктом «Переключить окно». Применяется при следующем запуске разделения.</string>
-    <string name="settings_split_interaction_tap_hint">Касания получают оба окна. Если на этой прошивке окно закрывается от первого тапа, выберите «По кнопке». Применяется при следующем запуске разделения.</string>
-    <string name="settings_split_interaction_raise_hint">Активно верхнее окно. Пункт «Переключить окно» в меню поднимает другое окно. Применяется при следующем запуске разделения.</string>
-    <string name="settings_split_ratio_title">Ширина узкой части</string>
-    <string name="settings_split_ratio_quarter">1/4</string>
-    <string name="settings_split_ratio_third">1/3</string>
-    <string name="settings_split_ratio_two_fifths">2/5</string>
-    <string name="settings_split_ratio_half">1/2</string>
-    <string name="settings_split_ratio_hint">Применяется при следующем запуске разделения.</string>
+    <string name="settings_split_interaction_title" tools:ignore="MissingTranslation">Переключение окон</string>
+    <string name="settings_split_interaction_auto" tools:ignore="MissingTranslation">Авто</string>
+    <string name="settings_split_interaction_tap" tools:ignore="MissingTranslation">Тап по окну</string>
+    <string name="settings_split_interaction_raise" tools:ignore="MissingTranslation">По кнопке</string>
+    <string name="settings_split_interaction_auto_hint" tools:ignore="MissingTranslation">На проверенных прошивках оба окна независимы, на остальных активно верхнее. Переключение — пунктом «Переключить окно». Применяется при следующем запуске разделения.</string>
+    <string name="settings_split_interaction_tap_hint" tools:ignore="MissingTranslation">Касания получают оба окна. Если на этой прошивке окно закрывается от первого тапа, выберите «По кнопке». Применяется при следующем запуске разделения.</string>
+    <string name="settings_split_interaction_raise_hint" tools:ignore="MissingTranslation">Активно верхнее окно. Пункт «Переключить окно» в меню поднимает другое окно. Применяется при следующем запуске разделения.</string>
+    <string name="settings_split_ratio_title" tools:ignore="MissingTranslation">Ширина узкой части</string>
+    <string name="settings_split_ratio_quarter" tools:ignore="MissingTranslation">1/4</string>
+    <string name="settings_split_ratio_third" tools:ignore="MissingTranslation">1/3</string>
+    <string name="settings_split_ratio_two_fifths" tools:ignore="MissingTranslation">2/5</string>
+    <string name="settings_split_ratio_half" tools:ignore="MissingTranslation">1/2</string>
+    <string name="settings_split_ratio_hint" tools:ignore="MissingTranslation">Применяется при следующем запуске разделения.</string>
+    <string name="settings_split_side_title" tools:ignore="MissingTranslation">Сторона узкой части</string>
+    <string name="settings_split_side_left" tools:ignore="MissingTranslation">Слева</string>
+    <string name="settings_split_side_right" tools:ignore="MissingTranslation">Справа</string>
+    <string name="settings_split_side_hint" tools:ignore="MissingTranslation">Применяется при следующем запуске разделения.</string>
     <string name="settings_split_mechanism_platformized_hint">На этой прошивке экран делит сама машина: панели 1/3 и 2/3, разделитель и жест обмена родные. BYDMate только запускает выбранную пару и возвращает приложение в его панель.</string>
     <string name="settings_split_try_native_hint">Попробуйте режим Родное разделение.</string>
     <string name="settings_split_launch_header">Как запускать</string>

@@ -845,6 +845,7 @@ class DiagnosticDumpWriter @Inject @Suppress("LongParameterList") constructor( /
                 appendLine(
                     "feature_enabled: ${splitPreferences.isFeatureEnabled()} " +
                         "selected_pane_mode=${splitPreferences.getPaneMode().name.lowercase(Locale.US)} " +
+                        "selected_narrow_side=${splitPreferences.getNarrowSide()} " +
                         "selected_narrow_fraction=${
                             String.format(Locale.US, "%.3f", splitPreferences.getNarrowFraction())
                         }"
@@ -896,6 +897,18 @@ class DiagnosticDumpWriter @Inject @Suppress("LongParameterList") constructor( /
                         )
                         val departed = splitSessionManager.departedPanePkgs()
                         appendLine("departed_panes: " + if (departed.isEmpty()) "(none)" else departed.joinToString(","))
+                    }
+                    is com.bydmate.app.split.SplitSessionState.Dormant -> {
+                        appendLine(
+                            "session: dormant reason=${session.reason} " +
+                                "maximized=${session.maximizedPane ?: "(none)"} " +
+                                "narrow=${session.pair.narrowPkg}#${session.narrowTaskId} " +
+                                "wide=${session.pair.widePkg}#${session.wideTaskId} " +
+                                "side=${session.pair.narrowSide} " +
+                                "fraction=${
+                                    String.format(Locale.US, "%.3f", session.narrowFraction)
+                                }"
+                        )
                     }
                 }
                 val splitLines = splitJournal.read()

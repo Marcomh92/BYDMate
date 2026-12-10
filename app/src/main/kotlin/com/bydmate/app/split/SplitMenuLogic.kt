@@ -28,6 +28,10 @@ fun pickerTitleRes(mode: PickerMode?, narrowSide: SplitSide): Int = when (mode) 
 /**
  * Actions the user can trigger from the split-screen pill menu.
  * The order matches the visual order of items in the menu (top to bottom).
+ *
+ * The restore affordance shown over a maximized pane is not a menu row and not a [MenuCmd]:
+ * it calls `SplitSessionManager.restoreSplit()` directly because it is not a command the pill
+ * menu can dispatch.
  */
 enum class MenuAction { FOCUS_OTHER, MIRROR, SWAP, PICK_LEFT, PICK_RIGHT, EXIT }
 
@@ -130,9 +134,13 @@ class SplitMenuLogic(
      *
      * - [PickerMode.ChangePane]: returns [MenuCmd.ChangeApp] and closes the picker.
      * - [PickerMode.FirstPairStep1]: stores the wide pkg, advances to step 2, returns [MenuCmd.None].
-     * - [PickerMode.FirstPairStep2]: builds the pair and returns [MenuCmd.StartSplit]; narrow on RIGHT by default.
+     * - [PickerMode.FirstPairStep2]: builds the pair and returns [MenuCmd.StartSplit], placing the
+     *   narrow pane on [narrowSide] (the configured side; RIGHT is the historical default).
+     *
+     * @param narrowSide Screen side the narrow pane takes when the pair is assembled. Callers read
+     *   it from [SplitPreferences.getNarrowSide] so the first launch matches the settings.
      */
-    fun onAppPicked(pkg: String): MenuCmd {
+    fun onAppPicked(pkg: String, narrowSide: SplitSide = SplitSide.RIGHT): MenuCmd {
         return when (val mode = pickerMode) {
             is PickerMode.ChangePane -> {
                 pickerMode = null
@@ -146,10 +154,10 @@ class SplitMenuLogic(
             is PickerMode.FirstPairStep2 -> {
                 // Same-app guard: ignore if user somehow picks the same app as the wide pane.
                 if (pkg == mode.widePkg) return MenuCmd.None
-                // Narrow app chosen → assemble pair; narrow on RIGHT by default.
+                // Narrow app chosen → assemble pair on the configured side.
                 pickerMode = null
                 MenuCmd.StartSplit(
-                    SplitPair(narrowPkg = pkg, widePkg = mode.widePkg, narrowSide = SplitSide.RIGHT)
+                    SplitPair(narrowPkg = pkg, widePkg = mode.widePkg, narrowSide = narrowSide)
                 )
             }
             null -> MenuCmd.None

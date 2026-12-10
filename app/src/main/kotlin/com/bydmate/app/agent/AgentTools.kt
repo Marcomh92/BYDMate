@@ -1899,7 +1899,7 @@ class AgentTools @Inject @Suppress("LongParameterList") constructor( // Hilt-inj
                 }
             }
             "mirror" -> {
-                if (mgr.state.value is SplitSessionState.Idle) {
+                if (mgr.state.value !is SplitSessionState.Active) {
                     return """{"error":"сплит не запущен"}"""
                 }
                 // mirror() is a silent no-op in half a dozen states (pane on the cluster,
@@ -1908,7 +1908,7 @@ class AgentTools @Inject @Suppress("LongParameterList") constructor( // Hilt-inj
                 OK
             }
             "swap" -> {
-                if (mgr.state.value is SplitSessionState.Idle) {
+                if (mgr.state.value !is SplitSessionState.Active) {
                     return """{"error":"сплит не запущен"}"""
                 }
                 mgr.swapApps()

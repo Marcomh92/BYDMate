@@ -10,8 +10,8 @@ enum class SplitRole { WIDE, NARROW }
  * - [stored] is not null (a pair already exists): update only the chosen role's package,
  *   keep the other member and [SplitPair.narrowSide] unchanged.
  * - [stored] is null but [pendingOther] is not null (user has already picked the other side
- *   in-session but nothing is stored yet): build a brand-new pair with [SplitSide.RIGHT] as
- *   the default narrow side, matching the overlay first-pair flow default.
+ *   in-session but nothing is stored yet): build a brand-new pair with [narrowSide] as the
+ *   narrow side (the configured preference; RIGHT is the historical default).
  * - [stored] is null and [pendingOther] is null: can't persist yet, returns null — the caller
  *   keeps the pick in local UI state until the other side is also chosen.
  *
@@ -25,6 +25,7 @@ fun applyPick(
     pendingOther: String?,
     role: SplitRole,
     pkg: String,
+    narrowSide: SplitSide = SplitSide.RIGHT,
 ): SplitPair? {
     val candidate: SplitPair? = when {
         stored != null -> when (role) {
@@ -32,8 +33,8 @@ fun applyPick(
             SplitRole.NARROW -> stored.copy(narrowPkg = pkg)
         }
         pendingOther != null -> when (role) {
-            SplitRole.WIDE   -> SplitPair(narrowPkg = pendingOther, widePkg = pkg, narrowSide = SplitSide.RIGHT)
-            SplitRole.NARROW -> SplitPair(narrowPkg = pkg, widePkg = pendingOther, narrowSide = SplitSide.RIGHT)
+            SplitRole.WIDE   -> SplitPair(narrowPkg = pendingOther, widePkg = pkg, narrowSide = narrowSide)
+            SplitRole.NARROW -> SplitPair(narrowPkg = pkg, widePkg = pendingOther, narrowSide = narrowSide)
         }
         else -> null
     }

@@ -2,7 +2,7 @@
 description: Layer responsibilities, entry points, and data flow of the BYDMate Android app.
 keywords: [dilink, foreground-service]
 status: Current
-related: [DESIGN_PRINCIPLES.md, TESTING.md, MASTER.md]
+related: [DESIGN_PRINCIPLES.md, TESTING.md, MASTER.md, features/SPLIT_SCREEN.md]
 ---
 # Architecture
 
@@ -39,7 +39,7 @@ Single-module Android app (`:app`) plus `:bydauto-stubs` (BYD framework stubs, c
 | `navdata/` | Single guidance truth (`NavGuidanceHub`), fed by a11y + notification listener, consumed by HUD and agent |
 | `platform/` | Head-unit version switch (`LegacyHeadUnit`: Android ≤ 29, DiLink 3/4) |
 | `service/` | Background engine: `TrackingService`, `BootReceiver`, workers, telemetry senders, update checker |
-| `split/` | Split-screen sessions: session manager, overlay controller, stage activity |
+| `split/` | Split-screen sessions: `SplitSessionManager` state machine (`Idle`/`Active`/`Dormant`, single user gesture `toggleByUser`), overlay controller (pill + restore affordance), stage activity. Full contract in `docs/features/SPLIT_SCREEN.md` |
 | `ui/` | Compose screens per feature (`dashboard/`, `trips/`, `charges/`, `settings/`, `setup/` …), `navigation/`, `widget/` |
 | `util/` | Small helpers: locale, strings, GCJ-02 coords, crash log, autostart screen |
 | `voice/` | Offline voice stack (controller, continuous ASR, NLU, Sherpa/GigaAM TTS/ASR) plus `voice/online/` cloud fallback |

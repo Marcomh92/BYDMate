@@ -50,6 +50,7 @@ import com.bydmate.app.split.SplitFreeformVerdict
 import com.bydmate.app.split.SplitKeyRuleVerdict
 import com.bydmate.app.split.SplitPaneMode
 import com.bydmate.app.split.SplitRole
+import com.bydmate.app.split.SplitSide
 import com.bydmate.app.split.splitKeyRuleVerdict
 import com.bydmate.app.split.applyPick
 import kotlin.math.abs
@@ -72,7 +73,8 @@ private val RATIO_PRESETS = listOf(0.25f, 1f / 3f, 0.4f, 0.5f)
  *   3. Clear-last-pair row — lets the user discard the saved pair so the next launch
  *      opens the picker instead of the saved apps.
  *   4. «Как запускать» — see [SplitLaunchBlock].
- *   5. Interaction mode and narrow-pane width — freeform mechanism only, applied on the next start.
+ *   5. Interaction mode, narrow-pane width and narrow-pane side — freeform mechanism only,
+ *      applied on the next start.
  *
  * The app rows edit the MENU pair; a launch with other apps changes only the session pair, which
  * the next process (car power cycle) forgets (SplitPreferences).
@@ -92,6 +94,7 @@ internal fun SplitSection(viewModel: SettingsViewModel) {
     var nativeMode by remember { mutableStateOf(splitPrefs.isNativeModeEnabled()) }
     var paneMode by remember { mutableStateOf(splitPrefs.getPaneMode()) }
     var narrowFraction by remember { mutableStateOf(splitPrefs.getNarrowFraction()) }
+    var narrowSide by remember { mutableStateOf(splitPrefs.getNarrowSide()) }
     var hasLastPair by remember { mutableStateOf(splitPrefs.getMenuPair() != null) }
     var splitRebootPending by remember {
         mutableStateOf(clusterPrefs.getBoolean(ClusterProjectionManager.KEY_SPLIT_FREEFORM_REBOOT_PENDING, false))
@@ -247,6 +250,27 @@ internal fun SplitSection(viewModel: SettingsViewModel) {
                         text = stringResource(R.string.settings_split_ratio_hint),
                         color = TextSecondary,
                     )
+                    SettingDivider()
+                    SettingChipRow(
+                        title = stringResource(R.string.settings_split_side_title),
+                        options = listOf(
+                            stringResource(R.string.settings_split_side_left),
+                            stringResource(R.string.settings_split_side_right),
+                        ),
+                        selectedIndex = if (narrowSide == SplitSide.LEFT) 0 else 1,
+                        onSelect = { index ->
+                            val side = if (index == 0) SplitSide.LEFT else SplitSide.RIGHT
+                            if (side != narrowSide) {
+                                splitPrefs.setNarrowSide(side)
+                                narrowSide = side
+                            }
+                        },
+                        selectedLabelColor = NavyDark,
+                    )
+                    SettingHint(
+                        text = stringResource(R.string.settings_split_side_hint),
+                        color = TextSecondary,
+                    )
                 }
             }
             // Reboot hint: shown when split was enabled while freeform was not yet active.
@@ -331,6 +355,7 @@ internal fun SplitSection(viewModel: SettingsViewModel) {
                     pendingOther = displayNarrowPkg,
                     role = SplitRole.WIDE,
                     pkg = pkg,
+                    narrowSide = narrowSide,
                 )
                 if (result != null) {
                     splitPrefs.saveMenuPair(result)
@@ -359,6 +384,7 @@ internal fun SplitSection(viewModel: SettingsViewModel) {
                     pendingOther = displayWidePkg,
                     role = SplitRole.NARROW,
                     pkg = pkg,
+                    narrowSide = narrowSide,
                 )
                 if (result != null) {
                     splitPrefs.saveMenuPair(result)

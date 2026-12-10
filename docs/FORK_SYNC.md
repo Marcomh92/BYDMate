@@ -26,8 +26,9 @@ No `upstream` remote is configured by default. Listing the delta requires it
 
 What the fork owns (functional scope, not a file list): split-screen
 interaction modes (Auto / Tap to focus / Button switch), a "Switch window"
-pill action raising the other pane, narrow-pane width presets, settings
-wiring, Russian/English strings for the new UI, tests under
+pill action raising the other pane, narrow-pane width presets and narrow side,
+dormant sessions with restore-instead-of-relaunch and pre-split return,
+settings wiring, Russian/English strings for the new UI, tests under
 `app/src/test/kotlin/com/bydmate/app/split/`, and matching
 `README.md` / `README.en.md` / `README.zh.md`, `CHANGELOG.md`,
 `docs/MASTER.md`, `docs/VOICE_COMMANDS.md` edits.

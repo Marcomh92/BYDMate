@@ -19,7 +19,7 @@ Gitnexus is disabled for this repo. Do **not** run `gitnexus analyze` here and d
 - **Keep `:bydauto-stubs` compile-only** — stub BYD framework classes must never land in the APK (`app/build.gradle.kts`).
 - **Release builds require `keystore.properties`** — `assembleRelease` fails unsigned by design; `-PallowUnsignedRelease` is CI-only, never for published APKs.
 - **Speed-gated actions need a speed check** — windows, sunroof, unlock, frunk, and off-road modes carry limits; a new action in the same class must enforce them like the existing ones.
-- **User-facing strings need Russian + English** — both `values/strings.xml` and `values-en/strings.xml`; other locales fall back to Russian.
+- **User-facing strings need Russian + English** — both `values/strings.xml` and `values-en/strings.xml`; other locales fall back to Russian. New RU+EN-only strings carry `tools:ignore="MissingTranslation"` so the frozen lint baseline stays clean.
 
 ## Commands
 

@@ -73,6 +73,21 @@ private const val DOUBLE_TAP_WINDOW_MS = 1500L
 private const val PANE_RAISE_MAX_ATTEMPTS = 2
 
 /**
+ * Watchdog ticks whose bounds snap is skipped right after a start or restore.
+ *
+ * The panel's window manager reports the pre-placement geometry for a moment after a task is
+ * raised, so an immediate snap would resize a pane that is already correct — the visible jump the
+ * user sees at launch. Two ticks (default 1 s each) cover the settle window observed on-car.
+ */
+private const val START_SETTLE_TICKS = 2
+
+/**
+ * A pre-split snapshot older than this is not restored on exit: the app the user was in eight
+ * hours ago is almost certainly not where they want to return.
+ */
+private const val PRE_SPLIT_MAX_AGE_MS = 8 * 60 * 60 * 1000L
+
+/**
  * Bounded re-reads of a pane's task state when the daemon reports Display.INVALID_DISPLAY (-1).
  *
  * -1 is a mid-reparent transient, not a placement: classifying on it would either send a task that
@@ -113,17 +128,6 @@ private const val CONFIRM_TASK_APPEAR_ATTEMPTS = 6
  * single reading is not the user closing the split — two in a row is.
  */
 private const val SPLIT37_END_TICKS = 2
-
-/**
- * Retry delay for failed setFocusedTask calls inside [SplitSessionManager.dismissReplacedTask].
- *
- * setTaskWindowingMode(oldTaskId, FULLSCREEN) triggers the daemon's am-stack-remove + am-start
- * compat path, which holds the WM lock while ATMS processes the relaunch. The two setFocusedTask
- * calls that follow can time out indistinguishably from a genuine ATMS rejection during this
- * window. One bounded retry after this pause gives the WM lock time to release so a transient
- * timeout does not incorrectly trigger the both-fail backdrop fallback.
- */
-private const val FOCUS_RETRY_DELAY_MS = 300L
 
 /**
  * Grace window for a BYDMate-initiated cluster send (Q1 / F-1).
@@ -192,16 +196,80 @@ sealed class SplitSessionState {
          */
         val narrowFraction: Float = DEFAULT_NARROW_FRACTION,
     ) : SplitSessionState()
+
+    /**
+     * A session whose pane tasks still exist but whose panes are not on screen.
+     *
+     * Created when a foreign fullscreen app covers the split (COVERED) or when the user maximises
+     * one pane with the firmware's caption button (MAXIMIZED). The task ids are kept so the session
+     * can be re-summoned WITHOUT force-stopping or relaunching the pane apps — the difference
+     * between a quick restore and a multi-second cold start. The watchdog is stopped in this state;
+     * no bounds are snapped and no pane is classified.
+     *
+     * Native 3:7 sessions never enter this state: the firmware owns their panes.
+     *
+     * @param reason why the session left the screen; [EndReason.MAXIMIZED] means [maximizedPane] is
+     *   the pane the firmware expanded, and the overlay offers a restore affordance for it.
+     * @param maximizedPane the pane currently fullscreen, or null for COVERED.
+     */
+    data class Dormant(
+        val pair: SplitPair,
+        val narrowTaskId: Int,
+        val wideTaskId: Int,
+        val narrowFraction: Float,
+        val reason: EndReason,
+        val maximizedPane: Pane? = null,
+        val nativePanes: Boolean = false,
+    ) : SplitSessionState()
 }
 
 sealed class SplitEvent {
     data class PaneClosed(val pane: Pane) : SplitEvent()
     data class SessionEnded(val reason: EndReason) : SplitEvent()
+
+    /**
+     * The session left the screen but its tasks were kept (see [SplitSessionState.Dormant]).
+     * Unlike [SessionEnded] the overlay keeps a restore affordance for [EndReason.MAXIMIZED];
+     * every other reason drops the pill.
+     */
+    data class SessionDormant(val reason: EndReason, val maximizedPane: Pane?) : SplitEvent()
 }
 
 enum class Pane { NARROW, WIDE }
 enum class EndReason { EXIT, MAXIMIZED, COVERED, NATIVE_SPLIT }
 enum class SplitStartResult { OK, FREEFORM_UNAVAILABLE, LAUNCH_FAILED, DISABLED }
+
+/**
+ * Outcome of [SplitSessionManager.toggleByUser]: an exit, a suppressed double tap, a missing
+ * saved pair, or the result of a start/restore.
+ */
+sealed class SplitToggleResult {
+    /** A live session was exited (and the pre-split app restored when known). */
+    object Exited : SplitToggleResult()
+
+    /** The press was a double tap inside the double-tap window; nothing was done. */
+    object Suppressed : SplitToggleResult()
+
+    /** No saved pair exists; the caller may open the first-pair picker. */
+    object NoPair : SplitToggleResult()
+
+    /** A start or restore ran; [result] is its outcome. */
+    data class Start(val result: SplitStartResult) : SplitToggleResult()
+}
+
+/**
+ * Result of placing one pane: the launch classification plus the task id when the placement itself
+ * verified it.
+ *
+ * [verifiedTaskId] is non-null only on the raise branch, where the daemon's post-raise state read
+ * already proves the task exists in freeform on the split display. The cold-launch branch never
+ * fills it: the daemon may remove and relaunch the task while typing it, so its id must still be
+ * confirmed by polling.
+ */
+internal data class PanePlacement(
+    val result: FreeformLaunchResult,
+    val verifiedTaskId: Int? = null,
+)
 
 // ─── Geometry helpers ─────────────────────────────────────────────────────────
 
@@ -367,6 +435,11 @@ class SplitSessionManager(
      * The default keeps the Android 12+ behaviour, as in existing tests; production passes the real level.
      */
     private val platformSdk: Int = Int.MAX_VALUE,
+    /**
+     * Returns true when [pkg] is the launcher/home package. Wired from PackageManager in
+     * production; the default false keeps tests and cluster-less builds unchanged.
+     */
+    private val isHomePackage: (String) -> Boolean = { false },
 ) {
     // Resolved at the start of every freeform session from the selected SplitPaneMode.
     // All reads/writes happen inside [mutex].
@@ -485,6 +558,18 @@ class SplitSessionManager(
     // Time-window double-tap guard. All accesses inside [mutex].
     private var lastStartedPair: SplitPair? = null
     private var lastStartMs: Long = Long.MIN_VALUE
+
+    /**
+     * App that was in front before the split started. Restored by [exit] so closing the split
+     * returns the user to where they were. Captured once per session, before the implicit teardown
+     * and before the backdrop is shown (both reorder the stack).
+     */
+    private data class PreSplitSnapshot(val pkg: String, val taskId: Int, val isHome: Boolean)
+    private var preSplitSnapshot: PreSplitSnapshot? = null
+    private var preSplitCapturedAtMs: Long = Long.MIN_VALUE
+
+    /** Watchdog bounds snapping is suppressed until this timestamp (post-start settle window). */
+    private var startSettleUntilMs: Long = Long.MIN_VALUE
 
     // Media-key reroute state. [rerouteCount] tracks reroutes in this session (for logging);
     // [rerouteStoodDown] is the stand-down latch — set after REROUTE_MAX_COUNT reroutes and
@@ -743,6 +828,11 @@ class SplitSessionManager(
                 // session left running from before the switch is not torn down here: its watchdog
                 // sees the native split-screen windowing modes and ends it (W6-F3).
                 if (prefs.isNativeModeEnabled()) {
+                    // A freeform session that went dormant must not linger once the user switches
+                    // to the firmware's own split.
+                    if (_state.value is SplitSessionState.Dormant) {
+                        forgetDormantLocked("native start supersedes the freeform session")
+                    }
                     val launched = nativeLauncher?.launch(pair) ?: false
                     // The native path used to report success whether or not the screen split (#385);
                     // below Android 12 the result is checked, from Android 12 up it is trusted.
@@ -765,17 +855,29 @@ class SplitSessionManager(
                     journal.append("start ${pair.label()} suppressed: freeform unsupported on this firmware")
                     return@withLock SplitStartResult.FREEFORM_UNAVAILABLE
                 }
-                val now = nowMs()
                 // Time-window guard: suppress same-pair restart within DOUBLE_TAP_WINDOW_MS of
                 // the last successful start. Unlike a state-keyed guard, this expires on its own
                 // — dead panes (which the watchdog deliberately keeps Active) can still be
                 // relaunched once the window passes.
-                // Range check (not <) rejects a negative delta from a backward NTP/GPS clock jump
-                // so a jumped clock cannot permanently lock the guard.
-                if (pair == lastStartedPair && now - lastStartMs in 0 until DOUBLE_TAP_WINDOW_MS) {
+                if (withinDoubleTapWindow(pair)) {
                     journal.append("start ${pair.label()} suppressed (double-tap window)")
                     return@withLock SplitStartResult.OK
                 }
+                // A dormant session with the same pair restores its existing tasks instead of a
+                // cold start: the apps are already running, so force-stopping and relaunching them
+                // is exactly the multi-second black screen the user sees. A different pair forgets
+                // the dormant session and starts fresh (placement still reuses live tasks).
+                val existingState = _state.value
+                if (existingState is SplitSessionState.Dormant && !existingState.nativePanes) {
+                    if (existingState.pair == pair) {
+                        journal.append("start ${pair.label()} -> restore dormant")
+                        return@withLock restoreDormantLocked(existingState)
+                    }
+                    forgetDormantLocked("start with a different pair")
+                }
+                // Capture the pre-split app BEFORE the implicit teardown and before backdrop.show():
+                // both reorder the stack, and exit() must return the user to where they were.
+                capturePreSplitLocked(force = _state.value is SplitSessionState.Idle)
                 // Implicit exit of any running session so old freeform tasks are dismissed.
                 val existing = _state.value as? SplitSessionState.Active
                 if (existing != null) tearDownLocked(existing, emitExit = true)
@@ -828,6 +930,10 @@ class SplitSessionManager(
                     // sail through the already-expired window.
                     lastStartMs = nowMs()
                 } else {
+                    // The session never started: drop the captured target so a later exit does not
+                    // "restore" an app this failed attempt never covered.
+                    preSplitSnapshot = null
+                    preSplitCapturedAtMs = Long.MIN_VALUE
                     // W6-F1: end the attempt honestly instead of leaving a shell on screen.
                     // startLocked already hid the backdrop and left the state Idle, but the pill
                     // may still be up — either from the session this start implicitly exited, or
@@ -858,10 +964,302 @@ class SplitSessionManager(
     }
 
     /**
+     * One user gesture on the split key, widget or automation.
+     *
+     * - [SplitSessionState.Active] → [exit] (and return to the pre-split app).
+     * - [SplitSessionState.Dormant] → [restoreSplit], reusing the existing pane tasks.
+     * - [SplitSessionState.Idle] → [startLastPair].
+     *
+     * [alwaysStart] is the widget's platformized-firmware rule: it never exits a live session;
+     * an Active session is restarted in place instead.
+     *
+     * A press inside [DOUBLE_TAP_WINDOW_MS] of the last successful start or restore is a double tap
+     * and does not exit the session it just brought up ([SplitToggleResult.Suppressed]).
+     */
+    suspend fun toggleByUser(alwaysStart: Boolean = false): SplitToggleResult {
+        val current = _state.value
+        return when {
+            current is SplitSessionState.Active && !alwaysStart -> {
+                if (withinDoubleTapWindow(current.pair)) {
+                    journal.append("toggle exit suppressed (double-tap window)")
+                    SplitToggleResult.Suppressed
+                } else {
+                    exit()
+                    SplitToggleResult.Exited
+                }
+            }
+            current is SplitSessionState.Active -> startOrNoPair()
+            // A null here means the dormant session vanished while this press was queued (another
+            // caller restored, started or forgot it first). Never report "no pair" and never cold
+            // start over it: report whatever session is live now as-is.
+            current is SplitSessionState.Dormant -> {
+                val restored = restoreSplit()
+                when {
+                    restored != null -> SplitToggleResult.Start(restored)
+                    // Another caller made a session live while this press waited — possibly with a
+                    // session-only swapped pair. startLastPair() would tear it down and re-form it
+                    // in the configured order, so report the live session untouched instead.
+                    _state.value is SplitSessionState.Active ->
+                        SplitToggleResult.Start(SplitStartResult.OK)
+                    else -> startOrNoPair()
+                }
+            }
+            else -> startOrNoPair()
+        }
+    }
+
+    /**
+     * True when [pair] was the last successfully started or restored pair inside
+     * [DOUBLE_TAP_WINDOW_MS]. The range check (not `<`) rejects a negative delta from a backward
+     * NTP/GPS clock jump so a jumped clock cannot permanently lock the guard.
+     */
+    private fun withinDoubleTapWindow(pair: SplitPair): Boolean =
+        pair == lastStartedPair && nowMs() - lastStartMs in 0 until DOUBLE_TAP_WINDOW_MS
+
+    private suspend fun startOrNoPair(): SplitToggleResult =
+        when (val result = startLastPair()) {
+            null -> SplitToggleResult.NoPair
+            else -> SplitToggleResult.Start(result)
+        }
+
+    /**
+     * Brings a [SplitSessionState.Dormant] session back on screen using its existing tasks.
+     *
+     * Returns null when there is no dormant session (the caller then starts the saved pair).
+     * A pane whose task died is relaunched by the ordinary placement path; a pane that is alive
+     * is raised and re-bounded, never force-stopped.
+     */
+    suspend fun restoreSplit(): SplitStartResult? =
+        scope.async {
+            mutex.withLock {
+                val dormant = _state.value as? SplitSessionState.Dormant
+                    ?: return@withLock null
+                // Native 3:7 sessions never go dormant (the firmware owns those panes); defensive.
+                if (dormant.nativePanes) return@withLock null
+                restoreDormantLocked(dormant)
+            }
+        }.await()
+
+    /**
+     * Restores a dormant freeform session. Must hold [mutex].
+     *
+     * Mirrors [startLocked] but starts from live tasks: no force-stop, and each pane's placement
+     * is a raise unless the task died. Bounds come from the session's own pair and fraction, so a
+     * session-only swap survives dormancy. The pane mode is re-read so a settings change made
+     * while the session was dormant is honoured.
+     */
+    private suspend fun restoreDormantLocked(dormant: SplitSessionState.Dormant): SplitStartResult {
+        if (!prefs.isFeatureEnabled()) {
+            forgetDormantLocked("restore aborted: feature disabled")
+            return SplitStartResult.DISABLED
+        }
+        if (prefs.isNativeModeEnabled()) {
+            forgetDormantLocked("restore skipped: native mode enabled")
+            return SplitStartResult.DISABLED
+        }
+        // Deliberately skips startLocked's #147 freeform re-assert and latched-verdict gate: the
+        // panes were already placed freeform by the session being restored, so the flag needs no
+        // re-assert. If the firmware has since stopped honouring freeform, placePaneLocked returns
+        // UNAVAILABLE, the session is forgotten and the caller shows the freeform hint.
+        activePaneMode = prefs.getPaneMode()
+        val (resolvedType, resolvedLabel) = resolvePaneType(activePaneMode, paneTypePolicy)
+        activePaneType = resolvedType
+        activePaneTypeLabel = resolvedLabel
+        val (wideBounds, narrowBounds) = boundsFor(dormant.pair.narrowSide, dormant.narrowFraction)
+        return try {
+            if (!backdrop.show()) {
+                Log.w(TAG, "restoreDormant: backdrop resume timed out — restoring without z-order guarantee")
+            }
+            val wideTaskId = when (val wide = restorePaneLocked(dormant.pair.widePkg, wideBounds, "wide")) {
+                is PaneRestore.Placed -> wide.taskId
+                PaneRestore.Unavailable -> {
+                    noteFreeformUnavailable()
+                    forgetDormantLocked("restore wide unavailable")
+                    return SplitStartResult.FREEFORM_UNAVAILABLE
+                }
+                PaneRestore.Failed -> {
+                    journal.append("restore wide ${dormant.pair.widePkg} -> placement FAILED")
+                    forgetDormantLocked("restore wide failed")
+                    return SplitStartResult.LAUNCH_FAILED
+                }
+            }
+            val narrowTaskId = when (val narrow = restorePaneLocked(dormant.pair.narrowPkg, narrowBounds, "narrow")) {
+                is PaneRestore.Placed -> narrow.taskId
+                PaneRestore.Unavailable -> {
+                    noteFreeformUnavailable()
+                    revertFreeformToFullscreen(dormant.pair.widePkg)
+                    forgetDormantLocked("restore narrow unavailable")
+                    return SplitStartResult.FREEFORM_UNAVAILABLE
+                }
+                PaneRestore.Failed -> {
+                    journal.append("restore narrow ${dormant.pair.narrowPkg} -> placement FAILED, reverting wide")
+                    revertFreeformToFullscreen(dormant.pair.widePkg)
+                    revertFreeformToFullscreen(dormant.pair.narrowPkg)
+                    forgetDormantLocked("restore narrow failed")
+                    return SplitStartResult.LAUNCH_FAILED
+                }
+            }
+            activateRestoredSessionLocked(dormant, narrowTaskId, wideTaskId)
+            SplitStartResult.OK
+        } finally {
+            if (_state.value !is SplitSessionState.Active) backdrop.hide()
+        }
+    }
+
+    /** Publishes a restored session and restarts its watchdog. Must hold [mutex]. */
+    private fun activateRestoredSessionLocked(
+        dormant: SplitSessionState.Dormant,
+        narrowTaskId: Int,
+        wideTaskId: Int,
+    ) {
+        prefs.saveLastPair(dormant.pair)
+        // Reset the per-session edge triggers start() resets: a pane that died before the session
+        // went dormant must not suppress its next PaneClosed for a tick.
+        narrowPaneClosedEmitted = false
+        widePaneClosedEmitted = false
+        narrowPaneDepartedEmitted = false
+        widePaneDepartedEmitted = false
+        _state.value = SplitSessionState.Active(
+            pair = dormant.pair,
+            narrowTaskId = narrowTaskId,
+            wideTaskId = wideTaskId,
+            narrowFraction = dormant.narrowFraction,
+        )
+        focusedPane = Pane.NARROW
+        // +1: the loop delays BEFORE each tick, so a 2-tick window needs a 3-tick deadline to
+        // actually skip two snaps (see START_SETTLE_TICKS).
+        startSettleUntilMs = nowMs() + tickDelayMs * (START_SETTLE_TICKS + 1)
+        // A restore is a second way for a session to become Active, so it must arm the same
+        // double-tap guard start() arms. Without this, a press queued behind the restore exits the
+        // session it just brought back.
+        lastStartedPair = dormant.pair
+        lastStartMs = nowMs()
+        startWatchdogLocked()
+        onFreeformLive()
+        verdict?.clearOnSuccess()
+        journal.append(
+            "restore ${dormant.pair.label()} -> OK tasks narrow=$narrowTaskId wide=$wideTaskId"
+        )
+    }
+
+    /** Outcome of restoring one pane from a dormant session. */
+    private sealed class PaneRestore {
+        data class Placed(val taskId: Int) : PaneRestore()
+        object Unavailable : PaneRestore()
+        object Failed : PaneRestore()
+    }
+
+    /**
+     * Restores one dormant pane: gentle mode flip, placement, then task-id resolution.
+     * Must hold [mutex].
+     *
+     * A verified raise id is used directly; the cold-launch branch still confirms because the
+     * daemon may remove and relaunch the task while typing it.
+     */
+    private suspend fun restorePaneLocked(
+        pkg: String,
+        bounds: SplitBounds,
+        label: String,
+    ): PaneRestore {
+        // A pane the user maximised is fullscreen and the raise path cannot coerce it.
+        // forceStopIfNeeded flips it in place and preserves the app process on the healthy path;
+        // when the flip does not land it escalates to a journaled force-stop, and placePaneLocked
+        // can still cold-launch an unrecoverable task — a slow restore, not a re-attach.
+        forceStopIfNeeded(pkg, splitDisplayOnly = true)
+        val placement = placePaneLocked(pkg, bounds)
+        if (placement.result == FreeformLaunchResult.UNAVAILABLE) return PaneRestore.Unavailable
+        if (placement.result == FreeformLaunchResult.FAILED) return PaneRestore.Failed
+        val taskId = placement.verifiedTaskId ?: confirmPaneTaskIdLocked(label, pkg)
+            ?: return PaneRestore.Failed
+        return PaneRestore.Placed(taskId)
+    }
+
+    /** Task id for a placed pane: the raise-verified id, else a bounded confirming poll. */
+    private suspend fun resolvePaneTaskLocked(
+        label: String,
+        pkg: String,
+        placement: PanePlacement,
+    ): Int? = placement.verifiedTaskId ?: confirmPaneTaskIdLocked(label, pkg)
+
+    /**
+     * Drops a dormant session's identity without touching its tasks. Must hold [mutex].
+     *
+     * The panes keep their freeform windows on display 0 with no session referring to them: a
+     * later exit flips only its own tasks, so those windows can resurface as stray freeform
+     * panes. Same consequence the pre-existing COVERED teardown has.
+     */
+    private fun forgetDormantLocked(reason: String) {
+        val dormant = _state.value as? SplitSessionState.Dormant ?: return
+        journal.append("forget dormant ${dormant.pair.label()}: $reason (panes stay live, unowned)")
+        _state.value = SplitSessionState.Idle
+    }
+
+    /**
+     * Records the app in front before this session takes the screen. Must hold [mutex].
+     *
+     * [force] captures even when a snapshot already exists (used on an Idle→Active start);
+     * otherwise an existing snapshot wins, so an implicit restart keeps the original target.
+     */
+    private suspend fun capturePreSplitLocked(force: Boolean) {
+        if (!force && preSplitSnapshot != null) return
+        val top = runCatching { helper.getTopTask() }
+            .onFailure { if (it is CancellationException) throw it }
+            .getOrNull() ?: return
+        if (top.pkg == OUR_PACKAGE) return
+        val isHome = runCatching { isHomePackage(top.pkg) }.getOrDefault(false)
+        preSplitSnapshot = PreSplitSnapshot(top.pkg, top.taskId, isHome)
+        preSplitCapturedAtMs = nowMs()
+        journal.append("pre-split target ${top.pkg} task=${top.taskId} home=$isHome")
+    }
+
+    /**
+     * Returns the user to the app that was in front before the split started. Runs last in
+     * [exit], after the backdrop is hidden and the state is Idle, so no later reorder undoes it.
+     *
+     * A launcher target uses the daemon's HOME key; an app target focuses its task, falling back
+     * to a plain launch when the task is gone. An unknown or stale snapshot is skipped (fail closed).
+     */
+    private suspend fun raisePreSplitLocked() {
+        val snapshot = preSplitSnapshot
+        val capturedAt = preSplitCapturedAtMs
+        preSplitSnapshot = null
+        preSplitCapturedAtMs = Long.MIN_VALUE
+        if (snapshot == null) return
+        if (capturedAt == Long.MIN_VALUE || nowMs() - capturedAt > PRE_SPLIT_MAX_AGE_MS) {
+            journal.append("exit: pre-split snapshot too old — not restored")
+            return
+        }
+        if (snapshot.pkg == OUR_PACKAGE) return
+        val restored = if (snapshot.isHome) {
+            helperCallOrFalse { helper.pressHome() }
+        } else {
+            val focused = helperCallOrFalse { helper.setFocusedTask(snapshot.taskId) }
+            focused || helperCallOrFalse { helper.launchApp(snapshot.pkg) }
+        }
+        journal.append("exit: restore pre-split ${snapshot.pkg} home=${snapshot.isHome} -> $restored")
+    }
+
+    /**
+     * Runs a boolean daemon call, propagating cancellation and mapping any other failure to false.
+     * Used by the pre-split restore, where one failed raise must fall through to the next strategy
+     * instead of aborting the exit.
+     */
+    private suspend fun helperCallOrFalse(call: suspend () -> Boolean): Boolean {
+        val outcome = runCatching { call() }
+        val failure = outcome.exceptionOrNull()
+        if (failure is CancellationException) throw failure
+        if (failure != null) Log.w(TAG, "helper call failed: ${failure.message}")
+        return outcome.getOrDefault(false)
+    }
+
+    /**
      * Flips the narrow pane to the opposite side, recomputes both bounds,
      * and issues [setTaskBounds] for each task.
      *
-     * Returns null when the panes were swapped, or a short Russian reason when nothing moved —
+     * Session-only: the configured pair and side are not persisted, so the next fresh start
+     * reverts to Settings.
+     *
+     * Returns null when the panes were swapped, or a short Russian reason when nothing moved -
      * every guard below is a silent no-op otherwise, and the caller (voice, overlay) would
      * report a success the driver can see did not happen.
      */
@@ -879,7 +1277,6 @@ class SplitSessionManager(
             // The engine reads the sides off the session it is handed, so its pair must follow the
             // state — a stale one would make the next place/tick work off the old geometry.
             split37Session = swapped.copy(pair = newPair)
-            prefs.saveLastPair(newPair)
             _state.value = current.copy(pair = newPair)
             return@withLock null
         }
@@ -913,7 +1310,6 @@ class SplitSessionManager(
         helper.setTaskBounds(current.narrowTaskId, narrowBounds)
         helper.setTaskBounds(current.wideTaskId, wideBounds)
         val newPair = current.pair.copy(narrowSide = newSide)
-        prefs.saveLastPair(newPair)
         _state.value = current.copy(pair = newPair)
         null
     }
@@ -922,6 +1318,9 @@ class SplitSessionManager(
      * Swaps which app occupies the narrow / wide role.
      * Task ids remain with their apps; only bounds and pair roles swap.
      * After swapping: the former narrow task gets wide bounds and vice-versa.
+     *
+     * Session-only: the configured pair is not persisted, so the next fresh start reverts to
+     * Settings.
      */
     suspend fun swapApps() = mutex.withLock {
         val current = _state.value as? SplitSessionState.Active ?: return@withLock
@@ -956,7 +1355,6 @@ class SplitSessionManager(
             widePkg = current.pair.narrowPkg,
             narrowSide = current.pair.narrowSide,
         )
-        prefs.saveLastPair(newPair)
         // Former wide task id is now the narrow one and vice-versa.
         _state.value = current.copy(
             pair = newPair,
@@ -1239,21 +1637,36 @@ class SplitSessionManager(
      * The last saved pair is preserved for [startLastPair].
      */
     suspend fun exit() = mutex.withLock {
-        val current = _state.value as? SplitSessionState.Active ?: return@withLock
-        // Native panes: the engine hands both tasks back to the fullscreen root. tearDownLocked is
-        // deliberately skipped — its setTaskWindowingMode / backdrop.hide are freeform machinery.
-        if (current.nativePanes) {
-            split37Session?.let { live ->
-                // The session ends either way (the user asked for it); a refusal only means the
-                // firmware kept its panes on screen, which the journal must say out loud.
-                if (split37?.exit(live) == false) {
-                    journal.append("exit split37: engine refused, session ended anyway")
+        when (val current = _state.value) {
+            is SplitSessionState.Active -> {
+                // Native panes: the engine hands both tasks back to the fullscreen root.
+                // tearDownLocked is deliberately skipped — its setTaskWindowingMode / backdrop.hide
+                // are freeform machinery.
+                if (current.nativePanes) {
+                    split37Session?.let { live ->
+                        // The session ends either way (the user asked for it); a refusal only means
+                        // the firmware kept its panes on screen, which the journal must say out loud.
+                        if (split37?.exit(live) == false) {
+                            journal.append("exit split37: engine refused, session ended anyway")
+                        }
+                    }
+                    end37Locked(EndReason.EXIT, emit = true)
+                    return@withLock
                 }
+                tearDownLocked(current, emitExit = true)
+                raisePreSplitLocked()
             }
-            end37Locked(EndReason.EXIT, emit = true)
-            return@withLock
+            is SplitSessionState.Dormant -> {
+                // Closing a dormant session only forgets it: nothing is on screen to close and the
+                // pane tasks are left exactly where they are.
+                journal.append("end EXIT ${current.pair.label()} (dormant)")
+                preSplitSnapshot = null
+                preSplitCapturedAtMs = Long.MIN_VALUE
+                _state.value = SplitSessionState.Idle
+                _events.emit(SplitEvent.SessionEnded(EndReason.EXIT))
+            }
+            SplitSessionState.Idle -> Unit
         }
-        tearDownLocked(current, emitExit = true)
     }
 
     // ── Private locked helpers (all called from within mutex.withLock) ─────────
@@ -1275,10 +1688,10 @@ class SplitSessionManager(
      * freeform (windowingMode == 5) OR the task does not live on the split display. Fail-soft:
      * all errors swallowed so launch still proceeds.
      *
-     * [splitDisplayOnly] is set by the [startLocked] call sites only, where [placePaneLocked] runs
-     * right after and owns the non-split-display cases. [changeApp] keeps the historic behaviour
-     * (no gate): there the user explicitly picked the app for the pane and there is no placePane
-     * classification behind it to fall back on.
+     * [splitDisplayOnly] is set by the placement call sites that run [placePaneLocked] right after
+     * ([startLocked], [restorePaneLocked]), where that call owns the non-split-display cases.
+     * [changeApp] keeps the historic behaviour (no gate): there the user explicitly picked the app
+     * for the pane and there is no placePane classification behind it to fall back on.
      *
      * The display gate is load-bearing (FIX round 4). The gentle flip resolves to
      * `am start --windowingMode 5 --display 0` in the daemon's setWindowingModeCompat, which drags
@@ -1307,7 +1720,12 @@ class SplitSessionManager(
             // freeform flag, so the flip can never land, and killing the app process (navigator
             // guidance, music session) as the opening act of the once-per-boot self-healing retry
             // buys nothing. Pre-latch attempts keep the historic behaviour.
-            if (verdict?.unsupported() != true) helper.forceStop(pkg)
+            if (verdict?.unsupported() != true) {
+                // Distinct journal line: a restore that takes this path is a cold start, not the
+                // re-attach the caller asked for, and field triage must be able to tell them apart.
+                // Logged only when the stop actually took effect.
+                if (helper.forceStop(pkg)) journal.append("force-stop $pkg (mode flip did not land)")
+            }
         }
     }
 
@@ -1371,20 +1789,12 @@ class SplitSessionManager(
      *
      * Must be called from within [mutex].
      */
-    private suspend fun placePaneLocked(pkg: String, bounds: SplitBounds): FreeformLaunchResult {
-        var existing = helper.getTaskState(pkg)
+    private suspend fun placePaneLocked(pkg: String, bounds: SplitBounds): PanePlacement {
+        val initial = helper.getTaskState(pkg)
         // Branch 1: no task at all — clean start, untouched launch path.
-        if (existing == null || existing.taskId == -1) return launchPaneLocked(pkg, bounds)
+        if (initial == null || initial.taskId == -1) return launchPaneLocked(pkg, bounds)
         // Branch 4: INVALID_DISPLAY — bounded re-read before classifying.
-        var reReads = 0
-        while (reReads < PANE_DISPLAY_REREADS &&
-            existing != null && existing.taskId != -1 && existing.displayId < DISPLAY_SPLIT
-        ) {
-            reReads++
-            Log.d(TAG, "placePane: $pkg reports display ${existing.displayId} — re-reading ($reReads)")
-            delay(PANE_DISPLAY_REREAD_DELAY_MS)
-            existing = helper.getTaskState(pkg)
-        }
+        val existing = resolveTaskDisplayLocked(pkg, initial)
         // Still unresolved (or the task vanished / became unreadable) after the re-reads.
         if (existing == null || existing.taskId == -1 || existing.displayId < DISPLAY_SPLIT) {
             return relaunchPaneLocked(pkg, bounds, "display still unresolved")
@@ -1411,11 +1821,33 @@ class SplitSessionManager(
         return raisePaneLocked(pkg, bounds)
     }
 
+    /**
+     * Re-reads a pane's task state while it reports INVALID_DISPLAY, up to
+     * [PANE_DISPLAY_REREADS] times. Returns the last snapshot, possibly null when the task vanished.
+     */
+    private suspend fun resolveTaskDisplayLocked(pkg: String, initial: SplitTaskState): SplitTaskState? {
+        var current: SplitTaskState? = initial
+        var reReads = 0
+        while (reReads < PANE_DISPLAY_REREADS && isUnresolvedDisplay(current)) {
+            reReads++
+            Log.d(TAG, "placePane: $pkg reports display ${current?.displayId} — re-reading ($reReads)")
+            delay(PANE_DISPLAY_REREAD_DELAY_MS)
+            current = helper.getTaskState(pkg)
+        }
+        return current
+    }
+
+    /** True while a task snapshot reports the mid-reparent INVALID_DISPLAY sentinel. */
+    private fun isUnresolvedDisplay(state: SplitTaskState?): Boolean =
+        state != null && state.taskId != -1 && state.displayId < DISPLAY_SPLIT
+
     /** Plain freeform launch of [pkg] into [bounds] on the split display. Must hold [mutex]. */
-    private suspend fun launchPaneLocked(pkg: String, bounds: SplitBounds): FreeformLaunchResult =
-        helper.launchFreeform(
-            pkg, DISPLAY_SPLIT, bounds.left, bounds.top, bounds.right, bounds.bottom,
-            activePaneType,
+    private suspend fun launchPaneLocked(pkg: String, bounds: SplitBounds): PanePlacement =
+        PanePlacement(
+            helper.launchFreeform(
+                pkg, DISPLAY_SPLIT, bounds.left, bounds.top, bounds.right, bounds.bottom,
+                activePaneType,
+            )
         )
 
     /**
@@ -1445,7 +1877,7 @@ class SplitSessionManager(
      *
      * Must hold [mutex].
      */
-    private suspend fun relaunchPaneLocked(pkg: String, bounds: SplitBounds, reason: String): FreeformLaunchResult {
+    private suspend fun relaunchPaneLocked(pkg: String, bounds: SplitBounds, reason: String): PanePlacement {
         // Under a latched verdict (#139) a pane can never come up freeform — the placement not
         // landing IS the expected unsupported outcome, so answer UNAVAILABLE honestly instead of
         // killing the app to relaunch it into the same wall. Inert on healthy fleet devices: the
@@ -1453,7 +1885,7 @@ class SplitSessionManager(
         if (verdict?.unsupported() == true) {
             Log.i(TAG, "placePane: $reason for $pkg — relaunch suppressed, freeform unsupported here")
             journal.append("relaunch $pkg suppressed: freeform unsupported on this firmware")
-            return FreeformLaunchResult.UNAVAILABLE
+            return PanePlacement(FreeformLaunchResult.UNAVAILABLE)
         }
         Log.w(TAG, "placePane: $reason for $pkg — force-stopping and relaunching")
         journal.append("relaunch $pkg: $reason")
@@ -1463,7 +1895,7 @@ class SplitSessionManager(
             if (survivor == null || survivor.taskId != -1) {
                 Log.w(TAG, "placePane: forceStop failed and $pkg task not confirmed gone (state=$survivor) — giving up")
                 journal.append("relaunch $pkg aborted: forceStop failed, task not confirmed gone")
-                return FreeformLaunchResult.FAILED
+                return PanePlacement(FreeformLaunchResult.FAILED)
             }
         }
         return launchPaneLocked(pkg, bounds)
@@ -1484,7 +1916,7 @@ class SplitSessionManager(
      *
      * Must be called from within [mutex].
      */
-    private suspend fun raisePaneLocked(pkg: String, bounds: SplitBounds): FreeformLaunchResult {
+    private suspend fun raisePaneLocked(pkg: String, bounds: SplitBounds): PanePlacement {
         repeat(PANE_RAISE_MAX_ATTEMPTS) { index ->
             when (helper.raiseFreeformTaskDetailed(pkg, DISPLAY_SPLIT, activePaneType)) {
                 RaiseOutcome.RAISED -> {
@@ -1493,7 +1925,9 @@ class SplitSessionManager(
                         raised.windowingMode == WINDOWING_FREEFORM && raised.displayId == DISPLAY_SPLIT
                     ) {
                         helper.setTaskBounds(raised.taskId, bounds)
-                        return FreeformLaunchResult.OK
+                        // The post-raise read already proves the task exists in freeform on the
+                        // split display: the caller can skip the confirming poll for this pane.
+                        return PanePlacement(FreeformLaunchResult.OK, raised.taskId)
                     }
                     Log.w(TAG, "placePane: raise attempt ${index + 1} did not land for $pkg (state=$raised)")
                     journal.append("raise $pkg attempt ${index + 1} did not land (mode=${raised?.windowingMode} display=${raised?.displayId})")
@@ -1714,12 +2148,12 @@ class SplitSessionManager(
             forceStopIfNeeded(pair.widePkg, splitDisplayOnly = true)
 
             // Wide pane launches first.
-            val wideResult = placePaneLocked(pair.widePkg, wideBounds)
-            if (wideResult == FreeformLaunchResult.UNAVAILABLE) {
+            val widePlacement = placePaneLocked(pair.widePkg, wideBounds)
+            if (widePlacement.result == FreeformLaunchResult.UNAVAILABLE) {
                 noteFreeformUnavailable()
                 return SplitStartResult.FREEFORM_UNAVAILABLE
             }
-            if (wideResult == FreeformLaunchResult.FAILED) {
+            if (widePlacement.result == FreeformLaunchResult.FAILED) {
                 journal.append("start wide ${pair.widePkg} -> placement FAILED")
                 return SplitStartResult.LAUNCH_FAILED
             }
@@ -1728,26 +2162,27 @@ class SplitSessionManager(
             forceStopIfNeeded(pair.narrowPkg, splitDisplayOnly = true)
 
             // Narrow pane launches second. Wide launched OK — revert it on any subsequent failure.
-            val narrowResult = placePaneLocked(pair.narrowPkg, narrowBounds)
-            if (narrowResult == FreeformLaunchResult.UNAVAILABLE) {
+            val narrowPlacement = placePaneLocked(pair.narrowPkg, narrowBounds)
+            if (narrowPlacement.result == FreeformLaunchResult.UNAVAILABLE) {
                 noteFreeformUnavailable()
                 revertFreeformToFullscreen(pair.widePkg)
                 return SplitStartResult.FREEFORM_UNAVAILABLE
             }
-            if (narrowResult == FreeformLaunchResult.FAILED) {
+            if (narrowPlacement.result == FreeformLaunchResult.FAILED) {
                 journal.append("start narrow ${pair.narrowPkg} -> placement FAILED, reverting wide")
                 revertFreeformToFullscreen(pair.widePkg)
                 return SplitStartResult.LAUNCH_FAILED
             }
 
-            // Both launched OK. Resolve task ids; revert both on failure.
-            val wideTaskId = confirmPaneTaskIdLocked("wide", pair.widePkg)
+            // Both launched OK. Resolve task ids; revert both on failure. A raise-verified id needs
+            // no poll; the cold-launch branch still confirms because the daemon may re-type the task.
+            val wideTaskId = resolvePaneTaskLocked("wide", pair.widePkg, widePlacement)
                 ?: run {
                     revertFreeformToFullscreen(pair.widePkg)
                     revertFreeformToFullscreen(pair.narrowPkg)
                     return SplitStartResult.LAUNCH_FAILED
                 }
-            val narrowTaskId = confirmPaneTaskIdLocked("narrow", pair.narrowPkg)
+            val narrowTaskId = resolvePaneTaskLocked("narrow", pair.narrowPkg, narrowPlacement)
                 ?: run {
                     runCatching { helper.setTaskWindowingMode(wideTaskId, WINDOWING_FULLSCREEN) }
                     revertFreeformToFullscreen(pair.narrowPkg)
@@ -1763,6 +2198,9 @@ class SplitSessionManager(
             )
             // Narrow launches last, so it starts on top and receives touch in RECENTS mode.
             focusedPane = Pane.NARROW
+            // +1: the loop delays BEFORE each tick, so a 2-tick window needs a 3-tick deadline to
+            // actually skip two snaps (see START_SETTLE_TICKS).
+            startSettleUntilMs = nowMs() + tickDelayMs * (START_SETTLE_TICKS + 1)
             startWatchdogLocked()
             // Freeform is confirmed live: clear the reboot hint in settings, and drop any
             // unsupported verdict — a working start disproves it whatever latched it (#139).
@@ -1806,9 +2244,9 @@ class SplitSessionManager(
      *
      * Must be called from within [mutex].
      *
-     * NOTE: when called from WITHIN the watchdog coroutine (e.g. the MAXIMIZED path
-     * in [handlePaneLocked]) do NOT use this helper — do the teardown steps directly
-     * to avoid cancelling the currently-executing job from inside itself.
+     * NOTE: called from outside the watchdog loop only. A transition produced from inside
+     * [tickLocked] must use [enterDormantLocked] / [endSessionLeavingPanesLocked] instead:
+     * cancelling [watchdogJob] from its own coroutine skips the remaining tick work.
      */
     private suspend fun tearDownLocked(current: SplitSessionState.Active, emitExit: Boolean) {
         watchdogJob?.cancel()
@@ -1827,6 +2265,11 @@ class SplitSessionManager(
         widePostDepartureNoiseDeadlineMs = Long.MIN_VALUE
         coveredTickCount = 0
         nativeSplitTickCount = 0
+        startSettleUntilMs = Long.MIN_VALUE
+        // The session is over: drop the in-memory session pair so the next startLastPair() opens
+        // the configured menu pair (a session-only swap/mirror must not survive). start() saves the
+        // pair again for the session it is about to launch.
+        prefs.clearSessionPair()
         // W6-F1: the pane tasks may already be gone (zombie session — the apps were killed, or a
         // COVERED teardown left them as background tasks that have since died). A throwing task op
         // must NOT abort the cleanup below: without this the backdrop stays up, the state stays
@@ -2302,6 +2745,53 @@ class SplitSessionManager(
         _events.emit(SplitEvent.SessionEnded(reason))
     }
 
+    /**
+     * Takes a freeform session off screen while keeping its pane tasks and their ids.
+     *
+     * Used by COVERED (a foreign fullscreen app owns the screen) and MAXIMIZED (the user expanded
+     * one pane). Unlike [endSessionLeavingPanesLocked] the session identity survives, so
+     * [restoreSplit] can raise the same tasks instead of cold-starting them.
+     *
+     * Native panes never reach this path: the firmware owns them and has no restore affordance.
+     *
+     * Must be called from within [mutex]; the caller stops the watchdog by returning false.
+     */
+    private suspend fun enterDormantLocked(reason: EndReason, maximizedPane: Pane? = null) {
+        val current = _state.value as? SplitSessionState.Active ?: return
+        if (current.nativePanes) {
+            endSessionLeavingPanesLocked(reason)
+            return
+        }
+        mediaPollJob?.cancel()
+        mediaPollJob = null
+        rerouteCount = 0
+        rerouteStoodDown = false
+        // The double-tap guard must not suppress the restore: the users taps once to bring the
+        // session back, not twice.
+        lastStartedPair = null
+        lastStartMs = Long.MIN_VALUE
+        synchronized(graceLock) { departureGraceDeadlines = emptyMap(); calibrationPendingPkgs = emptySet() }
+        narrowPostDepartureNoiseDeadlineMs = Long.MIN_VALUE
+        widePostDepartureNoiseDeadlineMs = Long.MIN_VALUE
+        coveredTickCount = 0
+        nativeSplitTickCount = 0
+        startSettleUntilMs = Long.MIN_VALUE
+        // Keep the configured menu pair authoritative for a fresh start; the session's own pair
+        // (which may carry a session-only swap) travels inside the Dormant state.
+        prefs.clearSessionPair()
+        backdrop.hide()
+        _state.value = SplitSessionState.Dormant(
+            pair = current.pair,
+            narrowTaskId = current.narrowTaskId,
+            wideTaskId = current.wideTaskId,
+            narrowFraction = current.narrowFraction,
+            reason = reason,
+            maximizedPane = maximizedPane,
+        )
+        journal.append("dormant $reason ${current.pair.label()}")
+        _events.emit(SplitEvent.SessionDormant(reason, maximizedPane))
+    }
+
     private suspend fun tickLocked(): Boolean {
         val current = _state.value as? SplitSessionState.Active ?: return false
         // Native panes have their own watchdog; this one classifies freeform placements and would
@@ -2385,9 +2875,10 @@ class SplitSessionManager(
                     coveredTickCount++
                     Log.d(TAG, "COVERED tick=$coveredTickCount top=${topTask.pkg}")
                     if (coveredTickCount >= 2) {
-                        // Foreign fullscreen covered the split for 2 ticks in a row.
-                        journal.append("end COVERED top=${topTask.pkg}")
-                        endSessionLeavingPanesLocked(EndReason.COVERED)
+                        // Foreign fullscreen covered the split for 2 ticks in a row. Keep the pane
+                        // tasks and ids so the next key press raises them instead of relaunching.
+                        journal.append("dormant COVERED top=${topTask.pkg}")
+                        enterDormantLocked(EndReason.COVERED)
                         return false
                     }
                 } else {
@@ -2408,7 +2899,6 @@ class SplitSessionManager(
             pane = Pane.NARROW,
             pkg = current.pair.narrowPkg,
             expectedBounds = narrowBounds,
-            otherTaskId = current.wideTaskId,
         )
         if (narrowEnded) return false
 
@@ -2422,20 +2912,19 @@ class SplitSessionManager(
             pane = Pane.WIDE,
             pkg = afterNarrow.pair.widePkg,
             expectedBounds = wideBounds,
-            otherTaskId = afterNarrow.narrowTaskId,
         )
         return !wideEnded
     }
 
     /**
      * Classifies and handles a single pane's watchdog result.
-     * Returns true when the session was terminated and the watchdog loop must stop.
+     * Returns true when the session left `Active` and the watchdog loop must stop.
      *
      * Must be called from within [mutex].
      *
-     * MAXIMIZED path: does NOT call [tearDownLocked] (that would cancel the currently
-     * running watchdog job from within itself). Instead it replicates the teardown
-     * steps directly; the watchdog loop exits naturally when tickLocked returns false.
+     * MAXIMIZED path: does NOT call [tearDownLocked] (that would cancel the currently running
+     * watchdog job from within itself). It enters [SplitSessionState.Dormant] instead, keeping the
+     * pane task ids for a fast restore.
      */
     private suspend fun handlePaneLocked(
         taskState: SplitTaskState,
@@ -2443,7 +2932,6 @@ class SplitSessionManager(
         pane: Pane,
         pkg: String,
         expectedBounds: SplitBounds,
-        otherTaskId: Int,
     ): Boolean {
         // Departure grace (Q1 / F-1 / C-1): while BYDMate's own cluster send is in flight, the pane
         // task transiently dies then reappears on the cluster display (REMOVE+RELAUNCH). Suppress
@@ -2453,219 +2941,174 @@ class SplitSessionManager(
         val graceActive = nowMs() < graceDeadline
 
         return when {
-            taskState.taskId == -1 -> {
-                if (graceActive) {
-                    // REMOVE step of REMOVE+RELAUNCH: suppress death handling. The new task on
-                    // the cluster will soon produce a displayId>0 tick that resolves the grace.
-                    Log.d(TAG, "departure grace suppressed task-death for ${pane.name}")
-                    return false
-                }
-                // Task died — "departed to cluster" is no longer valid for this pane. Clear the
-                // flag so a subsequent reAssert does not skip raising the replacement into the
-                // vacated slot. PaneClosed is not re-emitted (narrowPaneClosedEmitted stays true
-                // from the departed branch that fired earlier, so alreadyReported will be true).
-                when (pane) {
-                    Pane.NARROW -> narrowPaneDepartedEmitted = false
-                    Pane.WIDE -> widePaneDepartedEmitted = false
-                }
-                // D-1-R3: clear any pending calibration marker for the dead task. Without this,
-                // a failed calibration followed by task death leaves calibrationPendingPkgs set
-                // forever, permanently blocking swapApps/mirror for the remainder of the session.
-                leaveCalibrationPending(pkg, "abandoned: task gone")
-                // App closed — emit PaneClosed once per closure (edge-trigger).
-                val alreadyReported = when (pane) {
-                    Pane.NARROW -> narrowPaneClosedEmitted
-                    Pane.WIDE -> widePaneClosedEmitted
-                }
-                if (!alreadyReported) {
-                    when (pane) {
-                        Pane.NARROW -> narrowPaneClosedEmitted = true
-                        Pane.WIDE -> widePaneClosedEmitted = true
-                    }
-                    journal.append("pane_closed ${pane.name} $pkg task gone -> picker")
-                    _events.emit(SplitEvent.PaneClosed(pane))
-                }
-                false
-            }
-            // Departed branch: task is alive but has moved to another display (displayId > 0).
-            // Checked BEFORE WINDOWING_FULLSCREEN so a native-mechanism flip to FULLSCREEN on
-            // the cluster is not misread as the user maximising the pane on the main screen.
-            // Display.INVALID_DISPLAY (-1) is excluded (mid-reparent transient, not a real
-            // departure) — only a confirmed positive display id triggers this path.
-            // Never snap bounds back — doing so would fight the native mechanism.
-            taskState.taskId != -1 && taskState.displayId > 0 -> {
-                // Departure confirmed: resolve any active grace (the new task is on the cluster).
-                if (graceActive) {
-                    // C-1: clear by package. D-2: graceLock against concurrent beginClusterSend.
-                    synchronized(graceLock) { departureGraceDeadlines = departureGraceDeadlines - pkg }
-                    Log.d(TAG, "departure grace resolved by confirmed departure for ${pane.name}")
-                }
-                val alreadyDeparted = when (pane) {
-                    Pane.NARROW -> narrowPaneDepartedEmitted
-                    Pane.WIDE -> widePaneDepartedEmitted
-                }
-                if (!alreadyDeparted) {
-                    // E-1: arm the post-departure noise window HERE — at first confirmed departure,
-                    // BEFORE the calibration attempt — so that stale fullscreen@display0 readings
-                    // (getTaskState cache lag) cannot pass the MAXIMIZED gate while calibration is
-                    // retrying. Without this, the noise window is only armed after calibration
-                    // SUCCESS, leaving an unprotected window between departure confirmation and
-                    // successful calibration. The window is refreshed on every retry tick (every
-                    // time we enter this !alreadyDeparted block) so stale reads during retries are
-                    // always covered.
-                    val noiseDeadline = nowMs() + POST_DEPARTURE_NOISE_MS
-                    when (pane) {
-                        Pane.NARROW -> narrowPostDepartureNoiseDeadlineMs = noiseDeadline
-                        Pane.WIDE -> widePostDepartureNoiseDeadlineMs = noiseDeadline
-                    }
-
-                    // D-1 / D-1-R1: apply cluster geometry BEFORE marking the pane as departed.
-                    // CPM's runCatching only wraps setTaskBounds; resolveClusterDisplay,
-                    // readSizePct, readOffsetPct, and geometryFor can still throw. Any non-CE
-                    // exception from the hook must be caught here so it cannot propagate through
-                    // tickLocked into the watchdogLoop's bare scope.launch (no try/catch there) and
-                    // kill the watchdog silently. Treat any throw as false = retry next tick. (D-1-R2)
-                    // A null hook means no calibration is needed (success).
-                    // On false/throw: arm the calibrationPendingPkgs marker so swapApps/mirror are
-                    // blocked, then return false to let the next watchdog tick retry.
-                    // On true or null: clear any pending marker and proceed to emit PaneClosed.
-                    val calibrated = runCatching { applyCalibratedBounds?.invoke(taskState.taskId, taskState.displayId) }
-                        .onFailure { if (it is CancellationException) throw it }
-                        .getOrDefault(false) != false
-                    if (!calibrated) {
-                        Log.w(TAG, "applyCalibratedBounds returned false; will retry next tick (task=${taskState.taskId})")
-                        enterCalibrationPending(
-                            pkg,
-                            "departed ${pane.name} $pkg display=${taskState.displayId} calibration failed, retry",
-                        )
-                        return false  // retry on next watchdog tick
-                    }
-                    // Calibration succeeded (or hook is absent). Clear any pending retry marker.
-                    leaveCalibrationPending(pkg, "recovered")
-
-                    when (pane) {
-                        // Set both departed/closed flags only AFTER calibration succeeds:
-                        // a departed task that later dies must not emit a second PaneClosed (M-3).
-                        // Noise window was already armed above (before calibration); no change here.
-                        Pane.NARROW -> { narrowPaneDepartedEmitted = true; narrowPaneClosedEmitted = true }
-                        Pane.WIDE -> { widePaneDepartedEmitted = true; widePaneClosedEmitted = true }
-                    }
-                    // Open the replacement picker in the vacated pane — the departed task lives
-                    // on the cluster, the split slot is visually empty on the main screen.
-                    journal.append("departed ${pane.name} $pkg display=${taskState.displayId} -> picker")
-                    _events.emit(SplitEvent.PaneClosed(pane))
-                }
-                false  // session stays Active; no teardown
-            }
-            taskState.windowingMode == WINDOWING_FULLSCREEN -> {
-                // Q1 / F-1 + fix-round F-Q1-1: suppress MAXIMIZED during departure grace or within
-                // the bounded post-departure noise window. During grace: REMOVE+RELAUNCH makes the
-                // task transiently fullscreen@display0. Within the noise window (POST_DEPARTURE_NOISE_MS
-                // after confirmed departure): getTaskState lag may still return display0 for a task
-                // that is actually live on the cluster. After the noise window expires, fullscreen@display0
-                // means the pane genuinely returned from the cluster → treat as MAXIMIZED (session ends).
-                // This replaces the old unbounded `paneAlreadyDeparted` guard which made the session
-                // non-terminable once a pane had departed (absorbing state — F-Q1-1).
-                val postDepartureNoiseDeadline = if (pane == Pane.NARROW) narrowPostDepartureNoiseDeadlineMs
-                                                 else widePostDepartureNoiseDeadlineMs
-                val inNoiseWindow = nowMs() < postDepartureNoiseDeadline
-                // E-1a noise window suppresses stale fullscreen@display0 cache readings during
-                // the bounded post-departure lag (POST_DEPARTURE_NOISE_MS). Refreshed on every
-                // retry tick that goes through the departed branch (displayId>0). Once the window
-                // expires a genuine fullscreen@display0 correctly ends the session.
-                //
-                // E-1b (calibrationPendingPkgs in this gate) was removed (NEW-1): it created an
-                // absorbing state — FULLSCREEN@display0 reaches this branch only when displayId==0,
-                // which is unreachable by the departed branch (displayId>0). The else branch
-                // (return-to-main, E-3) clears the marker but is also unreachable for fullscreen.
-                // Result: one failed calibration + pane returning home as fullscreen = session
-                // impossible to close via MAXIMIZED or COVERED (F-Q1-1 third occurrence).
-                // E-1a alone covers the bounded cache-lag window; longer retry sequences are
-                // suppressed by anyDepartureInProgress in the COVERED gate (NEW-4/E-1c).
-                if (graceActive || inNoiseWindow) {
-                    Log.d(TAG, "departure grace/noise suppressed MAXIMIZED for ${pane.name} (grace=$graceActive noise=$inNoiseWindow)")
-                    return false
-                }
-                // User maximised this pane — treat as implicit session exit.
-                // Do NOT call tearDownLocked: it would cancel this coroutine's own job.
-                // The watchdog loop exits naturally (tickLocked returns false → break).
-                // Cancel the media poll separately (safe: cancelling a coroutine from a
-                // coroutine is not self-cancellation since mediaPollJob is a sibling, not
-                // an ancestor of the watchdog job).
-                mediaPollJob?.cancel()
-                mediaPollJob = null
-                rerouteCount = 0
-                rerouteStoodDown = false
-                // Clear double-tap guard so an immediate re-start after maximize is not silently suppressed.
-                lastStartedPair = null
-                lastStartMs = Long.MIN_VALUE
-                // Clear departure-grace and post-departure noise markers — no transfer survives session end (Q1).
-                // D-2: graceLock against concurrent beginClusterSend.
-                // D-1-R3: calibrationPendingPkgs must be cleared alongside grace so swapApps/mirror
-                // are not blocked at the start of the next session (marker lives ≤ grace lifetime).
-                synchronized(graceLock) { departureGraceDeadlines = emptyMap(); calibrationPendingPkgs = emptySet() }
-                narrowPostDepartureNoiseDeadlineMs = Long.MIN_VALUE
-                widePostDepartureNoiseDeadlineMs = Long.MIN_VALUE
-                coveredTickCount = 0
-                val current = _state.value as? SplitSessionState.Active
-                if (current != null) {
-                    // Read the top package before flipping the other pane. If the maximized
-                    // pane is still on top we re-front it after the flip (the daemon's
-                    // am-stack-remove + am-start relaunch brings the other app forward last).
-                    // Mirrors the in-lock re-read pattern in reactToMediaCenterLocked.
-                    val topPkg = helper.getTopTaskPackage()
-                    val maximizedPkg = if (pane == Pane.NARROW) current.pair.narrowPkg else current.pair.widePkg
-                    helper.setTaskWindowingMode(otherTaskId, WINDOWING_FULLSCREEN)
-                    // Re-front the maximized pane only when the user's app was on top —
-                    // if topPkg is null (old daemon) or differs, do not steal focus.
-                    if (topPkg == maximizedPkg) {
-                        var firstOk = false
-                        runCatching { firstOk = helper.setFocusedTask(taskState.taskId) }
-                            .onFailure { if (it is CancellationException) throw it }
-                        if (!firstOk) {
-                            delay(FOCUS_RETRY_DELAY_MS)
-                            var retryOk = false
-                            runCatching { retryOk = helper.setFocusedTask(taskState.taskId) }
-                                .onFailure { if (it is CancellationException) throw it }
-                            if (!retryOk) {
-                                Log.w(TAG, "MAXIMIZED refocus: setFocusedTask failed after retry (task=${taskState.taskId})")
-                            }
-                        }
-                    } else {
-                        Log.d(TAG, "MAXIMIZED refocus: gate closed (top=$topPkg maximizedPkg=$maximizedPkg)")
-                    }
-                    backdrop.hide()
-                    _state.value = SplitSessionState.Idle
-                }
-                journal.append("end MAXIMIZED ${pane.name} $pkg task=${taskState.taskId}")
-                _events.emit(SplitEvent.SessionEnded(EndReason.MAXIMIZED))
-                true
-            }
-            else -> {
-                if (graceActive) {
-                    // Task alive on display 0 mid-transfer: bounds snap is premature — the task is
-                    // between the REMOVE on this display and the RELAUNCH on the cluster display.
-                    return false
-                }
-                // Task is alive on the main display (displayId == 0); clear any stale edge-trigger
-                // flags so that a future departure is treated as a fresh event, and a returned-from-
-                // cluster task gets its bounds snapped back into the session geometry.
-                when (pane) {
-                    Pane.NARROW -> { narrowPaneClosedEmitted = false; narrowPaneDepartedEmitted = false }
-                    Pane.WIDE -> { widePaneClosedEmitted = false; widePaneDepartedEmitted = false }
-                }
-                // E-3: the task returned to the main display before calibration succeeded. Clear
-                // the calibrationPendingPkgs marker for this pane so that swapApps/mirror are no
-                // longer blocked. The pane is back home; nothing to calibrate.
-                leaveCalibrationPending(pkg, "abandoned: back on main display")
-                // Snap bounds back if the task drifted (silent correction).
-                if (taskState.windowingMode == WINDOWING_FREEFORM &&
-                    taskState.toBounds() != expectedBounds
-                ) {
-                    helper.setTaskBounds(taskId, expectedBounds)
-                }
-                false
-            }
+            taskState.taskId == -1 -> handlePaneDeathLocked(pane, pkg, graceActive)
+            taskState.displayId > 0 -> handlePaneDepartedLocked(taskState, pane, pkg, graceActive)
+            taskState.windowingMode == WINDOWING_FULLSCREEN ->
+                handlePaneMaximizedLocked(taskState, pane, pkg, graceActive)
+            else -> handlePaneOnScreenLocked(taskState, taskId, pane, pkg, expectedBounds, graceActive)
         }
+    }
+
+    /**
+     * Handles a pane whose task is gone. Must hold [mutex].
+     *
+     * A grace window means the task is between REMOVE and RELAUNCH for the cluster, so the death
+     * is suppressed. Otherwise the pane is reported closed once (edge-triggered) so the overlay can
+     * open the replacement picker; the session itself stays Active.
+     */
+    private suspend fun handlePaneDeathLocked(pane: Pane, pkg: String, graceActive: Boolean): Boolean {
+        if (graceActive) {
+            Log.d(TAG, "departure grace suppressed task-death for ${pane.name}")
+            return false
+        }
+        // "Departed to cluster" is no longer valid: clear the flag so a later reAssert raises the
+        // replacement into the vacated slot.
+        when (pane) {
+            Pane.NARROW -> narrowPaneDepartedEmitted = false
+            Pane.WIDE -> widePaneDepartedEmitted = false
+        }
+        // D-1-R3: a failed calibration followed by task death must not block swapApps/mirror for
+        // the rest of the session.
+        leaveCalibrationPending(pkg, "abandoned: task gone")
+        val alreadyReported = when (pane) {
+            Pane.NARROW -> narrowPaneClosedEmitted
+            Pane.WIDE -> widePaneClosedEmitted
+        }
+        if (!alreadyReported) {
+            when (pane) {
+                Pane.NARROW -> narrowPaneClosedEmitted = true
+                Pane.WIDE -> widePaneClosedEmitted = true
+            }
+            journal.append("pane_closed ${pane.name} $pkg task gone -> picker")
+            _events.emit(SplitEvent.PaneClosed(pane))
+        }
+        return false
+    }
+
+    /**
+     * Handles a pane that is alive on another display (the cluster). Must hold [mutex].
+     *
+     * Checked before [WINDOWING_FULLSCREEN] so a native-mechanism flip to fullscreen on the cluster
+     * is not misread as the user maximising the pane on the main screen. Bounds are never snapped
+     * back: that would fight the native mechanism.
+     */
+    private suspend fun handlePaneDepartedLocked(
+        taskState: SplitTaskState,
+        pane: Pane,
+        pkg: String,
+        graceActive: Boolean,
+    ): Boolean {
+        if (graceActive) {
+            // C-1: clear by package. D-2: graceLock against concurrent beginClusterSend.
+            synchronized(graceLock) { departureGraceDeadlines = departureGraceDeadlines - pkg }
+            Log.d(TAG, "departure grace resolved by confirmed departure for ${pane.name}")
+        }
+        val alreadyDeparted = when (pane) {
+            Pane.NARROW -> narrowPaneDepartedEmitted
+            Pane.WIDE -> widePaneDepartedEmitted
+        }
+        if (alreadyDeparted) return false
+
+        // Arm the post-departure noise window at the FIRST confirmed departure, before calibration:
+        // stale fullscreen@display0 reads must not pass the MAXIMIZED gate while calibration retries.
+        val noiseDeadline = nowMs() + POST_DEPARTURE_NOISE_MS
+        when (pane) {
+            Pane.NARROW -> narrowPostDepartureNoiseDeadlineMs = noiseDeadline
+            Pane.WIDE -> widePostDepartureNoiseDeadlineMs = noiseDeadline
+        }
+        if (!calibrateDepartedPaneLocked(taskState, pane, pkg)) return false
+        leaveCalibrationPending(pkg, "recovered")
+        when (pane) {
+            // Both flags only AFTER calibration: a departed task that later dies must not emit a
+            // second PaneClosed (M-3).
+            Pane.NARROW -> { narrowPaneDepartedEmitted = true; narrowPaneClosedEmitted = true }
+            Pane.WIDE -> { widePaneDepartedEmitted = true; widePaneClosedEmitted = true }
+        }
+        // The vacated pane is visually empty on the main screen: open the replacement picker.
+        journal.append("departed ${pane.name} $pkg display=${taskState.displayId} -> picker")
+        _events.emit(SplitEvent.PaneClosed(pane))
+        return false
+    }
+
+    /**
+     * Applies cluster geometry to a departed pane. Returns false when the watchdog must retry on
+     * the next tick because the calibration hook declined or the panel is mid-reparent.
+     */
+    private suspend fun calibrateDepartedPaneLocked(
+        taskState: SplitTaskState,
+        pane: Pane,
+        pkg: String,
+    ): Boolean {
+        // The hook can throw beyond its own runCatching (display resolution, size percentages).
+        // Letting that escape tickLocked would silently kill the watchdog: it runs in a bare launch.
+        val calibrated = runCatching { applyCalibratedBounds?.invoke(taskState.taskId, taskState.displayId) }
+            .onFailure { if (it is CancellationException) throw it }
+            .getOrDefault(false) != false
+        if (calibrated) return true
+        Log.w(TAG, "applyCalibratedBounds returned false; will retry next tick (task=${taskState.taskId})")
+        enterCalibrationPending(
+            pkg,
+            "departed ${pane.name} $pkg display=${taskState.displayId} calibration failed, retry",
+        )
+        return false
+    }
+
+    /**
+     * Handles a pane the user expanded with the firmware's caption button. Must hold [mutex].
+     *
+     * Suppressed during departure grace (REMOVE+RELAUNCH makes a cluster-bound task transiently
+     * fullscreen@display0) and inside the post-departure noise window (getTaskState lag can report
+     * display0 for a task that is really on the cluster). After that, fullscreen@display0 is a
+     * genuine maximize: the session goes [SplitSessionState.Dormant] with its task ids intact and
+     * the overlay offers "Restore split". The other pane stays freeform behind the maximized
+     * window, so the restore is a raise, not a force-stop + relaunch.
+     */
+    private suspend fun handlePaneMaximizedLocked(
+        taskState: SplitTaskState,
+        pane: Pane,
+        pkg: String,
+        graceActive: Boolean,
+    ): Boolean {
+        val noiseDeadline = if (pane == Pane.NARROW) narrowPostDepartureNoiseDeadlineMs
+                            else widePostDepartureNoiseDeadlineMs
+        val inNoiseWindow = nowMs() < noiseDeadline
+        if (graceActive || inNoiseWindow) {
+            Log.d(TAG, "departure grace/noise suppressed MAXIMIZED for ${pane.name} (grace=$graceActive noise=$inNoiseWindow)")
+            return false
+        }
+        journal.append("dormant MAXIMIZED ${pane.name} $pkg task=${taskState.taskId}")
+        enterDormantLocked(EndReason.MAXIMIZED, maximizedPane = pane)
+        return true
+    }
+
+    /**
+     * Handles a pane alive in freeform on the main display. Must hold [mutex].
+     *
+     * Clears stale departure and calibration markers and snaps drifted bounds back. The snap is
+     * skipped inside the post-start settle window: the window manager still reports the
+     * pre-placement geometry for a moment, and snapping then is the visible jump at launch.
+     */
+    private suspend fun handlePaneOnScreenLocked(
+        taskState: SplitTaskState,
+        taskId: Int,
+        pane: Pane,
+        pkg: String,
+        expectedBounds: SplitBounds,
+        graceActive: Boolean,
+    ): Boolean {
+        if (graceActive) return false
+        when (pane) {
+            Pane.NARROW -> { narrowPaneClosedEmitted = false; narrowPaneDepartedEmitted = false }
+            Pane.WIDE -> { widePaneClosedEmitted = false; widePaneDepartedEmitted = false }
+        }
+        // E-3: the pane came back before calibration succeeded; stop blocking swapApps/mirror.
+        leaveCalibrationPending(pkg, "abandoned: back on main display")
+        if (nowMs() >= startSettleUntilMs &&
+            taskState.windowingMode == WINDOWING_FREEFORM &&
+            taskState.toBounds() != expectedBounds
+        ) {
+            helper.setTaskBounds(taskId, expectedBounds)
+        }
+        return false
     }
 }

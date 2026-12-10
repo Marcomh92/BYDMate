@@ -57,16 +57,28 @@ interface SplitPreferences {
     fun clearLastPair()
 
     /** The pair picked in Settings → Разделение экрана. */
-    fun getMenuPair(): SplitPair? = getLastPair()
+    fun getMenuPair(): SplitPair? = getLastPair()?.copy(narrowSide = getNarrowSide())
 
     /** Settings pickers: persists the menu pair and drops the session pair (the menu change wins). */
     fun saveMenuPair(pair: SplitPair) = saveLastPair(pair)
 
-    /** Settings «Очистить пару»: removes the menu pair and the session pair. */
+    /**
+     * Settings «Очистить пару»: removes the menu pair and the session pair.
+     * The configured narrow side survives — it is a layout preference, not part of the pair.
+     */
     fun clearMenuPair() = clearLastPair()
 
     /** The last pair launched in this process, or null. */
     fun getSessionPair(): SplitPair? = null
+
+    /** Drops the in-memory session pair only; the configured menu pair is untouched. */
+    fun clearSessionPair() {}
+
+    /** Screen side that holds the narrow pane; persisted independently of the pair. */
+    fun getNarrowSide(): SplitSide = SplitSide.RIGHT
+
+    /** Persists the narrow-pane side; applied by the next split start. */
+    fun setNarrowSide(side: SplitSide) {}
 
     /** Master switch: true when the split-screen feature is enabled (default false). */
     fun isFeatureEnabled(): Boolean
@@ -171,6 +183,20 @@ class SplitPreferencesImpl(context: Context) : SplitPreferences {
 
     override fun getSessionPair(): SplitPair? = sessionPair
 
+    override fun clearSessionPair() {
+        sessionPair = null
+    }
+
+    override fun getNarrowSide(): SplitSide =
+        when (prefs.getString(KEY_NARROW_SIDE, DEFAULT_SIDE)) {
+            "left" -> SplitSide.LEFT
+            else -> SplitSide.RIGHT
+        }
+
+    override fun setNarrowSide(side: SplitSide) {
+        prefs.edit().putString(KEY_NARROW_SIDE, side.name.lowercase()).apply()
+    }
+
     override fun saveMenuPair(pair: SplitPair) {
         sessionPair = null
         writeMenuPair(pair)
@@ -179,11 +205,7 @@ class SplitPreferencesImpl(context: Context) : SplitPreferences {
     override fun getMenuPair(): SplitPair? {
         val narrowPkg = prefs.getString(KEY_NARROW_PKG, null) ?: return null
         val widePkg = prefs.getString(KEY_WIDE_PKG, null) ?: return null
-        val side = when (prefs.getString(KEY_NARROW_SIDE, DEFAULT_SIDE)) {
-            "left" -> SplitSide.LEFT
-            else -> SplitSide.RIGHT
-        }
-        return SplitPair(narrowPkg, widePkg, side)
+        return SplitPair(narrowPkg, widePkg, getNarrowSide())
     }
 
     private fun writeMenuPair(pair: SplitPair) {
@@ -196,10 +218,11 @@ class SplitPreferencesImpl(context: Context) : SplitPreferences {
 
     override fun clearMenuPair() {
         sessionPair = null
+        // KEY_NARROW_SIDE is intentionally kept: the side is a layout preference that applies to
+        // the next pair the user picks, not a property of the pair being removed.
         prefs.edit()
             .remove(KEY_NARROW_PKG)
             .remove(KEY_WIDE_PKG)
-            .remove(KEY_NARROW_SIDE)
             .apply()
     }
 
