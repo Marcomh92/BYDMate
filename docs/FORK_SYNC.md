@@ -23,38 +23,28 @@ No `upstream` remote is configured by default. Listing the delta requires it
 |---|---|
 | Commits the fork adds on top of upstream | `git log upstream/main..HEAD --oneline` |
 | Files the fork changes vs upstream | `git diff upstream/main...HEAD --stat` |
-| Uncommitted work (staged or not) | `git status --short` and `git diff --cached --stat` |
 
-Current known delta (split-screen fork work; staged but **uncommitted** at the
-time of writing):
+What the fork owns (functional scope, not a file list): split-screen
+interaction modes (Auto / Tap to focus / Button switch), a "Switch window"
+pill action raising the other pane, narrow-pane width presets, settings
+wiring, Russian/English strings for the new UI, tests under
+`app/src/test/kotlin/com/bydmate/app/split/`, and matching
+`README.md` / `README.en.md` / `README.zh.md`, `CHANGELOG.md`,
+`docs/MASTER.md`, `docs/VOICE_COMMANDS.md` edits.
 
-- Split-screen interaction modes (Auto / Tap to focus / Button switch), a
-  "Switch window" pill action raising the other pane, narrow-pane width presets:
-  `app/src/main/kotlin/com/bydmate/app/split/` (`SplitPreferences.kt`,
-  `SplitSessionManager.kt`, `SplitOverlayController.kt`, `SplitMenuLogic.kt`,
-  `SplitPillView.kt`), settings wiring in `app/src/main/kotlin/com/bydmate/app/ui/settings/`
-  (`SettingsSplit.kt`, `SettingRows.kt`, `DiagnosticDumpWriter.kt`).
-- Russian/English strings for the new UI: `app/src/main/res/values/strings.xml`,
-  `app/src/main/res/values-en/strings.xml`.
-- 5 new test classes: `app/src/test/kotlin/com/bydmate/app/split/`
-  (`SplitFocusOtherMenuTest`, `SplitFocusOtherPaneTest`, `SplitGeometryFractionTest`,
-  `SplitPaneModePrefsTest`, `SplitPaneModeResolutionTest`).
-- Matching `README.md` / `README.en.md` / `README.zh.md`, `CHANGELOG.md`,
-  `docs/MASTER.md`, `docs/VOICE_COMMANDS.md` edits.
-
-Re-run the commands above before every sync — the table is the source of truth,
-the list is a snapshot.
+Never enumerate the delta from memory — always compute it live with the
+table above before syncing or describing the fork.
 
 ## 2. Upstream sync procedure
 
-Invariant: local work is committed or stashed **before** contacting upstream.
+Invariant: secure all local work **before** contacting upstream.
 Never `reset --hard` away local work.
 
 ```powershell
 # One-time: register the original repo (Git Bash: same command, same URL)
 git remote add upstream https://github.com/AndyShaman/BYDMate.git
 
-# Each sync, from a clean tree (git status --short shows nothing):
+# Each sync, with local work secured per the invariant above:
 git fetch upstream --tags
 
 # Safer branch flow: merge upstream into a throwaway integration branch first
@@ -75,9 +65,10 @@ Notes:
 - Conflicts: resolve in favor of the fork's files from section 1 unless the
   upstream change is a bug fix the fork also needs; when in doubt, keep both and
   verify with section 3.
-- If the tree is dirty, `git stash push -m "pre-sync"` before fetching and
-  `git stash pop` after — or commit first. Stash-then-forget loses work; the
-  branch flow above is preferred because the work stays visible.
+- In-progress work that is not ready to commit goes to the stash:
+  `git stash push -m "pre-sync"` before fetching and `git stash pop` after —
+  or commit first. Stash-then-forget loses work; the branch flow above is
+  preferred because the work stays visible.
 
 ## 3. Post-sync verification
 

@@ -2,7 +2,7 @@
 description: Entry point for BYDMate documentation: overview, stack, structure, glossary, and reading path.
 keywords: []
 status: Current
-related: [VOICE_COMMANDS.md]
+related: [ARCHITECTURE.md, VOICE_COMMANDS.md]
 ---
 # MASTER.md
 
@@ -16,7 +16,7 @@ Kotlin, Jetpack Compose (Material3), Android 10+. Gradle build. Vehicle data is 
 
 - `app/src/main/kotlin/com/bydmate/app/` — source: `split/` (split screen), `cluster/` (instrument cluster), `agent/` (voice assistant), `data/` (vehicle, trips, charging), `ui/` (screens and settings)
 - `app/src/main/res/values*/` — strings; Russian and English are complete, other languages are partial (untranslated text falls back to Russian)
-- `docs/` — documentation for developers and users
+- `docs/` — project docs (`ARCHITECTURE.md`, `DESIGN_PRINCIPLES.md`, `PATTERNS.md`, `TESTING.md`, `PERFORMANCE.md`), `DECISIONS/` (ADRs), `features/` (subsystem contracts), plus `FORK_SYNC.md` and `VOICE_COMMANDS.md`
 - Root `README.md` (English, primary), `README.en.md`, `README.zh.md`; `CHANGELOG.md` — version history
 
 ## Glossary
@@ -26,11 +26,15 @@ Kotlin, Jetpack Compose (Material3), Android 10+. Gradle build. Vehicle data is 
 - **Cluster** — projecting the app onto the dashboard while driving
 - **"Advanced" mode** — projection as a separate window on the cluster display (changes the system window-mode setting)
 - **Native split** — split screen provided by the firmware, not by BYDMate windows
+- **Allow-list** — the closed set of vehicle commands the app may send; anything else is refused (DPP-002)
+- **Snapshot** — the latest vehicle-data sample held by the service; a missing or stale snapshot blocks gated actions (DPP-003)
 
 ## Where to start
 
 1. `README.md` — features, installation, split screen, voice agent
-2. `CHANGELOG.md` — what changed between versions
-3. `docs/VOICE_COMMANDS.md` — offline voice commands
-4. `app/src/main/kotlin/com/bydmate/app/split/` — split screen: `SplitPreferences`, `SplitSessionManager`, the pill and menu
-5. `docs/FORK_SYNC.md` — fork maintenance: upstream sync, signed release, signing key
+2. `docs/ARCHITECTURE.md` — entry points, packages, data flow, car bridge
+3. `docs/TESTING.md` — CI gates, commands, baselines, environment quirks
+4. `CHANGELOG.md` — what changed between versions
+5. `docs/VOICE_COMMANDS.md` — offline voice commands
+6. `app/src/main/kotlin/com/bydmate/app/split/` — split screen: `SplitPreferences`, `SplitSessionManager`, the pill and menu
+7. `docs/FORK_SYNC.md` — fork maintenance: upstream sync, signed release, signing key

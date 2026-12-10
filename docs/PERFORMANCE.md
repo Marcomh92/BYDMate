@@ -1,0 +1,15 @@
+---
+description: Performance-relevant build choices, known costs, and telemetry cadences.
+keywords: [apk-size, arm64, telemetry-cadence]
+status: Current
+related: [ARCHITECTURE.md]
+---
+# Performance
+
+There are no enforced performance budgets (kover is report-only; no size or timing gate). The numbers below are known costs to preserve, not limits to test against.
+
+- **PER-001 One ABI: `arm64-v8a` only.** DiLink head units are arm64-only; a single ABI keeps the sherpa-onnx native libs small (`app/build.gradle.kts`).
+- **PER-002 Release is minified but not resource-shrunk.** `isMinifyEnabled = true`, `isShrinkResources = false` (`app/build.gradle.kts`). Reference point: v4.7.1 release APK is 41,091,376 bytes (`docs/FORK_SYNC.md` §4). Growth far beyond that deserves a look at bundled assets.
+- **PER-003 Offline voice models are large downloads, fetched once.** GigaAM 153 MB (Russian + English offline recognition), 2 MB speech detector (other languages), Canary 180M on Spanish selection. Download over Wi-Fi; never bundle into the APK (the TTS runtime itself ships as a local AAR, `app/libs/sherpa-onnx-*.aar`, strictly ≥ 1.13.3).
+- **PER-004 Telemetry and retention cadences are fixed by design.** Webhook/ABRP telemetry: every 1 s driving, 8 s charging, 30 s parked. Route points are kept in full for 30 days, then thinned to one point per 5 s (`README.md`, trip details). Trip-list medians ignore trips under 5 km. A periodic `DataThinningWorker` (scheduled in `BYDMateApp.kt`) enforces retention.
+- **PER-005 Test-suite speed is a CI constraint, not an app metric.** ~3.5k Robolectric tests need the 2g worker heap and are PR-only in CI (see `docs/TESTING.md`); keep new tests JVM-local where possible instead of adding device-dependent ones.
