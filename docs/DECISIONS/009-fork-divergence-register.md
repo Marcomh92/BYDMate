@@ -1,0 +1,25 @@
+---
+description: Accepted upstream divergences D1-D7 the fork keeps on purpose across syncs.
+keywords: [fork, upstream, divergence, sync]
+status: Accepted
+related: [../FORK_SYNC.md, ../features/SPLIT_SCREEN.md, 006-split-dormant-sessions.md]
+---
+# ADR-009 Permanent fork divergences from upstream
+
+Status: Accepted
+
+## Context
+
+The fork (origin `Marcomh92/BYDMate`) absorbs upstream (`AndyShaman/BYDMate`) via merge, currently tag v5.0.0 as version identity `5.0.0-fork.N` (`versionCode 538+`, `app/build.gradle.kts`). Each sync surfaces diffs that look like conflicts but are deliberate fork choices. Without a written record, a future syncer "resolves" them toward upstream and silently deletes fork behavior.
+
+## Decision
+
+The seven divergences in `docs/FORK_SYNC.md` §7 are permanent. Syncs preserve them; only an explicit new ADR retires one. In summary: **D1** split-screen UI/behavior differs from upstream, including the deliberate deletion of upstream's `dismissReplacedTask` (present at v4.7.1 and v5.0.0, absent from the fork) — a lost-looking upstream hunk that must not be restored, because the fork releases the replaced task rather than re-windowing it (`INV-212`); **D2** extra `split_switcher` route + split subpage + search entry; **D3** English `README.md`/`README.en.md`, with the fork's per-pane switch buttons and switcher-apps editor documented only in `README.md`; **D4** `Automation` as the RU-search assertion, which also means `guide_ru` ships English prose by design; **D5** `5.0.0-fork.N` / `538+` version identity; **D6** fork-only docs/ADRs/`known_issues/`; **D7** fork update-check endpoint with upstream-hosted model-asset URLs.
+
+## Consequences
+
+Future merges keep D1–D7 even when upstream touches the same lines (D4 is expected to conflict every sync). Cost: the syncer must know this register exists — `docs/FORK_SYNC.md` §1 points at it.
+
+## Compliance
+
+No new write-to-car commands (`DPP-002`); no model/firmware branches (`DPP-005`). Update checks query fork releases because upstream APK signatures cannot update this fork (see §7 D7).

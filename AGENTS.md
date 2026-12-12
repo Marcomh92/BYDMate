@@ -23,7 +23,7 @@ Gitnexus is disabled for this repo. Do **not** run `gitnexus analyze` here and d
 
 ## Commands
 
-JDK 17 + Android SDK 34; run Gradle from the repo root (under Git Bash on Windows prefix with `bash`).
+JDK 17 bytecode target (`jvmTarget = "17"`), but Gradle itself must run on **JDK 21** — `C:\Users\marco\.jdks\jbr-21.0.11` (`docs/FORK_SYNC.md` §4). Android Studio's bundled JDK 25 is rejected by Gradle 8.9 with the opaque `* What went wrong: 25.0.2`. Also set `ANDROID_HOME`. Run Gradle from the repo root (under Git Bash on Windows prefix with `bash`).
 
 | Command | Purpose |
 |---|---|

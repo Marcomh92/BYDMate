@@ -2,11 +2,11 @@
 description: Freeform split-screen contract — session states, toggle, dormancy/restore, persistence, and limits.
 keywords: [dormant, toggle, pane, pill, focus]
 status: Current
-related: [ARCHITECTURE.md, DESIGN_PRINCIPLES.md, ADR-006, ADR-007, ADR-008, AUTOMATION.md]
+related: [ARCHITECTURE.md, DESIGN_PRINCIPLES.md, ADR-006, ADR-007, ADR-008, ADR-009, AUTOMATION.md]
 ---
 # Split screen
 
-Freeform two-pane layout (`app/src/main/kotlin/com/bydmate/app/split/`): a narrow pane (1/4–1/2 width) plus a wide pane, a control pill, and per-pane app pickers. `SplitSessionManager` owns the state machine and all daemon call ordering; `SplitOverlayController` owns the pill/restore windows; `SplitPreferences` owns persistence. Daemon-side placement lives in `helper/LaunchFreeform.kt` (`TX_LAUNCH_FREEFORM`); the app-side binder is `data/vehicle/HelperClient.kt`.
+Freeform two-pane layout (`app/src/main/kotlin/com/bydmate/app/split/`): a narrow pane (1/4–1/2 width) plus a wide pane, a control pill, and per-pane app pickers. `SplitSessionManager` owns the state machine and all daemon call ordering; `SplitOverlayController` owns the pill/restore windows; `SplitPreferences` owns persistence; `split/SplitPillMenu.kt` owns the popup-menu builders (`MenuItem`, `MenuDivider`). Overlay windows wrap content in `BYDMateOverlayTheme` and derive colours from `BydTheme.colors` (never hardcoded) — without the wrapper the overlay compiles but silently ignores appearance modes. Daemon-side placement lives in `helper/LaunchFreeform.kt` (`TX_LAUNCH_FREEFORM`); the app-side binder is `data/vehicle/HelperClient.kt`.
 
 ## Boundaries
 
@@ -51,7 +51,7 @@ Resolution is capped at 9 s (1.5 s atomic window + 7.5 s plain window) inside th
 |---|---|---|
 | Menu pair | Persisted (`bydmate_split` prefs) | What the user picked in Settings; start-from-saved falls back to it |
 | Session pair | In memory only, one process = one car power cycle | Last launched/swapped/adopted pair |
-| Narrow side | Persisted independently of the pair | Settings → Split screen → "Narrow pane side" (Left \| Right), applies at next start |
+| Narrow side | Persisted independently of the pair | Settings → Screens & Widget → Split (subpage `SCREENS_WIDGET` → `SUBPAGE_SPLIT`, search entry `screens_split`) → "Narrow pane side" (Left \| Right), applies at next start |
 
 Swap/mirror apply to the live session only and vanish at teardown or dormancy (`clearSessionPair`); a fresh start always uses the configured pair and side. The pre-split snapshot (the app in front before the split) expires after 8 h, is dropped when a start fails, and `exit()` raises it last — a launcher target via HOME keypress, a task via id.
 
@@ -66,12 +66,12 @@ One switch-app button per pane replaces a pane's app mid-session without losing 
 | Rule | Behavior |
 |---|---|
 | Visibility | One predicate owns it (`SplitOverlayController.switchButtonsAllowedNow()`, consumed by both `syncLogicToView()` and `syncSwitchButtons()`): picker closed AND live freeform `Active` session AND non-native panes AND BYDMate itself not foregrounded AND the Settings toggle on. `Idle`/`Dormant` and native sessions therefore never show buttons. Closing a picker re-runs the whole predicate, so it cannot resurrect buttons the toggle hid |
-| Settings toggle | Settings → Split screen → "Switch buttons on the windows" (trace id `split_switch_buttons`), inside the freeform-only block after the Window-switching hint and before the narrow-pane width row; persisted as `switch_buttons` in the `bydmate_split` prefs (`SplitPreferences.getSwitchButtonsEnabled()`, default on). Read live on every visibility sync, so it takes effect without a restart — while Settings is open our own app is foregrounded and the buttons are already hidden, and the foreground 1→0 edge re-syncs them with the new value (contrast the interaction mode / width / side rows, which apply at the next split start and say so). While the buttons are off, the pill menu still changes either pane's app |
+| Settings toggle | Settings → Screens & Widget → Split → "Switch buttons on the windows" (trace id `split_switch_buttons`), inside the freeform-only block after the Window-switching hint and before the narrow-pane width row; persisted as `switch_buttons` in the `bydmate_split` prefs (`SplitPreferences.getSwitchButtonsEnabled()`, default on). Read live on every visibility sync, so it takes effect without a restart — while Settings is open our own app is foregrounded and the buttons are already hidden, and the foreground 1→0 edge re-syncs them with the new value (contrast the interaction mode / width / side rows, which apply at the next split start and say so). While the buttons are off, the pill menu still changes either pane's app |
 | Picker | Opened from a switch button or from the pill menu's "app on the left/right" items — the same pane-scoped picker in both cases (`PickerMode.ChangePane`, `paneScoped = true`): semi-transparent scrim inside the target pane only, icon+label grid in the configured order, Cancel button, system-back dismissal. Follows pane-bound changes (mirror/fraction move) while open. The pane-closed recovery picker deliberately stays full-screen: it has no Cancel and its job is the whole dead pane |
 | Back key | A pane-closed picker (dead pane, `closedPkg` set) restores the closed app; a voluntary picker (switch button, pill menu) only dismisses. No Cancel button on the pane-closed picker: dismissing it would leave an empty pane |
 | Replacement | Launched in the pane's bounds through the atomic path; the replaced task is left running freeform exactly where it is — never force-stopped, never flipped to fullscreen. Z-order is re-asserted over the fresh pane; same-task restores skip the re-assert |
 | Persistence | None. Overrides are keyed by pane role (`split/SplitPaneOverrides.kt`), mask the pair at the `SplitPreferences.getLastPair()` read boundary (restore/next-start path), and die with the process. `SplitSessionManager.start(pair)` launches an explicitly supplied pair verbatim; a settings menu-pair change or `clearMenuPair` clears overrides |
-| Settings list | Ordered multi-select of all launcher apps (`ui/settings/SettingsSplitSwitcherScreen.kt`, `ui/settings/SplitSwitcherAppsViewModel.kt`), persisted as an ordered CSV (`switcher_apps` in `bydmate_split` prefs). Empty selection means all apps; the picker shows the selection in its order, falling back to all apps when every selected package is gone. Uninstalled packages are filtered at read time; their stale entries stay stored but are skipped when reordering, so a move always changes the visible order by one row |
+| Settings list | Ordered multi-select of all launcher apps (`ui/settings/SettingsSplitSwitcherScreen.kt`, route `split_switcher` reached via `onNavigateToSwitcherApps`, `ui/settings/SplitSwitcherAppsViewModel.kt`), persisted as an ordered CSV (`switcher_apps` in `bydmate_split` prefs). Empty selection means all apps; the picker shows the selection in its order, falling back to all apps when every selected package is gone. Uninstalled packages are filtered at read time; their stale entries stay stored but are skipped when reordering, so a move always changes the visible order by one row |
 
 ## Invariants
 
@@ -92,6 +92,7 @@ One switch-app button per pane replaces a pane's app mid-session without losing 
 - **INV-215 Same-package exclusion is data-level.** The picker list excludes the other pane's package in `SplitOverlayController`, not only in the grid: two panes never open the same app.
 - **INV-216 Reorder steps over stale entries.** `moveUp`/`moveDown` swap with the nearest installed neighbour; uninstalled packages stay stored but never absorb a move.
 - **INV-217 Toggle-off survives picker close.** The switch-button predicate is single-sourced (`switchButtonsAllowedNow()`): closing a picker re-runs the full gate including the `switch_buttons` preference, so a toggle-hidden button never comes back until the toggle is re-enabled.
+- **INV-218 Overlay windows carry their own theme.** Pill, switch-button, and picker windows wrap content in `BYDMateOverlayTheme` and read `BydTheme.colors`; `SplitPillMenu.kt` holds the popup-menu builders so `SplitPillView.kt` stays under the detekt file-level function-count signature (project rule: fix code, never regenerate the frozen baseline).
 
 ## Known limitations
 
@@ -99,3 +100,5 @@ One switch-app button per pane replaces a pane's app mid-session without losing 
 - The per-pane switch button and pane-scoped picker are not renderable off-car and are an explicit on-car release gate (unresolved: caption collision, scrim coverage, 20%-narrow-pane header/grid) — visual completeness is not claimed.
 - `TAP_FOCUS` is verified on the owner's car; `STANDARD` pane survival on other firmware is unverified.
 - No new write-to-car commands exist here; all new daemon verbs are window-management only (`DPP-002` unaffected).
+- The pill's glyph strokes follow `splitPillColors(...).hamburgerLine` (`textPrimary` at 0.70 alpha in dark, 0.78 in light) rather than the pre-v5 flat white at 0.75. The 0.05 delta in dark is deliberate — it keeps the swap, switch-app and hamburger glyphs on one stroke colour — and the light-palette move from white to dark ink is the visibility fix v5's theme system requires.
+- The "Switcher apps" settings row is intentionally gated to freeform mode (`if (!nativeMode && !split37Firmware)`). Native 3:7 mode has no switcher-apps surface. The gate predates the v5 sync and is not a merge artifact; do not un-gate it to "restore reachability".

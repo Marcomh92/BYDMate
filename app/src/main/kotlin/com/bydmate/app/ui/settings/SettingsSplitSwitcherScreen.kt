@@ -42,13 +42,7 @@ import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.bydmate.app.R
 import com.bydmate.app.split.LauncherAppEntry
-import com.bydmate.app.ui.theme.AccentGreen
-import com.bydmate.app.ui.theme.CardSurfaceElevated
-import com.bydmate.app.ui.theme.NavyDark
-import com.bydmate.app.ui.theme.NavyDeep
-import com.bydmate.app.ui.theme.TextMuted
-import com.bydmate.app.ui.theme.TextPrimary
-import com.bydmate.app.ui.theme.TextSecondary
+import com.bydmate.app.ui.theme.BydTheme
 
 private val APP_ICON_SIZE = 36.dp
 
@@ -65,11 +59,12 @@ fun SettingsSplitSwitcherScreen(
     viewModel: SplitSwitcherAppsViewModel = hiltViewModel(),
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
+    val colors = BydTheme.colors
 
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(Brush.verticalGradient(listOf(NavyDark, NavyDeep)))
+            .background(Brush.verticalGradient(listOf(colors.navyDark, colors.navyDeep)))
             .padding(horizontal = 16.dp, vertical = 10.dp),
     ) {
         Row(
@@ -79,15 +74,15 @@ fun SettingsSplitSwitcherScreen(
             Box(
                 modifier = Modifier
                     .size(28.dp)
-                    .border(1.5.dp, TextMuted, CircleShape)
+                    .border(1.5.dp, colors.textMuted, CircleShape)
                     .clickable { onBack() },
                 contentAlignment = Alignment.Center,
             ) {
-                Text("‹", color = TextSecondary, fontSize = 16.sp)
+                Text("‹", color = colors.textSecondary, fontSize = 16.sp)
             }
             Text(
                 stringResource(R.string.settings_split_switcher_screen_title),
-                color = AccentGreen,
+                color = colors.accentGreen,
                 fontSize = 18.sp,
                 fontWeight = FontWeight.Bold,
                 modifier = Modifier.padding(start = 14.dp),
@@ -96,17 +91,17 @@ fun SettingsSplitSwitcherScreen(
 
         if (state.isLoading) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator(color = AccentGreen)
+                CircularProgressIndicator(color = colors.accentGreen)
             }
             return@Column
         }
 
         if (state.loadFailed) {
-            SettingHint(stringResource(R.string.settings_split_switcher_load_failed), TextMuted)
+            SettingHint(stringResource(R.string.settings_split_switcher_load_failed), colors.textMuted)
             TextButton(onClick = { viewModel.retry() }) {
                 Text(
                     stringResource(R.string.settings_split_switcher_retry),
-                    color = AccentGreen,
+                    color = colors.accentGreen,
                     fontSize = 13.sp,
                 )
             }
@@ -122,15 +117,15 @@ fun SettingsSplitSwitcherScreen(
             modifier = Modifier.fillMaxSize(),
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            item { SettingHint(stringResource(R.string.settings_split_switcher_hint), TextSecondary) }
+            item { SettingHint(stringResource(R.string.settings_split_switcher_hint), colors.textSecondary) }
             if (state.selectedPkgs.isEmpty()) {
-                item { SettingHint(stringResource(R.string.settings_split_switcher_empty), TextMuted) }
+                item { SettingHint(stringResource(R.string.settings_split_switcher_empty), colors.textMuted) }
             } else {
                 item { SettingSubhead(stringResource(R.string.settings_split_switcher_selected)) }
                 // A stale selection (every selected app uninstalled) keeps the Show all action
                 // reachable: without it the persisted filter could never be cleared.
                 if (selected.isEmpty()) {
-                    item { SettingHint(stringResource(R.string.settings_split_switcher_missing), TextMuted) }
+                    item { SettingHint(stringResource(R.string.settings_split_switcher_missing), colors.textMuted) }
                 }
                 itemsIndexed(selected, key = { _, entry -> "sel-${entry.pkg}" }) { index, entry ->
                     SelectedAppRow(
@@ -146,7 +141,7 @@ fun SettingsSplitSwitcherScreen(
                     TextButton(onClick = { viewModel.showAll() }) {
                         Text(
                             stringResource(R.string.settings_split_switcher_show_all),
-                            color = TextSecondary,
+                            color = colors.textSecondary,
                             fontSize = 13.sp,
                         )
                     }
@@ -169,17 +164,18 @@ private fun SelectedAppRow(
     onMoveDown: () -> Unit,
     onRemove: () -> Unit,
 ) {
+    val colors = BydTheme.colors
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .background(CardSurfaceElevated, RoundedCornerShape(8.dp))
+            .background(colors.cardSurfaceElevated, RoundedCornerShape(8.dp))
             .padding(horizontal = 10.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         AppIcon(entry)
         Text(
             text = entry.label,
-            color = TextPrimary,
+            color = colors.textPrimary,
             fontSize = 14.sp,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
@@ -208,10 +204,11 @@ private fun SelectedAppRow(
 
 @Composable
 private fun AvailableAppRow(entry: LauncherAppEntry, onAdd: () -> Unit) {
+    val colors = BydTheme.colors
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .background(CardSurfaceElevated, RoundedCornerShape(8.dp))
+            .background(colors.cardSurfaceElevated, RoundedCornerShape(8.dp))
             .clickable(onClick = onAdd)
             .padding(horizontal = 10.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -219,7 +216,7 @@ private fun AvailableAppRow(entry: LauncherAppEntry, onAdd: () -> Unit) {
         AppIcon(entry)
         Text(
             text = entry.label,
-            color = TextSecondary,
+            color = colors.textSecondary,
             fontSize = 14.sp,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
@@ -228,7 +225,7 @@ private fun AvailableAppRow(entry: LauncherAppEntry, onAdd: () -> Unit) {
         Icon(
             imageVector = Icons.Filled.Add,
             contentDescription = null,
-            tint = AccentGreen,
+            tint = colors.accentGreen,
             modifier = Modifier.size(20.dp),
         )
     }
@@ -250,10 +247,11 @@ private fun RowAction(
     enabled: Boolean,
     onClick: () -> Unit,
 ) {
+    val colors = BydTheme.colors
     Icon(
         imageVector = icon,
         contentDescription = description,
-        tint = if (enabled) TextSecondary else TextMuted.copy(alpha = 0.4f),
+        tint = if (enabled) colors.textSecondary else colors.textMuted.copy(alpha = 0.4f),
         modifier = Modifier
             .clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 8.dp, vertical = 6.dp)

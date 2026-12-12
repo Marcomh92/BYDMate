@@ -56,11 +56,10 @@ import androidx.lifecycle.setViewTreeLifecycleOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import com.bydmate.app.R
 import com.bydmate.app.ui.overlay.OverlayLifecycleOwner
+import com.bydmate.app.ui.theme.BYDMateOverlayTheme
+import com.bydmate.app.ui.theme.BydColors
+import com.bydmate.app.ui.theme.BydTheme
 import com.bydmate.app.util.appLocalizedContext
-import com.bydmate.app.ui.theme.CardBorder
-import com.bydmate.app.ui.theme.CardSurface
-import com.bydmate.app.ui.theme.NavyDark
-import com.bydmate.app.ui.theme.TextPrimary
 
 private const val TAG = "SplitPillView"
 
@@ -73,7 +72,7 @@ private const val TAG = "SplitPillView"
 private const val CIRCLE_WIN_SIZE = 72
 // Visual circle diameter (px); 8 px padding on each side inside the window.
 private const val CIRCLE_DIAMETER = 56
-// Translucent white fill of every circle button; the restore affordance overrides it.
+// Theme-derived translucent fill of every circle button; the restore affordance lightens it.
 private const val CIRCLE_BG_ALPHA = 0.25f
 // Hamburger icon line metrics (screen pixels; derived from circle so lines
 // fit at every display density via LocalDensity.toDp inside HamburgerIcon).
@@ -271,19 +270,22 @@ class SplitPillView(private val context: Context) {
         // inherits the View's context. ApplicationContext stays on system locale (en_US on DiLink);
         // the locale-wrapped context ensures pill and menu labels render in the user-selected language.
         // WindowManager and overlay params remain on the unmodified context.
-        val compose = ComposeView(context.appLocalizedContext()).apply {
+        val localizedCtx = context.appLocalizedContext()
+        val compose = ComposeView(localizedCtx).apply {
             setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnDetachedFromWindowOrReleasedFromPool)
             setViewTreeLifecycleOwner(lifecycle)
             setViewTreeSavedStateRegistryOwner(lifecycle)
             setContent {
-                PillAndMenuContent(
-                    mode = modeState.value,
-                    menuVisible = menuVisibleState.value,
-                    onPillTap = { this@SplitPillView.onPillTap() },
-                    onSwapTap = { this@SplitPillView.onMenuAction(MenuAction.SWAP) },
-                    onRestoreTap = { this@SplitPillView.onRestoreTap() },
-                    onMenuAction = { action -> this@SplitPillView.onMenuAction(action) },
-                )
+                BYDMateOverlayTheme(context = localizedCtx, applyFontScale = false) {
+                    PillAndMenuContent(
+                        mode = modeState.value,
+                        menuVisible = menuVisibleState.value,
+                        onPillTap = { this@SplitPillView.onPillTap() },
+                        onSwapTap = { this@SplitPillView.onMenuAction(MenuAction.SWAP) },
+                        onRestoreTap = { this@SplitPillView.onRestoreTap() },
+                        onMenuAction = { action -> this@SplitPillView.onMenuAction(action) },
+                    )
+                }
             }
         }
         pillComposeView = compose
@@ -444,18 +446,21 @@ class SplitPillView(private val context: Context) {
             gravity = Gravity.TOP or Gravity.START
             applySwitchPosition(this, bounds)
         }
-        val compose = ComposeView(context.appLocalizedContext()).apply {
+        val localizedCtx = context.appLocalizedContext()
+        val compose = ComposeView(localizedCtx).apply {
             setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnDetachedFromWindowOrReleasedFromPool)
             setViewTreeLifecycleOwner(lifecycle)
             setViewTreeSavedStateRegistryOwner(lifecycle)
             setContent {
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    CircleButton(
-                        sizeDp = with(LocalDensity.current) { SWITCH_WIN_SIZE_PX.toDp() },
-                        diameterDp = with(LocalDensity.current) { SWITCH_CIRCLE_PX.toDp() },
-                        description = stringResource(R.string.split_switch_app),
-                        onClick = { this@SplitPillView.onSwitchTap(pane) },
-                    ) { SwitchAppGlyph(SWITCH_CIRCLE_PX) }
+                BYDMateOverlayTheme(context = localizedCtx, applyFontScale = false) {
+                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        CircleButton(
+                            sizeDp = with(LocalDensity.current) { SWITCH_WIN_SIZE_PX.toDp() },
+                            diameterDp = with(LocalDensity.current) { SWITCH_CIRCLE_PX.toDp() },
+                            description = stringResource(R.string.split_switch_app),
+                            onClick = { this@SplitPillView.onSwitchTap(pane) },
+                        ) { SwitchAppGlyph(SWITCH_CIRCLE_PX) }
+                    }
                 }
             }
         }
@@ -497,6 +502,8 @@ class SplitPillView(private val context: Context) {
         // No FLAG_NOT_FOCUSABLE: the window must receive KEYCODE_BACK. FLAG_NOT_TOUCH_MODAL is
         // required only for the pane-scoped picker — a focusable window without it consumes every
         // pointer event on the screen, which would leave the other pane inert.
+        // applyPickerGeometry() recomputes `flags` wholesale on every bounds change, so a flag
+        // added to this constructor survives only until the first reposition.
         val params = WindowManager.LayoutParams(
             pickerWidth(bounds),
             pickerHeight(bounds),
@@ -534,8 +541,9 @@ class SplitPillView(private val context: Context) {
      * from stealing focus away from the root, ensuring setOnKeyListener reliably fires for
      * KEYCODE_BACK regardless of which grid cell the Compose focus system is on.
      */
-    private fun createPickerView(lifecycle: OverlayLifecycleOwner): ComposeView =
-        ComposeView(context.appLocalizedContext()).apply {
+    private fun createPickerView(lifecycle: OverlayLifecycleOwner): ComposeView {
+        val localizedCtx = context.appLocalizedContext()
+        return ComposeView(localizedCtx).apply {
             isFocusable = true
             isFocusableInTouchMode = true
             descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
@@ -543,13 +551,15 @@ class SplitPillView(private val context: Context) {
             setViewTreeLifecycleOwner(lifecycle)
             setViewTreeSavedStateRegistryOwner(lifecycle)
             setContent {
-                PickerContent(
-                    pickerMode = pickerModeState.value,
-                    titleRes = pickerTitleResState.value,
-                    apps = appsState.value,
-                    onAppPicked = { pkg -> this@SplitPillView.onAppPicked(pkg) },
-                    onCancel = { this@SplitPillView.onPickerCancelled() },
-                )
+                BYDMateOverlayTheme(context = localizedCtx, applyFontScale = true) {
+                    PickerContent(
+                        pickerMode = pickerModeState.value,
+                        titleRes = pickerTitleResState.value,
+                        apps = appsState.value,
+                        onAppPicked = { pkg -> this@SplitPillView.onAppPicked(pkg) },
+                        onCancel = { this@SplitPillView.onPickerCancelled() },
+                    )
+                }
             }
             // Consume both DOWN and UP; act on UP to match system back convention.
             // Cancelled events are ignored so the system can reclaim back if needed.
@@ -564,6 +574,7 @@ class SplitPillView(private val context: Context) {
                 }
             }
         }
+    }
 
     /** Moves an already-open picker window to [bounds]; a no-op when it already matches. */
     private fun applyPickerBounds(view: ComposeView, bounds: SplitBounds?) {
@@ -644,6 +655,8 @@ private fun PillAndMenuContent(
     onRestoreTap: () -> Unit,
     onMenuAction: (MenuAction) -> Unit,
 ) {
+    val colors = BydTheme.colors
+    val pillPalette = splitPillColors(colors)
     val density = LocalDensity.current
     // Convert window pixel dimensions to Compose dp so Compose layout matches window bounds.
     val circleWinSizeDp = with(density) { CIRCLE_WIN_SIZE.toDp() }
@@ -675,8 +688,8 @@ private fun PillAndMenuContent(
                     .align(Alignment.TopCenter)
                     .fillMaxWidth()
                     .padding(horizontal = 4.dp, vertical = 8.dp)
-                    .background(CardSurface, RoundedCornerShape(10.dp))
-                    .border(1.dp, CardBorder, RoundedCornerShape(10.dp)),
+                    .background(colors.cardSurface, RoundedCornerShape(10.dp))
+                    .border(1.dp, colors.cardBorder, RoundedCornerShape(10.dp)),
             ) {
                 MenuItem(stringResource(R.string.split_menu_focus_other), onClick = { onMenuAction(MenuAction.FOCUS_OTHER) })
                 MenuDivider()
@@ -690,7 +703,7 @@ private fun PillAndMenuContent(
                 MenuDivider()
                 MenuItem(
                     label = stringResource(R.string.split_menu_exit),
-                    textColor = Color(0xFFEF4444),
+                    textColor = colors.socRed,
                     onClick = { onMenuAction(MenuAction.EXIT) },
                 )
             }
@@ -714,7 +727,7 @@ private fun PillAndMenuContent(
                 diameterDp = circleDiameterDp,
                 description = stringResource(R.string.split_pill_menu),
                 onClick = onPillTap,
-            ) { HamburgerIcon() }
+            ) { HamburgerIcon(lineColor = pillPalette.hamburgerLine) }
         }
     }
 }
@@ -751,7 +764,7 @@ private fun CircleButton(
             modifier = Modifier
                 .size(diameterDp)
                 .background(
-                    Color.White.copy(alpha = backgroundAlpha),
+                    splitPillColors(BydTheme.colors).pillBackground.copy(alpha = backgroundAlpha),
                     RoundedCornerShape(diameterDp / 2),
                 ),
             contentAlignment = Alignment.Center,
@@ -765,9 +778,10 @@ private fun CircleButton(
 @Composable
 private fun SwapGlyph() {
     val iconSizeDp = with(LocalDensity.current) { (CIRCLE_DIAMETER * 0.55f).toDp() }
+    val glyphColor = splitPillColors(BydTheme.colors).hamburgerLine
     ComposeCanvas(modifier = Modifier.size(iconSizeDp)) {
         val stroke = 2.5.dp.toPx()
-        val color = Color.White.copy(alpha = 0.75f)
+        val color = glyphColor
         val head = size.width * 0.16f
         val topY = size.height * 0.32f
         val bottomY = size.height * 0.68f
@@ -784,8 +798,9 @@ private fun SwapGlyph() {
 @Composable
 private fun SwitchAppGlyph(circlePx: Int) {
     val iconSizeDp = with(LocalDensity.current) { (circlePx * 0.55f).toDp() }
+    val glyphColor = splitPillColors(BydTheme.colors).hamburgerLine
     ComposeCanvas(modifier = Modifier.size(iconSizeDp)) {
-        val color = Color.White.copy(alpha = 0.75f)
+        val color = glyphColor
         val gap = size.width * 0.16f
         val tile = (size.width - gap) / 2f
         val radius = tile * 0.22f
@@ -810,11 +825,12 @@ private fun SwitchAppGlyph(circlePx: Int) {
 @Composable
 private fun SplitGlyph() {
     val iconSizeDp = with(LocalDensity.current) { (RESTORE_CIRCLE * 0.55f).toDp() }
+    val glyphColor = BydTheme.colors.textPrimary.copy(alpha = RESTORE_GLYPH_ALPHA)
     ComposeCanvas(modifier = Modifier.size(iconSizeDp)) {
         // Stroke and gap are fractions of the icon box: the icon is only ~22 px wide, so a fixed
         // dp stroke would close the gap between the two panes and they would read as one block.
         val stroke = size.width * 0.08f
-        val color = Color.White.copy(alpha = RESTORE_GLYPH_ALPHA)
+        val color = glyphColor
         val gap = size.width * 0.16f
         val paneWidth = (size.width - gap) / 2f
         listOf(0f, paneWidth + gap).forEach { x ->
@@ -829,14 +845,14 @@ private fun SplitGlyph() {
 }
 
 /**
- * Three horizontal translucent-white lines (hamburger icon), sized from screen-pixel
- * constants so they fit correctly inside the circle at every display density.
+ * Three horizontal lines (hamburger icon), sized from screen-pixel constants so they fit
+ * correctly inside the circle at every display density.
  * All dimensions are derived from [HAMBURGER_LINE_W_PX] / [HAMBURGER_LINE_H_PX] /
  * [HAMBURGER_GAP_PX] via [LocalDensity.toDp], consistent with the px-invariant
  * maintained throughout this file.
  */
 @Composable
-private fun HamburgerIcon() {
+private fun HamburgerIcon(lineColor: Color) {
     val density = LocalDensity.current
     val lineWidthDp = with(density) { HAMBURGER_LINE_W_PX.toDp() }
     val lineHeightDp = with(density) { HAMBURGER_LINE_H_PX.toDp() }
@@ -850,43 +866,31 @@ private fun HamburgerIcon() {
                 modifier = Modifier
                     .width(lineWidthDp)
                     .height(lineHeightDp)
-                    .background(Color.White.copy(alpha = 0.70f)),
+                    .background(lineColor),
             )
         }
     }
 }
 
-@Composable
-private fun MenuItem(
-    label: String,
-    textColor: Color = TextPrimary,
-    onClick: () -> Unit,
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onClick)
-            .padding(horizontal = 20.dp, vertical = 14.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(
-            text = label,
-            fontSize = 15.sp,
-            fontWeight = FontWeight.Normal,
-            color = textColor,
+/** Colors for the collapsed split-screen pill button and its hamburger lines. */
+internal data class SplitPillPalette(
+    val pillBackground: Color,
+    val hamburgerLine: Color,
+)
+
+/** Returns high-contrast pill colors adapted to the active Light or Dark theme. */
+internal fun splitPillColors(colors: BydColors): SplitPillPalette =
+    if (colors.isLight) {
+        SplitPillPalette(
+            pillBackground = colors.textPrimary.copy(alpha = 0.22f),
+            hamburgerLine = colors.textPrimary.copy(alpha = 0.78f),
+        )
+    } else {
+        SplitPillPalette(
+            pillBackground = colors.textPrimary.copy(alpha = 0.25f),
+            hamburgerLine = colors.textPrimary.copy(alpha = 0.70f),
         )
     }
-}
-
-@Composable
-private fun MenuDivider() {
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(1.dp)
-            .background(CardBorder),
-    )
-}
 
 /**
  * App picker: header + grid of launcher apps, filtered/sorted by the controller.
@@ -910,15 +914,15 @@ private fun PickerContent(
 ) {
     if (pickerMode == null) return
 
+    val colors = BydTheme.colors
     val showCancel = (pickerMode as? PickerMode.ChangePane)?.closedPkg == null
-
     // Fall back to the generic header if the title was not propagated (defensive: 0 = unset).
     val title = stringResource(if (titleRes != 0) titleRes else R.string.split_picker_title_change)
 
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(NavyDark.copy(alpha = 0.88f)),
+            .background(colors.navyDark.copy(alpha = 0.88f)),
         contentAlignment = Alignment.Center,
     ) {
         Column(
@@ -935,7 +939,7 @@ private fun PickerContent(
                     text = title,
                     fontSize = 18.sp,
                     fontWeight = FontWeight.SemiBold,
-                    color = TextPrimary,
+                    color = colors.textPrimary,
                     textAlign = TextAlign.Center,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
@@ -946,7 +950,7 @@ private fun PickerContent(
                         text = stringResource(R.string.split_picker_cancel),
                         fontSize = 15.sp,
                         fontWeight = FontWeight.Medium,
-                        color = TextPrimary,
+                        color = colors.textPrimary,
                         modifier = Modifier
                             .clickable(onClick = onCancel)
                             .padding(horizontal = 12.dp, vertical = 10.dp),
@@ -991,7 +995,7 @@ private fun AppCell(entry: LauncherAppEntry, onPicked: () -> Unit) {
         Text(
             text = entry.label,
             fontSize = 11.sp,
-            color = TextPrimary,
+            color = BydTheme.colors.textPrimary,
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
             textAlign = TextAlign.Center,

@@ -39,8 +39,8 @@ Single-module Android app (`:app`) plus `:bydauto-stubs` (BYD framework stubs, c
 | `navdata/` | Single guidance truth (`NavGuidanceHub`), fed by a11y + notification listener, consumed by HUD and agent |
 | `platform/` | Head-unit version switch (`LegacyHeadUnit`: Android ≤ 29, DiLink 3/4) |
 | `service/` | Background engine: `TrackingService`, `BootReceiver`, workers, telemetry senders, update checker |
-| `split/` | Split-screen sessions: `SplitSessionManager` state machine (`Idle`/`Active`/`Dormant`, single user gesture `toggleByUser`), overlay controller (pill + restore affordance), stage activity. Full contract in `docs/features/SPLIT_SCREEN.md` |
-| `ui/` | Compose screens per feature (`dashboard/`, `trips/`, `charges/`, `settings/`, `setup/` …), `navigation/`, `widget/` |
+| `split/` | Split-screen sessions: `SplitSessionManager` state machine (`Idle`/`Active`/`Dormant`, single user gesture `toggleByUser`), overlay controller (pill + restore affordance), stage activity, popup-menu builders in `split/SplitPillMenu.kt` (extracted from `SplitPillView.kt` so the file stays under the detekt file-level `TooManyFunctions` signature). Full contract in `docs/features/SPLIT_SCREEN.md` |
+| `ui/` | Compose screens per feature (`dashboard/`, `trips/`, `charges/`, `settings/`, `setup/` …), `navigation/` (adaptive rail at `VERTICAL_RAIL_MIN_WIDTH_DP = 720`, Settings graph over `SettingsSection`/`SettingsDestination`), `widget/`, `theme/` (`BydColors`/`BydTheme.colors`, `BYDMateTheme`, `BYDMateOverlayTheme`, Day/Night switching via `ThemeModeController`) |
 | `util/` | Small helpers: locale, strings, GCJ-02 coords, crash log, autostart screen |
 | `voice/` | Offline voice stack (controller, continuous ASR, NLU, Sherpa/GigaAM TTS/ASR) plus `voice/online/` cloud fallback |
 
@@ -63,3 +63,16 @@ Single-module Android app (`:app`) plus `:bydauto-stubs` (BYD framework stubs, c
 ## Data flow
 
 Car FIDs → `NativeParsReader` / `FidCatalogManager` → shared adaptive loop → `TrackingService` (poll loop, `lastSample`) → `TripRecorder` / repositories → Room (`bydmate.db`) → Compose screens via repository flows. Writes travel the reverse path (`VehicleApi` → `HelperClient`/ADB → helper daemon), gated by DPP-002/DPP-003.
+
+## Navigation
+
+- Adaptive layout: a left rail replaces the bottom bar at or above `VERTICAL_RAIL_MIN_WIDTH_DP = 720` (`ui/navigation/NavigationHandoff.kt`).
+- Settings is organised into seven visible sections (`SettingsSection` in `ui/settings/SettingsSearchIndex.kt`: Status & Monitor, Appearance, Car & Tariffs, Assistant, Screens & Widget, Data & Services, Help & About; hidden `SMART_HOME` excluded from search) with instant search over `SettingsSearchIndex.entries` (`SettingsDestination(section, subpageId)` addresses subpages; split lives at `SCREENS_WIDGET` → `SUBPAGE_SPLIT`). The fork adds one extra nav route, `split_switcher` (`AppNavigation.kt`), and threads its callback `SettingsScreen` → `SettingsDetailCard` → `ScreensWidgetSection` → `SplitSection` (`ScreensWidgetSection` deliberately declares no default for that parameter, so the chain is compile-enforced).
+
+## Theme system
+
+- Single source of truth: `BydColors` / `BydTheme.colors` (`ui/theme/Color.kt`, `ui/theme/Theme.kt`); `BYDMateTheme` for in-app content, `BYDMateOverlayTheme` for standalone `ComposeView` system overlays (widget, voice pill/dialog, banner, split pill/picker, automation confirm overlay). Overlay windows must use `BYDMateOverlayTheme` — `LocalBydColors` falls back to a static dark palette, so an unwrapped overlay compiles but silently ignores appearance modes. Day/Night switching is owned by `ThemeModeController` (`AUTO` / Light / Dark) with `DayNightResolver` signals. Legacy top-level colour vals are gone — replaced by fields on `BydColors` (the merge notes name `TextPrimary`, `TextSecondary`, `TextMuted`, `AccentGreen`, `CardSurfaceElevated`, `NavyDark`, `NavyDeep`; the authoritative list is `LEGACY_COLOR_NAMES` in `ThemeColorGuardTest.kt`). Chip-label `onAccent` is numerically identical to the old `NavyDark` in the dark palette. Guarded by `ThemeColorGuardTest` and `CodexR1Batch2ThemeAndBgTest` (see `docs/TESTING.md`); `split/SplitPillView.kt` is allowlisted there for physical white/black only.
+
+## Build-time in-app docs
+
+- `buildSrc` (`docs/InAppDocsGenerator.kt`, `GenerateInAppDocsTask.kt`) turns the root Markdown into `assets/docs/guide_{ru,en}.json` and `changelog_{ru,en}.json` (four files, shipped inside the APK) with anchor validation on every variant — a broken internal anchor fails the build. Its own tests run under `:buildSrc:test`, never under `:app:testDebugUnitTest` (see `docs/TESTING.md`).

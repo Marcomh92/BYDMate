@@ -20,6 +20,7 @@ Rationale in the workflow file: pushes to `main` already passed locally before r
 | Goal | Command |
 |---|---|
 | All unit tests | `./gradlew :app:testDebugUnitTest` |
+| Docs-generator tests only | `./gradlew :buildSrc:test` — never runs under `:app:testDebugUnitTest`, invoke separately |
 | Single test class | `./gradlew :app:testDebugUnitTest --tests "<ClassName>"` |
 | Lint | `./gradlew :app:lintDebug` |
 | Static analysis | `./gradlew :app:detekt` |
@@ -50,6 +51,12 @@ Not green by default; only failures beyond this list block a change (`docs/FORK_
 - `RuleShareTest` / `BackupManagerRestoreTest` (`data/automation/`, `data/backup/`): 3 known failures on Windows (POSIX permission semantics and timing-sensitive latches).
 - `WebhookTelemetryClientTest` (`data/remote/`): hangs here — `takeRequest()` blocks with no timeout, so anything breaking loopback turns a failure into a hang.
 - `PendingReportsTest` (`helper/offreport/`): fails on `Files.getPosixFilePermissions` on Windows — environmental, file untouched.
+
+## Theme and background gates
+
+- `ui/theme/ThemeColorGuardTest.kt` pins the v5 theme system across `ui/` + `split/`: all guarded sources discovered (≥ 100 files, sorted), no legacy top-level colour imports or wildcard theme imports, no raw `Color(0x…)` literals, no raw `Color.White`/`Color.Black` outside the physical allowlist (`ui/components/QrCode.kt`, `ui/settings/DonateDialog.kt`, `split/SplitPillView.kt`), no legacy top-level colour vals left in `ui/theme/Color.kt`, no `ModalBottomSheet` anywhere in `ui/`, plus Design System v5 dialog/back-button invariants.
+- `ui/theme/CodexR1Batch2ThemeAndBgTest.kt` pins palette behavior (incl. `splitPillColors` Light-vs-Dark), `ThemeModeController` publication/priority and stale-signal clearing, background-store import/observation, and header status.
+- `data/docs/InAppDocsAssetsTest.kt` pins the four generated assets; its RU search asserts `Automation`, not `автоматизация`, because the RU guide is generated from the English README — a deliberate fork divergence (see `docs/FORK_SYNC.md` §5), not a test bug.
 
 ## Split-screen contract tests
 

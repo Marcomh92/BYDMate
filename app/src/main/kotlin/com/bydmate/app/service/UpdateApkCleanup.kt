@@ -28,7 +28,7 @@ object UpdateApkCleanup {
     private fun parts(version: String): List<Int>? =
         version.split('.').map { it.toIntOrNull() ?: return null }
 
-    /** Numeric comparison with zero padding, as in [UpdateChecker.isNewer]: 3.9 < 3.10, 3.17 == 3.17.0. */
+    /** Numeric comparison with zero padding: 3.9 < 3.10, 3.17 == 3.17.0. */
     private fun isOlder(version: List<Int>, current: List<Int>): Boolean {
         for (i in 0 until maxOf(version.size, current.size)) {
             val a = version.getOrElse(i) { 0 }
