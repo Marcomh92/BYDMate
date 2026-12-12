@@ -73,6 +73,8 @@ private const val TAG = "SplitPillView"
 private const val CIRCLE_WIN_SIZE = 72
 // Visual circle diameter (px); 8 px padding on each side inside the window.
 private const val CIRCLE_DIAMETER = 56
+// Translucent white fill of every circle button; the restore affordance overrides it.
+private const val CIRCLE_BG_ALPHA = 0.25f
 // Hamburger icon line metrics (screen pixels; derived from circle so lines
 // fit at every display density via LocalDensity.toDp inside HamburgerIcon).
 private const val HAMBURGER_LINE_W_PX = 28  // line width  (~50 % of circle diameter)
@@ -87,6 +89,17 @@ private const val SWAP_GAP_PX = 8
 private const val STACKED_BUTTONS_H = CIRCLE_WIN_SIZE * 2 + SWAP_GAP_PX
 // stacked button area + 6 items × ~64 px + top/bottom margin; on-car-adjust.
 private const val MENU_WIN_H = STACKED_BUTTONS_H + 64 * 6 + 48
+
+// ── Restore affordance (screen pixels; on-car-adjust) ─────────────────────────
+//
+// Shown while the firmware maximises a pane. The assigned steering-wheel button is the primary
+// way back to the split, so this control is a secondary, position-based affordance: deliberately
+// small and barely visible over app content — the owner knows where to expect it. The window
+// stays larger than the circle so the tap is comfortable without drawing a bigger button.
+private const val RESTORE_WIN_SIZE = 56
+private const val RESTORE_CIRCLE = 40
+private const val RESTORE_CIRCLE_ALPHA = 0.10f
+private const val RESTORE_GLYPH_ALPHA = 0.45f
 
 // Picker window: MATCH_PARENT for the legacy full-screen picker, the pane's bounds when the
 // picker targets a single pane — i.e. from that pane's switch button or from the pill menu's
@@ -303,13 +316,13 @@ class SplitPillView(private val context: Context) {
     }
 
     private fun pillWindowWidth(menuOpen: Boolean): Int = when {
-        modeState.value == PillMode.RESTORE -> CIRCLE_WIN_SIZE
+        modeState.value == PillMode.RESTORE -> RESTORE_WIN_SIZE
         menuOpen -> MENU_WIN_W
         else -> CIRCLE_WIN_SIZE
     }
 
     private fun pillWindowHeight(menuOpen: Boolean): Int = when {
-        modeState.value == PillMode.RESTORE -> CIRCLE_WIN_SIZE
+        modeState.value == PillMode.RESTORE -> RESTORE_WIN_SIZE
         menuOpen -> MENU_WIN_H
         else -> STACKED_BUTTONS_H
     }
@@ -619,6 +632,8 @@ class SplitPillView(private val context: Context) {
  * surface (entire window) is preserved at the same height as the old pill.
  * Expanded (menu open): window grows to MENU_WIN_W × MENU_WIN_H; the circle stays at the
  * bottom-center of the expanded window and the menu list opens above it.
+ * Restore (a maximised pane hides the split): RESTORE_WIN_SIZE × RESTORE_WIN_SIZE window with
+ * one fainter circle, centred; no menu, no junction to anchor to.
  */
 @Composable
 private fun PillAndMenuContent(
@@ -633,6 +648,8 @@ private fun PillAndMenuContent(
     // Convert window pixel dimensions to Compose dp so Compose layout matches window bounds.
     val circleWinSizeDp = with(density) { CIRCLE_WIN_SIZE.toDp() }
     val circleDiameterDp = with(density) { CIRCLE_DIAMETER.toDp() }
+    val restoreWinSizeDp = with(density) { RESTORE_WIN_SIZE.toDp() }
+    val restoreCircleDp = with(density) { RESTORE_CIRCLE.toDp() }
     val swapGapDp = with(density) { SWAP_GAP_PX.toDp() }
 
     Box(modifier = Modifier.fillMaxSize()) {
@@ -640,10 +657,11 @@ private fun PillAndMenuContent(
             // Single fixed-position affordance: the split is not on screen, so there is no
             // junction to sit on and no menu to offer.
             CircleButton(
-                sizeDp = circleWinSizeDp,
-                diameterDp = circleDiameterDp,
+                sizeDp = restoreWinSizeDp,
+                diameterDp = restoreCircleDp,
                 description = stringResource(R.string.split_menu_restore),
                 onClick = onRestoreTap,
+                backgroundAlpha = RESTORE_CIRCLE_ALPHA,
                 modifier = Modifier.align(Alignment.Center),
             ) { SplitGlyph() }
             return@Box
@@ -704,6 +722,8 @@ private fun PillAndMenuContent(
 /**
  * One circular overlay button: [sizeDp] touch target with a [diameterDp] translucent circle.
  * [description] becomes the accessibility label; null keeps the button decorative.
+ * [backgroundAlpha] lets a call site lighten the fill without inventing a second button style
+ * (the restore affordance sits over fullscreen app content and recedes on purpose).
  */
 @Composable
 private fun CircleButton(
@@ -712,6 +732,7 @@ private fun CircleButton(
     description: String?,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    backgroundAlpha: Float = CIRCLE_BG_ALPHA,
     content: @Composable () -> Unit,
 ) {
     val modifierWithSemantics = if (description == null) {
@@ -730,7 +751,7 @@ private fun CircleButton(
             modifier = Modifier
                 .size(diameterDp)
                 .background(
-                    Color.White.copy(alpha = 0.25f),
+                    Color.White.copy(alpha = backgroundAlpha),
                     RoundedCornerShape(diameterDp / 2),
                 ),
             contentAlignment = Alignment.Center,
@@ -780,27 +801,30 @@ private fun SwitchAppGlyph(circlePx: Int) {
     }
 }
 
-/** Two panes side by side: bring the split back on screen. */
+/**
+ * Two panes side by side: bring the split back on screen.
+ *
+ * Sized from [RESTORE_CIRCLE] and drawn at [RESTORE_GLYPH_ALPHA]: this glyph only ever appears
+ * inside the restore affordance, which is meant to sit quietly over fullscreen app content.
+ */
 @Composable
 private fun SplitGlyph() {
-    val iconSizeDp = with(LocalDensity.current) { (CIRCLE_DIAMETER * 0.55f).toDp() }
+    val iconSizeDp = with(LocalDensity.current) { (RESTORE_CIRCLE * 0.55f).toDp() }
     ComposeCanvas(modifier = Modifier.size(iconSizeDp)) {
-        val stroke = 2.5.dp.toPx()
-        val color = Color.White.copy(alpha = 0.75f)
-        val gap = size.width * 0.14f
+        // Stroke and gap are fractions of the icon box: the icon is only ~22 px wide, so a fixed
+        // dp stroke would close the gap between the two panes and they would read as one block.
+        val stroke = size.width * 0.08f
+        val color = Color.White.copy(alpha = RESTORE_GLYPH_ALPHA)
+        val gap = size.width * 0.16f
         val paneWidth = (size.width - gap) / 2f
-        drawRect(
-            color,
-            topLeft = Offset(0f, 0f),
-            size = Size(paneWidth, size.height),
-            style = Stroke(stroke),
-        )
-        drawRect(
-            color,
-            topLeft = Offset(paneWidth + gap, 0f),
-            size = Size(paneWidth, size.height),
-            style = Stroke(stroke),
-        )
+        listOf(0f, paneWidth + gap).forEach { x ->
+            drawRect(
+                color,
+                topLeft = Offset(x, 0f),
+                size = Size(paneWidth, size.height),
+                style = Stroke(stroke),
+            )
+        }
     }
 }
 
