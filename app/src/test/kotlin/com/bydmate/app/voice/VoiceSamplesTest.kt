@@ -29,15 +29,26 @@ class VoiceSamplesTest {
         override fun awaitTermination(timeout: Long, unit: TimeUnit): Boolean = true
     }
 
-    // Missing offline voice sample leaves the Settings «Прослушать» button silent.
+    // Voices without a packaged sample (the Dutch Piper voices) fall back to live synthesis
+    // in SettingsViewModel.listenOfflineVoice; every voice that DOES ship a sample must be non-empty.
     @Test
-    fun `every offline catalog voice has a non-empty sample asset`() {
+    fun `every offline catalog voice that ships a sample has a non-empty asset`() {
+        val withoutSample = mutableListOf<String>()
         for (voice in TtsVoiceCatalog.ALL) {
             val path = VoiceSamples.assetPath(TtsRouter.OFFLINE, voice.id, VoiceLanguage.RU)
             assertNotNull("Missing assetPath for offline/${voice.id}", path)
             val file = File("src/main/assets", path!!)
-            assertTrue("Sample missing or empty for offline/${voice.id}: ${file.path}", file.isFile && file.length() > 0)
+            if (!file.isFile) {
+                withoutSample += voice.id
+            } else {
+                assertTrue("Sample empty for offline/${voice.id}: ${file.path}", file.length() > 0)
+            }
         }
+        assertEquals(
+            "voices without a packaged RU sample must stay exactly the Dutch pair",
+            listOf("nathalie", "pim"),
+            withoutSample.sorted(),
+        )
     }
 
     // Missing online voice sample leaves the Gemini or Seed «Прослушать» button silent.
@@ -89,6 +100,16 @@ class VoiceSamplesTest {
             "voice_samples/seed/multi_male_pavel_v3_uranus_bigtts.ogg",
             VoiceSamples.assetPath("seed", "multi_male_pavel_v3_uranus_bigtts", VoiceLanguage.RU),
         )
+    }
+
+    @Test
+    fun `assetPath resolves Dutch offline voices to the nl folder even though no sample ships`() {
+        assertEquals("voice_samples/nl/offline/pim.ogg", VoiceSamples.assetPath("offline", "pim", VoiceLanguage.NL))
+        assertEquals(
+            "voice_samples/nl/offline/nathalie.ogg",
+            VoiceSamples.assetPath("offline", "nathalie", VoiceLanguage.NL),
+        )
+        assertNull(VoiceSamples.assetPath("offline", "dmitri", VoiceLanguage.NL))
     }
 
     @Test

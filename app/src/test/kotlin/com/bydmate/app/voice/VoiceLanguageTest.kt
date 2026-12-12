@@ -10,7 +10,7 @@ class VoiceLanguageTest {
     @Test
     fun `entries codes match expected order`() {
         assertEquals(
-            listOf("ru", "en", "es", "pl", "ro", "uk", "kk", "uz", "ar", "de", "tr"),
+            listOf("ru", "en", "es", "pl", "ro", "uk", "kk", "uz", "ar", "de", "tr", "nl"),
             VoiceLanguage.entries.map { it.code },
         )
     }
@@ -35,11 +35,11 @@ class VoiceLanguageTest {
     }
 
     @Test
-    fun `supertonicLang is null only for KK and UZ and equals code otherwise`() {
+    fun `supertonicLang is null only for KK, UZ, and NL and equals code otherwise`() {
         val nullSupertonic = VoiceLanguage.entries.filter { it.supertonicLang == null }.toSet()
-        assertEquals(setOf(VoiceLanguage.KK, VoiceLanguage.UZ), nullSupertonic)
+        assertEquals(setOf(VoiceLanguage.KK, VoiceLanguage.UZ, VoiceLanguage.NL), nullSupertonic)
         VoiceLanguage.entries
-            .filter { it != VoiceLanguage.KK && it != VoiceLanguage.UZ }
+            .filter { it != VoiceLanguage.KK && it != VoiceLanguage.UZ && it != VoiceLanguage.NL }
             .forEach { lang ->
                 assertEquals(lang.name, lang.code, lang.supertonicLang)
             }
@@ -86,6 +86,28 @@ class VoiceLanguageTest {
         assertEquals("Listo", VoiceLanguage.ES.done)
         assertEquals("No funcionó", VoiceLanguage.ES.failed)
         assertEquals("No entendí", VoiceLanguage.ES.notUnderstood)
+    }
+
+    @Test
+    fun `NL metadata matches pinned Dutch copy and maps canonical Russian outcomes`() {
+        assertEquals("nl", VoiceLanguage.NL.code)
+        assertEquals("Nederlands", VoiceLanguage.NL.nativeName)
+        assertEquals("Dutch", VoiceLanguage.NL.promptName)
+        assertEquals("Klaar", VoiceLanguage.NL.done)
+        assertEquals("Dat lukte niet", VoiceLanguage.NL.failed)
+        assertEquals("Dat begreep ik niet", VoiceLanguage.NL.notUnderstood)
+        assertEquals("Hoe vol is de batterij?", VoiceLanguage.NL.testPhrase)
+        assertEquals(
+            "De accu is tweeënzeventig procent, bereik ongeveer driehonderdenvijftig kilometer. Ik zet de stuurwielverwarming aan.",
+            VoiceLanguage.NL.previewPhrase,
+        )
+
+        assertEquals(VoiceLanguage.NL.done, VoiceLanguage.NL.outcome("Готово"))
+        assertEquals(VoiceLanguage.NL.done, VoiceLanguage.NL.outcome("Выполняю"))
+        assertEquals(VoiceLanguage.NL.failed, VoiceLanguage.NL.outcome("Не получилось"))
+        assertEquals(VoiceLanguage.NL.failed, VoiceLanguage.NL.outcome("Ошибка"))
+        assertEquals(VoiceLanguage.NL.notUnderstood, VoiceLanguage.NL.outcome("Не понял"))
+        assertNull(VoiceLanguage.NL.outcome("Buiten is het 5 graden"))
     }
 
     @Test

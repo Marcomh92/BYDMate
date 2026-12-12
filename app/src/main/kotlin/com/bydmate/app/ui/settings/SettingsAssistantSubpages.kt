@@ -72,6 +72,7 @@ internal fun AssistantLanguagePage(
     val needs = languageNeeds(
         language = selectedLang,
         openRouterKeySet = state.openRouterApiKey.isNotBlank(),
+        googleKeySet = state.googleApiKey.isNotBlank(),
         asrReady = state.asrReady,
         vadReady = state.vadReady,
         ttsSource = state.ttsSource,
@@ -163,7 +164,7 @@ private fun LanguageNeedRow(
                 },
             )
         }
-        LanguageNeed.OPENROUTER_KEY -> {
+        LanguageNeed.CLOUD_KEY -> {
             LanguageNeedCard(
                 text = stringResource(R.string.settings_lang_need_openrouter),
                 buttonLabel = stringResource(R.string.settings_conn_enter_key),
@@ -309,6 +310,7 @@ internal fun AssistantVoicePage(
         downloadFailed = state.ttsDownloadFailed,
         openRouterKeySet = state.openRouterApiKey.isNotBlank(),
         minimaxKeySet = state.minimaxKeySet,
+        googleKeySet = state.googleApiKey.isNotBlank(),
         onSelectGender = viewModel::setAgentGender,
         onSelectOffline = viewModel::chooseOfflineVoice,
         onSelectOnline = viewModel::setTtsSource,
@@ -612,9 +614,11 @@ internal fun AssistantMorePage(
     AssistantBackRow(onBack = onBack)
     SectionHeader(text = stringResource(R.string.settings_assistant_more_title))
 
-    val asrSpec = AsrModelSpec.runnableForLanguage(VoiceLanguage.fromCode(state.voiceLanguage)) {
-        it.id in state.asrReady
-    }
+    val language = VoiceLanguage.fromCode(state.voiceLanguage)
+    // Falls back to the language's target archive so an optional on-device model (Dutch Whisper)
+    // stays downloadable and deletable on this page while the language runs on cloud recognition.
+    val asrSpec = AsrModelSpec.runnableForLanguage(language) { it.id in state.asrReady }
+        ?: AsrModelSpec.forLanguage(language)
     if (asrSpec != null) {
         SectionHeader(text = stringResource(R.string.settings_asr_gigaam_title))
         GigaAmModelCard(spec = asrSpec, state = state, viewModel = viewModel)
@@ -678,6 +682,7 @@ private fun GigaAmModelCard(spec: AsrModelSpec, state: SettingsUiState, viewMode
     val title = when (spec) {
         AsrModelSpec.GIGAAM_V3_RU -> "GigaAM v3"
         AsrModelSpec.CANARY_ES -> "Canary 180M"
+        AsrModelSpec.WHISPER_TINY -> "Whisper Tiny"
         else -> "GigaAM v4"
     }
     val sizeLabel = stringResource(R.string.settings_asr_size_mb, spec.sizeMb)

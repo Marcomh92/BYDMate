@@ -1440,6 +1440,8 @@
     <string name="settings_tts_voice_alena">Алёна</string>
     <string name="settings_tts_voice_mark">Марк</string>
     <string name="settings_tts_voice_sofia">Софья</string>
+    <string name="settings_tts_voice_pim" tools:ignore="MissingTranslation">Пим</string>
+    <string name="settings_tts_voice_nathalie" tools:ignore="MissingTranslation">Натали</string>
 
     <!-- TTS: online voices (Wave N) -->
     <string name="tts_online_failed_policy">Онлайн-голос недоступен: запрос отклонён настройками приватности в аккаунте OpenRouter (openrouter.ai/settings/privacy).</string>
@@ -2703,8 +2705,8 @@
     <string name="setup_lang_hint">Сменить можно потом в настройках.</string>
     <string name="setup_lang_online_badge">через интернет</string>
     <string name="setup_mode_offline_disabled_lang">Для этого языка только с интернетом</string>
-    <string name="setup_conn_disabled_online_lang">Для этого языка распознавание речи работает через ключ OpenRouter</string>
-    <string name="setup_asr_desc_online">Речь на этом языке распознаётся в облаке через ключ OpenRouter. Скачаем только детектор речи, 2 МБ.</string>
+    <string name="setup_conn_disabled_online_lang">Для этого языка облачное распознавание работает через OpenRouter или Google AI Studio</string>
+    <string name="setup_asr_desc_online">Речь на этом языке распознаётся в облаке через ключ OpenRouter или Google AI Studio. Скачаем только детектор речи, 2 МБ.</string>
     <string name="setup_asr_hint_online">Чтобы помощник слышал начало и конец фразы.</string>
     <string name="setup_asr_vad_ready">Детектор речи готов</string>
     <string name="setup_asr_vad_failed">Не удалось скачать детектор речи</string>
@@ -2713,7 +2715,7 @@
     <string name="settings_assistant_lang_page_title">Язык помощника</string>
     <string name="settings_lang_need_recognition">Нужно распознавание речи для этого языка, %1$d МБ</string>
     <string name="settings_lang_need_vad">Нужен детектор речи, 2 МБ</string>
-    <string name="settings_lang_need_openrouter">Нужен ключ OpenRouter: речь на этом языке распознаётся в облаке</string>
+    <string name="settings_lang_need_openrouter">Нужен ключ OpenRouter (все онлайн-голоса) или Google AI Studio (для Gemini): речь на этом языке распознаётся в облаке</string>
     <string name="settings_lang_need_voice">Нужно скачать голос</string>
     <string name="settings_lang_action_download">Скачать</string>
     <string name="settings_lang_ready">Всё готово для этого языка</string>

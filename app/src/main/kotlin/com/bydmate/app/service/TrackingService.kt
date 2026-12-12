@@ -120,6 +120,7 @@ class TrackingService : Service(), LocationListener {
     @Inject lateinit var asrLoadGuard: com.bydmate.app.voice.AsrLoadGuard
     @Inject lateinit var asrModels: com.bydmate.app.voice.AsrModels
     @Inject lateinit var openRouterSttClient: com.bydmate.app.voice.online.OpenRouterSttClient
+    @Inject lateinit var googleSttClient: com.bydmate.app.voice.online.GoogleAiStudioSttClient
     @Inject lateinit var voiceGate: com.bydmate.app.voice.VoiceGate
     @Named("ttsLoadGuard") @Inject lateinit var ttsLoadGuard: com.bydmate.app.voice.AsrLoadGuard
     @Inject lateinit var ttsModelManager: com.bydmate.app.voice.TtsModelManager
@@ -783,6 +784,15 @@ class TrackingService : Service(), LocationListener {
                 kotlinx.coroutines.flow.combine(
                     settingsRepository.observeString(com.bydmate.app.data.repository.SettingsRepository.KEY_OPENROUTER_API_KEY),
                     settingsRepository.observeString(com.bydmate.app.data.repository.SettingsRepository.KEY_OPENROUTER_MODEL),
+                ) { a, b -> a to b },
+            )
+        }
+
+        serviceScope.launch(Dispatchers.IO) {
+            googleSttClient.follow(
+                kotlinx.coroutines.flow.combine(
+                    settingsRepository.observeString(com.bydmate.app.data.repository.SettingsRepository.KEY_GOOGLE_API_KEY),
+                    settingsRepository.observeString(com.bydmate.app.data.repository.SettingsRepository.KEY_GOOGLE_MODEL),
                 ) { a, b -> a to b },
             )
         }

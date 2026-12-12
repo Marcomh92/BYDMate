@@ -6,7 +6,7 @@ related: [ARCHITECTURE.md, VOICE_COMMANDS.md, features/SPLIT_SCREEN.md]
 ---
 # MASTER.md
 
-BYDMate is an Android app for BYD DiLink: real-world consumption from the BMS, GPS tracks, automation, local AI analytics, a voice assistant in eleven languages, split screen, cluster projection, and HUD.
+BYDMate is an Android app for BYD DiLink: real-world consumption from the BMS, GPS tracks, automation, local AI analytics, a voice assistant in twelve languages, split screen, cluster projection, and HUD.
 
 ## Stack
 

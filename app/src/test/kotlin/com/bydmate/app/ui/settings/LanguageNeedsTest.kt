@@ -112,7 +112,7 @@ class LanguageNeedsTest {
     }
 
     @Test
-    fun `DE requires VAD and OpenRouter key when missing and never requires RECOGNITION_MODEL`() {
+    fun `DE requires VAD and a cloud key when missing and never requires RECOGNITION_MODEL`() {
         assertEquals(
             emptyList<LanguageNeed>(),
             languageNeeds(
@@ -127,7 +127,7 @@ class LanguageNeedsTest {
         )
 
         assertEquals(
-            listOf(LanguageNeed.SPEECH_DETECTOR, LanguageNeed.OPENROUTER_KEY),
+            listOf(LanguageNeed.SPEECH_DETECTOR, LanguageNeed.CLOUD_KEY),
             languageNeeds(
                 language = VoiceLanguage.DE,
                 openRouterKeySet = false,
@@ -140,7 +140,7 @@ class LanguageNeedsTest {
         )
 
         assertEquals(
-            listOf(LanguageNeed.SPEECH_DETECTOR, LanguageNeed.OPENROUTER_KEY),
+            listOf(LanguageNeed.SPEECH_DETECTOR, LanguageNeed.CLOUD_KEY),
             languageNeeds(
                 language = VoiceLanguage.DE,
                 openRouterKeySet = false,
@@ -156,7 +156,7 @@ class LanguageNeedsTest {
     @Test
     fun `KK with offline source and missing key never lists VOICE for non-Kazakh offline voice`() {
         assertEquals(
-            listOf(LanguageNeed.OPENROUTER_KEY),
+            listOf(LanguageNeed.CLOUD_KEY),
             languageNeeds(
                 language = VoiceLanguage.KK,
                 openRouterKeySet = false,
@@ -169,7 +169,7 @@ class LanguageNeedsTest {
         )
 
         assertEquals(
-            listOf(LanguageNeed.SPEECH_DETECTOR, LanguageNeed.OPENROUTER_KEY),
+            listOf(LanguageNeed.SPEECH_DETECTOR, LanguageNeed.CLOUD_KEY),
             languageNeeds(
                 language = VoiceLanguage.KK,
                 openRouterKeySet = false,
@@ -226,7 +226,7 @@ class LanguageNeedsTest {
     }
 
     @Test
-    fun `RU with gemini or seed source requires OpenRouter key without duplicating it on online-only languages`() {
+    fun `RU with gemini or seed source requires a cloud key without duplicating it on online-only languages`() {
         val v3 = AsrModelSpec.GIGAAM_V3_RU.id
         for (source in listOf(OnlineVoiceCatalog.GEMINI, OnlineVoiceCatalog.SEED)) {
             val ruNeeds = languageNeeds(
@@ -238,7 +238,7 @@ class LanguageNeedsTest {
                 ttsVoice = "dmitri",
                 ttsReady = emptySet(),
             )
-            assertTrue("expected OPENROUTER_KEY for RU with $source, got $ruNeeds", LanguageNeed.OPENROUTER_KEY in ruNeeds)
+            assertTrue("expected CLOUD_KEY for RU with $source, got $ruNeeds", LanguageNeed.CLOUD_KEY in ruNeeds)
 
             val plNeeds = languageNeeds(
                 language = VoiceLanguage.PL,
@@ -249,7 +249,7 @@ class LanguageNeedsTest {
                 ttsVoice = "dmitri",
                 ttsReady = emptySet(),
             )
-            assertEquals(1, plNeeds.count { it == LanguageNeed.OPENROUTER_KEY })
+            assertEquals(1, plNeeds.count { it == LanguageNeed.CLOUD_KEY })
         }
     }
 
@@ -266,5 +266,76 @@ class LanguageNeedsTest {
             ttsReady = setOf("dmitri"),
         )
         assertTrue("expected VOICE when offline EN uses Russian-only dmitri, got $needs", LanguageNeed.VOICE in needs)
+    }
+
+    @Test
+    fun `NL accepts a Google-only key for Gemini but still needs an OpenRouter key for Seed`() {
+        val geminiGoogleOnly = languageNeeds(
+            language = VoiceLanguage.NL,
+            openRouterKeySet = false,
+            googleKeySet = true,
+            asrReady = emptySet(),
+            vadReady = true,
+            ttsSource = OnlineVoiceCatalog.GEMINI,
+            ttsVoice = "dmitri",
+            ttsReady = emptySet(),
+        )
+        assertTrue("expected no CLOUD_KEY for NL Gemini with Google key, got $geminiGoogleOnly", LanguageNeed.CLOUD_KEY !in geminiGoogleOnly)
+
+        val seedGoogleOnly = languageNeeds(
+            language = VoiceLanguage.NL,
+            openRouterKeySet = false,
+            googleKeySet = true,
+            asrReady = emptySet(),
+            vadReady = true,
+            ttsSource = OnlineVoiceCatalog.SEED,
+            ttsVoice = "dmitri",
+            ttsReady = emptySet(),
+        )
+        assertTrue("expected CLOUD_KEY for NL Seed with Google-only key, got $seedGoogleOnly", LanguageNeed.CLOUD_KEY in seedGoogleOnly)
+
+        val geminiNoKey = languageNeeds(
+            language = VoiceLanguage.NL,
+            openRouterKeySet = false,
+            googleKeySet = false,
+            asrReady = emptySet(),
+            vadReady = true,
+            ttsSource = OnlineVoiceCatalog.GEMINI,
+            ttsVoice = "dmitri",
+            ttsReady = emptySet(),
+        )
+        assertTrue("expected CLOUD_KEY for NL Gemini without any key, got $geminiNoKey", LanguageNeed.CLOUD_KEY in geminiNoKey)
+    }
+
+    @Test
+    fun `NL with offline pim ready and VAD ready has no needs`() {
+        assertEquals(
+            emptyList<LanguageNeed>(),
+            languageNeeds(
+                language = VoiceLanguage.NL,
+                openRouterKeySet = false,
+                googleKeySet = true,
+                asrReady = emptySet(),
+                vadReady = true,
+                ttsSource = TtsRouter.OFFLINE,
+                ttsVoice = "pim",
+                ttsReady = setOf("pim"),
+            ),
+        )
+    }
+
+    @Test
+    fun `NL with offline source but missing pim voice requires VOICE`() {
+        val needs = languageNeeds(
+            language = VoiceLanguage.NL,
+            openRouterKeySet = false,
+            googleKeySet = true,
+            asrReady = emptySet(),
+            vadReady = true,
+            ttsSource = TtsRouter.OFFLINE,
+            ttsVoice = "dmitri",
+            ttsReady = setOf("dmitri"),
+        )
+        assertTrue("expected VOICE when offline NL uses dmitri, got $needs", LanguageNeed.VOICE in needs)
     }
 }

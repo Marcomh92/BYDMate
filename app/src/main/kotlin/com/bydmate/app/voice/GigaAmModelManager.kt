@@ -79,19 +79,37 @@ class GigaAmModelManager(
 
     fun modelPath(): String = File(baseDir(), MODEL_FILE).absolutePath
 
-    fun encoderPath(): String = File(baseDir(), ENCODER_FILE).absolutePath
+    fun encoderPath(): String = File(baseDir(), encoderFile()).absolutePath
 
-    fun decoderPath(): String = File(baseDir(), DECODER_FILE).absolutePath
+    fun decoderPath(): String = File(baseDir(), decoderFile()).absolutePath
 
-    fun tokensPath(): String = File(baseDir(), TOKENS_FILE).absolutePath
+    fun tokensPath(): String = File(baseDir(), tokensFile()).absolutePath
 
     fun isCanary(): Boolean = spec.isCanary
 
+    fun isWhisper(): Boolean = spec.isWhisper
+
+    /**
+     * Language a Whisper spec decodes into. Whisper would silently fall back to auto-detection on
+     * an empty value, so a spec without one is a programming error, not a runtime state.
+     */
+    fun whisperLanguage(): String = requireNotNull(spec.whisperLang) {
+        "Whisper spec ${spec.id} must name its decode language"
+    }
+
     fun vadPath(): String = vadFile().absolutePath
 
-    private fun requiredModelFiles(): List<String> =
-        if (spec.isCanary) listOf(ENCODER_FILE, DECODER_FILE, TOKENS_FILE)
-        else listOf(MODEL_FILE, TOKENS_FILE)
+    private fun encoderFile(): String = if (spec.isWhisper) WHISPER_ENCODER_FILE else ENCODER_FILE
+
+    private fun decoderFile(): String = if (spec.isWhisper) WHISPER_DECODER_FILE else DECODER_FILE
+
+    private fun tokensFile(): String = if (spec.isWhisper) WHISPER_TOKENS_FILE else TOKENS_FILE
+
+    private fun requiredModelFiles(): List<String> = when {
+        spec.isWhisper -> listOf(WHISPER_ENCODER_FILE, WHISPER_DECODER_FILE, WHISPER_TOKENS_FILE)
+        spec.isCanary -> listOf(ENCODER_FILE, DECODER_FILE, TOKENS_FILE)
+        else -> listOf(MODEL_FILE, TOKENS_FILE)
+    }
 
     private fun isModelComplete(dir: File): Boolean =
         requiredModelFiles().all { name ->
@@ -511,6 +529,9 @@ class GigaAmModelManager(
         private const val ENCODER_FILE = "encoder.int8.onnx"
         private const val DECODER_FILE = "decoder.int8.onnx"
         private const val TOKENS_FILE = "tokens.txt"
+        private const val WHISPER_ENCODER_FILE = "tiny-encoder.int8.onnx"
+        private const val WHISPER_DECODER_FILE = "tiny-decoder.int8.onnx"
+        private const val WHISPER_TOKENS_FILE = "tiny-tokens.txt"
         private const val VAD_KEY = "silero_vad.onnx"
         private const val MODEL_MANIFEST = "sha256.txt"
         private const val LOADED_OK_MARKER = ".loaded_ok"

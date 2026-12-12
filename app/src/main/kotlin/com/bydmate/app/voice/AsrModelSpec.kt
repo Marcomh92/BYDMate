@@ -1,10 +1,10 @@
 package com.bydmate.app.voice
 
 /**
- * On-device speech-recognition model descriptor (sherpa-onnx nemo-ctc or Canary archive).
- * Each spec unpacks into `filesDir/asr/<dirName>` and shares `filesDir/asr/silero_vad.onnx`.
+ * On-device speech-recognition model descriptor (sherpa-onnx nemo-ctc, Canary, or Whisper
+ * archive). Each spec unpacks into `filesDir/asr/<dirName>` and shares `filesDir/asr/silero_vad.onnx`.
  */
-@Suppress("LongParameterList")
+@Suppress("LongParameterList") // one descriptor per downloadable archive, mirrors its manifest
 data class AsrModelSpec(
     val id: String,
     val dirName: String,
@@ -14,6 +14,10 @@ data class AsrModelSpec(
     val sizeMb: Int,
     val requiredFreeBytes: Long,
     val isCanary: Boolean = false,
+    /** Whisper pair the engine loads: `<prefix>-encoder.int8.onnx` + `<prefix>-decoder.int8.onnx`. */
+    val isWhisper: Boolean = false,
+    /** ISO 639-1 language a Whisper archive decodes into; unused by the other engines. */
+    val whisperLang: String? = null,
 ) {
     companion object {
         val GIGAAM_V3_RU = AsrModelSpec(
@@ -49,7 +53,22 @@ data class AsrModelSpec(
             isCanary = true,
         )
 
-        val ALL: List<AsrModelSpec> = listOf(GIGAAM_V3_RU, GIGAAM_V4_RU_EN, CANARY_ES)
+        // Multilingual Whisper tiny: the only sherpa archive that transcribes Dutch on device.
+        // The release ships fp32 and int8 pairs; the engine loads the int8 pair.
+        val WHISPER_TINY = AsrModelSpec(
+            id = "whisper-tiny",
+            dirName = "whisper-tiny",
+            url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/" +
+                "sherpa-onnx-whisper-tiny.tar.bz2",
+            archiveBytes = 116_204_861L,
+            archiveSha256 = "c46116994e539aa165266d96b325252728429c12535eb9d8b6a2b10f129e66b1",
+            sizeMb = 111,
+            requiredFreeBytes = 400L * 1024 * 1024,
+            isWhisper = true,
+            whisperLang = "nl",
+        )
+
+        val ALL: List<AsrModelSpec> = listOf(GIGAAM_V3_RU, GIGAAM_V4_RU_EN, CANARY_ES, WHISPER_TINY)
 
         fun byId(id: String?): AsrModelSpec? = ALL.firstOrNull { it.id == id }
 
@@ -57,13 +76,17 @@ data class AsrModelSpec(
         fun forLanguage(language: VoiceLanguage): AsrModelSpec? = when (language) {
             VoiceLanguage.RU, VoiceLanguage.EN -> GIGAAM_V4_RU_EN
             VoiceLanguage.ES -> CANARY_ES
+            // No Dutch-only sherpa archive exists; multilingual Whisper tiny covers Dutch on device.
+            VoiceLanguage.NL -> WHISPER_TINY
             else -> null
         }
 
         /**
          * Recognition model to run for [language] given what is ready on disk:
          * Russian runs v4 once ready, keeps running an existing v3 install until v4 arrives,
-         * and otherwise targets v4. Every other language runs [forLanguage].
+         * and otherwise targets v4. Dutch keeps cloud transcription until its Whisper archive is
+         * downloaded, so a fresh install talks instead of finding no recognizer at all.
+         * Every other language runs [forLanguage].
          */
         fun runnableForLanguage(
             language: VoiceLanguage,
@@ -73,6 +96,7 @@ data class AsrModelSpec(
             if (language == VoiceLanguage.RU && !isReady(target) && isReady(GIGAAM_V3_RU)) {
                 return GIGAAM_V3_RU
             }
+            if (language == VoiceLanguage.NL && !isReady(target)) return null
             return target
         }
     }

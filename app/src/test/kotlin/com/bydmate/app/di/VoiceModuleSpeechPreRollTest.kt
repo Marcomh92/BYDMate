@@ -7,6 +7,7 @@ import com.bydmate.app.voice.AsrModels
 import com.bydmate.app.voice.GigaAmAsrEngine
 import com.bydmate.app.voice.GigaAmModelManager
 import com.bydmate.app.voice.VoiceLanguage
+import com.bydmate.app.voice.online.GoogleAiStudioSttClient
 import com.bydmate.app.voice.online.OpenRouterSttClient
 import io.mockk.every
 import io.mockk.mockk
@@ -46,6 +47,7 @@ class VoiceModuleSpeechPreRollTest {
             models,
             mockk<AsrLoadGuard>(),
             mockk<OpenRouterSttClient>(relaxed = true),
+            mockk<GoogleAiStudioSttClient>(relaxed = true),
         )
         // Trigger LanguageRoutedAsr engine resolution for the null-spec cloud branch.
         routed.requiresWarmBeforeListening()

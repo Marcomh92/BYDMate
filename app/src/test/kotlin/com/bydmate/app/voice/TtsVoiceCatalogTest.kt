@@ -2,6 +2,8 @@ package com.bydmate.app.voice
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -79,41 +81,91 @@ class TtsVoiceCatalogTest {
         }
     }
 
-    @Test fun `every non-Russian voice language belongs to SUPERTONIC with matching supertonicLang`() {
+    @Test fun `every non-Russian voice language belongs to SUPERTONIC except Dutch PIPER voices`() {
         for (voice in TtsVoiceCatalog.ALL) {
             for (code in voice.languages) {
                 if (code == "ru") continue
-                assertEquals(voice.id, TtsVoiceEngine.SUPERTONIC, voice.engine)
-                assertEquals("${voice.id}/$code", code, VoiceLanguage.fromCode(code).supertonicLang)
+                if (code == "nl") {
+                    assertEquals(voice.id, TtsVoiceEngine.PIPER, voice.engine)
+                    assertNull(voice.id, VoiceLanguage.fromCode(code).supertonicLang)
+                } else {
+                    assertEquals(voice.id, TtsVoiceEngine.SUPERTONIC, voice.engine)
+                    assertEquals("${voice.id}/$code", code, VoiceLanguage.fromCode(code).supertonicLang)
+                }
             }
         }
+    }
+
+    @Test fun `dutch piper voices speak only NL`() {
+        val pim = TtsVoiceCatalog.byId("pim")
+        val nathalie = TtsVoiceCatalog.byId("nathalie")
+        assertEquals(TtsVoiceEngine.PIPER, pim.engine)
+        assertEquals(TtsVoiceEngine.PIPER, nathalie.engine)
+        assertEquals(TtsGender.MALE, pim.gender)
+        assertEquals(TtsGender.FEMALE, nathalie.gender)
+        assertEquals(setOf("nl"), pim.languages)
+        assertEquals(setOf("nl"), nathalie.languages)
+        assertTrue(pim.speaks(VoiceLanguage.NL))
+        assertTrue(nathalie.speaks(VoiceLanguage.NL))
+        assertFalse(pim.speaks(VoiceLanguage.RU))
+        assertFalse(nathalie.speaks(VoiceLanguage.EN))
+        assertEquals(21, pim.sizeMb)
+        assertEquals(21, nathalie.sizeMb)
+        assertEquals(
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-nl_NL-pim-medium-int8.tar.bz2",
+            pim.url,
+        )
+        assertEquals(
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-nl_BE-nathalie-medium-int8.tar.bz2",
+            nathalie.url,
+        )
+        assertEquals("nl-pim", pim.modelDirId)
+        assertEquals("nl-nathalie", nathalie.modelDirId)
+        assertNotEquals(pim.modelDirId, nathalie.modelDirId)
+    }
+
+    // Two voices sharing a download dir would unpack one over the other, so every modelDirId
+    // is unique — except mark/sofia, which are speakers of a single shared archive.
+    @Test fun `modelDirIds are unique except the shared supertonic archive`() {
+        val shared = TtsVoiceCatalog.ALL.groupBy { it.modelDirId }.filterValues { it.size > 1 }
+        assertEquals(setOf("supertonic-ru"), shared.keys)
+        assertEquals(setOf("mark", "sofia"), shared.getValue("supertonic-ru").map { it.id }.toSet())
     }
 
     @Test fun `byGender filters by language while preserving Russian catalog order`() {
         assertEquals(listOf("mark"), TtsVoiceCatalog.byGender(TtsGender.MALE, VoiceLanguage.EN).map { it.id })
         assertEquals(listOf("sofia"), TtsVoiceCatalog.byGender(TtsGender.FEMALE, VoiceLanguage.EN).map { it.id })
+        assertEquals(listOf("pim"), TtsVoiceCatalog.byGender(TtsGender.MALE, VoiceLanguage.NL).map { it.id })
+        assertEquals(listOf("nathalie"), TtsVoiceCatalog.byGender(TtsGender.FEMALE, VoiceLanguage.NL).map { it.id })
         assertTrue(TtsVoiceCatalog.byGender(TtsGender.MALE, VoiceLanguage.KK).isEmpty())
         assertTrue(TtsVoiceCatalog.byGender(TtsGender.FEMALE, VoiceLanguage.UZ).isEmpty())
+        // Russian filtering preserves catalog order; the Dutch-only voices sit at the end.
         assertEquals(
-            TtsVoiceCatalog.byGender(TtsGender.MALE),
-            TtsVoiceCatalog.byGender(TtsGender.MALE, VoiceLanguage.RU),
+            listOf("dmitri", "ruslan", "mark"),
+            TtsVoiceCatalog.byGender(TtsGender.MALE, VoiceLanguage.RU).map { it.id },
         )
         assertEquals(
-            TtsVoiceCatalog.byGender(TtsGender.FEMALE),
-            TtsVoiceCatalog.byGender(TtsGender.FEMALE, VoiceLanguage.RU),
+            listOf("alena", "irina", "sofia"),
+            TtsVoiceCatalog.byGender(TtsGender.FEMALE, VoiceLanguage.RU).map { it.id },
         )
     }
 
-    @Test fun `counterpart picks opposite-gender voice speaking the language or falls back when none speaks it`() {
+    @Test fun `counterpart picks opposite-gender voice speaking the language or keeps the voice when none speaks it`() {
         assertEquals("sofia", TtsVoiceCatalog.counterpart(TtsVoiceCatalog.byId("mark"), VoiceLanguage.EN).id)
         assertEquals("sofia", TtsVoiceCatalog.counterpart(TtsVoiceCatalog.byId("dmitri"), VoiceLanguage.EN).id)
         assertEquals(
             TtsVoiceCatalog.counterpart(TtsVoiceCatalog.byId("dmitri")),
             TtsVoiceCatalog.counterpart(TtsVoiceCatalog.byId("dmitri"), VoiceLanguage.RU),
         )
+        // No other-gender voice speaks Kazakh: swapping would silence the reply, so dmitri is kept.
         assertEquals(
-            TtsVoiceCatalog.counterpart(TtsVoiceCatalog.byId("dmitri")),
+            TtsVoiceCatalog.byId("dmitri"),
             TtsVoiceCatalog.counterpart(TtsVoiceCatalog.byId("dmitri"), VoiceLanguage.KK),
         )
+        // Dutch pairs within the PIPER engine for Dutch; the bare counterpart stays engine-wide.
+        assertEquals("nathalie", TtsVoiceCatalog.counterpart(TtsVoiceCatalog.byId("pim"), VoiceLanguage.NL).id)
+        assertEquals("pim", TtsVoiceCatalog.counterpart(TtsVoiceCatalog.byId("nathalie"), VoiceLanguage.NL).id)
+        assertEquals("irina", TtsVoiceCatalog.counterpart(TtsVoiceCatalog.byId("pim")).id)
+        assertEquals("irina", TtsVoiceCatalog.counterpart(TtsVoiceCatalog.byId("pim"), VoiceLanguage.RU).id)
     }
 }

@@ -64,16 +64,20 @@ fun ttsSourcesFor(language: VoiceLanguage, gender: TtsGender): List<String> = bu
 /**
  * Whether the preview listen button for an online TTS [source] can play audio right now:
  * Gemini and Seed have packaged Russian samples (no key needed); other languages synthesize live
- * through OpenRouter. MiniMax always synthesizes live and requires the MiniMax key.
+ * through OpenRouter. Gemini also synthesizes live through the Google AI Studio key, so either
+ * cloud key unlocks a Gemini preview; Seed stays OpenRouter-only. MiniMax always synthesizes live
+ * and requires the MiniMax key.
  */
 fun onlinePreviewAvailable(
     source: String,
     language: VoiceLanguage,
     openRouterKeySet: Boolean,
     minimaxKeySet: Boolean,
+    googleKeySet: Boolean = false,
 ): Boolean = when (source) {
-    OnlineVoiceCatalog.GEMINI, OnlineVoiceCatalog.SEED ->
-        language == VoiceLanguage.RU || openRouterKeySet
+    OnlineVoiceCatalog.GEMINI ->
+        language == VoiceLanguage.RU || openRouterKeySet || googleKeySet
+    OnlineVoiceCatalog.SEED -> language == VoiceLanguage.RU || openRouterKeySet
     MINIMAX_SOURCE -> minimaxKeySet
     else -> false
 }
@@ -92,6 +96,8 @@ fun VoiceChooser(
     downloadFailed: Set<String>,
     openRouterKeySet: Boolean,
     minimaxKeySet: Boolean,
+    // Gemini synthesizes live through the Google AI Studio key as well as OpenRouter.
+    googleKeySet: Boolean = false,
     onSelectGender: (String) -> Unit,
     onSelectOffline: (String) -> Unit,
     onSelectOnline: (String) -> Unit,
@@ -227,6 +233,7 @@ fun VoiceChooser(
                             voiceLanguage,
                             openRouterKeySet = openRouterKeySet,
                             minimaxKeySet = minimaxKeySet,
+                            googleKeySet = googleKeySet,
                         )
                         SetupOptionCard(
                             title = "Gemini",

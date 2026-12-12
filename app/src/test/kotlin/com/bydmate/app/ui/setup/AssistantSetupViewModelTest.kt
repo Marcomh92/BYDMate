@@ -870,7 +870,7 @@ class AssistantSetupViewModelTest {
         }
 
     @Test
-    fun `chooseLanguage to online-only language resets OFFLINE and GOOGLE to SMART and OPENROUTER`() =
+    fun `chooseLanguage to online-only language forces SMART mode but keeps the chosen connection`() =
         runTest(testDispatcher) {
             val port = FakeSettingsPort(SettingsUiState(loaded = true))
             val vm = buildViewModel()
@@ -892,7 +892,7 @@ class AssistantSetupViewModelTest {
             val s = vm.state.value
             assertEquals("de", s.language)
             assertEquals(SetupMode.SMART, s.mode)
-            assertEquals(LlmConnectionResolver.ID_OPENROUTER, s.connection)
+            assertEquals(LlmConnectionResolver.ID_GOOGLE, s.connection)
             assertEquals(
                 listOf(
                     SetupStep.LANGUAGE,
@@ -910,7 +910,7 @@ class AssistantSetupViewModelTest {
         }
 
     @Test
-    fun `online-only language locks mode to SMART connection to OPENROUTER and forbids skipKey`() =
+    fun `online-only language locks mode to SMART but accepts any cloud connection and forbids skipKey`() =
         runTest(testDispatcher) {
             val port = FakeSettingsPort(SettingsUiState(loaded = true))
             val vm = buildViewModel()
@@ -930,10 +930,10 @@ class AssistantSetupViewModelTest {
             assertEquals(SetupStep.CONNECTION, vm.state.value.step)
 
             vm.chooseConnection(LlmConnectionResolver.ID_GOOGLE)
-            assertEquals(LlmConnectionResolver.ID_OPENROUTER, vm.state.value.connection)
+            assertEquals(LlmConnectionResolver.ID_GOOGLE, vm.state.value.connection)
 
             vm.chooseConnection(LlmConnectionResolver.ID_CUSTOM)
-            assertEquals(LlmConnectionResolver.ID_OPENROUTER, vm.state.value.connection)
+            assertEquals(LlmConnectionResolver.ID_CUSTOM, vm.state.value.connection)
 
             vm.chooseConnection(LlmConnectionResolver.ID_OPENROUTER)
             assertEquals(LlmConnectionResolver.ID_OPENROUTER, vm.state.value.connection)
@@ -976,8 +976,9 @@ class AssistantSetupViewModelTest {
     }
 
     @Test
-    fun `attach with online-only voiceLanguage overrides OFFLINE settings to SMART openrouter`() =
+    fun `attach with online-only voiceLanguage picks the filled cloud connection, OpenRouter first`() =
         runTest(testDispatcher) {
+            // No cloud key filled: default to OpenRouter.
             val port = FakeSettingsPort(
                 SettingsUiState(
                     loaded = true,
@@ -997,6 +998,44 @@ class AssistantSetupViewModelTest {
             assertEquals(LlmConnectionResolver.ID_OPENROUTER, s.connection)
             assertEquals(SetupStep.LANGUAGE, s.step)
             assertEquals(8, s.steps.size)
+
+            // Only the Google key filled: keep the Google connection instead of forcing OpenRouter.
+            val googlePort = FakeSettingsPort(
+                SettingsUiState(
+                    loaded = true,
+                    voiceLanguage = "de",
+                    agentEnabled = false,
+                    voiceEnabled = true,
+                    primaryConn = LlmConnectionResolver.ID_OPENROUTER,
+                    googleApiKey = "g",
+                ),
+            )
+            val vmGoogle = buildViewModel()
+            vmGoogle.attach(googlePort)
+            advanceUntilIdle()
+
+            assertEquals("de", vmGoogle.state.value.language)
+            assertEquals(SetupMode.SMART, vmGoogle.state.value.mode)
+            assertEquals(LlmConnectionResolver.ID_GOOGLE, vmGoogle.state.value.connection)
+
+            // Both keys filled: OpenRouter first, matching the voice transport.
+            val bothPort = FakeSettingsPort(
+                SettingsUiState(
+                    loaded = true,
+                    voiceLanguage = "de",
+                    agentEnabled = false,
+                    voiceEnabled = true,
+                    primaryConn = LlmConnectionResolver.ID_CUSTOM,
+                    openRouterApiKey = "sk-or",
+                    openRouterModel = "m",
+                    googleApiKey = "g",
+                ),
+            )
+            val vmBoth = buildViewModel()
+            vmBoth.attach(bothPort)
+            advanceUntilIdle()
+
+            assertEquals(LlmConnectionResolver.ID_OPENROUTER, vmBoth.state.value.connection)
         }
 
     @Test

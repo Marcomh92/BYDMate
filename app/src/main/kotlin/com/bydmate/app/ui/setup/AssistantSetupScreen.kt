@@ -210,6 +210,7 @@ fun AssistantSetupScreen(
                                 downloadFailed = settings.ttsDownloadFailed,
                                 openRouterKeySet = settings.openRouterApiKey.isNotBlank(),
                                 minimaxKeySet = settings.minimaxKeySet,
+                                googleKeySet = settings.googleApiKey.isNotBlank(),
                                 onSelectGender = settingsVm::setAgentGender,
                                 onSelectOffline = { voiceId ->
                                     settingsVm.setTtsVoice(voiceId)
@@ -493,8 +494,6 @@ private fun ConnectionStepContent(
             description = stringResource(R.string.setup_conn_google_desc),
             warning = stringResource(R.string.setup_conn_google_warn),
             selected = selected == LlmConnectionResolver.ID_GOOGLE,
-            enabled = !onlineOnly,
-            disabledReason = onlineDisabledReason,
             onClick = { onChoose(LlmConnectionResolver.ID_GOOGLE) },
         )
         SetupOptionCard(

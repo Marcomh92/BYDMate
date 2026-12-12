@@ -65,9 +65,29 @@ class AsrModelsTest {
     }
 
     @Test
-    fun `runnableSpec returns null for online-only languages`() {
+    fun `runnableSpec returns null for online-only languages without an on-device spec`() {
         val models = modelsWith(v3Ready = true, v4Ready = true)
         assertNull(models.runnableSpec(VoiceLanguage.PL))
         assertNull(models.runnableSpec(VoiceLanguage.DE))
+    }
+
+    @Test
+    fun `runnableSpec for NL returns Whisper only once installed, else null for cloud transcription`() {
+        val whisper = mockk<GigaAmModelManager>(relaxed = true)
+        val v3 = mockk<GigaAmModelManager>(relaxed = true)
+        val v4 = mockk<GigaAmModelManager>(relaxed = true)
+        val models = AsrModels { spec ->
+            when (spec) {
+                AsrModelSpec.WHISPER_TINY -> whisper
+                AsrModelSpec.GIGAAM_V4_RU_EN -> v4
+                else -> v3
+            }
+        }
+
+        every { whisper.isReady() } returns false
+        assertNull(models.runnableSpec(VoiceLanguage.NL))
+
+        every { whisper.isReady() } returns true
+        assertEquals(AsrModelSpec.WHISPER_TINY, models.runnableSpec(VoiceLanguage.NL))
     }
 }

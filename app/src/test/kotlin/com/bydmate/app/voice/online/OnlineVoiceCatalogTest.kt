@@ -105,7 +105,7 @@ class OnlineVoiceCatalogTest {
     }
 
     @Test
-    fun `every Gemini voice speaks all 10 supported language codes`() {
+    fun `every Gemini voice speaks all 12 supported language codes`() {
         val allCodes = VoiceLanguage.entries.map { it.code }.toSet()
         for (voice in OnlineVoiceCatalog.voices(OnlineVoiceCatalog.GEMINI)) {
             assertEquals(voice.id, allCodes, voice.languages)
@@ -151,7 +151,8 @@ class OnlineVoiceCatalogTest {
         }
         assertFalse(OnlineVoiceCatalog.supports(OnlineVoiceCatalog.SEED, VoiceLanguage.KK))
         assertFalse(OnlineVoiceCatalog.supports(OnlineVoiceCatalog.SEED, VoiceLanguage.UZ))
-        (VoiceLanguage.entries - setOf(VoiceLanguage.KK, VoiceLanguage.UZ)).forEach { lang ->
+        assertFalse(OnlineVoiceCatalog.supports(OnlineVoiceCatalog.SEED, VoiceLanguage.NL))
+        (VoiceLanguage.entries - setOf(VoiceLanguage.KK, VoiceLanguage.UZ, VoiceLanguage.NL)).forEach { lang ->
             assertTrue(lang.name, OnlineVoiceCatalog.supports(OnlineVoiceCatalog.SEED, lang))
         }
         assertTrue(OnlineVoiceCatalog.supports("minimax", VoiceLanguage.RU))

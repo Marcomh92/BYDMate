@@ -1293,6 +1293,8 @@
     <string name="settings_tts_voice_dmitri">Dmitri</string>
     <string name="settings_tts_voice_mark">Mark</string>
     <string name="settings_tts_voice_sofia">Sofia</string>
+    <string name="settings_tts_voice_pim">Pim</string>
+    <string name="settings_tts_voice_nathalie">Nathalie</string>
 
     <!-- TTS: online voices (Wave N) -->
     <string name="tts_online_failed_policy">The online voice is unavailable: the request was refused by the privacy settings of your OpenRouter account (openrouter.ai/settings/privacy).</string>
@@ -2532,8 +2534,8 @@
     <string name="setup_lang_hint">You can change it later in settings.</string>
     <string name="setup_lang_online_badge">online</string>
     <string name="setup_mode_offline_disabled_lang">This language works online only</string>
-    <string name="setup_conn_disabled_online_lang">Speech recognition for this language uses an OpenRouter key</string>
-    <string name="setup_asr_desc_online">Speech in this language is recognized in the cloud with your OpenRouter key. We will only download the speech detector, 2 MB.</string>
+    <string name="setup_conn_disabled_online_lang">Cloud recognition for this language runs through OpenRouter or Google AI Studio</string>
+    <string name="setup_asr_desc_online">Speech in this language is recognized in the cloud with your OpenRouter or Google AI Studio key. We will only download the speech detector, 2 MB.</string>
     <string name="setup_asr_hint_online">So the assistant hears when you start and finish speaking.</string>
     <string name="setup_asr_vad_ready">Speech detector is ready</string>
     <string name="setup_asr_vad_failed">Failed to download speech detector</string>
@@ -2542,7 +2544,7 @@
     <string name="settings_assistant_lang_page_title">Assistant language</string>
     <string name="settings_lang_need_recognition">Speech recognition is needed for this language, %1$d MB</string>
     <string name="settings_lang_need_vad">Speech detector is needed, 2 MB</string>
-    <string name="settings_lang_need_openrouter">OpenRouter key is needed: speech in this language is recognized in the cloud</string>
+    <string name="settings_lang_need_openrouter">An OpenRouter key (all online voices) or a Google AI Studio key (Gemini) is needed: speech in this language is recognized in the cloud</string>
     <string name="settings_lang_need_voice">Voice download is needed</string>
     <string name="settings_lang_action_download">Download</string>
     <string name="settings_lang_ready">Everything is ready for this language</string>

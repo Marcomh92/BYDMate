@@ -50,6 +50,14 @@ object TtsVoiceCatalog {
     private const val SUPERTONIC_URL =
         "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/sherpa-onnx-supertonic-3-tts-int8-2026-05-11.tar.bz2"
 
+    // Dutch Piper voices: single-speaker nl archives that ship their own espeak-ng-data/.
+    // Pim is upstream CC0 (Phoonnx voice card); Nathalie is the only female Dutch/Flemish
+    // Piper voice and keeps the male/female pairing working for the NL language.
+    private const val NL_PIM_URL =
+        "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-nl_NL-pim-medium-int8.tar.bz2"
+    private const val NL_NATHALIE_URL =
+        "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-nl_BE-nathalie-medium-int8.tar.bz2"
+
     val ALL: List<TtsVoice> = listOf(
         TtsVoice(
             id = "dmitri", labelRes = R.string.settings_tts_voice_dmitri, url = DMITRI_URL,
@@ -83,6 +91,18 @@ object TtsVoiceCatalog {
             modelDirId = "supertonic-ru", speakerId = 3, sizeMb = 145,
             languages = SUPERTONIC_LANGUAGES,
         ),
+        TtsVoice(
+            id = "pim", labelRes = R.string.settings_tts_voice_pim, url = NL_PIM_URL,
+            gender = TtsGender.MALE, engine = TtsVoiceEngine.PIPER,
+            modelDirId = "nl-pim", speakerId = 0, sizeMb = 21,
+            languages = setOf("nl"),
+        ),
+        TtsVoice(
+            id = "nathalie", labelRes = R.string.settings_tts_voice_nathalie, url = NL_NATHALIE_URL,
+            gender = TtsGender.FEMALE, engine = TtsVoiceEngine.PIPER,
+            modelDirId = "nl-nathalie", speakerId = 0, sizeMb = 21,
+            languages = setOf("nl"),
+        ),
     )
 
     /** Unknown/corrupted pref value -- including the retired "artem"/"denis" ids --
@@ -102,11 +122,13 @@ object TtsVoiceCatalog {
             ?: ALL.first { it.gender != voice.gender }
 
     /** Other-gender speaker of the same engine that speaks [language], else the first
-     *  other-gender speaker that speaks [language], else the language-agnostic counterpart. */
+     *  other-gender speaker that speaks [language]. When no other-gender voice speaks the
+     *  language at all (a single-gender language), [voice] itself is kept: swapping to an
+     *  other-gender voice that cannot speak the language would silence the reply. */
     fun counterpart(voice: TtsVoice, language: VoiceLanguage): TtsVoice =
         ALL.firstOrNull { it.engine == voice.engine && it.gender != voice.gender && it.speaks(language) }
             ?: ALL.firstOrNull { it.gender != voice.gender && it.speaks(language) }
-            ?: counterpart(voice)
+            ?: voice
 
     private fun urlFor(id: String) =
         "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-ru_RU-$id-medium-int8.tar.bz2"

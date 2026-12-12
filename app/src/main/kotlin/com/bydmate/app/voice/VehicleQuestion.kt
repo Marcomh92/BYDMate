@@ -22,6 +22,7 @@ enum class VehicleQuestion(val id: String) {
         when (language) {
             VoiceLanguage.EN -> answerEn(d, rangeKm)
             VoiceLanguage.ES -> answerEs(d, rangeKm)
+            VoiceLanguage.NL -> answerNl(d, rangeKm)
             else -> answerRu(d, rangeKm)
         }
 
@@ -49,6 +50,14 @@ enum class VehicleQuestion(val id: String) {
         AC_TEMP -> d?.acTemp?.takeIf { it > 0 }?.let { "El clima está en ${esDegrees(it)}." }
     }
 
+    private fun answerNl(d: DiParsData?, rangeKm: Double?): String? = when (this) {
+        OUTSIDE_TEMP -> d?.exteriorTemp?.let { "Buiten is het ${nlDegrees(it)}." }
+        CABIN_TEMP -> d?.insideTemp?.let { "Binnen is het ${nlDegrees(it)}." }
+        SOC -> d?.soc?.takeIf { it in 1..100 }?.let { "De accu is op $it procent." }
+        RANGE -> rangeKm?.roundToInt()?.let { "De actieradius is $it kilometer." }
+        AC_TEMP -> d?.acTemp?.takeIf { it > 0 }?.let { "De klimaatregeling staat op ${nlDegrees(it)}." }
+    }
+
     companion object {
         fun of(id: String): VehicleQuestion? = entries.firstOrNull { it.id == id }
 
@@ -68,6 +77,12 @@ enum class VehicleQuestion(val id: String) {
             val n = abs(t)
             val said = "$n ${if (n == 1) "grado" else "grados"}"
             return if (t < 0) "menos $said" else said
+        }
+
+        internal fun nlDegrees(t: Int): String {
+            val n = abs(t)
+            val said = "$n ${if (n == 1) "graad" else "graden"}"
+            return if (t < 0) "min $said" else said
         }
 
         /** The Russian form of a noun after [n] >= 0: 1 градус, 2 градуса, 5 градусов, 11 градусов. */

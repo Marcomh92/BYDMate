@@ -148,6 +148,20 @@ enum class VoiceLanguage(
         notUnderstood = "Anlamadım",
         testPhrase = "Batarya şarjı yüzde kaç?",
         previewPhrase = "Batarya yüzde yetmiş iki, menzil yaklaşık üç yüz on kilometre. Direksiyon ısıtmasını açıyorum.",
+    ),
+    // Dutch has no offline command pack and no Supertonic speaker, so it is an online
+    // (agent) language like DE/TR; its offline VOICE is a Piper archive (TtsVoiceCatalog).
+    NL(
+        code = "nl",
+        nativeName = "Nederlands",
+        promptName = "Dutch",
+        offline = false,
+        supertonicLang = null,
+        done = "Klaar",
+        failed = "Dat lukte niet",
+        notUnderstood = "Dat begreep ik niet",
+        testPhrase = "Hoe vol is de batterij?",
+        previewPhrase = "De accu is tweeënzeventig procent, bereik ongeveer driehonderdenvijftig kilometer. Ik zet de stuurwielverwarming aan.",
     );
 
     /** Maps a canonical Russian outcome key to this language's spoken phrase, or null for free text. */

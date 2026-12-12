@@ -82,11 +82,15 @@ class AndroidSetupPresetRuntime(
 
     // Populated during readSnapshot() so non-suspend readEnvironment() reflects Room accurately.
     @Volatile private var cachedAgentEnabled: Boolean = false
-    @Volatile private var cachedHasOpenRouterKey: Boolean = false
+
+    /** Either cloud key can carry the online voice and the cloud agent (Gemini via Google AI
+     *  Studio, or the OpenRouter route), so both count when deciding offline→online fallback. */
+    @Volatile private var cachedHasCloudKey: Boolean = false
 
     override suspend fun readSnapshot(): Map<SetupField, SetupValue> {
         cachedAgentEnabled = settingsRepository.isAgentEnabled()
-        cachedHasOpenRouterKey = settingsRepository.getString(SettingsRepository.KEY_OPENROUTER_API_KEY, "").isNotBlank()
+        cachedHasCloudKey = settingsRepository.getString(SettingsRepository.KEY_OPENROUTER_API_KEY, "").isNotBlank() ||
+            settingsRepository.getString(SettingsRepository.KEY_GOOGLE_API_KEY, "").isNotBlank()
         return buildMap {
             readAppAndBatterySnapshot(this)
             readWidgetSnapshot(this)
@@ -99,7 +103,7 @@ class AndroidSetupPresetRuntime(
     override fun readEnvironment(): SetupEnvironment {
         val voice = voicePrefs
         val agentEnabled = cachedAgentEnabled
-        val hasOpenRouterKey = cachedHasOpenRouterKey
+        val hasCloudKey = cachedHasCloudKey
         val agentOnForLanguage = voice.getBoolean(PREF_AGENT_ON_FOR_LANGUAGE, false)
         val currentLang = VoiceLanguage.fromCode(voice.getString(VoiceLanguage.PREF_KEY, null))
         val gender = if (voice.getString(SetupPresetApplier.KEY_AGENT_GENDER, DEFAULT_GENDER) == "f") {
@@ -138,7 +142,7 @@ class AndroidSetupPresetRuntime(
                     currentVoiceId = currentVoiceId,
                     currentSource = currentSource,
                     readyVoices = readyVoices,
-                    hasOpenRouterKey = hasOpenRouterKey,
+                    hasCloudKey = hasCloudKey,
                 )
             },
         )
@@ -490,7 +494,7 @@ class AndroidSetupPresetRuntime(
         currentVoiceId: String,
         currentSource: String,
         readyVoices: Set<String>,
-        hasOpenRouterKey: Boolean,
+        hasCloudKey: Boolean,
     ): Boolean {
         val currentVoice = TtsVoiceCatalog.byId(currentVoiceId)
         val (nextVoice, nextSource) = resolveVoiceForLanguage(
@@ -499,7 +503,7 @@ class AndroidSetupPresetRuntime(
             currentVoice = currentVoice,
             currentSource = currentSource,
             readyVoices = readyVoices,
-            hasOpenRouterKey = hasOpenRouterKey,
+            hasCloudKey = hasCloudKey,
         )
         return nextVoice.id != currentVoice.id || nextSource != currentSource
     }
@@ -551,7 +555,7 @@ class AndroidSetupPresetRuntime(
             currentVoice: TtsVoice,
             currentSource: String,
             readyVoices: Set<String>,
-            hasOpenRouterKey: Boolean,
+            hasCloudKey: Boolean,
         ): Pair<TtsVoice, String> {
             val nextVoice = if (currentVoice.speaks(target)) {
                 currentVoice
@@ -564,7 +568,7 @@ class AndroidSetupPresetRuntime(
                 effectiveSource
             } else {
                 val offlineUsable = nextVoice.speaks(target) && nextVoice.id in readyVoices
-                if (!offlineUsable && hasOpenRouterKey) OnlineVoiceCatalog.GEMINI else effectiveSource
+                if (!offlineUsable && hasCloudKey) OnlineVoiceCatalog.GEMINI else effectiveSource
             }
             return nextVoice to nextSource
         }

@@ -1565,15 +1565,22 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
     /**
      * Plays the recorded sample for the offline voice [voiceId]. When the voice is already
      * downloaded, selects it and switches TTS to offline; otherwise plays the sample only without
-     * changing preferences or starting a download.
+     * changing preferences or starting a download. A downloaded voice with no packaged sample
+     * (the Dutch voices) still previews through the engine, so the listen button is not silent
+     * once that voice is installed.
      */
     fun listenOfflineVoice(voiceId: String) {
-        if (voiceId in _uiState.value.ttsReadyVoices) {
+        val downloaded = voiceId in _uiState.value.ttsReadyVoices
+        if (downloaded) {
             setTtsVoice(voiceId)
             setTtsSource(TtsRouter.OFFLINE)
         }
         val language = VoiceLanguage.fromCode(_uiState.value.voiceLanguage)
-        voiceSamples.play(TtsRouter.OFFLINE, voiceId, language)
+        val played = voiceSamples.play(TtsRouter.OFFLINE, voiceId, language)
+        if (!played && downloaded && _uiState.value.ttsVoice == voiceId) {
+            ttsEngine.reload()
+            ttsEngine.speakOffline(language.previewPhrase)
+        }
     }
 
     /**
@@ -1608,7 +1615,11 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
             return
         }
         if (!OnlineVoiceCatalog.supports(source, language)) return
-        if (source in OnlineVoiceCatalog.SELECTABLE_SOURCES && state.openRouterApiKey.isBlank()) return
+        // Gemini speaks through either cloud key (OpenRouter, or Google AI Studio direct);
+        // Seed rides OpenRouter only.
+        val cloudKeySet = state.openRouterApiKey.isNotBlank() ||
+            (source == OnlineVoiceCatalog.GEMINI && state.googleApiKey.isNotBlank())
+        if (source in OnlineVoiceCatalog.SELECTABLE_SOURCES && !cloudKeySet) return
         if (voiceId != null) {
             val voice = OnlineVoiceCatalog.findById(source, voiceId)
             if (voice == null || !voice.speaks(language)) {
@@ -1824,7 +1835,7 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
             currentVoice = currentVoice,
             currentSource = state.ttsSource,
             readyVoices = state.ttsReadyVoices,
-            hasOpenRouterKey = state.openRouterApiKey.isNotBlank(),
+            hasCloudKey = state.openRouterApiKey.isNotBlank() || state.googleApiKey.isNotBlank(),
         )
         if (nextVoice.id != currentVoice.id) {
             setTtsVoice(nextVoice.id)

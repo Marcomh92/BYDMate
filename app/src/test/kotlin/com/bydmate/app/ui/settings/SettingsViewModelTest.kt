@@ -2513,6 +2513,7 @@ class SettingsViewModelTest {
         every { ttsModelManager.isReady(com.bydmate.app.voice.TtsVoiceCatalog.byId("ruslan")) } returns true
         val ttsEngine = mockk<com.bydmate.app.voice.TtsEngine>(relaxed = true)
         val voiceSamples = mockk<com.bydmate.app.voice.VoiceSamples>(relaxed = true)
+        every { voiceSamples.play(TtsRouter.OFFLINE, "ruslan", any()) } returns true
 
         val vm = buildViewModel(
             ttsModelManager = ttsModelManager,

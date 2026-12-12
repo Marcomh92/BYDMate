@@ -53,7 +53,7 @@ class VoiceOverlayTextTest {
     @Test
     fun `every non-Russian language formats all six overlay banners without Russian boilerplate`() {
         val nonRussian = VoiceLanguage.entries.filter { it != VoiceLanguage.RU }
-        assertEquals(10, nonRussian.size)
+        assertEquals(11, nonRussian.size)
         for (lang in nonRussian) {
             val done = VoiceOverlayText.done(lang, "test")
             assertTrue("$lang done missing transcript: $done", "test" in done)
@@ -92,6 +92,7 @@ class VoiceOverlayTextTest {
         val latinAndArabic = setOf(
             VoiceLanguage.EN, VoiceLanguage.ES, VoiceLanguage.PL, VoiceLanguage.RO,
             VoiceLanguage.UZ, VoiceLanguage.AR, VoiceLanguage.DE, VoiceLanguage.TR,
+            VoiceLanguage.NL,
         )
 
         for (lang in VoiceLanguage.entries.filter { it != VoiceLanguage.RU }) {
@@ -135,6 +136,7 @@ class VoiceOverlayTextTest {
     private val latinAndArabicLanguages = setOf(
         VoiceLanguage.EN, VoiceLanguage.ES, VoiceLanguage.PL, VoiceLanguage.RO,
         VoiceLanguage.UZ, VoiceLanguage.AR, VoiceLanguage.DE, VoiceLanguage.TR,
+        VoiceLanguage.NL,
     )
     private val cyrillicPattern = Regex("[\\u0400-\\u04FF]")
 
@@ -160,6 +162,21 @@ class VoiceOverlayTextTest {
                 }
             }
         }
+    }
+
+    @Test
+    fun `dutch banners use the pinned Dutch copy without Russian boilerplate`() {
+        assertEquals("Gehoord: \"sluit het raam\". Klaar", VoiceOverlayText.done(VoiceLanguage.NL, "sluit het raam"))
+        assertEquals("Gehoord: \"thuis\". Bezig", VoiceOverlayText.running(VoiceLanguage.NL, "thuis"))
+        assertEquals(
+            "Gehoord: \"open het raam\". Dat lukte niet: snelheid",
+            VoiceOverlayText.refused(VoiceLanguage.NL, "open het raam", "snelheid"),
+        )
+        assertEquals("Dat lukte niet: storing", VoiceOverlayText.error(VoiceLanguage.NL, "storing"))
+        assertEquals("Dat begreep ik niet: \"bla\"", VoiceOverlayText.notUnderstood(VoiceLanguage.NL, "bla"))
+        assertEquals("Dat begreep ik niet", VoiceOverlayText.notUnderstoodBlank(VoiceLanguage.NL))
+        assertEquals("Thuis", VoiceOverlayText.homeWorkPlaceName(VoiceLanguage.NL, "home"))
+        assertEquals("Werk", VoiceOverlayText.homeWorkPlaceName(VoiceLanguage.NL, "work"))
     }
 
     @Test

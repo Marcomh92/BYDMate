@@ -40,7 +40,7 @@ class AsrModelSpecTest {
     }
 
     @Test
-    fun `CANARY_ES matches expected metadata, pinned sha256, and ALL list`() {
+    fun `CANARY_ES matches expected metadata and pinned sha256`() {
         val canary = AsrModelSpec.CANARY_ES
         assertEquals("canary-es", canary.id)
         assertEquals("canary-es", canary.dirName)
@@ -54,17 +54,22 @@ class AsrModelSpecTest {
         assertEquals(147, canary.sizeMb)
         assertEquals(380L * 1024 * 1024, canary.requiredFreeBytes)
         assertTrue(canary.isCanary)
+    }
+
+    @Test
+    fun `ALL lists the four specs in download order`() {
         assertEquals(
-            listOf(AsrModelSpec.GIGAAM_V3_RU, AsrModelSpec.GIGAAM_V4_RU_EN, AsrModelSpec.CANARY_ES),
+            listOf(AsrModelSpec.GIGAAM_V3_RU, AsrModelSpec.GIGAAM_V4_RU_EN, AsrModelSpec.CANARY_ES, AsrModelSpec.WHISPER_TINY),
             AsrModelSpec.ALL,
         )
     }
 
     @Test
-    fun `forLanguage maps RU and EN to v4, ES to CANARY_ES, and online languages to null`() {
+    fun `forLanguage maps RU and EN to v4, ES to CANARY_ES, NL to WHISPER_TINY, and the rest to null`() {
         assertEquals(AsrModelSpec.GIGAAM_V4_RU_EN, AsrModelSpec.forLanguage(VoiceLanguage.RU))
         assertEquals(AsrModelSpec.GIGAAM_V4_RU_EN, AsrModelSpec.forLanguage(VoiceLanguage.EN))
         assertEquals(AsrModelSpec.CANARY_ES, AsrModelSpec.forLanguage(VoiceLanguage.ES))
+        assertEquals(AsrModelSpec.WHISPER_TINY, AsrModelSpec.forLanguage(VoiceLanguage.NL))
         listOf(
             VoiceLanguage.PL,
             VoiceLanguage.RO,
@@ -77,5 +82,36 @@ class AsrModelSpecTest {
         ).forEach { lang ->
             assertNull(lang.name, AsrModelSpec.forLanguage(lang))
         }
+    }
+
+    @Test
+    fun `WHISPER_TINY matches expected metadata, pinned sha256, and Dutch-only whisper flags`() {
+        val tiny = AsrModelSpec.WHISPER_TINY
+        assertEquals("whisper-tiny", tiny.id)
+        assertEquals("whisper-tiny", tiny.dirName)
+        assertEquals(
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/" +
+                "sherpa-onnx-whisper-tiny.tar.bz2",
+            tiny.url,
+        )
+        assertEquals(116_204_861L, tiny.archiveBytes)
+        assertEquals("c46116994e539aa165266d96b325252728429c12535eb9d8b6a2b10f129e66b1", tiny.archiveSha256)
+        assertEquals(111, tiny.sizeMb)
+        assertEquals(400L * 1024 * 1024, tiny.requiredFreeBytes)
+        assertFalse(tiny.isCanary)
+        assertTrue(tiny.isWhisper)
+        assertEquals("nl", tiny.whisperLang)
+    }
+
+    @Test
+    fun `runnableForLanguage keeps cloud transcription for Dutch until Whisper is installed`() {
+        assertEquals(
+            AsrModelSpec.WHISPER_TINY,
+            AsrModelSpec.runnableForLanguage(VoiceLanguage.NL) { it == AsrModelSpec.WHISPER_TINY },
+        )
+        assertNull(
+            "Dutch without its Whisper archive must use cloud transcription, not a half-ready recognizer",
+            AsrModelSpec.runnableForLanguage(VoiceLanguage.NL) { false },
+        )
     }
 }

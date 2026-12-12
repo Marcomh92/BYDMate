@@ -8,6 +8,12 @@ Full releases with APK builds: <https://github.com/AndyShaman/BYDMate/releases>.
 
 ## [Unreleased]
 
+### Added
+- Dutch assistant language (Nederlands): twelfth language — agent answers and voice prompts in Dutch, offline Pim and Nathalie voices (21 MB each), optional on-device Whisper tiny recognizer (111 MB download; cloud recognition until it is installed).
+- Gemini online speech directly through the Google AI Studio key: same `gemini` source, transport picked automatically — OpenRouter when configured, otherwise Google; no new setting and no new `tts_source` value.
+- Cloud speech recognition through the Google AI Studio key alongside OpenRouter: provider picked per utterance from the actually configured keys.
+- The "what is missing" indicator and the setup wizard accept a cloud key (OpenRouter, or Google with the Gemini voice) instead of requiring OpenRouter; the wizard preselects whichever key is already filled.
+
 ## [5.0.0-fork.1] - 2026-12-12
 
 ### Added

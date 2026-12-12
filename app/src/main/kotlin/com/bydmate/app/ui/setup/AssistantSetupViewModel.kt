@@ -96,10 +96,11 @@ class AssistantSetupViewModel internal constructor(
         port?.setVoiceLanguage(lang.code)
         _state.update { cur ->
             if (!lang.offline) {
+                // Any cloud connection carries an online-only language, so keep the one already
+                // chosen instead of forcing OpenRouter over a Google AI Studio key.
                 cur.copy(
                     language = lang.code,
                     mode = SetupMode.SMART,
-                    connection = LlmConnectionResolver.ID_OPENROUTER,
                     steps = stepsFor(SetupMode.SMART),
                 )
             } else {
@@ -120,7 +121,6 @@ class AssistantSetupViewModel internal constructor(
         val cur = _state.value
         if (cur.step != SetupStep.CONNECTION) return
         if (connection !in VALID_CONNECTIONS) return
-        if (connection != LlmConnectionResolver.ID_OPENROUTER && cur.isOnlineOnlyLanguage) return
         Log.i(TAG, "chooseConnection connection=$connection")
         _state.update { it.copy(connection = connection) }
     }

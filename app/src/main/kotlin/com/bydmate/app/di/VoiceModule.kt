@@ -14,6 +14,9 @@ import com.bydmate.app.platform.LegacyHeadUnit
 import com.bydmate.app.service.TrackingService
 import com.bydmate.app.voice.*
 import com.bydmate.app.util.appLocalizedContext
+import com.bydmate.app.voice.online.GeminiTtsBackend
+import com.bydmate.app.voice.online.GoogleAiStudioSttClient
+import com.bydmate.app.voice.online.GoogleAiStudioTtsBackend
 import com.bydmate.app.voice.online.MiniMaxTtsBackend
 import com.bydmate.app.voice.online.OnlineTtsFailureKind
 import com.bydmate.app.voice.online.OnlineTtsFailureNotifier
@@ -66,6 +69,10 @@ object VoiceModule {
         OpenRouterSttClient(http, connections)
 
     @Provides @Singleton
+    fun provideGoogleSttClient(http: OkHttpClient, connections: LlmConnectionResolver): GoogleAiStudioSttClient =
+        GoogleAiStudioSttClient(http, connections)
+
+    @Provides @Singleton
     fun provideAsrLoadGuard(@ApplicationContext ctx: Context) = AsrLoadGuard(ctx)
 
     @Named("ttsLoadGuard") @Provides @Singleton
@@ -90,6 +97,7 @@ object VoiceModule {
         models: AsrModels,
         guard: AsrLoadGuard,
         stt: OpenRouterSttClient,
+        googleStt: GoogleAiStudioSttClient,
     ): ContinuousAsr {
         val prefs = { ctx.getSharedPreferences("voice", Context.MODE_PRIVATE) }
         val language = { VoiceLanguage.fromCode(prefs().getString(VoiceLanguage.PREF_KEY, null)) }
@@ -105,8 +113,18 @@ object VoiceModule {
                         loadGuard = guard,
                         warmVad = LegacyHeadUnit.isAndroid10,
                         preRollMs = SPEECH_PRE_ROLL_MS,
-                        cloudDecode = { samples -> stt.transcribe(samples, GigaAmAsrEngine.SAMPLE_RATE, language()) },
-                        cloudReady = { stt.lastKnownConfigured },
+                        // Two cloud providers for the same job: OpenRouter keeps the route for
+                        // installs that already have its key, Google AI Studio answers otherwise.
+                        // The live check (not the observed flag) decides per utterance, so a cold
+                        // start never sends the first sentence to a provider without a key.
+                        cloudDecode = { samples ->
+                            if (stt.configured()) {
+                                stt.transcribe(samples, GigaAmAsrEngine.SAMPLE_RATE, language())
+                            } else {
+                                googleStt.transcribe(samples, GigaAmAsrEngine.SAMPLE_RATE, language())
+                            }
+                        },
+                        cloudReady = { stt.lastKnownConfigured || googleStt.lastKnownConfigured },
                     )
                 }
             },
@@ -208,12 +226,24 @@ object VoiceModule {
             }
         }
         return listOf(
-            OpenRouterTtsBackend(
-                id = OnlineVoiceCatalog.GEMINI,
-                model = OpenRouterTtsBackend.GEMINI_MODEL,
-                voiceFor = onlineVoiceFor(OnlineVoiceCatalog.GEMINI),
-                http = http,
-                connections = connections,
+            // One `gemini` source over two transports: OpenRouter when that connection exists
+            // (unchanged for existing installs), else the Google AI Studio key direct.
+            GeminiTtsBackend(
+                openRouter = OpenRouterTtsBackend(
+                    id = OnlineVoiceCatalog.GEMINI,
+                    model = OpenRouterTtsBackend.GEMINI_MODEL,
+                    voiceFor = onlineVoiceFor(OnlineVoiceCatalog.GEMINI),
+                    http = http,
+                    connections = connections,
+                ),
+                google = GoogleAiStudioTtsBackend(
+                    voiceFor = onlineVoiceFor(OnlineVoiceCatalog.GEMINI),
+                    languageFor = {
+                        VoiceLanguage.fromCode(prefs().getString(VoiceLanguage.PREF_KEY, null))
+                    },
+                    http = http,
+                    connections = connections,
+                ),
             ),
             OpenRouterTtsBackend(
                 id = OnlineVoiceCatalog.SEED,

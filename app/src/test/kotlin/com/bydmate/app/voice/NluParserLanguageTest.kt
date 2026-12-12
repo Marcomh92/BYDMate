@@ -29,6 +29,7 @@ class NluParserLanguageTest {
             VoiceLanguage.AR,
             VoiceLanguage.DE,
             VoiceLanguage.TR,
+            VoiceLanguage.NL,
         )
         assertEquals(
             VoiceLanguage.entries.toSet() - setOf(VoiceLanguage.RU, VoiceLanguage.EN, VoiceLanguage.ES),

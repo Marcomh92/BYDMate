@@ -7,6 +7,7 @@ import com.k2fsa.sherpa.onnx.FeatureConfig
 import com.k2fsa.sherpa.onnx.OfflineCanaryModelConfig
 import com.k2fsa.sherpa.onnx.OfflineModelConfig
 import com.k2fsa.sherpa.onnx.OfflineNemoEncDecCtcModelConfig
+import com.k2fsa.sherpa.onnx.OfflineWhisperModelConfig
 import com.k2fsa.sherpa.onnx.OfflineRecognizer
 import com.k2fsa.sherpa.onnx.OfflineRecognizerConfig
 import com.k2fsa.sherpa.onnx.SileroVadModelConfig
@@ -50,31 +51,50 @@ internal interface VadHandle {
 // Minimum Kaldi fbank window: 25 ms at 16 kHz. Shorter inputs produce an empty feature tensor in JNI.
 private const val MIN_FBANK_SAMPLES = 400
 
+/**
+ * sherpa model config for whatever spec [modelManager] holds; the feature config and decoding
+ * method stay in the handle. Every path it reads must already be on disk — this maps the spec,
+ * it neither downloads nor waits. Whisper gets its own branch because the language the engine
+ * decodes into is a property of the config, not a runtime argument.
+ */
+internal fun sherpaModelConfig(modelManager: GigaAmModelManager): OfflineModelConfig = when {
+    modelManager.isWhisper() -> OfflineModelConfig(
+        whisper = OfflineWhisperModelConfig(
+            encoder = modelManager.encoderPath(),
+            decoder = modelManager.decoderPath(),
+            // The archive is the multilingual tiny pair, so this field alone pins Dutch.
+            language = modelManager.whisperLanguage(),
+            task = "transcribe",
+        ),
+        tokens = modelManager.tokensPath(),
+        numThreads = 4,
+        provider = "cpu",
+    )
+    modelManager.isCanary() -> OfflineModelConfig(
+        canary = OfflineCanaryModelConfig(
+            encoder = modelManager.encoderPath(),
+            decoder = modelManager.decoderPath(),
+            srcLang = "es",
+            tgtLang = "es",
+            usePnc = false,
+        ),
+        tokens = modelManager.tokensPath(),
+        numThreads = 4,
+        provider = "cpu",
+    )
+    else -> OfflineModelConfig(
+        nemo = OfflineNemoEncDecCtcModelConfig(model = modelManager.modelPath()),
+        tokens = modelManager.tokensPath(),
+        numThreads = 4,
+        provider = "cpu",
+    )
+}
+
 private class RealRecognizerHandle(modelManager: GigaAmModelManager) : RecognizerHandle {
     private val recognizer = OfflineRecognizer(
         config = OfflineRecognizerConfig(
             featConfig = FeatureConfig(sampleRate = GigaAmAsrEngine.SAMPLE_RATE, featureDim = 80),
-            modelConfig = if (modelManager.isCanary()) {
-                OfflineModelConfig(
-                    canary = OfflineCanaryModelConfig(
-                        encoder = modelManager.encoderPath(),
-                        decoder = modelManager.decoderPath(),
-                        srcLang = "es",
-                        tgtLang = "es",
-                        usePnc = false,
-                    ),
-                    tokens = modelManager.tokensPath(),
-                    numThreads = 4,
-                    provider = "cpu",
-                )
-            } else {
-                OfflineModelConfig(
-                    nemo = OfflineNemoEncDecCtcModelConfig(model = modelManager.modelPath()),
-                    tokens = modelManager.tokensPath(),
-                    numThreads = 4,
-                    provider = "cpu",
-                )
-            },
+            modelConfig = sherpaModelConfig(modelManager),
             decodingMethod = "greedy_search",
         ),
     )
