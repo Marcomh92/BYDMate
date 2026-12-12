@@ -2,7 +2,7 @@
 description: Freeform split-screen contract — session states, toggle, dormancy/restore, persistence, and limits.
 keywords: [dormant, toggle, pane, pill, focus]
 status: Current
-related: [ARCHITECTURE.md, DESIGN_PRINCIPLES.md, ADR-006, ADR-007, AUTOMATION.md]
+related: [ARCHITECTURE.md, DESIGN_PRINCIPLES.md, ADR-006, ADR-007, ADR-008, AUTOMATION.md]
 ---
 # Split screen
 
@@ -10,9 +10,9 @@ Freeform two-pane layout (`app/src/main/kotlin/com/bydmate/app/split/`): a narro
 
 ## Boundaries
 
-In scope: freeform interaction model (`AUTO`, `TAP_FOCUS`, `RAISE_OTHER`), dormancy/restore, pre-split return, exit release semantics, post-exit guard, daemon launch placement (atomic start, budgets), narrow side/width settings, session-only swap, diagnostics dump fields.
+In scope: freeform interaction model (`AUTO`, `TAP_FOCUS`, `RAISE_OTHER`), dormancy/restore, pre-split return, exit release semantics, post-exit guard, daemon launch placement (atomic start, budgets), narrow side/width settings, session-only swap, in-session app switcher (switch buttons and their Settings toggle, pane-scoped picker, process-lifetime overrides, settings switcher list), diagnostics dump fields.
 
-Out of scope: `TaskOrganizer` or an embedded virtual-display engine (none exists); native 3:7 firmware split (deliberately untouched, no Dormant there); simultaneous interaction with both panes (one-at-a-time focus is the accepted model).
+Out of scope: `TaskOrganizer` or an embedded virtual-display engine (none exists); native 3:7 firmware split (deliberately untouched, no Dormant there, no switcher there); simultaneous interaction with both panes (one-at-a-time focus is the accepted model).
 
 ## Session lifecycle
 
@@ -57,7 +57,21 @@ Swap/mirror apply to the live session only and vanish at teardown or dormancy (`
 
 ## Diagnostics
 
-The settings dump (`ui/settings/DiagnosticDumpWriter.kt`) reports the selected narrow side and, for a dormant session, the reason, maximized pane, and task ids — the on-car triage surface.
+The settings dump (`ui/settings/DiagnosticDumpWriter.kt`) reports the `feature_enabled:` line with the selected pane mode, narrow side, narrow fraction, and `switch_buttons=` (read live from the preference, so it describes what the last visibility sync used), plus, for a dormant session, the reason, maximized pane, and task ids — the on-car triage surface.
+
+## In-session app switcher
+
+One switch-app button per pane replaces a pane's app mid-session without losing the split and without touching the replaced app. Each button is a separate small `TYPE_APPLICATION_OVERLAY` window (`FLAG_NOT_FOCUSABLE`, icon-only) inside the pane's top-right area, left of the firmware caption; a pane-scoped picker reuses the split overlay window at that pane's bounds. The circle matches the pill button's own circle (56 px circle in a 72 px window, `split/SplitPillView.kt`), so the two affordances read as one family; placement against app captions is still an on-car gate (see Known limitations). Single owner of the installed-app list: `split/SplitAppCatalog.kt` (BYDMate excluded, one entry per package, sorted by label).
+
+| Rule | Behavior |
+|---|---|
+| Visibility | One predicate owns it (`SplitOverlayController.switchButtonsAllowedNow()`, consumed by both `syncLogicToView()` and `syncSwitchButtons()`): picker closed AND live freeform `Active` session AND non-native panes AND BYDMate itself not foregrounded AND the Settings toggle on. `Idle`/`Dormant` and native sessions therefore never show buttons. Closing a picker re-runs the whole predicate, so it cannot resurrect buttons the toggle hid |
+| Settings toggle | Settings → Split screen → "Switch buttons on the windows" (trace id `split_switch_buttons`), inside the freeform-only block after the Window-switching hint and before the narrow-pane width row; persisted as `switch_buttons` in the `bydmate_split` prefs (`SplitPreferences.getSwitchButtonsEnabled()`, default on). Read live on every visibility sync, so it takes effect without a restart — while Settings is open our own app is foregrounded and the buttons are already hidden, and the foreground 1→0 edge re-syncs them with the new value (contrast the interaction mode / width / side rows, which apply at the next split start and say so). While the buttons are off, the pill menu still changes either pane's app |
+| Picker | Opened from a switch button or from the pill menu's "app on the left/right" items — the same pane-scoped picker in both cases (`PickerMode.ChangePane`, `paneScoped = true`): semi-transparent scrim inside the target pane only, icon+label grid in the configured order, Cancel button, system-back dismissal. Follows pane-bound changes (mirror/fraction move) while open. The pane-closed recovery picker deliberately stays full-screen: it has no Cancel and its job is the whole dead pane |
+| Back key | A pane-closed picker (dead pane, `closedPkg` set) restores the closed app; a voluntary picker (switch button, pill menu) only dismisses. No Cancel button on the pane-closed picker: dismissing it would leave an empty pane |
+| Replacement | Launched in the pane's bounds through the atomic path; the replaced task is left running freeform exactly where it is — never force-stopped, never flipped to fullscreen. Z-order is re-asserted over the fresh pane; same-task restores skip the re-assert |
+| Persistence | None. Overrides are keyed by pane role (`split/SplitPaneOverrides.kt`), mask the pair at the `SplitPreferences.getLastPair()` read boundary (restore/next-start path), and die with the process. `SplitSessionManager.start(pair)` launches an explicitly supplied pair verbatim; a settings menu-pair change or `clearMenuPair` clears overrides |
+| Settings list | Ordered multi-select of all launcher apps (`ui/settings/SettingsSplitSwitcherScreen.kt`, `ui/settings/SplitSwitcherAppsViewModel.kt`), persisted as an ordered CSV (`switcher_apps` in `bydmate_split` prefs). Empty selection means all apps; the picker shows the selection in its order, falling back to all apps when every selected package is gone. Uninstalled packages are filtered at read time; their stale entries stay stored but are skipped when reordering, so a move always changes the visible order by one row |
 
 ## Invariants
 
@@ -71,9 +85,17 @@ The settings dump (`ui/settings/DiagnosticDumpWriter.kt`) reports the selected n
 - **INV-208 Post-exit guard.** An `Idle` press within 800 ms of an exit is `Suppressed`, including `alwaysStart` presses; the guard arms before `Idle` becomes observable.
 - **INV-209 COVERED keeps the backdrop anchor.** `restoreSplit(alreadyResumed)` skips the backdrop `show()` wait only on the backdrop's own `onResume` (already resumed; the deferred would time out after 2 s); every other entry (key toggle, pill restore, same-pair start) fronts the backdrop.
 - **INV-210 Tracked task id is freeform-on-display or nothing.** The daemon reports a task id only when it is freeform on the target display; 0 means the caller polls. The atomic launch is a capability probe with a runtime fallback, never a model/firmware branch.
+- **INV-211 Picker keeps input focus; only outside touches pass through.** A pane-scoped picker carries `FLAG_NOT_TOUCH_MODAL` and never `FLAG_NOT_FOCUSABLE`: BACK delivery needs focus, and adding `FLAG_NOT_FOCUSABLE` would silently break back-key dismissal. The legacy full-screen picker stays touch-modal.
+- **INV-212 changeApp never kills or flips the replaced task.** No `setTaskWindowingMode`, no `forceStop`, no `removeTask` on the replaced pane; it keeps running freeform and is buried by the z-order re-assert.
+- **INV-213 Pane overrides are memory-only and read-boundary-only.** Overrides never reach the prefs file; they apply only at the `getLastPair()` read, never inside `start(pair)`. `saveMenuPair`/`clearMenuPair` drop them.
+- **INV-214 No two panes track one app task.** A replacement resolving both roles to the same package is ignored; the configured pair stands.
+- **INV-215 Same-package exclusion is data-level.** The picker list excludes the other pane's package in `SplitOverlayController`, not only in the grid: two panes never open the same app.
+- **INV-216 Reorder steps over stale entries.** `moveUp`/`moveDown` swap with the nearest installed neighbour; uninstalled packages stay stored but never absorb a move.
+- **INV-217 Toggle-off survives picker close.** The switch-button predicate is single-sourced (`switchButtonsAllowedNow()`): closing a picker re-runs the full gate including the `switch_buttons` preference, so a toggle-hidden button never comes back until the toggle is re-enabled.
 
 ## Known limitations
 
 - The pill/restore overlay needs the BYD daemon and display 1: it is not capturable off-car and was reviewed at code level only.
+- The per-pane switch button and pane-scoped picker are not renderable off-car and are an explicit on-car release gate (unresolved: caption collision, scrim coverage, 20%-narrow-pane header/grid) — visual completeness is not claimed.
 - `TAP_FOCUS` is verified on the owner's car; `STANDARD` pane survival on other firmware is unverified.
 - No new write-to-car commands exist here; all new daemon verbs are window-management only (`DPP-002` unaffected).

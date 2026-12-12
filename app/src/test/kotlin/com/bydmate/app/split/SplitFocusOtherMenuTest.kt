@@ -62,11 +62,12 @@ class SplitFocusOtherMenuTest {
     private val sessionManager = mockk<SplitSessionManager>(relaxed = true)
     private val helperClient = mockk<HelperClient>(relaxed = true)
     private val splitPrefs = mockk<SplitPreferences>(relaxed = true)
+    private val appCatalog = mockk<SplitAppCatalog>(relaxed = true)
 
     private fun makeController(): SplitOverlayController {
         val ctx = ApplicationProvider.getApplicationContext<Context>()
         every { sessionManager.events } returns MutableSharedFlow()
-        return SplitOverlayController(ctx, Provider { sessionManager }, helperClient, splitPrefs)
+        return SplitOverlayController(ctx, Provider { sessionManager }, helperClient, splitPrefs, appCatalog)
     }
 
     private fun makeActiveController(): SplitOverlayController {

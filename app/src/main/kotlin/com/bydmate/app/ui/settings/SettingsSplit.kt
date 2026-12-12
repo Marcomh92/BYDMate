@@ -73,14 +73,20 @@ private val RATIO_PRESETS = listOf(0.25f, 1f / 3f, 0.4f, 0.5f)
  *   3. Clear-last-pair row — lets the user discard the saved pair so the next launch
  *      opens the picker instead of the saved apps.
  *   4. «Как запускать» — see [SplitLaunchBlock].
- *   5. Interaction mode, narrow-pane width and narrow-pane side — freeform mechanism only,
- *      applied on the next start.
+ *   5. Interaction mode, narrow-pane width and narrow-pane side — freeform mechanism only, applied
+ *      on the next start.
+ *   6. Switch-button toggle — shows or hides the two per-pane corner buttons; applies on the next
+ *      visibility sync, no restart (the pill menu keeps working either way).
+ *   7. App switcher list — which apps the per-pane switch button offers and in what order.
  *
  * The app rows edit the MENU pair; a launch with other apps changes only the session pair, which
  * the next process (car power cycle) forgets (SplitPreferences).
  */
 @Composable
-internal fun SplitSection(viewModel: SettingsViewModel) {
+internal fun SplitSection(
+    viewModel: SettingsViewModel,
+    onNavigateToSwitcherApps: () -> Unit = {},
+) {
     val context = LocalContext.current
     val entryPoint = remember {
         EntryPointAccessors.fromApplication(context.applicationContext, ClusterEntryPoint::class.java)
@@ -95,7 +101,9 @@ internal fun SplitSection(viewModel: SettingsViewModel) {
     var paneMode by remember { mutableStateOf(splitPrefs.getPaneMode()) }
     var narrowFraction by remember { mutableStateOf(splitPrefs.getNarrowFraction()) }
     var narrowSide by remember { mutableStateOf(splitPrefs.getNarrowSide()) }
+    var switchButtons by remember { mutableStateOf(splitPrefs.getSwitchButtonsEnabled()) }
     var hasLastPair by remember { mutableStateOf(splitPrefs.getMenuPair() != null) }
+    val switcherAppCount = remember { splitPrefs.getSwitcherApps().size }
     var splitRebootPending by remember {
         mutableStateOf(clusterPrefs.getBoolean(ClusterProjectionManager.KEY_SPLIT_FREEFORM_REBOOT_PENDING, false))
     }
@@ -224,6 +232,19 @@ internal fun SplitSection(viewModel: SettingsViewModel) {
                         ),
                         color = TextSecondary,
                     )
+                    // Sits with the switching controls: appended at the end of the block it landed
+                    // directly above the block-level reboot hint, which then read as its own hint.
+                    SettingDivider()
+                    SettingToggleRow(
+                        title = stringResource(R.string.settings_split_switch_buttons_title),
+                        traceId = "split_switch_buttons",
+                        description = stringResource(R.string.settings_split_switch_buttons_desc),
+                        checked = switchButtons,
+                        onCheckedChange = { enabled ->
+                            splitPrefs.setSwitchButtonsEnabled(enabled)
+                            switchButtons = enabled
+                        },
+                    )
                     SettingDivider()
                     val ratioLabels = listOf(
                         stringResource(R.string.settings_split_ratio_quarter),
@@ -318,6 +339,21 @@ internal fun SplitSection(viewModel: SettingsViewModel) {
                         openPicker = SplitRole.NARROW
                     },
                 )
+                // A native/3:7 session is drawn by the firmware: there is no pane chrome of ours,
+                // so a switcher list would configure something nothing consumes.
+                if (!nativeMode && !split37Firmware) {
+                    SettingDivider()
+                    SettingValueRow(
+                        title = stringResource(R.string.settings_split_switcher_title),
+                        description = stringResource(R.string.settings_split_switcher_desc),
+                        value = if (switcherAppCount == 0) {
+                            stringResource(R.string.settings_split_switcher_all)
+                        } else {
+                            switcherAppCount.toString()
+                        },
+                        onClick = onNavigateToSwitcherApps,
+                    )
+                }
             }
             SettingDivider()
             SettingActionRow(

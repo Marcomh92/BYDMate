@@ -46,9 +46,22 @@ sealed class PickerMode {
      * [closedPkg] is non-null when the picker was opened automatically because the pane's app
      * was closed by the user (PaneClosed event). In that case, system back should restore the
      * closed app rather than simply dismissing the picker. Null = voluntary picker (opened from
-     * the pill menu), where back just dismisses.
+     * the pill menu or a pane switch button), where back just dismisses.
+     *
+     * [paneScoped] is true when the picker targets one pane — opened from a pane's switch button
+     * or from the pill menu's "app on the left/right" item: the overlay is then drawn over that
+     * pane only (the controller supplies its bounds), so the other pane stays visible and
+     * touchable. The pane-closed recovery picker stays full-screen on purpose even though it also
+     * targets one pane: it has no Cancel, and its job is the whole dead pane.
+     *
+     * When [closedPkg] is non-null the picker is the recovery offer for a dead pane and no Cancel
+     * button is shown: dismissing it would leave the session with an empty pane.
      */
-    data class ChangePane(val pane: Pane, val closedPkg: String? = null) : PickerMode()
+    data class ChangePane(
+        val pane: Pane,
+        val closedPkg: String? = null,
+        val paneScoped: Boolean = false,
+    ) : PickerMode()
 
     /** First-pair sequence — step 1: picking the wide (2/3) app. */
     object FirstPairStep1 : PickerMode()
@@ -118,11 +131,20 @@ class SplitMenuLogic(
             MenuAction.MIRROR -> MenuCmd.Mirror
             MenuAction.SWAP -> MenuCmd.SwapApps
             MenuAction.PICK_LEFT -> {
-                pickerMode = PickerMode.ChangePane(sideToPane(SplitSide.LEFT, narrowSide))
+                // Same pane-scoped picker the pane's own switch button opens: it covers only the
+                // target pane and offers an explicit Cancel. The full-screen picker is reserved
+                // for the first-pair flow and the pane-closed recovery offer.
+                pickerMode = PickerMode.ChangePane(
+                    sideToPane(SplitSide.LEFT, narrowSide),
+                    paneScoped = true,
+                )
                 MenuCmd.None
             }
             MenuAction.PICK_RIGHT -> {
-                pickerMode = PickerMode.ChangePane(sideToPane(SplitSide.RIGHT, narrowSide))
+                pickerMode = PickerMode.ChangePane(
+                    sideToPane(SplitSide.RIGHT, narrowSide),
+                    paneScoped = true,
+                )
                 MenuCmd.None
             }
             MenuAction.EXIT -> MenuCmd.Exit
@@ -164,7 +186,10 @@ class SplitMenuLogic(
         }
     }
 
-    /** Force-dismiss picker (e.g. session ended while picker was open). */
+    /**
+     * Force-dismiss picker (session ended, or the explicit Cancel button was pressed).
+     * The dismiss path never launches an app; system back is handled by [onPickerBack].
+     */
     fun dismissPicker() {
         pickerMode = null
     }
@@ -176,10 +201,10 @@ class SplitMenuLogic(
      * [closedPkg] should be the package that was in [pane] before it closed, so that system back
      * can restore it. Pass null for a voluntary (pill-menu) change-app picker.
      */
-    fun openPickerForPane(pane: Pane, closedPkg: String? = null) {
+    fun openPickerForPane(pane: Pane, closedPkg: String? = null, paneScoped: Boolean = false) {
         isMenuVisible = false
         menuHideDeadline = 0L
-        pickerMode = PickerMode.ChangePane(pane, closedPkg)
+        pickerMode = PickerMode.ChangePane(pane, closedPkg, paneScoped)
     }
 
     /**

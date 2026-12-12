@@ -35,6 +35,7 @@ class SplitPickerTitleI18nTest {
     private val sessionManager = mockk<SplitSessionManager>(relaxed = true)
     private val helperClient = mockk<HelperClient>(relaxed = true)
     private val splitPrefs = mockk<SplitPreferences>(relaxed = true)
+    private val appCatalog = mockk<SplitAppCatalog>(relaxed = true)
     private val events = MutableSharedFlow<SplitEvent>(extraBufferCapacity = 4)
 
     private val ctx: Context get() = ApplicationProvider.getApplicationContext()
@@ -47,7 +48,7 @@ class SplitPickerTitleI18nTest {
     private fun startController(): SplitOverlayController {
         every { splitPrefs.isFeatureEnabled() } returns true
         every { sessionManager.events } returns events
-        val controller = SplitOverlayController(ctx, Provider { sessionManager }, helperClient, splitPrefs)
+        val controller = SplitOverlayController(ctx, Provider { sessionManager }, helperClient, splitPrefs, appCatalog)
         controller.start(CoroutineScope(Dispatchers.Unconfined + SupervisorJob()))
         Shadows.shadowOf(Looper.getMainLooper()).idle()
         return controller

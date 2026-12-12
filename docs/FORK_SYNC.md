@@ -112,7 +112,13 @@ Output: `app/build/outputs/apk/release/BYDMate-v<version>.apk` (name pattern set
 in `app/build.gradle.kts`; `versionName` lives there too).
 
 Verified result: `:app:assembleRelease` for v4.7.1 finished `BUILD SUCCESSFUL`,
-producing `app/build/outputs/apk/release/BYDMate-v4.7.1.apk` (41,091,376 bytes).
+producing `app/build/outputs/apk/release/BYDMate-v4.7.1.apk` (41,151,776 bytes,
+SHA-256 `D8D6AEF8E9C03691A1092B37ECB6D7CA95B375CF602906EAAFB4954479A80B34`).
+`apksigner verify` on it: `Verifies`, APK Signature Scheme v2 `true` (v1/v3
+`false`), one signer, `CN=BYDMate`, RSA 4096, certificate SHA-256
+`29a1f826cdd43f6b5f32ea7d8f22cc50fa10fee56b8b651ffd94a5037d943d2d` — the
+section-6 identity. New signing identity: installs signed with a different key
+need uninstall/reinstall.
 Always re-verify after rebuilding — section 5 is a required step, not optional.
 
 ## 5. Verifying the signature

@@ -2,7 +2,7 @@
 description: Why split panes launch atomically at their final bounds with a runtime fallback.
 keywords: [atomic, bounds, split, launch]
 status: Accepted
-related: [006-split-dormant-sessions.md, ../features/SPLIT_SCREEN.md]
+related: [006-split-dormant-sessions.md, 008-split-pane-overrides.md, ../features/SPLIT_SCREEN.md]
 ---
 # ADR-007 Atomic split launch at final bounds
 

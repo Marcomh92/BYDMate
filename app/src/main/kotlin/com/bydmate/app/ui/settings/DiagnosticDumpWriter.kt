@@ -848,7 +848,8 @@ class DiagnosticDumpWriter @Inject @Suppress("LongParameterList") constructor( /
                         "selected_narrow_side=${splitPreferences.getNarrowSide()} " +
                         "selected_narrow_fraction=${
                             String.format(Locale.US, "%.3f", splitPreferences.getNarrowFraction())
-                        }"
+                        } " +
+                        "switch_buttons=${splitPreferences.getSwitchButtonsEnabled()}"
                 )
                 // The freeform flag is read once at boot, so its value next to BOOT_COUNT and the
                 // verdict state is what tells a firmware that ignores the flag apart from one that

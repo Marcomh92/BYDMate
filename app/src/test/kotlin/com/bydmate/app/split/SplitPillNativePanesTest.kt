@@ -31,6 +31,7 @@ class SplitPillNativePanesTest {
     private val sessionManager = mockk<SplitSessionManager>(relaxed = true)
     private val helperClient = mockk<HelperClient>(relaxed = true)
     private val splitPrefs = mockk<SplitPreferences>(relaxed = true)
+    private val appCatalog = mockk<SplitAppCatalog>(relaxed = true)
     private val events = MutableSharedFlow<SplitEvent>(extraBufferCapacity = 4)
     private val pair = SplitPair("pkg.narrow", "pkg.wide", SplitSide.RIGHT)
     private val state = MutableStateFlow<SplitSessionState>(SplitSessionState.Idle)
@@ -41,7 +42,7 @@ class SplitPillNativePanesTest {
         every { splitPrefs.isFeatureEnabled() } returns true
         every { sessionManager.events } returns events
         every { sessionManager.state } returns state
-        val controller = SplitOverlayController(ctx, Provider { sessionManager }, helperClient, splitPrefs)
+        val controller = SplitOverlayController(ctx, Provider { sessionManager }, helperClient, splitPrefs, appCatalog)
         controller.start(CoroutineScope(Dispatchers.Unconfined + SupervisorJob()))
         idle()
         return controller

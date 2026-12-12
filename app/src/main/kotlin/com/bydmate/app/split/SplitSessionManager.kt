@@ -812,6 +812,10 @@ class SplitSessionManager(
      *
      * Returns [SplitStartResult.FREEFORM_UNAVAILABLE] if the head unit has not
      * yet activated freeform mode (reboot required after enabling the flag).
+     *
+     * The pair is started exactly as supplied. Process-lifetime pane replacements are applied
+     * when the pair is read through [SplitPreferences.getLastPair], so an explicit pair
+     * (first-pair picker, automation) is never silently rewritten here.
      */
     suspend fun start(pair: SplitPair): SplitStartResult =
         // Run in the manager's own scope so caller-scope cancellation (e.g. WidgetController
@@ -1576,13 +1580,14 @@ class SplitSessionManager(
             calibrationPendingPkgs.isNotEmpty()
 
     /**
-     * Replaces one pane with [newPkg]: launches it in the pane's bounds, then
-     * moves the replaced task to fullscreen (effectively dismissing it from split).
-     * Clears the pane-closed edge-trigger flag for the replaced pane.
+     * Replaces one pane with [newPkg]: launches it in the pane's bounds and records the package as
+     * this process's override for that pane role, so later starts re-attach it until BYDMate
+     * restarts. The replaced app is left running in freeform behind the pane — it is never
+     * force-stopped or flipped to fullscreen. Clears the pane-closed edge-trigger flag for the pane.
      * On any launch failure the existing session is unchanged.
      *
-     * When the replaced task id differs from the new one, [dismissReplacedTask] re-asserts
-     * Z-order so the old app's fullscreen flip cannot surface it above the split backdrop.
+     * When the new task id differs, [reAssertSplitZOrder] restores the split's z-order over the
+     * freshly launched pane.
      */
     suspend fun changeApp(pane: Pane, newPkg: String): SplitStartResult =
         // Same pattern as start(): run in manager scope so caller cancellation mid-await
@@ -1638,24 +1643,21 @@ class SplitSessionManager(
                 val newNarrowTaskId = if (pane == Pane.NARROW) newTaskId else current.narrowTaskId
                 val newWideTaskId = if (pane == Pane.WIDE) newTaskId else current.wideTaskId
 
-                // Skip dismissal when the same task won the slot (e.g. restore after PaneClosed
-                // when the app was still alive): calling dismissReplacedTask with oldTaskId ==
-                // newTaskId would flip the task to FULLSCREEN, triggering a MAXIMIZED watchdog
-                // tick → SessionEnded, collapsing the split.
+                // The replaced task is left exactly where it is. A 5->1 fullscreen flip is a
+                // config change that relaunches the old app (state loss, media stop), which the
+                // user explicitly forbade; the exit path proves a released freeform task keeps
+                // running. Re-asserting z-order buries it below the new pane and the backdrop,
+                // and being untracked it is invisible to the watchdog.
                 //
-                // The launched app is on top. If dismissReplacedTask runs below, its re-assert
-                // raises narrow and then wide, and overwrites this with the real top afterwards.
+                // Same-task restores (pane closed while the app was still alive) skip the
+                // re-assert: the launched app is already on top, and the re-assert would move
+                // focusedPane to the wide pane, which it raises last.
                 focusedPane = pane
-                // Also skip when the replaced task lives on another display (displayId != 0):
-                // dismissReplacedTask flips it to FULLSCREEN, which the daemon's compat path
-                // resolves to am-stack-remove + am-start on display 0 — yanking the departed
-                // task off the cluster the moment the user picks a replacement app.
                 val oldPkg = if (pane == Pane.NARROW) current.pair.narrowPkg else current.pair.widePkg
-                val oldState = if (oldTaskId != newTaskId) helper.getTaskState(oldPkg) else null
-                if (oldTaskId != newTaskId && (oldState == null || oldState.displayId == 0)) {
+                if (oldTaskId != newTaskId) {
                     val newNarrowPkg = if (pane == Pane.NARROW) newPkg else current.pair.narrowPkg
                     val newWidePkg = if (pane == Pane.WIDE) newPkg else current.pair.widePkg
-                    dismissReplacedTask(oldTaskId, newNarrowPkg, newWidePkg, newNarrowTaskId, newWideTaskId)
+                    reAssertSplitZOrder(newNarrowPkg, newWidePkg, newNarrowTaskId, newWideTaskId, "changeApp")
                 }
 
                 val newPair = if (pane == Pane.NARROW) {
@@ -1663,7 +1665,10 @@ class SplitSessionManager(
                 } else {
                     current.pair.copy(widePkg = newPkg)
                 }
-                prefs.saveLastPair(newPair)
+                prefs.setSessionPair(newPair)
+                // Process-lifetime override: on every later start within this process the
+                // replaced app wins over the configured pair (memory-only, see SplitPreferences).
+                prefs.setPaneOverride(pane, newPkg)
                 // Ordering is load-bearing for the E-4 guarantee: state must be published BEFORE the graceLock cleanup below (see structural note in tests).
                 _state.value = SplitSessionState.Active(
                     pair = newPair,
@@ -2394,31 +2399,13 @@ class SplitSessionManager(
     }
 
     /**
-     * Minimises the replaced task and refocuses both remaining session tasks.
-     *
-     * Flips [oldTaskId] to FULLSCREEN then calls [reAssertSplitZOrder] to bring the backdrop
-     * and both panes back to the front.
-     *
-     * Must be called from within [mutex].
-     */
-    private suspend fun dismissReplacedTask(
-        oldTaskId: Int,
-        narrowPkg: String,
-        widePkg: String,
-        narrowTaskId: Int,
-        wideTaskId: Int,
-    ) {
-        helper.setTaskWindowingMode(oldTaskId, WINDOWING_FULLSCREEN)
-        reAssertSplitZOrder(narrowPkg, widePkg, narrowTaskId, wideTaskId, "dismissReplacedTask")
-    }
-
-    /**
      * Re-asserts the Z-order of an active split: brings the backdrop to front, then raises
      * both pane tasks above it via [raiseFreeformTask].
      *
-     * Used both by [dismissReplacedTask] (after a fullscreen flip of the replaced task) and by
-     * the media-key reroute guard (when the media center becomes the foreground top-of-stack
-     * task during an active split — no windowing-mode flip is needed).
+     * Used by [changeApp] (to bury the replaced task below the new pane and the backdrop — the
+     * replaced task itself is never flipped or killed) and by the media-key reroute guard (when
+     * the media center becomes the foreground top-of-stack task during an active split — no
+     * windowing-mode flip is needed).
      *
      * Task-N root cause: up to 391 Task L's `--activityType 3` made pane tasks type=recents, which
      * nested as leaf tasks under a shared freeform root task. setFocusedRootTask on a leaf id is a
@@ -2613,7 +2600,7 @@ class SplitSessionManager(
         )
 
         // Re-assert Z-order: no fullscreen flip needed (media center is already foreground);
-        // reuse the shared backdrop.show() + raiseFreeformTask path from dismissReplacedTask.
+        // reuse the shared backdrop.show() + raiseFreeformTask path.
         reAssertSplitZOrder(
             current.pair.narrowPkg, current.pair.widePkg,
             current.narrowTaskId, current.wideTaskId, "mediaReroute",

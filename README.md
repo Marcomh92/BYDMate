@@ -742,17 +742,19 @@ On the first launch the app asks what to show: first you pick the app for the wi
 
 ### The Control Pill
 
-While the split is active, a small pill sits at the bottom of the screen. Tapping it opens a menu: the first item "Switch window" (raises the other window and gives it focus), then swap sides, swap apps, pick a different app for the left or right pane, or exit to a normal full screen. When the split closes, the pill disappears by itself.
+While the split is active, a small pill sits at the bottom of the screen. Tapping it opens a menu: the first item "Switch window" (raises the other window and gives it focus), then swap sides, swap apps, pick a different app for the left or right pane, or exit to a normal full screen. Each pane also has its own small switch-app button in its top-right corner: it replaces that pane's app on the spot, without closing the split and without stopping the replaced app. The buttons show only over a live split and hide while a picker is open or BYDMate itself is in front; they can be turned off in Settings → Split screen ("Switch buttons on the windows"), and the pill menu still changes either pane's app while they are off. When the split closes, the pill disappears by itself.
 
 ### Window Switching and Narrow Pane Width
 
 BYDMate windows only. The native split and UI7 have neither setting, and their behavior is unchanged.
 
 - **Window switching** — how the two windows share focus: "Auto" (default, behavior as before: on tested firmware both windows are independent, elsewhere the top window is active), "Tap to focus" (both windows receive touches, focus follows the tap), "Button switch" (only the top window is active; the other is raised with the "Switch window" menu item).
+- **Switch buttons on the windows** — the per-pane switch-app buttons on or off. Takes effect immediately, without restarting the split.
 - **Narrow pane width** — 1/4, 1/3 (default), 2/5, or 1/2. Applies the next time the split starts; a running session keeps its current bounds.
 - **Narrow pane side** — Left or Right. Applies the next time the split starts, together with the saved app pair.
+- **Switcher apps** — which apps the per-pane switch button offers, and in what order. Empty means all installed apps; uninstalled entries are skipped.
 
-Swapping windows or sides from the pill menu lasts only for the running session and is not saved: the next start always uses the configured pair and side.
+Swapping windows or sides from the pill menu lasts only for the running session and is not saved: the next start always uses the configured pair and side. A mid-session app replacement is likewise memory-only: it lasts until the app restarts and never rewrites the configured pair.
 
 Why only one pane is active at a time: on API 31+ both panes share one root task, so touches reach only the top window. "Auto" + 1/3 is the same geometry and pane policy as before. The app does not change the firmware, and there is no simultaneous interaction with both windows.
 

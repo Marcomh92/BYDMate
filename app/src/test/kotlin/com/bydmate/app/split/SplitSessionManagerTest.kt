@@ -2034,9 +2034,9 @@ class SplitSessionManagerTest {
     //
     // When restoring the just-closed app via changeApp, launchFreeformTracked returns the app's
     // EXISTING task id (the app was alive but dismissed from freeform). oldTaskId == newTaskId.
-    // Before the fix, dismissReplacedTask would flip that task to FULLSCREEN → the watchdog
+    // Before the fix, the replaced task would be flipped to FULLSCREEN → the watchdog
     // classifies it as MAXIMIZED on the next tick → SessionEnded (split collapses).
-    // Fix: skip dismissReplacedTask when oldTaskId == newTaskId.
+    // Fix: skip the z-order re-assert's dismissal path when oldTaskId == newTaskId.
 
     @Test fun `changeApp with same pkg as closed pane does not dismiss the task`() = runTest {
         val helper = mockk<HelperClient>(relaxed = true)
@@ -2055,7 +2055,7 @@ class SplitSessionManagerTest {
         // Simulate restore: changeApp for NARROW pane with the same package (pkg.narrow).
         // forceStopIfNeeded: getTaskState returns mode=5 (already freeform) → fast-path, no flip.
         // launchFreeformTracked: OK. getTaskState returns same taskId=11.
-        // oldTaskId (11) == newTaskId (11) → dismissReplacedTask must NOT be called.
+        // oldTaskId (11) == newTaskId (11) → the re-assert's dismissal path must NOT run.
         helper.stubLaunch("pkg.narrow")
         coEvery { helper.getTaskState("pkg.narrow") } returns
             SplitTaskState(taskId = 11, windowingMode = 5, narrow.left, narrow.top, narrow.right, narrow.bottom)
@@ -2066,7 +2066,7 @@ class SplitSessionManagerTest {
         // Session must still be Active (not collapsed to Idle).
         assertEquals(true, mgr.state.value is SplitSessionState.Active)
         // WINDOWING_FULLSCREEN flip must not have been called for the narrow task.
-        coVerify(exactly = 0) { helper.setTaskWindowingMode(11, 1) }
+        coVerify(exactly = 0) { helper.setTaskWindowingMode(11, any(), any()) }
     }
 
     @Test fun `changeApp tries gentle mode-flip then falls back to forceStop when flip fails`() = runTest {
@@ -2149,7 +2149,7 @@ class SplitSessionManagerTest {
 
     // ── Task G: changeApp Z-order fix — old task must not surface above backdrop ──────────────
 
-    @Test fun `changeApp re-asserts Z-order — old task fullscreen then backdrop front then panes focused`() = runTest {
+    @Test fun `changeApp re-asserts Z-order — backdrop front then panes focused, no fullscreen flip`() = runTest {
         val helper = mockk<HelperClient>(relaxed = true)
         val backdrop = mockk<SplitBackdrop>()
         coEvery { backdrop.show() } returns true
@@ -2165,18 +2165,27 @@ class SplitSessionManagerTest {
 
         val mgr = SplitSessionManager(helper, FakeSplitPreferences(), backdrop, backgroundScope, 60_000)
         mgr.start(SplitPair("pkg.narrow", "pkg.wide", SplitSide.RIGHT))
+        // keep the stubs, so the changeApp phase below still answers; only the recorded
+        // start() calls are forgotten. (The flag name reads backwards: answers = false keeps
+        // the answers.) The hidden traffic is start()'s, which these pins deliberately exclude.
+        clearMocks(helper, answers = false)
 
         mgr.changeApp(Pane.NARROW, "pkg.new")
 
-        // backdrop.show() invoked twice: once in start, once in dismissReplacedTask.
+        // backdrop.show() invoked twice: once in start, once in the changeApp z-order re-assert.
         coVerify(exactly = 2) { backdrop.show() }
 
-        // The old task flip must happen BEFORE the backdrop re-assert, and the re-assert
-        // BEFORE the focus calls — otherwise the old task surfaces above the backdrop.
+        // Reviewed no-kill behavior: the replaced task is left exactly where it is — no
+        // fullscreen flip, no force-stop. The re-assert only brings the backdrop front and
+        // re-raises the panes (narrow first, wide last so it ends on top).
+        // The replaced task is id 11: scoping the pin to it (any mode) names the contract —
+        // the replaced task's windowing mode is never touched.
+        coVerify(exactly = 0) { helper.setTaskWindowingMode(11, any(), any()) }
+        coVerify(exactly = 0) { helper.forceStop(any()) }
         coVerifyOrder {
-            helper.setTaskWindowingMode(11, 1)   // old narrow task dismissed to fullscreen
-            backdrop.show()                       // backdrop re-queued to front
-            helper.setFocusedTask(any())          // new pane tasks brought above backdrop
+            backdrop.show()              // backdrop re-queued to front
+            helper.setFocusedTask(20)    // replaced narrow pane re-raised (raise fallback)
+            helper.setFocusedTask(10)    // wide pane raised last, ends on top
         }
 
         // Session stays Active with the new package in the narrow pane.
@@ -2191,7 +2200,7 @@ class SplitSessionManagerTest {
         // Session stays Active; backdrop.hide() must NOT fire because no focus failure occurred.
         val helper = mockk<HelperClient>(relaxed = true)
         val backdrop = mockk<SplitBackdrop>()
-        // start() backdrop returns true; changeApp dismissReplacedTask backdrop times out.
+        // start() backdrop returns true; the changeApp re-assert backdrop times out.
         coEvery { backdrop.show() } returnsMany listOf(true, false)
         every { backdrop.hide() } just runs
         // Focus succeeds: this test covers backdrop-timeout + focus-success only.
@@ -2216,16 +2225,17 @@ class SplitSessionManagerTest {
         verify(exactly = 0) { backdrop.hide() }
     }
 
-    @Test fun `dismissReplacedTask hides backdrop when both focus fail after retry even if backdrop timed out`() = runTest {
+    @Test fun `changeApp Z-order re-assert hides backdrop when both pane raises fail`() = runTest {
         // W3 scenario: ROM never fires onResume mid-session (backdrop.show() always times out, i.e.
-        // backdropOk=false). Focus also fails after retry. The hide fallback must still fire —
-        // hiding a never-fronted backdrop is harmless (finishInstance is a no-op on a null instance).
+        // backdropOk=false). Both pane raises fail (raise + focus fallback), so the hide
+        // fallback must still fire — hiding a never-fronted backdrop is harmless
+        // (finishInstance is a no-op on a null instance).
         val helper = mockk<HelperClient>(relaxed = true)
         val backdrop = mockk<SplitBackdrop>()
-        // start() confirmed (true); changeApp dismissReplacedTask backdrop times out (false).
+        // start() confirmed (true); the changeApp re-assert backdrop times out (false).
         coEvery { backdrop.show() } returnsMany listOf(true, false)
         every { backdrop.hide() } just runs
-        // All focus calls fail (initial + retry).
+        // All raise calls fail (raise unanswered, focus fallback false).
         coEvery { helper.setFocusedTask(any()) } returns false
 
         val (wide, narrow) = boundsFor(SplitSide.RIGHT)
@@ -2244,7 +2254,7 @@ class SplitSessionManagerTest {
         assertEquals(true, mgr.state.value is SplitSessionState.Active)
     }
 
-    @Test fun `dismissReplacedTask does not hide backdrop when old-daemon fallback setFocusedTask succeeds`() = runTest {
+    @Test fun `changeApp Z-order re-assert does not hide backdrop when the focus fallback succeeds`() = runTest {
         // Old-daemon path: raiseFreeformTask returns false (new TX unrecognised) so the fallback
         // to setFocusedTask is taken; setFocusedTask succeeds for both panes. The backdrop must
         // NOT be hidden (effective1=true, effective2=true → no both-fail condition).
@@ -2270,36 +2280,6 @@ class SplitSessionManagerTest {
         assertEquals(true, mgr.state.value is SplitSessionState.Active)
         // Fallback setFocusedTask succeeded → no both-fail condition → backdrop must NOT be hidden.
         verify(exactly = 0) { backdrop.hide() }
-    }
-
-    @Test fun `changeApp same-task restore — backdrop not re-asserted when old and new task ids are identical`() = runTest {
-        // When the app was still alive after PaneClosed (same task resurfaces), changeApp reuses
-        // the existing task: oldTaskId == newTaskId, so dismissReplacedTask is skipped entirely —
-        // backdrop.show() must NOT be called a second time (already called during start()).
-        val helper = mockk<HelperClient>(relaxed = true)
-        val backdrop = mockk<SplitBackdrop>()
-        coEvery { backdrop.show() } returns true
-        every { backdrop.hide() } returns Unit
-
-        val (wide, narrow) = boundsFor(SplitSide.RIGHT)
-        helper.stubLaunch("pkg.wide", "pkg.narrow")
-        helper.stubTask("pkg.wide", taskId = 10, mode = 5, b = wide)
-        helper.stubTask("pkg.narrow", taskId = 11, mode = 5, b = narrow)
-
-        val mgr = SplitSessionManager(helper, FakeSplitPreferences(), backdrop, backgroundScope, 60_000)
-        mgr.start(SplitPair("pkg.narrow", "pkg.wide", SplitSide.RIGHT))
-
-        // Restore: same package, same task id.
-        coEvery { helper.getTaskState("pkg.narrow") } returns
-            SplitTaskState(taskId = 11, windowingMode = 5, narrow.left, narrow.top, narrow.right, narrow.bottom)
-
-        mgr.changeApp(Pane.NARROW, "pkg.narrow")
-
-        // show() called exactly once (during start only, not during the restore changeApp).
-        coVerify(exactly = 1) { backdrop.show() }
-        // No fullscreen flip (same-task guard prevents dismissReplacedTask).
-        coVerify(exactly = 0) { helper.setTaskWindowingMode(11, 1) }
-        assertEquals(true, mgr.state.value is SplitSessionState.Active)
     }
 
     // ── CX2: double-tap guard clears on every teardown path ──────────────────
@@ -2514,34 +2494,54 @@ class SplitSessionManagerTest {
         assertEquals(true, mgr.state.value is SplitSessionState.Active)
     }
 
-    @Test fun `changeApp with replaced task on displayId=2 skips dismissReplacedTask`() = runTest {
-        // When the replaced task is on the cluster (displayId=2), dismissReplacedTask would yank
-        // it back to the main display. The gate must prevent that.
+    @Test fun `changeApp re-assert leaves a departed narrow pane alone`() = runTest {
+        // When the replaced pane departed to the cluster, the z-order re-assert must not
+        // raise it via am start --display 0 — that would yank it off the cluster back to
+        // the main screen. The departed flag (`narrowPaneDepartedEmitted`) short-circuits
+        // the raise; the live pane is still re-asserted.
+        // Anti-vacuity: removing the departed gate makes the narrow raise fire and the
+        // coVerify(exactly = 0) below fails.
         val helper = mockk<HelperClient>(relaxed = true)
         val (wide, narrow) = boundsFor(SplitSide.RIGHT)
         helper.stubLaunch("pkg.wide", "pkg.narrow", "pkg.new")
         helper.stubTask("pkg.wide", 10, 5, wide)
         helper.stubTask("pkg.narrow", 11, 5, narrow)
-        coEvery { helper.setFocusedTask(any()) } returns true
+        helper.stubTask("pkg.new", taskId = 20, mode = 5, b = wide)
+        coEvery { helper.raiseFreeformTask(any(), any(), any()) } returns true
 
         val mgr = SplitSessionManager(
-            helper, FakeSplitPreferences(), FakeSplitBackdrop(), backgroundScope, tickDelayMs = 60_000,
+            helper, FakeSplitPreferences(), FakeSplitBackdrop(), backgroundScope, tickDelayMs = 100,
+            applyCalibratedBounds = { _, _ -> true },
         )
         mgr.start(SplitPair("pkg.narrow", "pkg.wide", SplitSide.RIGHT))
-
-        // Narrow departed to display 2; the new task (pkg.new) is on display 0.
+        // Narrow departs to the cluster; the watchdog arms its departed flag. Afterwards the
+        // task reads display 0 again while the flag is still set (the clearing tick has not
+        // run) — the flag, not the display check, is the load-bearing gate here.
+        coEvery { helper.getTaskState("pkg.narrow") } returnsMany listOf(
+            SplitTaskState(11, 5, 0, 0, 1280, 480, displayId = 2),
+            SplitTaskState(11, 5, narrow.left, narrow.top, narrow.right, narrow.bottom),
+        )
+        advanceTimeBy(150); runCurrent()
+        // Forget start's and the watchdog's traffic; re-stub the consumed one-shot reads.
+        // (answers = false keeps the stubs; only the recorded calls are cleared. The
+        // returnsMany above is exhausted, so re-stub explicitly.)
+        clearMocks(helper, answers = false)
+        helper.stubLaunch("pkg.new")
         coEvery { helper.getTaskState("pkg.narrow") } returns
-            SplitTaskState(taskId = 11, windowingMode = 5, 0, 0, 1280, 480, displayId = 2)
-        helper.stubTask("pkg.new", taskId = 20, mode = 5, b = narrow)
+            SplitTaskState(11, 5, narrow.left, narrow.top, narrow.right, narrow.bottom)
+        helper.stubTask("pkg.new", taskId = 20, mode = 5, b = wide)
+        coEvery { helper.raiseFreeformTask(any(), any(), any()) } returns true
 
-        val result = mgr.changeApp(Pane.NARROW, "pkg.new")
+        val result = mgr.changeApp(Pane.WIDE, "pkg.new")
 
         assertEquals(SplitStartResult.OK, result)
-        // Departed task (id=11) must NOT be set to FULLSCREEN (which would yank it off the cluster).
-        coVerify(exactly = 0) { helper.setTaskWindowingMode(11, 1) }
-        // Session updated to use pkg.new in the narrow pane.
+        // Departed narrow pane is never raised; the live wide replacement is.
+        coVerify(exactly = 0) { helper.raiseFreeformTask("pkg.narrow", any(), any()) }
+        coVerify { helper.raiseFreeformTask("pkg.new", any(), any()) }
+        // Session updated to use pkg.new in the wide pane; the narrow pair entry is untouched.
         val active = mgr.state.value as? SplitSessionState.Active
-        assertEquals("pkg.new", active?.pair?.narrowPkg)
+        assertEquals("pkg.new", active?.pair?.widePkg)
+        assertEquals("pkg.narrow", active?.pair?.narrowPkg)
     }
 
     @Test fun `changeApp same-taskId path still skips dismissal (regression guard)`() = runTest {
@@ -2566,8 +2566,8 @@ class SplitSessionManagerTest {
         val result = mgr.changeApp(Pane.NARROW, "pkg.narrow")
 
         assertEquals(SplitStartResult.OK, result)
-        // Same-taskId: no FULLSCREEN flip (dismissReplacedTask not called).
-        coVerify(exactly = 0) { helper.setTaskWindowingMode(11, 1) }
+        // Same-taskId: no windowing-mode touch for the reused task (the re-assert is skipped).
+        coVerify(exactly = 0) { helper.setTaskWindowingMode(11, any(), any()) }
         assertEquals(true, mgr.state.value is SplitSessionState.Active)
     }
 

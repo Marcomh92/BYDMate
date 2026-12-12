@@ -43,11 +43,12 @@ class SplitOverlayControllerMenuTest {
     private val sessionManager = mockk<SplitSessionManager>(relaxed = true)
     private val helperClient = mockk<HelperClient>(relaxed = true)
     private val splitPrefs = mockk<SplitPreferences>(relaxed = true)
+    private val appCatalog = mockk<SplitAppCatalog>(relaxed = true)
 
     private fun makeController(): SplitOverlayController {
         val ctx = ApplicationProvider.getApplicationContext<Context>()
         every { sessionManager.events } returns MutableSharedFlow()
-        return SplitOverlayController(ctx, Provider { sessionManager }, helperClient, splitPrefs)
+        return SplitOverlayController(ctx, Provider { sessionManager }, helperClient, splitPrefs, appCatalog)
     }
 
     // ── buildExcludedPackages: ChangePane ─────────────────────────────────────
@@ -305,7 +306,7 @@ class SplitOverlayControllerMenuTest {
         view.onMenuAction(MenuAction.PICK_LEFT)
 
         // narrowSide = RIGHT → the left column is the WIDE pane; the view must have been synced.
-        assertEquals(PickerMode.ChangePane(Pane.WIDE), controller.logic.pickerMode)
+        assertEquals(PickerMode.ChangePane(Pane.WIDE, closedPkg = null, paneScoped = true), controller.logic.pickerMode)
         assertEquals(R.string.split_picker_title_left, view.pickerTitleRes)
         // Exclusion filter that syncLogicToView applies:
         val excluded = controller.buildExcludedPackages(controller.logic.pickerMode)

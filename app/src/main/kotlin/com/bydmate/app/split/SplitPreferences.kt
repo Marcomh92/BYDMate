@@ -49,7 +49,14 @@ data class SplitPair(
  */
 @Suppress("TooManyFunctions") // two pairs, the feature switches and the split key, one prefs file
 interface SplitPreferences {
-    /** The pair a start-from-saved opens: session pair if set, else the menu pair; null = none. */
+    /**
+     * The pair a start-from-saved opens: the session pair if set, else the menu pair, with any
+     * runtime pane replacements ([getPaneOverrides]) applied; null = none.
+     *
+     * An explicit start bypasses these replacements for that session — `SplitSessionManager.start`
+     * receives the supplied pair verbatim — but this read still applies them: a pane replacement
+     * is process-lifetime by design, so a later restore opens the replacement again.
+     */
     fun getLastPair(): SplitPair?
 
     /** A launch/swap/adoption: sets the session pair; also persists it as the menu pair when that is empty. */
@@ -74,11 +81,51 @@ interface SplitPreferences {
     /** Drops the in-memory session pair only; the configured menu pair is untouched. */
     fun clearSessionPair() {}
 
+    /**
+     * Replaces the in-memory session pair without touching the persisted menu pair.
+     *
+     * Used by the pane app switcher: a replacement is a runtime decision, so it must never be
+     * adopted into the menu pair (unlike [saveLastPair]'s first-run adoption).
+     */
+    fun setSessionPair(pair: SplitPair) {}
+
+    /**
+     * Runtime pane replacements recorded by the app switcher, keyed by pane role.
+     *
+     * Memory-only by design: a replaced app overrides the configured pair for the rest of the
+     * process and is gone after a restart. Never written to the prefs file.
+     */
+    fun getPaneOverrides(): Map<Pane, String> = emptyMap()
+
+    /** Records [pkg] as [pane]'s app for the rest of this process. */
+    fun setPaneOverride(pane: Pane, pkg: String) {}
+
+    /** Drops every runtime replacement; the configured pair applies again. */
+    fun clearPaneOverrides() {}
+
+    /** Ordered package list offered by the pane app switcher; empty = every launcher app. */
+    fun getSwitcherApps(): List<String> = emptyList()
+
+    /** Persists the switcher order; blank entries are dropped. */
+    fun setSwitcherApps(pkgs: List<String>) {}
+
     /** Screen side that holds the narrow pane; persisted independently of the pair. */
     fun getNarrowSide(): SplitSide = SplitSide.RIGHT
 
     /** Persists the narrow-pane side; applied by the next split start. */
     fun setNarrowSide(side: SplitSide) {}
+
+    /**
+     * True when the per-pane app-switch buttons are drawn over a live split.
+     *
+     * Defaults to true. Turning it off hides the two corner buttons only: the pill menu still
+     * changes either pane's app. Read on every visibility sync, so the change applies as soon as
+     * our own UI leaves the foreground.
+     */
+    fun getSwitchButtonsEnabled(): Boolean = true
+
+    /** Persists the per-pane switch-button visibility. */
+    fun setSwitchButtonsEnabled(enabled: Boolean) {}
 
     /** Master switch: true when the split-screen feature is enabled (default false). */
     fun isFeatureEnabled(): Boolean
@@ -172,7 +219,15 @@ class SplitPreferencesImpl(context: Context) : SplitPreferences {
     /** In memory only: one process = one car power cycle (owner, 2026-10-26). */
     @Volatile private var sessionPair: SplitPair? = null
 
-    override fun getLastPair(): SplitPair? = sessionPair ?: getMenuPair()
+    /**
+     * Runtime app-switcher replacements, in memory only by design. Copy-on-write under a
+     * @Volatile reference so readers always see a complete map; writers are synchronized so
+     * two concurrent replacements cannot lose one another.
+     */
+    @Volatile private var paneOverrides: Map<Pane, String> = emptyMap()
+
+    override fun getLastPair(): SplitPair? =
+        applyPaneOverrides(sessionPair ?: getMenuPair(), paneOverrides)
 
     override fun saveLastPair(pair: SplitPair) {
         sessionPair = pair
@@ -187,6 +242,34 @@ class SplitPreferencesImpl(context: Context) : SplitPreferences {
         sessionPair = null
     }
 
+    override fun setSessionPair(pair: SplitPair) {
+        sessionPair = pair
+    }
+
+    override fun getPaneOverrides(): Map<Pane, String> = paneOverrides
+
+    @Synchronized
+    override fun setPaneOverride(pane: Pane, pkg: String) {
+        paneOverrides = paneOverrides + (pane to pkg)
+    }
+
+    @Synchronized
+    override fun clearPaneOverrides() {
+        paneOverrides = emptyMap()
+    }
+
+    override fun getSwitcherApps(): List<String> =
+        prefs.getString(KEY_SWITCHER_APPS, null)
+            ?.split(',')
+            ?.map(String::trim)
+            ?.filter(String::isNotEmpty)
+            .orEmpty()
+
+    override fun setSwitcherApps(pkgs: List<String>) {
+        val csv = pkgs.map(String::trim).filter(String::isNotEmpty).joinToString(",")
+        prefs.edit().putString(KEY_SWITCHER_APPS, csv).apply()
+    }
+
     override fun getNarrowSide(): SplitSide =
         when (prefs.getString(KEY_NARROW_SIDE, DEFAULT_SIDE)) {
             "left" -> SplitSide.LEFT
@@ -197,8 +280,18 @@ class SplitPreferencesImpl(context: Context) : SplitPreferences {
         prefs.edit().putString(KEY_NARROW_SIDE, side.name.lowercase()).apply()
     }
 
+    override fun getSwitchButtonsEnabled(): Boolean = prefs.getBoolean(KEY_SWITCH_BUTTONS, true)
+
+    override fun setSwitchButtonsEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_SWITCH_BUTTONS, enabled).apply()
+    }
+
+    @Synchronized
     override fun saveMenuPair(pair: SplitPair) {
         sessionPair = null
+        // An explicit Settings reconfiguration wins over runtime replacements: keeping a stale
+        // override would make the newly configured app appear to be ignored.
+        paneOverrides = emptyMap()
         writeMenuPair(pair)
     }
 
@@ -218,6 +311,7 @@ class SplitPreferencesImpl(context: Context) : SplitPreferences {
 
     override fun clearMenuPair() {
         sessionPair = null
+        paneOverrides = emptyMap()
         // KEY_NARROW_SIDE is intentionally kept: the side is a layout preference that applies to
         // the next pair the user picks, not a property of the pair being removed.
         prefs.edit()
@@ -304,6 +398,8 @@ class SplitPreferencesImpl(context: Context) : SplitPreferences {
         const val KEY_NARROW_FRACTION = "narrow_fraction"
         const val KEY_STEERING_KEYCODE = "steering_keycode"
         const val KEY_STEERING_COMPANIONS = "steering_keycode_companions"
+        const val KEY_SWITCHER_APPS = "switcher_apps"
+        const val KEY_SWITCH_BUTTONS = "switch_buttons"
         const val DEFAULT_SIDE = "right"
     }
 }

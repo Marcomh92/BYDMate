@@ -86,6 +86,7 @@ private val NavBarHeight = 64.dp
 // Indicator (24 dp icon + 2 x 4 dp), 4 dp to the label, 2 x 4 dp minimum item padding.
 private val NavBarItemChrome = 40.dp
 private const val ROUTE_ASSISTANT_SETUP = "assistant_setup"
+private const val ROUTE_SPLIT_SWITCHER = "split_switcher"
 
 enum class Screen(val route: String, val labelRes: Int, val icon: ImageVector) {
     Dashboard("dashboard", R.string.nav_tab_dashboard, Icons.Outlined.Home),
@@ -210,7 +211,8 @@ fun AppNavigation(
     }
 
     val hideBottomBar = currentDestination?.route == "welcome" ||
-        currentDestination?.route == ROUTE_ASSISTANT_SETUP
+        currentDestination?.route == ROUTE_ASSISTANT_SETUP ||
+        currentDestination?.route == ROUTE_SPLIT_SWITCHER
     // Pop up to Dashboard rather than findStartDestination(): on first launch the graph starts on
     // "welcome" which is popped on finish, so findStartDestination() misses and piles up duplicates.
     val switchTab: (String) -> Unit = { route ->
@@ -316,6 +318,9 @@ fun AppNavigation(
                     onNavigateToAgentChat = { navController.navigate("agent_chat") },
                     onNavigateToVoiceJournal = { navController.navigate("voice_journal") },
                     onNavigateToTariffPeriods = { navController.navigate("tariff_periods") },
+                    onNavigateToSwitcherApps = {
+                        navController.navigate(ROUTE_SPLIT_SWITCHER) { launchSingleTop = true }
+                    },
                     onOpenAssistantSetup = {
                         navController.navigate(ROUTE_ASSISTANT_SETUP) { launchSingleTop = true }
                     },
@@ -326,6 +331,11 @@ fun AppNavigation(
                 AssistantSetupScreen(
                     settingsVm = hiltViewModel(settingsEntry),
                     onClose = { navController.popBackStack() },
+                )
+            }
+            composable(ROUTE_SPLIT_SWITCHER) {
+                com.bydmate.app.ui.settings.SettingsSplitSwitcherScreen(
+                    onBack = { navController.popBackStack() },
                 )
             }
             composable("trip_temperature") {

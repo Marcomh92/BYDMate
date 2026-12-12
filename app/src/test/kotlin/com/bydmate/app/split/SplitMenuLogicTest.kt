@@ -93,7 +93,7 @@ class SplitMenuLogicTest {
         val cmd = logic.onMenuAction(MenuAction.PICK_LEFT, SplitSide.RIGHT)
         assertEquals(MenuCmd.None, cmd)
         assertFalse(logic.isMenuVisible)
-        assertEquals(PickerMode.ChangePane(Pane.WIDE), logic.pickerMode)
+        assertEquals(PickerMode.ChangePane(Pane.WIDE, closedPkg = null, paneScoped = true), logic.pickerMode)
     }
 
     @Test fun `PICK_RIGHT with narrowRight opens picker for NARROW pane`() {
@@ -101,20 +101,20 @@ class SplitMenuLogicTest {
         logic.onPillTap()
         val cmd = logic.onMenuAction(MenuAction.PICK_RIGHT, SplitSide.RIGHT)
         assertEquals(MenuCmd.None, cmd)
-        assertEquals(PickerMode.ChangePane(Pane.NARROW), logic.pickerMode)
+        assertEquals(PickerMode.ChangePane(Pane.NARROW, closedPkg = null, paneScoped = true), logic.pickerMode)
     }
 
     @Test fun `PICK_LEFT with narrowLeft opens picker for NARROW pane`() {
         val logic = SplitMenuLogic()
         val cmd = logic.onMenuAction(MenuAction.PICK_LEFT, SplitSide.LEFT)
-        assertEquals(PickerMode.ChangePane(Pane.NARROW), logic.pickerMode)
+        assertEquals(PickerMode.ChangePane(Pane.NARROW, closedPkg = null, paneScoped = true), logic.pickerMode)
         assertEquals(MenuCmd.None, cmd)
     }
 
     @Test fun `PICK_RIGHT with narrowLeft opens picker for WIDE pane`() {
         val logic = SplitMenuLogic()
         val cmd = logic.onMenuAction(MenuAction.PICK_RIGHT, SplitSide.LEFT)
-        assertEquals(PickerMode.ChangePane(Pane.WIDE), logic.pickerMode)
+        assertEquals(PickerMode.ChangePane(Pane.WIDE, closedPkg = null, paneScoped = true), logic.pickerMode)
         assertEquals(MenuCmd.None, cmd)
     }
 

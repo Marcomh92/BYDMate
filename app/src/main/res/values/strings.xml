@@ -2724,4 +2724,23 @@
     <string name="settings_preset_warn_voice_lang_agent">Язык помощника «%1$s» изменит режим работы голосового агента</string>
     <string name="settings_preset_warn_voice_lang_voice">Язык помощника «%1$s» подберёт подходящий голос озвучки</string>
     <string name="settings_preset_warn_unknown_keys">Пропущено незнакомых параметров: %1$d (возможно, из другой версии приложения)</string>
+    <!-- Split window-switcher app list and pane picker (RU + EN only). -->
+    <string name="split_switch_app" tools:ignore="MissingTranslation">Сменить приложение</string>
+    <string name="split_picker_cancel" tools:ignore="MissingTranslation">Отмена</string>
+    <string name="settings_split_switcher_title" tools:ignore="MissingTranslation">Приложения переключателя</string>
+    <string name="settings_split_switch_buttons_title" tools:ignore="MissingTranslation">Кнопки смены приложения в окнах</string>
+    <string name="settings_split_switch_buttons_desc" tools:ignore="MissingTranslation">Маленькие кнопки в правом верхнем углу каждого окна. Выключите, если они мешают: сменить приложение можно и в меню пилюли.</string>
+    <string name="settings_split_switcher_desc" tools:ignore="MissingTranslation">Набор приложений и порядок в переключателе окон. Пусто — все приложения.</string>
+    <string name="settings_split_switcher_screen_title" tools:ignore="MissingTranslation">Переключатель окон</string>
+    <string name="settings_split_switcher_hint" tools:ignore="MissingTranslation">Отметьте приложения и задайте порядок. Если ничего не выбрано, показываются все приложения.</string>
+    <string name="settings_split_switcher_empty" tools:ignore="MissingTranslation">Ничего не выбрано — показываются все приложения.</string>
+    <string name="settings_split_switcher_selected" tools:ignore="MissingTranslation">Выбранные</string>
+    <string name="settings_split_switcher_all" tools:ignore="MissingTranslation">Все приложения</string>
+    <string name="settings_split_switcher_show_all" tools:ignore="MissingTranslation">Показывать все</string>
+    <string name="settings_split_switcher_move_up" tools:ignore="MissingTranslation">Выше</string>
+    <string name="settings_split_switcher_move_down" tools:ignore="MissingTranslation">Ниже</string>
+    <string name="settings_split_switcher_remove" tools:ignore="MissingTranslation">Убрать</string>
+    <string name="settings_split_switcher_missing" tools:ignore="MissingTranslation">Выбранные приложения не установлены. Показываются все приложения.</string>
+    <string name="settings_split_switcher_load_failed" tools:ignore="MissingTranslation">Не удалось загрузить список приложений.</string>
+    <string name="settings_split_switcher_retry" tools:ignore="MissingTranslation">Повторить</string>
 </resources>

@@ -26,7 +26,6 @@ import javax.inject.Singleton
 
 private const val TAG = "SplitOverlayCtrl"
 private const val MENU_TICK_MS = 250L      // menu auto-hide timer interval
-private const val ICON_SIZE_PX = 64        // launcher icon size for picker grid (on-car-adjust)
 private const val MAX_FILTER_CONCURRENT = 4 // max parallel isAppSplitSupported binder calls
 
 /**
@@ -47,6 +46,7 @@ class SplitOverlayController @Inject constructor(
     private val sessionManagerProvider: Provider<SplitSessionManager>,
     private val helperClient: HelperClient,
     private val splitPrefs: SplitPreferences,
+    private val appCatalog: SplitAppCatalog,
 ) : SplitBackdrop {
 
     // Resolved lazily so Hilt can construct the object graph without a cycle.
@@ -181,7 +181,10 @@ class SplitOverlayController @Inject constructor(
             val state = sessionManager.state.value
             // A native 3:7 session is drawn by the firmware and has no pill of ours to restore.
             val active = state as? SplitSessionState.Active
-            if (active != null && !active.nativePanes) ensurePillAttached(junctionXFromCurrentState())
+            if (active != null && !active.nativePanes) {
+                ensurePillAttached(junctionXFromCurrentState())
+                syncSwitchButtons()
+            }
             val dormant = state as? SplitSessionState.Dormant
             if (dormant != null && dormant.reason == EndReason.MAXIMIZED) ensureRestoreAttached()
         }
@@ -250,6 +253,10 @@ class SplitOverlayController @Inject constructor(
                         if (!appListReady) {
                             controllerScope.launch { loadAppsIfNeeded() }
                         }
+                        // Per-pane switch buttons: the decision and the geometry live behind
+                        // switchButtonsAllowedNow() (picker closed, live freeform session, our UI
+                        // not in front, Settings toggle on) — see syncSwitchButtons().
+                        syncSwitchButtons()
                     }
                 }
             }
@@ -317,6 +324,8 @@ class SplitOverlayController @Inject constructor(
         view.onMenuAction = { action -> handleMenuAction(action) }
         view.onAppPicked = { pkg -> handleAppPicked(pkg) }
         view.onPickerBack = { handlePickerBack() }
+        view.onSwitchTap = { pane -> handleSwitchTap(pane) }
+        view.onPickerCancelled = { handlePickerCancelled() }
         view.attach(junctionX)
         view.setApps(launcherApps)
         pillView = view
@@ -497,11 +506,100 @@ class SplitOverlayController @Inject constructor(
         // is created with the correct title already in state.
         val narrowSide = (sessionManager.state.value as? SplitSessionState.Active)?.pair?.narrowSide
             ?: splitPrefs.getNarrowSide()
-        view.setPickerTitleRes(pickerTitleRes(logic.pickerMode, narrowSide))
-        view.setPickerMode(logic.pickerMode)
-        // Update the displayed app list with per-mode exclusions (Fix 3: same-app guard in data).
-        val excluded = buildExcludedPackages(logic.pickerMode)
-        view.setApps(if (excluded.isEmpty()) launcherApps else launcherApps.filter { it.pkg !in excluded })
+        val mode = logic.pickerMode
+        view.setPickerTitleRes(pickerTitleRes(mode, narrowSide))
+        // The switch buttons must be gone before the picker appears: the picker owns the pane.
+        // Delegate to syncSwitchButtons() so visibility and geometry are decided together — a
+        // picker close can then neither resurrect a toggle-hidden button nor restore stale bounds.
+        syncSwitchButtons()
+        // A pane-scoped picker is drawn over the pane it was opened for; the legacy pickers keep
+        // the full-screen window.
+        val paneBounds = (mode as? PickerMode.ChangePane)
+            ?.takeIf { it.paneScoped }
+            ?.let { boundsForPane(it.pane) }
+        view.setPickerMode(mode, paneBounds)
+        // Update the displayed app list with per-mode exclusions (Fix 3: same-app guard in data)
+        // and the Settings switcher order/selection.
+        val excluded = buildExcludedPackages(mode)
+        view.setApps(applySwitcherSelection(if (excluded.isEmpty()) launcherApps else launcherApps.filter { it.pkg !in excluded }))
+    }
+
+    /**
+     * Opens the picker for [pane] from that pane's switch button: pane-scoped, voluntary (no
+     * closed app to restore), so Cancel and back both simply dismiss it.
+     */
+    internal fun handleSwitchTap(pane: Pane) {
+        val active = sessionManager.state.value as? SplitSessionState.Active ?: return
+        if (active.nativePanes) return
+        logic.openPickerForPane(pane, paneScoped = true)
+        syncLogicToView()
+        if (!appListReady) controllerScope.launch { loadAppsIfNeeded() }
+    }
+
+    /** Explicit Cancel in the picker: dismiss without restoring (contrast [handlePickerBack]). */
+    internal fun handlePickerCancelled() {
+        logic.dismissPicker()
+        syncLogicToView()
+        tearDownPillIfIdle()
+    }
+
+    // ── Switch-button gating ──────────────────────────────────────────────────
+
+    /**
+     * Mirrors the pill's visibility rules onto the per-pane switch buttons and keeps them at the
+     * current pane bounds. Called on Active emissions and on the foreground edge.
+     */
+    private fun syncSwitchButtons() {
+        val view = pillView ?: return
+        if (!switchButtonsAllowedNow()) {
+            view.setSwitchButtonsVisible(false)
+            return
+        }
+        val active = sessionManager.state.value as? SplitSessionState.Active ?: return
+        // Visibility is applied before the attach calls so a hidden button cannot be created only
+        // to be removed again straight away.
+        view.setSwitchButtonsVisible(true)
+        val (wideBounds, narrowBounds) = boundsFor(active.pair.narrowSide, active.narrowFraction)
+        view.attachSwitchButtons(Pane.NARROW, narrowBounds)
+        view.attachSwitchButtons(Pane.WIDE, wideBounds)
+    }
+
+    /**
+     * Whether the switch buttons belong on screen right now: a live freeform session, no picker
+     * open, our own UI not in front, and the Settings toggle enabled.
+     */
+    private fun switchButtonsAllowedNow(): Boolean {
+        if (logic.pickerMode != null) return false
+        val active = sessionManager.state.value as? SplitSessionState.Active ?: return false
+        return switchButtonsAllowed(active)
+    }
+
+    /**
+     * Switch buttons exist only over a live freeform session, never above our own UI, and only
+     * while the Settings toggle leaves them enabled. Prefer [switchButtonsAllowedNow] — this
+     * predicate ignores the picker and is the pane-level half of the gate.
+     */
+    private fun switchButtonsAllowed(active: SplitSessionState.Active): Boolean =
+        !active.nativePanes && !ownAppForegrounded && splitPrefs.getSwitchButtonsEnabled()
+
+    /** Bounds of [pane] in the current Active session, or null when there is none. */
+    private fun boundsForPane(pane: Pane): SplitBounds? {
+        val active = sessionManager.state.value as? SplitSessionState.Active ?: return null
+        val (wideBounds, narrowBounds) = boundsFor(active.pair.narrowSide, active.narrowFraction)
+        return if (pane == Pane.NARROW) narrowBounds else wideBounds
+    }
+
+    /**
+     * Applies the Settings switcher selection to [apps]: the selected packages in their
+     * configured order. An empty selection means "show everything" (the feature is opt-in); a
+     * selection whose packages are all gone falls back to the full list so the picker is never
+     * empty.
+     */
+    private fun applySwitcherSelection(apps: List<LauncherAppEntry>): List<LauncherAppEntry> {
+        val selected = splitPrefs.getSwitcherApps()
+        if (selected.isEmpty()) return apps
+        val available = apps.associateBy { it.pkg }
+        return selected.mapNotNull { available[it] }.ifEmpty { apps }
     }
 
     /**
@@ -548,31 +646,14 @@ class SplitOverlayController @Inject constructor(
     private suspend fun loadAppsIfNeeded() = withContext(Dispatchers.IO) {
         if (appListReady) return@withContext
         try {
-            val pm = context.packageManager
-            val intent = android.content.Intent(android.content.Intent.ACTION_MAIN).apply {
-                addCategory(android.content.Intent.CATEGORY_LAUNCHER)
-            }
-            @Suppress("QueryPermissionsNeeded")
-            val resolved = pm.queryIntentActivities(intent, 0)
-                .filter { it.activityInfo.packageName != context.packageName }
+            // One PackageManager query + icon rasterisation owner for the whole app.
+            val resolved = appCatalog.loadLauncherApps()
 
             // Query split support concurrently (binder calls), cache results.
-            val pkgs = resolved.map { it.activityInfo.packageName }.distinct()
-            val supportMap = buildSupportCache(pkgs)
+            val supportMap = buildSupportCache(resolved.map { it.pkg })
 
-            // Build LauncherAppEntry list, filtered and sorted.
-            val entries = resolved
-                .distinctBy { it.activityInfo.packageName }
-                .filter { supportMap[it.activityInfo.packageName] != false }
-                .map { res ->
-                    val pkg = res.activityInfo.packageName
-                    val label = res.loadLabel(pm).toString()
-                    val iconDrawable = try { res.loadIcon(pm) } catch (_: Exception) {
-                        pm.defaultActivityIcon
-                    }
-                    LauncherAppEntry(pkg, label, drawableToBitmap(iconDrawable, ICON_SIZE_PX, ICON_SIZE_PX))
-                }
-                .sortedBy { it.label.lowercase() }
+            // Keep only apps that can actually fill a pane; the list is already sorted by label.
+            val entries = resolved.filter { supportMap[it.pkg] != false }
 
             launcherApps = entries
             appListReady = true

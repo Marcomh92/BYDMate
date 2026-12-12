@@ -90,6 +90,7 @@ fun SettingsScreen(
     onNavigateToAgentChat: () -> Unit = {},
     onNavigateToVoiceJournal: () -> Unit = {},
     onNavigateToTariffPeriods: () -> Unit = {},
+    onNavigateToSwitcherApps: () -> Unit = {},
     onOpenAssistantSetup: () -> Unit = {},
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
@@ -194,7 +195,7 @@ fun SettingsScreen(
                         )
                         SettingsSection.WIDGET -> WidgetSection()
                         SettingsSection.DISPLAY -> DisplaySection()
-                        SettingsSection.SPLIT -> SplitSection(viewModel)
+                        SettingsSection.SPLIT -> SplitSection(viewModel, onNavigateToSwitcherApps)
                         SettingsSection.SERVICE -> ServiceSection(state, viewModel)
                         SettingsSection.APP -> AppSection(state, viewModel)
                         SettingsSection.SMART_HOME -> SmartHomeSection(state, viewModel)

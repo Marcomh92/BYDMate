@@ -2,7 +2,7 @@
 description: Why phase 2 split uses Dormant sessions, restore-instead-of-relaunch, and session-only swap.
 keywords: [dormant, restore, split]
 status: Accepted
-related: [../features/SPLIT_SCREEN.md, ../ARCHITECTURE.md, 007-split-atomic-launch.md]
+related: [../features/SPLIT_SCREEN.md, ../ARCHITECTURE.md, 007-split-atomic-launch.md, 008-split-pane-overrides.md]
 ---
 # ADR-006 Dormant split sessions with restore instead of relaunch
 

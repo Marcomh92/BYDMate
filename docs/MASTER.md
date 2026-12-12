@@ -27,6 +27,7 @@ Kotlin, Jetpack Compose (Material3), Android 10+. Gradle build. Vehicle data is 
 - **"Advanced" mode** — projection as a separate window on the cluster display (changes the system window-mode setting)
 - **Native split** — split screen provided by the firmware, not by BYDMate windows
 - **Dormant** — a split session off-screen but remembered (pane task ids kept), restorable without relaunching
+- **Switcher** — the per-pane switch-app buttons plus the pane-scoped picker; a mid-session replacement is a process-lifetime override, never persisted
 - **Allow-list** — the closed set of vehicle commands the app may send; anything else is refused (DPP-002)
 - **Snapshot** — the latest vehicle-data sample held by the service; a missing or stale snapshot blocks gated actions (DPP-003)
 

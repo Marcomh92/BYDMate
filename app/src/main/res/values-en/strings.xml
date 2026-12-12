@@ -2554,4 +2554,23 @@
     <string name="settings_preset_warn_voice_lang_agent">Assistant language \"%1$s\" will change the voice agent mode</string>
     <string name="settings_preset_warn_voice_lang_voice">Assistant language \"%1$s\" will select a matching TTS voice</string>
     <string name="settings_preset_warn_unknown_keys">Skipped unknown parameters: %1$d (possibly from another app version)</string>
+    <!-- Split window-switcher app list and pane picker. -->
+    <string name="split_switch_app">Switch app</string>
+    <string name="split_picker_cancel">Cancel</string>
+    <string name="settings_split_switcher_title">Switcher apps</string>
+    <string name="settings_split_switch_buttons_title">Switch buttons on the windows</string>
+    <string name="settings_split_switch_buttons_desc">Small buttons in each window\'s top-right corner. Turn them off if they get in the way: the pill menu still changes either window\'s app.</string>
+    <string name="settings_split_switcher_desc">Apps and their order in the window switcher. Empty — all apps.</string>
+    <string name="settings_split_switcher_screen_title">Window switcher</string>
+    <string name="settings_split_switcher_hint">Select apps and set their order. If nothing is selected, all apps are shown.</string>
+    <string name="settings_split_switcher_empty">Nothing selected — all apps are shown.</string>
+    <string name="settings_split_switcher_selected">Selected</string>
+    <string name="settings_split_switcher_all">All apps</string>
+    <string name="settings_split_switcher_show_all">Show all</string>
+    <string name="settings_split_switcher_move_up">Move up</string>
+    <string name="settings_split_switcher_move_down">Move down</string>
+    <string name="settings_split_switcher_remove">Remove</string>
+    <string name="settings_split_switcher_missing">The selected apps are not installed. All apps are shown.</string>
+    <string name="settings_split_switcher_load_failed">Could not load the app list.</string>
+    <string name="settings_split_switcher_retry">Retry</string>
 </resources>

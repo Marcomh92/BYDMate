@@ -1,10 +1,7 @@
 package com.bydmate.app.split
 
 import android.content.Context
-import android.graphics.Bitmap
-import android.graphics.Canvas
 import android.graphics.PixelFormat
-import android.graphics.drawable.Drawable
 import android.util.Log
 import android.view.Gravity
 import android.view.KeyEvent
@@ -47,6 +44,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.Canvas as ComposeCanvas
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -90,14 +88,22 @@ private const val STACKED_BUTTONS_H = CIRCLE_WIN_SIZE * 2 + SWAP_GAP_PX
 // stacked button area + 6 items × ~64 px + top/bottom margin; on-car-adjust.
 private const val MENU_WIN_H = STACKED_BUTTONS_H + 64 * 6 + 48
 
-// Picker window (full-screen).
+// Picker window: MATCH_PARENT for the legacy full-screen picker, the pane's bounds when the
+// picker targets a single pane — i.e. from that pane's switch button or from the pill menu's
+// App-left / App-right item.
 private const val PICKER_WIN_W = WindowManager.LayoutParams.MATCH_PARENT
 private const val PICKER_WIN_H = WindowManager.LayoutParams.MATCH_PARENT
 
-// ── App entry for the picker ───────────────────────────────────────────────────
-
-/** An installed launcher app shown in the picker grid. */
-data class LauncherAppEntry(val pkg: String, val label: String, val icon: Bitmap)
+// ── Per-pane switch-app button (screen pixels; on-car-adjust) ─────────────────
+//
+// One small overlay window per pane. It sits left of the firmware caption buttons (close and
+// fullscreen), which our app cannot extend: CAPTION_RESERVE clears that caption and TOP_INSET
+// keeps the button inside the pane's title row. Sized like the pill's circle button so the two
+// overlay affordances read as one family; a larger circle reads as oversized over app content.
+private const val SWITCH_WIN_SIZE_PX = 72
+private const val SWITCH_CIRCLE_PX = 56
+private const val SWITCH_CAPTION_RESERVE_PX = 220
+private const val SWITCH_TOP_INSET_PX = 12
 
 /**
  * Which control the pill window renders: the normal swap + menu stack while a session is on
@@ -108,9 +114,12 @@ private enum class PillMode { NORMAL, RESTORE }
 // ── SplitPillView ──────────────────────────────────────────────────────────────
 
 /**
- * Manages two TYPE_APPLICATION_OVERLAY windows:
+ * Manages the split-screen overlay windows:
  * 1. **Pill + menu** — small window positioned at the pane junction; resizes when menu opens.
- * 2. **Picker** — full-screen overlay shown when an app needs to be chosen.
+ * 2. **Picker** — the legacy full-screen overlay, or a pane-sized overlay when the picker targets
+ *    one pane (that pane's switch button, or the pill menu's App-left / App-right item).
+ * 3. **Switch buttons** — one small window per pane, left of the firmware caption, while a
+ *    freeform session is live.
  *
  * All public methods must be called from the main thread.
  * [SplitOverlayController] owns the lifecycle and calls [attach] / [detach].
@@ -133,6 +142,10 @@ class SplitPillView(private val context: Context) {
     var onAppPicked: (String) -> Unit = {}
     /** System back pressed while the picker overlay is open. */
     var onPickerBack: () -> Unit = {}
+    /** A pane's switch button was tapped; the pane identifies which app to replace. */
+    var onSwitchTap: (Pane) -> Unit = {}
+    /** The explicit Cancel button in the picker was tapped (no restore, plain dismiss). */
+    var onPickerCancelled: () -> Unit = {}
 
     // WindowManager refs:
     private var wm: WindowManager? = null
@@ -142,6 +155,15 @@ class SplitPillView(private val context: Context) {
 
     private var pickerComposeView: ComposeView? = null
     private var pickerLifecycle: OverlayLifecycleOwner? = null
+    private var pickerParams: WindowManager.LayoutParams? = null
+    private var pickerBounds: SplitBounds? = null
+
+    // Per-pane switch buttons; windows exist only while a freeform session is live and visible.
+    private val switchWindows = mutableMapOf<Pane, ComposeView>()
+    private val switchLifecycles = mutableMapOf<Pane, OverlayLifecycleOwner>()
+    private val switchParams = mutableMapOf<Pane, WindowManager.LayoutParams>()
+    private val switchBounds = mutableMapOf<Pane, SplitBounds>()
+    private var switchButtonsVisible = true
 
     // ── Public API ────────────────────────────────────────────────────────────
 
@@ -170,6 +192,7 @@ class SplitPillView(private val context: Context) {
     }
 
     fun detach() {
+        detachSwitchButtons()
         hidePicker()
         pillComposeView?.let { v ->
             try { wm?.removeView(v) } catch (e: Exception) { Log.w(TAG, "removeView pill: ${e.message}") }
@@ -189,9 +212,9 @@ class SplitPillView(private val context: Context) {
         if (visible) expandPillWindow() else collapsePillWindow()
     }
 
-    fun setPickerMode(mode: PickerMode?) {
+    fun setPickerMode(mode: PickerMode?, bounds: SplitBounds? = null) {
         pickerModeState.value = mode
-        if (mode != null) showPicker() else hidePicker()
+        if (mode != null) showPicker(bounds) else hidePicker()
     }
 
     /**
@@ -329,28 +352,177 @@ class SplitPillView(private val context: Context) {
         }
     }
 
+    // ── Per-pane switch buttons ────────────────────────────────────────────────
+
+    /**
+     * Attaches or repositions [pane]'s switch button inside [bounds].
+     *
+     * Idempotent per pane, so the controller can call it on every Active state emission. While
+     * [setSwitchButtonsVisible] is false the bounds are remembered without creating a window.
+     */
+    fun attachSwitchButtons(pane: Pane, bounds: SplitBounds) {
+        switchBounds[pane] = bounds
+        if (!switchButtonsVisible) return
+        val view = switchWindows[pane]
+        val params = switchParams[pane]
+        if (view != null && params != null) {
+            applySwitchPosition(params, bounds)
+            try {
+                wm?.updateViewLayout(view, params)
+            } catch (e: Exception) {
+                Log.w(TAG, "updateViewLayout switch $pane: ${e.message}")
+            }
+            return
+        }
+        addSwitchWindow(pane, bounds)
+    }
+
+    /** Removes every switch-button window and forgets their bounds. */
+    fun detachSwitchButtons() {
+        switchWindows.forEach { (_, view) -> removeSwitchView(view) }
+        switchLifecycles.values.forEach { it.onDestroy() }
+        switchWindows.clear()
+        switchLifecycles.clear()
+        switchParams.clear()
+        switchBounds.clear()
+        switchButtonsVisible = true
+    }
+
+    /**
+     * Shows or hides the switch buttons without losing their bounds.
+     *
+     * The controller hides them while any picker is open (the picker must own the pane), while
+     * our own app is in the foreground, and when the Settings toggle disables them.
+     */
+    fun setSwitchButtonsVisible(visible: Boolean) {
+        if (switchButtonsVisible == visible) return
+        switchButtonsVisible = visible
+        if (visible) {
+            switchBounds.forEach { (pane, bounds) -> addSwitchWindow(pane, bounds) }
+            return
+        }
+        switchWindows.forEach { (_, view) -> removeSwitchView(view) }
+        switchLifecycles.values.forEach { it.onDestroy() }
+        switchWindows.clear()
+        switchLifecycles.clear()
+        switchParams.clear()
+    }
+
+    private fun removeSwitchView(view: ComposeView) {
+        try {
+            wm?.removeView(view)
+        } catch (e: Exception) {
+            Log.w(TAG, "removeView switch: ${e.message}")
+        }
+    }
+
+    private fun addSwitchWindow(pane: Pane, bounds: SplitBounds) {
+        if (switchWindows.containsKey(pane)) return
+        val windowManager = wm ?: return
+        val lifecycle = OverlayLifecycleOwner().also { it.onCreate() }
+        val params = WindowManager.LayoutParams(
+            SWITCH_WIN_SIZE_PX,
+            SWITCH_WIN_SIZE_PX,
+            overlayType(),
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT,
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            applySwitchPosition(this, bounds)
+        }
+        val compose = ComposeView(context.appLocalizedContext()).apply {
+            setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnDetachedFromWindowOrReleasedFromPool)
+            setViewTreeLifecycleOwner(lifecycle)
+            setViewTreeSavedStateRegistryOwner(lifecycle)
+            setContent {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    CircleButton(
+                        sizeDp = with(LocalDensity.current) { SWITCH_WIN_SIZE_PX.toDp() },
+                        diameterDp = with(LocalDensity.current) { SWITCH_CIRCLE_PX.toDp() },
+                        description = stringResource(R.string.split_switch_app),
+                        onClick = { this@SplitPillView.onSwitchTap(pane) },
+                    ) { SwitchAppGlyph(SWITCH_CIRCLE_PX) }
+                }
+            }
+        }
+        try {
+            windowManager.addView(compose, params)
+            switchWindows[pane] = compose
+            switchLifecycles[pane] = lifecycle
+            switchParams[pane] = params
+        } catch (e: Exception) {
+            Log.e(TAG, "addView switch $pane: ${e.message}")
+            lifecycle.onDestroy()
+        }
+    }
+
+    private fun applySwitchPosition(params: WindowManager.LayoutParams, bounds: SplitBounds) {
+        params.x = (bounds.right - SWITCH_CAPTION_RESERVE_PX - SWITCH_WIN_SIZE_PX)
+            .coerceAtLeast(bounds.left)
+        params.y = bounds.top + SWITCH_TOP_INSET_PX
+    }
+
     // ── Picker window ──────────────────────────────────────────────────────────
 
-    private fun showPicker() {
-        if (pickerComposeView != null) return
+    /**
+     * Shows the picker window, or re-applies its geometry when it is already open.
+     *
+     * A mirror()/fraction change can move the pane while a picker is open, so an existing window
+     * follows the requested bounds instead of freezing at the geometry of the first open.
+     */
+    private fun showPicker(bounds: SplitBounds?) {
+        pickerComposeView?.let { existing ->
+            applyPickerBounds(existing, bounds)
+            return
+        }
         val windowManager = wm ?: return
 
         val lifecycle = OverlayLifecycleOwner().also { it.onCreate() }
         pickerLifecycle = lifecycle
 
-        // FLAG_LAYOUT_IN_SCREEN only — no FLAG_NOT_FOCUSABLE — so the overlay window can
-        // receive key events (in particular KEYCODE_BACK) while the picker is open.
+        // No FLAG_NOT_FOCUSABLE: the window must receive KEYCODE_BACK. FLAG_NOT_TOUCH_MODAL is
+        // required only for the pane-scoped picker — a focusable window without it consumes every
+        // pointer event on the screen, which would leave the other pane inert.
         val params = WindowManager.LayoutParams(
-            PICKER_WIN_W, PICKER_WIN_H,
+            pickerWidth(bounds),
+            pickerHeight(bounds),
             overlayType(),
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT,
-        ).apply { gravity = Gravity.TOP or Gravity.START }
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            applyPickerGeometry(this, bounds)
+        }
 
-        // FOCUS_BLOCK_DESCENDANTS prevents Compose child nodes from stealing focus away from
-        // the ComposeView root, ensuring setOnKeyListener reliably fires for KEYCODE_BACK
-        // regardless of which grid cell or item the Compose focus system is on.
-        val compose = ComposeView(context.appLocalizedContext()).apply {
+        val compose = createPickerView(lifecycle)
+        pickerComposeView = compose
+
+        try {
+            windowManager.addView(compose, params)
+            pickerParams = params
+            pickerBounds = bounds
+            // Request focus so the overlay window receives key events; log on failure
+            // so on-car debugging can detect focus routing issues early.
+            val focused = compose.requestFocus()
+            if (!focused) Log.w(TAG, "showPicker: requestFocus returned false — KEYCODE_BACK may not reach picker")
+        } catch (e: Exception) {
+            Log.e(TAG, "addView picker: ${e.message}")
+            pickerLifecycle?.onDestroy()
+            pickerComposeView = null
+            pickerLifecycle = null
+            pickerParams = null
+            pickerBounds = null
+        }
+    }
+
+    /**
+     * Builds the picker's ComposeView. FOCUS_BLOCK_DESCENDANTS prevents Compose child nodes
+     * from stealing focus away from the root, ensuring setOnKeyListener reliably fires for
+     * KEYCODE_BACK regardless of which grid cell the Compose focus system is on.
+     */
+    private fun createPickerView(lifecycle: OverlayLifecycleOwner): ComposeView =
+        ComposeView(context.appLocalizedContext()).apply {
             isFocusable = true
             isFocusableInTouchMode = true
             descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
@@ -363,6 +535,7 @@ class SplitPillView(private val context: Context) {
                     titleRes = pickerTitleResState.value,
                     apps = appsState.value,
                     onAppPicked = { pkg -> this@SplitPillView.onAppPicked(pkg) },
+                    onCancel = { this@SplitPillView.onPickerCancelled() },
                 )
             }
             // Consume both DOWN and UP; act on UP to match system back convention.
@@ -378,21 +551,42 @@ class SplitPillView(private val context: Context) {
                 }
             }
         }
-        pickerComposeView = compose
 
+    /** Moves an already-open picker window to [bounds]; a no-op when it already matches. */
+    private fun applyPickerBounds(view: ComposeView, bounds: SplitBounds?) {
+        val params = pickerParams ?: return
+        if (bounds == pickerBounds) return
+        applyPickerGeometry(params, bounds)
         try {
-            windowManager.addView(compose, params)
-            // Request focus so the overlay window receives key events; log on failure
-            // so on-car debugging can detect focus routing issues early.
-            val focused = compose.requestFocus()
-            if (!focused) Log.w(TAG, "showPicker: requestFocus returned false — KEYCODE_BACK may not reach picker")
+            wm?.updateViewLayout(view, params)
         } catch (e: Exception) {
-            Log.e(TAG, "addView picker: ${e.message}")
-            pickerLifecycle?.onDestroy()
-            pickerComposeView = null
-            pickerLifecycle = null
+            Log.w(TAG, "updateViewLayout picker: ${e.message}")
         }
+        pickerBounds = bounds
     }
+
+    /**
+     * Applies [bounds] to the picker window: size, position, and touch modality.
+     * Null [bounds] is the legacy full-screen picker, which stays touch-modal.
+     *
+     * Pane-scoped pickers take keyboard/input focus (they must receive BACK), but
+     * [WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL] lets pointer events outside the pane
+     * reach the other pane. Input focus is not shared — only touches are.
+     */
+    private fun applyPickerGeometry(params: WindowManager.LayoutParams, bounds: SplitBounds?) {
+        params.width = pickerWidth(bounds)
+        params.height = pickerHeight(bounds)
+        params.x = bounds?.left ?: 0
+        params.y = bounds?.top ?: 0
+        params.flags = WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+            (if (bounds != null) WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL else 0)
+    }
+
+    private fun pickerWidth(bounds: SplitBounds?): Int =
+        bounds?.let { (it.right - it.left).coerceAtLeast(1) } ?: PICKER_WIN_W
+
+    private fun pickerHeight(bounds: SplitBounds?): Int =
+        bounds?.let { (it.bottom - it.top).coerceAtLeast(1) } ?: PICKER_WIN_H
 
     private fun hidePicker() {
         pickerComposeView?.let { v ->
@@ -401,6 +595,8 @@ class SplitPillView(private val context: Context) {
         pickerLifecycle?.onDestroy()
         pickerComposeView = null
         pickerLifecycle = null
+        pickerParams = null
+        pickerBounds = null
     }
 
     // ── Helpers ────────────────────────────────────────────────────────────────
@@ -563,6 +759,27 @@ private fun SwapGlyph() {
     }
 }
 
+/** Four app tiles: replace this pane's app with another one. Size tracks [circlePx]. */
+@Composable
+private fun SwitchAppGlyph(circlePx: Int) {
+    val iconSizeDp = with(LocalDensity.current) { (circlePx * 0.55f).toDp() }
+    ComposeCanvas(modifier = Modifier.size(iconSizeDp)) {
+        val color = Color.White.copy(alpha = 0.75f)
+        val gap = size.width * 0.16f
+        val tile = (size.width - gap) / 2f
+        val radius = tile * 0.22f
+        val second = tile + gap
+        listOf(0f to 0f, second to 0f, 0f to second, second to second).forEach { (x, y) ->
+            drawRoundRect(
+                color = color,
+                topLeft = Offset(x, y),
+                size = Size(tile, tile),
+                cornerRadius = CornerRadius(radius, radius),
+            )
+        }
+    }
+}
+
 /** Two panes side by side: bring the split back on screen. */
 @Composable
 private fun SplitGlyph() {
@@ -648,13 +865,16 @@ private fun MenuDivider() {
 }
 
 /**
- * Full-screen picker: header + grid of launcher apps, filtered/sorted by the controller.
+ * App picker: header + grid of launcher apps, filtered/sorted by the controller.
  *
- * [titleRes] names the pane the choice applies to; it is computed by the controller
- * (pickerTitleRes) because only the session knows which side the narrow pane is on.
+ * Drawn full-screen for the first-pair flow and pane-sized (pane-scoped) when opened from a
+ * pane's switch button. [titleRes] names the pane the choice applies to; it is computed by the
+ * controller (pickerTitleRes) because only the session knows which side the narrow pane is on.
  *
- * There is no explicit cancel button — the system back button is the only dismiss affordance
- * (handled by the overlay window's key listener, not by this composable).
+ * System back always acts (handled by the overlay window's key listener, not by this composable).
+ * An explicit Cancel is shown unless the pane app was closed and the picker is the recovery
+ * offer: there, Cancel would leave the session with a dead pane, so only back (which restores the
+ * closed app) and picking a replacement are offered.
  */
 @Composable
 private fun PickerContent(
@@ -662,8 +882,11 @@ private fun PickerContent(
     titleRes: Int,
     apps: List<LauncherAppEntry>,
     onAppPicked: (String) -> Unit,
+    onCancel: () -> Unit,
 ) {
     if (pickerMode == null) return
+
+    val showCancel = (pickerMode as? PickerMode.ChangePane)?.closedPkg == null
 
     // Fall back to the generic header if the title was not propagated (defensive: 0 = unset).
     val title = stringResource(if (titleRes != 0) titleRes else R.string.split_picker_title_change)
@@ -677,19 +900,37 @@ private fun PickerContent(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(horizontal = 48.dp, vertical = 32.dp),
+                .padding(horizontal = 20.dp, vertical = 16.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            Text(
-                text = title,
-                fontSize = 18.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = TextPrimary,
-                textAlign = TextAlign.Center,
+            Row(
                 modifier = Modifier.fillMaxWidth(),
-            )
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = title,
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = TextPrimary,
+                    textAlign = TextAlign.Center,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                if (showCancel) {
+                    Text(
+                        text = stringResource(R.string.split_picker_cancel),
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = TextPrimary,
+                        modifier = Modifier
+                            .clickable(onClick = onCancel)
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                    )
+                }
+            }
 
-            Spacer(Modifier.height(20.dp))
+            Spacer(Modifier.height(12.dp))
 
             // On-car-adjust: column count / icon size for the actual screen density.
             LazyVerticalGrid(
@@ -732,15 +973,4 @@ private fun AppCell(entry: LauncherAppEntry, onPicked: () -> Unit) {
             textAlign = TextAlign.Center,
         )
     }
-}
-
-// ── Bitmap helper ──────────────────────────────────────────────────────────────
-
-/** Renders a [Drawable] to a [Bitmap] scaled to [w]×[h] pixels. */
-internal fun drawableToBitmap(drawable: Drawable, w: Int, h: Int): Bitmap {
-    val bitmap = Bitmap.createBitmap(w.coerceAtLeast(1), h.coerceAtLeast(1), Bitmap.Config.ARGB_8888)
-    val canvas = Canvas(bitmap)
-    drawable.setBounds(0, 0, canvas.width, canvas.height)
-    drawable.draw(canvas)
-    return bitmap
 }
