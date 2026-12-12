@@ -24,7 +24,39 @@ No `upstream` remote is configured by default. Listing the delta requires it
 | Commits the fork adds on top of upstream | `git log upstream/main..HEAD --oneline` |
 | Files the fork changes vs upstream | `git diff upstream/main...HEAD --stat` |
 
-What the fork owns (functional scope, not a file list): freeform split-screen sessions — pill and restore overlay with three fork-only glyphs, pane-scoped picker, per-pane switch-app buttons, the switcher-app editor (ordered multi-select), the split settings subpage (`SCREENS_WIDGET` → `SUBPAGE_SPLIT`) with its search-index entry, the extra nav route `split_switcher`, `agent/AgentTools.kt` split verbs, and the automation split-toggle side action. Plus the fork-only docs tree, ADRs and `known_issues/`, and the fork update-check endpoint (see §7). The fork's split documentation lives only in root `README.md`; upstream's `README.en.md` does not describe the fork's split feature — do not "fix" that asymmetry. `README.md` / `CHANGELOG.md` / `README.en.md` / `README.zh.md` / `CHANGELOG.en.md` deltas are maintained alongside, but those five files are owned by the release process, not by this guide.
+### Reading the ahead/behind numbers
+
+GitHub's fork banner counts commits the fork has that upstream does not, so it grows
+with every fork commit and never returns to zero. It is not a sync-distance gauge.
+
+| Banner | Meaning |
+|---|---|
+| `N ahead, 0 behind` | in sync — every upstream commit is contained here |
+| `N ahead, M behind` | upstream moved on; `M` is the signal to sync (§2) |
+
+To establish which upstream version the fork contains, use the merge base — it cannot
+drift and does not depend on commit counts:
+
+```powershell
+git fetch upstream --tags
+git merge-base main upstream/main    # last upstream commit fully contained here
+```
+
+Expect that SHA to be the tag named in the newest merge commit subject
+(`Merge upstream v5.0.0 into the fork`); `git describe --tags <sha>` names it. A merge
+base newer than the subject means a sync landed without a matching message; older
+means the message is stale.
+
+What the fork owns (functional scope, not a file list): freeform split-screen sessions — pill and restore overlay with three fork-only glyphs, pane-scoped picker, per-pane switch-app buttons, the switcher-app editor (ordered multi-select), the split settings subpage (`SCREENS_WIDGET` → `SUBPAGE_SPLIT`) with its search-index entry, the extra nav route `split_switcher`, `agent/AgentTools.kt` split verbs, and the automation split-toggle side action. Plus the fork-only docs tree, ADRs and `known_issues/`, and the fork update-check endpoint (see §7).
+
+Split documentation: root `README.md` carries the full fork picture; `README.en.md`
+carries the split feature and the window-switching modes, but not the per-pane switch
+buttons or the switcher-apps editor. That gap is deliberate — do not port the extra
+fork material into `README.en.md`.
+
+The `README.md` / `CHANGELOG.md` / `README.en.md` / `README.zh.md` / `CHANGELOG.en.md`
+deltas are maintained alongside, but those five files are owned by the release process,
+not by this guide.
 
 Never enumerate the delta from memory — always compute it live with the
 table above before syncing or describing the fork.
