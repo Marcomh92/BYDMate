@@ -2,6 +2,7 @@ package com.bydmate.app.media
 
 import android.view.accessibility.AccessibilityNodeInfo
 import com.bydmate.app.navdata.NavA11yExtractor
+import com.bydmate.app.navdata.NavPackages
 
 /** On-demand a11y read of the Navigator screen.
  *
@@ -28,7 +29,9 @@ object NaviScreenReader {
     fun read(root: AccessibilityNodeInfo?): ScreenInfo? {
         if (root == null) return null
         val pkg = root.packageName?.toString() ?: return null
-        if (pkg !in com.bydmate.app.navdata.NavPackages.GUIDANCE_SOURCES) return null
+        // View ids are the Yandex layouts'. On a Google Maps screen every lookup returns null,
+        // which is indistinguishable from an empty Navigator — and would overwrite a live route.
+        if (!NavPackages.isYandex(pkg)) return null
         val maneuverDist = textOf(root, "$pkg:id/${NavA11yExtractor.DISTANCE_ID}")
         val maneuverMetrics = textOf(root, "$pkg:id/${NavA11yExtractor.METRICS_ID}")
         return ScreenInfo(

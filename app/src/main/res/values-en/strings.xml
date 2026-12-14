@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<resources>
+<resources xmlns:tools="http://schemas.android.com/tools">
     <string name="app_name">BYDMate</string>
     <string name="settings_language_title">Language</string>
     <string name="settings_font_scale_title">Text size</string>
@@ -1258,6 +1258,8 @@
     <string name="settings_voice_model_unpacking">Unpacking… %1$d%%</string>
     <string name="voice_listening">Listening</string>
     <string name="voice_thinking">Thinking</string>
+    <string name="voice_choice_cancelled">Cancelled</string>
+    <string name="voice_choice_cancel">Cancel</string>
     <string name="voice_error_model_missing">Voice model is not downloaded. Get it in Settings, Assistant section.</string>
     <string name="voice_error_cloud_stt_missing">Speech recognition for this language needs an OpenRouter key and the speech detector. Open the Language page in Settings, Assistant section.</string>
     <string name="voice_block_park_required">Park required</string>
@@ -1330,10 +1332,21 @@
     <string name="settings_agent_gender_female">Female</string>
     <string name="settings_route_navigator_label">Navigator for routes</string>
     <string name="settings_route_navigator_yandex">Yandex Navigator</string>
+    <string name="settings_route_navigator_google">Google Maps</string>
     <string name="settings_route_navigator_dgis">2GIS</string>
     <string name="settings_route_navigator_maps">Yandex Maps</string>
     <string name="settings_route_navigator_waze">Waze</string>
     <string name="settings_route_navigator_hint">Which app opens for routes and map search</string>
+    <string name="settings_session_window_label" tools:ignore="MissingTranslation">Keep the conversation</string>
+    <string name="settings_session_window_hint" tools:ignore="MissingTranslation">How many seconds after the answer the assistant still continues the same conversation when you press the button again. Checked at the moment of the press.</string>
+    <string name="settings_session_window_value" tools:ignore="MissingTranslation">%1$d s</string>
+    <string name="settings_poi_source_label" tools:ignore="MissingTranslation">Places along the route</string>
+    <string name="settings_poi_source_hint" tools:ignore="MissingTranslation">Auto uses Google when a Maps key is set, otherwise OpenStreetMap. Google factors traffic into the detour estimate; OSM estimates by distance.</string>
+    <string name="settings_poi_source_auto" tools:ignore="MissingTranslation">Auto</string>
+    <string name="settings_poi_source_osm" tools:ignore="MissingTranslation">OpenStreetMap</string>
+    <string name="settings_poi_source_google" tools:ignore="MissingTranslation">Google</string>
+    <string name="settings_maps_key_label" tools:ignore="MissingTranslation">Google Maps key</string>
+    <string name="settings_maps_key_hint" tools:ignore="MissingTranslation">A separate Maps Platform key for Places and Routes; an AI Studio key does not replace it. Requires billing and quotas; a REST key can only be restricted by IP. Leave empty to search via OpenStreetMap.</string>
     <string name="settings_agent_memory_title">Driver memory</string>
     <string name="settings_agent_memory_hint">The agent remembers your name and lasting preferences when you tell it to. Say “forget …” to drop a single fact</string>
     <string name="settings_agent_memory_empty">Nothing remembered yet</string>

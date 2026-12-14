@@ -8,9 +8,11 @@ import com.bydmate.app.data.automation.AutomationEngine
 import com.bydmate.app.data.automation.DispatchResult
 import com.bydmate.app.data.local.entity.ActionDef
 import com.bydmate.app.util.appStringsOver
+import io.mockk.Runs
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
+import io.mockk.just
 import io.mockk.mockk
 import io.mockk.verify
 import kotlinx.coroutines.flow.Flow
@@ -117,6 +119,10 @@ class VoiceControllerAgentFallbackTest {
 
         // Default: no pending agent question (individual tests override AFTER construction).
         coEvery { agentOrchestrator.expectsFollowUp() } returns false
+        // Mic-session seam: startContinuousSession() stamps the trigger, the session
+        // teardown / hard stop clears it. Both are direct calls, so a strict mock must answer.
+        every { agentOrchestrator.markTriggered() } just Runs
+        every { agentOrchestrator.clearTrigger() } just Runs
 
         return VoiceController(audioCapture, dispatcher, earcon, gate,
             automationEngine, automationResolver, agentOrchestrator, mockk<Context>(relaxed = true), ttsEngine, journal, continuousAsr,

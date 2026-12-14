@@ -1,0 +1,393 @@
+package com.bydmate.app.agent
+
+import android.provider.ContactsContract
+import com.bydmate.app.agent.call.CallOutcome
+import com.bydmate.app.agent.call.CallStarter
+import com.bydmate.app.agent.call.CallStarterResolver
+import com.bydmate.app.agent.call.CallToolContributor
+import com.bydmate.app.agent.choice.ChoiceClock
+import com.bydmate.app.agent.choice.ChoiceIndexParser
+import com.bydmate.app.agent.choice.ChoiceOption
+import com.bydmate.app.agent.choice.ChoiceOutcome
+import com.bydmate.app.agent.choice.ChoicePresenter
+import com.bydmate.app.agent.choice.ChoiceSelection
+import com.bydmate.app.agent.choice.ChoiceSelectionBridge
+import com.bydmate.app.agent.choice.ChoiceSession
+import com.bydmate.app.agent.choice.ChoiceSessionManager
+import com.bydmate.app.agent.choice.ChoiceToolContributor
+import com.bydmate.app.agent.choice.ParsedChoice
+import com.bydmate.app.agent.contacts.Contact
+import com.bydmate.app.agent.contacts.ContactNormalizer
+import com.bydmate.app.agent.contacts.ContactPhone
+import com.bydmate.app.agent.contacts.ContactsProvider
+import com.bydmate.app.agent.contacts.ContactsToolContributor
+import com.bydmate.app.agent.contacts.DriverMemoryAliasResolver
+import com.bydmate.app.agent.nav.NavigationCapabilities
+import com.bydmate.app.agent.nav.NavigationCommand
+import com.bydmate.app.agent.nav.NavigationProvider
+import com.bydmate.app.agent.nav.NavigationProviderResolver
+import com.bydmate.app.agent.nav.NavigationResult
+import com.bydmate.app.agent.nav.NavigationStateStore
+import com.bydmate.app.agent.nav.NavigationToolContributor
+import com.bydmate.app.data.repository.SettingsRepository
+import io.mockk.coEvery
+import io.mockk.every
+import io.mockk.mockk
+import kotlinx.coroutines.test.runTest
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * Choice → navigation/call acceptance flows (U15).
+ *
+ * Pins the seams the unit suites cannot see in isolation:
+ * - A5/A6: `present_options` → selection (overlay tap id and voice ordinal) → `navigation_add_stop`
+ *   uses the selected label; the pick reaches the next turn as the `[выбор: …]` note prefix, never
+ *   as a synthetic tool message.
+ * - A3: `navigation_add_stop` on the Google provider reports the
+ *   `route_reissued_guidance_restarted` wording, never "stop added".
+ * - A4: two-plus contact matches always go through the choice session; a single match goes straight
+ *   to `place_call`; `place_call` never claims `calling` without an `Ok` outcome.
+ */
+class ChoiceNavCallFlowTest {
+
+    private var clock = 0L
+    private val choiceClock = ChoiceClock { clock }
+
+    private class FakeChoicePresenter(var showResult: Boolean = true) : ChoicePresenter {
+        val shown = mutableListOf<ChoiceSession>()
+        val hidden = mutableListOf<String>()
+        override fun isAvailable(): Boolean = true
+        override fun show(session: ChoiceSession): Boolean {
+            shown += session
+            return showResult
+        }
+        override fun hide(choiceId: String) {
+            hidden += choiceId
+        }
+    }
+
+    private class FakeNavProvider(override val id: String = "test") : NavigationProvider {
+        override val capabilities = NavigationCapabilities(
+            canStart = true,
+            canAddStop = true,
+            canManageRoute = true,
+            canObserveGuidance = true,
+        )
+        var lastCommand: NavigationCommand? = null
+        var result: NavigationResult = NavigationResult.Ok("guidance_started")
+        override suspend fun execute(command: NavigationCommand): NavigationResult {
+            lastCommand = command
+            return result
+        }
+    }
+
+    private class FakeContactsProvider : ContactsProvider {
+        var contacts: List<Contact> = emptyList()
+        val queries = mutableListOf<String>()
+        override suspend fun search(
+            query: String,
+            limit: Int,
+            includeAddresses: Boolean,
+        ): Result<List<Contact>> {
+            queries += query
+            return Result.success(ContactNormalizer.rank(contacts, query).take(limit.coerceAtLeast(1)))
+        }
+    }
+
+    private class FakeCallStarter(var outcome: CallOutcome = CallOutcome.Started) : CallStarter {
+        var received: String? = null
+        override suspend fun start(normalizedNumber: String): CallOutcome {
+            received = normalizedNumber
+            return outcome
+        }
+    }
+
+    private fun presentArgs(kind: String, labels: List<String>): JSONObject {
+        val options = JSONArray()
+        labels.forEachIndexed { index, label ->
+            options.put(JSONObject().put("id", "o${index + 1}").put("label", label))
+        }
+        return JSONObject().put("kind", kind).put("options", options)
+    }
+
+    private fun phone(number: String): ContactPhone = ContactPhone(
+        number = number,
+        normalized = ContactNormalizer.normalizeNumber(number),
+        type = ContactsContract.CommonDataKinds.Phone.TYPE_MOBILE,
+    )
+
+    private suspend fun addStop(nav: NavigationToolContributor, label: String): JSONObject =
+        JSONObject(
+            nav.execute(
+                AgentToolCall("2", "navigation_add_stop", "{}"),
+                JSONObject().put("destination", label),
+            )!!,
+        )
+
+    // ------------------------------------------------- A5/A6: choice flow --
+
+    @Test
+    fun `A5_present_options_tap_id_flows_into_navigation_add_stop`() = runTest {
+        val presenter = FakeChoicePresenter(showResult = true)
+        val bridge = ChoiceSelectionBridge(choiceClock)
+        val sessions = ChoiceSessionManager(presenter, choiceClock, bridge)
+        val choices = ChoiceToolContributor(sessions)
+        val labels = listOf("Лукойл, Ленина 12", "Роснефть, Мира 5", "Татнефть, Заречная 1")
+
+        val presented = JSONObject(
+            choices.execute(AgentToolCall("1", "present_options", "{}"), presentArgs("poi", labels))!!,
+        )
+        assertEquals("awaiting_selection", presented.getString("status"))
+
+        // Overlay tap on the second row resolves by id; the overlay handler stores the pick.
+        val selection = (sessions.resolveOptionId("o2") as ChoiceOutcome.Selected).selection
+        assertEquals("Роснефть, Мира 5", selection.label)
+        bridge.put(selection)
+
+        val provider = FakeNavProvider()
+        val resolver = mockk<NavigationProviderResolver>()
+        every { resolver.resolve() } returns provider
+        val state = NavigationStateStore()
+        state.set(NavigationStateStore.Route("test", "Казань", emptyList(), System.currentTimeMillis()))
+        val nav = NavigationToolContributor(resolver, state)
+
+        // The model passes the selected label straight to navigation_add_stop — never an invention.
+        val result = addStop(nav, bridge.take()!!.label)
+        assertTrue(result.getBoolean("ok"))
+        val command = provider.lastCommand as NavigationCommand.AddStop
+        assertEquals("Казань", command.destination)
+        assertEquals(listOf("Роснефть, Мира 5"), command.waypoints)
+    }
+
+    @Test
+    fun `A6_voice_ordinal_selects_the_second_option_for_add_stop`() = runTest {
+        val presenter = FakeChoicePresenter(showResult = false)
+        val bridge = ChoiceSelectionBridge(choiceClock)
+        val sessions = ChoiceSessionManager(presenter, choiceClock, bridge)
+        val choices = ChoiceToolContributor(sessions)
+        val labels = listOf("Лукойл, Ленина 12", "Роснефть, Мира 5", "Татнефть, Заречная 1")
+
+        // Screen unavailable: the model speaks the options, the driver answers "второй".
+        val presented = JSONObject(
+            choices.execute(AgentToolCall("1", "present_options", "{}"), presentArgs("poi", labels))!!,
+        )
+        assertEquals("spoken_only", presented.getString("status"))
+
+        val live = sessions.current()!!
+        val parsed = ChoiceIndexParser.parse("второй", live.options)
+        assertTrue("ordinal answer must map to the second option", parsed is ParsedChoice.Ordinal)
+        assertEquals(2, (parsed as ParsedChoice.Ordinal).index)
+        val selection = (sessions.resolveIndex(2) as ChoiceOutcome.Selected).selection
+        assertEquals("Роснефть, Мира 5", selection.label)
+        bridge.put(selection)
+
+        val provider = FakeNavProvider()
+        val resolver = mockk<NavigationProviderResolver>()
+        every { resolver.resolve() } returns provider
+        val state = NavigationStateStore()
+        state.set(NavigationStateStore.Route("test", "Казань", emptyList(), System.currentTimeMillis()))
+        val nav = NavigationToolContributor(resolver, state)
+
+        val result = addStop(nav, bridge.take()!!.label)
+        assertTrue(result.getBoolean("ok"))
+        val command = provider.lastCommand as NavigationCommand.AddStop
+        assertEquals(listOf("Роснефть, Мира 5"), command.waypoints)
+    }
+
+    @Test
+    fun `A6_pick_returns_as_vybor_note_prefix_never_a_tool_message`() = runTest {
+        val backend = ChoiceFlowBackend(ArrayDeque(listOf(Result.success(AgentReply("Добавляю остановку", emptyList())))))
+        val tools = mockk<AgentTools>()
+        val repo = mockk<SettingsRepository>()
+        coEvery { repo.isAgentEnabled() } returns true
+        coEvery { repo.sessionResumeWindowSec() } returns 45
+        coEvery { tools.schemas() } returns JSONArray()
+        val orch = AgentOrchestrator(backend, tools, repo).also { it.nowMs = { 1_000_000L } }
+        val bridge = ChoiceSelectionBridge(ChoiceClock { 1_000_000L })
+        bridge.put(ChoiceSelection("c1", 2, "o2", "Роснефть, Мира 5", "poi"))
+        orch.injectChoiceSelections(bridge)
+
+        orch.ask("второй")
+
+        val msgs = backend.requests.single()
+        val user = msgs.last() as AgentMessage.User
+        assertTrue(
+            "pick must ride the next user line, was: ${user.content}",
+            user.content.startsWith("[выбор: poi, вариант 2, Роснефть, Мира 5] "),
+        )
+        // A tool message without a matching tool_calls entry is rejected by every provider.
+        assertTrue(msgs.none { it is AgentMessage.Tool })
+    }
+
+    private class ChoiceFlowBackend(val replies: ArrayDeque<Result<AgentReply>>) : AgentBackend {
+        val requests = mutableListOf<List<AgentMessage>>()
+        override suspend fun isConfigured() = true
+        override suspend fun chat(
+            messages: List<AgentMessage>,
+            tools: JSONArray?,
+            onDelta: ((String) -> Unit)?,
+        ): Result<AgentReply> {
+            requests += messages.toList()
+            return replies.removeFirstOrNull() ?: Result.failure(IllegalStateException("no scripted reply"))
+        }
+    }
+
+    // ------------------------------------------------- A3: Google wording --
+
+    @Test
+    fun `A3_google_add_stop_reports_restarted_guidance_never_stop_added`() = runTest {
+        // The machine tag is GoogleMapsNavigationProvider's reissue contract (OK_REISSUED): Maps
+        // exposes no append-to-live-route API, so adding a stop re-issues the whole route and
+        // guidance restarts. The contributor owns the driver-facing sentence for that tag.
+        val provider = FakeNavProvider(id = "google")
+        provider.result = NavigationResult.Ok("route_reissued_guidance_restarted")
+        val resolver = mockk<NavigationProviderResolver>()
+        every { resolver.resolve() } returns provider
+        val state = NavigationStateStore()
+        state.set(NavigationStateStore.Route("google", "Казань", emptyList(), System.currentTimeMillis()))
+        val nav = NavigationToolContributor(resolver, state)
+
+        val result = addStop(nav, "Роснефть, Мира 5")
+
+        assertTrue(result.getBoolean("ok"))
+        assertEquals(
+            "Маршрут перестроен с новой остановкой, навигация перезапущена.",
+            result.getString("message"),
+        )
+        assertFalse(
+            "must not claim a plain stop insertion",
+            result.getString("message").contains("stop added", ignoreCase = true),
+        )
+    }
+
+    // ------------------------------------------------- A4: contacts/call --
+
+    private fun contactsStack(): Triple<FakeContactsProvider, ChoiceSessionManager, ContactsToolContributor> {
+        val provider = FakeContactsProvider()
+        val sessions = ChoiceSessionManager(FakeChoicePresenter(), choiceClock, ChoiceSelectionBridge(choiceClock))
+        return Triple(provider, sessions, ContactsToolContributor(provider, DriverMemoryAliasResolver(), sessions))
+    }
+
+    private fun callStack(provider: FakeContactsProvider): Pair<FakeCallStarter, CallToolContributor> {
+        val starter = FakeCallStarter()
+        val resolver = mockk<CallStarterResolver>()
+        every { resolver.resolve() } returns starter
+        return starter to CallToolContributor(provider, DriverMemoryAliasResolver(), resolver)
+    }
+
+    @Test
+    fun `A4_two_contact_matches_always_go_through_the_choice_session`() = runTest {
+        val (provider, sessions, contacts) = contactsStack()
+        provider.contacts = listOf(
+            Contact(1L, "Маша Иванова", listOf(phone("+79161234561"))),
+            Contact(2L, "Маша Петрова", listOf(phone("+79161234562"))),
+        )
+        sessions.present("probe", null, listOf(ChoiceOption("x", "y")))
+
+        val result = JSONObject(
+            contacts.execute(
+                AgentToolCall("1", "search_contacts", "{}"),
+                JSONObject().put("query", "маша"),
+            )!!,
+        )
+
+        // Presenting again replaces the probe: the search owns the live session now.
+        assertEquals("contact", sessions.current()?.kind)
+        assertTrue(result.getBoolean("ok"))
+        val options = result.getJSONArray("options")
+        assertEquals(2, options.length())
+        assertTrue(options.getString(0).endsWith("+79161234561"))
+        assertTrue(options.getString(1).endsWith("+79161234562"))
+    }
+
+    @Test
+    fun `A4_single_contact_match_goes_straight_to_place_call`() = runTest {
+        val (provider, _, contacts) = contactsStack()
+        provider.contacts = listOf(Contact(1L, "Маша", listOf(phone("+79161234567"))))
+
+        val found = JSONObject(
+            contacts.execute(
+                AgentToolCall("1", "search_contacts", "{}"),
+                JSONObject().put("query", "маша"),
+            )!!,
+        )
+        assertTrue(found.getBoolean("ok"))
+        assertEquals("found", found.getString("status"))
+        assertEquals("+79161234567", found.getString("number"))
+
+        val (starter, call) = callStack(provider)
+        val result = JSONObject(
+            call.execute(
+                AgentToolCall("2", "place_call", "{}"),
+                JSONObject().put("contact", "Маша"),
+            )!!,
+        )
+        assertTrue(result.getBoolean("ok"))
+        assertEquals("calling", result.getString("status"))
+        assertEquals("+79161234567", starter.received)
+    }
+
+    @Test
+    fun `A4_place_call_name_only_with_two_matches_refuses_ambiguous`() = runTest {
+        val provider = FakeContactsProvider()
+        provider.contacts = listOf(
+            Contact(1L, "Маша", listOf(phone("+79161234561"))),
+            Contact(2L, "Маша", listOf(phone("+79161234562"))),
+        )
+        val (starter, call) = callStack(provider)
+
+        val result = JSONObject(
+            call.execute(
+                AgentToolCall("1", "place_call", "{}"),
+                JSONObject().put("contact", "Маша"),
+            )!!,
+        )
+
+        // Two-plus matches never dial blind: the model must disambiguate via search_contacts first.
+        assertFalse(result.getBoolean("ok"))
+        assertEquals("ambiguous", result.getString("status"))
+        assertNull(starter.received)
+    }
+
+    @Test
+    fun `A4_place_call_failure_never_claims_calling`() = runTest {
+        val provider = FakeContactsProvider()
+        provider.contacts = listOf(Contact(1L, "Маша", listOf(phone("+79161234567"))))
+        val (starter, call) = callStack(provider)
+        starter.outcome = CallOutcome.Failed("boom")
+
+        val result = JSONObject(
+            call.execute(
+                AgentToolCall("1", "place_call", "{}"),
+                JSONObject().put("contact", "Маша"),
+            )!!,
+        )
+
+        assertFalse(result.getBoolean("ok"))
+        assertEquals("call_failed", result.getString("status"))
+        assertFalse(result.toString().contains("\"calling\""))
+    }
+}
+
+/*
+ * Logic Verified:
+ * - A5: present_options (tap id o2) → resolveOptionId → navigation_add_stop carries the selected
+ *   label as the appended waypoint.
+ * - A6: spoken "второй" → ChoiceIndexParser.Ordinal(2) → resolveIndex → same label reaches
+ *   navigation_add_stop; the consumed pick rides the next user line as "[выбор: …]" with no
+ *   synthetic Tool message in the provider request.
+ * - A3: the Google reissue tag route_reissued_guidance_restarted maps to the restarted-guidance
+ *   sentence, never a "stop added" claim.
+ * - A4: 2+ matches present a "contact" choice session carrying the numbers; a single match
+ *   returns the number and place_call dials it (calling only on Started); name-only with 2+
+ *   matches refuses ambiguous without dialling; a failed starter never reports calling.
+ * Bugs Documented: none found while writing these tests.
+ * Fakes Updated: none (local private fakes only: presenters, providers, starter, backend).
+ * Review Status: not yet reviewed.
+ */

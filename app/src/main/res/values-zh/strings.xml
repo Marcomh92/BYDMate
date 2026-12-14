@@ -1436,6 +1436,7 @@
     <string name="settings_agent_gender_female">女声</string>
     <string name="settings_route_navigator_label">路线导航应用</string>
     <string name="settings_route_navigator_yandex">Yandex 导航</string>
+    <string name="settings_route_navigator_google">Google 地图</string>
     <string name="settings_route_navigator_dgis">2GIS</string>
     <string name="settings_route_navigator_maps">Yandex 地图</string>
     <string name="settings_route_navigator_waze">Waze</string>

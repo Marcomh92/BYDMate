@@ -26,8 +26,10 @@ abstract class AgentModule {
         fun provideIsMoving(gate: VoiceGate): () -> Boolean =
             { (gate.vehicleSnapshot()?.speed ?: 0) > 0 }
 
-        // Driver facts for the system prompt. Read lazily per turn so a remember_fact call
-        // shows up in the very next prompt without rebuilding the orchestrator.
+        // Driver facts for the system prompt. The orchestrator reads this once per session and
+        // freezes the result in System[1] so the cached prefix stays valid (A12); a remember_fact
+        // or single forget_fact lands in the prompt of the NEXT session, while forget-all resets
+        // the freeze immediately. Detached turns (automations) never include it.
         @Provides
         @Singleton
         fun provideDriverMemoryBlock(memory: DriverMemory): () -> String =

@@ -155,6 +155,7 @@ object SetupPresetLabels {
             "right" to R.string.split_action_side_right,
         ),
         SetupField.SYSTEM_ROUTE_NAVIGATOR to mapOf(
+            RouteNavigatorUris.GOOGLE to R.string.settings_route_navigator_google,
             RouteNavigatorUris.YANDEX to R.string.settings_route_navigator_yandex,
             RouteNavigatorUris.DGIS to R.string.settings_route_navigator_dgis,
             RouteNavigatorUris.MAPS to R.string.settings_route_navigator_maps,

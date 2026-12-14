@@ -288,11 +288,13 @@ class CodexR1Batch1SafetyAndAgentTest {
     @Test
     fun `R1-29 System 0 and System 1 stay byte-identical across turns even on DayMemory eviction and midnight`() = runTest {
         coEvery { settingsRepository.isAgentEnabled() } returns true
+        coEvery { settingsRepository.sessionResumeWindowSec() } returns 300
         val day = DayMemory(prefs = null)
         day.record("Q1", "A1", localAt(23, 10))
         day.record("Q2", "A2", localAt(23, 20))
         day.record("Q3", "A3", localAt(23, 30))
         day.record("Q4", "A4", localAt(23, 40))
+        val driver = DriverMemory(prefs = null)
 
         var clock = localAt(23, 57, second = 0, dayOffset = 0)
         val backend = FakeBackend(ArrayDeque(listOf(
@@ -305,10 +307,13 @@ class CodexR1Batch1SafetyAndAgentTest {
             backend = backend,
             tools = toolsMock,
             settingsRepository = settingsRepository,
+            memoryBlock = { driver.promptBlock() },
             dayMemory = day,
         ).also { it.nowMs = { clock } }
 
         orch.ask("Q5")
+        // Driver memory changes mid-session — the frozen block must not move with it.
+        driver.remember("Водителя зовут Андрей")
         clock = localAt(23, 58, second = 30, dayOffset = 0)
         orch.ask("Q6")
         assertFalse("Q1 expected evicted from DayMemory cap 5", day.facts().any { it.question == "Q1" })
@@ -330,15 +335,24 @@ class CodexR1Batch1SafetyAndAgentTest {
         assertTrue(sys1Turn1.contains("Q4"))
         assertEquals(sys1Turn1, sys1Turn2)
         assertEquals(sys1Turn1, sys1Turn3)
+        assertFalse("mid-session driver fact leaked into the frozen block: $sys1Turn2", sys1Turn2.contains("Андрей"))
     }
 
-    // ── R1-30: Tool compaction <= 320 UTF-8 bytes & prefix stability ─────────
+    // ── R1-30: Oversized tool result capped once, then byte-identical ───────
+    // History is append-only: a result over the 1 200-byte append cap is stored once as valid
+    // JSON with "truncated":true (critical keys survive) and replayed byte-identical — never
+    // rewritten, so the provider prefix stays valid (A10).
 
     @Test
-    fun `R1-30 compacted Cyrillic tool result fits 320 UTF-8 bytes and stays byte-identical on later turns`() = runTest {
+    fun `R1-30 oversized Cyrillic tool result is capped once as valid JSON and stays byte-identical`() = runTest {
         coEvery { settingsRepository.isAgentEnabled() } returns true
-        val largeCyrillicJson = """{"stations":[{"name":"${"Ж".repeat(600)}"}]}"""
-        assertTrue(largeCyrillicJson.toByteArray(Charsets.UTF_8).size > 1000)
+        coEvery { settingsRepository.sessionResumeWindowSec() } returns 45
+        val largeCyrillicJson = JSONObject()
+            .put("ok", true)
+            .put("charge_note", "по пути есть зарядка")
+            .put("stations", JSONArray().put(JSONObject().put("name", "Ж".repeat(600))))
+            .toString()
+        assertTrue(largeCyrillicJson.toByteArray(Charsets.UTF_8).size > 1_200)
 
         val toolsMock = mockk<AgentTools>(relaxed = true)
         coEvery { toolsMock.schemas() } returns JSONArray()
@@ -354,17 +368,22 @@ class CodexR1Batch1SafetyAndAgentTest {
         val orch = AgentOrchestrator(backend, toolsMock, settingsRepository).also { it.nowMs = { NOW_MS } }
 
         orch.ask("найди зарядки")
-        orch.ask("подробнее")
-        orch.ask("ещё детали")
-        orch.ask("другой вопрос")
-        val turn4Tool = backend.requests.last().filterIsInstance<AgentMessage.Tool>().single().content
-        val turn4Bytes = turn4Tool.toByteArray(Charsets.UTF_8).size
-        assertTrue("compacted tool output $turn4Bytes bytes > 320: $turn4Tool", turn4Bytes <= 320)
-        assertTrue(turn4Tool.contains("\"compacted\":true"))
+        val stored = backend.requests.last().filterIsInstance<AgentMessage.Tool>().single().content
+        val storedBytes = stored.toByteArray(Charsets.UTF_8).size
+        assertTrue("capped tool output $storedBytes bytes > 1200: $stored", storedBytes <= 1_200)
+        val parsed = JSONObject(stored)  // must stay valid JSON, not a cut string
+        assertTrue("missing truncated marker: $stored", parsed.optBoolean("truncated"))
+        assertTrue("critical ok dropped: $stored", parsed.optBoolean("ok"))
+        assertTrue("critical charge_note dropped: $stored", parsed.has("charge_note"))
 
+        orch.ask("подробнее")
+        assertEquals(stored, backend.requests.last().filterIsInstance<AgentMessage.Tool>().single().content)
+        orch.ask("ещё детали")
+        assertEquals(stored, backend.requests.last().filterIsInstance<AgentMessage.Tool>().single().content)
+        orch.ask("другой вопрос")
+        assertEquals(stored, backend.requests.last().filterIsInstance<AgentMessage.Tool>().single().content)
         orch.ask("ещё вопрос")
-        val turn5Tool = backend.requests.last().filterIsInstance<AgentMessage.Tool>().single().content
-        assertEquals(turn4Tool, turn5Tool)
+        assertEquals(stored, backend.requests.last().filterIsInstance<AgentMessage.Tool>().single().content)
     }
 
     // ── R1-31: DriverPreferenceResolver preserves explicit seat heating level ─
@@ -589,6 +608,7 @@ class CodexR1Batch1SafetyAndAgentTest {
     @Test
     fun `Read2-2 askDetached keeps vehicle passport model kind units but omits places and automations`() = runTest {
         coEvery { settingsRepository.isAgentEnabled() } returns true
+        coEvery { settingsRepository.sessionResumeWindowSec() } returns 45
         val passport = CarPassportBuilder.build(
             CarPassportInput(
                 modelName = "Leopard 3",

@@ -1405,6 +1405,8 @@
     <string name="settings_voice_model_unpacking">Распаковка… %1$d%%</string>
     <string name="voice_listening">Слушаю</string>
     <string name="voice_thinking">Думаю</string>
+    <string name="voice_choice_cancelled" tools:ignore="MissingTranslation">Отменено</string>
+    <string name="voice_choice_cancel" tools:ignore="MissingTranslation">Отмена</string>
     <string name="voice_error_model_missing">Голосовая модель не загружена. Скачайте её в Настройках, раздел Помощник.</string>
     <string name="voice_error_cloud_stt_missing">Для распознавания речи на этом языке нужны ключ OpenRouter и детектор речи. Откройте страницу «Язык» в Настройках, раздел Помощник.</string>
     <string name="voice_block_park_required">Требуется паркинг</string>
@@ -1477,10 +1479,21 @@
     <string name="settings_agent_gender_female">Женский</string>
     <string name="settings_route_navigator_label">Навигатор для маршрутов</string>
     <string name="settings_route_navigator_yandex">Яндекс Навигатор</string>
+    <string name="settings_route_navigator_google">Google Карты</string>
     <string name="settings_route_navigator_dgis">2ГИС</string>
     <string name="settings_route_navigator_maps">Яндекс Карты</string>
     <string name="settings_route_navigator_waze">Waze</string>
     <string name="settings_route_navigator_hint">Какое приложение открывать для маршрутов и поиска на карте</string>
+    <string name="settings_session_window_label" tools:ignore="MissingTranslation">Продолжать разговор</string>
+    <string name="settings_session_window_hint" tools:ignore="MissingTranslation">Сколько секунд после ответа ассистент продолжает тот же разговор, если вы снова нажмёте кнопку. Проверяется в момент нажатия.</string>
+    <string name="settings_session_window_value" tools:ignore="MissingTranslation">%1$d с</string>
+    <string name="settings_poi_source_label" tools:ignore="MissingTranslation">Поиск мест по пути</string>
+    <string name="settings_poi_source_hint" tools:ignore="MissingTranslation">Авто — Google при наличии ключа Maps, иначе OpenStreetMap. Google учитывает пробки в оценке объезда, OSM оценивает по расстоянию.</string>
+    <string name="settings_poi_source_auto" tools:ignore="MissingTranslation">Авто</string>
+    <string name="settings_poi_source_osm" tools:ignore="MissingTranslation">OpenStreetMap</string>
+    <string name="settings_poi_source_google" tools:ignore="MissingTranslation">Google</string>
+    <string name="settings_maps_key_label" tools:ignore="MissingTranslation">Ключ Google Maps</string>
+    <string name="settings_maps_key_hint" tools:ignore="MissingTranslation">Отдельный ключ Maps Platform для Places и Routes: ключ AI Studio его не заменяет. Нужен включённый биллинг и лимиты; у REST-ключа ограничение только по IP. Пустое поле — поиск через OpenStreetMap.</string>
     <string name="settings_agent_memory_title">Память о водителе</string>
     <string name="settings_agent_memory_hint">Агент запоминает имя и устойчивые предпочтения, когда вы ему об этом говорите. Скажите «забудь …», чтобы убрать один факт</string>
     <string name="settings_agent_memory_empty">Пока ничего не запомнено</string>

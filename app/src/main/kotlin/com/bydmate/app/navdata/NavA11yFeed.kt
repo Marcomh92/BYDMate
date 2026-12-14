@@ -32,6 +32,10 @@ object NavA11yFeed {
      *  re-read when no read happened for this long, looked at on the same period. */
     private const val TIMER_READ_MS = 5_000L
 
+    /** Mirrors `NavGuidanceHub.ACTIVE_TIMEOUT_MS`: a Google panel may keep a route alive only
+     *  while guidance was actually read inside this window. */
+    private const val GOOGLE_KEEPALIVE_WINDOW_MS = 90_000L
+
     /** Re-enabling starts a fresh diagnostic episode: the transition-only flags below
      *  would otherwise survive a HUD off/on cycle and swallow the first edge log. */
     @Volatile var enabled: Boolean = false
@@ -148,8 +152,12 @@ object NavA11yFeed {
         service: SteeringWheelKeyService,
     ): Boolean {
         noGuidanceTrace.navigatorFound()
+        val pkg = runCatching { root.packageName?.toString() }.getOrNull()
+        val google = pkg != null && NavPackages.isGoogle(pkg)
         try {
-            return when (val result = NavA11yExtractor.read(root)) {
+            if (google) return readGoogleWindow(root, nowMs, src)
+            val result = NavA11yExtractor.read(root)
+            return when (result) {
                 is NavA11yExtractor.ReadResult.Guidance -> {
                     feedGuidance(root, result.data, nowMs, src)
                     true
@@ -167,6 +175,56 @@ object NavA11yFeed {
             @Suppress("DEPRECATION")
             runCatching { root.recycle() }
         }
+    }
+
+    /** Whether the last Google read was guidance, and when: bounds the panel keep-alive. */
+    @Volatile private var lastGoogleGuidanceMs = 0L
+
+    /** Last code/bucket logged: this path reads ~1×/s for the whole drive, so log edges only. */
+    @Volatile private var lastLoggedCode = -1
+    @Volatile private var lastLoggedBucket = -1
+
+    /** Google Maps: its panel is read from visible text, so the Yandex id probes and the widget
+     *  counts do not apply. The weaker [GoogleMapsA11yExtractor.Result.Panel] keeps a live route
+     *  alive through a repaint without asserting a maneuver; anything else counts as a lost read. */
+    private fun readGoogleWindow(root: AccessibilityNodeInfo, nowMs: Long, src: String): Boolean =
+        when (val result = GoogleMapsA11yExtractor.read(root)) {
+            is GoogleMapsA11yExtractor.Result.Guidance -> {
+                NavGuidanceHub.update(result.data, NavGuidanceHub.Source.A11Y, nowMs)
+                lastGoogleGuidanceMs = nowMs
+                // No tree dump here: the dump is an id walk built for the Yandex layouts.
+                logGoogleGuidance(src, result.data.maneuverGaode, result.data.distanceMeters)
+                traceGuidanceAgain(src, nowMs)
+                true
+            }
+            is GoogleMapsA11yExtractor.Result.Panel -> {
+                NavGuidanceHub.countA11yNoGuidance()
+                // Only a panel seen while guidance was read recently keeps the route alive: an
+                // unconditional refresh would let a finished route's summary outlive its route.
+                if (nowMs - lastGoogleGuidanceMs <= GOOGLE_KEEPALIVE_WINDOW_MS) {
+                    NavGuidanceHub.keepAlive(nowMs)
+                }
+                false
+            }
+            is GoogleMapsA11yExtractor.Result.None -> {
+                NavGuidanceHub.countA11yNoGuidance()
+                if (result.truncated) Log.w(TAG, "google read truncated at ${result.visited} nodes")
+                false
+            }
+        }
+
+    /** One line per maneuver/distance bucket: this path reads the panel ~1×/s while driving. */
+    private fun logGoogleGuidance(src: String, code: Int, meters: Int) {
+        val bucket = when {
+            meters < 100 -> 0
+            meters < 500 -> 1
+            meters < 1_000 -> 2
+            else -> 3
+        }
+        if (code == lastLoggedCode && bucket == lastLoggedBucket) return
+        lastLoggedCode = code
+        lastLoggedBucket = bucket
+        Log.i(TAG, "google guidance: code=$code bucket=$bucket src=$src")
     }
 
     /** A guidance read of [root] into the hub, then its tree dump, unknown-maneuver log and
@@ -204,6 +262,10 @@ object NavA11yFeed {
     private fun readViaEventSource(event: AccessibilityEvent?, nowMs: Long): Boolean {
         val root = climbToWindowRoot(runCatching { event?.source }.getOrNull()) ?: return false
         try {
+            val pkg = runCatching { root.packageName?.toString() }.getOrNull()
+            // This path only ever fed the Yandex parser and stays Yandex-only: a sub-window climbed
+            // from an event carries no maneuver card, and the Google extractor needs the full tree.
+            if (pkg == null || !NavPackages.isYandex(pkg)) return false
             // read() re-checks the package: the climb can land in a host window that merely
             // embeds the Navigator, and a foreign root reads as NotNavigator.
             val result = NavA11yExtractor.read(root)

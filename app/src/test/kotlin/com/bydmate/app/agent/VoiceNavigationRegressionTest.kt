@@ -43,8 +43,9 @@ import org.robolectric.annotation.Config
 
 /**
  * Regressions from the 2026-12-10 Leopard 3 live drive:
- * 1. `compactOldToolResults` stripped `find_chargers` coordinates on the very next turn,
- *    forcing `navigate_to` into text search mode where auto-Go ("Поехали") cannot run.
+ * 1. History is append-only, so a stored `find_chargers` result is never rewritten: a capped
+ *    tool result keeps its bytes on every later turn and `navigate_to` always sees the same
+ *    coordinates the model acted on.
  * 2. Exiting `split37` while BYDMate covered the split started relaunching NavigatorActivity;
  *    an immediate `startActivity` was aborted by DiLink ActivityStarter and threw an uncaught
  *    RuntimeException that skipped split restore and leaked a raw Java class name to the LLM.
@@ -71,7 +72,7 @@ class VoiceNavigationRegressionTest {
     }
 
     @Test
-    fun `find_chargers coordinates survive follow-up turns before compacting on older turns`() = runTest {
+    fun `find_chargers coordinates survive follow-up turns byte-identical under append-only history`() = runTest {
         val chargersJson = """{"status_source":"test","connector":"GB/T","connector_known":true,""" +
             """"status_known":true,"status_scope":"connector","where":"around","radius_km":30,"chargers":[""" +
             """{"name":"Станция Северная","address":"ул. Примерная, 10",""" +
@@ -81,10 +82,15 @@ class VoiceNavigationRegressionTest {
             """"direction_from_car":"северо-восток","lat":55.7620,"lon":37.6310,"status":"free","connectors_total":2,""" +
             """"connectors_free":1,"max_power_kw":80,"price_per_kwh":0.58,"currency":"BYN"}],""" +
             """"note":"distance_km по прямой; когда водитель выберет станцию, вызови navigate_to с её lat и lon"}"""
-        assertTrue(chargersJson.toByteArray(Charsets.UTF_8).size > 900)
+        val fixtureBytes = chargersJson.toByteArray(Charsets.UTF_8).size
+        // Precondition for this regression test (not the cap path itself — that is pinned by the
+        // R1-30 trio): the live-drive fixture must stay under the 1 200-byte append cap so it is
+        // stored verbatim, and every later turn must replay those exact bytes.
+        assertTrue("fixture must stay under the 1200 B append cap: $fixtureBytes", fixtureBytes < 1_200)
 
         val settings = mockk<SettingsRepository>(relaxed = true) {
             coEvery { isAgentEnabled() } returns true
+            coEvery { sessionResumeWindowSec() } returns 45
         }
         val tools = mockk<AgentTools>(relaxed = true) {
             coEvery { schemas() } returns JSONArray()
@@ -107,26 +113,23 @@ class VoiceNavigationRegressionTest {
         // Turn 1: find_chargers returns full list with lat/lon.
         orch.ask("что по зарядкам рядом?")
 
-        // Turn 2 (immediate follow-up "поехали во вторую"): coordinates MUST still be intact!
+        // Every later turn replays the stored bytes verbatim — never rewritten, never re-compacted.
+        // Collect the tool payloads per request (not singleOrNull: a request carrying two Tool
+        // messages must fail loudly below instead of silently dropping the turn under comparison).
         orch.ask("хорошо, поехали во вторую")
-        val turn2Tool = backend.requests.last().filterIsInstance<AgentMessage.Tool>().single().content
-        assertTrue("Turn 2 lost charger coordinates: $turn2Tool", turn2Tool.contains("55.762"))
-        assertTrue("Turn 2 lost charger name: $turn2Tool", turn2Tool.contains("Станция Южная"))
-
-        // Turn 3 (second follow-up): coordinates still intact.
         orch.ask("или лучше в первую")
-        val turn3Tool = backend.requests.last().filterIsInstance<AgentMessage.Tool>().single().content
-        assertTrue("Turn 3 lost charger coordinates: $turn3Tool", turn3Tool.contains("55.751"))
-
-        // Turn 4 (older turn): now compacts to <= 320 UTF-8 bytes and stays stable on Turn 5.
         orch.ask("а какая завтра погода?")
-        val turn4Tool = backend.requests.last().filterIsInstance<AgentMessage.Tool>().single().content
-        assertTrue("Turn 4 should compact old tool: $turn4Tool", turn4Tool.contains("\"compacted\":true"))
-        assertTrue(turn4Tool.toByteArray(Charsets.UTF_8).size <= 320)
-
         orch.ask("спасибо")
-        val turn5Tool = backend.requests.last().filterIsInstance<AgentMessage.Tool>().single().content
-        assertEquals(turn4Tool, turn5Tool)
+
+        val toolContents = backend.requests.map { req ->
+            req.filterIsInstance<AgentMessage.Tool>().map { it.content }
+        }
+        assertTrue("expected the stored tool result in the replayed history", toolContents.any { it.isNotEmpty() })
+        val stored = toolContents.first { it.isNotEmpty() }
+        assertEquals("each request must carry exactly the one stored tool result", listOf(chargersJson), stored)
+        toolContents.filter { it.isNotEmpty() }.forEach { assertEquals("a later turn rewrote the stored tool result", stored, it) }
+        assertTrue("lost charger coordinates: ${stored.first()}", stored.first().contains("55.762"))
+        assertTrue("lost charger name: ${stored.first()}", stored.first().contains("Станция Южная"))
     }
 
     @Test

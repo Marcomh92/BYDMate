@@ -49,6 +49,7 @@ class AgentOrchestratorShortCircuitTest {
         gender: TtsGender = TtsGender.MALE,
     ): AgentOrchestrator {
         coEvery { repo.isAgentEnabled() } returns true
+        coEvery { repo.sessionResumeWindowSec() } returns 45
         coEvery { tools.schemas() } returns JSONArray()
         return AgentOrchestrator(
             backend, tools, repo,

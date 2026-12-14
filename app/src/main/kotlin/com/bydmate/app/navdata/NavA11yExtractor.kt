@@ -54,7 +54,9 @@ object NavA11yExtractor {
     fun read(root: AccessibilityNodeInfo?): ReadResult {
         if (root == null) return ReadResult.NotNavigator
         val pkg = root.packageName?.toString() ?: return ReadResult.NotNavigator
-        if (pkg !in NavPackages.GUIDANCE_SOURCES) return ReadResult.NotNavigator
+        // This extractor only knows the Yandex view ids. A Google Maps root would read as
+        // NoGuidance after nine failed lookups, which the feed would count as a lost read.
+        if (!NavPackages.isYandex(pkg)) return ReadResult.NotNavigator
         val raw = NavGuidanceParser.RawFields(
             maneuverDesc = descOf(root, "$pkg:id/$MANEUVER_ID"),
             exitNumber = textOf(root, "$pkg:id/$EXIT_NUMBER_ID"),

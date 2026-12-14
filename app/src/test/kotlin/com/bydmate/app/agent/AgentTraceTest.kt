@@ -32,6 +32,7 @@ class AgentTraceTest {
 
     private fun orchestrator(backend: AgentBackend, lines: MutableList<String>): AgentOrchestrator {
         coEvery { repo.isAgentEnabled() } returns true
+        coEvery { repo.sessionResumeWindowSec() } returns 45
         coEvery { tools.schemas() } returns JSONArray()
         return AgentOrchestrator(backend, tools, repo).also { it.trace = { line -> lines += line } }
     }
@@ -127,13 +128,15 @@ class AgentTraceTest {
             toolLine.contains("<${settlementResult.length} chars, redacted>"))
     }
 
-    // find_chargers lists the stations around the car with their addresses: the same leak as
-    // where_am_i, so only its length is traced. The arguments carry no place and stay.
+    // find_chargers lists the stations around the car with their addresses, and its args
+    // may carry the picked place (a picked label is "<name>, <address>", `city` is a settlement
+    // name): both sides are traced as a length only, never verbatim.
     @Test fun find_chargers_result_is_redacted_to_a_length_in_the_trace() = runTest {
         val chargersResult = """{"chargers":[{"name":"ТЦ Dana Mall","address":"Минск, ул. Мстиславца, 11","distance_km":0.5}]}"""
+        val args = """{"where":"ahead"}"""
         coEvery { tools.execute(any(), any()) } returns chargersResult
         val backend = FakeBackend(ArrayDeque(listOf(
-            Result.success(AgentReply(null, listOf(AgentToolCall("c1", "find_chargers", """{"where":"ahead"}""")))),
+            Result.success(AgentReply(null, listOf(AgentToolCall("c1", "find_chargers", args)))),
             Result.success(AgentReply("Рядом ТЦ Dana Mall", emptyList())),
         )))
         val lines = mutableListOf<String>()
@@ -141,15 +144,19 @@ class AgentTraceTest {
 
         val toolLine = lines.single { it.startsWith("tool find_chargers") }
         assertTrue("result content leaked in tool line: $toolLine", !toolLine.contains("Мстиславца"))
-        assertTrue("no redacted length in tool line: $toolLine",
-            toolLine.contains("<${chargersResult.length} chars, redacted>"))
-        assertTrue("arguments missing in tool line: $toolLine", toolLine.contains("""args={"where":"ahead"}"""))
+        assertTrue("no redacted result length in tool line: $toolLine",
+            toolLine.contains("result=<${chargersResult.length} chars, redacted>"))
+        assertTrue("args must be a redacted length, not verbatim, in tool line: $toolLine",
+            toolLine.contains("args=<${args.length} chars, redacted>"))
     }
 
-    // Field log 28.09: "где мы" failed and the trace said only "<N chars, redacted>". where_am_i's
-    // error answers are fixed texts with no place in them, so an error is traced in full.
-    @Test fun where_am_i_error_is_traced_in_full() = runTest {
-        coEvery { tools.execute(any(), any()) } returns """{"error":"сервис карт недоступен, не могу определить, где мы"}"""
+    // Place-tool results are traced as a length only on every verdict, error included: an
+    // error result may quote the settlement it failed on, so the sink line carries the verdict
+    // (and the parsed error code in the trace event), never the text. Field triage for failed
+    // place lookups now relies on code=, not on the message.
+    @Test fun where_am_i_error_result_is_redacted_to_a_length_in_the_trace() = runTest {
+        val errJson = """{"error":"сервис карт недоступен, не могу определить, где мы"}"""
+        coEvery { tools.execute(any(), any()) } returns errJson
         val backend = FakeBackend(ArrayDeque(listOf(
             Result.success(AgentReply(null, listOf(AgentToolCall("c1", "where_am_i", "{}")))),
             Result.success(AgentReply("Не могу определить", emptyList())),
@@ -158,7 +165,9 @@ class AgentTraceTest {
         orchestrator(backend, lines).ask("где мы")
 
         val toolLine = lines.single { it.startsWith("tool where_am_i") }
-        assertTrue("error text missing in tool line: $toolLine",
-            toolLine.contains("-> error") && toolLine.contains("сервис карт недоступен"))
+        assertTrue("error verdict missing in tool line: $toolLine", toolLine.contains("-> error"))
+        assertTrue("error text leaked in tool line: $toolLine", !toolLine.contains("сервис карт"))
+        assertTrue("no redacted result length in tool line: $toolLine",
+            toolLine.contains("result=<${errJson.length} chars, redacted>"))
     }
 }

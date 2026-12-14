@@ -68,6 +68,7 @@ import com.bydmate.app.agent.DriverMemory
 import com.bydmate.app.agent.LlmConnectionResolver
 import com.bydmate.app.cluster.DEFAULT_VOICE_KEYCODE
 import com.bydmate.app.data.automation.RouteNavigatorUris
+import com.bydmate.app.data.repository.SettingsRepository
 import com.bydmate.app.diagnostics.Trace
 import com.bydmate.app.diagnostics.TraceArea
 import com.bydmate.app.ui.components.AppAlertDialog
@@ -634,6 +635,7 @@ private fun AssistantPersonaAndMemory(state: SettingsUiState, viewModel: Setting
             }
             SettingDivider()
             val routeNavigatorIds = listOf(
+                RouteNavigatorUris.GOOGLE,
                 RouteNavigatorUris.YANDEX,
                 RouteNavigatorUris.DGIS,
                 RouteNavigatorUris.MAPS,
@@ -643,6 +645,7 @@ private fun AssistantPersonaAndMemory(state: SettingsUiState, viewModel: Setting
                 title = stringResource(R.string.settings_route_navigator_label),
                 description = stringResource(R.string.settings_route_navigator_hint),
                 options = listOf(
+                    stringResource(R.string.settings_route_navigator_google),
                     stringResource(R.string.settings_route_navigator_yandex),
                     stringResource(R.string.settings_route_navigator_dgis),
                     stringResource(R.string.settings_route_navigator_maps),
@@ -651,6 +654,42 @@ private fun AssistantPersonaAndMemory(state: SettingsUiState, viewModel: Setting
                 selectedIndex = routeNavigatorIds.indexOf(state.routeNavigator).coerceAtLeast(0),
                 onSelect = { viewModel.setRouteNavigator(routeNavigatorIds[it]) },
             )
+            SettingDivider()
+            val resumeWindowOptions = (listOf(10, 30, 45, 60, 90, 120, 300) + state.sessionResumeWindowSec)
+                .distinct()
+                .sorted()
+            SettingChipRow(
+                title = stringResource(R.string.settings_session_window_label),
+                description = stringResource(R.string.settings_session_window_hint),
+                options = resumeWindowOptions.map {
+                    stringResource(R.string.settings_session_window_value, it)
+                },
+                selectedIndex = resumeWindowOptions.indexOf(state.sessionResumeWindowSec)
+                    .takeIf { it >= 0 }
+                    ?: resumeWindowOptions.indexOf(SettingsRepository.DEFAULT_SESSION_RESUME_WINDOW_SEC),
+                onSelect = { viewModel.setSessionResumeWindowSec(resumeWindowOptions[it]) },
+            )
+            val poiSourceIds = listOf(POI_SOURCE_AUTO, POI_SOURCE_OSM, POI_SOURCE_GOOGLE)
+            SettingChipRow(
+                title = stringResource(R.string.settings_poi_source_label),
+                description = stringResource(R.string.settings_poi_source_hint),
+                options = listOf(
+                    stringResource(R.string.settings_poi_source_auto),
+                    stringResource(R.string.settings_poi_source_osm),
+                    stringResource(R.string.settings_poi_source_google),
+                ),
+                selectedIndex = poiSourceIds.indexOf(state.poiSource.ifBlank { POI_SOURCE_AUTO })
+                    .coerceAtLeast(0),
+                onSelect = { viewModel.setPoiSource(poiSourceIds[it]) },
+            )
+            SettingsTextField(
+                label = stringResource(R.string.settings_maps_key_label),
+                value = state.googleMapsApiKey,
+                onValueChange = { viewModel.setGoogleMapsApiKey(it) },
+                keyboardType = KeyboardType.Password,
+                secret = true,
+            )
+            SettingHint(stringResource(R.string.settings_maps_key_hint))
         }
     }
 
@@ -932,3 +971,8 @@ private fun AssistantMoreRow(onClick: () -> Unit) {
         }
     }
 }
+
+/** `poi_source` picker values; "auto" is stored blank, matching the resolver's contract. */
+private const val POI_SOURCE_AUTO = "auto"
+private const val POI_SOURCE_OSM = "osm"
+private const val POI_SOURCE_GOOGLE = "google"

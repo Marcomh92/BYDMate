@@ -8,8 +8,10 @@ import com.bydmate.app.data.automation.AutomationEngine
 import com.bydmate.app.data.vehicle.AutoVoiceReply
 import com.bydmate.app.helper.HelperBinderProtocol
 import com.bydmate.app.util.appStringsOver
+import io.mockk.Runs
 import io.mockk.coEvery
 import io.mockk.every
+import io.mockk.just
 import io.mockk.mockk
 import io.mockk.verify
 import io.mockk.verifyOrder
@@ -91,6 +93,10 @@ class VoiceControllerFirmwareDuckTest {
         coEvery { orchestrator.ask(any(), any(), any()) } returns AgentResult.Disabled
         coEvery { orchestrator.noteAction(any()) } returns Unit
         coEvery { orchestrator.expectsFollowUp() } returns false
+        // Mic-session seam: pressAndStop() starts and stops a real session, and both are
+        // direct (non-runCatching) calls, so this strict mock must answer them.
+        every { orchestrator.markTriggered() } just Runs
+        every { orchestrator.clearTrigger() } just Runs
         val context = mockk<Context>(relaxed = true)
         return VoiceController(
             capture, mockk<ActionDispatcher>(relaxed = true), mockk(relaxed = true), gate,

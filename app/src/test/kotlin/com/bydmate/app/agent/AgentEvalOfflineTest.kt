@@ -73,6 +73,7 @@ class AgentEvalOfflineTest {
     // back as an answer, for every acting case in the set.
     @Test fun an_acting_case_runs_through_the_loop() = runTest {
         coEvery { repo.isAgentEnabled() } returns true
+        coEvery { repo.sessionResumeWindowSec() } returns 45
         val tools = mockk<AgentTools>()
         coEvery { tools.schemas() } returns JSONArray()
         val calls = mutableListOf<String>()
@@ -98,6 +99,7 @@ class AgentEvalOfflineTest {
     // A "don't act" case that the model answers in words must leave the car alone.
     @Test fun a_no_act_case_touches_nothing() = runTest {
         coEvery { repo.isAgentEnabled() } returns true
+        coEvery { repo.sessionResumeWindowSec() } returns 45
         val tools = mockk<AgentTools>()
         coEvery { tools.schemas() } returns JSONArray()
         for (case in AgentEvalCases.NO_ACT) {

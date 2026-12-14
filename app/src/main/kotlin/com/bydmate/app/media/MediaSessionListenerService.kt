@@ -112,7 +112,7 @@ class MediaSessionListenerService : NotificationListenerService() {
     // views (waits up to 3 s) - it runs on the lane thread, never here.
     override fun onNotificationPosted(sbn: StatusBarNotification) {
         runCatching {
-            if (sbn.packageName !in NavPackages.GUIDANCE_SOURCES) return
+            if (sbn.packageName !in NavPackages.NOTIFICATION_SOURCES) return
             val notification = sbn.notification
             val pkg = sbn.packageName
             val id = sbn.id
@@ -138,7 +138,7 @@ class MediaSessionListenerService : NotificationListenerService() {
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {
         if (sbn == null) return
         runCatching {
-            if (sbn.packageName !in NavPackages.GUIDANCE_SOURCES) return
+            if (sbn.packageName !in NavPackages.NOTIFICATION_SOURCES) return
             // Donor removal semantics: never deactivate immediately - Navigator
             // flickers its notification on refresh. The debounced grace check runs
             // on the lane; the raw-text holder clears right away as before.

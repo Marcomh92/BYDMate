@@ -92,6 +92,7 @@ class Wave5CMemoryAndDialogTest {
         language: VoiceLanguage = VoiceLanguage.RU,
     ): AgentOrchestrator {
         coEvery { repo.isAgentEnabled() } returns true
+        coEvery { repo.sessionResumeWindowSec() } returns 45
         coEvery { tools.schemas() } returns JSONArray()
         return AgentOrchestrator(
             backend,
@@ -228,8 +229,16 @@ class Wave5CMemoryAndDialogTest {
         assertEquals("", m.promptBlock(localAt(10, 5)))
     }
 
-    @Test fun `orchestrator compacts old tool results over 400 bytes while keeping recent follow-up turns verbatim`() = runTest {
-        val largeJson = """{"stations":[{"name":"${"A".repeat(1500)}"}]}"""
+    // History is append-only: a tool result over the 1 200-byte append cap is stored once as
+    // valid JSON with "truncated":true (critical keys survive) and replayed byte-identical on
+    // later turns — never rewritten, so the provider prefix stays valid.
+    @Test fun `oversized tool result is capped once as valid JSON and replayed byte-identical`() = runTest {
+        val largeJson = JSONObject()
+            .put("ok", true)
+            .put("charge_note", "по пути есть зарядка")
+            .put("stations", JSONArray().put(JSONObject().put("name", "A".repeat(1500))))
+            .toString()
+        assertTrue(largeJson.toByteArray(Charsets.UTF_8).size > 1_200)
         coEvery { tools.execute(any(), any()) } returns largeJson
         val backend = FakeBackend(
             replies = ArrayDeque(listOf(
@@ -243,20 +252,23 @@ class Wave5CMemoryAndDialogTest {
         val orch = orchestrator(backend)
 
         orch.ask("найди зарядки")
-        val freshTool = backend.requests[1].filterIsInstance<AgentMessage.Tool>().single()
-        assertEquals(largeJson, freshTool.content)
+        val stored = backend.requests[1].filterIsInstance<AgentMessage.Tool>().single().content
+        assertTrue(
+            "capped tool output ${stored.toByteArray(Charsets.UTF_8).size} bytes > 1200: $stored",
+            stored.toByteArray(Charsets.UTF_8).size <= 1_200,
+        )
+        val parsed = JSONObject(stored)  // must stay valid JSON, not a cut string
+        assertTrue("missing truncated marker: $stored", parsed.optBoolean("truncated"))
+        assertTrue("critical ok dropped: $stored", parsed.optBoolean("ok"))
+        assertTrue("critical charge_note dropped: $stored", parsed.has("charge_note"))
 
-        // Immediate follow-ups (turns 2 and 3) keep tool results verbatim so coordinates survive.
+        // Follow-up turns replay the stored bytes verbatim — nothing is ever re-compacted.
         orch.ask("покажи ещё")
-        assertEquals(largeJson, backend.requests.last().filterIsInstance<AgentMessage.Tool>().single().content)
+        assertEquals(stored, backend.requests.last().filterIsInstance<AgentMessage.Tool>().single().content)
         orch.ask("а про первую?")
-        assertEquals(largeJson, backend.requests.last().filterIsInstance<AgentMessage.Tool>().single().content)
-
-        // Turn 4+: older tool output is compacted to <= 320 UTF-8 bytes.
+        assertEquals(stored, backend.requests.last().filterIsInstance<AgentMessage.Tool>().single().content)
         orch.ask("а какая погода?")
-        val replayedTool = backend.requests.last().filterIsInstance<AgentMessage.Tool>().single()
-        assertTrue("${replayedTool.content.length} chars", replayedTool.content.length <= 320)
-        assertTrue(replayedTool.content, replayedTool.content.contains("\"compacted\":true"))
+        assertEquals(stored, backend.requests.last().filterIsInstance<AgentMessage.Tool>().single().content)
     }
 
     @Test fun `orchestrator noteAction after ask preserves role alternation`() = runTest {

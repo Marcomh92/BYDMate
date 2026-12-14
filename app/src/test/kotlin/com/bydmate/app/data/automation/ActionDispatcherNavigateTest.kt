@@ -40,7 +40,9 @@ class ActionDispatcherNavigateTest {
     private suspend fun open(payload: String): Pair<DispatchResult, Intent?> =
         dispatcher.dispatch(actionDef(payload), null) to shadowOf(app).nextStartedActivity
 
-    @Test fun `with no navigator chosen the Yandex Navigator gets shortcuts, points, routes and searches`() = runTest {
+    /** D-NAV-1: with nothing chosen Google Maps gets points, routes and searches; the Home/Work
+     *  shortcut actions still live on the Navigator, so those keep going there. */
+    @Test fun `with no navigator chosen Google Maps gets points, routes and searches`() = runTest {
         open("""{"shortcut":"home"}""").let { (res, intent) ->
             assertTrue("home: success", res.success)
             assertEquals("home: action", "ru.yandex.yandexmaps.action.ROUTE_TO_HOME_SHORTCUT", intent!!.action)
@@ -58,24 +60,34 @@ class ActionDispatcherNavigateTest {
         open("""{"show":true,"lat":55.75,"lon":37.62,"label":"Кафе"}""").let { (res, intent) ->
             assertTrue("show point: success", res.success)
             assertEquals("show point: action", Intent.ACTION_VIEW, intent!!.action)
-            assertTrue("show point: uri", intent.dataString!!.startsWith("yandexnavi://show_point_on_map?lat=55.75&lon=37.62"))
-            assertTrue("show point: desc", intent.dataString!!.contains("desc="))
+            assertEquals(
+                "show point: uri",
+                "https://www.google.com/maps/@?api=1&map_action=map&center=55.75,37.62&zoom=14",
+                intent.dataString,
+            )
         }
         open("""{"show":true,"lat":55.75,"lon":37.62}""").let { (_, intent) ->
             assertFalse("show point without label: no desc", intent!!.dataString!!.contains("desc="))
         }
         open("""{"lat":57.0,"lon":36.0}""").let { (res, intent) ->
             assertTrue("route: success", res.success)
-            assertEquals("route: uri", "yandexnavi://build_route_on_map?lat_to=57.0&lon_to=36.0", intent!!.dataString)
+            assertEquals(
+                "route: uri",
+                "https://www.google.com/maps/dir/?api=1&destination=57.0,36.0&travelmode=driving&dir_action=navigate",
+                intent!!.dataString,
+            )
+            assertEquals("route: no package pin", null, intent.`package`)
         }
         open("""{"query":"кафе"}""").let { (_, intent) ->
-            assertTrue("search: uri", intent!!.dataString!!.startsWith("yandexnavi://map_search?text="))
+            assertTrue("search: uri", intent!!.dataString!!
+                .startsWith("https://www.google.com/maps/search/?api=1&query="))
         }
         val query = "аэропорт Сочи"
         open("""{"query":"$query"}""").let { (res, intent) ->
             assertTrue("search with spaces: success", res.success)
             assertEquals("search with spaces: action", Intent.ACTION_VIEW, intent!!.action)
-            assertEquals("search with spaces: uri", "yandexnavi://map_search?text=${Uri.encode(query)}", intent.dataString)
+            assertEquals("search with spaces: uri",
+                "https://www.google.com/maps/search/?api=1&query=${Uri.encode(query)}", intent.dataString)
         }
     }
 

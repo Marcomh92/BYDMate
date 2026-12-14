@@ -98,7 +98,7 @@ class ActionDispatcherExceptionReasonTest {
         dispatcher.dispatch(ActionDef("navigate", "n", "navigate", """{"lat":53.9045,"lon":27.5615}"""), null)
 
         val log = dispatcherLog()
-        assertTrue(log, log.contains("uri=yandexnavi://build_route_on_map?<redacted>"))
+        assertTrue(log, log.contains("uri=https://www.google.com/maps/dir/?<redacted>"))
         assertTrue(log, log.contains("label=navigate:<coords>"))
         assertFalse(log, log.contains("53.9045") || log.contains("27.5615"))
     }

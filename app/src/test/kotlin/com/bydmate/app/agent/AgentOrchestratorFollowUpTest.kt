@@ -31,6 +31,7 @@ class AgentOrchestratorFollowUpTest {
 
     private fun orchestrator(backend: AgentBackend): AgentOrchestrator {
         coEvery { repo.isAgentEnabled() } returns true
+        coEvery { repo.sessionResumeWindowSec() } returns 45
         coEvery { tools.schemas() } returns JSONArray()
         return AgentOrchestrator(backend, tools, repo).also { it.nowMs = { clock } }
     }
@@ -41,7 +42,7 @@ class AgentOrchestratorFollowUpTest {
 
     @Test fun no_follow_up_when_question_follows_a_tool_call() = runTest {
         // A question asked AFTER the agent already acted is rhetorical, not a clarification.
-        coEvery { tools.execute(any()) } returns """{"soc_percent":80}"""
+        coEvery { tools.execute(any(), any()) } returns """{"soc_percent":80}"""
         val o = orchestrator(FakeBackend(replies = ArrayDeque(listOf(
             toolCall("get_vehicle_state"), answer("Заряд 80%. Забыл зарядить?"),
         ))))
@@ -68,7 +69,19 @@ class AgentOrchestratorFollowUpTest {
     @Test fun follow_up_expires_after_window() = runTest {
         val o = orchestrator(FakeBackend(replies = ArrayDeque(listOf(answer("Какое окно?")))))
         o.ask("открой окно")
-        clock += 61_000
+        clock += 46_000  // past the configured 45 s window
+        assertFalse(o.expectsFollowUp())
+    }
+
+    // expectsFollowUp uses minOf(FOLLOW_UP_WINDOW_MS, resumeWindow): a wide configured window
+    // still expires after 60 s, and a narrow one expires with it.
+    @Test fun follow_up_window_is_shorter_of_60s_and_configured_window() = runTest {
+        val o = orchestrator(FakeBackend(replies = ArrayDeque(listOf(answer("Какое окно?")))))
+        coEvery { repo.sessionResumeWindowSec() } returns 300
+        o.ask("открой окно")
+        clock += 50_000
+        assertTrue(o.expectsFollowUp())  // inside both the 60 s clamp and the 300 s window
+        clock += 11_000  // 61 s total: the minOf(60 s, window) clamp expires first
         assertFalse(o.expectsFollowUp())
     }
 

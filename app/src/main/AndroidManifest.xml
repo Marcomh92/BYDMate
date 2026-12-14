@@ -21,6 +21,16 @@
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.CAMERA" />
+    <!-- Contacts + placing a call from the assistant. Both are requested at runtime; on denial the
+         assistant reports contacts/calls unavailable and calling degrades to ACTION_DIAL (the user
+         presses the green button), so a refusal never breaks the rest of the voice stack. -->
+    <uses-permission android:name="android.permission.READ_CONTACTS" />
+    <uses-permission android:name="android.permission.CALL_PHONE" />
+    <!-- Reads behind the call starters: `TelecomManager.isInCall` (API 31+, avoid broadcasting into
+         a live call) and `callCapablePhoneAccounts` (choose ACTION_CALL over ACTION_DIAL). Denied,
+         `isInCall` stops the BYD starter at the dial screen and the account probe reads as "none",
+         so calling still works with one tap. -->
+    <uses-permission android:name="android.permission.READ_PHONE_STATE" />
     <uses-permission
         android:name="android.permission.PACKAGE_USAGE_STATS"
         tools:ignore="ProtectedPermissions" />
@@ -42,6 +52,12 @@
         android:name="android.hardware.camera"
         android:required="false" />
 
+    <!-- The head unit places calls through a paired phone, so it has no telephony hardware of its
+         own; declaring it optional keeps the CALL_PHONE permission compatible with ChromeOS/tablets. -->
+    <uses-feature
+        android:name="android.hardware.telephony"
+        android:required="false" />
+
     <queries>
         <!-- ACTION_DIAL (call action — user taps green button to actually dial) -->
         <intent>
@@ -61,6 +77,19 @@
         <intent>
             <action android:name="android.intent.action.VIEW" />
             <data android:scheme="yandexnavi" />
+        </intent>
+        <!-- Google Maps as the default navigation provider. The package entry lets
+             PackageManager.resolveActivity() answer for the capability probe; the
+             google.navigation scheme covers single-destination turn-by-turn, while multi-stop
+             routes go through the https maps/dir URL handled by the generic https intent. -->
+        <package android:name="com.google.android.apps.maps" />
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="google.navigation" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="geo" />
         </intent>
         <!-- Launcher apps picker (app_launch action) -->
         <intent>

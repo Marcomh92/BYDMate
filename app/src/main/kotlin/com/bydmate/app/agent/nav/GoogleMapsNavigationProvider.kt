@@ -1,0 +1,94 @@
+package com.bydmate.app.agent.nav
+
+import javax.inject.Inject
+import javax.inject.Singleton
+
+/**
+ * Drives Google Maps.
+ *
+ * There is no append-to-live-route API for Maps, so adding a stop re-issues the whole route with
+ * every stop included; guidance restarts and the result says so rather than pretending the stop was
+ * inserted into a running session. The active route is recorded in [NavigationStateStore] because
+ * Maps exposes no public way to read it back.
+ */
+@Singleton
+class GoogleMapsNavigationProvider @Inject constructor(
+    private val launcher: NavigationUriLauncher,
+    private val state: NavigationStateStore,
+) : NavigationProvider {
+
+    override val id: String = ID
+
+    /**
+     * True for every capability except clearing: the documented universal URLs cover start, stops
+     * and replacement, and guidance is observed through this app's own accessibility/notification
+     * collection. Maps has no public "stop guidance" intent, so [NavigationCommand.Clear] is
+     * unsupported rather than faked.
+     */
+    override val capabilities: NavigationCapabilities = NavigationCapabilities(
+        canStart = true,
+        canAddStop = true,
+        canManageRoute = true,
+        canObserveGuidance = true,
+    )
+
+    // Seam for deterministic tests, same precedent as AgentOrchestrator.nowMs.
+    internal var nowMs: () -> Long = { System.currentTimeMillis() }
+
+    override suspend fun execute(command: NavigationCommand): NavigationResult = when (command) {
+        is NavigationCommand.Start -> issue(command.destination, command.waypoints)
+        is NavigationCommand.AddStop -> reissue(command.destination, command.waypoints)
+        is NavigationCommand.ReplaceDestination -> issue(command.destination, emptyList())
+        NavigationCommand.Clear -> NavigationResult.Unsupported(CLEAR_UNSUPPORTED)
+    }
+
+    private fun issue(destination: String, waypoints: List<String>): NavigationResult {
+        val built = GoogleMapsUris.route(destination, waypoints)
+            ?: return NavigationResult.Failed(FAILED_URL)
+        if (!launcher.launch(built.url, GoogleMapsUris.PACKAGE)) {
+            return NavigationResult.Failed(FAILED_LAUNCH)
+        }
+        state.set(NavigationStateStore.Route(id, destination, built.usedWaypoints, nowMs()))
+        return if (built.droppedWaypoints > 0) {
+            // Still honest: the route started, but without every stop the driver asked for.
+            NavigationResult.Degraded(
+                DROPPED_PREFIX + built.droppedWaypoints,
+                MANUAL_PICK_STOPS,
+            )
+        } else {
+            NavigationResult.Ok(if (built.usedWaypoints.isEmpty()) OK_STARTED else OK_STARTED_STOPS)
+        }
+    }
+
+    private fun reissue(destination: String, waypoints: List<String>): NavigationResult {
+        val built = GoogleMapsUris.route(destination, waypoints)
+            ?: return NavigationResult.Failed(FAILED_URL)
+        if (!launcher.launch(built.url, GoogleMapsUris.PACKAGE)) {
+            return NavigationResult.Failed(FAILED_LAUNCH)
+        }
+        state.set(NavigationStateStore.Route(id, destination, built.usedWaypoints, nowMs()))
+        return if (built.droppedWaypoints > 0) {
+            NavigationResult.Degraded(
+                DROPPED_PREFIX + built.droppedWaypoints,
+                MANUAL_PICK_STOPS,
+            )
+        } else {
+            // Guidance does restart: the app builds a fresh route, it does not insert a via point.
+            NavigationResult.Ok(OK_REISSUED)
+        }
+    }
+
+    companion object {
+        /** Matches the persisted navigator setting value for Google Maps. */
+        const val ID = "google"
+
+        private const val CLEAR_UNSUPPORTED = "google_maps_has_no_clear_intent"
+        private const val FAILED_URL = "route_url_too_long"
+        private const val FAILED_LAUNCH = "google_maps_not_installed"
+        private const val OK_STARTED = "guidance_started"
+        private const val OK_STARTED_STOPS = "guidance_started_with_stops"
+        private const val OK_REISSUED = "route_reissued_guidance_restarted"
+        private const val DROPPED_PREFIX = "waypoints_dropped_"
+        private const val MANUAL_PICK_STOPS = "stops_dropped_add_them_in_maps"
+    }
+}

@@ -482,7 +482,7 @@ The agent has over 35 tools. Example phrases:
 **Navigation and places**
 - "Поехали домой" (Let's go home), "Поехали на работу" (Let's go to work), "Поехали на дачу" (Let's go to the dacha) (saved places). On "поехали" (let's go) the assistant taps "Go" in Yandex Navigator by itself, on "построй маршрут домой" (build a route home) it only builds the route
 - With split screen on, the assistant first collapses it, builds the route, and puts the panes back: otherwise the firmware recreates the Navigator and the route is lost. Requires the BYDMate accessibility service to be on
-- Say "в картах" (in Maps): "поехали домой в картах" (let's go home in Maps), "найди заправку в яндекс картах" (find a gas station in Yandex Maps); the route, search, or point display go to Yandex Maps, without these words the route goes to the navigator chosen in the "Navigator for routes" setting (Settings → Assistant), Yandex Navigator by default; 2GIS, Yandex Maps and Waze are the other choices
+- Say "в картах" (in Maps): "поехали домой в картах" (let's go home in Maps), "найди заправку в яндекс картах" (find a gas station in Yandex Maps); the route, search, or point display go to Yandex Maps, without these words the route goes to the navigator chosen in the "Navigator for routes" setting (Settings → Assistant), Google Maps by default; Yandex Navigator, Yandex Maps, 2GIS and Waze are the other choices. An explicitly saved choice is kept: switching the default never overrides it
 - "Найди зарядки рядом" (Find charging stations nearby)
 - "Хватит ли заряда до Казани?" (Is there enough charge to reach Kazan?), "Сколько ехать до аэропорта?" (How long to the airport?)
 - "Запомни это место как дача" (Remember this place as dacha), "Какие места сохранены?" (What places are saved?)
@@ -505,6 +505,9 @@ The agent has over 35 tools. Example phrases:
 
 **Calls, sentry and system**
 - "Где я?" (Where am I?) (the nearest towns and the distance to them)
+- "Позвони маме" (Call mom), "Набери жене" (Dial my wife) (finds the contact on the head unit — Russian case forms and ё/е handled — and calls through the paired phone over BYD Bluetooth; needs the Contacts and Phone permissions, without them the agent opens the dial screen instead of dialling). Like door unlock, dialling shows a "Cancel / Run" window first
+- "Найди кофе по маршруту" (Find coffee on the route) (on-route POI: charging, fuel, food, parking, with detour estimates; needs a route no older than 4 h, otherwise the agent asks for the destination)
+- When several options match, the agent shows them as an on-screen list: tap one or say its number ("второй", the second one). The list lives for 60 seconds
 - "Поставь на охрану" (Arm the car), "Сними с охраны" (Disarm the car) (BYD sentry mode). Before disarming the agent shows a confirmation window
 - "Включи точку доступа" (Turn on the hotspot), "Выключи раздачу" (Turn off internet sharing) (sharing the internet from the car)
 - "Погаси экран" (Turn off the screen), "Включи экран" (Turn on the screen) (only the center screen backlight goes off, music and apps keep running, a touch lights the screen up again)
@@ -580,6 +583,7 @@ The list follows the assistant's language, not the interface language. The Engli
 | Google | Alternative | The agent's brain directly through Google, with a free daily limit. Does not work in every country: where Google closed access, the key will not connect. Also covers cloud speech recognition and Gemini speech synthesis in every language, so Dutch works on a Google key alone |
 | Your own server | Alternative | Any OpenAI-compatible endpoint: URL, key, model |
 | Exa | No | Better web search. Without it, "search the web" runs through OpenRouter's built-in search; Google direct and your own connection have no built-in search, they need Exa |
+| Google Maps | No | Traffic-aware detour times for on-route POI (Places + Routes). Navigation itself needs no key; without a key POI search runs on OpenStreetMap |
 | MiniMax | No | Only for the MiniMax online voice, does not affect the agent |
 
 All keys are entered in the app and stored locally, there are none in the code or in the secrets repository.
@@ -631,6 +635,7 @@ In Settings you pick one of three response personalities (Navigator by default) 
 
 - In Russian and English, microphone audio never leaves the car: speech recognition is offline. In the other nine languages, every phrase said to the assistant goes to the configured cloud provider (OpenRouter or Google direct) to be recognized, while the assistant is listening.
 - Only text goes to the cloud (to the LLM provider): your phrase and the data the agent fetched with its tools to answer it.
+- Contacts never leave the head unit: search runs against the on-device provider, and contact names and numbers are redacted from the diagnostic trace.
 - The voice journal (the last 50 recognitions with their outcomes, for self-diagnosis) is stored only on the head unit and survives restarts. It ends up in the log recording file: what the head unit heard, what command it became, and why it was declined. Journal screen: Settings → Assistant → More → "Voice journal", it shows how a phrase was recognized, where it went, and how it ended.
 - To check the agent without a microphone there is a text chat (a debug screen in Settings).
 
@@ -1179,6 +1184,8 @@ autoservice (command writes) ←  AutomationEngine   ←  Rules (Room DB)
 | Weather (agent) | Open-Meteo | GPS coordinates or a place name (geocoding) | the agent called the tool |
 | Charging stations (agent) | Overpass (overpass-api.de, overpass.openstreetmap.fr); for Belarus also beta.by and Malanka | GPS coordinates go to Overpass; from beta.by and Malanka the common station list is downloaded, coordinates do not go there | the agent called the tool |
 | "Where am I" (agent) | Overpass; if it does not answer, Nominatim (nominatim.openstreetmap.org) | GPS coordinates | the agent called the tool |
+| On-route POI with traffic (agent) | Google Places + Routes | GPS coordinates and the route polyline | only with a Google Maps key entered and the agent called the tool |
+| On-route POI without a key (agent) | Overpass (overpass-api.de, overpass.openstreetmap.fr) | GPS coordinates | the agent called the tool |
 | Online TTS voices | MiniMax / fal.ai / Replicate / OpenRouter | text of the spoken reply | only if an online voice is chosen |
 | Map in trip details | OpenStreetMap tile servers (or Amap, if chosen in Settings) | coordinates of the visible map area | when the trip map or the places editor is opened |
 | Update check | GitHub API | nothing about you or the car: a request for the release list, versions are compared on the device. The update file is downloaded from GitHub only with the "Download and install" button | when the app is opened, at most once every 10 minutes; turned off with the "Check for updates" toggle in Settings → Help & About |
@@ -1237,7 +1244,7 @@ If you used earlier versions and installed D+, you can remove it from DiLink onc
 ### 4. First Launch
 
 1. Open BYDMate, a first-run wizard with four steps appears: app language, battery and tariffs, ADB check, autostart.
-2. Grant **location** and **storage** permissions. As you turn features on, the app asks for more: microphone for the voice agent, camera for blind-spot cameras, drawing over other apps for the widget and notifications, and usage access to detect the active app. The app grants itself notification access over ADB: with it, the app learns which music is playing (track on the cluster) and reads turn hints from the Yandex Navigator and Yandex Maps notification (HUD). BYDMate does not read or store notifications from other apps. BYDMate's persistent notification in the shade cannot be removed (Android requires it to run in the background), but it can be made silent: Settings → Status & Monitor → "Quiet tracking notification".
+2. Grant **location** and **storage** permissions. As you turn features on, the app asks for more: microphone for the voice agent, camera for blind-spot cameras, contacts and phone for contact search and calling through the paired phone, drawing over other apps for the widget and notifications, and usage access to detect the active app. The app grants itself notification access over ADB: with it, the app learns which music is playing (track on the cluster) and reads turn hints from the Yandex Navigator and Yandex Maps notification (HUD). Google Maps guidance is read from accessibility text instead (HUD and the agent's navigation context). BYDMate does not read or store notifications from other apps. BYDMate's persistent notification in the shade cannot be removed (Android requires it to run in the background), but it can be made silent: Settings → Status & Monitor → "Quiet tracking notification".
 3. Set your **electricity tariffs** (for figuring trip cost). You can change them retroactively later, see [Tariffs and Cost](#tariffs-and-cost)
 
 ### 5. Background Work
@@ -1255,6 +1262,9 @@ In **Settings** you can change:
 - **Tariffs and periods**: home (AC) and fast-charging (DC) prices, losses, the trip cost rule, and currency. Details in [Tariffs and Cost](#tariffs-and-cost)
 - **Consumption thresholds**: the bounds for color coding (green/yellow/red)
 - **Charging connector** (Settings → Car & Tariffs): the voice agent looks for chargers with this connector.
+- **Navigator for routes** (Settings → Assistant): Google Maps by default; Yandex Navigator, Yandex Maps, 2GIS, Waze. An explicitly saved choice is kept.
+- **POI source and Maps key** (Settings → Assistant): Auto (Google Places + Routes with a key, otherwise OpenStreetMap), OSM, or Google; the key also powers traffic-aware detour times.
+- **Conversation resume window** (Settings → Assistant): a new press within this window (45 s by default) continues the same conversation; a later press starts a fresh one.
 - **Units and currency** (Settings → Appearance): "Distance" in kilometers or miles, and "Currency".
 - **Map tile source** (Settings → Appearance): OpenStreetMap or Amap for the map in the trip window.
 - **Updates** (Settings → Help & About): the "Check for updates" toggle and the "Check for updates now" button. The app offers a new version, but downloads and installs it only with your "Download and install" button.

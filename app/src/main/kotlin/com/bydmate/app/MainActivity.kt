@@ -158,6 +158,25 @@ class MainActivity : AppCompatActivity() {
         ) {
             permissions.add(Manifest.permission.READ_EXTERNAL_STORAGE)
         }
+        // Assistant phone tools: contact lookup and placing calls degrade honestly when denied.
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CONTACTS)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            permissions.add(Manifest.permission.READ_CONTACTS)
+        }
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CALL_PHONE)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            permissions.add(Manifest.permission.CALL_PHONE)
+        }
+        // Read by the call starters: `isInCall` (API 31+) gates the BYD auto-dial, and the account
+        // probe picks ACTION_CALL over ACTION_DIAL. Denied, the probe reads as "no account" and the
+        // BYD path stops at the dial screen.
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_PHONE_STATE)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            permissions.add(Manifest.permission.READ_PHONE_STATE)
+        }
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE)
             != PackageManager.PERMISSION_GRANTED
         ) {

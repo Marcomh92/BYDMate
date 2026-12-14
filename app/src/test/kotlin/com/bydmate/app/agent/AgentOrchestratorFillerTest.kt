@@ -48,6 +48,7 @@ class AgentOrchestratorFillerTest {
         identity: () -> AgentIdentity = { AgentIdentity("", AgentPersona.NAVIGATOR) },
     ): AgentOrchestrator {
         coEvery { repo.isAgentEnabled() } returns true
+        coEvery { repo.sessionResumeWindowSec() } returns 45
         coEvery { tools.schemas() } returns JSONArray()
         return AgentOrchestrator(backend, tools, repo, identity = identity).also {
             it.nowMs = { clock }
@@ -62,7 +63,7 @@ class AgentOrchestratorFillerTest {
     private val navigatorFillers = listOf("Сейчас посмотрю.", "Секунду, проверяю.", "Минутку.", "Уже смотрю.")
 
     @Test fun `filler is spoken once when round 1 calls a slow tool, through onFiller only`() = runTest {
-        coEvery { tools.execute(any()) } returns """{"results":[]}"""
+        coEvery { tools.execute(any(), any()) } returns """{"results":[]}"""
         val backend = FakeBackend(replies = ArrayDeque(listOf(toolCall("web_search"), answer("Нашёл."))))
         val lines = mutableListOf<String>()
         val fillers = mutableListOf<String>()
@@ -76,7 +77,7 @@ class AgentOrchestratorFillerTest {
 
     // where_am_i waits on Overpass, a network round-trip like web_search.
     @Test fun `where_am_i gets a filler`() = runTest {
-        coEvery { tools.execute(any()) } returns """{"settlements":[]}"""
+        coEvery { tools.execute(any(), any()) } returns """{"settlements":[]}"""
         val backend = FakeBackend(replies = ArrayDeque(listOf(toolCall("where_am_i"), answer("Не знаю."))))
         val lines = mutableListOf<String>()
         val fillers = mutableListOf<String>()
@@ -86,7 +87,7 @@ class AgentOrchestratorFillerTest {
     }
 
     @Test fun `filler is not spoken for a fast tool`() = runTest {
-        coEvery { tools.execute(any()) } returns """{"ok":true}"""
+        coEvery { tools.execute(any(), any()) } returns """{"ok":true}"""
         val backend = FakeBackend(replies = ArrayDeque(listOf(toolCall("vehicle_control"))))
         val lines = mutableListOf<String>()
         val fillers = mutableListOf<String>()
@@ -98,7 +99,7 @@ class AgentOrchestratorFillerTest {
     }
 
     @Test fun `filler is not spoken when the model already streamed a sentence this turn`() = runTest {
-        coEvery { tools.execute(any()) } returns """{"results":[]}"""
+        coEvery { tools.execute(any(), any()) } returns """{"results":[]}"""
         val backend = FakeBackend(
             replies = ArrayDeque(listOf(
                 Result.success(AgentReply(null, listOf(AgentToolCall("c1", "web_search", "{}")))),
@@ -118,7 +119,7 @@ class AgentOrchestratorFillerTest {
     }
 
     @Test fun `filler is not spoken when onFiller is null`() = runTest {
-        coEvery { tools.execute(any()) } returns """{"results":[]}"""
+        coEvery { tools.execute(any(), any()) } returns """{"results":[]}"""
         val backend = FakeBackend(replies = ArrayDeque(listOf(toolCall("web_search"), answer("Нашёл."))))
         val lines = mutableListOf<String>()
         val sentences = mutableListOf<String>()
@@ -129,7 +130,7 @@ class AgentOrchestratorFillerTest {
     }
 
     @Test fun `at most one filler across multiple slow rounds`() = runTest {
-        coEvery { tools.execute(any()) } returns """{"results":[]}"""
+        coEvery { tools.execute(any(), any()) } returns """{"results":[]}"""
         val backend = FakeBackend(replies = ArrayDeque(listOf(
             toolCall("get_weather"), toolCall("find_chargers"), answer("Готово."),
         )))
@@ -142,7 +143,7 @@ class AgentOrchestratorFillerTest {
     }
 
     @Test fun `filler never reaches history or the answer text`() = runTest {
-        coEvery { tools.execute(any()) } returns """{"results":[]}"""
+        coEvery { tools.execute(any(), any()) } returns """{"results":[]}"""
         val backend = FakeBackend(replies = ArrayDeque(listOf(toolCall("web_search"), answer("Нашёл."), answer("Ещё раз нашёл."))))
         val orch = orchestrator(backend)
         val fillers = mutableListOf<String>()
@@ -165,7 +166,7 @@ class AgentOrchestratorFillerTest {
     }
 
     @Test fun `filler is spoken in German when identity language is DE`() = runTest {
-        coEvery { tools.execute(any()) } returns """{"results":[]}"""
+        coEvery { tools.execute(any(), any()) } returns """{"results":[]}"""
         val backend = FakeBackend(replies = ArrayDeque(listOf(toolCall("web_search"), answer("Gefunden."))))
         val lines = mutableListOf<String>()
         val fillers = mutableListOf<String>()

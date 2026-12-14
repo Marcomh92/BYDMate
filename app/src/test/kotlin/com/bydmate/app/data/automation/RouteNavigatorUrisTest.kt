@@ -15,11 +15,26 @@ import org.robolectric.annotation.Config
 @Config(sdk = [29])
 class RouteNavigatorUrisTest {
 
-    @Test fun `unknown and missing values resolve to yandex`() {
-        assertEquals(RouteNavigatorUris.YANDEX, RouteNavigatorUris.normalize(null))
-        assertEquals(RouteNavigatorUris.YANDEX, RouteNavigatorUris.normalize(""))
-        assertEquals(RouteNavigatorUris.YANDEX, RouteNavigatorUris.normalize("2gis"))
+    @Test fun `unknown and missing values resolve to google`() {
+        assertEquals(RouteNavigatorUris.GOOGLE, RouteNavigatorUris.normalize(null))
+        assertEquals(RouteNavigatorUris.GOOGLE, RouteNavigatorUris.normalize(""))
+        assertEquals(RouteNavigatorUris.GOOGLE, RouteNavigatorUris.normalize("2gis"))
         assertEquals(RouteNavigatorUris.DGIS, RouteNavigatorUris.normalize("dgis"))
+    }
+
+    @Test fun `google links use the universal maps URL`() {
+        assertEquals(
+            "https://www.google.com/maps/search/?api=1&query=%D0%BA%D0%B0%D1%84%D0%B5",
+            RouteNavigatorUris.search(RouteNavigatorUris.GOOGLE, "кафе"),
+        )
+        assertEquals(
+            "https://www.google.com/maps/@?api=1&map_action=map&center=55.75,37.62&zoom=14",
+            RouteNavigatorUris.showPoint(RouteNavigatorUris.GOOGLE, 55.75, 37.62, "Кафе"),
+        )
+        assertEquals(
+            "https://www.google.com/maps/dir/?api=1&destination=57.0,36.0&travelmode=driving&dir_action=navigate",
+            RouteNavigatorUris.route(RouteNavigatorUris.GOOGLE, 57.0, 36.0),
+        )
     }
 
     @Test fun `packages follow the selection`() {

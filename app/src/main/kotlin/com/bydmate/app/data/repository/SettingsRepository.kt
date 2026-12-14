@@ -75,6 +75,17 @@ open class SettingsRepository @Inject constructor(
         /** Legacy key kept only so old backups restore it and LlmConnectionMigration can move it. */
         const val KEY_ZAI_API_KEY = "zai_api_key"
         const val KEY_GOOGLE_API_KEY = "google_api_key"
+        /** Maps Platform key for the POI backends (Places/Routes); separate from [KEY_GOOGLE_API_KEY]
+         *  because a Gemini key does not enable Maps APIs. Blank = OSM only. */
+        const val KEY_GOOGLE_MAPS_API_KEY = "google_maps_api_key"
+        /** "auto" | "osm" | "google"; blank = auto = Google when [KEY_GOOGLE_MAPS_API_KEY] is set. */
+        const val KEY_POI_SOURCE = "poi_source"
+
+        /** Seconds a re-trigger still continues the conversation; blank = [DEFAULT_SESSION_RESUME_WINDOW_SEC]. */
+        const val KEY_SESSION_RESUME_WINDOW_SEC = "session_resume_window_sec"
+        const val DEFAULT_SESSION_RESUME_WINDOW_SEC = 45
+        const val MIN_SESSION_RESUME_WINDOW_SEC = 10
+        const val MAX_SESSION_RESUME_WINDOW_SEC = 300
         const val KEY_GOOGLE_MODEL = "google_model"
         const val KEY_CUSTOM_NAME = "custom_llm_name"
         const val KEY_CUSTOM_BASE_URL = "custom_llm_base_url"
@@ -694,6 +705,15 @@ open class SettingsRepository @Inject constructor(
 
     suspend fun isAgentEnabled(): Boolean = getString(KEY_AGENT_ENABLED, "false") == "true"
     suspend fun setAgentEnabled(enabled: Boolean) = setString(KEY_AGENT_ENABLED, enabled.toString())
+
+    /**
+     * How long after one answer a re-trigger still continues the same conversation.
+     * Clamped to [MIN_SESSION_RESUME_WINDOW_SEC]–[MAX_SESSION_RESUME_WINDOW_SEC] so a bad stored
+     * value can neither end every conversation nor keep one alive all day.
+     */
+    suspend fun sessionResumeWindowSec(): Int =
+        (getString(KEY_SESSION_RESUME_WINDOW_SEC, "").toIntOrNull() ?: DEFAULT_SESSION_RESUME_WINDOW_SEC)
+            .coerceIn(MIN_SESSION_RESUME_WINDOW_SEC, MAX_SESSION_RESUME_WINDOW_SEC)
 
     /**
      * One-shot: if KEY_DATA_SOURCE is still "DIPLUS" (persisted by a pre-native-stack

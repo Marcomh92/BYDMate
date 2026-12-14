@@ -1,0 +1,217 @@
+package com.bydmate.app.agent.poi
+
+import android.app.Application
+import androidx.test.core.app.ApplicationProvider
+import com.bydmate.app.agent.AgentToolCall
+import com.bydmate.app.agent.WeatherClient
+import com.bydmate.app.agent.choice.ChoiceClock
+import com.bydmate.app.agent.choice.ChoiceSelectionBridge
+import com.bydmate.app.agent.choice.ChoiceSessionManager
+import com.bydmate.app.agent.nav.NavigationStateStore
+import io.mockk.coEvery
+import io.mockk.mockk
+import java.io.IOException
+import kotlinx.coroutines.test.runTest
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+/**
+ * Result-mapping contract of [PoiToolContributor]: every [PoiSearchResult] has its own message,
+ * the body fits the 400-character budget, and the spoken body never carries a detour number.
+ */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [29])
+class PoiToolContributorResultTest {
+
+    private val resolver = mockk<PoiBackendResolver>()
+    private val geocoder = mockk<WeatherClient>()
+    private lateinit var choices: ChoiceSessionManager
+    private lateinit var presenter: FakePoiPresenter
+    private lateinit var navigation: NavigationStateStore
+    private lateinit var contributor: PoiToolContributor
+
+    @Before
+    fun setup() {
+        presenter = FakePoiPresenter()
+        val clock = ChoiceClock { 0L }
+        choices = ChoiceSessionManager(presenter, clock, ChoiceSelectionBridge(clock))
+        navigation = NavigationStateStore()
+        val context = ApplicationProvider.getApplicationContext<Application>()
+        contributor = PoiToolContributor(resolver, choices, navigation, geocoder, context)
+    }
+
+    @Test
+    fun `found on screen awaits selection with labels`() = runTest {
+        shortRoute()
+        coEvery { resolver.search(any(), any()) } returns estimate("Лукойл, Ленина 12", "Садко, Мира 3")
+        presenter.showResult = true
+
+        val result = JSONObject(contributor.execute(call(), args("fuel"))!!)
+
+        assertEquals("awaiting_selection", result.getString("status"))
+        assertEquals("osm", result.getString("source"))
+        assertEquals(listOf("Лукойл, Ленина 12", "Садко, Мира 3"), optionsOf(result))
+        assertTrue(result.getString("hint").contains("экране"))
+    }
+
+    @Test
+    fun `found without screen is spoken by numbers`() = runTest {
+        shortRoute()
+        coEvery { resolver.search(any(), any()) } returns estimate("Лукойл, Ленина 12")
+        presenter.showResult = false
+
+        val result = JSONObject(contributor.execute(call(), args("fuel"))!!)
+
+        assertEquals("spoken_only", result.getString("status"))
+        assertEquals(listOf("Лукойл, Ленина 12"), optionsOf(result))
+        assertTrue(result.getString("hint").contains("номерам"))
+    }
+
+    @Test
+    fun `spoken body carries no detour numbers`() = runTest {
+        shortRoute()
+        coEvery { resolver.search(any(), any()) } returns trafficAware(
+            "Лукойл, Ленина двенадцать",
+            meters = 1234,
+            seconds = 567,
+        )
+        presenter.showResult = false
+
+        val body = contributor.execute(call(), args("fuel"))!!
+
+        assertFalse(body.contains("1234"))
+        assertFalse(body.contains("567"))
+        assertTrue(JSONObject(body).getString("status") == "spoken_only")
+    }
+
+    @Test
+    fun `five max-length labels fit the budget`() = runTest {
+        shortRoute()
+        val labels = listOf("Б", "В", "Г", "Д", "Е").map { "А".repeat(39) + it }
+        coEvery { resolver.search(any(), any()) } returns estimate(*labels.toTypedArray())
+
+        presenter.showResult = true
+        assertTrue(contributor.execute(call(), args("fuel"))!!.length <= 400)
+        presenter.showResult = false
+        assertTrue(contributor.execute(call(), args("fuel"))!!.length <= 400)
+    }
+
+    @Test
+    fun `nothing on route names the detour budget`() = runTest {
+        shortRoute()
+        coEvery { resolver.search(any(), any()) } returns PoiSearchResult.NoCandidates
+
+        val result = JSONObject(contributor.execute(call(), args("fuel"))!!)
+
+        assertFalse(result.getBoolean("ok"))
+        assertEquals("nothing_on_route", result.getString("status"))
+        assertTrue(result.getString("message").contains("Не нашёл по пути"))
+        assertTrue(result.getString("message").contains("км"))
+    }
+
+    @Test
+    fun `sampling caveat appears only past two hundred kilometres`() = runTest {
+        geocodeOk("Одинцово", 55.67, 37.28)
+        geocodeOk("Москва", 55.75, 37.61)
+        navigation.set(route(destination = "Москва", stops = listOf("Одинцово")))
+        coEvery { resolver.search(any(), any()) } returns PoiSearchResult.NoCandidates
+
+        val near = JSONObject(contributor.execute(call(), args("fuel"))!!).getString("message")
+        assertFalse(near.contains("выборка"))
+
+        geocodeOk("Мурманск", 68.97, 33.07)
+        navigation.set(route(destination = "Мурманск", stops = listOf("Одинцово")))
+
+        val far = JSONObject(contributor.execute(call(), args("fuel"))!!).getString("message")
+        assertTrue(far.contains("выборка"))
+    }
+
+    @Test
+    fun `no route from the resolver is not enough points`() = runTest {
+        shortRoute()
+        coEvery { resolver.search(any(), any()) } returns PoiSearchResult.NoRoute
+
+        val result = JSONObject(contributor.execute(call(), args("fuel"))!!)
+
+        assertEquals("not_enough_points", result.getString("status"))
+        assertTrue(result.getString("message").contains("Не хватает данных"))
+    }
+
+    @Test
+    fun `unreachable keeps the no-driving-route wording`() = runTest {
+        shortRoute()
+        coEvery { resolver.search(any(), any()) } returns PoiSearchResult.Unreachable
+
+        val result = JSONObject(contributor.execute(call(), args("fuel"))!!)
+
+        assertEquals("unreachable", result.getString("status"))
+        assertEquals("До найденных мест нет автомобильного маршрута.", result.getString("message"))
+    }
+
+    @Test
+    fun `failed reason is clipped`() = runTest {
+        shortRoute()
+        coEvery { resolver.search(any(), any()) } returns PoiSearchResult.Failed("R".repeat(500))
+
+        val result = JSONObject(contributor.execute(call(), args("fuel"))!!)
+
+        assertEquals("search_failed", result.getString("status"))
+        assertTrue(result.getString("message").length <= 120)
+    }
+
+    private fun call() = AgentToolCall("1", PoiToolContributor.TOOL_FIND_ON_ROUTE, "{}")
+
+    private fun args(kind: String) = JSONObject().put("kind", kind)
+
+    private fun route(
+        destination: String,
+        stops: List<String>,
+    ) = NavigationStateStore.Route("test", destination, stops, System.currentTimeMillis())
+
+    private fun shortRoute() {
+        geocodeOk("Одинцово", 55.67, 37.28)
+        geocodeOk("Москва", 55.75, 37.61)
+        navigation.set(route(destination = "Москва", stops = listOf("Одинцово")))
+    }
+
+    private fun geocodeOk(name: String, lat: Double, lon: Double) {
+        coEvery { geocoder.geocode(name, any()) } returns
+            Result.success(WeatherClient.GeoPoint(lat, lon, name))
+    }
+
+    private fun estimate(vararg labels: String): PoiSearchResult.Found =
+        PoiSearchResult.Found(labels.mapIndexed { index, label -> ranked(label, index) }, DetourBasis.ESTIMATE)
+
+    private fun trafficAware(label: String, meters: Int, seconds: Int): PoiSearchResult.Found =
+        PoiSearchResult.Found(
+            listOf(
+                RankedPoi(
+                    PoiCandidate("id-0", label, PoiKind.FUEL, 55.05, 37.05),
+                    detourMeters = meters,
+                    detourSeconds = seconds,
+                    progressFraction = 0.5,
+                    basis = DetourBasis.TRAFFIC_AWARE,
+                ),
+            ),
+            DetourBasis.TRAFFIC_AWARE,
+        )
+
+    private fun ranked(label: String, index: Int) = RankedPoi(
+        PoiCandidate("id-$index", label, PoiKind.FUEL, 55.0 + index * 0.001, 37.0),
+        detourMeters = 100 + index,
+        progressFraction = 0.1 * index,
+        basis = DetourBasis.ESTIMATE,
+    )
+
+    private fun optionsOf(result: JSONObject): List<String> {
+        val options = result.getJSONArray("options")
+        return (0 until options.length()).map { options.getString(it) }
+    }
+}

@@ -7,6 +7,12 @@ import com.bydmate.app.agent.AgentResult
 import com.bydmate.app.agent.AgentTools
 import com.bydmate.app.agent.AgentTrace
 import com.bydmate.app.agent.DriverMemory
+import com.bydmate.app.agent.choice.ChoiceIndexParser
+import com.bydmate.app.agent.choice.ChoiceOutcome
+import com.bydmate.app.agent.choice.ChoiceSelection
+import com.bydmate.app.agent.choice.ChoiceSessionManager
+import com.bydmate.app.agent.choice.ChoiceSelectionBridge
+import com.bydmate.app.agent.choice.ParsedChoice
 import com.bydmate.app.voice.online.TtsRouter
 import com.bydmate.app.voice.online.effectiveTtsSource
 import com.bydmate.app.data.automation.ActionDispatcher
@@ -16,6 +22,7 @@ import com.bydmate.app.R
 import com.bydmate.app.data.local.entity.ActionDef
 import com.bydmate.app.diagnostics.Trace
 import com.bydmate.app.diagnostics.TraceArea
+import com.bydmate.app.ui.overlay.ChoiceOverlayManager
 import com.bydmate.app.ui.overlay.ListeningOverlay
 import com.bydmate.app.util.AppStrings
 import com.bydmate.app.util.appLocalizedContext
@@ -96,6 +103,24 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
     @Inject
     internal fun injectDriverMemory(memory: DriverMemory) {
         driverMemory = memory
+    }
+
+    // Method injection: every dependency here is optional. Tests and builds where the overlay
+    // permission was never granted simply never present a list -- routing is unchanged then.
+    @Volatile private var choiceSessions: ChoiceSessionManager? = null
+    @Volatile private var choiceSelections: ChoiceSelectionBridge? = null
+
+    @Inject
+    internal fun injectChoice(
+        sessions: ChoiceSessionManager,
+        selections: ChoiceSelectionBridge,
+        overlay: ChoiceOverlayManager,
+    ) {
+        choiceSessions = sessions
+        choiceSelections = selections
+        overlay.onOptionTapped = ::onChoiceTapped
+        overlay.onCancelled = ::onChoiceCancelled
+        overlay.onExpired = sessions::onExpired
     }
 
     // Process-lifetime scope (@Singleton): intentionally never cancelled.
@@ -375,6 +400,9 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
         val traceId = Trace.event(TraceArea.VOICE, "session-start", by = cause)
         sessionTraceId = traceId
         stopReason = null
+        // The inactivity window is judged from this instant, not from when the transcript is ready:
+        // a slow recognizer must not end a conversation that was alive when the microphone opened.
+        agentOrchestrator.markTriggered()
         ensureSupertonicStressDict()
         // A voice archive that moved on (TtsVoice.archiveRevision) is fetched out-of-band, like
         // the stress dictionary above: the old voice keeps speaking until the new one lands.
@@ -599,6 +627,8 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
                     ?: VoiceOverlayText.internalError(lang)
                 announce(VoiceOverlayText.error(lang, reason), "Ошибка")
             } finally {
+                // This cancel must stay before busy is released: a tap entry takes the gate as its
+                // proof that the teardown can no longer cancel the turn it registers afterwards.
                 routingJob?.cancel()
                 routingJob = null
                 cancellableAskJob = null
@@ -611,6 +641,9 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
                 earcon.off()
                 runCatching { hideListeningOverlay() }
                 sessionJob = null
+                // A silence/ASR-failure teardown leaves no ask() to consume the instant, and the
+                // next turn may come from another entry point: never let it judge a stale trigger.
+                agentOrchestrator.clearTrigger()
                 // Before busy is released: a new session resets the reason.
                 val noDecodedPhrase = utterances == 0 && decodeFailures == 0
                 if (heardSpeech && noDecodedPhrase && stopReason?.startsWith("error") != true) {
@@ -671,6 +704,9 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
      *  CancellationException so a cancelled turn is never announced as a failure. */
     private fun stopContinuousSession(reason: String) {
         stopReason = reason
+        // The recorded trigger belongs to this utterance; the next turn may come from another
+        // entry point (settings test, automation) and must judge its own instant.
+        agentOrchestrator.clearTrigger()
         stopRequested.set(true)   // (1) gate every continuation before cancelling anything
         runCatching { ttsEngine.stop() }
         // The half-streamed answer would otherwise flash again when the next session opens.
@@ -723,19 +759,182 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
             Log.i(TAG, "${it.reason} auto-close cancelled by a new phrase")
         }
 
+        // A live "pick one" list owns this utterance: an ordinal or an option label IS the answer,
+        // and a cancel word closes the list here. Selecting seeds the pick for the next agent turn
+        // and forces the agent path even when a local resolver would have claimed the phrase.
+        val choice = resolveLiveChoice(command)
+        if (choice == ChoiceRouting.Cancelled) {
+            heard(decodeMs, "choice-cancel")
+            earcon.ok()
+            _state.value = VoiceUiState.Done(transcript)
+            record(VoiceJournalEntry(transcript = transcript, route = VoiceJournalEntry.Route.REFUSED,
+                detail = withDecodeMs(transcript, decodeMs), outcome = VoiceJournalEntry.Outcome.NOT_UNDERSTOOD,
+                reason = "Отмена списка", asrMs = decodeMs), "Choice list cancelled by voice")
+            announce(
+                appStrings.get(R.string.voice_choice_cancelled),
+                VoiceOverlayText.cancelled(agentIdentity().language),
+            )
+            return
+        }
+
         // An unanswered clarifying question from the agent outranks every local resolver: the
         // phrase is the ANSWER ("водителя", "закрой все окна" to "что выполнять?") and must reach
         // ask() verbatim. A question the agent asked after acting is not a clarification, see
         // AgentOrchestrator.expectsFollowUp.
         val followUp = runCatching { agentOrchestrator.expectsFollowUp() }.getOrDefault(false)
-        val res = if (followUp) Resolution.None(VoiceRefusal.AGENT_FOLLOWUP_WINDOW) else resolve(command)
+        val res = if (followUp || choice == ChoiceRouting.Selected) {
+            Resolution.None(VoiceRefusal.AGENT_FOLLOWUP_WINDOW)
+        } else {
+            resolve(command)
+        }
         heard(decodeMs, res.route, (res as? Resolution.None)?.reason)
         _state.value = VoiceUiState.Thinking
         if (res is Resolution.None) {
             turn = turn.copy(agentReason = res.reason)
             agentFallback(command, decodeMs)
         } else {
+            // The driver moved on to a real command, so the list no longer applies.
+            choiceSessions?.cancel()
             apply(res, command, decodeMs)
+        }
+    }
+
+    /** How a live option list consumed the phrase: it did not, it took a pick, or it was cancelled. */
+    private enum class ChoiceRouting { None, Selected, Cancelled }
+
+    /**
+     * Resolves [utterance] against the live option list, when one is showing.
+     *
+     * A pick is seeded into [ChoiceSelectionBridge] and [ChoiceRouting.Selected] is returned, so the
+     * caller sends the phrase to the agent even if a local resolver would have claimed it: the model
+     * must execute the chosen option rather than re-interpret the words. A cancel closes the list and
+     * is consumed here. Anything else leaves routing untouched — the list stays on screen until its
+     * TTL, so a driver who says something unrelated is not forced to answer it.
+     */
+    private fun resolveLiveChoice(utterance: String): ChoiceRouting {
+        val sessions = choiceSessions ?: return ChoiceRouting.None
+        val live = sessions.current() ?: return ChoiceRouting.None
+        return when (val parsed = ChoiceIndexParser.parse(utterance, live.options)) {
+            is ParsedChoice.Ordinal -> seedSelection(sessions.resolveIndex(parsed.index))
+            is ParsedChoice.Label -> seedSelection(sessions.resolveOptionId(parsed.optionId))
+            ParsedChoice.Cancel -> {
+                sessions.cancel()
+                ChoiceRouting.Cancelled
+            }
+            ParsedChoice.None -> ChoiceRouting.None
+        }
+    }
+
+    /** Hands a completed pick to the next agent turn; unknown or expired outcomes change nothing. */
+    private fun seedSelection(outcome: ChoiceOutcome): ChoiceRouting {
+        val selected = outcome as? ChoiceOutcome.Selected ?: return ChoiceRouting.None
+        choiceSelections?.put(selected.selection)
+        return ChoiceRouting.Selected
+    }
+
+    /**
+     * A tap on the option list. It is a user trigger exactly like a spoken phrase.
+     *
+     * The list is shown while the mic session that asked the question is still open, and that
+     * session holds the `busy` gate for its whole life. Ending it is asynchronous, so the tap
+     * stops the session, clears the stop it caused, and waits for the teardown in its own coroutine.
+     * It deliberately does **not** become `routingJob` until the gate is taken: the session's
+     * `finally` cancels `routingJob`, and a tap turn registered before that would kill itself.
+     */
+    private fun onChoiceTapped(optionId: String) {
+        val sessions = choiceSessions ?: return
+        val selected = sessions.resolveOptionId(optionId) as? ChoiceOutcome.Selected ?: return
+        choiceSelections?.put(selected.selection)
+        val asking = sessionJob
+        if (asking != null) stopContinuousSession("choice-tap")
+        // That stop is the tap's, not the driver's; an orb press sets it again and the wait below
+        // aborts. Cleared unconditionally: a normal session close sets it too, and the tap is a new
+        // user action that must be heard after one.
+        stopRequested.set(false)
+        scope.launch { runChoiceTurn(selected.selection, asking) }
+    }
+
+    /** Waits for the asking session's teardown to release `busy`; false when it never does. */
+    private suspend fun awaitGate(): Boolean {
+        repeat(20) {
+            if (stopRequested.get()) return false
+            if (busy.compareAndSet(false, true)) return true
+            delay(100L)
+        }
+        return false
+    }
+
+    /** The tap's own turn: waits for the asking session's teardown, takes the gate, runs one ask. */
+    private suspend fun runChoiceTurn(selection: ChoiceSelection, asking: Job?) {
+        // `cancel()` flips isActive immediately while the teardown is still running, so wait on the
+        // job itself — an isActive guard here would skip the wait and race the gate release.
+        if (asking != null) {
+            // Bounded: a wedged teardown must not leave the pick unanswered forever. On timeout the
+            // gate retry below decides; if it is still held, the pick stays in the bridge.
+            withTimeoutOrNull(2_000L) { asking.join() }
+        }
+        if (stopRequested.get()) {
+            Trace.event(TraceArea.VOICE, "choice-tap-ignored", "reason" to "stopped")
+            return
+        }
+        if (!awaitGate()) {
+            Trace.event(TraceArea.VOICE, "choice-tap-ignored", "reason" to "busy")
+            if (!_listening.value) scheduleIdleReset()
+            return
+        }
+        // The teardown is over, so this turn is now what a hard stop must cancel.
+        routingJob = currentCoroutineContext()[Job]
+        var duckLease: AutoVoiceDuck.Lease? = null
+        var syncDuck: Int? = null
+        try {
+            runCatching { ttsEngine.stop() }
+            lastSpeakingSeenMs = 0L
+            pendingClose?.takeIf { it.job.isActive }?.job?.cancel()
+            cancelScheduledClear()
+            processingUtterance = false
+            cancellableAskJob = null
+            stopRequested.set(false)
+            // The session owns the only duck lease and it is gone: duck for this turn the way the
+            // session entry does, so the answer is not played over unducked music.
+            val askFirmwareDuck = autoVoiceDuck.mayApply()
+            duckLease = if (askFirmwareDuck) {
+                runCatching { autoVoiceDuck.activate(audioCapture::duckMusic, audioCapture::restoreMusic) }
+                    .getOrNull()
+            } else null
+            syncDuck = if (askFirmwareDuck) null else runCatching { audioCapture.duckMusic() }.getOrNull()
+            val traceId = Trace.event(TraceArea.VOICE, "choice-tap", "index" to selection.index)
+            sessionTraceId = traceId
+            turn = Turn(startedAtMs = System.currentTimeMillis(), agentReason = VoiceRefusal.AGENT_FOLLOWUP_WINDOW)
+            heard(0L, "choice-tap")
+            _state.value = VoiceUiState.Thinking
+            try {
+                agentFallback("вариант ${selection.index}", 0L)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (t: Throwable) {
+                Log.w(TAG, "choice tap turn failed: ${t.message}")
+            }
+        } finally {
+            runCatching { audioCapture.restoreMusic(syncDuck) }
+            duckLease?.let { runCatching { autoVoiceDuck.deactivate(it) } }
+            routingJob = null
+            busy.set(false)
+            if (!stopRequested.get() && !_listening.value) scheduleIdleReset()
+        }
+    }
+
+    /** The ✕ on the option list: the list and its session die together, the mic session stays. */
+    private fun onChoiceCancelled() {
+        if (choiceSessions?.cancel() != true) return
+        // A deliberate dismiss is a new user action: it must be heard even after a session stop.
+        stopRequested.set(false)
+        scope.launch {
+            runCatching {
+                announce(
+                    appStrings.get(R.string.voice_choice_cancelled),
+                    VoiceOverlayText.cancelled(agentIdentity().language),
+                )
+            }
         }
     }
 

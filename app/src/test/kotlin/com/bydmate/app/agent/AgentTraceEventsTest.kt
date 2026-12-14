@@ -37,7 +37,10 @@ class AgentTraceEventsTest {
             Result.success(replies.removeFirst())
     }
 
-    private val repo = mockk<SettingsRepository>().also { coEvery { it.isAgentEnabled() } returns true }
+    private val repo = mockk<SettingsRepository>().also {
+        coEvery { it.isAgentEnabled() } returns true
+        coEvery { it.sessionResumeWindowSec() } returns 45
+    }
 
     private fun orchestrator(tools: AgentTools) =
         AgentOrchestrator(ScriptedBackend(), tools, repo).also { it.nowMs = { 1_000_000L } }

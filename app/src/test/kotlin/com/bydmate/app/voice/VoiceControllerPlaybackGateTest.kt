@@ -10,10 +10,12 @@ import com.bydmate.app.data.automation.AutomationEngine
 import com.bydmate.app.data.local.entity.ActionDef
 import com.bydmate.app.diagnostics.TraceRecorder
 import com.bydmate.app.util.appStringsOver
+import io.mockk.Runs
 import io.mockk.clearMocks
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
+import io.mockk.just
 import io.mockk.mockk
 import io.mockk.verify
 import kotlinx.coroutines.CompletableDeferred
@@ -150,6 +152,10 @@ class VoiceControllerPlaybackGateTest {
         coEvery { it.noteAction(any()) } returns Unit
         coEvery { it.expectsFollowUp() } returns false
         coEvery { it.prewarm() } returns Unit
+        // Mic-session seam: the rig starts (and stops) real sessions, so the direct
+        // markTriggered()/clearTrigger() calls must have answers on this strict mock.
+        every { it.markTriggered() } just Runs
+        every { it.clearTrigger() } just Runs
     }
 
     private fun rig(orchestrator: AgentOrchestrator = orchestrator(), ttsEnabled: Boolean = false): Rig {

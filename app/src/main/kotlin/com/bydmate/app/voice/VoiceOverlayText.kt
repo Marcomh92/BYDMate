@@ -39,6 +39,28 @@ object VoiceOverlayText {
 
     fun notUnderstoodBlank(language: VoiceLanguage): String = language.notUnderstood
 
+    /**
+     * The spoken acknowledgement for a dismissed option list.
+     *
+     * Deliberately not a resource string: the overlay banner follows the app locale while this is
+     * *spoken* on the assistant-language axis ([VoiceLanguage]), and the two differ — a Dutch
+     * assistant with a Russian app locale must still hear Dutch.
+     */
+    fun cancelled(language: VoiceLanguage): String = when (language) {
+        VoiceLanguage.RU -> "Отменено"
+        VoiceLanguage.EN -> "Cancelled"
+        VoiceLanguage.ES -> "Cancelado"
+        VoiceLanguage.PL -> "Anulowano"
+        VoiceLanguage.RO -> "Anulat"
+        VoiceLanguage.UK -> "Скасовано"
+        VoiceLanguage.KK -> "Бас тартылды"
+        VoiceLanguage.UZ -> "Bekor qilindi"
+        VoiceLanguage.AR -> "تم الإلغاء"
+        VoiceLanguage.DE -> "Abgebrochen"
+        VoiceLanguage.TR -> "İptal edildi"
+        VoiceLanguage.NL -> "Geannuleerd"
+    }
+
     fun internalError(language: VoiceLanguage): String = strings(language).internalError
 
     fun tempUnknown(language: VoiceLanguage): String = strings(language).tempUnknown

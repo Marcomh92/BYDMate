@@ -205,7 +205,10 @@ class Wave5A0LanguagesAndCacheTest {
             injectDriverMemory(driver)
             injectDayMemory(day)
         }
-        val repo = mockk<SettingsRepository>().also { coEvery { it.isAgentEnabled() } returns true }
+        val repo = mockk<SettingsRepository>().also {
+            coEvery { it.isAgentEnabled() } returns true
+            coEvery { it.sessionResumeWindowSec() } returns 45
+        }
         val backend = FakeBackend(
             replies = ArrayDeque(
                 listOf(
@@ -378,7 +381,10 @@ class Wave5A0LanguagesAndCacheTest {
         val day = DayMemory(prefs = null).apply {
             record("утренний вопрос", "Утренний ответ", t0 - 20 * 60_000L)
         }
-        val repo = mockk<SettingsRepository>().also { coEvery { it.isAgentEnabled() } returns true }
+        val repo = mockk<SettingsRepository>().also {
+            coEvery { it.isAgentEnabled() } returns true
+            coEvery { it.sessionResumeWindowSec() } returns 45
+        }
         val mockTools = mockk<AgentTools>().also { coEvery { it.schemas() } returns JSONArray() }
         val backend = FakeBackend(
             replies = ArrayDeque(

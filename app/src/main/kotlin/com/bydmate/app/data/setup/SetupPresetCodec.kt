@@ -658,6 +658,7 @@ private object SetupFieldValidators {
 
     private fun vehicleAndAssistantParsers(): Map<SetupField, (Any?) -> SetupValue?> {
         val navigators = setOf(
+            RouteNavigatorUris.GOOGLE,
             RouteNavigatorUris.YANDEX,
             RouteNavigatorUris.DGIS,
             RouteNavigatorUris.MAPS,

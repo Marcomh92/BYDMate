@@ -1141,12 +1141,12 @@ class SettingsViewModelTest {
         )
     }
 
-    /** #190: default is Yandex, the setter mirrors into the same voice prefs the dispatcher reads. */
-    @Test fun `route navigator defaults to yandex and persists the choice`() = runTest {
+    /** D-NAV-1: default is Google Maps, the setter mirrors into the same voice prefs the dispatcher reads. */
+    @Test fun `route navigator defaults to google and persists the choice`() = runTest {
         val vm = buildViewModel()
         testDispatcher.scheduler.advanceUntilIdle()
 
-        assertEquals(RouteNavigatorUris.YANDEX, vm.uiState.value.routeNavigator)
+        assertEquals(RouteNavigatorUris.GOOGLE, vm.uiState.value.routeNavigator)
 
         vm.setRouteNavigator(RouteNavigatorUris.DGIS)
         testDispatcher.scheduler.advanceUntilIdle()
@@ -1442,7 +1442,7 @@ class SettingsViewModelTest {
     }
 
     /** A value written by an older build (or garbage) must not leak into the UI or the dispatcher. */
-    @Test fun `an unknown stored navigator reads back as yandex`() = runTest {
+    @Test fun `an unknown stored navigator reads back as google`() = runTest {
         val ctx: Context = ApplicationProvider.getApplicationContext()
         ctx.getSharedPreferences(RouteNavigatorUris.PREFS_NAME, Context.MODE_PRIVATE)
             .edit().putString(RouteNavigatorUris.KEY_ROUTE_NAVIGATOR, "2gis").commit()
@@ -1450,7 +1450,7 @@ class SettingsViewModelTest {
         val vm = buildViewModel()
         testDispatcher.scheduler.advanceUntilIdle()
 
-        assertEquals(RouteNavigatorUris.YANDEX, vm.uiState.value.routeNavigator)
+        assertEquals(RouteNavigatorUris.GOOGLE, vm.uiState.value.routeNavigator)
     }
 
     @Test fun `testAgentModel on Answer sets result with seconds and answer prefix`() = runTest {

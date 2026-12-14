@@ -11,10 +11,12 @@ import com.bydmate.app.data.automation.VoiceFireResult
 import com.bydmate.app.R
 import com.bydmate.app.data.local.entity.ActionDef
 import com.bydmate.app.util.appStringsOver
+import io.mockk.Runs
 import io.mockk.clearMocks
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
+import io.mockk.just
 import io.mockk.mockk
 import io.mockk.verify
 import io.mockk.verifyOrder
@@ -188,6 +190,12 @@ class VoiceControllerSessionTest {
         val automationEngine = mockk<AutomationEngine>(relaxed = true)
         val automationResolver = mockk<VoiceAutomationResolver>()
         coEvery { automationResolver.match(any()) } returns null
+
+        // Mic-session seam: startContinuousSession() stamps the trigger, the session
+        // teardown / hard stop clears it. Both are direct calls, so a strict mock must
+        // answer -- this covers the default mock above and every explicitly passed one.
+        every { agentOrchestrator.markTriggered() } just Runs
+        every { agentOrchestrator.clearTrigger() } just Runs
 
         return VoiceController(audioCapture, dispatcher, earcon, gate,
             automationEngine, automationResolver, agentOrchestrator, context,
@@ -606,6 +614,9 @@ class VoiceControllerSessionTest {
         val agentOrchestrator = mockk<AgentOrchestrator>()
         coEvery { agentOrchestrator.noteAction(any()) } returns Unit
         coEvery { agentOrchestrator.expectsFollowUp() } returns false
+        // Mic-session seam: direct markTriggered()/clearTrigger() calls need answers.
+        every { agentOrchestrator.markTriggered() } just Runs
+        every { agentOrchestrator.clearTrigger() } just Runs
 
         val controller = VoiceController(audioCapture, dispatcher, earcon, gate,
             automationEngine, automationResolver, agentOrchestrator, mockk<Context>(relaxed = true),
@@ -790,6 +801,9 @@ class VoiceControllerSessionTest {
         coEvery { agentOrchestrator.ask(any(), any(), any()) } returns AgentResult.Answer("Готово")
         coEvery { agentOrchestrator.noteAction(any()) } returns Unit
         coEvery { agentOrchestrator.expectsFollowUp() } returns false
+        // Mic-session seam: direct markTriggered()/clearTrigger() calls need answers.
+        every { agentOrchestrator.markTriggered() } just Runs
+        every { agentOrchestrator.clearTrigger() } just Runs
 
         val gate = mockk<VoiceGate>()
         every { gate.isEnabled() } returns true
@@ -850,6 +864,9 @@ class VoiceControllerSessionTest {
         coEvery { agentOrchestrator.ask(any(), any(), any()) } returns AgentResult.Answer("Готово")
         coEvery { agentOrchestrator.noteAction(any()) } returns Unit
         coEvery { agentOrchestrator.expectsFollowUp() } returns false
+        // Mic-session seam: direct markTriggered()/clearTrigger() calls need answers.
+        every { agentOrchestrator.markTriggered() } just Runs
+        every { agentOrchestrator.clearTrigger() } just Runs
 
         val gate = mockk<VoiceGate>()
         every { gate.isEnabled() } returns true
@@ -2064,6 +2081,9 @@ class VoiceControllerSessionTest {
         val agentOrchestrator = mockk<AgentOrchestrator>()
         coEvery { agentOrchestrator.noteAction(any()) } returns Unit
         coEvery { agentOrchestrator.expectsFollowUp() } returns false
+        // Mic-session seam: direct markTriggered()/clearTrigger() calls need answers.
+        every { agentOrchestrator.markTriggered() } just Runs
+        every { agentOrchestrator.clearTrigger() } just Runs
 
         val gate = mockk<VoiceGate>()
         every { gate.isEnabled() } returns true

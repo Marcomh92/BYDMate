@@ -1,0 +1,47 @@
+# BUG-004 — Windows unit-test baseline has more pre-existing failures than documented
+
+Status: OPEN (pre-existing, not introduced by the assistant-integration work)
+Reported: 2026-12-13
+Scope: `:app:testDebugUnitTest` on this Windows host
+
+## Summary
+
+`AGENTS.md` documents `RuleShareTest`, `BackupManagerRestoreTest` and the hanging
+`WebhookTelemetryClientTest` as the known non-green parts of the Windows test baseline. A
+full chunked run (all packages except `WebhookTelemetryClientTest`) shows five more classes
+failing with **no change to either their production code or their test source** in the
+assistant-integration branch:
+
+| Class | Failures | Also failing before this work? |
+|---|---|---|
+| `GigaAmModelManagerTest` | 2 (`paths are stable…`, `v4 spec downloads…`) | yes — files untouched (`data/asr`) |
+| `LogRecorderTest` | 3 (`stop closes…`, `size limit…`, `failing end snapshot…`) | yes — files untouched (`util`) |
+| `RuleImportSummaryTest` | 1 (`import preview promises «Поехали»…`) | yes — files untouched (`helper`) |
+| `PendingReportsTest` | 1 (`a saved report reads back whole…`) | yes — files untouched (`data/local`) |
+| `SettingsViewModelTest` (diagnostics) | 2 `dumpFids…` + 1 `the diagnostic header text is pinned as a whole` | partly: header/dump expectations are file-system dependent; `SettingsViewModel` gained three settings keys in this task, so the header pin legitimately needs re-checking (tracked in the task, not by this bug) |
+| `ActionDispatcherFailureLocaleTest` | 1 `step reasons follow the app language…` | yes — `ActionDispatcher.kt`, the test and `split/` are untouched |
+
+## Detail worth its own follow-up: `split_screen_toggle` throws
+
+`ActionDispatcherFailureLocaleTest` fails on the RU leg of
+`action("split_screen_toggle", null)` with `NoWhenBranchMatchedException` surfacing as the
+failure reason instead of a localized sentence:
+
+```
+AssertionError: case: ActionDef(command=split_screen_toggle, displayName=x, kind=split_screen_toggle, payload=null) (ru): NoWhenBranchMatchedException
+```
+
+`ActionDispatcher.dispatch` returns the exception's `toString()` as `reason`, so some `when`
+in the split-screen path has no matching branch (or no `else`) when the toggle is dispatched
+with `payload = null`. This is a latent defect in shipped code, not a test bug, and it is why
+the RU leg has no Cyrillic. It is out of scope for the assistant work (no file involved is
+touched by it) and is recorded here so it is not lost.
+
+## Why it is recorded instead of fixed
+
+- The assistant-integration task's gate is "no NEW failures vs the frozen baseline"; every
+  class listed above is unchanged by that work.
+- `RuleShareTest`, `BackupManagerRestoreTest` and `WebhookTelemetryClientTest` are already
+  documented; this entry extends the list so the next contributor is not surprised.
+- The `split_screen_toggle` exception is a real product bug but unrelated to this branch and
+  should be triaged on its own.

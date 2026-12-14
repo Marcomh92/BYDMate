@@ -2,7 +2,7 @@
 description: Layer responsibilities, entry points, and data flow of the BYDMate Android app.
 keywords: [dilink, foreground-service]
 status: Current
-related: [DESIGN_PRINCIPLES.md, TESTING.md, MASTER.md, features/SPLIT_SCREEN.md]
+related: [DESIGN_PRINCIPLES.md, TESTING.md, MASTER.md, features/SPLIT_SCREEN.md, features/ASSISTANT.md, 011-assistant-session-continuity.md]
 ---
 # Architecture
 
@@ -25,7 +25,7 @@ Single-module Android app (`:app`) plus `:bydauto-stubs` (BYD framework stubs, c
 
 | Package | Responsibility |
 |---|---|
-| `agent/` | LLM voice-agent loop: orchestration, tool set, charger/weather/search clients |
+| `agent/` | LLM voice-agent loop: one session per conversation with append-only history, tool set, charger/weather/search clients. Feature tools plug in through `Set<AgentToolContributor>` (`choice/`, `nav/`, `poi/`, `contacts/`, `call/`, `context/`); Google Maps is the default navigator; choice lists render through the non-focus-stealing overlay (`ui/overlay/`). Full contract in `docs/features/ASSISTANT.md` |
 | `camera/` | Head-unit camera probes (reflective `PathClassLoader`) and blind-spot overlay |
 | `cluster/` | Instrument-cluster projection and steering-key capture |
 | `data/` | Persistence + vehicle access: `local/` (Room), `repository/`, `vehicle/`, `nativestack/`, `automation/` |
@@ -36,7 +36,7 @@ Single-module Android app (`:app`) plus `:bydauto-stubs` (BYD framework stubs, c
 | `hud/` | HUD push: controller, SOME/IP bridge, Amap/CAN channels |
 | `keypage/` | LAN key-intake web server (raw sockets) for phone-to-car key transfer |
 | `media/` | Notification/media bridging: media-session listener, navi-notification parsers, cluster music sync |
-| `navdata/` | Single guidance truth (`NavGuidanceHub`), fed by a11y + notification listener, consumed by HUD and agent |
+| `navdata/` | Single guidance truth (`NavGuidanceHub`), fed by a11y + notification listener, consumed by HUD and agent. Google Maps is parsed from a11y text (`GoogleMapsA11yExtractor`, `GUIDANCE_SOURCES` in `NavPackages.kt`); notifications stay unparsed and Yandex-only |
 | `platform/` | Head-unit version switch (`LegacyHeadUnit`: Android ≤ 29, DiLink 3/4) |
 | `service/` | Background engine: `TrackingService`, `BootReceiver`, workers, telemetry senders, update checker |
 | `split/` | Split-screen sessions: `SplitSessionManager` state machine (`Idle`/`Active`/`Dormant`, single user gesture `toggleByUser`), overlay controller (pill + restore affordance), stage activity, popup-menu builders in `split/SplitPillMenu.kt` (extracted from `SplitPillView.kt` so the file stays under the detekt file-level `TooManyFunctions` signature). Full contract in `docs/features/SPLIT_SCREEN.md` |

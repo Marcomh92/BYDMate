@@ -4,8 +4,8 @@ import android.net.Uri
 import com.bydmate.app.navdata.NavPackages
 
 /**
- * Deep links of the map apps the `navigate` action can open (#190, #200, #305): Yandex Navigator
- * (default), 2GIS, Yandex Maps or Waze, chosen by the user in settings.
+ * Deep links of the map apps the `navigate` action can open (#190, #200, #305): Google Maps
+ * (default), Yandex Navigator, 2GIS, Yandex Maps or Waze, chosen by the user in settings.
  *
  * The two schemes disagree on everything except the intent action: Yandex takes named `lat`/`lon`
  * parameters, 2GIS takes a path segment with the LONGITUDE first. Keeping both shapes here means
@@ -30,6 +30,15 @@ object RouteNavigatorUris {
     /** Fourth settings value (#305): Waze, `waze://` with the latitude first. */
     const val WAZE = "waze"
 
+    /**
+     * Default since the assistant integration: the sideloaded Google Maps. It speaks the documented
+     * universal `maps/dir` URL rather than a proprietary scheme, which is what makes waypoints and
+     * hands-free guidance start possible at all.
+     */
+    const val GOOGLE = "google"
+
+    const val GOOGLE_PACKAGE = "com.google.android.apps.maps"
+
     const val YANDEX_PACKAGE = "ru.yandex.yandexnavi"
     const val DGIS_PACKAGE = "ru.dublgis.dgismobile"
     const val WAZE_PACKAGE = "com.waze"
@@ -39,15 +48,21 @@ object RouteNavigatorUris {
     const val MODE_SHOW = "show"
     const val MODE_ROUTE = "route"
 
-    /** Stored value normalised: anything unset or unknown is the Yandex Navigator default. */
+    /**
+     * Stored value normalised. Unset or unknown now means Google Maps — it became the default with
+     * the assistant integration. An explicitly stored value always wins, so a driver who chose
+     * Yandex Navigator, Yandex Maps, 2GIS or Waze keeps it.
+     */
     fun normalize(value: String?): String = when (value) {
+        YANDEX -> YANDEX
         DGIS -> DGIS
         MAPS -> MAPS
         WAZE -> WAZE
-        else -> YANDEX
+        else -> GOOGLE
     }
 
     fun packageOf(navigator: String): String = when (normalize(navigator)) {
+        GOOGLE -> GOOGLE_PACKAGE
         DGIS -> DGIS_PACKAGE
         WAZE -> WAZE_PACKAGE
         else -> YANDEX_PACKAGE
@@ -58,14 +73,16 @@ object RouteNavigatorUris {
      * маршрутов» ([chosen] is the stored value), then the Yandex Navigator, so a chosen app that is
      * not installed falls back the way routes do.
      */
-    fun launchPackages(chosen: String?): List<String> = when (chosen) {
+    fun launchPackages(chosen: String?): List<String> = when (val navigator = normalize(chosen)) {
+        GOOGLE -> listOf(GOOGLE_PACKAGE)
         MAPS -> NavPackages.YANDEX_MAPS.toList()
-        DGIS, WAZE -> listOf(packageOf(chosen))
+        DGIS, WAZE -> listOf(packageOf(navigator))
         else -> emptyList()
     } + YANDEX_PACKAGE
 
     /** Free-text search on the map ("найди кафе"). */
     fun search(navigator: String, query: String): String = when (normalize(navigator)) {
+        GOOGLE -> "https://www.google.com/maps/search/?api=1&query=${Uri.encode(query)}"
         DGIS -> "dgis://2gis.ru/search/${Uri.encode(query)}"
         WAZE -> "waze://?q=${Uri.encode(query)}"
         else -> "yandexnavi://map_search?text=${Uri.encode(query)}"
@@ -73,6 +90,7 @@ object RouteNavigatorUris {
 
     /** Pin without a route. [label] is the pin caption — Yandex only, the 2GIS and Waze links take none. */
     fun showPoint(navigator: String, lat: Double, lon: Double, label: String?): String = when (normalize(navigator)) {
+        GOOGLE -> "https://www.google.com/maps/@?api=1&map_action=map&center=$lat,$lon&zoom=14"
         DGIS -> "dgis://2gis.ru/geo/$lon,$lat"
         WAZE -> "waze://?ll=$lat,$lon"
         else -> buildString {
@@ -83,6 +101,7 @@ object RouteNavigatorUris {
 
     /** Car route to the point. */
     fun route(navigator: String, lat: Double, lon: Double): String = when (normalize(navigator)) {
+        GOOGLE -> "https://www.google.com/maps/dir/?api=1&destination=$lat,$lon&travelmode=driving&dir_action=navigate"
         DGIS -> "dgis://2gis.ru/routeSearch/rsType/car/to/$lon,$lat"
         WAZE -> "waze://?ll=$lat,$lon&navigate=yes"
         else -> "yandexnavi://build_route_on_map?lat_to=$lat&lon_to=$lon"

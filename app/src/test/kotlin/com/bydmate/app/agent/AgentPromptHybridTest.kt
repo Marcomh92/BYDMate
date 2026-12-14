@@ -35,6 +35,7 @@ class AgentPromptHybridTest {
         val tools = mockk<AgentTools>()
         val repo = mockk<SettingsRepository>()
         coEvery { repo.isAgentEnabled() } returns true
+        coEvery { repo.sessionResumeWindowSec() } returns 45
         coEvery { tools.schemas() } returns JSONArray()
         val monitor = kind?.let { k ->
             mockk<VehicleKindMonitor> { every { this@mockk.kind } returns MutableStateFlow(k) }

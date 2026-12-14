@@ -1,0 +1,72 @@
+---
+description: AI-assistant subsystem contract — tool seam, session continuity, choice lists, Google Maps navigation, contacts, calling, on-route POI.
+keywords: [agent, llm, navigation, contacts]
+status: Current
+related: [ARCHITECTURE.md, DESIGN_PRINCIPLES.md, 011-assistant-session-continuity.md]
+---
+# Assistant
+
+Cloud-LLM voice agent (`agent/`): car control through the allow-listed catalog, navigation, contacts, calling, on-route POI, live vehicle context. Offline fixed-phrase commands are a separate path (`docs/VOICE_COMMANDS.md`).
+
+## Boundaries
+
+In scope: tool contributions and schema assembly; one session per conversation; on-screen choice lists; Google Maps navigation (start/add-stop/status); ADAS and navigation context reads; on-route POI with detour ranking; on-device contact search; calls through the paired phone.
+
+Out of scope: anything DPP-001 forbids (no ADAS/brake/steering/cruise commands — `get_adas_state` is read-only); car writes still pass only through `WriteAllowlist` (DPP-002); offline quick commands (`docs/VOICE_COMMANDS.md`); automation rules (`features/AUTOMATION.md`).
+
+## Tool seam
+
+Feature tools reach the model through `agent/AgentTools.kt` `execute` → `agent/AgentFeatureTools.kt` → `Set<AgentToolContributor>` (DI in `di/AgentFeatureToolsModule.kt`). `AgentFeatureTools` sorts contributions by key, so the schema array is byte-stable. Adding a tool means adding a contributor, not touching the choke point.
+
+## Session continuity
+
+One conversation keeps one session with append-only history — no retroactive compaction, no front-trim, so the provider prefix cache stays valid (rationale in ADR-011).
+
+- **INV-301 Append-only history.** Tool results are capped once on append (`TOOL_RESULT_APPEND_CAP_BYTES = 1_200`, valid JSON, `"truncated":true`, `charge_note`/`ok` kept first). History is never rewritten afterwards.
+- **INV-302 Renewal, not truncation.** Past `SESSION_MAX_BODY_BYTES = 60_000` or `SESSION_MAX_MESSAGES = 60` the session is renewed with a ≤400-char handover note instead of truncating.
+- **INV-303 Frozen system block.** The whole dynamic system block is frozen at session start (`frozenSystem`), so both system messages are byte-stable for the life of the session.
+- **INV-304 Resume window judged at trigger time.** The inactivity window (`session_resume_window_sec`, default 45 s, clamp 10–300) is judged against the previous answer's completion (`markTriggered`/`consumeTriggerAt`/`clearTrigger`); `expectsFollowUp` uses `minOf(60 s, window)`. Cancellation and errors restore the exact pre-turn prefix and a consumed pick. `askDetached` is a fresh, memory-free turn.
+
+## On-screen choice list
+
+Ambiguous results (places, chargers, contacts) are presented through `agent/choice/` and `ui/overlay/ChoiceOverlay*.kt` (a non-focus-stealing overlay window).
+
+- **INV-305 Selection arrives as a user note.** A tap or a spoken ordinal resolves through `ChoiceSelectionBridge` (consume-once) and is injected on the next turn as a structured **user** note `"[выбор: kind, вариант N, label] "` — never as a synthetic tool message. Sessions live under a 60 s TTL (`ChoiceSessionManager.TTL_MS`) with `c1,c2…` ids.
+- **INV-306 No competing focus.** The overlay never takes input focus from the driving UI; dismissal is tap-outside, timeout, or consumption.
+
+## Navigation
+
+Google Maps is the default navigator (`data/automation/RouteNavigatorUris.kt` default `GOOGLE`); the settings picker keeps Yandex Navi / Yandex Maps / 2GIS / Waze, and an explicitly saved choice still wins. Tools (`agent/nav/`, `NavigationToolContributor`): `navigation_start` / `navigation_add_stop` / `navigation_clear` / `navigation_status`. `NavigationProvider` is the capability-detected port (DPP-005 — no model/firmware branches); `NavigationStateStore` holds the live route.
+
+- **INV-307 Stop re-issues a Google route.** Google has no append-to-live-route API, so adding a stop re-issues the route — reported as `route_reissued_guidance_restarted`, never as "stop added". `navigation_clear` is unsupported for Google.
+- **INV-308 Google guidance is a11y text.** `navdata/GoogleMapsA11yExtractor.kt` parses accessibility text (`GUIDANCE_SOURCES` in `navdata/NavPackages.kt`); notifications stay unparsed and Yandex-only. Fed to HUD and agent via `NavA11yFeed`, `NaviRouteHolder`, `NaviScreenReader`.
+
+## Context tools
+
+`agent/context/`: `get_adas_state` (cruise 2=off / 5=throttle_override / 3..7=active; BSD and nav-pilot reported `unavailable`) and `get_navigation_context`. Both answers are capped at 400 chars.
+
+## On-route POI and detour
+
+`agent/poi/find_on_route` sits behind one port with two backends: Overpass/OSM without a key, Google Places + Routes with a Maps key. `PoiBackendResolver` (`poi_source = auto|osm|google`, auto = Google with key else OSM). `PoiSearchCache` caches searches; `DetourRanker` ranks by detour.
+
+- **INV-309 Honest detour labels.** The backend labels each detour `estimate` or `traffic_aware`; an uncomputable detour is reported `distance_unknown`, never fabricated. A malformed Google Routes body surfaces as `MapBadAnswer` via `Call.awaitRead` (`data/charging/MapHttp.kt`).
+- **INV-310 Unknown destination asks.** If the destination is unknown (user drove via manually opened Maps), `find_on_route` asks rather than guesses. `find_on_route` ultimately calls `navigation_add_stop`.
+
+## Contacts and calling
+
+`agent/contacts/` searches on-device contacts (`AndroidContactsProvider`, number-first with `NORMALIZED_NUMBER` and a ё→е folded `DISPLAY_NAME` SQL expression; `ContactNormalizer` RU case forms/stems and `+7` normalisation; `DriverMemoryAliasResolver`). `agent/call/` dials through the paired phone (`BydBtCallStarter` BYD `com.byd.btcall.action.DIAL_HANGUP` broadcast, `AndroidCallStarter`, `CallStarterResolver`). Tools: `search_contacts`, `navigate_to_contact`, `place_call` — all confirmed with Cancel/Run like door unlock.
+
+- **INV-311 Contacts never leave the device.** Search runs against the head-unit provider only; contact tools are redacted on both sides of `agent/AgentTrace.kt`.
+- **INV-312 Calls degrade honestly.** Without `READ_PHONE_STATE` the BYD path opens the dial screen and reports `NeedsUserTap` before broadcasting; `AndroidCallStarter` requires the grant plus a call-capable account, otherwise it degrades to `ACTION_DIAL`. Assumes one country (`+7`) for 10-digit numbers.
+
+## Settings and backup
+
+`ui/settings/SettingsAssistant.kt` (resume-window chip row, POI-source chip row, Google Maps API key field) over `SettingsViewModel` (`sessionResumeWindowSec`, `poiSource` blank = auto, `googleMapsApiKey`, clamped setters). Keys `session_resume_window_sec`, `poi_source`, `google_maps_api_key` (`data/repository/SettingsRepository.kt`) are all in the settings backup (`data/backup/BackupParts.kt`). Runtime permission requests live in `MainActivity`; manifest adds `READ_CONTACTS`, `CALL_PHONE`, `READ_PHONE_STATE`, `<queries>` for Maps/`google.navigation`/`geo`, optional telephony and camera.
+
+## Dependencies
+
+Needs: LLM provider key (OpenRouter/Google/own server); Google Maps app for navigation; paired phone for calls; active route (≤4 h old) for on-route search. Provides: tool results to the orchestrator; guidance truth to HUD (`navdata/`); choice overlay to `VoiceController` (bridge feed).
+
+## Known gaps
+
+Google stop-add re-issues the route; `navigation_clear` unsupported for Google; notifications unparsed (Yandex-only); unknown destinations ask; `+7` single-country assumption; no `cached_tokens` telemetry; per-message cache breakpoints are a follow-up (see ADR-011).

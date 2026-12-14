@@ -1470,6 +1470,7 @@
     <string name="settings_agent_gender_female">Жаночы</string>
     <string name="settings_route_navigator_label">Навігатар для маршрутаў</string>
     <string name="settings_route_navigator_yandex">Яндэкс Навігатар</string>
+    <string name="settings_route_navigator_google">Google Карты</string>
     <string name="settings_route_navigator_dgis">2ГІС</string>
     <string name="settings_route_navigator_maps">Яндэкс Карты</string>
     <string name="settings_route_navigator_waze">Waze</string>

@@ -325,7 +325,13 @@ class SteeringWheelKeyService : AccessibilityService() {
 
     /** Root of the Navigator window wherever it lives: the active window, a minimized
      *  mini-window, or the instrument cluster (display 2, projection mode). Caller must
-     *  recycle the returned node. Null when the Navigator has no window anywhere. */
+     *  recycle the returned node. Null when the Navigator has no window anywhere.
+     *
+     *  The active window wins over the window list, so when two guidance apps are live the
+     *  one in front is read and the other's route goes unread — the single-slot behaviour this
+     *  service always had. A Google Maps root has no [com.bydmate.app.media.NaviScreenReader]
+     *  fields (ETA, remaining distance, speed limit), so those reads return null and the tools
+     *  report them as unavailable rather than zero. */
     fun findNavigatorRoot(): android.view.accessibility.AccessibilityNodeInfo? {
         val active = runCatching { rootInActiveWindow }.getOrNull()
         if (active != null) {

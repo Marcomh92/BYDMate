@@ -21,8 +21,8 @@ import org.robolectric.annotation.Config
 
 /**
  * #200: `app="maps"` sends the same three navigation kinds to Yandex Maps instead of the
- * Navigator. Anything else, including no value at all, must reach the Navigator byte-for-byte
- * as before — that default is what every released build does today.
+ * default. Anything else, including no value at all, must reach the default — Google Maps
+ * since D-NAV-1 — byte-for-byte as the dispatcher builds it today.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [29])
@@ -80,30 +80,30 @@ class ActionDispatcherNavigateMapsTest {
         assertEquals(null, shadowOf(app).nextStartedActivity)
     }
 
-    @Test fun `without the parameter every kind still goes to the navigator`() = runTest {
+    @Test fun `without the parameter every kind still goes to the default`() = runTest {
         dispatcher.dispatch(actionDef("""{"lat":57.0,"lon":36.0}"""), null)
-        assertEquals("yandexnavi://build_route_on_map?lat_to=57.0&lon_to=36.0",
+        assertEquals("https://www.google.com/maps/dir/?api=1&destination=57.0,36.0&travelmode=driving&dir_action=navigate",
             shadowOf(app).nextStartedActivity.dataString)
 
         dispatcher.dispatch(actionDef("""{"query":"кафе"}"""), null)
         assertTrue(shadowOf(app).nextStartedActivity.dataString!!
-            .startsWith("yandexnavi://map_search?text="))
+            .startsWith("https://www.google.com/maps/search/?api=1&query="))
 
         dispatcher.dispatch(actionDef("""{"show":true,"lat":55.75,"lon":37.62}"""), null)
-        assertTrue(shadowOf(app).nextStartedActivity.dataString!!
-            .startsWith("yandexnavi://show_point_on_map?"))
+        assertEquals("https://www.google.com/maps/@?api=1&map_action=map&center=55.75,37.62&zoom=14",
+            shadowOf(app).nextStartedActivity.dataString)
 
         dispatcher.dispatch(actionDef("""{"shortcut":"home"}"""), null)
         assertEquals("ru.yandex.yandexnavi", shadowOf(app).nextStartedActivity.`package`)
     }
 
-    @Test fun `an unknown app value keeps the navigator default`() = runTest {
+    @Test fun `an unknown app value keeps the default`() = runTest {
         dispatcher.dispatch(actionDef("""{"lat":57.0,"lon":36.0,"app":"navigator"}"""), null)
-        assertEquals("yandexnavi://build_route_on_map?lat_to=57.0&lon_to=36.0",
+        assertEquals("https://www.google.com/maps/dir/?api=1&destination=57.0,36.0&travelmode=driving&dir_action=navigate",
             shadowOf(app).nextStartedActivity.dataString)
 
         dispatcher.dispatch(actionDef("""{"lat":57.0,"lon":36.0,"app":"2gis"}"""), null)
-        assertEquals("yandexnavi://build_route_on_map?lat_to=57.0&lon_to=36.0",
+        assertEquals("https://www.google.com/maps/dir/?api=1&destination=57.0,36.0&travelmode=driving&dir_action=navigate",
             shadowOf(app).nextStartedActivity.dataString)
     }
 

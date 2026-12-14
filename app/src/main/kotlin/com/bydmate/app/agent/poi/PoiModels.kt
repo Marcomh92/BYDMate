@@ -1,0 +1,97 @@
+package com.bydmate.app.agent.poi
+
+import java.util.Locale
+
+/** A place the driver can be offered on the current route. */
+data class PoiCandidate(
+    val id: String,
+    val name: String,
+    val kind: PoiKind,
+    val lat: Double,
+    val lon: Double,
+    val address: String? = null,
+)
+
+/**
+ * Bounding box of the anchor chain plus a margin: the corridor both backends query inside.
+ *
+ * One box around the whole route, not a polygon: neither Overpass nor Places offers a cheap
+ * "within N metres of a line" query, so the box is deliberately generous and the ranking discards
+ * what is far from the route. [key] is a rounded, key-safe identifier for the search cache.
+ */
+internal data class CorridorBounds(
+    val south: Double,
+    val west: Double,
+    val north: Double,
+    val east: Double,
+) {
+    fun key(): String = String.format(Locale.ROOT, "%.2f,%.2f,%.2f,%.2f", south, west, north, east)
+
+    companion object {
+        /** ~2 km of margin: the detour budget can reach outside a tight line. */
+        private const val PAD_DEG = 0.02
+
+        fun of(anchors: List<RouteAnchor>): CorridorBounds? {
+            if (anchors.size < 2) return null
+            val south = (anchors.minOf { it.lat } - PAD_DEG).coerceIn(-90.0, 90.0)
+            val north = (anchors.maxOf { it.lat } + PAD_DEG).coerceIn(-90.0, 90.0)
+            val west = (anchors.minOf { it.lon } - PAD_DEG).coerceIn(-180.0, 180.0)
+            val east = (anchors.maxOf { it.lon } + PAD_DEG).coerceIn(-180.0, 180.0)
+            return CorridorBounds(south, west, north, east)
+        }
+    }
+}
+
+/** What the driver asked for; the OSM tags and Google place types for each live with the clients. */
+enum class PoiKind { FUEL, CHARGING, FOOD, COFFEE, PARKING, PHARMACY, TOILET, SUPERMARKET }
+
+/** How the detour was measured — never present a geometric estimate as traffic-aware. */
+enum class DetourBasis { ESTIMATE, TRAFFIC_AWARE }
+
+/**
+ * One point of the route the ranking walks. [NavigationStateStore] holds the destination and stops
+ * as text, so the caller resolves them to coordinates before searching; an unresolvable route has no
+ * anchors and the search reports that instead of inventing a corridor.
+ */
+data class RouteAnchor(val lat: Double, val lon: Double)
+
+data class PoiSearchRequest(
+    val kind: PoiKind,
+    val anchors: List<RouteAnchor>,
+    val maxDetourMeters: Int = DEFAULT_MAX_DETOUR_METERS,
+    val limit: Int = DEFAULT_LIMIT,
+) {
+    companion object {
+        const val DEFAULT_MAX_DETOUR_METERS = 4_000
+        const val DEFAULT_LIMIT = 5
+    }
+}
+
+/** A candidate with the detour the ranking measured for it. */
+data class RankedPoi(
+    val candidate: PoiCandidate,
+    /** Extra driving distance versus staying on the route; a straight-line estimate unless [basis]
+     *  is [DetourBasis.TRAFFIC_AWARE]. */
+    val detourMeters: Int,
+    /** Extra driving time; only a traffic-aware backend can fill it. */
+    val detourSeconds: Int? = null,
+    /** Progress along the anchor chain, 0 = start, 1 = destination. */
+    val progressFraction: Double,
+    val basis: DetourBasis,
+)
+
+sealed interface PoiSearchResult {
+    data class Found(val ranked: List<RankedPoi>, val basis: DetourBasis) : PoiSearchResult
+
+    /** The route has fewer than two anchors: a corridor cannot be built. */
+    data object NoRoute : PoiSearchResult
+
+    /** The search ran and found nothing within the detour budget. */
+    data object NoCandidates : PoiSearchResult
+
+    /** Every candidate was measured and none has a driving route: a definitive "no", not a failure
+     *  and not "nothing within budget". */
+    data object Unreachable : PoiSearchResult
+
+    data class Failed(val reason: String) : PoiSearchResult
+}

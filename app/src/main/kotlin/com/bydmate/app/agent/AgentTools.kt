@@ -190,6 +190,18 @@ class AgentTools @Inject @Suppress("LongParameterList") constructor( // Hilt-inj
         dayMemory = memory
     }
 
+    // Same method-injection reason as splitPrefs above: keeps every existing test constructor
+    // call intact. Null until Hilt injects it, which leaves the legacy tool set and its schemas
+    // untouched in unit tests — schemas() and execute() read the same registry, so a test can
+    // never be shown a tool it cannot run.
+    private var featureTools: AgentFeatureTools? = null
+
+    /** Called by Hilt after construction; call manually in unit tests that exercise a tool pack. */
+    @Inject
+    internal fun injectAgentFeatureTools(tools: AgentFeatureTools) {
+        featureTools = tools
+    }
+
     /** Callback wired by [AgentOrchestrator] to drop active conversation history on forget_fact(all=true). */
     internal var onForgetAllHistory: (() -> Unit)? = null
 
@@ -472,7 +484,11 @@ class AgentTools @Inject @Suppress("LongParameterList") constructor( // Hilt-inj
 
     @Suppress("RedundantSuspendModifier") // kept suspend for caller and test compatibility
     suspend fun schemas(includeAutomationTools: Boolean = true): JSONArray =
-        agentToolSchemas(includeAutomationTools)
+        agentToolSchemas(includeAutomationTools).apply {
+            // Appended from the same registry execute() dispatches to. A name held by a legacy
+            // branch below is shadowed by that branch, so pack names must stay disjoint from it.
+            featureTools?.schemas(includeAutomationTools)?.forEach { put(it) }
+        }
 
     // runCatching swallows CancellationException (it is an Exception subtype), which would turn
     // a PTT-stop cancellation mid-suspend-call (e.g. ruleDao.getEnabled(), findByName()) into a
@@ -546,12 +562,30 @@ class AgentTools @Inject @Suppress("LongParameterList") constructor( // Hilt-inj
                 "set_automation_enabled" -> setAutomationEnabled(args)
                 "get_automation_builder_guide" -> automationBuilderGuide()
                 "create_automation" -> createAutomation(args)
-                else -> """{"error":"неизвестный инструмент ${call.name}"}"""
+                else -> executeFeatureTool(call, args, allowAutomationTools)
             }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             INTERNAL_ERROR
+        }
+    }
+
+    /** Runs a tool that lives in a feature pack. A miss here is three different failures, and the
+     *  model must not confuse them: advertised-but-not-executed is a wiring bug, filtered-out is
+     *  the automation policy, and anything else is an unknown name. */
+    private suspend fun executeFeatureTool(
+        call: AgentToolCall,
+        args: JSONObject,
+        allowAutomationTools: Boolean,
+    ): String {
+        featureTools?.execute(call, args, allowAutomationTools)?.let { return it }
+        return when {
+            featureTools?.advertised(call.name, allowAutomationTools) == true ->
+                """{"error":"инструмент ${call.name} объявлен, но не выполнен"}"""
+            featureTools?.supports(call.name) == true ->
+                """{"error":"инструмент ${call.name} недоступен в этой сессии"}"""
+            else -> """{"error":"неизвестный инструмент ${call.name}"}"""
         }
     }
 

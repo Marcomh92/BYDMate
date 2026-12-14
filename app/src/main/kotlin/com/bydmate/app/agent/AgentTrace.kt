@@ -77,14 +77,26 @@ internal class AgentTrace(
     }
 
     /** One line per tool call: name, arguments and verdict, so a "said done, did nothing"
-     *  report can be read straight out of the user's log. where_am_i's result carries settlement
-     *  names and distances close to the car, find_chargers' the stations around it with their
-     *  addresses, so only their length is traced, e.g. "<123 chars, redacted>" - unless it is an
-     *  error: those are fixed texts with no place in them. Every other tool keeps its full result. */
+     *  report can be read straight out of the user's log. Contact tools carry names, numbers and
+     *  addresses on both sides of every verdict — an error may quote the value it failed on — and
+     *  `present_options` echoes the same labels in its args and its `spoken_only` result, so both
+     *  sides are a length only for it. Place tools (`where_am_i`, `find_chargers`, `find_on_route`,
+     *  `navigation_status`) quote settlement, station, stop and destination names in their results,
+     *  error texts included; the navigation commands and `find_chargers` carry the place in their
+     *  args. Both sides of those are a length only too. Legacy `navigate_to` keeps its destination
+     *  arg, as it always has. Every other tool keeps its full text. */
     fun tool(call: AgentToolCall, verdict: String, tookMs: Long, result: String) {
-        val redacted = call.name in PLACE_RESULT_TOOLS && verdict != "error"
-        val shownResult = if (redacted) "<${result.length} chars, redacted>" else clip(result)
-        sink("tool ${call.name} args=${clip(call.arguments)} -> $verdict ${tookMs}ms result=$shownResult")
+        val redactedResult = call.name in CONTACT_TOOLS || call.name in PLACE_RESULT_TOOLS ||
+            call.name == PRESENT_OPTIONS
+        val redactedArgs = call.name in CONTACT_TOOLS || call.name == PRESENT_OPTIONS ||
+            call.name in PLACE_ARGS_TOOLS
+        val shownResult = if (redactedResult) {
+            "<${result.length} chars, redacted>"
+        } else {
+            clip(result)
+        }
+        val shownArgs = if (redactedArgs) "<${call.arguments.length} chars, redacted>" else clip(call.arguments)
+        sink("tool ${call.name} args=$shownArgs -> $verdict ${tookMs}ms result=$shownResult")
         Trace.event(TraceArea.AGENT, "tool", "name" to traceName(call), "verdict" to verdict, "ms" to tookMs,
             "code" to if (verdict == "error") AgentToolErrorCode.of(result) else null,
             by = toolEvent.takeIf { it > 0 } ?: askEvent)
@@ -105,7 +117,22 @@ internal class AgentTrace(
         const val TRACE_CHARS = 200
 
         /** Tools whose result places the car: traced as a length only. */
-        private val PLACE_RESULT_TOOLS = setOf("where_am_i", "find_chargers")
+        private val PLACE_RESULT_TOOLS = setOf(
+            "where_am_i", "find_chargers", "find_on_route", "navigation_status",
+        )
+
+        /** Navigation commands and place searches whose args carry the picked place (a picked
+         *  label is "<name>, <address>", find_chargers' `city` is a settlement name), so the args
+         *  are traced as a length only. Legacy `navigate_to` keeps its destination arg. */
+        private val PLACE_ARGS_TOOLS = setOf(
+            "navigation_start", "navigation_add_stop", "find_chargers",
+        )
+
+        /** Tools whose args and results carry contact names, numbers or addresses: both redacted. */
+        private val CONTACT_TOOLS = setOf("search_contacts", "navigate_to_contact", "place_call")
+
+        /** The choice list: its args hold the candidate labels (a contact pick holds name+number). */
+        private const val PRESENT_OPTIONS = "present_options"
 
         /** Single-line, length-capped rendering of a payload for a trace/journal line. */
         fun clip(text: String?, max: Int = TRACE_CHARS): String {

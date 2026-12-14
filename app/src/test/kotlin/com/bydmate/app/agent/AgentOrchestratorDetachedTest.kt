@@ -48,6 +48,7 @@ class AgentOrchestratorDetachedTest {
     ): AgentOrchestrator {
         val repo = mockk<SettingsRepository>()
         coEvery { repo.isAgentEnabled() } returns agentEnabled
+        coEvery { repo.sessionResumeWindowSec() } returns 45
         return AgentOrchestrator(backend, tools, repo, isMoving = { moving }).also { it.nowMs = { clock } }
     }
 

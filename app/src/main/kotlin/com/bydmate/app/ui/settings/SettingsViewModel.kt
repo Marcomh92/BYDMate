@@ -289,8 +289,16 @@ data class SettingsUiState(
     val seasonalPersonasUnlocked: Boolean = false,
     val agentGender: String = "m",
     val voiceLanguage: String = VoiceLanguage.RU.code,
-    /** #190: which map app the navigate action opens — "yandex" (default) or "dgis". */
-    val routeNavigator: String = com.bydmate.app.data.automation.RouteNavigatorUris.YANDEX,
+    /** D-NAV-1: which map app the navigate action opens — Google Maps is the default, the other
+     *  installed navigators stay selectable. `normalize()` in RouteNavigatorUris maps unknown
+     *  values to Google, so this default and the resolver agree. */
+    val routeNavigator: String = com.bydmate.app.data.automation.RouteNavigatorUris.GOOGLE,
+    /** Seconds a re-trigger still continues the same conversation (A11); evaluated at trigger time. */
+    val sessionResumeWindowSec: Int = SettingsRepository.DEFAULT_SESSION_RESUME_WINDOW_SEC,
+    /** POI backend for `find_on_route`: blank = auto (Google with a Maps key, else OSM). */
+    val poiSource: String = "",
+    /** Maps Platform key — separate from the AI Studio key on purpose; enables Places/Routes detours. */
+    val googleMapsApiKey: String = "",
     /** Long-term facts the agent remembered about the driver (DriverMemory). */
     val agentMemoryFacts: List<String> = emptyList(),
     val agentMemorySlots: Map<com.bydmate.app.agent.DriverMemory.Slot, String> = emptyMap(),
@@ -639,6 +647,9 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
                 ).getString(com.bydmate.app.data.automation.RouteNavigatorUris.KEY_ROUTE_NAVIGATOR, null))
 
             val connections = readConnectionSettings()
+            val sessionResumeWindowSec = settingsRepository.sessionResumeWindowSec()
+            val poiSource = settingsRepository.getString(SettingsRepository.KEY_POI_SOURCE, "")
+            val googleMapsApiKey = settingsRepository.getString(SettingsRepository.KEY_GOOGLE_MAPS_API_KEY, "")
 
             _uiState.update {
                 it.copy(
@@ -684,6 +695,9 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
                     agentGender = agentGender,
                     voiceLanguage = voiceLanguage,
                     routeNavigator = routeNavigator,
+                    sessionResumeWindowSec = sessionResumeWindowSec,
+                    poiSource = poiSource,
+                    googleMapsApiKey = googleMapsApiKey,
                     agentMemoryFacts = driverMemory.facts(),
                     agentMemorySlots = driverMemory.slots(),
                     agentMemoryEntries = driverMemory.entries(),
@@ -1776,6 +1790,42 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
     }
 
     /**
+     * Persists how long a re-trigger keeps the same conversation (A11). The repository clamps on
+     * read, and the value is clamped here too so the shown state matches what will be stored.
+     */
+    fun setSessionResumeWindowSec(seconds: Int) {
+        val clamped = seconds.coerceIn(
+            SettingsRepository.MIN_SESSION_RESUME_WINDOW_SEC,
+            SettingsRepository.MAX_SESSION_RESUME_WINDOW_SEC,
+        )
+        _uiState.update { it.copy(sessionResumeWindowSec = clamped) }
+        viewModelScope.launch {
+            settingsRepository.setString(SettingsRepository.KEY_SESSION_RESUME_WINDOW_SEC, clamped.toString())
+        }
+    }
+
+    /** `auto` | `osm` | `google`; "auto" is stored blank, matching the resolver's contract. */
+    fun setPoiSource(value: String) {
+        val normalized = when (value.trim().lowercase(Locale.ROOT)) {
+            POI_SOURCE_OSM -> POI_SOURCE_OSM
+            POI_SOURCE_GOOGLE -> POI_SOURCE_GOOGLE
+            else -> ""
+        }
+        _uiState.update { it.copy(poiSource = normalized) }
+        viewModelScope.launch {
+            settingsRepository.setString(SettingsRepository.KEY_POI_SOURCE, normalized)
+        }
+    }
+
+    /** Maps Platform key for Places/Routes; trimmed so a pasted trailing space cannot break auth. */
+    fun setGoogleMapsApiKey(value: String) {
+        _uiState.update { it.copy(googleMapsApiKey = value) }
+        viewModelScope.launch {
+            settingsRepository.setString(SettingsRepository.KEY_GOOGLE_MAPS_API_KEY, value.trim())
+        }
+    }
+
+    /**
      * Switches the voice-assistant language, persists it to SharedPreferences("voice"), and
      * reconciles the offline voice and TTS source so the active voice can speak the new language.
      */
@@ -1957,6 +2007,9 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
             "Проверка связи. Вызови инструмент get_vehicle_state и ответь одним коротким " +
                 "предложением: какой заряд батареи."
         private const val MINIMAX_SOURCE = "minimax"
+        /** `poi_source` values the settings picker can persist; blank means auto. */
+        private const val POI_SOURCE_OSM = "osm"
+        private const val POI_SOURCE_GOOGLE = "google"
         private const val PREF_AGENT_ON_FOR_LANGUAGE = "agent_on_for_language"
         /** Telegram bind code: six digits. */
         private const val BIND_CODE_MIN = 100_000

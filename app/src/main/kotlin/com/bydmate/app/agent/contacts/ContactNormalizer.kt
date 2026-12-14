@@ -1,0 +1,110 @@
+package com.bydmate.app.agent.contacts
+
+import java.util.Locale
+
+/**
+ * Pure string helpers for contact lookup: query cleanup, digit-canonical numbers, and ranking.
+ *
+ * Everything here is a pure function so the matching rules stay unit-testable without Android.
+ * "ё" folds to "е" before anything compares (drivers type and say either, and a contact stored with
+ * one must be found by the other; the SQL prefilter folds the column the same way). Russian case
+ * forms ("Маша", "Маше", "Машу", "Маши") resolve to the same contact through
+ * [stemCandidates]. The real invariant is stem *equality*: a candidate is kept only when at least
+ * [MIN_STEM] letters remain after the ending is stripped, and two words match only when one of
+ * their candidates is identical — so names that share no letters can never match.
+ */
+object ContactNormalizer {
+
+    private val PUNCTUATION = Regex("[\\p{Punct}]+")
+    private val WHITESPACE = Regex("\\s+")
+    private val NON_DIGITS = Regex("\\D+")
+
+    /**
+     * Endings stripped (once, longest first) to build a stem candidate. The leftover must keep at
+     * least [MIN_STEM] letters, otherwise the word has no stem candidate beyond itself.
+     */
+    private val STEM_ENDINGS = listOf("ей", "ой", "ем", "ом", "ью", "а", "я", "у", "ю", "е", "и", "ы", "о", "ь")
+
+    private const val MIN_STEM = 3
+    private const val MIN_PHONE_DIGITS = 4
+
+    /**
+     * Lowercases [query], folds "ё" to "е" (drivers say and type either, and a contact stored with
+     * one must be found by the other), turns punctuation into spaces, and collapses whitespace.
+     * Digits survive untouched so a number fragment still matches.
+     */
+    fun normalizeQuery(query: String): String =
+        query.lowercase(Locale.ROOT)
+            .replace('ё', 'е')
+            .replace(PUNCTUATION, " ")
+            .replace(WHITESPACE, " ")
+            .trim()
+
+    /**
+     * Canonical digit form of [number]: only digits survive; a 10-digit Russian number and an
+     * 11-digit one starting with 8 both become `+7…`. Anything else keeps its digits with a `+`
+     * prefix, or is empty when there are no digits at all.
+     */
+    fun normalizeNumber(number: String): String {
+        val digits = number.replace(NON_DIGITS, "")
+        if (digits.isEmpty()) return ""
+        return when {
+            digits.length == 10 -> "+7$digits"
+            digits.length == 11 && digits.startsWith("8") -> "+7" + digits.drop(1)
+            digits.startsWith("7") && digits.length == 11 -> "+$digits"
+            else -> "+$digits"
+        }
+    }
+
+    /**
+     * Stem candidates for one word: the word itself plus, for each known ending it carries, the
+     * remainder — kept only when at least [MIN_STEM] letters survive the strip. Equality of
+     * candidates is what matches; the length floor is what keeps a bare ending from matching.
+     */
+    fun stemCandidates(word: String): Set<String> {
+        val out = LinkedHashSet<String>()
+        out += word
+        for (ending in STEM_ENDINGS) {
+            if (ending.isEmpty() || !word.endsWith(ending)) continue
+            val stem = word.dropLast(ending.length)
+            if (stem.length >= MIN_STEM) out += stem
+        }
+        return out
+    }
+
+    /**
+     * Orders [contacts] for [query], best match first, dropping non-matches. Tiers: exact name,
+     * stem-equal name, name prefix, word prefix, phone suffix (≥[MIN_PHONE_DIGITS] digits of the
+     * query match the tail of a number), name contains. Ties keep provider order.
+     */
+    fun rank(contacts: List<Contact>, query: String): List<Contact> {
+        val needle = normalizeQuery(query)
+        if (needle.isEmpty()) return emptyList()
+        val queryDigits = needle.replace(NON_DIGITS, "")
+        val queryWords = needle.split(" ").filter { it.length >= MIN_STEM }
+        val queryStems = queryWords.flatMap { stemCandidates(it) }.toSet()
+        return contacts.mapNotNull { contact ->
+            val score = score(contact, needle, queryDigits, queryStems) ?: return@mapNotNull null
+            contact to score
+        }.sortedByDescending { it.second }.map { it.first }
+    }
+
+    private fun score(contact: Contact, needle: String, queryDigits: String, queryStems: Set<String>): Int? {
+        val name = normalizeQuery(contact.name)
+        if (name.isEmpty()) return null
+        if (name == needle) return 100
+        val nameWords = name.split(" ").filter { it.isNotEmpty() }
+        val nameStems = nameWords.flatMap { stemCandidates(it) }.toSet()
+        if (nameStems.intersect(queryStems).isNotEmpty() && nameWords.size == needle.split(" ").size) return 85
+        if (name.startsWith(needle)) return 75
+        if (nameWords.any { word -> word.startsWith(needle) }) return 60
+        if (queryDigits.length >= MIN_PHONE_DIGITS &&
+            contact.phones.any { it.normalized.replace("+", "").endsWith(queryDigits) }
+        ) {
+            return 55
+        }
+        if (name.contains(needle)) return 40
+        if (nameStems.intersect(queryStems).isNotEmpty()) return 35
+        return null
+    }
+}

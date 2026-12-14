@@ -1,6 +1,8 @@
 package com.bydmate.app.agent
 
 import android.util.Log
+import com.bydmate.app.agent.choice.ChoiceSelection
+import com.bydmate.app.agent.choice.ChoiceSelectionBridge
 import com.bydmate.app.data.nativestack.VehicleKind
 import com.bydmate.app.data.nativestack.VehicleKindMonitor
 import com.bydmate.app.data.repository.SettingsRepository
@@ -19,19 +21,22 @@ import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import javax.inject.Named
 import javax.inject.Singleton
 
 /**
  * Agent loop: user text -> LLM (with tool schemas) -> execute tool calls ->
- * feed results back -> final text answer. Holds a short conversation memory
- * so follow-ups ("а закрой их") keep context: history is cleared [SESSION_TTL_MS]
- * after the last answer and trimmed to [MAX_HISTORY] messages. Single-flight
- * via Mutex — concurrent PTT + chat asks serialize, history stays consistent.
+ * feed results back -> final text answer. Holds one conversation per session so
+ * follow-ups ("а закрой их") keep context: the session ends when a re-trigger comes later than
+ * the configured resume window (judged at trigger time) or when it outgrows its budget, and it is
+ * renewed — never trimmed — because history is append-only and the provider's prefix cache only
+ * pays off while every previously sent message stays byte-identical. Single-flight via Mutex —
+ * concurrent PTT + chat asks serialize, history stays consistent.
  */
 @Singleton
-@Suppress("TooManyFunctions") // the turn loop plus its small prompt/history helpers
+@Suppress("TooManyFunctions", "LargeClass") // one cohesive turn loop plus its prompt/history helpers
 class AgentOrchestrator @Inject @Suppress("LongParameterList") constructor(
     private val backend: AgentBackend,
     private val tools: AgentTools,
@@ -56,7 +61,18 @@ class AgentOrchestrator @Inject @Suppress("LongParameterList") constructor(
         vehicleKindMonitor = monitor
     }
 
-    /** Test seam — deterministic clock for the session TTL. */
+    // Method injection again: keeps every existing constructor call intact. Null until Hilt injects
+    // it; present_options then still works but the bridge note is simply never prepended.
+    private var choiceSelections: ChoiceSelectionBridge? = null
+
+    /** Called by Hilt after construction; call manually in unit tests of the choice follow-up. */
+    @Inject
+    internal fun injectChoiceSelections(bridge: ChoiceSelectionBridge) {
+        choiceSelections = bridge
+    }
+
+    /** Test seam — deterministic clock for the session TTL, the pick TTL and the user-message
+     *  time tag. Wall-clock epoch millis, matching what the prompt shows the model. */
     internal var nowMs: () -> Long = { System.currentTimeMillis() }
 
     /** Test seam — one line per traced step of the turn. Production writes to logcat under
@@ -73,6 +89,19 @@ class AgentOrchestrator @Inject @Suppress("LongParameterList") constructor(
     private var sessionDayMemoryBlock: String? = null
     private var forgotAllInTurn = false
 
+    /** The two system messages as they were at session start. Frozen for the life of the session:
+     *  rebuilding them per turn would rewrite message [1] and invalidate the provider's prefix
+     *  cache from its very start (A12). */
+    private var frozenSystem: List<AgentMessage>? = null
+
+    /** A short digest of the abandoned session, prepended to the next user line after a renewal.
+     *  Null when the session started clean. */
+    private var pendingHandover: String? = null
+
+    /** The instant the current utterance was triggered. [ask] judges the inactivity window at this
+     *  moment, not at send time (A11). Zero = nobody recorded one; the clock at entry is used. */
+    private val triggerAtMs = AtomicLong(0L)
+
     init {
         // Safe on non-relaxed mockk<AgentTools>() in unit tests that do not stub this property.
         runCatching {
@@ -85,6 +114,35 @@ class AgentOrchestrator @Inject @Suppress("LongParameterList") constructor(
         if (settingsRepository.isAgentEnabled()) backend.prewarm()
     }
 
+    /** Records when the driver started this utterance. The inactivity window is evaluated at this
+     *  instant, not when the transcript finally reaches the model: a slow recognizer must not end a
+     *  conversation that was still alive at the trigger (A11).
+     *  A no-arg overload rather than a default argument on purpose: Kotlin compiles a defaulted call
+     *  to the static `markTriggered$default` bridge, which MockK cannot intercept, so a mocked
+     *  orchestrator in the VoiceController suites would execute this body against an uninitialised
+     *  instance. Keeping the virtual no-arg call is what makes the seam mockable. */
+    internal fun markTriggered() {
+        markTriggered(nowMs())
+    }
+
+    /** [markTriggered] with the caller's clock, for tests and for callers that captured the instant
+     *  earlier in the utterance. */
+    internal fun markTriggered(atMs: Long) {
+        triggerAtMs.set(atMs)
+    }
+
+    /** Forgets the recorded instant when the microphone session ends without an [ask] turn: a
+     *  trigger belongs to one utterance and must never judge a later turn from another entry
+     *  point (see [consumeTriggerAt]). */
+    internal fun clearTrigger() {
+        triggerAtMs.set(0L)
+    }
+
+    private fun consumeTriggerAt(): Long {
+        val at = triggerAtMs.getAndSet(0L)
+        return if (at > 0L) at else nowMs()
+    }
+
     /** [onFiller] gets the speech-only filler phrase (see runLoopTraced); it sits before
      *  [onSentence] so a trailing lambda keeps meaning the streamed answer sentences. */
     suspend fun ask(
@@ -93,6 +151,9 @@ class AgentOrchestrator @Inject @Suppress("LongParameterList") constructor(
         onSentence: ((String) -> Unit)? = null,
     ): AgentResult {
         mutex.withLock {
+            // Consumed here, before every early return: the instant belongs to exactly one
+            // utterance, and a turn that bails must not leave it for an unrelated later one.
+            val triggeredAtMs = consumeTriggerAt()
             notReady()?.let {
                 // Close the follow-up window: a disabled/unconfigured agent must not swallow NLU traffic.
                 lastAnswerAt = 0L
@@ -102,26 +163,15 @@ class AgentOrchestrator @Inject @Suppress("LongParameterList") constructor(
             // Blank transcript: nothing to ask — degrade like a disabled agent.
             if (text.isEmpty()) return AgentResult.Disabled
 
-            clearStaleHistory()
-            ensureSessionFrozen()
-            forgotAllInTurn = false
-            val snapshot = history.toList()
-            val notesSnapshot = pendingNotes.toList()
-            val notesPrefix = if (pendingNotes.isEmpty()) "" else {
-                "[выполнено ранее: ${pendingNotes.joinToString("; ")}]\n"
-            }
-            pendingNotes.clear()
-            val movingSuffix = if (isMoving()) " $MOVING_TAG" else ""
-            val liveSuffix = liveVehicleTag()?.trim()?.takeIf { it.isNotEmpty() }?.let { " $it" }.orEmpty()
-            history += AgentMessage.User(notesPrefix + withTimeTag(text) + movingSuffix + liveSuffix)
+            val turn = prepareLiveTurn(text, triggeredAtMs)
             try {
-                trimHistory()
-                compactOldToolResults(history)
                 val result = runLoop(
-                    history, systemMessages(), tools.schemas(),
+                    history, sessionSystemMessages(), tools.schemas(),
                     allowAutomationTools = true, onSentence, onFiller,
                     onTerminal = { lastAnswerAt = nowMs() },
                 )
+                // A failed turn must not swallow the driver's pick: the list is already closed.
+                if (result !is AgentResult.Answer) restorePick(turn)
                 if (forgotAllInTurn) {
                     clearSessionState()
                     dayMemory.forgetAll()
@@ -132,21 +182,88 @@ class AgentOrchestrator @Inject @Suppress("LongParameterList") constructor(
                 }
                 return result
             } catch (ce: kotlin.coroutines.cancellation.CancellationException) {
-                // Roll history back to the entry snapshot: a cancelled turn must not leave an
-                // unpaired tool_calls Assistant (the next ask would be rejected by the provider).
-                if (forgotAllInTurn) {
-                    clearSessionState()
-                    dayMemory.forgetAll()
-                } else {
-                    history.clear()
-                    history.addAll(snapshot)
-                    pendingNotes.clear()
-                    pendingNotes.addAll(notesSnapshot)
-                    if (history.isEmpty() && pendingNotes.isEmpty()) resetSessionFreeze()
-                }
+                rollbackLiveTurn(turn)
                 throw ce
             }
         }
+    }
+
+    /** What one live turn appended, and everything a rollback has to restore. */
+    private class LiveTurn(
+        val snapshot: List<AgentMessage>,
+        val notes: List<String>,
+        val handover: String?,
+        val bridge: ChoiceSelectionBridge?,
+        val pick: ChoiceSelection?,
+    )
+
+    /**
+     * Session housekeeping and the user line for one live turn: the inactivity check at trigger
+     * time, the frozen prompt, the budget renewal, and the notes/pick/handover/time tags that ride
+     * the driver's line. Split out of [ask] so the turn loop itself stays one screen.
+     */
+    private suspend fun prepareLiveTurn(text: String, triggeredAtMs: Long): LiveTurn {
+        clearStaleHistory(triggeredAtMs)
+        ensureSessionFrozen()
+        forgotAllInTurn = false
+        // A pick made on the overlay (or by ordinal) rides the next user turn as a structured note.
+        // Consumed exactly once: a stale pick is dropped by the bridge's own TTL. It is kept in the
+        // turn record so a failed or cancelled turn can put it back — the list is already resolved
+        // and hidden by then, so losing it means the driver cannot pick again.
+        val bridge = choiceSelections
+        val pick = bridge?.take()
+        val notes = pendingNotes.toList()
+        val notesPrefix = if (notes.isEmpty()) "" else {
+            "[выполнено ранее: ${notes.joinToString("; ")}]\n"
+        }
+        val movingSuffix = if (isMoving()) " $MOVING_TAG" else ""
+        val liveSuffix = liveVehicleTag()?.trim()?.takeIf { it.isNotEmpty() }?.let { " $it" }.orEmpty()
+        val choiceNote = if (bridge != null && pick != null) bridge.note(pick) else ""
+        val body = choiceNote + notesPrefix + withTimeTag(text) + movingSuffix + liveSuffix
+        pendingNotes.clear()
+        // The budget is measured on the composed line, not the bare transcript (M4/L2), plus a
+        // reserve for the handover the renewal itself may produce. Renewal clears history; the
+        // snapshot below is therefore the renewed prefix, never the abandoned session.
+        renewSessionIfOverBudget(incomingBytes = utf8Size(body) + HANDOVER_RESERVE_BYTES)
+        // Captured after the renewal so a rollback restores the digest this turn was about to carry.
+        val handover = pendingHandover
+        val turn = LiveTurn(
+            snapshot = history.toList(),
+            notes = notes,
+            handover = handover,
+            bridge = bridge,
+            pick = pick,
+        )
+        val handoverPrefix = handover?.also { pendingHandover = null }
+            ?.let { "[перенесено из прошлой сессии: $it]\n" }
+            .orEmpty()
+        history += AgentMessage.User(handoverPrefix + body)
+        return turn
+    }
+
+    /** Restores the exact pre-turn prefix: a cancelled turn must not leave an unpaired tool_calls
+     *  Assistant (the next ask would be rejected by the provider). */
+    private fun rollbackLiveTurn(turn: LiveTurn) {
+        if (forgotAllInTurn) {
+            clearSessionState()
+            dayMemory.forgetAll()
+            return
+        }
+        history.clear()
+        history.addAll(turn.snapshot)
+        pendingNotes.clear()
+        pendingNotes.addAll(turn.notes)
+        pendingHandover = turn.handover
+        restorePick(turn)
+        if (history.isEmpty() && pendingNotes.isEmpty() && pendingHandover == null) {
+            resetSessionFreeze()
+        }
+    }
+
+    /** Puts back a pick that was consumed but never acted on: the list is closed by then, so
+     *  dropping it would leave the driver unable to choose again. */
+    private fun restorePick(turn: LiveTurn) {
+        if (turn.bridge != null && turn.pick != null) turn.bridge.put(turn.pick)
     }
 
     /** Fast-path (NLU) commands execute without ever going through [ask], so the agent's memory
@@ -166,14 +283,17 @@ class AgentOrchestrator @Inject @Suppress("LongParameterList") constructor(
     }
 
     /** True while the agent's LAST reply was a clarifying question ("Какое окно?")
-     *  asked within [FOLLOW_UP_WINDOW_MS]: the driver's next utterance is the ANSWER
-     *  and must go straight to [ask], not through NLU. Read-only lookup tools in
-     *  [FOLLOW_UP_ALLOWED_TOOLS] (plus navigate_to with a charge_note warning) still allow
-     *  follow-up questions ("Построить маршрут на эту зарядку?"), whereas action/state tools
-     *  do not. */
+     *  asked within the shorter of [FOLLOW_UP_WINDOW_MS] and the configured resume window: the
+     *  driver's next utterance is the ANSWER and must go straight to [ask], not through NLU.
+     *  Reading the same setting [ask] reads keeps the two windows from disagreeing — a phrase the
+     *  router treats as an answer must still meet a session that [clearStaleHistory] left alive.
+     *  Read-only lookup tools in [FOLLOW_UP_ALLOWED_TOOLS] (plus navigate_to with a charge_note
+     *  warning) still allow follow-up questions ("Построить маршрут на эту зарядку?"), whereas
+     *  action/state tools do not. */
     suspend fun expectsFollowUp(): Boolean = mutex.withLock {
         if (pendingNotes.isNotEmpty()) return false
-        if (nowMs() - lastAnswerAt > FOLLOW_UP_WINDOW_MS) return false
+        val windowMs = minOf(FOLLOW_UP_WINDOW_MS, settingsRepository.sessionResumeWindowSec() * 1_000L)
+        if (nowMs() - lastAnswerAt > windowMs) return false
         val last = history.lastOrNull() as? AgentMessage.Assistant ?: return false
         if (last.content?.let(VoiceText::isQuestion) != true) return false
         val toolResults = mutableMapOf<String, String>()
@@ -244,14 +364,10 @@ class AgentOrchestrator @Inject @Suppress("LongParameterList") constructor(
         "$text ($TIME_TAG_PREFIX " + SimpleDateFormat("HH:mm", Locale.ROOT).format(Date(nowMs())) + ")"
 
     /**
-     * Two system messages, and the split is the point: the first is [SYSTEM_PROMPT] and
-     * nothing else, byte-identical on every turn of every day, so the provider can cache it
-     * (the backend puts the cache breakpoint on exactly this message, where a breakpoint pays:
-     * see LlmAgentBackend.cachesStaticPrefix). Everything that moves
-     * — today's date, the persona, the driver facts — goes into the second one, after the
-     * breakpoint. Per-turn state (clock time, driving or not) rides on the user message instead (see
-     * [MOVING_TAG]). A detached turn (automation rule, not the driver) carries no memory —
-     * neither the driver facts nor today's exchanges.
+     * Freezes the whole dynamic system block for the session: the date, the driver facts, the
+     * persona and today's earlier exchanges. Rebuilding any of it per turn rewrites system message
+     * [1] and breaks the provider's prefix cache from its start (A12). [SYSTEM_PROMPT] itself is
+     * already byte-identical (see [systemMessages]).
      */
     private fun ensureSessionFrozen() {
         if (sessionStartedAtMs == 0L) {
@@ -265,15 +381,31 @@ class AgentOrchestrator @Inject @Suppress("LongParameterList") constructor(
         }
     }
 
+    /** The session's system messages, built once from the frozen state. */
+    private fun sessionSystemMessages(): List<AgentMessage> =
+        frozenSystem ?: systemMessages().also { frozenSystem = it }
+
     private fun resetSessionFreeze() {
         sessionStartedAtMs = 0L
         sessionDateStr = null
         sessionDayMemoryBlock = null
+        frozenSystem = null
+        pendingHandover = null
     }
 
     private fun formatSessionDate(tsMs: Long): String =
         "Сегодня " + SimpleDateFormat("d MMMM yyyy 'года,' EEEE", Locale("ru")).format(Date(tsMs)) + "."
 
+    /**
+     * Two system messages, and the split is the point: the first is [SYSTEM_PROMPT] and
+     * nothing else, byte-identical on every turn of every day, so the provider can cache it
+     * (the backend puts the cache breakpoint on exactly this message, where a breakpoint pays:
+     * see LlmAgentBackend.cachesStaticPrefix). Everything that moves
+     * — today's date, the persona, the driver facts — goes into the second one, after the
+     * breakpoint. Per-turn state (clock time, driving or not) rides on the user message instead (see
+     * [MOVING_TAG]). A detached turn (automation rule, not the driver) carries no memory —
+     * neither the driver facts nor today's exchanges.
+     */
     private fun systemMessages(
         includeMemory: Boolean = true,
         includePersonalLists: Boolean = true,
@@ -456,7 +588,9 @@ class AgentOrchestrator @Inject @Suppress("LongParameterList") constructor(
                     if (!isCleanOk(res)) allCleanOk = false
                     tracer.tool(call, if (ok) "ok" else "error", nowMs() - toolStart, res)
                     outcomes += AgentToolOutcome(call.name, ok)
-                    messages += AgentMessage.Tool(call.id, res)
+                    // Write-once cap: these bytes are never edited afterwards, so the stored prefix
+                    // stays byte-identical and the provider's cache keeps paying off (A10).
+                    messages += AgentMessage.Tool(call.id, cappedToolResult(res))
                     if (forgotAllInTurn) break
                 }
             }
@@ -506,15 +640,38 @@ class AgentOrchestrator @Inject @Suppress("LongParameterList") constructor(
             !obj.has("title")
     }.getOrDefault(false)
 
-    /** Shared by [ask] and [noteAction] (both run under [mutex]) so they can't drift: a history
-     *  older than [SESSION_TTL_MS] is stale and must be dropped before either appends to it —
-     *  otherwise a fast-path note after the TTL expired would both resurrect the old conversation
-     *  and refresh [lastAnswerAt], hiding the staleness from the next [ask]. */
-    private fun clearStaleHistory() {
-        if (nowMs() - lastAnswerAt > SESSION_TTL_MS) {
+    /** Shared by [ask] and [noteAction] (both run under [mutex]) so they can't drift: a session
+     *  older than the configured resume window is stale and must be dropped before either appends
+     *  to it — otherwise a fast-path note after the window expired would both resurrect the old
+     *  conversation and refresh [lastAnswerAt], hiding the staleness from the next [ask].
+     *  [triggeredAtMs] is when the driver started the utterance, so the window is judged at trigger
+     *  time (A11), never at send time. */
+    private suspend fun clearStaleHistory(triggeredAtMs: Long = nowMs()) {
+        // Nothing to expire: a just-renewed session is empty for one turn, and its handover and
+        // notes belong to the pending line — wiping them here would discard the digest the
+        // renewal built and leave the driver with a cold "все" (M1/L1 round 2).
+        if (history.isEmpty()) {
+            // An empty session can still be stale: a renewal whose turn never completed leaves its
+            // frozen date and digest behind. Re-arm from a fresh start once the anchor is older
+            // than the window, so a turn an hour later never inherits the old "Сегодня …".
+            val windowMs = settingsRepository.sessionResumeWindowSec() * 1_000L
+            if (sessionStartedAtMs > 0L && triggeredAtMs - sessionStartedAtMs > windowMs) {
+                // A note recorded before the conversation went stale is a directive for THAT
+                // conversation ("запомни, я хочу…"); letting it ride a fresh session would apply an
+                // hour-old instruction to a new request. The handover of a just-renewed session is
+                // not stale (its anchor is fresh), so it survives this branch untouched.
+                pendingNotes.clear()
+                resetSessionFreeze()
+            }
+            lastAnswerAt = 0L
+            return
+        }
+        val windowMs = settingsRepository.sessionResumeWindowSec() * 1_000L
+        if (triggeredAtMs - lastAnswerAt > windowMs) {
             history.clear()
             pendingNotes.clear()
             resetSessionFreeze()
+            lastAnswerAt = 0L
         }
     }
 
@@ -526,43 +683,189 @@ class AgentOrchestrator @Inject @Suppress("LongParameterList") constructor(
         forgotAllInTurn = false
     }
 
-    /** Shrinks large Tool payloads from EARLIER turns (strictly older than the last
-     *  [KEEP_UNCOMPACTED_USER_TURNS] User messages) so multi-turn history does not replay
-     *  kilobytes of old charger/search JSON while keeping immediate follow-ups (e.g.
-     *  "поехали во вторую" after `find_chargers`) verbatim with coordinates and names intact.
-     *  Already-compacted entries (<= 320 UTF-8 bytes) stay untouched for prefix caching. */
-    private fun compactOldToolResults(messages: MutableList<AgentMessage>) {
-        val userIndices = messages.indices.filter { messages[it] is AgentMessage.User }
-        if (userIndices.size <= KEEP_UNCOMPACTED_USER_TURNS) return
-        val cutoffIdx = userIndices[userIndices.size - KEEP_UNCOMPACTED_USER_TURNS]
-        for (i in 0 until cutoffIdx) {
-            val msg = messages[i]
-            if (msg is AgentMessage.Tool && utf8Size(msg.content) > COMPACT_TOOL_THRESHOLD_BYTES) {
-                messages[i] = msg.copy(content = compactToolContent(msg.content))
+    /** Write-once cap for a stored tool result. History is append-only, so this is the only place
+     *  a payload is ever shortened; no later turn rewrites it, and the provider's prefix cache keeps
+     *  paying off for the rest of the session (A10). The shortened form stays VALID JSON: a text
+     *  cut would hand the model a broken object and would silently drop keys that later turns
+     *  inspect (`navigate_to`'s `charge_note`, the follow-up allowance). Long string values are
+     *  clipped and oversized values dropped, with `"truncated":true` added; if even that cannot fit,
+     *  a small honest envelope replaces the payload. */
+    private fun cappedToolResult(raw: String): String {
+        if (utf8Size(raw) <= TOOL_RESULT_APPEND_CAP_BYTES) return raw
+        val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return clippedFreeForm(raw)
+        val out = JSONObject()
+        var remaining = TOOL_RESULT_APPEND_CAP_BYTES - utf8Size(TRUNCATED_RESULT_JSON) - TRUNCATED_FIELD_BYTES
+        var clipped = false
+        for (key in orderedKeys(obj)) {
+            val fitted = fitValue(obj.opt(key), remaining - utf8Size(key) - KEY_OVERHEAD)
+            if (fitted == null) {
+                clipped = true
+                continue
             }
+            out.put(key, fitted.value)
+            remaining -= fitted.bytes + utf8Size(key) + KEY_OVERHEAD
+            clipped = clipped || fitted.clipped
         }
+        if (!clipped) return raw
+        out.put(TRUNCATED_KEY, true)
+        val result = out.toString()
+        return if (utf8Size(result) <= TOOL_RESULT_APPEND_CAP_BYTES) result else TRUNCATED_RESULT_JSON
+    }
+
+    /** Critical keys first, then the rest in provider order, so a clip can never drop what a
+     *  later turn inspects (`charge_note`, `ok`). */
+    private fun orderedKeys(obj: JSONObject): List<String> =
+        CRITICAL_TOOL_KEYS.filter(obj::has) +
+            obj.keys().asSequence().filterNot(CRITICAL_TOOL_KEYS::contains)
+
+    /** A JSON value shrunk to fit [budget] UTF-8 bytes of its own serialized text. */
+    private class Fitted(val value: Any?, val bytes: Int, val clipped: Boolean)
+
+    /** Null when not even an empty container or a clipped string fits [budget]. */
+    private fun fitValue(value: Any?, budget: Int): Fitted? = when (value) {
+        is String -> fitString(value, budget)
+        is JSONArray -> fitArray(value, budget)
+        is JSONObject -> fitObject(value, budget)
+        else -> value?.toString()?.let { text ->
+            val size = utf8Size(text)
+            if (size <= budget) Fitted(value, size, false) else null
+        }
+    }
+
+    private fun fitString(value: String, budget: Int): Fitted? {
+        val full = utf8Size(JSONObject.quote(value))
+        if (full <= budget) return Fitted(value, full, false)
+        if (budget <= MIN_CLIPPED_STRING_BYTES) return null
+        val prefix = value.substring(0, utf8PrefixEnd(value, budget - QUOTE_OVERHEAD))
+        return Fitted(prefix, utf8Size(JSONObject.quote(prefix)), true)
+    }
+
+    /** Leading elements that fit; an oversized element ends the kept prefix (its successors would
+     *  otherwise appear to be the whole list). */
+    private fun fitArray(array: JSONArray, budget: Int): Fitted? {
+        val out = JSONArray()
+        var used = 0
+        var clipped = false
+        for (i in 0 until array.length()) {
+            val fitted = fitValue(array.opt(i), budget - used - ELEMENT_OVERHEAD)
+            if (fitted == null) {
+                clipped = true
+                break
+            }
+            out.put(fitted.value)
+            used += fitted.bytes + ELEMENT_OVERHEAD
+            clipped = clipped || fitted.clipped
+        }
+        if (out.length() == 0 && array.length() > 0) return null
+        return Fitted(out, utf8Size(out.toString()), clipped || out.length() < array.length())
+    }
+
+    /** Members that fit, skipping oversized ones so a small sibling is not lost. */
+    private fun fitObject(obj: JSONObject, budget: Int): Fitted? {
+        val out = JSONObject()
+        var used = 0
+        var clipped = false
+        for (key in obj.keys()) {
+            val fitted = fitValue(obj.opt(key), budget - used - utf8Size(key) - KEY_OVERHEAD)
+            if (fitted == null) {
+                clipped = true
+                continue
+            }
+            out.put(key, fitted.value)
+            used += fitted.bytes + utf8Size(key) + KEY_OVERHEAD
+            clipped = clipped || fitted.clipped
+        }
+        if (out.length() == 0 && obj.length() > 0) return null
+        return Fitted(out, utf8Size(out.toString()), clipped || out.length() < obj.length())
+    }
+
+    /** A non-JSON payload keeps its leading text inside a valid envelope. The tool succeeded, so
+     *  the envelope must not claim failure. Escaping can inflate the text, so the prefix budget
+     *  shrinks until the serialized envelope fits the write-once cap. */
+    private fun clippedFreeForm(raw: String): String {
+        var budget = TOOL_RESULT_APPEND_CAP_BYTES - FREE_FORM_ENVELOPE_BYTES
+        while (budget > 0) {
+            val prefix = raw.substring(0, utf8PrefixEnd(raw, budget))
+            val envelope = JSONObject().put(TRUNCATED_KEY, true).put(FREE_FORM_KEY, prefix).toString()
+            if (utf8Size(envelope) <= TOOL_RESULT_APPEND_CAP_BYTES) return envelope
+            budget = budget * 2 / 3
+        }
+        return TRUNCATED_RESULT_JSON
     }
 
     private fun utf8Size(text: String): Int = text.toByteArray(Charsets.UTF_8).size
 
-    private fun compactToolContent(raw: String): String {
-        val parsed = runCatching { JSONObject(raw) }.getOrNull()
-        val ok = parsed?.has("error") != true
-        val base = JSONObject().put("ok", ok).put("compacted", true)
-        if (parsed != null) {
-            putCappedField(base, "error", parsed.optString("error"), 80)
-            putCappedField(base, "status", parsed.optString("status"), 60)
-            putCappedField(base, "note", parsed.optString("note"), 80)
+    /** The character index after which the UTF-8 encoding of [text] would exceed [maxBytes]. */
+    private fun utf8PrefixEnd(text: String, maxBytes: Int): Int {
+        var bytes = 0
+        var index = 0
+        while (index < text.length) {
+            val codePoint = text.codePointAt(index)
+            val size = when {
+                codePoint < 0x80 -> 1
+                codePoint < 0x800 -> 2
+                codePoint < 0x10000 -> 3
+                else -> 4
+            }
+            if (bytes + size > maxBytes) break
+            bytes += size
+            index += Character.charCount(codePoint)
         }
-        val snippet = raw.replace(COMPACT_WHITESPACE, " ").trim().takeUtf16Safe(MAX_COMPACTED_TOOL_BYTES)
-        return fitSummary(base, snippet) ?: base.toString()
+        return index
     }
 
-    private fun putCappedField(base: JSONObject, key: String, rawValue: String, maxChars: Int) {
-        val value = rawValue.trim().takeUtf16Safe(maxChars)
-        if (value.isEmpty()) return
-        val cut = maxFittingPrefix(base, key, value)
-        if (cut > 0) base.put(key, value.substring(0, cut))
+    /** Bytes of the conversation body. History never carries System messages (both travel
+     *  separately to [runLoop]), so the budget deliberately covers the dynamic history only —
+     *  see [SESSION_MAX_BODY_BYTES]. */
+    private fun sessionBodyBytes(): Int = history.sumOf { msg ->
+        when (msg) {
+            is AgentMessage.User -> utf8Size(msg.content)
+            is AgentMessage.Tool -> utf8Size(msg.content)
+            // Never present in history (system messages travel separately to runLoop); zero so the
+            // budget can never count the frozen prompt twice if that ever changes.
+            is AgentMessage.System -> 0
+            is AgentMessage.Assistant ->
+                utf8Size(msg.content.orEmpty()) + msg.toolCalls.sumOf { utf8Size(it.arguments) }
+        }
+    }
+
+    /**
+     * Ends a session that is over its budget instead of trimming it: dropping from the front would
+     * shift every later message and invalidate the whole cache, and rewriting old messages is
+     * forbidden (A10). The next user line carries a short handover so the conversation does not
+     * restart cold.
+     */
+    private fun renewSessionIfOverBudget(incomingBytes: Int) {
+        if (history.isEmpty()) return
+        val overMessages = history.size + 1 > SESSION_MAX_MESSAGES
+        val overBytes = sessionBodyBytes() + incomingBytes > SESSION_MAX_BODY_BYTES
+        if (!overMessages && !overBytes) return
+        val handover = handoverNote()
+        history.clear()
+        pendingNotes.clear()
+        resetSessionFreeze()
+        lastAnswerAt = 0L
+        pendingHandover = handover.takeIf { it.isNotEmpty() }
+        // The renewed session owns its own freeze anchors now, so message [1] is stamped from
+        // this moment rather than from a start nothing will read again.
+        ensureSessionFrozen()
+        trace("session renewed: messages=$overMessages bytes=$overBytes")
+    }
+
+    /** The last thing the driver said and the last answer, collapsed into one clipped line.
+     *  Injected markers are stripped: replaying "[выбор: …]" would tell the model to re-execute a
+     *  pick that was already carried out, and a stale "(время HH:MM)" contradicts the clock rule. */
+    private fun handoverNote(): String {
+        val lastUser = history.lastOrNull { it is AgentMessage.User } as? AgentMessage.User
+        val lastAnswer = history.lastOrNull { it is AgentMessage.Assistant } as? AgentMessage.Assistant
+        return listOfNotNull(lastUser?.content, lastAnswer?.content)
+            .joinToString(" → ")
+            .replace(INJECTED_MARKER, "")
+            .replace(TIME_TAG, "")
+            .replace(MOVING_TAG, "")
+            .replace(COMPACT_WHITESPACE, " ")
+            .trim()
+            .takeUtf16Safe(SESSION_HANDOVER_MAX_CHARS)
     }
 
     private fun String.takeUtf16Safe(maxChars: Int): String {
@@ -570,45 +873,6 @@ class AgentOrchestrator @Inject @Suppress("LongParameterList") constructor(
         if (length <= maxChars) return this
         val end = if (Character.isHighSurrogate(this[maxChars - 1])) maxChars - 1 else maxChars
         return substring(0, end)
-    }
-
-    private fun fitSummary(base: JSONObject, snippet: String): String? {
-        if (snippet.isEmpty()) return null
-        val cut = maxFittingPrefix(base, "summary", snippet)
-        if (cut <= 0) return null
-        return JSONObject(base.toString()).put("summary", snippet.substring(0, cut)).toString()
-    }
-
-    private fun maxFittingPrefix(base: JSONObject, key: String, value: String): Int {
-        val baseStr = base.toString()
-        var lo = 0
-        var hi = value.length
-        while (lo < hi) {
-            val mid = (lo + hi + 1) / 2
-            val candidate = JSONObject(baseStr).put(key, value.substring(0, mid)).toString()
-            if (utf8Size(candidate) <= MAX_COMPACTED_TOOL_BYTES) lo = mid else hi = mid - 1
-        }
-        return adjustSurrogateBoundary(value, lo)
-    }
-
-    private fun adjustSurrogateBoundary(text: String, end: Int): Int =
-        if (end > 0 && end < text.length && Character.isHighSurrogate(text[end - 1])) end - 1 else end
-
-    /** Trim from the front to at most [MAX_HISTORY]; when possible, cut exactly at the next User
-     *  message so no orphan Assistant/Tool head remains (providers reject a tool message whose
-     *  tool_calls assistant was dropped). The very last entry is never itself treated as that
-     *  boundary — it was just appended by this very call ([ask]'s fresh User or [noteAction]'s
-     *  fresh note) and must always survive the trim. If no User boundary exists in the region
-     *  being dropped (e.g. a stretch of synthetic [noteAction] entries with no User message at
-     *  all), fall back to a hard cap that just drops the oldest entries — keeping the freshest
-     *  notes matters more than the boundary guarantee in that case. */
-    private fun trimHistory() {
-        val excess = history.size - MAX_HISTORY
-        if (excess <= 0) return
-        val searchLimit = history.size - 1
-        var cut = excess
-        while (cut < searchLimit && history[cut] !is AgentMessage.User) cut++
-        repeat(if (cut < searchLimit) cut else excess) { history.removeAt(0) }
     }
 
     companion object {
@@ -629,21 +893,52 @@ class AgentOrchestrator @Inject @Suppress("LongParameterList") constructor(
         internal const val EMPTY_REPLY_TEXT = "Пустой ответ модели"
         internal const val LOOP_TEXT = "Модель зациклилась, попробуй переформулировать"
         internal const val TOO_MANY_TOOL_ROUNDS_TEXT = "Слишком длинная цепочка инструментов"
-        private const val SESSION_TTL_MS = 300_000L
+        /** Soft ceiling for the dynamic conversation body, in UTF-8 bytes: the user/assistant/tool
+         *  messages only. The two system messages (~7 KB with [SYSTEM_PROMPT]) and the provider's
+         *  JSON envelope are outside it, so the real request is always this much larger. Crossing
+         *  the ceiling renews the session instead of trimming it (see [renewSessionIfOverBudget]). */
+        private const val SESSION_MAX_BODY_BYTES = 60_000
+        private const val SESSION_MAX_MESSAGES = 60
+
+        /** Write-once cap for one stored tool result; the sole trimmer of sent history. */
+        private const val TOOL_RESULT_APPEND_CAP_BYTES = 1_200
+        /** Valid-JSON verdict when a payload cannot be shortened structurally. */
+        private const val TRUNCATED_RESULT_JSON = """{"truncated":true}"""
+        private const val TRUNCATED_KEY = "truncated"
+        /** Leading text of a non-JSON payload that had to be clipped. */
+        private const val FREE_FORM_KEY = "text"
+        private const val FREE_FORM_ENVELOPE_BYTES = 64
+        /** Room for `,"truncated":true` plus one key separator, reserved before values are fitted. */
+        private const val TRUNCATED_FIELD_BYTES = 32
+        private const val KEY_OVERHEAD = 4
+        private const val ELEMENT_OVERHEAD = 1
+        private const val QUOTE_OVERHEAD = 2
+        private const val MIN_CLIPPED_STRING_BYTES = 24
+        /** Keys that later turns inspect before acting on a follow-up; never dropped by the cap. */
+        private val CRITICAL_TOOL_KEYS = listOf("charge_note", "ok")
+        private const val SESSION_HANDOVER_MAX_CHARS = 400
+        /** Worst-case UTF-8 size of a handover line plus its `[...]` envelope, measured before
+         *  the renewal knows whether it will produce one. */
+        private const val HANDOVER_RESERVE_BYTES = 1_000
+
+        /** Markers injected into earlier user lines. Replayed in a handover they would re-bind a
+         *  spent pick or a stale completion claim to the current turn's rules. */
+        private val INJECTED_MARKER =
+            Regex("\\[(?:перенесено из прошлой сессии|выбор|выполнено ранее):[^\\]]*\\]\\s*")
+        private val TIME_TAG = Regex("\\s*\\($TIME_TAG_PREFIX \\d{2}:\\d{2}\\)")
+
         private const val FOLLOW_UP_WINDOW_MS = 60_000L
         private const val MAX_ITERATIONS = 8
-        private const val MAX_HISTORY = 20
         private const val MAX_PENDING_NOTES = 8
-        private const val KEEP_UNCOMPACTED_USER_TURNS = 3
-        private const val COMPACT_TOOL_THRESHOLD_BYTES = 400
-        private const val MAX_COMPACTED_TOOL_BYTES = 320
         private val COMPACT_WHITESPACE = Regex("\\s+")
         private const val MAX_IDENTICAL_CALLS = 2
         private const val MAX_LOOP_STRIKES = 2
 
         /** Read-only / lookup tools after which a trailing "?" from the agent is a real follow-up. */
         private val FOLLOW_UP_ALLOWED_TOOLS = setOf(
+            "present_options",
             "find_chargers",
+            "find_on_route",
             "list_places",
             "list_automations",
             "show_on_map",
@@ -769,6 +1064,16 @@ class AgentOrchestrator @Inject @Suppress("LongParameterList") constructor(
             О ПРИЛОЖЕНИИ: BYDMate ведёт журнал поездок и зарядок (GPS-маршруты, расход,
             стоимость), показывает статистику и AI-инсайты, умеет автоматизации
             (триггер + действие) и управляет устройствами машины.
+
+            ВЫБОР ВАРИАНТОВ: когда нужно предложить несколько вариантов (кому позвонить, куда
+            поехать, какая зарядка, какой адрес) - вызови present_options и задай ОДИН короткий
+            вопрос, какой вариант. Варианты в ответе не перечисляй: они уже на экране.
+            Ответ закончи знаком вопроса и ничего после него не добавляй: по нему система
+            понимает, что микрофон надо оставить открытым для ответа.
+            - Экран недоступен (status=spoken_only) - назови варианты по номерам вслух.
+            - Следующая реплика может прийти со строкой "[выбор: ...]" - это выбор водителя.
+              Сразу выполни действие по нему, не переспрашивай.
+            - Варианты сам не придумывай: только те, что вернул инструмент.
         """.trimIndent()
 
         /** The fuel sentence of [SYSTEM_PROMPT]; on a DM-i [HYBRID_SYSTEM_PROMPT] swaps it out. */

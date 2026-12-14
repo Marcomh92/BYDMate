@@ -1,5 +1,8 @@
 package com.bydmate.app.agent
 
+import com.bydmate.app.agent.choice.ChoiceClock
+import com.bydmate.app.agent.choice.ChoiceSelection
+import com.bydmate.app.agent.choice.ChoiceSelectionBridge
 import com.bydmate.app.data.repository.SettingsRepository
 import io.mockk.coEvery
 import io.mockk.coVerify
@@ -11,9 +14,11 @@ import kotlinx.coroutines.test.runTest
 import org.json.JSONArray
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
+@Suppress("LargeClass") // one file per seam keeps the session scenarios readable side by side
 class AgentOrchestratorTest {
 
     private class FakeBackend(
@@ -35,7 +40,9 @@ class AgentOrchestratorTest {
     }
 
     private val tools = mockk<AgentTools>()
-    private val repo = mockk<SettingsRepository>()
+    private val repo = mockk<SettingsRepository>().also {
+        coEvery { it.sessionResumeWindowSec() } returns 45  // new contract: read by clearStaleHistory/expectsFollowUp
+    }
 
     private fun orchestrator(backend: AgentBackend, enabled: Boolean = true): AgentOrchestrator {
         coEvery { repo.isAgentEnabled() } returns enabled
@@ -80,20 +87,20 @@ class AgentOrchestratorTest {
     }
 
     @Test fun tool_call_executes_and_result_feeds_back() = runTest {
-        coEvery { tools.execute(match { it.name == "get_vehicle_state" }) } returns """{"soc_percent":80}"""
+        coEvery { tools.execute(match { it.name == "get_vehicle_state" }, any()) } returns """{"soc_percent":80}"""
         val backend = FakeBackend(replies = ArrayDeque(listOf(
             toolCall("get_vehicle_state"), answer("Заряд 80%"))))
         val result = orchestrator(backend).ask("какой заряд?")
         // Result now carries tool outcomes too; compare text only (Task 9).
         assertEquals("Заряд 80%", (result as AgentResult.Answer).text)
-        coVerify(exactly = 1) { tools.execute(any()) }
+        coVerify(exactly = 1) { tools.execute(any(), any()) }
         // Second request carries the assistant tool_calls message + tool result.
         val second = backend.requests[1]
         assertTrue(second.any { it is AgentMessage.Tool && it.content.contains("soc_percent") })
     }
 
     @Test fun iteration_cap_returns_error() = runTest {
-        coEvery { tools.execute(any()) } returns """{"ok":true}"""
+        coEvery { tools.execute(any(), any()) } returns """{"ok":true}"""
         // Distinct arguments per round: this must exercise the iteration cap, not the
         // loop-detection guard (Task 4), which would otherwise abort earlier on repeats.
         val backend = FakeBackend(replies = ArrayDeque(
@@ -114,7 +121,7 @@ class AgentOrchestratorTest {
         val backend = FakeBackend(replies = ArrayDeque(listOf(answer("80%"), answer("Открыл"))))
         val orch = orchestrator(backend)
         orch.ask("какой заряд?")
-        clock += 60_000  // within 5-min TTL
+        clock += 30_000  // within the 45 s resume window
         orch.ask("открой окна")
         val second = backend.requests[1]
         assertTrue(second.any { it is AgentMessage.User && it.content.startsWith("какой заряд?") })
@@ -125,21 +132,156 @@ class AgentOrchestratorTest {
         val backend = FakeBackend(replies = ArrayDeque(listOf(answer("80%"), answer("Ок"))))
         val orch = orchestrator(backend)
         orch.ask("какой заряд?")
-        clock += 300_001  // past 5-min TTL
+        clock += 46_000  // past the 45 s resume window
+        orch.markTriggered(clock)
         orch.ask("открой окна")
         val second = backend.requests[1]
         assertTrue(second.none { it is AgentMessage.User && it.content.startsWith("какой заряд?") })
     }
 
-    @Test fun history_trims_to_cap_and_starts_with_user() = runTest {
-        val backend = FakeBackend(replies = ArrayDeque(List(30) { answer("ответ $it") }))
+    // A slow recognizer must not end a conversation that was still alive at the trigger:
+    // the window is judged at markTriggered time (A11), not when the text reaches the model.
+    @Test fun trigger_time_judges_the_window_not_send_time() = runTest {
+        val backend = FakeBackend(replies = ArrayDeque(listOf(answer("80%"), answer("Открыл"))))
         val orch = orchestrator(backend)
-        repeat(15) { orch.ask("вопрос $it") }  // 30 history messages before trim
-        val last = backend.requests.last()
-        // Two system messages (static + dynamic) + at most MAX_HISTORY history messages.
-        assertTrue(last.size <= 22)
-        // First message after the system pair must be a User message (no orphan assistant/tool head).
-        assertTrue(last[2] is AgentMessage.User)
+        orch.ask("какой заряд?")
+        orch.markTriggered(clock)  // the driver re-triggers while the session is still alive
+        clock += 120_000  // ...but the transcript only arrives two minutes later
+        orch.ask("открой окна")
+        val second = backend.requests[1]
+        assertTrue(second.any { it is AgentMessage.User && it.content.startsWith("какой заряд?") })
+        assertTrue(second.any { it is AgentMessage.Assistant && it.content == "80%" })
+    }
+
+    // History is append-only: over the message budget the session renews instead of trimming —
+    // the old turns are dropped whole and the next user line carries a short handover, so no
+    // message is ever rewritten and the provider prefix stays valid (A10).
+    @Test fun session_renews_over_message_budget_with_handover_and_rebuilt_prompt() = runTest {
+        val backend = FakeBackend(replies = ArrayDeque(List(40) { answer("ответ $it") }))
+        val orch = orchestrator(backend)
+        coEvery { repo.sessionResumeWindowSec() } returns 300
+        var frozenBefore = ""
+        repeat(30) {
+            clock += 1_000  // stay inside the resume window so renewal, not TTL, ends the session
+            orch.ask("вопрос $it")
+            if (it == 0) frozenBefore = (backend.requests.last()[1] as AgentMessage.System).content
+        }
+        // 31st turn: 60 history messages + 1 over SESSION_MAX_MESSAGES -> renewal.
+        clock += 1_000
+        orch.ask("вопрос 30")
+        val renewed = backend.requests.last()
+        assertEquals(3, renewed.size)  // two system messages + the renewed user line
+        val renewedUser = renewed.last() as AgentMessage.User
+        assertTrue(
+            renewedUser.content,
+            renewedUser.content.startsWith("[перенесено из прошлой сессии: вопрос 29 → ответ 29]"),
+        )
+        val handover = renewedUser.content.substringAfter(": ").substringBefore("]\n")
+        assertTrue("handover longer than 400 chars: $handover", handover.length <= 400)
+        assertTrue(renewed.none { it is AgentMessage.User && it.content.contains("вопрос 0") })
+        assertTrue(renewed.none { it is AgentMessage.Assistant && it.content == "ответ 0" })
+        // The frozen prompt is rebuilt once for the renewed session: pre-renewal day exchanges
+        // (recorded before the new session started) are now visible, and it stays put after.
+        val sysRenewed = (renewed[1] as AgentMessage.System).content
+        assertTrue(sysRenewed, sysRenewed.contains("вопрос 28"))
+        assertFalse(frozenBefore, frozenBefore.contains("вопрос 28"))
+        clock += 1_000
+        orch.ask("и ещё")
+        val after = backend.requests.last()
+        assertEquals(sysRenewed, (after[1] as AgentMessage.System).content)
+        assertFalse((after.last() as AgentMessage.User).content.contains("перенесено из прошлой сессии"))
+        assertTrue(after.any { it is AgentMessage.User && it.content.contains("вопрос 30") })
+    }
+
+    // The byte budget renews exactly like the message budget: a few ~24 KB user lines push the
+    // body over SESSION_MAX_BODY_BYTES, and the next turn carries a handover. The handover
+    // reserve is accounted before the decision — without it the renewal would fire a turn late
+    // or drop the digest it just built.
+    @Test fun session_renews_over_byte_budget_with_handover() = runTest {
+        val backend = FakeBackend(replies = ArrayDeque(List(6) { i -> answer("ок $i") }))
+        val orch = orchestrator(backend)
+        coEvery { repo.sessionResumeWindowSec() } returns 300
+        val big = "x".repeat(24_000)
+        clock += 1_000
+        orch.ask("первый $big")
+        clock += 1_000
+        orch.ask("второй $big")
+        // Two ~24 KB lines are still under 60 000 bytes: no renewal yet, no handover.
+        assertFalse(
+            (backend.requests.last().last() as AgentMessage.User).content.contains("перенесено из прошлой сессии"),
+        )
+        // The third line plus the handover reserve crosses the ceiling: renewal with a handover.
+        clock += 1_000
+        orch.ask("третий $big")
+        val renewed = backend.requests.last()
+        assertEquals(3, renewed.size)  // two system messages + the renewed user line
+        val renewedUser = renewed.last() as AgentMessage.User
+        assertTrue(
+            renewedUser.content,
+            renewedUser.content.startsWith("[перенесено из прошлой сессии: второй"),
+        )
+        assertTrue(renewed.none { it is AgentMessage.User && it.content.contains("первый") })
+        // The renewed session continues cold: the next turn carries no handover.
+        clock += 1_000
+        orch.ask("и ещё")
+        val after = backend.requests.last()
+        assertFalse((after.last() as AgentMessage.User).content.contains("перенесено из прошлой сессии"))
+        assertTrue(after.any { it is AgentMessage.User && it.content.contains("третий") })
+    }
+
+    // The handover is capped at 400 chars with injected markers stripped: the last turn below
+    // carries a consumed pick ([выбор: ...]), a fast-path note ([выполнено ранее: ...]) and a
+    // long answer, so the renewal digest must be clipped and carry neither marker — replaying
+    // them would re-bind a spent pick and a stale completion claim to the new session.
+    @Test fun session_renewal_clips_handover_and_strips_injected_markers() = runTest {
+        val longAnswer = "о".repeat(500)
+        val backend = FakeBackend(replies = ArrayDeque(List(40) { i ->
+            if (i == 29) answer(longAnswer) else answer("ответ $i")
+        }))
+        val orch = orchestrator(backend)
+        coEvery { repo.sessionResumeWindowSec() } returns 300
+        val bridge = ChoiceSelectionBridge(ChoiceClock { clock })
+        orch.injectChoiceSelections(bridge)
+        repeat(29) {
+            clock += 1_000
+            orch.ask("вопрос $it")
+        }
+        bridge.put(ChoiceSelection("c1", 2, "o2", "Станция Южная", "poi"))
+        orch.noteAction("открыл окно")
+        clock += 1_000
+        orch.ask("поехали во вторую")
+        assertNull("pick must be consumed exactly once by the turn that acted on it", bridge.take())
+        // 31st turn: 60 history messages + 1 over SESSION_MAX_MESSAGES -> renewal.
+        clock += 1_000
+        orch.ask("вопрос 30")
+        val renewed = backend.requests.last()
+        assertEquals(3, renewed.size)  // two system messages + the renewed user line
+        val renewedUser = renewed.last() as AgentMessage.User
+        assertTrue(
+            renewedUser.content,
+            renewedUser.content.startsWith("[перенесено из прошлой сессии: "),
+        )
+        val handover = renewedUser.content.substringAfter(": ").substringBefore("]\n")
+        assertEquals("handover must be clipped to exactly 400 chars: $handover", 400, handover.length)
+        assertTrue("handover head lost: $handover", handover.startsWith("поехали во вторую"))
+        assertFalse(handover, handover.contains("[выбор:"))
+        assertFalse(handover, handover.contains("выполнено ранее"))
+        assertFalse(handover, handover.contains("(время"))
+    }
+
+    // A trigger belongs to one utterance: a recorded trigger cleared when the mic session ends
+    // without an ask must never judge a later, unrelated turn. Without the clear, the stale
+    // trigger (gap 0 at send time) would resurrect the dead session.
+    @Test fun cleared_trigger_does_not_judge_a_later_turn() = runTest {
+        val backend = FakeBackend(replies = ArrayDeque(listOf(answer("80%"), answer("Ок"))))
+        val orch = orchestrator(backend)
+        orch.ask("какой заряд?")
+        orch.markTriggered(clock)  // the driver re-triggers while the session is still alive...
+        orch.clearTrigger()        // ...but the mic session ends with no ask for it
+        clock += 120_000           // two minutes later, past the window
+        orch.ask("открой окна")
+        val second = backend.requests[1]
+        assertTrue(second.none { it is AgentMessage.User && it.content.startsWith("какой заряд?") })
     }
 
     // --- Task 6: fast-path command memory + terse "moving" mode ---
@@ -161,7 +303,7 @@ class AgentOrchestratorTest {
         val backend = FakeBackend(replies = ArrayDeque(listOf(answer("Ок"))))
         val orch = orchestrator(backend)
         orch.noteAction("открой окно")
-        clock += 60_000  // within 5-min TTL
+        clock += 30_000  // within the 45 s resume window
         orch.ask("закрой")
         val msgs = backend.requests.single()
         val nonSystem = msgs.filter { it !is AgentMessage.System }
@@ -173,7 +315,8 @@ class AgentOrchestratorTest {
         val backend = FakeBackend(replies = ArrayDeque(listOf(answer("Ок"))))
         val orch = orchestrator(backend)
         orch.noteAction("открой окно")
-        clock += 300_001  // past 5-min TTL
+        clock += 46_000  // past the 45 s resume window
+        orch.markTriggered(clock)
         orch.ask("закрой")
         val msgs = backend.requests.single()
         assertTrue(msgs.none { it is AgentMessage.User && it.content.contains("открой окно") })
@@ -184,7 +327,7 @@ class AgentOrchestratorTest {
         val backend = FakeBackend(replies = ArrayDeque(listOf(answer("80%"), answer("Ок"))))
         val orch = orchestrator(backend)
         orch.ask("какой заряд?")  // populates history + sets lastAnswerAt
-        clock += 300_001  // past 5-min TTL — history is now stale
+        clock += 46_000  // past the 45 s resume window — history is now stale
         orch.noteAction("открыл окно")  // must clear the stale history first, not resurrect it
         orch.ask("а закрой")
         val msgs = backend.requests.last()
@@ -196,18 +339,27 @@ class AgentOrchestratorTest {
         assertTrue(msgs.any { it is AgentMessage.User && it.content.contains("открыл окно") })
     }
 
-    @Test fun trim_falls_back_to_hard_cap_when_no_user_boundary() = runTest {
-        val backend = FakeBackend(replies = ArrayDeque(listOf(answer("Итог"))))
+    // Pending fast-path notes are bounded (MAX_PENDING_NOTES), never hard-cap-trimmed:
+    // history itself only ever grows until a budget renewal. Seed one completed turn first so
+    // role alternation is observable: the final request is User -> Assistant -> User, and an
+    // assistant -> assistant pair would fail loudly instead of hiding in an empty zip.
+    @Test fun pending_notes_keep_last_eight_and_history_stays_append_only() = runTest {
+        val backend = FakeBackend(replies = ArrayDeque(listOf(answer("Было"), answer("Итог"))))
         val orch = orchestrator(backend)
+        orch.ask("что было?")
         repeat(25) { orch.noteAction("действие $it") }
         orch.ask("итог")
-        val msgs = backend.requests.single()
+        val msgs = backend.requests.last()
         val nonSystem = msgs.filter { it !is AgentMessage.System }
+        assertEquals("expected User -> Assistant -> User, got $nonSystem", 3, nonSystem.size)
         assertTrue(nonSystem.first() is AgentMessage.User)
+        assertTrue(nonSystem[1] is AgentMessage.Assistant)
+        assertTrue(nonSystem.last() is AgentMessage.User)
         assertTrue(nonSystem.zipWithNext().none { (a, b) -> a is AgentMessage.Assistant && b is AgentMessage.Assistant })
-        assertTrue(msgs.size <= 22)
-        assertTrue(msgs.none { it is AgentMessage.User && it.content.contains("действие 0") })
-        assertTrue(msgs.any { it is AgentMessage.User && it.content.contains("действие 24") })
+        val user = nonSystem.last() as AgentMessage.User
+        assertTrue(user.content, user.content.contains("действие 24"))
+        assertTrue(user.content, user.content.contains("действие 17"))
+        assertFalse(user.content, user.content.contains("действие 0"))
         assertTrue(msgs.none { it is AgentMessage.Assistant && it.content?.contains("действие") == true })
     }
 
@@ -268,12 +420,14 @@ class AgentOrchestratorTest {
         assertEquals("сколько времени (время 16:35)", user.content)
     }
 
-    // The time changes every minute; the system messages must not, or the prompt cache misses.
-    // (The dynamic message still grows by the day-memory exchange; it just never carries a time.)
+    // The time changes every minute; the system messages are frozen for the session, so the
+    // provider's prompt cache never misses on them. (The day-memory block is frozen too: only a
+    // renewal rebuilds it.)
     @Test fun system_messages_carry_no_time_across_turns_of_one_day() = runTest {
         clock = localClock(16, 29)
         val backend = FakeBackend(replies = ArrayDeque(listOf(answer("Готово"), answer("Готово"))))
         val orch = orchestrator(backend)
+        coEvery { repo.sessionResumeWindowSec() } returns 300  // one session across the 13-minute gap
         orch.ask("какой заряд")
         clock = localClock(16, 42)
         orch.ask("а погода")
@@ -281,7 +435,7 @@ class AgentOrchestratorTest {
         val second = backend.requests[1].filterIsInstance<AgentMessage.System>()
         assertEquals(2, first.size)
         assertEquals(first[0], second[0])
-        assertTrue(second[1].content.startsWith(first[1].content))
+        assertEquals(first[1], second[1])
         assertFalse((first + second).any { it.content.contains("16:29") || it.content.contains("16:42") })
         assertEquals("а погода (время 16:42)", (backend.requests[1].last() as AgentMessage.User).content)
     }
@@ -289,7 +443,7 @@ class AgentOrchestratorTest {
     // --- Task 9: tool outcomes journal ---
 
     @Test fun answer_carries_tool_outcomes() = runTest {
-        coEvery { tools.execute(match { it.name == "vehicle_control" }) } returns """{"error":"не выполнено"}"""
+        coEvery { tools.execute(match { it.name == "vehicle_control" }, any()) } returns """{"error":"не выполнено"}"""
         val backend = FakeBackend(replies = ArrayDeque(listOf(
             toolCall("vehicle_control"), answer("Не получилось"))))
         val r = orchestrator(backend).ask("открой люк") as AgentResult.Answer
@@ -322,7 +476,7 @@ class AgentOrchestratorTest {
     fun `third identical tool call is not executed and gets synthetic loop error`() = runTest {
         val call = AgentToolCall("c1", "get_vehicle_state", "{}")
         val executedCalls = mutableListOf<AgentToolCall>()
-        coEvery { tools.execute(any()) } answers { executedCalls += firstArg<AgentToolCall>(); """{"soc_percent":80}""" }
+        coEvery { tools.execute(any(), any()) } answers { executedCalls += firstArg<AgentToolCall>(); """{"soc_percent":80}""" }
         val backend = FakeBackend(replies = ArrayDeque(listOf(
             toolCall(call), toolCall(call), toolCall(call), answer("готово"),
         )))
@@ -338,7 +492,7 @@ class AgentOrchestratorTest {
     @Test
     fun `two loop strikes abort the turn`() = runTest {
         val call = AgentToolCall("c1", "get_vehicle_state", "{}")
-        coEvery { tools.execute(any()) } returns """{"soc_percent":80}"""
+        coEvery { tools.execute(any(), any()) } returns """{"soc_percent":80}"""
         val backend = FakeBackend(replies = ArrayDeque(listOf(
             toolCall(call), toolCall(call), toolCall(call), toolCall(call), answer("недостижимо"),
         )))
@@ -360,7 +514,7 @@ class AgentOrchestratorTest {
         val call2 = AgentToolCall("c2", "get_vehicle_state", "{}")
         val call3 = AgentToolCall("c3", "get_vehicle_state", "{}")
         val call4 = AgentToolCall("c4", "get_vehicle_state", "{}")
-        coEvery { tools.execute(any()) } returns """{"soc_percent":80}"""
+        coEvery { tools.execute(any(), any()) } returns """{"soc_percent":80}"""
         val backend = FakeBackend(replies = ArrayDeque(listOf(
             toolCall(call1), toolCall(call2), toolCall(call3), toolCall(call4), answer("ок"),
         )))
@@ -381,7 +535,7 @@ class AgentOrchestratorTest {
     fun `cancelling ask during a tool round rolls history back before next ask`() = runTest {
         val toolStarted = CompletableDeferred<Unit>()
         val releaseTool = CompletableDeferred<Unit>()
-        coEvery { tools.execute(any()) } coAnswers {
+        coEvery { tools.execute(any(), any()) } coAnswers {
             toolStarted.complete(Unit)
             releaseTool.await()
             """{"ok":true}"""
@@ -412,7 +566,7 @@ class AgentOrchestratorTest {
         val call1 = AgentToolCall("c1", "get_vehicle_state", """{"section":"battery"}""")
         val call2 = AgentToolCall("c2", "get_vehicle_state", """{"section":"climate"}""")
         val executedCalls = mutableListOf<AgentToolCall>()
-        coEvery { tools.execute(any()) } answers { executedCalls += firstArg<AgentToolCall>(); """{"ok":true}""" }
+        coEvery { tools.execute(any(), any()) } answers { executedCalls += firstArg<AgentToolCall>(); """{"ok":true}""" }
         val backend = FakeBackend(replies = ArrayDeque(listOf(
             Result.success(AgentReply(null, listOf(call1, call2))), answer("готово"),
         )))
@@ -438,7 +592,7 @@ class AgentOrchestratorTest {
 
     @Test
     fun `tool round unterminated tail is not spoken`() = runTest {
-        coEvery { tools.execute(any()) } returns "{}"
+        coEvery { tools.execute(any(), any()) } returns "{}"
         val toolReply = AgentReply(null, listOf(AgentToolCall("c1", "get_vehicle_state", "{}")))
         val backend = FakeBackend(
             replies = ArrayDeque(listOf(Result.success(toolReply), Result.success(AgentReply("Готово.", emptyList())))),
@@ -485,7 +639,7 @@ class AgentOrchestratorTest {
         assertTrue(sys.indexOf("О ВОДИТЕЛЕ (факты") > sys.indexOf("ХАРАКТЕР:"))
     }
 
-    // Wave 5: the live history dies five minutes after the last answer, so an exchange the
+    // Wave 5: the live history dies when the resume window passes, so an exchange the
     // driver refers to hours later can only come back through the day memory block.
     @Test
     fun `an answered turn comes back in the next prompt on the same day`() = runTest {

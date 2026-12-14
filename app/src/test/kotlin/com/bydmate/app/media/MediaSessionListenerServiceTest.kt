@@ -5,6 +5,7 @@ import android.os.Process
 import android.service.notification.StatusBarNotification
 import com.bydmate.app.navdata.NavGuidance
 import com.bydmate.app.navdata.NavGuidanceHub
+import com.bydmate.app.navdata.NavPackages
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -34,7 +35,9 @@ class MediaSessionListenerServiceTest {
     @Before
     fun setUp() {
         NavGuidanceHub.reset()
-        NaviRouteHolder.clear(NaviRouteHolder.NAVI_PACKAGE)
+        // `clear` is package-gated (a Maps removal must not wipe a Navigator route), so the
+        // teardown must drop every snapshot these tests can leave, not just the Navigator one.
+        (NavPackages.YANDEX_NAVI + NavPackages.YANDEX_MAPS).forEach { NaviRouteHolder.clear(it) }
         exec = RecordingExecutor()
         service = MediaSessionListenerService()
         service.lane = NaviNotificationLane(exec)
@@ -77,6 +80,17 @@ class MediaSessionListenerServiceTest {
     @Test
     fun `removal schedules deactivate check and clears holder`() {
         service.onNotificationPosted(sbn("ru.yandex.yandexnavi", Notification()))
+        service.onNotificationRemoved(sbn("ru.yandex.yandexnavi", Notification()))
+        assertEquals(1, exec.scheduled.size)
+        assertNull(NaviRouteHolder.latest)
+    }
+
+    // The case above posts an empty notification (nothing to hold), so it cannot prove the
+    // removal actually drops state. This variant posts a live snapshot first.
+    @Test
+    fun `removal of a live snapshot clears the holder and schedules the deactivate check`() {
+        naviPost("500 м", "Тверская")
+        assertNotNull(NaviRouteHolder.latest)
         service.onNotificationRemoved(sbn("ru.yandex.yandexnavi", Notification()))
         assertEquals(1, exec.scheduled.size)
         assertNull(NaviRouteHolder.latest)

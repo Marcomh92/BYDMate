@@ -11,9 +11,11 @@ import com.bydmate.app.R
 import com.bydmate.app.data.local.entity.ActionDef
 import com.bydmate.app.data.remote.DiParsData
 import com.bydmate.app.util.appStringsOver
+import io.mockk.Runs
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
+import io.mockk.just
 import io.mockk.mockk
 import io.mockk.verify
 import kotlinx.coroutines.flow.Flow
@@ -149,6 +151,10 @@ class VoiceControllerSafetyTest {
         coEvery { agentOrchestrator.ask(any(), any(), any()) } returns AgentResult.Disabled
         // Default: no pending agent question (individual tests override AFTER construction).
         coEvery { agentOrchestrator.expectsFollowUp() } returns false
+        // Mic-session seam: startContinuousSession() stamps the trigger, the session
+        // teardown / hard stop clears it. Both are direct calls, so a strict mock must answer.
+        every { agentOrchestrator.markTriggered() } just Runs
+        every { agentOrchestrator.clearTrigger() } just Runs
 
         return VoiceController(audioCapture, dispatcher, earcon, gate,
             automationEngine, automationResolver, agentOrchestrator, blockReasonContext(),
@@ -185,6 +191,10 @@ class VoiceControllerSafetyTest {
         coEvery { agentOrchestrator.ask(any(), any(), any()) } returns AgentResult.Disabled
         // Default: no pending agent question (individual tests override AFTER construction).
         coEvery { agentOrchestrator.expectsFollowUp() } returns false
+        // Mic-session seam: startContinuousSession() stamps the trigger, the session
+        // teardown / hard stop clears it. Both are direct calls, so a strict mock must answer.
+        every { agentOrchestrator.markTriggered() } just Runs
+        every { agentOrchestrator.clearTrigger() } just Runs
 
         return VoiceController(audioCapture, dispatcher, earcon, gate,
             automationEngine, automationResolver, agentOrchestrator, blockReasonContext(),
@@ -486,6 +496,8 @@ class VoiceControllerSafetyTest {
         val automationEngine = mockk<AutomationEngine>(relaxed = true)
         val automationResolver = mockk<VoiceAutomationResolver>()
         val agentOrchestrator = mockk<AgentOrchestrator>()
+        every { agentOrchestrator.markTriggered() } just Runs
+        every { agentOrchestrator.clearTrigger() } just Runs
         val dispatcher = mockk<ActionDispatcher>(relaxed = true)
         val ttsEngine = quietTtsEngine()
 
@@ -591,6 +603,10 @@ class VoiceControllerSafetyTest {
         // Simulates a busy AgentOrchestrator mutex (e.g. a concurrent ask() holding the lock) —
         // if VoiceController awaited this call, the whole voice session would stall behind it.
         coEvery { agentOrchestrator.noteAction(any()) } coAnswers { kotlinx.coroutines.delay(60_000) }
+        // Mic-session seam: this test starts a real session, and the direct
+        // markTriggered()/clearTrigger() calls need answers on this strict mock.
+        every { agentOrchestrator.markTriggered() } just Runs
+        every { agentOrchestrator.clearTrigger() } just Runs
 
         val fakeAsr = FakeContinuousAsr(ready = true)
         val controller = VoiceController(audioCapture, dispatcher, earcon, gate,
@@ -654,6 +670,9 @@ class VoiceControllerSafetyTest {
         coEvery { agentOrchestrator.ask(any(), any(), any()) } returns AgentResult.Disabled
         coEvery { agentOrchestrator.expectsFollowUp() } returns false
         coEvery { agentOrchestrator.noteAction(any()) } returns Unit
+        // Mic-session seam: direct markTriggered()/clearTrigger() calls need answers.
+        every { agentOrchestrator.markTriggered() } just Runs
+        every { agentOrchestrator.clearTrigger() } just Runs
 
         val fakeAsr = FakeContinuousAsr(ready = true)
         val controller = VoiceController(audioCapture, dispatcher, earcon, gate,
@@ -725,6 +744,9 @@ class VoiceControllerSafetyTest {
         val agentOrchestrator = mockk<AgentOrchestrator>()
         coEvery { agentOrchestrator.ask(any(), any(), any()) } returns AgentResult.Disabled
         coEvery { agentOrchestrator.expectsFollowUp() } returns false
+        // Mic-session seam: direct markTriggered()/clearTrigger() calls need answers.
+        every { agentOrchestrator.markTriggered() } just Runs
+        every { agentOrchestrator.clearTrigger() } just Runs
 
         val fakeAsr = FakeContinuousAsr(ready = true)
         val controller = VoiceController(audioCapture, dispatcher, earcon, gate,
@@ -778,6 +800,8 @@ class VoiceControllerSafetyTest {
         val automationEngine = mockk<AutomationEngine>(relaxed = true)
         val automationResolver = mockk<VoiceAutomationResolver>()
         val agentOrchestrator = mockk<AgentOrchestrator>()
+        every { agentOrchestrator.markTriggered() } just Runs
+        every { agentOrchestrator.clearTrigger() } just Runs
         val dispatcher = mockk<ActionDispatcher>(relaxed = true)
 
         val context = mockk<Context>(relaxed = true)
