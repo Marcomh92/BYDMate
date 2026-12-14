@@ -7,6 +7,11 @@ package com.bydmate.app.agent
  * never split because the dot is not followed by whitespace. A terminator at the very
  * end of the buffer waits for the next delta to decide. flush() returns the trimmed
  * unterminated tail (or null) and resets the buffer.
+ *
+ * Provisional first-clause split: only before anything was emitted, once the buffer holds
+ * more than 24 chars, the first `, ; : — –` followed by whitespace at index 6 or later
+ * ends an early clause (the boundary char stays on the emitted clause) so synthesis can
+ * start before the first sentence terminator arrives.
  */
 class SentenceChunker {
 
@@ -35,11 +40,11 @@ class SentenceChunker {
             i++
         }
         if (start > 0) buf.delete(0, start)
-        if (!firstEmitted && buf.length > FIRST_COMMA_TRIGGER_LEN) {
-            val comma = findFirstSplitComma()
-            if (comma >= 0) {
-                emit(out, 0, comma + 1)
-                buf.delete(0, comma + 1)
+        if (!firstEmitted && buf.length > FIRST_CLAUSE_TRIGGER_LEN) {
+            val split = findFirstClauseSplit()
+            if (split >= 0) {
+                emit(out, 0, split + 1)
+                buf.delete(0, split + 1)
             }
         }
         return out
@@ -52,9 +57,11 @@ class SentenceChunker {
         return tail.ifEmpty { null }
     }
 
-    private fun findFirstSplitComma(): Int {
-        for (k in FIRST_COMMA_MIN_INDEX until buf.length - 1) {
-            if (buf[k] == ',' && buf[k + 1].isWhitespace()) return k
+    /** First clause boundary the answer already contains, or -1. Splitting the opening words off
+     *  the first sentence lets synthesis start seconds before the sentence terminator arrives. */
+    private fun findFirstClauseSplit(): Int {
+        for (k in FIRST_CLAUSE_MIN_INDEX until buf.length - 1) {
+            if (buf[k] in FIRST_CLAUSE_BOUNDARIES && buf[k + 1].isWhitespace()) return k
         }
         return -1
     }
@@ -69,7 +76,8 @@ class SentenceChunker {
 
     private companion object {
         private val TERMINATORS = setOf('.', '!', '?', '؟', '…')
-        private const val FIRST_COMMA_TRIGGER_LEN = 60
-        private const val FIRST_COMMA_MIN_INDEX = 35
+        private const val FIRST_CLAUSE_TRIGGER_LEN = 24
+        private const val FIRST_CLAUSE_MIN_INDEX = 6
+        private val FIRST_CLAUSE_BOUNDARIES = setOf(',', ';', ':', '—', '–')
     }
 }

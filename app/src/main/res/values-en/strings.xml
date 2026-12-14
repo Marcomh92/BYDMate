@@ -1297,6 +1297,17 @@
     <string name="settings_tts_voice_sofia">Sofia</string>
     <string name="settings_tts_voice_pim">Pim</string>
     <string name="settings_tts_voice_nathalie">Nathalie</string>
+    <string name="settings_tts_voice_alex">Alex</string>
+    <string name="settings_tts_voice_ronnie">Ronnie</string>
+    <string name="settings_tts_voice_rdh">Rdh</string>
+    <string name="settings_tts_voice_eleven_rachel">Rachel</string>
+    <string name="settings_tts_voice_eleven_domi">Domi</string>
+    <string name="settings_tts_voice_eleven_bella">Bella</string>
+    <string name="settings_tts_voice_eleven_elli">Elli</string>
+    <string name="settings_tts_voice_eleven_antoni">Antoni</string>
+    <string name="settings_tts_voice_eleven_josh">Josh</string>
+    <string name="settings_tts_voice_eleven_arnold">Arnold</string>
+    <string name="settings_tts_voice_eleven_adam">Adam</string>
 
     <!-- TTS: online voices (Wave N) -->
     <string name="tts_online_failed_policy">The online voice is unavailable: the request was refused by the privacy settings of your OpenRouter account (openrouter.ai/settings/privacy).</string>
@@ -1311,6 +1322,10 @@
     <string name="settings_minimax_provider_fal">fal.ai</string>
     <string name="settings_minimax_provider_replicate">Replicate</string>
     <string name="settings_minimax_price_hint">$0.06 per 1000 characters · official is the fastest to start</string>
+    <string name="setup_voice_elevenlabs_meta" tools:ignore="MissingTranslation">own ElevenLabs key</string>
+    <string name="settings_tts_model_label" tools:ignore="MissingTranslation">Model</string>
+    <string name="settings_tts_model_fast" tools:ignore="MissingTranslation">Fast</string>
+    <string name="settings_tts_model_quality" tools:ignore="MissingTranslation">High quality</string>
 
     <!-- Voice tuning: speed/liveliness sliders + preview (local voices only) -->
     <string name="settings_tts_rate_label">Speech rate</string>

@@ -50,6 +50,8 @@ class TtsVoiceCatalogTest {
         assertEquals(3, sofia.speakerId)
         assertEquals(TtsGender.MALE, mark.gender)
         assertEquals(TtsGender.FEMALE, sofia.gender)
+        assertEquals("OpenRAIL-M", mark.licence)
+        assertEquals("OpenRAIL-M", sofia.licence)
     }
 
     @Test fun `unknown and retired ids fall back to dmitri`() {
@@ -135,7 +137,10 @@ class TtsVoiceCatalogTest {
     @Test fun `byGender filters by language while preserving Russian catalog order`() {
         assertEquals(listOf("mark"), TtsVoiceCatalog.byGender(TtsGender.MALE, VoiceLanguage.EN).map { it.id })
         assertEquals(listOf("sofia"), TtsVoiceCatalog.byGender(TtsGender.FEMALE, VoiceLanguage.EN).map { it.id })
-        assertEquals(listOf("pim"), TtsVoiceCatalog.byGender(TtsGender.MALE, VoiceLanguage.NL).map { it.id })
+        assertEquals(
+            listOf("pim", "alex", "ronnie", "rdh"),
+            TtsVoiceCatalog.byGender(TtsGender.MALE, VoiceLanguage.NL).map { it.id },
+        )
         assertEquals(listOf("nathalie"), TtsVoiceCatalog.byGender(TtsGender.FEMALE, VoiceLanguage.NL).map { it.id })
         assertTrue(TtsVoiceCatalog.byGender(TtsGender.MALE, VoiceLanguage.KK).isEmpty())
         assertTrue(TtsVoiceCatalog.byGender(TtsGender.FEMALE, VoiceLanguage.UZ).isEmpty())
@@ -167,5 +172,55 @@ class TtsVoiceCatalogTest {
         assertEquals("pim", TtsVoiceCatalog.counterpart(TtsVoiceCatalog.byId("nathalie"), VoiceLanguage.NL).id)
         assertEquals("irina", TtsVoiceCatalog.counterpart(TtsVoiceCatalog.byId("pim")).id)
         assertEquals("irina", TtsVoiceCatalog.counterpart(TtsVoiceCatalog.byId("pim"), VoiceLanguage.RU).id)
+    }
+
+    @Test fun `alex ronnie and rdh are dutch piper voices with their own dirs and sizes`() {
+        val alex = TtsVoiceCatalog.byId("alex")
+        val ronnie = TtsVoiceCatalog.byId("ronnie")
+        val rdh = TtsVoiceCatalog.byId("rdh")
+        listOf(alex, ronnie, rdh).forEach { v ->
+            assertEquals(v.id, TtsVoiceEngine.PIPER, v.engine)
+            assertEquals(v.id, TtsGender.MALE, v.gender)
+            assertEquals(v.id, setOf("nl"), v.languages)
+            assertTrue(v.id, v.speaks(VoiceLanguage.NL))
+            assertFalse(v.id, v.speaks(VoiceLanguage.RU))
+            assertFalse(v.id, v.speaks(VoiceLanguage.EN))
+        }
+        assertEquals("nl-alex", alex.modelDirId)
+        assertEquals("nl-ronnie", ronnie.modelDirId)
+        assertEquals("nl-rdh", rdh.modelDirId)
+        assertEquals(21, alex.sizeMb)
+        assertEquals(21, ronnie.sizeMb)
+        assertEquals(67, rdh.sizeMb)
+        assertEquals(
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-nl_NL-alex-medium-int8.tar.bz2",
+            alex.url,
+        )
+        assertEquals(
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-nl_NL-ronnie-medium-int8.tar.bz2",
+            ronnie.url,
+        )
+        assertEquals(
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-nl_BE-rdh-medium.tar.bz2",
+            rdh.url,
+        )
+    }
+
+    @Test fun `dutch licences are cc0 and only the fp32 rdh ships without a checksum`() {
+        assertEquals("CC0-1.0", TtsVoiceCatalog.byId("alex").licence)
+        assertEquals("CC0-1.0", TtsVoiceCatalog.byId("ronnie").licence)
+        assertEquals("CC0-1.0", TtsVoiceCatalog.byId("rdh").licence)
+        // Exact checksums are pinned by TtsDutchCatalogGuardTest; here only presence/absence.
+        assertTrue(TtsVoiceCatalog.byId("alex").sha256.isNotBlank())
+        assertTrue(TtsVoiceCatalog.byId("ronnie").sha256.isNotBlank())
+        // The int8 rdh archive was never published, so the fp32 voice carries no checksum.
+        assertTrue(TtsVoiceCatalog.byId("rdh").sha256.isBlank())
+    }
+
+    @Test fun `counterpart pairs the new dutch voices within dutch`() {
+        assertEquals("nathalie", TtsVoiceCatalog.counterpart(TtsVoiceCatalog.byId("alex"), VoiceLanguage.NL).id)
+        assertEquals("nathalie", TtsVoiceCatalog.counterpart(TtsVoiceCatalog.byId("ronnie"), VoiceLanguage.NL).id)
+        assertEquals("nathalie", TtsVoiceCatalog.counterpart(TtsVoiceCatalog.byId("rdh"), VoiceLanguage.NL).id)
+        assertEquals("pim", TtsVoiceCatalog.counterpart(TtsVoiceCatalog.byId("nathalie"), VoiceLanguage.NL).id)
     }
 }

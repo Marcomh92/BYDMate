@@ -2,7 +2,7 @@
 description: Layer responsibilities, entry points, and data flow of the BYDMate Android app.
 keywords: [dilink, foreground-service]
 status: Current
-related: [DESIGN_PRINCIPLES.md, TESTING.md, MASTER.md, features/SPLIT_SCREEN.md, features/ASSISTANT.md, 011-assistant-session-continuity.md]
+related: [DESIGN_PRINCIPLES.md, TESTING.md, MASTER.md, features/SPLIT_SCREEN.md, features/ASSISTANT.md, features/TTS.md, 011-assistant-session-continuity.md]
 ---
 # Architecture
 
@@ -42,7 +42,7 @@ Single-module Android app (`:app`) plus `:bydauto-stubs` (BYD framework stubs, c
 | `split/` | Split-screen sessions: `SplitSessionManager` state machine (`Idle`/`Active`/`Dormant`, single user gesture `toggleByUser`), overlay controller (pill + restore affordance), stage activity, popup-menu builders in `split/SplitPillMenu.kt` (extracted from `SplitPillView.kt` so the file stays under the detekt file-level `TooManyFunctions` signature). Full contract in `docs/features/SPLIT_SCREEN.md` |
 | `ui/` | Compose screens per feature (`dashboard/`, `trips/`, `charges/`, `settings/`, `setup/` …), `navigation/` (adaptive rail at `VERTICAL_RAIL_MIN_WIDTH_DP = 720`, Settings graph over `SettingsSection`/`SettingsDestination`), `widget/`, `theme/` (`BydColors`/`BydTheme.colors`, `BYDMateTheme`, `BYDMateOverlayTheme`, Day/Night switching via `ThemeModeController`) |
 | `util/` | Small helpers: locale, strings, GCJ-02 coords, crash log, autostart screen |
-| `voice/` | Offline voice stack (controller, continuous ASR, NLU, Sherpa/GigaAM TTS/ASR) plus `voice/online/` cloud fallback (OpenRouter, or Google AI Studio direct for the `gemini` source and cloud recognition) |
+| `voice/` | Offline speech stack (controller, continuous ASR, NLU, Sherpa/GigaAM TTS/ASR) plus `voice/online/` cloud streaming: clause-level router with bounded same-provider resume (`TtsRouter`, `SpeechSegmenter`, `RecoveryLedger`, `RetryPolicy`), catalog-driven providers (Gemini Google-direct/OpenRouter, Seed, MiniMax, ElevenLabs in `OnlineProviderCatalog`) |
 
 ## Data layer
 

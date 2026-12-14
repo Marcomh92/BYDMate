@@ -81,6 +81,7 @@ object BackupParts {
         SettingsRepository.KEY_TG_BACKUP_TOKEN,
         SettingsRepository.KEY_TG_BACKUP_CHAT_ID,
         SettingsRepository.KEY_MINIMAX_TTS_KEY,
+        SettingsRepository.KEY_ELEVENLABS_API_KEY,
         SettingsRepository.KEY_ALICE_ENDPOINT,
         SettingsRepository.KEY_WEBHOOK_URL,
         SettingsRepository.KEY_CUSTOM_BASE_URL,

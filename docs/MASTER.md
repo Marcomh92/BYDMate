@@ -2,7 +2,7 @@
 description: Entry point for BYDMate documentation: overview, stack, structure, glossary, and reading path.
 keywords: []
 status: Current
-related: [ARCHITECTURE.md, VOICE_COMMANDS.md, features/SPLIT_SCREEN.md, features/ASSISTANT.md]
+related: [ARCHITECTURE.md, VOICE_COMMANDS.md, features/SPLIT_SCREEN.md, features/ASSISTANT.md, features/TTS.md]
 ---
 # MASTER.md
 

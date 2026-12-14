@@ -14,10 +14,12 @@ import com.bydmate.app.platform.LegacyHeadUnit
 import com.bydmate.app.service.TrackingService
 import com.bydmate.app.voice.*
 import com.bydmate.app.util.appLocalizedContext
+import com.bydmate.app.voice.online.ElevenLabsTtsBackend
 import com.bydmate.app.voice.online.GeminiTtsBackend
 import com.bydmate.app.voice.online.GoogleAiStudioSttClient
 import com.bydmate.app.voice.online.GoogleAiStudioTtsBackend
 import com.bydmate.app.voice.online.MiniMaxTtsBackend
+import com.bydmate.app.voice.online.OnlineProviderCatalog
 import com.bydmate.app.voice.online.OnlineTtsFailureKind
 import com.bydmate.app.voice.online.OnlineTtsFailureNotifier
 import com.bydmate.app.voice.online.OnlineVoiceCatalog
@@ -210,49 +212,82 @@ object VoiceModule {
         )
     }
 
+    private fun onlineVoiceFor(
+        prefs: () -> android.content.SharedPreferences,
+        source: String,
+    ): (TtsGender) -> String = { gender ->
+        val p = prefs()
+        val stored = p.getString(OnlineVoiceCatalog.prefKey(source, gender), null)
+        val lang = VoiceLanguage.fromCode(p.getString(VoiceLanguage.PREF_KEY, null))
+        (OnlineVoiceCatalog.resolve(source, gender, stored, lang)
+            ?: OnlineVoiceCatalog.defaultVoice(source, gender)).id
+    }
+
+    // Selected online model per provider, read from the "voice" prefs (same file as
+    // tts_source); an unknown stored id falls back to the catalog default.
+    private fun modelFor(prefs: () -> android.content.SharedPreferences, id: String): () -> String = {
+        OnlineProviderCatalog.resolveModel(
+            id,
+            prefs().getString(OnlineProviderCatalog.modelPref(id), null),
+        )
+    }
+
+    private fun languageFor(prefs: () -> android.content.SharedPreferences): () -> VoiceLanguage = {
+        VoiceLanguage.fromCode(prefs().getString(VoiceLanguage.PREF_KEY, null))
+    }
+
     private fun buildOnlineBackends(
         prefs: () -> android.content.SharedPreferences,
         http: OkHttpClient,
         connections: LlmConnectionResolver,
         settings: SettingsRepository,
     ): List<com.bydmate.app.voice.online.OnlineTtsBackend> {
-        val onlineVoiceFor: (String) -> (TtsGender) -> String = { source ->
-            { gender ->
-                val p = prefs()
-                val stored = p.getString(OnlineVoiceCatalog.prefKey(source, gender), null)
-                val lang = VoiceLanguage.fromCode(p.getString(VoiceLanguage.PREF_KEY, null))
-                (OnlineVoiceCatalog.resolve(source, gender, stored, lang)
-                    ?: OnlineVoiceCatalog.defaultVoice(source, gender)).id
-            }
-        }
         return listOf(
-            // One `gemini` source over two transports: OpenRouter when that connection exists
-            // (unchanged for existing installs), else the Google AI Studio key direct.
+            // One `gemini` source over two transports: Google AI Studio direct whenever its key
+            // is set — it is the only streaming route and wins for unary, streaming and identity
+            // alike — else OpenRouter. Both read the selected Gemini model from the `voice`
+            // prefs; the OpenRouter transport maps the bare catalog id to the `google/`-prefixed
+            // id that endpoint addresses.
             GeminiTtsBackend(
                 openRouter = OpenRouterTtsBackend(
                     id = OnlineVoiceCatalog.GEMINI,
                     model = OpenRouterTtsBackend.GEMINI_MODEL,
-                    voiceFor = onlineVoiceFor(OnlineVoiceCatalog.GEMINI),
+                    voiceFor = onlineVoiceFor(prefs, OnlineVoiceCatalog.GEMINI),
                     http = http,
                     connections = connections,
+                    modelFor = {
+                        OpenRouterTtsBackend.openRouterModelId(modelFor(prefs, OnlineVoiceCatalog.GEMINI)())
+                    },
+                    languageFor = languageFor(prefs),
                 ),
                 google = GoogleAiStudioTtsBackend(
-                    voiceFor = onlineVoiceFor(OnlineVoiceCatalog.GEMINI),
-                    languageFor = {
-                        VoiceLanguage.fromCode(prefs().getString(VoiceLanguage.PREF_KEY, null))
-                    },
+                    voiceFor = onlineVoiceFor(prefs, OnlineVoiceCatalog.GEMINI),
+                    languageFor = languageFor(prefs),
                     http = http,
                     connections = connections,
+                    modelFor = modelFor(prefs, OnlineVoiceCatalog.GEMINI),
                 ),
             ),
             OpenRouterTtsBackend(
                 id = OnlineVoiceCatalog.SEED,
                 model = OnlineVoiceCatalog.SEED_MODEL,
-                voiceFor = onlineVoiceFor(OnlineVoiceCatalog.SEED),
+                voiceFor = onlineVoiceFor(prefs, OnlineVoiceCatalog.SEED),
                 http = http,
                 connections = connections,
+                languageFor = languageFor(prefs),
             ),
-            MiniMaxTtsBackend(http = http, settingsRepository = settings),
+            MiniMaxTtsBackend(
+                http = http,
+                settingsRepository = settings,
+                languageFor = languageFor(prefs),
+            ),
+            ElevenLabsTtsBackend(
+                http = http,
+                settingsRepository = settings,
+                voiceFor = onlineVoiceFor(prefs, OnlineVoiceCatalog.ELEVENLABS),
+                languageFor = languageFor(prefs),
+                modelFor = modelFor(prefs, OnlineVoiceCatalog.ELEVENLABS),
+            ),
         )
     }
 

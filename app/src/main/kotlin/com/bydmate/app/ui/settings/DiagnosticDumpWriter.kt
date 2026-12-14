@@ -31,7 +31,9 @@ import com.bydmate.app.voice.VoiceJournal
 import com.bydmate.app.voice.VoiceJournalDump
 import com.bydmate.app.voice.TtsGender
 import com.bydmate.app.voice.TtsModelManager
+import com.bydmate.app.voice.online.OnlineProviderCatalog
 import com.bydmate.app.voice.online.OnlineVoiceCatalog
+import com.bydmate.app.voice.online.OpenRouterTtsBackend
 import com.bydmate.app.voice.online.TtsRouter
 import java.io.File
 import java.io.FileWriter
@@ -512,7 +514,34 @@ class DiagnosticDumpWriter @Inject @Suppress("LongParameterList") constructor( /
                     val stored = voicePrefs.getString(OnlineVoiceCatalog.prefKey(source, ttsGender), null)
                     " online_voice=${OnlineVoiceCatalog.resolve(source, ttsGender, stored).id}"
                 } else ""
-                appendLine("tts: source=$source minimax_provider=$minimaxProvider offline_voice=$voice gender=$gender$onlineVoicePart")
+                // Selected model per provider; key material is never printed, only the model ids.
+                // Gemini serves two transports; GeminiTtsBackend.transport() uses Google-direct
+                // whenever its key exists (for unary, streaming and identity alike), so the dump
+                // mirrors that precedence: Google key -> bare catalog id, else the mapped
+                // OpenRouter id.
+                val geminiCatalogModel = OnlineProviderCatalog.resolveModel(
+                    OnlineProviderCatalog.GEMINI,
+                    voicePrefs.getString(OnlineProviderCatalog.modelPref(OnlineProviderCatalog.GEMINI), null),
+                )
+                val geminiViaGoogle = llmConnectionResolver.get(LlmConnectionResolver.ID_GOOGLE) != null
+                val geminiEffective = if (geminiViaGoogle) {
+                    geminiCatalogModel
+                } else {
+                    OpenRouterTtsBackend.openRouterModelId(geminiCatalogModel)
+                }
+                val modelsPart = OnlineProviderCatalog.ALL.joinToString(" ") { provider ->
+                    val id = if (provider.id == OnlineProviderCatalog.GEMINI) {
+                        geminiEffective
+                    } else {
+                        OnlineProviderCatalog.resolveModel(
+                            provider.id,
+                            voicePrefs.getString(OnlineProviderCatalog.modelPref(provider.id), null),
+                        )
+                    }
+                    "${provider.id}_model=$id"
+                }
+                val geminiTransport = if (geminiViaGoogle) "google" else "openrouter"
+                appendLine("tts: source=$source minimax_provider=$minimaxProvider offline_voice=$voice gender=$gender$onlineVoicePart models=[$modelsPart] gemini_transport=$geminiTransport")
             } catch (e: Exception) {
                 appendLine("(failed to gather tts source: ${e.message})")
             }

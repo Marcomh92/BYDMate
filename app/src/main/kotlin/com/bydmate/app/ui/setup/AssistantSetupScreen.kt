@@ -211,6 +211,7 @@ fun AssistantSetupScreen(
                                 openRouterKeySet = settings.openRouterApiKey.isNotBlank(),
                                 minimaxKeySet = settings.minimaxKeySet,
                                 googleKeySet = settings.googleApiKey.isNotBlank(),
+                                elevenLabsKeySet = settings.elevenLabsKeySet,
                                 onSelectGender = settingsVm::setAgentGender,
                                 onSelectOffline = { voiceId ->
                                     settingsVm.setTtsVoice(voiceId)

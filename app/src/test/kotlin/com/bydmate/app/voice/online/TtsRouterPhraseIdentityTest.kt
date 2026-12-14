@@ -84,12 +84,12 @@ class TtsRouterPhraseIdentityTest {
         override suspend fun synthesize(text: String, gender: TtsGender) = TtsPcm(floatArrayOf(0.1f), 24_000)
         override suspend fun configured() = true
         override suspend fun voiceIdentity(gender: TtsGender) = identity
-        override suspend fun streamSampleRate() = 24_000
-        override suspend fun synthesizeStream(text: String, gender: TtsGender, onChunk: (FloatArray) -> Unit) {
-            streamed += text
-            onChunk(floatArrayOf(0.1f, 0.2f))
+        override suspend fun streamCapabilities() = StreamCapabilities(24_000, wordAlignment = false)
+        override suspend fun synthesizeStream(request: SpeechRequest, sink: SpeechChunkSink) {
+            streamed += request.text
+            sink.onChunk(SpeechChunk(request.clauseId, 0, floatArrayOf(0.1f, 0.2f), 24_000))
             gate.await()
-            onChunk(floatArrayOf(0.3f))
+            sink.onChunk(SpeechChunk(request.clauseId, 1, floatArrayOf(0.3f), 24_000))
         }
     }
 
@@ -179,7 +179,9 @@ class TtsRouterPhraseIdentityTest {
         backend.identity = "voice-b" // the user switched voice while the stream was open
         gate.complete(Unit)
         awaitTrue { delegate.playStreamCalls.size == 1 } // the reply still plays once
-        awaitQuiet(scope)
+        // awaitPlayed() ends the queue (and its scope job); the key check already ran
+        // synchronously inside the stream job, so no quiet wait is needed for the negative.
+        runBlocking { queue.awaitPlayed() }
         assertEquals("the audio just streamed must still play once even though caching is skipped", 1, delegate.playStreamCalls.size)
         assertTrue("no phrase file must survive under either voice's key", dir.listFiles().isNullOrEmpty())
         assertEquals(0, router.phraseCacheSizeForTest())
@@ -202,16 +204,21 @@ class TtsRouterPhraseIdentityTest {
         awaitTrue { backend.streamed.isNotEmpty() }
         gate.complete(Unit) // identity never changes
         awaitTrue { delegate.playStreamCalls.size == 1 }
-        awaitQuiet(scope)
+        // awaitPlayed() ends the queue (and its scope job); the detached disk write may still
+        // be in flight, so wait for the file itself rather than for scope quiet.
+        runBlocking { queue.awaitPlayed() }
+        awaitTrue { phraseFiles(dir).size == 1 }
         assertEquals(1, delegate.playStreamCalls.size)
         assertEquals(1, phraseFiles(dir).size)
         assertEquals(1, router.phraseCacheSizeForTest())
     }
 
     @Test
-    fun `a phrase cached by a v2 build is re-synthesized once and stored under a v3 key`() {
+    fun `a phrase cached under an unknown key is re-synthesized once and stored under the current key`() {
         val dir = tmp.newFolder()
         val key = "minimax|MALE|voice-a|Готово."
+        // A stale take under a key the current build never generates: the format is opaque, so
+        // the test only pins that an unknown key is ignored, never replayed.
         PhraseDiskCache(dir).write("v2|$key", TtsPcm(floatArrayOf(0.9f, 0.9f, 0.9f), 24_000))
         val gate = CompletableDeferred<Unit>().apply { complete(Unit) }
         val backend = GatedIdentityBackend(gate = gate)
@@ -226,7 +233,10 @@ class TtsRouterPhraseIdentityTest {
         awaitQuiet(scope)
         assertEquals("the old take must not be replayed", listOf("Готово."), backend.synthesized)
         assertEquals(2, delegate.playPcmCalls.single().first.size)
-        assertTrue(PhraseDiskCache(dir).read("v3|$key") != null)
-        assertEquals("the v2 file is left for the prune to age out", 2, phraseFiles(dir).size)
+        assertEquals("the stale file is left for the prune to age out", 2, phraseFiles(dir).size)
+        router.speak("Готово.")
+        awaitTrue { delegate.playPcmCalls.size == 2 }
+        awaitQuiet(scope)
+        assertEquals("the second speak replays the freshly stored take", listOf("Готово."), backend.synthesized)
     }
 }

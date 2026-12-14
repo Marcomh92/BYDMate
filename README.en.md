@@ -585,6 +585,7 @@ The list follows the assistant's language, not the interface language. The Engli
 | Exa | No | Better web search. Without it, "search the web" runs through OpenRouter's built-in search; Google direct and your own connection have no built-in search, they need Exa |
 | Google Maps | No | Traffic-aware detour times for on-route POI (Places + Routes). Navigation itself needs no key; without a key POI search runs on OpenStreetMap |
 | MiniMax | No | Only for the MiniMax online voice, does not affect the agent |
+| ElevenLabs | No | Only for the ElevenLabs online voices, does not affect the agent |
 
 All keys are entered in the app and stored locally, there are none in the code or in the secrets repository.
 
@@ -602,12 +603,15 @@ Offline voices (work without internet, downloaded one at a time):
 | Sofia | female | 145 MB | improved | all but Kazakh and Uzbek |
 | Pim | male | 21 MB | standard | Dutch |
 | Nathalie | female | 21 MB | standard | Dutch |
+| Alex | male | 21 MB | standard | Dutch |
+| Ronnie | male | 21 MB | standard | Dutch |
+| Rdh | male | 67 MB | standard | Dutch (Flemish) |
 
 Mark and Sofia (the Supertonic engine) sound noticeably more natural than the standard voices, but weigh more and share one download: once you get either one, the other needs no extra download. Speed and intonation liveliness are set with sliders, with a "Play a sample" button next to them.
 
-Online voices (optional, sound more natural): Gemini and Seed through a cloud key — OpenRouter for both, Google direct for Gemini — (on the "Voice" page you can pick a specific voice and listen to a sample), MiniMax through its own key (three connection methods: the official API, fal.run, replicate). If the online voice does not answer, the reply is spoken with the local voice, and the reason is shown on the screen. Kazakh and Uzbek have no local voice of their own, so there the fallback sounds unclear or stays silent.
+Online voices (optional, sound more natural): Gemini and Seed through a cloud key — OpenRouter for both, Google direct for Gemini — (on the "Voice" page you can pick a specific voice and listen to a sample), MiniMax through its own key (three connection methods: the official API, fal.run, replicate), ElevenLabs through its own key. Gemini (Google-direct), MiniMax and ElevenLabs stream audio clause by clause, so speech starts on the first received chunk while the rest still renders; Seed renders the whole sentence before speaking. If the connection drops mid-answer, the app retries and reconnects on the same provider and only falls back to the local voice for the unheard remainder once the retry bounds are exhausted; the reason is shown on the screen. Kazakh and Uzbek have no local voice of their own, so there the fallback sounds unclear or stays silent.
 
-Gemini voices speak all twelve languages, through OpenRouter or directly through the Google key. Of the Seed voices, Pavel and Olena speak the other languages besides Russian (all but Kazakh, Uzbek and Dutch); MiniMax speaks only Russian. Kazakh, Uzbek and Dutch are left with Gemini for online speech. When the language changes, the assistant picks a voice that speaks it, and "Play a sample" plays a sample in that language.
+Gemini voices speak all twelve languages, preferably directly through the Google key (streaming; over OpenRouter they render unary). ElevenLabs voices speak all twelve languages too. Of the Seed voices, Pavel and Olena speak the other languages besides Russian (all but Kazakh, Uzbek and Dutch); MiniMax speaks only Russian. Kazakh and Uzbek rely on Gemini or ElevenLabs for online speech. When the language changes, the assistant picks a voice that speaks it, and "Play a sample" plays a sample in that language.
 
 About volume: agent replies go through BYD's own voice channel (the same one native prompts use), its volume is set by the car's system voice setting. The "turn it up" command changes the music volume, not the agent's voice. If the agent sounds too quiet or too loud, adjust the system voice volume.
 
@@ -617,7 +621,7 @@ An answer is made of three steps, and the delay adds up on each.
 
 1. **Speech to text.** In Russian and English the phrase is recognized right in the car, no network needed. In the other languages the phrase goes to the cloud: in Polish, Romanian, German, Turkish, Arabic and Dutch recognition takes about 1.5 seconds, in Ukrainian, Kazakh and Uzbek about 3 seconds.
 2. **Understanding the phrase.** Quick commands in Russian and English run at once, without the agent. Everything else is handled by the language model: Gemini 3.5 Flash Lite through OpenRouter answers in about a second. After a car command the assistant confirms it right away and does not ask the model a second time.
-3. **Speaking the answer.** Offline voices start speaking almost at once. Online voices add the time to reach their server.
+3. **Speaking the answer.** Offline voices start speaking almost at once. Streaming online voices (Gemini over Google-direct, MiniMax, ElevenLabs) start on the first received chunk — the first clause is ready before the sentence ends — and keep playing while the rest renders. Seed (unary) adds the time to render the whole sentence.
 
 For example, "turn on the steering wheel heating" in German takes about 3 seconds until the confirmation on good internet, in Ukrainian about 4 seconds. All figures were measured on a good connection, on weak internet the answer takes longer.
 
@@ -647,7 +651,7 @@ The stock assistant is disabled in the car's system, so turn this toggle off bef
 
 ### Requirements
 
-- Disk space: for Russian and English, one recognition model for both languages: a 153 MB download, about 230 MB on disk. Plus a TTS voice: in Russian a regular one is 18-21 MB or the improved Mark/Sofia share a 145 MB download, in English Mark or Sofia. Roughly 250 to 380 MB in total. Dutch adds two 21 MB offline voices (Pim, Nathalie) and an optional 111 MB on-device recognizer; without the recognizer Dutch needs only the 2 MB speech detector, like the other online languages.
+- Disk space: for Russian and English, one recognition model for both languages: a 153 MB download, about 230 MB on disk. Plus a TTS voice: in Russian a regular one is 18-21 MB or the improved Mark/Sofia share a 145 MB download, in English Mark or Sofia. Roughly 250 to 380 MB in total. Dutch adds five offline voices (Pim, Nathalie, Alex, Ronnie at 21 MB each, Flemish Rdh at 67 MB) and an optional 111 MB on-device recognizer; without the recognizer Dutch needs only the 2 MB speech detector, like the other online languages.
 - Internet: in Russian and English, needed only by the AI agent (language model), weather, search, and online voices; speech recognition, quick commands, and offline voices work without the network. In the other languages the assistant does not work without the internet.
 - Permissions: the microphone (requested when you turn it on) and the accessibility service for the wheel button (turns on automatically).
 - Confirmed on Leopard 3 (DiLink 5.0). The voice wheel button is set up for Leopard 3 out of the box, on other models teach your own button in Settings.
@@ -1184,7 +1188,7 @@ autoservice (command writes) ←  AutomationEngine   ←  Rules (Room DB)
 | "Where am I" (agent) | Overpass; if it does not answer, Nominatim (nominatim.openstreetmap.org) | GPS coordinates | the agent called the tool |
 | On-route POI with traffic (agent) | Google Places + Routes | GPS coordinates and the route polyline | only with a Google Maps key entered and the agent called the tool |
 | On-route POI without a key (agent) | Overpass (overpass-api.de, overpass.openstreetmap.fr) | GPS coordinates | the agent called the tool |
-| Online TTS voices | MiniMax / fal.ai / Replicate / OpenRouter | text of the spoken reply | only if an online voice is chosen |
+| Online TTS voices | MiniMax / fal.ai / Replicate / OpenRouter / Google AI Studio / ElevenLabs | text of the spoken reply | only if an online voice is chosen |
 | Map in trip details | OpenStreetMap tile servers (or Amap, if chosen in Settings) | coordinates of the visible map area | when the trip map or the places editor is opened |
 | Update check | GitHub API | nothing about you or the car: a request for the release list, versions are compared on the device. The update file is downloaded from GitHub only with the "Download and install" button | when the app is opened, at most once every 10 minutes; turned off with the "Check for updates" toggle in Settings → Help & About |
 | Internet check | Yandex and Quad9 DNS servers (77.88.8.8, 77.88.8.1, 9.9.9.9, port 53) | nothing, only a connection attempt | when the car gets a network; needed for the "internet available" automation trigger and for Telegram reports that waited for the network |
@@ -1192,7 +1196,7 @@ autoservice (command writes) ←  AutomationEngine   ←  Rules (Room DB)
 | Telegram bot | api.telegram.org, your bot | configuration copies with the chosen parts; the report when the car is turned off and reports from automations (with a map link, if "Location on the map" is checked); fault codes with the "Send to Telegram" button; the recorded log, if "Send the recorded log to Telegram" is on | only after connecting a bot |
 | Telemetry webhook | Settings → Data & Services → Webhook | the same JSON as ABRP, POST to your URL every 1/8/30 s (driving/charging/parked); coordinates only with a separate toggle | off by default |
 
-Without any keys entered and without a connected bot, these leave the device: the update check (GitHub), map tiles when viewing a trip route, the internet check, and voice model downloads on your button press (github.com). API keys are stored locally in the app's database and are never sent anywhere except the provider itself.
+Without any keys entered and without a connected bot, these leave the device: the update check (GitHub), map tiles when viewing a trip route, the internet check, and voice model downloads on your button press (github.com). API keys are stored locally in the app's database and are never sent anywhere except the provider itself. The configuration backup archive contains the keys in plaintext — including the ElevenLabs key — so anyone with the file can read them; this is a deliberate owner decision, keep the archive to yourself.
 
 ---
 

@@ -59,6 +59,8 @@ class TtsRouterTest {
             return playPcmResult
         }
         // Takes chunks until the end marker (or a 5 s gap), like the engine's pump.
+        // An empty stream reports false, like the real engine: played needs at least one
+        // frame written (SherpaTtsEngine.StreamPumpResult.played).
         override fun playPcmStream(chunks: BlockingQueue<FloatArray>, sampleRate: Int): Boolean {
             val got = mutableListOf<Float>()
             var chunk = chunks.poll(5, TimeUnit.SECONDS)
@@ -68,7 +70,7 @@ class TtsRouterTest {
                 chunk = chunks.poll(5, TimeUnit.SECONDS)
             }
             playStreamCalls += got to sampleRate
-            return true
+            return got.isNotEmpty()
         }
         override fun startQueue(): TtsEngine.SpeechQueue = object : TtsEngine.SpeechQueue {
             override fun enqueue(text: String): Boolean { queueEnqueued += text; return true }
@@ -198,8 +200,9 @@ class TtsRouterTest {
         val delegate = FakeTtsEngine()
         val router = TtsRouter(delegate = delegate, backends = listOf(backend), selectedSource = { "gemini" })
         val queue = router.startQueue()!!
-        assertTrue(queue.enqueue("Первое."))
-        assertTrue(queue.enqueue("Второе."))
+        // One streamed reply carries both clauses: the terminator plus space splits them, while a
+        // terminator at the end of a feed waits for the next text (see the segmenter contract).
+        assertTrue(queue.enqueue("The first test sentence plays now. The second test sentence plays next."))
         queue.finish()
         awaitTrue { delegate.playPcmCalls.size == 2 }
         assertEquals(2, delegate.playPcmCalls.size)
@@ -214,8 +217,7 @@ class TtsRouterTest {
         val delegate = FakeTtsEngine()
         val router = TtsRouter(delegate = delegate, backends = listOf(backend), selectedSource = { "gemini" })
         val queue = router.startQueue()!!
-        queue.enqueue("Первое.")
-        queue.enqueue("Второе.")
+        queue.enqueue("The first test sentence plays now. The second test sentence plays next.")
         queue.finish()
         runBlocking { withTimeout(5_000) { queue.awaitPlayed() } }
         assertEquals(2, delegate.playPcmCalls.size)
@@ -259,7 +261,9 @@ class TtsRouterTest {
         val delegate = FakeTtsEngine()
         val router = TtsRouter(delegate = delegate, backends = listOf(backend), selectedSource = { "gemini" }, scope = virtualScope)
         val queue = router.startQueue()!!
-        queue.enqueue("Первое.")
+        // The trailing space closes the first clause without finish(), so synthesis is already
+        // in flight when stop() lands.
+        queue.enqueue("The first test sentence plays now. ")
         scheduler.runCurrent()
         router.stop()
         scheduler.advanceUntilIdle()
@@ -269,7 +273,7 @@ class TtsRouterTest {
         // offline queue.
         assertTrue(delegate.speakCalls.isEmpty())
         assertTrue(delegate.queueEnqueued.isEmpty())
-        assertFalse(queue.enqueue("Второе.")) // superseded
+        assertFalse(queue.enqueue("The second test sentence never plays. ")) // superseded
     }
 
     // --- queue prefetch: sentence N+1 is synthesized while sentence N plays ---
@@ -277,11 +281,13 @@ class TtsRouterTest {
     @Test
     fun `queue prefetches next sentence and plays both in strict enqueue order`() {
         // Distinct samples per text let us verify that playback order matches enqueue order.
+        val first = "The first test sentence plays now."
+        val second = "The second test sentence plays next."
         val backend = object : OnlineTtsBackend {
             override val id = "gemini"
             override suspend fun synthesize(text: String, gender: TtsGender): TtsPcm {
                 delay(100) // simulate network latency
-                return if (text == "Первое.") TtsPcm(floatArrayOf(1.0f), 16_000)
+                return if (text == first) TtsPcm(floatArrayOf(1.0f), 16_000)
                 else TtsPcm(floatArrayOf(2.0f), 16_000)
             }
             override suspend fun configured() = true
@@ -289,8 +295,7 @@ class TtsRouterTest {
         val delegate = FakeTtsEngine()
         val router = TtsRouter(delegate = delegate, backends = listOf(backend), selectedSource = { "gemini" })
         val queue = router.startQueue()!!
-        queue.enqueue("Первое.")
-        queue.enqueue("Второе.")
+        queue.enqueue("$first $second")
         queue.finish()
         awaitTrue(deadlineMs = 4_000) { delegate.playPcmCalls.size == 2 }
         assertEquals(2, delegate.playPcmCalls.size)
@@ -357,7 +362,7 @@ class TtsRouterTest {
     // --- pure delegation ---
 
     @Test
-    fun `warmUp skips the offline engine when an online source is selected`() {
+    fun `warmUp warms the offline engine even when an online source is selected`() {
         val delegate = FakeTtsEngine()
         val router = TtsRouter(
             delegate = delegate,
@@ -365,7 +370,8 @@ class TtsRouterTest {
             selectedSource = { "gemini" },
         )
         router.warmUp()
-        assertEquals(0, delegate.warmUpCalls)
+        // The local model must be warm before the online voice can drop mid-reply onto it.
+        assertEquals(1, delegate.warmUpCalls)
     }
 
     @Test
@@ -439,7 +445,8 @@ class TtsRouterTest {
         awaitTrue { delegate.playPcmCalls.size == 1 }
         assertEquals(1, delegate.playPcmCalls.size)
         assertEquals(2, backend.synthesized.size)
-        assertEquals(0, delegate.warmUpCalls)
+        // The offline engine is always warmed first: the online voice may drop mid-reply.
+        assertEquals(1, delegate.warmUpCalls)
     }
 
     @Test
@@ -553,21 +560,23 @@ class TtsRouterTest {
             return TtsPcm(floatArrayOf(9f), 24_000)
         }
         override suspend fun configured() = true
-        override suspend fun streamSampleRate() = 24_000
-        override suspend fun synthesizeStream(text: String, gender: TtsGender, onChunk: (FloatArray) -> Unit) {
-            streamed += text
-            if (text in failBefore) throw IOException("stream refused")
-            val list = chunks[text].orEmpty()
-            list.firstOrNull()?.let(onChunk)
-            if (text in failAfterFirst) throw IOException("stream broke")
-            if (text in hang) {
+        override suspend fun streamCapabilities() = StreamCapabilities(24_000, wordAlignment = false)
+        override suspend fun synthesizeStream(request: SpeechRequest, sink: SpeechChunkSink) {
+            streamed += request.text
+            if (request.text in failBefore) throw IOException("stream refused")
+            val list = chunks[request.text].orEmpty()
+            list.firstOrNull()?.let { sink.onChunk(SpeechChunk(request.clauseId, 0, it, 24_000)) }
+            if (request.text in failAfterFirst) throw IOException("stream broke")
+            if (request.text in hang) {
                 try {
                     awaitCancellation()
                 } finally {
                     cancelled = true
                 }
             }
-            list.drop(1).forEach(onChunk)
+            list.drop(1).forEachIndexed { index, samples ->
+                sink.onChunk(SpeechChunk(request.clauseId, index + 1, samples, 24_000))
+            }
         }
     }
 
@@ -575,12 +584,13 @@ class TtsRouterTest {
 
     @Test
     fun `streamed queue plays each sentence via playPcmStream with chunks in order`() {
-        val backend = StreamingBackend(mapOf("Первое." to listOf(f(1f), f(2f)), "Второе." to listOf(f(3f))))
+        val first = "The first test sentence plays now."
+        val second = "The second test sentence plays next."
+        val backend = StreamingBackend(mapOf(first to listOf(f(1f), f(2f)), second to listOf(f(3f))))
         val delegate = FakeTtsEngine()
         val router = TtsRouter(delegate = delegate, backends = listOf(backend), selectedSource = { "minimax" })
         val queue = router.startQueue()!!
-        queue.enqueue("Первое.")
-        queue.enqueue("Второе.")
+        queue.enqueue("$first $second")
         queue.finish()
         awaitTrue { delegate.playStreamCalls.size == 2 }
         assertEquals(listOf(listOf(1f, 2f) to 24_000, listOf(3f) to 24_000), delegate.playStreamCalls.toList())
@@ -602,7 +612,7 @@ class TtsRouterTest {
     }
 
     @Test
-    fun `queue plays a cached phrase whole instead of streaming it`() {
+    fun `queue replays a cached phrase through the stream without backend calls`() {
         val backend = StreamingBackend(mapOf("Готово." to listOf(f(1f))))
         val delegate = FakeTtsEngine()
         val router = TtsRouter(delegate = delegate, backends = listOf(backend), selectedSource = { "minimax" })
@@ -611,28 +621,40 @@ class TtsRouterTest {
         val queue = router.startQueue()!!
         queue.enqueue("Готово.")
         queue.finish()
-        awaitTrue { delegate.playPcmCalls.size == 2 }
-        assertEquals(2, delegate.playPcmCalls.size)
-        assertTrue(delegate.playStreamCalls.isEmpty())
+        // The cached take still plays through the streaming path; the backend is never consulted.
+        awaitTrue { delegate.playStreamCalls.size == 1 }
+        assertEquals(listOf(listOf(9f) to 24_000), delegate.playStreamCalls.toList())
+        assertEquals(1, delegate.playPcmCalls.size)
         assertTrue(backend.streamed.isEmpty())
         assertEquals(1, backend.synthesized.size)
     }
 
     @Test
-    fun `a stream failing before its first chunk falls back to whole synthesis for that sentence`() {
+    fun `a stream failing before its first chunk is retried on the provider, then the remainder goes offline`() {
+        // No whole-synthesis fallback exists for a streaming backend: an unheard clause gets the
+        // free retry plus two reconnects on the same provider, and only then does the exact
+        // remainder (current clause included) switch to the offline queue.
+        val first = "The first test sentence breaks now."
+        val second = "The second test sentence plays next."
         val backend = StreamingBackend(
-            mapOf("Второе." to listOf(f(3f))),
-            failBefore = setOf("Первое."),
+            mapOf(second to listOf(f(3f))),
+            failBefore = setOf(first),
         )
         val delegate = FakeTtsEngine()
         val router = TtsRouter(delegate = delegate, backends = listOf(backend), selectedSource = { "minimax" })
         val queue = router.startQueue()!!
-        queue.enqueue("Первое.")
-        queue.enqueue("Второе.")
+        queue.enqueue("$first $second")
         queue.finish()
-        awaitTrue { delegate.playStreamCalls.size == 2 }
-        assertEquals(listOf(listOf(9f) to 24_000, listOf(3f) to 24_000), delegate.playStreamCalls.toList())
-        assertEquals(listOf("Первое."), backend.synthesized.toList())
+        awaitTrue { delegate.queueEnqueued.size == 2 }
+        assertEquals(listOf(first, second), delegate.queueEnqueued.toList())
+        assertEquals("first-clause attempts", 4, backend.streamed.count { it == first })
+        assertEquals("prefetch claims the second clause once", 1, backend.streamed.count { it == second })
+        // Every attempt drains the end marker and is recorded; none of them carried
+        // audio, and the engine reports each empty stream as not played.
+        assertEquals(4, delegate.playStreamCalls.size)
+        assertTrue(delegate.playStreamCalls.all { it.first.isEmpty() })
+        assertTrue(delegate.playPcmCalls.isEmpty())
+        assertTrue(backend.synthesized.isEmpty())
     }
 
     @Test
@@ -654,12 +676,15 @@ class TtsRouterTest {
 
     @Test
     fun `stop during a stream cancels the backend job and ends playback`() {
-        val backend = StreamingBackend(mapOf("Первое." to listOf(f(1f), f(2f))), hang = setOf("Первое."))
+        val first = "The first test sentence plays now."
+        val backend = StreamingBackend(mapOf(first to listOf(f(1f), f(2f))), hang = setOf(first))
         val delegate = FakeTtsEngine()
         val scope = testScope()
         val router = TtsRouter(delegate = delegate, backends = listOf(backend), selectedSource = { "minimax" }, scope = scope)
         val queue = router.startQueue()!!
-        queue.enqueue("Первое.")
+        // The trailing space closes the clause without finish(), so the stream is already in
+        // flight when stop() lands.
+        queue.enqueue("$first ")
         assertTrue(delegate.streamChunkTaken.await(3, TimeUnit.SECONDS))
         router.stop()
         awaitIdle(scope)
@@ -667,7 +692,7 @@ class TtsRouterTest {
         // The end marker still reaches the player, so it stops at the chunk already delivered.
         assertEquals(listOf(listOf(1f) to 24_000), delegate.playStreamCalls.toList())
         assertEquals(1, delegate.stopCalls)
-        assertFalse(queue.enqueue("Второе."))
+        assertFalse(queue.enqueue("The second sentence never plays. "))
     }
 
     // --- persisted phrase cache (disk, second level) ---

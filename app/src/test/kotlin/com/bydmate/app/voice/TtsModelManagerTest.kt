@@ -555,4 +555,85 @@ class TtsModelManagerTest {
         assertEquals("new-onnx", m.onnxFile("dmitri")?.readText())
         assertFalse("leftover .old backup dir must be removed", leftoverOld.exists())
     }
+
+    // The checksum is verified BEFORE untar: a wrong archive never touches the model dir.
+    @Test
+    fun `download rejects an archive whose sha256 does not match before unpacking`() = runBlocking {
+        val filesDir = tmp.newFolder("shaWrong")
+        // A well-formed archive whose bytes cannot match pim's published checksum.
+        val archive = makeArchive(mapOf(
+            "top/model.onnx" to "onnx-bytes",
+            "top/tokens.txt" to "tokens",
+            "top/espeak-ng-data/phontab" to "ph",
+        ))
+        val m = servingManager(filesDir, archive)
+        val pim = TtsVoiceCatalog.byId("pim")
+
+        val result = m.download(pim) { }
+
+        assertTrue(result.isFailure)
+        assertTrue(result.exceptionOrNull() is ChecksumMismatchException)
+        assertFalse(File(filesDir, "tts/nl-pim").exists())
+    }
+
+    @Test
+    fun `download with a matching sha still fails when the archive cannot be unpacked`() = runBlocking {
+        val filesDir = tmp.newFolder("shaRight")
+        val garbage = tmp.newFile("garbage.bin").apply { writeBytes(ByteArray(1024) { it.toByte() }) }
+        val voice = TtsVoiceCatalog.byId("pim").copy(sha256 = TtsModelManager.sha256Hex(garbage))
+        val m = servingManager(filesDir, garbage)
+
+        val result = m.download(voice) { }
+
+        assertTrue(result.isFailure)
+        assertFalse(result.exceptionOrNull() is ChecksumMismatchException)
+        assertFalse(m.isReady(voice))
+    }
+
+    @Test
+    fun `sha256Hex matches the known digest of abc`() {
+        val f = tmp.newFile("abc.txt").apply { writeBytes("abc".toByteArray()) }
+        assertEquals(
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            TtsModelManager.sha256Hex(f),
+        )
+    }
+
+    @Test
+    fun `download with a matching sha publishes the voice`() = runBlocking {
+        val filesDir = tmp.newFolder("shaMatch")
+        val archive = makeArchive(mapOf(
+            "top/model.onnx" to "onnx-bytes",
+            "top/tokens.txt" to "tokens",
+            "top/espeak-ng-data/phontab" to "ph",
+        ))
+        // ruslan carries no published digest, so copy one in from the served bytes.
+        val voice = TtsVoiceCatalog.byId("ruslan").copy(sha256 = TtsModelManager.sha256Hex(archive))
+        val m = servingManager(filesDir, archive)
+
+        val result = m.download(voice) { }
+
+        assertTrue(result.isSuccess)
+        assertTrue(m.isReady(voice))
+        assertFalse(File(filesDir, "tts/.staging-ruslan").exists())
+    }
+
+    // Ordering pin for A10: the digest is checked BEFORE any unpack. A mismatching digest on a
+    // body that cannot be untarred must fail with ChecksumMismatchException (not a bz2 error),
+    // and a seeded install must keep speaking with its old files untouched.
+    @Test
+    fun `a bad sha is rejected before the archive is ever unpacked`() = runBlocking {
+        val filesDir = tmp.newFolder("shaFirst")
+        seedLegacyPiperDir(filesDir, "nl-pim")            // a working install that must keep speaking
+        val garbage = tmp.newFile("garbage-nl.tar.bz2").apply { writeBytes(ByteArray(1024) { it.toByte() }) }
+        val m = servingManager(filesDir, garbage)
+
+        val result = m.download(TtsVoiceCatalog.byId("pim")) { }
+
+        assertTrue(result.exceptionOrNull() is ChecksumMismatchException)   // digest checked before unpack
+        assertTrue(m.isReady(TtsVoiceCatalog.byId("pim")))                  // old install untouched
+        assertEquals("old-onnx", File(filesDir, "tts/nl-pim/model.onnx").readText())
+        assertFalse(File(filesDir, "tts/.staging-nl-pim").exists())
+        assertFalse(File(filesDir, "tts/nl-pim.old").exists())
+    }
 }

@@ -4,15 +4,9 @@ import android.util.Log
 import com.bydmate.app.data.remote.HttpPrewarm
 import com.bydmate.app.data.repository.SettingsRepository
 import com.bydmate.app.voice.TtsGender
-import kotlinx.coroutines.CoroutineStart
+import com.bydmate.app.voice.VoiceLanguage
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.awaitCancellation
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -36,9 +30,13 @@ class MiniMaxTtsBackend(
     private val officialBaseUrl: String = "https://api.minimax.io",
     private val falBaseUrl: String = "https://fal.run",
     private val replicateBaseUrl: String = "https://api.replicate.com",
+    private val languageFor: () -> VoiceLanguage = { VoiceLanguage.RU },
 ) : OnlineTtsBackend {
 
-    override val id: String = "minimax"
+    override val id: String = OnlineProviderCatalog.MINIMAX
+
+    private val streamHttp = http.forStreaming()
+    private val unaryHttp = http.forUnary()
 
     override suspend fun configured(): Boolean =
         settingsRepository.getString(SettingsRepository.KEY_MINIMAX_TTS_KEY, "").isNotBlank()
@@ -58,7 +56,7 @@ class MiniMaxTtsBackend(
     override suspend fun voiceIdentity(gender: TtsGender): String {
         val provider = settingsRepository.getString(SettingsRepository.KEY_MINIMAX_TTS_PROVIDER, PROVIDER_OFFICIAL)
         val format = if (provider == PROVIDER_FAL || provider == PROVIDER_REPLICATE) "wav" else "pcm$OFFICIAL_SAMPLE_RATE"
-        return "$provider|$MODEL|${if (gender == TtsGender.MALE) MALE_VOICE else FEMALE_VOICE}|$format"
+        return "$provider|$MODEL|${if (gender == TtsGender.MALE) MALE_VOICE else FEMALE_VOICE}|$format|${languageFor().code}"
     }
 
     override suspend fun synthesize(text: String, gender: TtsGender): TtsPcm =
@@ -80,45 +78,34 @@ class MiniMaxTtsBackend(
             else -> OFFICIAL_SAMPLE_RATE
         }
 
+    override suspend fun streamCapabilities(): StreamCapabilities? =
+        streamSampleRate()?.let { StreamCapabilities(it, wordAlignment = false) }
+
+    override suspend fun synthesizeStream(request: SpeechRequest, sink: SpeechChunkSink) {
+        streamClause(request.text, request.gender, request.clauseId, sink)
+    }
+
     /** Official transport with `stream: true`: the response is SSE, one `data: {json}` event per
      *  hex PCM chunk, so the first chunk can play while the rest is still being synthesized. */
     override suspend fun synthesizeStream(text: String, gender: TtsGender, onChunk: (FloatArray) -> Unit) {
+        streamClause(text, gender, clauseId = -1, sink = { chunk -> onChunk(chunk.samples) })
+    }
+
+    private suspend fun streamClause(text: String, gender: TtsGender, clauseId: Int, sink: SpeechChunkSink) {
         if (streamSampleRate() == null) {
-            onChunk(synthesize(text, gender).samples)
+            val pcm = synthesize(text, gender)
+            if (pcm.samples.isEmpty()) throw IOException("MiniMax TTS: empty audio")
+            sink.onChunk(SpeechChunk(clauseId, 0, pcm.samples, pcm.sampleRate))
             return
         }
         withContext(Dispatchers.IO) {
             val key = settingsRepository.getString(SettingsRepository.KEY_MINIMAX_TTS_KEY, "")
             if (key.isBlank()) throw IOException("MiniMax TTS: connection not configured")
             val voice = if (gender == TtsGender.MALE) MALE_VOICE else FEMALE_VOICE
-            val call = http.newCall(officialRequest(key, officialPayload(text, voice, stream = true)))
-            callWithCancelWatcher(call) { call.execute().use { resp -> readAudioStream(streamSource(resp), onChunk) } }
-        }
-    }
-
-    /** A blocked read never observes coroutine cancellation by itself: the sibling watcher
-     *  cancels [call] on barge-in or a router timeout, unblocking [block] (same pattern for the
-     *  streaming and the whole-sentence official transport). UNDISPATCHED: the watcher enters its
-     *  try before [block] starts blocking, so a cancellation that lands before the watcher would
-     *  have been dispatched still runs its finally. */
-    private suspend fun <T> callWithCancelWatcher(call: Call, block: () -> T): T = coroutineScope {
-        val watcher = launch(start = CoroutineStart.UNDISPATCHED) {
-            try {
-                awaitCancellation()
-            } finally {
-                call.cancel()
+            val call = streamHttp.newCall(officialRequest(key, officialPayload(text, voice, stream = true)))
+            callWithCancelWatcher(call) {
+                call.execute().use { resp -> readAudioStream(streamSource(resp), clauseId, sink) }
             }
-        }
-        try {
-            block()
-        } catch (e: IOException) {
-            // call.cancel() from the watcher's finally surfaces here as a plain IOException; if
-            // that's because this coroutine was cancelled, ensureActive() rethrows the real
-            // CancellationException so callers see a cancellation, not an ordinary synth failure.
-            currentCoroutineContext().ensureActive()
-            throw e
-        } finally {
-            watcher.cancel()
         }
     }
 
@@ -127,25 +114,38 @@ class MiniMaxTtsBackend(
         return resp.body?.source() ?: throw IOException("MiniMax TTS: empty body")
     }
 
-    private fun readAudioStream(source: BufferedSource, onChunk: (FloatArray) -> Unit) {
-        val pcm = Pcm16Chunker(onChunk)
+    private suspend fun readAudioStream(
+        source: BufferedSource,
+        clauseId: Int,
+        sink: SpeechChunkSink,
+    ) {
+        val decoder = Pcm16StreamDecoder(OFFICIAL_SAMPLE_RATE)
         val plain = StringBuilder()
         var done = false
         var eof = false
+        var delivered = 0
+        var chunkIndex = 0
         while (!done && !eof) {
             val line = source.readUtf8Line()
-            when {
-                line == null -> eof = true
-                line.startsWith("data:") -> done = onStreamEvent(JSONObject(line.removePrefix("data:").trim()), pcm)
-                else -> plain.append(line.trim())
+            if (line == null) {
+                eof = true
+            } else if (line.startsWith("data:")) {
+                val result = handleEvent(line, decoder, clauseId, chunkIndex, sink)
+                done = result.done
+                if (result.emitted > 0) {
+                    chunkIndex++
+                    delivered++
+                }
+            } else {
+                plain.append(line.trim())
             }
         }
-        if (pcm.carried > 0) Log.w(TAG, "stream ended with ${pcm.carried} unpaired PCM byte(s), dropped")
-        if (done && pcm.delivered > 0) return
+        if (decoder.carriedBytes > 0) Log.w(TAG, "stream ended with ${decoder.carriedBytes} unpaired PCM byte(s), dropped")
+        if (done && delivered > 0) return
         // Only status 2 confirms the sentence is complete: a connection closed after some audio
         // is a cut-off sentence, a mid-stream failure (never cached, rest of the reply silent).
-        if (pcm.delivered > 0) {
-            Log.w(TAG, "stream ended without status 2 after ${pcm.delivered} chunk(s)")
+        if (delivered > 0) {
+            Log.w(TAG, "stream ended without status 2 after $delivered chunk(s)")
             throw IOException("MiniMax TTS: stream ended before synthesis completed")
         }
         // HTTP 200 with a plain JSON body instead of SSE: an API error.
@@ -153,37 +153,29 @@ class MiniMaxTtsBackend(
         throw IOException("MiniMax TTS: stream ended without audio")
     }
 
-    /** Handles one SSE event; true once synthesis completed (status 2). When
-     *  exclude_aggregated_audio is not honoured that final event repeats the WHOLE sentence,
-     *  so its audio is never played. */
-    private fun onStreamEvent(event: JSONObject, pcm: Pcm16Chunker): Boolean {
+    private suspend fun handleEvent(
+        line: String,
+        decoder: Pcm16StreamDecoder,
+        clauseId: Int,
+        chunkIndex: Int,
+        sink: SpeechChunkSink,
+    ): EventResult {
+        val event = JSONObject(line.removePrefix("data:").trim())
         event.optJSONObject("base_resp")?.let(::checkBaseResp)
-        val data = event.optJSONObject("data") ?: return false
-        if (data.optInt("status") == STREAM_STATUS_DONE) return true
-        data.optString("audio").takeIf { it.isNotEmpty() }?.let { pcm.feed(hexToBytes(it)) }
-        return false
+        val data = event.optJSONObject("data")
+        if (data?.optInt("status") == STREAM_STATUS_DONE) return EventResult(done = true, emitted = 0)
+        val samples = data?.optString("audio").orEmpty()
+            .takeIf { it.isNotEmpty() }
+            ?.let { decoder.feed(hexToBytes(it)) }
+        if (samples == null || samples.isEmpty()) return EventResult(done = false, emitted = 0)
+        sink.onChunk(SpeechChunk(clauseId, chunkIndex, samples, OFFICIAL_SAMPLE_RATE))
+        return EventResult(done = false, emitted = 1)
     }
 
-    /** Decodes PCM16 chunk by chunk; a sample straddling two events keeps its first byte here
-     *  until the next one arrives. */
-    private class Pcm16Chunker(private val onChunk: (FloatArray) -> Unit) {
-        private var carry = ByteArray(0)
-        var delivered = 0
-            private set
-        val carried: Int get() = carry.size
-
-        fun feed(bytes: ByteArray) {
-            val all = carry + bytes
-            val even = all.size - all.size % 2
-            carry = all.copyOfRange(even, all.size)
-            if (even == 0) return
-            onChunk(WavCodec.decodePcm16(all.copyOf(even), OFFICIAL_SAMPLE_RATE).samples)
-            delivered++
-        }
-    }
+    private class EventResult(val done: Boolean, val emitted: Int)
 
     private suspend fun synthesizeOfficial(key: String, text: String, voice: String): TtsPcm {
-        val call = http.newCall(officialRequest(key, officialPayload(text, voice, stream = false)))
+        val call = unaryHttp.newCall(officialRequest(key, officialPayload(text, voice, stream = false)))
         return callWithCancelWatcher(call) {
             call.execute().use { resp ->
                 if (!resp.isSuccessful) throw IOException("MiniMax TTS HTTP ${resp.code}")
@@ -233,7 +225,7 @@ class MiniMaxTtsBackend(
         }
     }
 
-    private fun synthesizeFal(key: String, text: String, voice: String): TtsPcm {
+    private suspend fun synthesizeFal(key: String, text: String, voice: String): TtsPcm {
         val payload = JSONObject().apply {
             put("text", text)
             put("voice_setting", JSONObject().put("voice_id", voice))
@@ -248,7 +240,7 @@ class MiniMaxTtsBackend(
         return downloadWav(audioUrl)
     }
 
-    private fun synthesizeReplicate(key: String, text: String, voice: String): TtsPcm {
+    private suspend fun synthesizeReplicate(key: String, text: String, voice: String): TtsPcm {
         val payload = JSONObject().apply {
             put(
                 "input",
@@ -268,23 +260,34 @@ class MiniMaxTtsBackend(
         return downloadWav(audioUrl)
     }
 
-    private fun postForAudioUrl(request: Request, audioUrlOf: (String) -> String): String =
-        http.newCall(request).execute().use { resp ->
-            if (!resp.isSuccessful) throw IOException("MiniMax TTS HTTP ${resp.code}")
-            val body = resp.body?.string() ?: throw IOException("MiniMax TTS: empty body")
-            audioUrlOf(body)
-        }
-
-    private fun downloadWav(url: String): TtsPcm {
-        val request = Request.Builder().url(url).get().build()
-        return http.newCall(request).execute().use { resp ->
-            if (!resp.isSuccessful) throw IOException("MiniMax TTS HTTP ${resp.code}")
-            val bytes = resp.body?.bytes() ?: throw IOException("MiniMax TTS: empty body")
-            if (bytes.size < 4 || String(bytes, 0, 4, Charsets.US_ASCII) != "RIFF") {
-                throw IOException("MiniMax TTS: unsupported format (expected WAV)")
+    private suspend fun postForAudioUrl(request: Request, audioUrlOf: (String) -> String): String {
+        val call = unaryHttp.newCall(request)
+        return callWithCancelWatcher(call) {
+            call.execute().use { resp ->
+                if (!resp.isSuccessful) throw IOException("MiniMax TTS HTTP ${resp.code}")
+                val body = resp.body?.string() ?: throw IOException("MiniMax TTS: empty body")
+                audioUrlOf(body)
             }
-            WavCodec.decodeWav(bytes)
         }
+    }
+
+    private suspend fun downloadWav(url: String): TtsPcm {
+        val request = Request.Builder().url(url).get().build()
+        val call = unaryHttp.newCall(request)
+        return callWithCancelWatcher(call) {
+            call.execute().use { resp ->
+                if (!resp.isSuccessful) throw IOException("MiniMax TTS HTTP ${resp.code}")
+                val bytes = resp.body?.bytes() ?: throw IOException("MiniMax TTS: empty body")
+                WavCodec.decodeWav(requireWav(bytes))
+            }
+        }
+    }
+
+    private fun requireWav(bytes: ByteArray): ByteArray {
+        if (bytes.size < 4 || String(bytes, 0, 4, Charsets.US_ASCII) != "RIFF") {
+            throw IOException("MiniMax TTS: unsupported format (expected WAV)")
+        }
+        return bytes
     }
 
     private fun hexToBytes(hex: String): ByteArray {
@@ -304,7 +307,7 @@ class MiniMaxTtsBackend(
     companion object {
         private const val TAG = "MiniMaxTts"
         private val JSON_MEDIA = "application/json".toMediaType()
-        private const val OFFICIAL_SAMPLE_RATE = 24_000
+        private const val OFFICIAL_SAMPLE_RATE = OnlineProviderCatalog.SAMPLE_RATE
         private const val STREAM_STATUS_DONE = 2
         private const val NON_RUSSIAN_CYRILLIC = "іўїєґІЎЇЄҐ"
 
@@ -315,6 +318,6 @@ class MiniMaxTtsBackend(
         // MiniMax speech-2.8-turbo voice/model ids -- verify against provider docs on first on-car smoke.
         const val MALE_VOICE = "Russian_ReliableMan"
         const val FEMALE_VOICE = "Russian_BrightHeroine"
-        const val MODEL = "speech-2.8-turbo"
+        const val MODEL = OnlineProviderCatalog.MINIMAX_MODEL
     }
 }

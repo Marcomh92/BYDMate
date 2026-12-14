@@ -3,36 +3,42 @@ package com.bydmate.app.voice.online
 import android.util.Log
 import com.bydmate.app.diagnostics.Trace
 import com.bydmate.app.diagnostics.TraceArea
+import com.bydmate.app.voice.StreamProgress
 import com.bydmate.app.voice.TtsEngine
 import com.bydmate.app.voice.TtsGender
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
-import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import java.io.File
+import java.io.IOException
 import java.util.concurrent.BlockingQueue
 import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 /** Wraps an offline [TtsEngine] (the Sherpa/Piper voice) and, when an online source is selected,
- *  speaks through a cloud [OnlineTtsBackend]. If the online backend fails or times out, the rest of
- *  the reply is spoken by the offline engine (silent only when it is unavailable, e.g. its model
- *  is not downloaded; the text stays visible in the orb dialog) and [onOnlineFailure] hears about
- *  it once per reply. The
- *  offline engine is always the delegate for stop/speaking/audible/reload, so barge-in and the
- *  mic-mute machinery stay exactly as they are today regardless of which source spoke. */
+ *  speaks through a cloud [OnlineTtsBackend]. Online playback streams clauses live; a failed
+ *  clause is retried/reconnected on the same provider (bounded per clause and per reply) and only
+ *  then is the exact remainder spoken by the offline engine (silent only when it is unavailable,
+ *  e.g. its model is not downloaded; the text stays visible in the orb dialog). [onOnlineFailure]
+ *  hears about the failure once per reply. The offline engine is always the delegate for
+ *  stop/speaking/audible/reload, so barge-in and the mic-mute machinery stay exactly as they are
+ *  today regardless of which source spoke. */
 class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambdas plus test seams
     private val delegate: TtsEngine,
     private val backends: List<OnlineTtsBackend> = emptyList(),
@@ -41,7 +47,7 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
     /** Short phrases worth synthesizing ahead of use (the persona's confirmation pools). */
     private val precachePhrases: () -> List<String> = { emptyList() },
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
-    private val synthTimeoutMs: Long = SYNTH_TIMEOUT_MS,
+    private val synthTimeoutMs: Long = TtsTimeouts.UNARY_MS,
     /** App-private directory for the persisted phrase cache; null keeps phrases in memory only. */
     phraseDir: File? = null,
     /** Called once per reply the online voice failed (never for the background precache). */
@@ -137,12 +143,13 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
 
     override fun reload() = delegate.reload()
 
-    /** Loads the offline model ahead of time only when it is the engine that will speak;
-     *  with an online source selected the sherpa model would sit in memory unused, and the
-     *  persona's short phrases are synthesized into the cache instead. */
+    /** Loads the offline model ahead of time always: the online voice may drop mid-reply and the
+     *  local engine must be warm then, not start loading while the driver waits. When an online
+     *  source is selected its short phrases are also precached in the background. */
     override fun warmUp() {
-        val backend = onlineBackend()
-        if (backend == null) delegate.warmUp() else scope.launch { precache(backend) }
+        delegate.warmUp()
+        val backend = onlineBackend() ?: return
+        scope.launch { precache(backend) }
     }
 
     // One request at a time, in the background: a burst would compete with the driver's first
@@ -181,6 +188,12 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
 
     override fun playPcmStream(chunks: BlockingQueue<FloatArray>, sampleRate: Int): Boolean =
         delegate.playPcmStream(chunks, sampleRate)
+
+    override fun playPcmStream(
+        chunks: BlockingQueue<FloatArray>,
+        sampleRate: Int,
+        progress: StreamProgress?,
+    ): Boolean = delegate.playPcmStream(chunks, sampleRate, progress)
 
     /** For an online source, synthesis runs one sentence AHEAD of playback (prefetch), so the
      *  network round-trip of sentence N+1 overlaps the playback of sentence N -- this removes
@@ -273,76 +286,67 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
     /** Test seam: entry count of the phrase cache. */
     internal fun phraseCacheSizeForTest(): Int = synchronized(phraseCache) { phraseCache.size }
 
-    /** Streams one sentence into [chunks] (the engine plays them as they arrive); the end marker
-     *  is put by the caller. A failure before the first chunk is retried as one whole-sentence
-     *  synthesis; after audio started there is no retry. Null = the sentence was delivered
-     *  completely. */
-    private suspend fun streamSentence(
-        backend: OnlineTtsBackend,
-        text: String,
-        gender: TtsGender,
-        sampleRate: Int,
-        chunks: BlockingQueue<FloatArray>,
-    ): SentenceFailure? {
-        val startNs = System.nanoTime()
-        var firstChunkMs = -1L
-        var count = 0
-        val kept = if (text.length <= PHRASE_CACHE_MAX_CHARS) mutableListOf<FloatArray>() else null
-        // Computed before the stream starts, like synthesizeOnline's key; cacheIfKeyStable
-        // recomputes it after and only caches if the two agree (see its comment).
-        val keyBefore = kept?.let { phraseKey(backend, gender, text) }
-        val error = catchingWithTimeout {
-            backend.synthesizeStream(text, gender) { samples ->
-                if (samples.isNotEmpty()) {
-                    if (count == 0) firstChunkMs = elapsedMs(startNs)
-                    count++
-                    kept?.add(samples)
-                    chunks.put(samples)
-                }
-            }
-        }.exceptionOrNull()
-        if (error != null) Log.w(TAG, "online tts stream failed for '${backend.id}'", error)
-        val ok = error == null
-        val totalMs = elapsedMs(startNs)
-        Log.i(
-            TAG,
-            "online stream: backend=${backend.id} chars=${text.length} first_chunk_ms=$firstChunkMs " +
-                "total_ms=$totalMs chunks=$count ok=$ok",
-        )
-        traceTts(backend, "stream", ok, firstChunkMs, totalMs)
-        if (ok && kept != null && keyBefore != null) {
-            cacheIfKeyStable(backend, gender, text, keyBefore, TtsPcm(mergeChunks(kept), sampleRate))
-        }
-        return when {
-            error == null -> null
-            count > 0 -> SentenceFailure(error, heard = true)
-            else -> wholeRetry(backend, text, sampleRate, chunks, error)
+    /** One clause-time view of the engine: reports the frames actually rendered once the engine
+     *  settled this clause's stream. The value is relative to the stream call and drives the
+     *  resume offset, so a reconnect repeats at most the clause (or, with word timings, the word)
+     *  that was cut. */
+    private class SettledProgress : StreamProgress {
+        @Volatile
+        var settledFrames: Long = 0L
+            private set
+
+        // Intentionally unused: synthesis progress is tracked by SessionStream.delivered in onStreamChunk.
+        override fun onFramesWritten(frames: Long) = Unit
+
+        override fun onPlaybackSettled(frames: Long) {
+            settledFrames = frames
         }
     }
 
-    /** Trace: a synthesis that failed, or kept the driver waiting for its first audio longer
-     *  than [Trace.SLOW_CALL_MS]. A long sentence streams for long by design, so a stream is
+    /** A clause request in flight: its chunk queue, terminal outcome, stream progress and the
+     *  job that feeds [chunks] (tracked in the queue's job set so cancel/fallback can stop it). */
+    private class ClauseSession(
+        val clause: SpeechClause,
+        val chunks: LinkedBlockingQueue<FloatArray>,
+        val sampleRate: Int,
+        val outcome: CompletableDeferred<ClauseFailure?>,
+        val job: Job,
+    ) {
+        val framesWritten = AtomicLong()
+        @Volatile var wordTimings: List<WordTiming>? = null
+    }
+
+    /** Mutable state of one streamed clause job, kept out of the coroutine body for readability. */
+    private class SessionStream(
+        val clause: SpeechClause,
+        val chunks: LinkedBlockingQueue<FloatArray>,
+        val outcome: CompletableDeferred<ClauseFailure?>,
+        val startedNs: Long,
+    ) {
+        val delivered = AtomicInteger(0)
+        val frames = AtomicLong(0)
+        val chunkLock = Any()
+        var firstChunkSeen = false
+        var keyBefore: PhraseKey? = null
+        var kept: MutableList<FloatArray>? = null
+        var session: ClauseSession? = null
+        var firstChunkMs = -1L
+    }
+
+    /** Why one clause did not come out online; [heard] = audio of it already committed. */
+    private class ClauseFailure(val cause: Throwable?, val heard: Boolean)
+
+    private class ClauseOutcome(val failure: ClauseFailure?, val settledFrames: Long)
+
+    private class PrefetchedClause(val clause: SpeechClause, val session: ClauseSession?)
+
+    /** Trace: a synthesis/stream that failed, or kept the driver waiting for its first audio
+     *  longer than [Trace.SLOW_CALL_MS]. A long clause streams for long by design, so a stream is
      *  judged by its first chunk. */
     private fun traceTts(backend: OnlineTtsBackend, mode: String, ok: Boolean, firstAudioMs: Long, totalMs: Long) {
         if (ok && firstAudioMs <= Trace.SLOW_CALL_MS) return
         Trace.event(TraceArea.NET, "tts", "src" to backend.id, "mode" to mode, "ok" to ok,
             "first_audio_ms" to firstAudioMs, "ms" to totalMs)
-    }
-
-    // A retry that throws reports its own cause; one that returns unusable audio, the stream's.
-    private suspend fun wholeRetry(
-        backend: OnlineTtsBackend,
-        text: String,
-        sampleRate: Int,
-        chunks: BlockingQueue<FloatArray>,
-        streamError: Throwable,
-    ): SentenceFailure? {
-        val result = synthesizeOnline(backend, text)
-        val pcm = result.getOrNull()
-        val samples = pcm?.takeIf { it.sampleRate == sampleRate }?.samples?.takeIf { it.isNotEmpty() }
-        Log.w(TAG, "online stream failed before first chunk; whole fallback: ok=${pcm != null} rate=${pcm?.sampleRate} usable=${samples != null}")
-        samples?.let(chunks::put)
-        return if (samples != null) null else SentenceFailure(result.exceptionOrNull() ?: streamError, heard = false)
     }
 
     private suspend fun synthesizeCatching(backend: OnlineTtsBackend, text: String, gender: TtsGender): Result<TtsPcm> =
@@ -369,181 +373,450 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
             Result.failure(e)
         }
 
-    /** For an online source, synthesis runs ahead of playback (prefetch), so the network
-     *  round-trip of sentence N+1 overlaps the playback of sentence N -- this removes the audible
-     *  inter-sentence pauses. Playback order stays strict: the single player coroutine consumes
-     *  the synthesized sentences in send order. A backend that can stream plays each sentence
-     *  from its first network chunk (cache hits stay whole). The first failed/timed-out sentence
-     *  (unless part of it was already heard) and every later one go, in order, to one offline
-     *  queue; no new online request starts once the failure is known (requests already
-     *  prefetched are cancelled). A playback failure silences the rest. */
+    /** Online playback is clause-by-clause, live, with one clause prefetched while the current
+     *  one plays. A clause that fails before any audio is retried on the same provider; a clause
+     *  that drops after audio is re-issued from the ledger's resume point (at most that clause,
+     *  or the word when the provider supplies timings). Only when the provider is unusable or the
+     *  retry bounds are exhausted does the exact remainder go to the warm local queue. */
     private inner class OnlineSpeechQueue(private val backend: OnlineTtsBackend) : TtsEngine.SpeechQueue {
-        private val pending = Channel<String>(Channel.UNLIMITED)
-        private val synthesized = Channel<QueuedSentence>(capacity = 1)
-        // Guarded by this queue's monitor together with every hand-off to [offline], so after
-        // cancel() returns no sentence reaches the offline voice.
-        @Volatile private var superseded = false
-        // Set by a sentence's synthesis the moment it fails: later sentences skip the network.
-        @Volatile private var onlineFailed = false
-        // Player-confined; [offline] is written under the monitor (cancel() reads it there) and
-        // read by awaitPlayed() after joining the player.
-        private var fellBack = false
+        private val queueJob = SupervisorJob(scope.coroutineContext[Job])
+        private val queueScope = CoroutineScope(scope.coroutineContext + queueJob)
+        private val lock = Any()
+        private var superseded = false
         private var silenced = false
         private var offline: TtsEngine.SpeechQueue? = null
-
-        private val synthJob: Job = scope.launch {
-            for (text in pending) {
-                val sentence = if (onlineFailed) OfflineSentence(text) else startSynthesis(text)
-                synthesized.send(sentence)
-            }
-            synthesized.close()
+        private var previousClauseText: String? = null
+        private val recoveredClauses = mutableListOf<SpeechClause>()
+        private val pending = Channel<String>(Channel.UNLIMITED)
+        private val clauses = Channel<SpeechClause>(Channel.UNLIMITED) { lost ->
+            synchronized(lock) { if (!superseded) recoveredClauses += lost }
         }
+        private var prefetchJob: Job? = null
+        private var prefetchClaimedClause: SpeechClause? = null
+        private var prefetchedSession: ClauseSession? = null
+        private val prefetchReady = Channel<Unit>(Channel.CONFLATED)
+        private val sessionJobs = mutableSetOf<Job>()
+        private val retry = RetryPolicy()
+        private val streams = ClauseStreams()
 
-        private suspend fun CoroutineScope.startSynthesis(text: String): QueuedSentence {
-            val gender = selectedGender()
-            val rate = if (cachedPcm(phraseKey(backend, gender, text)) == null) backend.streamSampleRate() else null
-            return if (rate == null) {
-                WholeSentence(text, async {
-                    synthesizeOnline(backend, text).onFailure { onlineFailed = true }
-                })
-            } else {
-                val chunks = LinkedBlockingQueue<FloatArray>()
-                val outcome = CompletableDeferred<SentenceFailure?>()
-                // The outcome is published BEFORE the end marker, so a player that read the marker
-                // always finds it; the marker follows whatever happens.
-                StreamedSentence(text, chunks, rate, outcome, launch {
-                    try {
-                        val failure = streamSentence(backend, text, gender, rate, chunks)
-                        if (failure != null) onlineFailed = true
-                        outcome.complete(failure)
-                    } finally {
-                        chunks.put(END_OF_STREAM)
-                    }
-                })
-            }
-        }
-
-        private val playJob: Job = scope.launch {
+        @Suppress("TooGenericExceptionCaught") // a failed segmenter must only silence this reply
+        private val segmentJob: Job = queueScope.launch {
+            val segmenter = SpeechSegmenter()
             try {
-                for (sentence in synthesized) {
-                    if (silenced || fellBack) {
-                        sentence.synthesis?.cancel()
-                        if (fellBack) speakOffline(sentence.text)
-                        continue
-                    }
-                    val failure = playOnline(sentence) ?: continue
-                    fallBack(failure)
-                    if (!failure.heard) speakOffline(sentence.text)
-                }
+                for (text in pending) for (clause in segmenter.feed(text)) clauses.send(clause)
+                for (clause in segmenter.flush()) clauses.send(clause)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "clause segmentation failed", e)
+            } finally {
+                clauses.close()
+            }
+        }
+
+        @Suppress("TooGenericExceptionCaught") // playback failures are logged, never crash the app
+        private val playJob: Job = queueScope.launch {
+            try {
+                playReply()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "online reply playback failed", e)
             } finally {
                 offline?.finish()
             }
         }
 
-        /** Plays [sentence] online; returns its online failure, or null (played, or a playback
-         *  failure that set [silenced]). */
-        private suspend fun playOnline(sentence: QueuedSentence): SentenceFailure? = when (sentence) {
-            is OfflineSentence -> SentenceFailure(null, heard = false)
-            is WholeSentence -> playWhole(sentence)
-            is StreamedSentence -> playStreamed(sentence)
+        @Suppress("CyclomaticComplexMethod") // linear clause/retry state machine; helpers below split its stages
+        private suspend fun playReply() {
+            val capabilities = runCatching { backend.streamCapabilities() }.getOrNull()
+            val rate = capabilities?.sampleRate ?: DEFAULT_STREAM_RATE
+            var current = clauses.receiveCatching().getOrNull() ?: return
+            var session: ClauseSession? =
+                if (capabilities != null) streams.startSession(current, rate, previousClauseText) else null
+            while (true) {
+                if (silenced) return
+                if (capabilities != null && session == null) {
+                    session = streams.startSession(current, rate, previousClauseText)
+                }
+                if (capabilities != null) streams.startPrefetch(rate, current.text)
+                val activeSession = session
+                val outcome = activeSession?.let { playStreamed(it) } ?: streams.playWholeClause(current)
+                session = null
+                if (outcome.failure == null) {
+                    synchronized(retry) { retry.onSuccess(current.id) }
+                    previousClauseText = current.text
+                } else {
+                    current = recoverClause(current, outcome, activeSession) ?: return
+                    continue
+                }
+                if (silenced) return
+                val next = receiveNext(capabilities) ?: return
+                current = next.clause
+                session = next.session
+            }
         }
 
-        private suspend fun playWhole(sentence: WholeSentence): SentenceFailure? {
-            val pcm = sentence.pcm.await().getOrElse { return SentenceFailure(it, heard = false) }
-            currentCoroutineContext().ensureActive() // see speakOnline
-            val played = delegate.playPcm(pcm.samples, pcm.sampleRate)
-            Log.i(TAG, "online pcm: samples=${pcm.samples.size} rate=${pcm.sampleRate} played=$played")
-            if (!played) silenced = true
-            return null
-        }
+        private suspend fun receiveNext(capabilities: StreamCapabilities?): PrefetchedClause? =
+            if (capabilities == null) {
+                clauses.receiveCatching().getOrNull()?.let { PrefetchedClause(it, null) }
+            } else {
+                streams.awaitPrefetch()
+            }
 
-        private suspend fun playStreamed(sentence: StreamedSentence): SentenceFailure? {
-            currentCoroutineContext().ensureActive() // see speakOnline
-            val played = delegate.playPcmStream(sentence.chunks, sentence.sampleRate)
-            // The outcome is published before the end marker, so a player that read the marker
-            // finds it; one that gave up earlier (dead route, stalled stream) finds none and
-            // cancels the stream still running.
-            if (!played && !sentence.outcome.isCompleted) sentence.job.cancel()
-            sentence.job.join()
-            val failure = if (sentence.outcome.isCompleted) sentence.outcome.await() else null
-            Log.i(TAG, "online pcm stream: rate=${sentence.sampleRate} played=$played streamed=${failure == null}")
-            // Not played with nothing heard is the empty stream of a failed synthesis; otherwise
-            // the audio device refused it: a playback failure, silent as before.
-            if (!played && failure?.heard != false) {
-                silenced = true
+        private suspend fun recoverClause(
+            clause: SpeechClause,
+            outcome: ClauseOutcome,
+            session: ClauseSession?,
+        ): SpeechClause? {
+            if (silenced) return null
+            val failure = outcome.failure ?: return clause
+            val decision = synchronized(retry) { retry.onFailure(clause.id) }
+            val reconnects = synchronized(retry) { retry.totalReconnects() }
+            Log.w(
+                TAG,
+                "online clause failed: backend=${backend.id} chars=${clause.text.length} " +
+                    "heard=${failure.heard} decision=$decision reconnects=$reconnects",
+            )
+            if (decision == RetryDecision.LOCAL) {
+                switchToLocal(clause, failure.cause)
                 return null
             }
-            return failure
+            val backoff = synchronized(retry) { retry.backoffMs(clause.id) }
+            if (backoff > 0) delay(backoff)
+            if (silenced) return null
+            return streams.resumeClause(clause, outcome, session)
         }
 
-        private fun fallBack(failure: SentenceFailure) {
-            fellBack = true
-            onlineFailed = true
-            val queue = synchronized(this) {
-                (if (superseded || !delegate.isReady()) null else delegate.startQueue()).also { offline = it }
+        private suspend fun playStreamed(session: ClauseSession): ClauseOutcome {
+            currentCoroutineContext().ensureActive() // see speakOnline
+            val progress = SettledProgress()
+            val played = delegate.playPcmStream(session.chunks, session.sampleRate, progress)
+            if (!played && !session.outcome.isCompleted) {
+                // The device refused playback while the stream was still running: stop it now,
+                // don't wait for the clause to finish synthesizing into a dead track.
+                silenced = true
+                session.job.cancel(CancellationException("playback ended"))
             }
-            reportOnlineFailure(backend, failure.cause, spokenOffline = queue != null)
+            val failure = session.outcome.await()
+            // A refusal by the audio device (no failure, or audio was already committed) ends the
+            // reply. A clause that failed before delivering any chunk is a synthesis failure: the
+            // engine reports the empty stream as "not played" too, but the router must retry it
+            // and eventually hand the remainder to the local voice instead of silencing the rest.
+            if (!played && (failure == null || failure.heard)) {
+                silenced = true
+                if (!session.job.isCompleted) session.job.cancel(CancellationException("playback ended"))
+            }
+            val settled = progress.settledFrames
+            Log.i(
+                TAG,
+                "online clause stream: chars=${session.clause.text.length} played=$played settled=$settled ok=${failure == null}",
+            )
+            if (failure != null) return ClauseOutcome(failure, settled)
+            if (!played) {
+                val cause = IOException("${backend.id} TTS: playback ended before the clause finished")
+                return ClauseOutcome(ClauseFailure(cause, heard = session.framesWritten.get() > 0 && settled > 0), settled)
+            }
+            return ClauseOutcome(null, settled)
         }
 
-        private fun speakOffline(text: String) {
-            synchronized(this) { if (!superseded) offline?.enqueue(text) }
+        /** Abandons the online voice for the exact unplayed remainder. The current clause may be
+         *  repeated (at most one), everything after it plays once. */
+        private suspend fun switchToLocal(clause: SpeechClause, cause: Throwable?) {
+            val queue = synchronized(lock) {
+                if (superseded || !delegate.isReady()) {
+                    null
+                } else {
+                    delegate.startQueue().also { offline = it }
+                }
+            }
+            reportOnlineFailure(backend, cause, spokenOffline = queue != null)
+            val (claimed, claimedSession, lost) = streams.takePrefetchHandoff()
+            claimedSession?.job?.cancel(CancellationException("switching to local"))
+            val onlineJobs = synchronized(lock) { sessionJobs.toList().also { sessionJobs.clear() } }
+            onlineJobs.forEach { it.cancel() }
+            if (queue == null) return
+            queue.enqueue(clause.text)
+            val queuedIds = mutableSetOf(clause.id)
+            if (claimed != null && queuedIds.add(claimed.id)) queue.enqueue(claimed.text)
+            lost.forEach { if (queuedIds.add(it.id)) queue.enqueue(it.text) }
+            for (remaining in clauses) {
+                if (synchronized(lock) { superseded }) return
+                if (queuedIds.add(remaining.id)) queue.enqueue(remaining.text)
+            }
+        }
+
+        private fun registerSession(job: Job): Boolean {
+            val registered = synchronized(lock) {
+                if (superseded) false else {
+                    sessionJobs += job
+                    true
+                }
+            }
+            if (registered) job.invokeOnCompletion { synchronized(lock) { sessionJobs.remove(job) } }
+            return registered
         }
 
         override fun enqueue(text: String): Boolean {
-            if (text.isBlank() || superseded) return false
+            if (text.isBlank() || synchronized(lock) { superseded }) return false
             return pending.trySend(text).isSuccess
         }
 
         override fun finish() { pending.close() }
 
-        // The player ends once the last sentence was played or handed to the offline queue (or the
-        // queue was cancelled); the offline queue then plays its share. Each sentence's
-        // speaking=false in the delegate is only the end of that one sentence.
+        // The player ends once every clause was played or handed to the local queue.
         override suspend fun awaitPlayed() {
-            playJob.join()
-            offline?.awaitPlayed()
+            try {
+                playJob.join()
+                offline?.awaitPlayed()
+            } finally {
+                queueJob.cancel()
+            }
         }
 
-        /** stop() or a newer reply cancels the whole queue: both coroutines are torn down
-         *  immediately (even mid-synthesis), nothing more reaches the offline queue and further
-         *  enqueue() calls are rejected. Speech already handed to the offline voice is cut too;
-         *  a queue that never fell back leaves the delegate alone, as before. */
+        /** stop() or a newer reply cancels the whole queue immediately (even mid-synthesis);
+         *  nothing more reaches the local queue and further enqueue() calls are rejected. */
         fun cancel() {
-            val handedOff = synchronized(this) {
+            val (handedOff, jobs) = synchronized(lock) {
                 superseded = true
-                offline != null
+                val list = sessionJobs.toList()
+                sessionJobs.clear()
+                (offline != null) to list
             }
-            synthJob.cancel()
+            segmentJob.cancel()
             playJob.cancel()
+            synchronized(lock) { prefetchJob }?.cancel()
+            jobs.forEach { it.cancel() }
+            queueJob.cancel()
             pending.close()
-            synthesized.close()
+            clauses.close()
             if (handedOff) delegate.stop()
         }
-    }
 
-    /** Why a sentence did not come out online; [heard] = part of it already played. */
-    private class SentenceFailure(val cause: Throwable?, val heard: Boolean)
+        /** Clause synthesis/playback helpers for this queue: reads a clause from cache or the
+         *  backend, feeds a [ClauseSession], and builds a resume clause from the ledger. */
+        private inner class ClauseStreams {
+            fun startSession(clause: SpeechClause, sampleRate: Int, previousText: String?): ClauseSession {
+                val state = SessionStream(clause, LinkedBlockingQueue(), CompletableDeferred(), System.nanoTime())
+                val job = queueScope.launch(start = CoroutineStart.LAZY) {
+                    runStreamJob(state, sampleRate, previousText)
+                }
+                val session = ClauseSession(clause, state.chunks, sampleRate, state.outcome, job)
+                state.session = session
+                val endSent = AtomicBoolean(false)
+                job.invokeOnCompletion { cause ->
+                    state.outcome.complete(
+                        ClauseFailure(cause ?: IOException("${backend.id} TTS: stream ended without outcome"), state.delivered.get() > 0),
+                    )
+                    if (endSent.compareAndSet(false, true)) state.chunks.put(END_OF_STREAM)
+                }
+                if (!registerSession(job)) {
+                    job.cancel(CancellationException("superseded"))
+                    return session
+                }
+                // First audio is what the driver waits for: a request that never produces a chunk
+                // is abandoned after the deadline and retried, instead of holding the reply hostage.
+                val deadline = queueScope.launch {
+                    delay(TtsTimeouts.FIRST_CHUNK_MS)
+                    synchronized(state.chunkLock) {
+                        if (!state.firstChunkSeen) job.cancel(CancellationException("first chunk deadline"))
+                    }
+                }
+                job.invokeOnCompletion { deadline.cancel() }
+                job.start()
+                return session
+            }
 
-    /** One reply sentence in playback order: whole PCM, chunks streamed in by
-     *  [StreamedSentence.job], or (after an online failure) text for the offline voice. */
-    private sealed interface QueuedSentence {
-        val text: String
-        val synthesis: Job?
-    }
-    private class WholeSentence(override val text: String, val pcm: Deferred<Result<TtsPcm>>) : QueuedSentence {
-        override val synthesis: Job get() = pcm
-    }
-    private class StreamedSentence(
-        override val text: String,
-        val chunks: BlockingQueue<FloatArray>,
-        val sampleRate: Int,
-        val outcome: CompletableDeferred<SentenceFailure?>,
-        val job: Job,
-    ) : QueuedSentence {
-        override val synthesis: Job get() = job
-    }
-    private class OfflineSentence(override val text: String) : QueuedSentence {
-        override val synthesis: Job? get() = null
+            @Suppress("TooGenericExceptionCaught") // backend exceptions become a clause failure
+            private suspend fun runStreamJob(state: SessionStream, sampleRate: Int, previousText: String?) {
+                state.keyBefore = runCatching { phraseKey(backend, selectedGender(), state.clause.text) }.getOrNull()
+                state.kept = if (state.clause.text.length <= PHRASE_CACHE_MAX_CHARS) mutableListOf() else null
+                var ok = false
+                try {
+                    val cached = streamClause(state.clause, state.keyBefore, previousText) { samples, timings ->
+                        onStreamChunk(state, samples, timings)
+                    }
+                    finishStream(state, cached, sampleRate)
+                    ok = true
+                } catch (e: CancellationException) {
+                    state.outcome.complete(ClauseFailure(e, state.delivered.get() > 0))
+                    throw e
+                } catch (e: Exception) {
+                    state.outcome.complete(ClauseFailure(e, state.delivered.get() > 0))
+                } finally {
+                    val totalMs = elapsedMs(state.startedNs)
+                    val firstAudioMs = if (state.firstChunkMs >= 0) state.firstChunkMs else totalMs
+                    traceTts(backend, "stream", ok, firstAudioMs, totalMs)
+                    Log.i(
+                        TAG,
+                        "online clause: chars=${state.clause.text.length} first_chunk_ms=${state.firstChunkMs} " +
+                            "chunks=${state.delivered.get()} ok=$ok",
+                    )
+                }
+            }
+
+            private fun onStreamChunk(state: SessionStream, samples: FloatArray, timings: List<WordTiming>?) {
+                if (samples.isEmpty()) return
+                if (timings != null) state.session?.wordTimings = timings
+                val frames = samples.size.toLong()
+                state.frames.addAndGet(frames)
+                state.session?.framesWritten?.addAndGet(frames)
+                val first = synchronized(state.chunkLock) {
+                    val wasFirst = !state.firstChunkSeen
+                    state.firstChunkSeen = true
+                    wasFirst
+                }
+                state.delivered.incrementAndGet()
+                if (first) {
+                    state.firstChunkMs = elapsedMs(state.startedNs)
+                    synchronized(retry) { retry.onFirstChunk(state.clause.id) }
+                } else {
+                    synchronized(retry) { retry.onChunk(state.clause.id) }
+                }
+                state.kept?.add(samples)
+                state.chunks.put(samples)
+            }
+
+            @Suppress("TooGenericExceptionCaught") // a cache write failure must never fail a played clause
+            private suspend fun finishStream(state: SessionStream, cached: Boolean, sampleRate: Int) {
+                if (state.delivered.get() == 0) {
+                    throw IOException("${backend.id} TTS: stream ended without audio")
+                }
+                val kept = state.kept
+                val key = state.keyBefore
+                if (!cached && kept != null && key != null) {
+                    try {
+                        cacheIfKeyStable(
+                            backend, selectedGender(), state.clause.text, key,
+                            TtsPcm(mergeChunks(kept), sampleRate),
+                        )
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Log.w(TAG, "online clause cache write failed", e)
+                    }
+                }
+                state.outcome.complete(null)
+            }
+
+            fun startPrefetch(rate: Int, previousText: String?) {
+                synchronized(lock) { if (superseded || prefetchJob != null) return }
+                val job = queueScope.launch(start = CoroutineStart.LAZY) {
+                    try {
+                        val clause = clauses.receiveCatching().getOrNull() ?: return@launch
+                        val claimed = synchronized(lock) {
+                            if (superseded) false else {
+                                prefetchClaimedClause = clause
+                                true
+                            }
+                        }
+                        if (!claimed) return@launch
+                        val session = startSession(clause, rate, previousText)
+                        synchronized(lock) { if (!superseded) prefetchedSession = session }
+                    } finally {
+                        prefetchReady.trySend(Unit)
+                    }
+                }
+                synchronized(lock) {
+                    if (superseded) {
+                        job.cancel()
+                        return
+                    }
+                    prefetchJob = job
+                }
+                job.start()
+            }
+
+            /** Stops the prefetch job and returns everything it claimed before the local hand-off. */
+            suspend fun takePrefetchHandoff(): Triple<SpeechClause?, ClauseSession?, List<SpeechClause>> {
+                val runningPrefetch = synchronized(lock) { prefetchJob }
+                runningPrefetch?.cancelAndJoin()
+                return synchronized(lock) {
+                    val c = prefetchClaimedClause
+                    val s = prefetchedSession
+                    prefetchClaimedClause = null
+                    prefetchedSession = null
+                    prefetchJob = null
+                    Triple(c, s, recoveredClauses.toList().also { recoveredClauses.clear() })
+                }
+            }
+
+            suspend fun awaitPrefetch(): PrefetchedClause? {
+                val job = synchronized(lock) { prefetchJob } ?: return null
+                prefetchReady.receive()
+                job.join()
+                return synchronized(lock) {
+                    val clause = prefetchClaimedClause
+                    val session = prefetchedSession
+                    prefetchJob = null
+                    prefetchClaimedClause = null
+                    prefetchedSession = null
+                    if (clause != null && session != null) PrefetchedClause(clause, session) else null
+                }
+            }
+
+            /** Emits the clause audio; returns true when the audio came from the phrase cache. */
+            suspend fun streamClause(
+                clause: SpeechClause,
+                key: PhraseKey?,
+                previousText: String?,
+                emit: (FloatArray, List<WordTiming>?) -> Unit,
+            ): Boolean {
+                if (key != null) {
+                    cachedPcm(key)?.let {
+                        Log.i(TAG, "online clause cached: tier=${it.tier} chars=${clause.text.length}")
+                        emit(it.pcm.samples, null)
+                        return true
+                    }
+                }
+                val gender = selectedGender()
+                backend.synthesizeStream(
+                    SpeechRequest(
+                        text = clause.text,
+                        clauseId = clause.id,
+                        gender = gender,
+                        locale = null,
+                        model = "",
+                        voice = "",
+                        previousText = previousText,
+                    ),
+                    SpeechChunkSink { chunk -> if (chunk.samples.isNotEmpty()) emit(chunk.samples, chunk.wordTimings) },
+                )
+                return false
+            }
+
+            fun resumeClause(clause: SpeechClause, outcome: ClauseOutcome, session: ClauseSession?): SpeechClause {
+                val failure = outcome.failure ?: return clause
+                if (!failure.heard || session == null) return clause
+                val ledger = RecoveryLedger(listOf(clause), session.sampleRate)
+                // A cut stream wrote fewer frames than the clause spans; word timings carry the
+                // clause's full duration, so the ledger sees the clause as partial and narrows
+                // to the first unheard word instead of treating the written prefix as complete.
+                val timingEndMs = session.wordTimings?.maxOfOrNull { it.endMs } ?: 0L
+                val timingFrames = timingEndMs * session.sampleRate / 1_000L
+                val endFrame = maxOf(session.framesWritten.get(), timingFrames, 1L)
+                ledger.onClauseComplete(clause.id, endFrame, session.wordTimings)
+                val point = ledger.resumePoint(outcome.settledFrames.coerceAtLeast(0L))
+                if (point.clauseIndex >= 1) return clause
+                val offset = point.charOffset.coerceIn(0, clause.text.length)
+                Log.i(TAG, "online clause resume: id=${clause.id} offset=$offset settled=${outcome.settledFrames}")
+                return if (offset > 0) {
+                    clause.copy(text = clause.text.substring(offset), charStart = clause.charStart + offset)
+                } else {
+                    clause
+                }
+            }
+
+            suspend fun playWholeClause(clause: SpeechClause): ClauseOutcome {
+                val result = synthesizeOnline(backend, clause.text)
+                val pcm = result.getOrElse { return ClauseOutcome(ClauseFailure(it, heard = false), 0) }
+                currentCoroutineContext().ensureActive() // see speakOnline
+                val played = delegate.playPcm(pcm.samples, pcm.sampleRate)
+                Log.i(TAG, "online clause pcm: samples=${pcm.samples.size} rate=${pcm.sampleRate} played=$played")
+                if (!played) silenced = true
+                return ClauseOutcome(null, pcm.samples.size.toLong())
+            }
+        }
     }
 
     companion object {
@@ -552,6 +825,9 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
 
         // TtsEngine.playPcmStream's end-of-stream marker.
         private val END_OF_STREAM = FloatArray(0)
+
+        // Fallback rate for backends that report no streaming capabilities (unary path only).
+        private const val DEFAULT_STREAM_RATE = 24_000
 
         private fun elapsedMs(startNs: Long): Long = (System.nanoTime() - startNs) / 1_000_000
 
@@ -565,12 +841,6 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
             return merged
         }
 
-        // Safety net over the backends' own network timeouts (OpenRouter callTimeout=15s;
-        // MiniMax official has none). Cloud TTS renders a whole sentence before responding,
-        // so long sentences legitimately take many seconds -- a tight cap here silences
-        // every long reply (field defect APK 346: 2s cap killed all long Gemini answers).
-        const val SYNTH_TIMEOUT_MS = 18_000L
-
         // The longest persona phrase is 37 chars; agent replies are longer (median 59).
         internal const val PHRASE_CACHE_MAX_CHARS = 40
         // Three persona pools of ~13 phrases fit with room for both genders of one pool.
@@ -579,7 +849,8 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
         // so phrases persisted by an older build are never replayed.
         // v2: file header gained a CRC32 check, see PhraseDiskCache.
         // v3: a take is frozen once cached; re-roll every phrase after the filler text change.
-        private const val PHRASE_FORMAT = 3
+        // v4: clause streaming and provider model selection change the request; stale audio off.
+        private const val PHRASE_FORMAT = 4
         private const val TIER_MEMORY = "memory"
         private const val TIER_DISK = "disk"
     }

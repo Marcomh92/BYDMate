@@ -14,7 +14,7 @@ import com.bydmate.app.voice.TtsModelManager
 import com.bydmate.app.voice.TtsVoiceCatalog
 import com.bydmate.app.voice.VoiceLanguage
 import com.bydmate.app.voice.recognitionReadyFor
-import com.bydmate.app.voice.online.OnlineVoiceCatalog
+import com.bydmate.app.voice.online.OnlineProviderCatalog
 import com.bydmate.app.voice.online.TtsRouter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -65,8 +65,9 @@ class AndroidPostRestoreProbes(
     override suspend fun attachWidget() = withContext(Dispatchers.Main) { WidgetController.attach(context, "post_restore") }
 
     private companion object {
-        // Ids of the online backends wired into TtsRouter in VoiceModule; any other source value
+        // Ids of the online backends wired into TtsRouter in VoiceModule, derived from the
+        // catalog so a new provider needs no edit here; any other source value
         // (including a legacy one) speaks through the downloaded offline voice.
-        val ONLINE_TTS_SOURCES = setOf(OnlineVoiceCatalog.GEMINI, OnlineVoiceCatalog.SEED, "minimax")
+        val ONLINE_TTS_SOURCES = OnlineProviderCatalog.ALL.map { it.id }.toSet()
     }
 }

@@ -1444,6 +1444,17 @@
     <string name="settings_tts_voice_sofia">Софья</string>
     <string name="settings_tts_voice_pim" tools:ignore="MissingTranslation">Пим</string>
     <string name="settings_tts_voice_nathalie" tools:ignore="MissingTranslation">Натали</string>
+    <string name="settings_tts_voice_alex" tools:ignore="MissingTranslation">Алекс</string>
+    <string name="settings_tts_voice_ronnie" tools:ignore="MissingTranslation">Ронни</string>
+    <string name="settings_tts_voice_rdh" tools:ignore="MissingTranslation">РДХ</string>
+    <string name="settings_tts_voice_eleven_rachel" tools:ignore="MissingTranslation">Рейчел</string>
+    <string name="settings_tts_voice_eleven_domi" tools:ignore="MissingTranslation">Доми</string>
+    <string name="settings_tts_voice_eleven_bella" tools:ignore="MissingTranslation">Белла</string>
+    <string name="settings_tts_voice_eleven_elli" tools:ignore="MissingTranslation">Элли</string>
+    <string name="settings_tts_voice_eleven_antoni" tools:ignore="MissingTranslation">Антони</string>
+    <string name="settings_tts_voice_eleven_josh" tools:ignore="MissingTranslation">Джош</string>
+    <string name="settings_tts_voice_eleven_arnold" tools:ignore="MissingTranslation">Арнольд</string>
+    <string name="settings_tts_voice_eleven_adam" tools:ignore="MissingTranslation">Адам</string>
 
     <!-- TTS: online voices (Wave N) -->
     <string name="tts_online_failed_policy">Онлайн-голос недоступен: запрос отклонён настройками приватности в аккаунте OpenRouter (openrouter.ai/settings/privacy).</string>
@@ -1458,6 +1469,10 @@
     <string name="settings_minimax_provider_fal">fal.ai</string>
     <string name="settings_minimax_provider_replicate">Replicate</string>
     <string name="settings_minimax_price_hint">$0.06 за 1000 знаков · официальный - самый быстрый старт</string>
+    <string name="setup_voice_elevenlabs_meta" tools:ignore="MissingTranslation">свой ключ ElevenLabs</string>
+    <string name="settings_tts_model_label" tools:ignore="MissingTranslation">Модель</string>
+    <string name="settings_tts_model_fast" tools:ignore="MissingTranslation">Быстрая</string>
+    <string name="settings_tts_model_quality" tools:ignore="MissingTranslation">Качественная</string>
 
     <!-- Voice tuning: speed/liveliness sliders + preview (local voices only) -->
     <string name="settings_tts_rate_label">Скорость речи</string>

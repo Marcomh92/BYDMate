@@ -5,11 +5,12 @@ import com.bydmate.app.voice.TtsGender
 /** Result of one online synthesis: mono PCM float samples and their sample rate. */
 data class TtsPcm(val samples: FloatArray, val sampleRate: Int)
 
-/** A cloud TTS provider (Gemini / Seed / MiniMax). [TtsRouter] synthesizes through this; on any
- *  failure or timeout the rest of the reply is spoken by the offline engine (when its model is
- *  downloaded) and the failure is reported once. */
+/** A cloud TTS provider descriptor in [OnlineProviderCatalog]. [TtsRouter] synthesizes through
+ *  this; a failed clause is retried/reconnected on the same provider up to the retry bounds and
+ *  only then does the rest of the reply switch to the offline engine, with the failure reported
+ *  once. */
 interface OnlineTtsBackend {
-    /** Stable id matched against the `tts_source` preference ("gemini" | "seed" | "minimax"). */
+    /** Stable id matched against the `tts_source` preference and [OnlineProviderCatalog.ALL]. */
     val id: String
 
     /** Synthesizes [text] respecting [gender]. Throws on any failure (network, API error, etc). */
@@ -27,12 +28,29 @@ interface OnlineTtsBackend {
     suspend fun prewarm() {}
 
     /** Sample rate of [synthesizeStream]'s chunks, or null when this backend cannot stream with
-     *  the current settings -- the router then synthesizes whole sentences. */
+     *  the current settings -- the router then synthesizes whole clauses. */
     suspend fun streamSampleRate(): Int? = null
 
+    /** Primary streaming contract: what the transport can deliver for the current settings, or
+     *  null when it cannot stream (the router then falls back to [synthesize] for the clause).
+     *  Default adapts the legacy [streamSampleRate] shape without word alignment. */
+    suspend fun streamCapabilities(): StreamCapabilities? =
+        streamSampleRate()?.let { StreamCapabilities(it, wordAlignment = false) }
+
+    /** Synthesizes one clause, delivering mono PCM chunks tagged with its clause id as they
+     *  arrive (never an empty one). Throws on any failure, like [synthesize]. Default: one
+     *  whole-clause chunk from [synthesize], which keeps legacy backends working unchanged. */
+    suspend fun synthesizeStream(request: SpeechRequest, sink: SpeechChunkSink) {
+        val pcm = synthesize(request.text, request.gender)
+        if (pcm.samples.isEmpty()) throw java.io.IOException("${id} TTS: empty audio")
+        sink.onChunk(SpeechChunk(request.clauseId, 0, pcm.samples, pcm.sampleRate))
+    }
+
     /** Synthesizes [text] delivering mono PCM chunks to [onChunk] as they arrive (never an empty
-     *  one). Throws on any failure, like [synthesize]. Default: the whole sentence as one chunk. */
+     *  one). Throws on any failure, like [synthesize]. Default: the whole text as one chunk. */
     suspend fun synthesizeStream(text: String, gender: TtsGender, onChunk: (FloatArray) -> Unit) {
-        onChunk(synthesize(text, gender).samples)
+        val pcm = synthesize(text, gender)
+        if (pcm.samples.isEmpty()) throw java.io.IOException("${id} TTS: empty audio")
+        onChunk(pcm.samples)
     }
 }

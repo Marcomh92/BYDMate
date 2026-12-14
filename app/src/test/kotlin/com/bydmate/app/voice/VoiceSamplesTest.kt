@@ -44,9 +44,10 @@ class VoiceSamplesTest {
                 assertTrue("Sample empty for offline/${voice.id}: ${file.path}", file.length() > 0)
             }
         }
+        // The Dutch Piper voices are the only catalog voices without a packaged RU sample.
         assertEquals(
-            "voices without a packaged RU sample must stay exactly the Dutch pair",
-            listOf("nathalie", "pim"),
+            "voices without a packaged RU sample must stay exactly the Dutch voices",
+            TtsVoiceCatalog.ALL.filter { it.speaks(VoiceLanguage.NL) }.map { it.id }.sorted(),
             withoutSample.sorted(),
         )
     }
@@ -104,11 +105,14 @@ class VoiceSamplesTest {
 
     @Test
     fun `assetPath resolves Dutch offline voices to the nl folder even though no sample ships`() {
-        assertEquals("voice_samples/nl/offline/pim.ogg", VoiceSamples.assetPath("offline", "pim", VoiceLanguage.NL))
-        assertEquals(
-            "voice_samples/nl/offline/nathalie.ogg",
-            VoiceSamples.assetPath("offline", "nathalie", VoiceLanguage.NL),
-        )
+        val dutch = TtsVoiceCatalog.ALL.filter { it.speaks(VoiceLanguage.NL) }
+        assertTrue("Dutch catalog must not be empty", dutch.isNotEmpty())
+        dutch.forEach { voice ->
+            assertEquals(
+                "voice_samples/nl/offline/${voice.id}.ogg",
+                VoiceSamples.assetPath("offline", voice.id, VoiceLanguage.NL),
+            )
+        }
         assertNull(VoiceSamples.assetPath("offline", "dmitri", VoiceLanguage.NL))
     }
 

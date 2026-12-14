@@ -40,24 +40,28 @@ import com.bydmate.app.ui.theme.BydTheme
 import com.bydmate.app.voice.TtsGender
 import com.bydmate.app.voice.TtsVoiceCatalog
 import com.bydmate.app.voice.VoiceLanguage
+import com.bydmate.app.voice.online.OnlineProviderCatalog
 import com.bydmate.app.voice.online.OnlineVoiceCatalog
 import com.bydmate.app.voice.online.TtsRouter
 
-private const val MINIMAX_SOURCE = "minimax"
+/** Catalog id of the MiniMax source, kept local so the chooser never hardcodes provider ids. */
+private const val MINIMAX_SOURCE = OnlineProviderCatalog.MINIMAX
 
-/** TTS source tiles available for [language] and [gender], in VoiceChooser display order. */
+/** TTS source tiles available for [language] and [gender], in catalog order. Offline voices
+ *  come first; every online provider follows when it can speak the language (selectable
+ *  voices need a voice for this gender, others declare their languages in the catalog). */
 fun ttsSourcesFor(language: VoiceLanguage, gender: TtsGender): List<String> = buildList {
     if (TtsVoiceCatalog.byGender(gender, language).isNotEmpty()) {
         add(TtsRouter.OFFLINE)
     }
-    if (OnlineVoiceCatalog.voices(OnlineVoiceCatalog.GEMINI, gender, language).isNotEmpty()) {
-        add(OnlineVoiceCatalog.GEMINI)
-    }
-    if (OnlineVoiceCatalog.voices(OnlineVoiceCatalog.SEED, gender, language).isNotEmpty()) {
-        add(OnlineVoiceCatalog.SEED)
-    }
-    if (OnlineVoiceCatalog.supports(MINIMAX_SOURCE, language)) {
-        add(MINIMAX_SOURCE)
+    for (provider in OnlineProviderCatalog.ALL) {
+        val id = provider.id
+        val available = if (id in OnlineVoiceCatalog.SELECTABLE_SOURCES) {
+            OnlineVoiceCatalog.voices(id, gender, language).isNotEmpty()
+        } else {
+            OnlineVoiceCatalog.supports(id, language)
+        }
+        if (available) add(id)
     }
 }
 
@@ -65,20 +69,23 @@ fun ttsSourcesFor(language: VoiceLanguage, gender: TtsGender): List<String> = bu
  * Whether the preview listen button for an online TTS [source] can play audio right now:
  * Gemini and Seed have packaged Russian samples (no key needed); other languages synthesize live
  * through OpenRouter. Gemini also synthesizes live through the Google AI Studio key, so either
- * cloud key unlocks a Gemini preview; Seed stays OpenRouter-only. MiniMax always synthesizes live
- * and requires the MiniMax key.
+ * cloud key unlocks a Gemini preview; Seed stays OpenRouter-only. MiniMax and ElevenLabs always
+ * synthesize live and require their own key.
  */
+@Suppress("LongParameterList") // preview gates stay explicit; call sites read as named flags
 fun onlinePreviewAvailable(
     source: String,
     language: VoiceLanguage,
     openRouterKeySet: Boolean,
     minimaxKeySet: Boolean,
     googleKeySet: Boolean = false,
+    elevenLabsKeySet: Boolean = false,
 ): Boolean = when (source) {
     OnlineVoiceCatalog.GEMINI ->
         language == VoiceLanguage.RU || openRouterKeySet || googleKeySet
     OnlineVoiceCatalog.SEED -> language == VoiceLanguage.RU || openRouterKeySet
     MINIMAX_SOURCE -> minimaxKeySet
+    OnlineVoiceCatalog.ELEVENLABS -> elevenLabsKeySet
     else -> false
 }
 
@@ -98,6 +105,8 @@ fun VoiceChooser(
     minimaxKeySet: Boolean,
     // Gemini synthesizes live through the Google AI Studio key as well as OpenRouter.
     googleKeySet: Boolean = false,
+    // ElevenLabs synthesizes live through its own key only.
+    elevenLabsKeySet: Boolean = false,
     onSelectGender: (String) -> Unit,
     onSelectOffline: (String) -> Unit,
     onSelectOnline: (String) -> Unit,
@@ -124,7 +133,8 @@ fun VoiceChooser(
     val showGemini = OnlineVoiceCatalog.GEMINI in availableSources
     val showSeed = OnlineVoiceCatalog.SEED in availableSources
     val showMinimax = MINIMAX_SOURCE in availableSources
-    val showOnlineCol = showOnline && (showGemini || showSeed || showMinimax)
+    val showElevenLabs = OnlineVoiceCatalog.ELEVENLABS in availableSources
+    val showOnlineCol = showOnline && (showGemini || showSeed || showMinimax || showElevenLabs)
     val genderWord = stringResource(
         if (isFemale) R.string.setup_voice_gender_word_female
         else R.string.setup_voice_gender_word_male,
@@ -331,6 +341,47 @@ fun VoiceChooser(
                                 )
                             },
                         )
+                    }
+                    if (showElevenLabs) {
+                        val elevenLabsPreview = onlinePreviewAvailable(
+                            OnlineVoiceCatalog.ELEVENLABS,
+                            voiceLanguage,
+                            openRouterKeySet = openRouterKeySet,
+                            minimaxKeySet = minimaxKeySet,
+                            elevenLabsKeySet = elevenLabsKeySet,
+                        )
+                        SetupOptionCard(
+                            title = OnlineProviderCatalog.byId(OnlineVoiceCatalog.ELEVENLABS)?.label
+                                ?: OnlineVoiceCatalog.ELEVENLABS,
+                            description = stringResource(R.string.setup_voice_elevenlabs_meta),
+                            selected = selectedSource == OnlineVoiceCatalog.ELEVENLABS,
+                            enabled = elevenLabsKeySet,
+                            centerVertically = true,
+                            onClick = {
+                                Trace.event(TraceArea.USER, "setup_voice_select", "id" to OnlineVoiceCatalog.ELEVENLABS)
+                                onSelectOnline(OnlineVoiceCatalog.ELEVENLABS)
+                            },
+                            trailing = {
+                                VoicePlayButton(
+                                    enabled = elevenLabsPreview,
+                                    onClick = {
+                                        Trace.event(TraceArea.USER, "setup_voice_listen", "id" to OnlineVoiceCatalog.ELEVENLABS)
+                                        onListenOnline(OnlineVoiceCatalog.ELEVENLABS)
+                                    },
+                                )
+                            },
+                        )
+                        if (showOnlineVoicePicker && selectedSource == OnlineVoiceCatalog.ELEVENLABS) {
+                            OnlineVoiceList(
+                                source = OnlineVoiceCatalog.ELEVENLABS,
+                                gender = currentGender,
+                                language = voiceLanguage,
+                                onlineVoiceSelection = onlineVoiceSelection,
+                                previewEnabled = elevenLabsPreview,
+                                onSelect = onSelectOnlineVoice,
+                                onListen = onListenOnlineVoice,
+                            )
+                        }
                     }
                     if (showOfflineCol) {
                         Text(

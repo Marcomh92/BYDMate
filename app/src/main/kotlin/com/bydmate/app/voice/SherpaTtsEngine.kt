@@ -9,7 +9,6 @@ import android.os.Build
 import android.os.SystemClock
 import android.util.Log
 import com.bydmate.app.platform.LegacyHeadUnit
-import com.bydmate.app.voice.online.TtsRouter
 import com.k2fsa.sherpa.onnx.GenerationConfig
 import com.k2fsa.sherpa.onnx.OfflineTts
 import com.k2fsa.sherpa.onnx.OfflineTtsConfig
@@ -174,7 +173,7 @@ class SherpaTtsEngine(
                     val language = voiceLanguage()
                     val out = ensureTrackForRate(engine.sampleRate(), tailOwnerGen = myGen)
                     val synthesisText = textForSynthesis(voice.engine, text, marker::mark, language)
-                    val speed = TtsTuning.speed(rate())
+                    val speed = TtsTuning.speed(rate(), language, voice.id)
                     val cacheKey = if (pcmCacheable(text)) {
                         pcmCacheKey(
                             voice.id, voice.speakerId, speed, liveliness(), engine.sampleRate(),
@@ -363,63 +362,124 @@ class SherpaTtsEngine(
      *  publish-before-write, wall-clock floor, drain and park. The DiLink rules of [pumpStream]
      *  apply: play() only with a 300 ms pre-roll buffered, pause() before a starving track gets
      *  disabled, never flush(). */
-    override fun playPcmStream(chunks: BlockingQueue<FloatArray>, sampleRate: Int): Boolean {
+    override fun playPcmStream(chunks: BlockingQueue<FloatArray>, sampleRate: Int): Boolean =
+        playPcmStream(chunks, sampleRate, null)
+
+    /** Blocks until the stream drained and settled; [progress] callbacks run on the tts worker
+     *  thread, and [StreamProgress.onPlaybackSettled] fires exactly once with stream-relative
+     *  rendered frames before this call returns. */
+    override fun playPcmStream(
+        chunks: BlockingQueue<FloatArray>,
+        sampleRate: Int,
+        progress: StreamProgress?,
+    ): Boolean {
         Log.i(TAG, "playPcmStream start: rate=$sampleRate")
-        val calledNs = System.nanoTime()
         val myGen = generation.incrementAndGet()
-        val requestedRate = rate()
         val writeOutcome = CompletableFuture<Boolean>()
+        val calledNs = System.nanoTime()
+        val requestedRate = rate()
         worker.execute {
-            if (generation.get() != myGen) {
-                writeOutcome.complete(true)
-                return@execute
-            }
-            _speaking.value = true
-            try {
-                runCatching {
-                    val out = ensureTrackForRate(sampleRate)
-                    val effectiveSampleRate = applySpeechRate(out, sampleRate, requestedRate)
-                    var firstWrite = true
-                    val result = pumpStream(
-                        next = { chunks.poll(it, TimeUnit.MILLISECONDS) },
-                        prerollFrames = sampleRate * STREAM_PREROLL_MS / 1000,
-                        initiallyPlaying = out.playState == AudioTrack.PLAYSTATE_PLAYING,
-                        play = { out.play() },
-                        pause = { out.pause() },
-                        write = { samples ->
-                            if (firstWrite) {
-                                firstWrite = false
-                                Log.i(TAG, "playPcmStream first write: waitMs=${(System.nanoTime() - calledNs) / 1_000_000}")
-                            }
-                            writeStreamChunk(out, myGen, samples, effectiveSampleRate)
-                        },
-                        audibleUntil = { audibleUntilMs },
-                        stillCurrent = { generation.get() == myGen },
-                        now = SystemClock::elapsedRealtime,
-                        stallMs = STREAM_STALL_MS,
-                        pollMs = STREAM_POLL_MS,
-                    )
-                    val outcome = generation.get() != myGen || result.played
-                    Log.i(
-                        TAG,
-                        "playPcmStream done: written=${result.framesWritten} received=${result.framesReceived} " +
-                            "pauses=${result.pauses} stalled=${result.stalled} outcome=$outcome",
-                    )
-                    writeOutcome.complete(outcome)
-                    drainAndPark(out, myGen, effectiveSampleRate)
-                }.onFailure { e ->
-                    Log.w(TAG, "tts playPcmStream failed", e)
-                    if (!writeOutcome.isDone) writeOutcome.complete(false)
-                }
-            } finally {
-                if (!writeOutcome.isDone) writeOutcome.complete(false)
-                if (generation.get() == myGen) {
-                    pendingTarget = null
-                    _speaking.value = false
-                }
-            }
+            runStreamPlayback(myGen, chunks, sampleRate, requestedRate, calledNs, progress, writeOutcome)
         }
         return awaitWriteOutcome(writeOutcome, STREAM_WAIT_BOUND_MS)
+    }
+
+    /** Worker-thread body of [playPcmStream]: plays one stream, settles exactly once (with
+     *  stream-relative frames), then publishes the outcome. Also settles on supersession/failure. */
+    private fun runStreamPlayback(
+        myGen: Int,
+        chunks: BlockingQueue<FloatArray>,
+        sampleRate: Int,
+        requestedRate: Float,
+        calledNs: Long,
+        progress: StreamProgress?,
+        writeOutcome: CompletableFuture<Boolean>,
+    ) {
+        if (generation.get() != myGen) {
+            settleProgress(progress, null, 0L, 0L)
+            writeOutcome.complete(true)
+            return
+        }
+        _speaking.value = true
+        var out: AudioTrack? = null
+        var headAtStart = 0L
+        var writtenFrames = 0L
+        var outcome = false
+        try {
+            runCatching {
+                val trackOut = ensureTrackForRate(sampleRate)
+                out = trackOut
+                headAtStart = playbackFrames(trackOut)
+                val effectiveSampleRate = applySpeechRate(trackOut, sampleRate, requestedRate)
+                val result = pumpStreamForTrack(
+                    trackOut, myGen, chunks, sampleRate, effectiveSampleRate, calledNs,
+                ) { written ->
+                    writtenFrames += written
+                    runCatching { progress?.onFramesWritten(writtenFrames) }
+                        .onFailure { Log.w(TAG, "playPcmStream progress callback failed", it) }
+                }
+                outcome = generation.get() != myGen || result.played
+                // Settle only after the drain so the reported frames are what was rendered.
+                drainAndPark(trackOut, myGen, effectiveSampleRate)
+            }.onFailure { Log.w(TAG, "tts playPcmStream failed", it) }
+        } finally {
+            settleProgress(progress, out, headAtStart, writtenFrames)
+            writeOutcome.complete(outcome)
+            if (generation.get() == myGen) {
+                pendingTarget = null
+                _speaking.value = false
+            }
+        }
+    }
+
+    /** Runs the DiLink stream pump on [trackOut] and logs its summary. */
+    private fun pumpStreamForTrack(
+        trackOut: AudioTrack,
+        myGen: Int,
+        chunks: BlockingQueue<FloatArray>,
+        sampleRate: Int,
+        effectiveSampleRate: Int,
+        calledNs: Long,
+        onWritten: (Long) -> Unit,
+    ): StreamPumpResult {
+        var firstWrite = true
+        val result = pumpStream(
+            next = { chunks.poll(it, TimeUnit.MILLISECONDS) },
+            prerollFrames = sampleRate * STREAM_PREROLL_MS / 1000,
+            initiallyPlaying = trackOut.playState == AudioTrack.PLAYSTATE_PLAYING,
+            play = { trackOut.play() },
+            pause = { trackOut.pause() },
+            write = { samples ->
+                if (firstWrite) {
+                    firstWrite = false
+                    Log.i(TAG, "playPcmStream first write: waitMs=${(System.nanoTime() - calledNs) / 1_000_000}")
+                }
+                val n = writeStreamChunk(trackOut, myGen, samples, effectiveSampleRate)
+                if (n > 0) onWritten(n.toLong())
+                n
+            },
+            audibleUntil = { audibleUntilMs },
+            stillCurrent = { generation.get() == myGen },
+            now = SystemClock::elapsedRealtime,
+            stallMs = STREAM_STALL_MS,
+            pollMs = STREAM_POLL_MS,
+        )
+        Log.i(
+            TAG,
+            "playPcmStream done: written=${result.framesWritten} received=${result.framesReceived} " +
+                "pauses=${result.pauses} stalled=${result.stalled}",
+        )
+        return result
+    }
+
+    /** Reports this stream's rendered frames once, relative to the track head at stream start. */
+    private fun settleProgress(progress: StreamProgress?, out: AudioTrack?, headAtStart: Long, writtenFrames: Long) {
+        if (progress == null) return
+        val settled = runCatching {
+            if (out == null) 0L else (playbackFrames(out) - headAtStart).coerceIn(0L, writtenFrames)
+        }.getOrDefault(0L)
+        runCatching { progress.onPlaybackSettled(settled) }
+            .onFailure { Log.w(TAG, "playPcmStream progress callback failed", it) }
     }
 
     /** One stream write with playPcm's publish-before-write ordering -- see writeSentence's doc. */
@@ -607,7 +667,7 @@ class SherpaTtsEngine(
                     _speaking.value = true
                     if (generation.get() != myGen) { _speaking.value = false; return@execute }
                     val synthesisText = textForSynthesis(voice.engine, text, marker::mark, language)
-                    val speed = TtsTuning.speed(rate())
+                    val speed = TtsTuning.speed(rate(), language, voice.id)
                     val samples = accumulateSentence(
                         generate = generateSentence(engine, synthesisText, voice, speed, language),
                         stillCurrent = { generation.get() == myGen },
@@ -744,13 +804,14 @@ class SherpaTtsEngine(
         } else {
             val onnx = modelManager.onnxFile(voice.modelDirId)?.absolutePath ?: return null
             val livelinessValue = liveliness()
+            val language = voiceLanguage()
             OfflineTtsModelConfig(
                 vits = OfflineTtsVitsModelConfig(
                     model = onnx,
                     tokens = "$dir/tokens.txt",
                     dataDir = dataDirFor(voice.engine, dir),
-                    noiseScale = TtsTuning.noiseScale(livelinessValue),
-                    noiseScaleW = TtsTuning.noiseScaleW(livelinessValue),
+                    noiseScale = TtsTuning.noiseScale(livelinessValue, language, voice.id),
+                    noiseScaleW = TtsTuning.noiseScaleW(livelinessValue, language, voice.id),
                 ),
                 numThreads = 2,
                 // NEVER "nnapi" — crashes on non-standard firmwares (sherpa-onnx#3611)
@@ -909,10 +970,11 @@ class SherpaTtsEngine(
 
         /** Every input the synthesized samples depend on: the voice model and its speaker, the
          *  synthesis speed, liveliness (noiseScale/noiseScaleW, baked into the engine by
-         *  createTts) and the engine's output rate. Keyed on the ALREADY stress-marked text, not
-         *  the raw one -- [RuStressMarker] returns text unchanged until its dictionary finishes
-         *  loading, so a phrase synthesized in that window must not be replayed for the marked
-         *  pronunciation later. Pure so it is unit-testable without JNI. */
+         *  createTts), the engine's output rate and the tuning profile version. Keyed on the
+         *  ALREADY stress-marked text, not the raw one -- [RuStressMarker] returns text
+         *  unchanged until its dictionary finishes loading, so a phrase synthesized in that
+         *  window must not be replayed for the marked pronunciation later. Pure so it is
+         *  unit-testable without JNI. */
         @Suppress("LongParameterList") // pure synthesis-input tuple, unit-tested without JNI
         internal fun pcmCacheKey(
             voiceId: String,
@@ -922,7 +984,8 @@ class SherpaTtsEngine(
             sampleRate: Int,
             synthesisText: String,
             language: VoiceLanguage = VoiceLanguage.RU,
-        ): String = "$voiceId|$speakerId|$speed|$liveliness|$sampleRate|${language.code}|$synthesisText"
+            tuningVersion: Int = TtsTuning.VERSION,
+        ): String = "$voiceId|$speakerId|$speed|$liveliness|$sampleRate|${language.code}|v$tuningVersion|$synthesisText"
 
         /** PIPER archives need espeak-ng-data/ for phonemization; the VITS_MULTI archive ships
          *  no espeak data and errors if pointed at a non-existent dir, so pass "" for it. */
@@ -998,18 +1061,20 @@ class SherpaTtsEngine(
         }
 
         // playPcmStream tuning: pre-roll before play(), pause margin ahead of the wall-clock floor,
-        // no-chunk stall limit, queue poll interval and the caller's hang-rescue bound.
+        // no-chunk stall limit, queue poll interval and a caller-side hang rescue.
         internal const val STREAM_PREROLL_MS = 300
         internal const val STREAM_STARVE_MARGIN_MS = 150L
         private const val STREAM_POLL_MS = 40L
-        internal const val STREAM_WAIT_BOUND_MS = 60_000L
 
-        // The stall limit must never give up before TtsRouter does: the router always puts the
-        // end marker, but only after its stream timeout plus a possible whole-sentence fallback
-        // with the same timeout. Barge-in does not wait for it -- the generation check ends the
-        // pump within one poll. Stays below STREAM_WAIT_BOUND_MS, the caller's hang rescue.
-        private const val STREAM_STALL_MARGIN_MS = 4_000L
-        internal const val STREAM_STALL_MS = 2 * TtsRouter.SYNTH_TIMEOUT_MS + STREAM_STALL_MARGIN_MS
+        // Hang rescue only, NOT a stream cap: the pump ends on the end marker or the stall limit,
+        // so this bound is never reached by a healthy stream of any length.
+        internal const val STREAM_WAIT_BOUND_MS = 15 * 60_000L
+
+        // Last-resort "no chunk at all" hang rescue for a backend stream that never writes its
+        // end marker and ignores cancellation; healthy streams end via the marker or a short
+        // write long before this. Barge-in does not wait for it -- the generation check ends
+        // the pump within one poll.
+        internal const val STREAM_STALL_MS = 60_000L
 
         /** What [pumpStream] did. [played] = the stream reached its end marker with every received
          *  frame written, and there was something to write. */

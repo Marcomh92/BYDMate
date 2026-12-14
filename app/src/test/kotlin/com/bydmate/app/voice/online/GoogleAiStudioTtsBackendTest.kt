@@ -183,11 +183,12 @@ class GoogleAiStudioTtsBackendTest {
         assertEquals(OnlineVoiceCatalog.GEMINI, backend.id)
     }
 
-    // `wav` is a phrase-cache discriminator, not a format claim: raw PCM decodes fine too.
+    // The identity carries the real stream format token (A9): the phrase cache keys
+    // off it, so a format change retires stale entries through PHRASE_FORMAT.
     @Test
     fun `voiceIdentity carries transport, model, voice, and locale`() = runTest {
-        assertEquals("google|gemini-3.8-flash-tts|Charon|nl-NL|wav", backend.voiceIdentity(TtsGender.MALE))
-        assertEquals("google|gemini-3.8-flash-tts|Kore|nl-NL|wav", backend.voiceIdentity(TtsGender.FEMALE))
+        assertEquals("google|gemini-3.8-flash-tts|Charon|nl-NL|pcm24000", backend.voiceIdentity(TtsGender.MALE))
+        assertEquals("google|gemini-3.8-flash-tts|Kore|nl-NL|pcm24000", backend.voiceIdentity(TtsGender.FEMALE))
     }
 
     @Test

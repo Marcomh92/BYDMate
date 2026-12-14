@@ -203,14 +203,17 @@ class KeyIntakeTest {
     }
 
     @Test
-    fun `exa and minimax save key directly without calling chatRaw`() = runTest {
-        val exaOutcome = intake.submit(KeySlot.EXA, KeySubmission(key = "exa-key"))
-        assertEquals(KeyOutcome.Saved, exaOutcome)
-        assertEquals("exa-key", dao.map[SettingsRepository.KEY_EXA_API_KEY])
-
-        val minimaxOutcome = intake.submit(KeySlot.MINIMAX, KeySubmission(key = "mm-key"))
-        assertEquals(KeyOutcome.Saved, minimaxOutcome)
-        assertEquals("mm-key", dao.map[SettingsRepository.KEY_MINIMAX_TTS_KEY])
+    fun `exa minimax and elevenlabs save key directly without calling chatRaw`() = runTest {
+        val cases = listOf(
+            Triple(KeySlot.EXA, SettingsRepository.KEY_EXA_API_KEY, "exa-key"),
+            Triple(KeySlot.MINIMAX, SettingsRepository.KEY_MINIMAX_TTS_KEY, "mm-key"),
+            Triple(KeySlot.ELEVENLABS, SettingsRepository.KEY_ELEVENLABS_API_KEY, "el-key"),
+        )
+        for ((slot, pref, value) in cases) {
+            val outcome = intake.submit(slot, KeySubmission(key = value))
+            assertEquals("$slot: expected Saved, got $outcome", KeyOutcome.Saved, outcome)
+            assertEquals(value, dao.map[pref])
+        }
 
         coVerify(exactly = 0) { client.chatRaw(any(), any(), any(), any(), any(), any()) }
     }

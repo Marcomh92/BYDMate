@@ -195,4 +195,67 @@ class OnlineVoiceCatalogTest {
             OnlineVoiceCatalog.resolve(OnlineVoiceCatalog.GEMINI, TtsGender.FEMALE, "Puck", VoiceLanguage.AR),
         )
     }
+
+    // ElevenLabs pre-made voices: stable ids available to every account, one default per gender.
+    @Test
+    fun `elevenlabs exposes 4 male and 4 female voices with distinct labels and Antoni Rachel defaults`() {
+        val expectedMale = setOf(
+            "ErXwobaYiN019PkySvjV", "TxGEqnHWrfWFTfGW9XjX", "VR6AewLTigWG4xSOukaG", "pNInz6obpgDQGcFmaJgB",
+        )
+        val expectedFemale = setOf(
+            "21m00Tcm4TlvDq8ikWAM", "AZnzlk1XvdvUeBnXmlld", "EXAVITQu4vr4xnSDxMaL", "MF3mGyEYCl7XYWbV9V6O",
+        )
+
+        val all = OnlineVoiceCatalog.voices(OnlineVoiceCatalog.ELEVENLABS)
+        val male = OnlineVoiceCatalog.voices(OnlineVoiceCatalog.ELEVENLABS, TtsGender.MALE)
+        val female = OnlineVoiceCatalog.voices(OnlineVoiceCatalog.ELEVENLABS, TtsGender.FEMALE)
+
+        assertEquals(8, all.size)
+        assertEquals(expectedMale, male.map { it.id }.toSet())
+        assertEquals(expectedFemale, female.map { it.id }.toSet())
+        assertTrue(all.all { it.labelRes != null })
+        assertEquals(all.size, all.map { it.labelRes }.toSet().size)
+        assertEquals(
+            "ErXwobaYiN019PkySvjV",
+            OnlineVoiceCatalog.defaultVoice(OnlineVoiceCatalog.ELEVENLABS, TtsGender.MALE).id,
+        )
+        assertEquals(
+            "21m00Tcm4TlvDq8ikWAM",
+            OnlineVoiceCatalog.defaultVoice(OnlineVoiceCatalog.ELEVENLABS, TtsGender.FEMALE).id,
+        )
+    }
+
+    @Test
+    fun `every ElevenLabs voice speaks all 12 supported language codes`() {
+        val allCodes = VoiceLanguage.entries.map { it.code }.toSet()
+        for (voice in OnlineVoiceCatalog.voices(OnlineVoiceCatalog.ELEVENLABS)) {
+            assertEquals(voice.id, allCodes, voice.languages)
+        }
+        for (lang in VoiceLanguage.entries) {
+            assertTrue(lang.name, OnlineVoiceCatalog.supports(OnlineVoiceCatalog.ELEVENLABS, lang))
+        }
+    }
+
+    @Test
+    fun `elevenlabs preference keys and resolve follow the catalog`() {
+        assertEquals(
+            "tts_online_voice_elevenlabs_m",
+            OnlineVoiceCatalog.prefKey(OnlineVoiceCatalog.ELEVENLABS, TtsGender.MALE),
+        )
+        assertEquals(
+            "tts_online_voice_elevenlabs_f",
+            OnlineVoiceCatalog.prefKey(OnlineVoiceCatalog.ELEVENLABS, TtsGender.FEMALE),
+        )
+        val maleDefault = OnlineVoiceCatalog.defaultVoice(OnlineVoiceCatalog.ELEVENLABS, TtsGender.MALE)
+        assertEquals(maleDefault, OnlineVoiceCatalog.resolve(OnlineVoiceCatalog.ELEVENLABS, TtsGender.MALE, null))
+        assertEquals(
+            "TxGEqnHWrfWFTfGW9XjX",
+            OnlineVoiceCatalog.resolve(OnlineVoiceCatalog.ELEVENLABS, TtsGender.MALE, "TxGEqnHWrfWFTfGW9XjX").id,
+        )
+        // A female id stored for the male picker falls back to the male default.
+        assertEquals(
+            maleDefault,
+            OnlineVoiceCatalog.resolve(OnlineVoiceCatalog.ELEVENLABS, TtsGender.MALE, "21m00Tcm4TlvDq8ikWAM"),
+        )
+    }
 }

@@ -9,9 +9,14 @@ Full releases with APK builds: <https://github.com/AndyShaman/BYDMate/releases>.
 ## [Unreleased]
 
 ### Added
-- Dutch assistant language (Nederlands): twelfth language — agent answers and voice prompts in Dutch, offline Pim and Nathalie voices (21 MB each), optional on-device Whisper tiny recognizer (111 MB download; cloud recognition until it is installed).
-- Gemini online speech directly through the Google AI Studio key: same `gemini` source, transport picked automatically — OpenRouter when configured, otherwise Google; no new setting and no new `tts_source` value.
+- Dutch assistant language (Nederlands): twelfth language — agent answers and voice prompts in Dutch, five offline voices (Pim, Nathalie, Alex, Ronnie at 21 MB each, Flemish Rdh at 67 MB), optional on-device Whisper tiny recognizer (111 MB download; cloud recognition until it is installed).
+- Gemini online speech directly through the Google AI Studio key: same `gemini` source, Google-direct takes precedence whenever the key exists (unary, streaming and phrase cache), because only it streams; OpenRouter is the fallback transport. No new setting and no new `tts_source` value.
 - Cloud speech recognition through the Google AI Studio key alongside OpenRouter: provider picked per utterance from the actually configured keys.
+- Online speech: live clause streaming — speech starts on the first received chunk (300 ms preroll), the first clause sounds before the sentence ends; on disconnect, retry and reconnect on the same provider from the stop point (up to 2 per clause, 3 per reply), and only the unheard remainder falls back to the local voice. Bound: no word skipped, at most one clause repeated; stop/barge-in silences instantly.
+- Online speech: new ElevenLabs provider with its own key (PCM 24000 stream, fast and quality models); the key is stored and backed up in plaintext like the other keys — an owner decision, see "Data & Network" in the README.
+- Online speech: the Gemini model choice (quality/fast) lives inside the `gemini` source — no new `tts_source` value.
+- Dutch speech: per-language VITS tuning (`TtsTuning` v2, the offline cache key carries the version); archives are sha-verified before unpacking; MLS and Supertonic are excluded per owner decision.
+- Diagnostic dump: TTS source, effective model per provider and `gemini_transport=google|openrouter` — no keys. Backup restores the new settings; post-restore probes and key intake cover ElevenLabs.
 - The "what is missing" indicator and the setup wizard accept a cloud key (OpenRouter, or Google with the Gemini voice) instead of requiring OpenRouter; the wizard preselects whichever key is already filled.
 
 ## [5.0.0-fork.1] - 2026-12-12

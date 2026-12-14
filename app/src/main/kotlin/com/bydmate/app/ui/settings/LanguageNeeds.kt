@@ -2,10 +2,11 @@
 
 package com.bydmate.app.ui.settings
 
+import com.bydmate.app.data.repository.SettingsRepository
 import com.bydmate.app.voice.AsrModelSpec
 import com.bydmate.app.voice.TtsVoiceCatalog
 import com.bydmate.app.voice.VoiceLanguage
-import com.bydmate.app.voice.online.OnlineVoiceCatalog
+import com.bydmate.app.voice.online.OnlineProviderCatalog
 import com.bydmate.app.voice.online.TtsRouter
 
 /** What is still missing on disk or in settings for the selected assistant language to work. */
@@ -17,8 +18,9 @@ enum class LanguageNeed {
 }
 
 /** Reports what needs to be downloaded or configured before [language] is ready to use.
- *  A cloud key means either provider: the Gemini voice and the cloud agent accept the Google AI
- *  Studio key as well as OpenRouter, while Seed still rides OpenRouter only. */
+ *  For an online TTS source the cloud key requirement comes from [OnlineProviderCatalog]'s
+ *  declared key prefs (each provider owns its key gate); an offline source with an online-only
+ *  language still needs a cloud agent key, satisfied by OpenRouter or Google AI Studio. */
 @Suppress("LongParameterList")
 fun languageNeeds(
     language: VoiceLanguage,
@@ -29,7 +31,31 @@ fun languageNeeds(
     ttsSource: String,
     ttsVoice: String,
     ttsReady: Set<String>,
+    elevenLabsKeySet: Boolean = false,
+    minimaxKeySet: Boolean = false,
 ): List<LanguageNeed> = buildList {
+    addAsrNeed(language, asrReady, vadReady)
+    val keySet: (String) -> Boolean = { pref ->
+        when (pref) {
+            SettingsRepository.KEY_OPENROUTER_API_KEY -> openRouterKeySet
+            SettingsRepository.KEY_GOOGLE_API_KEY -> googleKeySet
+            SettingsRepository.KEY_MINIMAX_TTS_KEY -> minimaxKeySet
+            SettingsRepository.KEY_ELEVENLABS_API_KEY -> elevenLabsKeySet
+            else -> false
+        }
+    }
+    val needsCloudKeyForTts = OnlineProviderCatalog.isOnline(ttsSource)
+    if ((!language.offline || needsCloudKeyForTts) && !cloudKeyReady(ttsSource, openRouterKeySet, googleKeySet, keySet)) {
+        add(LanguageNeed.CLOUD_KEY)
+    }
+    addVoiceNeed(language, ttsSource, ttsVoice, ttsReady)
+}
+
+private fun MutableList<LanguageNeed>.addAsrNeed(
+    language: VoiceLanguage,
+    asrReady: Set<String>,
+    vadReady: Boolean,
+) {
     val asrSpec = AsrModelSpec.runnableForLanguage(language) { it.id in asrReady }
     if (asrSpec != null && asrSpec.id !in asrReady) {
         add(LanguageNeed.RECOGNITION_MODEL)
@@ -37,19 +63,29 @@ fun languageNeeds(
         // ASR model download bundles VAD, so ask for VAD alone only when no ASR model download is pending.
         add(LanguageNeed.SPEECH_DETECTOR)
     }
-    val needsCloudKeyForTts = ttsSource == OnlineVoiceCatalog.GEMINI || ttsSource == OnlineVoiceCatalog.SEED
-    val cloudKeyReady = if (ttsSource == OnlineVoiceCatalog.SEED) {
-        openRouterKeySet
+}
+
+private fun cloudKeyReady(
+    ttsSource: String,
+    openRouterKeySet: Boolean,
+    googleKeySet: Boolean,
+    keySet: (String) -> Boolean,
+): Boolean =
+    if (OnlineProviderCatalog.isOnline(ttsSource)) {
+        OnlineProviderCatalog.keysSatisfied(ttsSource, keySet)
     } else {
         openRouterKeySet || googleKeySet
     }
-    if ((!language.offline || needsCloudKeyForTts) && !cloudKeyReady) {
-        add(LanguageNeed.CLOUD_KEY)
-    }
-    if (ttsSource == TtsRouter.OFFLINE && TtsVoiceCatalog.ALL.any { it.speaks(language) }) {
-        val voice = TtsVoiceCatalog.byId(ttsVoice)
-        if (!voice.speaks(language) || voice.id !in ttsReady) {
-            add(LanguageNeed.VOICE)
-        }
+
+private fun MutableList<LanguageNeed>.addVoiceNeed(
+    language: VoiceLanguage,
+    ttsSource: String,
+    ttsVoice: String,
+    ttsReady: Set<String>,
+) {
+    if (ttsSource != TtsRouter.OFFLINE || TtsVoiceCatalog.ALL.none { it.speaks(language) }) return
+    val voice = TtsVoiceCatalog.byId(ttsVoice)
+    if (!voice.speaks(language) || voice.id !in ttsReady) {
+        add(LanguageNeed.VOICE)
     }
 }

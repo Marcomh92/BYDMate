@@ -12,13 +12,20 @@ enum class TtsGender { MALE, FEMALE }
  *  no tokens.txt). */
 enum class TtsVoiceEngine { PIPER, VITS_MULTI, SUPERTONIC }
 
+/** Upstream quality tier of an offline voice; available for a UI grouping by tier. */
+enum class TtsVoiceQuality { LOW, MEDIUM, HIGH }
+
 /** One downloadable offline TTS voice. [id] is the pref value + UI key.
  *  [modelDirId] is the on-disk dir under filesDir/tts/<modelDirId> and the
  *  archive filename -- several voices can share one [modelDirId] (a
  *  multispeaker archive), selected apart by [speakerId] at synthesis time.
  *  [archiveRevision] goes up when [url] starts serving a different archive: an
  *  install holding an older revision fetches the new one (TtsModelManager.isOutdated).
- *  Voices sharing a [modelDirId] share one revision. */
+ *  Voices sharing a [modelDirId] share one revision.
+ *  [sha256] is checked against the downloaded archive before it is unpacked when
+ *  non-blank (the rdh fp32 archive publishes no checksum). [licence] records the
+ *  upstream model-card terms where verified; blank means not recorded yet. NC/ND
+ *  variants are rejected by the catalog guard test. */
 data class TtsVoice(
     val id: String,
     val labelRes: Int,
@@ -30,6 +37,9 @@ data class TtsVoice(
     val sizeMb: Int,
     val archiveRevision: Int = 1,
     val languages: Set<String> = setOf("ru"),
+    val quality: TtsVoiceQuality = TtsVoiceQuality.MEDIUM,
+    val licence: String = "",
+    val sha256: String = "",
 ) {
     fun speaks(language: VoiceLanguage): Boolean = language.code in languages
 }
@@ -51,12 +61,31 @@ object TtsVoiceCatalog {
         "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/sherpa-onnx-supertonic-3-tts-int8-2026-05-11.tar.bz2"
 
     // Dutch Piper voices: single-speaker nl archives that ship their own espeak-ng-data/.
-    // Pim is upstream CC0 (Phoonnx voice card); Nathalie is the only female Dutch/Flemish
-    // Piper voice and keeps the male/female pairing working for the NL language.
+    // Provenance verified against the upstream rhasspy/piper-voices MODEL_CARDs (2026-12-14):
+    // pim, alex and ronnie are CC0 voices finetuned from the CC0 rdh base; nathalie is
+    // finetuned from the Hi-Fi TTS base (CC0 dataset, attribution noted); rdh itself is a
+    // from-scratch CC0 voice whose int8 archive was never published (only the 67 MB fp32
+    // medium), so it carries no sha256. dii (BY-NC-ND) and the NC-lineage MLS lows are
+    // deliberately absent.
     private const val NL_PIM_URL =
         "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-nl_NL-pim-medium-int8.tar.bz2"
     private const val NL_NATHALIE_URL =
         "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-nl_BE-nathalie-medium-int8.tar.bz2"
+    private const val NL_ALEX_URL =
+        "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-nl_NL-alex-medium-int8.tar.bz2"
+    private const val NL_RONNIE_URL =
+        "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-nl_NL-ronnie-medium-int8.tar.bz2"
+    private const val NL_RDH_URL =
+        "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-nl_BE-rdh-medium.tar.bz2"
+
+    private const val NL_PIM_SHA256 =
+        "10433635e34020dced7067b84880c2c7b91c1b9b861e9be8b1a832ead891880e"
+    private const val NL_NATHALIE_SHA256 =
+        "f2cdeb555eacbdd053e5d63c4d0120464161a962f9fe3bf9aac47ecc57ac90ac"
+    private const val NL_ALEX_SHA256 =
+        "ea4f024bf5e113435d70d828586b9f7153100d8365eb8d93236ccaf069045bb9"
+    private const val NL_RONNIE_SHA256 =
+        "eb16022c9c8ee48b75dc833e8a8b04e08730929ea68cde9b67e2dc712f988978"
 
     val ALL: List<TtsVoice> = listOf(
         TtsVoice(
@@ -83,25 +112,48 @@ object TtsVoiceCatalog {
             id = "mark", labelRes = R.string.settings_tts_voice_mark, url = SUPERTONIC_URL,
             gender = TtsGender.MALE, engine = TtsVoiceEngine.SUPERTONIC,
             modelDirId = "supertonic-ru", speakerId = 7, sizeMb = 145,
-            languages = SUPERTONIC_LANGUAGES,
+            languages = SUPERTONIC_LANGUAGES, licence = "OpenRAIL-M",
         ),
         TtsVoice(
             id = "sofia", labelRes = R.string.settings_tts_voice_sofia, url = SUPERTONIC_URL,
             gender = TtsGender.FEMALE, engine = TtsVoiceEngine.SUPERTONIC,
             modelDirId = "supertonic-ru", speakerId = 3, sizeMb = 145,
-            languages = SUPERTONIC_LANGUAGES,
+            languages = SUPERTONIC_LANGUAGES, licence = "OpenRAIL-M",
         ),
         TtsVoice(
             id = "pim", labelRes = R.string.settings_tts_voice_pim, url = NL_PIM_URL,
             gender = TtsGender.MALE, engine = TtsVoiceEngine.PIPER,
             modelDirId = "nl-pim", speakerId = 0, sizeMb = 21,
-            languages = setOf("nl"),
+            languages = setOf("nl"), quality = TtsVoiceQuality.MEDIUM,
+            licence = "CC0-1.0", sha256 = NL_PIM_SHA256,
         ),
         TtsVoice(
             id = "nathalie", labelRes = R.string.settings_tts_voice_nathalie, url = NL_NATHALIE_URL,
             gender = TtsGender.FEMALE, engine = TtsVoiceEngine.PIPER,
             modelDirId = "nl-nathalie", speakerId = 0, sizeMb = 21,
-            languages = setOf("nl"),
+            languages = setOf("nl"), quality = TtsVoiceQuality.MEDIUM,
+            licence = "CC0-1.0; attribution: Hi-Fi TTS", sha256 = NL_NATHALIE_SHA256,
+        ),
+        TtsVoice(
+            id = "alex", labelRes = R.string.settings_tts_voice_alex, url = NL_ALEX_URL,
+            gender = TtsGender.MALE, engine = TtsVoiceEngine.PIPER,
+            modelDirId = "nl-alex", speakerId = 0, sizeMb = 21,
+            languages = setOf("nl"), quality = TtsVoiceQuality.MEDIUM,
+            licence = "CC0-1.0", sha256 = NL_ALEX_SHA256,
+        ),
+        TtsVoice(
+            id = "ronnie", labelRes = R.string.settings_tts_voice_ronnie, url = NL_RONNIE_URL,
+            gender = TtsGender.MALE, engine = TtsVoiceEngine.PIPER,
+            modelDirId = "nl-ronnie", speakerId = 0, sizeMb = 21,
+            languages = setOf("nl"), quality = TtsVoiceQuality.MEDIUM,
+            licence = "CC0-1.0", sha256 = NL_RONNIE_SHA256,
+        ),
+        TtsVoice(
+            id = "rdh", labelRes = R.string.settings_tts_voice_rdh, url = NL_RDH_URL,
+            gender = TtsGender.MALE, engine = TtsVoiceEngine.PIPER,
+            modelDirId = "nl-rdh", speakerId = 0, sizeMb = 67,
+            languages = setOf("nl"), quality = TtsVoiceQuality.MEDIUM,
+            licence = "CC0-1.0",
         ),
     )
 
@@ -114,12 +166,9 @@ object TtsVoiceCatalog {
     fun byGender(gender: TtsGender, language: VoiceLanguage): List<TtsVoice> =
         ALL.filter { it.gender == gender && it.speaks(language) }
 
-    /** The other-gender speaker of the same engine; when the engine has no such speaker
-     *  (alena is the sole VITS_MULTI voice), fall back to the first catalog voice of the
-     *  other gender (list order puts the defaults first). */
-    fun counterpart(voice: TtsVoice): TtsVoice =
-        ALL.firstOrNull { it.engine == voice.engine && it.gender != voice.gender }
-            ?: ALL.first { it.gender != voice.gender }
+    /** Russian-context counterpart of [voice]; callers with a language must use
+     *  [counterpart(voice, language)] so a Dutch voice never swaps to a Russian speaker. */
+    fun counterpart(voice: TtsVoice): TtsVoice = counterpart(voice, VoiceLanguage.RU)
 
     /** Other-gender speaker of the same engine that speaks [language], else the first
      *  other-gender speaker that speaks [language]. When no other-gender voice speaks the

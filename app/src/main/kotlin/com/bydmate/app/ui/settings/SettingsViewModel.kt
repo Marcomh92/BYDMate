@@ -97,6 +97,7 @@ import com.bydmate.app.voice.ContinuousAsr
 import com.bydmate.app.voice.VoiceLanguage
 import com.bydmate.app.voice.VoiceModelDownloads
 import com.bydmate.app.voice.VoiceSamples
+import com.bydmate.app.voice.online.OnlineProviderCatalog
 import com.bydmate.app.voice.online.OnlineVoiceCatalog
 import com.bydmate.app.voice.online.TtsRouter
 import java.io.File
@@ -259,13 +260,17 @@ data class SettingsUiState(
     val ttsDownloadFailed: Set<String> = emptySet(),
     val ttsRate: Float = 1.0f,
     val ttsLiveliness: Int = 33,
-    // Wave N: online TTS source ("offline" or a backend id: "gemini"/"seed"/"minimax")
+    // Wave N: online TTS source ("offline" or an online backend id from OnlineProviderCatalog)
     val ttsSource: String = TtsRouter.OFFLINE,
-    /** Selected voice id keyed by [OnlineVoiceCatalog.prefKey] for Gemini and Seed x male/female. */
+    /** Selected voice id keyed by [OnlineVoiceCatalog.prefKey] for every selectable online source x male/female. */
     val onlineVoiceSelection: Map<String, String> = emptyMap(),
     val minimaxProvider: String = "official",
     /** Never expose the raw MiniMax key in state -- only whether one is saved. */
     val minimaxKeySet: Boolean = false,
+    /** Never expose the raw ElevenLabs key in state -- only whether one is saved. */
+    val elevenLabsKeySet: Boolean = false,
+    /** Selected online TTS model per provider id, resolved through [OnlineProviderCatalog]. */
+    val onlineTtsModels: Map<String, String> = emptyMap(),
     // GigaAM ASR and shared silero VAD download state
     val vadReady: Boolean = false,
     val vadDownloadProgress: Int = -1,
@@ -629,6 +634,14 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
                 }
             }
             val minimaxProvider = settingsRepository.getString(SettingsRepository.KEY_MINIMAX_TTS_PROVIDER, "official")
+            // Selected online model per provider, resolved through the catalog so a
+            // retired id shows the default selected, same as playback resolves it.
+            val onlineTtsModels = OnlineProviderCatalog.ALL.associate { provider ->
+                provider.id to OnlineProviderCatalog.resolveModel(
+                    provider.id,
+                    voicePrefsForTts.getString(OnlineProviderCatalog.modelPref(provider.id), null),
+                )
+            }
 
             val agentEnabled = settingsRepository.isAgentEnabled()
             val agentName = appContext.getSharedPreferences("voice", Context.MODE_PRIVATE)
@@ -688,6 +701,7 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
                     ttsSource = ttsSource,
                     onlineVoiceSelection = onlineVoiceSelection,
                     minimaxProvider = minimaxProvider,
+                    onlineTtsModels = onlineTtsModels,
                     agentEnabled = agentEnabled,
                     agentName = agentName,
                     agentPersona = agentPersona,
@@ -718,6 +732,7 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
         val openRouterModelName: String,
         val exaApiKey: String,
         val minimaxKeySet: Boolean,
+        val elevenLabsKeySet: Boolean,
         val googleApiKey: String,
         val googleModel: String,
         val customName: String,
@@ -741,6 +756,7 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
         val openRouterModel = settingsRepository.getString(SettingsRepository.KEY_OPENROUTER_MODEL, "")
         val exaApiKey = settingsRepository.getString(SettingsRepository.KEY_EXA_API_KEY, "")
         val minimaxKeySet = settingsRepository.getString(SettingsRepository.KEY_MINIMAX_TTS_KEY, "").isNotBlank()
+        val elevenLabsKeySet = settingsRepository.getString(SettingsRepository.KEY_ELEVENLABS_API_KEY, "").isNotBlank()
         val googleApiKey = settingsRepository.getString(SettingsRepository.KEY_GOOGLE_API_KEY, "")
         val googleModel = settingsRepository.getString(SettingsRepository.KEY_GOOGLE_MODEL, "")
         val customName = settingsRepository.getString(SettingsRepository.KEY_CUSTOM_NAME, "")
@@ -757,6 +773,7 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
             openRouterModelName = openRouterModel.substringAfterLast("/").substringBefore(":"),
             exaApiKey = exaApiKey,
             minimaxKeySet = minimaxKeySet,
+            elevenLabsKeySet = elevenLabsKeySet,
             googleApiKey = googleApiKey,
             googleModel = googleModel,
             customName = customName,
@@ -776,6 +793,7 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
         openRouterModelName = c.openRouterModelName,
         exaApiKey = c.exaApiKey,
         minimaxKeySet = c.minimaxKeySet,
+        elevenLabsKeySet = c.elevenLabsKeySet,
         googleApiKey = c.googleApiKey,
         googleModel = c.googleModel,
         customName = c.customName,
@@ -1598,7 +1616,7 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
     }
 
     /**
-     * Selects a specific online voice ([voiceId]) for [source] (Gemini or Seed), persists it under
+     * Selects a specific online voice ([voiceId]) for [source] (Gemini, Seed or ElevenLabs), persists it under
      * the voice's own gender key in SharedPreferences("voice"), and activates [source] as tts_source.
      */
     fun selectOnlineVoice(source: String, voiceId: String) {
@@ -1617,9 +1635,9 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
 
     /**
      * Selects an online TTS source (and optional [voiceId]) and plays its preview if accepted:
-     * for Russian, Gemini and Seed play packaged samples while MiniMax synthesizes live;
-     * for other languages, supported sources synthesize [VoiceLanguage.previewPhrase] live
-     * when an OpenRouter key is configured.
+     * for Russian, Gemini and Seed play packaged samples while MiniMax and ElevenLabs synthesize
+     * live; for other languages, supported sources synthesize [VoiceLanguage.previewPhrase] live
+     * when their key is configured.
      */
     fun listenOnlineVoice(source: String, voiceId: String? = null) {
         val state = _uiState.value
@@ -1629,11 +1647,7 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
             return
         }
         if (!OnlineVoiceCatalog.supports(source, language)) return
-        // Gemini speaks through either cloud key (OpenRouter, or Google AI Studio direct);
-        // Seed rides OpenRouter only.
-        val cloudKeySet = state.openRouterApiKey.isNotBlank() ||
-            (source == OnlineVoiceCatalog.GEMINI && state.googleApiKey.isNotBlank())
-        if (source in OnlineVoiceCatalog.SELECTABLE_SOURCES && !cloudKeySet) return
+        if (source in OnlineVoiceCatalog.SELECTABLE_SOURCES && !previewCloudKeySet(source, state)) return
         if (voiceId != null) {
             val voice = OnlineVoiceCatalog.findById(source, voiceId)
             if (voice == null || !voice.speaks(language)) {
@@ -1650,8 +1664,17 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
         ttsEngine.speak(language.previewPhrase)
     }
 
+    // Gemini speaks through either cloud key (OpenRouter, or Google AI Studio direct);
+    // Seed rides OpenRouter only; ElevenLabs needs its own key.
+    private fun previewCloudKeySet(source: String, state: SettingsUiState): Boolean = when (source) {
+        OnlineVoiceCatalog.ELEVENLABS -> state.elevenLabsKeySet
+        OnlineVoiceCatalog.GEMINI -> state.openRouterApiKey.isNotBlank() || state.googleApiKey.isNotBlank()
+        else -> state.openRouterApiKey.isNotBlank()
+    }
+
     private fun listenOnlineVoiceRu(source: String, voiceId: String?) {
-        if (source == MINIMAX_SOURCE && !_uiState.value.minimaxKeySet) return
+        if (source == OnlineProviderCatalog.MINIMAX && !_uiState.value.minimaxKeySet) return
+        if (source == OnlineVoiceCatalog.ELEVENLABS && !_uiState.value.elevenLabsKeySet) return
         if (voiceId != null) {
             if (OnlineVoiceCatalog.findById(source, voiceId) == null) {
                 Log.w(TAG, "listenOnlineVoice: unknown voice id=$voiceId for source=$source")
@@ -1662,7 +1685,8 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
             setTtsSource(source)
         }
         if (_uiState.value.ttsSource != source) return
-        if (source in OnlineVoiceCatalog.SELECTABLE_SOURCES) {
+        // ElevenLabs ships no packaged samples, so it synthesizes live like MiniMax.
+        if (source in OnlineVoiceCatalog.SELECTABLE_SOURCES && source != OnlineVoiceCatalog.ELEVENLABS) {
             val targetVoiceId = voiceId ?: run {
                 val gender = if (_uiState.value.agentGender == "f") TtsGender.FEMALE else TtsGender.MALE
                 val stored = _uiState.value.onlineVoiceSelection[OnlineVoiceCatalog.prefKey(source, gender)]
@@ -1674,18 +1698,19 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
         }
     }
 
-    // --- Wave N: online TTS source (Gemini and Seed via OpenRouter, MiniMax) ---
+    // --- Wave N: online TTS source (Gemini and Seed via OpenRouter, MiniMax, ElevenLabs) ---
 
     /**
      * Switches which voice renders agent replies: "offline" (the local voice list) or an
-     * online backend id ("gemini"/"seed"/"minimax"). Persists into SharedPreferences("voice")
+     * online backend id ("gemini"/"seed"/"minimax"/"elevenlabs"). Persists into SharedPreferences("voice")
      * under "tts_source", the same access pattern as setTtsVoice/setTtsRate -- TtsRouter
      * (VoiceModule.provideTtsEngine) reads it directly with no Room round-trip and no reload,
-     * since it re-checks the source on every speak() call. Selecting "minimax" while its key
-     * is unset is rejected here too, mirroring the disabled row in the UI.
+     * since it re-checks the source on every speak() call. Selecting "minimax" or "elevenlabs"
+     * while its key is unset is rejected here too, mirroring the disabled row in the UI.
      */
     fun setTtsSource(source: String) {
-        if (source == MINIMAX_SOURCE && !_uiState.value.minimaxKeySet) return
+        if (source == OnlineProviderCatalog.MINIMAX && !_uiState.value.minimaxKeySet) return
+        if (source == OnlineVoiceCatalog.ELEVENLABS && !_uiState.value.elevenLabsKeySet) return
         _uiState.update { it.copy(ttsSource = source) }
         appContext.getSharedPreferences("voice", Context.MODE_PRIVATE)
             .edit().putString("tts_source", source).apply()
@@ -1708,12 +1733,42 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
     fun setMinimaxKey(key: String) {
         val trimmed = key.trim()
         _uiState.update { it.copy(minimaxKeySet = trimmed.isNotBlank()) }
-        if (trimmed.isBlank() && _uiState.value.ttsSource == MINIMAX_SOURCE) {
+        if (trimmed.isBlank() && _uiState.value.ttsSource == OnlineProviderCatalog.MINIMAX) {
             setTtsSource(TtsRouter.OFFLINE)
         }
         viewModelScope.launch {
             settingsRepository.setString(SettingsRepository.KEY_MINIMAX_TTS_KEY, trimmed)
         }
+    }
+
+    /**
+     * Persists the ElevenLabs API key. The raw value never enters [SettingsUiState] -- only
+     * [SettingsUiState.elevenLabsKeySet] does, so the Settings screen can never echo it back.
+     * Clearing the key while it's the active tts_source falls back to offline via
+     * [setTtsSource], since a selected-but-disabled ElevenLabs row would otherwise be stuck.
+     */
+    fun setElevenLabsKey(key: String) {
+        val trimmed = key.trim()
+        _uiState.update { it.copy(elevenLabsKeySet = trimmed.isNotBlank()) }
+        if (trimmed.isBlank() && _uiState.value.ttsSource == OnlineVoiceCatalog.ELEVENLABS) {
+            setTtsSource(TtsRouter.OFFLINE)
+        }
+        viewModelScope.launch {
+            settingsRepository.setString(SettingsRepository.KEY_ELEVENLABS_API_KEY, trimmed)
+        }
+    }
+
+    /**
+     * Persists the selected model of a streaming online TTS provider ([OnlineProviderCatalog.GEMINI]
+     * or [OnlineProviderCatalog.ELEVENLABS]) into SharedPreferences("voice") under
+     * [OnlineProviderCatalog.modelPref], the same file the backends in VoiceModule read on every
+     * speak() call, so no reload is needed. An unknown id resolves to the catalog default.
+     */
+    fun setOnlineTtsModel(providerId: String, modelId: String) {
+        val resolved = OnlineProviderCatalog.resolveModel(providerId, modelId)
+        appContext.getSharedPreferences("voice", Context.MODE_PRIVATE)
+            .edit().putString(OnlineProviderCatalog.modelPref(providerId), resolved).apply()
+        _uiState.update { it.copy(onlineTtsModels = it.onlineTtsModels + (providerId to resolved)) }
     }
 
     // --- GigaAM ASR (offline speech recognition) ---
@@ -2006,7 +2061,6 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
         private const val AGENT_TEST_PROMPT =
             "Проверка связи. Вызови инструмент get_vehicle_state и ответь одним коротким " +
                 "предложением: какой заряд батареи."
-        private const val MINIMAX_SOURCE = "minimax"
         /** `poi_source` values the settings picker can persist; blank means auto. */
         private const val POI_SOURCE_OSM = "osm"
         private const val POI_SOURCE_GOOGLE = "google"

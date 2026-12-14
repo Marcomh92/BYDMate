@@ -994,6 +994,20 @@ class SherpaTtsEngineTest {
         assertEquals(variants.size, variants.filterNot { it == base }.toSet().size)
     }
 
+    // A11: the offline PCM cache key carries the tuning version, so a profile bump
+    // invalidates samples synthesized with the old noise/speed profile.
+    @Test
+    fun `pcmCacheKey carries the tuning version`() {
+        assertEquals(
+            "alena|0|1.0|33|22050|ru|v2|Гот+ово.",
+            SherpaTtsEngine.pcmCacheKey("alena", 0, 1.0f, 33, 22_050, "Гот+ово.", VoiceLanguage.RU),
+        )
+        assertNotEquals(
+            SherpaTtsEngine.pcmCacheKey("alena", 0, 1.0f, 33, 22_050, "Гот+ово.", VoiceLanguage.RU),
+            SherpaTtsEngine.pcmCacheKey("alena", 0, 1.0f, 33, 22_050, "Гот+ово.", VoiceLanguage.RU, tuningVersion = 1),
+        )
+    }
+
     @Test
     fun `pcm cache never grows past the entry cap`() {
         val mm = mockk<TtsModelManager>(relaxed = true) { every { isReady(any()) } returns true }

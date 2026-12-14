@@ -240,6 +240,43 @@ object SettingsSearchIndex {
                 "asr",
             ),
         ),
+        SettingsSearchEntry(
+            id = "assistant_elevenlabs",
+            destination = SettingsDestination(SettingsSection.ASSISTANT),
+            titleRu = "ElevenLabs — ключ и голоса",
+            titleEn = "ElevenLabs key & voices",
+            keywords = listOf(
+                "elevenlabs",
+                "eleven",
+                "элевен",
+                "элевенлабс",
+                "eleven labs",
+                "ключ",
+                "голос",
+                "озвучка",
+                "key",
+                "voice",
+                "tts",
+            ),
+        ),
+        SettingsSearchEntry(
+            id = "assistant_tts_model",
+            destination = SettingsDestination(SettingsSection.ASSISTANT),
+            titleRu = "Модель онлайн-озвучки (быстрая / качественная)",
+            titleEn = "Online TTS model (fast / quality)",
+            keywords = listOf(
+                "модель",
+                "быстрая",
+                "качественная",
+                "flash",
+                "fast",
+                "quality",
+                "model",
+                "tts",
+                "gemini",
+                "elevenlabs",
+            ),
+        ),
 
         // SCREENS_WIDGET
         SettingsSearchEntry(

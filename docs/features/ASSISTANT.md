@@ -2,7 +2,7 @@
 description: AI-assistant subsystem contract — tool seam, session continuity, choice lists, Google Maps navigation, contacts, calling, on-route POI.
 keywords: [agent, llm, navigation, contacts]
 status: Current
-related: [ARCHITECTURE.md, DESIGN_PRINCIPLES.md, 011-assistant-session-continuity.md]
+related: [ARCHITECTURE.md, DESIGN_PRINCIPLES.md, TTS.md, 011-assistant-session-continuity.md, 012-online-tts-live-streaming.md]
 ---
 # Assistant
 
@@ -61,7 +61,7 @@ Google Maps is the default navigator (`data/automation/RouteNavigatorUris.kt` de
 
 ## Settings and backup
 
-`ui/settings/SettingsAssistant.kt` (resume-window chip row, POI-source chip row, Google Maps API key field) over `SettingsViewModel` (`sessionResumeWindowSec`, `poiSource` blank = auto, `googleMapsApiKey`, clamped setters). Keys `session_resume_window_sec`, `poi_source`, `google_maps_api_key` (`data/repository/SettingsRepository.kt`) are all in the settings backup (`data/backup/BackupParts.kt`). Runtime permission requests live in `MainActivity`; manifest adds `READ_CONTACTS`, `CALL_PHONE`, `READ_PHONE_STATE`, `<queries>` for Maps/`google.navigation`/`geo`, optional telephony and camera.
+`ui/settings/SettingsAssistant.kt` (resume-window chip row, POI-source chip row, Google Maps API key field) over `SettingsViewModel` (`sessionResumeWindowSec`, `poiSource` blank = auto, `googleMapsApiKey`, clamped setters). Keys `session_resume_window_sec`, `poi_source`, `google_maps_api_key`, the ElevenLabs API key and the per-provider TTS model prefs (`data/repository/SettingsRepository.kt`) are all in the settings backup (`data/backup/BackupParts.kt`); post-restore probes and key intake cover the ElevenLabs key. Speech synthesis itself is a separate contract (`features/TTS.md`). Runtime permission requests live in `MainActivity`; manifest adds `READ_CONTACTS`, `CALL_PHONE`, `READ_PHONE_STATE`, `<queries>` for Maps/`google.navigation`/`geo`, optional telephony and camera.
 
 ## Dependencies
 

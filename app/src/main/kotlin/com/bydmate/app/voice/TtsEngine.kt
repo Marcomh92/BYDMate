@@ -53,10 +53,30 @@ interface TtsEngine {
     fun playPcm(samples: FloatArray, sampleRate: Int): Boolean = false
 
     /** Streaming twin of [playPcm]: plays mono PCM chunks taken from [chunks] as they arrive; an
-     *  EMPTY array marks the end of the stream. Blocks the caller until everything was written.
-     *  True = real sound or a barge-in (superseded); false = nothing playable, a dead route or a
-     *  stalled stream. */
+     *  EMPTY array marks the end of the stream. Blocks the caller until the stream drained or
+     *  failed. True = real sound or a barge-in (superseded); false = nothing playable, a dead
+     *  route or a stalled stream. */
     fun playPcmStream(chunks: BlockingQueue<FloatArray>, sampleRate: Int): Boolean = false
+
+    /** Streaming playback with progress reporting: [progress] receives the cumulative written
+     *  frame count while the stream plays and a single [StreamProgress.onPlaybackSettled] call
+     *  with the frames actually rendered for this stream call once the track drained, stopped or
+     *  failed. That settled count is what a router uses to resume a dropped stream without
+     *  skipping words. Implementations block the caller until the stream settled (drain or
+     *  failure), invoke the progress callbacks on their playback thread, and publish the return
+     *  value only after `onPlaybackSettled` ran. The default implementation cannot report written
+     *  frames; it delegates to [playPcmStream]'s two-argument form and calls
+     *  [StreamProgress.onPlaybackSettled] with `0` (unknown) so the callback contract still holds.
+     *  Engines with real progress override it. */
+    fun playPcmStream(
+        chunks: BlockingQueue<FloatArray>,
+        sampleRate: Int,
+        progress: StreamProgress?,
+    ): Boolean {
+        val played = playPcmStream(chunks, sampleRate)
+        progress?.onPlaybackSettled(0L)
+        return played
+    }
 
     /** A speech queue for streamed replies: sentences enqueued one by one play back-to-back
      *  on the same audio track, and [speaking] stays true from the first played sample until

@@ -30,6 +30,7 @@ class IntegrationKeySlotsTest {
             KeySlot.GOOGLE,
             KeySlot.CUSTOM,
             KeySlot.MINIMAX,
+            KeySlot.ELEVENLABS,
             KeySlot.EXA,
             KeySlot.TELEGRAM_BOT,
             KeySlot.ABRP_TOKEN,
@@ -58,6 +59,17 @@ class IntegrationKeySlotsTest {
         assertFormError(KeyFormError.EMPTY, KeySlot.ABRP_TOKEN, mapOf("key" to ""))
         assertFormError(KeyFormError.EMPTY, KeySlot.ABRP_TOKEN, mapOf("key" to "   "))
         assertFormError(KeyFormError.HAS_SPACES, KeySlot.ABRP_TOKEN, mapOf("key" to "abrp token 12345"))
+    }
+
+    @Test
+    fun `ELEVENLABS accepts valid key and rejects empty or spaces`() {
+        assertEquals(
+            Result.success(KeySubmission(key = "el-key-12345")),
+            KeyFormValidator.validate(KeySlot.ELEVENLABS, mapOf("key" to "  el-key-12345  ")),
+        )
+        assertFormError(KeyFormError.EMPTY, KeySlot.ELEVENLABS, mapOf("key" to ""))
+        assertFormError(KeyFormError.EMPTY, KeySlot.ELEVENLABS, mapOf("key" to "   "))
+        assertFormError(KeyFormError.HAS_SPACES, KeySlot.ELEVENLABS, mapOf("key" to "el key 12345"))
     }
 
     @Test

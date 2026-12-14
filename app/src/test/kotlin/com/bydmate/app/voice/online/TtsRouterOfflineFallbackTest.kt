@@ -88,12 +88,12 @@ class TtsRouterOfflineFallbackTest {
         override suspend fun configured() = true
     }
 
-    /** Succeeds for the sentence "one" only. Keyed by text, not by call order: the router
+    /** Succeeds for [okText] only. Keyed by text, not by call order: the router
      *  synthesizes ahead of playback, so the order requests reach the backend is not fixed. */
-    private class FlakyBackend : OnlineTtsBackend {
+    private class FlakyBackend(private val okText: String) : OnlineTtsBackend {
         override val id = "gemini"
         override suspend fun synthesize(text: String, gender: TtsGender): TtsPcm {
-            if (text != "one") throw IOException("synthesis failed")
+            if (text != okText) throw IOException("synthesis failed")
             return TtsPcm(floatArrayOf(0.1f), 16_000)
         }
         override suspend fun configured() = true
@@ -102,11 +102,13 @@ class TtsRouterOfflineFallbackTest {
     /** Streams at 24 kHz; every synthesis path throws, after one chunk for texts in [chunkThenFail]. */
     private class FailingStreamBackend(private val chunkThenFail: Set<String> = emptySet()) : OnlineTtsBackend {
         override val id = "gemini"
+        val streamCalls: MutableList<String> = Collections.synchronizedList(mutableListOf())
         override suspend fun synthesize(text: String, gender: TtsGender): TtsPcm = throw IOException("whole refused")
         override suspend fun configured() = true
-        override suspend fun streamSampleRate() = 24_000
-        override suspend fun synthesizeStream(text: String, gender: TtsGender, onChunk: (FloatArray) -> Unit) {
-            if (text in chunkThenFail) onChunk(floatArrayOf(1f))
+        override suspend fun streamCapabilities() = StreamCapabilities(24_000, wordAlignment = false)
+        override suspend fun synthesizeStream(request: SpeechRequest, sink: SpeechChunkSink) {
+            streamCalls += request.text
+            if (request.text in chunkThenFail) sink.onChunk(SpeechChunk(request.clauseId, 0, floatArrayOf(1f), 24_000))
             throw IOException("stream broke")
         }
     }
@@ -131,7 +133,7 @@ class TtsRouterOfflineFallbackTest {
         delegate: TtsEngine,
         backend: OnlineTtsBackend,
         scope: CoroutineScope,
-        synthTimeoutMs: Long = TtsRouter.SYNTH_TIMEOUT_MS,
+        synthTimeoutMs: Long = TtsTimeouts.UNARY_MS,
         precache: List<String> = emptyList(),
     ) = TtsRouter(
         delegate = delegate,
@@ -208,8 +210,17 @@ class TtsRouterOfflineFallbackTest {
         val backend = ThrowingBackend()
         val delegate = FakeTtsEngine()
         val r = router(delegate, backend, testScope())
-        val reply = listOf("one", "two", "three", "four", "five", "six")
-        playAll(r.startQueue()!!, *reply.toTypedArray())
+        // Each clause is 20-40 chars so the segmenter emits it separately; a single enqueue
+        // carries the whole reply, like a streamed agent answer.
+        val reply = listOf(
+            "The first test sentence fails now.",
+            "The second test sentence fails too.",
+            "The third test sentence fails again.",
+            "The fourth test sentence still fails.",
+            "The fifth test sentence keeps failing.",
+            "The sixth test sentence ends the reply.",
+        )
+        playAll(r.startQueue()!!, reply.joinToString(" "))
         assertEquals(reply, delegate.queueEnqueued.toList())
         assertTrue(delegate.queueFinished)
         // awaitPlayed() of the reply returned only after the offline voice finished its share.
@@ -217,19 +228,24 @@ class TtsRouterOfflineFallbackTest {
         assertTrue(delegate.playPcmCalls.isEmpty())
         assertEquals(1, failures.size)
         assertTrue(failures[0].spokenOffline)
-        // After the first failure no further online requests start. Up to three may already be
-        // in flight by then (one awaited by the player, one buffered, one being handed over).
-        assertTrue("synthesize calls: ${backend.synthCalls}", backend.synthCalls <= 3)
+        // The first clause is retried on the same provider before the local hand-off: one free
+        // unheard retry plus two reconnects, then the exact remainder goes offline.
+        assertEquals(4, backend.synthCalls)
     }
 
     // G
     @Test
     fun `queue failing after the first sentence speaks the rest offline`() {
+        val first = "The first test sentence plays now."
+        val rest = listOf(
+            "The second test sentence falls back.",
+            "The third test sentence ends the reply.",
+        )
         val delegate = FakeTtsEngine()
-        val r = router(delegate, FlakyBackend(), testScope())
-        playAll(r.startQueue()!!, "one", "two", "three")
+        val r = router(delegate, FlakyBackend(first), testScope())
+        playAll(r.startQueue()!!, (listOf(first) + rest).joinToString(" "))
         assertEquals(1, delegate.playPcmCalls.size)
-        assertEquals(listOf("two", "three"), delegate.queueEnqueued.toList())
+        assertEquals(rest, delegate.queueEnqueued.toList())
         assertTrue(delegate.queueFinished)
         assertEquals(1, failures.size)
     }
@@ -248,36 +264,66 @@ class TtsRouterOfflineFallbackTest {
 
     // I
     @Test
-    fun `streaming queue failing after audio started does not repeat that sentence offline`() {
+    fun `a heard clause is retried twice on the provider, then repeated once locally`() {
+        // One clause is the resume unit: after the reconnect budget the interrupted clause is
+        // spoken again locally (at most one repeat), followed by the exact remainder.
+        val first = "The first streamed sentence breaks here."
+        val second = "The second streamed sentence fails next."
+        val backend = FailingStreamBackend(chunkThenFail = setOf(first))
         val delegate = FakeTtsEngine()
-        val r = router(delegate, FailingStreamBackend(chunkThenFail = setOf("one")), testScope())
-        playAll(r.startQueue()!!, "one", "two", "three")
-        assertEquals(listOf("two", "three"), delegate.queueEnqueued.toList())
+        val r = router(delegate, backend, testScope())
+        playAll(r.startQueue()!!, "$first $second")
+        assertEquals(listOf(first, second), delegate.queueEnqueued.toList())
+        assertEquals(3, backend.streamCalls.count { it == first })
         assertEquals(1, failures.size)
     }
 
     // J
     @Test
-    fun `streaming queue failing before any chunk speaks the whole reply offline`() {
-        // Repeated: the engine reports the empty stream as "not played" at the same moment the
-        // synthesis job reports its failure; whichever is seen first, the reply must go offline.
-        repeat(100) { round ->
-            failures.clear()
-            val delegate = FakeTtsEngine()
-            val r = router(delegate, FailingStreamBackend(), testScope())
-            playAll(r.startQueue()!!, "one", "two", "three")
-            assertEquals("round $round", listOf("one", "two", "three"), delegate.queueEnqueued.toList())
-            assertEquals("round $round", 1, failures.size)
-        }
+    fun `a stream ending before its first chunk is retried, then the whole reply goes offline`() {
+        // No audio was delivered, so the failure is unheard: the free retry plus two
+        // reconnects run on the same provider, then the exact remainder (current clause
+        // included) switches to the offline queue with one online-voice failure.
+        val reply = "The first test sentence plays now. " +
+            "The second test sentence falls back. " +
+            "The third test sentence ends the reply."
+        val delegate = FakeTtsEngine()
+        val backend = FailingStreamBackend()
+        val r = router(delegate, backend, testScope())
+        playAll(r.startQueue()!!, reply)
+        assertEquals(
+            listOf(
+                "The first test sentence plays now.",
+                "The second test sentence falls back.",
+                "The third test sentence ends the reply.",
+            ),
+            delegate.queueEnqueued.toList(),
+        )
+        assertTrue(delegate.queueFinished)
+        assertEquals(
+            "free retry plus two reconnects on the same provider",
+            4,
+            backend.streamCalls.count { it == "The first test sentence plays now." },
+        )
+        assertTrue(delegate.playPcmCalls.isEmpty())
+        assertEquals(1, failures.size)
+        assertTrue(failures[0].spokenOffline)
     }
 
     @Test
     fun `a stream that the audio device refuses is a playback failure even when synthesis then breaks`() {
+        // Each clause is 20-40 chars so the segmenter emits it separately (shorter texts would
+        // accumulate into one clause and never match chunkThenFail). The first clause delivers
+        // one chunk (heard) before the stream breaks while the device refuses playback — that
+        // is a playback failure, so the reply is silenced with no local queue and no
+        // online-voice failure, not retried.
+        val first = "The first refused sentence plays."
+        val reply = "$first The second refused sentence waits. The third refused sentence ends."
         repeat(100) { round ->
             failures.clear()
             val delegate = FakeTtsEngine().apply { streamPlayable = false }
-            val r = router(delegate, FailingStreamBackend(chunkThenFail = setOf("one")), testScope())
-            playAll(r.startQueue()!!, "one", "two", "three")
+            val r = router(delegate, FailingStreamBackend(chunkThenFail = setOf(first)), testScope())
+            playAll(r.startQueue()!!, reply)
             assertTrue("round $round", delegate.queueEnqueued.isEmpty())
             assertTrue("round $round", failures.isEmpty())
         }
@@ -288,8 +334,11 @@ class TtsRouterOfflineFallbackTest {
         val delegate = FakeTtsEngine()
         val r = router(delegate, ThrowingBackend(), testScope())
         val first = r.startQueue()!!
-        first.enqueue("one")
-        awaitTrue { delegate.queueEnqueued.contains("one") }
+        val sentence = "The first offline sentence falls back."
+        // A terminator at the end of a feed waits for following text; the trailing space closes
+        // the clause without finish(), like a sentence that arrived mid-reply.
+        first.enqueue("$sentence ")
+        awaitTrue { delegate.queueEnqueued.contains(sentence) }
         assertEquals(0, delegate.stopCalls)
         r.startQueue() // no stop() in between: e.g. an automation speaks while the agent answers
         assertEquals(1, delegate.stopCalls)
@@ -313,13 +362,14 @@ class TtsRouterOfflineFallbackTest {
         val delegate = FakeTtsEngine()
         val r = router(delegate, ThrowingBackend(), testScope())
         val queue = r.startQueue()!!
-        queue.enqueue("one")
-        awaitTrue { delegate.queueEnqueued.contains("one") }
-        assertEquals(listOf("one"), delegate.queueEnqueued.toList())
+        val sentence = "The first offline sentence falls back."
+        queue.enqueue("$sentence ")
+        awaitTrue { delegate.queueEnqueued.contains(sentence) }
+        assertEquals(listOf(sentence), delegate.queueEnqueued.toList())
         r.stop()
-        assertFalse(queue.enqueue("two"))
+        assertFalse(queue.enqueue("The rejected sentence never plays. "))
         Thread.sleep(100)
-        assertEquals(listOf("one"), delegate.queueEnqueued.toList())
+        assertEquals(listOf(sentence), delegate.queueEnqueued.toList())
         assertTrue(delegate.stopCalls >= 1)
     }
 }

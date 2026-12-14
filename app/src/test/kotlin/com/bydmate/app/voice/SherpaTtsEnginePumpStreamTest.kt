@@ -1,6 +1,7 @@
 package com.bydmate.app.voice
 
 import com.bydmate.app.voice.online.TtsRouter
+import com.bydmate.app.voice.online.TtsTimeouts
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -169,8 +170,10 @@ class SherpaTtsEnginePumpStreamTest {
     }
 
     @Test
-    fun `the stall limit outlasts the router's stream timeout plus its whole fallback`() {
-        assertTrue(SherpaTtsEngine.STREAM_STALL_MS > 2 * TtsRouter.SYNTH_TIMEOUT_MS)
+    fun `the stall limit outlasts a unary request and the whole reconnect budget, but not the hang rescue`() {
+        assertTrue(SherpaTtsEngine.STREAM_STALL_MS > TtsTimeouts.UNARY_MS)
+        // Three heard-clause reconnects: a first-chunk deadline plus the longest backoff each.
+        assertTrue(SherpaTtsEngine.STREAM_STALL_MS > 3 * (TtsTimeouts.FIRST_CHUNK_MS + 600L))
         assertTrue(SherpaTtsEngine.STREAM_STALL_MS < SherpaTtsEngine.STREAM_WAIT_BOUND_MS)
     }
 
@@ -184,8 +187,28 @@ class SherpaTtsEnginePumpStreamTest {
         assertFalse(result.played)
     }
 
+    // A1: no whole-stream wall-clock cap anywhere in the streaming path — a 30 s stream with
+    // continuous chunks plays to the end marker with the track never parking.
+    @Test
+    fun `a thirty-second stream with continuous chunks is never cut`() {
+        val h = Harness(*Array(100) { chunk(300) }, end)
+        h.chunkLatencyMs = 300
+        val result = h.run()
+        assertTrue(result.played)
+        assertEquals(0, result.pauses)
+        assertEquals(30_000L, result.framesWritten)
+        assertTrue("continuous audio never parks the track", h.events.none { it == "pause" })
+    }
+
+    // The harness speaks fake milliseconds (one frame sounds for 1 ms), so its frame
+    // pre-roll is the engine's millisecond pre-roll by construction.
+    @Test
+    fun `the engine pre-roll is the documented 300 ms`() {
+        assertEquals(300, SherpaTtsEngine.STREAM_PREROLL_MS)
+    }
+
     private companion object {
-        const val PREROLL = 300
+        const val PREROLL = SherpaTtsEngine.STREAM_PREROLL_MS
         const val STALL_MS = 10_000L
         const val POLL_MS = 40L
     }

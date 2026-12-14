@@ -1,3 +1,5 @@
+@file:Suppress("TooManyFunctions") // one settings page: cards, rows and their small helpers
+
 package com.bydmate.app.ui.settings
 
 import android.Manifest
@@ -83,6 +85,7 @@ import com.bydmate.app.voice.AgentPersona
 import com.bydmate.app.voice.TtsGender
 import com.bydmate.app.voice.TtsVoiceCatalog
 import com.bydmate.app.voice.VoiceLanguage
+import com.bydmate.app.voice.online.OnlineProviderCatalog
 import com.bydmate.app.voice.online.OnlineVoiceCatalog
 
 private enum class AssistantPage { MAIN, LANGUAGE, CONNECTION, VOICE, BUTTON, MORE }
@@ -427,20 +430,18 @@ private fun AssistantSummaryTiles(
     } else {
         when (state.ttsSource) {
             OnlineVoiceCatalog.GEMINI -> {
-                val stored = state.onlineVoiceSelection[OnlineVoiceCatalog.prefKey(OnlineVoiceCatalog.GEMINI, currentGender)]
-                val voice = OnlineVoiceCatalog.resolve(OnlineVoiceCatalog.GEMINI, currentGender, stored, voiceLanguage)
-                    ?: OnlineVoiceCatalog.resolve(OnlineVoiceCatalog.GEMINI, currentGender, stored)
-                val voiceName = voice.labelRes?.let { stringResource(it) } ?: voice.id
-                "Gemini · $voiceName" to stringResource(R.string.settings_assistant_voice_online_sub)
+                onlineVoiceTileValue(OnlineVoiceCatalog.GEMINI, currentGender, voiceLanguage, state) to
+                    stringResource(R.string.settings_assistant_voice_online_sub)
             }
             OnlineVoiceCatalog.SEED -> {
-                val stored = state.onlineVoiceSelection[OnlineVoiceCatalog.prefKey(OnlineVoiceCatalog.SEED, currentGender)]
-                val voice = OnlineVoiceCatalog.resolve(OnlineVoiceCatalog.SEED, currentGender, stored, voiceLanguage)
-                    ?: OnlineVoiceCatalog.resolve(OnlineVoiceCatalog.SEED, currentGender, stored)
-                val voiceName = voice.labelRes?.let { stringResource(it) } ?: voice.id
-                "Seed · $voiceName" to stringResource(R.string.settings_assistant_voice_online_sub)
+                onlineVoiceTileValue(OnlineVoiceCatalog.SEED, currentGender, voiceLanguage, state) to
+                    stringResource(R.string.settings_assistant_voice_online_sub)
             }
-            "minimax" -> "MiniMax" to stringResource(R.string.settings_assistant_voice_online_sub)
+            OnlineVoiceCatalog.ELEVENLABS -> {
+                onlineVoiceTileValue(OnlineVoiceCatalog.ELEVENLABS, currentGender, voiceLanguage, state) to
+                    stringResource(R.string.settings_assistant_voice_online_sub)
+            }
+            OnlineProviderCatalog.MINIMAX -> "MiniMax" to stringResource(R.string.settings_assistant_voice_online_sub)
             else -> stringResource(TtsVoiceCatalog.byId(state.ttsVoice).labelRes) to
                 stringResource(R.string.settings_assistant_voice_offline_sub)
         }
@@ -516,6 +517,21 @@ private fun AssistantSummaryTiles(
             }
         }
     }
+}
+
+@Composable
+private fun onlineVoiceTileValue(
+    source: String,
+    gender: TtsGender,
+    language: VoiceLanguage,
+    state: SettingsUiState,
+): String {
+    val stored = state.onlineVoiceSelection[OnlineVoiceCatalog.prefKey(source, gender)]
+    val voice = OnlineVoiceCatalog.resolve(source, gender, stored, language)
+        ?: OnlineVoiceCatalog.resolve(source, gender, stored)
+    val voiceName = voice.labelRes?.let { stringResource(it) } ?: voice.id
+    val providerLabel = OnlineProviderCatalog.byId(source)?.label ?: source
+    return "$providerLabel · $voiceName"
 }
 
 @Composable

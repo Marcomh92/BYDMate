@@ -15,7 +15,6 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 import java.util.Base64
-import java.util.concurrent.TimeUnit
 
 /**
  * Gemini speech synthesis authenticated by the user's Google AI Studio key, used when no
@@ -29,13 +28,14 @@ class GoogleAiStudioTtsBackend(
     private val languageFor: () -> VoiceLanguage,
     http: OkHttpClient,
     private val connections: LlmConnectionResolver,
+    private val modelFor: () -> String = { MODEL },
 ) : OnlineTtsBackend {
 
-    // Dedicated client with a hard wall-clock timeout: the router's coroutine timeout only
-    // interrupts suspending calls, while OkHttp's blocking execute() needs its own cut-off.
-    // Cloud TTS renders the whole sentence before answering, so a long sentence legitimately
-    // takes well over the old 10 s cap.
-    private val ttsHttp = http.newBuilder().callTimeout(CALL_TIMEOUT_SEC, TimeUnit.SECONDS).build()
+    // Unary requests render the whole clause before answering, so they get one bounded
+    // whole-call budget; streaming requests use a per-read idle bound and no callTimeout, so
+    // a long answer is never cut by a wall clock (the defect this path replaces).
+    private val ttsHttp = http.forUnary()
+    private val streamHttp = http.forStreaming()
 
     /** Always the `gemini` source: this class is one transport of it, never a source of its own. */
     override val id: String = OnlineVoiceCatalog.GEMINI
@@ -51,7 +51,9 @@ class GoogleAiStudioTtsBackend(
      *  same voice, and the same phrase in another language is different audio again, so a cached
      *  phrase must never replay across transports or languages. */
     override suspend fun voiceIdentity(gender: TtsGender): String =
-        "google|$MODEL|${voiceFor(gender)}|${languageCode(languageFor())}|wav"
+        "google|${modelFor()}|${voiceFor(gender)}|${languageCode(languageFor())}|pcm$PCM_RATE"
+
+    override suspend fun streamCapabilities(): StreamCapabilities = StreamCapabilities(PCM_RATE, wordAlignment = false)
 
     override suspend fun synthesize(text: String, gender: TtsGender): TtsPcm =
         withContext(Dispatchers.IO) {
@@ -59,25 +61,59 @@ class GoogleAiStudioTtsBackend(
                 ?: throw IOException("Gemini TTS: Google AI Studio key not configured")
             val voice = voiceFor(gender)
             val language = languageFor()
-            Log.d(TAG, "synthesize model=$MODEL voice=$voice gender=$gender lang=${language.code} chars=${text.length}")
+            val model = modelFor()
+            Log.d(TAG, "synthesize model=$model voice=$voice gender=$gender lang=${language.code} chars=${text.length}")
             val request = Request.Builder()
-                .url(generateContentUrl(connection.baseUrl))
+                .url(generateContentUrl(connection.baseUrl, model))
                 .addHeader("x-goog-api-key", connection.apiKey)
                 .post(requestBody(text, voice, language).toString().toRequestBody(JSON_MEDIA))
                 .build()
-            val body = ttsHttp.newCall(request).execute().use { resp ->
-                val raw = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) {
-                    val detail = raw.take(MAX_ERROR_CHARS).trim()
-                    throw IOException(
-                        if (detail.isEmpty()) "Gemini TTS HTTP ${resp.code}"
-                        else "Gemini TTS HTTP ${resp.code}: $detail"
-                    )
+            val call = ttsHttp.newCall(request)
+            val body = callWithCancelWatcher(call) {
+                call.execute().use { resp ->
+                    val raw = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) throw httpError(resp.code, raw)
+                    raw
                 }
-                raw
             }
             decodeAudio(body)
         }
+
+    /** Streams one clause through `:streamGenerateContent?alt=sse`: Google emits base64 L16 PCM
+     *  24 kHz mono per SSE event, so playback starts on the first event instead of waiting for a
+     *  whole rendered clause. The stream has no overall wall clock; silence between events is
+     *  bounded by the client's read timeout. */
+    override suspend fun synthesizeStream(request: SpeechRequest, sink: SpeechChunkSink) {
+        withContext(Dispatchers.IO) {
+            val connection = connections.get(LlmConnectionResolver.ID_GOOGLE)
+                ?: throw IOException("Gemini TTS: Google AI Studio key not configured")
+            val voice = request.voice.ifBlank { voiceFor(request.gender) }
+            val language = languageFor()
+            val model = request.model.ifBlank { modelFor() }
+            val httpRequest = Request.Builder()
+                .url(streamGenerateContentUrl(connection.baseUrl, model))
+                .addHeader("x-goog-api-key", connection.apiKey)
+                .post(requestBody(request.text, voice, language).toString().toRequestBody(JSON_MEDIA))
+                .build()
+            val call = streamHttp.newCall(httpRequest)
+            callWithCancelWatcher(call) {
+                call.execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        throw httpError(resp.code, resp.body?.string().orEmpty())
+                    }
+                    val source = resp.body?.source() ?: throw IOException("Gemini TTS: empty body")
+                    readGeminiSse(source, request.clauseId, PCM_RATE, sink)
+                }
+            }
+        }
+    }
+
+    private fun httpError(code: Int, raw: String): IOException {
+        val detail = raw.take(MAX_ERROR_CHARS).trim()
+        return IOException(
+            if (detail.isEmpty()) "Gemini TTS HTTP $code" else "Gemini TTS HTTP $code: $detail"
+        )
+    }
 
     private fun requestBody(text: String, voice: String, language: VoiceLanguage): JSONObject = JSONObject().apply {
         put(
@@ -139,11 +175,10 @@ class GoogleAiStudioTtsBackend(
         private const val TAG = "GoogleAiStudioTts"
         private val JSON_MEDIA = "application/json".toMediaType()
 
-        /** Same model family the OpenRouter `gemini` route serves; Google's id carries no vendor prefix. */
-        const val MODEL = "gemini-3.8-flash-tts"
+        /** Default Gemini TTS model; Settings may pick the fast variant instead. */
+        const val MODEL = OnlineProviderCatalog.GEMINI_QUALITY_MODEL
 
-        private const val CALL_TIMEOUT_SEC = 15L
-        private const val PCM_RATE = 24_000
+        private const val PCM_RATE = OnlineProviderCatalog.SAMPLE_RATE
         private const val MIN_AUDIO_BYTES = 256
         private const val MAX_ERROR_CHARS = 2_000
         private const val GENERATE_HOST = "https://generativelanguage.googleapis.com/v1beta"
@@ -178,9 +213,86 @@ class GoogleAiStudioTtsBackend(
             return "$root/models/$model:generateContent"
         }
 
+        /** Streaming variant: `.../models/<model>:streamGenerateContent?alt=sse` (L16 PCM events). */
+        internal fun streamGenerateContentUrl(baseUrl: String, model: String = MODEL): String {
+            val root = baseUrl.trim().trimEnd('/').removeSuffix("/openai")
+            return "$root/models/$model:streamGenerateContent?alt=sse"
+        }
+
         private fun isWav(bytes: ByteArray): Boolean =
             bytes.size >= 12 &&
                 String(bytes, 0, 4, Charsets.US_ASCII) == "RIFF" &&
                 String(bytes, 8, 4, Charsets.US_ASCII) == "WAVE"
     }
 }
+
+/** Per-stream decode/sink state shared by the Gemini SSE line handlers. */
+private class GeminiSseState(val clauseId: Int, val sampleRate: Int, val sink: SpeechChunkSink) {
+    val decoder = Pcm16StreamDecoder(sampleRate)
+    var chunkIndex = 0
+    var delivered = 0
+}
+
+/** Reads one Gemini SSE audio stream; emits PCM chunks as their events arrive. */
+private suspend fun readGeminiSse(
+    source: okio.BufferedSource,
+    clauseId: Int,
+    sampleRate: Int,
+    sink: SpeechChunkSink,
+) {
+    val state = GeminiSseState(clauseId, sampleRate, sink)
+    var done = false
+    while (!done) {
+        val line = source.readUtf8Line()
+        done = if (line == null) true else handleGeminiLine(line, state)
+    }
+    if (state.decoder.carriedBytes > 0) {
+        Log.w(GEMINI_TAG, "stream ended with ${state.decoder.carriedBytes} unpaired PCM byte(s), dropped")
+    }
+    if (state.delivered == 0) throw IOException("Gemini TTS: stream ended without audio")
+}
+
+private suspend fun handleGeminiLine(line: String, state: GeminiSseState): Boolean {
+    val payload = geminiSsePayload(line) ?: return false
+    if (payload == "[DONE]") return true
+    val parts = geminiParts(payload) ?: return false
+    emitGeminiParts(parts, state)
+    return false
+}
+
+private fun geminiSsePayload(line: String): String? {
+    if (!line.startsWith("data:")) return null
+    return line.removePrefix("data:").trim().ifEmpty { null }
+}
+
+private fun geminiParts(payload: String): JSONArray? {
+    val event = runCatching { JSONObject(payload) }.getOrElse {
+        throw IOException("Gemini TTS: malformed stream event", it)
+    }
+    event.optJSONObject("error")?.let { err ->
+        val message = err.optString("message").ifBlank { err.toString() }.take(2_000)
+        throw IOException("Gemini TTS stream error: $message")
+    }
+    return event.optJSONArray("candidates")?.optJSONObject(0)
+        ?.optJSONObject("content")?.optJSONArray("parts")
+}
+
+private suspend fun emitGeminiParts(parts: JSONArray, state: GeminiSseState) {
+    for (i in 0 until parts.length()) {
+        val encoded = parts.optJSONObject(i)?.optJSONObject("inlineData")?.optString("data").orEmpty()
+        val samples = if (encoded.isEmpty()) null else decodeSseChunk(encoded, state.decoder)
+        if (samples != null && samples.isNotEmpty()) {
+            state.sink.onChunk(SpeechChunk(state.clauseId, state.chunkIndex++, samples, state.sampleRate))
+            state.delivered++
+        }
+    }
+}
+
+private fun decodeSseChunk(encoded: String, decoder: Pcm16StreamDecoder): FloatArray? {
+    val bytes = runCatching { Base64.getDecoder().decode(encoded) }.getOrElse {
+        throw IOException("Gemini TTS: undecodable stream payload", it)
+    }
+    return decoder.feed(bytes)
+}
+
+private const val GEMINI_TAG = "GoogleAiStudioTts"

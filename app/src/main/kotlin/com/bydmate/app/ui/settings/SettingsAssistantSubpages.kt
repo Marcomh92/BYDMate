@@ -1,3 +1,5 @@
+@file:Suppress("TooManyFunctions") // one file for the assistant subpages; each page is a card composition
+
 package com.bydmate.app.ui.settings
 
 import androidx.compose.foundation.layout.Arrangement
@@ -58,6 +60,9 @@ import com.bydmate.app.ui.theme.BydTheme
 import com.bydmate.app.voice.AsrModelSpec
 import com.bydmate.app.voice.GigaAmModelManager
 import com.bydmate.app.voice.VoiceLanguage
+import com.bydmate.app.voice.online.OnlineProviderCatalog
+import com.bydmate.app.voice.online.OnlineVoiceCatalog
+import com.bydmate.app.voice.online.SpeechModelTier
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -78,6 +83,8 @@ internal fun AssistantLanguagePage(
         ttsSource = state.ttsSource,
         ttsVoice = state.ttsVoice,
         ttsReady = state.ttsReadyVoices,
+        elevenLabsKeySet = state.elevenLabsKeySet,
+        minimaxKeySet = state.minimaxKeySet,
     )
 
     AssistantBackRow(onBack = onBack)
@@ -278,7 +285,10 @@ internal fun AssistantVoicePage(
     keyEntryVm: KeyEntryViewModel = hiltViewModel(),
 ) {
     val colors = BydTheme.colors
-    var minimaxKeyOpen by remember { mutableStateOf(false) }
+    // The two key cards share one KeyEntryViewModel whose QR session is per-slot, so the panels
+    // are mutually exclusive (mirrors ConnectionPanel on the connection page): opening one panel
+    // while the other is open would otherwise hijack its session.
+    var openKeyPanel by remember { mutableStateOf<KeySlot?>(null) }
 
     AssistantBackRow(onBack = onBack)
     SectionHeader(text = stringResource(R.string.setup_step_voice))
@@ -311,6 +321,7 @@ internal fun AssistantVoicePage(
         openRouterKeySet = state.openRouterApiKey.isNotBlank(),
         minimaxKeySet = state.minimaxKeySet,
         googleKeySet = state.googleApiKey.isNotBlank(),
+        elevenLabsKeySet = state.elevenLabsKeySet,
         onSelectGender = viewModel::setAgentGender,
         onSelectOffline = viewModel::chooseOfflineVoice,
         onSelectOnline = viewModel::setTtsSource,
@@ -344,20 +355,48 @@ internal fun AssistantVoicePage(
     if (voiceLanguage == VoiceLanguage.RU) {
         MiniMaxSettingsCard(
             state = state,
-            keyPanelOpen = minimaxKeyOpen,
+            keyPanelOpen = openKeyPanel == KeySlot.MINIMAX,
             keyEntryVm = keyEntryVm,
             onSelectProvider = viewModel::setMinimaxProvider,
             onToggleKeyPanel = {
-                minimaxKeyOpen = !minimaxKeyOpen
-                Trace.event(TraceArea.USER, "settings_key_panel", "slot" to KeySlot.MINIMAX.name, "open" to minimaxKeyOpen)
+                val next = if (openKeyPanel == KeySlot.MINIMAX) null else KeySlot.MINIMAX
+                openKeyPanel = next
+                Trace.event(TraceArea.USER, "settings_key_panel", "slot" to KeySlot.MINIMAX.name, "open" to (next == KeySlot.MINIMAX))
             },
             onDeleteKey = {
                 Trace.event(TraceArea.USER, "settings_conn_delete_key", "slot" to KeySlot.MINIMAX.name)
-                minimaxKeyOpen = false
+                openKeyPanel = null
                 viewModel.setMinimaxKey("")
             },
             onStored = { viewModel.reloadConnections() },
-            onCloseKeyPanel = { minimaxKeyOpen = false },
+            onCloseKeyPanel = { openKeyPanel = null },
+        )
+    }
+
+    ElevenLabsSettingsCard(
+        state = state,
+        keyPanelOpen = openKeyPanel == KeySlot.ELEVENLABS,
+        keyEntryVm = keyEntryVm,
+        onToggleKeyPanel = {
+            val next = if (openKeyPanel == KeySlot.ELEVENLABS) null else KeySlot.ELEVENLABS
+            openKeyPanel = next
+            Trace.event(TraceArea.USER, "settings_key_panel", "slot" to KeySlot.ELEVENLABS.name, "open" to (next == KeySlot.ELEVENLABS))
+        },
+        onDeleteKey = {
+            Trace.event(TraceArea.USER, "settings_conn_delete_key", "slot" to KeySlot.ELEVENLABS.name)
+            openKeyPanel = null
+            viewModel.setElevenLabsKey("")
+        },
+        onStored = { viewModel.reloadConnections() },
+        onCloseKeyPanel = { openKeyPanel = null },
+    )
+    // One FAST/QUALITY card per multi-model provider, in catalog order; single-model providers
+    // self-skip inside the card, so a future multi-model provider needs no edit here.
+    OnlineProviderCatalog.ALL.forEach { provider ->
+        OnlineTtsModelCard(
+            providerId = provider.id,
+            state = state,
+            viewModel = viewModel,
         )
     }
 }
@@ -400,6 +439,139 @@ private fun VoiceTuningCard(state: SettingsUiState, viewModel: SettingsViewModel
                 buttonLabel = stringResource(R.string.settings_tts_preview_button),
                 onClick = { viewModel.previewVoice() },
                 style = SettingButtonStyle.Secondary,
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ElevenLabsSettingsCard(
+    state: SettingsUiState,
+    keyPanelOpen: Boolean,
+    keyEntryVm: KeyEntryViewModel,
+    onToggleKeyPanel: () -> Unit,
+    onDeleteKey: () -> Unit,
+    onStored: () -> Unit,
+    onCloseKeyPanel: () -> Unit,
+) {
+    val colors = BydTheme.colors
+    val title = OnlineProviderCatalog.byId(OnlineVoiceCatalog.ELEVENLABS)?.label
+        ?: OnlineVoiceCatalog.ELEVENLABS
+    Card(
+        shape = RoundedCornerShape(12.dp),
+        colors = CardDefaults.cardColors(containerColor = colors.cardSurfaceElevated),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(title, color = colors.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+            Row(
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = stringResource(R.string.settings_conn_api_key_label),
+                        color = colors.textPrimary,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Text(
+                        text = stringResource(
+                            if (state.elevenLabsKeySet) R.string.setup_key_saved
+                            else R.string.settings_conn_key_not_set,
+                        ),
+                        color = if (state.elevenLabsKeySet) colors.accentGreen else colors.textSecondary,
+                        fontSize = 13.sp,
+                    )
+                }
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    SetupSecondaryButton(
+                        text = stringResource(
+                            if (state.elevenLabsKeySet) R.string.settings_conn_from_phone
+                            else R.string.settings_conn_enter_key,
+                        ),
+                        icon = Icons.Outlined.QrCode2,
+                        onClick = onToggleKeyPanel,
+                    )
+                    if (state.elevenLabsKeySet) {
+                        SetupGhostButton(
+                            text = stringResource(R.string.settings_conn_delete_key),
+                            onClick = onDeleteKey,
+                        )
+                    }
+                }
+            }
+            if (keyPanelOpen) {
+                ExpandableKeyPanelCard(
+                    title = title,
+                    slot = KeySlot.ELEVENLABS,
+                    keyEntryVm = keyEntryVm,
+                    savedKey = "",
+                    isConfigured = state.elevenLabsKeySet,
+                    savedModelLabel = null,
+                    onStored = onStored,
+                    onClose = onCloseKeyPanel,
+                )
+            }
+        }
+    }
+}
+
+/**
+ * FAST/QUALITY model picker for a streaming online TTS provider with more than one model
+ * (Gemini, ElevenLabs). Single-model providers render nothing. Tapping a tier selects the first
+ * catalog model of that tier; tapping the already-active tier keeps the current model.
+ */
+@Composable
+private fun OnlineTtsModelCard(
+    providerId: String,
+    state: SettingsUiState,
+    viewModel: SettingsViewModel,
+) {
+    val models = OnlineProviderCatalog.models(providerId)
+    if (models.size < 2) return
+    val selected = state.onlineTtsModels[providerId]
+        ?: OnlineProviderCatalog.defaultModel(providerId)
+    val tiers = listOf(SpeechModelTier.FAST, SpeechModelTier.QUALITY)
+        .filter { tier -> models.any { it.tier == tier } }
+    if (tiers.isEmpty()) return
+    val selectedTier = OnlineProviderCatalog.modelOption(providerId, selected)?.tier
+        ?: SpeechModelTier.QUALITY
+    val colors = BydTheme.colors
+    Card(
+        shape = RoundedCornerShape(12.dp),
+        colors = CardDefaults.cardColors(containerColor = colors.cardSurfaceElevated),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 12.dp)) {
+            SettingChipRow(
+                title = OnlineProviderCatalog.byId(providerId)?.label ?: providerId,
+                description = stringResource(R.string.settings_tts_model_label),
+                options = tiers.map { tier ->
+                    stringResource(
+                        if (tier == SpeechModelTier.FAST) R.string.settings_tts_model_fast
+                        else R.string.settings_tts_model_quality,
+                    )
+                },
+                selectedIndex = tiers.indexOf(selectedTier).coerceAtLeast(0),
+                onSelect = { index ->
+                    val tier = tiers[index]
+                    // Tapping the already-active tier keeps the current model.
+                    val model = if (selectedTier == tier) {
+                        selected
+                    } else {
+                        models.firstOrNull { it.tier == tier }?.id ?: return@SettingChipRow
+                    }
+                    viewModel.setOnlineTtsModel(providerId, model)
+                },
             )
         }
     }

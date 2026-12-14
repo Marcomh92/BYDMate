@@ -13,6 +13,8 @@ class TtsSourceMigrationTest {
         val cases = listOf(
             Triple("openai", "offline", "offline"),
             Triple("gemini", "gemini", null),
+            Triple("elevenlabs", "elevenlabs", null),
+            Triple("seed", "seed", null),
             Triple("offline", "offline", null),
             Triple("minimax", "minimax", null),
         )

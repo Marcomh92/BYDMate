@@ -45,4 +45,29 @@ class TtsSourcePolicyTest {
             )
         }
     }
+
+    // ElevenLabs voices are multilingual (null language set), so the stored source is kept
+    // for every language exactly like gemini.
+    @Test
+    fun `elevenlabs stays elevenlabs for every language`() {
+        VoiceLanguage.entries.forEach { lang ->
+            assertEquals(
+                lang.name,
+                OnlineVoiceCatalog.ELEVENLABS,
+                effectiveTtsSource(OnlineVoiceCatalog.ELEVENLABS, TtsGender.MALE, lang),
+            )
+            assertEquals(
+                lang.name,
+                OnlineVoiceCatalog.ELEVENLABS,
+                effectiveTtsSource(OnlineVoiceCatalog.ELEVENLABS, TtsGender.FEMALE, lang),
+            )
+        }
+    }
+
+    @Test
+    fun `unknown and empty sources pass through untouched`() {
+        assertEquals("retired-provider", effectiveTtsSource("retired-provider", TtsGender.MALE, VoiceLanguage.RU))
+        assertEquals("retired-provider", effectiveTtsSource("retired-provider", TtsGender.FEMALE, VoiceLanguage.NL))
+        assertEquals("", effectiveTtsSource("", TtsGender.MALE, VoiceLanguage.RU))
+    }
 }

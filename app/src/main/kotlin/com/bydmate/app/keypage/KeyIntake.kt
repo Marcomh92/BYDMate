@@ -34,6 +34,7 @@ class KeyIntake @Inject constructor(
     /** Probes (for LLM and Telegram slots) and stores [submission] into [slot] according to the shared intake rule. */
     suspend fun submit(slot: KeySlot, submission: KeySubmission): KeyOutcome = when (slot) {
         KeySlot.MINIMAX -> saveDirect(slot, SettingsRepository.KEY_MINIMAX_TTS_KEY, submission.key)
+        KeySlot.ELEVENLABS -> saveDirect(slot, SettingsRepository.KEY_ELEVENLABS_API_KEY, submission.key)
         KeySlot.EXA -> saveDirect(slot, SettingsRepository.KEY_EXA_API_KEY, submission.key)
         KeySlot.TELEGRAM_BOT -> submitTelegramBot(submission)
         KeySlot.ABRP_TOKEN -> saveDirect(slot, SettingsRepository.KEY_ABRP_USER_TOKEN, submission.key)
@@ -165,6 +166,7 @@ class KeyIntake @Inject constructor(
             conn to values
         }
         KeySlot.MINIMAX,
+        KeySlot.ELEVENLABS,
         KeySlot.EXA,
         KeySlot.TELEGRAM_BOT,
         KeySlot.ABRP_TOKEN,

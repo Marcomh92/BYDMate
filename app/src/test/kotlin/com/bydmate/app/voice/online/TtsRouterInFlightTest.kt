@@ -94,9 +94,11 @@ class TtsRouterInFlightTest {
         val delegate = FakeTtsEngine()
         val router = TtsRouter(delegate = delegate, backends = listOf(backend), selectedSource = { "gemini" }, scope = scope)
         val old = router.startQueue()!!
-        old.enqueue("Старое.")
+        // A terminator followed by a space closes the clause without finish(), like a
+        // sentence that arrived mid-reply; synthesis of the old queue is in flight below.
+        old.enqueue("The old answer is cancelled now. ")
         scheduler.runCurrent()
-        router.startQueue()!!.enqueue("Новое.")
+        router.startQueue()!!.enqueue("The new answer plays instead. ")
         scheduler.advanceUntilIdle()
         assertEquals(1, delegate.playPcmCalls.size)
         assertFalse(old.enqueue("Ещё старое.")) // superseded
@@ -124,7 +126,7 @@ class TtsRouterInFlightTest {
         router.speak("первое")
         router.speak("второе")
         scheduler.runCurrent()
-        router.startQueue()!!.enqueue("Ответ.")
+        router.startQueue()!!.enqueue("The queued reply plays once. ")
         scheduler.advanceUntilIdle()
         assertEquals(1, delegate.playPcmCalls.size)
     }

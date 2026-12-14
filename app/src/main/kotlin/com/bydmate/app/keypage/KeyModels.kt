@@ -6,6 +6,7 @@ enum class KeySlot {
     GOOGLE,
     CUSTOM,
     MINIMAX,
+    ELEVENLABS,
     EXA,
     TELEGRAM_BOT,
     ABRP_TOKEN,

@@ -14,7 +14,12 @@ import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
 import org.apache.commons.compress.compressors.bzip2.BZip2CompressorInputStream
 import java.io.BufferedInputStream
 import java.io.File
+import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
+
+/** Thrown by [TtsModelManager.download] when the fetched archive does not match
+ *  [TtsVoice.sha256]; distinct from unpack failures so the caller log keeps the reason. */
+internal class ChecksumMismatchException(message: String) : IllegalStateException(message)
 
 /** Downloads and unpacks a TTS voice archive, selected by [TtsVoice.modelDirId]
  *  (several voices can share one archive/dir -- see [TtsVoiceEngine.VITS_MULTI]).
@@ -106,6 +111,10 @@ class TtsModelManager(
                             }
                         }
                     }
+                    // Verify before any unpack: a corrupted or tampered archive must never
+                    // reach untarFlatten. Voices without a published digest skip the check.
+                    ensureActive()
+                    verifyArchiveChecksum(tmp, voice)
                     diskMutex.withLock {
                         // Checked under the lock: a delete that cancelled us has
                         // either finished (we bail here) or runs strictly after
@@ -134,6 +143,15 @@ class TtsModelManager(
                 }
             }.onFailure { if (it is CancellationException) throw it }
         }
+
+    /** Fails the download when [voice.sha256] is set and the archive does not match it. */
+    private fun verifyArchiveChecksum(archive: File, voice: TtsVoice) {
+        if (voice.sha256.isBlank()) return
+        val actual = sha256Hex(archive)
+        if (!actual.equals(voice.sha256, ignoreCase = true)) {
+            throw ChecksumMismatchException("sha256 mismatch for ${voice.modelDirId}")
+        }
+    }
 
     private fun publishStaged(staging: File, target: File, backup: File) {
         backup.deleteRecursively()
@@ -255,5 +273,19 @@ class TtsModelManager(
          *  (field defect: the Artem voice went silent, 2026-07-08). */
         internal fun isJunkPath(path: String): Boolean =
             path.split('/').any { it.startsWith("._") || it == ".DS_Store" || it == "__MACOSX" }
+
+        /** Lower-case hex SHA-256 of [file], streaming so a large archive is not buffered. */
+        internal fun sha256Hex(file: File): String {
+            val digest = MessageDigest.getInstance("SHA-256")
+            file.inputStream().use { input ->
+                val buf = ByteArray(64 * 1024)
+                while (true) {
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    digest.update(buf, 0, n)
+                }
+            }
+            return digest.digest().joinToString("") { "%02x".format(it) }
+        }
     }
 }
