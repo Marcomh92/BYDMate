@@ -238,7 +238,6 @@
     <string name="settings_model_caption_fast">хуткі, па змаўчанні</string>
     <string name="settings_model_caption_smart">разумнейшы</string>
     <string name="settings_exa_section_header">Exa</string>
-    <string name="settings_exa_search_hint">Для пошуку ў інтэрнэце галасавым агентам. Без ключа пошук ідзе праз OpenRouter</string>
 
     <!-- Settings: Model picker dialog -->
     <string name="settings_model_picker_title">Выбар мадэлі</string>
@@ -1537,7 +1536,6 @@
     <string name="settings_search_source_exa">Exa</string>
     <string name="settings_search_source_native">убудаваны пошук падключэння</string>
     <string name="settings_search_source_none">недаступны</string>
-    <string name="settings_search_status_hint">Без ключа Exa агент выкарыстоўвае ўбудаваны пошук бягучага падключэння. Калі і ён недаступны, агент сумленна скажа, што пошук не працуе.</string>
     <string name="settings_section_service_title">Сэрвіс і даныя</string>
     <string name="settings_battery_capacity_desc">Выкарыстоўваецца для ацэнкі запасу ходу і кошту</string>
     <string name="settings_tariff_trip_desc">Якім тарыфам лічыць кошт паездак</string>

@@ -98,6 +98,10 @@ class AgentOrchestrator @Inject @Suppress("LongParameterList") constructor(
      *  Null when the session started clean. */
     private var pendingHandover: String? = null
 
+    /** Tool schemas frozen at session start. A key-gated pack must appear or disappear at the next
+     *  session boundary, not mid-conversation, so the provider prefix cache stays stable. */
+    private var frozenToolSchemasJson: String? = null
+
     /** The instant the current utterance was triggered. [ask] judges the inactivity window at this
      *  moment, not at send time (A11). Zero = nobody recorded one; the clock at entry is used. */
     private val triggerAtMs = AtomicLong(0L)
@@ -166,7 +170,7 @@ class AgentOrchestrator @Inject @Suppress("LongParameterList") constructor(
             val turn = prepareLiveTurn(text, triggeredAtMs)
             try {
                 val result = runLoop(
-                    history, sessionSystemMessages(), tools.schemas(),
+                    history, sessionSystemMessages(), sessionToolSchemas(),
                     allowAutomationTools = true, onSentence, onFiller,
                     onTerminal = { lastAnswerAt = nowMs() },
                 )
@@ -385,11 +389,21 @@ class AgentOrchestrator @Inject @Suppress("LongParameterList") constructor(
     private fun sessionSystemMessages(): List<AgentMessage> =
         frozenSystem ?: systemMessages().also { frozenSystem = it }
 
+    /** Tool schemas frozen for the life of the session; [resetSessionFreeze] clears them. */
+    private suspend fun sessionToolSchemas(): JSONArray {
+        val frozen = frozenToolSchemasJson
+        if (frozen != null) return JSONArray(frozen)
+        val fresh = tools.schemas()
+        frozenToolSchemasJson = fresh.toString()
+        return fresh
+    }
+
     private fun resetSessionFreeze() {
         sessionStartedAtMs = 0L
         sessionDateStr = null
         sessionDayMemoryBlock = null
         frozenSystem = null
+        frozenToolSchemasJson = null
         pendingHandover = null
     }
 

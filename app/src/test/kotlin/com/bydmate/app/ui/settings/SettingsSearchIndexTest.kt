@@ -139,6 +139,13 @@ class SettingsSearchIndexTest {
     }
 
     @Test
+    fun `search resolves brave key and places queries to the assistant section`() {
+        listOf("brave", "exa", "места по пути", "web_search").forEach {
+            assertMatchesSection(it, SettingsSection.ASSISTANT)
+        }
+    }
+
+    @Test
     fun `search never leaks hidden SMART_HOME section`() {
         listOf("smart", "smart home", "умный дом", "алиса", "alice", "a", "е", "о").forEach { query ->
             val results = SettingsSearchIndex.search(query, limit = 100)

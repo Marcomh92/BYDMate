@@ -202,6 +202,16 @@ class AgentTools @Inject @Suppress("LongParameterList") constructor( // Hilt-inj
         featureTools = tools
     }
 
+    // Same method-injection reason as splitPrefs above. Null until Hilt injects it; web_search then
+    // skips Brave and keeps the Exa/native fallback chain.
+    private var braveSearchClient: BraveSearchClient? = null
+
+    /** Called by Hilt after construction; call manually in unit tests of the Brave web_search path. */
+    @Inject
+    internal fun injectBraveSearch(client: BraveSearchClient) {
+        braveSearchClient = client
+    }
+
     /** Callback wired by [AgentOrchestrator] to drop active conversation history on forget_fact(all=true). */
     internal var onForgetAllHistory: (() -> Unit)? = null
 
@@ -496,12 +506,11 @@ class AgentTools @Inject @Suppress("LongParameterList") constructor( // Hilt-inj
         }
     }
 
-    @Suppress("RedundantSuspendModifier") // kept suspend for caller and test compatibility
     suspend fun schemas(includeAutomationTools: Boolean = true): JSONArray =
         agentToolSchemas(includeAutomationTools).apply {
             // Appended from the same registry execute() dispatches to. A name held by a legacy
             // branch below is shadowed by that branch, so pack names must stay disjoint from it.
-            featureTools?.schemas(includeAutomationTools)?.forEach { put(it) }
+            featureTools?.availableSchemas(includeAutomationTools)?.forEach { put(it) }
         }
 
     // runCatching swallows CancellationException (it is an Exception subtype), which would turn
@@ -586,8 +595,9 @@ class AgentTools @Inject @Suppress("LongParameterList") constructor( // Hilt-inj
     }
 
     /** Runs a tool that lives in a feature pack. A miss here is three different failures, and the
-     *  model must not confuse them: advertised-but-not-executed is a wiring bug, filtered-out is
-     *  the automation policy, and anything else is an unknown name. */
+     *  model must not confuse them: advertised-but-not-executed is a wiring bug, filtered-out by
+     *  the automation policy or availability is "недоступен в этой сессии", and anything else is
+     *  an unknown name. */
     private suspend fun executeFeatureTool(
         call: AgentToolCall,
         args: JSONObject,
@@ -595,7 +605,7 @@ class AgentTools @Inject @Suppress("LongParameterList") constructor( // Hilt-inj
     ): String {
         featureTools?.execute(call, args, allowAutomationTools)?.let { return it }
         return when {
-            featureTools?.advertised(call.name, allowAutomationTools) == true ->
+            featureTools?.availableAdvertised(call.name, allowAutomationTools) == true ->
                 """{"error":"инструмент ${call.name} объявлен, но не выполнен"}"""
             featureTools?.supports(call.name) == true ->
                 """{"error":"инструмент ${call.name} недоступен в этой сессии"}"""
@@ -881,12 +891,20 @@ class AgentTools @Inject @Suppress("LongParameterList") constructor( // Hilt-inj
 
     // --- web_search ---
 
-    // Exa failure falls through to the primary connection's native search; only when the
-    // whole chain fails does it collapse to the fixed Russian string: raw Throwable
-    // messages from search engines are English and must never reach the LLM.
+    // A Brave failure falls through to Exa, then to the primary connection's native search; only
+    // when the whole chain fails does it collapse to the fixed Russian string: raw Throwable
+    // messages from search engines are English and must never reach the LLM. A 200 with an empty
+    // grounding list is a Brave success (an honest "nothing found"), not a fallthrough.
     private suspend fun webSearch(args: JSONObject): String {
         val query = args.optString("query").trim()
         if (query.isEmpty()) return """{"error":"не указан запрос"}"""
+        val braveKey = runCatchingCancellable {
+            settingsRepository.getString(SettingsRepository.KEY_BRAVE_API_KEY, "").trim()
+        }.getOrDefault("")
+        val brave = braveSearchClient
+        if (braveKey.isNotBlank() && brave != null) {
+            brave.llmContext(braveKey, query).onSuccess { return it }
+        }
         val exaKey = runCatchingCancellable {
             settingsRepository.getString(SettingsRepository.KEY_EXA_API_KEY, "")
         }.getOrDefault("")

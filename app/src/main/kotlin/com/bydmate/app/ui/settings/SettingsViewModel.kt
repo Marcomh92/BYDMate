@@ -174,6 +174,8 @@ data class SettingsUiState(
     val openRouterModel: String = "",
     /** Exa (api.exa.ai) BYOK for the web_search tool. Empty = openrouter:web_search fallback. */
     val exaApiKey: String = "",
+    /** Brave Search API BYOK: web_search llm_context and the Brave tool pack. Empty = disabled. */
+    val braveApiKey: String = "",
     val openRouterModelName: String = "",
     val showModelPicker: Boolean = false,
     val availableModels: List<OpenRouterModel> = emptyList(),
@@ -311,7 +313,8 @@ data class SettingsUiState(
     val routeNavigator: String = com.bydmate.app.data.automation.RouteNavigatorUris.GOOGLE,
     /** Seconds a re-trigger still continues the same conversation (A11); evaluated at trigger time. */
     val sessionResumeWindowSec: Int = SettingsRepository.DEFAULT_SESSION_RESUME_WINDOW_SEC,
-    /** POI backend for `find_on_route`: blank = auto (Google with a Maps key, else OSM). */
+    /** POI backend for `find_on_route`: blank = auto (Google with a Maps key, else OSM), or
+     *  `osm` / `google` / `brave` (explicit Brave requires a Brave Search key). */
     val poiSource: String = "",
     /** Maps Platform key — separate from the AI Studio key on purpose; enables Places/Routes detours. */
     val googleMapsApiKey: String = "",
@@ -676,7 +679,9 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
 
             val connections = readConnectionSettings()
             val sessionResumeWindowSec = settingsRepository.sessionResumeWindowSec()
-            val poiSource = settingsRepository.getString(SettingsRepository.KEY_POI_SOURCE, "")
+            val poiSource = normalizePoiSource(
+                settingsRepository.getString(SettingsRepository.KEY_POI_SOURCE, ""),
+            )
             val googleMapsApiKey = settingsRepository.getString(SettingsRepository.KEY_GOOGLE_MAPS_API_KEY, "")
 
             _uiState.update {
@@ -750,6 +755,7 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
         val openRouterModel: String,
         val openRouterModelName: String,
         val exaApiKey: String,
+        val braveApiKey: String,
         val minimaxKeySet: Boolean,
         val elevenLabsKeySet: Boolean,
         val googleApiKey: String,
@@ -774,6 +780,7 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
         val openRouterApiKey = settingsRepository.getString(SettingsRepository.KEY_OPENROUTER_API_KEY, "")
         val openRouterModel = settingsRepository.getString(SettingsRepository.KEY_OPENROUTER_MODEL, "")
         val exaApiKey = settingsRepository.getString(SettingsRepository.KEY_EXA_API_KEY, "")
+        val braveApiKey = settingsRepository.getString(SettingsRepository.KEY_BRAVE_API_KEY, "")
         val minimaxKeySet = settingsRepository.getString(SettingsRepository.KEY_MINIMAX_TTS_KEY, "").isNotBlank()
         val elevenLabsKeySet = settingsRepository.getString(SettingsRepository.KEY_ELEVENLABS_API_KEY, "").isNotBlank()
         val googleApiKey = settingsRepository.getString(SettingsRepository.KEY_GOOGLE_API_KEY, "")
@@ -791,6 +798,7 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
             openRouterModel = openRouterModel,
             openRouterModelName = openRouterModel.substringAfterLast("/").substringBefore(":"),
             exaApiKey = exaApiKey,
+            braveApiKey = braveApiKey,
             minimaxKeySet = minimaxKeySet,
             elevenLabsKeySet = elevenLabsKeySet,
             googleApiKey = googleApiKey,
@@ -811,6 +819,7 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
         openRouterModel = c.openRouterModel,
         openRouterModelName = c.openRouterModelName,
         exaApiKey = c.exaApiKey,
+        braveApiKey = c.braveApiKey,
         minimaxKeySet = c.minimaxKeySet,
         elevenLabsKeySet = c.elevenLabsKeySet,
         googleApiKey = c.googleApiKey,
@@ -1098,6 +1107,13 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
         _uiState.update { it.copy(exaApiKey = value) }
         viewModelScope.launch {
             settingsRepository.setString(SettingsRepository.KEY_EXA_API_KEY, value)
+        }
+    }
+
+    fun saveBraveApiKey(value: String) {
+        _uiState.update { it.copy(braveApiKey = value) }
+        viewModelScope.launch {
+            settingsRepository.setString(SettingsRepository.KEY_BRAVE_API_KEY, value)
         }
     }
 
@@ -1909,17 +1925,20 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
         }
     }
 
-    /** `auto` | `osm` | `google`; "auto" is stored blank, matching the resolver's contract. */
+    /** `auto` | `osm` | `google` | `brave`; "auto" is stored blank, matching the resolver's contract. */
     fun setPoiSource(value: String) {
-        val normalized = when (value.trim().lowercase(Locale.ROOT)) {
-            POI_SOURCE_OSM -> POI_SOURCE_OSM
-            POI_SOURCE_GOOGLE -> POI_SOURCE_GOOGLE
-            else -> ""
-        }
+        val normalized = normalizePoiSource(value)
         _uiState.update { it.copy(poiSource = normalized) }
         viewModelScope.launch {
             settingsRepository.setString(SettingsRepository.KEY_POI_SOURCE, normalized)
         }
+    }
+
+    private fun normalizePoiSource(raw: String): String = when (raw.trim().lowercase(Locale.ROOT)) {
+        POI_SOURCE_OSM -> POI_SOURCE_OSM
+        POI_SOURCE_GOOGLE -> POI_SOURCE_GOOGLE
+        POI_SOURCE_BRAVE, POI_SOURCE_BRAVE_ALIAS -> POI_SOURCE_BRAVE
+        else -> ""
     }
 
     /** Maps Platform key for Places/Routes; trimmed so a pasted trailing space cannot break auth. */
@@ -2114,6 +2133,9 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
         /** `poi_source` values the settings picker can persist; blank means auto. */
         private const val POI_SOURCE_OSM = "osm"
         private const val POI_SOURCE_GOOGLE = "google"
+        private const val POI_SOURCE_BRAVE = "brave"
+        /** Tool-name spelling accepted from restored or hand-edited prefs; normalized to `brave`. */
+        private const val POI_SOURCE_BRAVE_ALIAS = "brave_place_search"
         private const val PREF_AGENT_ON_FOR_LANGUAGE = "agent_on_for_language"
         /** Telegram bind code: six digits. */
         private const val BIND_CODE_MIN = 100_000

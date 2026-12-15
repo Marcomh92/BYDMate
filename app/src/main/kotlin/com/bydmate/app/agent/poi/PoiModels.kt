@@ -1,6 +1,8 @@
 package com.bydmate.app.agent.poi
 
+import com.bydmate.app.data.automation.PlaceGeometry
 import java.util.Locale
+import kotlin.math.ceil
 
 /** A place the driver can be offered on the current route. */
 data class PoiCandidate(
@@ -10,14 +12,18 @@ data class PoiCandidate(
     val lat: Double,
     val lon: Double,
     val address: String? = null,
+    /** Today's opening hours from the provider, or null when the provider gave none. */
+    val openingHours: String? = null,
 )
 
 /**
- * Bounding box of the anchor chain plus a margin: the corridor both backends query inside.
+ * Bounding box of the anchor chain plus a margin: the corridor every provider searches inside.
  *
- * One box around the whole route, not a polygon: neither Overpass nor Places offers a cheap
+ * One box around the whole route, not a polygon: none of Overpass, Places or Brave offers a cheap
  * "within N metres of a line" query, so the box is deliberately generous and the ranking discards
- * what is far from the route. [key] is a rounded, key-safe identifier for the search cache.
+ * what is far from the route. OSM and Google query the box; Brave queries a covering circle around
+ * the center and the client filters results with [contains]. [key] is a rounded, key-safe
+ * identifier for the search cache.
  */
 internal data class CorridorBounds(
     val south: Double,
@@ -27,9 +33,26 @@ internal data class CorridorBounds(
 ) {
     fun key(): String = String.format(Locale.ROOT, "%.2f,%.2f,%.2f,%.2f", south, west, north, east)
 
+    fun centerLat(): Double = (south + north) / 2.0
+
+    fun centerLon(): Double = (west + east) / 2.0
+
+    fun contains(lat: Double, lon: Double): Boolean =
+        lat >= south && lat <= north && lon >= west && lon <= east
+
+    /** Radius in metres from the box center that reaches its farthest corner, for radius-biased APIs. */
+    fun coveringRadiusMeters(): Int {
+        val corners = listOf(south to west, south to east, north to west, north to east)
+        val farthest = corners.maxOf { (lat, lon) ->
+            PlaceGeometry.distanceMeters(centerLat(), centerLon(), lat, lon)
+        }
+        return ceil(farthest).toInt().coerceAtLeast(MIN_RADIUS_METERS)
+    }
+
     companion object {
         /** ~2 km of margin: the detour budget can reach outside a tight line. */
         private const val PAD_DEG = 0.02
+        private const val MIN_RADIUS_METERS = 500
 
         fun of(anchors: List<RouteAnchor>): CorridorBounds? {
             if (anchors.size < 2) return null
@@ -81,7 +104,13 @@ data class RankedPoi(
 )
 
 sealed interface PoiSearchResult {
-    data class Found(val ranked: List<RankedPoi>, val basis: DetourBasis) : PoiSearchResult
+    /** [source] is the provider that actually answered (`google`, `osm`, `brave`); null preserves
+     *  the legacy derivation from [basis] for callers that predate provider labelling. */
+    data class Found(
+        val ranked: List<RankedPoi>,
+        val basis: DetourBasis,
+        val source: String? = null,
+    ) : PoiSearchResult
 
     /** The route has fewer than two anchors: a corridor cannot be built. */
     data object NoRoute : PoiSearchResult

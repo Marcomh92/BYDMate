@@ -21,6 +21,10 @@ import kotlinx.coroutines.withTimeoutOrNull
  * is capped at [VERIFY_LIMIT] candidates picked by the cheap geometric ranking first, so one search
  * costs at most 1 Places + 8 Routes requests, and the direct legs are cached per segment for the
  * duration of that search.
+ *
+ * `brave` is an explicit-only source: Brave Place Search ranks geometrically ([DetourBasis.ESTIMATE])
+ * and never falls back to another provider, so a missing key fails with a hint instead of silently
+ * switching. `auto` keeps its published contract: Google when a Maps key is set, else OSM.
  */
 @Singleton
 class PoiBackendResolver @Inject constructor(
@@ -29,25 +33,47 @@ class PoiBackendResolver @Inject constructor(
     private val places: GooglePlacesPoiClient,
     private val routes: GoogleRoutesDetourClient,
 ) {
+    // Same method-injection reason as AgentTools: keeps existing constructor call sites in tests
+    // intact. Null until Hilt injects it; the explicit brave source then fails with BRAVE_HINT.
+    private var bravePlaces: BravePlacePoiClient? = null
+
+    /** Called by Hilt after construction; call manually in unit tests of the explicit brave source. */
+    @Inject
+    internal fun injectBravePlaces(client: BravePlacePoiClient) {
+        bravePlaces = client
+    }
 
     /**
      * Runs [request] through the configured backend. [language] is the app's language code, used for
-     * the place names Google returns; OSM names are whatever the map holds.
+     * the place names Google/Brave return; OSM names are whatever the map holds.
      */
     suspend fun search(request: PoiSearchRequest, language: String): PoiSearchResult {
         // A corridor needs two anchors: with one there is no "on the way".
         if (request.anchors.size < 2) return PoiSearchResult.NoRoute
-        val apiKey = settings.getString(SettingsRepository.KEY_GOOGLE_MAPS_API_KEY, "").trim()
         return when (settings.getString(SettingsRepository.KEY_POI_SOURCE, "").trim().lowercase()) {
             SOURCE_OSM -> osm(request)
-            SOURCE_GOOGLE -> if (apiKey.isEmpty()) {
-                PoiSearchResult.Failed(KEY_MISSING)
-            } else {
-                google(request, language, apiKey)
+            SOURCE_GOOGLE -> {
+                val apiKey = settings.getString(SettingsRepository.KEY_GOOGLE_MAPS_API_KEY, "").trim()
+                if (apiKey.isEmpty()) PoiSearchResult.Failed(KEY_MISSING) else google(request, language, apiKey)
             }
-            // auto (blank or unknown value)
-            else -> if (apiKey.isEmpty()) osm(request) else autoSearch(request, language, apiKey)
+            SOURCE_BRAVE, SOURCE_BRAVE_ALIAS -> brave(request, language)
+            // auto (blank or unknown value): Google when a Maps key is set, else OSM.
+            else -> {
+                val apiKey = settings.getString(SettingsRepository.KEY_GOOGLE_MAPS_API_KEY, "").trim()
+                if (apiKey.isEmpty()) osm(request) else autoSearch(request, language, apiKey)
+            }
         }
+    }
+
+    private suspend fun brave(request: PoiSearchRequest, language: String): PoiSearchResult {
+        val apiKey = settings.getString(SettingsRepository.KEY_BRAVE_API_KEY, "").trim()
+        if (apiKey.isEmpty()) return PoiSearchResult.Failed(BRAVE_KEY_MISSING)
+        val client = bravePlaces ?: return PoiSearchResult.Failed(BRAVE_HINT)
+        val candidates = client.search(request, apiKey, language)
+            .getOrElse { return PoiSearchResult.Failed(reasonOf(it, BRAVE_HINT)) }
+        val ranked = DetourRanker.rank(request, candidates)
+        return if (ranked.isEmpty()) PoiSearchResult.NoCandidates
+        else PoiSearchResult.Found(ranked, DetourBasis.ESTIMATE, source = SOURCE_BRAVE)
     }
 
     private suspend fun autoSearch(request: PoiSearchRequest, language: String, apiKey: String): PoiSearchResult {
@@ -63,7 +89,7 @@ class PoiBackendResolver @Inject constructor(
             onSuccess = { candidates ->
                 val ranked = DetourRanker.rank(request, candidates)
                 if (ranked.isEmpty()) PoiSearchResult.NoCandidates
-                else PoiSearchResult.Found(ranked, DetourBasis.ESTIMATE)
+                else PoiSearchResult.Found(ranked, DetourBasis.ESTIMATE, source = SOURCE_OSM)
             },
             onFailure = { PoiSearchResult.Failed(reasonOf(it, OSM_HINT)) },
         )
@@ -86,7 +112,7 @@ class PoiBackendResolver @Inject constructor(
         val ranked = verification.verified
             .sortedBy { it.detourSeconds ?: Int.MAX_VALUE }
             .take(request.limit)
-        return PoiSearchResult.Found(ranked, DetourBasis.TRAFFIC_AWARE)
+        return PoiSearchResult.Found(ranked, DetourBasis.TRAFFIC_AWARE, source = SOURCE_GOOGLE)
     }
 
     /**
@@ -193,6 +219,9 @@ class PoiBackendResolver @Inject constructor(
         const val SOURCE_AUTO = "auto"
         const val SOURCE_OSM = "osm"
         const val SOURCE_GOOGLE = "google"
+        const val SOURCE_BRAVE = "brave"
+        /** Tool-name spelling accepted from restored/edited preferences alongside [SOURCE_BRAVE]. */
+        const val SOURCE_BRAVE_ALIAS = "brave_place_search"
 
         private const val TAG = "PoiBackendResolver"
 
@@ -202,8 +231,10 @@ class PoiBackendResolver @Inject constructor(
         /** Wall-clock cap for the whole verification pass; a voice turn must answer, not wait. */
         private const val VERIFY_TIMEOUT_MS = 12_000L
         private const val KEY_MISSING = "нужен ключ Google Maps Platform в настройках"
+        private const val BRAVE_KEY_MISSING = "нужен ключ Brave Search в настройках"
         private const val OSM_HINT = "поиск OSM не удался"
         private const val GOOGLE_HINT = "поиск Google не удался"
+        private const val BRAVE_HINT = "поиск Brave не удался"
         private const val ROUTES_FAILED = "Routes API не подтвердил ни одного варианта"
         private const val ROUTES_TIMEOUT = "Routes API не ответил вовремя — повтори запрос"
     }

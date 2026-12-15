@@ -28,6 +28,14 @@ interface AgentToolContributor {
      */
     val offeredInAutomation: Boolean get() = true
 
+    /**
+     * False when this pack cannot run in the current configuration, e.g. its API key is not set.
+     * [schemas], [supports] and [execute] stay static; [AgentFeatureTools] asks this once per
+     * session when building the advertised schema list, and [execute] re-reads the setting live so
+     * a key removed mid-session still fails closed.
+     */
+    suspend fun available(): Boolean = true
+
     /** OpenAI `function` schema objects for this pack. Keep the total budget small. */
     fun schemas(): List<JSONObject>
 

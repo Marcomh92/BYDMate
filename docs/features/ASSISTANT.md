@@ -10,7 +10,7 @@ Cloud-LLM voice agent (`agent/`): car control through the allow-listed catalog, 
 
 ## Boundaries
 
-In scope: tool contributions and schema assembly; one session per conversation; on-screen choice lists; Google Maps navigation (start/add-stop/status); ADAS and navigation context reads; on-route POI with detour ranking; on-device contact search; calls through the paired phone.
+In scope: tool contributions and schema assembly; one session per conversation; on-screen choice lists; Google Maps navigation (start/add-stop/status); ADAS and navigation context reads; on-route POI with detour ranking; web search with a key-gated provider chain; on-device contact search; calls through the paired phone.
 
 Out of scope: anything DPP-001 forbids (no ADAS/brake/steering/cruise commands — `get_adas_state` is read-only); car writes still pass only through `WriteAllowlist` (DPP-002); offline quick commands (`docs/VOICE_COMMANDS.md`); automation rules (`features/AUTOMATION.md`).
 
@@ -60,12 +60,19 @@ Google Maps is the default navigator (`data/automation/RouteNavigatorUris.kt` de
 
 `agent/context/`: `get_adas_state` (cruise 2=off / 5=throttle_override / 3..7=active; BSD and nav-pilot reported `unavailable`) and `get_navigation_context`. Both answers are capped at 400 chars.
 
+## Web search
+
+`web_search` tries Brave `llm_context` first when `brave_api_key` is set, then Exa, then the primary connection's native search (OpenRouter only). A Brave failure falls through; a 200 with an empty grounding list is an honest "nothing found", not a fallthrough (`agent/AgentTools.kt`, `agent/BraveSearchClient.kt`, `agent/ExaSearchClient.kt`). With the key set the agent additionally offers five tools (`agent/BraveToolContributor.kt`, DI in `di/BraveContributorModule.kt`): `brave_local_search` / `brave_news_search` / `brave_video_search` / `brave_image_search` / `brave_place_search`.
+
+- **INV-316 Brave tools are key-gated and automation-quiet.** The pack is advertised only while the key is configured (`available()`), the key is re-read live at execute time (a key removed mid-session fails closed), and unavailable tools stay out of the session-frozen schemas (`AgentOrchestrator`). `offeredInAutomation` is false: an automation has no user watching the paid Brave quota. The Connection page shows the active source with Brave > Exa > native > none precedence (`searchSourceOf` in `ui/settings/SettingsAppVoice.kt`).
+
 ## On-route POI and detour
 
-`agent/poi/find_on_route` sits behind one port with two backends: Overpass/OSM without a key, Google Places + Routes with a Maps key. `PoiBackendResolver` (`poi_source = auto|osm|google`, auto = Google with key else OSM). `PoiSearchCache` caches searches; `DetourRanker` ranks by detour.
+`agent/poi/find_on_route` sits behind one port with three backends: Overpass/OSM without a key, Google Places + Routes with a Maps key, Brave Place Search with a Brave key (`agent/poi/BravePlacePoiClient.kt`). `PoiBackendResolver` (`poi_source = auto|osm|google|brave`, auto = Google with key else OSM — never Brave). `PoiSearchCache` caches searches; `DetourRanker` ranks by detour.
 
 - **INV-309 Honest detour labels.** The backend labels each detour `estimate` or `traffic_aware`; an uncomputable detour is reported `distance_unknown`, never fabricated. A malformed Google Routes body surfaces as `MapBadAnswer` via `Call.awaitRead` (`data/charging/MapHttp.kt`).
 - **INV-310 Unknown destination asks.** If the destination is unknown (user drove via manually opened Maps), `find_on_route` asks rather than guesses. `find_on_route` ultimately calls `navigation_add_stop`.
+- **INV-317 Explicit `brave` POI never falls back.** `BravePlacePoiClient` (`/res/v1/local/place_search`, corridor center+radius prefilter with a client corridor filter, `b:` cache prefix, coordinates/address/today hours) ranks geometrically (`DetourBasis.ESTIMATE`); `PoiSearchResult.Found.source` honestly reports `brave`/`google`/`osm`. Explicit `brave` without a key fails with a key-missing hint instead of switching backends; `auto` never selects Brave. Today's hours appear in the detail/result JSON aligned with the options, not in the 40-char navigation labels (`agent/poi/PoiPresentation.kt`).
 
 ## Contacts and calling
 
@@ -76,11 +83,11 @@ Google Maps is the default navigator (`data/automation/RouteNavigatorUris.kt` de
 
 ## Settings and backup
 
-`ui/settings/SettingsAssistantSubpages.kt` (Assistant Voice page: resume-window and POI-source chip rows, Google Maps API key field, assistant-volume slider committing on release with `ttsEngine.reload()`, output-channel and media-policy chip rows) over `SettingsViewModel` (`sessionResumeWindowSec`, `poiSource` blank = auto, `googleMapsApiKey`, `assistantVolume`, `assistantOutputRoute`, `mediaOnListen`, `mediaOnSpeak`, clamped setters; search ids `assistant_volume`, `assistant_output_route`, `assistant_media_handling`). Keys `session_resume_window_sec`, `poi_source`, `google_maps_api_key`, `assistant_volume`, `assistant_output_route`, `media_on_listen`, `media_on_speak`, the ElevenLabs API key and the per-provider TTS model prefs (`data/repository/SettingsRepository.kt`) are all in the settings backup (`data/backup/BackupParts.kt`); post-restore probes and key intake cover the ElevenLabs key. Speech synthesis itself is a separate contract (`features/TTS.md`). Runtime permission requests live in `MainActivity`; manifest adds `READ_CONTACTS`, `CALL_PHONE`, `READ_PHONE_STATE`, `<queries>` for both Maps packages/`google.navigation`/`geo`, optional telephony and camera.
+`ui/settings/SettingsAssistantSubpages.kt` (Assistant Voice page: resume-window and POI-source chip rows, Google Maps API key field, Brave key enter/delete/save card on the Connection page, assistant-volume slider committing on release with `ttsEngine.reload()`, output-channel and media-policy chip rows) over `SettingsViewModel` (`sessionResumeWindowSec`, `poiSource` blank = auto, `googleMapsApiKey`, `assistantVolume`, `assistantOutputRoute`, `mediaOnListen`, `mediaOnSpeak`, clamped setters; search ids `assistant_volume`, `assistant_output_route`, `assistant_media_handling`). Keys `session_resume_window_sec`, `poi_source`, `google_maps_api_key`, `brave_api_key`, `assistant_volume`, `assistant_output_route`, `media_on_listen`, `media_on_speak`, the ElevenLabs API key and the per-provider TTS model prefs (`data/repository/SettingsRepository.kt`) are all in the settings backup (`data/backup/BackupParts.kt`); post-restore probes and key intake cover the ElevenLabs key, QR/generic key intake and the Connection-page card cover the Brave key. Speech synthesis itself is a separate contract (`features/TTS.md`). Runtime permission requests live in `MainActivity`; manifest adds `READ_CONTACTS`, `CALL_PHONE`, `READ_PHONE_STATE`, `<queries>` for both Maps packages/`google.navigation`/`geo`, optional telephony and camera.
 
 ## Dependencies
 
-Needs: LLM provider key (OpenRouter/Google/own server); Google Maps app for navigation; paired phone for calls; active route (≤4 h old) for on-route search. Provides: tool results to the orchestrator; guidance truth to HUD (`navdata/`); choice overlay to `VoiceController` (bridge feed).
+Needs: LLM provider key (OpenRouter/Google/own server); Brave key for Brave-first web search, the five Brave tools, and the Brave POI source; Google Maps app for navigation; paired phone for calls; active route (≤4 h old) for on-route search. Provides: tool results to the orchestrator; guidance truth to HUD (`navdata/`); choice overlay to `VoiceController` (bridge feed).
 
 ## Known gaps
 

@@ -181,16 +181,34 @@ private fun ConnDropdown(
     }
 }
 
+/** Active search backend reported by [SearchStatusCard]; ordered by precedence. */
+internal enum class SearchSource { BRAVE, EXA, NATIVE, NONE }
+
+/**
+ * Resolves the active search source for [state]: Brave over Exa over native OpenRouter search,
+ * or [SearchSource.NONE] when none is configured. Any non-[SearchSource.NONE] result means search
+ * is available.
+ */
+internal fun searchSourceOf(state: SettingsUiState): SearchSource {
+    val nativeSearchOk = state.primaryConn.ifBlank { LlmConnectionResolver.ID_OPENROUTER } ==
+        LlmConnectionResolver.ID_OPENROUTER && state.agentConnConfigured
+    return when {
+        state.braveApiKey.isNotBlank() -> SearchSource.BRAVE
+        state.exaApiKey.isNotBlank() -> SearchSource.EXA
+        nativeSearchOk -> SearchSource.NATIVE
+        else -> SearchSource.NONE
+    }
+}
+
 @Composable
 internal fun SearchStatusCard(state: SettingsUiState) {
     val colors = BydTheme.colors
-    val nativeSearchOk = state.primaryConn.ifBlank { LlmConnectionResolver.ID_OPENROUTER } ==
-        LlmConnectionResolver.ID_OPENROUTER && state.agentConnConfigured
-    val searchOk = state.exaApiKey.isNotBlank() || nativeSearchOk
-    val source = when {
-        state.exaApiKey.isNotBlank() -> stringResource(R.string.settings_search_source_exa)
-        nativeSearchOk -> stringResource(R.string.settings_search_source_native)
-        else -> stringResource(R.string.settings_search_source_none)
+    val searchSource = searchSourceOf(state)
+    val source = when (searchSource) {
+        SearchSource.BRAVE -> stringResource(R.string.settings_search_source_brave)
+        SearchSource.EXA -> stringResource(R.string.settings_search_source_exa)
+        SearchSource.NATIVE -> stringResource(R.string.settings_search_source_native)
+        SearchSource.NONE -> stringResource(R.string.settings_search_source_none)
     }
     Card(
         shape = RoundedCornerShape(12.dp),
@@ -201,7 +219,7 @@ internal fun SearchStatusCard(state: SettingsUiState) {
             SettingStatusRow(
                 title = stringResource(R.string.settings_search_status_title),
                 description = source,
-                ok = searchOk,
+                ok = searchSource != SearchSource.NONE,
             )
             SettingHint(stringResource(R.string.settings_search_status_hint))
         }

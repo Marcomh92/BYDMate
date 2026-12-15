@@ -685,7 +685,7 @@ private fun AssistantPersonaAndMemory(state: SettingsUiState, viewModel: Setting
                     ?: resumeWindowOptions.indexOf(SettingsRepository.DEFAULT_SESSION_RESUME_WINDOW_SEC),
                 onSelect = { viewModel.setSessionResumeWindowSec(resumeWindowOptions[it]) },
             )
-            val poiSourceIds = listOf(POI_SOURCE_AUTO, POI_SOURCE_OSM, POI_SOURCE_GOOGLE)
+            val poiSourceIds = listOf(POI_SOURCE_AUTO, POI_SOURCE_OSM, POI_SOURCE_GOOGLE, POI_SOURCE_BRAVE)
             SettingChipRow(
                 title = stringResource(R.string.settings_poi_source_label),
                 description = stringResource(R.string.settings_poi_source_hint),
@@ -693,6 +693,7 @@ private fun AssistantPersonaAndMemory(state: SettingsUiState, viewModel: Setting
                     stringResource(R.string.settings_poi_source_auto),
                     stringResource(R.string.settings_poi_source_osm),
                     stringResource(R.string.settings_poi_source_google),
+                    stringResource(R.string.settings_poi_source_brave),
                 ),
                 selectedIndex = poiSourceIds.indexOf(state.poiSource.ifBlank { POI_SOURCE_AUTO })
                     .coerceAtLeast(0),
@@ -992,3 +993,4 @@ private fun AssistantMoreRow(onClick: () -> Unit) {
 private const val POI_SOURCE_AUTO = "auto"
 private const val POI_SOURCE_OSM = "osm"
 private const val POI_SOURCE_GOOGLE = "google"
+private const val POI_SOURCE_BRAVE = "brave"

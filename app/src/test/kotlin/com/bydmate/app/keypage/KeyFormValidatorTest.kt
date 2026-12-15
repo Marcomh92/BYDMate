@@ -83,13 +83,25 @@ class KeyFormValidatorTest {
 
     @Test
     fun `non-custom slots ignore url and model fields`() {
-        for (slot in listOf(KeySlot.OPENROUTER, KeySlot.GOOGLE, KeySlot.MINIMAX, KeySlot.EXA)) {
+        for (slot in listOf(KeySlot.OPENROUTER, KeySlot.GOOGLE, KeySlot.MINIMAX, KeySlot.EXA, KeySlot.BRAVE)) {
             val result = KeyFormValidator.validate(
                 slot,
                 mapOf("key" to "sk-test", "url" to "http://not-https", "model" to ""),
             )
             assertEquals("Slot $slot should ignore url/model", Result.success(KeySubmission(key = "sk-test")), result)
         }
+    }
+
+    @Test
+    fun `brave accepts a trimmed key and rejects empty spaces and non-ascii`() {
+        assertEquals(
+            Result.success(KeySubmission(key = "brave-key")),
+            KeyFormValidator.validate(KeySlot.BRAVE, mapOf("key" to "  brave-key  ")),
+        )
+        assertFormError(KeyFormError.EMPTY, KeySlot.BRAVE, mapOf("key" to ""))
+        assertFormError(KeyFormError.EMPTY, KeySlot.BRAVE, mapOf("key" to "   "))
+        assertFormError(KeyFormError.HAS_SPACES, KeySlot.BRAVE, mapOf("key" to "brave key"))
+        assertFormError(KeyFormError.NOT_ASCII, KeySlot.BRAVE, mapOf("key" to "ключ"))
     }
 
     @Test

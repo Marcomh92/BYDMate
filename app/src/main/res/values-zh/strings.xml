@@ -136,7 +136,6 @@
     <string name="settings_model_caption_fast">快速，默认</string>
     <string name="settings_model_caption_smart">更聪明</string>
     <string name="settings_exa_section_header">Exa</string>
-    <string name="settings_exa_search_hint">供语音智能体进行网络搜索。没有密钥时，搜索通过 OpenRouter 进行</string>
 
     <!-- Settings: Model picker dialog -->
     <string name="settings_model_picker_title">选择模型</string>
@@ -1502,7 +1501,6 @@
     <string name="settings_search_source_exa">Exa</string>
     <string name="settings_search_source_native">连接自带搜索</string>
     <string name="settings_search_source_none">不可用</string>
-    <string name="settings_search_status_hint">未配置 Exa 密钥时，代理使用当前连接的自带搜索。如果它也不可用，代理会如实告知搜索无法使用。</string>
     <string name="settings_section_service_title">服务与数据</string>
     <string name="settings_battery_capacity_desc">用于估算续航里程和费用</string>
     <string name="settings_tariff_trip_desc">行程费用使用哪种电价计算</string>

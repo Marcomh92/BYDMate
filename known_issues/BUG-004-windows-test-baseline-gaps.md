@@ -20,6 +20,8 @@ assistant-integration branch:
 | `PendingReportsTest` | 1 (`a saved report reads back whole…`) | yes — files untouched (`data/local`) |
 | `SettingsViewModelTest` (diagnostics) | 2 `dumpFids…` + 1 `the diagnostic header text is pinned as a whole` | partly: header/dump expectations are file-system dependent; `SettingsViewModel` gained three settings keys in this task, so the header pin legitimately needs re-checking (tracked in the task, not by this bug) |
 | `ActionDispatcherFailureLocaleTest` | 1 `step reasons follow the app language…` | yes — `ActionDispatcher.kt`, the test and `split/` are untouched |
+| `CarAuditReviewR1FixTest` | 1 `C7 AgentOrchestrator expectsFollowUp stays enabled…` | yes — `AgentOrchestrator.clearStaleHistory` calls `settingsRepository.sessionResumeWindowSec()` at HEAD while the test's strict mock only answers `isAgentEnabled`; neither that path nor the test is changed by the Brave Search integration |
+| `LegacyHeadUnitBranchesTest` | 3 (`assistant's voice keeps the voice stream`, `goes to the navigation stream`) | yes — failure is an unrelated log-format expectation (`route=auto … gain=1.0` missing at HEAD); no Brave Search file touches the audio/voice-stream code |
 
 ## Detail worth its own follow-up: `split_screen_toggle` throws
 

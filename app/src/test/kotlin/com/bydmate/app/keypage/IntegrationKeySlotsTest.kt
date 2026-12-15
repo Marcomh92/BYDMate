@@ -32,6 +32,7 @@ class IntegrationKeySlotsTest {
             KeySlot.MINIMAX,
             KeySlot.ELEVENLABS,
             KeySlot.EXA,
+            KeySlot.BRAVE,
             KeySlot.TELEGRAM_BOT,
             KeySlot.ABRP_TOKEN,
             KeySlot.WEBHOOK_URL,

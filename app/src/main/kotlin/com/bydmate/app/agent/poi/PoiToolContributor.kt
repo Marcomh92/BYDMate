@@ -104,7 +104,13 @@ class PoiToolContributor @Inject constructor(
             title = PoiPresentation.titleOf(kind),
             options = options,
         )
-        return PoiPresentation.resultJson(options, result.basis, presented.shownOnScreen)
+        return PoiPresentation.resultJson(
+            options = options,
+            basis = result.basis,
+            shownOnScreen = presented.shownOnScreen,
+            source = result.source,
+            hours = PoiPresentation.hoursOf(result.ranked),
+        )
     }
 
     /** Current position first, then the stops in order, then the destination. */

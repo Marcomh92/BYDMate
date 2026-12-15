@@ -4,6 +4,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -118,28 +119,27 @@ fun KeyEntryPanel(
         if (modelInput.isBlank() && savedModel.isNotBlank()) modelInput = savedModel
     }
 
-    Row(
-        modifier = modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(24.dp),
-        verticalAlignment = Alignment.Top,
-    ) {
-        KeyQrColumn(
-            keyState = keyState,
-            onReopen = {
-                Trace.event(TraceArea.USER, "setup_key_reopen", "slot" to slot.name)
-                keyEntryVm.open(slot)
-            },
-            onRefresh = {
-                Trace.event(TraceArea.USER, "setup_key_refresh", "slot" to slot.name)
-                keyEntryVm.refreshAddress()
-            },
-            modifier = Modifier.width(220.dp),
-        )
-
-        Column(
-            modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
+    BoxWithConstraints(modifier = modifier.fillMaxWidth()) {
+        val compact = maxWidth < 480.dp
+        val qrColumn: @Composable (Modifier) -> Unit = { qrModifier ->
+            KeyQrColumn(
+                keyState = keyState,
+                onReopen = {
+                    Trace.event(TraceArea.USER, "setup_key_reopen", "slot" to slot.name)
+                    keyEntryVm.open(slot)
+                },
+                onRefresh = {
+                    Trace.event(TraceArea.USER, "setup_key_refresh", "slot" to slot.name)
+                    keyEntryVm.refreshAddress()
+                },
+                modifier = qrModifier,
+            )
+        }
+        val manualColumn: @Composable (Modifier) -> Unit = { columnModifier ->
+            Column(
+                modifier = columnModifier,
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
             if (!keyState.noWifi && !keyState.startFailed) {
                 SetupSectionCaption(stringResource(R.string.setup_key_from_phone_heading))
                 Text(
@@ -187,11 +187,7 @@ fun KeyEntryPanel(
                     else -> R.string.setup_key_input_placeholder
                 }
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
+                val keyField: @Composable (Modifier) -> Unit = { fieldModifier ->
                     OutlinedTextField(
                         value = keyInput,
                         onValueChange = { keyInput = it },
@@ -232,9 +228,10 @@ fun KeyEntryPanel(
                         } else null,
                         shape = RoundedCornerShape(10.dp),
                         colors = keyFieldColors(),
-                        modifier = Modifier.weight(1f).heightIn(min = 52.dp),
+                        modifier = fieldModifier.heightIn(min = 52.dp),
                     )
-
+                }
+                val pasteButton: @Composable () -> Unit = {
                     SetupSecondaryButton(
                         text = stringResource(R.string.setup_key_paste),
                         icon = Icons.Outlined.ContentPaste,
@@ -245,8 +242,9 @@ fun KeyEntryPanel(
                             if (!pasted.isNullOrEmpty()) keyInput = pasted
                         },
                     )
-
-                    val isCheckableSlot = slot == KeySlot.OPENROUTER || slot == KeySlot.GOOGLE || slot == KeySlot.CUSTOM
+                }
+                val isCheckableSlot = slot == KeySlot.OPENROUTER || slot == KeySlot.GOOGLE || slot == KeySlot.CUSTOM
+                val saveButton: @Composable () -> Unit = {
                     SetupGhostButton(
                         text = stringResource(
                             if (isCheckableSlot) R.string.setup_key_check else R.string.setup_key_save,
@@ -268,6 +266,28 @@ fun KeyEntryPanel(
                         },
                     )
                 }
+                if (compact) {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        keyField(Modifier.fillMaxWidth())
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            pasteButton()
+                            saveButton()
+                        }
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        keyField(Modifier.weight(1f))
+                        pasteButton()
+                        saveButton()
+                    }
+                }
             }
 
             KeyStatusBlock(
@@ -278,6 +298,25 @@ fun KeyEntryPanel(
                 connTestRunning = connTestRunning,
                 connTestResult = connTestResult,
             )
+            }
+        }
+        if (compact) {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(20.dp),
+            ) {
+                qrColumn(Modifier.fillMaxWidth())
+                manualColumn(Modifier.fillMaxWidth())
+            }
+        } else {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(24.dp),
+                verticalAlignment = Alignment.Top,
+            ) {
+                qrColumn(Modifier.width(220.dp))
+                manualColumn(Modifier.weight(1f))
+            }
         }
     }
 }

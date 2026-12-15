@@ -18,6 +18,8 @@ Full releases with APK builds: <https://github.com/AndyShaman/BYDMate/releases>.
 - Dutch speech: per-language VITS tuning (`TtsTuning` v2, the offline cache key carries the version); archives are sha-verified before unpacking; MLS and Supertonic are excluded per owner decision.
 - Diagnostic dump: TTS source, effective model per provider and `gemini_transport=google|openrouter` — no keys. Backup restores the new settings; post-restore probes and key intake cover ElevenLabs.
 - The "what is missing" indicator and the setup wizard accept a cloud key (OpenRouter, or Google with the Gemini voice) instead of requiring OpenRouter; the wizard preselects whichever key is already filled.
+- Brave Search web search: when a Brave key is entered, "search the web" goes through Brave (`llm_context`) first, otherwise the previous chain applies (Exa, then OpenRouter built-in search); an empty answer is an honest "nothing found", not a reason to try further. With the key set, the agent gains five Brave search tools (nearby, news, video, images, places); automations are not offered them, so unattended rules cannot spend the paid quota. The key is stored and backed up in plaintext like the other keys; the search status card shows the active source (Brave, Exa, built-in, none).
+- Brave places as an explicit POI source: "coffee on the route" with source `brave` searches through Brave Place Search with no fallback to other backends; the detour is labelled an estimate (geometry, not traffic) and the source is reported honestly. Explicit `brave` without a key honestly asks for the key in settings.
 
 ## [5.0.0-fork.1] - 2026-12-12
 

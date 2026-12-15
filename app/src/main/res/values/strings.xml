@@ -238,7 +238,9 @@
     <string name="settings_model_caption_fast">быстрый, по умолчанию</string>
     <string name="settings_model_caption_smart">поумнее</string>
     <string name="settings_exa_section_header">Exa</string>
-    <string name="settings_exa_search_hint">Для поиска в интернете голосовым агентом. Без ключа поиск идёт через OpenRouter</string>
+    <string name="settings_exa_search_hint" tools:ignore="MissingTranslation">Для поиска в интернете голосовым агентом. При наличии ключа Brave сначала используется Brave; без Brave и Exa — встроенный поиск подключения</string>
+    <string name="settings_brave_section_header" tools:ignore="MissingTranslation">Brave Search</string>
+    <string name="settings_brave_search_hint" tools:ignore="MissingTranslation">Ключ Brave Search API для веб-поиска (llm_context) и инструментов Brave: места, новости, видео, картинки. Нужен тариф Search с доступом к местам.</string>
 
     <!-- Settings: Model picker dialog -->
     <string name="settings_model_picker_title">Выбор модели</string>
@@ -1519,10 +1521,11 @@
     <string name="settings_session_window_hint" tools:ignore="MissingTranslation">Сколько секунд после ответа ассистент продолжает тот же разговор, если вы снова нажмёте кнопку. Проверяется в момент нажатия.</string>
     <string name="settings_session_window_value" tools:ignore="MissingTranslation">%1$d с</string>
     <string name="settings_poi_source_label" tools:ignore="MissingTranslation">Поиск мест по пути</string>
-    <string name="settings_poi_source_hint" tools:ignore="MissingTranslation">Авто — Google при наличии ключа Maps, иначе OpenStreetMap. Google учитывает пробки в оценке объезда, OSM оценивает по расстоянию.</string>
+    <string name="settings_poi_source_hint" tools:ignore="MissingTranslation">Авто — Google при наличии ключа Maps, иначе OpenStreetMap. Google учитывает пробки в оценке объезда, OSM оценивает по расстоянию. Brave Place Search включается только явно и требует ключ Brave Search в «Подключении»; часы работы показываются, если Brave их вернул.</string>
     <string name="settings_poi_source_auto" tools:ignore="MissingTranslation">Авто</string>
     <string name="settings_poi_source_osm" tools:ignore="MissingTranslation">OpenStreetMap</string>
     <string name="settings_poi_source_google" tools:ignore="MissingTranslation">Google</string>
+    <string name="settings_poi_source_brave" tools:ignore="MissingTranslation">Brave Place Search</string>
     <string name="settings_maps_key_label" tools:ignore="MissingTranslation">Ключ Google Maps</string>
     <string name="settings_maps_key_hint" tools:ignore="MissingTranslation">Отдельный ключ Maps Platform для Places и Routes: ключ AI Studio его не заменяет. Нужен включённый биллинг и лимиты; у REST-ключа ограничение только по IP. Пустое поле — поиск через OpenStreetMap.</string>
     <string name="settings_agent_memory_title">Память о водителе</string>
@@ -1552,6 +1555,7 @@
     <string name="agent_test_model_result">%1$s: ответ за %2$.1f с - \"%3$s\"</string>
     <string name="agent_test_model_disabled">Сначала включите умного помощника и задайте ключ на странице «Подключение».</string>
     <string name="agent_exa_api_key_label">Exa API Key (веб-поиск)</string>
+    <string name="agent_brave_api_key_label" tools:ignore="MissingTranslation">Brave Search API Key (веб-поиск)</string>
 
     <!-- Voice agent (Wave J): multi-provider LLM connections -->
     <string name="settings_conn_not_configured">Подключение не настроено</string>
@@ -1585,9 +1589,10 @@
     <string name="settings_models_hint">Резервная модель включается сама, если основная не отвечает (после повторной попытки). В списке только настроенные подключения.</string>
     <string name="settings_search_status_title">Поиск в интернете</string>
     <string name="settings_search_source_exa">Exa</string>
+    <string name="settings_search_source_brave" tools:ignore="MissingTranslation">Brave Search (llm_context)</string>
     <string name="settings_search_source_native">встроенный поиск подключения</string>
     <string name="settings_search_source_none">недоступен</string>
-    <string name="settings_search_status_hint">Без ключа Exa агент использует встроенный поиск текущего подключения. Если и он недоступен, агент честно скажет, что поиск не работает.</string>
+    <string name="settings_search_status_hint" tools:ignore="MissingTranslation">При наличии ключа Brave поиск идёт через Brave (llm_context); без него — через Exa или встроенный поиск текущего подключения. Если недоступно всё, агент честно скажет, что поиск не работает.</string>
     <string name="settings_section_service_title">Сервис и данные</string>
     <string name="settings_battery_capacity_desc">Используется для оценки запаса хода и стоимости</string>
     <string name="settings_tariff_trip_desc">Каким тарифом считать стоимость поездок</string>

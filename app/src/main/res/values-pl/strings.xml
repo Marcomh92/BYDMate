@@ -238,7 +238,6 @@
     <string name="settings_model_caption_fast">szybki, domyślny</string>
     <string name="settings_model_caption_smart">mądrzejszy</string>
     <string name="settings_exa_section_header">Exa</string>
-    <string name="settings_exa_search_hint">Do wyszukiwania w internecie przez asystenta głosowego. Bez klucza wyszukiwanie idzie przez OpenRouter</string>
 
     <!-- Settings: Model picker dialog -->
     <string name="settings_model_picker_title">Wybór modelu</string>
@@ -1537,7 +1536,6 @@
     <string name="settings_search_source_exa">Exa</string>
     <string name="settings_search_source_native">wbudowane wyszukiwanie połączenia</string>
     <string name="settings_search_source_none">niedostępne</string>
-    <string name="settings_search_status_hint">Bez klucza Exa agent używa wbudowanego wyszukiwania bieżącego połączenia. Jeśli i ono jest niedostępne, agent uczciwie powie, że wyszukiwanie nie działa.</string>
     <string name="settings_section_service_title">Serwis i dane</string>
     <string name="settings_battery_capacity_desc">Używana do szacowania zasięgu i kosztu</string>
     <string name="settings_tariff_trip_desc">Według jakiej taryfy liczyć koszt przejazdów</string>

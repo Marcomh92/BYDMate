@@ -228,7 +228,9 @@
     <string name="settings_model_caption_fast">fast, default</string>
     <string name="settings_model_caption_smart">smarter</string>
     <string name="settings_exa_section_header">Exa</string>
-    <string name="settings_exa_search_hint">For internet search by the voice agent. Without a key, search goes through OpenRouter</string>
+    <string name="settings_exa_search_hint">For internet search by the voice agent. With a Brave key, Brave is used first; without Brave or Exa, the connection\'s built-in search is used</string>
+    <string name="settings_brave_section_header" tools:ignore="MissingTranslation">Brave Search</string>
+    <string name="settings_brave_search_hint" tools:ignore="MissingTranslation">Brave Search API key for web search (llm_context) and Brave tools: places, news, video, images. Requires a Search plan with place access.</string>
     <string name="settings_model_picker_title">Choose model</string>
     <string name="settings_model_picker_search_label">Search</string>
     <string name="settings_model_picker_loading">Loading models...</string>
@@ -1372,10 +1374,11 @@
     <string name="settings_session_window_hint" tools:ignore="MissingTranslation">How many seconds after the answer the assistant still continues the same conversation when you press the button again. Checked at the moment of the press.</string>
     <string name="settings_session_window_value" tools:ignore="MissingTranslation">%1$d s</string>
     <string name="settings_poi_source_label" tools:ignore="MissingTranslation">Places along the route</string>
-    <string name="settings_poi_source_hint" tools:ignore="MissingTranslation">Auto uses Google when a Maps key is set, otherwise OpenStreetMap. Google factors traffic into the detour estimate; OSM estimates by distance.</string>
+    <string name="settings_poi_source_hint" tools:ignore="MissingTranslation">Auto uses Google when a Maps key is set, otherwise OpenStreetMap. Google factors traffic into the detour estimate; OSM estimates by distance. Brave Place Search is explicit only and requires a Brave Search key on the Connection page; opening hours are shown when Brave returns them.</string>
     <string name="settings_poi_source_auto" tools:ignore="MissingTranslation">Auto</string>
     <string name="settings_poi_source_osm" tools:ignore="MissingTranslation">OpenStreetMap</string>
     <string name="settings_poi_source_google" tools:ignore="MissingTranslation">Google</string>
+    <string name="settings_poi_source_brave" tools:ignore="MissingTranslation">Brave Place Search</string>
     <string name="settings_maps_key_label" tools:ignore="MissingTranslation">Google Maps key</string>
     <string name="settings_maps_key_hint" tools:ignore="MissingTranslation">A separate Maps Platform key for Places and Routes; an AI Studio key does not replace it. Requires billing and quotas; a REST key can only be restricted by IP. Leave empty to search via OpenStreetMap.</string>
     <string name="settings_agent_memory_title">Driver memory</string>
@@ -1405,6 +1408,7 @@
     <string name="agent_test_model_result">%1$s: answered in %2$.1f s - \"%3$s\"</string>
     <string name="agent_test_model_disabled">First enable the smart assistant and set a key on the Connection page.</string>
     <string name="agent_exa_api_key_label">Exa API Key (web search)</string>
+    <string name="agent_brave_api_key_label" tools:ignore="MissingTranslation">Brave Search API Key</string>
 
     <!-- Voice agent (Wave J): multi-provider LLM connections -->
     <string name="settings_conn_not_configured">Connection not configured</string>
@@ -1437,9 +1441,10 @@
     <string name="settings_models_hint">The fallback model kicks in automatically when the primary does not respond (after one retry). Only configured connections are listed.</string>
     <string name="settings_search_status_title">Web search</string>
     <string name="settings_search_source_exa">Exa</string>
+    <string name="settings_search_source_brave" tools:ignore="MissingTranslation">Brave Search (llm_context)</string>
     <string name="settings_search_source_native">connection built-in search</string>
     <string name="settings_search_source_none">unavailable</string>
-    <string name="settings_search_status_hint">Without an Exa key the agent uses the current connection\'s built-in search. If that is unavailable too, the agent will honestly say search is not working.</string>
+    <string name="settings_search_status_hint">With a Brave key, search goes through Brave (llm_context); otherwise through Exa or the current connection\'s built-in search. If none is available, the agent will honestly say search is not working.</string>
     <string name="settings_section_service_title">Service &amp; Data</string>
     <string name="settings_battery_capacity_desc">Used to estimate range and cost</string>
     <string name="settings_tariff_trip_desc">Which tariff to use for trip costs</string>

@@ -3357,4 +3357,77 @@ class SettingsViewModelTest {
         testDispatcher.scheduler.advanceUntilIdle()
         verify(exactly = 1) { asr.warmUp() }
     }
+
+    // --- Brave search key and POI source (Brave Search integration) ---
+
+    @Test
+    fun `brave key starts blank and saving persists it to state and storage`() = runTest {
+        val vm = buildViewModel()
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertEquals("", vm.uiState.value.braveApiKey)
+
+        vm.saveBraveApiKey("brave-key-123")
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        assertEquals("brave-key-123", vm.uiState.value.braveApiKey)
+        assertEquals("brave-key-123", settingsDao.map[SettingsRepository.KEY_BRAVE_API_KEY])
+    }
+
+    @Test
+    fun `saving a blank brave key clears the stored key`() = runTest {
+        val vm = buildViewModel()
+        testDispatcher.scheduler.advanceUntilIdle()
+        vm.saveBraveApiKey("brave-key-123")
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        vm.saveBraveApiKey("")
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        assertEquals("", vm.uiState.value.braveApiKey)
+        assertEquals("", settingsDao.map[SettingsRepository.KEY_BRAVE_API_KEY])
+    }
+
+    @Test
+    fun `reloadConnections picks up a brave key written outside the viewmodel`() = runTest {
+        val vm = buildViewModel()
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertEquals("", vm.uiState.value.braveApiKey)
+
+        // Written by KeyIntake (QR page / manual car entry), not by this ViewModel.
+        settingsDao.map[SettingsRepository.KEY_BRAVE_API_KEY] = "qr-brave-key"
+        vm.reloadConnections()
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        assertEquals("qr-brave-key", vm.uiState.value.braveApiKey)
+    }
+
+    @Test
+    fun `setPoiSource normalizes the brave alias case and unknown values on write`() = runTest {
+        val vm = buildViewModel()
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertEquals("", vm.uiState.value.poiSource)
+
+        // Load and write share normalizePoiSource; the write path pins it here.
+        vm.setPoiSource("brave_place_search")
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertEquals("brave", vm.uiState.value.poiSource)
+        assertEquals("brave", settingsDao.map[SettingsRepository.KEY_POI_SOURCE])
+
+        vm.setPoiSource("  BRAVE  ")
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertEquals("brave", vm.uiState.value.poiSource)
+
+        vm.setPoiSource("osm")
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertEquals("osm", vm.uiState.value.poiSource)
+
+        vm.setPoiSource("google")
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertEquals("google", vm.uiState.value.poiSource)
+
+        vm.setPoiSource("yandex")
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertEquals("", vm.uiState.value.poiSource)
+        assertEquals("", settingsDao.map[SettingsRepository.KEY_POI_SOURCE])
+    }
 }

@@ -1277,7 +1277,6 @@
     <string name="settings_search_source_exa">Exa</string>
     <string name="settings_search_source_native">busca integrada da conexão</string>
     <string name="settings_search_source_none">indisponível</string>
-    <string name="settings_search_status_hint">Sem a chave Exa, o agente usa a busca integrada da conexão atual. Se ela também não estiver disponível, o agente dirá honestamente que a busca não funciona.</string>
 
     <!-- TTS voice picker -->
     <string name="settings_tts_voice_irina">Irina</string>
@@ -1387,7 +1386,6 @@
 
     <!-- Integrations: OpenRouter / Exa / weather attribution -->
     <string name="settings_exa_section_header">Exa</string>
-    <string name="settings_exa_search_hint">Para busca na internet pelo agente de voz. Sem a chave, a busca é feita pelo OpenRouter</string>
     <string name="settings_weather_attribution">Dados meteorológicos por Open-Meteo.com</string>
 
     <!-- Voice trigger in automations -->

@@ -570,7 +570,8 @@ BYDMate 内置一个支持十种语言的语音助手。俄语和英语的语音
 | OpenRouter | 只需要任意一个 LLM 密钥；追求速度推荐用 OpenRouter | 智能体的大脑。快速模型（比如 Gemini Flash）几乎瞬间响应，价格是每次请求几分钱的零头。只能联网使用的语言必须有它：语音通过它识别 |
 | Google | 替代方案 | 直接通过 Google 提供智能体的大脑，有免费的每日额度。不是所有国家都能用：Google 关闭访问的地方，密钥连不上 |
 | 自建服务器 | 替代方案 | 任意 OpenAI 兼容接口：URL、密钥、模型 |
-| Exa | 否 | 增强版网络搜索。不填的话，「帮我搜一下」会走 OpenRouter 自带的搜索；直连 Google 和自己的连接没有自带搜索，需要 Exa |
+| Brave Search | 否 | 首选网络搜索。填了密钥，「帮我搜一下」走 Brave，智能体还多五个搜索工具（附近、新闻、视频、图片、地点）。不填则走 Exa/内置搜索链 |
+| Exa | 否 | 没有 Brave 密钥时的后备网络搜索。不填的话，「帮我搜一下」会走 OpenRouter 自带的搜索；直连 Google 和自己的连接没有自带搜索，需要 Exa（或 Brave） |
 | MiniMax | 否 | 仅用于 MiniMax 在线语音，不影响智能体本身的运行 |
 
 所有密钥都在应用里填写，只保存在本地，代码和代码仓库里不含任何密钥。
@@ -1155,7 +1156,7 @@ autoservice (命令写入)         ←  AutomationEngine   ←  Rules (Room DB)
 | 功能 | 发往哪里 | 发送了什么 | 什么时候生效 |
 |---|---|---|---|
 | 语音智能体（LLM） | OpenRouter / Google / 自建服务器 | 命令文本、车辆状态（SOC、空调等），导航请求时还包含 GPS 坐标 | 仅在配置好服务商后 |
-| 智能体网络搜索 | Exa / OpenRouter | 搜索关键词文本 | 已填密钥且智能体调用了该工具时 |
+| 智能体网络搜索 | Brave / Exa / OpenRouter | 搜索关键词文本 | 已填密钥且智能体调用了该工具时 |
 | 天气（智能体） | Open-Meteo | GPS 坐标或地点名称（地理编码） | 智能体调用了该工具时 |
 | 充电站（智能体） | Overpass（overpass-api.de、overpass.openstreetmap.fr）；白俄罗斯还有 beta.by 和 Malanka | 发往 Overpass 的是 GPS 坐标；从 beta.by 和 Malanka 下载的是公共充电站列表，坐标不会发到那里 | 智能体调用了该工具时 |
 | 「我在哪」（智能体） | Overpass；如果它没有响应，则用 Nominatim（nominatim.openstreetmap.org） | GPS 坐标 | 智能体调用了该工具时 |

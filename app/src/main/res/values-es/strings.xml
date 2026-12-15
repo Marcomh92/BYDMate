@@ -228,7 +228,6 @@
     <string name="settings_model_caption_fast">rápido, por defecto</string>
     <string name="settings_model_caption_smart">más capaz</string>
     <string name="settings_exa_section_header">Exa</string>
-    <string name="settings_exa_search_hint">Para búsqueda en internet del asistente de voz. Sin clave, busca a través de OpenRouter</string>
     <string name="settings_model_picker_title">Elegir modelo</string>
     <string name="settings_model_picker_search_label">Buscar</string>
     <string name="settings_model_picker_loading">Cargando modelos...</string>
@@ -1384,7 +1383,6 @@
     <string name="settings_search_source_exa">Exa</string>
     <string name="settings_search_source_native">búsqueda integrada de la conexión</string>
     <string name="settings_search_source_none">no disponible</string>
-    <string name="settings_search_status_hint">Sin clave Exa el asistente usa la búsqueda integrada de la conexión. Si tampoco está disponible, dirá que la búsqueda no funciona.</string>
     <string name="settings_section_service_title">Servicio y datos</string>
     <string name="settings_battery_capacity_desc">Usado para estimar autonomía y coste</string>
     <string name="settings_tariff_trip_desc">Qué tarifa usar para el coste de viajes</string>

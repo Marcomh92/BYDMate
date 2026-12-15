@@ -166,6 +166,40 @@ class PoiToolContributorResultTest {
         assertTrue(result.getString("message").length <= 120)
     }
 
+    @Test
+    fun `brave found wires the honest source and aligned hours into the result`() = runTest {
+        shortRoute()
+        val ranked = listOf(
+            RankedPoi(
+                PoiCandidate("b-1", "Кафе", PoiKind.FOOD, 55.05, 37.05, openingHours = "09:00–21:00"),
+                detourMeters = 800,
+                progressFraction = 0.2,
+                basis = DetourBasis.ESTIMATE,
+            ),
+            RankedPoi(
+                PoiCandidate("b-2", "Садко", PoiKind.FOOD, 55.06, 37.06),
+                detourMeters = 900,
+                progressFraction = 0.3,
+                basis = DetourBasis.ESTIMATE,
+            ),
+        )
+        coEvery { resolver.search(any(), any()) } returns
+            PoiSearchResult.Found(ranked, DetourBasis.ESTIMATE, source = "brave")
+        presenter.showResult = true
+
+        val result = JSONObject(contributor.execute(call(), args("food"))!!)
+
+        // The tool result seen by the model is source-honest with an aligned hours array.
+        assertEquals("brave", result.getString("source"))
+        val hours = result.getJSONArray("hours")
+        assertEquals(2, hours.length())
+        assertEquals("09:00–21:00", hours.getString(0))
+        assertTrue(hours.isNull(1))
+        // The presented choice detail leads with today's hours, not the detour.
+        val detail = presenter.lastSession?.options?.first()?.detail.orEmpty()
+        assertTrue("detail was: $detail", detail.startsWith("сегодня 09:00–21:00"))
+    }
+
     private fun call() = AgentToolCall("1", PoiToolContributor.TOOL_FIND_ON_ROUTE, "{}")
 
     private fun args(kind: String) = JSONObject().put("kind", kind)

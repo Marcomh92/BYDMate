@@ -71,6 +71,8 @@ open class SettingsRepository @Inject constructor(
         /** Exa (api.exa.ai) BYOK for the web_search tool. Blank = openrouter:web_search server tool
          *  (billed from OpenRouter credits); non-blank = Exa. */
         const val KEY_EXA_API_KEY = "exa_api_key"
+        /** Brave Search API BYOK: enables Brave `llm_context` in web_search and the Brave tool pack. */
+        const val KEY_BRAVE_API_KEY = "brave_api_key"
         // Wave J: multi-provider LLM connections for the voice agent
         /** Legacy key kept only so old backups restore it and LlmConnectionMigration can move it. */
         const val KEY_ZAI_API_KEY = "zai_api_key"
@@ -78,7 +80,8 @@ open class SettingsRepository @Inject constructor(
         /** Maps Platform key for the POI backends (Places/Routes); separate from [KEY_GOOGLE_API_KEY]
          *  because a Gemini key does not enable Maps APIs. Blank = OSM only. */
         const val KEY_GOOGLE_MAPS_API_KEY = "google_maps_api_key"
-        /** "auto" | "osm" | "google"; blank = auto = Google when [KEY_GOOGLE_MAPS_API_KEY] is set. */
+        /** "auto" | "osm" | "google" | "brave"; blank = auto = Google when
+         *  [KEY_GOOGLE_MAPS_API_KEY] is set, else OSM. "brave" is explicit only. */
         const val KEY_POI_SOURCE = "poi_source"
 
         /** Seconds a re-trigger still continues the conversation; blank = [DEFAULT_SESSION_RESUME_WINDOW_SEC]. */

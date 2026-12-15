@@ -8,6 +8,7 @@ enum class KeySlot {
     MINIMAX,
     ELEVENLABS,
     EXA,
+    BRAVE,
     TELEGRAM_BOT,
     ABRP_TOKEN,
     WEBHOOK_URL,

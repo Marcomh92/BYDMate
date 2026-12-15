@@ -203,9 +203,10 @@ class KeyIntakeTest {
     }
 
     @Test
-    fun `exa minimax and elevenlabs save key directly without calling chatRaw`() = runTest {
+    fun `exa brave minimax and elevenlabs save key directly without calling chatRaw`() = runTest {
         val cases = listOf(
             Triple(KeySlot.EXA, SettingsRepository.KEY_EXA_API_KEY, "exa-key"),
+            Triple(KeySlot.BRAVE, SettingsRepository.KEY_BRAVE_API_KEY, "brave-key"),
             Triple(KeySlot.MINIMAX, SettingsRepository.KEY_MINIMAX_TTS_KEY, "mm-key"),
             Triple(KeySlot.ELEVENLABS, SettingsRepository.KEY_ELEVENLABS_API_KEY, "el-key"),
         )

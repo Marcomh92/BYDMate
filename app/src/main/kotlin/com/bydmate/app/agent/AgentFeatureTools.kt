@@ -22,7 +22,8 @@ class AgentFeatureTools @Inject constructor(
     private val ordered: List<AgentToolContributor> = contributors.sortedBy { it.key }
 
     /**
-     * Schema objects from every pack, in stable key order.
+     * Static/ungated schema objects from every pack, in stable key order; availability is ignored.
+     * The live session advertises [availableSchemas] instead.
      *
      * @param includeAutomationTools false for an automation-origin turn, which hides packs that must
      *   not run without a user ([AgentToolContributor.offeredInAutomation]).
@@ -30,12 +31,31 @@ class AgentFeatureTools @Inject constructor(
     fun schemas(includeAutomationTools: Boolean = true): List<JSONObject> =
         ordered.filter { includeAutomationTools || it.offeredInAutomation }.flatMap { it.schemas() }
 
+    /**
+     * Schema objects from every pack that is both allowed in this turn and [available][
+     * AgentToolContributor.available]. This is what the live session advertises to the model.
+     */
+    suspend fun availableSchemas(includeAutomationTools: Boolean = true): List<JSONObject> =
+        ordered
+            .filter { includeAutomationTools || it.offeredInAutomation }
+            .filter { it.available() }
+            .flatMap { it.schemas() }
+
     /** True when some pack claims [name], whether or not it may run in the current session. */
     fun supports(name: String): Boolean = ordered.any { it.supports(name) }
 
-    /** True when [name] appears in the schema list this session would advertise. */
+    /**
+     * True when [name] appears in the static/ungated schema list; availability is ignored.
+     * [availableAdvertised] is the live session check.
+     */
     fun advertised(name: String, includeAutomationTools: Boolean = true): Boolean =
         schemas(includeAutomationTools).any {
+            it.optJSONObject("function")?.optString("name") == name
+        }
+
+    /** True when [name] is advertised by an available pack in this turn's tool list. */
+    suspend fun availableAdvertised(name: String, includeAutomationTools: Boolean = true): Boolean =
+        availableSchemas(includeAutomationTools).any {
             it.optJSONObject("function")?.optString("name") == name
         }
 
@@ -45,7 +65,8 @@ class AgentFeatureTools @Inject constructor(
      * @param allowAutomationTools false for an automation-origin turn: a pack with
      *   [AgentToolContributor.offeredInAutomation] false is skipped entirely.
      * @return the pack's compact JSON result, or null when no pack handled the name — either it is
-     *   unknown, or it was skipped by the automation policy.
+     *   unknown, skipped by the automation policy, or its pack is unavailable
+     *   ([AgentToolContributor.available]).
      */
     suspend fun execute(
         call: AgentToolCall,
@@ -55,6 +76,7 @@ class AgentFeatureTools @Inject constructor(
         return ordered
             .filter { allowAutomationTools || it.offeredInAutomation }
             .filter { it.supports(call.name) }
+            .filter { it.available() }
             .firstNotNullOfOrNull { it.execute(call, args) }
     }
 }

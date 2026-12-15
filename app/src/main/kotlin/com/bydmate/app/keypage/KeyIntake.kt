@@ -36,6 +36,7 @@ class KeyIntake @Inject constructor(
         KeySlot.MINIMAX -> saveDirect(slot, SettingsRepository.KEY_MINIMAX_TTS_KEY, submission.key)
         KeySlot.ELEVENLABS -> saveDirect(slot, SettingsRepository.KEY_ELEVENLABS_API_KEY, submission.key)
         KeySlot.EXA -> saveDirect(slot, SettingsRepository.KEY_EXA_API_KEY, submission.key)
+        KeySlot.BRAVE -> saveDirect(slot, SettingsRepository.KEY_BRAVE_API_KEY, submission.key)
         KeySlot.TELEGRAM_BOT -> submitTelegramBot(submission)
         KeySlot.ABRP_TOKEN -> saveDirect(slot, SettingsRepository.KEY_ABRP_USER_TOKEN, submission.key)
         KeySlot.WEBHOOK_URL -> saveDirect(slot, SettingsRepository.KEY_WEBHOOK_URL, submission.key)
@@ -168,6 +169,7 @@ class KeyIntake @Inject constructor(
         KeySlot.MINIMAX,
         KeySlot.ELEVENLABS,
         KeySlot.EXA,
+        KeySlot.BRAVE,
         KeySlot.TELEGRAM_BOT,
         KeySlot.ABRP_TOKEN,
         KeySlot.WEBHOOK_URL,

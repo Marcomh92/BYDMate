@@ -68,6 +68,7 @@ object BackupParts {
     val KEYS_SETTINGS_KEYS: Set<String> = setOf(
         SettingsRepository.KEY_OPENROUTER_API_KEY,
         SettingsRepository.KEY_EXA_API_KEY,
+        SettingsRepository.KEY_BRAVE_API_KEY,
         SettingsRepository.KEY_ZAI_API_KEY,
         SettingsRepository.KEY_GOOGLE_API_KEY,
         SettingsRepository.KEY_GOOGLE_MAPS_API_KEY,

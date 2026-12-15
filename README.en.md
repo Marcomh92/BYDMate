@@ -582,7 +582,8 @@ The list follows the assistant's language, not the interface language. The Engli
 | OpenRouter | Any one LLM key is enough; OpenRouter is recommended for speed | The agent's brain. Fast models (Gemini Flash, for example) answer almost instantly, price: fractions of a cent per request. Also covers cloud speech recognition and the Gemini and Seed online voices in the online-only languages |
 | Google | Alternative | The agent's brain directly through Google, with a free daily limit. Does not work in every country: where Google closed access, the key will not connect. Also covers cloud speech recognition and Gemini speech synthesis in every language, so Dutch works on a Google key alone |
 | Your own server | Alternative | Any OpenAI-compatible endpoint: URL, key, model |
-| Exa | No | Better web search. Without it, "search the web" runs through OpenRouter's built-in search; Google direct and your own connection have no built-in search, they need Exa |
+| Brave Search | No | First-choice web search: with the key, "search the web" goes through Brave, and the agent gains five extra search tools (nearby, news, video, images, places) |
+| Exa | No | Web-search fallback when no Brave key is set. Without it, "search the web" runs through OpenRouter's built-in search; Google direct and your own connection have no built-in search, they need Exa (or Brave) |
 | Google Maps | No | Traffic-aware detour times for on-route POI (Places + Routes). Navigation itself needs no key; without a key POI search runs on OpenStreetMap |
 | MiniMax | No | Only for the MiniMax online voice, does not affect the agent |
 | ElevenLabs | No | Only for the ElevenLabs online voices, does not affect the agent |
@@ -1182,12 +1183,13 @@ autoservice (command writes) ←  AutomationEngine   ←  Rules (Room DB)
 | Feature | Destination | What is sent | When active |
 |---|---|---|---|
 | Voice agent (LLM) | OpenRouter / Google / your own server | command text, vehicle state (SOC, climate, etc.), GPS coordinates for navigation requests | only after setting up a provider |
-| Agent web search | Exa / OpenRouter | search query text | a key is entered and the agent called the tool |
+| Agent web search | Brave / Exa / OpenRouter | search query text | a key is entered and the agent called the tool |
 | Weather (agent) | Open-Meteo | GPS coordinates or a place name (geocoding) | the agent called the tool |
 | Charging stations (agent) | Overpass (overpass-api.de, overpass.openstreetmap.fr); for Belarus also beta.by and Malanka | GPS coordinates go to Overpass; from beta.by and Malanka the common station list is downloaded, coordinates do not go there | the agent called the tool |
 | "Where am I" (agent) | Overpass; if it does not answer, Nominatim (nominatim.openstreetmap.org) | GPS coordinates | the agent called the tool |
 | On-route POI with traffic (agent) | Google Places + Routes | GPS coordinates and the route polyline | only with a Google Maps key entered and the agent called the tool |
 | On-route POI without a key (agent) | Overpass (overpass-api.de, overpass.openstreetmap.fr) | GPS coordinates | the agent called the tool |
+| On-route POI via Brave (agent) | Brave Search | GPS coordinates and the corridor | only with a Brave key entered and the Brave POI source selected |
 | Online TTS voices | MiniMax / fal.ai / Replicate / OpenRouter / Google AI Studio / ElevenLabs | text of the spoken reply | only if an online voice is chosen |
 | Map in trip details | OpenStreetMap tile servers (or Amap, if chosen in Settings) | coordinates of the visible map area | when the trip map or the places editor is opened |
 | Update check | GitHub API | nothing about you or the car: a request for the release list, versions are compared on the device. The update file is downloaded from GitHub only with the "Download and install" button | when the app is opened, at most once every 10 minutes; turned off with the "Check for updates" toggle in Settings → Help & About |
