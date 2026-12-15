@@ -30,6 +30,7 @@ Kotlin, Jetpack Compose (Material3), Android 10+. Gradle build. Vehicle data is 
 - **Switcher** — the per-pane switch-app buttons plus the pane-scoped picker; a mid-session replacement is a process-lifetime override, never persisted
 - **Allow-list** — the closed set of vehicle commands the app may send; anything else is refused (DPP-002)
 - **Snapshot** — the latest vehicle-data sample held by the service; a missing or stale snapshot blocks gated actions (DPP-003)
+- **Output message** — one shown-and-spoken unit of an assistant turn (`agent/AssistantOutput.kt`); a turn can yield several, separated by a 300 ms rendered pause (INV-318/319, INV-409)
 
 ## Where to start
 

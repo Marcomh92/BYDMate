@@ -52,7 +52,7 @@ class VoiceControllerMediaCoordinatorTest {
         continuousAsr: ContinuousAsr,
         dispatcher: ActionDispatcher,
         agentOrchestrator: AgentOrchestrator = mockk<AgentOrchestrator>().also {
-            coEvery { it.ask(any(), any(), any()) } returns AgentResult.Disabled
+            coEvery { it.ask(any(), any(), any(), any()) } returns AgentResult.Disabled
             coEvery { it.noteAction(any()) } returns Unit
             coEvery { it.expectsFollowUp() } returns false
         },

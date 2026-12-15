@@ -15,6 +15,7 @@ package com.bydmate.app.voice.online
  *
  * Pure JVM, deterministic, no Android types.
  */
+@Suppress("TooManyFunctions") // feed/flush/message-boundary API plus the small split helpers
 class SpeechSegmenter(
     private val minChars: Int = MIN_CHARS,
     private val maxChars: Int = MAX_CHARS,
@@ -27,6 +28,7 @@ class SpeechSegmenter(
     private var consumed = 0
     private var sentenceIndex = 0
     private var nextClauseId = 0
+    private var messageIndex = 0
 
     /** Feeds a delta of answer text; returns every clause that is now complete. */
     fun feed(text: String): List<SpeechClause> {
@@ -45,6 +47,14 @@ class SpeechSegmenter(
         return out
     }
 
+    /** Ends the current output message: emits whatever text is still buffered as that message's
+     *  closing clause, then advances the message index for everything fed afterwards. Does not
+     *  end the stream; a later [flush] still closes the final message. */
+    fun endMessage(): List<SpeechClause> {
+        val out = flush()
+        messageIndex++
+        return out
+    }
 
     private fun drain(final: Boolean): List<SpeechClause> {
         val out = mutableListOf<SpeechClause>()
@@ -113,6 +123,7 @@ class SpeechSegmenter(
             charStart = consumed + leading,
             charEnd = consumed + leading + trimmed.length,
             sentenceIndex = sentenceIndex,
+            messageIndex = messageIndex,
         )
         buffer.delete(0, endExclusive)
         consumed += endExclusive

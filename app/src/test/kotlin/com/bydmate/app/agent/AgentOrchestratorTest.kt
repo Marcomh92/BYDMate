@@ -591,7 +591,7 @@ class AgentOrchestratorTest {
     }
 
     @Test
-    fun `tool round unterminated tail is not spoken`() = runTest {
+    fun `tool round unterminated tail is spoken and emitted as complete intermediate`() = runTest {
         coEvery { tools.execute(any(), any()) } returns "{}"
         val toolReply = AgentReply(null, listOf(AgentToolCall("c1", "get_vehicle_state", "{}")))
         val backend = FakeBackend(
@@ -600,8 +600,15 @@ class AgentOrchestratorTest {
         )
         val orch = orchestrator(backend)
         val sentences = mutableListOf<String>()
-        orch.ask("проверь", onSentence = { s -> sentences += s })
-        assertEquals(listOf("Готово."), sentences)
+        val messages = mutableListOf<AssistantMessage>()
+        orch.ask("проверь", onMessage = { m -> messages += m }, onSentence = { s -> sentences += s })
+        assertEquals(listOf("Секунду", "Готово."), sentences)
+        val completes = messages.filter { it.complete }
+        assertEquals(2, completes.size)
+        assertEquals(AssistantMessageKind.INTERMEDIATE, completes[0].kind)
+        assertEquals("Секунду", completes[0].text)
+        assertEquals(AssistantMessageKind.FINAL, completes[1].kind)
+        assertEquals("Готово.", completes[1].text)
     }
 
     @Test

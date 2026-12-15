@@ -91,6 +91,19 @@ interface TtsEngine {
          *  queue finished (or superseded). [speaking] can dip false between two sentences, so it
          *  alone cannot tell the end of the reply. Default returns at once. */
         suspend fun awaitPlayed() {}
+        /** Marks the end of one displayed output message. The next [enqueue] starts a new message:
+         *  playback inserts a short natural pause ([TtsEngine.INTER_MESSAGE_PAUSE_MS]) before its
+         *  first audio, while its synthesis/prefetch may already overlap the previous message's
+         *  playback. No trailing pause is played when no further text arrives. Default no-op for
+         *  engines without boundary support. */
+        fun endMessage() {}
+    }
+
+    companion object {
+        /** Short natural pause between two assistant output messages. Rendered as silence in the
+         *  audio track so [speaking]/[audible] stay true through the gap; kept below the 400 ms
+         *  media release grace so the SPEAK phase never flaps. */
+        const val INTER_MESSAGE_PAUSE_MS = 300L
     }
 
     /** Starts a speech queue, superseding any current speech. Null when the engine is not

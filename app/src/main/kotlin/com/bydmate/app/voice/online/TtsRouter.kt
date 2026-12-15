@@ -336,7 +336,13 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
     /** Why one clause did not come out online; [heard] = audio of it already committed. */
     private class ClauseFailure(val cause: Throwable?, val heard: Boolean)
 
-    private class ClauseOutcome(val failure: ClauseFailure?, val settledFrames: Long)
+    private class ClauseOutcome(val failure: ClauseFailure?, val settledFrames: Long, val sampleRate: Int)
+
+    /** Ordered queue input: text of one output message, or the boundary that ends it. */
+    private sealed interface QueueInput {
+        data class Text(val value: String) : QueueInput
+        data object MessageEnd : QueueInput
+    }
 
     private class PrefetchedClause(val clause: SpeechClause, val session: ClauseSession?)
 
@@ -347,6 +353,23 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
         if (ok && firstAudioMs <= Trace.SLOW_CALL_MS) return
         Trace.event(TraceArea.NET, "tts", "src" to backend.id, "mode" to mode, "ok" to ok,
             "first_audio_ms" to firstAudioMs, "ms" to totalMs)
+    }
+
+    /** Renders the pause between two output messages as silence in the shared track and returns
+     *  the playback result (false = dead route, caller silences the reply). Using the streaming
+     *  playback path makes this call block until the silence drained and the track parked, so the
+     *  next clause's settled-frame accounting stays relative to its own audio (the silence is
+     *  never counted as part of that clause). The delegate applies the current playback speech
+     *  rate to the silence, matching how speech audio is paced. */
+    private fun insertInterMessagePause(rate: Int): Boolean {
+        val frames = (rate.toLong() * TtsEngine.INTER_MESSAGE_PAUSE_MS / 1000L).toInt()
+        if (frames <= 0) return true
+        val silence = LinkedBlockingQueue<FloatArray>()
+        silence.put(FloatArray(frames))
+        silence.put(END_OF_STREAM)
+        val played = delegate.playPcmStream(silence, rate)
+        Log.i(TAG, "inter-message pause: ms=${TtsEngine.INTER_MESSAGE_PAUSE_MS} played=$played")
+        return played
     }
 
     private suspend fun synthesizeCatching(backend: OnlineTtsBackend, text: String, gender: TtsGender): Result<TtsPcm> =
@@ -378,6 +401,7 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
      *  that drops after audio is re-issued from the ledger's resume point (at most that clause,
      *  or the word when the provider supplies timings). Only when the provider is unusable or the
      *  retry bounds are exhausted does the exact remainder go to the warm local queue. */
+    @Suppress("TooManyFunctions") // one clause state machine: segment/retry/stream/play/hand-off + message boundary
     private inner class OnlineSpeechQueue(private val backend: OnlineTtsBackend) : TtsEngine.SpeechQueue {
         private val queueJob = SupervisorJob(scope.coroutineContext[Job])
         private val queueScope = CoroutineScope(scope.coroutineContext + queueJob)
@@ -387,7 +411,8 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
         private var offline: TtsEngine.SpeechQueue? = null
         private var previousClauseText: String? = null
         private val recoveredClauses = mutableListOf<SpeechClause>()
-        private val pending = Channel<String>(Channel.UNLIMITED)
+
+        private val pending = Channel<QueueInput>(Channel.UNLIMITED)
         private val clauses = Channel<SpeechClause>(Channel.UNLIMITED) { lost ->
             synchronized(lock) { if (!superseded) recoveredClauses += lost }
         }
@@ -403,7 +428,12 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
         private val segmentJob: Job = queueScope.launch {
             val segmenter = SpeechSegmenter()
             try {
-                for (text in pending) for (clause in segmenter.feed(text)) clauses.send(clause)
+                for (input in pending) {
+                    when (input) {
+                        is QueueInput.Text -> for (clause in segmenter.feed(input.value)) clauses.send(clause)
+                        QueueInput.MessageEnd -> for (clause in segmenter.endMessage()) clauses.send(clause)
+                    }
+                }
                 for (clause in segmenter.flush()) clauses.send(clause)
             } catch (e: CancellationException) {
                 throw e
@@ -432,6 +462,8 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
             val capabilities = runCatching { backend.streamCapabilities() }.getOrNull()
             val rate = capabilities?.sampleRate ?: DEFAULT_STREAM_RATE
             var current = clauses.receiveCatching().getOrNull() ?: return
+            var currentMessageIndex = current.messageIndex
+            var lastPlayedRate = rate
             var session: ClauseSession? =
                 if (capabilities != null) streams.startSession(current, rate, previousClauseText) else null
             while (true) {
@@ -439,13 +471,14 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
                 if (capabilities != null && session == null) {
                     session = streams.startSession(current, rate, previousClauseText)
                 }
-                if (capabilities != null) streams.startPrefetch(rate, current.text)
+                if (capabilities != null) streams.startPrefetch(rate, current)
                 val activeSession = session
                 val outcome = activeSession?.let { playStreamed(it) } ?: streams.playWholeClause(current)
                 session = null
                 if (outcome.failure == null) {
                     synchronized(retry) { retry.onSuccess(current.id) }
                     previousClauseText = current.text
+                    lastPlayedRate = outcome.sampleRate
                 } else {
                     current = recoverClause(current, outcome, activeSession) ?: return
                     continue
@@ -454,6 +487,14 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
                 val next = receiveNext(capabilities) ?: return
                 current = next.clause
                 session = next.session
+                if (current.messageIndex != currentMessageIndex) {
+                    if (!insertInterMessagePause(lastPlayedRate)) {
+                        silenced = true
+                        return
+                    }
+                    previousClauseText = null
+                    currentMessageIndex = current.messageIndex
+                }
             }
         }
 
@@ -512,12 +553,16 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
                 TAG,
                 "online clause stream: chars=${session.clause.text.length} played=$played settled=$settled ok=${failure == null}",
             )
-            if (failure != null) return ClauseOutcome(failure, settled)
+            if (failure != null) return ClauseOutcome(failure, settled, session.sampleRate)
             if (!played) {
                 val cause = IOException("${backend.id} TTS: playback ended before the clause finished")
-                return ClauseOutcome(ClauseFailure(cause, heard = session.framesWritten.get() > 0 && settled > 0), settled)
+                return ClauseOutcome(
+                    ClauseFailure(cause, heard = session.framesWritten.get() > 0 && settled > 0),
+                    settled,
+                    session.sampleRate,
+                )
             }
-            return ClauseOutcome(null, settled)
+            return ClauseOutcome(null, settled, session.sampleRate)
         }
 
         /** Abandons the online voice for the exact unplayed remainder. The current clause may be
@@ -536,13 +581,24 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
             val onlineJobs = synchronized(lock) { sessionJobs.toList().also { sessionJobs.clear() } }
             onlineJobs.forEach { it.cancel() }
             if (queue == null) return
-            queue.enqueue(clause.text)
-            val queuedIds = mutableSetOf(clause.id)
-            if (claimed != null && queuedIds.add(claimed.id)) queue.enqueue(claimed.text)
-            lost.forEach { if (queuedIds.add(it.id)) queue.enqueue(it.text) }
+            // Hand the unplayed remainder to the local queue in clause order, preserving message
+            // boundaries: a messageIndex change marks the end of a message with endMessage().
+            var lastMessageIndex = clause.messageIndex
+            val queuedIds = mutableSetOf<Int>()
+            fun handOff(next: SpeechClause) {
+                if (!queuedIds.add(next.id)) return
+                if (next.messageIndex != lastMessageIndex) {
+                    queue.endMessage()
+                    lastMessageIndex = next.messageIndex
+                }
+                queue.enqueue(next.text)
+            }
+            handOff(clause)
+            if (claimed != null) handOff(claimed)
+            lost.forEach(::handOff)
             for (remaining in clauses) {
                 if (synchronized(lock) { superseded }) return
-                if (queuedIds.add(remaining.id)) queue.enqueue(remaining.text)
+                handOff(remaining)
             }
         }
 
@@ -559,7 +615,12 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
 
         override fun enqueue(text: String): Boolean {
             if (text.isBlank() || synchronized(lock) { superseded }) return false
-            return pending.trySend(text).isSuccess
+            return pending.trySend(QueueInput.Text(text)).isSuccess
+        }
+
+        override fun endMessage() {
+            if (synchronized(lock) { superseded }) return
+            pending.trySend(QueueInput.MessageEnd)
         }
 
         override fun finish() { pending.close() }
@@ -699,7 +760,7 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
                 state.outcome.complete(null)
             }
 
-            fun startPrefetch(rate: Int, previousText: String?) {
+            fun startPrefetch(rate: Int, current: SpeechClause) {
                 synchronized(lock) { if (superseded || prefetchJob != null) return }
                 val job = queueScope.launch(start = CoroutineStart.LAZY) {
                     try {
@@ -711,6 +772,8 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
                             }
                         }
                         if (!claimed) return@launch
+                        // Prosody continuity only inside one message: a new message starts fresh.
+                        val previousText = if (clause.messageIndex == current.messageIndex) current.text else null
                         val session = startSession(clause, rate, previousText)
                         synchronized(lock) { if (!superseded) prefetchedSession = session }
                     } finally {
@@ -809,12 +872,12 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
 
             suspend fun playWholeClause(clause: SpeechClause): ClauseOutcome {
                 val result = synthesizeOnline(backend, clause.text)
-                val pcm = result.getOrElse { return ClauseOutcome(ClauseFailure(it, heard = false), 0) }
+                val pcm = result.getOrElse { return ClauseOutcome(ClauseFailure(it, heard = false), 0, 0) }
                 currentCoroutineContext().ensureActive() // see speakOnline
                 val played = delegate.playPcm(pcm.samples, pcm.sampleRate)
                 Log.i(TAG, "online clause pcm: samples=${pcm.samples.size} rate=${pcm.sampleRate} played=$played")
                 if (!played) silenced = true
-                return ClauseOutcome(null, pcm.samples.size.toLong())
+                return ClauseOutcome(null, pcm.samples.size.toLong(), pcm.sampleRate)
             }
         }
     }

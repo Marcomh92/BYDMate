@@ -165,7 +165,7 @@ class VoiceControllerSessionTest {
         continuousAsr: ContinuousAsr,
         dispatcher: ActionDispatcher,
         agentOrchestrator: AgentOrchestrator = mockk<AgentOrchestrator>().also {
-            coEvery { it.ask(any(), any(), any()) } returns AgentResult.Disabled
+            coEvery { it.ask(any(), any(), any(), any()) } returns AgentResult.Disabled
             coEvery { it.noteAction(any()) } returns Unit
             // Default: no pending agent question (individual tests override AFTER construction).
             coEvery { it.expectsFollowUp() } returns false
@@ -354,7 +354,7 @@ class VoiceControllerSessionTest {
         val askCancelled = CompletableDeferred<Unit>()
         val releaseAsk = CompletableDeferred<Unit>()
         val agentOrchestrator = mockk<AgentOrchestrator>()
-        coEvery { agentOrchestrator.ask(any(), any(), any()) } coAnswers {
+        coEvery { agentOrchestrator.ask(any(), any(), any(), any()) } coAnswers {
             askStarted.complete(Unit)
             try {
                 releaseAsk.await()
@@ -409,7 +409,7 @@ class VoiceControllerSessionTest {
         val askCancelled = CompletableDeferred<Unit>()
         val releaseAsk = CompletableDeferred<Unit>()
         val agentOrchestrator = mockk<AgentOrchestrator>()
-        coEvery { agentOrchestrator.ask(any(), any(), any()) } coAnswers {
+        coEvery { agentOrchestrator.ask(any(), any(), any(), any()) } coAnswers {
             askStarted.complete(Unit)
             try {
                 releaseAsk.await()
@@ -451,7 +451,7 @@ class VoiceControllerSessionTest {
         val askCancelled = CompletableDeferred<Unit>()
         val releaseAsk = CompletableDeferred<Unit>()
         val agentOrchestrator = mockk<AgentOrchestrator>()
-        coEvery { agentOrchestrator.ask(any(), any(), any()) } coAnswers {
+        coEvery { agentOrchestrator.ask(any(), any(), any(), any()) } coAnswers {
             askStarted.complete(Unit)
             try {
                 releaseAsk.await()
@@ -575,7 +575,7 @@ class VoiceControllerSessionTest {
         val fakeAsr = FakeContinuousAsr(ready = true)
         val dispatcher = mockk<ActionDispatcher>(relaxed = true)
         val agentOrchestrator = mockk<AgentOrchestrator>()
-        coEvery { agentOrchestrator.ask(any(), any(), any()) } returns AgentResult.Answer("Уточните, пожалуйста")
+        coEvery { agentOrchestrator.ask(any(), any(), any(), any()) } returns AgentResult.Answer("Уточните, пожалуйста")
         coEvery { agentOrchestrator.noteAction(any()) } returns Unit
         coEvery { agentOrchestrator.expectsFollowUp() } returns false
         val controller = makeController(fakeAsr, dispatcher, agentOrchestrator = agentOrchestrator)
@@ -798,7 +798,7 @@ class VoiceControllerSessionTest {
         audioCapture.stubFrames(rawFrames)
 
         val agentOrchestrator = mockk<AgentOrchestrator>()
-        coEvery { agentOrchestrator.ask(any(), any(), any()) } returns AgentResult.Answer("Готово")
+        coEvery { agentOrchestrator.ask(any(), any(), any(), any()) } returns AgentResult.Answer("Готово")
         coEvery { agentOrchestrator.noteAction(any()) } returns Unit
         coEvery { agentOrchestrator.expectsFollowUp() } returns false
         // Mic-session seam: direct markTriggered()/clearTrigger() calls need answers.
@@ -842,7 +842,7 @@ class VoiceControllerSessionTest {
         rawFrames.tryEmit(shortArrayOf(8)) // past it
         awaitTrue { fakeAsr.recordedFrames.isNotEmpty() }
         assertTrue(fakeAsr.recordedFrames.single().contentEquals(shortArrayOf(8)))
-        coVerify(exactly = 1) { agentOrchestrator.ask(any(), any(), any()) }
+        coVerify(exactly = 1) { agentOrchestrator.ask(any(), any(), any(), any()) }
     }
 
     // --- Fix wave 4, finding 1: speak() returning false (blank text, or engine not ready -- e.g.
@@ -861,7 +861,7 @@ class VoiceControllerSessionTest {
         audioCapture.stubFrames(rawFrames)
 
         val agentOrchestrator = mockk<AgentOrchestrator>()
-        coEvery { agentOrchestrator.ask(any(), any(), any()) } returns AgentResult.Answer("Готово")
+        coEvery { agentOrchestrator.ask(any(), any(), any(), any()) } returns AgentResult.Answer("Готово")
         coEvery { agentOrchestrator.noteAction(any()) } returns Unit
         coEvery { agentOrchestrator.expectsFollowUp() } returns false
         // Mic-session seam: direct markTriggered()/clearTrigger() calls need answers.
@@ -904,7 +904,7 @@ class VoiceControllerSessionTest {
         awaitTrue { controller.routingJobForTest() == null }
         fakeAsr.events.tryEmit(ContinuousAsrEvent.SpeechStart)
         fakeAsr.events.tryEmit(ContinuousAsrEvent.Utterance("навигатор"))
-        awaitVerify { coVerify(exactly = 2) { agentOrchestrator.ask(any(), any(), any()) } }
+        awaitVerify { coVerify(exactly = 2) { agentOrchestrator.ask(any(), any(), any(), any()) } }
     }
 
     // --- Fix wave 2, finding 3: inPlaybackWindow pins the exact grace-window boundary ---
@@ -1372,7 +1372,7 @@ class VoiceControllerSessionTest {
         val askCancelled = CompletableDeferred<Unit>()
         val agentOrchestrator = mockk<AgentOrchestrator>()
         // Ask hangs forever — simulates a slow or stuck LLM SSE stream.
-        coEvery { agentOrchestrator.ask(any(), any(), any()) } coAnswers {
+        coEvery { agentOrchestrator.ask(any(), any(), any(), any()) } coAnswers {
             askStarted.complete(Unit)
             try {
                 CompletableDeferred<AgentResult>().await() // blocked until cancelled
@@ -1485,8 +1485,8 @@ class VoiceControllerSessionTest {
         val releaseAsk = CompletableDeferred<Unit>()
         val lateSentenceFired = CompletableDeferred<Unit>()
         val agentOrchestrator = mockk<AgentOrchestrator>()
-        coEvery { agentOrchestrator.ask(any(), any(), any()) } coAnswers {
-            val onSentence = thirdArg<(String) -> Unit>()
+        coEvery { agentOrchestrator.ask(any(), any(), any(), any()) } coAnswers {
+            val onSentence = invocation.args[3] as (String) -> Unit
             askStarted.complete(Unit)
             // Swallow the hard stop's cancellation, then emit one more sentence — models the
             // real SSE loop running past the cancellation until its next suspension point.
@@ -1573,8 +1573,8 @@ class VoiceControllerSessionTest {
         val releaseAsk = CompletableDeferred<Unit>()
         val lateSentenceFired = CompletableDeferred<Unit>()
         val agentOrchestrator = mockk<AgentOrchestrator>()
-        coEvery { agentOrchestrator.ask(any(), any(), any()) } coAnswers {
-            val onSentence = thirdArg<(String) -> Unit>()
+        coEvery { agentOrchestrator.ask(any(), any(), any(), any()) } coAnswers {
+            val onSentence = invocation.args[3] as (String) -> Unit
             askStarted.complete(Unit)
             // Survives the hard stop's cancellation: models the real SSE loop still running
             // on the HTTP thread and delivering one more sentence long after the stop.
@@ -1630,7 +1630,7 @@ class VoiceControllerSessionTest {
         val fakeAsr = FakeContinuousAsr(ready = true)
         val dispatcher = mockk<ActionDispatcher>(relaxed = true)
         val agent = mockk<AgentOrchestrator>()
-        coEvery { agent.ask(any(), any(), any()) } returns AgentResult.Answer(
+        coEvery { agent.ask(any(), any(), any(), any()) } returns AgentResult.Answer(
             "Включаю", listOf(AgentToolOutcome("play_music", true)))
         coEvery { agent.noteAction(any()) } returns Unit
         coEvery { agent.expectsFollowUp() } returns false
@@ -1660,7 +1660,7 @@ class VoiceControllerSessionTest {
         val fakeAsr = FakeContinuousAsr(ready = true)
         val dispatcher = mockk<ActionDispatcher>(relaxed = true)
         val agent = mockk<AgentOrchestrator>()
-        coEvery { agent.ask(any(), any(), any()) } returns AgentResult.Answer(
+        coEvery { agent.ask(any(), any(), any(), any()) } returns AgentResult.Answer(
             "Включаю", listOf(AgentToolOutcome("play_music", true)))
         coEvery { agent.noteAction(any()) } returns Unit
         coEvery { agent.expectsFollowUp() } returns false
@@ -1720,7 +1720,7 @@ class VoiceControllerSessionTest {
         val fakeAsr = FakeContinuousAsr(ready = true)
         val dispatcher = mockk<ActionDispatcher>(relaxed = true)
         val agent = mockk<AgentOrchestrator>()
-        coEvery { agent.ask(any(), any(), any()) } returns AgentResult.Answer(
+        coEvery { agent.ask(any(), any(), any(), any()) } returns AgentResult.Answer(
             "Заряд 80%", listOf(AgentToolOutcome("get_battery", true)))
         coEvery { agent.noteAction(any()) } returns Unit
         coEvery { agent.expectsFollowUp() } returns false
@@ -1743,7 +1743,7 @@ class VoiceControllerSessionTest {
         val fakeAsr = FakeContinuousAsr(ready = true)
         val dispatcher = mockk<ActionDispatcher>(relaxed = true)
         val agent = mockk<AgentOrchestrator>()
-        coEvery { agent.ask(any(), any(), any()) } returns AgentResult.Answer(
+        coEvery { agent.ask(any(), any(), any(), any()) } returns AgentResult.Answer(
             "Включаю", listOf(AgentToolOutcome("play_music", true)))
         coEvery { agent.noteAction(any()) } returns Unit
         coEvery { agent.expectsFollowUp() } returns false
@@ -1782,7 +1782,7 @@ class VoiceControllerSessionTest {
 
     private fun answeringAgent(text: String, vararg tools: AgentToolOutcome): AgentOrchestrator =
         mockk<AgentOrchestrator>().also {
-            coEvery { it.ask(any(), any(), any()) } returns AgentResult.Answer(text, tools.toList())
+            coEvery { it.ask(any(), any(), any(), any()) } returns AgentResult.Answer(text, tools.toList())
             coEvery { it.noteAction(any()) } returns Unit
             coEvery { it.expectsFollowUp() } returns false
         }
@@ -1980,8 +1980,8 @@ class VoiceControllerSessionTest {
         }
         val tts = speakingTts(speaking).also { every { it.startQueue() } returns queue }
         val agent = mockk<AgentOrchestrator>()
-        coEvery { agent.ask(any(), any(), any()) } coAnswers {
-            val onSentence = thirdArg<((String) -> Unit)?>()
+        coEvery { agent.ask(any(), any(), any(), any()) } coAnswers {
+            val onSentence = invocation.args[3] as ((String) -> Unit)?
             onSentence?.invoke("Окна закрыты.")
             onSentence?.invoke("Хорошей дороги.")
             AgentResult.Answer("Окна закрыты. Хорошей дороги.")

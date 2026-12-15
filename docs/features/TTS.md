@@ -25,6 +25,12 @@ Agent/voice-controller text → `agent/SentenceChunker.kt` (provisional first cl
 - **INV-405 Gemini precedence is Google-direct whenever the Google key exists**, for unary, streaming and identity alike; else OpenRouter. The diagnostic dump mirrors this (`gemini_transport=google|openrouter`) with no key material.
 - **INV-406 Dutch tuning is per language/voice, versioned.** `TtsTuning.VERSION = 2`; the offline PCM cache key carries the version. Dutch int8 voices (pim/nathalie/alex/ronnie, 21 MB, sha-verified before untar) and rdh fp32 (67 MB, no published sha) are CC0 (nathalie notes Hi-Fi TTS attribution).
 
+## Inter-message pause
+
+Output messages of one turn (see `features/ASSISTANT.md`, INV-318/319) are separated by a short natural pause rendered as silence through the audio path — never `delay()`, so `speaking`/`audible` stay true across the pause and the 400 ms media release grace (ADR-013) and 200 ms echo grace never flap.
+
+- **INV-409 One 300 ms rendered silence between messages only.** `voice/TtsEngine.kt` owns the boundary: `SpeechQueue.endMessage()` (default no-op) plus `INTER_MESSAGE_PAUSE_MS = 300L`. No leading pause, no trailing pause on `finish()`; pause failure fails closed (remainder silenced). `voice/online/SpeechSegmenter.kt` flushes the message tail in `endMessage()` and increments `messageIndex` (clause ids/sentenceIndex/char offsets stay turn-global; text never lost/duplicated). Online (`voice/online/TtsRouter.kt`) orders `endMessage()` through the pending input channel; prefetch still starts the next message's first clause while the previous message's last clause plays (prosody `previousText` resets at the boundary); playback inserts the pause via `delegate.playPcmStream(silence, rate)` before the next message's first clause; `switchToLocal` handoff preserves boundaries via the offline `endMessage()`. Offline (`voice/SherpaTtsEngine.kt`) lazily arms the pause in `endMessage()` only when text was enqueued since the previous boundary; the next `enqueue()` posts a 300 ms zero-frame silence write on the tts worker before that sentence's synth task. `stop()`/supersede semantics unchanged.
+
 ## Providers
 
 `voice/online/OnlineProviderCatalog.kt` is the single source of truth (providers, models, key gates, languages); picker, policy, diagnostics, language needs and post-restore probes derive from it.

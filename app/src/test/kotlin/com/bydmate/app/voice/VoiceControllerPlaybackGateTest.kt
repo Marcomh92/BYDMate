@@ -148,7 +148,7 @@ class VoiceControllerPlaybackGateTest {
         runBlocking { withTimeout(WAIT_MS) { flow.first(condition) } }
 
     private fun orchestrator(answer: AgentResult = AgentResult.Disabled) = mockk<AgentOrchestrator>().also {
-        coEvery { it.ask(any(), any(), any()) } returns answer
+        coEvery { it.ask(any(), any(), any(), any()) } returns answer
         coEvery { it.noteAction(any()) } returns Unit
         coEvery { it.expectsFollowUp() } returns false
         coEvery { it.prewarm() } returns Unit
@@ -239,7 +239,7 @@ class VoiceControllerPlaybackGateTest {
         assertEquals(listOf("закрой окна"), entries.map { it.transcript })
         assertEquals(VoiceJournalEntry.Route.NLU, entries.single().route)
         coVerify(exactly = 1) { r.dispatcher.dispatch(match { it.command == "车窗关闭" }, any()) }
-        coVerify(exactly = 0) { r.orchestrator.ask(any(), any(), any()) }
+        coVerify(exactly = 0) { r.orchestrator.ask(any(), any(), any(), any()) }
     }
 
     // --- 28.09: the echo grace is 200 ms after the last audible frame ---
@@ -280,7 +280,7 @@ class VoiceControllerPlaybackGateTest {
         assertEquals(null, r.controller.routingJobForTest())
         assertTrue(r.journal.entries.value.isEmpty())
         coVerify(exactly = 0) { r.dispatcher.dispatch(any<ActionDef>(), any()) }
-        coVerify(exactly = 0) { r.orchestrator.ask(any(), any(), any()) }
+        coVerify(exactly = 0) { r.orchestrator.ask(any(), any(), any(), any()) }
     }
 
     @Test fun `speech captured inside the echo grace is never heard however late it is processed`() {
@@ -317,7 +317,7 @@ class VoiceControllerPlaybackGateTest {
         verify(exactly = 0) { r.tts.stop() }
         assertTrue(r.journal.entries.value.isEmpty())
         coVerify(exactly = 0) { r.dispatcher.dispatch(any<ActionDef>(), any()) }
-        coVerify(exactly = 0) { r.orchestrator.ask(any(), any(), any()) }
+        coVerify(exactly = 0) { r.orchestrator.ask(any(), any(), any(), any()) }
         assertTrue(r.controller.listening.value)
     }
 
@@ -342,7 +342,7 @@ class VoiceControllerPlaybackGateTest {
         val askStarted = CompletableDeferred<Unit>()
         val answer = CompletableDeferred<AgentResult>()
         val orchestrator = orchestrator()
-        coEvery { orchestrator.ask(any(), any(), any()) } coAnswers {
+        coEvery { orchestrator.ask(any(), any(), any(), any()) } coAnswers {
             askStarted.complete(Unit)
             answer.await()
         }
@@ -410,7 +410,7 @@ class VoiceControllerPlaybackGateTest {
         val nextAsk = CompletableDeferred<Unit>()
         val orchestrator = orchestrator()
         var asks = 0
-        coEvery { orchestrator.ask(any(), any(), any()) } coAnswers {
+        coEvery { orchestrator.ask(any(), any(), any(), any()) } coAnswers {
             if (++asks == 1) {
                 AgentResult.Answer("Включаю.", listOf(AgentToolOutcome("play_music", true)))
             } else {
@@ -469,7 +469,7 @@ class VoiceControllerPlaybackGateTest {
         assertEquals(VoiceJournalEntry.Route.REFUSED, entry.route)
         assertEquals(VoiceRefusal.ECHO, entry.refusal)
         assertEquals("закрыты", entry.transcript)
-        coVerify(exactly = 0) { r.orchestrator.ask(any(), any(), any()) }
+        coVerify(exactly = 0) { r.orchestrator.ask(any(), any(), any(), any()) }
     }
 
     @Test fun `C2 one-word command captured 2s after playback end is routed after 3s decode`() {
@@ -498,7 +498,7 @@ class VoiceControllerPlaybackGateTest {
         val entry = r.journal.entries.value.first() // the journal keeps the newest entry first
         assertEquals(VoiceJournalEntry.Route.AGENT, entry.route)
         assertTrue(entry.refusal != VoiceRefusal.ECHO)
-        coVerify(exactly = 1) { r.orchestrator.ask("закрыты", any(), any()) }
+        coVerify(exactly = 1) { r.orchestrator.ask("закрыты", any(), any(), any()) }
     }
 
     // The capture age is taken when the echo check runs, so a slow start of the routing turn
@@ -524,7 +524,7 @@ class VoiceControllerPlaybackGateTest {
 
         val entry = r.journal.entries.value.first() // the journal keeps the newest entry first
         assertEquals(VoiceRefusal.ECHO, entry.refusal)
-        coVerify(exactly = 0) { r.orchestrator.ask(any(), any(), any()) }
+        coVerify(exactly = 0) { r.orchestrator.ask(any(), any(), any(), any()) }
     }
 
     private companion object {

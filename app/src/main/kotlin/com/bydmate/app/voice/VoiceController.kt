@@ -6,6 +6,7 @@ import com.bydmate.app.agent.AgentOrchestrator
 import com.bydmate.app.agent.AgentResult
 import com.bydmate.app.agent.AgentTools
 import com.bydmate.app.agent.AgentTrace
+import com.bydmate.app.agent.AssistantMessage
 import com.bydmate.app.agent.DriverMemory
 import com.bydmate.app.agent.choice.ChoiceIndexParser
 import com.bydmate.app.agent.choice.ChoiceOutcome
@@ -240,10 +241,13 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
     internal var hideListeningOverlay: () -> Unit = { ListeningOverlay.hide() }
 
     // Test seams — the running orb dialog block (Wave D2): the recognized user phrase ("Ты: …"),
-    // the agent/command answer ("Агент: …"), and clearing both. All three are no-op-safe when the
-    // orb is not shown (they only mutate state the dialog window observes). Mirror the overlay seams.
+    // the agent output messages ("Агент: …" rows), the single answer shortcut, and clearing.
+    // All of them are no-op-safe when the orb is not shown (they only mutate state the dialog
+    // window observes). Mirror the overlay seams.
     internal var showHeardHook: (String) -> Unit = { text -> ListeningOverlay.showHeard(text) }
     internal var showAnswerHook: (String) -> Unit = { text -> ListeningOverlay.showAnswer(text) }
+    // The agent's output messages (confirmation, intermediates, final) shown as one row each.
+    internal var showMessagesHook: (List<String>) -> Unit = { messages -> ListeningOverlay.showMessages(messages) }
     internal var clearDialogHook: () -> Unit = { ListeningOverlay.clearDialog() }
 
     /** Speak a short phrase for every session outcome (not only agent answers).
@@ -1368,7 +1372,9 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
             return
         }
         val queue = if (gate.ttsEnabled()) runCatching { ttsEngine.startQueue() }.getOrNull() else null
-        val streamed = StringBuilder()
+        // Output messages shown in the orb dialog, indexed by the orchestrator's message id:
+        // a later snapshot of the same message replaces its row.
+        val shownMessages = mutableListOf<String>()
         var queuedAny = false
         // Whether the filler alone reached the TTS queue. Audible, but not an answer sentence:
         // must not suppress the earcon+legacy-speak fallback below (queuedAny gates that), or the
@@ -1385,8 +1391,9 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
             askJob = launch(Trace.causedBy(turn.heardId), start = CoroutineStart.LAZY) {
                 r = agentOrchestrator.ask(
                     transcript,
-                    // The filler is speech only: queued for TTS, never shown in the orb's answer
-                    // row. With TTS off (no queue) there is no filler at all.
+                    // The filler is queued for TTS and also emitted as a CONFIRMATION message via
+                    // onMessage (shown as its own orb row). With TTS off (no queue) there is no
+                    // filler at all.
                     onFiller = queue?.let { q ->
                         { phrase ->
                             // Same hard stop gate as the sentence callback below.
@@ -1398,21 +1405,29 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
                             }
                         }
                     },
-                ) { sentence ->
-                    // Hard stop gate: the SSE loop can emit one more sentence between the ask
-                    // job's cancellation and its next suspension point; this callback is
-                    // non-suspend, so it must check for itself (the TTS queue is already
-                    // superseded by tts.stop(), but the orb dialog repaint is not).
-                    if (stopRequested.get() || askJob.isCancelled) return@ask
-                    val spoken = sanitizeForTts(sentence)
-                    if (queue != null && spoken.isNotEmpty() && runCatching { queue.enqueue(spoken) }.getOrDefault(false)) {
-                        noteOwnSpeech(spoken)
-                        queuedAny = true
-                    }
-                    if (streamed.isNotEmpty()) streamed.append(' ')
-                    streamed.append(sentence)
-                    showAnswerHook(streamed.toString())
-                }
+                    onSentence = { sentence ->
+                        // Hard stop gate: the SSE loop can emit one more sentence between the ask
+                        // job's cancellation and its next suspension point; this callback is
+                        // non-suspend, so it must check for itself (the TTS queue is already
+                        // superseded by tts.stop(), but the orb dialog repaint is not).
+                        if (stopRequested.get() || askJob.isCancelled) return@ask
+                        val spoken = sanitizeForTts(sentence)
+                        if (queue != null && spoken.isNotEmpty() && runCatching { queue.enqueue(spoken) }.getOrDefault(false)) {
+                            noteOwnSpeech(spoken)
+                            queuedAny = true
+                        }
+                    },
+                    onMessage = { message: AssistantMessage ->
+                        // Same hard stop gate as the callbacks above.
+                        if (stopRequested.get() || askJob.isCancelled) return@ask
+                        while (shownMessages.size <= message.id) shownMessages.add("")
+                        shownMessages[message.id] = message.text
+                        showMessagesHook(shownMessages.filter { it.isNotBlank() })
+                        // A complete message closes its speech unit: the queue can already
+                        // prefetch the next message's TTS but inserts the pause and waits for this one.
+                        if (message.complete) runCatching { queue?.endMessage() }
+                    },
+                )
             }
             cancellableAskJob = askJob
             askJob.start()
@@ -1471,9 +1486,13 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
                         didSpeak = true
                     }
                 }
-                // Orb dialog: this branch does not go through announce(), so feed the orb here.
-                showAnswerHook(result.text)
-                scheduleClear(result.text, didSpeak)
+                // Orb dialog: the orchestrator already fed every output message through
+                // showMessagesHook as it arrived. When no message arrived (ask mocked without
+                // invoking callbacks, or a result with no text), fall back to the single answer row.
+                val shownText = shownMessages.filter { it.isNotBlank() }.joinToString(" ")
+                if (shownText.isEmpty()) showAnswerHook(result.text)
+                val dialogText = shownText.ifEmpty { result.text }
+                scheduleClear(dialogText, didSpeak)
                 // Wave P: a successful play_music closes the whole session after the reply -- the orb's
                 // presence ducks the very music the agent just started. end_conversation is the driver
                 // asking the agent to close; any other final answer (not a question, no failed tool:
@@ -1486,9 +1505,9 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
                         scheduleSessionClose(REASON_PLAY_MUSIC, waitForSpeech = true, reply = reply)
                     result.tools.any { it.name == "end_conversation" && it.ok } ->
                         scheduleSessionClose("user-stop", waitForSpeech = didSpeak,
-                            dwellMs = readingDwellMs(result.text, spoken = false), reply = reply)
+                            dwellMs = readingDwellMs(dialogText, spoken = false), reply = reply)
                     !VoiceText.isQuestion(result.text) && result.tools.all { it.ok } ->
-                        closeAfterCommand(result.text, didSpeak, reply)
+                        closeAfterCommand(dialogText, didSpeak, reply)
                 }
             }
             AgentResult.Disabled -> {

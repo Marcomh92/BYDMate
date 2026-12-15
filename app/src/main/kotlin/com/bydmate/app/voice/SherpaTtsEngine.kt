@@ -24,6 +24,7 @@ import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 /** JNI-shape-pinned callback: sherpa-onnx native code looks up
@@ -646,65 +647,113 @@ class SherpaTtsEngine(
         private var totalFramesWritten = 0L
         // Completed by finish()'s worker block once the reply drained (or was superseded).
         private val played = CompletableDeferred<Unit>()
+        // endMessage() requests a pause only once non-blank text was enqueued; the next enqueue()
+        // consumes it and posts the silence write ahead of that sentence's synthesis task. No
+        // trailing pause on finish() and no leading pause before the first enqueued message.
+        private val pausePending = AtomicBoolean(false)
+        private val hasEnqueuedText = AtomicBoolean(false)
 
         override suspend fun awaitPlayed() = played.await()
 
+        override fun endMessage() {
+            if (hasEnqueuedText.get()) pausePending.set(true)
+        }
+
         override fun enqueue(text: String): Boolean {
             if (text.isBlank() || generation.get() != myGen) return false
-            worker.execute {
-                if (generation.get() != myGen) return@execute
-                runCatching {
-                    val engine = tts ?: createTts()?.also {
-                        Log.i(TAG, "engine created: voice=${selectedVoice().id} engineRate=${it.sampleRate()}")
-                        tts = it
-                    } ?: run {
-                        Log.w(TAG, "createTts returned null for voice=${selectedVoice().id}")
-                        return@execute
-                    }
-                    Log.i(TAG, "enqueue: len=${text.length} engineRate=${engine.sampleRate()}")
-                    val voice = selectedVoice()
-                    val language = voiceLanguage()
-                    val out = ensureTrackForRate(engine.sampleRate(), tailOwnerGen = myGen)
-                    // Set-then-recheck: a stop() landing during the slow createTts/createTrack
-                    // above bumps generation before we get here, so undo our own speaking=true
-                    // write instead of leaving it stuck (stop() cannot see this write to undo it).
-                    _speaking.value = true
-                    if (generation.get() != myGen) { _speaking.value = false; return@execute }
-                    val synthesisText = textForSynthesis(voice.engine, text, marker::mark, language)
-                    val speed = TtsTuning.speed(rate(), language, voice.id)
-                    val samples = accumulateSentence(
-                        generate = generateSentence(engine, synthesisText, voice, speed, language),
-                        stillCurrent = { generation.get() == myGen },
-                    )
-                    Log.i(TAG, "synth done (queued): samples=${samples?.size} generation ok=${generation.get() == myGen}")
-                    if (samples != null && samples.isNotEmpty() && generation.get() == myGen) {
-                        // Same underrun-disable guard as speak(): start the track only with the
-                        // sentence in hand. The first sentence of a queue synthesizes for seconds
-                        // while an already-started track would starve ACTIVE and get disabled;
-                        // for later sentences the track is still playing and play() is skipped.
-                        if (out.playState != AudioTrack.PLAYSTATE_PLAYING) out.play()
-                        // See the speak() comment: publish before the blocking write, same
-                        // ordering fix for queued sentences.
-                        val written = writeSentence(
-                            samples = samples,
-                            write = { out.write(it, 0, it.size, AudioTrack.WRITE_BLOCKING) },
-                            publish = {
-                                pendingTarget =
-                                    PendingTarget(myGen, trackFramesWritten + samples.size)
-                                stampAudibleClock(samples.size, engine.sampleRate())
-                            },
-                            stillCurrent = { generation.get() == myGen },
-                            retract = { pendingTarget = null; audibleUntilMs = 0L },
-                        )
-                        if (written > 0) {
-                            totalFramesWritten += written
-                            trackFramesWritten += written
-                        }
-                    }
-                    // No drain and no speaking=false here: the queue stays hot for the next sentence.
-                }.onFailure { Log.w(TAG, "tts enqueue failed", it) }
+            if (pausePending.getAndSet(false)) {
+                worker.execute { writeInterMessagePause() }
             }
+            hasEnqueuedText.set(true)
+            worker.execute { synthesizeAndWrite(text) }
             return true
+        }
+
+        /** Synthesizes [text] and appends it to the shared track on the worker thread. */
+        private fun synthesizeAndWrite(text: String) {
+            if (generation.get() != myGen) return
+            runCatching {
+                val engine = tts ?: createTts()?.also {
+                    Log.i(TAG, "engine created: voice=${selectedVoice().id} engineRate=${it.sampleRate()}")
+                    tts = it
+                } ?: run {
+                    Log.w(TAG, "createTts returned null for voice=${selectedVoice().id}")
+                    return@runCatching
+                }
+                Log.i(TAG, "enqueue: len=${text.length} engineRate=${engine.sampleRate()}")
+                val voice = selectedVoice()
+                val language = voiceLanguage()
+                val out = ensureTrackForRate(engine.sampleRate(), tailOwnerGen = myGen)
+                // Set-then-recheck: a stop() landing during the slow createTts/createTrack
+                // above bumps generation before we get here, so undo our own speaking=true
+                // write instead of leaving it stuck (stop() cannot see this write to undo it).
+                _speaking.value = true
+                if (generation.get() != myGen) { _speaking.value = false; return@runCatching }
+                val synthesisText = textForSynthesis(voice.engine, text, marker::mark, language)
+                val speed = TtsTuning.speed(rate(), language, voice.id)
+                val samples = accumulateSentence(
+                    generate = generateSentence(engine, synthesisText, voice, speed, language),
+                    stillCurrent = { generation.get() == myGen },
+                )
+                Log.i(TAG, "synth done (queued): samples=${samples?.size} generation ok=${generation.get() == myGen}")
+                if (samples != null && samples.isNotEmpty() && generation.get() == myGen) {
+                    // Same underrun-disable guard as speak(): start the track only with the
+                    // sentence in hand. The first sentence of a queue synthesizes for seconds
+                    // while an already-started track would starve ACTIVE and get disabled;
+                    // for later sentences the track is still playing and play() is skipped.
+                    if (out.playState != AudioTrack.PLAYSTATE_PLAYING) out.play()
+                    // See the speak() comment: publish before the blocking write, same
+                    // ordering fix for queued sentences.
+                    val written = writeSentence(
+                        samples = samples,
+                        write = { out.write(it, 0, it.size, AudioTrack.WRITE_BLOCKING) },
+                        publish = {
+                            pendingTarget =
+                                PendingTarget(myGen, trackFramesWritten + samples.size)
+                            stampAudibleClock(samples.size, engine.sampleRate())
+                        },
+                        stillCurrent = { generation.get() == myGen },
+                        retract = { pendingTarget = null; audibleUntilMs = 0L },
+                    )
+                    if (written > 0) {
+                        totalFramesWritten += written
+                        trackFramesWritten += written
+                    }
+                }
+                // No drain and no speaking=false here: the queue stays hot for the next sentence.
+            }.onFailure { Log.w(TAG, "tts enqueue failed", it) }
+        }
+
+        /** Writes the inter-message pause as silence into the shared track. Runs on the worker
+         *  before the next message's synthesis task, so the silence is appended right after the
+         *  previous message's audio and the next message still synthesizes while it plays out. */
+        private fun writeInterMessagePause() {
+            if (generation.get() != myGen) return
+            runCatching {
+                val engine = tts ?: return
+                val frames = (engine.sampleRate().toLong() * TtsEngine.INTER_MESSAGE_PAUSE_MS / 1000L).toInt()
+                if (frames <= 0) return
+                val samples = FloatArray(frames)
+                val out = ensureTrackForRate(engine.sampleRate(), tailOwnerGen = myGen)
+                // Deliberately no play() here: the zeros stay queued FIFO ahead of the next
+                // sentence in the track buffer and start with its play() once audio is in hand.
+                // Starting an empty track here would starve ACTIVE through the next synthesis
+                // and can leave it underrun-disabled on this HAL.
+                val written = writeSentence(
+                    samples = samples,
+                    write = { out.write(it, 0, it.size, AudioTrack.WRITE_BLOCKING) },
+                    publish = {
+                        pendingTarget = PendingTarget(myGen, trackFramesWritten + samples.size)
+                        stampAudibleClock(samples.size, engine.sampleRate())
+                    },
+                    stillCurrent = { generation.get() == myGen },
+                    retract = { pendingTarget = null; audibleUntilMs = 0L },
+                )
+                if (written > 0) {
+                    totalFramesWritten += written
+                    trackFramesWritten += written
+                }
+            }.onFailure { Log.w(TAG, "tts inter-message pause failed", it) }
         }
 
         override fun finish() {

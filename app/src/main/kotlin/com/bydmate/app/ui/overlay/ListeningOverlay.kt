@@ -20,14 +20,18 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -83,14 +87,17 @@ object ListeningOverlay {
 
     private val textState = MutableStateFlow("")
     private val heardState = MutableStateFlow<String?>(null)   // "Ты: …" row text (no label)
-    private val answerState = MutableStateFlow<String?>(null)  // "Агент: …" row text (no label)
+    // Last "Агент: …" row text; kept in sync with [messagesState] for single-answer callers.
+    private val answerState = MutableStateFlow<String?>(null)
+    private val messagesState = MutableStateFlow<List<String>>(emptyList()) // "Агент:" rows in order
     // The "Ты:" / "Агент:" captions in the app language; set at attach and by [relocale].
     private val labelsState = MutableStateFlow("" to "")
 
-    // Test-visible reads of the dialog state; the flows themselves stay private so only the three
+    // Test-visible reads of the dialog state; the flows themselves stay private so only the
     // mutators below can change them.
     internal val heardText: String? get() = heardState.value
     internal val answerText: String? get() = answerState.value
+    internal val messages: List<String> get() = messagesState.value
     internal val dialogLabels: Pair<String, String> get() = labelsState.value
 
     /** Re-reads the dialog captions in the app language (the application context keeps the system
@@ -104,18 +111,29 @@ object ListeningOverlay {
      *  it only mutates state the dialog window observes, so calling it before [show] is harmless. */
     fun showHeard(text: String) {
         answerState.value = null
+        messagesState.value = emptyList()
         heardState.value = text
     }
 
     /** Shows the agent's answer under the last heard phrase. No-op-safe when not shown. */
     fun showAnswer(text: String) {
-        answerState.value = text
+        answerState.value = text.ifBlank { null }
+        messagesState.value = if (text.isBlank()) emptyList() else listOf(text)
+    }
+
+    /** Shows the agent's output messages in arrival order, one row each, replacing the previous
+     *  list (blank entries are dropped). No-op-safe when not shown. */
+    fun showMessages(shown: List<String>) {
+        val nonBlank = shown.filter { it.isNotBlank() }
+        messagesState.value = nonBlank
+        answerState.value = nonBlank.lastOrNull()
     }
 
     /** Clears both dialog rows (the block collapses to nothing). No-op-safe when not shown. */
     fun clearDialog() {
         heardState.value = null
         answerState.value = null
+        messagesState.value = emptyList()
     }
 
     /** Whatever is needed to tear a shown window down again. Kept behind an interface (rather than
@@ -378,11 +396,16 @@ object ListeningOverlay {
         val colors = BydTheme.colors
         val (youLabel, agentLabel) = labelsState.collectAsState().value
         val heard by heardState.collectAsState()
-        val answer by answerState.collectAsState()
-        if (heard != null || answer != null) {
-            // The dialog window is WRAP_CONTENT and NOT_TOUCHABLE, so there is nothing to scroll:
-            // the block simply grows with the answer until it would cover half the screen.
+        val rows by messagesState.collectAsState()
+        if (heard != null || rows.isNotEmpty()) {
+            // The dialog window is WRAP_CONTENT and NOT_TOUCHABLE, so the block grows with the
+            // agent's output messages (one row each) until it would cover half the screen; past
+            // that bound it scrolls programmatically to the newest row.
             val maxHeight = (LocalConfiguration.current.screenHeightDp * DIALOG_MAX_HEIGHT_FRACTION).dp
+            val scroll = rememberScrollState()
+            LaunchedEffect(rows) {
+                snapshotFlow { scroll.maxValue }.collect { max -> scroll.scrollTo(max) }
+            }
             Column(
                 verticalArrangement = Arrangement.spacedBy(3.dp),
                 modifier = Modifier
@@ -390,10 +413,11 @@ object ListeningOverlay {
                     .heightIn(max = maxHeight)
                     .background(colors.cardSurface.copy(alpha = 0.92f), RoundedCornerShape(10.dp))
                     .border(1.dp, colors.cardBorder, RoundedCornerShape(10.dp))
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                    .padding(horizontal = 12.dp, vertical = 8.dp)
+                    .verticalScroll(scroll),
             ) {
                 heard?.let { DialogRow(label = youLabel, labelColor = colors.textMuted, text = it) }
-                answer?.let { DialogRow(label = agentLabel, labelColor = colors.accentGreen, text = it) }
+                rows.forEach { DialogRow(label = agentLabel, labelColor = colors.accentGreen, text = it) }
             }
         }
     }

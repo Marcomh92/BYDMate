@@ -80,7 +80,7 @@ class VoiceControllerLanguageTest {
         val resolver = mockk<VoiceAutomationResolver>()
         coEvery { resolver.match(any()) } returns null
         val agent = mockk<AgentOrchestrator>(relaxed = true)
-        coEvery { agent.ask(any(), any(), any()) } returns agentResult
+        coEvery { agent.ask(any(), any(), any(), any()) } returns agentResult
         coEvery { agent.expectsFollowUp() } returns false
         val ctx = mockk<Context>(relaxed = true)
         val tts = mockk<TtsEngine>(relaxed = true) {
@@ -121,7 +121,7 @@ class VoiceControllerLanguageTest {
         assertEquals(VoiceJournalEntry.Route.NLU, entry.route)
         assertEquals(VoiceJournalEntry.Outcome.OK, entry.outcome)
         coVerify(exactly = 1) { r.dispatcher.dispatch(match { it.command == "天窗打开0" }, any()) }
-        coVerify(exactly = 0) { r.agent.ask(any(), any(), any()) }
+        coVerify(exactly = 0) { r.agent.ask(any(), any(), any(), any()) }
     }
 
     @Test fun `english identity answers read question in english without agent`() {
@@ -134,7 +134,7 @@ class VoiceControllerLanguageTest {
         assertEquals("The battery is at 72 percent.", entry.answer)
         awaitTrue { r.shown.get() == "The battery is at 72 percent." }
         verify { r.tts.speak("The battery is at 72 percent.") }
-        coVerify(exactly = 0) { r.agent.ask(any(), any(), any()) }
+        coVerify(exactly = 0) { r.agent.ask(any(), any(), any(), any()) }
         coVerify(exactly = 0) { r.dispatcher.dispatch(any<ActionDef>(), any()) }
     }
 
@@ -145,7 +145,7 @@ class VoiceControllerLanguageTest {
         assertEquals(VoiceJournalEntry.Route.AGENT, entry.route)
         assertEquals(VoiceRefusal.UNRECOGNIZED, entry.refusal)
         coVerify(exactly = 0) { r.dispatcher.dispatch(any<ActionDef>(), any()) }
-        coVerify(exactly = 1) { r.agent.ask("закрой люк", any(), any()) }
+        coVerify(exactly = 1) { r.agent.ask("закрой люк", any(), any(), any()) }
     }
 
     private fun navRig(language: VoiceLanguage, navigatorInstalled: Boolean): Pair<Rig, AgentTools> {

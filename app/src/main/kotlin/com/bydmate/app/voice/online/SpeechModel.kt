@@ -11,7 +11,10 @@ import com.bydmate.app.voice.TtsGender
  *
  * [charStart] (inclusive) and [charEnd] (exclusive) are half-open UTF-16 offsets into the full
  * answer text the segmenter was fed; [sentenceIndex] is zero-based across that stream and grows
- * after a clause that finishes a sentence (terminator or newline).
+ * after a clause that finishes a sentence (terminator or newline). [messageIndex] is zero-based
+ * and grows after each output-message boundary marked with [SpeechSegmenter.endMessage]; it is
+ * out-of-band (never spoken or sent to a backend) and tells playback where to pause between
+ * messages.
  */
 data class SpeechClause(
     val id: Int,
@@ -19,6 +22,7 @@ data class SpeechClause(
     val charStart: Int,
     val charEnd: Int,
     val sentenceIndex: Int,
+    val messageIndex: Int = 0,
 )
 
 /**

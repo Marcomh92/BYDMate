@@ -147,11 +147,16 @@ class AgentOrchestrator @Inject @Suppress("LongParameterList") constructor(
         return if (at > 0L) at else nowMs()
     }
 
-    /** [onFiller] gets the speech-only filler phrase (see runLoopTraced); it sits before
-     *  [onSentence] so a trailing lambda keeps meaning the streamed answer sentences. */
+    /** [onFiller] gets the filler phrase (see runLoopTraced), spoken over TTS and shown as a
+     *  confirmation message. [onMessage] gets ephemeral [AssistantMessage] snapshots of each
+     *  output message of the turn (filler confirmation, tool-round text, final answer) for display
+     *  and message boundaries; they are never added to the session history or the returned result
+     *  (ADR-011). Both sit before [onSentence] so a trailing lambda keeps meaning the streamed
+     *  answer sentences. */
     suspend fun ask(
         userText: String,
         onFiller: ((String) -> Unit)? = null,
+        onMessage: ((AssistantMessage) -> Unit)? = null,
         onSentence: ((String) -> Unit)? = null,
     ): AgentResult {
         mutex.withLock {
@@ -171,7 +176,7 @@ class AgentOrchestrator @Inject @Suppress("LongParameterList") constructor(
             try {
                 val result = runLoop(
                     history, sessionSystemMessages(), sessionToolSchemas(),
-                    allowAutomationTools = true, onSentence, onFiller,
+                    allowAutomationTools = true, onSentence, onFiller, onMessage,
                     onTerminal = { lastAnswerAt = nowMs() },
                 )
                 // A failed turn must not swallow the driver's pick: the list is already closed.
@@ -341,7 +346,8 @@ class AgentOrchestrator @Inject @Suppress("LongParameterList") constructor(
                 messages,
                 systemMessages(includeMemory = false, includePersonalLists = false),
                 tools.schemas(includeAutomationTools = false),
-                allowAutomationTools = false, onSentence = null, onFiller = null, onTerminal = {},
+                allowAutomationTools = false, onSentence = null, onFiller = null, onMessage = null,
+                onTerminal = {},
             )
             if (forgotAllInTurn) {
                 clearSessionState()
@@ -463,6 +469,7 @@ class AgentOrchestrator @Inject @Suppress("LongParameterList") constructor(
         allowAutomationTools: Boolean,
         onSentence: ((String) -> Unit)?,
         onFiller: ((String) -> Unit)?,
+        onMessage: ((AssistantMessage) -> Unit)?,
         onTerminal: () -> Unit,
     ): AgentResult {
         val startedAt = nowMs()
@@ -472,8 +479,8 @@ class AgentOrchestrator @Inject @Suppress("LongParameterList") constructor(
         var outcome = "cancelled"
         try {
             val result = runLoopTraced(
-                messages, systemMessages, toolSchemas, allowAutomationTools, onSentence, onFiller, onTerminal,
-                rounds, tracer,
+                messages, systemMessages, toolSchemas, allowAutomationTools, onSentence, onFiller, onMessage,
+                onTerminal, rounds, tracer,
             )
             outcome = when (result) {
                 is AgentResult.Answer -> "answer"
@@ -501,6 +508,32 @@ class AgentOrchestrator @Inject @Suppress("LongParameterList") constructor(
         return if (answer.endsWith(TRUNCATED_MARK)) answer else answer + TRUNCATED_MARK
     }
 
+    /** One round's streamed text plus its [onMessage] snapshots (see [AssistantMessage]). */
+    private class RoundMessage(
+        private val onMessage: ((AssistantMessage) -> Unit)?,
+        private val nextId: () -> Int,
+    ) {
+        val text = StringBuilder()
+        private var id = -1
+        private var shown = ""
+        private var completed = false
+
+        /** Emits a snapshot of the text accumulated so far; streamed snapshots collapse duplicates
+         *  and a message is completed at most once. [forceText] replaces the streamed text on the
+         *  completing snapshot (e.g. the marked final answer from [finalAnswer]). */
+        fun snapshot(kind: AssistantMessageKind, complete: Boolean, forceText: String? = null) {
+            val cb = onMessage ?: return
+            if (completed) return
+            val full = (forceText ?: text.toString()).trim()
+            if (full.isEmpty()) return
+            if (!complete && full == shown) return
+            if (id < 0) id = nextId()
+            shown = full
+            if (complete) completed = true
+            cb(AssistantMessage(id, kind, full, complete))
+        }
+    }
+
     /** The loop itself; [rounds] carries the LLM round count out to the tracing wrapper. */
     @Suppress("LongParameterList", "LongMethod", "CyclomaticComplexMethod")
     private suspend fun runLoopTraced(
@@ -510,6 +543,7 @@ class AgentOrchestrator @Inject @Suppress("LongParameterList") constructor(
         allowAutomationTools: Boolean,
         onSentence: ((String) -> Unit)?,
         onFiller: ((String) -> Unit)?,
+        onMessage: ((AssistantMessage) -> Unit)?,
         onTerminal: () -> Unit,
         rounds: IntArray,
         tracer: AgentTrace,
@@ -517,6 +551,18 @@ class AgentOrchestrator @Inject @Suppress("LongParameterList") constructor(
         val outcomes = mutableListOf<AgentToolOutcome>()
         val callCounts = mutableMapOf<String, Int>()
         var loopStrikes = 0
+        // Zero-based message ids within this turn; shared by round messages, filler confirmations
+        // and canned final answers so the presentation layer can index them in display order.
+        var nextMessageId = 0
+        // Emits a complete display/read message; a complete snapshot is the last one for its id.
+        // A canned short-circuit answer keeps its legacy single-speak delivery path when nothing
+        // was queued for speech this turn.
+        fun emitMessage(kind: AssistantMessageKind, text: String) {
+            val cb = onMessage ?: return
+            val shown = text.trim()
+            if (shown.isEmpty()) return
+            cb(AssistantMessage(nextMessageId++, kind, shown, complete = true))
+        }
         // True once a sentence — the model's own streamed text via onSentence, or the filler
         // below via onFiller — has been handed out this turn; gates the filler so it never
         // doubles up on live speech and never fires twice. Lives outside the round loop: it
@@ -524,14 +570,27 @@ class AgentOrchestrator @Inject @Suppress("LongParameterList") constructor(
         var spoken = false
         val speak: ((String) -> Unit)? = onSentence?.let { cb -> { s: String -> spoken = true; cb(s) } }
         repeat(MAX_ITERATIONS) {
-            // Fresh chunker per LLM turn: a tool round's unterminated tail is discarded when
-            // the chunker falls out of scope at the end of this iteration (only completed
-            // sentences were forwarded); the final turn flushes its tail below.
+            // Fresh chunker per LLM round: both the final round and a tool round flush their
+            // unterminated tail below, so a short preamble like "Секунду" is spoken and shown
+            // instead of being dropped.
             val chunker = if (speak != null) SentenceChunker() else null
+            val roundMessage = RoundMessage(onMessage) { nextMessageId++ }
             rounds[0]++
             tracer.roundStarted()
-            val onDelta: ((String) -> Unit)? = if (speak != null && chunker != null) {
-                { d -> tracer.delta(); chunker.feed(d).forEach(speak) }
+            val onDelta: ((String) -> Unit)? = if (speak != null || onMessage != null) {
+                { d ->
+                    tracer.delta()
+                    roundMessage.text.append(d)
+                    if (chunker != null) {
+                        val sentences = chunker.feed(d)
+                        sentences.forEach { speak?.invoke(it) }
+                        if (sentences.isNotEmpty()) {
+                            roundMessage.snapshot(AssistantMessageKind.INTERMEDIATE, complete = false)
+                        }
+                    } else {
+                        roundMessage.snapshot(AssistantMessageKind.INTERMEDIATE, complete = false)
+                    }
+                }
             } else null
             val reply = backend
                 .chat(systemMessages + messages, toolSchemas, onDelta)
@@ -545,16 +604,22 @@ class AgentOrchestrator @Inject @Suppress("LongParameterList") constructor(
                 val answer = finalAnswer(reply)
                 if (answer.isEmpty()) return AgentResult.Error(EMPTY_REPLY_TEXT)
                 if (speak != null) chunker?.flush()?.let(speak)
+                roundMessage.snapshot(AssistantMessageKind.FINAL, complete = true, forceText = answer)
                 messages += AgentMessage.Assistant(answer)
                 onTerminal()
                 return AgentResult.Answer(answer, outcomes.toList())
             }
             messages += AgentMessage.Assistant(reply.content, reply.toolCalls)
+            // Flush the tool round's unterminated tail as part of its output message: a short
+            // preamble ("Секунду") is spoken and shown, and marking it spoken suppresses the
+            // persona filler below.
+            if (speak != null) chunker?.flush()?.let(speak)
+            roundMessage.snapshot(AssistantMessageKind.INTERMEDIATE, complete = true)
             // Filler: this round is about to run a slow tool (search, weather, chargers, trip/
             // charge stats, range, navigation) and nothing has been spoken yet this turn — speak
             // a short persona phrase now, ahead of the tool result. Speech only: its own callback
             // (never the answer text stream), never added to messages/history and never part of
-            // the returned answer.
+            // the returned answer, but shown as its own CONFIRMATION output message.
             val slowCall = reply.toolCalls.firstOrNull { it.name in SLOW_TOOLS }
             if (onFiller != null && !spoken && slowCall != null) {
                 val id = identity()
@@ -566,6 +631,7 @@ class AgentOrchestrator @Inject @Suppress("LongParameterList") constructor(
                 tracer.filler(phrase, slowCall.name)
                 spoken = true
                 onFiller(phrase)
+                emitMessage(AssistantMessageKind.CONFIRMATION, phrase)
             }
             var allCleanOk = true
             var hitLoopGuard = false
@@ -610,6 +676,11 @@ class AgentOrchestrator @Inject @Suppress("LongParameterList") constructor(
             }
             if (forgotAllInTurn) {
                 val done = VoiceOverlayText.forgotAllDone(identity().language)
+                // If an earlier message of this turn was already spoken, the legacy single-speak
+                // path in VoiceController is suppressed, so queue this canned FINAL as its own
+                // spoken message ahead of its completing snapshot (keeps enqueue before endMessage).
+                if (spoken) speak?.invoke(done)
+                emitMessage(AssistantMessageKind.FINAL, done)
                 tracer.shortCircuit(done, outcomes.size)
                 return AgentResult.Answer(done, outcomes.toList())
             }
@@ -621,6 +692,7 @@ class AgentOrchestrator @Inject @Suppress("LongParameterList") constructor(
                     id.language.done
                 }
                 messages += AgentMessage.Assistant(done)
+                emitMessage(AssistantMessageKind.FINAL, done)
                 onTerminal()
                 tracer.shortCircuit(done, reply.toolCalls.size)
                 return AgentResult.Answer(done, outcomes.toList())

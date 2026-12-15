@@ -76,7 +76,7 @@ class VoiceControllerAskTest {
         val resolver = mockk<VoiceAutomationResolver>()
         coEvery { resolver.match(any()) } returns null
         val agent = mockk<AgentOrchestrator>(relaxed = true)
-        coEvery { agent.ask(any(), any(), any()) } returns agentResult
+        coEvery { agent.ask(any(), any(), any(), any()) } returns agentResult
         coEvery { agent.expectsFollowUp() } returns false
         val ctx = mockk<Context>(relaxed = true)
         val tts = mockk<TtsEngine>(relaxed = true) { every { speaking } returns MutableStateFlow(false) }
@@ -117,7 +117,7 @@ class VoiceControllerAskTest {
         awaitTrue { r.shown.get() == "Заряд 65 процентов." }
         verify { r.tts.speak("Заряд 65 процентов.") }
         assertEquals(VoiceUiState.Done("какой заряд"), r.controller.state.value)
-        coVerify(exactly = 0) { r.agent.ask(any(), any(), any()) }
+        coVerify(exactly = 0) { r.agent.ask(any(), any(), any(), any()) }
         coVerify(exactly = 0) { r.dispatcher.dispatch(any<ActionDef>(), any()) }
     }
 
@@ -143,7 +143,7 @@ class VoiceControllerAskTest {
         val r = rig(diParsData(soc = 65), agentResult = AgentResult.Answer("В салоне около двадцати."))
         val entry = r.say("температура в салоне")
 
-        coVerify(exactly = 1) { r.agent.ask("температура в салоне", any(), any()) }
+        coVerify(exactly = 1) { r.agent.ask("температура в салоне", any(), any(), any()) }
         assertEquals(VoiceJournalEntry.Route.AGENT, entry.route)
         assertEquals(VoiceRefusal.VALUE_UNKNOWN, entry.refusal)
     }
@@ -152,7 +152,7 @@ class VoiceControllerAskTest {
         val r = rig(null, agentResult = AgentResult.Answer("Нет связи с машиной."))
         r.say("какой заряд")
 
-        coVerify(exactly = 1) { r.agent.ask("какой заряд", any(), any()) }
+        coVerify(exactly = 1) { r.agent.ask("какой заряд", any(), any(), any()) }
     }
 
     @Test fun `a fresh snapshot answers`() {
@@ -163,7 +163,7 @@ class VoiceControllerAskTest {
         val r = rig(diParsData(soc = 65), rangeKm = 214.4, agentResult = AgentResult.Answer("Около двухсот."), ageMs = null)
         val entry = r.say("какой запас хода")
 
-        coVerify(exactly = 1) { r.agent.ask("какой запас хода", any(), any()) }
+        coVerify(exactly = 1) { r.agent.ask("какой запас хода", any(), any(), any()) }
         assertEquals(VoiceRefusal.VALUE_UNKNOWN, entry.refusal)
     }
 
@@ -171,7 +171,7 @@ class VoiceControllerAskTest {
         val r = rig(diParsData(soc = 65), agentResult = AgentResult.Answer("Около шестидесяти."), ageMs = 30_001L)
         val entry = r.say("какой заряд")
 
-        coVerify(exactly = 1) { r.agent.ask("какой заряд", any(), any()) }
+        coVerify(exactly = 1) { r.agent.ask("какой заряд", any(), any(), any()) }
         assertEquals(VoiceJournalEntry.Route.AGENT, entry.route)
         assertEquals(VoiceRefusal.VALUE_UNKNOWN, entry.refusal)
     }
@@ -181,7 +181,7 @@ class VoiceControllerAskTest {
         val entry = r.say("какой заряд")
 
         assertEquals("Заряд 65 процентов.", entry.answer)
-        coVerify(exactly = 0) { r.agent.ask(any(), any(), any()) }
+        coVerify(exactly = 0) { r.agent.ask(any(), any(), any(), any()) }
     }
 
     @Test fun `an unknown value with the agent off is не понял`() {

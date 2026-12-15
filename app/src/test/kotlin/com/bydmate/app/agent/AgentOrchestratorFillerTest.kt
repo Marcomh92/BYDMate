@@ -68,11 +68,20 @@ class AgentOrchestratorFillerTest {
         val lines = mutableListOf<String>()
         val fillers = mutableListOf<String>()
         val sentences = mutableListOf<String>()
-        orchestrator(backend, lines).ask("что там на трассе", onFiller = { fillers += it }, onSentence = { sentences += it })
+        val messages = mutableListOf<AssistantMessage>()
+        orchestrator(backend, lines).ask(
+            "что там на трассе",
+            onFiller = { fillers += it },
+            onMessage = { messages += it },
+            onSentence = { sentences += it },
+        )
         assertEquals(1, fillers.size)
         assertTrue(fillers[0], fillers[0] in navigatorFillers)
         assertTrue("$sentences", sentences.none { it in navigatorFillers })
         assertTrue("$lines", lines.any { it == "filler: \"${fillers[0]}\" tool=web_search" })
+        val confirmations = messages.filter { it.kind == AssistantMessageKind.CONFIRMATION && it.complete }
+        assertEquals(1, confirmations.size)
+        assertEquals(fillers[0], confirmations[0].text)
     }
 
     // where_am_i waits on Overpass, a network round-trip like web_search.
@@ -120,11 +129,17 @@ class AgentOrchestratorFillerTest {
 
     @Test fun `filler is not spoken when onFiller is null`() = runTest {
         coEvery { tools.execute(any(), any()) } returns """{"results":[]}"""
-        val backend = FakeBackend(replies = ArrayDeque(listOf(toolCall("web_search"), answer("Нашёл."))))
+        val backend = FakeBackend(
+            replies = ArrayDeque(listOf(toolCall("web_search"), answer("Нашёл."))),
+            // A streamed preamble marks the turn spoken, so no filler fires; the second
+            // round's tail is the answer's only other sentence.
+            deltasPerReply = ArrayDeque(listOf(listOf("Секунду, ищу. "), listOf("Нашёл. "))),
+        )
         val lines = mutableListOf<String>()
         val sentences = mutableListOf<String>()
         val result = orchestrator(backend, lines).ask("что там на трассе") { sentences += it }
         assertEquals("Нашёл.", (result as AgentResult.Answer).text)
+        assertEquals(listOf("Секунду, ищу.", "Нашёл."), sentences)
         assertTrue("$sentences", sentences.none { it in navigatorFillers })
         assertFalse(lines.any { it.startsWith("filler:") })
     }

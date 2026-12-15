@@ -457,7 +457,7 @@ Everything chosen in the wizard shows up in **Settings → Assistant**. The "Lan
 ### How to Talk to It
 
 - Press the voice button on the wheel. On Leopard 3 it is recognized out of the box, on other models you can teach any button in Settings (catching the button press needs the accessibility service, which turns on automatically).
-- A "Listening" pill indicator appears on the screen. You can drag it anywhere, the position is remembered. The pill shows the last lines: "You:" and "Agent:".
+- A "Listening" pill indicator appears on the screen. You can drag it anywhere, the position is remembered. The pill shows the last lines: "You:" and one "Agent:" row per reply message.
 - Speak in normal phrases. The session stays open: after the agent answers, you can keep talking right away, no need to press the button again.
 - The session ends by itself after 30 seconds of silence, with its own sound cue. There is no limit on how long the conversation runs: while the dialog continues, the agent keeps listening. Short beeps confirm a command was received and signal an error.
 - **Agent name.** If you give the agent a name (the "Agent name" field in Settings), a name at the start of a phrase is dropped ("Штурман, открой окна" is understood as "открой окна", open the windows). This is not a wake word like Alice's: the agent does not listen to the microphone without a button press.

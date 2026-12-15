@@ -90,7 +90,7 @@ class VoiceControllerFirmwareDuckTest {
         val resolver = mockk<VoiceAutomationResolver>()
         coEvery { resolver.match(any()) } returns null
         val orchestrator = mockk<AgentOrchestrator>()
-        coEvery { orchestrator.ask(any(), any(), any()) } returns AgentResult.Disabled
+        coEvery { orchestrator.ask(any(), any(), any(), any()) } returns AgentResult.Disabled
         coEvery { orchestrator.noteAction(any()) } returns Unit
         coEvery { orchestrator.expectsFollowUp() } returns false
         // Mic-session seam: pressAndStop() starts and stops a real session, and both are
