@@ -1,16 +1,22 @@
 package com.bydmate.app.ui.settings
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -59,6 +65,9 @@ import com.bydmate.app.ui.theme.BydTheme
 
 /** Button styles for [SettingActionRow]. */
 enum class SettingButtonStyle { Primary, Secondary, Warning }
+
+/** Below this width slider and chip rows stack their label above the control. */
+private val COMPACT_ROW_BREAKPOINT = 480.dp
 
 /** Title (14sp Medium) + optional description (12sp) column shared by all rows. */
 @Composable
@@ -141,7 +150,12 @@ fun SettingInfoRow(title: String, description: String) {
     }
 }
 
-/** Row "title + hint + slider with value label on the right". */
+/**
+ * Row "title + hint + slider with value label".
+ *
+ * At 480dp and wider the label, 280dp slider and value label sit on one line. Below 480dp the
+ * label and value share the top line and the slider spans the full row width.
+ */
 @Composable
 fun SettingSliderRow(
     title: String,
@@ -154,38 +168,91 @@ fun SettingSliderRow(
     enabled: Boolean = true,
     onValueChangeFinished: (() -> Unit)? = null,
 ) {
-    val colors = BydTheme.colors
-    Row(
+    // Below the width of the wide row the fixed 280dp slider would squeeze the label to zero
+    // width and wrap every character; stack the label above a full-width slider instead.
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(min = 48.dp)
             .padding(vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
     ) {
-        RowLabel(title, description, enabled, Modifier.weight(1f))
-        Slider(
-            value = value,
-            onValueChange = onValueChange,
-            valueRange = valueRange,
-            steps = steps,
-            enabled = enabled,
-            onValueChangeFinished = onValueChangeFinished,
-            colors = SliderDefaults.colors(
-                thumbColor = colors.accentGreen,
-                activeTrackColor = colors.accentGreen,
-                inactiveTrackColor = colors.cardBorder,
-            ),
-            modifier = Modifier.width(280.dp),
-        )
-        Text(
-            text = valueLabel,
-            color = if (enabled) colors.accentGreen else colors.textMuted,
-            fontSize = 13.sp,
-            fontWeight = FontWeight.SemiBold,
-            textAlign = TextAlign.End,
-            modifier = Modifier.widthIn(min = 64.dp),
-        )
+        if (maxWidth < COMPACT_ROW_BREAKPOINT) {
+            Column {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    RowLabel(title, description, enabled, Modifier.weight(1f))
+                    SliderValueLabel(text = valueLabel, enabled = enabled)
+                }
+                SettingSliderControl(
+                    value = value,
+                    onValueChange = onValueChange,
+                    valueRange = valueRange,
+                    steps = steps,
+                    enabled = enabled,
+                    onValueChangeFinished = onValueChangeFinished,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        } else {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                RowLabel(title, description, enabled, Modifier.weight(1f))
+                SettingSliderControl(
+                    value = value,
+                    onValueChange = onValueChange,
+                    valueRange = valueRange,
+                    steps = steps,
+                    enabled = enabled,
+                    onValueChangeFinished = onValueChangeFinished,
+                    modifier = Modifier.width(280.dp),
+                )
+                SliderValueLabel(text = valueLabel, enabled = enabled)
+            }
+        }
     }
+}
+
+@Composable
+private fun SettingSliderControl(
+    value: Float,
+    onValueChange: (Float) -> Unit,
+    valueRange: ClosedFloatingPointRange<Float>,
+    steps: Int,
+    enabled: Boolean,
+    onValueChangeFinished: (() -> Unit)?,
+    modifier: Modifier,
+) {
+    val colors = BydTheme.colors
+    val interactionSource = remember { MutableInteractionSource() }
+    val focused by interactionSource.collectIsFocusedAsState()
+    Slider(
+        value = value,
+        onValueChange = onValueChange,
+        valueRange = valueRange,
+        steps = steps,
+        enabled = enabled,
+        onValueChangeFinished = onValueChangeFinished,
+        colors = SliderDefaults.colors(
+            thumbColor = colors.accentGreen,
+            activeTrackColor = colors.accentGreen,
+            inactiveTrackColor = colors.cardBorder,
+        ),
+        interactionSource = interactionSource,
+        modifier = modifier.then(
+            if (focused) Modifier.border(2.dp, colors.accentGreen, RoundedCornerShape(8.dp)) else Modifier,
+        ),
+    )
+}
+
+@Composable
+private fun SliderValueLabel(text: String, enabled: Boolean) {
+    val colors = BydTheme.colors
+    Text(
+        text = text,
+        color = if (enabled) colors.accentGreen else colors.textMuted,
+        fontSize = 13.sp,
+        fontWeight = FontWeight.SemiBold,
+        textAlign = TextAlign.End,
+        modifier = Modifier.widthIn(min = 64.dp),
+    )
 }
 
 /** Row "title + hint + one or two buttons on the right". */
@@ -293,7 +360,12 @@ fun SettingValueRow(
     }
 }
 
-/** Row "title + hint + UnitChip group on the right" (scrolls horizontally if long). */
+/**
+ * Row "title + hint + UnitChip group".
+ *
+ * At 480dp and wider the chips sit on the right and scroll horizontally when long. Below 480dp
+ * the label and hint sit above the chip group, which wraps across lines.
+ */
 @Composable
 fun SettingChipRow(
     title: String,
@@ -305,28 +377,90 @@ fun SettingChipRow(
     onHelp: (() -> Unit)? = null,
     selectedLabelColor: Color = BydTheme.colors.onAccent,
 ) {
-    Row(
+    // Same narrow-width rule as SettingSliderRow: the chip group needs its own line so the
+    // label is not squeezed into a one-character column.
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(min = 48.dp)
             .padding(vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
     ) {
-        RowLabel(title, description, enabled, Modifier.weight(1f))
-        if (onHelp != null) SettingHelpBadge(onHelp)
-        Row(
-            modifier = Modifier.horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            options.forEachIndexed { index, label ->
-                UnitChip(
-                    label = label,
-                    selected = index == selectedIndex,
-                    onClick = { if (enabled) onSelect(index) },
+        if (maxWidth < COMPACT_ROW_BREAKPOINT) {
+            Column {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    RowLabel(title, description, enabled, Modifier.weight(1f))
+                    if (onHelp != null) SettingHelpBadge(onHelp)
+                }
+                Spacer(modifier = Modifier.height(4.dp))
+                SettingChipOptions(
+                    options = options,
+                    selectedIndex = selectedIndex,
+                    onSelect = onSelect,
+                    enabled = enabled,
                     selectedLabelColor = selectedLabelColor,
+                    wrap = true,
+                )
+            }
+        } else {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                RowLabel(title, description, enabled, Modifier.weight(1f))
+                if (onHelp != null) SettingHelpBadge(onHelp)
+                SettingChipOptions(
+                    options = options,
+                    selectedIndex = selectedIndex,
+                    onSelect = onSelect,
+                    enabled = enabled,
+                    selectedLabelColor = selectedLabelColor,
+                    wrap = false,
                 )
             }
         }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SettingChipOptions(
+    options: List<String>,
+    selectedIndex: Int,
+    onSelect: (Int) -> Unit,
+    enabled: Boolean,
+    selectedLabelColor: Color,
+    wrap: Boolean,
+) {
+    if (wrap) {
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            SettingChipItems(options, selectedIndex, onSelect, enabled, selectedLabelColor)
+        }
+        return
+    }
+    Row(
+        modifier = Modifier.horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        SettingChipItems(options, selectedIndex, onSelect, enabled, selectedLabelColor)
+    }
+}
+
+@Composable
+private fun SettingChipItems(
+    options: List<String>,
+    selectedIndex: Int,
+    onSelect: (Int) -> Unit,
+    enabled: Boolean,
+    selectedLabelColor: Color,
+) {
+    options.forEachIndexed { index, label ->
+        UnitChip(
+            label = label,
+            selected = index == selectedIndex,
+            onClick = { if (enabled) onSelect(index) },
+            selectedLabelColor = selectedLabelColor,
+        )
     }
 }
 
@@ -495,12 +629,18 @@ internal fun UnitChip(
     selectedLabelColor: Color = BydTheme.colors.onAccent,
 ) {
     val colors = BydTheme.colors
+    val interactionSource = remember { MutableInteractionSource() }
+    val focused by interactionSource.collectIsFocusedAsState()
+    val focusBorderColor = if (selected) colors.onAccent else colors.accentGreen
     FilterChip(
         selected = selected,
         onClick = onClick,
         label = {
             Text(text = label, fontSize = 14.sp, fontWeight = FontWeight.Medium)
         },
+        modifier = Modifier.then(
+            if (focused) Modifier.border(2.dp, focusBorderColor, RoundedCornerShape(8.dp)) else Modifier,
+        ),
         shape = RoundedCornerShape(8.dp),
         colors = FilterChipDefaults.filterChipColors(
             selectedContainerColor = colors.accentGreen,
@@ -513,6 +653,7 @@ internal fun UnitChip(
             selectedBorderColor = Color.Transparent,
             enabled = true,
             selected = selected
-        )
+        ),
+        interactionSource = interactionSource,
     )
 }

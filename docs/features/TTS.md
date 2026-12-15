@@ -2,7 +2,7 @@
 description: Speech-synthesis subsystem contract — local Sherpa voices, online streaming router, resume bounds, tuning.
 keywords: [tts, voice, synthesis, streaming]
 status: Current
-related: [ASSISTANT.md, ../ARCHITECTURE.md, ../DECISIONS/012-online-tts-live-streaming.md, ../DECISIONS/010-dutch-assistant-language.md]
+related: [ASSISTANT.md, ../ARCHITECTURE.md, ../DECISIONS/012-online-tts-live-streaming.md, ../DECISIONS/010-dutch-assistant-language.md, ../DECISIONS/013-assistant-audio-output-media-policy.md]
 ---
 # TTS (speech synthesis)
 
@@ -38,9 +38,16 @@ Agent/voice-controller text → `agent/SentenceChunker.kt` (provisional first cl
 
 Provider/model/voice selection, the `elevenlabs` source + API-key pref/backup (`KeySlot.ELEVENLABS`), and `PHRASE_FORMAT` live under `voice/online/` and `voice/TtsVoiceCatalog.kt`.
 
+## Assistant output route and gain
+
+Assistant speech leaves the shared media channel: `voice/VoiceAudioPrefs.kt` owns `assistant_volume` (0..100, default 100) and `assistant_output_route` (`auto|voice|nav|notifications`, default `auto`) in the `voice` prefs file. `voice/SherpaTtsEngine.kt` resolves ordered `AudioTrack` candidates — AUTO uses the BYD voice stream 17 (non-legacy) / navigation stream 14 (Android 10 build) primary plus the accessibility fallback usage; an explicit route prepends Voice 17, Navigation 14, or Notifications usage (`USAGE_NOTIFICATION_EVENT` = 10) and appends the AUTO chain deduped. First resolvable candidate wins; all-fail keeps the `"audio track bad state"` failure. Gain applies once per track via `AudioTrack.setVolume` (clamped, non-finite sanitized); `voice/VoiceEarcon.kt` scales its tone volume by the same gain and picks the earcon stream from the route (AUTO 17/14, VOICE 17, NAV 14, NOTIFICATIONS `STREAM_NOTIFICATION` 5, `STREAM_MUSIC` fallback). Committing volume/route in Settings calls `ttsEngine.reload()`.
+
+- **INV-407 Unknown prefs fail closed.** `fromPref(null/unknown)` returns `AUTO` / `DUCK`; volume is clamped 0..100 with non-finite gain sanitized; volume adjustments never raise media above the saved restore level.
+- **INV-408 Gain is digital attenuation relative to the chosen stream.** Independent assistant volume comes from the separate stream's system slider plus the 0..100 % gain; the gain never amplifies above the stream volume.
+
 ## Settings, backup, diagnostics
 
-New prefs (source, per-provider model, ElevenLabs key) stay in the `voice` prefs file, restore from backup, and are covered by post-restore probes and key intake. `DiagnosticDumpWriter` prints source, minimax provider, offline voice, gender, online voice and the effective model per provider — never key material. New strings exist in RU+EN (`app/src/main/res/values/strings.xml`, `app/src/main/res/values-en/strings.xml`).
+New prefs (source, per-provider model, ElevenLabs key, plus `assistant_volume`, `assistant_output_route`, `media_on_listen`, `media_on_speak`) stay in the `voice` prefs file and restore from backup with no schema or backup-code change; post-restore probes and key intake cover the ElevenLabs key. `DiagnosticDumpWriter` prints source, minimax provider, offline voice, gender, online voice and the effective model per provider — never key material. New strings exist in RU+EN (`app/src/main/res/values/strings.xml`, `app/src/main/res/values-en/strings.xml`).
 
 ## Dependencies
 

@@ -105,6 +105,15 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
         driverMemory = memory
     }
 
+    // Method injection too; null in tests that do not care, which keeps the media policy dormant
+    // there and leaves every existing constructor call intact.
+    @Volatile private var mediaCoordinator: AssistantMediaCoordinator? = null
+
+    @Inject
+    internal fun injectAssistantMediaCoordinator(coordinator: AssistantMediaCoordinator) {
+        mediaCoordinator = coordinator
+    }
+
     // Method injection: every dependency here is optional. Tests and builds where the overlay
     // permission was never granted simply never present a list -- routing is unchanged then.
     @Volatile private var choiceSessions: ChoiceSessionManager? = null
@@ -426,6 +435,11 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
         // #353: first ask the firmware to duck the stock assistant's way (session coroutine
         // below); once a car is known not to take it, the duck stays right here.
         val askFirmwareDuck = autoVoiceDuck.mayApply()
+        // Media handling for the listening phase starts with the session (before the recognizer
+        // warm-up); when the firmware duck may apply, volume is deferred until the lease settles
+        // and PAUSE still applies at once. syncDuck stays the fallback for the no-coordinator path
+        // (unit tests) and for PAUSE, where the coordinator pauses but does not lower the volume.
+        runCatching { mediaCoordinator?.enterSession() }
         val syncDuck = if (askFirmwareDuck) null else runCatching { audioCapture.duckMusic() }.getOrNull()
         // Warm the model and online-voice connections while the driver is still speaking: a cold
         // turn otherwise pays DNS + TLS on both hosts inside the reply latency.
@@ -465,6 +479,7 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
                     runCatching { autoVoiceDuck.activate(audioCapture::duckMusic, audioCapture::restoreMusic) }
                         .getOrNull()
                 } else null
+                runCatching { mediaCoordinator?.onLeaseSettled() }
                 ensureActive()
                 runCatching { showListeningOverlay(appStrings.get(R.string.voice_listening)) }
                 // Wave P: no session cap; silence auto-stop below is the only auto-exit.
@@ -635,6 +650,9 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
                 processingUtterance = false
                 runCatching { audioCapture.restoreMusic(syncDuck) }
                 duckLease?.let { runCatching { autoVoiceDuck.deactivate(it) } }
+                // After restore/deactivate: leaving a paused phase resumes with the user's own
+                // volume already back in place.
+                runCatching { mediaCoordinator?.leaveSession() }
                 _listening.value = false
                 _state.value = VoiceUiState.Idle
                 // Distinct off-cue so the driver can tell session start (ok) and stop apart by ear.
@@ -661,6 +679,7 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
             // teardown so _listening, overlay, syncDuck, and busy never stay wedged.
             if (!entered.get()) {
                 runCatching { audioCapture.restoreMusic(syncDuck) }
+                runCatching { mediaCoordinator?.leaveSession() }
                 _listening.value = false
                 _state.value = VoiceUiState.Idle
                 earcon.off()
@@ -897,11 +916,13 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
             // The session owns the only duck lease and it is gone: duck for this turn the way the
             // session entry does, so the answer is not played over unducked music.
             val askFirmwareDuck = autoVoiceDuck.mayApply()
+            runCatching { mediaCoordinator?.enterSession() }
             duckLease = if (askFirmwareDuck) {
                 runCatching { autoVoiceDuck.activate(audioCapture::duckMusic, audioCapture::restoreMusic) }
                     .getOrNull()
             } else null
             syncDuck = if (askFirmwareDuck) null else runCatching { audioCapture.duckMusic() }.getOrNull()
+            runCatching { mediaCoordinator?.onLeaseSettled() }
             val traceId = Trace.event(TraceArea.VOICE, "choice-tap", "index" to selection.index)
             sessionTraceId = traceId
             turn = Turn(startedAtMs = System.currentTimeMillis(), agentReason = VoiceRefusal.AGENT_FOLLOWUP_WINDOW)
@@ -917,6 +938,7 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
         } finally {
             runCatching { audioCapture.restoreMusic(syncDuck) }
             duckLease?.let { runCatching { autoVoiceDuck.deactivate(it) } }
+            runCatching { mediaCoordinator?.leaveSession() }
             routingJob = null
             busy.set(false)
             if (!stopRequested.get() && !_listening.value) scheduleIdleReset()

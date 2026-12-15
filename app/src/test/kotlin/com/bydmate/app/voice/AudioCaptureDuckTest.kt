@@ -6,7 +6,9 @@ import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /** Wave F Task 3: duckMusic() must drop STREAM_MUSIC to near-zero, not 15%. */
@@ -285,5 +287,26 @@ class AudioCaptureDuckTest {
         capture.applyExplicitVolume(5)         // turn 2 command, after the window restore
         capture.restoreMusic(session)          // session teardown must keep the user's 5
         assertEquals(5, vol)
+    }
+
+    @Test fun `duckForLevel zero from the duck floor seats a mute hold and restores`() {
+        // Adversary: the volume sits exactly at the DUCK floor (1), which is ABOVE the mute
+        // target (0) — so a MUTE hold must still seat and restore to 1. A naive
+        // "already at or below target" check against the DUCK index would wrongly no-op.
+        val audioManager = mockk<AudioManager>(relaxed = true)
+        every { audioManager.isMusicActive } returns true
+        every { audioManager.getStreamVolume(AudioManager.STREAM_MUSIC) } returns 1
+        every { audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC) } returns 39
+        val capture = AudioCapture(audioManager, prefsMock().first)
+
+        assertFalse(capture.isDuckActive())
+        val saved = capture.duckForLevel(0)
+        assertEquals(1, saved)
+        assertTrue(capture.isDuckActive())
+        verify { audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, 0, 0) }
+
+        capture.restoreMusic(saved)
+        assertFalse(capture.isDuckActive())
+        verify { audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, 1, 0) }
     }
 }

@@ -1435,7 +1435,7 @@
     <string name="settings_tts_toggle">Озвучивать ответы агента</string>
     <string name="settings_tts_subtitle">Агент отвечает вслух, работает без интернета.</string>
     <string name="settings_tts_download_failed">Не удалось скачать голос</string>
-    <string name="settings_voice_volume_hint">Громкость ответов регулируется системным каналом Voice: кнопки громкости на руле или Настройки звука машины</string>
+    <string name="settings_voice_volume_hint" tools:ignore="UnusedResources">Громкость ответов регулируется системным каналом Voice: кнопки громкости на руле или Настройки звука машины</string>
     <string name="settings_tts_voice_irina">Ирина</string>
     <string name="settings_tts_voice_dmitri">Дмитрий</string>
     <string name="settings_tts_voice_ruslan">Руслан</string>
@@ -1480,6 +1480,22 @@
     <string name="settings_tts_liveliness_label">Живость интонации</string>
     <string name="settings_tts_liveliness_hint">Влево - ровный \"диктор\", вправо - выразительнее, но может дрожать</string>
     <string name="settings_tts_preview_button">Прослушать пример</string>
+
+    <!-- Assistant audio output and media handling -->
+    <string name="settings_assistant_volume_label" tools:ignore="MissingTranslation">Громкость ассистента</string>
+    <string name="settings_assistant_volume_hint" tools:ignore="MissingTranslation">Отдельная громкость ответов относительно системного канала</string>
+    <string name="settings_assistant_output_channel_label" tools:ignore="MissingTranslation">Канал вывода</string>
+    <string name="settings_assistant_route_auto" tools:ignore="MissingTranslation">Авто</string>
+    <string name="settings_assistant_route_voice" tools:ignore="MissingTranslation">Голос</string>
+    <string name="settings_assistant_route_navigation" tools:ignore="MissingTranslation">Навигация</string>
+    <string name="settings_assistant_route_notifications" tools:ignore="MissingTranslation">Уведомления</string>
+    <string name="settings_assistant_media_title" tools:ignore="MissingTranslation">Обработка медиа</string>
+    <string name="settings_assistant_media_listen_label" tools:ignore="MissingTranslation">Когда ассистент слушает</string>
+    <string name="settings_assistant_media_speak_label" tools:ignore="MissingTranslation">Когда ассистент говорит</string>
+    <string name="settings_assistant_media_duck" tools:ignore="MissingTranslation">Приглушать</string>
+    <string name="settings_assistant_media_mute" tools:ignore="MissingTranslation">Выключить звук</string>
+    <string name="settings_assistant_media_pause" tools:ignore="MissingTranslation">Пауза</string>
+    <string name="settings_assistant_audio_hint" tools:ignore="MissingTranslation">Громкость ассистента - цифровая поправка к громкости выбранного системного канала.</string>
 
     <!-- Agent identity: name + persona + gender -->
     <string name="settings_agent_name_label">Имя агента</string>

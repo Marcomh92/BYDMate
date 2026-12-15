@@ -88,7 +88,10 @@ import com.bydmate.app.cluster.DEFAULT_VOICE_KEYCODE
 import com.bydmate.app.cluster.voiceCompanionsToCsv
 import com.bydmate.app.voice.AgentPersona
 import com.bydmate.app.voice.AsrModelSpec
+import com.bydmate.app.voice.AssistantOutputRoute
+import com.bydmate.app.voice.MediaAction
 import com.bydmate.app.voice.TtsGender
+import com.bydmate.app.voice.VoiceAudioPrefs
 import com.bydmate.app.voice.TtsEngine
 import com.bydmate.app.voice.TtsModelManager
 import com.bydmate.app.voice.TtsVoiceCatalog
@@ -260,6 +263,14 @@ data class SettingsUiState(
     val ttsDownloadFailed: Set<String> = emptySet(),
     val ttsRate: Float = 1.0f,
     val ttsLiveliness: Int = 33,
+    /** Assistant output gain in percent (0..100) relative to the chosen system channel volume. */
+    val assistantVolume: Int = VoiceAudioPrefs.DEFAULT_ASSISTANT_VOLUME,
+    /** Assistant output channel; AUTO keeps the capability-detected BYD stream route. */
+    val assistantOutputRoute: AssistantOutputRoute = VoiceAudioPrefs.DEFAULT_OUTPUT_ROUTE,
+    /** What happens to playing media while the assistant is listening. */
+    val mediaOnListen: MediaAction = VoiceAudioPrefs.DEFAULT_MEDIA_ACTION,
+    /** What happens to playing media while the assistant is speaking. */
+    val mediaOnSpeak: MediaAction = VoiceAudioPrefs.DEFAULT_MEDIA_ACTION,
     // Wave N: online TTS source ("offline" or an online backend id from OnlineProviderCatalog)
     val ttsSource: String = TtsRouter.OFFLINE,
     /** Selected voice id keyed by [OnlineVoiceCatalog.prefKey] for every selectable online source x male/female. */
@@ -616,6 +627,10 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
             val ttsLiveliness = appContext.getSharedPreferences("voice", Context.MODE_PRIVATE)
                 .getInt("tts_liveliness", 33)
             val voicePrefsForTts = appContext.getSharedPreferences("voice", Context.MODE_PRIVATE)
+            val assistantVolume = VoiceAudioPrefs.volumePercent(voicePrefsForTts)
+            val assistantOutputRoute = VoiceAudioPrefs.outputRoute(voicePrefsForTts)
+            val mediaOnListen = VoiceAudioPrefs.mediaOnListen(voicePrefsForTts)
+            val mediaOnSpeak = VoiceAudioPrefs.mediaOnSpeak(voicePrefsForTts)
             val rawTtsSource = voicePrefsForTts.getString("tts_source", TtsRouter.OFFLINE) ?: TtsRouter.OFFLINE
             // Wave O T3: "openai" backend was removed (model not available on OpenRouter) --
             // rewrite persisted "openai" to "offline" so no backend lookup ever silently fails.
@@ -698,6 +713,10 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
                     ttsVoice = ttsVoice,
                     ttsRate = ttsRate,
                     ttsLiveliness = ttsLiveliness,
+                    assistantVolume = assistantVolume,
+                    assistantOutputRoute = assistantOutputRoute,
+                    mediaOnListen = mediaOnListen,
+                    mediaOnSpeak = mediaOnSpeak,
                     ttsSource = ttsSource,
                     onlineVoiceSelection = onlineVoiceSelection,
                     minimaxProvider = minimaxProvider,
@@ -1582,6 +1601,37 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
         appContext.getSharedPreferences("voice", Context.MODE_PRIVATE)
             .edit().putInt("tts_liveliness", value).apply()
         ttsEngine.reload()
+    }
+
+    /** Assistant volume slider (0..100%). Reloads so the next created track gets the new gain. */
+    fun setAssistantVolume(percent: Int) {
+        val clamped = VoiceAudioPrefs.clampVolumePercent(percent)
+        _uiState.update { it.copy(assistantVolume = clamped) }
+        appContext.getSharedPreferences(VoiceAudioPrefs.PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putInt(VoiceAudioPrefs.KEY_ASSISTANT_VOLUME, clamped).apply()
+        ttsEngine.reload()
+    }
+
+    /** Output channel selector; takes effect on the next track after the engine reload. */
+    fun setAssistantOutputRoute(route: AssistantOutputRoute) {
+        _uiState.update { it.copy(assistantOutputRoute = route) }
+        appContext.getSharedPreferences(VoiceAudioPrefs.PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putString(VoiceAudioPrefs.KEY_ASSISTANT_OUTPUT_ROUTE, route.prefValue).apply()
+        ttsEngine.reload()
+    }
+
+    /** Media action applied while the assistant is listening; the coordinator observes prefs. */
+    fun setMediaOnListen(action: MediaAction) {
+        _uiState.update { it.copy(mediaOnListen = action) }
+        appContext.getSharedPreferences(VoiceAudioPrefs.PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putString(VoiceAudioPrefs.KEY_MEDIA_ON_LISTEN, action.prefValue).apply()
+    }
+
+    /** Media action applied while the assistant is speaking; the coordinator observes prefs. */
+    fun setMediaOnSpeak(action: MediaAction) {
+        _uiState.update { it.copy(mediaOnSpeak = action) }
+        appContext.getSharedPreferences(VoiceAudioPrefs.PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putString(VoiceAudioPrefs.KEY_MEDIA_ON_SPEAK, action.prefValue).apply()
     }
 
     /** Reloads the engine against the current voice/rate/liveliness and speaks a sample

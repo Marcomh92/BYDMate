@@ -189,6 +189,61 @@ class AudioCapture(
         if (duckDepth > 0) pendingRestore else null
     }
 
+    /** True while a live duck in this process owns the media volume. */
+    internal fun isDuckActive(): Boolean = synchronized(duckLock) { duckDepth > 0 }
+
+    /**
+     * Adjusts the volume of an already-ducked media stream to [target] without changing the
+     * duck depth, restore target or persisted crash marker.
+     *
+     * Used for DUCK <-> MUTE switches inside one live duck: the same outer restore still returns
+     * the user's own volume. The level never exceeds the pending restore value, so a lower
+     * user/explicit volume is not raised by a duck switch. Does nothing when no duck owns the
+     * volume (callers acquire one via [duckForLevel] or [duckMusic] first).
+     *
+     * @return true when a live duck existed and the stream accepted the (possibly unchanged) level.
+     */
+    internal fun setDuckLevel(target: Int): Boolean = synchronized(duckLock) {
+        if (duckDepth <= 0) return false
+        val ceiling = (pendingRestore ?: return false).coerceAtLeast(0)
+        val level = target.coerceIn(0, ceiling)
+        val current = runCatching { audioManager.getStreamVolume(AudioManager.STREAM_MUSIC) }.getOrNull()
+        if (current == level) return true
+        val applied = runCatching {
+            audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, level, 0)
+        }.isSuccess
+        Log.i(TAG, "setDuckLevel: target=$target -> $level (ceiling=$ceiling, applied=$applied)")
+        applied
+    }
+
+    /**
+     * Atomically ensures a live media duck leaves STREAM_MUSIC at [target].
+     *
+     * When a duck is already active its level is adjusted via [setDuckLevel] and null is returned
+     * (the caller owns no new hold). Otherwise a new duck is started at [target] and the pre-duck
+     * volume is returned for [restoreMusic], or null when nothing is playing or the volume is
+     * already at or below [target]. [includePaused] lets a caller leaving a pause phase settle the
+     * stream volume while the paused player is not yet active again, so it resumes already ducked.
+     */
+    internal fun duckForLevel(target: Int, includePaused: Boolean = false): Int? = synchronized(duckLock) {
+        if (duckDepth > 0) {
+            setDuckLevel(target)
+            return null
+        }
+        if (!includePaused && !audioManager.isMusicActive) return null
+        val saved = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+        if (saved <= target) return null
+        val applied = runCatching {
+            audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0)
+        }.isSuccess
+        if (!applied) return null
+        duckDepth++
+        pendingRestore = saved
+        prefs.edit().putInt(KEY_PRE_DUCK_VOLUME, saved).apply()
+        Log.i(TAG, "duckForLevel: $saved -> $target")
+        return saved
+    }
+
     /** Explicitly set the media volume on behalf of the user (agent/automation
      *  media_volume). Atomic with the duck lifecycle: when a live duck owns the volume,
      *  the level also becomes the value every later restore returns to (and the

@@ -1334,6 +1334,22 @@
     <string name="settings_tts_liveliness_hint">Left - flat \"announcer\" tone, right - more expressive, but may waver</string>
     <string name="settings_tts_preview_button">Play a sample</string>
 
+    <!-- Assistant audio output and media handling -->
+    <string name="settings_assistant_volume_label" tools:ignore="MissingTranslation">Assistant volume</string>
+    <string name="settings_assistant_volume_hint" tools:ignore="MissingTranslation">Separate reply volume relative to the system channel</string>
+    <string name="settings_assistant_output_channel_label" tools:ignore="MissingTranslation">Output channel</string>
+    <string name="settings_assistant_route_auto" tools:ignore="MissingTranslation">Auto</string>
+    <string name="settings_assistant_route_voice" tools:ignore="MissingTranslation">Voice</string>
+    <string name="settings_assistant_route_navigation" tools:ignore="MissingTranslation">Navigation</string>
+    <string name="settings_assistant_route_notifications" tools:ignore="MissingTranslation">Notifications</string>
+    <string name="settings_assistant_media_title" tools:ignore="MissingTranslation">Media handling</string>
+    <string name="settings_assistant_media_listen_label" tools:ignore="MissingTranslation">While listening</string>
+    <string name="settings_assistant_media_speak_label" tools:ignore="MissingTranslation">While speaking</string>
+    <string name="settings_assistant_media_duck" tools:ignore="MissingTranslation">Lower volume</string>
+    <string name="settings_assistant_media_mute" tools:ignore="MissingTranslation">Mute</string>
+    <string name="settings_assistant_media_pause" tools:ignore="MissingTranslation">Pause</string>
+    <string name="settings_assistant_audio_hint" tools:ignore="MissingTranslation">Assistant volume is a digital adjustment relative to the selected system channel volume.</string>
+
     <!-- Agent identity: name + persona + gender -->
     <string name="settings_agent_name_label">Agent name</string>
     <string name="settings_agent_name_hint">For example: Leo. 2-3 syllables, a distinct word works best</string>

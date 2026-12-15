@@ -52,6 +52,10 @@ class SherpaTtsEngine(
     private val marker: RuStressMarker = RuStressMarker { null },
     private val loadGuard: AsrLoadGuard? = null,
     private val voiceLanguage: () -> VoiceLanguage = { VoiceLanguage.RU },
+    // Assistant output gain (0f..1f) and preferred output route, both read at track creation so a
+    // settings change (followed by reload()) applies to the next track.
+    private val gain: () -> Float = { 1f },
+    private val route: () -> AssistantOutputRoute = { AssistantOutputRoute.AUTO },
 ) : TtsEngine {
 
     private val worker = Executors.newSingleThreadExecutor { r -> Thread(r, "tts-worker") }
@@ -838,21 +842,26 @@ class SherpaTtsEngine(
             .build()
         // BYD DiLink routes STREAM_BTTS(17) to the UI "Voice" volume slider (live-validated on
         // Leopard 3, 2026-07-05). setLegacyStreamType is the only public way to target a custom
-        // stream; if this firmware rejects it (exception or uninitialized track), fall back to
-        // the previous accessibility route, which has an independent volume. Android 10 head
-        // units use the navigation stream and usage instead (see BYD_STREAM_NAVI).
-        var viaFallback = false
-        val stream = primaryStreamType(LegacyHeadUnit.isAndroid10)
-        val usage = fallbackUsage(LegacyHeadUnit.isAndroid10)
-        val result = createTrackWithFallback(
-            primary = { newTrack(streamAttributes(stream), format, bufLen).takeIfInitialized() },
-            fallback = { viaFallback = true; newTrack(speechAttributes(usage), format, bufLen) },
-        )
+        // stream; if this firmware rejects it (exception or uninitialized track), the next
+        // candidate is tried: an explicit user route first, then the capability-detected
+        // default chain (BYD stream then accessibility/navigation usage). Android 10 head units
+        // use the navigation stream and usage as their default (see BYD_STREAM_NAVI).
+        val legacy = LegacyHeadUnit.isAndroid10
+        val routePref = route()
+        val candidates = VoiceAudioPrefs.outputRouteCandidates(routePref, legacy)
+        val chosen = resolveTrack(candidates, format, bufLen)
+        val result = chosen.track
         if (result.state != AudioTrack.STATE_INITIALIZED) {
             Log.w(TAG, "audio track bad state")
             runCatching { result.release() }
             throw IllegalStateException("audio track bad state")
         }
+        // Assistant volume is digital attenuation relative to the chosen stream's own volume;
+        // the stream slider sets the ceiling. Applied once per created track, which covers
+        // speak(), the offline queue, online PCM and voice-sample previews alike.
+        val appliedGain = sanitizedGain()
+        runCatching { result.setVolume(appliedGain) }
+            .onFailure { Log.w(TAG, "track setVolume rejected: gain=$appliedGain", it) }
         // A streaming track starts playing only once startThresholdInFrames frames are buffered,
         // and the AOSP default is the FULL buffer capacity. With the 8s lookahead buffer no
         // sub-8s utterance ever reaches it: the track sits in FS_FILLING until AudioFlinger
@@ -864,9 +873,92 @@ class SherpaTtsEngine(
             val applied = runCatching { result.setStartThresholdInFrames(requested) }.getOrNull()
             Log.i(TAG, "start threshold: requested=$requested applied=$applied")
         }
-        val route = if (viaFallback) "usage=$usage" else "stream=$stream"
-        Log.i(TAG, "track created: rate=$sampleRate state=${result.state} $route viaFallback=$viaFallback")
+        Log.i(
+            TAG,
+            "track created: rate=$sampleRate state=${result.state} ${routeText(chosen.candidate)} " +
+                "route=${routePref.prefValue} viaFallback=${chosen.viaFallback} gain=$appliedGain",
+        )
         return result
+    }
+
+    private data class ChosenTrack(
+        val candidate: RouteCandidate,
+        val track: AudioTrack,
+        val viaFallback: Boolean,
+    )
+
+    private data class FallbackOutcome(
+        val candidate: RouteCandidate?,
+        val track: AudioTrack,
+    )
+
+    /**
+     * Resolves the first initialized track across [candidates] in route order.
+     *
+     * The first candidate is tried through [createTrackWithFallback]; any exception or
+     * uninitialized track moves to the remaining candidates in order. Uninitialized tracks are
+     * always released, including one rejected before a later candidate initializes.
+     */
+    private fun resolveTrack(
+        candidates: List<RouteCandidate>,
+        format: AudioFormat,
+        bufLen: Int,
+    ): ChosenTrack {
+        val primary = candidates.first()
+        return createTrackWithFallback(
+            primary = {
+                newTrack(attributesFor(primary), format, bufLen)
+                    .takeIfInitialized()
+                    ?.let { ChosenTrack(primary, it, viaFallback = false) }
+            },
+            fallback = {
+                val outcome = resolveFallbackTrack(candidates.drop(1), format, bufLen)
+                ChosenTrack(outcome.candidate ?: primary, outcome.track, viaFallback = true)
+            },
+        )
+    }
+
+    /** Tries fallback candidates in order; returns an initialized track or the last failure. */
+    private fun resolveFallbackTrack(
+        candidates: List<RouteCandidate>,
+        format: AudioFormat,
+        bufLen: Int,
+    ): FallbackOutcome {
+        var unresolved: AudioTrack? = null
+        var failure: Throwable? = null
+        for (candidate in candidates) {
+            val attempt = runCatching { newTrack(attributesFor(candidate), format, bufLen) }
+            val track = attempt.getOrNull()
+            when {
+                track == null -> failure = attempt.exceptionOrNull()
+                track.state == AudioTrack.STATE_INITIALIZED -> {
+                    unresolved?.let { runCatching { it.release() } }
+                    return FallbackOutcome(candidate, track)
+                }
+                else -> {
+                    unresolved?.let { runCatching { it.release() } }
+                    unresolved = track
+                }
+            }
+        }
+        val lastResolved = unresolved ?: failure?.let { throw it } ?: error("audio track bad state")
+        return FallbackOutcome(null, lastResolved)
+    }
+
+    private fun sanitizedGain(): Float {
+        val value = gain()
+        return if (value.isFinite()) value.coerceIn(0f, 1f) else 1f
+    }
+
+    private fun routeText(candidate: RouteCandidate): String = when (candidate) {
+        is RouteCandidate.Stream -> "stream=${candidate.streamType}"
+        is RouteCandidate.Usage -> "usage=${candidate.usage}"
+    }
+
+    /** Builds [AudioAttributes] for one output-route candidate. */
+    private fun attributesFor(candidate: RouteCandidate): AudioAttributes = when (candidate) {
+        is RouteCandidate.Stream -> streamAttributes(candidate.streamType)
+        is RouteCandidate.Usage -> speechAttributes(candidate.usage)
     }
 
     private fun newTrack(attrs: AudioAttributes, format: AudioFormat, bufLen: Int) = AudioTrack(

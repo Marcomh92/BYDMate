@@ -2,7 +2,7 @@
 description: AI-assistant subsystem contract — tool seam, session continuity, choice lists, Google Maps navigation, contacts, calling, on-route POI.
 keywords: [agent, llm, navigation, contacts]
 status: Current
-related: [ARCHITECTURE.md, DESIGN_PRINCIPLES.md, TTS.md, 011-assistant-session-continuity.md, 012-online-tts-live-streaming.md]
+related: [ARCHITECTURE.md, DESIGN_PRINCIPLES.md, TTS.md, 011-assistant-session-continuity.md, 012-online-tts-live-streaming.md, 013-assistant-audio-output-media-policy.md]
 ---
 # Assistant
 
@@ -26,6 +26,19 @@ One conversation keeps one session with append-only history — no retroactive c
 - **INV-302 Renewal, not truncation.** Past `SESSION_MAX_BODY_BYTES = 60_000` or `SESSION_MAX_MESSAGES = 60` the session is renewed with a ≤400-char handover note instead of truncating.
 - **INV-303 Frozen system block.** The whole dynamic system block is frozen at session start (`frozenSystem`), so both system messages are byte-stable for the life of the session.
 - **INV-304 Resume window judged at trigger time.** The inactivity window (`session_resume_window_sec`, default 45 s, clamp 10–300) is judged against the previous answer's completion (`markTriggered`/`consumeTriggerAt`/`clearTrigger`); `expectsFollowUp` uses `minOf(60 s, window)`. Cancellation and errors restore the exact pre-turn prefix and a consumed pick. `askDetached` is a fresh, memory-free turn.
+
+## Media policy while listening and speaking
+
+`voice/AssistantMediaCoordinator.kt` (app-scoped singleton, method-injected into `VoiceController`) derives LISTEN = session active (including thinking gaps), SPEAK = `ttsEngine.speaking` with ~400 ms release grace, IDLE = none; desired action = speaking ? speakAction : (session active ? listenAction : none). Prefs `media_on_listen` / `media_on_speak` (`duck|mute|pause`, default `duck`) live in the `voice` file; the coordinator re-reads them via a prefs listener.
+
+| Action | Mechanism |
+|---|---|
+| DUCK | Lower the media stream to index 1 through the shared `AudioCapture` duck stack |
+| MUTE | Lower to index 0 through the same stack (not an `ADJUST_MUTE` toggle, so crash recovery via `restoreStuckDuck` still applies) |
+| PAUSE | `voice/MediaSessionPauser.kt` pauses the `KnobPlayPause.pickTarget` PLAYING session (skipping the idle/stopped stock `com.byd.mediacenter` session), remembers exact package + session token in memory, and resumes only that exact session if still PAUSED with bounded retries; pause failure degrades to DUCK; nothing is persisted |
+
+- **INV-313 Firmware lease suppresses volume actions, never PAUSE.** While the `AutoVoiceDuck` lease is active (or may apply at session entry — volume deferred until `onLeaseSettled()`), the coordinator skips DUCK/MUTE; PAUSE still applies. Leaving PAUSE settles volume to the next target (or restores the coordinator's own hold) before resume.
+- **INV-314 Resume touches only the exact remembered session.** No pause marker is persisted; volume adjustments never exceed the saved restore level.
 
 ## On-screen choice list
 
@@ -61,7 +74,7 @@ Google Maps is the default navigator (`data/automation/RouteNavigatorUris.kt` de
 
 ## Settings and backup
 
-`ui/settings/SettingsAssistant.kt` (resume-window chip row, POI-source chip row, Google Maps API key field) over `SettingsViewModel` (`sessionResumeWindowSec`, `poiSource` blank = auto, `googleMapsApiKey`, clamped setters). Keys `session_resume_window_sec`, `poi_source`, `google_maps_api_key`, the ElevenLabs API key and the per-provider TTS model prefs (`data/repository/SettingsRepository.kt`) are all in the settings backup (`data/backup/BackupParts.kt`); post-restore probes and key intake cover the ElevenLabs key. Speech synthesis itself is a separate contract (`features/TTS.md`). Runtime permission requests live in `MainActivity`; manifest adds `READ_CONTACTS`, `CALL_PHONE`, `READ_PHONE_STATE`, `<queries>` for Maps/`google.navigation`/`geo`, optional telephony and camera.
+`ui/settings/SettingsAssistantSubpages.kt` (Assistant Voice page: resume-window and POI-source chip rows, Google Maps API key field, assistant-volume slider committing on release with `ttsEngine.reload()`, output-channel and media-policy chip rows) over `SettingsViewModel` (`sessionResumeWindowSec`, `poiSource` blank = auto, `googleMapsApiKey`, `assistantVolume`, `assistantOutputRoute`, `mediaOnListen`, `mediaOnSpeak`, clamped setters; search ids `assistant_volume`, `assistant_output_route`, `assistant_media_handling`). Keys `session_resume_window_sec`, `poi_source`, `google_maps_api_key`, `assistant_volume`, `assistant_output_route`, `media_on_listen`, `media_on_speak`, the ElevenLabs API key and the per-provider TTS model prefs (`data/repository/SettingsRepository.kt`) are all in the settings backup (`data/backup/BackupParts.kt`); post-restore probes and key intake cover the ElevenLabs key. Speech synthesis itself is a separate contract (`features/TTS.md`). Runtime permission requests live in `MainActivity`; manifest adds `READ_CONTACTS`, `CALL_PHONE`, `READ_PHONE_STATE`, `<queries>` for Maps/`google.navigation`/`geo`, optional telephony and camera.
 
 ## Dependencies
 
@@ -69,4 +82,4 @@ Needs: LLM provider key (OpenRouter/Google/own server); Google Maps app for navi
 
 ## Known gaps
 
-Google stop-add re-issues the route; `navigation_clear` unsupported for Google; notifications unparsed (Yandex-only); unknown destinations ask; `+7` single-country assumption; no `cached_tokens` telemetry; per-message cache breakpoints are a follow-up (see ADR-011).
+Google stop-add re-issues the route; `navigation_clear` unsupported for Google; notifications unparsed (Yandex-only); unknown destinations ask; `+7` single-country assumption; no `cached_tokens` telemetry; per-message cache breakpoints are a follow-up (see ADR-011); narrow pause/resume race under a short speaking turn remains open (see `known_issues/BUG-007-assistant-media-pause-resume-race.md`).

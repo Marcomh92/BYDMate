@@ -58,7 +58,9 @@ import com.bydmate.app.ui.setup.VoiceChooser
 import com.bydmate.app.ui.setup.VoiceLanguageGrid
 import com.bydmate.app.ui.theme.BydTheme
 import com.bydmate.app.voice.AsrModelSpec
+import com.bydmate.app.voice.AssistantOutputRoute
 import com.bydmate.app.voice.GigaAmModelManager
+import com.bydmate.app.voice.MediaAction
 import com.bydmate.app.voice.VoiceLanguage
 import com.bydmate.app.voice.online.OnlineProviderCatalog
 import com.bydmate.app.voice.online.OnlineVoiceCatalog
@@ -350,7 +352,7 @@ internal fun AssistantVoicePage(
     }
 
     VoiceTuningCard(state = state, viewModel = viewModel)
-    SettingHint(stringResource(R.string.settings_voice_volume_hint))
+    AssistantMediaHandlingCard(state = state, viewModel = viewModel)
 
     if (voiceLanguage == VoiceLanguage.RU) {
         MiniMaxSettingsCard(
@@ -434,11 +436,85 @@ private fun VoiceTuningCard(state: SettingsUiState, viewModel: SettingsViewModel
                 onValueChangeFinished = { viewModel.setTtsLiveliness(liveliness) },
             )
             SettingDivider()
+            var assistantVolume by remember(state.assistantVolume) { mutableStateOf(state.assistantVolume) }
+            SettingSliderRow(
+                title = stringResource(R.string.settings_assistant_volume_label),
+                description = stringResource(R.string.settings_assistant_volume_hint),
+                value = assistantVolume.toFloat(),
+                onValueChange = { assistantVolume = it.roundToInt() },
+                valueRange = 0f..100f,
+                valueLabel = "$assistantVolume%",
+                steps = 19,
+                onValueChangeFinished = { viewModel.setAssistantVolume(assistantVolume) },
+            )
+            SettingDivider()
+            val routeOptions = listOf(
+                stringResource(R.string.settings_assistant_route_auto),
+                stringResource(R.string.settings_assistant_route_voice),
+                stringResource(R.string.settings_assistant_route_navigation),
+                stringResource(R.string.settings_assistant_route_notifications),
+            )
+            SettingChipRow(
+                title = stringResource(R.string.settings_assistant_output_channel_label),
+                options = routeOptions,
+                selectedIndex = AssistantOutputRoute.entries.indexOf(state.assistantOutputRoute).coerceAtLeast(0),
+                onSelect = { index ->
+                    val route = AssistantOutputRoute.entries.getOrNull(index) ?: return@SettingChipRow
+                    viewModel.setAssistantOutputRoute(route)
+                },
+            )
+            SettingHint(
+                text = stringResource(R.string.settings_assistant_audio_hint),
+                color = colors.textSecondary,
+            )
+            SettingDivider()
             SettingActionRow(
                 title = stringResource(R.string.settings_tts_preview_button),
                 buttonLabel = stringResource(R.string.settings_tts_preview_button),
                 onClick = { viewModel.previewVoice() },
                 style = SettingButtonStyle.Secondary,
+            )
+        }
+    }
+}
+
+@Composable
+private fun AssistantMediaHandlingCard(state: SettingsUiState, viewModel: SettingsViewModel) {
+    val colors = BydTheme.colors
+    val actionOptions = listOf(
+        stringResource(R.string.settings_assistant_media_duck),
+        stringResource(R.string.settings_assistant_media_mute),
+        stringResource(R.string.settings_assistant_media_pause),
+    )
+    Card(
+        shape = RoundedCornerShape(12.dp),
+        colors = CardDefaults.cardColors(containerColor = colors.cardSurfaceElevated),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 12.dp)) {
+            Text(
+                text = stringResource(R.string.settings_assistant_media_title),
+                color = colors.textPrimary,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.padding(top = 12.dp),
+            )
+            SettingChipRow(
+                title = stringResource(R.string.settings_assistant_media_listen_label),
+                options = actionOptions,
+                selectedIndex = MediaAction.entries.indexOf(state.mediaOnListen).coerceAtLeast(0),
+                onSelect = { index ->
+                    MediaAction.entries.getOrNull(index)?.let(viewModel::setMediaOnListen)
+                },
+            )
+            SettingDivider()
+            SettingChipRow(
+                title = stringResource(R.string.settings_assistant_media_speak_label),
+                options = actionOptions,
+                selectedIndex = MediaAction.entries.indexOf(state.mediaOnSpeak).coerceAtLeast(0),
+                onSelect = { index ->
+                    MediaAction.entries.getOrNull(index)?.let(viewModel::setMediaOnSpeak)
+                },
             )
         }
     }

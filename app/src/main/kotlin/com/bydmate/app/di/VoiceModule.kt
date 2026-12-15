@@ -168,6 +168,8 @@ object VoiceModule {
             marker = marker,
             loadGuard = ttsGuard,
             voiceLanguage = { VoiceLanguage.fromCode(prefs().getString(VoiceLanguage.PREF_KEY, null)) },
+            gain = { VoiceAudioPrefs.gainFraction(VoiceAudioPrefs.volumePercent(prefs())) },
+            route = { VoiceAudioPrefs.outputRoute(prefs()) },
         )
         // Tells the driver why the online voice went quiet, once per voice and reason.
         val failureNotifier = OnlineTtsFailureNotifier { kind, spokenOffline ->
@@ -319,7 +321,38 @@ object VoiceModule {
         )
 
     @Provides @Singleton
-    fun provideVoiceEarcon() = VoiceEarcon()
+    fun provideVoiceEarcon(@ApplicationContext ctx: Context): VoiceEarcon {
+        val prefs = { ctx.getSharedPreferences(VoiceAudioPrefs.PREFS_NAME, Context.MODE_PRIVATE) }
+        return VoiceEarcon(
+            gain = { VoiceAudioPrefs.gainFraction(VoiceAudioPrefs.volumePercent(prefs())) },
+            stream = {
+                VoiceAudioPrefs.earconStreamType(
+                    VoiceAudioPrefs.outputRoute(prefs()),
+                    LegacyHeadUnit.isAndroid10,
+                )
+            },
+        )
+    }
+
+    @Provides @Singleton
+    fun provideAssistantMediaCoordinator(
+        @ApplicationContext ctx: Context,
+        audioCapture: AudioCapture,
+        autoVoiceDuck: AutoVoiceDuck,
+        ttsEngine: TtsEngine,
+        pauser: MediaSessionPauser,
+    ): AssistantMediaCoordinator {
+        val prefs = ctx.getSharedPreferences(VoiceAudioPrefs.PREFS_NAME, Context.MODE_PRIVATE)
+        return AssistantMediaCoordinator(
+            listenAction = { VoiceAudioPrefs.mediaOnListen(prefs) },
+            speakAction = { VoiceAudioPrefs.mediaOnSpeak(prefs) },
+            audioCapture = audioCapture,
+            autoVoiceDuck = autoVoiceDuck,
+            pauser = pauser,
+            speaking = ttsEngine.speaking,
+            prefs = prefs,
+        )
+    }
 
     @Provides @Singleton
     fun provideVoiceGate(@ApplicationContext ctx: Context): VoiceGate = object : VoiceGate {
