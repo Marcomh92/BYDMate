@@ -11,7 +11,8 @@ import javax.inject.Singleton
  * Chooses the navigation provider to drive.
  *
  * Detection is capability-based only — the stored preference plus what the package manager reports —
- * never the car model or firmware. Google Maps is the default; a stored preference for Yandex
+ * never the car model or firmware. Google Maps is the default; both the sideloaded ungoogled
+ * package and stock Google Maps count, preferring the altered one. A stored preference for Yandex
  * Navigator, Yandex Maps, 2GIS or Waze is honoured, and an uninstalled choice falls back to Yandex
  * Navigator exactly as routes already did.
  */
@@ -20,6 +21,7 @@ class NavigationProviderResolver @Inject constructor(
     @ApplicationContext private val context: Context,
     private val launcher: NavigationUriLauncher,
     private val googleMaps: GoogleMapsNavigationProvider,
+    private val googlePackages: GoogleMapsPackageResolver,
     private val state: NavigationStateStore,
 ) {
 
@@ -27,7 +29,7 @@ class NavigationProviderResolver @Inject constructor(
     fun resolve(): NavigationProvider {
         val chosen = chosen()
         if (chosen == RouteNavigatorUris.GOOGLE) {
-            return if (isInstalled(GoogleMapsUris.PACKAGE)) {
+            return if (googlePackages.installedPackage() != null) {
                 googleMaps
             } else {
                 LegacyNavigationProvider(launcher, RouteNavigatorUris.YANDEX, state)

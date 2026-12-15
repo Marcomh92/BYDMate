@@ -15,8 +15,27 @@ object NavPackages {
         "ru.yandex.yandexmaps.rustore",
     )
 
-    /** The sideloaded Google Maps; navigation is driven through it by default (D-NAV-1). */
-    val GOOGLE_MAPS = setOf("com.google.android.apps.maps")
+    /** The sideloaded ungoogled Google Maps build (microG). */
+    const val GOOGLE_MAPS_MICROG = "org.ungoogled.android.apps.maps.microg"
+
+    /** The stock Google Maps package. */
+    const val GOOGLE_MAPS_ORIGINAL = "com.google.android.apps.maps"
+
+    /**
+     * Google Maps package variants in preference order: the sideloaded ungoogled build wins when
+     * both it and the stock app are installed.
+     */
+    val GOOGLE_MAPS_ORDERED = listOf(GOOGLE_MAPS_MICROG, GOOGLE_MAPS_ORIGINAL)
+
+    /** Both Google Maps variants; navigation is driven through one of them by default (D-NAV-1). */
+    val GOOGLE_MAPS = GOOGLE_MAPS_ORDERED.toSet()
+
+    /**
+     * Picks the Google Maps package to target from what the package manager reports: the altered
+     * microG build first, then stock Google Maps. Returns null when neither variant is installed.
+     */
+    fun googleMapsPackage(isInstalled: (String) -> Boolean): String? =
+        GOOGLE_MAPS_ORDERED.firstOrNull(isInstalled)
 
     /**
      * All packages treated as guidance sources (a11y feed, notification mirror, HUD).

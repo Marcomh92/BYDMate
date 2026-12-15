@@ -78,10 +78,12 @@
             <action android:name="android.intent.action.VIEW" />
             <data android:scheme="yandexnavi" />
         </intent>
-        <!-- Google Maps as the default navigation provider. The package entry lets
-             PackageManager.resolveActivity() answer for the capability probe; the
-             google.navigation scheme covers single-destination turn-by-turn, while multi-stop
-             routes go through the https maps/dir URL handled by the generic https intent. -->
+        <!-- Google Maps as the default navigation provider. Both the stock package and the
+             sideloaded ungoogled microG build are declared so PackageManager can answer launch
+             and capability probes for either; the google.navigation scheme covers
+             single-destination turn-by-turn, while multi-stop routes go through the https
+             maps/dir URL handled by the generic https intent. -->
+        <package android:name="org.ungoogled.android.apps.maps.microg" />
         <package android:name="com.google.android.apps.maps" />
         <intent>
             <action android:name="android.intent.action.VIEW" />

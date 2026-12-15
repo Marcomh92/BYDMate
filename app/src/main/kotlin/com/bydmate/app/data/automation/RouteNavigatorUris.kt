@@ -37,7 +37,12 @@ object RouteNavigatorUris {
      */
     const val GOOGLE = "google"
 
-    const val GOOGLE_PACKAGE = "com.google.android.apps.maps"
+    /**
+     * Stock Google Maps package. The sideloaded ungoogled variant is
+     * [NavPackages.GOOGLE_MAPS_MICROG]; callers that launch or probe use
+     * [NavPackages.GOOGLE_MAPS_ORDERED] so the altered build wins when both are installed.
+     */
+    const val GOOGLE_PACKAGE = NavPackages.GOOGLE_MAPS_ORIGINAL
 
     const val YANDEX_PACKAGE = "ru.yandex.yandexnavi"
     const val DGIS_PACKAGE = "ru.dublgis.dgismobile"
@@ -61,6 +66,11 @@ object RouteNavigatorUris {
         else -> GOOGLE
     }
 
+    /**
+     * Static package of a navigator selection for logs and non-Google callers. Google Maps has two
+     * variants resolved at runtime — launch/probe callers must use [NavPackages.googleMapsPackage]
+     * or [NavPackages.GOOGLE_MAPS_ORDERED]; the Google result here is the stock package.
+     */
     fun packageOf(navigator: String): String = when (normalize(navigator)) {
         GOOGLE -> GOOGLE_PACKAGE
         DGIS -> DGIS_PACKAGE
@@ -70,11 +80,12 @@ object RouteNavigatorUris {
 
     /**
      * Packages «навигатор» launches, tried in order (#334, #416): the app chosen in «Навигатор для
-     * маршрутов» ([chosen] is the stored value), then the Yandex Navigator, so a chosen app that is
-     * not installed falls back the way routes do.
+     * маршрутов» ([chosen] is the stored value) — for Google Maps the sideloaded ungoogled build
+     * before stock Google Maps — then the Yandex Navigator, so a chosen app that is not installed
+     * falls back the way routes do.
      */
     fun launchPackages(chosen: String?): List<String> = when (val navigator = normalize(chosen)) {
-        GOOGLE -> listOf(GOOGLE_PACKAGE)
+        GOOGLE -> NavPackages.GOOGLE_MAPS_ORDERED
         MAPS -> NavPackages.YANDEX_MAPS.toList()
         DGIS, WAZE -> listOf(packageOf(navigator))
         else -> emptyList()

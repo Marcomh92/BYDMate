@@ -40,6 +40,7 @@ class RouteNavigatorUrisTest {
     @Test fun `packages follow the selection`() {
         assertEquals("ru.yandex.yandexnavi", RouteNavigatorUris.packageOf(RouteNavigatorUris.YANDEX))
         assertEquals("ru.dublgis.dgismobile", RouteNavigatorUris.packageOf(RouteNavigatorUris.DGIS))
+        assertEquals("com.google.android.apps.maps", RouteNavigatorUris.packageOf(RouteNavigatorUris.GOOGLE))
     }
 
     @Test fun `yandex links are unchanged`() {

@@ -498,19 +498,26 @@ private object SetupPreviewGuards {
         else -> null
     }
 
-    private fun routeNavigatorWarning(nav: String, env: SetupEnvironment): SetupWarning? = when (nav) {
-        RouteNavigatorUris.MAPS ->
-            if (NavPackages.YANDEX_MAPS.any { env.isPackageInstalled(it) }) null
-            else SetupWarning.MissingPackage(SetupField.SYSTEM_ROUTE_NAVIGATOR, NavPackages.YANDEX_MAPS.first())
-        RouteNavigatorUris.YANDEX ->
-            if (NavPackages.YANDEX_NAVI.any { env.isPackageInstalled(it) }) null
-            else SetupWarning.MissingPackage(SetupField.SYSTEM_ROUTE_NAVIGATOR, RouteNavigatorUris.YANDEX_PACKAGE)
-        else -> {
-            val pkg = RouteNavigatorUris.packageOf(nav)
-            if (env.isPackageInstalled(pkg)) null
-            else SetupWarning.MissingPackage(SetupField.SYSTEM_ROUTE_NAVIGATOR, pkg)
+    private fun routeNavigatorWarning(nav: String, env: SetupEnvironment): SetupWarning? =
+        when (RouteNavigatorUris.normalize(nav)) {
+            RouteNavigatorUris.MAPS ->
+                if (NavPackages.YANDEX_MAPS.any { env.isPackageInstalled(it) }) null
+                else SetupWarning.MissingPackage(SetupField.SYSTEM_ROUTE_NAVIGATOR, NavPackages.YANDEX_MAPS.first())
+            RouteNavigatorUris.YANDEX ->
+                if (NavPackages.YANDEX_NAVI.any { env.isPackageInstalled(it) }) null
+                else SetupWarning.MissingPackage(SetupField.SYSTEM_ROUTE_NAVIGATOR, RouteNavigatorUris.YANDEX_PACKAGE)
+            RouteNavigatorUris.GOOGLE ->
+                if (NavPackages.googleMapsPackage { env.isPackageInstalled(it) } != null) null
+                else SetupWarning.MissingPackage(
+                    SetupField.SYSTEM_ROUTE_NAVIGATOR,
+                    NavPackages.GOOGLE_MAPS_MICROG,
+                )
+            else -> {
+                val pkg = RouteNavigatorUris.packageOf(nav)
+                if (env.isPackageInstalled(pkg)) null
+                else SetupWarning.MissingPackage(SetupField.SYSTEM_ROUTE_NAVIGATOR, pkg)
+            }
         }
-    }
 
     private fun capabilityWarning(field: SetupField, requested: SetupValue, env: SetupEnvironment): SetupWarning? {
         val enabling = requested == SetupValue.Bool(true)

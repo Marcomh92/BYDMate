@@ -15,6 +15,7 @@ import javax.inject.Singleton
 class GoogleMapsNavigationProvider @Inject constructor(
     private val launcher: NavigationUriLauncher,
     private val state: NavigationStateStore,
+    private val googlePackages: GoogleMapsPackageResolver,
 ) : NavigationProvider {
 
     override val id: String = ID
@@ -45,9 +46,7 @@ class GoogleMapsNavigationProvider @Inject constructor(
     private fun issue(destination: String, waypoints: List<String>): NavigationResult {
         val built = GoogleMapsUris.route(destination, waypoints)
             ?: return NavigationResult.Failed(FAILED_URL)
-        if (!launcher.launch(built.url, GoogleMapsUris.PACKAGE)) {
-            return NavigationResult.Failed(FAILED_LAUNCH)
-        }
+        launchRoute(built.url)?.let { return NavigationResult.Failed(it) }
         state.set(NavigationStateStore.Route(id, destination, built.usedWaypoints, nowMs()))
         return if (built.droppedWaypoints > 0) {
             // Still honest: the route started, but without every stop the driver asked for.
@@ -63,9 +62,7 @@ class GoogleMapsNavigationProvider @Inject constructor(
     private fun reissue(destination: String, waypoints: List<String>): NavigationResult {
         val built = GoogleMapsUris.route(destination, waypoints)
             ?: return NavigationResult.Failed(FAILED_URL)
-        if (!launcher.launch(built.url, GoogleMapsUris.PACKAGE)) {
-            return NavigationResult.Failed(FAILED_LAUNCH)
-        }
+        launchRoute(built.url)?.let { return NavigationResult.Failed(it) }
         state.set(NavigationStateStore.Route(id, destination, built.usedWaypoints, nowMs()))
         return if (built.droppedWaypoints > 0) {
             NavigationResult.Degraded(
@@ -78,6 +75,17 @@ class GoogleMapsNavigationProvider @Inject constructor(
         }
     }
 
+    /**
+     * Launches [url] in the installed Maps variants in preference order. Returns the failure tag
+     * when no variant is installed or none accepted the intent, or null when a launch succeeded.
+     */
+    private fun launchRoute(url: String): String? {
+        val candidates = googlePackages.installedPackages()
+        if (candidates.isEmpty()) return FAILED_LAUNCH
+        val launched = candidates.any { launcher.launch(url, it) }
+        return if (launched) null else FAILED_LAUNCH_REFUSED
+    }
+
     companion object {
         /** Matches the persisted navigator setting value for Google Maps. */
         const val ID = "google"
@@ -85,6 +93,7 @@ class GoogleMapsNavigationProvider @Inject constructor(
         private const val CLEAR_UNSUPPORTED = "google_maps_has_no_clear_intent"
         private const val FAILED_URL = "route_url_too_long"
         private const val FAILED_LAUNCH = "google_maps_not_installed"
+        private const val FAILED_LAUNCH_REFUSED = "google_maps_launch_failed"
         private const val OK_STARTED = "guidance_started"
         private const val OK_STARTED_STOPS = "guidance_started_with_stops"
         private const val OK_REISSUED = "route_reissued_guidance_restarted"

@@ -214,6 +214,70 @@ class ActionDispatcherNavigateTest {
         assertEquals("com.waze", dispatcher.willOpenPinned(org.json.JSONObject("""{"shortcut":"home"}""")))
     }
 
+    /** U1: a Google route pins the installed variant — microG first — and stays unpinned
+     *  while neither variant is installed.
+     *
+     *  Intentional gap: the one unpinned retry after every pinned launch fails is not covered —
+     *  Robolectric's shadow package manager records `startActivity` instead of throwing
+     *  `ActivityNotFoundException`, so the pinned-failure path is unreachable without a
+     *  production seam, and none is warranted for a single fallback expression. */
+    @Test fun `Google route pins the installed variant with microG first`() = runTest {
+        selectNavigator(RouteNavigatorUris.GOOGLE)
+
+        open("""{"lat":57.0,"lon":36.0}""").let { (res, intent) ->
+            assertTrue("route: success", res.success)
+            assertEquals("route: unpinned while nothing installed", null, intent!!.`package`)
+        }
+
+        installGoogleOriginal()
+        open("""{"lat":57.0,"lon":36.0}""").let { (res, intent) ->
+            assertTrue("route: success", res.success)
+            assertEquals("route: package", "com.google.android.apps.maps", intent!!.`package`)
+        }
+
+        installGoogleMicroG()
+        open("""{"lat":57.0,"lon":36.0}""").let { (res, intent) ->
+            assertTrue("route: success", res.success)
+            assertEquals("route: package", "org.ungoogled.android.apps.maps.microg", intent!!.`package`)
+        }
+        open("""{"query":"кафе"}""").let { (res, intent) ->
+            assertTrue("search: success", res.success)
+            assertTrue("search: uri", intent!!.dataString!!
+                .startsWith("https://www.google.com/maps/search/?api=1&query="))
+            assertEquals("search: package", "org.ungoogled.android.apps.maps.microg", intent.`package`)
+        }
+    }
+
+    /** U1: willOpenPinned reports the installed Google variant so AgentTools verifies the
+     *  right app; null for shortcuts, Maps requests and while nothing is installed. */
+    @Test fun willOpenPinned_returns_the_installed_google_variant_in_preference_order() {
+        selectNavigator(RouteNavigatorUris.GOOGLE)
+        val route = org.json.JSONObject("""{"lat":57.0,"lon":36.0}""")
+
+        assertEquals("none installed", null, dispatcher.willOpenPinned(route))
+
+        installGoogleOriginal()
+        assertEquals("com.google.android.apps.maps", dispatcher.willOpenPinned(route))
+
+        installGoogleMicroG()
+        assertEquals("org.ungoogled.android.apps.maps.microg", dispatcher.willOpenPinned(route))
+    }
+
+    @Test fun willOpenPinned_ignores_google_for_shortcuts_and_maps_requests() {
+        selectNavigator(RouteNavigatorUris.GOOGLE)
+        installGoogleMicroG()
+        val route = org.json.JSONObject("""{"lat":57.0,"lon":36.0}""")
+
+        assertEquals(null, dispatcher.willOpenPinned(org.json.JSONObject("""{"shortcut":"home"}""")))
+        assertEquals(
+            null,
+            dispatcher.willOpenPinned(org.json.JSONObject("""{"app":"maps","lat":57.0,"lon":36.0}""")),
+        )
+
+        selectNavigator(RouteNavigatorUris.YANDEX)
+        assertEquals("yandex choice stays unpinned with microG installed", null, dispatcher.willOpenPinned(route))
+    }
+
     // --- willOpenMaps: what AgentTools asks to pick the right foreground-verification app ---
 
     @Test fun `willOpenMaps follows an explicit app and the installed Maps setting`() {
@@ -266,6 +330,23 @@ class ActionDispatcherNavigateTest {
             android.content.ComponentName("ru.yandex.yandexmaps", "ru.yandex.yandexmaps.Main"))
         pm.addIntentFilterForActivity(
             android.content.ComponentName("ru.yandex.yandexmaps", "ru.yandex.yandexmaps.Main"),
+            android.content.IntentFilter(Intent.ACTION_MAIN).apply {
+                addCategory(Intent.CATEGORY_LAUNCHER)
+            },
+        )
+    }
+
+    /** U1: the dispatcher probes with getLaunchIntentForPackage, so Google variants need the
+     *  same launcher-activity treatment. */
+    private fun installGoogleMicroG() = installLaunchable("org.ungoogled.android.apps.maps.microg")
+
+    private fun installGoogleOriginal() = installLaunchable("com.google.android.apps.maps")
+
+    private fun installLaunchable(pkg: String) {
+        val pm = shadowOf(app.packageManager)
+        pm.addActivityIfNotPresent(android.content.ComponentName(pkg, "$pkg.Main"))
+        pm.addIntentFilterForActivity(
+            android.content.ComponentName(pkg, "$pkg.Main"),
             android.content.IntentFilter(Intent.ACTION_MAIN).apply {
                 addCategory(Intent.CATEGORY_LAUNCHER)
             },

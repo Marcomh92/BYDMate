@@ -9,16 +9,13 @@ import android.net.Uri
  * Why these URLs and not `google.navigation:`: the universal URL is the only documented form that
  * carries **waypoints** (up to 9) in the Maps app, needs no API key and no billing, and does not
  * require the driver to tap anything. `google.navigation:q=…` is documented for a single destination
- * only. Both are opened with `ACTION_VIEW`; the Maps package is pinned by the caller so an installed
- * browser cannot win the intent.
+ * only. Both are opened with `ACTION_VIEW`; the resolved Maps package is pinned by the caller so an
+ * installed browser cannot win the intent.
  *
  * `api=1` is mandatory. `|` must be percent-encoded (`%7C`) or the waypoint list is truncated by the
  * parser, hence [Uri.encode] on the joined list.
  */
 object GoogleMapsUris {
-
-    /** Package that must be installed for these links to reach the Maps app. */
-    const val PACKAGE = "com.google.android.apps.maps"
 
     /** Documented ceiling; the mobile web form accepts fewer, which is why the provider reports drops. */
     const val MAX_WAYPOINTS = 9

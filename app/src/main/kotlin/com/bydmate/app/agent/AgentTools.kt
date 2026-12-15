@@ -417,9 +417,11 @@ class AgentTools @Inject @Suppress("LongParameterList") constructor( // Hilt-inj
         listOfNotNull(viaEvents, viaWindow)
     }
 
-    /** Test seam - did the Navigator reach the foreground since [sinceMs]? */
+    /** Test seam - did a Yandex Navigator variant reach the foreground since [sinceMs]? Reached
+     *  only by unpinned Yandex Navigator routes and Home/Work shortcuts; pinned navigators use
+     *  [pinnedForegroundCheck]. */
     internal var naviForegroundCheck: (Long) -> Boolean = { sinceMs ->
-        NaviRouteHolder.NAVI_PACKAGE in foregroundPackagesSince(sinceMs)
+        foregroundPackagesSince(sinceMs).any { it in NavPackages.YANDEX_NAVI }
     }
 
     /** The same question for app="maps" (#200): Maps ships under several store package names,
@@ -439,6 +441,27 @@ class AgentTools @Inject @Suppress("LongParameterList") constructor( // Hilt-inj
     /** Test seam - poll attempts before declaring the Navigator missing (34 x 150ms ≈ 5s). */
     internal var naviVerifyAttempts = 34
 
+    /** Foreground proof for the app a navigate payload targets, mirroring the dispatcher routing. */
+    private fun navigationForegroundCheck(maps: Boolean, pinned: String?): (Long) -> Boolean = when {
+        maps -> mapsForegroundCheck
+        pinned == null -> naviForegroundCheck
+        // A Google route may fall back to the other Maps variant when the preferred pin fails,
+        // so any Google Maps variant counts as the app surfacing.
+        pinned in NavPackages.GOOGLE_MAPS -> { since ->
+            foregroundPackagesSince(since).any { it in NavPackages.GOOGLE_MAPS }
+        }
+        else -> { since -> pinnedForegroundCheck(since, pinned) }
+    }
+
+    /** Human name of the app a navigate payload targets, for the foreground-verification error. */
+    private fun navigationAppName(maps: Boolean, pinned: String?): String = when {
+        maps -> "Яндекс Карты"
+        pinned == RouteNavigatorUris.DGIS_PACKAGE -> "2ГИС"
+        pinned == RouteNavigatorUris.WAZE_PACKAGE -> "Waze"
+        pinned != null && pinned in NavPackages.GOOGLE_MAPS -> "Google Maps"
+        else -> "Навигатор"
+    }
+
     // All agent navigation goes through here: startActivity "success" only means "no exception
     // thrown", Android 12 background-start blocks are silent. Verify the Navigator actually
     // surfaced before letting the LLM claim the route was built.
@@ -447,20 +470,11 @@ class AgentTools @Inject @Suppress("LongParameterList") constructor( // Hilt-inj
         // The route went to whichever app the payload named or the settings default resolved
         // to (#200), so that is the app whose arrival proves it: waiting for the Navigator on
         // a Maps route (explicit app="maps" or Maps chosen in settings) fails a working route.
-        // The same goes for a route pinned to 2GIS or Waze (#305).
+        // The same goes for a route pinned to 2GIS, Waze or Google Maps (#305).
         val maps = actionDispatcher.willOpenMaps(payload)
         val pinned = if (maps) null else actionDispatcher.willOpenPinned(payload)?.takeIf { it.isNotBlank() }
-        val surfaced: (Long) -> Boolean = when {
-            maps -> mapsForegroundCheck
-            pinned != null -> { since -> pinnedForegroundCheck(since, pinned) }
-            else -> naviForegroundCheck
-        }
-        val appName = when {
-            maps -> "Яндекс Карты"
-            pinned == RouteNavigatorUris.DGIS_PACKAGE -> "2ГИС"
-            pinned == RouteNavigatorUris.WAZE_PACKAGE -> "Waze"
-            else -> "Навигатор"
-        }
+        val surfaced = navigationForegroundCheck(maps, pinned)
+        val appName = navigationAppName(maps, pinned)
         val result = actionDispatcher.dispatch(
             ActionDef(command = "", displayName = displayName, kind = "navigate",
                 payload = payload.toString()), data = null)

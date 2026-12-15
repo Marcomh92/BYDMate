@@ -1631,17 +1631,20 @@ class ActionDispatcher @Inject @Suppress("LongParameterList") constructor( // Hi
 
     /**
      * The package [startNavigate] will pin the intent to for this payload (#305): 2GIS or Waze
-     * chosen and installed. Null when the route goes to Maps, to Yandex Navigator (chosen or as
-     * the fallback), or to the Home/Work shortcut, which always opens Yandex Navigator's own
-     * action. Mirrors [sendNavigateIntent]'s routing exactly, like [willOpenMaps].
+     * chosen and installed, or the installed Google Maps variant for a Google route. Null when the
+     * route goes to Maps, to Yandex Navigator (chosen or as the fallback), to the Home/Work
+     * shortcut, which always opens Yandex Navigator's own action, or when no Google Maps variant is
+     * installed. Mirrors [sendNavigateIntent]'s routing exactly, like [willOpenMaps].
      */
     fun willOpenPinned(payload: JSONObject): String? {
         if (isMapsRequest(payload)) return null
         val navigator = resolveNavigator().first
         if (payload.optString("shortcut").isNotBlank() && navigator != RouteNavigatorUris.WAZE) return null
-        return if (navigator == RouteNavigatorUris.DGIS || navigator == RouteNavigatorUris.WAZE) {
-            RouteNavigatorUris.packageOf(navigator)
-        } else null
+        return when (navigator) {
+            RouteNavigatorUris.DGIS, RouteNavigatorUris.WAZE -> RouteNavigatorUris.packageOf(navigator)
+            RouteNavigatorUris.GOOGLE -> NavPackages.googleMapsPackage(::isPackageInstalled)
+            else -> null
+        }
     }
 
     /**
@@ -1703,23 +1706,37 @@ class ActionDispatcher @Inject @Suppress("LongParameterList") constructor( // Hi
     /**
      * Fires one navigation deep link and journals which app it went to (#190).
      *
-     * The package is pinned for 2GIS and Waze only: the Yandex links have always resolved by
-     * scheme, and pinning them now would break any head unit whose navigator ships under another
-     * package.
+     * 2GIS and Waze are pinned to their package. Google Maps has two package variants (the
+     * sideloaded ungoogled build and stock); the installed variants are pinned in preference
+     * order, with one unpinned retry when none accepts the intent. The Yandex links have always
+     * resolved by scheme, and pinning them now would break any head unit whose navigator ships
+     * under another package.
      */
     private fun startNavigate(
         navigator: String, mode: String, uri: String, label: String, fallbackReason: String?,
     ): DispatchResult {
         Log.i(TAG, "navigate: app=$navigator mode=$mode uri=${LinkRedaction.forLog(uri)}")
-        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(uri))
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        if (navigator == RouteNavigatorUris.DGIS || navigator == RouteNavigatorUris.WAZE) {
-            intent.setPackage(RouteNavigatorUris.packageOf(navigator))
+        val result = when (navigator) {
+            RouteNavigatorUris.GOOGLE -> {
+                val installed = NavPackages.GOOGLE_MAPS_ORDERED.filter(::isPackageInstalled)
+                installed.firstNotNullOfOrNull { pkg ->
+                    fireNavigateUri(uri, pkg, label).takeIf { it.success }
+                } ?: fireNavigateUri(uri, null, label)
+            }
+            RouteNavigatorUris.DGIS, RouteNavigatorUris.WAZE ->
+                fireNavigateUri(uri, RouteNavigatorUris.packageOf(navigator), label)
+            else -> fireNavigateUri(uri, null, label)
         }
-        val result = tryStartActivity(intent, label)
         Log.i(TAG, "navigate: intent sent label=${LinkRedaction.forLog(label)} ok=${result.success}")
         return if (result.success && fallbackReason != null) result.copy(reason = fallbackReason)
         else result
+    }
+
+    private fun fireNavigateUri(uri: String, packageName: String?, label: String): DispatchResult {
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(uri))
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (packageName != null) intent.setPackage(packageName)
+        return tryStartActivity(intent, label)
     }
 
     private suspend fun openUrl(action: ActionDef): DispatchResult {

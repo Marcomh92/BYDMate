@@ -179,6 +179,7 @@ class NavigationToolContributor @Inject constructor(
             "navigator_has_no_waypoints" to "Этот навигатор не поддерживает остановки в маршруте.",
             "no_waypoints_support" to "Этот навигатор не поддерживает остановки в маршруте.",
             "google_maps_not_installed" to "Навигатор не установлен.",
+            "google_maps_launch_failed" to "Не удалось открыть Google Maps.",
             "navigator_not_installed" to "Навигатор не установлен.",
             "route_url_too_long" to "Слишком длинный маршрут для ссылки.",
         )

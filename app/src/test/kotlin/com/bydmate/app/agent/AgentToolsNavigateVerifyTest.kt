@@ -146,4 +146,45 @@ class AgentToolsNavigateVerifyTest {
         val out = JSONObject(t.execute(call("navigate_to", """{"destination":"домой"}""")))
         assertTrue(out.toString(), out.optBoolean("ok"))
     }
+
+    /** U1: a Google route pinned to microG is proven by either Maps variant reaching the front,
+     *  since the other variant takes over when the preferred pin fails. */
+    @Test fun `google route accepts either maps variant in the foreground`() = runTest {
+        every { dispatcher.willOpenPinned(any()) } returns "org.ungoogled.android.apps.maps.microg"
+        coEvery { dispatcher.dispatch(any(), any()) } returns DispatchResult(true)
+        val t = tools().also {
+            it.foregroundPackagesSince = { listOf("com.google.android.apps.maps") }
+            it.naviVerifyAttempts = 1
+            it.naviVerifyIntervalMs = 1L
+        }
+        val out = JSONObject(t.execute(call("navigate_to", """{"lat":55.0,"lon":37.0}""")))
+        assertTrue(out.toString(), out.optBoolean("ok"))
+    }
+
+    @Test fun `google never surfacing names google maps in the error`() = runTest {
+        every { dispatcher.willOpenPinned(any()) } returns "com.google.android.apps.maps"
+        coEvery { dispatcher.dispatch(any(), any()) } returns DispatchResult(true)
+        val t = tools().also {
+            it.foregroundPackagesSince = { emptyList() }
+            it.naviVerifyAttempts = 1
+            it.naviVerifyIntervalMs = 1L
+        }
+        val out = JSONObject(t.execute(call("navigate_to", """{"lat":55.0,"lon":37.0}""")))
+        assertTrue(out.has("error"))
+        assertTrue(out.getString("error"), out.getString("error").contains("Google Maps не вышел на передний план"))
+    }
+
+    /** A non-Google package in the foreground must not prove a pinned Google route. */
+    @Test fun `google route not proven by a non-google package in the foreground`() = runTest {
+        every { dispatcher.willOpenPinned(any()) } returns "org.ungoogled.android.apps.maps.microg"
+        coEvery { dispatcher.dispatch(any(), any()) } returns DispatchResult(true)
+        val t = tools().also {
+            it.foregroundPackagesSince = { listOf("ru.yandex.yandexnavi") }
+            it.naviVerifyAttempts = 1
+            it.naviVerifyIntervalMs = 1L
+        }
+        val out = JSONObject(t.execute(call("navigate_to", """{"lat":55.0,"lon":37.0}""")))
+        assertTrue(out.has("error"))
+        assertTrue(out.getString("error"), out.getString("error").contains("Google Maps не вышел на передний план"))
+    }
 }

@@ -192,4 +192,47 @@ class SetupPresetPreviewGuardsTest {
             preview.applicableChanges,
         )
     }
+
+    @Test fun `preview accepts google navigator when either maps variant is installed`() {
+        val preset = SetupPreset("Nav", mapOf(SetupField.SYSTEM_ROUTE_NAVIGATOR to SetupValue.Str("google")))
+        val current = mapOf(SetupField.SYSTEM_ROUTE_NAVIGATOR to SetupValue.Str("yandex"))
+
+        val microGOnly = SetupEnvironment(isPackageInstalled = { it == "org.ungoogled.android.apps.maps.microg" })
+        val microGPreview = SetupPresetCodec.preview(preset, current, microGOnly)
+        assertFalse(SetupField.SYSTEM_ROUTE_NAVIGATOR in microGPreview.skippedFields)
+        assertEquals(
+            listOf(SetupChange(SetupField.SYSTEM_ROUTE_NAVIGATOR, SetupValue.Str("yandex"), SetupValue.Str("google"))),
+            microGPreview.applicableChanges,
+        )
+
+        val stockOnly = SetupEnvironment(isPackageInstalled = { it == "com.google.android.apps.maps" })
+        val stockPreview = SetupPresetCodec.preview(preset, current, stockOnly)
+        assertFalse(SetupField.SYSTEM_ROUTE_NAVIGATOR in stockPreview.skippedFields)
+        assertEquals(
+            listOf(SetupChange(SetupField.SYSTEM_ROUTE_NAVIGATOR, SetupValue.Str("yandex"), SetupValue.Str("google"))),
+            stockPreview.applicableChanges,
+        )
+    }
+
+    @Test fun `preview warns with the microG package when no google variant is installed`() {
+        val preset = SetupPreset("Nav", mapOf(SetupField.SYSTEM_ROUTE_NAVIGATOR to SetupValue.Str("google")))
+        val current = mapOf(SetupField.SYSTEM_ROUTE_NAVIGATOR to SetupValue.Str("yandex"))
+
+        val preview = SetupPresetCodec.preview(preset, current, SetupEnvironment(isPackageInstalled = { false }))
+
+        assertTrue(SetupField.SYSTEM_ROUTE_NAVIGATOR in preview.skippedFields)
+        assertTrue(preview.applicableChanges.isEmpty())
+        assertEquals(
+            "only the microG warning may be emitted for this field",
+            listOf(
+                SetupWarning.MissingPackage(
+                    SetupField.SYSTEM_ROUTE_NAVIGATOR,
+                    "org.ungoogled.android.apps.maps.microg",
+                ),
+            ),
+            preview.warnings
+                .filterIsInstance<SetupWarning.MissingPackage>()
+                .filter { it.field == SetupField.SYSTEM_ROUTE_NAVIGATOR },
+        )
+    }
 }

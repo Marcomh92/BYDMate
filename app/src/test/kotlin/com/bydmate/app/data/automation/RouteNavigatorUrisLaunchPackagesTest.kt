@@ -28,11 +28,16 @@ class RouteNavigatorUrisLaunchPackagesTest {
         )
     }
 
-    @Test fun missing_or_unknown_choice_means_google_maps_then_the_yandex_navigator() {
-        val googleThenYandex = listOf("com.google.android.apps.maps", "ru.yandex.yandexnavi")
+    @Test fun google_missing_or_unknown_choice_tries_both_maps_variants_then_the_yandex_navigator() {
+        val googleThenYandex = listOf(
+            "org.ungoogled.android.apps.maps.microg",
+            "com.google.android.apps.maps",
+            "ru.yandex.yandexnavi",
+        )
         assertEquals(googleThenYandex, RouteNavigatorUris.launchPackages(null))
         assertEquals(googleThenYandex, RouteNavigatorUris.launchPackages(""))
         assertEquals(googleThenYandex, RouteNavigatorUris.launchPackages("2gis"))
+        assertEquals(googleThenYandex, RouteNavigatorUris.launchPackages(RouteNavigatorUris.GOOGLE))
         assertEquals(listOf("ru.yandex.yandexnavi"), RouteNavigatorUris.launchPackages(RouteNavigatorUris.YANDEX))
     }
 }
