@@ -1409,6 +1409,30 @@
     <string name="voice_thinking">Думаю</string>
     <string name="voice_choice_cancelled" tools:ignore="MissingTranslation">Отменено</string>
     <string name="voice_choice_cancel" tools:ignore="MissingTranslation">Отмена</string>
+
+    <!-- Assistant info cards: tool-emitted ephemeral cards under the assistant dialog -->
+    <string name="card_close" tools:ignore="MissingTranslation">Закрыть карточку</string>
+    <string name="card_weather_title" tools:ignore="MissingTranslation">Погода</string>
+    <string name="card_weather_feels" tools:ignore="MissingTranslation">Ощущается как %1$d°</string>
+    <string name="card_weather_wind" tools:ignore="MissingTranslation">Ветер %1$d м/с</string>
+    <string name="card_weather_humidity" tools:ignore="MissingTranslation">Влажность %1$d%%</string>
+    <string name="card_weather_precip" tools:ignore="MissingTranslation">Осадки %1$d%%</string>
+    <string name="card_weather_day_range" tools:ignore="MissingTranslation">%1$d° / %2$d°</string>
+    <string name="card_place_hours" tools:ignore="MissingTranslation">Сегодня: %1$s</string>
+    <string name="card_place_travel_measured" tools:ignore="MissingTranslation">В пути %1$s · %2$s (с пробками)</string>
+    <string name="card_place_travel_estimate" tools:ignore="MissingTranslation">По прямой %1$s (оценка, время в пути неизвестно)</string>
+    <string name="card_place_travel_unknown" tools:ignore="MissingTranslation">Время в пути неизвестно: нет GPS-фикса</string>
+    <string name="card_place_minutes" tools:ignore="MissingTranslation">%1$d мин</string>
+    <string name="card_place_hours_minutes" tools:ignore="MissingTranslation">%1$d ч %2$d мин</string>
+    <string name="card_place_hours_only" tools:ignore="MissingTranslation">%1$d ч</string>
+    <string name="card_place_less_minute" tools:ignore="MissingTranslation">меньше минуты</string>
+    <string name="card_place_meters" tools:ignore="MissingTranslation">%1$d м</string>
+    <string name="card_place_km" tools:ignore="MissingTranslation">%1$s км</string>
+    <string name="card_action_start_route" tools:ignore="MissingTranslation">Маршрут</string>
+    <string name="card_action_add_stop" tools:ignore="MissingTranslation">Добавить остановку</string>
+    <string name="card_place_add_stop_note" tools:ignore="MissingTranslation">Добавление остановки перезапустит навигацию</string>
+    <string name="card_action_done" tools:ignore="MissingTranslation">Готово</string>
+    <string name="card_action_failed" tools:ignore="MissingTranslation">Не удалось выполнить действие</string>
     <string name="voice_error_model_missing">Голосовая модель не загружена. Скачайте её в Настройках, раздел Помощник.</string>
     <string name="voice_error_cloud_stt_missing">Для распознавания речи на этом языке нужны ключ OpenRouter и детектор речи. Откройте страницу «Язык» в Настройках, раздел Помощник.</string>
     <string name="voice_block_park_required">Требуется паркинг</string>

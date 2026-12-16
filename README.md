@@ -500,14 +500,16 @@ The agent has over 35 tools. Example phrases:
 - "Создай сценарий: когда приезжаю домой, открывай окна" (Create an automation: when I get home, open the windows) (the agent assembles the rule from a trigger and actions itself)
 
 **Internet**
-- "Какая погода?" (What's the weather?), "Какая погода в Москве завтра?" (What's the weather in Moscow tomorrow?)
+- "Какая погода?" (What's the weather?), "Какая погода в Москве завтра?" (What's the weather in Moscow tomorrow?) (plus an on-screen weather card)
 - "Поищи в интернете, когда выйдет обновление DiLink" (Search the web for when the DiLink update comes out)
 
 **Calls, sentry and system**
 - "Где я?" (Where am I?) (the nearest towns and the distance to them)
 - "Позвони маме" (Call mom), "Набери жене" (Dial my wife) (finds the contact on the head unit — Russian case forms and ё/е handled — and calls through the paired phone over BYD Bluetooth; needs the Contacts and Phone permissions, without them the agent opens the dial screen instead of dialling). Like door unlock, dialling shows a "Cancel / Run" window first
 - "Найди кофе по маршруту" (Find coffee on the route) (on-route POI: charging, fuel, food, parking, with detour estimates; needs a route no older than 4 h, otherwise the agent asks for the destination)
-- When several options match, the agent shows them as an on-screen list: tap one or say its number ("второй", the second one). The list lives for 60 seconds
+- "Что за место ...?", "До скольки работает ...?" (What kind of place is it, until when is it open?) (place details: address, today's hours, travel time; works without keys through OpenStreetMap; several matches reuse the on-screen choice list)
+- When several options match, the agent shows them as an on-screen list: tap one or say its number ("второй", the second one). The list lives for 60 seconds, its ✕ button carrying a countdown ring
+- Weather and place answers also appear as an info card below the dialog, with "Start route" / "Add stop" buttons where available: the card auto-hides after 15 seconds and never interrupts speech
 - "Поставь на охрану" (Arm the car), "Сними с охраны" (Disarm the car) (BYD sentry mode). Before disarming the agent shows a confirmation window
 - "Включи точку доступа" (Turn on the hotspot), "Выключи раздачу" (Turn off internet sharing) (sharing the internet from the car)
 - "Погаси экран" (Turn off the screen), "Включи экран" (Turn on the screen) (only the center screen backlight goes off, music and apps keep running, a touch lights the screen up again)
@@ -584,7 +586,7 @@ The list follows the assistant's language, not the interface language. The Engli
 | Your own server | Alternative | Any OpenAI-compatible endpoint: URL, key, model |
 | Brave Search | No | First-choice web search: with the key, "search the web" goes through Brave, and the agent gains five extra search tools (nearby, news, video, images, places) |
 | Exa | No | Web-search fallback when no Brave key is set. Without it, "search the web" runs through OpenRouter's built-in search; Google direct and your own connection have no built-in search, they need Exa (or Brave) |
-| Google Maps | No | Traffic-aware detour times for on-route POI (Places + Routes). Navigation itself needs no key; without a key POI search runs on OpenStreetMap |
+| Google Maps | No | Traffic-aware detour times for on-route POI and travel times for place details (Places + Routes). Navigation itself needs no key; lookups without a key run on OpenStreetMap |
 | MiniMax | No | Only for the MiniMax online voice, does not affect the agent |
 | ElevenLabs | No | Only for the ElevenLabs online voices, does not affect the agent |
 
@@ -1192,6 +1194,9 @@ autoservice (command writes) ←  AutomationEngine   ←  Rules (Room DB)
 | On-route POI with traffic (agent) | Google Places + Routes | GPS coordinates and the route polyline | only with a Google Maps key entered and the agent called the tool |
 | On-route POI without a key (agent) | Overpass (overpass-api.de, overpass.openstreetmap.fr) | GPS coordinates | the agent called the tool |
 | On-route POI via Brave (agent) | Brave Search | GPS coordinates and the corridor | only with a Brave key entered and the Brave POI source selected |
+| Place details with Google (agent) | Google Places (New) + Routes | place query, GPS coordinates, travel leg | only with a Google Maps key entered and the agent called the tool |
+| Place details without a key (agent) | Overpass (overpass-api.de, overpass.openstreetmap.fr) | place query, GPS coordinates | the agent called the tool |
+| Place details via Brave (agent) | Brave Search | place query, GPS coordinates when available | only with a Brave key entered and the `brave` POI source selected |
 | Online TTS voices | MiniMax / fal.ai / Replicate / OpenRouter / Google AI Studio / ElevenLabs | text of the spoken reply | only if an online voice is chosen |
 | Map in trip details | OpenStreetMap tile servers (or Amap, if chosen in Settings) | coordinates of the visible map area | when the trip map or the places editor is opened |
 | Update check | GitHub API | nothing about you or the car: a request for the release list, versions are compared on the device. The update file is downloaded from GitHub only with the "Download and install" button | when the app is opened, at most once every 10 minutes; turned off with the "Check for updates" toggle in Settings → Help & About |

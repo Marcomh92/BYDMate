@@ -1,6 +1,6 @@
 ---
-description: AI-assistant subsystem contract — tool seam, session continuity, choice lists, Google Maps navigation, contacts, calling, on-route POI.
-keywords: [agent, llm, navigation, contacts]
+description: AI-assistant subsystem contract — tool seam, session continuity, choice lists, info cards, place details, Google Maps navigation, contacts, calling, on-route POI.
+keywords: [agent, llm, navigation, contacts, cards]
 status: Current
 related: [ARCHITECTURE.md, DESIGN_PRINCIPLES.md, TTS.md, 011-assistant-session-continuity.md, 012-online-tts-live-streaming.md, 013-assistant-audio-output-media-policy.md]
 ---
@@ -10,13 +10,13 @@ Cloud-LLM voice agent (`agent/`): car control through the allow-listed catalog, 
 
 ## Boundaries
 
-In scope: tool contributions and schema assembly; one session per conversation; on-screen choice lists; Google Maps navigation (start/add-stop/status); ADAS and navigation context reads; on-route POI with detour ranking; web search with a key-gated provider chain; on-device contact search; calls through the paired phone.
+In scope: tool contributions and schema assembly; one session per conversation; on-screen choice lists; ephemeral info cards (weather/place); place details with hours and travel figures; Google Maps navigation (start/add-stop/status); ADAS and navigation context reads; on-route POI with detour ranking; web search with a key-gated provider chain; on-device contact search; calls through the paired phone.
 
 Out of scope: anything DPP-001 forbids (no ADAS/brake/steering/cruise commands — `get_adas_state` is read-only); car writes still pass only through `WriteAllowlist` (DPP-002); offline quick commands (`docs/VOICE_COMMANDS.md`); automation rules (`features/AUTOMATION.md`).
 
 ## Tool seam
 
-Feature tools reach the model through `agent/AgentTools.kt` `execute` → `agent/AgentFeatureTools.kt` → `Set<AgentToolContributor>` (DI in `di/AgentFeatureToolsModule.kt`). `AgentFeatureTools` sorts contributions by key, so the schema array is byte-stable. Adding a tool means adding a contributor, not touching the choke point.
+Feature tools reach the model through `agent/AgentTools.kt` `execute` → `agent/AgentFeatureTools.kt` → `Set<AgentToolContributor>` (DI in `di/AgentFeatureToolsModule.kt`). `AgentFeatureTools` sorts contributions by key, so the schema array is byte-stable. Adding a tool means adding a contributor, not touching the choke point. Card-emitting tools publish through the `agent/cards/` side-channel (DI in `di/CardPresenterModule.kt`, `di/PlaceContributorModule.kt`, `di/CurrentLocationModule.kt`) — see Info cards.
 
 ## Session continuity
 
@@ -54,6 +54,13 @@ Ambiguous results (places, chargers, contacts) are presented through `agent/choi
 - **INV-305 Selection arrives as a user note.** A tap or a spoken ordinal resolves through `ChoiceSelectionBridge` (consume-once) and is injected on the next turn as a structured **user** note `"[выбор: kind, вариант N, label] "` — never as a synthetic tool message. Sessions live under a 60 s TTL (`ChoiceSessionManager.TTL_MS`) with `c1,c2…` ids.
 - **INV-306 No competing focus.** The overlay never takes input focus from the driving UI; dismissal is tap-outside, timeout, or consumption.
 
+## Info cards
+
+Driving-relevant tool results can also appear as a glanceable card below the assistant dialog (`agent/cards/` seam, `ui/overlay/Card*.kt`, `_overlay/CardAnchor.kt` geometry). Speech stays primary: a card never replaces or gates spoken output.
+
+- **INV-320 Cards are additive-only side-channel presentation, never history.** An eligible tool builds its normal LLM-visible result first, then publishes an `AssistantCard` through `CardPresenter`; `CardPayloads` derives the card from the same structured values, so the model-visible JSON stays unchanged. Cards never enter LLM history or tool result JSON. The closed `CardEligibility` allow-list names the emitters (`get_weather` → weather, `place_details` → place); web-search tools are never eligible. The overlay window is non-focusable, sits top-start below the dialog following the pill/dialog geometry, caps height at 35% of the screen with a scrollable body, auto-dismisses after 15 s with a countdown ring on the ✕ button, and hides when the assistant overlay hides. A new card replaces the previous one (a fresh id restarts the ring); a live choice session suppresses replacement (`CardSurfaceArbiter`). The choice overlay close button uses the same ring with its 60 s TTL unchanged.
+- **INV-321 No card without a watching driver, and no new write paths.** Automation-origin turns close the gate (`CardEmissionGate` per-turn switch via `AgentTurnGate`, `allowAutomationTools = false`), and `place_details` sets `offeredInAutomation = false`. Card actions are closed to the existing nav tools (`CardActionExecutor` → `navigation_start` / `navigation_add_stop`, so DPP-002 needs no new approval); Add stop is offered only when the assistant-tracked route is fresh and the provider accepts stops, and re-issues the route per INV-307. `VoiceController` runs the tap off the mic session, TTS, and history, and surfaces the tool's sentence (or a localized fallback) as a Toast. Failures return honest status JSON and emit no card.
+
 ## Navigation
 
 Google Maps is the default navigator (`data/automation/RouteNavigatorUris.kt` default `GOOGLE`); the settings picker keeps Yandex Navi / Yandex Maps / 2GIS / Waze, and an explicitly saved choice still wins. Tools (`agent/nav/`, `NavigationToolContributor`): `navigation_start` / `navigation_add_stop` / `navigation_clear` / `navigation_status`. `NavigationProvider` is the capability-detected port (DPP-005 — no model/firmware branches); `NavigationStateStore` holds the live route. Both the sideloaded ungoogled build and stock Google Maps count as Google Maps.
@@ -81,6 +88,12 @@ Google Maps is the default navigator (`data/automation/RouteNavigatorUris.kt` de
 - **INV-310 Unknown destination asks.** If the destination is unknown (user drove via manually opened Maps), `find_on_route` asks rather than guesses. `find_on_route` ultimately calls `navigation_add_stop`.
 - **INV-317 Explicit `brave` POI never falls back.** `BravePlacePoiClient` (`/res/v1/local/place_search`, corridor center+radius prefilter with a client corridor filter, `b:` cache prefix, coordinates/address/today hours) ranks geometrically (`DetourBasis.ESTIMATE`); `PoiSearchResult.Found.source` honestly reports `brave`/`google`/`osm`. Explicit `brave` without a key fails with a key-missing hint instead of switching backends; `auto` never selects Brave. Today's hours appear in the detail/result JSON aligned with the options, not in the 40-char navigation labels (`agent/poi/PoiPresentation.kt`).
 
+## Place details
+
+`place_details` (`agent/place/`, schema `{query required, city?}`, tool key `place`) answers "what is this place, is it open now, how long to drive there". Always advertised (`available()` is true — OSM needs no key); keys gate at execute time, re-read live.
+
+- **INV-322 Lookup policy mirrors POI; travel is never fabricated.** `PlaceDetailsResolver` (`poi_source = auto|osm|google|brave`): `auto` uses Google Places (New) with a Maps key and falls back to OSM on failure, else OSM; `auto` never selects Brave; explicit `google` needs the Maps key, explicit `brave` needs the Brave key — both fail honestly instead of switching backends. OSM needs a live fix (`no_fix` without one). Hours come from Google's `currentOpeningHours`/`regularOpeningHours` (extended mask isolated from the on-route client), OSM `opening_hours` via `OpeningHoursParser`, or Brave `todayHours`; the Google key rides in `X-Goog-Api-Key` headers, never query strings or logs. Travel is traffic-aware via Google Routes with a Maps key plus live fix, a straight-line estimate otherwise, and `distance_unknown` without a fix (`PlaceTravelTime`). Caches are bounded and keyed by hashes, never raw queries. One match emits a Place card (`CardPayloads.place`); several matches go to the choice overlay (`kind = "place"`) with follow-up narrowing inside the choice TTL. Results stay under the 1,200-byte append cap (INV-301); failures (`key_missing`, `no_fix`, `timeout`, `failed`) return hints and emit no card.
+
 ## Contacts and calling
 
 `agent/contacts/` searches on-device contacts (`AndroidContactsProvider`, number-first with `NORMALIZED_NUMBER` and a ё→е folded `DISPLAY_NAME` SQL expression; `ContactNormalizer` RU case forms/stems and `+7` normalisation; `DriverMemoryAliasResolver`). `agent/call/` dials through the paired phone (`BydBtCallStarter` BYD `com.byd.btcall.action.DIAL_HANGUP` broadcast, `AndroidCallStarter`, `CallStarterResolver`). Tools: `search_contacts`, `navigate_to_contact`, `place_call` — all confirmed with Cancel/Run like door unlock.
@@ -94,8 +107,8 @@ Google Maps is the default navigator (`data/automation/RouteNavigatorUris.kt` de
 
 ## Dependencies
 
-Needs: LLM provider key (OpenRouter/Google/own server); Brave key for Brave-first web search, the five Brave tools, and the Brave POI source; Google Maps app for navigation; paired phone for calls; active route (≤4 h old) for on-route search. Provides: tool results to the orchestrator; guidance truth to HUD (`navdata/`); choice overlay to `VoiceController` (bridge feed).
+Needs: LLM provider key (OpenRouter/Google/own server); Brave key for Brave-first web search, the five Brave tools, and the Brave POI/place source; Google Maps key for Google place details and traffic-aware travel; live GPS fix for keyless OSM lookup and travel figures; Google Maps app for navigation; paired phone for calls; active route (≤4 h old) for on-route search. Provides: tool results to the orchestrator; guidance truth to HUD (`navdata/`); choice overlay to `VoiceController` (bridge feed); info cards to the card overlay with actions fed back through `CardActionExecutor`.
 
 ## Known gaps
 
-Google stop-add re-issues the route; `navigation_clear` unsupported for Google; notifications unparsed (Yandex-only); unknown destinations ask; `+7` single-country assumption; no `cached_tokens` telemetry; per-message cache breakpoints are a follow-up (see ADR-011); narrow pause/resume race under a short speaking turn remains open (see `known_issues/BUG-007-assistant-media-pause-resume-race.md`).
+Google stop-add re-issues the route; `navigation_clear` unsupported for Google; notifications unparsed (Yandex-only); unknown destinations ask; `+7` single-country assumption; no `cached_tokens` telemetry; per-message cache breakpoints are a follow-up (see ADR-011); narrow pause/resume race under a short speaking turn remains open (see `known_issues/BUG-007-assistant-media-pause-resume-race.md`). Card follow-ups: action feedback falls back to Russian tool messages on non-RU locales (BUG-010), opening-hours status words stay Russian-only on cards and choice rows (BUG-012), a tap during an in-flight card action is silently dropped while the card dismisses (BUG-013); place card actions sit below the first fold and need scrolling at the 35% height cap; on-car overlay stacking and placement stay a release gate.

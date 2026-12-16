@@ -1262,6 +1262,30 @@
     <string name="voice_thinking">Thinking</string>
     <string name="voice_choice_cancelled">Cancelled</string>
     <string name="voice_choice_cancel">Cancel</string>
+
+    <!-- Assistant info cards: tool-emitted ephemeral cards under the assistant dialog -->
+    <string name="card_close" tools:ignore="MissingTranslation">Close card</string>
+    <string name="card_weather_title" tools:ignore="MissingTranslation">Weather</string>
+    <string name="card_weather_feels" tools:ignore="MissingTranslation">Feels like %1$d°</string>
+    <string name="card_weather_wind" tools:ignore="MissingTranslation">Wind %1$d m/s</string>
+    <string name="card_weather_humidity" tools:ignore="MissingTranslation">Humidity %1$d%%</string>
+    <string name="card_weather_precip" tools:ignore="MissingTranslation">Precip %1$d%%</string>
+    <string name="card_weather_day_range" tools:ignore="MissingTranslation">%1$d° / %2$d°</string>
+    <string name="card_place_hours" tools:ignore="MissingTranslation">Today: %1$s</string>
+    <string name="card_place_travel_measured" tools:ignore="MissingTranslation">Drive %1$s · %2$s (with traffic)</string>
+    <string name="card_place_travel_estimate" tools:ignore="MissingTranslation">Straight-line %1$s (estimate, drive time unknown)</string>
+    <string name="card_place_travel_unknown" tools:ignore="MissingTranslation">Drive time unknown: no GPS fix</string>
+    <string name="card_place_minutes" tools:ignore="MissingTranslation">%1$d min</string>
+    <string name="card_place_hours_minutes" tools:ignore="MissingTranslation">%1$d h %2$d min</string>
+    <string name="card_place_hours_only" tools:ignore="MissingTranslation">%1$d h</string>
+    <string name="card_place_less_minute" tools:ignore="MissingTranslation">less than a minute</string>
+    <string name="card_place_meters" tools:ignore="MissingTranslation">%1$d m</string>
+    <string name="card_place_km" tools:ignore="MissingTranslation">%1$s km</string>
+    <string name="card_action_start_route" tools:ignore="MissingTranslation">Route</string>
+    <string name="card_action_add_stop" tools:ignore="MissingTranslation">Add stop</string>
+    <string name="card_place_add_stop_note" tools:ignore="MissingTranslation">Adding a stop restarts navigation</string>
+    <string name="card_action_done" tools:ignore="MissingTranslation">Done</string>
+    <string name="card_action_failed" tools:ignore="MissingTranslation">Action failed</string>
     <string name="voice_error_model_missing">Voice model is not downloaded. Get it in Settings, Assistant section.</string>
     <string name="voice_error_cloud_stt_missing">Speech recognition for this language needs an OpenRouter key and the speech detector. Open the Language page in Settings, Assistant section.</string>
     <string name="voice_block_park_required">Park required</string>

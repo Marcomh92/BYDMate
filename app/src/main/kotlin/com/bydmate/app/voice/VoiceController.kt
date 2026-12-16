@@ -1,13 +1,19 @@
 package com.bydmate.app.voice
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
+import android.widget.Toast
 import com.bydmate.app.agent.AgentOrchestrator
 import com.bydmate.app.agent.AgentResult
 import com.bydmate.app.agent.AgentTools
 import com.bydmate.app.agent.AgentTrace
 import com.bydmate.app.agent.AssistantMessage
 import com.bydmate.app.agent.DriverMemory
+import com.bydmate.app.agent.cards.CardAction
+import com.bydmate.app.agent.cards.CardActionExecutor
+import com.bydmate.app.agent.cards.CardActionOutcome
 import com.bydmate.app.agent.choice.ChoiceIndexParser
 import com.bydmate.app.agent.choice.ChoiceOutcome
 import com.bydmate.app.agent.choice.ChoiceSelection
@@ -23,6 +29,7 @@ import com.bydmate.app.R
 import com.bydmate.app.data.local.entity.ActionDef
 import com.bydmate.app.diagnostics.Trace
 import com.bydmate.app.diagnostics.TraceArea
+import com.bydmate.app.ui.overlay.CardOverlayManager
 import com.bydmate.app.ui.overlay.ChoiceOverlayManager
 import com.bydmate.app.ui.overlay.ListeningOverlay
 import com.bydmate.app.util.AppStrings
@@ -131,6 +138,21 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
         overlay.onOptionTapped = ::onChoiceTapped
         overlay.onCancelled = ::onChoiceCancelled
         overlay.onExpired = sessions::onExpired
+    }
+
+    // Method injection too: keeps existing constructor calls intact. Runs at VoiceController
+    // construction, which every entry point performs before attaching the assistant overlay; the
+    // seeding call makes the wiring order-independent. The card overlay follows the assistant
+    // pill/dialog and routes a tapped context action through the allow-listed executor.
+    @Volatile private var cardActions: CardActionExecutor? = null
+    @Volatile private var cardActionJob: Job? = null
+
+    @Inject
+    internal fun injectCards(overlay: CardOverlayManager, actions: CardActionExecutor) {
+        cardActions = actions
+        ListeningOverlay.onGeometryChanged = overlay::onAnchor
+        overlay.onAction = ::onCardAction
+        overlay.onAnchor(ListeningOverlay.overlayGeometry.value)
     }
 
     // Process-lifetime scope (@Singleton): intentionally never cancelled.
@@ -249,6 +271,14 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
     // The agent's output messages (confirmation, intermediates, final) shown as one row each.
     internal var showMessagesHook: (List<String>) -> Unit = { messages -> ListeningOverlay.showMessages(messages) }
     internal var clearDialogHook: () -> Unit = { ListeningOverlay.clearDialog() }
+
+    // Test seam — feedback for a tapped card action. Production posts a short Toast to the main
+    // looper (card action callbacks run on the controller's background scope).
+    internal var showToast: (String) -> Unit = { message ->
+        Handler(Looper.getMainLooper()).post {
+            Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+        }
+    }
 
     /** Speak a short phrase for every session outcome (not only agent answers).
      *  Overlay text stays detailed; the spoken phrase is terse for the road. */
@@ -946,6 +976,32 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
             routingJob = null
             busy.set(false)
             if (!stopRequested.get() && !_listening.value) scheduleIdleReset()
+        }
+    }
+
+    /**
+     * A tap on a card context action: runs the allow-listed navigation tool on the controller scope
+     * at most one in-flight tap at a time, and surfaces its user-facing sentence (or a localized
+     * fallback) as a Toast. It never touches the mic session, TTS or the conversation history.
+     */
+    @Suppress("TooGenericExceptionCaught") // boundary: a card action failure must not reach the process handler
+    private fun onCardAction(action: CardAction) {
+        val executor = cardActions ?: return
+        if (cardActionJob?.isActive == true) return
+        cardActionJob = scope.launch {
+            try {
+                val message = when (val outcome = executor.execute(action)) {
+                    is CardActionOutcome.Ok -> outcome.message?.takeIf { it.isNotBlank() }
+                        ?: appStrings.get(R.string.card_action_done)
+                    is CardActionOutcome.Failed -> outcome.message?.takeIf { it.isNotBlank() }
+                        ?: appStrings.get(R.string.card_action_failed)
+                }
+                showToast(message)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "card action failed: ${e.javaClass.simpleName}")
+            }
         }
     }
 

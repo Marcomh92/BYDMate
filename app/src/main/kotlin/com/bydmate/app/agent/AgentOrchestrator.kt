@@ -71,6 +71,16 @@ class AgentOrchestrator @Inject @Suppress("LongParameterList") constructor(
         choiceSelections = bridge
     }
 
+    // Method injection again: keeps every existing constructor call intact. Null until Hilt injects
+    // it; the loop still runs, it just reports no turn origin to the card emission gate.
+    private var turnGate: AgentTurnGate? = null
+
+    /** Called by Hilt after construction; call manually in unit tests of turn-origin card gating. */
+    @Inject
+    internal fun injectTurnGate(gate: AgentTurnGate) {
+        turnGate = gate
+    }
+
     /** Test seam — deterministic clock for the session TTL, the pick TTL and the user-message
      *  time tag. Wall-clock epoch millis, matching what the prompt shows the model. */
     internal var nowMs: () -> Long = { System.currentTimeMillis() }
@@ -478,6 +488,8 @@ class AgentOrchestrator @Inject @Suppress("LongParameterList") constructor(
         tracer.started(Trace.cause(), detached = !allowAutomationTools)
         var outcome = "cancelled"
         try {
+            // A live ask has the driver present; askDetached is automation origin.
+            turnGate?.beginTurn(userPresent = allowAutomationTools)
             val result = runLoopTraced(
                 messages, systemMessages, toolSchemas, allowAutomationTools, onSentence, onFiller, onMessage,
                 onTerminal, rounds, tracer,
@@ -489,6 +501,7 @@ class AgentOrchestrator @Inject @Suppress("LongParameterList") constructor(
             }
             return result
         } finally {
+            turnGate?.endTurn()
             tracer.turn(nowMs() - startedAt, rounds[0], outcome)
         }
     }
@@ -1034,6 +1047,7 @@ class AgentOrchestrator @Inject @Suppress("LongParameterList") constructor(
             "search_app_help",
             "where_am_i",
             "get_weather",
+            "place_details",
             "query_trips",
             "query_charges",
             "get_stats_summary",
@@ -1060,7 +1074,7 @@ class AgentOrchestrator @Inject @Suppress("LongParameterList") constructor(
          *  is worth speaking; fast, local calls (vehicle_control etc.) never get one. */
         private val SLOW_TOOLS = setOf(
             "web_search", "get_weather", "find_chargers", "query_trips", "query_charges",
-            "range_to_destination", "navigate_to", "where_am_i",
+            "range_to_destination", "navigate_to", "where_am_i", "place_details",
         )
 
         /** Provider stop reason meaning the answer hit max_tokens, plus the mark that makes

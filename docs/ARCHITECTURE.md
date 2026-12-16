@@ -25,7 +25,7 @@ Single-module Android app (`:app`) plus `:bydauto-stubs` (BYD framework stubs, c
 
 | Package | Responsibility |
 |---|---|
-| `agent/` | LLM voice-agent loop: one session per conversation with append-only history, tool set, charger/weather/search clients. Feature tools plug in through `Set<AgentToolContributor>` (`choice/`, `nav/`, `poi/`, `contacts/`, `call/`, `context/`); Google Maps is the default navigator; choice lists render through the non-focus-stealing overlay (`ui/overlay/`). Full contract in `docs/features/ASSISTANT.md` |
+| `agent/` | LLM voice-agent loop: one session per conversation with append-only history, tool set, charger/weather/search clients. Feature tools plug in through `Set<AgentToolContributor>` (`choice/`, `nav/`, `poi/`, `place/`, `contacts/`, `call/`, `context/`); card-emitting tools publish through the `cards/` side-channel; Google Maps is the default navigator; choice lists and info cards render through the non-focus-stealing overlay (`ui/overlay/`). Full contract in `docs/features/ASSISTANT.md` |
 | `camera/` | Head-unit camera probes (reflective `PathClassLoader`) and blind-spot overlay |
 | `cluster/` | Instrument-cluster projection and steering-key capture |
 | `data/` | Persistence + vehicle access: `local/` (Room), `repository/`, `vehicle/`, `nativestack/`, `automation/` |

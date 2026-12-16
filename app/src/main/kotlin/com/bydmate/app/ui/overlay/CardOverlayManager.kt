@@ -1,0 +1,295 @@
+package com.bydmate.app.ui.overlay
+
+import android.content.Context
+import android.graphics.PixelFormat
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
+import android.util.Log
+import android.view.Gravity
+import android.view.WindowManager
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.ViewCompositionStrategy
+import androidx.lifecycle.setViewTreeLifecycleOwner
+import androidx.savedstate.setViewTreeSavedStateRegistryOwner
+import com.bydmate.app.agent.cards.AssistantCard
+import com.bydmate.app.agent.cards.CardAction
+import com.bydmate.app.agent.cards.CardPresenter
+import com.bydmate.app.agent.cards.CardSurfaceArbiter
+import com.bydmate.app.ui.theme.BYDMateOverlayTheme
+import dagger.hilt.android.qualifiers.ApplicationContext
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import javax.inject.Inject
+import javax.inject.Singleton
+import kotlinx.coroutines.flow.MutableStateFlow
+
+/**
+ * Renders the active assistant information card in its own overlay window beneath the assistant
+ * dialog (top-start), following the assistant pill when it is dragged.
+ *
+ * Window choice mirrors the choice overlay: `FLAG_NOT_FOCUSABLE | FLAG_NOT_TOUCH_MODAL` so card
+ * buttons receive taps while everything outside the card still reaches Google Maps, and no key
+ * focus is taken from navigation. The window is touchable (unlike the assistant dialog), because
+ * the close button and context actions must work while driving.
+ *
+ * Only one card is active at a time. State is memory-only; a new card replaces the previous one
+ * and its fresh [AssistantCard.cardId] restarts the countdown ring. A card already visible when a
+ * choice session starts stays only until its TTL; the next replacement is refused and the stale
+ * card is dismissed. The auto-dismiss timer lives here on the main looper — not in a ViewModel —
+ * because the card outlives any screen. All window work runs on the main looper; teardown removes
+ * the view before destroying its lifecycle owner, matching the other overlays in this package.
+ */
+@Singleton
+@Suppress("TooManyFunctions") // window lifecycle, geometry and timer helpers live together
+class CardOverlayManager @Inject constructor(
+    @ApplicationContext private val context: Context,
+    private val arbiter: CardSurfaceArbiter,
+) : CardPresenter {
+
+    /**
+     * Set by the voice layer: receives the action of a tapped card button. Invoked on the main
+     * thread from the card's click handler; callers must offload blocking work.
+     */
+    @Volatile
+    var onAction: ((CardAction) -> Unit)? = null
+
+    private data class SurfaceState(val card: AssistantCard, val maxHeightPx: Int)
+
+    private val state = MutableStateFlow<SurfaceState?>(null)
+    private val main = Handler(Looper.getMainLooper())
+    @Volatile
+    private var geometry: OverlayGeometry? = null
+    private var window: WindowHandle? = null
+    private var autoHide: Runnable? = null
+
+    override fun isAvailable(): Boolean = Settings.canDrawOverlays(context)
+
+    /**
+     * Attaches (or replaces) the visible card and reports whether it is really on screen.
+     *
+     * Refuses when the overlay permission is missing, a choice session owns the surface, the
+     * assistant overlay is hidden, or the remaining vertical space is below the minimum available
+     * height enforced by [computeCardLayout].
+     * Like the choice overlay, a non-main caller waits for the posted attach result because the
+     * tool result/hint depends on whether the card actually appeared.
+     */
+    @Suppress("TooGenericExceptionCaught") // main-looper boundary: attach failures return false
+    override fun show(card: AssistantCard): Boolean {
+        if (Looper.myLooper() == Looper.getMainLooper()) return attachSafely(card)
+        val latch = CountDownLatch(1)
+        val attached = AtomicBoolean(false)
+        if (!main.post {
+                try {
+                    attached.set(attachSafely(card))
+                } catch (e: RuntimeException) {
+                    Log.e(TAG, "attach failed: ${e.javaClass.simpleName}")
+                    state.value = null
+                } finally {
+                    latch.countDown()
+                }
+            }
+        ) return false
+        if (!latch.await(ATTACH_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+            // Unknown state must not contradict what the caller reports: drop a late attach.
+            main.post { dismissIfCurrent(card.cardId) }
+            return false
+        }
+        return attached.get()
+    }
+
+    @Suppress("TooGenericExceptionCaught") // main-looper boundary: attach failures return false, never crash
+    private fun attachSafely(card: AssistantCard): Boolean = try {
+        attach(card)
+    } catch (e: RuntimeException) {
+        Log.e(TAG, "attach failed: ${e.javaClass.simpleName}")
+        state.value = null
+        false
+    }
+
+    override fun hide(cardId: String) = runOnMain { dismissIfCurrent(cardId) }
+
+    /**
+     * Re-anchors the card under the assistant pill/dialog geometry. A null geometry (or too little
+     * remaining space) dismisses the card and cancels its timer; a valid geometry moves/resizes the
+     * window without restarting the countdown ring because the card id is unchanged.
+     */
+    internal fun onAnchor(geometry: OverlayGeometry?) = runOnMain { applyGeometry(geometry) }
+
+    private fun runOnMain(block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) block() else main.post(block)
+    }
+
+    @Suppress("TooGenericExceptionCaught") // window-manager boundary: addView failures are contained
+    private fun attach(card: AssistantCard): Boolean {
+        if (!Settings.canDrawOverlays(context)) {
+            Log.w(TAG, "SYSTEM_ALERT_WINDOW not granted -- card stays hidden")
+            return false
+        }
+        if (!arbiter.canShow()) {
+            Log.i(TAG, "choice session active -- card suppressed")
+            dismissActive()
+            return false
+        }
+        val currentGeometry = geometry ?: return false
+        val layout = layoutFor(currentGeometry) ?: return false
+        state.value = SurfaceState(card, layout.maxHeightPx)
+        if (window == null) {
+            window = try {
+                realAttach(layout)
+            } catch (e: RuntimeException) {
+                attachFailed(e)
+            }
+        }
+        val handle = window ?: return false
+        applyWindowLayout(handle, layout)
+        scheduleAutoHide(card.cardId, card.ttlMs)
+        return true
+    }
+
+    private fun applyGeometry(newGeometry: OverlayGeometry?) {
+        geometry = newGeometry
+        if (newGeometry == null) {
+            dismissActive()
+            return
+        }
+        val current = state.value ?: return
+        val layout = layoutFor(newGeometry) ?: run {
+            dismissActive()
+            return
+        }
+        if (current.maxHeightPx != layout.maxHeightPx) {
+            state.value = current.copy(maxHeightPx = layout.maxHeightPx)
+        }
+        window?.let { applyWindowLayout(it, layout) }
+    }
+
+    private fun layoutFor(g: OverlayGeometry): CardLayout? {
+        val metrics = context.resources.displayMetrics
+        return computeCardLayout(g, metrics.widthPixels, metrics.density)
+    }
+
+    @Suppress("TooGenericExceptionCaught") // window-manager boundary: update failures are logged
+    private fun applyWindowLayout(handle: WindowHandle, layout: CardLayout) {
+        val params = handle.params
+        if (params.x == layout.x && params.y == layout.y && params.width == layout.width) return
+        params.x = layout.x
+        params.y = layout.y
+        params.width = layout.width
+        try {
+            handle.wm.updateViewLayout(handle.view, params)
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "updateViewLayout failed: ${e.javaClass.simpleName}")
+        }
+    }
+
+    private fun realAttach(layout: CardLayout): WindowHandle {
+        val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        val params = WindowManager.LayoutParams(
+            layout.width,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT,
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = layout.x
+            y = layout.y
+        }
+        val owner = OverlayLifecycleOwner().also { it.onCreate() }
+        val view = ComposeView(context).apply {
+            setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnDetachedFromWindowOrReleasedFromPool)
+            setViewTreeLifecycleOwner(owner)
+            setViewTreeSavedStateRegistryOwner(owner)
+            setContent {
+                val surface by state.collectAsState()
+                BYDMateOverlayTheme(context = context, applyFontScale = true) {
+                    CardOverlayContent(
+                        card = surface?.card,
+                        maxHeightPx = surface?.maxHeightPx ?: 0,
+                        onClose = { closeCard(surface?.card?.cardId) },
+                        onAction = ::dispatchAction,
+                    )
+                }
+            }
+        }
+        wm.addView(view, params)
+        return WindowHandle(wm, view, owner, params)
+    }
+
+    private fun closeCard(cardId: String?) {
+        if (cardId == null) return
+        runOnMain { dismissIfCurrent(cardId) }
+    }
+
+    @Suppress("TooGenericExceptionCaught") // subscriber callback boundary: card must still dismiss
+    private fun dispatchAction(action: CardAction) {
+        try {
+            onAction?.invoke(action)
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "onAction failed: ${e.javaClass.simpleName}")
+        } finally {
+            dismissActive()
+        }
+    }
+
+    private fun scheduleAutoHide(cardId: String, ttlMs: Long) {
+        autoHide?.let { main.removeCallbacks(it) }
+        val task = Runnable { dismissIfCurrent(cardId) }
+        autoHide = task
+        main.postDelayed(task, ttlMs.coerceAtLeast(1L))
+    }
+
+    private fun dismissIfCurrent(cardId: String) {
+        if (state.value?.card?.cardId != cardId) return
+        dismissActive()
+    }
+
+    private fun dismissActive() {
+        autoHide?.let { main.removeCallbacks(it) }
+        autoHide = null
+        state.value = null
+        detach()
+    }
+
+    private fun detach() {
+        val handle = window ?: return
+        window = null
+        handle.destroy()
+    }
+
+    private fun attachFailed(e: RuntimeException): WindowHandle? {
+        Log.e(TAG, "attach failed: ${e.javaClass.simpleName}")
+        state.value = null
+        return null
+    }
+
+    private class WindowHandle(
+        val wm: WindowManager,
+        val view: ComposeView,
+        private val owner: OverlayLifecycleOwner,
+        val params: WindowManager.LayoutParams,
+    ) {
+        @Suppress("TooGenericExceptionCaught") // window-manager boundary: view may already be gone
+        fun destroy() {
+            try {
+                wm.removeView(view)
+            } catch (e: RuntimeException) {
+                // The view was never attached or already removed; the owner teardown below still runs.
+                Log.w(TAG, "removeView failed: ${e.javaClass.simpleName}")
+            }
+            // Only after the view is gone: destroying the owner first races the recomposer teardown.
+            owner.onDestroy()
+        }
+    }
+
+    private companion object {
+        const val TAG = "CardOverlay"
+        const val ATTACH_TIMEOUT_MS = 500L
+    }
+}

@@ -21,8 +21,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -30,6 +28,7 @@ import androidx.compose.ui.unit.sp
 import com.bydmate.app.R
 import com.bydmate.app.agent.choice.ChoiceOption
 import com.bydmate.app.agent.choice.ChoiceSession
+import com.bydmate.app.agent.choice.ChoiceSessionManager
 import com.bydmate.app.ui.theme.BydTheme
 
 /**
@@ -40,8 +39,9 @@ import com.bydmate.app.ui.theme.BydTheme
  * secondary line carries the differentiator (detour, distance, number type).
  *
  * Every target is at least 48 dp: this card is used while driving, and the ✕ is the only way to
- * dismiss it by touch. Rows and the dismiss control carry a button role and a spoken label, since a
- * bare glyph is invisible to the accessibility layer.
+ * dismiss it by touch; it carries the session TTL ring ([CountdownCloseButton]), keyed by the
+ * session id so a replacement session restarts it. Rows and the dismiss control carry a button
+ * role and a spoken label, since a bare glyph is invisible to the accessibility layer.
  */
 @Composable
 internal fun ChoiceOverlayContent(
@@ -78,20 +78,13 @@ internal fun ChoiceOverlayContent(
                 onClick = { onPick(option) },
             )
         }
-        Box(
-            contentAlignment = Alignment.Center,
-            modifier = Modifier
-                .align(Alignment.End)
-                .size(48.dp)
-                .clickable(role = Role.Button, onClickLabel = cancelLabel) { onCancel() }
-                .semantics { contentDescription = cancelLabel },
-        ) {
-            Text(
-                text = "✕",
-                fontSize = 15.sp,
-                color = colors.textMuted,
-            )
-        }
+        CountdownCloseButton(
+            ringKey = current.id,
+            ttlMs = ChoiceSessionManager.TTL_MS,
+            contentDescription = cancelLabel,
+            onClick = onCancel,
+            modifier = Modifier.align(Alignment.End),
+        )
     }
 }
 

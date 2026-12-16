@@ -100,6 +100,23 @@ object ListeningOverlay {
     internal val messages: List<String> get() = messagesState.value
     internal val dialogLabels: Pair<String, String> get() = labelsState.value
 
+    /**
+     * Latest geometry of the shown pill/dialog windows; null while the overlay is hidden. The first
+     * value after attach can be unmeasured until the first layout pass. Published synchronously on
+     * the publishing thread and not replayed to a newly assigned listener — read this flow for the
+     * current value.
+     */
+    internal val overlayGeometry = MutableStateFlow<OverlayGeometry?>(null)
+
+    /**
+     * Set by the voice layer: notified synchronously whenever [overlayGeometry] changes (null on
+     * hide). Fires on the publishing thread — main for layout/centering/drag/show, the caller's
+     * thread for hide — so consumers must marshal to their own thread. Not replayed on assignment;
+     * read [overlayGeometry] for the current geometry.
+     */
+    @Volatile
+    internal var onGeometryChanged: ((OverlayGeometry?) -> Unit)? = null
+
     /** Re-reads the dialog captions in the app language (the application context keeps the system
      *  one). Called at every attach and after a language switch; harmless when not shown. */
     fun relocale(context: Context) {
@@ -142,14 +159,19 @@ object ListeningOverlay {
      *  test without a real Android view/window (ListeningOverlayTest fakes this). */
     internal interface OverlayHandle {
         fun destroy()
+
+        /** Current overlay geometry when this handle owns real windows; null for test fakes. */
+        fun geometry(): OverlayGeometry? = null
     }
 
     private class RealOverlayHandle(
         private val wm: WindowManager,
         private val view: ComposeView,
         private val owner: OverlayLifecycleOwner,
+        private val beforeRemove: () -> Unit = {},
     ) : OverlayHandle {
         override fun destroy() {
+            beforeRemove()
             try {
                 wm.removeView(view)
             } catch (e: Exception) {
@@ -160,10 +182,15 @@ object ListeningOverlay {
     }
 
     /** Wraps the pill and dialog handles so [hide]'s single-handle logic tears both windows down. */
-    internal class CompositeOverlayHandle(private val handles: List<OverlayHandle>) : OverlayHandle {
+    internal class CompositeOverlayHandle(
+        private val handles: List<OverlayHandle>,
+        private val geometryProvider: (() -> OverlayGeometry?)? = null,
+    ) : OverlayHandle {
         override fun destroy() {
             handles.forEach { it.destroy() }
         }
+
+        override fun geometry(): OverlayGeometry? = geometryProvider?.invoke()
     }
 
     // The currently shown window, or null if none. Volatile: show() commits this on the main
@@ -171,6 +198,10 @@ object ListeningOverlay {
     // continuous voice session's own coroutine dispatcher) -- a plain var would not guarantee hide()'s
     // synchronous null-out below is visible to a show() racing in on a different thread.
     @Volatile private var active: OverlayHandle? = null
+
+    // Serializes geometry publication with hide()/show() ownership changes so a late layout or
+    // drag tick from an old window can never overwrite the null/current-window geometry.
+    private val geometryLock = Any()
 
     // Test seam: whether SYSTEM_ALERT_WINDOW is granted. Defaults to the real Settings check;
     // ListeningOverlayTest overrides this so attachWindow actually runs without a real Context.
@@ -212,7 +243,11 @@ object ListeningOverlay {
                 // Commit `active` only after attachWindow returns successfully -- if it throws
                 // (e.g. addView failure), `active` is never assigned and stays null, so the next
                 // show() retries instead of silently no-op'ing forever.
-                active = attachWindow(context, initial)
+                val handle = attachWindow(context, initial)
+                synchronized(geometryLock) {
+                    active = handle
+                    publishGeometryLocked(handle.geometry())
+                }
             } catch (e: Exception) {
                 Log.e(TAG, "show failed: ${e.message}")
             }
@@ -230,9 +265,40 @@ object ListeningOverlay {
      *  the deferred destroy() below only ever touches the captured local [handle], never the
      *  [active] field, so it can never tear down that newer window. */
     fun hide() {
-        val handle = active ?: return
-        active = null
-        poster(Runnable { handle.destroy() })
+        val handle = synchronized(geometryLock) {
+            val current = active
+            active = null
+            publishGeometryLocked(null)
+            current
+        }
+        if (handle != null) poster(Runnable { handle.destroy() })
+    }
+
+    /**
+     * Publishes [geometry] only while [expected] is still the active overlay handle; a late layout
+     * or drag callback from a torn-down window is dropped so it cannot overwrite [hide]'s null or a
+     * newer window's geometry. Synchronous on the caller's thread; listener failures are contained.
+     */
+    internal fun publishGeometry(expected: OverlayHandle?, geometry: OverlayGeometry?) {
+        synchronized(geometryLock) {
+            if (expected == null || active !== expected) return
+            publishGeometryLocked(geometry)
+        }
+    }
+
+    /**
+     * Updates [overlayGeometry] and notifies the geometry listener. A listener failure must never
+     * break the overlay's own drag/hide path, so it is contained here.
+     */
+    @Suppress("TooGenericExceptionCaught") // listener boundary: card failures must not break the overlay
+    private fun publishGeometryLocked(geometry: OverlayGeometry?) {
+        overlayGeometry.value = geometry
+        val listener = onGeometryChanged ?: return
+        try {
+            listener(geometry)
+        } catch (e: Exception) {
+            Log.w(TAG, "geometry listener failed: ${e.message}")
+        }
     }
 
     private fun overlayType(): Int =
@@ -245,6 +311,7 @@ object ListeningOverlay {
         val pillOffsetPx = (PILL_OFFSET_DP * density).toInt()
 
         val screenW = context.resources.displayMetrics.widthPixels
+        val screenHeightPx = context.resources.displayMetrics.heightPixels
         val savedX = prefs.getInt(KEY_ORB_X_ABS, ORB_X_UNSET)
         // Rough centered estimate until the first layout pass reports the real pill width below.
         val startX = if (savedX == ORB_X_UNSET) screenW / 2 - (90 * density).toInt() else savedX
@@ -289,6 +356,25 @@ object ListeningOverlay {
         val dialogOwner = OverlayLifecycleOwner().also { it.onCreate() }
         val pillView = ComposeView(context)
         val dialogView = ComposeView(context)
+        var selfHandle: OverlayHandle? = null
+        val geometryNow: () -> OverlayGeometry = {
+            computeOverlayGeometry(
+                x = pillParams.x,
+                pillTopY = pillParams.y,
+                pillHeight = pillView.height,
+                dialogTopY = dialogParams.y,
+                dialogHeight = dialogView.height,
+                screenHeightPx = screenHeightPx,
+            )
+        }
+        val publishFromViews: () -> Unit = {
+            selfHandle?.let { current -> publishGeometry(current, geometryNow()) }
+        }
+        val geometryListener = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            publishFromViews()
+        }
+        pillView.addOnLayoutChangeListener(geometryListener)
+        dialogView.addOnLayoutChangeListener(geometryListener)
 
         // Default centering after the first layout pass (only when there is no saved position).
         if (savedX == ORB_X_UNSET) {
@@ -305,6 +391,7 @@ object ListeningOverlay {
                         wm.updateViewLayout(pillView, pillParams)
                         wm.updateViewLayout(dialogView, dialogParams)
                     }
+                    publishFromViews()
                 }
             })
         }
@@ -324,6 +411,7 @@ object ListeningOverlay {
             } catch (e: Exception) {
                 Log.w(TAG, "drag updateViewLayout failed: ${e.message}")
             }
+            publishFromViews()
         }
         // Persist only on drag end (not per frame) to avoid a SharedPreferences write every gesture tick.
         val onDragEnd: () -> Unit = {
@@ -361,12 +449,19 @@ object ListeningOverlay {
         wm.addView(pillView, pillParams)
         wm.addView(dialogView, dialogParams)
 
-        return CompositeOverlayHandle(
+        val handle = CompositeOverlayHandle(
             listOf(
-                RealOverlayHandle(wm, pillView, pillOwner),
-                RealOverlayHandle(wm, dialogView, dialogOwner),
+                RealOverlayHandle(wm, pillView, pillOwner) {
+                    pillView.removeOnLayoutChangeListener(geometryListener)
+                },
+                RealOverlayHandle(wm, dialogView, dialogOwner) {
+                    dialogView.removeOnLayoutChangeListener(geometryListener)
+                },
             ),
+            geometryNow,
         )
+        selfHandle = handle
+        return handle
     }
 
     @Composable
@@ -439,3 +534,22 @@ object ListeningOverlay {
         }
     }
 }
+
+/**
+ * Maps the pill/dialog window metrics into the absolute-pixel geometry consumed by the card
+ * overlay. Top edges and heights are separate so the pure mapping stays testable off-device.
+ */
+@Suppress("LongParameterList") // one coordinate/metric per overlay window edge and height
+internal fun computeOverlayGeometry(
+    x: Int,
+    pillTopY: Int,
+    pillHeight: Int,
+    dialogTopY: Int,
+    dialogHeight: Int,
+    screenHeightPx: Int,
+): OverlayGeometry = OverlayGeometry(
+    x = x,
+    pillBottomY = pillTopY + pillHeight,
+    dialogBottomY = dialogTopY + dialogHeight,
+    screenHeightPx = screenHeightPx,
+)

@@ -1,0 +1,231 @@
+package com.bydmate.app.agent.place
+
+import android.util.Log
+import com.bydmate.app.agent.poi.BravePlace
+import com.bydmate.app.agent.poi.BravePlacePoiClient
+import com.bydmate.app.agent.poi.BravePlaceQuery
+import com.bydmate.app.agent.poi.PoiBackendResolver
+import com.bydmate.app.agent.poi.RouteAnchor
+import com.bydmate.app.data.automation.PlaceGeometry
+import com.bydmate.app.data.repository.SettingsRepository
+import java.io.InterruptedIOException
+import java.util.Locale
+import javax.inject.Inject
+import javax.inject.Singleton
+import kotlinx.coroutines.CancellationException
+
+/**
+ * Picks the backend for `place_details` and owns the honest-key rule.
+ *
+ * Settings decide with the same policy as the on-route POI search: `auto` uses Google when a Maps
+ * Platform key is set and falls back to OSM when Google fails, otherwise OSM; `auto` never picks
+ * Brave. An explicit `google` or `brave` setting is a promise: a missing key or backend failure is
+ * reported honestly instead of silently switching providers. Keys are read live on every call.
+ */
+@Suppress("TooManyFunctions") // backend policy, key lookup, caching and result mapping for one tool
+@Singleton
+class PlaceDetailsResolver @Inject constructor(
+    private val settings: SettingsRepository,
+    private val googleClient: GooglePlaceDetailsClient,
+    private val overpassClient: OverpassPlaceDetailsClient,
+    private val braveClient: BravePlacePoiClient,
+    private val cache: PlaceDetailsCache,
+) {
+    /** Test seam for cache timestamps. */
+    internal var nowMs: () -> Long = { System.currentTimeMillis() }
+
+    /**
+     * Finds places matching [query] (optionally narrowed by [city]) near [location], or reports why
+     * it could not. Each provider performs at most one backend lookup; `auto` makes a single
+     * Google attempt and falls back to OSM when that attempt fails.
+     */
+    internal suspend fun lookup(
+        query: String,
+        city: String?,
+        location: RouteAnchor?,
+        language: String,
+    ): PlaceLookupResult {
+        val sourceSetting = settings.getString(SettingsRepository.KEY_POI_SOURCE, "")
+            .trim()
+            .lowercase(Locale.ROOT)
+        val mapsKey = settings.getString(SettingsRepository.KEY_GOOGLE_MAPS_API_KEY, "").trim()
+        return when (sourceSetting) {
+            PoiBackendResolver.SOURCE_OSM -> osm(query, city, location, language)
+            PoiBackendResolver.SOURCE_GOOGLE -> {
+                if (mapsKey.isEmpty()) {
+                    PlaceLookupResult.Failed("key_missing", GOOGLE_KEY_MISSING)
+                } else {
+                    google(query, city, location, language, mapsKey)
+                }
+            }
+            PoiBackendResolver.SOURCE_BRAVE, PoiBackendResolver.SOURCE_BRAVE_ALIAS ->
+                brave(query, city, location, language)
+            // auto (blank or unknown value): Google when a Maps key is set, else OSM.
+            else -> {
+                if (mapsKey.isEmpty()) {
+                    osm(query, city, location, language)
+                } else {
+                    auto(query, city, location, language, mapsKey)
+                }
+            }
+        }
+    }
+
+    private suspend fun auto(
+        query: String,
+        city: String?,
+        location: RouteAnchor?,
+        language: String,
+        apiKey: String,
+    ): PlaceLookupResult {
+        val googleResult = google(query, city, location, language, apiKey)
+        if (googleResult !is PlaceLookupResult.Failed) return googleResult
+        // Auto is a preference, not a promise: a broken key or a quota must not remove the feature.
+        Log.i(TAG, "google place details failed (${googleResult.status}); falling back to OSM")
+        return osm(query, city, location, language)
+    }
+
+    private suspend fun google(
+        query: String,
+        city: String?,
+        location: RouteAnchor?,
+        language: String,
+        apiKey: String,
+    ): PlaceLookupResult = cachedLookup(Lookup(SOURCE_GOOGLE, query, city, location, language)) {
+        googleClient.search(query, city, location, apiKey, language)
+    }
+
+    private suspend fun osm(
+        query: String,
+        city: String?,
+        location: RouteAnchor?,
+        language: String,
+    ): PlaceLookupResult {
+        if (location == null) return PlaceLookupResult.Failed("no_fix", NO_FIX_HINT)
+        return cachedLookup(Lookup(SOURCE_OSM, query, city, location, language)) {
+            overpassClient.search(query, location, city)
+        }
+    }
+
+    private suspend fun brave(
+        query: String,
+        city: String?,
+        location: RouteAnchor?,
+        language: String,
+    ): PlaceLookupResult {
+        val apiKey = settings.getString(SettingsRepository.KEY_BRAVE_API_KEY, "").trim()
+        if (apiKey.isEmpty()) return PlaceLookupResult.Failed("key_missing", BRAVE_KEY_MISSING)
+        return cachedLookup(Lookup(SOURCE_BRAVE, query, city, location, language)) {
+            braveClient.placeSearch(apiKey, braveQuery(query, city, location, language))
+                .map { places -> places.mapNotNull(::toPlaceDetails) }
+        }
+    }
+
+    private data class Lookup(
+        val source: String,
+        val query: String,
+        val city: String?,
+        val location: RouteAnchor?,
+        val language: String,
+    )
+
+    private fun braveQuery(
+        query: String,
+        city: String?,
+        location: RouteAnchor?,
+        language: String,
+    ): BravePlaceQuery = BravePlaceQuery(
+        query = queryWithCity(query, city),
+        latitude = location?.lat,
+        longitude = location?.lon,
+        radiusMeters = if (location != null) BRAVE_RADIUS_METERS else null,
+        count = MAX_RESULTS,
+        country = "ALL",
+        searchLang = language.takeIf { it in BRAVE_SEARCH_LANGS },
+        // Brave's ui_lang enum only accepts <lang>-<REGION> locales; omit it like the on-route client.
+        uiLang = null,
+    )
+
+    private fun toPlaceDetails(place: BravePlace): PlaceDetails? {
+        val lat = place.latitude ?: return null
+        val lon = place.longitude ?: return null
+        if (!lat.isFinite() || !lon.isFinite()) return null
+        val name = placeName(place.name)
+        if (name.isEmpty()) return null
+        return PlaceDetails(
+            id = "brave:${place.id}",
+            name = name,
+            address = placeAddress(place.address),
+            lat = lat,
+            lon = lon,
+            hoursToday = placeHours(place.todayHours),
+        )
+    }
+
+    private suspend fun cachedLookup(
+        lookup: Lookup,
+        fetch: suspend () -> Result<List<PlaceDetails>>,
+    ): PlaceLookupResult {
+        val key = lookupKey(lookup)
+        cache.getLookup(key, nowMs())?.let { return PlaceLookupResult.Found(lookup.source, it) }
+        return fetch().fold(
+            onSuccess = { places ->
+                val sorted = sortedOf(places, lookup.location)
+                cache.putLookup(key, nowMs(), sorted)
+                PlaceLookupResult.Found(lookup.source, sorted)
+            },
+            onFailure = { error ->
+                if (error is CancellationException) throw error
+                PlaceLookupResult.Failed(statusOf(error), hintFor(lookup.source))
+            },
+        )
+    }
+
+    private fun sortedOf(places: List<PlaceDetails>, location: RouteAnchor?): List<PlaceDetails> {
+        val distinct = places.distinctBy { if (it.id.isNotBlank()) it.id else "${it.name}|${it.address.orEmpty()}" }
+        if (location == null) return distinct.take(MAX_RESULTS)
+        return distinct
+            .sortedBy { PlaceGeometry.distanceMeters(location.lat, location.lon, it.lat, it.lon) }
+            .take(MAX_RESULTS)
+    }
+
+    private fun statusOf(error: Throwable): String =
+        if (error is InterruptedIOException || error is PlaceTimeoutException) "timeout" else "failed"
+
+    private fun hintFor(source: String): String = when (source) {
+        SOURCE_GOOGLE -> GOOGLE_FAILED_HINT
+        SOURCE_BRAVE -> BRAVE_FAILED_HINT
+        else -> OSM_FAILED_HINT
+    }
+
+    /** Hashes source, query, city, language and rounded position; no user text sits in the key. */
+    private fun lookupKey(lookup: Lookup): String {
+        val origin = lookup.location?.let { String.format(Locale.US, "%.2f,%.2f", it.lat, it.lon) } ?: "-"
+        val raw = listOf(
+            lookup.source,
+            lookup.language.trim().lowercase(Locale.ROOT),
+            origin,
+            lookup.query.trim().lowercase(Locale.ROOT),
+            lookup.city?.trim()?.lowercase(Locale.ROOT).orEmpty(),
+        ).joinToString("|")
+        return "l:${lookup.source}:${sha256Hex(raw)}"
+    }
+
+    private companion object {
+        const val TAG = "PlaceDetailsResolver"
+        const val SOURCE_GOOGLE = "google"
+        const val SOURCE_OSM = "osm"
+        const val SOURCE_BRAVE = "brave"
+        const val MAX_RESULTS = 5
+        const val BRAVE_RADIUS_METERS = 20_000
+
+        val BRAVE_SEARCH_LANGS = setOf("ar", "de", "en", "es", "nl", "pl", "ro", "ru", "tr", "uk")
+
+        const val GOOGLE_KEY_MISSING = "нужен ключ Google Maps Platform в настройках"
+        const val BRAVE_KEY_MISSING = "нужен ключ Brave Search в настройках"
+        const val NO_FIX_HINT = "нет свежего GPS-фикса — не могу найти место рядом"
+        const val GOOGLE_FAILED_HINT = "поиск места в Google не удался"
+        const val OSM_FAILED_HINT = "поиск места в OSM не удался"
+        const val BRAVE_FAILED_HINT = "поиск места в Brave не удался"
+    }
+}

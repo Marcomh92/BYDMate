@@ -8,6 +8,9 @@ import android.media.session.PlaybackState
 import android.os.SystemClock
 import android.util.Log
 import com.bydmate.app.BuildConfig
+import com.bydmate.app.agent.cards.CardEmissionGate
+import com.bydmate.app.agent.cards.CardPayloads
+import com.bydmate.app.agent.cards.CardPresenter
 import com.bydmate.app.cluster.ClusterMode
 import com.bydmate.app.cluster.ClusterVoiceControl
 import com.bydmate.app.camera.BlindSpotPreferences
@@ -210,6 +213,18 @@ class AgentTools @Inject @Suppress("LongParameterList") constructor( // Hilt-inj
     @Inject
     internal fun injectBraveSearch(client: BraveSearchClient) {
         braveSearchClient = client
+    }
+
+    // Same method-injection reason as splitPrefs above. Null until Hilt injects them; a tool result
+    // is returned byte-identically without trying to show a card when either side is missing.
+    private var cardPresenter: CardPresenter? = null
+    private var cardEmissionGate: CardEmissionGate? = null
+
+    /** Called by Hilt after construction; call manually in unit tests of card emission. */
+    @Inject
+    internal fun injectCardEmission(presenter: CardPresenter, gate: CardEmissionGate) {
+        cardPresenter = presenter
+        cardEmissionGate = gate
     }
 
     /** Callback wired by [AgentOrchestrator] to drop active conversation history on forget_fact(all=true). */
@@ -859,9 +874,19 @@ class AgentTools @Inject @Suppress("LongParameterList") constructor( // Hilt-inj
             location = placeNameAt(lat, lon)
         }
         val forecast = weatherCall("forecast") { weatherClient.forecast(lat, lon, lang) }.getOrElse { return weatherErrorJson(it) }
-        if (location == null) return forecast
-        // location is a String, so no put(String, float) hazard here.
-        return JSONObject(forecast).put("location", location).toString()
+        val resultJson = if (location == null) {
+            forecast
+        } else {
+            // location is a String, so no put(String, float) hazard here.
+            JSONObject(forecast).put("location", location).toString()
+        }
+        // Side-channel only: the card payload is never part of the LLM-visible result string, and
+        // payload construction stays inside a non-throwing boundary so a card bug cannot change it.
+        cardEmissionGate?.let { gate ->
+            val card = runCatchingCancellable { CardPayloads.weather(resultJson, location) }.getOrNull()
+            gate.publish("get_weather", cardPresenter, card)
+        }
+        return resultJson
     }
 
     // Same saved-place lookup as get_vehicle_state: first Place whose radius contains the fix,
