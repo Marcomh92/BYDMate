@@ -16,6 +16,7 @@ import com.bydmate.app.agent.AgentResult
 import com.bydmate.app.agent.CheckStatus
 import com.bydmate.app.agent.LlmConnectionCheck
 import com.bydmate.app.agent.LlmConnectionResolver
+import com.bydmate.app.agent.MaxFactsResult
 import com.bydmate.app.cluster.ClusterEntryPoint
 import com.bydmate.app.data.backup.AutoBackupPeriod
 import com.bydmate.app.data.backup.AutoBackupRunner
@@ -322,6 +323,8 @@ data class SettingsUiState(
     val agentMemoryFacts: List<String> = emptyList(),
     val agentMemorySlots: Map<com.bydmate.app.agent.DriverMemory.Slot, String> = emptyMap(),
     val agentMemoryEntries: List<com.bydmate.app.agent.DriverMemory.FactEntry> = emptyList(),
+    /** Maximum number of free facts the agent may keep (configurable in the memory card). */
+    val agentMemoryMaxFacts: Int = com.bydmate.app.agent.DriverMemory.MAX_FACTS,
     // Multi-provider LLM connections (OpenRouter / Google / custom)
     val googleApiKey: String = "",
     val googleModel: String = "",
@@ -739,6 +742,7 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
                     agentMemoryFacts = driverMemory.facts(),
                     agentMemorySlots = driverMemory.slots(),
                     agentMemoryEntries = driverMemory.entries(),
+                    agentMemoryMaxFacts = driverMemory.maxFacts,
                     loaded = true,
                 ).withConnections(connections)
             }
@@ -2046,6 +2050,18 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
         updateAgentMemoryState()
     }
 
+    /**
+     * Persists the maximum number of free facts. Validation lives in [DriverMemory]: a limit below
+     * the stored fact count is rejected so existing facts are never dropped; the caller shows why.
+     */
+    fun setAgentMemoryMaxFacts(limit: Int): MaxFactsResult {
+        val result = driverMemory.setMaxFacts(limit)
+        if (result is MaxFactsResult.Updated) {
+            updateAgentMemoryState()
+        }
+        return result
+    }
+
     /** Drops everything the agent remembers: the long-term facts and today's exchanges alike.
      *  No confirmation: the driver can tell them to the agent again. */
     fun forgetAgentMemory() {
@@ -2092,6 +2108,7 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
                 agentMemoryFacts = driverMemory.facts(),
                 agentMemorySlots = driverMemory.slots(),
                 agentMemoryEntries = driverMemory.entries(),
+                agentMemoryMaxFacts = driverMemory.maxFacts,
             )
         }
     }

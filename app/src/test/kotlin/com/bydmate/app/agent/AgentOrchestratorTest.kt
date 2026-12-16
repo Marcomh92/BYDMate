@@ -174,7 +174,7 @@ class AgentOrchestratorTest {
         val renewedUser = renewed.last() as AgentMessage.User
         assertTrue(
             renewedUser.content,
-            renewedUser.content.startsWith("[перенесено из прошлой сессии: вопрос 29 → ответ 29]"),
+            renewedUser.content.startsWith("[carried over from the previous session: вопрос 29 → ответ 29]"),
         )
         val handover = renewedUser.content.substringAfter(": ").substringBefore("]\n")
         assertTrue("handover longer than 400 chars: $handover", handover.length <= 400)
@@ -189,7 +189,7 @@ class AgentOrchestratorTest {
         orch.ask("и ещё")
         val after = backend.requests.last()
         assertEquals(sysRenewed, (after[1] as AgentMessage.System).content)
-        assertFalse((after.last() as AgentMessage.User).content.contains("перенесено из прошлой сессии"))
+        assertFalse((after.last() as AgentMessage.User).content.contains("carried over from the previous session"))
         assertTrue(after.any { it is AgentMessage.User && it.content.contains("вопрос 30") })
     }
 
@@ -208,7 +208,7 @@ class AgentOrchestratorTest {
         orch.ask("второй $big")
         // Two ~24 KB lines are still under 60 000 bytes: no renewal yet, no handover.
         assertFalse(
-            (backend.requests.last().last() as AgentMessage.User).content.contains("перенесено из прошлой сессии"),
+            (backend.requests.last().last() as AgentMessage.User).content.contains("carried over from the previous session"),
         )
         // The third line plus the handover reserve crosses the ceiling: renewal with a handover.
         clock += 1_000
@@ -218,19 +218,19 @@ class AgentOrchestratorTest {
         val renewedUser = renewed.last() as AgentMessage.User
         assertTrue(
             renewedUser.content,
-            renewedUser.content.startsWith("[перенесено из прошлой сессии: второй"),
+            renewedUser.content.startsWith("[carried over from the previous session: второй"),
         )
         assertTrue(renewed.none { it is AgentMessage.User && it.content.contains("первый") })
         // The renewed session continues cold: the next turn carries no handover.
         clock += 1_000
         orch.ask("и ещё")
         val after = backend.requests.last()
-        assertFalse((after.last() as AgentMessage.User).content.contains("перенесено из прошлой сессии"))
+        assertFalse((after.last() as AgentMessage.User).content.contains("carried over from the previous session"))
         assertTrue(after.any { it is AgentMessage.User && it.content.contains("третий") })
     }
 
     // The handover is capped at 400 chars with injected markers stripped: the last turn below
-    // carries a consumed pick ([выбор: ...]), a fast-path note ([выполнено ранее: ...]) and a
+    // carries a consumed pick ([choice: ...]), a fast-path note ([already done: ...]) and a
     // long answer, so the renewal digest must be clipped and carry neither marker — replaying
     // them would re-bind a spent pick and a stale completion claim to the new session.
     @Test fun session_renewal_clips_handover_and_strips_injected_markers() = runTest {
@@ -259,14 +259,49 @@ class AgentOrchestratorTest {
         val renewedUser = renewed.last() as AgentMessage.User
         assertTrue(
             renewedUser.content,
-            renewedUser.content.startsWith("[перенесено из прошлой сессии: "),
+            renewedUser.content.startsWith("[carried over from the previous session: "),
         )
         val handover = renewedUser.content.substringAfter(": ").substringBefore("]\n")
         assertEquals("handover must be clipped to exactly 400 chars: $handover", 400, handover.length)
         assertTrue("handover head lost: $handover", handover.startsWith("поехали во вторую"))
-        assertFalse(handover, handover.contains("[выбор:"))
-        assertFalse(handover, handover.contains("выполнено ранее"))
-        assertFalse(handover, handover.contains("(время"))
+        assertFalse(handover, handover.contains("[choice:"))
+        assertFalse(handover, handover.contains("already done"))
+        assertFalse(handover, handover.contains("(time"))
+    }
+
+    // The INJECTED_MARKER rewrite added a third branch for the handover prefix itself: a line
+    // from the first turn after a renewal carries "[carried over from the previous session: …]",
+    // and a second renewal digesting that line must strip it instead of nesting it.
+    @Test fun session_renewal_strips_carried_over_prefix_from_second_handover() = runTest {
+        val backend = FakeBackend(replies = ArrayDeque(List(40) { answer("ответ $it") }))
+        val orch = orchestrator(backend)
+        coEvery { repo.sessionResumeWindowSec() } returns 300
+        repeat(30) {
+            clock += 1_000  // stay inside the resume window so renewal, not TTL, ends the session
+            orch.ask("вопрос $it")
+        }
+        // 31st turn: first renewal; the renewed user line carries the handover prefix.
+        clock += 1_000
+        orch.ask("вопрос 30")
+        val firstUser = backend.requests.last().last() as AgentMessage.User
+        assertTrue(
+            firstUser.content,
+            firstUser.content.startsWith("[carried over from the previous session: вопрос 29"),
+        )
+        // 32nd turn: a big line crosses the byte budget while the last user line still carries
+        // the first handover — the second digest must strip that prefix, not re-carry it.
+        clock += 1_000
+        orch.ask("следующий ${"y".repeat(61_000)}")
+        val renewed = backend.requests.last()
+        assertEquals(3, renewed.size)  // two system messages + the renewed user line
+        val renewedUser = renewed.last() as AgentMessage.User
+        assertTrue(
+            renewedUser.content,
+            renewedUser.content.startsWith("[carried over from the previous session: вопрос 30"),
+        )
+        val handover = renewedUser.content.substringAfter(": ").substringBefore("]\n")
+        assertFalse(handover, handover.contains("carried over from the previous session"))
+        assertFalse(handover, handover.contains("вопрос 29"))
     }
 
     // A trigger belongs to one utterance: a recorded trigger cleared when the mic session ends
@@ -296,7 +331,11 @@ class AgentOrchestratorTest {
         assertTrue(nonSystem.first() is AgentMessage.User)
         assertTrue(nonSystem.zipWithNext().none { (a, b) -> a is AgentMessage.Assistant && b is AgentMessage.Assistant })
         assertTrue(msgs.any { it is AgentMessage.User && it.content.contains("открой окно водителя") })
-        assertTrue(msgs.none { it is AgentMessage.Assistant && it.content == "[выполнено: открой окно водителя]" })
+        assertTrue(msgs.none { it is AgentMessage.Assistant && it.content == "[already done: открой окно водителя]" })
+        // The fast-path note rides the user line with the English already-done marker.
+        assertTrue(
+            msgs.any { it is AgentMessage.User && it.content.contains("[already done: открой окно водителя]") },
+        )
     }
 
     @Test fun note_action_survives_within_ttl() = runTest {
@@ -371,8 +410,14 @@ class AgentOrchestratorTest {
         }.timeInMillis
         orch.ask("что там с зарядом")
         // The date moved out of the cached static block into the second system message.
+        // 5 July 2026 is a Sunday; the clock is fixed at local noon so the weekday and the
+        // trailing period pin the full U2 contract, not just its prefix.
         val system = backend.requests.single()[1] as AgentMessage.System
-        assertTrue(system.content.contains("Сегодня 5 июля 2026 года"))
+        assertTrue(
+            "expected full English date line, got: ${system.content.take(60)}",
+            system.content.startsWith("Today, 5 July 2026, Sunday."),
+        )
+        assertFalse(system.content.contains("Сегодня"))
     }
 
     // The driving hint rides on the user turn, not on the system prompt: system + tools must
@@ -417,7 +462,7 @@ class AgentOrchestratorTest {
         val backend = FakeBackend(replies = ArrayDeque(listOf(answer("16:35"))))
         orchestrator(backend).ask("сколько времени")
         val user = backend.requests.single().last() as AgentMessage.User
-        assertEquals("сколько времени (время 16:35)", user.content)
+        assertEquals("сколько времени (time 16:35)", user.content)
     }
 
     // The time changes every minute; the system messages are frozen for the session, so the
@@ -437,7 +482,7 @@ class AgentOrchestratorTest {
         assertEquals(first[0], second[0])
         assertEquals(first[1], second[1])
         assertFalse((first + second).any { it.content.contains("16:29") || it.content.contains("16:42") })
-        assertEquals("а погода (время 16:42)", (backend.requests[1].last() as AgentMessage.User).content)
+        assertEquals("а погода (time 16:42)", (backend.requests[1].last() as AgentMessage.User).content)
     }
 
     // --- Task 9: tool outcomes journal ---
@@ -622,10 +667,10 @@ class AgentOrchestratorTest {
         assertEquals(AgentOrchestrator.SYSTEM_PROMPT,
             (backend.requests.single().first() as AgentMessage.System).content)
         val sys = backend.requests.single()[1] as AgentMessage.System
-        assertTrue(sys.content.contains("ХАРАКТЕР:"))
-        assertTrue(sys.content.contains("Тебя зовут Лео"))
-        assertTrue(sys.content.contains("шутку или анекдот"))
-        assertFalse(AgentOrchestrator.SYSTEM_PROMPT.contains("ХАРАКТЕР"))
+        assertTrue(sys.content.contains("CHARACTER:"))
+        assertTrue(sys.content.contains("Your name is Лео"))
+        assertTrue(sys.content.contains("tell a joke or funny story"))
+        assertFalse(AgentOrchestrator.SYSTEM_PROMPT.contains("CHARACTER"))
     }
 
     // Driver facts go last, after the persona block: the static prompt and the persona are the
@@ -641,9 +686,9 @@ class AgentOrchestratorTest {
         orch.ask("привет")
         val sys = (backend.requests.single()[1] as AgentMessage.System).content
         assertTrue(sys.contains("- Водителя зовут Андрей"))
-        // "О ВОДИТЕЛЕ" also occurs inside SYSTEM_PROMPT (the rule that points the model at the
+        // "ABOUT THE DRIVER" also occurs inside SYSTEM_PROMPT (the rule that points the model at the
         // section), so pin the section header itself, not the bare words.
-        assertTrue(sys.indexOf("О ВОДИТЕЛЕ (факты") > sys.indexOf("ХАРАКТЕР:"))
+        assertTrue(sys.indexOf("ABOUT THE DRIVER (facts") > sys.indexOf("CHARACTER:"))
     }
 
     // Wave 5: the live history dies when the resume window passes, so an exchange the
@@ -710,7 +755,7 @@ class AgentOrchestratorTest {
         val defaultSys = defaultBackend.requests.single().filterIsInstance<AgentMessage.System>()
         val ruSys = ruBackend.requests.single().filterIsInstance<AgentMessage.System>()
         assertEquals(defaultSys, ruSys)
-        assertFalse(ruSys.any { it.content.contains("ЯЗЫК:") })
+        assertFalse(ruSys.any { it.content.contains("LANGUAGE:") })
     }
 
     @Test
@@ -745,12 +790,12 @@ class AgentOrchestratorTest {
         val ruSys = ruBackend.requests.single().filterIsInstance<AgentMessage.System>()
         val deSys = deBackend.requests.single().filterIsInstance<AgentMessage.System>()
         assertEquals(AgentOrchestrator.SYSTEM_PROMPT, ruSys.first().content)
-        assertFalse(deSys.first().content.contains("отвечай по-русски"))
+        assertFalse(deSys.first().content.contains("answer in Russian"))
         assertTrue(deSys.first().content.contains("German"))
         val lastSys = deSys.last().content
-        assertTrue(lastSys, lastSys.contains("ЯЗЫК:"))
+        assertTrue(lastSys, lastSys.contains("LANGUAGE:"))
         assertTrue(lastSys, lastSys.contains("German"))
-        assertTrue(lastSys, lastSys.contains("Отвечай только на этом языке"))
+        assertTrue(lastSys, lastSys.contains("Reply only in this language"))
     }
 
     @Test

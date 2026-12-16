@@ -39,39 +39,39 @@ internal fun agentToolSchemas(includeAutomationTools: Boolean): JSONArray = JSON
 private fun JSONArray.addVehicleAndStatsSchemas() {
     val range = JSONObject()
         .put("period", prop("string", "day/week/month", listOf("day", "week", "month")))
-        .put("from", prop("string", "ГГГГ-ММ-ДД"))
-        .put("to", prop("string", "ГГГГ-ММ-ДД"))
+        .put("from", prop("string", "YYYY-MM-DD"))
+        .put("to", prop("string", "YYYY-MM-DD"))
     val tripProps = JSONObject()
         .put("mode", prop("string", "summary/recent/counters/tariffs", listOf("summary", "recent", "counters", "tariffs")))
         .put("limit", prop("integer", "1..5"))
         .put("period", prop("string", "day/week/month", listOf("day", "week", "month")))
-        .put("from", prop("string", "ГГГГ-ММ-ДД"))
-        .put("to", prop("string", "ГГГГ-ММ-ДД"))
-    put(tool("get_vehicle_state", "Состояние авто: SOC, зарядка (кВт/V/I), запас, климат, окна, двери, багажники, шины, свет, GPS, Место. age_s>60 — устарели.", JSONObject(), emptyList()))
+        .put("from", prop("string", "YYYY-MM-DD"))
+        .put("to", prop("string", "YYYY-MM-DD"))
+    put(tool("get_vehicle_state", "Car state: SOC, charging (kW/V/I), range, climate, windows, doors, trunks, tyres, lights, GPS, Place. age_s>60 — stale.", JSONObject(), emptyList()))
     put(tool(
         "get_car_health",
-        "Диагностика (только чтение): ТО, ошибки приборки, сохранённый DTC-скан, TPMS, изоляция/калибровка батареи, t° моторов, PM2.5.",
+        "Diagnostics (read-only): maintenance, dashboard faults, saved DTC scan, TPMS, battery isolation/calibration, motor temperatures, PM2.5.",
         JSONObject().put("section", prop("string", enum = listOf("all", "maintenance", "dtc", "tpms", "battery", "motors", "air"))),
         emptyList(),
     ))
-    put(tool("query_trips", "Поездки: итог за период (summary), последние (recent), TRIP 1/2 (counters), тарифы (tariffs).", tripProps, emptyList()))
-    put(tool("query_charges", "Статистика зарядок (AC/DC) за период или даты from/to.", range, emptyList()))
+    put(tool("query_trips", "Trips: period summary (summary), recent (recent), TRIP 1/2 (counters), tariffs (tariffs).", tripProps, emptyList()))
+    put(tool("query_charges", "Charging statistics (AC/DC) for a period or from/to dates.", range, emptyList()))
     put(tool(
         "add_charge",
-        "Записать зарядку: soc_start+soc_end или kwh. Прочитай итог.",
+        "Record a charging session: soc_start+soc_end or kwh. Read the result.",
         JSONObject()
-            .put("type", prop("string", "AC (умолч.) / DC", listOf("AC", "DC")))
+            .put("type", prop("string", "AC (default) / DC", listOf("AC", "DC")))
             .put("soc_start", prop("integer"))
             .put("soc_end", prop("integer"))
             .put("kwh", prop("number"))
             .put("tariff", prop("number"))
-            .put("date", prop("string", "ГГГГ-ММ-ДД")),
+            .put("date", prop("string", "YYYY-MM-DD")),
         emptyList(),
     ))
     put(tool(
         "get_stats_summary",
-        "Динамика расхода и поездок (текущий период к прошлому) + выводы локальных инсайтов.",
-        JSONObject().put("period", prop("string", "week=7д, month=30д", listOf("week", "month"))),
+        "Consumption and trip dynamics (current period vs previous) + local insight findings.",
+        JSONObject().put("period", prop("string", "week=7d, month=30d", listOf("week", "month"))),
         emptyList(),
     ))
 }
@@ -79,7 +79,7 @@ private fun JSONArray.addVehicleAndStatsSchemas() {
 private fun JSONArray.addControlSchemas() {
     put(tool(
         "vehicle_control",
-        "Управление авто. Окна: open/half/vent (без %). " +
+        "Car control. Windows: open/half/vent (no %). " +
             "window(all/front/rear/driver/passenger/rear_left/rear_right, open/close/half/vent); " +
             "sunroof/sunshade(open/close/half/vent/stop/comfort); " +
             "climate(on/off/set_temp 16..33/fan 1..7, target: mirror/defrost_front/recirc/wind_*/auto/flow); " +
@@ -89,24 +89,24 @@ private fun JSONArray.addControlSchemas() {
             "spoiler(up/down/auto); wiper(up/park); hud/battery_preheat(on/off).",
         JSONObject()
             .put("device", prop("string", enum = VEHICLE_DEVICES))
-            .put("target", prop("string", "Зона/элемент"))
-            .put("action", prop("string", "Действие или режим"))
-            .put("value", prop("integer", "Числовое значение")),
+            .put("target", prop("string", "Zone/element"))
+            .put("action", prop("string", "Action or mode"))
+            .put("value", prop("integer", "Numeric value")),
         listOf("device", "action"),
     ))
     put(tool(
         "headunit_control",
-        "ГУ: home, back, sentry (охрана), hotspot (Wi-Fi), screen (экран), cluster_projection (приборка), set_theme (тема auto/dark/light).",
+        "Head unit: home, back, sentry (guard), hotspot (Wi-Fi), screen (display), cluster_projection (instrument cluster), set_theme (theme auto/dark/light).",
         JSONObject()
             .put("action", prop("string", enum = listOf("home", "back", "sentry", "hotspot", "screen", "cluster_projection", "set_theme")))
-            .put("on", prop("boolean", "вкл/выкл"))
+            .put("on", prop("boolean", "on/off"))
             .put("theme", prop("string", enum = listOf("auto", "dark", "light"))),
         listOf("action"),
     ))
-    put(tool("media_volume", "Громкость: число, +N/-N, mute, unmute.", JSONObject().put("op", prop("string")), listOf("op")))
+    put(tool("media_volume", "Volume: a number, +N/-N, mute, unmute.", JSONObject().put("op", prop("string")), listOf("op")))
     put(tool(
         "media_control",
-        "Медиаплеер: play, pause, next, previous, now_playing (что сейчас играет).",
+        "Media player: play, pause, next, previous, now_playing (what is playing now).",
         JSONObject().put("action", prop("string", enum = listOf("play", "pause", "next", "previous", "now_playing"))),
         listOf("action"),
     ))
@@ -115,7 +115,7 @@ private fun JSONArray.addControlSchemas() {
 private fun JSONArray.addMediaAndAppSchemas() {
     put(tool(
         "play_music",
-        "Яндекс Музыка: без query — Моя волна; с query — трек/артист.",
+        "Yandex Music: without query — My Wave; with query — track/artist.",
         JSONObject()
             .put("query", prop("string"))
             .put("mode", prop("string", enum = listOf("play", "search"))),
@@ -123,16 +123,16 @@ private fun JSONArray.addMediaAndAppSchemas() {
     ))
     put(tool(
         "youtube",
-        "YouTube: включить или найти видео.",
+        "YouTube: turn on or find a video.",
         JSONObject()
             .put("query", prop("string"))
             .put("mode", prop("string", enum = listOf("play", "search"))),
         listOf("query"),
     ))
-    put(tool("launch_app", "Запустить приложение по названию (навигатор, карты, музыка, камера, браузер, ютуб, настройки, файлы, АБРП, телефон).", JSONObject().put("name", prop("string")), listOf("name")))
+    put(tool("launch_app", "Launch an app by name (navigator, maps, music, camera, browser, YouTube, settings, files, ABRP, phone).", JSONObject().put("name", prop("string")), listOf("name")))
     put(tool(
         "split_screen",
-        "Сплит 1/3+2/3: start (narrow_app+wide_app или пусто=посл. пара), mirror, swap, change(side+app), exit.",
+        "Split 1/3+2/3: start (narrow_app+wide_app or empty=last pair), mirror, swap, change(side+app), exit.",
         JSONObject()
             .put("action", prop("string", enum = listOf("start", "mirror", "swap", "change", "exit")))
             .put("narrow_app", prop("string"))
@@ -141,25 +141,25 @@ private fun JSONArray.addMediaAndAppSchemas() {
             .put("app", prop("string")),
         listOf("action"),
     ))
-    put(tool("end_conversation", "Закрыть помощника ТОЛЬКО по прямой просьбе («выключись», «хватит»). Ответь коротким прощанием.", JSONObject(), emptyList()))
+    put(tool("end_conversation", "Close the assistant ONLY on a direct request (\"turn off\", \"that's enough\"). Reply with a short goodbye.", JSONObject(), emptyList()))
 }
 
 private fun JSONArray.addNavigationSchemas() {
-    val appProp = prop("string", "maps = Я.Карты", listOf("navigator", "maps"))
+    val appProp = prop("string", "maps = Yandex Maps", listOf("navigator", "maps"))
     put(tool(
         "navigate_to",
-        "Маршрут (в т.ч. Дом/Работа). enough=false или charge_note — предупреди и предложи find_chargers. Без маршрута — show_on_map.",
+        "Route (incl. Home/Work). enough=false or charge_note — warn and suggest find_chargers. Without a route — show_on_map.",
         JSONObject()
             .put("destination", prop("string"))
             .put("lat", prop("number"))
             .put("lon", prop("number"))
-            .put("go", prop("boolean", "true=поехали"))
+            .put("go", prop("boolean", "true=go"))
             .put("app", appProp),
         emptyList(),
     ))
     put(tool(
         "show_on_map",
-        "Карта без маршрута: mode=search (query) или mode=point (destination или lat/lon).",
+        "Map without a route: mode=search (query) or mode=point (destination or lat/lon).",
         JSONObject()
             .put("mode", prop("string", enum = listOf("search", "point")))
             .put("query", prop("string"))
@@ -171,7 +171,7 @@ private fun JSONArray.addNavigationSchemas() {
     ))
     put(tool(
         "find_chargers",
-        "Зарядки (РБ: BETA с живыми статусами, иначе OSM). where=ahead («по пути») или around; выбор — navigate_to(lat,lon).",
+        "Chargers (Belarus: BETA with live statuses, otherwise OSM). where=ahead (\"on the way\") or around; pick — navigate_to(lat,lon).",
         JSONObject()
             .put("city", prop("string"))
             .put("radius_km", prop("integer", "1..100"))
@@ -179,27 +179,27 @@ private fun JSONArray.addNavigationSchemas() {
             .put("where", prop("string", enum = ChargerWhere.entries.map { it.code })),
         emptyList(),
     ))
-    put(tool("range_to_destination", "Хватит ли заряда до точки (примерно ×1.25). reserve_km<20% — предложи зарядку.", JSONObject().put("destination", prop("string")), listOf("destination")))
+    put(tool("range_to_destination", "Whether the charge is enough to reach the point (approx. ×1.25). reserve_km<20% — suggest charging.", JSONObject().put("destination", prop("string")), listOf("destination")))
 }
 
 private fun JSONArray.addInfoSchemas() {
-    put(tool("get_route_info", "Ведение Навигатора: манёвр, остаток, ETA, лимит скорости, SOC, energy_estimate.", JSONObject(), emptyList()))
-    put(tool("get_weather", "Погода сейчас и 3 дня. Без city — по GPS.", JSONObject().put("city", prop("string")), emptyList()))
+    put(tool("get_route_info", "Navigator guidance: manoeuvre, remaining, ETA, speed limit, SOC, energy_estimate.", JSONObject(), emptyList()))
+    put(tool("get_weather", "Weather now and for 3 days. Without city — by GPS.", JSONObject().put("city", prop("string")), emptyList()))
     put(tool(
         "where_am_i",
-        "Где авто: ближайшие нас. пункты (OSM) до центра. Известны центры: насколько близко, а не в каком месте она. На \"где я\"; не ищи координаты через web_search.",
+        "Where the car is: nearest settlements (OSM) to their centre. Centres known: how close, not which place it is in. For \"where am I\"; do not look up coordinates via web_search.",
         JSONObject(), emptyList(),
     ))
-    put(tool("web_search", "Поиск в интернете вне других инструментов.", JSONObject().put("query", prop("string")), listOf("query")))
+    put(tool("web_search", "Web search outside other tools.", JSONObject().put("query", prop("string")), listOf("query")))
     put(tool(
         "get_app_status",
-        "Статус служб BYDMate и (include_hu_load=true) нагрузка ГУ (CPU/RAM/t°/топ-3). Только чтение.",
+        "BYDMate service status and (include_hu_load=true) head-unit load (CPU/RAM/t°/top-3). Read-only.",
         JSONObject().put("include_hu_load", prop("boolean")),
         emptyList(),
     ))
     put(tool(
         "search_app_help",
-        "Офлайн-поиск по справке и (include_changelog=true) списку изменений BYDMate.",
+        "Offline help search and (include_changelog=true) BYDMate changelog.",
         JSONObject()
             .put("query", prop("string"))
             .put("include_changelog", prop("boolean")),
@@ -207,7 +207,7 @@ private fun JSONArray.addInfoSchemas() {
     ))
     put(tool(
         "get_app_changelog",
-        "Что нового в версиях BYDMate (офлайн). Без параметров — текущая/последняя версия.",
+        "What's new in BYDMate versions (offline). Without parameters — current/latest version.",
         JSONObject()
             .put("version", prop("string"))
             .put("count", prop("integer")),
@@ -217,20 +217,20 @@ private fun JSONArray.addInfoSchemas() {
 
 private fun JSONArray.addAutomationSchemas(includeAutomationTools: Boolean) {
     if (includeAutomationTools) {
-        put(tool("run_automation", "Запустить автоматизацию по имени.", JSONObject().put("name", prop("string", "Имя правила")), listOf("name")))
+        put(tool("run_automation", "Run an automation by name.", JSONObject().put("name", prop("string", "Rule name")), listOf("name")))
     }
-    put(tool("list_automations", "Список автоматизаций с триггерами, действиями и последним запуском.", JSONObject(), emptyList()))
+    put(tool("list_automations", "List of automations with triggers, actions, and last run.", JSONObject(), emptyList()))
     if (!includeAutomationTools) return
     put(tool(
         "set_automation_enabled",
-        "Включить/выключить автоматизацию по имени.",
+        "Enable/disable an automation by name.",
         JSONObject().put("name", prop("string")).put("enabled", prop("boolean")),
         listOf("name", "enabled"),
     ))
-    put(tool("get_automation_builder_guide", "Справочник param/operator/enum/actions/command_id для create_automation.", JSONObject(), emptyList()))
+    put(tool("get_automation_builder_guide", "Reference for param/operator/enum/actions/command_id for create_automation.", JSONObject(), emptyList()))
     put(tool(
         "create_automation",
-        "Создать правило (1 триггер + действия). Для точных param/operator/actions/command_id вызови get_automation_builder_guide.",
+        "Create a rule (1 trigger + actions). For exact param/operator/actions/command_id call get_automation_builder_guide.",
         JSONObject()
             .put("name", prop("string"))
             .put("trigger", JSONObject()
@@ -261,12 +261,12 @@ private fun JSONArray.addAutomationSchemas(includeAutomationTools: Boolean) {
 }
 
 private fun JSONArray.addPlaceAndMemorySchemas(includeAutomationTools: Boolean) {
-    put(tool("list_places", "Список Мест (имя, координаты, радиус).", JSONObject(), emptyList()))
+    put(tool("list_places", "List of Places (name, coordinates, radius).", JSONObject(), emptyList()))
     put(tool(
         "create_place",
-        "Сохранить Место (без lat/lon — текущий GPS).",
+        "Save a Place (without lat/lon — current GPS).",
         JSONObject()
-            .put("name", prop("string", "до 40 симв."))
+            .put("name", prop("string", "up to 40 characters"))
             .put("lat", prop("number"))
             .put("lon", prop("number"))
             .put("radius_m", prop("integer", "20..500")),
@@ -276,16 +276,16 @@ private fun JSONArray.addPlaceAndMemorySchemas(includeAutomationTools: Boolean) 
     val slotEnum = DriverMemory.Slot.entries.map { it.key }
     put(tool(
         "remember_fact",
-        "Запомнить факт о водителе (slot для имени/привычек, replace_id для правки).",
+        "Remember a fact about the driver (slot for name/habits, replace_id for edits).",
         JSONObject()
             .put("fact", prop("string"))
             .put("slot", prop("string", enum = slotEnum))
-            .put("replace_id", prop("string", "ID, напр. f1")),
+            .put("replace_id", prop("string", "ID, e.g. f1")),
         listOf("fact"),
     ))
     put(tool(
         "forget_fact",
-        "Забыть факт о водителе (id, slot, fact или all=true).",
+        "Forget a driver fact (id, slot, fact or all=true).",
         JSONObject()
             .put("id", prop("string"))
             .put("slot", prop("string", enum = slotEnum))

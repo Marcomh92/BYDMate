@@ -51,7 +51,8 @@ class PlaceDetailsSchemasTest {
         val description = function().getString("description")
 
         assertTrue(description.isNotBlank())
-        assertTrue(description.contains("место"))
+        assertTrue(description.contains("specific place"))
+        assertTrue(description.contains("Do not use for general web search"))
     }
 
     @Test

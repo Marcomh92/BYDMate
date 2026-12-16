@@ -18,9 +18,9 @@ internal fun placeDetailsSchema(): JSONObject = JSONObject()
             .put("name", "place_details")
             .put(
                 "description",
-                "Узнаёт адрес, часы работы на сегодня и время в пути от машины до конкретного места. " +
-                    "Вызывай, когда водитель спрашивает про конкретное место, его часы или как до него доехать. " +
-                    "Не используй для общего поиска в интернете.",
+                "Finds the address, today's opening hours and the driving time from the car to a specific place. " +
+                    "Call when the driver asks about a specific place, its hours, or how to get there. " +
+                    "Do not use for general web search.",
             )
             .put(
                 "parameters",
@@ -33,13 +33,13 @@ internal fun placeDetailsSchema(): JSONObject = JSONObject()
                                 "query",
                                 JSONObject()
                                     .put("type", "string")
-                                    .put("description", "Название и/или адрес места, например «Аптека 36.6»"),
+                                    .put("description", "Place name and/or address, e.g. \"Apteka 36.6\""),
                             )
                             .put(
                                 "city",
                                 JSONObject()
                                     .put("type", "string")
-                                    .put("description", "Город, если он не назван в query; необязательно"),
+                                    .put("description", "City, if not named in query; optional"),
                             ),
                     )
                     .put("required", JSONArray().put("query")),

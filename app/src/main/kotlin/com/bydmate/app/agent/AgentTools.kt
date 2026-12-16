@@ -952,11 +952,9 @@ class AgentTools @Inject @Suppress("LongParameterList") constructor( // Hilt-inj
     /** One-shot completion with the openrouter:web_search server tool doing the search server-side. */
     private suspend fun openRouterWebSearch(conn: LlmConnection, query: String): String {
         val lang = currentVoiceLanguage()
-        val systemPrompt = if (lang == VoiceLanguage.RU) {
-            "Найди в интернете актуальную информацию по запросу пользователя и изложи факты кратко, по-русски, с датами и источниками."
-        } else {
-            "Find up-to-date information on the web for the user's query and summarize the facts concisely in ${lang.promptName}, with dates and sources."
-        }
+        val systemPrompt =
+            "Find up-to-date information on the web for the user's query and summarize the facts " +
+                "concisely in ${lang.promptName}, with dates and sources."
         val messages = JSONArray()
             .put(JSONObject().put("role", "system").put("content", systemPrompt))
             .put(JSONObject().put("role", "user").put("content", query))

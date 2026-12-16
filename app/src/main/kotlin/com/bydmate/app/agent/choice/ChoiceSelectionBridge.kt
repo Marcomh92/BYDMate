@@ -49,12 +49,12 @@ class ChoiceSelectionBridge @Inject constructor(
      *
      * The label can come from a contact or a place name in later units, so it is flattened to one
      * line and stripped of the brackets this note itself uses: a newline inside a label would
-     * otherwise forge a `[выполнено ранее: …]` prefix, the strongest false claim in the prompt.
+     * otherwise forge an `[already done: …]` prefix, the strongest false claim in the prompt.
      */
     fun note(selection: ChoiceSelection): String {
         val kind = clean(selection.kind, MAX_KIND).ifBlank { "unknown" }
         val label = clean(selection.label, MAX_LABEL).ifBlank { "-" }
-        return "[выбор: $kind, вариант ${selection.index}, $label] "
+        return "[choice: $kind, option ${selection.index}, $label] "
     }
 
     private fun clean(raw: String, max: Int): String = raw

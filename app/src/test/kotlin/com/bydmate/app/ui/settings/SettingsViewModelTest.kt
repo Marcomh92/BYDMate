@@ -69,7 +69,9 @@ import io.mockk.slot
 import io.mockk.verify
 import com.bydmate.app.agent.AgentOrchestrator
 import com.bydmate.app.agent.AgentResult
+import com.bydmate.app.agent.DriverMemory
 import com.bydmate.app.agent.LlmConnectionCheck
+import com.bydmate.app.agent.MaxFactsResult
 import com.bydmate.app.agent.LlmConnectionResolver
 import com.bydmate.app.data.vehicle.HelperBootstrap
 import com.bydmate.app.data.vehicle.HelperClient
@@ -832,6 +834,97 @@ class SettingsViewModelTest {
 
         assertEquals(emptyList<String>(), vm.uiState.value.agentMemoryFacts)
         assertEquals(emptyList<String>(), com.bydmate.app.agent.DriverMemory(prefs).facts())
+    }
+
+    // --- U1: configurable driver-memory fact limit ---
+
+    @Test fun `agent memory limit defaults to 12 and loads the stored value`() = runTest {
+        // The constructor default is what a pre-load row or dialog sees before loadSettings lands.
+        assertEquals(DriverMemory.MAX_FACTS, SettingsUiState().agentMemoryMaxFacts)
+        assertEquals(12, SettingsUiState().agentMemoryMaxFacts)
+        val prefs = voicePrefs()
+        prefs.edit().clear().commit()
+
+        val fresh = buildViewModel()
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertEquals(DriverMemory.MAX_FACTS, fresh.uiState.value.agentMemoryMaxFacts)
+
+        prefs.edit().putInt(DriverMemory.KEY_MAX_FACTS, 5).commit()
+        val reread = buildViewModel()
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertEquals(5, reread.uiState.value.agentMemoryMaxFacts)
+    }
+
+    @Test fun `refreshAgentMemory picks up a limit changed outside the viewmodel`() = runTest {
+        voicePrefs().edit().clear().commit()
+        val vm = buildViewModel()
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertEquals(DriverMemory.MAX_FACTS, vm.uiState.value.agentMemoryMaxFacts)
+
+        voicePrefs().edit().putInt(DriverMemory.KEY_MAX_FACTS, 4).commit()
+        vm.refreshAgentMemory()
+        assertEquals(4, vm.uiState.value.agentMemoryMaxFacts)
+    }
+
+    @Test fun `setAgentMemoryMaxFacts persists an accepted limit and updates state`() = runTest {
+        voicePrefs().edit().clear().commit()
+        val vm = buildViewModel()
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        val result = vm.setAgentMemoryMaxFacts(3)
+
+        assertEquals(MaxFactsResult.Updated(3), result)
+        assertEquals(3, vm.uiState.value.agentMemoryMaxFacts)
+        assertEquals(3, voicePrefs().getInt(DriverMemory.KEY_MAX_FACTS, -1))
+    }
+
+    @Test fun `setAgentMemoryMaxFacts accepts the 1 and 50 boundaries`() = runTest {
+        voicePrefs().edit().clear().commit()
+        val vm = buildViewModel()
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        assertEquals(MaxFactsResult.Updated(1), vm.setAgentMemoryMaxFacts(1))
+        assertEquals(1, vm.uiState.value.agentMemoryMaxFacts)
+        assertEquals(MaxFactsResult.Updated(50), vm.setAgentMemoryMaxFacts(50))
+        assertEquals(50, vm.uiState.value.agentMemoryMaxFacts)
+        assertEquals(50, voicePrefs().getInt(DriverMemory.KEY_MAX_FACTS, -1))
+    }
+
+    @Test fun `setAgentMemoryMaxFacts below the stored fact count is rejected and changes nothing`() = runTest {
+        val prefs = voicePrefs()
+        prefs.edit().clear().commit()
+        val seed = DriverMemory(prefs)
+        seed.remember("fact one")
+        seed.remember("fact two")
+        seed.remember("fact three")
+        val vm = buildViewModel()
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertEquals(3, vm.uiState.value.agentMemoryFacts.size)
+
+        val result = vm.setAgentMemoryMaxFacts(2)
+
+        assertTrue(result is MaxFactsResult.BelowCurrentFacts)
+        assertEquals(3, (result as MaxFactsResult.BelowCurrentFacts).currentFacts)
+        assertEquals(DriverMemory.MAX_FACTS, vm.uiState.value.agentMemoryMaxFacts)
+        assertEquals(3, vm.uiState.value.agentMemoryFacts.size)
+        assertFalse(prefs.contains(DriverMemory.KEY_MAX_FACTS))
+    }
+
+    @Test fun `setAgentMemoryMaxFacts outside 1 to 50 is rejected and changes nothing`() = runTest {
+        val prefs = voicePrefs()
+        prefs.edit().clear().commit()
+        val vm = buildViewModel()
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        val low = vm.setAgentMemoryMaxFacts(0)
+        val high = vm.setAgentMemoryMaxFacts(51)
+
+        assertTrue(low is MaxFactsResult.InvalidRange)
+        assertEquals(1, (low as MaxFactsResult.InvalidRange).min)
+        assertEquals(50, low.max)
+        assertTrue(high is MaxFactsResult.InvalidRange)
+        assertEquals(DriverMemory.MAX_FACTS, vm.uiState.value.agentMemoryMaxFacts)
+        assertFalse(prefs.contains(DriverMemory.KEY_MAX_FACTS))
     }
 
     // Final review fix, finding 3: a legacy "denis"/"dmitri" id read verbatim into state left no

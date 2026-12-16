@@ -481,7 +481,7 @@ class AgentToolsChargersTest {
         assertEquals(listOf("around", "ahead"),
             props.getJSONObject("where").getJSONArray("enum").let { a -> (0 until a.length()).map { a.getString(it) } })
         val description = schema.getString("description")
-        assertTrue(description, description.contains("по пути"))
+        assertTrue(description, description.contains("on the way"))
         assertTrue(description, description.contains("navigate_to"))
     }
 }

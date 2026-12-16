@@ -199,9 +199,9 @@ class AgentToolsWhereAmITest {
         val schemas = tools.schemas(includeAutomationTools = false)
         val fn = (0 until schemas.length()).map { schemas.getJSONObject(it).getJSONObject("function") }
             .single { it.getString("name") == "where_am_i" }
-        assertTrue(fn.getString("description").contains("где я"))
-        assertTrue(fn.getString("description").contains("не ищи координаты через web_search"))
-        assertTrue(fn.getString("description").contains("а не в каком месте она"))
+        assertTrue(fn.getString("description").contains("where am I"))
+        assertTrue(fn.getString("description").contains("do not look up coordinates via web_search"))
+        assertTrue(fn.getString("description").contains("not which place it is in"))
     }
 
     // Review: age used to be System.currentTimeMillis() - Location.time, so a wall-clock change

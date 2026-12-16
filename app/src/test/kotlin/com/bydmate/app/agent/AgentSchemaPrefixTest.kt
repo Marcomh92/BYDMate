@@ -139,4 +139,36 @@ class AgentSchemaPrefixTest {
         yield()
         assertEquals("toggling rules must keep schemas byte-identical", initial, t.schemas().toString())
     }
+
+    // U2's central contract is all-English instructions: a stray Russian fragment in any core
+    // schema description would slip past the per-description spot pins elsewhere. Serialized
+    // schemas carry only names/descriptions/enums — no tool-result data, which stays Russian.
+    @Test fun `core schemas carry no cyrillic instruction text`() {
+        val live = agentToolSchemas(true).toString()
+        assertFalse("Cyrillic leaked into core live schemas", CYRILLIC.containsMatchIn(live))
+        val detached = agentToolSchemas(false).toString()
+        assertFalse("Cyrillic leaked into core detached schemas", CYRILLIC.containsMatchIn(detached))
+    }
+
+    private companion object {
+        val CYRILLIC = Regex("[\\u0400-\\u04FF]")
+    }
+
+    @Test fun `core schemas expose 35 live tools and 29 detached tools`() {
+        val live = agentToolSchemas(true)
+        val detached = agentToolSchemas(false)
+        assertEquals(35, live.length())
+        assertEquals(29, detached.length())
+        val liveNames = (0 until live.length())
+            .map { live.getJSONObject(it).getJSONObject("function").getString("name") }.toSet()
+        val detachedNames = (0 until detached.length())
+            .map { detached.getJSONObject(it).getJSONObject("function").getString("name") }.toSet()
+        val withheld = setOf(
+            "run_automation", "set_automation_enabled", "get_automation_builder_guide",
+            "create_automation", "remember_fact", "forget_fact",
+        )
+        assertTrue(withheld.all { it in liveNames })
+        assertTrue(withheld.none { it in detachedNames })
+        assertEquals(liveNames - withheld, detachedNames)
+    }
 }

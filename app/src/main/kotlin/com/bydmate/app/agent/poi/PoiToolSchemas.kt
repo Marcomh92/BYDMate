@@ -18,8 +18,8 @@ internal fun findOnRouteSchema(): JSONObject = JSONObject()
             .put("name", "find_on_route")
             .put(
                 "description",
-                "Находит места заданного типа по пути и показывает список на выбор. " +
-                    "Вызывай, когда водитель просит «заправку/кофе/парковку по дороге».",
+                "Finds places of the given type along the route and shows a list to choose from. " +
+                    "Call when the driver asks for \"a gas station/coffee/parking along the way\".",
             )
             .put(
                 "parameters",
@@ -38,13 +38,13 @@ internal fun findOnRouteSchema(): JSONObject = JSONObject()
                                             PoiKind.entries.map { it.name.lowercase() },
                                         ),
                                     )
-                                    .put("description", "Тип места"),
+                                    .put("description", "Place type"),
                             )
                             .put(
                                 "max_detour_km",
                                 JSONObject()
                                     .put("type", "number")
-                                    .put("description", "Максимальный крюк в километрах, по умолчанию 4"),
+                                    .put("description", "Maximum detour in kilometres, default 4"),
                             ),
                     )
                     .put("required", JSONArray().put("kind")),

@@ -40,32 +40,33 @@ class AgentPersonaTest {
         }
     }
 
-    @Test fun `no em-dash anywhere in pools or prompt blocks`() {
+    @Test fun `no em-dash anywhere in spoken pools`() {
         val all = listOf("Готово", "Не получилось", "Не понял", "Ошибка")
         for (p in AgentPersona.entries) {
             for (s in all) repeat(20) { i ->
                 assertFalse(p.spokenPhrase(s, Random(i)).contains("—"))
             }
-            assertFalse(AgentPersonaPrompt.block(AgentIdentity("Лео", p)).contains("—"))
         }
+        // Prompt blocks are English instruction text and legitimately use em-dashes
+        // (e.g. "Bad Santa — a burnt-out cynic"); only spoken TTS pools must stay em-dash-free.
     }
 
     @Test fun `prompt block carries persona style, small talk rules and name`() {
         val named = AgentPersonaPrompt.block(AgentIdentity("Лео", AgentPersona.SNARKY))
-        assertTrue(named.contains("ХАРАКТЕР:"))
-        assertTrue(named.contains("Тебя зовут Лео"))
-        assertTrue(named.contains("шутку или анекдот"))
-        assertTrue(named.contains("сначала выполни"))
+        assertTrue(named.contains("CHARACTER:"))
+        assertTrue(named.contains("Your name is Лео"))
+        assertTrue(named.contains("tell a joke or funny story"))
+        assertTrue(named.contains("Controlling the car always takes priority"))
         val unnamed = AgentPersonaPrompt.block(AgentIdentity("", AgentPersona.NAVIGATOR))
-        assertFalse(unnamed.contains("Тебя зовут"))
-        assertTrue(unnamed.contains("ХАРАКТЕР:"))
+        assertFalse(unnamed.contains("Your name is"))
+        assertTrue(unnamed.contains("CHARACTER:"))
     }
 
     @Test fun `prompt block carries gender line matching identity gender`() {
         val male = AgentPersonaPrompt.block(AgentIdentity("Лео", AgentPersona.NAVIGATOR, TtsGender.MALE))
-        assertTrue(male.contains("\nТы говоришь о себе в мужском роде (сделал, включил)."))
+        assertTrue(male.contains("\nYou refer to yourself in the masculine gender (сделал, включил)."))
         val female = AgentPersonaPrompt.block(AgentIdentity("Лео", AgentPersona.NAVIGATOR, TtsGender.FEMALE))
-        assertTrue(female.contains("\nТы говоришь о себе в женском роде (сделала, включила)."))
+        assertTrue(female.contains("\nYou refer to yourself in the feminine gender (сделала, включила)."))
     }
 
     @Test fun `fillerPhrase returns a phrase from the persona's own filler pool`() {
@@ -124,11 +125,11 @@ class AgentPersonaTest {
 
     @Test fun `seasonal personas include distinct prompts and gendered spoken pools`() {
         val santaPrompt = AgentPersonaPrompt.block(AgentIdentity("Санта", AgentPersona.BAD_SANTA))
-        assertTrue(santaPrompt.contains("Плохой Санта"))
-        assertTrue(santaPrompt.contains("чёрный юмор"))
+        assertTrue(santaPrompt.contains("Bad Santa"))
+        assertTrue(santaPrompt.contains("black humour"))
         assertTrue(santaPrompt.contains("18+"))
         val reindeerPrompt = AgentPersonaPrompt.block(AgentIdentity("Олень", AgentPersona.KIND_REINDEER))
-        assertTrue(reindeerPrompt.contains("Добрый Олень"))
+        assertTrue(reindeerPrompt.contains("Kind Reindeer"))
         assertTrue(
             "Врубила, всё ебашит. Скажи спасибо, что я сегодня трезвая... ну ладно, почти живая." in
                 allSpoken(AgentPersona.BAD_SANTA, TtsGender.FEMALE),

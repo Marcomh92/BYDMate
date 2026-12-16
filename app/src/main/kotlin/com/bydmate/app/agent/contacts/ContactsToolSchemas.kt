@@ -13,19 +13,19 @@ import org.json.JSONObject
  */
 internal fun searchContactsSchema(): JSONObject = toolSchema(
     name = ContactsToolContributor.TOOL_SEARCH,
-    description = "Найти контакт по имени. Один — вернёт номер, несколько — список на выбор.",
+    description = "Find a contact by name. One — returns the number, several — a list to choose from.",
     required = listOf("query"),
     properties = JSONObject().apply {
-        put("query", stringProperty("Имя или часть номера"))
+        put("query", stringProperty("Name or part of the number"))
     },
 )
 
 internal fun navigateToContactSchema(): JSONObject = toolSchema(
     name = ContactsToolContributor.TOOL_NAVIGATE,
-    description = "Адрес контакта из записной книжки. Дальше вызови navigation_start сам.",
+    description = "Contact's address from the phone book. Then call navigation_start yourself.",
     required = listOf("query"),
     properties = JSONObject().apply {
-        put("query", stringProperty("Имя контакта"))
+        put("query", stringProperty("Contact name"))
     },
 )
 

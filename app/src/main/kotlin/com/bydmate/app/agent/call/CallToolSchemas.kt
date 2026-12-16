@@ -18,7 +18,7 @@ internal fun placeCallSchema(): JSONObject = JSONObject()
             .put("name", CallToolContributor.TOOL_PLACE_CALL)
             .put(
                 "description",
-                "Позвонить контакту из телефона. Номер только из search_contacts, иначе отказ.",
+                "Call a contact from the phone. Number only from search_contacts, otherwise refuse.",
             )
             .put(
                 "parameters",
@@ -31,13 +31,13 @@ internal fun placeCallSchema(): JSONObject = JSONObject()
                                 "contact",
                                 JSONObject()
                                     .put("type", "string")
-                                    .put("description", "Имя контакта"),
+                                    .put("description", "Contact name"),
                             )
                             .put(
                                 "number",
                                 JSONObject()
                                     .put("type", "string")
-                                    .put("description", "Какой номер, если их несколько"),
+                                    .put("description", "Which number, if there are several"),
                             ),
                     )
                     .put("required", JSONArray().put("contact")),

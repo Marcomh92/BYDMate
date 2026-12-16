@@ -26,8 +26,8 @@ data class CarPassportInput(
     val isHybrid: Boolean = false,
     val motorCount: Int? = null,
     val missingOptions: List<String> = emptyList(),
-    val distanceUnit: String = "км",
-    val pressureUnit: String = "бар",
+    val distanceUnit: String = "km",
+    val pressureUnit: String = "bar",
     val currency: String = "BYN",
     val placeNames: List<String> = emptyList(),
     val enabledAutomationNames: List<String> = emptyList(),
@@ -35,7 +35,7 @@ data class CarPassportInput(
 
 /**
  * Builds the compact deterministic Car Passport (~50 tokens, <= [MAX_CHARS] chars) and the
- * per-turn live micro-tag (`[P, 68%]`, `[D, 45 км/ч, 68%]`, `[P, 68%, зарядка]`).
+ * per-turn live micro-tag (`[P, 68%]`, `[D, 45 km/h, 68%]`, `[P, 68%, charging]`).
  */
 object CarPassportBuilder {
 
@@ -44,35 +44,35 @@ object CarPassportBuilder {
     private const val MAX_AUTOMATIONS = 6
     private const val MAX_MISSING_OPTIONS = 5
     private const val MIN_CLIP_TAIL = 8
-    private val PERSONAL_SEGMENT_PREFIXES = listOf("места:", "правила:")
-    private val VEHICLE_SEGMENT_PREFIXES = listOf("авто:", "нет:", "единицы:")
+    private val PERSONAL_SEGMENT_PREFIXES = listOf("places:", "rules:")
+    private val VEHICLE_SEGMENT_PREFIXES = listOf("car:", "missing:", "units:")
 
     fun build(input: CarPassportInput): String {
         val parts = mutableListOf<String>()
-        val powertrain = if (input.isHybrid) "гибрид" else "EV"
+        val powertrain = if (input.isHybrid) "hybrid" else "EV"
         val motorText = when (input.motorCount) {
-            1 -> "1 мотор"
-            2 -> "2 мотора"
+            1 -> "1 motor"
+            2 -> "2 motors"
             null -> null
-            else -> "${input.motorCount} мотора"
+            else -> "${input.motorCount} motors"
         }
         val spec = listOfNotNull(powertrain, motorText).joinToString(", ")
         val model = input.modelName?.trim()?.takeIf { it.isNotEmpty() }
-        parts += if (model != null) "АВТО: $model ($spec)" else "АВТО: BYD ($spec)"
+        parts += if (model != null) "CAR: $model ($spec)" else "CAR: BYD ($spec)"
 
         val missing = input.missingOptions.map(String::trim).filter(String::isNotEmpty)
             .distinct().take(MAX_MISSING_OPTIONS)
-        if (missing.isNotEmpty()) parts += "нет: ${missing.joinToString(", ")}"
+        if (missing.isNotEmpty()) parts += "missing: ${missing.joinToString(", ")}"
 
         val units = listOf(input.distanceUnit, input.pressureUnit, input.currency)
             .map(String::trim).filter(String::isNotEmpty)
-        if (units.isNotEmpty()) parts += "единицы: ${units.joinToString(", ")}"
+        if (units.isNotEmpty()) parts += "units: ${units.joinToString(", ")}"
 
         val places = input.placeNames.map(String::trim).filter(String::isNotEmpty).distinct()
-        if (places.isNotEmpty()) parts += formatList("места", places, MAX_PLACES)
+        if (places.isNotEmpty()) parts += formatList("places", places, MAX_PLACES)
 
         val rules = input.enabledAutomationNames.map(String::trim).filter(String::isNotEmpty).distinct()
-        if (rules.isNotEmpty()) parts += formatList("правила", rules, MAX_AUTOMATIONS)
+        if (rules.isNotEmpty()) parts += formatList("rules", rules, MAX_AUTOMATIONS)
 
         val joined = parts.joinToString("; ") + "."
         return if (joined.length <= MAX_CHARS) joined else clipToBudget(parts)
@@ -103,7 +103,7 @@ object CarPassportBuilder {
     }
 
     /**
-     * Drops personal list segments (`места:` and `правила:`) from a built passport while
+     * Drops personal list segments (`places:` and `rules:`) from a built passport while
      * keeping vehicle identity, powertrain, motor count, missing options, and units intact.
      * Used by detached automation sessions so saved places and active automations never leak.
      */
@@ -139,7 +139,7 @@ object CarPassportBuilder {
 
     /**
      * Compact live telemetry micro-tag attached to the User message on each turn, e.g.
-     * `[P, 68%]`, `[D, 45 км/ч, 68%]`, `[P, 68%, зарядка]`. Null when [data] is unavailable
+     * `[P, 68%]`, `[D, 45 km/h, 68%]`, `[P, 68%, charging]`. Null when [data] is unavailable
      * or carries no recognizable live fields.
      */
     fun liveMicroTag(data: DiParsData?): String? {
@@ -151,10 +151,10 @@ object CarPassportBuilder {
             3 -> fields += "N"
             4 -> fields += "D"
         }
-        data.speed?.takeIf { it > 0 }?.let { fields += "$it км/ч" }
+        data.speed?.takeIf { it > 0 }?.let { fields += "$it km/h" }
         data.soc?.let { fields += "$it%" }
         if ((data.chargeGunState ?: 0) >= 2) {
-            fields += "зарядка"
+            fields += "charging"
         }
         if (fields.isEmpty()) return null
         return "[${fields.joinToString(", ")}]"
@@ -176,8 +176,8 @@ class CarPassportStore @Inject constructor(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     @Volatile private var modelName: String? = null
-    @Volatile private var distanceUnit: String = "км"
-    @Volatile private var pressureUnit: String = "бар"
+    @Volatile private var distanceUnit: String = "km"
+    @Volatile private var pressureUnit: String = "bar"
     @Volatile private var currency: String = "BYN"
     @Volatile private var placeNames: List<String> = emptyList()
     @Volatile private var enabledRuleNames: List<String> = emptyList()
@@ -201,12 +201,12 @@ class CarPassportStore @Inject constructor(
         scope.launch {
             settingsRepository.observeString(SettingsRepository.KEY_UNITS)
                 .catch { /* keep default */ }
-                .collect { v -> distanceUnit = if (v == "miles") "мили" else "км" }
+                .collect { v -> distanceUnit = if (v == "miles") "miles" else "km" }
         }
         scope.launch {
             settingsRepository.observeString(SettingsRepository.KEY_PRESSURE_UNIT)
                 .catch { /* keep default */ }
-                .collect { v -> pressureUnit = if (v == "psi") "psi" else "бар" }
+                .collect { v -> pressureUnit = if (v == "psi") "psi" else "bar" }
         }
         scope.launch {
             combine(

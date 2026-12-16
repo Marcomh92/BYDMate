@@ -10,13 +10,13 @@ import org.json.JSONObject
  */
 internal fun adasStateSchema(): JSONObject = contextToolSchema(
     name = "get_adas_state",
-    description = "Круиз/ADAS и свежесть данных с машины. cruise_mode — сырое значение, не расшифровывай. " +
-        "BSD и nav-pilot недоступны — не выдумывай.",
+    description = "Cruise/ADAS and data freshness from the car. cruise_mode is a raw value, do not decode it. " +
+        "BSD and nav-pilot are unavailable — do not invent them.",
 )
 
 internal fun navigationContextSchema(): JSONObject = contextToolSchema(
     name = "get_navigation_context",
-    description = "Маршрут, который запустило приложение, и текущая подсказка навигатора.",
+    description = "The route launched by the app and the current navigator guidance.",
 )
 
 private fun contextToolSchema(name: String, description: String): JSONObject = JSONObject().apply {

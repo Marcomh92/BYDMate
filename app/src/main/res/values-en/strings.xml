@@ -1455,6 +1455,12 @@
     <string name="settings_agent_memory_slot_seat">Seats</string>
     <string name="settings_agent_memory_slot_charge">Charging</string>
     <string name="settings_agent_memory_slot_nav">Navigation</string>
+    <string name="settings_agent_memory_limit_title" tools:ignore="MissingTranslation">Fact limit</string>
+    <string name="settings_agent_memory_limit_hint" tools:ignore="MissingTranslation">How many separate facts the assistant keeps in memory. Pinned slots (name, habits) do not count toward the limit. The new limit applies to new facts right away; the assistant\'s memory list updates in the next conversation.</string>
+    <string name="settings_agent_memory_limit_field_label" tools:ignore="MissingTranslation">Maximum facts</string>
+    <string name="settings_agent_memory_limit_range" tools:ignore="MissingTranslation">From %1$d to %2$d</string>
+    <string name="settings_agent_memory_limit_error_range" tools:ignore="MissingTranslation">Enter a number from %1$d to %2$d</string>
+    <string name="settings_agent_memory_limit_error_too_low" tools:ignore="MissingTranslation">Limit %1$d: %2$d facts are already saved. Remove some facts first.</string>
 
     <!-- Voice agent (Phase 1) -->
     <string name="agent_enable_desc">With the internet, answers any question in its own words. Off: car commands only, without the internet.</string>

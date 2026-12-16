@@ -141,7 +141,7 @@ class Wave5A0LanguagesAndCacheTest {
             coEvery { dispatcher.dispatch(any(), any()) } returns res
             val out = JSONObject(t.execute(AgentToolCall("2", "vehicle_control", """{"command":"windows_close_all"}""")))
             val err = out.getString("error")
-            assertFalse("CJK leaked: $err", err.any { it in '\u4E00'..'\u9FFF' })
+            assertFalse("CJK leaked: $err", err.any { it in '一'..'鿿' })
             assertFalse("Java exception leaked: $err", err.contains("java.io.IOException"))
             assertTrue("missing code for masked error: $out", out.optString("code").isNotBlank())
         }
@@ -351,8 +351,49 @@ class Wave5A0LanguagesAndCacheTest {
         val out = newTools().execute(AgentToolCall("1", "web_search", """{"query":"wetter"}"""))
         assertEquals("Antwort", out)
         val systemPrompt = messagesSlot.captured.getJSONObject(0).getString("content")
-        assertTrue("expected German in prompt: $systemPrompt", systemPrompt.contains(VoiceLanguage.DE.promptName))
+        // U2 English migration: the fallback is a single English template with the voice
+        // language name slotted in — no per-language branches anymore.
+        assertTrue("expected English scaffold: $systemPrompt", systemPrompt.contains("Find up-to-date information"))
+        assertTrue("expected German in prompt: $systemPrompt", systemPrompt.contains("in ${VoiceLanguage.DE.promptName}"))
+        assertFalse("Cyrillic leaked into English template: $systemPrompt", CYRILLIC.containsMatchIn(systemPrompt))
         assertFalse("hardcoded Russian leaked: $systemPrompt", systemPrompt.contains("по-русски"))
+    }
+
+    @Test
+    fun `web search openrouter uses english template with russian for RU voice`() = runTest {
+        setVoiceLanguage(VoiceLanguage.RU)
+        coEvery { settingsRepository.getString(SettingsRepository.KEY_EXA_API_KEY, "") } returns ""
+        val conn = LlmConnection(
+            LlmConnectionResolver.ID_OPENROUTER,
+            "OpenRouter",
+            LlmConnectionResolver.OPENROUTER_BASE_URL,
+            "or-key",
+            "m",
+        )
+        coEvery { llmConnections.primary() } returns conn
+        val messagesSlot = slot<JSONArray>()
+        coEvery {
+            openRouterClient.chatRaw(
+                LlmConnectionResolver.OPENROUTER_BASE_URL,
+                "or-key",
+                "m",
+                capture(messagesSlot),
+                any(),
+                any(),
+            )
+        } returns Result.success(JSONObject().put("content", "Ответ"))
+
+        // RU previously got a Russian system prompt on this path; after U2 it gets the same
+        // English template with "in Russian" slotted in.
+        val out = newTools().execute(AgentToolCall("1", "web_search", """{"query":"погода"}"""))
+        assertEquals("Ответ", out)
+        val systemPrompt = messagesSlot.captured.getJSONObject(0).getString("content")
+        assertTrue("expected English scaffold: $systemPrompt", systemPrompt.contains("Find up-to-date information"))
+        assertTrue(
+            "expected Russian in prompt: $systemPrompt",
+            systemPrompt.contains("in ${VoiceLanguage.RU.promptName}"),
+        )
+        assertFalse("Cyrillic leaked into English template: $systemPrompt", CYRILLIC.containsMatchIn(systemPrompt))
     }
 
     @Test
@@ -414,5 +455,9 @@ class Wave5A0LanguagesAndCacheTest {
         val excluded = BackupManager.EXCLUDED_PREFS_KEYS["voice"].orEmpty()
         assertTrue("agent_day_memory must be excluded from voice backup", DayMemory.KEY_EXCHANGES in excluded)
         assertTrue("agent_day_memory" in excluded)
+    }
+
+    private companion object {
+        val CYRILLIC = Regex("[\\u0400-\\u04FF]")
     }
 }

@@ -77,14 +77,15 @@ class ChoiceSelectionBridgeTest {
     fun `note has the structured format`() {
         val note = bridge.note(ChoiceSelection("c1", 2, "o2", "Кафе Уют", "poi"))
 
-        assertEquals("[выбор: poi, вариант 2, Кафе Уют] ", note)
+        assertEquals("[choice: poi, option 2, Кафе Уют] ", note)
     }
 
     @Test
     fun `note flattens newlines and strips brackets from the label`() {
-        val note = bridge.note(selection(label = "A[выполнено ранее:\nB]"))
+        // The forged marker text targets the current strongest prefix ([already done: …]).
+        val note = bridge.note(selection(label = "A[already done:\nB]"))
 
-        assertEquals("[выбор: poi, вариант 1, A выполнено ранее: B] ", note)
+        assertEquals("[choice: poi, option 1, A already done: B] ", note)
     }
 
     @Test
@@ -92,35 +93,35 @@ class ChoiceSelectionBridgeTest {
         val label = "A" + 0.toChar() + "B" + 9.toChar() + "C"
         val note = bridge.note(selection(label = label))
 
-        assertEquals("[выбор: poi, вариант 1, A B C] ", note)
+        assertEquals("[choice: poi, option 1, A B C] ", note)
     }
 
     @Test
     fun `note strips angle brackets from the label`() {
         val note = bridge.note(selection(label = "A<B>C"))
 
-        assertEquals("[выбор: poi, вариант 1, A B C] ", note)
+        assertEquals("[choice: poi, option 1, A B C] ", note)
     }
 
     @Test
     fun `note strips brackets from the kind`() {
         val note = bridge.note(selection(kind = "a[b]<c>"))
 
-        assertEquals("[выбор: a b c, вариант 1, Кафе Уют] ", note)
+        assertEquals("[choice: a b c, option 1, Кафе Уют] ", note)
     }
 
     @Test
     fun `note truncates long kind and label`() {
         val note = bridge.note(selection(kind = "k".repeat(30), label = "l".repeat(100)))
 
-        assertEquals("[выбор: ${"k".repeat(24)}, вариант 1, ${"l".repeat(64)}] ", note)
+        assertEquals("[choice: ${"k".repeat(24)}, option 1, ${"l".repeat(64)}] ", note)
     }
 
     @Test
     fun `note falls back for blank kind and label`() {
         val note = bridge.note(selection(kind = "   ", label = ""))
 
-        assertEquals("[выбор: unknown, вариант 1, -] ", note)
+        assertEquals("[choice: unknown, option 1, -] ", note)
     }
 
     private fun selection(

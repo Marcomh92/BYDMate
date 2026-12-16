@@ -873,7 +873,7 @@ class CodexR2PolishTest {
             val stripped = currentWithFlag.invoke(store, false) as String
             assertFalse("Stripped passport leaked place: $stripped", stripped.contains("квартира Анны"))
             assertFalse("Stripped passport leaked rule: $stripped", stripped.contains("секрет"))
-            for (kept in listOf("Leopard 3", "EV", "км", "бар", "BYN")) {
+            for (kept in listOf("Leopard 3", "EV", "km", "bar", "BYN")) {
                 assertTrue("Stripped passport missing $kept: $stripped", stripped.contains(kept))
             }
 

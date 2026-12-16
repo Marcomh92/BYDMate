@@ -182,67 +182,67 @@ class BraveToolContributor @Inject constructor(
     private val toolSchemas: List<JSONObject> = listOf(
         functionSchema(
             TOOL_LOCAL,
-            "Локальный поиск Brave: сайты и места рядом.",
+            "Brave local search: websites and places nearby.",
             JSONObject()
-                .put("query", prop("что искать"))
-                .put("count", prop("результатов 1-20, по умолчанию 5", "integer"))
-                .put("freshness", prop("свежесть: pd|pw|pm|py или даты"))
-                .put("country", prop("код страны, напр. RU"))
-                .put("search_lang", prop("код языка, напр. ru"))
+                .put("query", prop("what to search"))
+                .put("count", prop("results 1-20, default 5", "integer"))
+                .put("freshness", prop("freshness: pd|pw|pm|py or dates"))
+                .put("country", prop("country code, e.g. RU"))
+                .put("search_lang", prop("language code, e.g. ru"))
                 .put("safesearch", prop("off|moderate|strict")),
             listOf("query"),
         ),
         functionSchema(
             TOOL_NEWS,
-            "Новости Brave по запросу.",
+            "Brave news for a query.",
             JSONObject()
-                .put("query", prop("что искать"))
-                .put("count", prop("результатов 1-50, по умолчанию 5", "integer"))
-                .put("freshness", prop("свежесть: pd|pw|pm|py или даты"))
-                .put("country", prop("код страны, напр. RU"))
-                .put("search_lang", prop("код языка, напр. ru"))
+                .put("query", prop("what to search"))
+                .put("count", prop("results 1-50, default 5", "integer"))
+                .put("freshness", prop("freshness: pd|pw|pm|py or dates"))
+                .put("country", prop("country code, e.g. RU"))
+                .put("search_lang", prop("language code, e.g. ru"))
                 .put("safesearch", prop("off|moderate|strict")),
             listOf("query"),
         ),
         functionSchema(
             TOOL_VIDEO,
-            "Видео Brave по запросу.",
+            "Brave videos for a query.",
             JSONObject()
-                .put("query", prop("что искать"))
-                .put("count", prop("результатов 1-50, по умолчанию 5", "integer"))
-                .put("freshness", prop("свежесть: pd|pw|pm|py или даты"))
-                .put("country", prop("код страны, напр. RU"))
-                .put("search_lang", prop("код языка, напр. ru"))
+                .put("query", prop("what to search"))
+                .put("count", prop("results 1-50, default 5", "integer"))
+                .put("freshness", prop("freshness: pd|pw|pm|py or dates"))
+                .put("country", prop("country code, e.g. RU"))
+                .put("search_lang", prop("language code, e.g. ru"))
                 .put("safesearch", prop("off|moderate|strict")),
             listOf("query"),
         ),
         functionSchema(
             TOOL_IMAGE,
-            "Картинки Brave по запросу.",
+            "Brave images for a query.",
             JSONObject()
-                .put("query", prop("что искать"))
-                .put("count", prop("результатов 1-200, по умолчанию 5", "integer"))
-                .put("country", prop("код страны, напр. RU"))
-                .put("search_lang", prop("код языка, напр. ru"))
+                .put("query", prop("what to search"))
+                .put("count", prop("results 1-200, default 5", "integer"))
+                .put("country", prop("country code, e.g. RU"))
+                .put("search_lang", prop("language code, e.g. ru"))
                 .put("safesearch", prop("off|strict")),
             listOf("query"),
         ),
         functionSchema(
             TOOL_PLACE,
-            "Места Brave: адрес, телефон, часы, рейтинг. Нужен query, location или координаты.",
+            "Brave places: address, phone, hours, rating. Needs query, location or coordinates.",
             JSONObject()
-                .put("query", prop("название или категория места"))
-                .put("latitude", prop("широта центра", "number"))
-                .put("longitude", prop("долгота центра", "number"))
-                .put("location", prop("город или адрес"))
-                .put("radius", prop("радиус в метрах", "integer"))
-                .put("count", prop("результатов 1-50, по умолчанию 5", "integer"))
-                .put("country", prop("код страны, напр. RU"))
-                .put("search_lang", prop("код языка, напр. ru"))
-                .put("ui_lang", prop("язык интерфейса, напр. ru-RU"))
-                .put("units", prop("metric или imperial"))
+                .put("query", prop("place name or category"))
+                .put("latitude", prop("center latitude", "number"))
+                .put("longitude", prop("center longitude", "number"))
+                .put("location", prop("city or address"))
+                .put("radius", prop("radius in metres", "integer"))
+                .put("count", prop("results 1-50, default 5", "integer"))
+                .put("country", prop("country code, e.g. RU"))
+                .put("search_lang", prop("language code, e.g. ru"))
+                .put("ui_lang", prop("interface language, e.g. ru-RU"))
+                .put("units", prop("metric or imperial"))
                 .put("safesearch", prop("off|moderate|strict"))
-                .put("spellcheck", prop("исправлять опечатки", "boolean")),
+                .put("spellcheck", prop("fix typos", "boolean")),
         ),
     )
 

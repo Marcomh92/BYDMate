@@ -55,9 +55,15 @@ class AgentPromptHybridTest {
         val prompt = staticPrompt(VehicleKind.HYBRID)
         assertEquals(AgentOrchestrator.HYBRID_SYSTEM_PROMPT, prompt)
         assertNotEquals(AgentOrchestrator.SYSTEM_PROMPT, prompt)
-        assertFalse(prompt.contains("данных о топливе и ДВС у тебя нет"))
-        assertTrue(prompt.contains("подключаемый гибрид"))
+        assertFalse(prompt.contains("you have no fuel or internal-combustion data"))
+        assertTrue(prompt.contains("plug-in hybrid (DM-i)"))
         assertTrue(prompt.contains("fuel_range_km"))
         assertTrue(prompt.contains("ev_range_km"))
+    }
+
+    @Test fun ev_prompt_keeps_electric_only_rule_and_no_hybrid_bullet() = runTest {
+        val prompt = staticPrompt(VehicleKind.EV)
+        assertTrue(prompt.contains("only sees the electrical part of the car"))
+        assertFalse(prompt.contains("plug-in hybrid (DM-i)"))
     }
 }

@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -66,7 +67,7 @@ import com.bydmate.app.ui.theme.BydTheme
 /** Button styles for [SettingActionRow]. */
 enum class SettingButtonStyle { Primary, Secondary, Warning }
 
-/** Below this width slider and chip rows stack their label above the control. */
+/** Below this width slider, chip and action rows stack their label above the control/buttons. */
 private val COMPACT_ROW_BREAKPOINT = 480.dp
 
 /** Title (14sp Medium) + optional description (12sp) column shared by all rows. */
@@ -255,7 +256,12 @@ private fun SliderValueLabel(text: String, enabled: Boolean) {
     )
 }
 
-/** Row "title + hint + one or two buttons on the right". */
+/**
+ * Row "title + hint + one or two buttons on the right".
+ *
+ * At 480dp and wider the buttons sit on the right. Below 480dp the label and hint sit above an
+ * end-aligned button row so the label is not squeezed into a one-character column.
+ */
 @Composable
 fun SettingActionRow(
     title: String,
@@ -269,20 +275,69 @@ fun SettingActionRow(
     secondButtonEnabled: Boolean = enabled,
     onHelp: (() -> Unit)? = null,
 ) {
-    Row(
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(min = 48.dp)
             .padding(vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
     ) {
-        RowLabel(title, description, enabled, Modifier.weight(1f), onHelp)
-        if (secondButtonLabel != null && onSecondClick != null) {
-            SettingRowButton(secondButtonLabel, onSecondClick, SettingButtonStyle.Secondary, secondButtonEnabled)
-            Spacer(modifier = Modifier.width(8.dp))
+        if (maxWidth < COMPACT_ROW_BREAKPOINT) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                RowLabel(title, description, enabled, Modifier.fillMaxWidth(), onHelp)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    SettingActionButtons(
+                        buttonLabel = buttonLabel,
+                        onClick = onClick,
+                        style = style,
+                        enabled = enabled,
+                        secondButtonLabel = secondButtonLabel,
+                        onSecondClick = onSecondClick,
+                        secondButtonEnabled = secondButtonEnabled,
+                        compact = true,
+                    )
+                }
+            }
+        } else {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                RowLabel(title, description, enabled, Modifier.weight(1f), onHelp)
+                SettingActionButtons(
+                    buttonLabel = buttonLabel,
+                    onClick = onClick,
+                    style = style,
+                    enabled = enabled,
+                    secondButtonLabel = secondButtonLabel,
+                    onSecondClick = onSecondClick,
+                    secondButtonEnabled = secondButtonEnabled,
+                    compact = false,
+                )
+            }
         }
-        SettingRowButton(buttonLabel, onClick, style, enabled)
     }
+}
+
+@Composable
+private fun SettingActionButtons(
+    buttonLabel: String,
+    onClick: () -> Unit,
+    style: SettingButtonStyle,
+    enabled: Boolean,
+    secondButtonLabel: String?,
+    onSecondClick: (() -> Unit)?,
+    secondButtonEnabled: Boolean,
+    compact: Boolean,
+) {
+    if (secondButtonLabel != null && onSecondClick != null) {
+        SettingRowButton(secondButtonLabel, onSecondClick, SettingButtonStyle.Secondary, secondButtonEnabled, compact)
+        Spacer(modifier = Modifier.width(8.dp))
+    }
+    SettingRowButton(buttonLabel, onClick, style, enabled, compact)
 }
 
 @Composable
@@ -291,8 +346,10 @@ private fun SettingRowButton(
     onClick: () -> Unit,
     style: SettingButtonStyle,
     enabled: Boolean,
+    compact: Boolean = false,
 ) {
     val colors = BydTheme.colors
+    val contentPadding = if (compact) PaddingValues(horizontal = 12.dp) else ButtonDefaults.ContentPadding
     when (style) {
         SettingButtonStyle.Primary -> Button(
             onClick = onClick,
@@ -302,6 +359,7 @@ private fun SettingRowButton(
                 containerColor = colors.accentGreen,
                 contentColor = colors.onAccent,
             ),
+            contentPadding = contentPadding,
             modifier = Modifier.heightIn(min = 48.dp),
         ) { Text(label, fontSize = 13.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis) }
         SettingButtonStyle.Secondary -> Button(
@@ -313,6 +371,7 @@ private fun SettingRowButton(
                 contentColor = colors.textPrimary,
             ),
             border = BorderStroke(1.dp, colors.cardBorder),
+            contentPadding = contentPadding,
             modifier = Modifier.heightIn(min = 48.dp),
         ) { Text(label, fontSize = 13.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis) }
         SettingButtonStyle.Warning -> OutlinedButton(
@@ -321,6 +380,7 @@ private fun SettingRowButton(
             shape = RoundedCornerShape(8.dp),
             colors = ButtonDefaults.outlinedButtonColors(contentColor = colors.accentOrange),
             border = BorderStroke(1.dp, colors.accentOrange.copy(alpha = 0.45f)),
+            contentPadding = contentPadding,
             modifier = Modifier.heightIn(min = 48.dp),
         ) { Text(label, fontSize = 13.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis) }
     }

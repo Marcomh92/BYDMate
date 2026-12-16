@@ -47,7 +47,7 @@ import org.junit.Test
  *
  * Pins the seams the unit suites cannot see in isolation:
  * - A5/A6: `present_options` → selection (overlay tap id and voice ordinal) → `navigation_add_stop`
- *   uses the selected label; the pick reaches the next turn as the `[выбор: …]` note prefix, never
+ *   uses the selected label; the pick reaches the next turn as the `[choice: …]` note prefix, never
  *   as a synthetic tool message.
  * - A3: `navigation_add_stop` on the Google provider reports the
  *   `route_reissued_guidance_restarted` wording, never "stop added".
@@ -219,7 +219,7 @@ class ChoiceNavCallFlowTest {
         val user = msgs.last() as AgentMessage.User
         assertTrue(
             "pick must ride the next user line, was: ${user.content}",
-            user.content.startsWith("[выбор: poi, вариант 2, Роснефть, Мира 5] "),
+            user.content.startsWith("[choice: poi, option 2, Роснефть, Мира 5] "),
         )
         // A tool message without a matching tool_calls entry is rejected by every provider.
         assertTrue(msgs.none { it is AgentMessage.Tool })
@@ -380,7 +380,7 @@ class ChoiceNavCallFlowTest {
  * - A5: present_options (tap id o2) → resolveOptionId → navigation_add_stop carries the selected
  *   label as the appended waypoint.
  * - A6: spoken "второй" → ChoiceIndexParser.Ordinal(2) → resolveIndex → same label reaches
- *   navigation_add_stop; the consumed pick rides the next user line as "[выбор: …]" with no
+ *   navigation_add_stop; the consumed pick rides the next user line as "[choice: …]" with no
  *   synthetic Tool message in the provider request.
  * - A3: the Google reissue tag route_reissued_guidance_restarted maps to the restarted-guidance
  *   sentence, never a "stop added" claim.

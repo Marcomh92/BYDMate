@@ -273,8 +273,8 @@ class Wave5BSchemaAndPassportTest {
             isHybrid = false,
             motorCount = 2,
             missingOptions = listOf("HUD"),
-            distanceUnit = "км",
-            pressureUnit = "бар",
+            distanceUnit = "km",
+            pressureUnit = "bar",
             currency = "BYN",
             placeNames = listOf("Дом", "Работа"),
             enabledAutomationNames = listOf(
@@ -284,11 +284,14 @@ class Wave5BSchemaAndPassportTest {
         val first = CarPassportBuilder.build(evInput)
         assertEquals(first, CarPassportBuilder.build(evInput))
         assertTrue("passport len ${first.length} > 350", first.length <= 350)
-        for (token in listOf("Leopard 3", "EV", "2", "нет: HUD", "км", "бар", "BYN", "Дом", "Работа", "Утро")) {
+        for (token in listOf("Leopard 3", "EV", "2 motors", "missing: HUD", "km", "bar", "BYN", "Дом", "Работа", "Утро")) {
             assertTrue("expected $token in $first", first.contains(token))
         }
+        assertTrue("passport must use the English CAR: prefix: $first", first.contains("CAR:"))
+        assertFalse(first, first.contains("АВТО:"))
         assertFalse(first.contains("%"))
-        assertFalse(first.contains("км/ч"))
+        assertFalse(first.contains("km/h"))
+        assertFalse(first.contains("charging"))
         assertFalse(Regex("""\b\d{2}:\d{2}\b""").containsMatchIn(first))
 
         val hybrid = CarPassportBuilder.build(CarPassportInput(
@@ -296,14 +299,14 @@ class Wave5BSchemaAndPassportTest {
             isHybrid = true,
             motorCount = 2,
             missingOptions = emptyList(),
-            distanceUnit = "км",
-            pressureUnit = "бар",
+            distanceUnit = "km",
+            pressureUnit = "bar",
             currency = "BYN",
             placeNames = emptyList(),
             enabledAutomationNames = emptyList(),
         ))
         assertTrue(hybrid.contains("Leopard 5"))
-        assertTrue(hybrid.contains("гибрид"))
+        assertTrue(hybrid.contains("hybrid"))
     }
 
     @Test
@@ -315,7 +318,7 @@ class Wave5BSchemaAndPassportTest {
         )))
         val orch = orchestrator(
             backend = backend,
-            carPassport = { "Авто: Leopard 3, EV, нет: HUD" },
+            carPassport = { "CAR: Leopard 3 (EV, 2 motors); missing: HUD" },
             liveVehicleTag = { tag },
         )
 
@@ -325,7 +328,7 @@ class Wave5BSchemaAndPassportTest {
 
         val sys1Turn1 = (backend.requests[0][1] as AgentMessage.System).content
         val sys1Turn2 = (backend.requests[1][1] as AgentMessage.System).content
-        assertTrue(sys1Turn1.contains("Авто: Leopard 3, EV, нет: HUD"))
+        assertTrue(sys1Turn1.contains("CAR: Leopard 3 (EV, 2 motors); missing: HUD"))
         assertEquals(sys1Turn1, sys1Turn2)
 
         val userTurn1 = backend.requests[0].filterIsInstance<AgentMessage.User>().single().content
@@ -343,7 +346,7 @@ class Wave5BSchemaAndPassportTest {
         val user = backend.requests[0].filterIsInstance<AgentMessage.User>().single().content
         assertFalse(sys1.contains("null"))
         assertFalse(user.contains("["))
-        assertTrue(user.startsWith("привет (время "))
+        assertTrue(user.startsWith("привет (time "))
     }
 
     @Test
@@ -417,5 +420,48 @@ class Wave5BSchemaAndPassportTest {
         val extras = extrasSlot.captured
         assertNotNull(extras)
         assertEquals(LlmAgentBackend.providerExtras(conn, streaming = false)!!.toString(), extras!!.toString())
+    }
+
+    @Test
+    fun `liveMicroTag uses English kmh and charging units`() {
+        val moving = CarPassportBuilder.liveMicroTag(
+            AgentToolsReadTest.snapshot(speed = 45).copy(soc = 68, chargeGunState = 0),
+        )
+        assertTrue(moving, moving?.contains("km/h") == true)
+        assertFalse(moving, moving?.contains("км/ч") == true)
+        val charging = CarPassportBuilder.liveMicroTag(
+            AgentToolsReadTest.snapshot(speed = 0).copy(soc = 68, chargeGunState = 2),
+        )
+        assertTrue(charging, charging?.contains("charging") == true)
+        assertFalse(charging, charging?.contains("зарядка") == true)
+    }
+
+    @Test
+    fun `stripPersonalLists drops English places and rules segments in lockstep`() {
+        val passport = CarPassportBuilder.build(CarPassportInput(
+            modelName = "Leopard 3",
+            isHybrid = false,
+            motorCount = 1,
+            missingOptions = listOf("HUD"),
+            distanceUnit = "miles",
+            pressureUnit = "psi",
+            currency = "USD",
+            placeNames = listOf("Дом", "Работа"),
+            enabledAutomationNames = listOf("Утро"),
+        ))
+        assertTrue(passport, passport.contains("CAR:"))
+        assertTrue(passport, passport.contains("1 motor"))
+        assertTrue(passport, passport.contains("missing: HUD"))
+        assertTrue(passport, passport.contains("units: miles, psi, USD"))
+        assertTrue(passport, passport.contains("places:"))
+        assertTrue(passport, passport.contains("rules:"))
+        val stripped = CarPassportBuilder.stripPersonalLists(passport)
+        assertTrue(stripped, stripped.contains("CAR:"))
+        assertTrue(stripped, stripped.contains("missing:"))
+        assertTrue(stripped, stripped.contains("units:"))
+        assertFalse(stripped, stripped.contains("places:"))
+        assertFalse(stripped, stripped.contains("rules:"))
+        assertFalse(stripped, stripped.contains("Дом"))
+        assertFalse(stripped, stripped.contains("Утро"))
     }
 }

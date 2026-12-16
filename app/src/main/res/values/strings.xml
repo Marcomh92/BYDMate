@@ -1602,6 +1602,12 @@
     <string name="settings_agent_memory_slot_seat">Сиденья</string>
     <string name="settings_agent_memory_slot_charge">Зарядка</string>
     <string name="settings_agent_memory_slot_nav">Навигация</string>
+    <string name="settings_agent_memory_limit_title" tools:ignore="MissingTranslation">Лимит фактов</string>
+    <string name="settings_agent_memory_limit_hint" tools:ignore="MissingTranslation">Сколько отдельных фактов ассистент хранит в памяти. Постоянные слоты (имя, привычки) в лимит не входят. Новый лимит действует для новых фактов сразу; память ассистента обновится в следующем разговоре.</string>
+    <string name="settings_agent_memory_limit_field_label" tools:ignore="MissingTranslation">Максимум фактов</string>
+    <string name="settings_agent_memory_limit_range" tools:ignore="MissingTranslation">От %1$d до %2$d</string>
+    <string name="settings_agent_memory_limit_error_range" tools:ignore="MissingTranslation">Введите число от %1$d до %2$d</string>
+    <string name="settings_agent_memory_limit_error_too_low" tools:ignore="MissingTranslation">Лимит %1$d: уже сохранено фактов — %2$d. Удалите лишние факты.</string>
 
     <!-- Voice agent (Phase 1) -->
     <string name="agent_enable_desc">С интернетом отвечает на любые вопросы своими словами. Без него работают только команды машине.</string>

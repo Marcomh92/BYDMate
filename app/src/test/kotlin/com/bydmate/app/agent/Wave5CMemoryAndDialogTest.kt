@@ -344,13 +344,13 @@ class Wave5CMemoryAndDialogTest {
         val deBackend = FakeBackend(ArrayDeque(listOf(answer("Fertig."))))
         orchestrator(deBackend, VoiceLanguage.DE).ask("wie ist der akku")
         val deSys0 = (deBackend.requests.single().first() as AgentMessage.System).content
-        assertFalse(deSys0.contains("отвечай по-русски"))
+        assertFalse(deSys0.contains("answer in Russian"))
         assertTrue(deSys0, deSys0.contains("German"))
 
         val enBackend = FakeBackend(ArrayDeque(listOf(answer("Done."))))
         orchestrator(enBackend, VoiceLanguage.EN).ask("battery level")
         val enSys0 = (enBackend.requests.single().first() as AgentMessage.System).content
-        assertFalse(enSys0.contains("отвечай по-русски"))
+        assertFalse(enSys0.contains("answer in Russian"))
         assertTrue(enSys0, enSys0.contains("English"))
     }
 }

@@ -5,6 +5,7 @@ import com.bydmate.app.agent.choice.ChoiceToolContributor
 import com.bydmate.app.agent.contacts.ContactsToolContributor
 import com.bydmate.app.agent.context.ContextToolContributor
 import com.bydmate.app.agent.nav.NavigationToolContributor
+import com.bydmate.app.agent.place.PlaceDetailsToolContributor
 import com.bydmate.app.agent.poi.BravePlacePoiClient
 import com.bydmate.app.agent.poi.PoiSearchCache
 import com.bydmate.app.agent.poi.PoiToolContributor
@@ -14,21 +15,24 @@ import com.bydmate.app.data.repository.SettingsRepository
 import io.mockk.mockk
 import kotlinx.coroutines.test.runTest
 import okhttp3.OkHttpClient
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
  * AC2 (narrowed 2026-12-15) measurement: a manually built full contributor set (mirrors the
- * Hilt `@IntoSet` set: Brave + Call + Choice + Contacts + Context + Navigation + POI) plus the
- * legacy [AgentTools] prefix is measured in chars and UTF-8 bytes with the Brave key on and
+ * Hilt `@IntoSet` set: Brave + Call + Choice + Contacts + Context + Navigation + Place + POI)
+ * plus the legacy [AgentTools] prefix is measured in chars and UTF-8 bytes with the Brave key on and
  * off, and must stay byte-stable across repeated builds. Manually built: adding a Hilt
  * contributor without updating [fullContributorSet] silently narrows this measurement, so the
  * pack list below must be kept in sync with `di/BraveContributorModule` and the other
  * contributor modules. No absolute cap is asserted here: the 15,000-char gate stays on the
  * legacy-only fixture in [AgentSchemaPrefixTest], and the pre-existing full-set overage is
- * recorded in `known_issues/BUG-008-full-tool-schema-over-15k.md` (measured 2026-12-15:
- * keyed 19,388 chars / 22,521 bytes, keyless 16,143 / 18,722, legacy 12,495 / 14,091).
+ * recorded in `known_issues/BUG-008-full-tool-schema-over-15k.md` (measured 2026-12-16:
+ * keyed 20,016 chars / 20,018 bytes, keyless 16,783 / 16,785, legacy 12,558 / 12,560; the
+ * fixture now also includes the place pack and U2 reworded descriptions since the 12-15
+ * measurement — BUG-008 still holds the old numbers).
  */
 class BraveSchemaBudgetTest {
 
@@ -53,6 +57,18 @@ class BraveSchemaBudgetTest {
             ContactsToolContributor(mockk(relaxed = true), mockk(relaxed = true), mockk(relaxed = true)),
             ContextToolContributor(mockk(relaxed = true), mockk(relaxed = true)),
             NavigationToolContributor(mockk(relaxed = true), mockk(relaxed = true)),
+            PlaceDetailsToolContributor(
+                mockk(relaxed = true),
+                mockk(relaxed = true),
+                mockk(relaxed = true),
+                mockk(relaxed = true),
+                mockk(relaxed = true),
+                mockk(relaxed = true),
+                mockk(relaxed = true),
+                mockk(relaxed = true),
+                mockk(relaxed = true),
+                mockk(relaxed = true),
+            ),
             PoiToolContributor(
                 mockk(relaxed = true),
                 mockk(relaxed = true),
@@ -122,7 +138,37 @@ class BraveSchemaBudgetTest {
         // The binding cap lives in AgentSchemaPrefixTest; this records the number for the report.
     }
 
+    // U2 acceptance criterion 3: tool exposure stays 47/52 live and 35 detached. The key gates
+    // only the five Brave tools; the automation filter withholds run/set/create/guide plus
+    // remember/forget and every non-automation feature pack.
+    @Test fun `assembled exposure counts stay 52 keyed 47 keyless live and 35 detached`() = runTest {
+        assertEquals(52, toolNames(toolsWithFullSet(keyPresent = true).schemas()).size)
+        assertEquals(47, toolNames(toolsWithFullSet(keyPresent = false).schemas()).size)
+        assertEquals(
+            35,
+            toolNames(toolsWithFullSet(keyPresent = true).schemas(includeAutomationTools = false)).size,
+        )
+        assertEquals(
+            35,
+            toolNames(toolsWithFullSet(keyPresent = false).schemas(includeAutomationTools = false)).size,
+        )
+    }
+
+    // U2's central contract is all-English instructions: a stray Russian fragment in any core
+    // or contributor schema description would slip past the per-description spot pins. Tool
+    // *result* error strings are intentionally Russian data and live outside the schemas, so
+    // this guard only walks serialized schemas.
+    @Test fun `assembled schemas carry no cyrillic instruction text`() = runTest {
+        for (keyPresent in listOf(true, false)) {
+            val live = toolsWithFullSet(keyPresent).schemas().toString()
+            assertFalse("Cyrillic leaked into keyed=$keyPresent schemas", CYRILLIC.containsMatchIn(live))
+            val detached = toolsWithFullSet(keyPresent).schemas(includeAutomationTools = false).toString()
+            assertFalse("Cyrillic leaked into keyed=$keyPresent detached schemas", CYRILLIC.containsMatchIn(detached))
+        }
+    }
+
     private companion object {
+        val CYRILLIC = Regex("[\\u0400-\\u04FF]")
         val BRAVE_TOOLS = listOf(
             "brave_local_search",
             "brave_news_search",

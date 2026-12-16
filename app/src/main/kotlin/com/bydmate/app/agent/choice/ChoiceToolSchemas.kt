@@ -19,8 +19,8 @@ internal fun presentOptionsSchema(): JSONObject = JSONObject().apply {
         put("name", "present_options")
         put(
             "description",
-            "Показать варианты выбора списком на экране. Вызови и сразу спроси, " +
-                "какой вариант. Возвращает количество вариантов, не текст.",
+            "Show the choice options as a list on the screen. Call it and immediately ask which option. " +
+                "Returns the number of options, not text.",
         )
         put("parameters", JSONObject().apply {
             put("type", "object")
@@ -31,11 +31,11 @@ internal fun presentOptionsSchema(): JSONObject = JSONObject().apply {
                 })
                 put("title", JSONObject().apply {
                     put("type", "string")
-                    put("description", "Короткий заголовок списка")
+                    put("description", "Short list title")
                 })
                 put("options", JSONObject().apply {
                     put("type", "array")
-                    put("description", "До 5 вариантов")
+                    put("description", "Up to 5 options")
                     put("maxItems", 5)
                     put("items", JSONObject().apply {
                         put("type", "object")

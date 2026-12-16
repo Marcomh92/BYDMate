@@ -11,32 +11,32 @@ import org.json.JSONObject
  */
 internal fun navigationStartSchema(): JSONObject = toolSchema(
     name = "navigation_start",
-    description = "Запустить навигацию до места, можно с остановками. ok=false — не говори, что запустил.",
+    description = "Start navigation to a place, optionally with stops. ok=false — do not say it started.",
     required = listOf("destination"),
     properties = JSONObject().apply {
-        put("destination", stringProperty("Адрес, название места или «широта,долгота»"))
-        put("waypoints", stringArrayProperty("Промежуточные остановки по порядку, до 5"))
+        put("destination", stringProperty("Address, place name or \"latitude,longitude\""))
+        put("waypoints", stringArrayProperty("Intermediate stops in order, up to 5"))
     },
 )
 
 internal fun navigationAddStopSchema(): JSONObject = toolSchema(
     name = "navigation_add_stop",
-    description = "Добавить остановку в текущий маршрут. Google Maps перезапускает навигацию заново.",
+    description = "Add a stop to the current route. Google Maps restarts navigation from the beginning.",
     required = listOf("destination"),
     properties = JSONObject().apply {
-        put("destination", stringProperty("Адрес или название места остановки"))
+        put("destination", stringProperty("Address or place name of the stop"))
     },
 )
 
 internal fun navigationClearSchema(): JSONObject = toolSchema(
     name = "navigation_clear",
-    description = "Остановить навигацию. Если навигатор не умеет — вернёт unsupported, не выдумывай успех.",
+    description = "Stop navigation. If the navigator cannot — returns unsupported, do not invent success.",
     properties = JSONObject(),
 )
 
 internal fun navigationStatusSchema(): JSONObject = toolSchema(
     name = "navigation_status",
-    description = "Каким навигатором управляем и какой маршрут приложение запускало.",
+    description = "Which navigator is being controlled and which route the app launched.",
     properties = JSONObject(),
 )
 

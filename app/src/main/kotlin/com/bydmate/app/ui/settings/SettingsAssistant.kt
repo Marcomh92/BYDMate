@@ -4,6 +4,7 @@ package com.bydmate.app.ui.settings
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -68,6 +69,7 @@ import com.bydmate.app.R
 import com.bydmate.app.agent.CheckStatus
 import com.bydmate.app.agent.DriverMemory
 import com.bydmate.app.agent.LlmConnectionResolver
+import com.bydmate.app.agent.MaxFactsResult
 import com.bydmate.app.cluster.DEFAULT_VOICE_KEYCODE
 import com.bydmate.app.data.automation.RouteNavigatorUris
 import com.bydmate.app.data.repository.SettingsRepository
@@ -597,6 +599,7 @@ private fun AssistantTile(
 private fun AssistantPersonaAndMemory(state: SettingsUiState, viewModel: SettingsViewModel) {
     val colors = BydTheme.colors
     var memoryDialog by remember { mutableStateOf<DriverMemoryDialogState?>(null) }
+    var limitDialogVisible by remember { mutableStateOf(false) }
     val hasMemory = state.agentMemorySlots.isNotEmpty() ||
         state.agentMemoryEntries.isNotEmpty() ||
         state.agentMemoryFacts.isNotEmpty()
@@ -728,6 +731,12 @@ private fun AssistantPersonaAndMemory(state: SettingsUiState, viewModel: Setting
                 onSecondClick = { viewModel.forgetAgentMemory() },
                 secondButtonEnabled = hasMemory,
             )
+            SettingValueRow(
+                title = stringResource(R.string.settings_agent_memory_limit_title),
+                description = stringResource(R.string.settings_agent_memory_limit_hint),
+                value = state.agentMemoryMaxFacts.toString(),
+                onClick = { limitDialogVisible = true },
+            )
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -823,6 +832,83 @@ private fun AssistantPersonaAndMemory(state: SettingsUiState, viewModel: Setting
             viewModel = viewModel,
         )
     }
+    if (limitDialogVisible) {
+        DriverMemoryLimitDialog(
+            currentLimit = state.agentMemoryMaxFacts,
+            onDismiss = { limitDialogVisible = false },
+            viewModel = viewModel,
+        )
+    }
+}
+
+@Composable
+private fun DriverMemoryLimitDialog(
+    currentLimit: Int,
+    onDismiss: () -> Unit,
+    viewModel: SettingsViewModel,
+) {
+    val context = LocalContext.current
+    var value by remember { mutableStateOf(currentLimit.toString()) }
+    val rangeMessage = stringResource(
+        R.string.settings_agent_memory_limit_error_range,
+        DriverMemory.MIN_FACT_LIMIT,
+        DriverMemory.MAX_FACT_LIMIT,
+    )
+    val rangeHint = stringResource(
+        R.string.settings_agent_memory_limit_range,
+        DriverMemory.MIN_FACT_LIMIT,
+        DriverMemory.MAX_FACT_LIMIT,
+    )
+    AppAlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            BydModalHeader(
+                title = stringResource(R.string.settings_agent_memory_limit_title),
+                onClose = onDismiss,
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                SettingsTextField(
+                    label = stringResource(R.string.settings_agent_memory_limit_field_label),
+                    value = value,
+                    onValueChange = { value = it },
+                    keyboardType = KeyboardType.Number,
+                )
+                SettingHint(rangeHint)
+            }
+        },
+        confirmButton = {
+            BydPrimaryButton(
+                text = stringResource(R.string.settings_agent_memory_save),
+                enabled = value.trim().isNotEmpty(),
+                onClick = {
+                    val parsed = value.trim().toIntOrNull()
+                    if (parsed == null) {
+                        Toast.makeText(context, rangeMessage, Toast.LENGTH_SHORT).show()
+                    } else {
+                        when (val result = viewModel.setAgentMemoryMaxFacts(parsed)) {
+                            is MaxFactsResult.Updated -> onDismiss()
+                            is MaxFactsResult.BelowCurrentFacts -> Toast.makeText(
+                                context,
+                                context.getString(
+                                    R.string.settings_agent_memory_limit_error_too_low,
+                                    parsed,
+                                    result.currentFacts,
+                                ),
+                                Toast.LENGTH_LONG,
+                            ).show()
+                            is MaxFactsResult.InvalidRange -> Toast.makeText(
+                                context,
+                                rangeMessage,
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        }
+                    }
+                },
+            )
+        },
+    )
 }
 
 private sealed interface DriverMemoryDialogState {
