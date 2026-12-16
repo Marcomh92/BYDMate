@@ -8,6 +8,7 @@ import com.bydmate.app.agent.choice.ChoiceClock
 import com.bydmate.app.agent.choice.ChoiceSelectionBridge
 import com.bydmate.app.agent.choice.ChoiceSessionManager
 import com.bydmate.app.agent.nav.NavigationStateStore
+import com.bydmate.app.util.AppStrings
 import com.bydmate.app.voice.VoiceLanguage
 import io.mockk.coEvery
 import io.mockk.coVerify
@@ -48,7 +49,7 @@ class PoiToolContributorTest {
         choices = ChoiceSessionManager(presenter, clock, ChoiceSelectionBridge(clock))
         navigation = NavigationStateStore()
         val context = ApplicationProvider.getApplicationContext<Application>()
-        contributor = PoiToolContributor(resolver, choices, navigation, geocoder, context)
+        contributor = PoiToolContributor(resolver, choices, navigation, geocoder, context, AppStrings(context))
     }
 
     @Test
@@ -206,3 +207,8 @@ class PoiToolContributorTest {
         return PoiSearchResult.Found(ranked, DetourBasis.ESTIMATE)
     }
 }
+
+// Logic verified: pack gates (kind/route/geocode), detour window, RU choice title wiring
+// through the new AppStrings constructor parameter.
+// Bugs documented: none. Fakes updated: none.
+// Review status: self-reviewed against PoiToolContributor contract.

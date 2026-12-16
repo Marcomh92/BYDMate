@@ -7,6 +7,7 @@ import com.bydmate.app.agent.WeatherClient
 import com.bydmate.app.agent.choice.ChoiceSessionManager
 import com.bydmate.app.agent.nav.NavigationStateStore
 import com.bydmate.app.service.TrackingService
+import com.bydmate.app.util.AppStrings
 import com.bydmate.app.voice.VoiceLanguage
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.io.IOException
@@ -34,12 +35,13 @@ import org.json.JSONObject
  *    not just its name.
  */
 @Singleton
-class PoiToolContributor @Inject constructor(
+class PoiToolContributor @Inject @Suppress("LongParameterList") constructor(
     private val resolver: PoiBackendResolver,
     private val choices: ChoiceSessionManager,
     private val navigation: NavigationStateStore,
     private val geocoder: WeatherClient,
     @ApplicationContext private val context: Context,
+    private val strings: AppStrings,
 ) : AgentToolContributor {
 
     override val key: String = "poi"
@@ -98,10 +100,11 @@ class PoiToolContributor @Inject constructor(
     }
 
     private fun present(kind: PoiKind, result: PoiSearchResult.Found): String {
-        val options = PoiPresentation.options(result.ranked, result.basis)
+        val words = poiDisplayWords(strings)
+        val options = PoiPresentation.options(result.ranked, result.basis, words)
         val presented = choices.present(
             kind = CHOICE_KIND,
-            title = PoiPresentation.titleOf(kind),
+            title = PoiPresentation.titleOf(kind, words),
             options = options,
         )
         return PoiPresentation.resultJson(

@@ -1272,6 +1272,8 @@
     <string name="card_weather_precip" tools:ignore="MissingTranslation">Precip %1$d%%</string>
     <string name="card_weather_day_range" tools:ignore="MissingTranslation">%1$d° / %2$d°</string>
     <string name="card_place_hours" tools:ignore="MissingTranslation">Today: %1$s</string>
+    <string name="card_place_closed" tools:ignore="MissingTranslation">closed</string>
+    <string name="card_place_open_24_7" tools:ignore="MissingTranslation">open 24/7</string>
     <string name="card_place_travel_measured" tools:ignore="MissingTranslation">Drive %1$s · %2$s (with traffic)</string>
     <string name="card_place_travel_estimate" tools:ignore="MissingTranslation">Straight-line %1$s (estimate, drive time unknown)</string>
     <string name="card_place_travel_unknown" tools:ignore="MissingTranslation">Drive time unknown: no GPS fix</string>
@@ -1286,6 +1288,37 @@
     <string name="card_place_add_stop_note" tools:ignore="MissingTranslation">Adding a stop restarts navigation</string>
     <string name="card_action_done" tools:ignore="MissingTranslation">Done</string>
     <string name="card_action_failed" tools:ignore="MissingTranslation">Action failed</string>
+    <string name="card_action_busy" tools:ignore="MissingTranslation">Action already in progress</string>
+    <string name="place_choice_title" tools:ignore="MissingTranslation">Clarify the place</string>
+    <string name="place_choice_today_hours" tools:ignore="MissingTranslation">today %1$s</string>
+    <!-- Localized POI choice overlay title and detour wording (BUG-015) -->
+    <string name="poi_choice_title_fuel" tools:ignore="MissingTranslation">Fuel along the route</string>
+    <string name="poi_choice_title_charging" tools:ignore="MissingTranslation">Chargers along the route</string>
+    <string name="poi_choice_title_food" tools:ignore="MissingTranslation">Food along the route</string>
+    <string name="poi_choice_title_coffee" tools:ignore="MissingTranslation">Coffee along the route</string>
+    <string name="poi_choice_title_parking" tools:ignore="MissingTranslation">Parking along the route</string>
+    <string name="poi_choice_title_pharmacy" tools:ignore="MissingTranslation">Pharmacies along the route</string>
+    <string name="poi_choice_title_toilet" tools:ignore="MissingTranslation">Toilets along the route</string>
+    <string name="poi_choice_title_supermarket" tools:ignore="MissingTranslation">Stores along the route</string>
+    <string name="poi_choice_detour_traffic" tools:ignore="MissingTranslation">detour %1$s</string>
+    <string name="poi_choice_detour_estimate" tools:ignore="MissingTranslation">detour %1$s (estimate)</string>
+    <!-- Localized card-action feedback for navigation tool machine reason tags (BUG-010) -->
+    <string name="nav_feedback_guidance_started" tools:ignore="MissingTranslation">Navigation started.</string>
+    <string name="nav_feedback_guidance_started_with_stops" tools:ignore="MissingTranslation">Navigation started, stops are on the route.</string>
+    <string name="nav_feedback_route_reissued" tools:ignore="MissingTranslation">Route rebuilt with the new stop; navigation restarted.</string>
+    <string name="nav_feedback_stops_dropped" tools:ignore="MissingTranslation">Add the remaining stops manually in Google Maps.</string>
+    <string name="nav_feedback_clear_unsupported" tools:ignore="MissingTranslation">This navigator cannot stop navigation by command — tap Stop in it.</string>
+    <string name="nav_feedback_search_only" tools:ignore="MissingTranslation">Search opened in the navigator; no route started.</string>
+    <string name="nav_feedback_tap_start" tools:ignore="MissingTranslation">Tap Go in the navigator.</string>
+    <string name="nav_feedback_no_waypoints" tools:ignore="MissingTranslation">This navigator does not support stops on the route.</string>
+    <string name="nav_feedback_not_installed" tools:ignore="MissingTranslation">Navigator is not installed.</string>
+    <string name="nav_feedback_launch_failed" tools:ignore="MissingTranslation">Could not open Google Maps.</string>
+    <string name="nav_feedback_route_too_long" tools:ignore="MissingTranslation">Route link is too long.</string>
+    <string name="nav_feedback_waypoints_dropped" tools:ignore="MissingTranslation">Some stops did not fit in the link and were not added.</string>
+    <string name="nav_feedback_missing_destination" tools:ignore="MissingTranslation">No destination specified.</string>
+    <string name="nav_feedback_no_active_route" tools:ignore="MissingTranslation">Route not started — name the final destination first.</string>
+    <string name="nav_feedback_too_many_stops" tools:ignore="MissingTranslation">I can add at most 5 stops.</string>
+    <string name="nav_feedback_provider_changed" tools:ignore="MissingTranslation">The navigator changed after the route started — restart the route to add a stop.</string>
     <string name="voice_error_model_missing">Voice model is not downloaded. Get it in Settings, Assistant section.</string>
     <string name="voice_error_cloud_stt_missing">Speech recognition for this language needs an OpenRouter key and the speech detector. Open the Language page in Settings, Assistant section.</string>
     <string name="voice_block_park_required">Park required</string>

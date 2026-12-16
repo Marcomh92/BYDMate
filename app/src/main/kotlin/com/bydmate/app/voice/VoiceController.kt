@@ -982,20 +982,25 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
     /**
      * A tap on a card context action: runs the allow-listed navigation tool on the controller scope
      * at most one in-flight tap at a time, and surfaces its user-facing sentence (or a localized
-     * fallback) as a Toast. It never touches the mic session, TTS or the conversation history.
+     * fallback) as a Toast. A tap while an action is running gets a localized busy Toast instead of
+     * being silently dropped. It never touches the mic session, TTS or the conversation history.
      */
     @Suppress("TooGenericExceptionCaught") // boundary: a card action failure must not reach the process handler
     private fun onCardAction(action: CardAction) {
         val executor = cardActions ?: return
-        if (cardActionJob?.isActive == true) return
+        if (cardActionJob?.isActive == true) {
+            showToast(appStrings.get(R.string.card_action_busy))
+            return
+        }
         cardActionJob = scope.launch {
             try {
-                val message = when (val outcome = executor.execute(action)) {
-                    is CardActionOutcome.Ok -> outcome.message?.takeIf { it.isNotBlank() }
-                        ?: appStrings.get(R.string.card_action_done)
-                    is CardActionOutcome.Failed -> outcome.message?.takeIf { it.isNotBlank() }
-                        ?: appStrings.get(R.string.card_action_failed)
-                }
+                val outcome = executor.execute(action)
+                val message = localizedCardFeedback(outcome)
+                    ?: outcome.message?.takeIf { it.isNotBlank() }
+                    ?: when (outcome) {
+                        is CardActionOutcome.Ok -> appStrings.get(R.string.card_action_done)
+                        is CardActionOutcome.Failed -> appStrings.get(R.string.card_action_failed)
+                    }
                 showToast(message)
             } catch (e: CancellationException) {
                 throw e
@@ -1003,6 +1008,14 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
                 Log.w(TAG, "card action failed: ${e.javaClass.simpleName}")
             }
         }
+    }
+
+    /** Localizes feedback from machine tags; unmapped tags fall back to the navigator message. */
+    private fun localizedCardFeedback(outcome: CardActionOutcome): String? {
+        val tags = listOfNotNull(outcome.reasonTag, outcome.manualTag)
+        val resources = tags.map { CardActionFeedback.feedbackRes(it) }
+        if (tags.isEmpty() || resources.any { it == null }) return null
+        return resources.filterNotNull().joinToString(" ") { appStrings.get(it) }.takeIf { it.isNotBlank() }
     }
 
     /** The ✕ on the option list: the list and its session die together, the mic session stays. */

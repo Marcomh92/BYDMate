@@ -1,6 +1,6 @@
 # BUG-013 — Card action tap during an in-flight action is silently dropped while the card dismisses
 
-- **Status:** OPEN
+- **Status:** FIXED 2026-12-16
 - **Found by:** integrated production review (assistant info cards)
 - **Date:** 2026-12-15
 
@@ -25,3 +25,10 @@ knows the action was not started.
 
 UX/state race on rapid double-taps during navigation verification; no navigation corruption.
 Deferred from the info-cards task as a Low severity edge case.
+
+## Resolution
+
+Fixed 2026-12-16: `VoiceController.onCardAction` shows a localized `card_action_busy` Toast when
+a tap arrives while a card action is in flight, instead of returning silently. Single in-flight
+drop-not-queue semantics and card dismissal behavior are unchanged — the Toast only makes the
+drop visible to the driver.

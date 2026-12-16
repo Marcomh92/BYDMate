@@ -37,6 +37,7 @@ import com.bydmate.app.R
 import com.bydmate.app.agent.cards.AssistantCard
 import com.bydmate.app.agent.cards.CardAction
 import com.bydmate.app.agent.cards.TravelBasis
+import com.bydmate.app.agent.place.OpeningHoursDisplay
 import com.bydmate.app.ui.theme.BydTheme
 import java.util.Locale
 
@@ -239,8 +240,13 @@ private fun PlaceBody(card: AssistantCard.Place, onAction: (CardAction) -> Unit)
         }
     }
     card.hours?.takeIf { it.isNotBlank() }?.let { hours ->
+        val localized = OpeningHoursDisplay.localize(
+            hours,
+            stringResource(R.string.card_place_closed),
+            stringResource(R.string.card_place_open_24_7),
+        )
         Text(
-            text = stringResource(R.string.card_place_hours, hours),
+            text = stringResource(R.string.card_place_hours, localized),
             fontSize = 13.sp,
             color = colors.textPrimary,
             modifier = Modifier.padding(bottom = 4.dp),

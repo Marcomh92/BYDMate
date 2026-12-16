@@ -59,6 +59,7 @@ class BraveSchemaBudgetTest {
                 mockk(relaxed = true),
                 mockk(relaxed = true),
                 mockk(relaxed = true),
+                mockk(relaxed = true),
             ),
         )
     }

@@ -3,11 +3,14 @@ package com.bydmate.app.agent.poi
 import android.app.Application
 import androidx.test.core.app.ApplicationProvider
 import com.bydmate.app.agent.AgentToolCall
+import com.bydmate.app.agent.BraveSearchClient
 import com.bydmate.app.agent.WeatherClient
 import com.bydmate.app.agent.choice.ChoiceClock
 import com.bydmate.app.agent.choice.ChoiceSelectionBridge
 import com.bydmate.app.agent.choice.ChoiceSessionManager
 import com.bydmate.app.agent.nav.NavigationStateStore
+import com.bydmate.app.util.AppStrings
+import com.bydmate.app.util.withAppLanguage
 import io.mockk.coEvery
 import io.mockk.mockk
 import java.io.IOException
@@ -36,6 +39,7 @@ class PoiToolContributorResultTest {
     private lateinit var presenter: FakePoiPresenter
     private lateinit var navigation: NavigationStateStore
     private lateinit var contributor: PoiToolContributor
+    private lateinit var context: Application
 
     @Before
     fun setup() {
@@ -43,8 +47,8 @@ class PoiToolContributorResultTest {
         val clock = ChoiceClock { 0L }
         choices = ChoiceSessionManager(presenter, clock, ChoiceSelectionBridge(clock))
         navigation = NavigationStateStore()
-        val context = ApplicationProvider.getApplicationContext<Application>()
-        contributor = PoiToolContributor(resolver, choices, navigation, geocoder, context)
+        context = ApplicationProvider.getApplicationContext<Application>()
+        contributor = PoiToolContributor(resolver, choices, navigation, geocoder, context, AppStrings(context))
     }
 
     @Test
@@ -200,6 +204,81 @@ class PoiToolContributorResultTest {
         assertTrue("detail was: $detail", detail.startsWith("сегодня 09:00–21:00"))
     }
 
+    @Test
+    fun `english choice detail is fully localized with hours and detour`() = runTest {
+        shortRoute()
+        coEvery { resolver.search(any(), any()) } returns estimateWithHours("Cafe", hours = "закрыто")
+        presenter.showResult = true
+
+        withLanguage("en") {
+            contributor.execute(call(), args("food"))!!
+        }
+
+        val session = presenter.lastSession
+        assertEquals("Food along the route", session?.title)
+        assertEquals("today closed · detour 100 m (estimate)", session?.options?.first()?.detail)
+    }
+
+    @Test
+    fun `english choice detail without hours is the localized detour alone`() = runTest {
+        shortRoute()
+        coEvery { resolver.search(any(), any()) } returns estimate("Cafe")
+        presenter.showResult = true
+
+        withLanguage("en") {
+            contributor.execute(call(), args("food"))!!
+        }
+
+        assertEquals("detour 100 m (estimate)", presenter.lastSession?.options?.first()?.detail)
+    }
+
+    @Test
+    fun `english overlay carries no russian words`() = runTest {
+        shortRoute()
+        coEvery { resolver.search(any(), any()) } returns estimateWithHours("Cafe", hours = "закрыто")
+        presenter.showResult = true
+
+        withLanguage("en") {
+            contributor.execute(call(), args("food"))!!
+        }
+
+        val session = presenter.lastSession
+        val russian = listOf(
+            "сегодня", "крюк", "закрыто", "круглосуточно", "меньше минуты", "оценка", "по пути",
+            "км", "мин", "м",
+        )
+        val texts = listOfNotNull(session?.title) + session?.options?.map { it.detail.orEmpty() }.orEmpty()
+        texts.forEach { text ->
+            russian.forEach { word ->
+                assertFalse("text was: $text", text.contains(word))
+            }
+        }
+    }
+
+    @Test
+    fun `model hours stay raw under english display`() = runTest {
+        shortRoute()
+        val found = estimateWithHours("Cafe", hours = "закрыто")
+        coEvery { resolver.search(any(), any()) } returns found
+        presenter.showResult = true
+
+        val body = withLanguage("en") {
+            contributor.execute(call(), args("food"))!!
+        }
+
+        // Display is localized while the model-facing JSON keeps the raw token.
+        val detail = presenter.lastSession?.options?.first()?.detail.orEmpty()
+        assertEquals("today closed · detour 100 m (estimate)", detail)
+        val hours = JSONObject(body).getJSONArray("hours")
+        assertEquals("закрыто", hours.getString(0))
+        assertEquals(listOf("закрыто"), PoiPresentation.hoursOf(found.ranked))
+    }
+
+    @Test
+    fun `closed-today model token stays raw russian`() {
+        assertEquals("закрыто", BraveSearchClient.CLOSED_TODAY)
+    }
+
     private fun call() = AgentToolCall("1", PoiToolContributor.TOOL_FIND_ON_ROUTE, "{}")
 
     private fun args(kind: String) = JSONObject().put("kind", kind)
@@ -244,8 +323,33 @@ class PoiToolContributorResultTest {
         basis = DetourBasis.ESTIMATE,
     )
 
+    private fun estimateWithHours(label: String, hours: String): PoiSearchResult.Found =
+        PoiSearchResult.Found(
+            listOf(
+                RankedPoi(
+                    PoiCandidate("id-0", label, PoiKind.FOOD, 55.05, 37.05, openingHours = hours),
+                    detourMeters = 100,
+                    progressFraction = 0.5,
+                    basis = DetourBasis.ESTIMATE,
+                ),
+            ),
+            DetourBasis.ESTIMATE,
+        )
+
+    /**
+     * Runs [block] under [code], restoring the previously selected app language afterwards so
+     * one locale test can never leak into another.
+     */
+    private suspend fun <T> withLanguage(code: String, block: suspend () -> T): T =
+        withAppLanguage(context, code, block)
+
     private fun optionsOf(result: JSONObject): List<String> {
         val options = result.getJSONArray("options")
         return (0 until options.length()).map { options.getString(it) }
     }
 }
+
+// Logic verified: result mapping per PoiSearchResult, budget, EN display (title, detail
+// with/without hours, no-Russian leak) with raw model hours, and the raw CLOSED_TODAY token.
+// Bugs documented: none. Fakes updated: none.
+// Review status: self-reviewed against PoiToolContributor contract.

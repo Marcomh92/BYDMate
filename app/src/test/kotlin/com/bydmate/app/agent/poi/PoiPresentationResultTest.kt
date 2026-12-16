@@ -16,6 +16,8 @@ import org.junit.Test
  */
 class PoiPresentationResultTest {
 
+    private val words = ruPoiDisplayWords()
+
     private var defaultLocale: Locale? = null
 
     @Before
@@ -41,7 +43,7 @@ class PoiPresentationResultTest {
             )
         }
 
-        val body = PoiPresentation.resultJson(PoiPresentation.options(ranked, DetourBasis.TRAFFIC_AWARE), DetourBasis.TRAFFIC_AWARE, shownOnScreen = false)
+        val body = PoiPresentation.resultJson(PoiPresentation.options(ranked, DetourBasis.TRAFFIC_AWARE, words), DetourBasis.TRAFFIC_AWARE, shownOnScreen = false)
         val json = JSONObject(body)
 
         assertTrue(json.getBoolean("ok"))
@@ -66,7 +68,7 @@ class PoiPresentationResultTest {
         )
 
         val json = JSONObject(
-            PoiPresentation.resultJson(PoiPresentation.options(ranked, DetourBasis.ESTIMATE), DetourBasis.ESTIMATE, shownOnScreen = true),
+            PoiPresentation.resultJson(PoiPresentation.options(ranked, DetourBasis.ESTIMATE, words), DetourBasis.ESTIMATE, shownOnScreen = true),
         )
 
         assertTrue(json.getBoolean("ok"))
@@ -84,7 +86,7 @@ class PoiPresentationResultTest {
                 basis = DetourBasis.ESTIMATE,
             ),
         )
-        val options = PoiPresentation.options(ranked, DetourBasis.ESTIMATE)
+        val options = PoiPresentation.options(ranked, DetourBasis.ESTIMATE, words)
 
         val spoken = JSONObject(PoiPresentation.resultJson(options, DetourBasis.ESTIMATE, shownOnScreen = false))
         val shown = JSONObject(PoiPresentation.resultJson(options, DetourBasis.ESTIMATE, shownOnScreen = true))
@@ -128,7 +130,7 @@ class PoiPresentationResultTest {
                 basis = DetourBasis.ESTIMATE,
             )
         }
-        val options = PoiPresentation.options(ranked, DetourBasis.ESTIMATE)
+        val options = PoiPresentation.options(ranked, DetourBasis.ESTIMATE, words)
 
         assertEquals(labels, options.map { it.label })
         assertTrue(PoiPresentation.resultJson(options, DetourBasis.ESTIMATE, shownOnScreen = false).length <= 400)
@@ -151,3 +153,8 @@ class PoiPresentationResultTest {
         assertEquals("1.5 км", PoiPresentation.formatKm(1_500))
     }
 }
+
+// Logic verified: model result body (labels only, source mapping, hint wording, caveat,
+// 400-char budget, surrogate-safe clip, formatKm) with the RU display-words seam wired in.
+// Bugs documented: none. Fakes updated: none (uses ruPoiDisplayWords() fixture).
+// Review status: self-reviewed against PoiPresentation contract.

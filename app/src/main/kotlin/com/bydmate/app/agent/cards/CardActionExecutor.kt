@@ -8,11 +8,28 @@ import javax.inject.Singleton
 import kotlinx.coroutines.CancellationException
 import org.json.JSONObject
 
-/** Result of a card button tap, with the navigator's user-facing sentence when it gave one. */
+/**
+ * Result of a card button tap, with the navigator's user-facing sentence when it gave one.
+ *
+ * [reasonTag] / [manualTag] are the stable machine tags mirrored from the tool JSON; the voice
+ * layer maps them to localized card feedback while [message] stays the model-facing sentence.
+ */
 sealed interface CardActionOutcome {
-    data class Ok(val message: String?) : CardActionOutcome
+    val message: String?
+    val reasonTag: String?
+    val manualTag: String?
 
-    data class Failed(val message: String?) : CardActionOutcome
+    data class Ok(
+        override val message: String?,
+        override val reasonTag: String? = null,
+        override val manualTag: String? = null,
+    ) : CardActionOutcome
+
+    data class Failed(
+        override val message: String?,
+        override val reasonTag: String? = null,
+        override val manualTag: String? = null,
+    ) : CardActionOutcome
 }
 
 /**
@@ -60,8 +77,21 @@ class CardActionExecutor @Inject constructor(
             json.optString("message").trim().takeIf { it.isNotEmpty() },
             json.optString("manual").trim().takeIf { it.isNotEmpty() },
         ).joinToString(" ").takeIf { it.isNotEmpty() }
-        return if (json.optBoolean("ok", false)) CardActionOutcome.Ok(message) else CardActionOutcome.Failed(message)
+        val reasonTag = tagOf(json, "reason")
+        val manualTag = tagOf(json, "manual_reason")
+        return if (json.optBoolean("ok", false)) {
+            CardActionOutcome.Ok(message, reasonTag, manualTag)
+        } else {
+            CardActionOutcome.Failed(message, reasonTag, manualTag)
+        }
     }
+
+    private fun tagOf(json: JSONObject, key: String): String? =
+        if (json.has(key) && !json.isNull(key)) {
+            json.optString(key).trim().takeIf { it.isNotEmpty() }
+        } else {
+            null
+        }
 
     private companion object {
         const val TAG = "CardActionExecutor"

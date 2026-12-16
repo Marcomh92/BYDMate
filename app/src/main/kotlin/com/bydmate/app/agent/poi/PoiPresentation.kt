@@ -18,15 +18,23 @@ import org.json.JSONObject
  */
 internal object PoiPresentation {
 
-    /** Options in rank order; one option per distinct label, because a duplicate label makes both
-     *  the tap list and the voice parser's label match ambiguous. */
-    fun options(ranked: List<RankedPoi>, basis: DetourBasis): List<ChoiceOption> =
+    /**
+     * Options in rank order; one option per distinct label, because a duplicate label makes both
+     * the tap list and the voice parser's label match ambiguous. Labels and [hoursOf] stay raw for
+     * the model, while [detail] uses the localized [words] for the overlay.
+     */
+    fun options(
+        ranked: List<RankedPoi>,
+        basis: DetourBasis,
+        words: PoiDisplayWords,
+    ): List<ChoiceOption> =
         ranked.distinctBy { labelOf(it) }.mapIndexed { index, poi ->
             val hours = todayHoursOf(poi)
-            val detour = when {
-                basis == DetourBasis.TRAFFIC_AWARE && poi.detourSeconds != null ->
-                    "крюк ${formatMinutes(poi.detourSeconds)}"
-                else -> "крюк ${formatKm(poi.detourMeters)} (оценка)"
+            val detour = words.detourDetail(poi, basis)
+            val detail = if (hours != null) {
+                "${words.todayDetail(hours)} · $detour"
+            } else {
+                detour
             }
             ChoiceOption(
                 id = "p" + (index + 1),
@@ -34,7 +42,7 @@ internal object PoiPresentation {
                 // it unique in Maps. It is also what the model reads aloud.
                 label = labelOf(poi),
                 // Hours come first so the single-line overlay detail does not ellipsize them away.
-                detail = if (hours != null) "сегодня $hours · $detour" else detour,
+                detail = detail,
             )
         }
 
@@ -69,16 +77,8 @@ internal object PoiPresentation {
             .toString()
     }
 
-    fun titleOf(kind: PoiKind): String = when (kind) {
-        PoiKind.FUEL -> "Заправки по пути"
-        PoiKind.CHARGING -> "Зарядки по пути"
-        PoiKind.FOOD -> "Еда по пути"
-        PoiKind.COFFEE -> "Кофе по пути"
-        PoiKind.PARKING -> "Парковки по пути"
-        PoiKind.PHARMACY -> "Аптеки по пути"
-        PoiKind.TOILET -> "Туалеты по пути"
-        PoiKind.SUPERMARKET -> "Магазины по пути"
-    }
+    /** Choice overlay title for [kind] from [words]; every [PoiKind] must have an entry. */
+    fun titleOf(kind: PoiKind, words: PoiDisplayWords): String = words.titles.getValue(kind)
 
     /**
      * The backends answer from a bounded sample (Overpass `out center 150`, Places `pageSize` ≤ 20,
@@ -112,12 +112,6 @@ internal object PoiPresentation {
     private fun todayHoursOf(poi: RankedPoi): String? =
         poi.candidate.openingHours?.trim()?.takeIf { it.isNotEmpty() }?.let { clip(it, MAX_HOURS) }
 
-    private fun formatMinutes(seconds: Int): String {
-        if (seconds < MINUTE_SECONDS) return "меньше минуты"
-        val minutes = (seconds / MINUTE_SECONDS).coerceAtLeast(1)
-        return "$minutes мин"
-    }
-
     /**
      * 40 characters keeps five labels plus the hint inside the 400-character baseline result
      * budget; optional clipped hours can extend the payload but stay under the 1,200-byte tool
@@ -125,7 +119,6 @@ internal object PoiPresentation {
      */
     private const val MAX_LABEL = 40
     private const val MAX_HOURS = 40
-    private const val MINUTE_SECONDS = 60
     private const val WIDE_CORRIDOR_KM = 200.0
     private const val KM_PER_DEGREE = 111.0
     private const val HINT_ON_SCREEN = "Спроси, какой вариант выбрать — список уже на экране."

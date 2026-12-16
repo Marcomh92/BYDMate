@@ -10,11 +10,14 @@ import org.junit.Test
  */
 class PoiPresentationTest {
 
+    private val words = ruPoiDisplayWords()
+
     @Test
     fun `label joins name and address`() {
         val options = PoiPresentation.options(
             listOf(ranked("Лукойл", address = "Ленина 12")),
             DetourBasis.ESTIMATE,
+            words,
         )
 
         assertEquals(listOf("Лукойл, Ленина 12"), options.map { it.label })
@@ -25,6 +28,7 @@ class PoiPresentationTest {
         val options = PoiPresentation.options(
             listOf(ranked("АЗС", address = null)),
             DetourBasis.ESTIMATE,
+            words,
         )
 
         assertEquals(listOf("АЗС"), options.map { it.label })
@@ -39,6 +43,7 @@ class PoiPresentationTest {
         val options = PoiPresentation.options(
             listOf(first, duplicate, other),
             DetourBasis.ESTIMATE,
+            words,
         )
 
         assertEquals(listOf("Лукойл, Ленина 12", "Садко, Мира 3"), options.map { it.label })
@@ -50,6 +55,7 @@ class PoiPresentationTest {
         val options = PoiPresentation.options(
             listOf(ranked("A".repeat(30), address = "B".repeat(14))),
             DetourBasis.ESTIMATE,
+            words,
         )
 
         assertEquals(40, options.single().label.length)
@@ -61,6 +67,7 @@ class PoiPresentationTest {
         val options = PoiPresentation.options(
             listOf(ranked("Лукойл", meters = 100)),
             DetourBasis.ESTIMATE,
+            words,
         )
 
         assertEquals("крюк 100 м (оценка)", options.single().detail)
@@ -71,6 +78,7 @@ class PoiPresentationTest {
         val options = PoiPresentation.options(
             listOf(ranked("Лукойл", meters = 2_500, seconds = 90)),
             DetourBasis.TRAFFIC_AWARE,
+            words,
         )
 
         assertEquals("крюк 1 мин", options.single().detail)
@@ -81,6 +89,7 @@ class PoiPresentationTest {
         val options = PoiPresentation.options(
             listOf(ranked("Лукойл", meters = 300, seconds = 30)),
             DetourBasis.TRAFFIC_AWARE,
+            words,
         )
 
         assertEquals("крюк меньше минуты", options.single().detail)
@@ -91,6 +100,7 @@ class PoiPresentationTest {
         val options = PoiPresentation.options(
             listOf(ranked("Лукойл", meters = 300, seconds = null)),
             DetourBasis.TRAFFIC_AWARE,
+            words,
         )
 
         assertEquals("крюк 300 м (оценка)", options.single().detail)
@@ -98,7 +108,7 @@ class PoiPresentationTest {
 
     @Test
     fun `titles name every kind`() {
-        val titles = PoiKind.entries.associateWith { PoiPresentation.titleOf(it) }
+        val titles = PoiKind.entries.associateWith { PoiPresentation.titleOf(it, words) }
 
         assertEquals("Заправки по пути", titles.getValue(PoiKind.FUEL))
         assertEquals("Зарядки по пути", titles.getValue(PoiKind.CHARGING))
@@ -123,3 +133,8 @@ class PoiPresentationTest {
         basis = DetourBasis.ESTIMATE,
     )
 }
+
+// Logic verified: label composition, duplicate-label collapse, 40-char clip, RU detour
+// wording (estimate/traffic/under-minute/estimate-fallback) and every RU choice title.
+// Bugs documented: none. Fakes updated: none (uses ruPoiDisplayWords() fixture).
+// Review status: self-reviewed against PoiPresentation contract.

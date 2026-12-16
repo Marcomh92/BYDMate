@@ -1,6 +1,6 @@
 # BUG-012 — Opening-hours status words are Russian-only on EN cards and choice rows
 
-- **Status:** OPEN
+- **Status:** FIXED 2026-12-16
 - **Found by:** integrated production review (assistant info cards)
 - **Date:** 2026-12-15
 
@@ -27,3 +27,13 @@ Card and choice-row status words are localized through RU+EN string resources (l
 
 Localization/consistency issue on non-Russian locales; behavior and data are otherwise correct.
 Deferred from the info-cards task as a Low severity polish item.
+
+## Resolution
+
+Fixed 2026-12-16 at the display layer: `OpeningHoursParser` output tokens (`закрыто`,
+`круглосуточно`, time ranges) stay unchanged so model-facing `place_details` JSON keeps stable
+`hours`/`hours_status`; new `OpeningHoursParser.statusOf` plus `OpeningHoursDisplay` map raw
+tokens to localized labels. `PlaceDetailsToolContributor` injects `AppStrings` and localizes the
+choice-row detail (`place_choice_today_hours`, `card_place_closed`/`card_place_open_24_7`) before
+the 60-byte clip; `CardOverlayContent.kt` localizes the card hours row statuses before
+`card_place_hours`. RU output is byte-identical, EN is shorter.

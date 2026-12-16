@@ -15,6 +15,7 @@ import com.bydmate.app.agent.nav.NavigationStateStore
 import com.bydmate.app.agent.nav.NavigationProviderResolver
 import com.bydmate.app.agent.poi.RouteAnchor
 import com.bydmate.app.data.repository.SettingsRepository
+import com.bydmate.app.util.AppStrings
 import io.mockk.coEvery
 import io.mockk.mockk
 import java.nio.charset.StandardCharsets
@@ -65,6 +66,7 @@ class PlaceDetailsResultCapTest {
         val context = ApplicationProvider.getApplicationContext<Application>()
         contributor = PlaceDetailsToolContributor(
             resolver, travel, settings, CapLocation(), choices, gate, navState, navResolver, context,
+            AppStrings(context),
         )
         contributor.injectCardPresenter(cards)
         coEvery { settings.getString(SettingsRepository.KEY_GOOGLE_MAPS_API_KEY, "") } returns "k"

@@ -21,11 +21,14 @@ import com.bydmate.app.agent.nav.NavigationProviderResolver
 import com.bydmate.app.agent.nav.NavigationStateStore
 import com.bydmate.app.agent.poi.RouteAnchor
 import com.bydmate.app.data.repository.SettingsRepository
+import com.bydmate.app.util.AppStrings
+import com.bydmate.app.util.withAppLanguage
 import com.bydmate.app.voice.VoiceLanguage
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
+import java.nio.charset.StandardCharsets
 import kotlinx.coroutines.test.runTest
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -88,6 +91,7 @@ class PlaceDetailsToolContributorTest {
         context = ApplicationProvider.getApplicationContext<Application>()
         contributor = PlaceDetailsToolContributor(
             resolver, travel, settings, location, choices, gate, navState, navResolver, context,
+            AppStrings(context),
         )
         contributor.injectCardPresenter(cards)
         coEvery { settings.getString(SettingsRepository.KEY_GOOGLE_MAPS_API_KEY, "") } returns "test-key"
@@ -586,6 +590,150 @@ class PlaceDetailsToolContributorTest {
         assertTrue(cards.shown.isEmpty())
         coVerify(exactly = 3) { resolver.lookup(any(), any(), any(), any()) }
     }
+
+    @Test
+    fun `multi-match choice title is russian by default`() = runTest {
+        coEvery { resolver.lookup(any(), any(), any(), any()) } returns
+            PlaceLookupResult.Found("osm", listOf(place("А"), place("Б")))
+        choicePresenter.showResult = true
+
+        val result = JSONObject(contributor.execute(call(), args("Аптека"))!!)
+
+        assertEquals("Уточните место", choices.current()?.title)
+        assertEquals("awaiting_selection", result.getString("status"))
+    }
+
+    @Test
+    fun `multi-match choice title is english under en with unchanged model json`() = runTest {
+        coEvery { resolver.lookup(any(), any(), any(), any()) } returns
+            PlaceLookupResult.Found("osm", listOf(place("А"), place("Б")))
+        choicePresenter.showResult = true
+
+        val result = withLanguage("en") {
+            JSONObject(contributor.execute(call(), args("Pharmacy"))!!)
+        }
+
+        assertEquals("Clarify the place", choices.current()?.title)
+        assertEquals("awaiting_selection", result.getString("status"))
+        assertEquals(
+            listOf("А, Ленина 1", "Б, Ленина 1"),
+            (0 until result.getJSONArray("options").length()).map {
+                result.getJSONArray("options").getString(it)
+            },
+        )
+    }
+
+    @Test
+    fun `choice detail localizes closed hours in russian`() = runTest {
+        coEvery { resolver.lookup(any(), any(), any(), any()) } returns
+            PlaceLookupResult.Found(
+                "osm",
+                listOf(place("А").copy(hoursToday = "закрыто"), place("Б")),
+            )
+
+        contributor.execute(call(), args("Аптека"))
+
+        assertEquals("сегодня закрыто", choices.current()?.options?.first()?.detail)
+    }
+
+    @Test
+    fun `choice detail localizes round-the-clock hours in russian`() = runTest {
+        coEvery { resolver.lookup(any(), any(), any(), any()) } returns
+            PlaceLookupResult.Found(
+                "osm",
+                listOf(place("А").copy(hoursToday = "круглосуточно"), place("Б")),
+            )
+
+        contributor.execute(call(), args("Аптека"))
+
+        assertEquals("сегодня круглосуточно", choices.current()?.options?.first()?.detail)
+    }
+
+    @Test
+    fun `choice detail keeps the time range in russian`() = runTest {
+        coEvery { resolver.lookup(any(), any(), any(), any()) } returns
+            PlaceLookupResult.Found("osm", listOf(place("А"), place("Б")))
+
+        contributor.execute(call(), args("Аптека"))
+
+        assertEquals("сегодня 09:00–18:00", choices.current()?.options?.first()?.detail)
+    }
+
+    @Test
+    fun `choice detail localizes every status in english`() = runTest {
+        coEvery { resolver.lookup(any(), any(), any(), any()) } returns
+            PlaceLookupResult.Found(
+                "osm",
+                listOf(
+                    place("А").copy(hoursToday = "закрыто"),
+                    place("Б").copy(hoursToday = "круглосуточно"),
+                    place("В").copy(hoursToday = "09:00–18:00"),
+                ),
+            )
+        withLanguage("en") {
+            contributor.execute(call(), args("Pharmacy"))
+
+            val details = choices.current()?.options?.map { it.detail }
+            assertEquals(
+                listOf("today closed", "today open 24/7", "today 09:00–18:00"),
+                details,
+            )
+        }
+    }
+
+    @Test
+    fun `found json keeps the raw hours tokens for the model`() = runTest {
+        coEvery { resolver.lookup(any(), any(), any(), any()) } returns
+            PlaceLookupResult.Found(
+                "osm",
+                listOf(place().copy(hoursToday = "закрыто")),
+            )
+
+        val result = JSONObject(contributor.execute(call(), args("Аптека"))!!)
+
+        assertEquals("закрыто", result.getString("hours"))
+        assertEquals("today", result.getString("hours_status"))
+    }
+
+    @Test
+    fun `unknown hours leave the choice detail empty`() = runTest {
+        coEvery { resolver.lookup(any(), any(), any(), any()) } returns
+            PlaceLookupResult.Found(
+                "osm",
+                listOf(place("А").copy(hoursToday = null), place("Б")),
+            )
+
+        contributor.execute(call(), args("Аптека"))
+
+        assertNull(choices.current()?.options?.first()?.detail)
+    }
+
+    @Test
+    fun `english choice detail still fits the 60-byte budget after localization`() = runTest {
+        val longHours = "09:00–18:00, перерыв 13:00–14:00, " + "дополнительная информация ".repeat(10)
+        coEvery { resolver.lookup(any(), any(), any(), any()) } returns
+            PlaceLookupResult.Found(
+                "osm",
+                listOf(
+                    place("А").copy(hoursToday = longHours),
+                    place("Б").copy(hoursToday = "10:00–20:00"),
+                ),
+            )
+        withLanguage("en") {
+            contributor.execute(call(), args("Pharmacy"))
+
+            val detail = choices.current()?.options?.first()?.detail
+            assertTrue(detail != null && detail.startsWith("today "))
+            assertTrue(detail!!.toByteArray(StandardCharsets.UTF_8).size <= 60)
+        }
+    }
+
+    /**
+     * Runs [block] under [code], restoring the previously selected app language afterwards so
+     * one locale test can never leak into another.
+     */
+    private suspend fun <T> withLanguage(code: String, block: suspend () -> T): T =
+        withAppLanguage(context, code, block)
 
     private fun call(name: String = PlaceDetailsToolContributor.TOOL_NAME) =
         AgentToolCall("1", name, "{}")

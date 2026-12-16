@@ -114,6 +114,105 @@ class CardActionExecutorTest {
     }
 
     @Test
+    fun `ok result copies the reason tag and leaves the manual tag null`() = runTest {
+        nav.result = JSONObject()
+            .put("ok", true)
+            .put("message", "Навигация запущена.")
+            .put("reason", "guidance_started")
+            .toString()
+
+        val outcome = executor.execute(CardAction.StartRoute("Depot"))
+
+        assertEquals(
+            CardActionOutcome.Ok("Навигация запущена.", "guidance_started", null),
+            outcome,
+        )
+    }
+
+    @Test
+    fun `degraded result copies both reason and manual tags`() = runTest {
+        nav.result = JSONObject()
+            .put("ok", true)
+            .put("status", "degraded")
+            .put("message", "Часть остановок.")
+            .put("manual", "Добавьте вручную.")
+            .put("reason", "waypoints_dropped_2")
+            .put("manual_reason", "stops_dropped_add_them_in_maps")
+            .toString()
+
+        val outcome = executor.execute(CardAction.StartRoute("Depot"))
+
+        assertEquals(
+            CardActionOutcome.Ok(
+                "Часть остановок. Добавьте вручную.",
+                "waypoints_dropped_2",
+                "stops_dropped_add_them_in_maps",
+            ),
+            outcome,
+        )
+    }
+
+    @Test
+    fun `failed result copies the reason tag`() = runTest {
+        nav.result = JSONObject()
+            .put("ok", false)
+            .put("message", "Больше 5 остановок не добавлю.")
+            .put("reason", "too_many_stops")
+            .toString()
+
+        val outcome = executor.execute(CardAction.StartRoute("Depot"))
+
+        assertEquals(
+            CardActionOutcome.Failed("Больше 5 остановок не добавлю.", "too_many_stops", null),
+            outcome,
+        )
+    }
+
+    @Test
+    fun `blank tags are treated as absent`() = runTest {
+        nav.result = JSONObject()
+            .put("ok", true)
+            .put("message", "Done.")
+            .put("reason", "   ")
+            .put("manual_reason", "")
+            .toString()
+
+        val outcome = executor.execute(CardAction.StartRoute("Depot"))
+
+        assertEquals(CardActionOutcome.Ok("Done.", null, null), outcome)
+    }
+
+    @Test
+    fun `explicit null tags are treated as absent`() = runTest {
+        nav.result = JSONObject()
+            .put("ok", false)
+            .put("message", "Nope.")
+            .put("reason", JSONObject.NULL)
+            .toString()
+
+        val outcome = executor.execute(CardAction.StartRoute("Depot"))
+
+        assertEquals(CardActionOutcome.Failed("Nope.", null, null), outcome)
+    }
+
+    @Test
+    fun `padded non-empty tags are trimmed when copied`() = runTest {
+        nav.result = JSONObject()
+            .put("ok", true)
+            .put("message", "Done.")
+            .put("reason", "  guidance_started  ")
+            .put("manual_reason", "  tap_the_start_button  ")
+            .toString()
+
+        val outcome = executor.execute(CardAction.StartRoute("Depot"))
+
+        assertEquals(
+            CardActionOutcome.Ok("Done.", "guidance_started", "tap_the_start_button"),
+            outcome,
+        )
+    }
+
+    @Test
     fun `unhandled call maps to Failed null`() = runTest {
         executor = CardActionExecutor(AgentFeatureTools(emptySet()))
 

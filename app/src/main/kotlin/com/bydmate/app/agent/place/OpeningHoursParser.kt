@@ -27,6 +27,16 @@ internal object OpeningHoursParser {
         return resolveRules(rules, calendar.get(Calendar.DAY_OF_WEEK))
     }
 
+    /**
+     * Classifies one parsed status word or range. The status tokens are stable model-facing
+     * values; presentation layers localize them through [OpeningHoursDisplay].
+     */
+    internal fun statusOf(part: String): OpeningHoursStatus = when (part) {
+        ALWAYS -> OpeningHoursStatus.ALWAYS
+        CLOSED -> OpeningHoursStatus.CLOSED
+        else -> OpeningHoursStatus.TIMES
+    }
+
     private fun resolveRules(rules: List<String>, today: Int): String? {
         val ranges = ArrayList<String>()
         var parsedAny = false

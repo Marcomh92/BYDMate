@@ -11,7 +11,8 @@ import org.json.JSONObject
  * Navigation control tools: start, add a stop, stop, and report what the app launched.
  *
  * Every result carries the provider that was actually used and a Russian sentence the model can
- * speak. Machine tags (`reason`) are mapped through [messageFor] because the model otherwise repeats
+ * speak. Raw machine tags (`reason`, `manual_reason`) ride alongside for UI feedback localization;
+ * `message` and `manual` stay mapped through [messageFor] because the model otherwise repeats
  * English identifiers to the driver, or worse, announces a route that never started. A failed or
  * unsupported outcome is always `ok=false` — there is no path that reports success without a launch.
  */
@@ -116,12 +117,15 @@ class NavigationToolContributor @Inject constructor(
             is NavigationResult.Ok -> json
                 .put("ok", true)
                 .put("status", "started")
+                .put("reason", result.detail)
                 .put("message", messageFor(result.detail))
                 .toString()
 
             is NavigationResult.Degraded -> json
                 .put("ok", true)
                 .put("status", "degraded")
+                .put("reason", result.reason)
+                .put("manual_reason", result.manualHint)
                 .put("message", messageFor(result.reason))
                 .put("manual", messageFor(result.manualHint))
                 .toString()
@@ -129,12 +133,14 @@ class NavigationToolContributor @Inject constructor(
             is NavigationResult.Unsupported -> json
                 .put("ok", false)
                 .put("status", "unsupported")
+                .put("reason", result.reason)
                 .put("message", messageFor(result.reason))
                 .toString()
 
             is NavigationResult.Failed -> json
                 .put("ok", false)
                 .put("status", "failed")
+                .put("reason", result.reason)
                 .put("message", messageFor(result.reason))
                 .toString()
         }
@@ -150,6 +156,7 @@ class NavigationToolContributor @Inject constructor(
         .put("ok", false)
         .put("status", "unsupported")
         .put("provider", providerId)
+        .put("reason", reason)
         .put("message", messageFor(reason))
         .toString()
 
@@ -157,6 +164,7 @@ class NavigationToolContributor @Inject constructor(
         .put("ok", false)
         .put("status", "provider_changed")
         .put("provider", providerId)
+        .put("reason", "provider_changed")
         .put("message", PROVIDER_CHANGED)
         .toString()
 
@@ -195,10 +203,12 @@ class NavigationToolContributor @Inject constructor(
         const val MAX_TEXT = 64
 
         const val NO_WAYPOINTS_SUPPORT = "no_waypoints_support"
-        const val MISSING_DESTINATION = """{"ok":false,"status":"missing_destination","message":"Не указано место."}"""
+        const val MISSING_DESTINATION =
+            """{"ok":false,"status":"missing_destination","reason":"missing_destination","message":"Не указано место."}"""
         const val NO_ROUTE =
-            """{"ok":false,"status":"no_active_route","message":"Маршрут не запущен — сначала назови конечную точку."}"""
-        const val TOO_MANY_STOPS = """{"ok":false,"status":"too_many_stops","message":"Больше 5 остановок не добавлю."}"""
+            """{"ok":false,"status":"no_active_route","reason":"no_active_route","message":"Маршрут не запущен — сначала назови конечную точку."}"""
+        const val TOO_MANY_STOPS =
+            """{"ok":false,"status":"too_many_stops","reason":"too_many_stops","message":"Больше 5 остановок не добавлю."}"""
         const val PROVIDER_CHANGED =
             "Навигатор сменился после запуска маршрута — перезапусти маршрут, чтобы добавить остановку."
         const val STATUS_NOTE = "Живые подсказки — в контексте поездки, здесь только запущенный маршрут."

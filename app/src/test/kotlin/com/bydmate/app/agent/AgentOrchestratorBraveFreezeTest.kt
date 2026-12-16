@@ -66,7 +66,7 @@ class AgentOrchestratorBraveFreezeTest {
             NavigationToolContributor(mockk(relaxed = true), mockk(relaxed = true)),
             PoiToolContributor(
                 mockk(relaxed = true), mockk(relaxed = true), mockk(relaxed = true),
-                mockk(relaxed = true), mockk(relaxed = true),
+                mockk(relaxed = true), mockk(relaxed = true), mockk(relaxed = true),
             ),
         )
         return agentTools(settingsRepository = settings).also {

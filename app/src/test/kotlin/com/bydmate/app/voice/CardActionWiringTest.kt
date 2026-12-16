@@ -40,9 +40,9 @@ import org.robolectric.annotation.Config
  * in-flight guard, surfacing the outcome as a Toast via the [VoiceController.showToast] seam.
  *
  * Adversary notes: the wiring is two opaque hook assignments (a wrong target compiles fine), the
- * guard is a single nullable job (a second tap while busy must die silently), and the executor is
- * an untrusted collaborator (blank messages, thrown failures, cancellation). Each test below
- * attacks one of those from a distinct angle.
+ * guard is a single nullable job (a second tap while busy must surface the localized busy toast
+ * and be dropped, not queued), and the executor is an untrusted collaborator (blank messages,
+ * thrown failures, cancellation). Each test below attacks one of those from a distinct angle.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [29])
@@ -58,13 +58,15 @@ class CardActionWiringTest {
     fun setUp() {
         ListeningOverlay.onGeometryChanged = null
         ListeningOverlay.overlayGeometry.value = null
-        toasts = mutableListOf()
+        // Guarded: toasts are appended from the controller scope thread and polled here.
+        toasts = java.util.Collections.synchronizedList(mutableListOf())
         executor = mockk()
         val appContext: Context = ApplicationProvider.getApplicationContext()
         overlay = spyk(CardOverlayManager(appContext, mockk(relaxed = true)))
         appStrings = mockk()
         every { appStrings.get(R.string.card_action_done) } returns DONE_FALLBACK
         every { appStrings.get(R.string.card_action_failed) } returns FAILED_FALLBACK
+        every { appStrings.get(R.string.card_action_busy) } returns BUSY_FALLBACK
         controller = makeController(appStrings)
         controller.showToast = { toasts += it }
     }
@@ -102,7 +104,7 @@ class CardActionWiringTest {
             ?: fail("injectCards must wire overlay.onAction")
 
         awaitTrue { toasts.isNotEmpty() }
-        assertEquals(listOf("Маршрут построен"), toasts)
+        assertEquals(listOf("Маршрут построен"), toasts.toList())
         coVerify { executor.execute(CardAction.StartRoute("Дом, Ленина 1")) }
     }
 
@@ -114,7 +116,7 @@ class CardActionWiringTest {
             ?: fail("injectCards must wire overlay.onAction")
 
         awaitTrue { toasts.isNotEmpty() }
-        assertEquals(listOf("Нет связи с навигатором"), toasts)
+        assertEquals(listOf("Нет связи с навигатором"), toasts.toList())
     }
 
     @Test fun `blank success message falls back to the localized done string`() {
@@ -125,7 +127,7 @@ class CardActionWiringTest {
             ?: fail("injectCards must wire overlay.onAction")
 
         awaitTrue { toasts.isNotEmpty() }
-        assertEquals(listOf(DONE_FALLBACK), toasts)
+        assertEquals(listOf(DONE_FALLBACK), toasts.toList())
         verify { appStrings.get(R.string.card_action_done) }
     }
 
@@ -137,11 +139,11 @@ class CardActionWiringTest {
             ?: fail("injectCards must wire overlay.onAction")
 
         awaitTrue { toasts.isNotEmpty() }
-        assertEquals(listOf(FAILED_FALLBACK), toasts)
+        assertEquals(listOf(FAILED_FALLBACK), toasts.toList())
         verify { appStrings.get(R.string.card_action_failed) }
     }
 
-    @Test fun `second tap while one is in flight is ignored`() {
+    @Test fun `second tap while one is in flight gets a busy toast without re-executing`() {
         val calls = AtomicInteger(0)
         val gate = CompletableDeferred<CardActionOutcome>()
         coEvery { executor.execute(any()) } coAnswers { calls.incrementAndGet(); gate.await() }
@@ -151,15 +153,107 @@ class CardActionWiringTest {
             ?: fail("injectCards must wire overlay.onAction")
         awaitTrue { calls.get() == 1 }
         overlay.onAction?.invoke(CardAction.AddStop("B"))
-        Thread.sleep(300)
+        awaitTrue { toasts.isNotEmpty() }
 
         assertEquals("an in-flight tap must be dropped, not queued", 1, calls.get())
-        assertTrue("no toast while the first tap is still running", toasts.isEmpty())
+        assertEquals(
+            "a busy tap must surface the localized busy string, not silence",
+            listOf(BUSY_FALLBACK),
+            toasts,
+        )
+        verify { appStrings.get(R.string.card_action_busy) }
 
         gate.complete(CardActionOutcome.Ok("ok-msg"))
-        awaitTrue { toasts.isNotEmpty() }
-        assertEquals(listOf("ok-msg"), toasts)
+        awaitTrue { toasts.size == 2 }
+        assertEquals(listOf(BUSY_FALLBACK, "ok-msg"), toasts.toList())
         assertEquals(1, calls.get())
+    }
+
+    @Test fun `tagged outcome toasts the localized reason instead of the raw Russian message`() {
+        every { appStrings.get(R.string.nav_feedback_guidance_started) } returns "NAV-STARTED"
+        coEvery { executor.execute(any()) } returns
+            CardActionOutcome.Ok("Навигация запущена.", "guidance_started", null)
+        controller.injectCards(overlay, executor)
+
+        overlay.onAction?.invoke(CardAction.StartRoute("Дом"))
+            ?: fail("injectCards must wire overlay.onAction")
+
+        awaitTrue { toasts.isNotEmpty() }
+        assertEquals(listOf("NAV-STARTED"), toasts.toList())
+    }
+
+    @Test fun `reason and manual tags join reason-first`() {
+        every { appStrings.get(R.string.nav_feedback_guidance_started) } returns "REASON"
+        every { appStrings.get(R.string.nav_feedback_tap_start) } returns "MANUAL"
+        coEvery { executor.execute(any()) } returns
+            CardActionOutcome.Ok(
+                "Навигация запущена. Нажмите кнопку.",
+                "guidance_started",
+                "tap_the_start_button",
+            )
+        controller.injectCards(overlay, executor)
+
+        overlay.onAction?.invoke(CardAction.StartRoute("Дом"))
+            ?: fail("injectCards must wire overlay.onAction")
+
+        awaitTrue { toasts.isNotEmpty() }
+        assertEquals(listOf("REASON MANUAL"), toasts.toList())
+    }
+
+    @Test fun `waypoints dropped prefix maps to the shared dropped feedback`() {
+        every { appStrings.get(R.string.nav_feedback_waypoints_dropped) } returns "DROPPED"
+        every { appStrings.get(R.string.nav_feedback_stops_dropped) } returns "PICK-STOPS"
+        coEvery { executor.execute(any()) } returns
+            CardActionOutcome.Ok("Часть остановок. Оставшиеся.", "waypoints_dropped_2", "stops_dropped_add_them_in_maps")
+        controller.injectCards(overlay, executor)
+
+        overlay.onAction?.invoke(CardAction.StartRoute("Дом"))
+            ?: fail("injectCards must wire overlay.onAction")
+
+        awaitTrue { toasts.isNotEmpty() }
+        assertEquals(listOf("DROPPED PICK-STOPS"), toasts.toList())
+    }
+
+    @Test fun `unknown reason tag falls back to the raw tool message`() {
+        coEvery { executor.execute(any()) } returns
+            CardActionOutcome.Ok("Сырое сообщение.", "future_tag_xyz", null)
+        controller.injectCards(overlay, executor)
+
+        overlay.onAction?.invoke(CardAction.StartRoute("Дом"))
+            ?: fail("injectCards must wire overlay.onAction")
+
+        awaitTrue { toasts.isNotEmpty() }
+        assertEquals(listOf("Сырое сообщение."), toasts.toList())
+    }
+
+    @Test fun `unknown manual tag poisons the pair back to the raw message`() {
+        every { appStrings.get(R.string.nav_feedback_guidance_started) } returns "REASON"
+        coEvery { executor.execute(any()) } returns
+            CardActionOutcome.Ok("Сырое сообщение.", "guidance_started", "future_manual_xyz")
+        controller.injectCards(overlay, executor)
+
+        overlay.onAction?.invoke(CardAction.StartRoute("Дом"))
+            ?: fail("injectCards must wire overlay.onAction")
+
+        awaitTrue { toasts.isNotEmpty() }
+        assertEquals(listOf("Сырое сообщение."), toasts.toList())
+    }
+
+    @Test fun `blank message with an unknown tag falls back to the generic strings`() {
+        coEvery { executor.execute(any()) } returns CardActionOutcome.Ok("   ", "future_tag_xyz", null)
+        controller.injectCards(overlay, executor)
+
+        overlay.onAction?.invoke(CardAction.StartRoute("Дом"))
+            ?: fail("injectCards must wire overlay.onAction")
+
+        awaitTrue { toasts.isNotEmpty() }
+        assertEquals(listOf(DONE_FALLBACK), toasts.toList())
+
+        coEvery { executor.execute(any()) } returns CardActionOutcome.Failed(" ", "future_tag_xyz", null)
+        overlay.onAction?.invoke(CardAction.AddStop("АЗС"))
+        awaitTrue { cardActionJob()?.isCompleted == true }
+        awaitTrue { toasts.size == 2 }
+        assertEquals(listOf(DONE_FALLBACK, FAILED_FALLBACK), toasts.toList())
     }
 
     @Test fun `executor failure is contained without a toast and releases the guard`() {
@@ -168,13 +262,13 @@ class CardActionWiringTest {
 
         overlay.onAction?.invoke(CardAction.StartRoute("A"))
             ?: fail("injectCards must wire overlay.onAction")
-        Thread.sleep(500)
+        awaitTrue { cardActionJob()?.isCompleted == true }
         assertTrue("a failed tap must stay silent", toasts.isEmpty())
 
         coEvery { executor.execute(any()) } returns CardActionOutcome.Ok("recovered")
         overlay.onAction?.invoke(CardAction.StartRoute("A"))
         awaitTrue { toasts.isNotEmpty() }
-        assertEquals(listOf("recovered"), toasts)
+        assertEquals(listOf("recovered"), toasts.toList())
     }
 
     @Test fun `cancellation is rethrown instead of swallowed and releases the guard`() {
@@ -195,7 +289,7 @@ class CardActionWiringTest {
         coEvery { executor.execute(any()) } returns CardActionOutcome.Ok("after-cancel")
         overlay.onAction?.invoke(CardAction.AddStop("B"))
         awaitTrue { toasts.isNotEmpty() }
-        assertEquals(listOf("after-cancel"), toasts)
+        assertEquals(listOf("after-cancel"), toasts.toList())
     }
 
     /** Reads the private in-flight tap job: the rethrow contract has no other observation point. */
@@ -247,11 +341,15 @@ class CardActionWiringTest {
     private companion object {
         const val DONE_FALLBACK = "done-fallback"
         const val FAILED_FALLBACK = "failed-fallback"
+        const val BUSY_FALLBACK = "busy-fallback"
     }
 }
 
 // Logic Verified: injectCards geometry/action wiring + seed; Ok/Failed message vs fallback mapping;
-// in-flight tap drop; executor failure containment + guard release; CancellationException rethrow.
+// in-flight second tap toasts localized busy without re-executing, first tap toast follows; tag-based
+// localized feedback (reason-only, reason+manual join order, waypoints_dropped_* prefix, unknown-tag
+// raw-message fallback incl. mixed known/unknown pair, blank+unknown generic fallback);
+// executor failure containment + guard release; CancellationException rethrow.
 // Bugs Documented: none (no production defect found while writing these tests).
 // Fakes Updated: none (mockk for CardActionExecutor/CardSurfaceArbiter/AppStrings; real
 // CardOverlayManager spied for hook routing; showToast seam records instead of Toast).

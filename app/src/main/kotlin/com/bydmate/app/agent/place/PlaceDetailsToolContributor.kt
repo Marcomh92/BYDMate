@@ -1,6 +1,7 @@
 package com.bydmate.app.agent.place
 
 import android.content.Context
+import com.bydmate.app.R
 import com.bydmate.app.agent.AgentToolCall
 import com.bydmate.app.agent.AgentToolContributor
 import com.bydmate.app.agent.cards.CardAction
@@ -15,6 +16,7 @@ import com.bydmate.app.agent.nav.NavigationProviderResolver
 import com.bydmate.app.agent.nav.NavigationStateStore
 import com.bydmate.app.agent.poi.RouteAnchor
 import com.bydmate.app.data.repository.SettingsRepository
+import com.bydmate.app.util.AppStrings
 import com.bydmate.app.voice.VoiceLanguage
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.util.Locale
@@ -44,6 +46,7 @@ class PlaceDetailsToolContributor @Inject @Suppress("LongParameterList") constru
     private val navState: NavigationStateStore,
     private val navResolver: NavigationProviderResolver,
     @ApplicationContext private val context: Context,
+    private val strings: AppStrings,
 ) : AgentToolContributor {
 
     override val key: String = "place"
@@ -164,11 +167,25 @@ class PlaceDetailsToolContributor @Inject @Suppress("LongParameterList") constru
             ChoiceOption(
                 id = id,
                 label = label,
-                detail = place.hoursToday?.let { clipBytes("сегодня $it", MAX_CHOICE_DETAIL_BYTES) },
+                detail = place.hoursToday?.let { hours ->
+                    val localized = OpeningHoursDisplay.localize(
+                        hours,
+                        strings.get(R.string.card_place_closed),
+                        strings.get(R.string.card_place_open_24_7),
+                    )
+                    clipBytes(
+                        strings.get(R.string.place_choice_today_hours, localized),
+                        MAX_CHOICE_DETAIL_BYTES,
+                    )
+                },
             )
         }
         lastPresented = null
-        val presented = choices.present(kind = CHOICE_KIND, title = CHOICE_TITLE, options = options)
+        val presented = choices.present(
+            kind = CHOICE_KIND,
+            title = strings.get(R.string.place_choice_title),
+            options = options,
+        )
         lastPresented = PresentedChoices(
             choiceId = presented.session.id,
             city = city,
@@ -330,7 +347,6 @@ class PlaceDetailsToolContributor @Inject @Suppress("LongParameterList") constru
         /** The session kind the pick comes back as; the orchestrator's note names it. */
         const val CHOICE_KIND = "place"
 
-        private const val CHOICE_TITLE = "Уточните место"
         private const val MAX_CHOICES = 5
         private const val MAX_STOPS = 5
 
