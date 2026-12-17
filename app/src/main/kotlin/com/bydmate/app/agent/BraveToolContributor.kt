@@ -1,6 +1,8 @@
 package com.bydmate.app.agent
 
 import android.util.Log
+import com.bydmate.app.agent.cards.CardDisposition
+import com.bydmate.app.agent.cards.CardSurfaceHints
 import com.bydmate.app.agent.place.CurrentLocationSource
 import com.bydmate.app.agent.place.PlaceCandidate
 import com.bydmate.app.agent.place.PlaceCandidateStore
@@ -18,17 +20,21 @@ import kotlinx.coroutines.CancellationException
 import org.json.JSONArray
 import org.json.JSONObject
 
-/** `brave_place_search` description when `place_details` is not offered in the same schema set. */
+/**
+ * Base `brave_place_search` description (used alone or as the base when `place_details` is also
+ * offered); [bravePlaceSearchDescription] appends the preference/fallback line when both tools
+ * are offered.
+ */
 private const val PLACE_SEARCH_DESCRIPTION =
-    "Searches for points of interest (POIs) in a specified geographic area using Brave's Place " +
-        "Search API. Returns title, address, phone, today's hours, rating, categories, coordinates " +
-        "and url. At least one of query, location, or latitude+longitude is required."
+    "Area/near-me POI search: returns title, address, phone, today's hours, rating, categories, " +
+        "coordinates (when available) and url; no travel time/route. Requires query, location, " +
+        "or latitude+longitude."
 
 /** Preference/fallback line appended only when both `place_details` and `brave_place_search` are offered. */
 private const val PLACE_SEARCH_PREFERENCE_LINE =
-    "Prefer place_details for one specific named place (address, hours, travel time, phone or a " +
-        "call); use brave_place_search for area or near-me searches, or as the fallback when " +
-        "place_details finds nothing."
+    "For one specific named place, use place_details first. Use brave_place_search for " +
+        "area/near-me searches, or when place_details is unavailable, finds no match, or returns " +
+        "no phone for a requested call; pick from its matches before falling back."
 
 /**
  * Description of `brave_place_search` for one session schema build: the base text alone when
@@ -58,14 +64,15 @@ internal fun bravePlaceSearchDescription(placeDetailsAvailable: Boolean): String
  * [PlaceCandidateStore] / Place card path as `place_details`: every result with finite
  * coordinates and a name is cached as a full PlaceDetails (backend phone and coordinates
  * included), and a single result emits its selected Place card for calling using the live
- * location origin when available; a later `place_details`/`call_place` for a returned place
- * reuses the cache without another API call.
+ * location origin when available; the result then carries the additive `surface`/`hint` of that
+ * attempt (shown, queued behind a foreground surface, unavailable or failed). A later
+ * `place_details`/`call_place` for a returned place reuses the cache without another API call.
  *
  * The pack is advertised only while [SettingsRepository.KEY_BRAVE_API_KEY] is configured
  * ([available]); [execute] reads the key live again so a key removed mid-session fails closed.
  * `offeredInAutomation` is false because these calls spend the driver's paid Brave quota and an
- * automation has no user watching the bill. Every failure collapses to a fixed Russian JSON error;
- * raw Throwable messages and the API key never reach the model or the log.
+ * automation has no user watching the bill. Every failure collapses to a fixed English JSON
+ * error; raw Throwable messages and the API key never reach the model or the log.
  */
 @Singleton
 @Suppress("TooManyFunctions") // five tool branches plus their schema and argument helpers
@@ -212,20 +219,22 @@ class BraveToolContributor @Inject constructor(
         )
         return places.placeSearch(apiKey, queryParams).fold(
             onSuccess = { list ->
-                bridgePlaceResults(list)
-                BraveSearchClient.resultsJson(list.map { placeItem(it) })
+                val presentation = bridgePlaceResults(list)
+                placeResultsJson(list, presentation)
             },
             onFailure = { failureJson(it) },
         )
     }
 
     /** Caches the complete place candidates and emits the selected card for a single result. */
-    private suspend fun bridgePlaceResults(places: List<BravePlace>) {
+    private suspend fun bridgePlaceResults(
+        places: List<BravePlace>,
+    ): PlaceDetailsToolContributor.PlacePresentation? {
         val candidates = places.mapNotNull(::toPlaceCandidate)
         val atMs = nowMs()
         placeCandidates?.putSearchCandidates(city = null, candidates = candidates)
-        val selected = candidates.singleOrNull() ?: return
-        placeDetails?.presentResolved(
+        val selected = candidates.singleOrNull() ?: return null
+        return placeDetails?.presentResolved(
             target = PlaceCardTarget(
                 place = selected.place,
                 source = selected.source,
@@ -238,6 +247,27 @@ class BraveToolContributor @Inject constructor(
                 turnId = turnGate?.currentTurnId() ?: 0L,
             ),
         )
+    }
+
+    /** Full Brave list plus the additive card disposition when a single result emitted a card. */
+    private fun placeResultsJson(
+        places: List<BravePlace>,
+        presentation: PlaceDetailsToolContributor.PlacePresentation?,
+    ): String {
+        val base = BraveSearchClient.resultsJson(places.map { placeItem(it) })
+        if (presentation == null) return base
+        val disposition = presentation.disposition
+        val hint = when (disposition) {
+            CardDisposition.SHOWN ->
+                "The place card is on screen; use only the facts in this result."
+            CardDisposition.QUEUED -> CardSurfaceHints.QUEUED
+            CardDisposition.FAILED -> CardSurfaceHints.FAILED
+            CardDisposition.UNAVAILABLE -> CardSurfaceHints.UNAVAILABLE
+        }
+        return JSONObject(base)
+            .put("surface", disposition.wire)
+            .put("hint", hint)
+            .toString()
     }
 
     private fun toPlaceCandidate(place: BravePlace): PlaceCandidate? {
@@ -310,74 +340,79 @@ class BraveToolContributor @Inject constructor(
     private val toolSchemas: List<JSONObject> = listOf(
         functionSchema(
             TOOL_LOCAL,
-            "Searches for local businesses and places with detailed information including ratings, hours, and AI-generated descriptions.",
+            "Local businesses: ratings/reviews/hours/AI summaries. For web-style local info; " +
+                "prefer place_details for one named place, brave_place_search for area POI search. " +
+                "Not for named-place, area POI, charger or on-route queries; info only.",
             JSONObject()
-                .put("query", prop("Search terms (max 400 chars, 50 words)"))
-                .put("count", prop("Results per page 1-20, default 10", "integer"))
-                .put("freshness", prop("Time filter: pd|pw|pm|py or YYYY-MM-DDtoYYYY-MM-DD"))
-                .put("country", prop("Country code (default US)"))
-                .put("search_lang", prop("Search language (default en)"))
-                .put("ui_lang", prop("UI language (default en-US)"))
-                .put("safesearch", prop("Content filtering: off|moderate|strict (default moderate)"))
-                .put("spellcheck", prop("Enable spell checking (default true)", "boolean")),
+                .put("query", prop("Query (max 400 chars, 50 words)"))
+                .put("count", prop("Results 1-20, default 10", "integer"))
+                .put("freshness", prop("Freshness: pd|pw|pm|py|YYYY-MM-DDtoYYYY-MM-DD"))
+                .put("country", prop("Country (default US)"))
+                .put("search_lang", prop("Lang (default en)"))
+                .put("ui_lang", prop("UI lang, default en-US"))
+                .put("safesearch", prop("Safesearch: off|moderate|strict, default moderate"))
+                .put("spellcheck", prop("Spellcheck, default true", "boolean")),
             listOf("query"),
         ),
         functionSchema(
             TOOL_NEWS,
-            "Searches for news articles with freshness controls; results carry title, url, description and age.",
+            "Search news with freshness; results carry title, url, description and age. For " +
+                "news/recent events; use web_search for general facts.",
             JSONObject()
-                .put("query", prop("Search terms (max 400 chars, 50 words)"))
-                .put("count", prop("Results per page 1-50, default 20", "integer"))
-                .put("freshness", prop("Time filter: pd|pw|pm|py or YYYY-MM-DDtoYYYY-MM-DD"))
-                .put("country", prop("Country code (default US)"))
-                .put("search_lang", prop("Search language (default en)"))
-                .put("ui_lang", prop("UI language (default en-US)"))
-                .put("safesearch", prop("Content filtering: off|moderate|strict (default moderate)"))
-                .put("spellcheck", prop("Enable spell checking (default true)", "boolean")),
+                .put("query", prop("Query (max 400 chars, 50 words)"))
+                .put("count", prop("Results 1-50, default 20", "integer"))
+                .put("freshness", prop("Freshness: pd|pw|pm|py|YYYY-MM-DDtoYYYY-MM-DD"))
+                .put("country", prop("Country (default US)"))
+                .put("search_lang", prop("Lang (default en)"))
+                .put("ui_lang", prop("UI lang, default en-US"))
+                .put("safesearch", prop("Safesearch: off|moderate|strict, default moderate"))
+                .put("spellcheck", prop("Spellcheck, default true", "boolean")),
             listOf("query"),
         ),
         functionSchema(
             TOOL_VIDEO,
-            "Searches for videos; results carry title, url, description, age, creator and duration.",
+            "Search web videos; results carry title, url, description, age, creator and duration. " +
+                "For video discovery; use youtube to play/search YouTube.",
             JSONObject()
-                .put("query", prop("Search terms (max 400 chars, 50 words)"))
-                .put("count", prop("Results per page 1-50, default 20", "integer"))
-                .put("freshness", prop("Time filter: pd|pw|pm|py or YYYY-MM-DDtoYYYY-MM-DD"))
-                .put("country", prop("Country code (default US)"))
-                .put("search_lang", prop("Search language (default en)"))
-                .put("ui_lang", prop("UI language (default en-US)"))
-                .put("safesearch", prop("Content filtering: off|moderate|strict (default moderate)"))
-                .put("spellcheck", prop("Enable spell checking (default true)", "boolean")),
+                .put("query", prop("Query (max 400 chars, 50 words)"))
+                .put("count", prop("Results 1-50, default 20", "integer"))
+                .put("freshness", prop("Freshness: pd|pw|pm|py|YYYY-MM-DDtoYYYY-MM-DD"))
+                .put("country", prop("Country (default US)"))
+                .put("search_lang", prop("Lang (default en)"))
+                .put("ui_lang", prop("UI lang, default en-US"))
+                .put("safesearch", prop("Safesearch: off|moderate|strict, default moderate"))
+                .put("spellcheck", prop("Spellcheck, default true", "boolean")),
             listOf("query"),
         ),
         functionSchema(
             TOOL_IMAGE,
-            "Searches for images; results carry title, page url and image url.",
+            "Search web images; results carry title, page url and image url. For explicit image " +
+                "requests only; describe findings (images cannot be shown).",
             JSONObject()
-                .put("query", prop("Search terms (max 400 chars, 50 words)"))
-                .put("count", prop("Results per page 1-200, default 50", "integer"))
-                .put("country", prop("Country code (default US)"))
-                .put("search_lang", prop("Search language (default en)"))
-                .put("safesearch", prop("Content filtering: off|strict (default strict)"))
-                .put("spellcheck", prop("Enable spell checking (default true)", "boolean")),
+                .put("query", prop("Query (max 400 chars, 50 words)"))
+                .put("count", prop("Results 1-200, default 50", "integer"))
+                .put("country", prop("Country (default US)"))
+                .put("search_lang", prop("Lang (default en)"))
+                .put("safesearch", prop("Safesearch: off|strict, default strict"))
+                .put("spellcheck", prop("Spellcheck, default true", "boolean")),
             listOf("query"),
         ),
         functionSchema(
             TOOL_PLACE,
             bravePlaceSearchDescription(placeDetailsAvailable = false),
             JSONObject()
-                .put("query", prop("Query string used to refine the POI search (max 400 chars, 50 words). When omitted, returns general points of interest in the supplied area."))
-                .put("latitude", prop("Latitude of the search center (-90 to 90). Typically paired with longitude.", "number"))
-                .put("longitude", prop("Longitude of the search center (-180 to 180). Typically paired with latitude.", "number"))
-                .put("location", prop("Location string as an alternative to latitude/longitude, e.g. 'san francisco ca united states' or 'tokyo japan'."))
-                .put("radius", prop("Search radius around the supplied coordinates, in meters.", "integer"))
-                .put("count", prop("Number of results to return 1-50, default 20.", "integer"))
-                .put("country", prop("Two-letter country code (default US)."))
-                .put("search_lang", prop("Search language (default en)."))
-                .put("ui_lang", prop("UI language (default en-US)."))
-                .put("units", prop("Distance units: metric or imperial (default metric)."))
-                .put("safesearch", prop("Safe search level: off|moderate|strict (default strict)."))
-                .put("spellcheck", prop("Whether to spellcheck the query (default true).", "boolean")),
+                .put("query", prop("Query refining POI search (max 400 chars/50 words); omit for general POIs in the area."))
+                .put("latitude", prop("Latitude (-90..90) with longitude.", "number"))
+                .put("longitude", prop("Longitude (-180..180) with latitude.", "number"))
+                .put("location", prop("Location string instead of lat/lon (e.g. 'san francisco ca')."))
+                .put("radius", prop("Radius around coordinates, meters.", "integer"))
+                .put("count", prop("Results 1-50, default 20.", "integer"))
+                .put("country", prop("Country (2-letter), default US."))
+                .put("search_lang", prop("Lang, default en."))
+                .put("ui_lang", prop("UI lang, default en-US."))
+                .put("units", prop("Units: metric|imperial, default metric."))
+                .put("safesearch", prop("Safe search: off|moderate|strict, default strict."))
+                .put("spellcheck", prop("Spellcheck, default true.", "boolean")),
         ),
     )
 
@@ -405,9 +440,21 @@ class BraveToolContributor @Inject constructor(
         const val MAX_RADIUS_METERS = 1_000_000.0
         const val COORD_SCALE = 100_000.0
         const val PLACE_SOURCE = "brave"
-        const val ERROR_NO_KEY = """{"error":"Brave Search недоступен: нет ключа"}"""
-        const val ERROR_NO_QUERY = """{"error":"не указан запрос"}"""
-        const val ERROR_NEED_ANCHOR = """{"error":"не указан запрос или место"}"""
-        const val ERROR_FAILED = """{"error":"поиск Brave не удался"}"""
+        val ERROR_NO_KEY = ToolResultContract.error(
+            "Brave Search unavailable: no key",
+            "Ask the driver to add a Brave Search API key in Settings → Assistant, or use another available search tool.",
+        )
+        val ERROR_NO_QUERY = ToolResultContract.error(
+            "query not specified",
+            "Ask for the search terms, then call again with query.",
+        )
+        val ERROR_NEED_ANCHOR = ToolResultContract.error(
+            "query or place not specified",
+            "Provide a query or an anchor location, then call again.",
+        )
+        val ERROR_FAILED = ToolResultContract.error(
+            "Brave search failed",
+            "Tell the driver Brave search failed and try another available search tool once.",
+        )
     }
 }

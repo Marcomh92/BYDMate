@@ -132,23 +132,38 @@ internal class NavigateSplitFlow(
         }
         if (go && !autoGoSupported) env.log("auto-go: 2gis не поддерживается")
         val failure = if (autoGoSupported && (go || pair != null)) awaitRoute(go, stale) else null
-        if (pair == null) return if (failure == null) sent else DispatchResult(false, failure)
+        if (pair == null) {
+            return if (failure == null) sent else sent.copy(success = false, reason = failure)
+        }
         env.wait(cfg.restoreDelayMs)
         onRestore()
-        return restoreVerdict(pair, failure)
+        return restoreVerdict(pair, failure, sent.navigation)
     }
 
     /** Puts the pair back and folds that outcome together with whatever the route screen said. */
-    private suspend fun restoreVerdict(pair: SplitPair, failure: String?): DispatchResult {
+    private suspend fun restoreVerdict(
+        pair: SplitPair,
+        failure: String?,
+        navigation: NavigationOutcome?,
+    ): DispatchResult {
         val restoreFailure = restore(pair)
         return when {
             restoreFailure != null -> DispatchResult(
                 false,
                 listOfNotNull(failure, env.text(R.string.dispatch_navigate_split_not_restored, restoreFailure))
-                    .joinToString("; ")
+                    .joinToString("; "),
+                navigation = navigation,
             )
-            failure != null -> DispatchResult(false, env.text(R.string.dispatch_navigate_split_restored, failure))
-            else -> DispatchResult(true, env.text(R.string.dispatch_navigate_route_built))
+            failure != null -> DispatchResult(
+                false,
+                env.text(R.string.dispatch_navigate_split_restored, failure),
+                navigation = navigation,
+            )
+            else -> DispatchResult(
+                true,
+                env.text(R.string.dispatch_navigate_route_built),
+                navigation = navigation,
+            )
         }
     }
 

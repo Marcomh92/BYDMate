@@ -176,7 +176,7 @@ class OverpassPoiClientTest {
         val result = client.search(request())
 
         assertTrue(result.isFailure)
-        assertTrue(result.exceptionOrNull()?.message.orEmpty().contains("POI-серверы недоступны"))
+        assertTrue(result.exceptionOrNull()?.message.orEmpty().contains("POI servers unavailable"))
         val message = result.exceptionOrNull()?.message.orEmpty()
         assertFalse(message.contains("http"))
         assertFalse(message.contains("127.0.0.1"))

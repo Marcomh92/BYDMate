@@ -11,7 +11,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * Explicit `brave` source contract of [PoiBackendResolver]: key-missing Russian hint, alias
+ * Explicit `brave` source contract of [PoiBackendResolver]: English key-missing hint, alias
  * handling, no-fallback promise, source honesty, and auto staying Google-key-else-OSM.
  * The geometric/Google branches live in [PoiBackendResolverTest]; this file only adds Brave.
  */
@@ -38,11 +38,11 @@ class PoiBackendResolverBraveTest {
 
     private fun request() = PoiSearchRequest(PoiKind.FOOD, listOf(a, b))
 
-    @Test fun `explicit brave without a key fails with the russian key hint`() = runTest {
+    @Test fun `explicit brave without a key fails with the English key hint`() = runTest {
         source("brave")
         val result = resolver.search(request(), "ru")
         assertTrue(result is PoiSearchResult.Failed)
-        assertEquals("нужен ключ Brave Search в настройках", (result as PoiSearchResult.Failed).reason)
+        assertEquals("Brave Search key required in settings", (result as PoiSearchResult.Failed).reason)
         coVerify(exactly = 0) { overpass.search(any()) }
         coVerify(exactly = 0) { places.search(any(), any(), any()) }
     }
@@ -51,7 +51,7 @@ class PoiBackendResolverBraveTest {
         source("brave_place_search")
         val missing = resolver.search(request(), "ru")
         assertTrue(missing is PoiSearchResult.Failed)
-        assertEquals("нужен ключ Brave Search в настройках", (missing as PoiSearchResult.Failed).reason)
+        assertEquals("Brave Search key required in settings", (missing as PoiSearchResult.Failed).reason)
 
         source("brave_place_search", braveKey = "key")
         coEvery { brave.search(any(), any(), any()) } returns Result.success(listOf(mid))
@@ -64,7 +64,7 @@ class PoiBackendResolverBraveTest {
         source("  BRAVE  ")
         val result = resolver.search(request(), "ru")
         assertTrue(result is PoiSearchResult.Failed)
-        assertEquals("нужен ключ Brave Search в настройках", (result as PoiSearchResult.Failed).reason)
+        assertEquals("Brave Search key required in settings", (result as PoiSearchResult.Failed).reason)
     }
 
     @Test fun `explicit brave success is an honest estimate source`() = runTest {
@@ -86,7 +86,7 @@ class PoiBackendResolverBraveTest {
         source("brave", braveKey = "key")
         val result = uninjected.search(request(), "ru")
         assertTrue(result is PoiSearchResult.Failed)
-        assertEquals("поиск Brave не удался", (result as PoiSearchResult.Failed).reason)
+        assertEquals("Brave search failed", (result as PoiSearchResult.Failed).reason)
     }
 
     // The resolver contract is hint + controlled safe reason code (shared with Google/OSM,
@@ -97,7 +97,7 @@ class PoiBackendResolverBraveTest {
         coEvery { brave.search(any(), any(), any()) } returns Result.failure(MapBadAnswer("HTTP 500"))
         val result = resolver.search(request(), "ru")
         assertTrue(result is PoiSearchResult.Failed)
-        assertEquals("поиск Brave не удался: HTTP 500", (result as PoiSearchResult.Failed).reason)
+        assertEquals("Brave search failed: HTTP 500", (result as PoiSearchResult.Failed).reason)
     }
 
     @Test fun `brave empty answer is no candidates not a failure`() = runTest {

@@ -36,6 +36,10 @@ class ActionDispatcherNavigateMapsTest {
     @Test fun `route goes to maps from the current position`() = runTest {
         val res = dispatcher.dispatch(actionDef("""{"lat":57.0,"lon":36.0,"app":"maps"}"""), null)
         assertTrue(res.success)
+        assertEquals(
+            NavigationOutcome("maps", NavigationMode.ROUTE, "57.0,36.0", 57.0, 36.0),
+            res.navigation,
+        )
         val intent = shadowOf(app).nextStartedActivity
         assertEquals(Intent.ACTION_VIEW, intent.action)
         assertEquals("yandexmaps://maps.yandex.ru/?rtext=~57.0,36.0&rtt=auto", intent.dataString)

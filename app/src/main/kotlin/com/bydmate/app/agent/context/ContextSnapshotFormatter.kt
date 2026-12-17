@@ -1,5 +1,6 @@
 package com.bydmate.app.agent.context
 
+import com.bydmate.app.agent.ToolResultContract
 import com.bydmate.app.agent.nav.NavigationStateStore
 import com.bydmate.app.data.remote.DiParsData
 import com.bydmate.app.navdata.NavGuidanceHub
@@ -21,7 +22,7 @@ internal object ContextSnapshotFormatter {
 
     /** Cruise/ADAS state plus how old the snapshot behind it is. */
     fun adas(data: DiParsData?, ageMs: Long?): String {
-        if (data == null) return error(STATUS_NO_DATA, "нет данных с машины")
+        if (data == null) return error(STATUS_NO_DATA, "no vehicle data")
         val fresh = ageMs != null && ageMs <= MAX_AGE_MS
         val json = JSONObject().put("ok", true)
             .put("freshness", when {
@@ -47,7 +48,9 @@ internal object ContextSnapshotFormatter {
 
     /** What the app launched, plus the live guidance the hub holds for it. */
     fun navigation(route: NavigationStateStore.Route?, snapshot: NavGuidanceHub.Snapshot, nowMs: Long): String {
-        if (route == null && !snapshot.active) return error(STATUS_NO_ROUTE, "нет активного маршрута и навигации")
+        if (route == null && !snapshot.active) {
+            return error(STATUS_NO_ROUTE, "no active route or navigation")
+        }
         val json = JSONObject().put("ok", true)
         if (route != null) {
             json.put("route_source", "app")
@@ -96,6 +99,7 @@ internal object ContextSnapshotFormatter {
         .put("ok", false)
         .put("status", status)
         .put("message", reason)
+        .put("hint", ToolResultContract.hintForStatus(status))
         .toString()
 
     private const val MAX_AGE_MS = 5_000L

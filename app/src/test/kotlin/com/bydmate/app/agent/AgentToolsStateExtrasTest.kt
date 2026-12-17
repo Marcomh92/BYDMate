@@ -67,7 +67,7 @@ class AgentToolsStateExtrasTest {
     @Test fun a_standing_car_gets_no_made_up_split() = runTest {
         val out = state(snapshot().copy(motorCurrentFront = 0.1f, motorCurrentRear = 0.1f))
         assertFalse(out.has("motor_share_front_pct"))
-        assertTrue(out.getString("motor_share").contains("не тянут"))
+        assertTrue(out.getString("motor_share").contains("not pulling"))
     }
 
     @Test fun a_single_motor_car_reports_no_split_at_all() = runTest {

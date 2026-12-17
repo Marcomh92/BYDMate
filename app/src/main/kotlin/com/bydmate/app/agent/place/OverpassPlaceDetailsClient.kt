@@ -103,7 +103,7 @@ class OverpassPlaceDetailsClient @Inject constructor(
                 throw e
             }
         }
-        return Result.failure(IOException("OSM-серверы недоступны: ${lastError?.let(::mapOutcome)}"))
+        return Result.failure(IOException("OSM servers unavailable: ${lastError?.let(::mapOutcome)}"))
     }
 
     private fun queryOf(query: String, location: RouteAnchor): String {

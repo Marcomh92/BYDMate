@@ -29,7 +29,6 @@ import com.bydmate.app.util.AppStrings
 import com.bydmate.app.voice.AgentIdentity
 import com.bydmate.app.voice.AgentPersona
 import com.bydmate.app.voice.DriverPreferenceResolver
-import com.bydmate.app.voice.TtsGender
 import com.bydmate.app.voice.VoiceGate
 import com.bydmate.app.voice.VoiceLanguage
 import io.mockk.clearMocks
@@ -45,7 +44,6 @@ import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -457,7 +455,7 @@ class CodexR1Batch1SafetyAndAgentTest {
     }
 
     @Test
-    fun `R1-32 dispatchJson localizes fallback in EN and preserves trusted zh BlockReason`() = runTest {
+    fun `R1-32 dispatchJson replaces localized BlockReason with fixed English and keeps the code`() = runTest {
         every { gate.vehicleSnapshot() } returns AgentToolsReadTest.snapshot(speed = 0)
         setVoiceLanguage(VoiceLanguage.EN)
         val t = newTools()
@@ -480,7 +478,9 @@ class CodexR1Batch1SafetyAndAgentTest {
         coEvery { dispatcherMock.dispatch(any(), any()) } returns
             DispatchResult(false, zhReason, errorCode = BlockReason.RearTrunkNotParked.errorCode)
         val zhOut = JSONObject(t.execute(AgentToolCall("2", "vehicle_control", """{"command":"windows_close_all"}""")))
-        assertEquals(zhReason, zhOut.getString("error"))
+        // dispatchJson maps the machine code to the fixed English text; the localized
+        // zh reason no longer passes through, but the park_required code is preserved.
+        assertEquals("only when parked", zhOut.getString("error"))
         assertEquals(BlockReason.RearTrunkNotParked.errorCode, zhOut.getString("code"))
     }
 

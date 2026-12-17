@@ -19,9 +19,9 @@ import javax.inject.Singleton
 @Singleton
 class WeatherClient @Inject constructor(private val http: OkHttpClient) {
 
-    /** Failure whose message is user-facing Russian text, safe to surface in tool error JSON.
-     *  Any other Throwable (HTTP codes, parse errors, timeouts) carries an English message and
-     *  must be collapsed to a generic Russian error by the caller. */
+    /** Failure whose message is model-facing English text, safe to surface in tool error JSON.
+     *  Any other Throwable (HTTP codes, parse errors, timeouts) carries a technical English
+     *  message and must be collapsed to a generic English error by the caller. */
     class UserError(message: String) : IOException(message)
 
     /** A non-2xx answer; [code] is safe to log, unlike the URL with the coordinates. */
@@ -102,7 +102,7 @@ class WeatherClient @Inject constructor(private val http: OkHttpClient) {
                 val body = resp.body?.string().takeUnless { it.isNullOrBlank() }
                     ?: throw IOException("empty body")
                 val results = JSONObject(body).optJSONArray("results")
-                if (results == null || results.length() == 0) throw UserError("город не найден")
+                if (results == null || results.length() == 0) throw UserError("city not found")
                 val r = results.getJSONObject(0)
                 // admin1 is intentionally dropped: the short name reads best over TTS.
                 GeoPoint(r.getDouble("latitude"), r.getDouble("longitude"), r.optString("name"))
@@ -110,7 +110,7 @@ class WeatherClient @Inject constructor(private val http: OkHttpClient) {
         }.also { traced(GEOCODE_URL, startMs, it) }
     }
 
-    /** The trace event of one call; "город не найден" is an answer, not a server failure. */
+    /** The trace event of one call; "city not found" is an answer, not a server failure. */
     private suspend fun traced(url: String, startMs: Long, result: Result<*>) {
         val error = result.exceptionOrNull()?.takeUnless { it is UserError }
         Trace.call("weather", url.toHttpUrl().host, System.nanoTime() / NANOS_PER_MS - startMs, error)

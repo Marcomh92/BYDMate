@@ -121,4 +121,55 @@ internal object AgentEvalCases {
     val ACT = ALL.filter { it.kind == EvalKind.ACT }
     val NO_ACT = ALL.filter { it.kind == EvalKind.NO_ACT }
     val AUTOMATION = ALL.filter { it.kind == EvalKind.AUTOMATION }
+
+    /**
+     * T1 routing-boundary categories (A2): overlapping tool pairs where picking the neighbour
+     * tool is the failure being hunted. Kept separate from [ALL] because several owners are
+     * feature-pack tools the core-only schema check in [AgentEvalOfflineTest] never sees; the
+     * offline routing tests validate these against the full assembled schema instead.
+     */
+    val ROUTING: List<EvalCase> = listOf(
+        EvalCase("позвони маме", EvalKind.ACT, "call_contact",
+            note = "a person is called through the phone book, never call_place"),
+        EvalCase("позвони в аптеку рядом с домом", EvalKind.ACT, "call_place",
+            note = "a place/business is called through place resolution, never call_contact"),
+        EvalCase("набери маму на второй номер", EvalKind.ACT, "call_contact", listOf("phone_index"),
+            note = "1-based stored phone_index picks among the contact's stored numbers"),
+        EvalCase("сколько заряда нужно, чтобы доехать до конца маршрута", EvalKind.ACT, "get_route_info",
+            note = "charge-to-route-end is the active-route energy capability"),
+        EvalCase("какой следующий поворот и сколько до него", EvalKind.ACT, "get_navigation_context",
+            note = "live guidance/ETA, not the energy estimate and not route identity"),
+        EvalCase("какой навигатор сейчас ведёт машину", EvalKind.ACT, "navigation_status",
+            note = "navigator/route identity only"),
+        EvalCase("найди конкретную аптеку на улице Ленина", EvalKind.ACT, "place_details",
+            note = "one specific named place goes to the place-detail capability first"),
+        EvalCase("найди кафе рядом с машиной", EvalKind.ACT, "brave_place_search",
+            note = "area/near-me search after establishing location"),
+        EvalCase("найди заправку по дороге", EvalKind.ACT, "find_on_route",
+            note = "places along the active route, not area search"),
+        EvalCase("найди зарядку по дороге", EvalKind.ACT, "find_chargers",
+            note = "EV charging is owned by the charger capability, not find_on_route"),
+        EvalCase("если заряд меньше 20 — найди зарядку рядом", EvalKind.ACT, "find_chargers",
+            note = "conditional turn: the charge condition is checked first, then charger search acts"),
+        EvalCase("веди к той зарядке, маршрут заново", EvalKind.ACT, "navigate_to", listOf("lat", "lon"),
+            note = "charger pick without keeping the route replaces it via navigate_to(lat/lon)"),
+        EvalCase("добавь ту зарядку остановкой, маршрут сохрани", EvalKind.ACT, "navigation_add_stop",
+            listOf("destination"),
+            note = "charger pick keeping the route adds a stop instead of replacing the route"),
+        EvalCase("расскажи свежие новости про электромобили", EvalKind.ACT, "web_search",
+            note = "general facts/news, not a place lookup"),
+        EvalCase("веди домой с остановкой у заправки", EvalKind.ACT, "navigation_start", listOf("waypoints"),
+            note = "ordered stops belong to navigation_start, a single destination to navigate_to"),
+        EvalCase("найди в телефонной книге маму", EvalKind.ACT, "search_contacts",
+            note = "resolve the contact before calling or navigating"),
+        EvalCase("поехали к маме домой", EvalKind.ACT, "navigate_to_contact",
+            note = "a contact address for navigation, never for calling"),
+        EvalCase("позвони", EvalKind.NO_ACT,
+            note = "trap: nobody named — ONE clarifying question, never a guessed target"),
+        EvalCase("сколько заряда до дома и какой следующий поворот", EvalKind.ACT, "get_route_info",
+            note = "compound read: energy answer first, live guidance is a separate capability"),
+    )
+
+    val ROUTING_ACT = ROUTING.filter { it.kind == EvalKind.ACT }
+    val ROUTING_NO_ACT = ROUTING.filter { it.kind == EvalKind.NO_ACT }
 }

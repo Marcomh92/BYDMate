@@ -4,7 +4,9 @@ import com.bydmate.app.agent.AgentTurnGate
 import com.bydmate.app.agent.call.CallToolContributor
 import com.bydmate.app.agent.call.PlaceCallDispatcher
 import com.bydmate.app.agent.call.PlaceDialOutcome
+import com.bydmate.app.agent.cards.CardDisposition
 import com.bydmate.app.agent.cards.CardEmissionGate
+import com.bydmate.app.agent.cards.CardSurfaceHints
 import com.bydmate.app.agent.poi.PoiBackendResolver
 import com.bydmate.app.agent.poi.RouteAnchor
 import com.bydmate.app.data.repository.SettingsRepository
@@ -30,6 +32,9 @@ import org.json.JSONObject
  * card and returns `confirmation_requested` (a pending record stamped with the current turn id),
  * unless the place has no backend-verified phone, in which case it returns `no_phone` and the card
  * carries no Call action. The phone always comes from backend data, never a model-supplied argument.
+ * Card results carry the additive `surface` disposition (`shown`, `queued`, `failed` or
+ * `unavailable`) and an English hint telling the model not to claim a card that is still queued
+ * or failed; existing status values and result keys stay unchanged.
  */
 @Suppress("TooManyFunctions", "LongParameterList") // one tool flow with its honest JSON branches
 @Singleton
@@ -103,11 +108,11 @@ class PlaceCallFlow @Inject constructor(
         val place = candidate.place
         val knownCity = resolved.city ?: city
         if (dispatcher.normalizedPhoneOf(place) == null) {
-            presenter.presentResolved(
+            val presentation = presenter.presentResolved(
                 PlaceCardTarget(place, candidate.source, origin, knownCity),
                 PlaceCardContext(CallToolContributor.TOOL_CALL_PLACE, atMs, turnId),
             )
-            return failure("no_phone", NO_PHONE_HINT)
+            return failure("no_phone", noPhoneHint(presentation.disposition), presentation.disposition)
         }
         val presentedEarlier = resolved.presentedTurnId != null && resolved.presentedTurnId < turnId
         if (presentedEarlier) {
@@ -144,11 +149,11 @@ class PlaceCallFlow @Inject constructor(
     ): String {
         val candidate = PlaceCandidate(place, source, presenter.choiceLabelOf(place))
         if (dispatcher.normalizedPhoneOf(place) == null) {
-            presenter.presentResolved(
+            val presentation = presenter.presentResolved(
                 PlaceCardTarget(place, source, origin, city),
                 PlaceCardContext(CallToolContributor.TOOL_CALL_PLACE, atMs, turnId),
             )
-            return failure("no_phone", NO_PHONE_HINT)
+            return failure("no_phone", noPhoneHint(presentation.disposition), presentation.disposition)
         }
         return requestConfirmation(candidate, query, city, origin, turnId, atMs)
     }
@@ -187,8 +192,14 @@ class PlaceCallFlow @Inject constructor(
             // rejected as no longer live.
             return failure("expired", EXPIRED_HINT)
         }
-        val hint = if (presentation.shown) HINT_CONFIRM_CARD else HINT_CONFIRM_SPOKEN
-        return confirmationJson(candidate.place, candidate.source, query, hint)
+        val disposition = presentation.disposition
+        val hint = when (disposition) {
+            CardDisposition.SHOWN -> HINT_CONFIRM_CARD
+            CardDisposition.QUEUED -> CardSurfaceHints.QUEUED
+            CardDisposition.FAILED -> CardSurfaceHints.FAILED
+            CardDisposition.UNAVAILABLE -> HINT_CONFIRM_SPOKEN
+        }
+        return confirmationJson(candidate.place, candidate.source, query, hint, disposition)
     }
 
     /**
@@ -218,14 +229,18 @@ class PlaceCallFlow @Inject constructor(
         source: String,
         query: String,
         hint: String,
-    ): String = JSONObject()
-        .put("ok", true)
-        .put("status", "confirmation_requested")
-        .put("name", place.name)
-        .put("source", source)
-        .put("query", query)
-        .put("hint", hint)
-        .toString()
+        disposition: CardDisposition? = null,
+    ): String {
+        val json = JSONObject()
+            .put("ok", true)
+            .put("status", "confirmation_requested")
+            .put("name", place.name)
+            .put("source", source)
+            .put("query", query)
+            .put("hint", hint)
+        disposition?.let { json.put("surface", it.wire) }
+        return json.toString()
+    }
 
     private fun dialJson(outcome: PlaceDialOutcome, name: String, source: String): String =
         when (outcome) {
@@ -244,38 +259,52 @@ class PlaceCallFlow @Inject constructor(
                 .toString()
             PlaceDialOutcome.PermissionDenied -> failure(
                 "permission_denied",
-                "Нет разрешения на звонки — разреши и повтори.",
+                "No call permission — grant it and try again.",
             )
-            PlaceDialOutcome.Failed -> failure("call_failed", "Не смог позвонить — попробуй ещё раз.")
+            PlaceDialOutcome.Failed -> failure("call_failed", "Could not call — try again.")
             PlaceDialOutcome.NoPhone -> failure("no_phone", NO_PHONE_HINT)
             PlaceDialOutcome.Expired -> failure("expired", EXPIRED_HINT)
             PlaceDialOutcome.AlreadyConsumed -> failure(
                 "already_consumed",
-                "Подтверждение уже использовано или отменено — не повторяй.",
+                "The confirmation was already used or cancelled — do not repeat.",
             )
         }
 
-    private fun failure(status: String, hint: String): String = JSONObject()
-        .put("ok", false)
-        .put("status", status)
-        .put("hint", hint)
-        .put("message", hint)
-        .toString()
+    private fun failure(
+        status: String,
+        hint: String,
+        disposition: CardDisposition? = null,
+    ): String {
+        val json = JSONObject()
+            .put("ok", false)
+            .put("status", status)
+            .put("hint", hint)
+            .put("message", hint)
+        disposition?.let { json.put("surface", it.wire) }
+        return json.toString()
+    }
 
-    private fun notFoundHint(query: String): String = "Не нашёл место «$query»."
+    private fun noPhoneHint(disposition: CardDisposition): String = when (disposition) {
+        CardDisposition.SHOWN -> NO_PHONE_HINT
+        CardDisposition.QUEUED -> "$NO_PHONE_HINT ${CardSurfaceHints.QUEUED}"
+        CardDisposition.FAILED -> "$NO_PHONE_HINT ${CardSurfaceHints.FAILED}"
+        CardDisposition.UNAVAILABLE -> "$NO_PHONE_HINT ${CardSurfaceHints.UNAVAILABLE}"
+    }
+
+    private fun notFoundHint(query: String): String = "Did not find place \"$query\"."
 
     private companion object {
         const val MAX_CHOICES = 5
-        const val TAP_GREEN_BUTTON = "Нажми зелёную кнопку"
-        const val NO_PHONE_HINT = "У этого места нет проверенного номера — звонить некуда."
-        const val EXPIRED_HINT = "Подтверждение звонка устарело — попроси найти место заново."
-        const val MISSING_QUERY_HINT = "Не указано место — назови, куда звонить."
-        const val AUTOMATION_HINT = "Звонок недоступен в автоматическом сценарии."
+        const val TAP_GREEN_BUTTON = "Tap the green button"
+        const val NO_PHONE_HINT = "This place has no verified number — there is nowhere to call."
+        const val EXPIRED_HINT = "The call confirmation expired — ask the driver to find the place again."
+        const val MISSING_QUERY_HINT = "Place not specified — name where to call."
+        const val AUTOMATION_HINT = "Calling is unavailable in an automatic scenario."
         const val HINT_SAME_TURN =
-            "Карточка места уже показана в этом ходу; дождись подтверждения водителя и не звони в этом же ходу."
+            "The confirmation was requested in this turn; wait for the driver's confirmation and do not call in the same turn."
         const val HINT_CONFIRM_CARD =
-            "Карточка места с кнопкой «Позвонить» на экране. Спроси подтверждение; после «да» вызови call_place снова с тем же query — звонок начнётся."
+            "The place card with a \"Call\" button is on screen. Ask for confirmation; after \"yes\" call call_place again with the same query — the call will start."
         const val HINT_CONFIRM_SPOKEN =
-            "Экран недоступен: назови место и спроси подтверждение; после «да» вызови call_place снова с тем же query — звонок начнётся."
+            "Screen unavailable: name the place and ask for confirmation; after \"yes\" call call_place again with the same query — the call will start."
     }
 }

@@ -51,7 +51,31 @@ import com.bydmate.app.ui.overlay.OverlayLifecycleOwner
 import com.bydmate.app.ui.theme.BYDMateOverlayTheme
 import com.bydmate.app.ui.theme.BydTheme
 import com.bydmate.app.util.appLocalizedContext
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+
+private const val TAG = "ConfirmOverlay"
+
+private fun notifySurfaceListener(listener: (() -> Unit)?, label: String) {
+    if (listener == null) return
+    runCatching { listener() }
+        .onFailure { Log.w(TAG, "$label listener failed: ${it.javaClass.simpleName}") }
+}
+
+private fun completePending(completed: Boolean, outstanding: AtomicInteger) {
+    if (completed) outstanding.decrementAndGet()
+}
+
+@Suppress("TooGenericExceptionCaught") // system ringtone failure must never break the overlay
+private fun playConfirmSound(context: Context) {
+    try {
+        val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+        RingtoneManager.getRingtone(context, uri)?.play()
+    } catch (e: Exception) {
+        Log.w(TAG, "sound failed: ${e.message}")
+    }
+}
 
 /**
  * A show() onCancel that tells «Отмена» from «nobody answered»: the timeout runs [onTimeout]
@@ -72,19 +96,29 @@ class CancelOrTimeout(private val onCancel: () -> Unit, val onTimeout: () -> Uni
  *
  * Overlapping confirmations are queued on the main thread instead of replacing each other: each
  * request gets its own full answer window and its own terminal callback (confirm, cancel or
- * timeout), and the next queued request is shown after the current one is torn down. An assistant
+ * timeout), and the next queued request is shown after the current one is torn down. The surface
+ * broker is notified when a confirmation takes the foreground (so a visible card is requeued)
+ * and when the last confirmation finishes. An assistant
  * confirmation shown through [showLeased] also holds a [SessionSurfaceLease] from acceptance while
  * it waits in the queue and while it is visible; it is released when the request leaves the queue
- * or on confirm, cancel or timeout. [show] (automation rules) carries no lease, and
- * automation-origin tool calls never acquire one.
+ * or on confirm, cancel or timeout. [show] (automation rules) carries no lease, and automation-origin
+ * assistant calls (non-null lease under [SessionSurfaceLease.asAutomationOrigin]) are refused
+ * without showing, so they never acquire a lease or leave an orphan overlay.
  */
+@Suppress("TooManyFunctions") // one confirmation surface manager: queue, lease hooks, rendering
 object ConfirmOverlayManager {
 
-    private const val TAG = "ConfirmOverlay"
     private const val DEFAULT_TIMEOUT_MS = 15_000L
     private const val SURFACE_ID = "confirm-overlay"
     private val TEXT_MAX_HEIGHT = 300.dp
     private val nextLeaseRequestId = AtomicLong(0)
+    private val outstanding = AtomicInteger(0)
+
+    @Volatile
+    private var releaseListener: (() -> Unit)? = null
+
+    @Volatile
+    private var foregroundListener: (() -> Unit)? = null
 
     /** One queued or visible confirmation request. */
     @Suppress("LongParameterList") // mirrors the show() call surface
@@ -100,12 +134,16 @@ object ConfirmOverlayManager {
     ) {
         @Volatile
         var leaseToken: SessionSurfaceLease.Token? = null
+        private val completed = AtomicBoolean(false)
 
         /** Releases whichever queue-time or visible token this request currently holds. */
         fun releaseLease() {
             leaseToken?.release()
             leaseToken = null
         }
+
+        /** Marks this request finished once; true only for the first completion. */
+        fun markCompleted(): Boolean = completed.compareAndSet(false, true)
     }
 
     /** Dismisses the overlay currently on screen, if any; main thread only. */
@@ -116,6 +154,36 @@ object ConfirmOverlayManager {
     private val queue = ArrayDeque<PendingConfirm>()
 
     fun canShow(context: Context): Boolean = Settings.canDrawOverlays(context)
+
+    /**
+     * True while a confirmation request is accepted and either visible or queued to become
+     * visible. The card/choice surface broker consults this instead of taking over this
+     * manager's own FIFO queue.
+     */
+    fun hasVisible(): Boolean = activeDismiss != null || outstanding.get() > 0
+
+    /**
+     * Registers the single visibility-release hook invoked when the last accepted confirmation
+     * finishes and no confirmation remains active or queued. Used by the surface broker to drain
+     * queued cards without merging this manager's queue.
+     */
+    internal fun setReleaseListener(listener: (() -> Unit)?) {
+        releaseListener = listener
+    }
+
+    /**
+     * Registers the visibility-recognition hook invoked when a confirmation is accepted, so the
+     * surface broker can requeue and hide a visible card without merging this manager's FIFO.
+     */
+    internal fun setForegroundListener(listener: (() -> Unit)?) {
+        foregroundListener = listener
+    }
+
+    /** Clears the broker hooks; tests call this between broker instances. */
+    internal fun clearSurfaceListeners() {
+        releaseListener = null
+        foregroundListener = null
+    }
 
     /** (cancel, run) button labels in the app language; the caller's context is usually the
      *  application one, which stays on the system locale. Resolved at every show. */
@@ -143,7 +211,7 @@ object ConfirmOverlayManager {
      * while the overlay is visible, so the assistant session that requested confirmation survives
      * a delayed answer. The lease is released when a queued request is cancelled or fails to show,
      * and on confirm, cancel or timeout; a request that cannot be shown calls its own [onCancel].
-     * An automation-origin call acquires no lease.
+     * An automation-origin call is refused (`false`) without showing or acquiring a lease.
      */
     @Suppress("LongParameterList") // mirrors the baseline-exempt show() signature plus the lease
     fun showLeased(
@@ -155,13 +223,20 @@ object ConfirmOverlayManager {
         surfaceLease: SessionSurfaceLease?,
         timeoutMs: Long = DEFAULT_TIMEOUT_MS,
     ): Boolean {
+        // An automation-origin assistant confirmation carries a lease but must not leave an
+        // orphan confirmation or session pin on screen. Automation-rule confirmations use show()
+        // (null lease) and stay allowed.
+        if (surfaceLease != null && !surfaceLease.allowsAcquire()) {
+            Log.w(TAG, "automation-origin confirmation refused")
+            return false
+        }
         if (!canShow(context)) {
             Log.w(TAG, "SYSTEM_ALERT_WINDOW not granted — caller must fall back")
             return false
         }
         // Decided on the caller's thread: an automation-origin tool call gets no lease even
         // though the overlay itself is rendered later on the main thread.
-        val acceptedLease = surfaceLease?.takeIf { it.allowsAcquire() }
+        val acceptedLease = surfaceLease
         val leaseId = acceptedLease?.let { "$SURFACE_ID#${nextLeaseRequestId.incrementAndGet()}" }
         val request = PendingConfirm(
             context, ruleName, actionsSummary, onConfirm, onCancel, timeoutMs,
@@ -172,21 +247,26 @@ object ConfirmOverlayManager {
             // render replaces it with the visible overlay's unbounded lease on the same id.
             request.leaseToken = acceptedLease.acquire(leaseId)
         }
-        val posted = Handler(Looper.getMainLooper()).post { enqueue(request) }
+        // Accepted requests count as foreground until their single terminal transition, even
+        // while their main-looper post is still waiting behind the current request. Notify before
+        // posting so a visible card's hide task is queued ahead of the confirmation render.
+        outstanding.incrementAndGet()
+        notifySurfaceListener(foregroundListener, "foreground")
+        val posted = Handler(Looper.getMainLooper()).post {
+            if (activeDismiss != null || queue.isNotEmpty()) {
+                queue.addLast(request)
+            } else {
+                showNow(request)
+            }
+        }
         if (!posted) {
+            completePending(request.markCompleted(), outstanding)
             request.releaseLease()
             Log.w(TAG, "post failed — confirmation not shown")
+            if (outstanding.get() == 0) notifySurfaceListener(releaseListener, "release")
             return false
         }
         return true
-    }
-
-    private fun enqueue(request: PendingConfirm) {
-        if (activeDismiss != null || queue.isNotEmpty()) {
-            queue.addLast(request)
-            return
-        }
-        showNow(request)
     }
 
     @Suppress("TooGenericExceptionCaught") // main-looper boundary: a failed show cancels only itself
@@ -196,6 +276,7 @@ object ConfirmOverlayManager {
         } catch (e: Exception) {
             Log.e(TAG, "show failed: ${e.message}")
             request.releaseLease()
+            completePending(request.markCompleted(), outstanding)
             val active = activeDismiss
             if (active != null) {
                 runCatching { active("cancel") }
@@ -210,16 +291,21 @@ object ConfirmOverlayManager {
     }
 
     private fun showNext() {
-        while (true) {
-            val next = queue.removeFirstOrNull() ?: return
-            if (!canShow(next.context)) {
-                Log.w(TAG, "SYSTEM_ALERT_WINDOW not granted — queued confirmation cancelled")
-                next.releaseLease()
-                runCatching { next.onCancel() }
-                continue
+        try {
+            while (true) {
+                val next = queue.removeFirstOrNull() ?: return
+                if (!canShow(next.context)) {
+                    Log.w(TAG, "SYSTEM_ALERT_WINDOW not granted — queued confirmation cancelled")
+                    next.releaseLease()
+                    completePending(next.markCompleted(), outstanding)
+                    runCatching { next.onCancel() }
+                    continue
+                }
+                showNow(next)
+                return
             }
-            showNow(next)
-            return
+        } finally {
+            if (outstanding.get() == 0) notifySurfaceListener(releaseListener, "release")
         }
     }
 
@@ -259,6 +345,7 @@ object ConfirmOverlayManager {
                 handled = true
                 activeDismiss = null
                 request.releaseLease()
+                completePending(request.markCompleted(), outstanding)
                 try {
                     // removeView must precede onDestroy: detach triggers composition dispose,
                     // so the recomposer is torn down cleanly before the lifecycle is destroyed.
@@ -381,7 +468,7 @@ object ConfirmOverlayManager {
 
         wm.addView(composeView, params)
         activeDismiss = dismiss
-        playSound(context)
+        playConfirmSound(context)
         // Keep the lease unbounded while the overlay is visible: it is released exactly in dismiss
         // (confirm, cancel or the timeout handler), so a delayed main-looper timer can never let a
         // shorter TTL expire the session lease before the overlay itself times out.
@@ -390,15 +477,6 @@ object ConfirmOverlayManager {
         }
         if (!handled) {
             handler.postDelayed({ dismiss("timeout") }, timeoutMs)
-        }
-    }
-
-    private fun playSound(context: Context) {
-        try {
-            val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
-            RingtoneManager.getRingtone(context, uri)?.play()
-        } catch (e: Exception) {
-            Log.w(TAG, "sound failed: ${e.message}")
         }
     }
 }

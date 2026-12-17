@@ -3,6 +3,7 @@ package com.bydmate.app.agent.contacts
 import android.util.Log
 import com.bydmate.app.agent.AgentToolCall
 import com.bydmate.app.agent.AgentToolContributor
+import com.bydmate.app.agent.cards.CardDisposition
 import com.bydmate.app.agent.choice.ChoiceOption
 import com.bydmate.app.agent.choice.ChoiceSessionManager
 import javax.inject.Inject
@@ -47,13 +48,13 @@ class ContactsToolContributor @Inject constructor(
 
     private suspend fun search(args: JSONObject): String {
         val query = args.optString("query").trim()
-        if (query.isEmpty()) return contactFailure("missing_query", "Не услышал имя — повтори, кому звоним.")
+        if (query.isEmpty()) return contactFailure("missing_query", "I did not hear a name — repeat who we are calling.")
         return when (val result = lookup(query, includeAddresses = false)) {
             is Lookup.Failed -> result.json
             is Lookup.Found -> {
                 val contacts = result.contacts
                 when {
-                    contacts.isEmpty() -> contactFailure("not_found", "Такого контакта в телефоне нет.")
+                    contacts.isEmpty() -> contactFailure("not_found", "There is no such contact in the phone book.")
                     contacts.size == 1 -> single(contacts.first())
                     else -> present(contacts, CHOICE_KIND)
                 }
@@ -63,16 +64,16 @@ class ContactsToolContributor @Inject constructor(
 
     private suspend fun navigateToContact(args: JSONObject): String {
         val query = args.optString("query").trim()
-        if (query.isEmpty()) return contactFailure("missing_query", "Не услышал имя — повтори, куда едем.")
+        if (query.isEmpty()) return contactFailure("missing_query", "I did not hear a name — repeat who we are going to.")
         return when (val result = lookup(query, includeAddresses = true)) {
             is Lookup.Failed -> result.json
             is Lookup.Found -> {
                 val withAddress = result.contacts.filter { !it.address.isNullOrBlank() }
                 when {
-                    result.contacts.isEmpty() -> contactFailure("not_found", "Такого контакта в телефоне нет.")
+                    result.contacts.isEmpty() -> contactFailure("not_found", "There is no such contact in the phone book.")
                     withAddress.size == 1 && result.contacts.size == 1 -> destination(withAddress.first())
                     withAddress.isEmpty() ->
-                        contactFailure("no_address", "У контакта нет адреса — назови адрес словами.")
+                        contactFailure("no_address", "The contact has no address — name the address in words.")
                     else -> present(withAddress, CHOICE_PLACE_KIND)
                 }
             }
@@ -87,16 +88,16 @@ class ContactsToolContributor @Inject constructor(
         Log.w(TAG, "contacts lookup failed: denied=$denied")
         return Lookup.Failed(
             if (denied) {
-                contactFailure("permission_denied", "Нет доступа к контактам — разреши доступ и повтори.")
+                contactFailure("permission_denied", "No access to contacts — grant access and try again.")
             } else {
-                contactFailure("search_failed", "Не смог открыть контакты — попробуй ещё раз.")
+                contactFailure("search_failed", "Could not open contacts — try again.")
             },
         )
     }
 
     private fun single(contact: Contact): String {
         val phone = contact.phones.firstOrNull()
-            ?: return contactFailure("no_number", "У контакта нет номера.")
+            ?: return contactFailure("no_number", "The contact has no number.")
         Log.i(TAG, "contacts single match")
         return JSONObject()
             .put("ok", true)
@@ -130,6 +131,10 @@ class ContactsToolContributor @Inject constructor(
         return JSONObject()
             .put("ok", true)
             .put("status", if (presented.shownOnScreen) "awaiting_selection" else "spoken_only")
+            .put(
+                "surface",
+                if (presented.shownOnScreen) CardDisposition.SHOWN.wire else CardDisposition.UNAVAILABLE.wire,
+            )
             .put("options", JSONArray(options.map { it.label }))
             .put("hint", if (contacts.size > shown.size) MANY_HINT else HINT)
             .toString()
@@ -163,7 +168,7 @@ class ContactsToolContributor @Inject constructor(
         /** Choice overlay option cap for an address pick. */
         private const val MAX_PLACE_OPTIONS = 4
 
-        private const val HINT = "Перечисли варианты и спроси, какой выбрать"
-        private const val MANY_HINT = "Показываю первые — уточни, если не тот"
+        private const val HINT = "List the options and ask which to choose"
+        private const val MANY_HINT = "Showing the first ones — clarify if it is not the right one"
     }
 }

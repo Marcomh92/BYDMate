@@ -82,6 +82,27 @@ class AgentPersonaTest {
         assertFalse("gender line must stay English-only", Regex("[\\u0400-\\u04FF]").containsMatchIn(female))
     }
 
+    // U4: Russian gender morphology is emitted only for RU sessions; EN/DE blocks carry no
+    // Russian-verb instruction at all.
+    @Test fun `gender morphology line appears only for russian language`() {
+        val ru = AgentPersonaPrompt.block(
+            AgentIdentity("Leo", AgentPersona.NAVIGATOR, TtsGender.MALE, VoiceLanguage.RU),
+        )
+        assertTrue(ru.contains("masculine past-tense verb forms in Russian"))
+
+        val en = AgentPersonaPrompt.block(
+            AgentIdentity("Leo", AgentPersona.NAVIGATOR, TtsGender.MALE, VoiceLanguage.EN),
+        )
+        assertFalse("EN block must not carry the RU gender line", en.contains("masculine gender"))
+        assertFalse("EN block must not carry the RU gender line", en.contains("feminine gender"))
+
+        val de = AgentPersonaPrompt.block(
+            AgentIdentity("Leo", AgentPersona.NAVIGATOR, TtsGender.FEMALE, VoiceLanguage.DE),
+        )
+        assertFalse("DE block must not carry the RU gender line", de.contains("masculine gender"))
+        assertFalse("DE block must not carry the RU gender line", de.contains("feminine gender"))
+    }
+
     @Test fun `fillerPhrase returns a phrase from the persona's own filler pool`() {
         val pools = mapOf(
             AgentPersona.NAVIGATOR to listOf("Сейчас посмотрю.", "Секунду, проверяю.", "Минутку.", "Уже смотрю."),

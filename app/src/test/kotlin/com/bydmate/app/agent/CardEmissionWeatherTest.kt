@@ -1,5 +1,7 @@
 package com.bydmate.app.agent
 
+import com.bydmate.app.agent.cards.testCardEmissionGate
+
 import com.bydmate.app.agent.cards.AssistantCard
 import com.bydmate.app.agent.cards.CardEmissionGate
 import com.bydmate.app.agent.cards.FakeCardPresenter
@@ -9,24 +11,25 @@ import io.mockk.mockk
 import kotlinx.coroutines.test.runTest
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 
 /**
- * `get_weather` card side-channel: a successful tool call emits an
- * [AssistantCard.Weather] through the injected presenter while the returned
- * tool JSON stays byte-identical to the no-presenter result. Emission is
- * suppressed on automation-origin turns and contained on presenter failure,
- * so the LLM-visible string can never change because of a card.
+ * `get_weather` card side-channel (U2 surface contract): with a gate present and
+ * cards allowed, the returned JSON gains additive `surface`/`hint` fields that
+ * honestly report the disposition (shown/queued/failed/unavailable); with no
+ * gate or on an automation-origin turn the forecast JSON is returned raw.
+ * Presenter failures never throw into the tool result.
  */
 class CardEmissionWeatherTest {
 
     private val weather = mockk<WeatherClient>()
     private val places = mockk<PlaceRepository> { coEvery { getAllSnapshot() } returns emptyList() }
     private val presenter = FakeCardPresenter()
-    private val gate = CardEmissionGate()
+    private val gate = testCardEmissionGate()
 
     @Before
     fun setUp() {
@@ -49,14 +52,20 @@ class CardEmissionWeatherTest {
         coEvery { weather.forecast(43.5855, 39.7231) } returns Result.success(FORECAST_JSON)
     }
 
-    @Test fun `success emits a weather card and leaves the tool JSON byte-identical`() = runTest {
+    @Test fun `success emits a weather card and reports surface shown with the forecast intact`() = runTest {
         stubCityPath()
 
-        val baseline = tools(withCards = false).execute(call("Сочи"))
         val emitted = tools().execute(call("Сочи"))
+        val json = JSONObject(emitted)
 
-        assertEquals(baseline, emitted)
-        assertEquals("Сочи", JSONObject(emitted).getString("location"))
+        assertEquals("shown", json.getString("surface"))
+        assertEquals(
+            "The weather card is on screen; use only the forecast data in this result.",
+            json.getString("hint"),
+        )
+        assertEquals("Сочи", json.getString("location"))
+        assertEquals(21.4, json.getJSONObject("now").getDouble("temp_c"), 0.0)
+        assertEquals(1, json.getJSONArray("days").length())
         val card = presenter.shown.single() as AssistantCard.Weather
         assertEquals("Сочи", card.location)
         assertEquals(21, card.tempC)
@@ -77,6 +86,10 @@ class CardEmissionWeatherTest {
         assertTrue(presenter.shown.isEmpty())
         assertEquals("Сочи", JSONObject(result).getString("location"))
         assertEquals(21.4, JSONObject(result).getJSONObject("now").getDouble("temp_c"), 0.0)
+        assertTrue(
+            "automation turn must return the raw forecast JSON with no surface/hint",
+            !JSONObject(result).has("surface") && !JSONObject(result).has("hint"),
+        )
     }
 
     @Test fun `no presenter injected returns the JSON without a card`() = runTest {
@@ -85,39 +98,82 @@ class CardEmissionWeatherTest {
         val result = tools(withCards = false).execute(call("Сочи"))
 
         assertEquals("Сочи", JSONObject(result).getString("location"))
+        assertTrue("no gate means raw forecast JSON", !JSONObject(result).has("surface"))
         assertTrue(presenter.shown.isEmpty())
     }
 
-    @Test fun `throwing presenter leaves the tool JSON byte-identical`() = runTest {
+    @Test fun `throwing presenter reports surface failed and keeps the forecast`() = runTest {
         stubCityPath()
-        val baseline = tools(withCards = false).execute(call("Сочи"))
         presenter.showThrows = RuntimeException("overlay dead")
 
-        val result = tools().execute(call("Сочи"))
+        val result = JSONObject(tools().execute(call("Сочи")))
 
-        assertEquals(baseline, result)
+        assertEquals("failed", result.getString("surface"))
+        assertEquals(
+            "The card could not be shown; do not say it is on screen.",
+            result.getString("hint"),
+        )
+        assertEquals("Сочи", result.getString("location"))
         assertTrue(presenter.shown.isEmpty())
     }
 
-    @Test fun `unavailable presenter skips show and keeps the JSON`() = runTest {
+    @Test fun `unavailable presenter skips show and reports surface unavailable`() = runTest {
         stubCityPath()
-        val baseline = tools(withCards = false).execute(call("Сочи"))
         presenter.available = false
 
-        val result = tools().execute(call("Сочи"))
+        val result = JSONObject(tools().execute(call("Сочи")))
 
-        assertEquals(baseline, result)
+        assertEquals("unavailable", result.getString("surface"))
+        assertEquals("Screen unavailable: no card is on screen.", result.getString("hint"))
         assertEquals(0, presenter.showCalls)
     }
 
-    @Test fun `throwing isAvailable leaves the tool JSON byte-identical`() = runTest {
+    @Test fun `throwing isAvailable reports surface unavailable and keeps the forecast`() = runTest {
         stubCityPath()
-        val baseline = tools(withCards = false).execute(call("Сочи"))
         presenter.availableThrows = RuntimeException("permission check dead")
 
-        val result = tools().execute(call("Сочи"))
+        val result = JSONObject(tools().execute(call("Сочи")))
 
-        assertEquals(baseline, result)
+        assertEquals("unavailable", result.getString("surface"))
+        assertEquals(21.4, result.getJSONObject("now").getDouble("temp_c"), 0.0)
+        assertTrue(presenter.shown.isEmpty())
+    }
+
+    // L1.6: behind a choice foreground the weather card queues — the result says so
+    // honestly (surface=queued + queued hint), nothing is shown, forecast stays intact.
+    @Test fun `blocked surface queues the card and reports surface queued`() = runTest {
+        stubCityPath()
+        val lease = com.bydmate.app.agent.SessionSurfaceLease(
+            com.bydmate.app.agent.choice.ChoiceClock { 0L })
+        val arbiter = com.bydmate.app.agent.cards.testCardSurfaceArbiter(lease)
+        val queuedGate = testCardEmissionGate(arbiter)
+        val t = agentTools(placeRepository = places, weatherClient = weather)
+            .also { it.injectCardEmission(presenter, queuedGate) }
+        arbiter.beginChoicePresentation("c-queued")
+
+        val result = JSONObject(t.execute(call("Сочи")))
+
+        assertEquals("queued", result.getString("surface"))
+        assertEquals(
+            "The card is queued and will appear after the driver answers the current list; " +
+                "do not say it is on screen and do not ask a second question now.",
+            result.getString("hint"),
+        )
+        assertEquals("Сочи", result.getString("location"))
+        assertEquals(21.4, result.getJSONObject("now").getDouble("temp_c"), 0.0)
+        assertTrue("the card waits behind the choice foreground", presenter.shown.isEmpty())
+    }
+
+    // L1.6: a forecast that is not JSON at all cannot even be re-serialized with the
+    // surface fields — the raw forecast string comes back untouched (no card, no throw).
+    @Test fun `unparseable forecast returns the raw result without surface fields`() = runTest {
+        val t = tools()
+        t.locationProvider = { 55.7512 to 37.6184 }
+        coEvery { weather.forecast(55.7512, 37.6184) } returns Result.success("not json at all")
+
+        val result = t.execute(call(null))
+
+        assertEquals("not json at all", result)
         assertTrue(presenter.shown.isEmpty())
     }
 
@@ -126,31 +182,39 @@ class CardEmissionWeatherTest {
 
         val out = JSONObject(tools().execute(call("Атлантида")))
 
-        assertEquals("погода недоступна", out.getString("error"))
+        assertEquals("weather unavailable", out.getString("error"))
         assertTrue(presenter.shown.isEmpty())
     }
 
-    @Test fun `gps path without a saved place returns the forecast verbatim with a location-less card`() = runTest {
+    @Test fun `gps path without a saved place returns the forecast with surface shown and a location-less card`() = runTest {
         val t = tools()
         t.locationProvider = { 55.7512 to 37.6184 }
         coEvery { weather.forecast(55.7512, 37.6184) } returns Result.success(FORECAST_JSON)
 
         val result = t.execute(call(null))
+        val json = JSONObject(result)
 
-        assertEquals(FORECAST_JSON, result)
+        assertEquals("shown", json.getString("surface"))
+        assertEquals(21.4, json.getJSONObject("now").getDouble("temp_c"), 0.0)
         val card = presenter.shown.single() as AssistantCard.Weather
         assertNull(card.location)
         assertEquals(21, card.tempC)
     }
 
-    @Test fun `forecast without conditions emits no card but returns intact`() = runTest {
+    @Test fun `forecast without conditions emits no card and reports surface failed`() = runTest {
         val t = tools()
         t.locationProvider = { 55.7512 to 37.6184 }
         coEvery { weather.forecast(55.7512, 37.6184) } returns Result.success("""{"days":[]}""")
 
-        val result = t.execute(call(null))
+        val result = JSONObject(t.execute(call(null)))
 
-        assertEquals("""{"days":[]}""", result)
+        // Card construction returns null for a condition-less forecast: honest failed.
+        assertEquals("failed", result.getString("surface"))
+        assertEquals(
+            "The card could not be shown; do not say it is on screen.",
+            result.getString("hint"),
+        )
+        assertEquals(0, result.getJSONArray("days").length())
         assertTrue(presenter.shown.isEmpty())
     }
 
@@ -162,11 +226,14 @@ class CardEmissionWeatherTest {
 }
 
 /*
- * Logic Verified: get_weather success emits AssistantCard.Weather with the resolved location
- * and rounded fields while the tool JSON stays byte-identical to the no-presenter result;
- * automation-suppressed gate, missing/throwing/unavailable presenter, tool failure, GPS path
- * without a saved place, and condition-less forecasts all leave the JSON intact and emit
- * nothing (or a location-less card on the GPS path).
+ * Logic Verified: get_weather with a gate present emits AssistantCard.Weather (gate
+ * eligibility + tool/kind match permitting) and adds surface/hint fields reporting the
+ * honest disposition — shown, queued (behind a choice foreground), failed (throwing
+ * presenter, condition-less forecast) or unavailable (unavailable/throwing presenter).
+ * The forecast data itself is preserved in every case. With no gate or on an
+ * automation-suppressed turn the raw forecast JSON is returned with no surface fields.
+ * An unparseable forecast comes back as the raw string untouched. Presenter failures
+ * never throw into the tool result.
  * Bugs Documented: none (no production defect found).
  * Fakes Updated: none (reuses agent/cards FakeCardPresenter; no shared doubles touched).
  * Review Status: not yet reviewed.

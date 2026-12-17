@@ -153,6 +153,7 @@ class GoogleRoutesDetourClientTest {
         val result = client.measure(origin, destination, via = null, apiKey = "  ")
 
         assertTrue(result.isFailure)
+        assertEquals("Maps Platform key required in settings", result.exceptionOrNull()?.message)
         assertEquals(0, server.requestCount)
     }
 

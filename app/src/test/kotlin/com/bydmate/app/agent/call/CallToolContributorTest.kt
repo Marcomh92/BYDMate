@@ -70,9 +70,10 @@ class CallToolContributorTest {
         val index = properties.getJSONObject("phone_index")
         assertEquals("integer", index.getString("type"))
         assertEquals(1, index.getInt("minimum"))
-        // U5: the spoken "second/third number" mapping is spelled out for the model.
+        // The spoken "second number" mapping is spelled out for the model.
         assertEquals(
-            "1-based number index when the contact has several numbers (2 = second, 3 = third)",
+            "1-based position in the contact's complete stored number list (2 = second); " +
+                "use to choose or confirm among several stored numbers",
             index.getString("description"),
         )
         assertEquals("string", properties.getJSONObject("number").getString("type"))

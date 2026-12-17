@@ -2,6 +2,8 @@ package com.bydmate.app.agent.choice
 
 import com.bydmate.app.agent.AgentToolCall
 import com.bydmate.app.agent.AgentToolContributor
+import com.bydmate.app.agent.ToolResultContract
+import com.bydmate.app.agent.cards.CardDisposition
 import javax.inject.Inject
 import javax.inject.Singleton
 import org.json.JSONArray
@@ -48,10 +50,10 @@ class ChoiceToolContributor @Inject constructor(
         val id = presented.session.id
 
         return if (presented.shownOnScreen) {
-            """{"status":"awaiting_selection","choice_id":"$id","count":${options.size},"hint":"$AWAITING_HINT"}"""
+            """{"status":"awaiting_selection","surface":"${CardDisposition.SHOWN.wire}","choice_id":"$id","count":${options.size},"hint":"$AWAITING_HINT"}"""
         } else {
             val spoken = JSONArray(options.map { it.label })
-            """{"status":"spoken_only","choice_id":"$id","count":${options.size},"options":$spoken,"hint":"$SPOKEN_HINT"}"""
+            """{"status":"spoken_only","surface":"${CardDisposition.UNAVAILABLE.wire}","choice_id":"$id","count":${options.size},"options":$spoken,"hint":"$SPOKEN_HINT"}"""
         }
     }
 
@@ -75,12 +77,21 @@ class ChoiceToolContributor @Inject constructor(
         /** Choice overlay option limit; the executor and the schema both reject a longer list. */
         const val MAX_OPTIONS = 5
 
-        const val BAD_OPTIONS = """{"error":"нужен непустой список options с label"}"""
-        const val TOO_MANY = """{"error":"максимум 5 вариантов"}"""
-        const val DUPLICATE_IDS = """{"error":"id вариантов должны различаться"}"""
+        val BAD_OPTIONS = ToolResultContract.error(
+            "a non-empty options list with label is required",
+            "Provide a non-empty options array; every option needs a non-empty label, then call again.",
+        )
+        val TOO_MANY = ToolResultContract.error(
+            "at most 5 options",
+            "Provide at most 5 options, then call again.",
+        )
+        val DUPLICATE_IDS = ToolResultContract.error(
+            "option ids must differ",
+            "Give each option a distinct id, then call again.",
+        )
         const val AWAITING_HINT =
-            "Спроси, какой вариант, и жди ответа; не перечисляй варианты"
+            "Ask which option, and wait for an answer; do not list the options"
         const val SPOKEN_HINT =
-            "Экран недоступен: назови варианты по номерам и жди ответа"
+            "Screen unavailable: name the options by number and wait for an answer"
     }
 }

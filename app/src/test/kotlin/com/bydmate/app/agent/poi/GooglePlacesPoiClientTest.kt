@@ -47,7 +47,7 @@ class GooglePlacesPoiClientTest {
         val result = client.search(request(), "   ", "ru")
 
         assertTrue(result.isFailure)
-        assertTrue(result.exceptionOrNull()?.message.orEmpty().contains("нет ключа"))
+        assertTrue(result.exceptionOrNull()?.message.orEmpty().contains("Maps Platform key required in settings"))
         assertEquals(0, server.requestCount)
     }
 

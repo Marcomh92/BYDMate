@@ -2,6 +2,7 @@ package com.bydmate.app.agent.nav
 
 import com.bydmate.app.agent.AgentToolCall
 import com.bydmate.app.agent.AgentToolContributor
+import com.bydmate.app.agent.ToolResultContract
 import javax.inject.Inject
 import javax.inject.Singleton
 import org.json.JSONArray
@@ -10,11 +11,12 @@ import org.json.JSONObject
 /**
  * Navigation control tools: start, add a stop, stop, and report what the app launched.
  *
- * Every result carries the provider that was actually used and a Russian sentence the model can
- * speak. Raw machine tags (`reason`, `manual_reason`) ride alongside for UI feedback localization;
- * `message` and `manual` stay mapped through [messageFor] because the model otherwise repeats
- * English identifiers to the driver, or worse, announces a route that never started. A failed or
- * unsupported outcome is always `ok=false` — there is no path that reports success without a launch.
+ * Every result carries the provider that was actually used and English model-facing sentences in
+ * `message`/`manual`. Raw machine tags (`reason`, `manual_reason`) ride alongside for localized
+ * UI feedback through `CardActionFeedback`; `message` and `manual` are mapped through [messageFor]
+ * so the model reads a readable sentence instead of a raw identifier, and never announces a route
+ * that did not start. A failed or unsupported outcome is always `ok=false` — there is no path
+ * that reports success without a launch.
  */
 @Singleton
 @Suppress("TooManyFunctions") // one tool family: four tools, their parsers and their result shapes
@@ -66,8 +68,8 @@ class NavigationToolContributor @Inject constructor(
         val route = state.current() ?: return NO_ROUTE
         if (nowMs() - route.startedAtMs > NavigationStateStore.MAX_ROUTE_AGE_MS) return NO_ROUTE
         val provider = resolver.resolve()
-        if (!provider.capabilities.canAddStop) return unsupported(provider.id, NO_WAYPOINTS_SUPPORT)
         if (route.providerId != provider.id) return providerChanged(provider.id)
+        if (!provider.capabilities.canAddStop) return unsupported(provider.id, NO_WAYPOINTS_SUPPORT)
         if (route.waypoints.size >= MAX_STOPS) return TOO_MANY_STOPS
         val result = provider.execute(
             NavigationCommand.AddStop(
@@ -81,7 +83,9 @@ class NavigationToolContributor @Inject constructor(
 
     private suspend fun clear(): String {
         val provider = resolver.resolve()
-        return format(provider.id, provider.execute(NavigationCommand.Clear))
+        val result = provider.execute(NavigationCommand.Clear)
+        if (result is NavigationResult.Ok) state.clear()
+        return format(provider.id, result)
     }
 
     private fun status(): String {
@@ -135,6 +139,7 @@ class NavigationToolContributor @Inject constructor(
                 .put("status", "unsupported")
                 .put("reason", result.reason)
                 .put("message", messageFor(result.reason))
+                .put("hint", ToolResultContract.hintForStatus("unsupported"))
                 .toString()
 
             is NavigationResult.Failed -> json
@@ -142,11 +147,12 @@ class NavigationToolContributor @Inject constructor(
                 .put("status", "failed")
                 .put("reason", result.reason)
                 .put("message", messageFor(result.reason))
+                .put("hint", ToolResultContract.hintForStatus("failed"))
                 .toString()
         }
     }
 
-    /** Provider tags are stable identifiers; the driver hears the sentence. */
+    /** Provider tags are stable identifiers; the model reads the English model-facing sentence. */
     private fun messageFor(tag: String): String = when {
         tag.startsWith("waypoints_dropped_") -> WAYPOINTS_DROPPED
         else -> MESSAGES[tag] ?: tag
@@ -158,6 +164,7 @@ class NavigationToolContributor @Inject constructor(
         .put("provider", providerId)
         .put("reason", reason)
         .put("message", messageFor(reason))
+        .put("hint", ToolResultContract.hintForStatus("unsupported"))
         .toString()
 
     private fun providerChanged(providerId: String): String = JSONObject()
@@ -166,32 +173,33 @@ class NavigationToolContributor @Inject constructor(
         .put("provider", providerId)
         .put("reason", "provider_changed")
         .put("message", PROVIDER_CHANGED)
+        .put("hint", ToolResultContract.hintForStatus("provider_changed"))
         .toString()
 
     private fun nowMs(): Long = System.currentTimeMillis()
 
     private companion object {
-        /** Stable provider tags → the sentence the driver hears. */
+        /** Stable provider tags → the English model-facing sentence. */
         val MESSAGES = mapOf(
-            "guidance_started" to "Навигация запущена.",
-            "guidance_started_with_stops" to "Навигация запущена, остановки в маршруте.",
+            "guidance_started" to "Navigation started.",
+            "guidance_started_with_stops" to "Navigation started, stops are on the route.",
             "route_reissued_guidance_restarted" to
-                "Маршрут перестроен с новой остановкой, навигация перезапущена.",
-            "stops_dropped_add_them_in_maps" to "Оставшиеся остановки добавьте в Google Maps вручную.",
+                "Route rebuilt with the new stop; navigation restarted.",
+            "stops_dropped_add_them_in_maps" to "Add the remaining stops manually in Google Maps.",
             "google_maps_has_no_clear_intent" to
-                "Этот навигатор не останавливает навигацию по команде — нажмите «Стоп» в нём.",
+                "This navigator cannot stop navigation by command — tap Stop in it.",
             "navigator_has_no_clear_intent" to
-                "Этот навигатор не останавливает навигацию по команде — нажмите «Стоп» в нём.",
-            "search_only_not_started" to "Открыт поиск в навигаторе, маршрут не запущен.",
-            "tap_the_start_button" to "Нажмите кнопку «Поехали» в навигаторе.",
-            "navigator_has_no_waypoints" to "Этот навигатор не поддерживает остановки в маршруте.",
-            "no_waypoints_support" to "Этот навигатор не поддерживает остановки в маршруте.",
-            "google_maps_not_installed" to "Навигатор не установлен.",
-            "google_maps_launch_failed" to "Не удалось открыть Google Maps.",
-            "navigator_not_installed" to "Навигатор не установлен.",
-            "route_url_too_long" to "Слишком длинный маршрут для ссылки.",
+                "This navigator cannot stop navigation by command — tap Stop in it.",
+            "search_only_not_started" to "Search opened in the navigator; no route started.",
+            "tap_the_start_button" to "Tap the \"Go\" button in the navigator.",
+            "navigator_has_no_waypoints" to "This navigator does not support stops on the route.",
+            "no_waypoints_support" to "This navigator does not support stops on the route.",
+            "google_maps_not_installed" to "Navigator is not installed.",
+            "google_maps_launch_failed" to "Could not open Google Maps.",
+            "navigator_not_installed" to "Navigator is not installed.",
+            "route_url_too_long" to "Route link is too long.",
         )
-        const val WAYPOINTS_DROPPED = "Часть остановок не поместилась в ссылку и не добавлена."
+        const val WAYPOINTS_DROPPED = "Some stops did not fit in the link and were not added."
 
         const val TOOL_START = "navigation_start"
         const val TOOL_ADD_STOP = "navigation_add_stop"
@@ -203,14 +211,31 @@ class NavigationToolContributor @Inject constructor(
         const val MAX_TEXT = 64
 
         const val NO_WAYPOINTS_SUPPORT = "no_waypoints_support"
-        const val MISSING_DESTINATION =
-            """{"ok":false,"status":"missing_destination","reason":"missing_destination","message":"Не указано место."}"""
-        const val NO_ROUTE =
-            """{"ok":false,"status":"no_active_route","reason":"no_active_route","message":"Маршрут не запущен — сначала назови конечную точку."}"""
-        const val TOO_MANY_STOPS =
-            """{"ok":false,"status":"too_many_stops","reason":"too_many_stops","message":"Больше 5 остановок не добавлю."}"""
+        val MISSING_DESTINATION = navFailure(
+            "missing_destination",
+            "missing_destination",
+            "Destination not specified.",
+        )
+        val NO_ROUTE = navFailure(
+            "no_active_route",
+            "no_active_route",
+            "Route not started — name the final destination first.",
+        )
+        val TOO_MANY_STOPS = navFailure(
+            "too_many_stops",
+            "too_many_stops",
+            "I can add at most 5 stops.",
+        )
         const val PROVIDER_CHANGED =
-            "Навигатор сменился после запуска маршрута — перезапусти маршрут, чтобы добавить остановку."
-        const val STATUS_NOTE = "Живые подсказки — в контексте поездки, здесь только запущенный маршрут."
+            "The navigator changed after the route started — restart the route to add a stop."
+        const val STATUS_NOTE = "Live guidance is in the trip context; here is only the launched route."
+
+        private fun navFailure(status: String, reason: String, message: String): String = JSONObject()
+            .put("ok", false)
+            .put("status", status)
+            .put("reason", reason)
+            .put("message", message)
+            .put("hint", ToolResultContract.hintForStatus(status))
+            .toString()
     }
 }

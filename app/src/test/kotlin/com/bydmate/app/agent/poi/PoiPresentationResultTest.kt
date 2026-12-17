@@ -48,6 +48,11 @@ class PoiPresentationResultTest {
 
         assertTrue(json.getBoolean("ok"))
         assertEquals("spoken_only", json.getString("status"))
+        assertEquals("unavailable", json.getString("surface"))
+        assertEquals(
+            "Screen unavailable: list the options by number and ask which to choose.",
+            json.getString("hint"),
+        )
         assertEquals("google", json.getString("source"))
         assertEquals(labels, json.getJSONArray("options").let { array ->
             (0 until array.length()).map { array.getString(it) }
@@ -73,6 +78,11 @@ class PoiPresentationResultTest {
 
         assertTrue(json.getBoolean("ok"))
         assertEquals("awaiting_selection", json.getString("status"))
+        assertEquals("shown", json.getString("surface"))
+        assertEquals(
+            "Ask which option to choose — the list is already on screen.",
+            json.getString("hint"),
+        )
         assertEquals("osm", json.getString("source"))
     }
 
@@ -91,8 +101,8 @@ class PoiPresentationResultTest {
         val spoken = JSONObject(PoiPresentation.resultJson(options, DetourBasis.ESTIMATE, shownOnScreen = false))
         val shown = JSONObject(PoiPresentation.resultJson(options, DetourBasis.ESTIMATE, shownOnScreen = true))
 
-        assertTrue(spoken.getString("hint").contains("номерам"))
-        assertTrue(shown.getString("hint").contains("экране"))
+        assertTrue(spoken.getString("hint").contains("list the options by number"))
+        assertTrue(shown.getString("hint").contains("already on screen"))
     }
 
     @Test
@@ -114,8 +124,8 @@ class PoiPresentationResultTest {
             listOf(RouteAnchor(55.0, 37.0), RouteAnchor(55.0, 39.5)),
         )
 
-        assertTrue(latSpan.contains("выборка"))
-        assertTrue(lonSpan.contains("выборка"))
+        assertTrue(latSpan.contains("sample"))
+        assertTrue(lonSpan.contains("sample"))
     }
 
     @Test

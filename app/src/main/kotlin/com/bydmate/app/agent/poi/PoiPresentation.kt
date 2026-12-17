@@ -1,5 +1,6 @@
 package com.bydmate.app.agent.poi
 
+import com.bydmate.app.agent.cards.CardDisposition
 import com.bydmate.app.agent.choice.ChoiceOption
 import java.util.Locale
 import org.json.JSONArray
@@ -51,7 +52,7 @@ internal object PoiPresentation {
     fun hoursOf(ranked: List<RankedPoi>): List<String?> =
         ranked.distinctBy { labelOf(it) }.map { todayHoursOf(it) }
 
-    /** The tool result: status, labels, source, optional hours and a hint the model must not contradict. */
+    /** The tool result: status, surface disposition, labels, source, optional hours and a hint the model must not contradict. */
     fun resultJson(
         options: List<ChoiceOption>,
         basis: DetourBasis,
@@ -66,6 +67,10 @@ internal object PoiPresentation {
         val result = JSONObject()
             .put("ok", true)
             .put("status", if (shownOnScreen) "awaiting_selection" else "spoken_only")
+            .put(
+                "surface",
+                if (shownOnScreen) CardDisposition.SHOWN.wire else CardDisposition.UNAVAILABLE.wire,
+            )
             .put("source", derivedSource)
             .put("options", JSONArray(options.map { it.label }))
         if (alignedHours.any { !it.isNullOrBlank() }) {
@@ -84,14 +89,14 @@ internal object PoiPresentation {
     /**
      * The backends answer from a bounded sample (Overpass `out center 150`, Places `pageSize` ≤ 20,
      * Brave center+radius results), so a long route's corridor is not fully covered. Saying so
-     * keeps "не нашёл" honest.
+     * keeps a no-result answer honest.
      */
     fun sampleCaveat(anchors: List<RouteAnchor>): String {
         if (anchors.size < 2) return ""
         val latSpan = anchors.maxOf { it.lat } - anchors.minOf { it.lat }
         val lonSpan = anchors.maxOf { it.lon } - anchors.minOf { it.lon }
         val spanKm = maxOf(latSpan, lonSpan) * KM_PER_DEGREE
-        return if (spanKm > WIDE_CORRIDOR_KM) " Маршрут длинный — это выборка, не полный список." else ""
+        return if (spanKm > WIDE_CORRIDOR_KM) " The route is long — this is a sample, not a full list." else ""
     }
 
     fun formatKm(meters: Int): String =
@@ -105,7 +110,7 @@ internal object PoiPresentation {
 
     private const val WIDE_CORRIDOR_KM = 200.0
     private const val KM_PER_DEGREE = 111.0
-    private const val HINT_ON_SCREEN = "Спроси, какой вариант выбрать — список уже на экране."
+    private const val HINT_ON_SCREEN = "Ask which option to choose — the list is already on screen."
     private const val HINT_SPOKEN =
-        "Экран недоступен: перечисли варианты по номерам и спроси, какой выбрать."
+        "Screen unavailable: list the options by number and ask which to choose."
 }

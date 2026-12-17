@@ -435,4 +435,86 @@ class ContactCallDispatcherTest {
         assertFalse(dispatcher.hasPending(atMs = 0L))
         assertEquals(0, lease.activeCount())
     }
+
+    // --- L2: queue-ref surface used by the card broker (isRefLive/dropQueuedRef/exempt clear) ---
+
+    @Test
+    fun `isRefLive is false after clearPending drops the pending ref`() {
+        val ref = dispatcher.registerVerified(contact("+79161234562"), atMs = 0L)!!
+        pending(ref = ref)
+        assertTrue(dispatcher.isRefLive(ref, atMs = 1L))
+
+        dispatcher.clearPending()
+
+        assertFalse(dispatcher.isRefLive(ref, atMs = 1L))
+    }
+
+    @Test
+    fun `isRefLive turns false exactly at the TTL`() {
+        val ref = dispatcher.registerVerified(contact("+79161234562"), atMs = 0L)!!
+
+        assertTrue(dispatcher.isRefLive(ref, atMs = 59_999L))
+        assertFalse(dispatcher.isRefLive(ref, atMs = 60_000L))
+    }
+
+    @Test
+    fun `isRefLive is false for a ref trimmed beyond the ref cap`() {
+        val refs = (1..9).map { dispatcher.registerVerified(contact("+79161234562"), atMs = 0L)!! }
+
+        assertFalse("the oldest ref is trimmed past MAX_REFS", dispatcher.isRefLive(refs.first(), atMs = 1L))
+        assertTrue(dispatcher.isRefLive(refs.last(), atMs = 1L))
+    }
+
+    @Test
+    fun `expiring the pending record releases its lease`() {
+        val ref = dispatcher.registerVerified(contact("+79161234562"), atMs = 0L)!!
+        pending(ref = ref)
+        assertEquals(1, lease.activeCount())
+
+        assertFalse(dispatcher.hasPending(atMs = 60_000L))
+
+        assertEquals("prune releases the pending lease", 0, lease.activeCount())
+        assertFalse(dispatcher.isRefLive(ref, atMs = 60_000L))
+    }
+
+    @Test
+    fun `clearPendingExcept with an empty set is equivalent to clearing everything`() {
+        val ref = dispatcher.registerVerified(contact("+79161234562"), atMs = 0L)!!
+        pending(ref = ref)
+        assertEquals(1, lease.activeCount())
+
+        dispatcher.clearPendingExcept(emptySet())
+
+        assertFalse(dispatcher.hasPending(atMs = 1L))
+        assertEquals(0, lease.activeCount())
+        assertFalse(dispatcher.isRefLive(ref, atMs = 1L))
+    }
+
+    @Test
+    fun `dropQueuedRef removes only its own ref and pending record`() {
+        val ref = dispatcher.registerVerified(contact("+79161234562"), atMs = 0L)!!
+        pending(ref = ref)
+        assertEquals(1, lease.activeCount())
+
+        dispatcher.dropQueuedRef(ref, atMs = 1L)
+
+        assertFalse(dispatcher.isRefLive(ref, atMs = 1L))
+        assertFalse(dispatcher.hasPending(atMs = 1L))
+        assertEquals(0, lease.activeCount())
+    }
+
+    @Test
+    fun `dropQueuedRef on an unrelated ref keeps the pending record and lease`() {
+        val ref = dispatcher.registerVerified(contact("+79161234562"), atMs = 0L)!!
+        val otherRef = dispatcher.registerVerified(contact("+79161234561"), atMs = 0L)!!
+        pending(ref = ref)
+        assertEquals(1, lease.activeCount())
+
+        dispatcher.dropQueuedRef(otherRef, atMs = 1L)
+
+        assertFalse(dispatcher.isRefLive(otherRef, atMs = 1L))
+        assertTrue("the pending ref stays live", dispatcher.isRefLive(ref, atMs = 1L))
+        assertTrue(dispatcher.hasPending(atMs = 1L))
+        assertEquals(1, lease.activeCount())
+    }
 }

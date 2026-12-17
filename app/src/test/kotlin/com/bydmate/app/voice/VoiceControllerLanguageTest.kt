@@ -269,6 +269,53 @@ class VoiceControllerLanguageTest {
         assertFalse(Regex("[\\u0400-\\u04FF]").containsMatchIn(r.shown.get().orEmpty()))
     }
 
+    // U1 §3: a viaPlace failure shows the localized routeFailed text; the raw English
+    // model-facing route.error ("failed to open Navigator") never reaches overlay or journal.
+    @Test fun `russian route home viaPlace failure shows localized text never raw english error`() {
+        val (r, agentTools) = navRig(VoiceLanguage.RU, navigatorInstalled = true)
+        coEvery { agentTools.routeHomeWork("home", false) } returns AgentTools.HomeWorkRoute(
+            error = "failed to open Navigator",
+            viaPlace = true,
+            placeName = "Дом",
+            json = """{"error":"failed to open Navigator"}""",
+            addressMissing = false,
+        )
+        val entry = r.say("маршрут домой")
+
+        assertEquals(VoiceOverlayText.routeFailed(VoiceLanguage.RU), entry.reason)
+        awaitTrue {
+            r.shown.get() == VoiceOverlayText.refused(
+                VoiceLanguage.RU,
+                "маршрут домой",
+                VoiceOverlayText.routeFailed(VoiceLanguage.RU),
+            )
+        }
+        assertFalse(r.shown.get().orEmpty().contains("failed to open Navigator"))
+    }
+
+    // U1 §3: a non-addressMissing shortcut failure likewise resolves to localized routeFailed.
+    @Test fun `russian route home shortcut failure shows localized text never raw english error`() {
+        val (r, agentTools) = navRig(VoiceLanguage.RU, navigatorInstalled = true)
+        coEvery { agentTools.routeHomeWork("home", false) } returns AgentTools.HomeWorkRoute(
+            error = "failed to open Navigator",
+            viaPlace = false,
+            placeName = "Дом",
+            json = """{"error":"failed to open Navigator"}""",
+            addressMissing = false,
+        )
+        val entry = r.say("маршрут домой")
+
+        assertEquals(VoiceOverlayText.routeFailed(VoiceLanguage.RU), entry.reason)
+        awaitTrue {
+            r.shown.get() == VoiceOverlayText.refused(
+                VoiceLanguage.RU,
+                "маршрут домой",
+                VoiceOverlayText.routeFailed(VoiceLanguage.RU),
+            )
+        }
+        assertFalse(r.shown.get().orEmpty().contains("Navigator"))
+    }
+
     @Test fun `english relative temp with unknown acTemp keeps Russian journal reason and shows English overlay`() {
         val r = rig(diParsData(acTemp = null), language = VoiceLanguage.EN)
         val entry = r.say("warmer")

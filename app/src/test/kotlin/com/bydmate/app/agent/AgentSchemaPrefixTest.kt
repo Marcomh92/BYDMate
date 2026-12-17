@@ -90,7 +90,10 @@ class AgentSchemaPrefixTest {
         }
 
         val createAuto = function(schemas, "create_automation")!!
-        assertTrue("create_automation len ${createAuto.toString().length} >= 1200", createAuto.toString().length < 1_200)
+        // U4 guide-first wording grew the schema past the old 1,200 pin (measured 1,239);
+        // the binding budget is the legacy total <= 15,000 asserted above.
+        println("SCHEMA_BUDGET legacy chars=${schemas.toString().length} create_automation chars=${createAuto.toString().length}")
+        assertTrue("create_automation len ${createAuto.toString().length} >= 1300", createAuto.toString().length < 1_300)
         val triggerParam = createAuto.getJSONObject("parameters").getJSONObject("properties")
             .optJSONObject("trigger")?.optJSONObject("properties")?.optJSONObject("param")
         assertFalse("create_automation must not dump 49-trigger enum", triggerParam?.has("enum") == true)
@@ -160,8 +163,11 @@ class AgentSchemaPrefixTest {
     @Test fun `keyed web_search schema exposes exactly six params with defaults and ranges`() {
         val fn = function(agentToolSchemas(true, braveWebSearch = true), "web_search")!!
         assertEquals(
-            "Brave grounding web search: returns relevant search results with extracted page content " +
-                "(title, url, page snippets). Raise maximum_number_of_tokens for deeper answers.",
+            "Brave grounding search for facts, news and explanations: returns results with " +
+                "extracted page content (title, url, snippets). Raise maximum_number_of_tokens " +
+                "for deeper answers. Not for one named place (place_details when offered), " +
+                "area/near-me search (brave_place_search), chargers (find_chargers) or " +
+                "on-route places (find_on_route).",
             fn.getString("description"),
         )
         val params = fn.getJSONObject("parameters")
@@ -172,15 +178,15 @@ class AgentSchemaPrefixTest {
         )
         assertEquals("string", props.getJSONObject("query").getString("type"))
         assertEquals("integer", props.getJSONObject("count").getString("type"))
-        assertEquals("results 1..50, default 4", props.getJSONObject("count").getString("description"))
+        assertEquals("1..50, default 4", props.getJSONObject("count").getString("description"))
         assertEquals("integer", props.getJSONObject("maximum_number_of_tokens").getString("type"))
         assertEquals(
-            "page content budget 1024..8192 tokens, default 4096",
+            "1024..8192, default 4096",
             props.getJSONObject("maximum_number_of_tokens").getString("description"),
         )
         assertEquals("string", props.getJSONObject("freshness").getString("type"))
         assertEquals(
-            "time filter: pd|pw|pm|py or YYYY-MM-DDtoYYYY-MM-DD",
+            "pd|pw|pm|py or YYYY-MM-DDtoYYYY-MM-DD",
             props.getJSONObject("freshness").getString("description"),
         )
         assertEquals("string", props.getJSONObject("country").getString("type"))
@@ -203,7 +209,11 @@ class AgentSchemaPrefixTest {
     @Test fun `keyless web_search schema stays the legacy minimal query schema`() {
         for (live in listOf(true, false)) {
             val fn = function(agentToolSchemas(live, braveWebSearch = false), "web_search")!!
-            assertEquals("Web search outside other tools.", fn.getString("description"))
+            assertEquals(
+                "General web search for facts, news and explanations; not for place lookups or " +
+                    "navigation. Returns results only.",
+                fn.getString("description"),
+            )
             val params = fn.getJSONObject("parameters")
             val props = params.getJSONObject("properties")
             assertEquals(1, props.length())
@@ -230,7 +240,7 @@ class AgentSchemaPrefixTest {
                 .getJSONObject("parameters").getJSONObject("properties").getJSONObject("slot")
             assertEquals(
                 "$tool slot description",
-                "Pinned slot: " + expectedSlots.joinToString(", "),
+                if (tool == "remember_fact") "Pinned slot; updates by slot" else "Pinned slot",
                 slot.getString("description"),
             )
             val enumValues = slot.getJSONArray("enum")

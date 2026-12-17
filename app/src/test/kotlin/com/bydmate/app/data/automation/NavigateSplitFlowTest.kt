@@ -310,4 +310,71 @@ class NavigateSplitFlowTest {
         assertEquals("Go button not found in 20 s, split screen restored", reasons[1])
         reasons.forEach { assertFalse(it, it.any { c -> c in 'Ѐ'..'ӿ' }) }
     }
+
+    // U3: the NavigationOutcome of the sent intent survives every verdict copy the flow
+    // builds — success, route-screen failure, split-restore failure and the no-pair copy —
+    // so the caller's commit gate still sees the provider/destination it launched.
+    private val nav = NavigationOutcome(
+        providerId = "yandex",
+        mode = NavigationMode.ROUTE,
+        destination = "Depot",
+        destinationLat = 55.75,
+        destinationLon = 37.61,
+        waypoints = listOf("Home"),
+    )
+
+    @Test
+    fun `split active - the sent navigation survives the success verdict`() = runTest {
+        val env = FakeEnv(pair = pair, sendResult = DispatchResult(true, navigation = nav))
+
+        val result = NavigateSplitFlow(env).run(go = false, autoGoSupported = true)
+
+        assertTrue(result.success)
+        assertEquals(nav, result.navigation)
+    }
+
+    @Test
+    fun `split active - the navigation survives a route-screen failure verdict`() = runTest {
+        val env = FakeEnv(pair = pair, buttonAfterMs = null, sendResult = DispatchResult(true, navigation = nav))
+
+        val result = NavigateSplitFlow(env).run(go = true, autoGoSupported = true)
+
+        assertFalse(result.success)
+        assertEquals(nav, result.navigation)
+    }
+
+    @Test
+    fun `split active - the navigation survives a split-restore failure verdict`() = runTest {
+        val env = FakeEnv(pair = pair, sendResult = DispatchResult(true, navigation = nav))
+            .apply { restoreFailure = "не удалось запустить окна" }
+
+        val result = NavigateSplitFlow(env).run(go = false, autoGoSupported = true)
+
+        assertFalse(result.success)
+        assertEquals(nav, result.navigation)
+    }
+
+    @Test
+    fun `no split - the navigation survives the route-failure copy`() = runTest {
+        val env = FakeEnv(pair = null, sendResult = DispatchResult(true, navigation = nav))
+            .apply { a11y = false }
+
+        val result = NavigateSplitFlow(env).run(go = true, autoGoSupported = true)
+
+        assertFalse(result.success)
+        assertEquals(nav, result.navigation)
+    }
+
+    @Test
+    fun `failed intent with a split that does not come back keeps the sent navigation`() = runTest {
+        val env = FakeEnv(
+            pair = pair,
+            sendResult = DispatchResult(false, "Навигатор не установлен", navigation = nav),
+        ).apply { restoreFailure = "не удалось запустить окна" }
+
+        val result = NavigateSplitFlow(env).run(go = true, autoGoSupported = true)
+
+        assertFalse(result.success)
+        assertEquals(nav, result.navigation)
+    }
 }

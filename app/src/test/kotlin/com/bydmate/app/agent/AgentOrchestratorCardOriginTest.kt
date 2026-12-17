@@ -1,5 +1,6 @@
 package com.bydmate.app.agent
 
+import com.bydmate.app.agent.cards.testCardEmissionGate
 import com.bydmate.app.agent.cards.CardEmissionGate
 import com.bydmate.app.data.repository.SettingsRepository
 import io.mockk.coEvery
@@ -45,7 +46,7 @@ class AgentOrchestratorCardOriginTest {
 
     private val tools = mockk<AgentTools>()
     private val repo = mockk<SettingsRepository>()
-    private val gate = CardEmissionGate()
+    private val gate = testCardEmissionGate()
     private var clock = 1_000_000L
 
     @Before

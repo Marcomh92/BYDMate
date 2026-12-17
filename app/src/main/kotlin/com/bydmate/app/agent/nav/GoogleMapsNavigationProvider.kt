@@ -9,7 +9,9 @@ import javax.inject.Singleton
  * There is no append-to-live-route API for Maps, so adding a stop re-issues the whole route with
  * every stop included; guidance restarts and the result says so rather than pretending the stop was
  * inserted into a running session. The active route is recorded in [NavigationStateStore] because
- * Maps exposes no public way to read it back.
+ * Maps exposes no public way to read it back; a coordinate destination carries its parsed
+ * coordinates, and a reissue keeps the previous destination coordinates when the destination text
+ * did not change.
  */
 @Singleton
 class GoogleMapsNavigationProvider @Inject constructor(
@@ -47,7 +49,7 @@ class GoogleMapsNavigationProvider @Inject constructor(
         val built = GoogleMapsUris.route(destination, waypoints)
             ?: return NavigationResult.Failed(FAILED_URL)
         launchRoute(built.url)?.let { return NavigationResult.Failed(it) }
-        state.set(NavigationStateStore.Route(id, destination, built.usedWaypoints, nowMs()))
+        setTrackedRoute(destination, built.usedWaypoints, state.current())
         return if (built.droppedWaypoints > 0) {
             // Still honest: the route started, but without every stop the driver asked for.
             NavigationResult.Degraded(
@@ -63,7 +65,7 @@ class GoogleMapsNavigationProvider @Inject constructor(
         val built = GoogleMapsUris.route(destination, waypoints)
             ?: return NavigationResult.Failed(FAILED_URL)
         launchRoute(built.url)?.let { return NavigationResult.Failed(it) }
-        state.set(NavigationStateStore.Route(id, destination, built.usedWaypoints, nowMs()))
+        setTrackedRoute(destination, built.usedWaypoints, state.current())
         return if (built.droppedWaypoints > 0) {
             NavigationResult.Degraded(
                 DROPPED_PREFIX + built.droppedWaypoints,
@@ -73,6 +75,33 @@ class GoogleMapsNavigationProvider @Inject constructor(
             // Guidance does restart: the app builds a fresh route, it does not insert a via point.
             NavigationResult.Ok(OK_REISSUED)
         }
+    }
+
+    /**
+     * Records the launched route, using parsed destination coordinates or, when the same provider
+     * re-issues the same destination text, coordinates already known for it.
+     */
+    private fun setTrackedRoute(
+        destination: String,
+        waypoints: List<String>,
+        previous: NavigationStateStore.Route?,
+    ) {
+        val preserved = previous
+            ?.takeIf { it.providerId == id && it.destination == destination }
+            ?.let { route ->
+                val lat = route.destinationLat
+                val lon = route.destinationLon
+                if (lat != null && lon != null) lat to lon else null
+            }
+        val coordinates = parseRouteCoordinates(destination) ?: preserved
+        state.set(NavigationStateStore.Route(
+            providerId = id,
+            destination = destination,
+            waypoints = waypoints,
+            startedAtMs = nowMs(),
+            destinationLat = coordinates?.first,
+            destinationLon = coordinates?.second,
+        ))
     }
 
     /**

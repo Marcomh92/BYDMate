@@ -116,7 +116,7 @@ class DriverMemory(private val prefs: SharedPreferences?) {
         nowMs: Long = System.currentTimeMillis(),
     ): RememberResult {
         val fact = normalize(raw)
-        if (fact.isEmpty()) return RememberResult.Rejected("пустой факт")
+        if (fact.isEmpty()) return RememberResult.Rejected("empty fact")
         val current = load()
         return when {
             slot != null -> rememberSlot(current, slot, fact)
@@ -133,7 +133,7 @@ class DriverMemory(private val prefs: SharedPreferences?) {
 
     private fun replaceEntry(current: State, targetId: String, fact: String, nowMs: Long): RememberResult {
         val idx = current.entries.indexOfFirst { it.id == targetId }
-        if (idx < 0) return RememberResult.Rejected("факт не найден")
+        if (idx < 0) return RememberResult.Rejected("fact not found")
         val updated = current.entries.filterIndexed { i, _ -> i != idx } + FactEntry(targetId, fact, nowMs)
         save(current.copy(entries = updated))
         return RememberResult.Stored(fact, evicted = null)

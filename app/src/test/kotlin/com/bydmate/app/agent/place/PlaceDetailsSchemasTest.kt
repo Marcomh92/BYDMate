@@ -52,24 +52,26 @@ class PlaceDetailsSchemasTest {
         val description = function().getString("description")
 
         assertTrue(description.isNotBlank())
-        assertTrue(description.contains("specific place"))
-        assertTrue(description.contains("Do not use for general web search"))
+        assertTrue(description.contains("one specific named place"))
+        assertTrue(description.contains("Use first for one named place"))
+        assertTrue(description.contains("or general web search"))
     }
 
-    // U5: the description also covers phone/call use and the Place card, and excludes
+    // The description also covers phone/call use and the Place card, and excludes
     // area/near-me and on-route searches (those route to brave_place_search / find_on_route).
     @Test
     fun `description covers phone and card and excludes area and on-route searches`() {
         val description = function().getString("description")
 
         assertTrue(description.contains("phone"))
-        assertTrue(description.contains("to call it"))
-        assertTrue(description.contains("Place card with route and Call actions"))
-        assertTrue(description.contains("several matches ask to pick one"))
+        assertTrue(description.contains("lacks a verified phone"))
+        assertTrue(description.contains("Place card with route/Call actions"))
+        assertTrue(description.contains("surface=queued"))
+        assertTrue(description.contains("Several matches ask the driver to choose returned options (up to 5)"))
+        assertTrue(description.contains("area/near-me (use brave_place_search when offered)"))
+        assertTrue(description.contains("on-route places (use find_on_route)"))
         assertTrue(
-            description.contains(
-                "Do not use for general web search, area/near-me searches or places along the route.",
-            ),
+            description.contains("Fall back to brave_place_search when offered and this is unavailable/no match"),
         )
         assertFalse(
             "schema instructions stay English-only",

@@ -1,6 +1,7 @@
 package com.bydmate.app.agent.nav
 
 import com.bydmate.app.agent.AgentToolCall
+import com.bydmate.app.agent.ToolResultContract
 import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.test.runTest
@@ -14,20 +15,20 @@ import org.junit.Test
 /**
  * Tag-flow contract of [NavigationToolContributor] (BUG-010).
  *
- * The model-facing Russian `message`/`manual` sentences stay exactly as before; the raw machine
- * tags ride alongside in `reason`/`manual_reason` so card feedback can localize them. Static
+ * The model-facing English `message`/`manual` sentences (U1) ride alongside the raw machine
+ * tags in `reason`/`manual_reason` so card feedback can localize them. Static
  * early failures (missing destination, no route, too many stops, provider switch, missing
  * capability) carry the same tag shape as provider-driven results.
  *
  * Adversary notes (T2: one angle per result shape + static branch):
  * - each [NavigationResult] variant must expose its tag (Ok detail, Degraded pair, Unsupported,
- *   Failed) — a variant that forgot its tag would silently fall back to raw Russian in EN UI.
+ *   Failed) — a variant that forgot its tag would silently fall back to raw English in EN UI.
  * - static failures bypass the provider entirely, so they must build the tag JSON themselves;
  *   a static branch returning a message without its reason would poison the drift guard.
  * - Degraded must keep BOTH the reason and the manual_reason: the voice layer joins them
  *   reason-first, and dropping either half breaks the join.
  * Consciously skipped: provider internals (their tags are pinned here at the contributor
- * boundary only); ChoiceNavCallFlowTest still owns the A3 Russian wording pin.
+ * boundary only); ChoiceNavCallFlowTest still owns the A3 English wording pin.
  */
 class NavigationToolContributorTest {
 
@@ -47,8 +48,9 @@ class NavigationToolContributorTest {
             .single { it.getString("name") == "navigation_status" }
 
         assertEquals(
-            "Which navigator is being controlled and which route the app launched " +
-                "(status only; live guidance is get_navigation_context).",
+            "Use only for controlled navigator and app-tracked route identity: provider, " +
+                "can_start, can_add_stop, note, destination/stops/age_min (or active_route=false). " +
+                "Not for live guidance (get_navigation_context) or energy/speed/SOC (get_route_info).",
             function.getString("description"),
         )
     }
@@ -64,14 +66,14 @@ class NavigationToolContributorTest {
     }
 
     @Test
-    fun `start ok keeps the Russian message and exposes the reason tag`() = runTest {
+    fun `start ok keeps the English message and exposes the reason tag`() = runTest {
         provider.result = NavigationResult.Ok("guidance_started")
 
         val result = start("Дом")
 
         assertTrue(result.getBoolean("ok"))
         assertEquals("guidance_started", result.getString("reason"))
-        assertEquals("Навигация запущена.", result.getString("message"))
+        assertEquals("Navigation started.", result.getString("message"))
         assertFalse("ok results carry no manual_reason", result.has("manual_reason"))
     }
 
@@ -89,24 +91,28 @@ class NavigationToolContributorTest {
         assertEquals("waypoints_dropped_2", result.getString("reason"))
         assertEquals("stops_dropped_add_them_in_maps", result.getString("manual_reason"))
         assertEquals(
-            "Часть остановок не поместилась в ссылку и не добавлена.",
+            "Some stops did not fit in the link and were not added.",
             result.getString("message"),
         )
         assertEquals(
-            "Оставшиеся остановки добавьте в Google Maps вручную.",
+            "Add the remaining stops manually in Google Maps.",
             result.getString("manual"),
         )
     }
 
     @Test
-    fun `failed result keeps the reason tag with the Russian message`() = runTest {
+    fun `failed result keeps the reason tag with the English message`() = runTest {
         provider.result = NavigationResult.Failed("google_maps_not_installed")
 
         val result = start("Дом")
 
         assertFalse(result.getBoolean("ok"))
         assertEquals("google_maps_not_installed", result.getString("reason"))
-        assertEquals("Навигатор не установлен.", result.getString("message"))
+        assertEquals("Navigator is not installed.", result.getString("message"))
+        assertEquals(
+            ToolResultContract.hintForStatus("failed"),
+            result.getString("hint"),
+        )
         assertFalse("failed results carry no manual hint", result.has("manual"))
         assertFalse("failed results carry no manual_reason tag", result.has("manual_reason"))
     }
@@ -115,6 +121,9 @@ class NavigationToolContributorTest {
     fun `unsupported capability keeps the reason tag`() = runTest {
         provider.result = NavigationResult.Unsupported("google_maps_has_no_clear_intent")
         every { resolver.resolve() } returns provider
+        state.set(
+            NavigationStateStore.Route("test", "Казань", emptyList(), System.currentTimeMillis()),
+        )
 
         val result = JSONObject(
             contributor.execute(AgentToolCall("1", "navigation_clear", "{}"), JSONObject())!!,
@@ -124,11 +133,37 @@ class NavigationToolContributorTest {
         assertEquals("unsupported", result.getString("status"))
         assertEquals("google_maps_has_no_clear_intent", result.getString("reason"))
         assertEquals(
-            "Этот навигатор не останавливает навигацию по команде — нажмите «Стоп» в нём.",
+            "This navigator cannot stop navigation by command \u2014 tap Stop in it.",
             result.getString("message"),
+        )
+        assertEquals(
+            ToolResultContract.hintForStatus("unsupported"),
+            result.getString("hint"),
         )
         assertFalse("unsupported results carry no manual hint", result.has("manual"))
         assertFalse("unsupported results carry no manual_reason tag", result.has("manual_reason"))
+        assertEquals(
+            "an unsupported clear must not drop the tracked route",
+            "Казань",
+            state.current()?.destination,
+        )
+    }
+
+    @Test
+    fun `successful clear drops the tracked route`() = runTest {
+        provider.result = NavigationResult.Ok("route_cleared")
+        every { resolver.resolve() } returns provider
+        state.set(
+            NavigationStateStore.Route("test", "Казань", listOf("АЗС"), System.currentTimeMillis()),
+        )
+
+        val result = JSONObject(
+            contributor.execute(AgentToolCall("1", "navigation_clear", "{}"), JSONObject())!!,
+        )
+
+        assertTrue(result.getBoolean("ok"))
+        assertEquals("route_cleared", result.getString("reason"))
+        assertEquals("an Ok clear must clear the tracked route", null, state.current())
     }
 
     @Test
@@ -137,7 +172,11 @@ class NavigationToolContributorTest {
 
         assertFalse(result.getBoolean("ok"))
         assertEquals("missing_destination", result.getString("reason"))
-        assertEquals("Не указано место.", result.getString("message"))
+        assertEquals("Destination not specified.", result.getString("message"))
+        assertEquals(
+            ToolResultContract.hintForStatus("missing_destination"),
+            result.getString("hint"),
+        )
         assertTrue("static failures never reach the provider", provider.commands.isEmpty())
     }
 
@@ -155,7 +194,11 @@ class NavigationToolContributorTest {
 
         assertFalse(result.getBoolean("ok"))
         assertEquals("no_active_route", result.getString("reason"))
-        assertTrue(result.getString("message").startsWith("Маршрут не запущен"))
+        assertEquals(
+            ToolResultContract.hintForStatus("no_active_route"),
+            result.getString("hint"),
+        )
+        assertTrue(result.getString("message").startsWith("Route not started"))
         assertTrue("static failures never reach the provider", provider.commands.isEmpty())
     }
 
@@ -175,7 +218,11 @@ class NavigationToolContributorTest {
 
         assertFalse(result.getBoolean("ok"))
         assertEquals("too_many_stops", result.getString("reason"))
-        assertEquals("Больше 5 остановок не добавлю.", result.getString("message"))
+        assertEquals(
+            ToolResultContract.hintForStatus("too_many_stops"),
+            result.getString("hint"),
+        )
+        assertEquals("I can add at most 5 stops.", result.getString("message"))
         assertTrue("static failures never reach the provider", provider.commands.isEmpty())
     }
 
@@ -195,7 +242,12 @@ class NavigationToolContributorTest {
 
         assertFalse(result.getBoolean("ok"))
         assertEquals("provider_changed", result.getString("reason"))
-        assertTrue(result.getString("message").startsWith("Навигатор сменился"))
+        assertEquals("provider_changed", result.getString("status"))
+        assertEquals(
+            ToolResultContract.hintForStatus("provider_changed"),
+            result.getString("hint"),
+        )
+        assertTrue(result.getString("message").startsWith("The navigator changed"))
         assertTrue("static failures never reach the provider", provider.commands.isEmpty())
     }
 

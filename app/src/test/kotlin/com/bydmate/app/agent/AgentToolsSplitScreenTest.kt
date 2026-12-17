@@ -107,7 +107,7 @@ class AgentToolsSplitScreenTest {
 
     @Test fun feature_disabled_returns_error_and_calls_no_manager() = runTest {
         val cases = listOf(
-            RefusedCase("start", """{"action":"start"}""", "выключено") {
+            RefusedCase("start", """{"action":"start"}""", "disabled") {
                 coVerify(exactly = 0) { splitMgr.start(any()) }
                 coVerify(exactly = 0) { splitMgr.startLastPair() }
             },
@@ -124,19 +124,19 @@ class AgentToolsSplitScreenTest {
         }
     }
 
-    // mirror / swap / change / exit when Idle → "сплит не запущен", no manager call.
+    // mirror / swap / change / exit when Idle → "split is not running", no manager call.
     @Test fun actions_when_idle_return_not_running_and_call_no_manager() = runTest {
         val cases = listOf(
-            RefusedCase("mirror", """{"action":"mirror"}""", "сплит не запущен") {
+            RefusedCase("mirror", """{"action":"mirror"}""", "split is not running") {
                 coVerify(exactly = 0) { splitMgr.mirror() }
             },
-            RefusedCase("swap", """{"action":"swap"}""", "сплит не запущен") {
+            RefusedCase("swap", """{"action":"swap"}""", "split is not running") {
                 coVerify(exactly = 0) { splitMgr.swapApps() }
             },
-            RefusedCase("change", """{"action":"change","side":"right","app":"Камера"}""", "сплит не запущен") {
+            RefusedCase("change", """{"action":"change","side":"right","app":"Камера"}""", "split is not running") {
                 coVerify(exactly = 0) { splitMgr.changeApp(any(), any()) }
             },
-            RefusedCase("exit", """{"action":"exit"}""", "сплит не запущен") {
+            RefusedCase("exit", """{"action":"exit"}""", "split is not running") {
                 coVerify(exactly = 0) { splitMgr.exit() }
             },
         )
@@ -192,7 +192,7 @@ class AgentToolsSplitScreenTest {
         val out = JSONObject(tools().execute(
             AgentToolCall("1", "split_screen", """{"action":"start"}""")))
         assertTrue(out.has("error"))
-        assertTrue(out.getString("error").contains("нет сохранённой пары"))
+        assertTrue(out.getString("error").contains("no saved app pair"))
     }
 
     // (f) only one app specified → error, no manager call.
@@ -209,7 +209,7 @@ class AgentToolsSplitScreenTest {
         val out = JSONObject(tools().execute(AgentToolCall("1", "split_screen",
             """{"action":"start","narrow_app":"Навигатор","wide_app":"навигатор"}""")))
         assertTrue(out.has("error"))
-        assertTrue(out.getString("error").contains("одинаковые"))
+        assertTrue(out.getString("error").contains("both apps are the same"))
         coVerify(exactly = 0) { splitMgr.start(any()) }
     }
 
@@ -218,7 +218,7 @@ class AgentToolsSplitScreenTest {
         val out = JSONObject(tools().execute(AgentToolCall("1", "split_screen",
             """{"action":"start","narrow_app":"Калькулятор","wide_app":"YouTube"}""")))
         assertTrue(out.has("error"))
-        assertTrue(out.getString("error").contains("приложение не найдено"))
+        assertTrue(out.getString("error").contains("app not found"))
         coVerify(exactly = 0) { splitMgr.start(any()) }
     }
 
@@ -228,7 +228,7 @@ class AgentToolsSplitScreenTest {
         val out = JSONObject(tools().execute(AgentToolCall("1", "split_screen",
             """{"action":"start","narrow_app":"Навигатор","wide_app":"YouTube"}""")))
         assertTrue(out.has("error"))
-        assertTrue(out.getString("error").contains("перезагрузки"))
+        assertTrue(out.getString("error").contains("reboots"))
     }
 
     // (j) LAUNCH_FAILED → error response.
@@ -310,7 +310,7 @@ class AgentToolsSplitScreenTest {
         val out = JSONObject(tools().execute(AgentToolCall("1", "split_screen",
             """{"action":"change","side":"right","app":"YouTube"}""")))
         assertTrue(out.has("error"))
-        assertTrue(out.getString("error").contains("одинаковые"))
+        assertTrue(out.getString("error").contains("both apps are the same"))
         coVerify(exactly = 0) { splitMgr.changeApp(any(), any()) }
     }
 
@@ -342,7 +342,7 @@ class AgentToolsSplitScreenTest {
         val out = JSONObject(tools().execute(AgentToolCall("1", "split_screen",
             """{"action":"change","side":"right","app":"Калькулятор"}""")))
         assertTrue(out.has("error"))
-        assertTrue(out.getString("error").contains("приложение не найдено"))
+        assertTrue(out.getString("error").contains("app not found"))
         coVerify(exactly = 0) { splitMgr.changeApp(any(), any()) }
     }
 
@@ -396,13 +396,13 @@ class AgentToolsSplitScreenTest {
     }
 
     // (z) create_automation: same narrow_app and wide_app → rejected by validator with
-    // "оба приложения должны быть разными" (surfaced from SplitScreenSamePackage).
+    // "both apps must be different" (surfaced from SplitScreenSamePackage).
     @Test fun create_automation_split_screen_same_package_is_rejected() = runTest {
         coEvery { ruleDao.getAllList() } returns emptyList()
         val out = JSONObject(tools().execute(AgentToolCall("1", "create_automation",
             createArgs(actions = """[{"kind":"split_screen","narrow_app":"Навигатор","wide_app":"Навигатор"}]"""))))
         assertTrue(out.has("error"))
-        assertTrue(out.getString("error").contains("одинаковые") || out.getString("error").contains("разными"))
+        assertTrue(out.getString("error").contains("both apps must be different"))
         coVerify(exactly = 0) { ruleDao.insert(any()) }
     }
 

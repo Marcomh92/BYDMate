@@ -7,7 +7,8 @@ import android.view.WindowManager
 import androidx.test.core.app.ApplicationProvider
 import com.bydmate.app.R
 import com.bydmate.app.agent.cards.AssistantCard
-import com.bydmate.app.agent.cards.CardSurfaceArbiter
+import com.bydmate.app.agent.cards.testCardSurfaceArbiter
+import com.bydmate.app.data.automation.ConfirmOverlayManager
 import com.bydmate.app.agent.choice.ChoiceClock
 import com.bydmate.app.agent.choice.ChoicePresenter
 import com.bydmate.app.agent.choice.ChoiceSelectionBridge
@@ -65,7 +66,7 @@ class CardOverlayFlagsTest {
         app = ApplicationProvider.getApplicationContext()
         ShadowSettings.setCanDrawOverlays(true)
         sessions = ChoiceSessionManager(FakeChoicePresenter(), ChoiceClock { 0L }, ChoiceSelectionBridge(ChoiceClock { 0L }))
-        manager = CardOverlayManager(app, CardSurfaceArbiter(sessions))
+        manager = CardOverlayManager(app, testCardSurfaceArbiter())
         val metrics = app.resources.displayMetrics
         manager.onAnchor(OverlayGeometry(x = 24, pillBottomY = 60, dialogBottomY = 100, screenHeightPx = metrics.heightPixels))
         assertTrue(manager.show(weatherCard()))
@@ -73,6 +74,7 @@ class CardOverlayFlagsTest {
 
     @After
     fun tearDown() {
+        ConfirmOverlayManager.clearSurfaceListeners()
         manager.hide("flags-1")
         ShadowLooper.idleMainLooper(1, TimeUnit.HOURS)
     }

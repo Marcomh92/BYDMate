@@ -57,7 +57,7 @@ class GoogleRoutesDetourClient @Inject constructor(private val http: OkHttpClien
         via: RouteAnchor?,
         apiKey: String,
     ): Result<MeasuredLeg?> = withContext(Dispatchers.IO) {
-        if (apiKey.isBlank()) return@withContext Result.failure(IOException("нет ключа Maps Platform"))
+        if (apiKey.isBlank()) return@withContext Result.failure(IOException("Maps Platform key required in settings"))
         try {
             val routesHttp = http.newBuilder().callTimeout(callTimeoutMs, TimeUnit.MILLISECONDS).build()
             val leg = routesHttp.newCall(requestOf(origin, destination, via, apiKey))

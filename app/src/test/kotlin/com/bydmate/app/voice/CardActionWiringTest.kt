@@ -104,11 +104,14 @@ class CardActionWiringTest {
             ?: fail("injectCards must wire overlay.onAction")
 
         awaitTrue { toasts.isNotEmpty() }
-        assertEquals(listOf("Маршрут построен"), toasts.toList())
+        // Untagged outcome: the raw model-facing message is never shown; the generic
+        // localized done string is toasted instead.
+        assertEquals(listOf(DONE_FALLBACK), toasts.toList())
+        verify { appStrings.get(R.string.card_action_done) }
         coVerify { executor.execute(CardAction.StartRoute("Дом, Ленина 1")) }
     }
 
-    @Test fun `failed outcome toasts the navigator message`() {
+    @Test fun `failed outcome toasts the localized failed fallback, never the raw message`() {
         coEvery { executor.execute(any()) } returns CardActionOutcome.Failed("Нет связи с навигатором")
         controller.injectCards(overlay, executor)
 
@@ -116,7 +119,8 @@ class CardActionWiringTest {
             ?: fail("injectCards must wire overlay.onAction")
 
         awaitTrue { toasts.isNotEmpty() }
-        assertEquals(listOf("Нет связи с навигатором"), toasts.toList())
+        assertEquals(listOf(FAILED_FALLBACK), toasts.toList())
+        verify { appStrings.get(R.string.card_action_failed) }
     }
 
     @Test fun `blank success message falls back to the localized done string`() {
@@ -165,7 +169,8 @@ class CardActionWiringTest {
 
         gate.complete(CardActionOutcome.Ok("ok-msg"))
         awaitTrue { toasts.size == 2 }
-        assertEquals(listOf(BUSY_FALLBACK, "ok-msg"), toasts.toList())
+        // The completed first tap toasts the generic localized fallback, never its raw message.
+        assertEquals(listOf(BUSY_FALLBACK, DONE_FALLBACK), toasts.toList())
         assertEquals(1, calls.get())
     }
 
@@ -214,7 +219,7 @@ class CardActionWiringTest {
         assertEquals(listOf("DROPPED PICK-STOPS"), toasts.toList())
     }
 
-    @Test fun `unknown reason tag falls back to the raw tool message`() {
+    @Test fun `unknown reason tag falls back to the localized done string, never the raw message`() {
         coEvery { executor.execute(any()) } returns
             CardActionOutcome.Ok("Сырое сообщение.", "future_tag_xyz", null)
         controller.injectCards(overlay, executor)
@@ -223,10 +228,11 @@ class CardActionWiringTest {
             ?: fail("injectCards must wire overlay.onAction")
 
         awaitTrue { toasts.isNotEmpty() }
-        assertEquals(listOf("Сырое сообщение."), toasts.toList())
+        assertEquals(listOf(DONE_FALLBACK), toasts.toList())
+        verify(exactly = 0) { appStrings.get(R.string.nav_feedback_guidance_started) }
     }
 
-    @Test fun `unknown manual tag poisons the pair back to the raw message`() {
+    @Test fun `unknown manual tag poisons the pair back to the localized done string`() {
         every { appStrings.get(R.string.nav_feedback_guidance_started) } returns "REASON"
         coEvery { executor.execute(any()) } returns
             CardActionOutcome.Ok("Сырое сообщение.", "guidance_started", "future_manual_xyz")
@@ -236,7 +242,8 @@ class CardActionWiringTest {
             ?: fail("injectCards must wire overlay.onAction")
 
         awaitTrue { toasts.isNotEmpty() }
-        assertEquals(listOf("Сырое сообщение."), toasts.toList())
+        assertEquals(listOf(DONE_FALLBACK), toasts.toList())
+        verify(exactly = 0) { appStrings.get(R.string.nav_feedback_guidance_started) }
     }
 
     @Test fun `blank message with an unknown tag falls back to the generic strings`() {
@@ -268,7 +275,8 @@ class CardActionWiringTest {
         coEvery { executor.execute(any()) } returns CardActionOutcome.Ok("recovered")
         overlay.onAction?.invoke(CardAction.StartRoute("A"))
         awaitTrue { toasts.isNotEmpty() }
-        assertEquals(listOf("recovered"), toasts.toList())
+        // Guard released: the next untagged tap executes and toasts the localized done fallback.
+        assertEquals(listOf(DONE_FALLBACK), toasts.toList())
     }
 
     @Test fun `cancellation is rethrown instead of swallowed and releases the guard`() {
@@ -289,7 +297,8 @@ class CardActionWiringTest {
         coEvery { executor.execute(any()) } returns CardActionOutcome.Ok("after-cancel")
         overlay.onAction?.invoke(CardAction.AddStop("B"))
         awaitTrue { toasts.isNotEmpty() }
-        assertEquals(listOf("after-cancel"), toasts.toList())
+        // Guard released: the next untagged tap executes and toasts the localized done fallback.
+        assertEquals(listOf(DONE_FALLBACK), toasts.toList())
     }
 
     /** Reads the private in-flight tap job: the rethrow contract has no other observation point. */
@@ -348,7 +357,7 @@ class CardActionWiringTest {
 // Logic Verified: injectCards geometry/action wiring + seed; Ok/Failed message vs fallback mapping;
 // in-flight second tap toasts localized busy without re-executing, first tap toast follows; tag-based
 // localized feedback (reason-only, reason+manual join order, waypoints_dropped_* prefix, unknown-tag
-// raw-message fallback incl. mixed known/unknown pair, blank+unknown generic fallback);
+// generic localized fallback incl. mixed known/unknown pair — the raw outcome message is never toasted);
 // executor failure containment + guard release; CancellationException rethrow.
 // Bugs Documented: none (no production defect found while writing these tests).
 // Fakes Updated: none (mockk for CardActionExecutor/CardSurfaceArbiter/AppStrings; real

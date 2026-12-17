@@ -56,7 +56,7 @@ class AgentToolsAutomationAuditTest {
         val over = create("Длинная", socTrigger, """[{"kind":"delay","ms":86400001}]""")
 
         assertTrue(ok.toString(), ok.getBoolean("ok"))
-        assertEquals("не указана длительность паузы (мс, 0..86400000)", over.getString("error"))
+        assertEquals("pause duration not specified (ms, 0..86400000)", over.getString("error"))
         coVerify(exactly = 1) { ruleDao.insert(any()) }
     }
 
@@ -67,7 +67,7 @@ class AgentToolsAutomationAuditTest {
 
         val out = create("Поздно", socTrigger, """[{"kind":"param","command_id":"windows_close_all"}]""")
 
-        assertEquals("достигнут предел в 50 автоматизаций", out.getString("error"))
+        assertEquals("limit of 50 automations reached", out.getString("error"))
         coVerify(exactly = 0) { ruleDao.insert(any()) }
     }
 
@@ -78,7 +78,7 @@ class AgentToolsAutomationAuditTest {
         val out = create("Мало", """{"kind":"param","param":"SOC","operator":"<","value":"мало"}""",
             """[{"kind":"param","command_id":"windows_close_all"}]""")
 
-        assertEquals("значение для «SOC» должно быть числом", out.getString("error"))
+        assertEquals("value for \"SOC\" must be a number", out.getString("error"))
         coVerify(exactly = 0) { ruleDao.insert(any()) }
     }
 }

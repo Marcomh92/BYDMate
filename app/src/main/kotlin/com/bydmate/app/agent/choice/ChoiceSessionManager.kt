@@ -24,6 +24,15 @@ import javax.inject.Singleton
  * lease is released on resolution, cancellation, replacement and both expiry paths. On resolution
  * the selected pick is handed to [ChoiceSelectionBridge] — acquiring the pick's lease before the
  * choice lease is released — so the follow-up turn stays pinned until the pick is consumed.
+ *
+ * Choices are foreground priority over cards and are never queued behind them. Presentation asks
+ * [ChoiceSurfaceArbiter] to take the foreground first (which requeues a visible card and hides it),
+ * then shows the list; ending the session for any reason tells the broker to drain the next
+ * queued surface. An automation-origin presentation (`SessionSurfaceLease.allowsAcquire() ==
+ * false`) shows/hides no overlay and leaves no foreground lease. Every presented session also
+ * arms a [ChoiceExpiryTimer] so a list that was never drawn (missing overlay permission or a
+ * confirmation already visible) still expires at [TTL_MS], releases its lease and drains the
+ * broker queue.
  */
 @Suppress("TooManyFunctions") // session lifecycle, lease hand-off and candidate-store hooks live together
 @Singleton
@@ -59,11 +68,31 @@ class ChoiceSessionManager @Inject constructor(
     // Method injection again: null until Hilt injects it, where a manual construction keeps the
     // session behavior of tests that do not exercise the pending-surface pin.
     private var leaseSlot: SessionSurfaceLease.Slot? = null
+    private var surfaceLease: SessionSurfaceLease? = null
+    private var surfaceArbiter: ChoiceSurfaceArbiter? = null
+    /** Test seam: injects a deterministic expiry scheduler in manual constructions. */
+    internal var expirySchedule: ((String, Long, (String) -> Unit) -> Unit)? = null
+    /** Test seam: cancels the deterministic expiry scheduler task. */
+    internal var expiryCancel: ((String) -> Unit)? = null
 
     /** Called by Hilt after construction; call manually in unit tests of the pending-surface pin. */
     @Inject
     internal fun injectSurfaceLease(lease: SessionSurfaceLease) {
         leaseSlot = lease.slot()
+        surfaceLease = lease
+    }
+
+    /** Called by Hilt after construction; coordinates choice priority with the card broker. */
+    @Inject
+    internal fun injectSurfaceArbiter(arbiter: ChoiceSurfaceArbiter) {
+        surfaceArbiter = arbiter
+    }
+
+    /** Called by Hilt after construction; makes the TTL expire even when no overlay attached. */
+    @Inject
+    internal fun injectChoiceExpiryTimer(timer: ChoiceExpiryTimer) {
+        expirySchedule = timer::schedule
+        expiryCancel = timer::cancel
     }
 
     /**
@@ -97,13 +126,22 @@ class ChoiceSessionManager @Inject constructor(
             session = created
             leaseSlot?.acquire(CHOICE_SURFACE_PREFIX + created.id, TTL_MS)
         }
+        previous?.let { expiryCancel?.invoke(it) }
+        expirySchedule?.invoke(created.id, TTL_MS) { id -> onExpired(id) }
+        val automation = surfaceLease?.allowsAcquire() == false
+        val canShow = if (automation) {
+            previous?.let { surfaceArbiter?.onChoiceEnded(it) }
+            false
+        } else {
+            surfaceArbiter?.beginChoicePresentation(created.id) ?: true
+        }
         // A pick from the list being replaced must not land in a turn about the new one.
         selections.clear()
         placeCandidates?.onChoicePresented()
         previous?.let(::notifyChoiceEnded)
         onSessionCreated?.invoke(created)
-        previous?.let(presenter::hide)
-        return PresentedChoice(created, presenter.show(created))
+        if (!automation) previous?.let(presenter::hide)
+        return PresentedChoice(created, !automation && canShow && presenter.show(created))
     }
 
     /** The live session, or null when there is none or it has timed out. */
@@ -118,9 +156,11 @@ class ChoiceSessionManager @Inject constructor(
             null
         }
         expired?.let {
+            expiryCancel?.invoke(it)
             placeCandidates?.onChoiceClosed(it)
             notifyChoiceEnded(it)
             presenter.hide(it)
+            surfaceArbiter?.onChoiceEnded(it)
         }
         return live
     }
@@ -139,7 +179,7 @@ class ChoiceSessionManager @Inject constructor(
                 return@synchronized ChoiceOutcome.Expired
             }
             if (index < 1 || index > live.options.size) {
-                return@synchronized ChoiceOutcome.Unknown("нет варианта $index")
+                return@synchronized ChoiceOutcome.Unknown("no option $index")
             }
             session = null
             hide = live.id
@@ -154,6 +194,11 @@ class ChoiceSessionManager @Inject constructor(
         }
         hide?.let(presenter::hide)
         notifiedSelection(outcome)
+        val endedId = if (outcome is ChoiceOutcome.Selected) hide else expired
+        endedId?.let {
+            expiryCancel?.invoke(it)
+            surfaceArbiter?.onChoiceEnded(it)
+        }
         return outcome
     }
 
@@ -171,7 +216,7 @@ class ChoiceSessionManager @Inject constructor(
                 return@synchronized ChoiceOutcome.Expired
             }
             val index = live.options.indexOfFirst { it.id == optionId }
-            if (index < 0) return@synchronized ChoiceOutcome.Unknown("неизвестный вариант")
+            if (index < 0) return@synchronized ChoiceOutcome.Unknown("unknown option")
             session = null
             hide = live.id
             selected(live, live.options[index], index + 1).also { outcome ->
@@ -185,6 +230,11 @@ class ChoiceSessionManager @Inject constructor(
         }
         hide?.let(presenter::hide)
         notifiedSelection(outcome)
+        val endedId = if (outcome is ChoiceOutcome.Selected) hide else expired
+        endedId?.let {
+            expiryCancel?.invoke(it)
+            surfaceArbiter?.onChoiceEnded(it)
+        }
         return outcome
     }
 
@@ -196,9 +246,11 @@ class ChoiceSessionManager @Inject constructor(
             leaseSlot?.release()
             current
         } ?: return false
+        expiryCancel?.invoke(live.id)
         placeCandidates?.onChoiceClosed(live.id)
         notifyChoiceEnded(live.id)
         presenter.hide(live.id)
+        surfaceArbiter?.onChoiceEnded(live.id)
         return true
     }
 
@@ -211,9 +263,11 @@ class ChoiceSessionManager @Inject constructor(
             true
         }
         if (matched) {
+            expiryCancel?.invoke(choiceId)
             placeCandidates?.onChoiceClosed(choiceId)
             notifyChoiceEnded(choiceId)
             presenter.hide(choiceId)
+            surfaceArbiter?.onChoiceEnded(choiceId)
         }
     }
 

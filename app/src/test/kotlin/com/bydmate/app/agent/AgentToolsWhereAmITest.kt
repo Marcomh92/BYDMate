@@ -80,12 +80,12 @@ class AgentToolsWhereAmITest {
         coEvery { settlements.search(any(), any(), any(), any()) } returns nearby()
         val out = whereAmI()
         assertEquals(0, out.getJSONArray("settlements").length())
-        assertTrue(out.getString("note").contains("не называй место наугад"))
+        assertTrue(out.getString("note").contains("do not guess the place"))
     }
 
     @Test fun search_failure_is_an_error() = runTest {
         coEvery { settlements.search(any(), any(), any(), any()) } returns Result.failure(IOException("timeout"))
-        assertTrue(whereAmI().getString("error").contains("не могу определить, где мы"))
+        assertTrue(whereAmI().getString("error").contains("cannot determine where we are"))
     }
 
     // --- Overpass down (field 28.09: 504 under load): the answer comes from Nominatim ---
@@ -125,13 +125,13 @@ class AgentToolsWhereAmITest {
         assertEquals("Беларусь", address.getString("country"))
         assertFalse(address.has("region"))
         val note = out.getString("note")
-        assertTrue(note, note.contains("расстояний"))
-        assertTrue(note, note.contains("Называй только эти места"))
+        assertTrue(note, note.contains("no distances"))
+        assertTrue(note, note.contains("Name only these places"))
     }
 
     @Test fun both_servers_down_is_the_fixed_error() = runTest {
         val out = whereAmIOver(MockResponse().setResponseCode(504), MockResponse().setResponseCode(503))
-        assertEquals("сервис карт недоступен, не могу определить, где мы", out.getString("error"))
+        assertEquals("maps service unavailable, cannot determine where we are", out.getString("error"))
     }
 
     // Out of town Nominatim may name only the road and the region.
@@ -146,7 +146,10 @@ class AgentToolsWhereAmITest {
 
     @Test fun no_gps_fix_is_an_error_without_a_network_call() = runTest {
         tools.gpsFixProvider = { null }
-        assertTrue(whereAmI().getString("error").contains("нет GPS-позиции"))
+        val out = whereAmI()
+        assertTrue(out.getString("error").contains("no car GPS position"))
+        // S2/P1: the tool-level result classifies into the no_gps trace bucket.
+        assertEquals("no_gps", AgentToolErrorCode.of(out.toString()))
         coVerify(exactly = 0) { settlements.search(any(), any(), any(), any()) }
     }
 
@@ -156,9 +159,9 @@ class AgentToolsWhereAmITest {
         coEvery { settlements.search(any(), any(), any(), any()) } returns
             nearby(s("Северная", "village", 54.005, 27.0))
         val note = whereAmI().getString("note")
-        assertFalse(note, note.contains("значит машина в нём"))
-        assertTrue(note, note.contains("не говори, что машина в нём"))
-        assertTrue(note, note.contains("примерно N км от X"))
+        assertFalse(note, note.contains("means the car is in it"))
+        assertTrue(note, note.contains("do not say the car is in it"))
+        assertTrue(note, note.contains("about N km from X"))
     }
 
     @Test fun fresh_fix_reports_its_age_without_a_hedge() = runTest {
@@ -180,8 +183,8 @@ class AgentToolsWhereAmITest {
         assertEquals(45L, out.getLong("fix_age_min"))
         assertEquals("Северная", out.getJSONArray("settlements").getJSONObject(0).getString("name"))
         val fixNote = out.getString("fix_note")
-        assertTrue(fixNote, fixNote.contains("машина могла стоять"))
-        assertTrue(fixNote, fixNote.contains("по последним данным"))
+        assertTrue(fixNote, fixNote.contains("car may have been standing"))
+        assertTrue(fixNote, fixNote.contains("based on the last known data"))
     }
 
     // Start without a fresh fix: only the last-known seed, possibly from before the drive.
@@ -191,8 +194,8 @@ class AgentToolsWhereAmITest {
         val out = whereAmI()
         assertEquals(600L, out.getLong("fix_age_min"))
         val fixNote = out.getString("fix_note")
-        assertTrue(fixNote, fixNote.contains("свежего GPS-сигнала после запуска не было"))
-        assertTrue(fixNote, fixNote.contains("по последним данным"))
+        assertTrue(fixNote, fixNote.contains("no fresh GPS signal since start"))
+        assertTrue(fixNote, fixNote.contains("based on the last known data"))
     }
 
     @Test fun tool_is_declared_and_steers_away_from_web_search() = runTest {
@@ -200,8 +203,8 @@ class AgentToolsWhereAmITest {
         val fn = (0 until schemas.length()).map { schemas.getJSONObject(it).getJSONObject("function") }
             .single { it.getString("name") == "where_am_i" }
         assertTrue(fn.getString("description").contains("where am I"))
-        assertTrue(fn.getString("description").contains("do not look up coordinates via web_search"))
-        assertTrue(fn.getString("description").contains("not which place it is in"))
+        assertTrue(fn.getString("description").contains("never use web_search for coordinates"))
+        assertTrue(fn.getString("description").contains("not borders"))
     }
 
     // Review: age used to be System.currentTimeMillis() - Location.time, so a wall-clock change

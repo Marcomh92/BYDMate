@@ -2,6 +2,7 @@ package com.bydmate.app.agent.contacts
 
 import android.provider.ContactsContract
 import com.bydmate.app.R
+import com.bydmate.app.agent.ToolResultContract
 import com.bydmate.app.util.AppStrings
 import org.json.JSONObject
 
@@ -18,11 +19,12 @@ import org.json.JSONObject
  * long labels visually instead.
  */
 
-/** Honest-failure envelope for `ContactsToolContributor`: `ok:false`, a stable `status`, a sentence. */
+/** Honest-failure envelope for `ContactsToolContributor`: `ok:false`, a stable `status`, a sentence and corrective `hint`. */
 internal fun contactFailure(status: String, message: String): String = JSONObject()
     .put("ok", false)
     .put("status", status)
     .put("message", message)
+    .put("hint", ToolResultContract.hintForStatus(status))
     .toString()
 
 /** `"<name>, <number>"` for a call pick, with the full name and stored number. */

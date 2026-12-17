@@ -6,12 +6,12 @@ Scope: `:app:testDebugUnitTest` on this Windows host
 
 ## Summary
 
-Latest full-suite run (review-fix round on top of `5e36dda5`, 2026-12-17; excluding the hanging
-`WebhookTelemetryClientTest`): 10,828 completed, 19 failed (all pre-existing Windows/HEAD
-baseline), 2 skipped; `:app:lintDebug` passed and `:app:detekt` passed with `--rerun-tasks`.
-Status remains OPEN — no new failures were attributed to that work, and the classes below
-(plus `RuleShareTest`/`BackupManagerRestoreTest` and `CodexR2PolishTest`, 1 failure, in the
-same baseline run) stay the extended baseline.
+Latest full-suite run (final assistant-clarity validation, 2026-12-17; excluding the hanging
+`WebhookTelemetryClientTest`): 11,052 completed, 19 failed (all pre-existing Windows/HEAD
+baseline), 2 skipped; `:app:lintDebug` passed and `:app:detekt` passed on the frozen
+baselines. Status remains OPEN — no new failures were attributed to that work, and the
+classes below (plus `RuleShareTest`/`BackupManagerRestoreTest` and `CodexR2PolishTest`,
+1 failure, in the same baseline run) stay the extended baseline.
 
 `AGENTS.md` documents `RuleShareTest`, `BackupManagerRestoreTest` and the hanging
 `WebhookTelemetryClientTest` as the known non-green parts of the Windows test baseline. A

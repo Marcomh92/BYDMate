@@ -8,9 +8,11 @@ import com.bydmate.app.agent.AgentTurnGate
 import com.bydmate.app.agent.call.PlaceCallDispatcher
 import com.bydmate.app.agent.call.dialablePlacePhone
 import com.bydmate.app.agent.cards.CardAction
+import com.bydmate.app.agent.cards.CardDisposition
 import com.bydmate.app.agent.cards.CardEmissionGate
 import com.bydmate.app.agent.cards.CardPayloads
 import com.bydmate.app.agent.cards.CardPresenter
+import com.bydmate.app.agent.cards.CardSurfaceHints
 import com.bydmate.app.agent.cards.PlaceCardData
 import com.bydmate.app.agent.cards.TravelBasis
 import com.bydmate.app.agent.choice.ChoiceOption
@@ -53,8 +55,10 @@ internal data class PlaceCardContext(
  * the overlay, a spoken label, or a spoken ordinal resolves the selected place from cache without
  * another resolver/API call. The card payload is side-channel only and published through
  * [CardEmissionGate] when the turn allows cards and a presenter is available; tool results carry
- * complete values without local byte/field clipping. [PlaceCallDispatcher] holds the card's
- * verified phone behind an opaque ref so a Call tap never depends on model-supplied input.
+ * complete values without local byte/field clipping, plus the additive `surface` disposition and
+ * English hint for one-card (`shown`/`queued`/`unavailable`/`failed`) and multi-match choice
+ * (`shown`/`unavailable`) attempts. [PlaceCallDispatcher] holds the card's verified phone behind
+ * an opaque ref so a Call tap never depends on model-supplied input.
  */
 @Suppress("TooManyFunctions") // one tool family: result, card payload, choices and hints
 @Singleton
@@ -138,13 +142,16 @@ class PlaceDetailsToolContributor @Inject @Suppress("LongParameterList") constru
         val source: String,
         val destination: String,
         val estimate: TravelEstimate,
-        val shown: Boolean,
+        val disposition: CardDisposition,
         val callRef: String?,
-    )
+    ) {
+        /** True only when the card actually reached the foreground screen. */
+        val shown: Boolean get() = disposition.isOnScreen
+    }
 
     private suspend fun details(args: JSONObject): String {
         val query = args.optString("query").trim()
-        if (query.isEmpty()) return failure("missing_query", "Не указано место.")
+        if (query.isEmpty()) return failure("missing_query", "Place not specified.")
         val city = args.optString("city").trim().takeIf { it.isNotEmpty() }
         val origin = location.current()
         val atMs = nowMs()
@@ -165,7 +172,7 @@ class PlaceDetailsToolContributor @Inject @Suppress("LongParameterList") constru
             is PlaceLookupResult.Found -> {
                 val unique = result.places.distinctBy(::placeIdentity).take(MAX_CHOICES)
                 when {
-                    unique.isEmpty() -> failure("not_found", "Не нашёл место «$query».")
+                    unique.isEmpty() -> failure("not_found", "Did not find place \"$query\".")
                     unique.size == 1 -> presentSingle(
                         PlaceCardTarget(unique.first(), result.source, origin, city),
                         PlaceCardContext(TOOL_NAME, atMs, currentTurnId()),
@@ -225,13 +232,13 @@ class PlaceDetailsToolContributor @Inject @Suppress("LongParameterList") constru
             destination = destination,
             phone = displayPhone,
         )
-        val shown = gate.publish(context.toolName, cardPresenter, CardPayloads.place(data, actions))
+        val disposition = gate.publish(context.toolName, cardPresenter, CardPayloads.place(data, actions))
         candidates.rememberPresented(
             candidate = PlaceCandidate(place, target.source, choiceLabelOf(place)),
             city = target.city,
             turnId = context.turnId,
         )
-        return PlacePresentation(place, target.source, destination, estimate, shown, callRef)
+        return PlacePresentation(place, target.source, destination, estimate, disposition, callRef)
     }
 
     private suspend fun presentSingle(
@@ -244,7 +251,7 @@ class PlaceDetailsToolContributor @Inject @Suppress("LongParameterList") constru
             target.source,
             presentation.destination,
             presentation.estimate,
-            presentation.shown,
+            presentation.disposition,
         )
     }
 
@@ -279,9 +286,15 @@ class PlaceDetailsToolContributor @Inject @Suppress("LongParameterList") constru
         )
         val hint = if (presented.shownOnScreen) HINT_AWAITING else HINT_SPOKEN
         val status = if (presented.shownOnScreen) "awaiting_selection" else "spoken_only"
+        val surface = if (presented.shownOnScreen) {
+            CardDisposition.SHOWN.wire
+        } else {
+            CardDisposition.UNAVAILABLE.wire
+        }
         return JSONObject()
             .put("ok", true)
             .put("status", status)
+            .put("surface", surface)
             .put("options", JSONArray(options.map { it.label }))
             .put("hint", hint)
             .toString()
@@ -322,7 +335,7 @@ class PlaceDetailsToolContributor @Inject @Suppress("LongParameterList") constru
         source: String,
         destination: String,
         estimate: TravelEstimate,
-        shown: Boolean,
+        disposition: CardDisposition,
     ): String {
         val json = JSONObject()
             .put("ok", true)
@@ -341,17 +354,24 @@ class PlaceDetailsToolContributor @Inject @Suppress("LongParameterList") constru
         estimate.meters?.let { json.put("travel_m", it) }
         json.put("travel_basis", estimate.basis.wire)
         json.put("destination", destination)
-        json.put("hint", hintFor(shown, estimate.basis))
+        json.put("surface", disposition.wire)
+        json.put("hint", hintFor(disposition, estimate.basis))
         return json.toString()
     }
 
-    private fun hintFor(shown: Boolean, basis: TravelBasis): String = when (basis) {
-        TravelBasis.TRAFFIC_AWARE ->
-            if (shown) HINT_SHOWN_TRAFFIC else HINT_NO_CARD_TRAFFIC
-        TravelBasis.ESTIMATE ->
-            if (shown) HINT_SHOWN_ESTIMATE else HINT_NO_CARD_ESTIMATE
-        TravelBasis.DISTANCE_UNKNOWN ->
-            if (shown) HINT_SHOWN_UNKNOWN else HINT_NO_CARD_UNKNOWN
+    private fun hintFor(disposition: CardDisposition, basis: TravelBasis): String = when (disposition) {
+        CardDisposition.SHOWN -> when (basis) {
+            TravelBasis.TRAFFIC_AWARE -> HINT_SHOWN_TRAFFIC
+            TravelBasis.ESTIMATE -> HINT_SHOWN_ESTIMATE
+            TravelBasis.DISTANCE_UNKNOWN -> HINT_SHOWN_UNKNOWN
+        }
+        CardDisposition.QUEUED -> CardSurfaceHints.QUEUED
+        CardDisposition.FAILED -> CardSurfaceHints.FAILED
+        CardDisposition.UNAVAILABLE -> when (basis) {
+            TravelBasis.TRAFFIC_AWARE -> HINT_NO_CARD_TRAFFIC
+            TravelBasis.ESTIMATE -> HINT_NO_CARD_ESTIMATE
+            TravelBasis.DISTANCE_UNKNOWN -> HINT_NO_CARD_UNKNOWN
+        }
     }
 
     /** Navigation destination: "name, address", or precise coordinates when no address exists. */
@@ -404,20 +424,20 @@ class PlaceDetailsToolContributor @Inject @Suppress("LongParameterList") constru
         private const val MAX_STOPS = 5
 
         private const val HINT_AWAITING =
-            "Спроси, какой вариант из списка выбрать — список уже на экране."
+            "Ask which option from the list to choose — the list is already on screen."
         private const val HINT_SPOKEN =
-            "Экран недоступен: перечисли варианты по номерам и спроси, какой выбрать."
+            "Screen unavailable: list the options by number and ask which to choose."
         private const val HINT_SHOWN_TRAFFIC =
-            "Карточка места уже на экране — не зачитывай её целиком; назови только то, что есть в результате."
+            "The place card is already on screen — do not read it all out; name only what is in the result."
         private const val HINT_NO_CARD_TRAFFIC =
-            "Экран недоступен: назови только то, что есть в результате."
+            "Screen unavailable: name only what is in the result."
         private const val HINT_SHOWN_ESTIMATE =
-            "Время в пути не измерено: на карточке расстояние по прямой (оценка)."
+            "Travel time was not measured: the card shows straight-line distance (estimate)."
         private const val HINT_NO_CARD_ESTIMATE =
-            "Время в пути не измерено; назови расстояние по прямой как оценку."
+            "Travel time was not measured; name the straight-line distance as an estimate."
         private const val HINT_SHOWN_UNKNOWN =
-            "Нет свежего GPS-фикса: время и расстояние в пути неизвестны, карточка с местом на экране."
+            "No fresh GPS fix: travel time and distance are unknown, the place card is on screen."
         private const val HINT_NO_CARD_UNKNOWN =
-            "Нет свежего GPS-фикса: время и расстояние в пути неизвестны."
+            "No fresh GPS fix: travel time and distance are unknown."
     }
 }

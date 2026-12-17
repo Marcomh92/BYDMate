@@ -7,9 +7,11 @@ import com.bydmate.app.agent.call.CallToolContributor
 import com.bydmate.app.agent.call.ContactCallDispatcher
 import com.bydmate.app.agent.call.ContactDialOutcome
 import com.bydmate.app.agent.cards.CardAction
+import com.bydmate.app.agent.cards.CardDisposition
 import com.bydmate.app.agent.cards.CardEmissionGate
 import com.bydmate.app.agent.cards.CardPayloads
 import com.bydmate.app.agent.cards.CardPresenter
+import com.bydmate.app.agent.cards.CardSurfaceHints
 import com.bydmate.app.agent.cards.ContactCardData
 import com.bydmate.app.agent.cards.ContactCardPhone
 import com.bydmate.app.agent.choice.ChoiceOption
@@ -46,7 +48,9 @@ import org.json.JSONObject
  * dialable numbers and no chosen index asks which number instead of guessing; a contact without
  * any dialable number shows its card without Call buttons and answers `no_number`. Card data is
  * side-channel only and never enters the tool result or the conversation history; automation
- * turns never resolve, present or dial.
+ * turns never resolve, present or dial. Card results carry the additive `surface` disposition
+ * (`shown`, `queued`, `failed` or `unavailable`) with an English hint; existing status values and
+ * result keys stay unchanged.
  */
 @Suppress("TooManyFunctions", "LongParameterList") // one contact-call flow: dependencies, resolve/card/pending branches
 @Singleton
@@ -296,8 +300,8 @@ class ContactCallFlow @Inject constructor(
     ): String {
         val requested = requestedPhone(contact.id, step)
         if (contact.phones.isEmpty()) {
-            publishCard(contact, callRef = null)
-            return failure("no_number", NO_NUMBER_HINT)
+            val disposition = publishCard(contact, callRef = null)
+            return failure("no_number", noNumberHint(disposition), disposition)
         }
         val requestedZero = requested.indexArg?.minus(1)
         if (requestedZero != null && requestedZero !in contact.phones.indices) {
@@ -305,8 +309,8 @@ class ContactCallFlow @Inject constructor(
         }
         val dialableIndexes = contact.phones.indices.filter { contact.phones[it].normalized.isNotEmpty() }
         if (dialableIndexes.isEmpty()) {
-            publishCard(contact, callRef = null)
-            return failure("no_number", NO_NUMBER_HINT)
+            val disposition = publishCard(contact, callRef = null)
+            return failure("no_number", noNumberHint(disposition), disposition)
         }
         return when (val selection = selectPhoneIndex(contact, query, numberIndex, requested, dialableIndexes)) {
             is PhoneSelection.Rejected -> failure(selection.status, selection.hint)
@@ -383,8 +387,8 @@ class ContactCallFlow @Inject constructor(
     ): String {
         val callRef = dispatcher.registerVerified(contact, step.atMs)
         if (callRef == null) {
-            publishCard(contact, callRef = null)
-            return failure("no_number", NO_NUMBER_HINT)
+            val disposition = publishCard(contact, callRef = null)
+            return failure("no_number", noNumberHint(disposition), disposition)
         }
         val pending = dispatcher.createPending(
             ContactCallDispatcher.PendingRequest(
@@ -403,16 +407,23 @@ class ContactCallFlow @Inject constructor(
             // registered ref was rejected as no longer live.
             return failure("expired", EXPIRED_HINT)
         }
-        val shown = publishCard(contact, callRef)
+        val disposition = publishCard(contact, callRef)
+
         val asksWhich = selectedIndex == null
-        return confirmationJson(contact.name, query, contact.phones.size, hintFor(shown, asksWhich))
+        return confirmationJson(
+            contact.name,
+            query,
+            contact.phones.size,
+            hintFor(disposition, asksWhich),
+            disposition,
+        )
     }
 
     /**
      * Side-channel card payload: every populated field; each dialable stored number gets a Call
      * action behind the opaque ref (an undialable row keeps its stored text with no button).
      */
-    private fun publishCard(contact: Contact, callRef: String?): Boolean {
+    private fun publishCard(contact: Contact, callRef: String?): CardDisposition {
         val phones = contact.phones.mapIndexed { index, phone ->
             val callAction = if (callRef != null && phone.normalized.isNotEmpty()) {
                 CardAction.CallContact(callRef, index + 1)
@@ -479,9 +490,15 @@ class ContactCallFlow @Inject constructor(
             truncated = contacts.size > shown.size,
             phoneIndex = requestedIndex,
         )
+        val surface = if (presented.shownOnScreen) {
+            CardDisposition.SHOWN.wire
+        } else {
+            CardDisposition.UNAVAILABLE.wire
+        }
         return JSONObject()
             .put("ok", true)
             .put("status", if (presented.shownOnScreen) "awaiting_selection" else "spoken_only")
+            .put("surface", surface)
             .put("options", JSONArray(options.map { it.label }))
             .put("hint", hint)
             .toString()
@@ -637,22 +654,34 @@ class ContactCallFlow @Inject constructor(
     private fun normalizeKey(value: String): String =
         value.trim().lowercase(Locale.ROOT).replace('ё', 'е').replace(WHITESPACE, " ")
 
-    private fun hintFor(shownCard: Boolean, asksWhich: Boolean): String = when {
-        asksWhich && shownCard -> HINT_ASK_CARD
+    private fun hintFor(disposition: CardDisposition, asksWhich: Boolean): String = when {
+        asksWhich && disposition == CardDisposition.SHOWN -> HINT_ASK_CARD
+        asksWhich && disposition == CardDisposition.QUEUED -> CardSurfaceHints.QUEUED
+        asksWhich && disposition == CardDisposition.FAILED -> CardSurfaceHints.FAILED
         asksWhich -> HINT_ASK_SPOKEN
-        shownCard -> HINT_CONFIRM_CARD
+        disposition == CardDisposition.SHOWN -> HINT_CONFIRM_CARD
+        disposition == CardDisposition.QUEUED -> CardSurfaceHints.QUEUED
+        disposition == CardDisposition.FAILED -> CardSurfaceHints.FAILED
         else -> HINT_CONFIRM_SPOKEN
     }
 
-    private fun confirmationJson(name: String, query: String, phoneCount: Int, hint: String): String =
-        JSONObject()
+    private fun confirmationJson(
+        name: String,
+        query: String,
+        phoneCount: Int,
+        hint: String,
+        disposition: CardDisposition? = null,
+    ): String {
+        val json = JSONObject()
             .put("ok", true)
             .put("status", "confirmation_requested")
             .put("name", name)
             .put("phone_count", phoneCount)
             .put("query", query)
             .put("hint", hint)
-            .toString()
+        disposition?.let { json.put("surface", it.wire) }
+        return json.toString()
+    }
 
     private fun dialJson(outcome: ContactDialOutcome, name: String): String = when (outcome) {
         ContactDialOutcome.Started -> JSONObject()
@@ -678,12 +707,26 @@ class ContactCallFlow @Inject constructor(
         return failure("not_a_contact", NOT_A_CONTACT_HINT)
     }
 
-    private fun failure(status: String, hint: String): String = JSONObject()
-        .put("ok", false)
-        .put("status", status)
-        .put("hint", hint)
-        .put("message", hint)
-        .toString()
+    private fun failure(
+        status: String,
+        hint: String,
+        disposition: CardDisposition? = null,
+    ): String {
+        val json = JSONObject()
+            .put("ok", false)
+            .put("status", status)
+            .put("hint", hint)
+            .put("message", hint)
+        disposition?.let { json.put("surface", it.wire) }
+        return json.toString()
+    }
+
+    private fun noNumberHint(disposition: CardDisposition): String = when (disposition) {
+        CardDisposition.SHOWN -> NO_NUMBER_HINT
+        CardDisposition.QUEUED -> "$NO_NUMBER_HINT ${CardSurfaceHints.QUEUED}"
+        CardDisposition.FAILED -> "$NO_NUMBER_HINT ${CardSurfaceHints.FAILED}"
+        CardDisposition.UNAVAILABLE -> "$NO_NUMBER_HINT ${CardSurfaceHints.UNAVAILABLE}"
+    }
 
     /** Per-invocation values shared by the resolution and card branches. */
     private data class CallStep(
@@ -756,46 +799,46 @@ class ContactCallFlow @Inject constructor(
         /** Same 60 s TTL as the choice session and pending call records. */
         const val CHOICE_TTL_MS = 60_000L
 
-        const val TAP_GREEN_BUTTON = "Нажми зелёную кнопку"
-        const val AUTOMATION_HINT = "Звонок недоступен в автоматическом сценарии."
-        const val MISSING_CONTACT_HINT = "Не услышал имя — повтори, кому звоним."
-        const val NOT_FOUND_HINT = "Такого контакта в телефоне нет."
-        const val NO_NUMBER_HINT = "У контакта нет номера."
-        const val NOT_A_CONTACT_HINT = "Такого номера у контакта нет — звонить не буду."
+        const val TAP_GREEN_BUTTON = "Tap the green button"
+        const val AUTOMATION_HINT = "Calling is unavailable in an automatic scenario."
+        const val MISSING_CONTACT_HINT = "I did not hear a name — repeat who we are calling."
+        const val NOT_FOUND_HINT = "There is no such contact in the phone book."
+        const val NO_NUMBER_HINT = "The contact has no number."
+        const val NOT_A_CONTACT_HINT = "The contact has no such number — will not call."
         const val INVALID_INDEX_HINT =
-            "У контакта нет номера с таким порядковым номером — спроси, какой по счёту звонить."
+            "The contact has no number with that ordinal — ask which number to call."
         const val INDEX_CONFLICT_HINT =
-            "Номер и phone_index указывают на разные номера контакта — уточни, какой нужен."
-        const val PERMISSION_HINTS = "Нет доступа к контактам — разреши доступ и повтори."
-        const val SEARCH_FAILED_HINT = "Не смог открыть контакты — попробуй ещё раз."
-        const val PERMISSION_CALL_HINT = "Нет разрешения на звонки — разреши и повтори."
-        const val CALL_FAILED_HINT = "Не смог позвонить — попробуй ещё раз."
-        const val EXPIRED_HINT = "Подтверждение звонка устарело — попроси позвонить контакту заново."
-        const val CONSUMED_HINT = "Подтверждение уже использовано или отменено — не повторяй."
+            "The number and phone_index point to different contact numbers — clarify which one is needed."
+        const val PERMISSION_HINTS = "No access to contacts — grant access and try again."
+        const val SEARCH_FAILED_HINT = "Could not open contacts — try again."
+        const val PERMISSION_CALL_HINT = "No call permission — grant it and try again."
+        const val CALL_FAILED_HINT = "Could not call — try again."
+        const val EXPIRED_HINT = "The call confirmation expired — ask the driver to call the contact again."
+        const val CONSUMED_HINT = "The confirmation was already used or cancelled — do not repeat."
         const val HINT_SAME_TURN =
-            "Карточка контакта уже показана в этом ходу; дождись подтверждения водителя и не звони в этом же ходу."
+            "The confirmation was requested in this turn; wait for the driver's confirmation and do not call in the same turn."
         const val HINT_CONFIRM_CARD =
-            "Карточка контакта с кнопкой «Позвонить» на экране. Спроси подтверждение; после «да» вызови call_contact снова с тем же contact — звонок начнётся."
+            "The contact card with a \"Call\" button is on screen. Ask for confirmation; after \"yes\" call call_contact again with the same contact — the call will start."
         const val HINT_CONFIRM_SPOKEN =
-            "Экран недоступен: назови контакт и спроси подтверждение; после «да» вызови call_contact снова с тем же contact — звонок начнётся."
+            "Screen unavailable: name the contact and ask for confirmation; after \"yes\" call call_contact again with the same contact — the call will start."
         const val HINT_ASK_CARD =
-            "Карточка контакта со всеми номерами на экране. Спроси, на какой номер звонить; после ответа вызови call_contact с contact и phone_index (например, 2 — второй номер) — звонок начнётся."
+            "The contact card with all numbers is on screen. Ask which number to call; after the answer call call_contact with contact and phone_index (e.g. 2 — the second number) — the call will start."
         const val HINT_ASK_SPOKEN =
-            "Экран недоступен: спроси, на какой по счёту номер звонить; после ответа вызови call_contact с contact и phone_index — звонок начнётся."
+            "Screen unavailable: ask which number in order to call; after the answer call call_contact with contact and phone_index — the call will start."
         const val HINT_ASK_WHICH =
-            "У контакта несколько номеров — спроси, на какой по счёту звонить, и вызови call_contact с phone_index."
+            "The contact has several numbers — ask which number in order to call, and call call_contact with phone_index."
         const val HINT_CHOICE =
-            "Список контактов на экране: спроси, какой выбрать, и повтори call_contact с выбранным contact."
+            "Contact list on screen: ask which to choose, and repeat call_contact with the chosen contact."
         const val HINT_CHOICE_MANY =
-            "Показываю первые контакты — уточни, если не тот, и повтори call_contact с выбранным contact."
+            "Showing the first contacts — clarify if it is not the right one, and repeat call_contact with the chosen contact."
         const val HINT_CHOICE_SPOKEN =
-            "Экран недоступен: перечисли контакты и спроси, какой выбрать, потом повтори call_contact с выбранным contact."
+            "Screen unavailable: list the contacts and ask which to choose, then repeat call_contact with the chosen contact."
         const val HINT_CHOICE_INDEX =
-            "Список контактов на экране: спроси, какой выбрать, и повтори call_contact с выбранным contact и phone_index=%d."
+            "Contact list on screen: ask which to choose, and repeat call_contact with the chosen contact and phone_index=%d."
         const val HINT_CHOICE_MANY_INDEX =
-            "Показываю первые контакты — уточни, если не тот, и повтори call_contact с выбранным contact и phone_index=%d."
+            "Showing the first contacts — clarify if it is not the right one, and repeat call_contact with the chosen contact and phone_index=%d."
         const val HINT_CHOICE_SPOKEN_INDEX =
-            "Экран недоступен: перечисли контакты и спроси, какой выбрать, потом повтори call_contact с выбранным contact и phone_index=%d."
+            "Screen unavailable: list the contacts and ask which to choose, then repeat call_contact with the chosen contact and phone_index=%d."
         val WHITESPACE = Regex("\\s+")
     }
 }

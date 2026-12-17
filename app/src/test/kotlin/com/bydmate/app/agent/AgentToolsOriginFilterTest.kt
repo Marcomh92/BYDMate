@@ -68,7 +68,7 @@ class AgentToolsOriginFilterTest {
                 allowAutomationTools = false)
             // Pin on the guard's own message, not just any "error" JSON — a missing guard
             // would still yield generic errors for {} args and the test must not pass then.
-            assertTrue("$name must be refused by the origin guard", res.contains("недоступен"))
+            assertTrue("$name must be refused by the origin guard", res.contains("is unavailable in a session launched by automation"))
         }
     }
 
@@ -76,7 +76,7 @@ class AgentToolsOriginFilterTest {
     fun `execute still allows other tools when automation tools are disallowed`() = runTest {
         val res = makeTools().execute(AgentToolCall(id = "1", name = "list_places", arguments = "{}"),
             allowAutomationTools = false)
-        assertFalse(res.contains("недоступен"))
+        assertFalse(res.contains("is unavailable in this session"))
     }
 
     // --- driver memory tools ---
@@ -116,7 +116,7 @@ class AgentToolsOriginFilterTest {
     fun `forget_fact without arguments returns an error`() = runTest {
         val res = toolsWithMemory(DriverMemory(prefs = null))
             .execute(AgentToolCall(id = "1", name = "forget_fact", arguments = "{}"))
-        assertTrue(JSONObject(res).getString("error").contains("не указано"))
+        assertTrue(JSONObject(res).getString("error").contains("not specified"))
     }
 
     // An automation-origin session talks to a rule, not to the driver: it must not rewrite facts.
@@ -129,6 +129,6 @@ class AgentToolsOriginFilterTest {
         assertTrue(toolNames(tools.schemas()).contains("remember_fact"))
         val res = tools.execute(AgentToolCall(id = "1", name = "remember_fact",
             arguments = """{"fact":"Водителя зовут Андрей"}"""), allowAutomationTools = false)
-        assertTrue(res.contains("недоступен в сессии, запущенной автоматизацией"))
+        assertTrue(res.contains("is unavailable in a session launched by automation"))
     }
 }

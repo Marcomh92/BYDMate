@@ -58,7 +58,7 @@ class GooglePlacesPoiClient @Inject constructor(
         apiKey: String,
         language: String,
     ): Result<List<PoiCandidate>> = withContext(Dispatchers.IO) {
-        if (apiKey.isBlank()) return@withContext Result.failure(IOException("нет ключа Maps Platform"))
+        if (apiKey.isBlank()) return@withContext Result.failure(IOException("Maps Platform key required in settings"))
         val box = CorridorBounds.of(request.anchors) ?: return@withContext Result.success(emptyList())
         val cacheKey = "g:${request.kind.name}:${box.key()}:${request.limit}:$language"
         cache.get(cacheKey, nowMs())?.let {

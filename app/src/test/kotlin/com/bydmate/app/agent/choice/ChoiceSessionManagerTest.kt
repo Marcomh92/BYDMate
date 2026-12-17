@@ -1,6 +1,12 @@
 package com.bydmate.app.agent.choice
 
 import com.bydmate.app.agent.SessionSurfaceLease
+import com.bydmate.app.agent.cards.AssistantCard
+import com.bydmate.app.agent.cards.CardAction
+import com.bydmate.app.agent.cards.CardDisposition
+import com.bydmate.app.agent.cards.FakeCardPresenter
+import com.bydmate.app.agent.cards.testCardSurfaceArbiter
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -520,6 +526,118 @@ class ChoiceSessionManagerTest {
 
         assertEquals(listOf("c1"), ended)
         assertNull(manager.current())
+    }
+
+    // U2: the injected expiry seam is armed on present, re-armed (old cancelled) on replace,
+    // cancelled on resolve/cancel, and firing the scheduled callback expires the live session.
+    @Test
+    fun `expiry seam schedules on present and cancels the replaced session`() {
+        val scheduled = mutableListOf<Pair<String, Long>>()
+        val callbacks = mutableMapOf<String, (String) -> Unit>()
+        val cancelled = mutableListOf<String>()
+        manager.expirySchedule = { id, ttlMs, cb -> scheduled += id to ttlMs; callbacks[id] = cb }
+        manager.expiryCancel = { cancelled += it }
+
+        manager.present("generic", null, options("A"))
+        manager.present("generic", null, options("B"))
+
+        assertEquals(listOf("c1", "c2"), scheduled.map { it.first })
+        assertEquals(listOf("c1"), cancelled)
+
+        callbacks.getValue("c2")("c2")
+        assertNull(manager.current())
+    }
+
+    @Test
+    fun `expiry seam is cancelled when the session ends`() {
+        val cancelled = mutableListOf<String>()
+        manager.expirySchedule = { _, _, _ -> }
+        manager.expiryCancel = { cancelled += it }
+
+        manager.present("generic", null, options("A", "B"))
+        assertTrue(manager.resolveIndex(1) is ChoiceOutcome.Selected)
+
+        manager.present("generic", null, options("A"))
+        assertTrue(manager.cancel())
+
+        assertEquals(listOf("c1", "c2"), cancelled)
+    }
+
+    // M3(a) (U2 §4): an automation-origin present must not touch the screen or the
+    // lease set — the session is live for TTL cleanup only and the previous choice ends.
+    @Test
+    fun `automation-origin present shows nothing acquires nothing and ends the previous choice`() = runTest {
+        val (leased, coordinator, _) = leasedManager()
+        val ended = mutableListOf<String>()
+        leased.addChoiceEndedListener { ended += it }
+        val first = leased.present("generic", null, options("A", "B"))
+        assertEquals(1, coordinator.activeCount())
+        presenter.shown.clear()
+
+        val presented = coordinator.asAutomationOrigin {
+            leased.present("generic", null, options("C"))
+        }
+
+        assertFalse("automation-origin lists are never shown", presented.shownOnScreen)
+        assertTrue("presenter.show must not be called", presenter.shown.isEmpty())
+        assertTrue("presenter.hide must not be called for the replaced list", presenter.hidden.isEmpty())
+        assertEquals(listOf(first.session.id), ended)
+        assertEquals("no foreground lease may be acquired", 0, coordinator.activeCount())
+        assertEquals(presented.session, leased.current())
+
+        // TTL cleanup stays safe for the never-shown session: expiry ends it cleanly.
+        nowMs = ChoiceSessionManager.TTL_MS
+        assertNull(leased.current())
+        assertEquals(0, coordinator.activeCount())
+    }
+
+    // M3(b) (U2 §4/F1): a choice whose overlay attach failed (no permission) still arms
+    // its expiry timer; at expiry the broker foreground frees and the queued card drains.
+    @Test
+    fun `unshown choice expiry drains the queued card and releases every lease`() {
+        presenter.showResult = false
+        val (leased, coordinator, _) = leasedManager()
+        val arbiter = testCardSurfaceArbiter(coordinator)
+        leased.injectSurfaceArbiter(arbiter)
+        var expiryCallback: ((String) -> Unit)? = null
+        leased.expirySchedule = { _, _, cb -> expiryCallback = cb }
+        leased.expiryCancel = { }
+
+        val presented = leased.present("generic", null, options("A", "B"))
+        assertFalse(presented.shownOnScreen)
+        assertNotNull("the TTL timer arms even when nothing was drawn", expiryCallback)
+        assertEquals(1, coordinator.activeCount())
+
+        val cards = FakeCardPresenter()
+        val card = AssistantCard.Place(
+            cardId = "place-1",
+            name = "Depot",
+            address = null,
+            hours = null,
+            travelSeconds = null,
+            travelMeters = null,
+            travelBasis = null,
+            source = "osm",
+            destination = "Depot",
+            actions = listOf(CardAction.StartRoute("Depot")),
+        )
+        assertEquals(CardDisposition.QUEUED, arbiter.publishCard(cards, card))
+        assertTrue("the card waits behind the choice foreground", cards.shown.isEmpty())
+
+        expiryCallback!!(presented.session.id)
+
+        assertNull(leased.current())
+        assertEquals("the queued card drains at choice expiry", listOf(card), cards.shown)
+        assertEquals("the choice lease is released at expiry", 0, coordinator.activeCount())
+
+        arbiter.onCardDismissed(card.cardId)
+        assertEquals("every lease is gone once the drained card leaves", 0, coordinator.activeCount())
+
+        // A stale second firing of the same timer callback is a no-op.
+        expiryCallback!!(presented.session.id)
+        assertNull(leased.current())
+        assertEquals(1, cards.shown.size)
+        assertEquals(0, coordinator.activeCount())
     }
 
     private fun options(vararg labels: String): List<ChoiceOption> =

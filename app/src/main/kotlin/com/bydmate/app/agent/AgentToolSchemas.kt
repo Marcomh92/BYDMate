@@ -26,7 +26,8 @@ internal val AUTOMATION_ACTION_KINDS = listOf(
 
 /**
  * Static tool schemas for the voice agent. Byte-identical across turns and rule edits so
- * LLM prompt caching stays warm; total serialized size stays compact (<= 15 KB).
+ * LLM prompt caching stays warm; the legacy-only fixture stays within the <= 15 KB schema budget
+ * (full live exposure with feature packs is measured separately; see `known_issues/BUG-008`).
  *
  * @param braveWebSearch true when a Brave API key is configured: `web_search` then exposes the
  *   focused `/res/v1/llm/context` parameter subset; false keeps the minimal `{query}` schema.
@@ -47,29 +48,46 @@ internal fun agentToolSchemas(
 
 private fun JSONArray.addVehicleAndStatsSchemas() {
     val range = JSONObject()
-        .put("period", prop("string", "day/week/month", listOf("day", "week", "month")))
+        .put("period", prop("string", null, listOf("day", "week", "month")))
         .put("from", prop("string", "YYYY-MM-DD"))
         .put("to", prop("string", "YYYY-MM-DD"))
     val tripProps = JSONObject()
-        .put("mode", prop("string", "summary/recent/counters/tariffs", listOf("summary", "recent", "counters", "tariffs")))
+        .put("mode", prop("string", null, listOf("summary", "recent", "counters", "tariffs")))
         .put("limit", prop("integer", "1..5"))
-        .put("period", prop("string", "day/week/month", listOf("day", "week", "month")))
+        .put("period", prop("string", null, listOf("day", "week", "month")))
         .put("from", prop("string", "YYYY-MM-DD"))
         .put("to", prop("string", "YYYY-MM-DD"))
-    put(tool("get_vehicle_state", "Car state: SOC, charging (kW/V/I), range, climate, windows, doors, trunks, tyres, lights, GPS, Place. age_s>60 — stale.", JSONObject(), emptyList()))
+    put(tool(
+        "get_vehicle_state",
+        "Read car state for charge, range, climate, windows, doors, trunks, tyres, lights, GPS " +
+            "or a saved Place; also SOC/charging (kW/V/I). age_s > 60 is stale.",
+        JSONObject(),
+        emptyList(),
+    ))
     put(tool(
         "get_car_health",
-        "Diagnostics (read-only): maintenance, dashboard faults, saved DTC scan, TPMS, battery isolation/calibration, motor temperatures, PM2.5.",
+        "Read-only diagnostics: maintenance, faults, saved DTC, TPMS, battery isolation/calibration, " +
+            "motor temperatures, PM2.5. Cannot change/clear faults.",
         JSONObject().put("section", prop("string", enum = listOf("all", "maintenance", "dtc", "tpms", "battery", "motors", "air"))),
         emptyList(),
     ))
-    put(tool("query_trips", "Trips: period summary (summary), recent (recent), TRIP 1/2 (counters), tariffs (tariffs).", tripProps, emptyList()))
-    put(tool("query_charges", "Charging statistics (AC/DC) for a period or from/to dates.", range, emptyList()))
+    put(tool(
+        "query_trips",
+        "Read trips: summary, recent (limit caps count), TRIP 1/2 counters, tariffs.",
+        tripProps,
+        emptyList(),
+    ))
+    put(tool(
+        "query_charges",
+        "Read AC/DC charging history, cost and energy for a period or date range.",
+        range,
+        emptyList(),
+    ))
     put(tool(
         "add_charge",
-        "Record a charging session: soc_start+soc_end or kwh. Read the result.",
+        "Log a manual charge when asked: soc_start+soc_end or kwh (type default AC).",
         JSONObject()
-            .put("type", prop("string", "AC (default) / DC", listOf("AC", "DC")))
+            .put("type", prop("string", null, listOf("AC", "DC")))
             .put("soc_start", prop("integer"))
             .put("soc_end", prop("integer"))
             .put("kwh", prop("number"))
@@ -79,8 +97,9 @@ private fun JSONArray.addVehicleAndStatsSchemas() {
     ))
     put(tool(
         "get_stats_summary",
-        "Consumption and trip dynamics (current period vs previous) + local insight findings.",
-        JSONObject().put("period", prop("string", "week=7d, month=30d", listOf("week", "month"))),
+        "Read consumption/trip dynamics for week (7d) or month (30d): current vs previous plus " +
+            "insights.",
+        JSONObject().put("period", prop("string", null, listOf("week", "month"))),
         emptyList(),
     ))
 }
@@ -88,34 +107,42 @@ private fun JSONArray.addVehicleAndStatsSchemas() {
 private fun JSONArray.addControlSchemas() {
     put(tool(
         "vehicle_control",
-        "Car control. Windows: open/half/vent (no %). " +
-            "window(all/front/rear/driver/passenger/rear_left/rear_right, open/close/half/vent); " +
-            "sunroof/sunshade(open/close/half/vent/stop/comfort); " +
-            "climate(on/off/set_temp 16..33/fan 1..7, target: mirror/defrost_front/recirc/wind_*/auto/flow); " +
-            "seat(driver/passenger heat/vent 0..5; rear_left/rear_right heat 0..2); steering(heat 0..5/off); " +
-            "light(ambient/drl/interior/hazard/rear_logo, on/off); trunk(rear/front, open/close); locks(lock/unlock); " +
-            "drive_mode(eco/normal/sport/snow/sand/mud/mountain/rock/smart); fridge(cool -6..6/heat 35..50/off); " +
-            "spoiler(up/down/auto); wiper(up/park); hud/battery_preheat(on/off).",
+        "Control car devices for explicit commands (not questions). " +
+            "Windows: open/close/half/vent (target all/front/rear/driver/passenger/rear_left/rear_right; no %). " +
+            "Sunroof/sunshade: open/close/half/vent/stop/comfort. " +
+            "Climate: on/off/set_temp 16..33/fan 1..7, target mirror/defrost_front/recirc/wind_*/auto/flow. " +
+            "Seat: driver/passenger heat/vent 0..5; rear_left/rear_right heat 0..2. " +
+            "Steering: heat 0..5/off. Light: ambient/drl/interior/hazard/rear_logo on/off. " +
+            "Trunk: rear/front open/close. Locks: lock/unlock. " +
+            "Drive mode: eco/normal/sport/snow/sand/mud/mountain/rock/smart. " +
+            "Fridge: cool -6..6/heat 35..50/off. Spoiler: up/down/auto. Wiper: up/park. " +
+            "HUD/battery preheat: on/off.",
         JSONObject()
-            .put("device", prop("string", enum = VEHICLE_DEVICES))
-            .put("target", prop("string", "Zone/element"))
-            .put("action", prop("string", "Action or mode"))
+            .put("device", prop("string", "Device to control", VEHICLE_DEVICES))
+            .put("action", prop("string", "Action or mode for the device"))
+            .put("target", prop("string", "Zone or element"))
             .put("value", prop("integer", "Numeric value")),
         listOf("device", "action"),
     ))
     put(tool(
         "headunit_control",
-        "Head unit: home, back, sentry (guard), hotspot (Wi-Fi), screen (display), cluster_projection (instrument cluster), set_theme (theme auto/dark/light).",
+        "Head unit: home, back, sentry (guard), hotspot (Wi-Fi), screen (display), " +
+            "cluster_projection (cluster), set_theme (auto/dark/light).",
         JSONObject()
             .put("action", prop("string", enum = listOf("home", "back", "sentry", "hotspot", "screen", "cluster_projection", "set_theme")))
             .put("on", prop("boolean", "on/off"))
             .put("theme", prop("string", enum = listOf("auto", "dark", "light"))),
         listOf("action"),
     ))
-    put(tool("media_volume", "Volume: a number, +N/-N, mute, unmute.", JSONObject().put("op", prop("string")), listOf("op")))
+    put(tool(
+        "media_volume",
+        "Control media volume: number=level, +N/-N=step, mute/unmute.",
+        JSONObject().put("op", prop("string")),
+        listOf("op"),
+    ))
     put(tool(
         "media_control",
-        "Media player: play, pause, next, previous, now_playing (what is playing now).",
+        "Control media player: play, pause, next, previous, now_playing.",
         JSONObject().put("action", prop("string", enum = listOf("play", "pause", "next", "previous", "now_playing"))),
         listOf("action"),
     ))
@@ -124,7 +151,7 @@ private fun JSONArray.addControlSchemas() {
 private fun JSONArray.addMediaAndAppSchemas() {
     put(tool(
         "play_music",
-        "Yandex Music: without query — My Wave; with query — track/artist.",
+        "Play Yandex Music: no query starts My Wave; query finds/plays a track or artist.",
         JSONObject()
             .put("query", prop("string"))
             .put("mode", prop("string", enum = listOf("play", "search"))),
@@ -132,16 +159,22 @@ private fun JSONArray.addMediaAndAppSchemas() {
     ))
     put(tool(
         "youtube",
-        "YouTube: turn on or find a video.",
+        "Play/search YouTube (not web search): mode=search returns choices, play plays query.",
         JSONObject()
             .put("query", prop("string"))
             .put("mode", prop("string", enum = listOf("play", "search"))),
         listOf("query"),
     ))
-    put(tool("launch_app", "Launch an app by name (navigator, maps, music, camera, browser, YouTube, settings, files, ABRP, phone).", JSONObject().put("name", prop("string")), listOf("name")))
+    put(tool(
+        "launch_app",
+        "Launch an app: navigator, maps, music, camera, browser, YouTube, settings, files, ABRP, phone.",
+        JSONObject().put("name", prop("string")),
+        listOf("name"),
+    ))
     put(tool(
         "split_screen",
-        "Split 1/3+2/3: start (narrow_app+wide_app or empty=last pair), mirror, swap, change(side+app), exit.",
+        "1/3+2/3 split screen: start (narrow_app+wide_app; empty repeats last), mirror, " +
+            "swap, change (side+app), exit.",
         JSONObject()
             .put("action", prop("string", enum = listOf("start", "mirror", "swap", "change", "exit")))
             .put("narrow_app", prop("string"))
@@ -150,14 +183,23 @@ private fun JSONArray.addMediaAndAppSchemas() {
             .put("app", prop("string")),
         listOf("action"),
     ))
-    put(tool("end_conversation", "Close the assistant ONLY on a direct request (\"turn off\", \"that's enough\"). Reply with a short goodbye.", JSONObject(), emptyList()))
+    put(tool(
+        "end_conversation",
+        "Close assistant ONLY on explicit request ('turn off', 'that's enough'); reply with a short goodbye.",
+        JSONObject(),
+        emptyList(),
+    ))
 }
 
 private fun JSONArray.addNavigationSchemas() {
     val appProp = prop("string", "maps = Yandex Maps", listOf("navigator", "maps"))
     put(tool(
         "navigate_to",
-        "Route (incl. Home/Work). enough=false or charge_note — warn and suggest find_chargers. Without a route — show_on_map.",
+        "Start a destination route to a place, Home/Work, saved Place, address/geocode or lat/lon; " +
+            "app=maps uses Yandex Maps. Replaces the active route, drops stops, and is tracked " +
+            "for on-route search. If enough=false or charge_note warns, say so and suggest " +
+            "chargers. Confirm only on ok=true + mode=route; mode=search or error means no " +
+            "route started.",
         JSONObject()
             .put("destination", prop("string"))
             .put("lat", prop("number"))
@@ -168,7 +210,8 @@ private fun JSONArray.addNavigationSchemas() {
     ))
     put(tool(
         "show_on_map",
-        "Map without a route: mode=search (query) or mode=point (destination or lat/lon).",
+        "Show a search or point without starting a route: mode=search (query) or mode=point " +
+            "(destination or lat/lon); app=maps uses Yandex Maps.",
         JSONObject()
             .put("mode", prop("string", enum = listOf("search", "point")))
             .put("query", prop("string"))
@@ -180,7 +223,11 @@ private fun JSONArray.addNavigationSchemas() {
     ))
     put(tool(
         "find_chargers",
-        "Chargers (Belarus: BETA with live statuses, otherwise OSM). where=ahead (\"on the way\") or around; pick — navigate_to(lat,lon).",
+        "Find chargers near the car or ahead on active route (Belarus: BETA live; else OSM); " +
+            "optional city, radius_km, connector. Not other POIs or place details. Stations " +
+            "have lat/lon; name 1–3 with availability caveats. status_stale=true → stale, " +
+            "never 'free now'; connector_known/status_known=false → unknown. On pick call " +
+            "navigate_to(lat/lon): replaces route and drops stops.",
         JSONObject()
             .put("city", prop("string"))
             .put("radius_km", prop("integer", "1..100"))
@@ -188,27 +235,50 @@ private fun JSONArray.addNavigationSchemas() {
             .put("where", prop("string", enum = ChargerWhere.entries.map { it.code })),
         emptyList(),
     ))
-    put(tool("range_to_destination", "Whether the charge is enough to reach the point (approx. ×1.25). reserve_km<20% — suggest charging.", JSONObject().put("destination", prop("string")), listOf("destination")))
+    put(tool(
+        "range_to_destination",
+        "Estimate if current charge reaches a destination (×1.25 margin); reserve below 20%: " +
+            "tell the driver to charge.",
+        JSONObject().put("destination", prop("string")),
+        listOf("destination"),
+    ))
 }
 
 private fun JSONArray.addInfoSchemas(braveWebSearch: Boolean) {
-    put(tool("get_route_info", "Navigator guidance: manoeuvre, remaining, ETA, speed limit, SOC, energy_estimate.", JSONObject(), emptyList()))
-    put(tool("get_weather", "Weather now and for 3 days. Without city — by GPS.", JSONObject().put("city", prop("string")), emptyList()))
+    put(tool(
+        "get_route_info",
+        "Use for the active route's energy estimate, speed limit and SOC (energy_estimate, " +
+            "remaining distance/time, next manoeuvre), e.g. charge-to-route-end. For live " +
+            "guidance/ETA use get_navigation_context; for navigator/route identity use " +
+            "navigation_status.",
+        JSONObject(),
+        emptyList(),
+    ))
+    put(tool(
+        "get_weather",
+        "Read current weather and 3-day forecast; without city uses GPS. Weather only.",
+        JSONObject().put("city", prop("string")),
+        emptyList(),
+    ))
     put(tool(
         "where_am_i",
-        "Where the car is: nearest settlements (OSM) to their centre. Centres known: how close, not which place it is in. For \"where am I\"; do not look up coordinates via web_search.",
-        JSONObject(), emptyList(),
+        "Read where the car is relative to nearest settlements (OSM) and distance to centres — " +
+            "not borders. Use for 'where am I?'; never use web_search for coordinates. Always " +
+            "speak fix_note if present; an address result has no distances.",
+        JSONObject(),
+        emptyList(),
     ))
     put(webSearchSchema(braveWebSearch))
     put(tool(
         "get_app_status",
-        "BYDMate service status and (include_hu_load=true) head-unit load (CPU/RAM/t°/top-3). Read-only.",
+        "Read BYDMate service status; include_hu_load=true adds head-unit CPU/RAM/" +
+            "temperature/top-3. Read-only.",
         JSONObject().put("include_hu_load", prop("boolean")),
         emptyList(),
     ))
     put(tool(
         "search_app_help",
-        "Offline help search and (include_changelog=true) BYDMate changelog.",
+        "Search offline BYDMate help; include_changelog=true adds changelog. Not general web.",
         JSONObject()
             .put("query", prop("string"))
             .put("include_changelog", prop("boolean")),
@@ -216,7 +286,7 @@ private fun JSONArray.addInfoSchemas(braveWebSearch: Boolean) {
     ))
     put(tool(
         "get_app_changelog",
-        "What's new in BYDMate versions (offline). Without parameters — current/latest version.",
+        "Read offline changelog; no params returns latest; optional version and count.",
         JSONObject()
             .put("version", prop("string"))
             .put("count", prop("integer")),
@@ -225,51 +295,79 @@ private fun JSONArray.addInfoSchemas(braveWebSearch: Boolean) {
 }
 
 /**
- * `web_search`: without a Brave key the legacy minimal schema stays `{query}`; with a key the
- * model gets the focused Brave grounding subset (Brave `/res/v1/llm/context`) returning relevant
- * search results with extracted page content. `count` and `maximum_number_of_tokens` defaults and
- * ranges mirror the executor/client.
+ * `web_search`: without a Brave key the minimal `{query}` schema stays; with a key the model gets
+ * the focused Brave grounding subset (Brave `/res/v1/llm/context`). `count` and
+ * `maximum_number_of_tokens` defaults/ranges mirror the executor/client.
  */
 private fun webSearchSchema(braveWebSearch: Boolean): JSONObject =
     if (!braveWebSearch) {
         tool(
             "web_search",
-            "Web search outside other tools.",
+            "General web search for facts, news and explanations; not for place lookups or " +
+                "navigation. Returns results only.",
             JSONObject().put("query", prop("string")),
             listOf("query"),
         )
     } else {
         tool(
             "web_search",
-            "Brave grounding web search: returns relevant search results with extracted page content " +
-                "(title, url, page snippets). Raise maximum_number_of_tokens for deeper answers.",
+            "Brave grounding search for facts, news and explanations: returns results with " +
+                "extracted page content (title, url, snippets). Raise maximum_number_of_tokens " +
+                "for deeper answers. Not for one named place (place_details when offered), " +
+                "area/near-me search (brave_place_search), chargers (find_chargers) or " +
+                "on-route places (find_on_route).",
             JSONObject()
                 .put("query", prop("string"))
-                .put("count", prop("integer", "results 1..50, default 4"))
-                .put("maximum_number_of_tokens", prop("integer", "page content budget 1024..8192 tokens, default 4096"))
-                .put("freshness", prop("string", "time filter: pd|pw|pm|py or YYYY-MM-DDtoYYYY-MM-DD"))
-                .put("country", prop("string", "2-letter country code, e.g. US, or ALL"))
-                .put("spellcheck", prop("boolean", "spellcheck the query")),
+                .put("count", prop("integer", "1..50, default 4"))
+                .put("maximum_number_of_tokens", prop("integer", "1024..8192, default 4096"))
+                .put("freshness", prop("string", "pd|pw|pm|py or YYYY-MM-DDtoYYYY-MM-DD"))
+                .put("country", prop("string", "2-letter code or ALL"))
+                .put("spellcheck", prop("boolean", "spellcheck query")),
             listOf("query"),
         )
     }
 
 private fun JSONArray.addAutomationSchemas(includeAutomationTools: Boolean) {
     if (includeAutomationTools) {
-        put(tool("run_automation", "Run an automation by name.", JSONObject().put("name", prop("string", "Rule name")), listOf("name")))
+        put(tool(
+            "run_automation",
+            "Run an automation by name; check list_automations if unsure.",
+            JSONObject().put("name", prop("string", "Rule name")),
+            listOf("name"),
+        ))
     }
-    put(tool("list_automations", "List of automations with triggers, actions, and last run.", JSONObject(), emptyList()))
+    put(tool(
+        "list_automations",
+        "List automations with triggers, actions, last run. Resolve names before run/toggle.",
+        JSONObject(),
+        emptyList(),
+    ))
     if (!includeAutomationTools) return
     put(tool(
         "set_automation_enabled",
-        "Enable/disable an automation by name.",
+        "Enable/disable an automation by name (enabled=true/false); resolve with " +
+            "list_automations if unsure.",
         JSONObject().put("name", prop("string")).put("enabled", prop("boolean")),
         listOf("name", "enabled"),
     ))
-    put(tool("get_automation_builder_guide", "Reference for param/operator/enum/actions/command_id for create_automation.", JSONObject(), emptyList()))
+    put(tool(
+        "get_automation_builder_guide",
+        "Read automation builder reference: valid parameters, operators, enums, actions, " +
+            "command_ids. MUST call before creating triggers/actions.",
+        JSONObject(),
+        emptyList(),
+    ))
+    addCreateAutomationSchema()
+}
+
+private fun JSONArray.addCreateAutomationSchema() {
     put(tool(
         "create_automation",
-        "Create a rule (1 trigger + actions). For exact param/operator/actions/command_id call get_automation_builder_guide.",
+        "Create an automation (one trigger + actions). MUST call get_automation_builder_guide " +
+            "first and build only from its valid parameters, operators, enums, actions and " +
+            "command_ids. Ask ONE clarifying question if trigger/threshold/action is missing or " +
+            "ambiguous. For place_enter/place_exit verify list_places first (offer " +
+            "create_place). Identical time_range start/end fires at that moment.",
         JSONObject()
             .put("name", prop("string"))
             .put("trigger", JSONObject()
@@ -300,12 +398,18 @@ private fun JSONArray.addAutomationSchemas(includeAutomationTools: Boolean) {
 }
 
 private fun JSONArray.addPlaceAndMemorySchemas(includeAutomationTools: Boolean) {
-    put(tool("list_places", "List of Places (name, coordinates, radius).", JSONObject(), emptyList()))
+    put(tool(
+        "list_places",
+        "List saved Places (name, coordinates, radius); verify a Place before place triggers.",
+        JSONObject(),
+        emptyList(),
+    ))
     put(tool(
         "create_place",
-        "Save a Place (without lat/lon — current GPS).",
+        "Save a Place with name (max 40 chars); omit lat/lon for current GPS; optional " +
+            "radius_m 20..500.",
         JSONObject()
-            .put("name", prop("string", "up to 40 characters"))
+            .put("name", prop("string", "max 40 chars"))
             .put("lat", prop("number"))
             .put("lon", prop("number"))
             .put("radius_m", prop("integer", "20..500")),
@@ -315,21 +419,25 @@ private fun JSONArray.addPlaceAndMemorySchemas(includeAutomationTools: Boolean) 
     val slotEnum = DriverMemory.Slot.entries.map { it.key }
     put(tool(
         "remember_fact",
-        "Remember a fact about the driver (slot for name/habits, replace_id for edits).",
+        "Save/update a stable driver fact in the driver's words; never search/page text, " +
+            "one-off commands or car state. Pinned preference: use slot, omit replace_id. Free " +
+            "fact: replace_id from ABOUT THE DRIVER (e.g. f1), keeping id. slot wins; never " +
+            "combine.",
         JSONObject()
             .put("fact", prop("string"))
-            .put("slot", prop("string", "Pinned slot: " + slotEnum.joinToString(", "), enum = slotEnum))
-            .put("replace_id", prop("string", "ID, e.g. f1")),
+            .put("slot", prop("string", "Pinned slot; updates by slot", enum = slotEnum))
+            .put("replace_id", prop("string", "Free-fact id from ABOUT THE DRIVER, e.g. f1")),
         listOf("fact"),
     ))
     put(tool(
         "forget_fact",
-        "Forget a driver fact (id, slot, fact or all=true).",
+        "Remove driver memory: pinned preference by slot, free fact by id (e.g. f1) or unique " +
+            "substring fact, or all=true only on explicit request. Never invent facts.",
         JSONObject()
-            .put("id", prop("string"))
-            .put("slot", prop("string", "Pinned slot: " + slotEnum.joinToString(", "), enum = slotEnum))
-            .put("fact", prop("string"))
-            .put("all", prop("boolean")),
+            .put("id", prop("string", "Free-fact id, e.g. f1"))
+            .put("slot", prop("string", "Pinned slot", enum = slotEnum))
+            .put("fact", prop("string", "Free-fact substring to remove"))
+            .put("all", prop("boolean", "Forget all facts (explicit request only)")),
         emptyList(),
     ))
 }

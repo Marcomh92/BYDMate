@@ -169,7 +169,7 @@ class AgentToolsAutomationTest {
         coEvery { ruleDao.getAllList() } returns listOf(rule(6, "Фрунк", enabled = true))
         val out = JSONObject(tools().execute(
             call("set_automation_enabled", """{"name":"Фрунк"}""")))
-        assertEquals("не указано значение enabled", out.getString("error"))
+        assertEquals("enabled value not specified", out.getString("error"))
         coVerify(exactly = 0) { ruleDao.setEnabled(any(), any()) }
     }
 
@@ -183,10 +183,10 @@ class AgentToolsAutomationTest {
         coVerify { ruleDao.setEnabled(6, true) }
     }
 
-    @Test fun set_automation_enabled_empty_name_reports_russian_error() = runTest {
+    @Test fun set_automation_enabled_empty_name_reports_english_error() = runTest {
         val out = JSONObject(tools().execute(
             call("set_automation_enabled", """{"name":"","enabled":true}""")))
-        assertEquals("не указано имя", out.getString("error"))
+        assertEquals("name not specified", out.getString("error"))
         coVerify(exactly = 0) { ruleDao.setEnabled(any(), any()) }
     }
 
@@ -324,10 +324,10 @@ class AgentToolsAutomationTest {
                 createArgs(actions = """[{"kind":"youtube"}]"""), errorContains = "YouTube"),
             RefusedCase("place trigger not found",
                 createArgs(trigger = """{"kind":"place_exit","place_name":"Дача"}"""),
-                errorEquals = "место не найдено: Дача"),
+                errorEquals = "place not found: Дача"),
             // "button_press" became a real kind, so pin the else-branch with a genuinely unknown kind.
             RefusedCase("invalid trigger kind",
-                createArgs(trigger = """{"kind":"foo"}"""), errorContains = "недопустимый тип триггера"),
+                createArgs(trigger = """{"kind":"foo"}"""), errorContains = "invalid trigger type"),
             RefusedCase("duplicate name",
                 createArgs(name = "Ночной свет"),
                 existing = listOf(rule(1, "ночной свет", enabled = true))),
@@ -339,26 +339,26 @@ class AgentToolsAutomationTest {
                 createArgs(actions = """[{"kind":"url","url":"example.com"}]""")),
             RefusedCase("media_volume garbage",
                 createArgs(actions = """[{"kind":"media_volume","op":"loud"}]"""),
-                errorEquals = "не указан уровень громкости (действие 1)"),
+                errorEquals = "volume level not specified (action 1)"),
             RefusedCase("delay without ms",
                 createArgs(actions = """[{"kind":"delay"}]"""),
-                errorEquals = "не указана длительность паузы (мс, 0..86400000)"),
+                errorEquals = "pause duration not specified (ms, 0..86400000)"),
             RefusedCase("navigate missing lon",
                 createArgs(actions = """[{"kind":"navigate","lat":55.7}]"""),
-                errorEquals = "не указаны координаты lat/lon"),
+                errorEquals = "lat/lon coordinates not specified"),
             RefusedCase("yandex_music without mode",
                 createArgs(actions = """[{"kind":"yandex_music"}]"""),
-                errorEquals = "не указан режим Я.Музыки"),
+                errorEquals = "Yandex Music mode not specified"),
             RefusedCase("sentry without on",
                 createArgs(actions = """[{"kind":"sentry"}]"""),
-                errorEquals = "не указано состояние охранного режима"),
+                errorEquals = "guard mode state not specified"),
             RefusedCase("voice trigger with empty phrase",
                 createArgs(trigger = """{"kind":"voice","phrase":"  "}""")),
             RefusedCase("voice trigger taken by another rule",
                 createArgs(trigger = """{"kind":"voice","phrase":"Тёплый приём!"}"""),
                 existing = listOf(rule(id = 7L, name = "Voice rule", enabled = true).copy(
                     triggers = TriggerDef.listToJson(listOf(voiceTrigger)))),
-                errorContains = "уже использ"),
+                errorContains = "already used"),
             RefusedCase("button_press with button 0",
                 createArgs(trigger = """{"kind":"button_press","button":0}""")),
             RefusedCase("button_press with button 5",
@@ -367,7 +367,7 @@ class AgentToolsAutomationTest {
                 createArgs(trigger = """{"kind":"button_press"}""")),
             RefusedCase("app_launch with an unknown app",
                 createArgs(actions = """[{"kind":"app_launch","app":"тетрис"}]"""),
-                apps = listOf("Шахматы" to "com.example.chess"), errorContains = "не найдено"),
+                apps = listOf("Шахматы" to "com.example.chess"), errorContains = "app not found"),
             RefusedCase("app_launch without app field",
                 createArgs(actions = """[{"kind":"app_launch"}]""")),
             RefusedCase("time_range with invalid weekdays",

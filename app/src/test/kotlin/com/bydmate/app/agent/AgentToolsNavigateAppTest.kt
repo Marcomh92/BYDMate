@@ -125,7 +125,7 @@ class AgentToolsNavigateAppTest {
         coEvery { dispatcher.dispatch(any(), any()) } returns DispatchResult(true)
         val out = JSONObject(toolsSeeing("ru.yandex.yandexnavi").execute(AgentToolCall("1", "navigate_to",
             """{"destination":"точка","lat":55.7,"lon":37.6,"app":"maps"}""")))
-        assertTrue(out.getString("error"), out.getString("error").contains("Яндекс Карты не вышел"))
+        assertEquals("failed to open Navigator", out.getString("error"))
     }
 
     @Test fun `the default path still waits for the navigator`() = runTest {
@@ -136,7 +136,7 @@ class AgentToolsNavigateAppTest {
 
         val failed = JSONObject(toolsSeeing("ru.yandex.yandexmaps").execute(AgentToolCall("1", "navigate_to",
             """{"destination":"точка","lat":55.7,"lon":37.6}""")))
-        assertTrue(failed.getString("error"), failed.getString("error").contains("Навигатор не вышел"))
+        assertEquals("failed to open Navigator", failed.getString("error"))
     }
 
     @Test fun `search and show in maps accept any maps store variant`() = runTest {

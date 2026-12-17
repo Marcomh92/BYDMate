@@ -249,12 +249,41 @@ class ContactCallDispatcher @Inject constructor(
      * card so a replacement card never clears pending state created just before its own publish.
      */
     internal fun clearPending(exceptRef: String? = null) {
+        clearPendingExcept(setOfNotNull(exceptRef))
+    }
+
+    /**
+     * Drops the pending confirmation unless its ref is in [exceptRefs]. Used when a card
+     * replacement/action keeps another card's queued pending call alive.
+     */
+    internal fun clearPendingExcept(exceptRefs: Set<String>) {
         synchronized(this) {
             val old = pending ?: return
-            if (exceptRef != null && old.ref == exceptRef) return
+            if (old.ref != null && old.ref in exceptRefs) return
             pending = null
             releaseLeaseLocked()
             old.ref?.let { refs.remove(it) }
+        }
+    }
+
+    /** True while [ref] is still a registered verified card ref (prunes expired records first). */
+    internal fun isRefLive(ref: String, atMs: Long = nowMs()): Boolean = synchronized(this) {
+        pruneLocked(atMs)
+        ref in refs
+    }
+
+    /**
+     * Drops one queued card's dead ref before it is shown. Clears the pending record only when
+     * it belongs to that same ref, so a newer pending confirmation is never cleared.
+     */
+    internal fun dropQueuedRef(ref: String, atMs: Long = nowMs()) {
+        synchronized(this) {
+            pruneLocked(atMs)
+            refs.remove(ref)
+            if (pending?.ref == ref) {
+                pending = null
+                releaseLeaseLocked()
+            }
         }
     }
 

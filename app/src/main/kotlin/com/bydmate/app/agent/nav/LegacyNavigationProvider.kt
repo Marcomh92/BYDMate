@@ -9,7 +9,8 @@ import com.bydmate.app.data.automation.RouteNavigatorUris
  * These apps have no waypoint support, so a stop request is reported as unsupported instead of
  * opening a route that silently ignores it. A free-text destination can only be *searched* in them
  * (Yandex Navigator has no documented text-route link), which is reported as degraded: the app opens
- * on the result list and the driver still taps to start.
+ * on the result list and the driver still taps to start. That search-only outcome also clears any
+ * previously tracked route because no route is active any more.
  */
 class LegacyNavigationProvider(
     private val launcher: NavigationUriLauncher,
@@ -39,7 +40,7 @@ class LegacyNavigationProvider(
 
     private fun issue(destination: String, waypoints: List<String>): NavigationResult {
         if (waypoints.isNotEmpty()) return NavigationResult.Unsupported(NO_WAYPOINTS)
-        val point = coordinates(destination)
+        val point = parseRouteCoordinates(destination)
         val uri = when {
             point != null && navigator == RouteNavigatorUris.MAPS ->
                 RouteNavigatorUris.mapsRoute(point.first, point.second)
@@ -48,29 +49,24 @@ class LegacyNavigationProvider(
             else -> RouteNavigatorUris.search(navigator, destination)
         }
         if (!launcher.launch(uri, null)) return NavigationResult.Failed(FAILED_LAUNCH)
-        state.set(NavigationStateStore.Route(id, destination, emptyList(), nowMs()))
-        return if (point != null) {
-            NavigationResult.Ok(OK_ROUTE)
-        } else {
-            NavigationResult.Degraded(SEARCH_ONLY, MANUAL_START)
+        if (point == null) {
+            // Launched the app's search screen, not a route: clear any prior route so callers
+            // never treat it as active, and do not arm a new one.
+            state.clear()
+            return NavigationResult.Degraded(SEARCH_ONLY, MANUAL_START)
         }
-    }
-
-    /**
-     * Parses `"lat,lon"` / `"lat;lon"` — the only destination form these apps can route to without
-     * a geocoder. `matchEntire` keeps an address like "улица Ленина 5, корпус 3" from being read as
-     * a pair of coordinates.
-     */
-    private fun coordinates(text: String): Pair<Double, Double>? {
-        val match = COORDINATES.matchEntire(text.trim()) ?: return null
-        val lat = match.groupValues[1].toDoubleOrNull() ?: return null
-        val lon = match.groupValues[2].toDoubleOrNull() ?: return null
-        if (lat !in -90.0..90.0 || lon !in -180.0..180.0) return null
-        return lat to lon
+        state.set(NavigationStateStore.Route(
+            providerId = id,
+            destination = destination,
+            waypoints = emptyList(),
+            startedAtMs = nowMs(),
+            destinationLat = point.first,
+            destinationLon = point.second,
+        ))
+        return NavigationResult.Ok(OK_ROUTE)
     }
 
     private companion object {
-        val COORDINATES = Regex("""(-?\d{1,3}(?:\.\d+)?)\s*[,;]\s*(-?\d{1,3}(?:\.\d+)?)""")
         const val NO_WAYPOINTS = "navigator_has_no_waypoints"
         const val NO_CLEAR = "navigator_has_no_clear_intent"
         const val FAILED_LAUNCH = "navigator_not_installed"

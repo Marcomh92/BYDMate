@@ -32,15 +32,35 @@ class ChoiceToolContributorTest {
         val function = contributor.schemas().single().getJSONObject("function")
 
         assertEquals("present_options", function.getString("name"))
-        // U5: the 60-second choice TTL is part of the model-facing description.
+        // The 60-second choice TTL is part of the model-facing description.
         assertEquals(
-            "Show the choice options as a list on the screen. Call it and immediately ask which option. " +
-                "Returns the number of options, not text. The list stays valid for about 60 seconds.",
+            "Present options you assembled yourself on screen and ask which one. Use only " +
+                "when no earlier tool already presented a choice list or card \u2014 follow its " +
+                "hint instead; calling this again replaces the current list. Returns status " +
+                "awaiting_selection (on screen) or spoken_only with returned option labels; " +
+                "it does not return a text answer. The list lasts about 60 seconds; expired " +
+                "means offer it again. Never invent options; id is opaque for " +
+                "selection/feedback. Validation failures return only error and hint.",
             function.getString("description"),
         )
         assertTrue(contributor.supports(function.getString("name")))
-        val optionsSchema = function.getJSONObject("parameters")
-            .getJSONObject("properties").getJSONObject("options")
+        val properties = function.getJSONObject("parameters").getJSONObject("properties")
+        // A2: `kind` is the one safe finite enum — exactly these values, in this order —
+        // and its property description documents the blank fallback the executor applies.
+        val kindSchema = properties.getJSONObject("kind")
+        assertEquals("string", kindSchema.getString("type"))
+        val kindEnum = kindSchema.getJSONArray("enum")
+        assertEquals(
+            listOf("contact", "destination", "poi", "charger", "generic"),
+            (0 until kindEnum.length()).map(kindEnum::getString),
+        )
+        assertEquals("List kind; blank becomes generic", kindSchema.getString("description"))
+        val optionsSchema = properties.getJSONObject("options")
+        assertEquals(
+            "Up to 5 option objects with label (required) and optional id/detail; " +
+                "label/detail are shown or spoken, id is opaque",
+            optionsSchema.getString("description"),
+        )
         assertEquals(5, optionsSchema.getInt("maxItems"))
         val required = function.getJSONObject("parameters").getJSONArray("required")
         assertEquals(listOf("options"), (0 until required.length()).map(required::getString))
@@ -53,6 +73,12 @@ class ChoiceToolContributorTest {
         val result = JSONObject(contributor.execute(call(), args("North", "South"))!!)
 
         assertEquals("awaiting_selection", result.getString("status"))
+        assertEquals("shown", result.getString("surface"))
+        assertEquals(
+            "Ask which option, and wait for an answer; do not list the options",
+            result.getString("hint"),
+        )
+        assertFalse(result.has("options"))
         assertEquals("c1", result.getString("choice_id"))
         assertEquals(2, result.getInt("count"))
         assertEquals(sessions.current(), presenter.shown.single())
@@ -65,6 +91,11 @@ class ChoiceToolContributorTest {
         val result = JSONObject(contributor.execute(call(), args("North", "South"))!!)
 
         assertEquals("spoken_only", result.getString("status"))
+        assertEquals("unavailable", result.getString("surface"))
+        assertEquals(
+            "Screen unavailable: name the options by number and wait for an answer",
+            result.getString("hint"),
+        )
         assertEquals("c1", result.getString("choice_id"))
         assertEquals(2, result.getInt("count"))
         val spoken = result.getJSONArray("options")
@@ -78,7 +109,7 @@ class ChoiceToolContributorTest {
 
         val result = JSONObject(contributor.execute(call(), args(*labels.toTypedArray()))!!)
 
-        assertEquals("максимум 5 вариантов", result.getString("error"))
+        assertEquals("at most 5 options", result.getString("error"))
         assertNull(sessions.current())
     }
 
@@ -101,7 +132,7 @@ class ChoiceToolContributorTest {
 
         val result = JSONObject(contributor.execute(call(), JSONObject().put("options", options))!!)
 
-        assertEquals("id вариантов должны различаться", result.getString("error"))
+        assertEquals("option ids must differ", result.getString("error"))
         assertNull(sessions.current())
     }
 
@@ -109,7 +140,7 @@ class ChoiceToolContributorTest {
     fun `missing options are rejected`() = runTest {
         val result = JSONObject(contributor.execute(call(), JSONObject())!!)
 
-        assertEquals("нужен непустой список options с label", result.getString("error"))
+        assertEquals("a non-empty options list with label is required", result.getString("error"))
         assertNull(sessions.current())
     }
 
@@ -119,7 +150,7 @@ class ChoiceToolContributorTest {
             contributor.execute(call(), JSONObject().put("options", JSONArray()))!!,
         )
 
-        assertEquals("нужен непустой список options с label", result.getString("error"))
+        assertEquals("a non-empty options list with label is required", result.getString("error"))
         assertNull(sessions.current())
     }
 
@@ -129,7 +160,7 @@ class ChoiceToolContributorTest {
 
         val result = JSONObject(contributor.execute(call(), JSONObject().put("options", options))!!)
 
-        assertEquals("нужен непустой список options с label", result.getString("error"))
+        assertEquals("a non-empty options list with label is required", result.getString("error"))
         assertNull(sessions.current())
     }
 
@@ -155,7 +186,7 @@ class ChoiceToolContributorTest {
 
         val result = JSONObject(contributor.execute(call(), rawArgs(*options))!!)
 
-        assertEquals("id вариантов должны различаться", result.getString("error"))
+        assertEquals("option ids must differ", result.getString("error"))
         assertNull(sessions.current())
     }
 
@@ -240,6 +271,54 @@ class ChoiceToolContributorTest {
         contributor.execute(call(), args("A", kind = "   "))
 
         assertEquals("generic", sessions.current()?.kind)
+    }
+
+    @Test
+    fun `omitted kind becomes generic and a valid enum kind is preserved`() = runTest {
+        val noKind = JSONObject().put(
+            "options",
+            JSONArray().put(JSONObject().put("label", "A")),
+        )
+        contributor.execute(call(), noKind)
+        assertEquals("generic", sessions.current()?.kind)
+
+        contributor.execute(call(), args("A", kind = "charger"))
+        assertEquals("charger", sessions.current()?.kind)
+    }
+
+    @Test
+    fun `an out-of-enum kind is preserved, not rejected by the executor`() = runTest {
+        // The schema enum is a model contract; the executor stays tolerant of any other
+        // kind string (blank still normalizes to generic - see the blank-kind test above).
+        val result = JSONObject(contributor.execute(call(), args("A", kind = "warp"))!!)
+
+        assertFalse("out-of-enum kind must not be a validation error", result.has("error"))
+        assertEquals("warp", sessions.current()?.kind)
+    }
+
+    // Every validation failure below is exactly {error, hint}: no status, no options,
+    // no present session.
+    @Test
+    fun `validation failures return only error and a corrective hint and present nothing`() = runTest {
+        val cases = listOf(
+            JSONObject() to "a non-empty options list with label is required",
+            JSONObject().put("options", JSONArray()) to "a non-empty options list with label is required",
+            JSONObject().put("options", JSONArray().put(JSONObject().put("id", "o1").put("label", "  "))) to
+                "a non-empty options list with label is required",
+        )
+        for ((args, literal) in cases) {
+            val result = JSONObject(contributor.execute(call(), args)!!)
+            assertEquals(literal, result.getString("error"))
+            assertTrue(result.getString("hint").isNotBlank())
+            assertFalse("validation errors carry no status", result.has("status"))
+            assertFalse("validation errors carry no options", result.has("options"))
+            assertNull(sessions.current())
+        }
+        val tooMany = (1..6).map { JSONObject().put("label", "O$it") }.toTypedArray()
+        val tooManyResult = JSONObject(contributor.execute(call(), rawArgs(*tooMany))!!)
+        assertEquals("at most 5 options", tooManyResult.getString("error"))
+        assertTrue(tooManyResult.getString("hint").isNotBlank())
+        assertNull(sessions.current())
     }
 
     private fun call(): AgentToolCall = AgentToolCall("call-1", "present_options", "{}")

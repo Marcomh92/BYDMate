@@ -238,11 +238,11 @@ class PlaceDetailsResolver @Inject constructor(
         const val MAX_RESULTS = 5
         const val BRAVE_RADIUS_METERS = 20_000
 
-        const val GOOGLE_KEY_MISSING = "нужен ключ Google Maps Platform в настройках"
-        const val BRAVE_KEY_MISSING = "нужен ключ Brave Search в настройках"
-        const val NO_FIX_HINT = "нет свежего GPS-фикса — не могу найти место рядом"
-        const val GOOGLE_FAILED_HINT = "поиск места в Google не удался"
-        const val OSM_FAILED_HINT = "поиск места в OSM не удался"
-        const val BRAVE_FAILED_HINT = "поиск места в Brave не удался"
+        const val GOOGLE_KEY_MISSING = "Google Maps Platform key required in settings"
+        const val BRAVE_KEY_MISSING = "Brave Search key required in settings"
+        const val NO_FIX_HINT = "no fresh GPS fix — cannot find a place nearby"
+        const val GOOGLE_FAILED_HINT = "place search in Google failed"
+        const val OSM_FAILED_HINT = "place search in OSM failed"
+        const val BRAVE_FAILED_HINT = "place search in Brave failed"
     }
 }

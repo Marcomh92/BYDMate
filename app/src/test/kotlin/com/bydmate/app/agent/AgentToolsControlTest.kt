@@ -85,13 +85,15 @@ class AgentToolsControlTest {
         assertTrue(out.getBoolean("ok"))
     }
 
-    @Test fun dispatcher_block_reason_propagates() = runTest {
+    // U1: the localized dispatcher reason never reaches the model; without a machine code it
+    // collapses to the fixed English "action failed".
+    @Test fun dispatcher_block_reason_collapses_to_action_failed() = runTest {
         every { gate.vehicleSnapshot() } returns AgentToolsReadTest.snapshot(speed = 100)
         coEvery { dispatcher.dispatch(any(), any()) } returns
             DispatchResult(false, "Заблокировано: скорость выше 80 км/ч")
         val out = JSONObject(tools().execute(
             call("vehicle_control", """{"command":"车窗全开"}""")))
-        assertEquals("Заблокировано: скорость выше 80 км/ч", out.getString("error"))
+        assertEquals("action failed", out.getString("error"))
     }
 
     @Test fun vehicle_control_dispatches_kind_param() = runTest {
@@ -193,7 +195,7 @@ class AgentToolsControlTest {
         t.confirmGate = { _, _, _, onConfirm, _ -> gateInvoked = true; onConfirm(); true }
         val out = JSONObject(t.execute(call("vehicle_control", """{"command":"车门解锁"}""")))
         assertTrue(gateInvoked)
-        assertEquals("ожидает подтверждения на экране", out.getString("status"))
+        assertEquals("awaiting confirmation on screen", out.getString("status"))
         coVerify { dispatcher.dispatch(match { it.command.contains("车门解锁") }, any()) }
     }
 
@@ -246,7 +248,7 @@ class AgentToolsControlTest {
         t.confirmGate = { _, _, _, onConfirm, _ -> gateInvoked = true; onConfirm(); true }
         val out = JSONObject(t.execute(call("set_sentry", """{"on":false}""")))
         assertTrue(gateInvoked)
-        assertEquals("ожидает подтверждения на экране", out.getString("status"))
+        assertEquals("awaiting confirmation on screen", out.getString("status"))
         coVerify { dispatcher.dispatch(match { it.kind == "sentry" && it.payload == "0" }, null) }
     }
 
@@ -284,14 +286,14 @@ class AgentToolsControlTest {
                 coVerify { dispatcher.dispatch(match { it.kind == kind && it.payload == c.payload }, null) }
             } else {
                 assertTrue("case: ${c.label}: $out", out.has("error"))
-                assertFalse("case: ${c.label}: $out", out.getString("error").contains("неизвестный инструмент"))
+                assertFalse("case: ${c.label}: $out", out.getString("error").contains("unknown tool"))
                 coVerify(exactly = 0) { dispatcher.dispatch(any(), any()) }
             }
         }
     }
 
     // Parity: every tool the model is shown must have an execute() branch, so a schema entry can
-    // never be a tool that answers "неизвестный инструмент". Replaces the per-tool schema-listing tests.
+    // never be a tool that answers "unknown tool". Replaces the per-tool schema-listing tests.
     @Test fun every_schema_tool_is_known_to_execute() = runTest {
         coEvery { ruleDao.getEnabled() } returns emptyList()
         coEvery { settingsRepository.getString(SettingsRepository.KEY_EXA_API_KEY, "") } returns "exa-key"
@@ -303,7 +305,7 @@ class AgentToolsControlTest {
         for (name in names) {
             val reply = tools.execute(call(name, "{}"))
             assertFalse("$name is in the schema but execute() does not know it: $reply",
-                reply.contains("неизвестный инструмент"))
+                reply.contains("unknown tool"))
         }
     }
 

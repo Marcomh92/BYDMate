@@ -48,7 +48,7 @@ class PoiBackendResolverTest {
         val result = resolver.search(request(), "ru")
 
         assertTrue(result is PoiSearchResult.Failed)
-        assertEquals("Routes API не подтвердил ни одного варианта", (result as PoiSearchResult.Failed).reason)
+        assertEquals("Routes API did not confirm any option", (result as PoiSearchResult.Failed).reason)
     }
 
     @Test
@@ -60,7 +60,7 @@ class PoiBackendResolverTest {
         val result = resolver.search(request(), "ru")
 
         assertTrue(result is PoiSearchResult.Failed)
-        assertEquals("Routes API не подтвердил ни одного варианта", (result as PoiSearchResult.Failed).reason)
+        assertEquals("Routes API did not confirm any option", (result as PoiSearchResult.Failed).reason)
     }
 
     @Test
@@ -111,7 +111,7 @@ class PoiBackendResolverTest {
         val result = resolver.search(request(), "ru")
 
         assertTrue(result is PoiSearchResult.Failed)
-        assertEquals("Routes API не ответил вовремя — повтори запрос", (result as PoiSearchResult.Failed).reason)
+        assertEquals("Routes API did not answer in time — repeat the request", (result as PoiSearchResult.Failed).reason)
     }
 
     @Test
@@ -218,7 +218,7 @@ class PoiBackendResolverTest {
         val result = resolver.search(request(), "ru")
 
         assertTrue(result is PoiSearchResult.Failed)
-        assertTrue((result as PoiSearchResult.Failed).reason.contains("ключ"))
+        assertTrue((result as PoiSearchResult.Failed).reason.contains("key"))
         coVerify(exactly = 0) { places.search(any(), any(), any()) }
     }
 

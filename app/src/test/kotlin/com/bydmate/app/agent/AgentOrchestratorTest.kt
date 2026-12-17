@@ -531,7 +531,7 @@ class AgentOrchestratorTest {
         // the 3rd round got a synthetic tool message with an error
         val lastToolMsg = backend.requests.last()
             .filterIsInstance<AgentMessage.Tool>().last()
-        assertTrue(lastToolMsg.content.contains("уже выполнялся"))
+        assertTrue(lastToolMsg.content.contains("already executed with the same arguments"))
     }
 
     @Test

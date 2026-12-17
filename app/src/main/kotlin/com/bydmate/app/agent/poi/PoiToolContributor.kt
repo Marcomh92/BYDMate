@@ -3,6 +3,7 @@ package com.bydmate.app.agent.poi
 import android.content.Context
 import com.bydmate.app.agent.AgentToolCall
 import com.bydmate.app.agent.AgentToolContributor
+import com.bydmate.app.agent.ToolResultContract
 import com.bydmate.app.agent.WeatherClient
 import com.bydmate.app.agent.choice.ChoiceSessionManager
 import com.bydmate.app.agent.nav.NavigationStateStore
@@ -24,8 +25,9 @@ import org.json.JSONObject
  * The tool does three things and refuses to guess at any of them:
  *
  * 1. **Anchors.** The corridor is the current position (when the head unit has a fix) plus the
- *    route the assistant started. The route stores text, so each name is geocoded first; a name the
- *    geocoder cannot place fails the call instead of shrinking the corridor silently.
+ *    route the assistant started. Waypoints are geocoded; the destination uses stored coordinates
+ *    when finite, otherwise its label is geocoded as well. A label the geocoder cannot place
+ *    fails the call instead of shrinking the corridor silently.
  * 2. **Search.** [PoiBackendResolver] picks the backend; the result says whether the detour is a
  *    geometric estimate or a traffic-aware measurement, and the label keeps that honesty.
  * 3. **Presentation.** The candidates go into [ChoiceSessionManager] — never into the model's
@@ -65,7 +67,7 @@ class PoiToolContributor @Inject @Suppress("LongParameterList") constructor(
 
     private suspend fun findOnRoute(args: JSONObject): String {
         val kind = PoiKinds.parse(args.optString("kind"))
-            ?: return failure("unknown_kind", "Не знаю такой тип места: ${args.optString("kind")}")
+            ?: return failure("unknown_kind", "I don't know such a place type: ${args.optString("kind")}")
         val route = navigation.current() ?: return failure("no_route", NO_ROUTE_MESSAGE)
         // The consumer of the pick (navigation_add_stop) refuses old routes; searching first would
         // spend money and a voice turn on an option that cannot be added.
@@ -78,7 +80,7 @@ class PoiToolContributor @Inject @Suppress("LongParameterList") constructor(
                 ?: DEFAULT_DETOUR_KM
             ) * 1_000.0
         val anchors = anchorsOf(route).getOrElse { error ->
-            return failure("geocode_failed", error.message ?: "не удалось определить маршрут")
+            return failure("geocode_failed", error.message ?: "failed to determine the route")
         }
         val request = PoiSearchRequest(
             kind = kind,
@@ -91,7 +93,7 @@ class PoiToolContributor @Inject @Suppress("LongParameterList") constructor(
             PoiSearchResult.NoRoute -> failure("not_enough_points", NOT_ENOUGH_POINTS_MESSAGE)
             PoiSearchResult.NoCandidates -> failure(
                 "nothing_on_route",
-                "Не нашёл по пути в пределах ${PoiPresentation.formatKm(request.maxDetourMeters)} крюка." +
+                "Did not find anything along the route within ${PoiPresentation.formatKm(request.maxDetourMeters)} detour." +
                     PoiPresentation.sampleCaveat(anchors),
             )
             PoiSearchResult.Unreachable -> failure("unreachable", UNREACHABLE_MESSAGE)
@@ -116,7 +118,11 @@ class PoiToolContributor @Inject @Suppress("LongParameterList") constructor(
         )
     }
 
-    /** Current position first, then the stops in order, then the destination. */
+    /**
+     * Current position first, then the stops in order, then the destination. Stored destination
+     * coordinates avoid geocoding; a label-only route (for example a Home/Work shortcut) falls
+     * back to the geocoder and fails honestly when it cannot resolve the label.
+     */
     private suspend fun anchorsOf(route: NavigationStateStore.Route): Result<List<RouteAnchor>> {
         val out = ArrayList<RouteAnchor>()
         // A cached last-known fix from before a restart can be tens of kilometres old: an anchor
@@ -124,10 +130,20 @@ class PoiToolContributor @Inject @Suppress("LongParameterList") constructor(
         TrackingService.lastLocationFix?.takeIf { it.isLive }?.let {
             out += RouteAnchor(it.location.latitude, it.location.longitude)
         }
-        for (name in route.waypoints + route.destination) {
+        for (stop in route.waypoints) {
             currentCoroutineContext().ensureActive()
-            val point = geocode(name)
-                ?: return Result.failure(IOException("не нашёл на карте: $name"))
+            val point = geocode(stop)
+                ?: return Result.failure(IOException("not found on the map: $stop"))
+            out += RouteAnchor(point.lat, point.lon)
+        }
+        currentCoroutineContext().ensureActive()
+        val storedLat = route.destinationLat?.takeIf { it.isFinite() }
+        val storedLon = route.destinationLon?.takeIf { it.isFinite() }
+        if (storedLat != null && storedLon != null) {
+            out += RouteAnchor(storedLat, storedLon)
+        } else {
+            val point = geocode(route.destination)
+                ?: return Result.failure(IOException("not found on the map: ${route.destination}"))
             out += RouteAnchor(point.lat, point.lon)
         }
         return Result.success(out)
@@ -150,6 +166,7 @@ class PoiToolContributor @Inject @Suppress("LongParameterList") constructor(
         .put("ok", false)
         .put("status", status)
         .put("message", message)
+        .put("hint", ToolResultContract.hintForStatus(status))
         .toString()
 
     companion object {
@@ -161,10 +178,10 @@ class PoiToolContributor @Inject @Suppress("LongParameterList") constructor(
         private const val DEFAULT_DETOUR_KM = 4.0
         private const val MIN_DETOUR_KM = 1
         private const val MAX_DETOUR_KM = 15
-        private const val NO_ROUTE_MESSAGE = "Маршрут не запущен — сначала назови конечную точку."
+        private const val NO_ROUTE_MESSAGE = "Route not started — name the final destination first."
         private const val NOT_ENOUGH_POINTS_MESSAGE =
-            "Не хватает данных о положении — не могу построить маршрут по пути."
+            "Not enough location data — cannot build an on-route search."
         private const val UNREACHABLE_MESSAGE =
-            "До найденных мест нет автомобильного маршрута."
+            "There is no drivable route to the found places."
     }
 }

@@ -212,7 +212,7 @@ class PoiBackendResolver @Inject constructor(
     }
 
     private fun reasonOf(error: Throwable, hint: String): String =
-        "$hint: ${error.message ?: "сеть"}"
+        "$hint: ${error.message ?: "network"}"
 
     companion object {
         /** `poi_source` values; blank means [SOURCE_AUTO]. */
@@ -230,12 +230,12 @@ class PoiBackendResolver @Inject constructor(
 
         /** Wall-clock cap for the whole verification pass; a voice turn must answer, not wait. */
         private const val VERIFY_TIMEOUT_MS = 12_000L
-        private const val KEY_MISSING = "нужен ключ Google Maps Platform в настройках"
-        private const val BRAVE_KEY_MISSING = "нужен ключ Brave Search в настройках"
-        private const val OSM_HINT = "поиск OSM не удался"
-        private const val GOOGLE_HINT = "поиск Google не удался"
-        private const val BRAVE_HINT = "поиск Brave не удался"
-        private const val ROUTES_FAILED = "Routes API не подтвердил ни одного варианта"
-        private const val ROUTES_TIMEOUT = "Routes API не ответил вовремя — повтори запрос"
+        private const val KEY_MISSING = "Google Maps Platform key required in settings"
+        private const val BRAVE_KEY_MISSING = "Brave Search key required in settings"
+        private const val OSM_HINT = "OSM search failed"
+        private const val GOOGLE_HINT = "Google search failed"
+        private const val BRAVE_HINT = "Brave search failed"
+        private const val ROUTES_FAILED = "Routes API did not confirm any option"
+        private const val ROUTES_TIMEOUT = "Routes API did not answer in time — repeat the request"
     }
 }

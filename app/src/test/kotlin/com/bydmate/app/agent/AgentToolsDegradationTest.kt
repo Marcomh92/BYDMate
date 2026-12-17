@@ -73,22 +73,22 @@ class AgentToolsDegradationTest {
     // --- (a) get_weather: generic (non-UserError) geocode failure ---
 
     // Pin: a plain Throwable from geocode() (HTTP error, parse error) must collapse to the
-    // same fixed Russian string as forecast() failures, never leak its English message.
-    @Test fun get_weather_geocode_generic_failure_reports_fixed_russian_error() = runTest {
+    // same fixed English string as forecast() failures, never leak its raw message.
+    @Test fun get_weather_geocode_generic_failure_reports_fixed_english_error() = runTest {
         val t = tools()
         t.locationProvider = { 55.0 to 37.0 }
         coEvery { weather.geocode("Атлантида") } returns Result.failure(RuntimeException("HTTP 500"))
         val out = JSONObject(t.execute(call("get_weather", """{"city":"Атлантида"}""")))
-        assertEquals("погода недоступна", out.getString("error"))
+        assertEquals("weather unavailable", out.getString("error"))
     }
 
     // --- (a) web_search: SettingsRepository throwing must not escape execute() ---
 
-    @Test fun web_search_settings_failure_reports_fixed_russian_error() = runTest {
+    @Test fun web_search_settings_failure_reports_fixed_english_error() = runTest {
         coEvery { settingsRepository.getString(SettingsRepository.KEY_EXA_API_KEY, "") } throws
             RuntimeException("prefs corrupt")
         val out = JSONObject(tools().execute(call("web_search", """{"query":"x"}""")))
-        assertEquals("поиск недоступен", out.getString("error"))
+        assertEquals("search unavailable", out.getString("error"))
     }
 
     // --- (a) create_automation: RuleDao throwing on both read paths ---
@@ -160,13 +160,13 @@ class AgentToolsDegradationTest {
         val cases = listOf(
             MalformedCase("trigger is an array, not an object",
                 """{"name":"Х","trigger":[1,2,3],"actions":[{"kind":"param","command_id":"windows_close_all"}]}""",
-                errorEquals = "не указан триггер"),
+                errorEquals = "trigger not specified"),
             MalformedCase("actions is an object, not an array",
                 """{"name":"Х","trigger":{"kind":"service_start"},"actions":{"kind":"param"}}""",
-                errorEquals = "не указаны действия"),
+                errorEquals = "actions not specified"),
             MalformedCase("action item is a string, not an object",
                 """{"name":"Х","trigger":{"kind":"service_start"},"actions":["не объект"]}""",
-                errorEquals = "некорректное описание действия"),
+                errorEquals = "invalid action description"),
             MalformedCase("empty trigger object",
                 """{"name":"Х","trigger":{},"actions":[{"kind":"param","command_id":"windows_close_all"}]}"""),
             MalformedCase("empty action object",
@@ -191,7 +191,7 @@ class AgentToolsDegradationTest {
     @Test fun execute_unexpected_exception_reports_internal_error() = runTest {
         every { gate.vehicleSnapshot() } throws RuntimeException("boom")
         val out = JSONObject(tools().execute(call("get_vehicle_state", "{}")))
-        assertEquals("внутренняя ошибка инструмента", out.getString("error"))
+        assertEquals("internal error", out.getString("error"))
     }
 
     // Pin: CancellationException must be rethrown, never swallowed into the internal-error
@@ -228,15 +228,17 @@ class AgentToolsDegradationTest {
         coEvery { dispatcher.dispatch(any(), any()) } returns
             DispatchResult(false, "Activity not found: tel:12345")
         val out = JSONObject(tools().execute(call("vehicle_control", """{"command":"关闭空调"}""")))
-        assertEquals("не выполнено", out.getString("error"))
+        assertEquals("action failed", out.getString("error"))
     }
 
-    @Test fun vehicle_control_dispatch_failure_russian_reason_passes_through() = runTest {
+    // U1: dispatch reasons are localized UI text, so a Russian reason collapses to the same
+    // fixed English model-facing error instead of passing through.
+    @Test fun vehicle_control_dispatch_failure_russian_reason_also_collapses() = runTest {
         every { gate.vehicleSnapshot() } returns null
         coEvery { dispatcher.dispatch(any(), any()) } returns
             DispatchResult(false, "Заблокировано скоростью")
         val out = JSONObject(tools().execute(call("vehicle_control", """{"command":"关闭空调"}""")))
-        assertEquals("Заблокировано скоростью", out.getString("error"))
+        assertEquals("action failed", out.getString("error"))
     }
 
     private companion object {

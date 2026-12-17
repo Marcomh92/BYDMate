@@ -58,6 +58,7 @@ class ConfirmOverlayManagerLeaseTest {
 
     @After
     fun tearDown() {
+        ConfirmOverlayManager.clearSurfaceListeners()
         // Drain the singleton: dismiss whatever is visible (promoting queued requests),
         // then drop anything still queued so no state leaks into the next test.
         repeat(8) {
@@ -386,7 +387,10 @@ class ConfirmOverlayManagerLeaseTest {
     // runBlocking, not runTest: the Robolectric main looper must stay on the caller thread
     // while asAutomationOrigin marks that thread (there is no virtual time to control here).
     @Test
-    fun `an automation-origin leased show renders without acquiring`() = runBlocking {
+    fun `an automation-origin leased show is refused without acquiring`() = runBlocking {
+        // U2: an automation-origin leased confirmation must not orphan a card/session pin on
+        // screen, so showLeased refuses it outright (false, nothing rendered, no lease, and
+        // the cancel callback is not queued either — the caller owns the refusal).
         val events = mutableListOf<String>()
         val shown = lease.asAutomationOrigin {
             ConfirmOverlayManager.showLeased(
@@ -396,13 +400,194 @@ class ConfirmOverlayManagerLeaseTest {
         }
         ShadowLooper.idleMainLooper()
 
-        assertTrue(shown)
-        assertNotNull(activeDismiss())
+        assertFalse(shown)
+        assertNull(activeDismiss())
         assertEquals("automation-origin shows never acquire", 0, lease.activeCount())
+        assertTrue("nothing was queued, so no callback fires", events.isEmpty())
+    }
+
+    // --- M2: broker surface hooks (foreground/release) and hasVisible lifecycle ---
+
+    @Test
+    fun `foreground listener fires once per accepted show before the render post runs`() {
+        var fgCount = 0
+        var renderWasPending = false
+        ConfirmOverlayManager.setForegroundListener {
+            fgCount++
+            // Fired after the outstanding increment, before the main-looper post: nothing
+            // is rendered yet, so the broker can hide its card ahead of the confirmation.
+            renderWasPending = activeDismiss() == null && ConfirmOverlayManager.hasVisible()
+        }
+
+        val shown = ConfirmOverlayManager.showLeased(
+            app, "правило", "действие", {}, {}, surfaceLease = lease, timeoutMs = 60_000L,
+        )
+
+        assertTrue(shown)
+        assertEquals(1, fgCount)
+        assertTrue("listener must observe the accepted-but-not-rendered state", renderWasPending)
+        assertNull(activeDismiss())
+
+        ShadowLooper.idleMainLooper()
+        assertNotNull(activeDismiss())
+        assertEquals("idle/render must not re-fire the foreground hook", 1, fgCount)
+    }
+
+    @Test
+    fun `foreground listener does not fire for refused requests`() {
+        var fgCount = 0
+        ConfirmOverlayManager.setForegroundListener { fgCount++ }
+
+        ShadowSettings.setCanDrawOverlays(false)
+        assertFalse(
+            ConfirmOverlayManager.showLeased(
+                app, "правило", "действие", {}, {}, surfaceLease = lease, timeoutMs = 60_000L,
+            ),
+        )
+        assertEquals("permission refusal must not notify", 0, fgCount)
+        assertEquals(0, lease.activeCount())
+    }
+
+    @Test
+    fun `foreground listener does not fire for an automation-origin leased show`() = runBlocking {
+        var fgCount = 0
+        ConfirmOverlayManager.setForegroundListener { fgCount++ }
+
+        val shown = lease.asAutomationOrigin {
+            ConfirmOverlayManager.showLeased(
+                app, "правило", "действие", {}, {}, surfaceLease = lease, timeoutMs = 60_000L,
+            )
+        }
+
+        assertFalse(shown)
+        assertEquals("automation-origin refusal must not notify", 0, fgCount)
+        assertEquals(0, lease.activeCount())
+    }
+
+    @Test
+    fun `automation show without a lease still notifies the foreground hook once`() {
+        var fgCount = 0
+        ConfirmOverlayManager.setForegroundListener { fgCount++ }
+
+        val shown = ConfirmOverlayManager.show(
+            app, "правило", "действие", {}, {}, timeoutMs = 60_000L,
+        )
+
+        assertTrue(shown)
+        assertEquals(1, fgCount)
+        ShadowLooper.idleMainLooper()
+        dismissActive("cancel")
+    }
+
+    @Test
+    fun `release listener fires only when the last outstanding request completes`() {
+        var releaseCount = 0
+        ConfirmOverlayManager.setReleaseListener { releaseCount++ }
+
+        ConfirmOverlayManager.showLeased(
+            app, "первое", "действие 1", {}, {}, surfaceLease = lease, timeoutMs = 3_600_000L,
+        )
+        ShadowLooper.idleMainLooper()
+        ConfirmOverlayManager.showLeased(
+            app, "второе", "действие 2", {}, {}, surfaceLease = lease, timeoutMs = 3_600_000L,
+        )
+        ShadowLooper.idleMainLooper()
+        assertEquals(0, releaseCount)
+
+        dismissActive("confirm") // first completes, second still outstanding
+        assertEquals("not idle while the queued request remains", 0, releaseCount)
+
+        dismissActive("cancel") // last completes
+        assertEquals(1, releaseCount)
+        assertFalse(ConfirmOverlayManager.hasVisible())
+    }
+
+    @Test
+    fun `release listener fires on timeout completion`() {
+        var releaseCount = 0
+        ConfirmOverlayManager.setReleaseListener { releaseCount++ }
+
+        ConfirmOverlayManager.showLeased(
+            app, "правило", "действие", {},
+            CancelOrTimeout({}, {}),
+            surfaceLease = lease, timeoutMs = 3_600_000L,
+        )
+        ShadowLooper.idleMainLooper()
+        assertEquals("still outstanding before the timeout dismiss", 0, releaseCount)
+
+        // The posted timeout runs this exact dismiss("timeout") action; invoking it
+        // directly (like the lease tests above) avoids advancing the shared looper
+        // clock through stale delayed tasks from earlier tests.
+        dismissActive("timeout")
+
+        assertEquals(1, releaseCount)
+        assertFalse(ConfirmOverlayManager.hasVisible())
+    }
+
+    @Test
+    fun `release listener fires after a queued request is cancelled at promotion`() {
+        var releaseCount = 0
+        ConfirmOverlayManager.setReleaseListener { releaseCount++ }
+
+        ConfirmOverlayManager.showLeased(
+            app, "первое", "действие 1", {}, {}, surfaceLease = lease, timeoutMs = 3_600_000L,
+        )
+        ShadowLooper.idleMainLooper()
+        ConfirmOverlayManager.showLeased(
+            app, "второе", "действие 2", {}, {}, surfaceLease = lease, timeoutMs = 3_600_000L,
+        )
+        ShadowLooper.idleMainLooper()
+        assertEquals(0, releaseCount)
+
+        ShadowSettings.setCanDrawOverlays(false)
+        dismissActive("confirm") // promotes second, which is cancelled for missing permission
+
+        assertEquals("the promotion cancel completes the last outstanding request", 1, releaseCount)
+        assertFalse(ConfirmOverlayManager.hasVisible())
+    }
+
+    @Test
+    fun `hasVisible tracks acceptance through completion including queued requests`() {
+        assertFalse("idle at start", ConfirmOverlayManager.hasVisible())
+
+        ConfirmOverlayManager.showLeased(
+            app, "первое", "действие 1", {}, {}, surfaceLease = lease, timeoutMs = 3_600_000L,
+        )
+        assertTrue("accepted-but-not-rendered counts as visible", ConfirmOverlayManager.hasVisible())
+        ShadowLooper.idleMainLooper()
+
+        ConfirmOverlayManager.showLeased(
+            app, "второе", "действие 2", {}, {}, surfaceLease = lease, timeoutMs = 3_600_000L,
+        )
+        ShadowLooper.idleMainLooper()
+        assertTrue(ConfirmOverlayManager.hasVisible())
+
+        dismissActive("confirm")
+        assertTrue("the promoted request keeps the surface busy", ConfirmOverlayManager.hasVisible())
 
         dismissActive("cancel")
-        assertEquals(listOf("cancel"), events)
-        assertEquals(0, lease.activeCount())
+        assertFalse("false only after the last request completes", ConfirmOverlayManager.hasVisible())
+    }
+
+    @Test
+    fun `clearSurfaceListeners silences both hooks without affecting visibility tracking`() {
+        var fgCount = 0
+        var releaseCount = 0
+        ConfirmOverlayManager.setForegroundListener { fgCount++ }
+        ConfirmOverlayManager.setReleaseListener { releaseCount++ }
+        ConfirmOverlayManager.clearSurfaceListeners()
+
+        ConfirmOverlayManager.showLeased(
+            app, "правило", "действие", {}, {}, surfaceLease = lease, timeoutMs = 60_000L,
+        )
+        assertEquals(0, fgCount)
+        assertTrue("visibility tracking is independent of the hooks", ConfirmOverlayManager.hasVisible())
+
+        ShadowLooper.idleMainLooper()
+        dismissActive("confirm")
+
+        assertEquals(0, releaseCount)
+        assertFalse(ConfirmOverlayManager.hasVisible())
     }
 
     private fun throwingWindowContext(): Context = object : ContextWrapper(app) {

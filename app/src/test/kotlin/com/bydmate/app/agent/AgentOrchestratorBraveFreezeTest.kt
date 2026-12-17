@@ -1,5 +1,6 @@
 package com.bydmate.app.agent
 
+import com.bydmate.app.agent.cards.testCardEmissionGate
 import android.content.Context
 import com.bydmate.app.agent.call.CallToolContributor
 import com.bydmate.app.agent.cards.CardEmissionGate
@@ -92,7 +93,7 @@ class AgentOrchestratorBraveFreezeTest {
             settings,
             mockk<CurrentLocationSource>(relaxed = true),
             mockk<ChoiceSessionManager>(relaxed = true),
-            CardEmissionGate(),
+            testCardEmissionGate(),
             NavigationStateStore(),
             mockk<NavigationProviderResolver>(relaxed = true),
             mockk<Context>(relaxed = true),
@@ -223,9 +224,9 @@ class AgentOrchestratorBraveFreezeTest {
         val keyedDesc = descriptionOf(backend.schemasSeen.last(), "brave_place_search")!!
         assertTrue(
             "preference line expected while place_details is offered: $keyedDesc",
-            keyedDesc.contains("Prefer place_details for one specific named place"),
+            keyedDesc.contains("use place_details first"),
         )
-        assertTrue(keyedDesc.endsWith("place_details finds nothing."))
+        assertTrue(keyedDesc.endsWith("pick from its matches before falling back."))
         val historyTurn1 = backend.messagesSeen.last().filter { it !is AgentMessage.System }
 
         rig.settings.setString(SettingsRepository.KEY_PLACE_DETAILS_ENABLED, "false")
@@ -236,8 +237,8 @@ class AgentOrchestratorBraveFreezeTest {
         assertTrue("call_place must stay offered without place_details", backend.toolsSeen.last().contains("call_place"))
         assertTrue(backend.toolsSeen.last().contains("brave_place_search"))
         val baseDesc = descriptionOf(backend.schemasSeen.last(), "brave_place_search")!!
-        assertFalse("preference line must drop with the toggle", baseDesc.contains("Prefer place_details"))
-        assertTrue(baseDesc.startsWith("Searches for points of interest (POIs)"))
+        assertFalse("preference line must drop with the toggle", baseDesc.contains("use place_details first"))
+        assertTrue(baseDesc.startsWith("Area/near-me POI search:"))
         val historyTurn2 = backend.messagesSeen.last().filter { it !is AgentMessage.System }
         assertEquals(
             "history must be replayed verbatim across the toggle rebuild",
@@ -312,10 +313,10 @@ class AgentOrchestratorBraveFreezeTest {
         val detachedSystem = systemText(backend, backend.messagesSeen.lastIndex)
         assertTrue(detachedSystem.contains("AUTOMATION TURN: this turn runs from an automation rule"))
         assertTrue(detachedSystem.contains("cards, option lists, confirmations and calls are unavailable"))
-        assertTrue(detachedSystem.contains("use only the tools offered in this turn"))
+        assertTrue(detachedSystem.contains("must not be offered or promised"))
         assertFalse(backend.toolsSeen.last().contains("brave_place_search"))
         assertFalse(backend.toolsSeen.last().contains("place_details"))
-        assertFalse(backend.schemasSeen.last().contains("Prefer place_details"))
+        assertFalse(backend.schemasSeen.last().contains("use place_details first"))
 
         assertTrue(orchestrator.ask("привет") is AgentResult.Answer)
         assertFalse(

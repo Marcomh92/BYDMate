@@ -126,7 +126,7 @@ class AgentToolsPlacesTest {
         val t = tools()
         t.locationProvider = { 55.75 to 37.61 }
         val out = JSONObject(t.execute(AgentToolCall("1", "create_place", """{"name":"дом"}""")))
-        assertEquals("место с именем «дом» уже существует", out.getString("error"))
+        assertEquals("a place named \"дом\" already exists", out.getString("error"))
     }
 
     @Test fun create_place_radius_below_minimum_is_clamped() = runTest {
@@ -149,7 +149,7 @@ class AgentToolsPlacesTest {
         val t = tools()
         t.locationProvider = { 55.75 to 37.61 }
         val out = JSONObject(t.execute(AgentToolCall("1", "create_place", """{"name":"Новое"}""")))
-        assertEquals("достигнут предел в 50 мест", out.getString("error"))
+        assertEquals("limit of 50 places reached", out.getString("error"))
     }
 
     @Test fun create_place_only_one_coord_errors() = runTest {

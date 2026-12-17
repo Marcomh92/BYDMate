@@ -154,7 +154,7 @@ class AgentToolsBraveSearchTest {
         )
         coEvery { llmConnections.primary() } returns conn
         val out = JSONObject(tools().execute(AgentToolCall("1", "web_search", """{"query":"x"}""")))
-        assertEquals("поиск недоступен", out.getString("error"))
+        assertEquals("search unavailable", out.getString("error"))
     }
 
     // No Brave key: the injected client is never consulted, Exa flow is unchanged.
@@ -188,7 +188,7 @@ class AgentToolsBraveSearchTest {
     @Test fun `blank query reports missing query without spending any engine`() = runTest {
         keys(braveKey = "brave-key", exaKey = "exa-key")
         val out = JSONObject(tools().execute(AgentToolCall("1", "web_search", """{"query":"  "}""")))
-        assertEquals("не указан запрос", out.getString("error"))
+        assertEquals("query not specified", out.getString("error"))
         coVerify(exactly = 0) { brave.llmContext(any(), any(), any()) }
         coVerify(exactly = 0) { exa.search(any(), any()) }
     }
@@ -331,7 +331,10 @@ class AgentToolsBraveSearchTest {
         val keylessProps = keyless.getJSONObject("parameters").getJSONObject("properties")
         assertEquals(1, keylessProps.length())
         assertEquals("string", keylessProps.getJSONObject("query").getString("type"))
-        assertEquals("Web search outside other tools.", keyless.getString("description"))
+        assertEquals(
+            "General web search for facts, news and explanations; not for place lookups or navigation. Returns results only.",
+            keyless.getString("description"),
+        )
     }
 
     // A cancelled Brave call propagates instead of collapsing into a fallback.

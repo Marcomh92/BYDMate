@@ -91,6 +91,76 @@ class ActionDispatcherNavigateTest {
         }
     }
 
+    /** U3 §2: every successful navigate payload reports its [NavigationOutcome] — the effective
+     *  provider actually opened, the mode, and coordinates only when the intent carried them. */
+    @Test fun `navigation outcomes report provider mode destination and coordinates`() = runTest {
+        open("""{"shortcut":"home"}""").let { (res, _) ->
+            assertTrue(res.success)
+            assertEquals(
+                NavigationOutcome("yandex", NavigationMode.ROUTE, "home"),
+                res.navigation,
+            )
+        }
+        open("""{"lat":57.0,"lon":36.0}""").let { (res, _) ->
+            assertTrue(res.success)
+            assertEquals(
+                NavigationOutcome("google", NavigationMode.ROUTE, "57.0,36.0", 57.0, 36.0),
+                res.navigation,
+            )
+        }
+        open("""{"query":"кафе"}""").let { (res, _) ->
+            assertTrue(res.success)
+            assertEquals(
+                NavigationOutcome("google", NavigationMode.SEARCH, "кафе"),
+                res.navigation,
+            )
+        }
+        open("""{"show":true,"lat":55.75,"lon":37.62,"label":"Кафе"}""").let { (res, _) ->
+            assertTrue(res.success)
+            assertEquals(
+                NavigationOutcome("google", NavigationMode.SHOW, "Кафе", 55.75, 37.62),
+                res.navigation,
+            )
+        }
+        open("""{"show":true,"lat":55.75,"lon":37.62}""").let { (res, _) ->
+            assertEquals(
+                NavigationOutcome("google", NavigationMode.SHOW, "55.75,37.62", 55.75, 37.62),
+                res.navigation,
+            )
+        }
+        open("""{"shortcut":"dacha"}""").let { (res, _) ->
+            assertFalse(res.success)
+            assertEquals(null, res.navigation)
+        }
+        assertEquals(null, DispatchResult(true).navigation)
+    }
+
+    @Test fun `configured providers report their own ids in the outcome`() = runTest {
+        selectNavigator(RouteNavigatorUris.DGIS)
+        installDgis()
+        open("""{"lat":57.0,"lon":36.0}""").let { (res, _) ->
+            assertEquals(
+                NavigationOutcome("dgis", NavigationMode.ROUTE, "57.0,36.0", 57.0, 36.0),
+                res.navigation,
+            )
+        }
+
+        selectNavigator("waze")
+        installWaze()
+        open("""{"shortcut":"home"}""").let { (res, _) ->
+            assertEquals(
+                NavigationOutcome("waze", NavigationMode.ROUTE, "home"),
+                res.navigation,
+            )
+        }
+        open("""{"lat":57.0,"lon":36.0}""").let { (res, _) ->
+            assertEquals(
+                NavigationOutcome("waze", NavigationMode.ROUTE, "57.0,36.0", 57.0, 36.0),
+                res.navigation,
+            )
+        }
+    }
+
     /** #190: the setting sends the route to 2GIS, package pinned, longitude first. */
     @Test fun `2GIS chosen gets the route, search and point, and falls back to Yandex while missing`() = runTest {
         selectNavigator(RouteNavigatorUris.DGIS)
@@ -99,6 +169,11 @@ class ActionDispatcherNavigateTest {
         open("""{"lat":57.0,"lon":36.0}""").let { (res, intent) ->
             assertTrue("missing: success", res.success)
             assertTrue("missing: the reason must mention the fallback: ${res.reason}", res.reason!!.contains("2ГИС"))
+            assertEquals(
+                "missing: the outcome names the Yandex fallback actually opened",
+                NavigationOutcome("yandex", NavigationMode.ROUTE, "57.0,36.0", 57.0, 36.0),
+                res.navigation,
+            )
             assertEquals("missing: uri", "yandexnavi://build_route_on_map?lat_to=57.0&lon_to=36.0", intent!!.dataString)
             assertEquals("missing: package", null, intent.`package`)
         }
@@ -126,6 +201,11 @@ class ActionDispatcherNavigateTest {
         open("""{"lat":57.0,"lon":36.0}""").let { (res, intent) ->
             assertTrue("missing: success", res.success)
             assertTrue("missing: the reason must mention the fallback: ${res.reason}", res.reason!!.contains("Яндекс Карты"))
+            assertEquals(
+                "missing: the outcome names the Yandex fallback actually opened",
+                NavigationOutcome("yandex", NavigationMode.ROUTE, "57.0,36.0", 57.0, 36.0),
+                res.navigation,
+            )
             assertEquals("missing: uri", "yandexnavi://build_route_on_map?lat_to=57.0&lon_to=36.0", intent!!.dataString)
             assertEquals("missing: package", null, intent.`package`)
         }
@@ -166,12 +246,22 @@ class ActionDispatcherNavigateTest {
         open("""{"lat":57.0,"lon":36.0}""").let { (res, intent) ->
             assertTrue("missing: success", res.success)
             assertTrue("missing: the reason must mention the fallback: ${res.reason}", res.reason!!.contains("Waze"))
+            assertEquals(
+                "missing: the outcome names the Yandex fallback actually opened",
+                NavigationOutcome("yandex", NavigationMode.ROUTE, "57.0,36.0", 57.0, 36.0),
+                res.navigation,
+            )
             assertEquals("missing: uri", "yandexnavi://build_route_on_map?lat_to=57.0&lon_to=36.0", intent!!.dataString)
             assertEquals("missing: package", null, intent.`package`)
         }
         // Waze chosen but absent: Home stays on the Navigator's own shortcut, as before.
-        open("""{"shortcut":"home"}""").let { (_, intent) ->
+        open("""{"shortcut":"home"}""").let { (res, intent) ->
             assertEquals("missing, home: action", "ru.yandex.yandexmaps.action.ROUTE_TO_HOME_SHORTCUT", intent!!.action)
+            assertEquals(
+                "missing, home: the outcome names the Yandex fallback actually opened",
+                NavigationOutcome("yandex", NavigationMode.ROUTE, "home"),
+                res.navigation,
+            )
         }
 
         installWaze()
@@ -290,6 +380,33 @@ class ActionDispatcherNavigateTest {
         installYandexMaps()
         assertTrue("setting maps, installed", dispatcher.willOpenMaps(org.json.JSONObject("""{"lat":57.0,"lon":36.0}""")))
         assertTrue("setting maps, shortcut", dispatcher.willOpenMaps(org.json.JSONObject("""{"shortcut":"home"}""")))
+    }
+
+    /** U3: every failed navigate dispatch leaves `navigation` null — only a launch that
+     *  actually reached its app reports an outcome. Covers the missing-coordinates branch,
+     *  show-without-coordinates, an unknown shortcut under an installed Waze, and the
+     *  explicit-Maps branch without coordinates. (A pinned-launch failure cannot be forced
+     *  under Robolectric — see the gap note on the Google pinning test above.) */
+    @Test fun `failed navigations carry no navigation outcome`() = runTest {
+        open("""{"label":"nowhere"}""").let { (res, _) ->
+            assertFalse("missing coordinates: fails", res.success)
+            assertEquals("missing coordinates: no outcome", null, res.navigation)
+        }
+        open("""{"show":true,"label":"nowhere"}""").let { (res, _) ->
+            assertFalse("show without coordinates: fails", res.success)
+            assertEquals("show without coordinates: no outcome", null, res.navigation)
+        }
+        open("""{"app":"maps","label":"nowhere"}""").let { (res, _) ->
+            assertFalse("maps branch without coordinates: fails", res.success)
+            assertEquals("maps branch without coordinates: no outcome", null, res.navigation)
+        }
+
+        selectNavigator("waze")
+        installWaze()
+        open("""{"shortcut":"dacha"}""").let { (res, _) ->
+            assertFalse("unknown shortcut under installed Waze: fails", res.success)
+            assertEquals("unknown shortcut under installed Waze: no outcome", null, res.navigation)
+        }
     }
 
     private fun selectNavigator(value: String) {

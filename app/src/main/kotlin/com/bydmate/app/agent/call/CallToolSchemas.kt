@@ -14,21 +14,25 @@ import org.json.JSONObject
  * phone comes from the cached or looked-up place, and the call is confirmed through the Place
  * card's Call action or a later turn.
  */
+private const val CALL_CONTACT_DESCRIPTION =
+    "Call a phone-book contact (two-step). Use for 'call <contact>' or a picked contact " +
+        "option; not for a place — use call_place. Resolve from the phone book only. Several " +
+        "matches return a choice list (awaiting_selection, or spoken_only with options and " +
+        "surface=unavailable). Otherwise the first request never dials: confirmation_requested " +
+        "with a Contact card (surface shown/queued/failed) or surface=unavailable — ask aloud. " +
+        "Confirm by a card Call tap or a later call with the same contact, optionally " +
+        "phone_index or a verified number from a prior lookup (if both are given they must name " +
+        "the same row, else invalid_phone_index). Several numbers with no phone_index: ask by " +
+        "position (first, second, …). queued/failed means no card on screen — follow the hint; " +
+        "no_number means no callable stored number — never invent one."
+
 internal fun callContactSchema(): JSONObject = JSONObject()
     .put("type", "function")
     .put(
         "function",
         JSONObject()
             .put("name", CallToolContributor.TOOL_CALL_CONTACT)
-            .put(
-                "description",
-                "Call a contact from the phone book. The first request shows the Contact card " +
-                    "with every stored number and asks confirmation; it never dials in the same " +
-                    "turn. Confirm by tapping a number's Call button on the card or calling " +
-                    "this tool again in a later turn with the same contact, optionally with " +
-                    "phone_index (1-based among the contact's stored numbers) or a verified " +
-                    "number. Numbers come only from the phone book; never invent one.",
-            )
+            .put("description", CALL_CONTACT_DESCRIPTION)
             .put(
                 "parameters",
                 JSONObject()
@@ -40,7 +44,7 @@ internal fun callContactSchema(): JSONObject = JSONObject()
                                 "contact",
                                 JSONObject()
                                     .put("type", "string")
-                                    .put("description", "Contact name or a picked contact label"),
+                                    .put("description", "Contact name or picked label"),
                             )
                             .put(
                                 "phone_index",
@@ -49,7 +53,7 @@ internal fun callContactSchema(): JSONObject = JSONObject()
                                     .put("minimum", 1)
                                     .put(
                                         "description",
-                                        "1-based number index when the contact has several numbers (2 = second, 3 = third)",
+                                        "1-based position in the contact's complete stored number list (2 = second); use to choose or confirm among several stored numbers",
                                     ),
                             )
                             .put(
@@ -58,7 +62,7 @@ internal fun callContactSchema(): JSONObject = JSONObject()
                                     .put("type", "string")
                                     .put(
                                         "description",
-                                        "Exact number from a contact lookup; must belong to the contact",
+                                        "Verified number from a prior lookup; selects/confirms the matching stored row and must be one of that contact's stored numbers (never invented). If both phone_index and number are given they must name the same row (otherwise invalid_phone_index)",
                                     ),
                             ),
                     )
@@ -74,11 +78,17 @@ internal fun callPlaceSchema(): JSONObject = JSONObject()
             .put("name", CallToolContributor.TOOL_CALL_PLACE)
             .put(
                 "description",
-                "Call a place by name or by the label from a prior place result. Uses the " +
-                    "backend-verified phone number from the cached or presented place, or from " +
-                    "an active place lookup; never accepts a phone number argument. The first " +
-                    "request shows the Place card with a Call button and asks confirmation; a " +
-                    "later-turn confirmation or the card Call tap places the call.",
+                "Call a place or business (two-step). Use for a place by name or a picked place " +
+                    "option; not for a person — use call_contact. Resolve place and phone from " +
+                    "the cached/presented place or active lookup; never supply or invent a " +
+                    "number. Several matches return a choice list (awaiting_selection, or " +
+                    "spoken_only with options and surface=unavailable). Otherwise the first " +
+                    "request returns confirmation_requested with a Place card (surface " +
+                    "shown/queued/failed) or surface=unavailable — ask aloud. queued/failed " +
+                    "means no card on screen — follow the hint; expired means ask to repeat; " +
+                    "no_phone means no verified dialable phone. Confirm via the card's Call tap " +
+                    "or a later repeat with the same query or card option, which places the " +
+                    "call.",
             )
             .put(
                 "parameters",
@@ -91,13 +101,13 @@ internal fun callPlaceSchema(): JSONObject = JSONObject()
                                 "query",
                                 JSONObject()
                                     .put("type", "string")
-                                    .put("description", "Place name or option label from a prior result"),
+                                    .put("description", "Place name or prior option label; do not add details the driver did not give"),
                             )
                             .put(
                                 "city",
                                 JSONObject()
                                     .put("type", "string")
-                                    .put("description", "City, when it is not named in the query; optional"),
+                                    .put("description", "City if not in query; optional"),
                             ),
                     )
                     .put("required", JSONArray().put("query")),

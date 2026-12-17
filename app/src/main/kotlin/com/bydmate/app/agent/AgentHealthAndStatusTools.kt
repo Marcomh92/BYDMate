@@ -122,7 +122,7 @@ internal suspend fun appendVehicleStateV5Extras(
 internal suspend fun buildCarHealthJson(args: JSONObject, ctx: CarHealthContext): String {
     val section = args.optString("section").trim().lowercase(Locale.ROOT).ifEmpty { "all" }
     if (section !in CAR_HEALTH_SECTIONS) {
-        return JSONObject().put("error", "неизвестный раздел диагностики: $section").toString()
+        return JSONObject().put("error", "unknown car health section: $section").toString()
     }
     val wanted = if (section == "all") CAR_HEALTH_SECTIONS else setOf(section)
     val out = JSONObject()
@@ -264,7 +264,7 @@ internal suspend fun buildRecentTripsJson(args: JSONObject, tripDao: TripDao): S
 }
 
 internal suspend fun buildTripCountersJson(ctx: TripQueryContext): String {
-    val resets = ctx.tripCounterResets ?: return """{"error":"счётчики поездок недоступны"}"""
+    val resets = ctx.tripCounterResets ?: return """{"error":"trip counters unavailable"}"""
     if (resets.state(1).value == null || resets.state(2).value == null) {
         runCatching { resets.load() }.rethrowCancellation()
     }
@@ -394,8 +394,8 @@ internal suspend fun buildHelpSearchJson(
     voiceLangCode: String,
 ): String {
     val query = args.optString("query").trim()
-    if (query.isEmpty()) return """{"error":"не указан поисковый запрос"}"""
-    val docs = inAppDocs ?: return """{"error":"справка недоступна"}"""
+    if (query.isEmpty()) return """{"error":"search query not specified"}"""
+    val docs = inAppDocs ?: return """{"error":"help unavailable"}"""
     val docLang = DocLanguage.forAppLanguage(voiceLangCode)
     val hits = runCatching { docs.searchHelp(query, docLang, limit = MAX_HELP_HITS) }
         .rethrowCancellation().getOrDefault(emptyList())
@@ -434,7 +434,7 @@ internal suspend fun buildAppChangelogJson(
 ): String {
     val unavailable = {
         JSONObject()
-            .put("error", "список изменений недоступен")
+            .put("error", "changelog unavailable")
             .put("current_version", currentAppVersion)
             .toString()
     }

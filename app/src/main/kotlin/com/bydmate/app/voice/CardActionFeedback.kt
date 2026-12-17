@@ -5,11 +5,12 @@ import com.bydmate.app.R
 /**
  * Maps card-action machine reason tags to localized feedback resources.
  *
- * The navigator's tool JSON keeps its Russian `message`/`manual` sentences for the model; card
- * actions never enter history, so their Toasts use these resources instead. Place/contact call
- * card tags report what the call starter actually did (started, dial screen opened, permission,
- * no phone/number, expiry); the contact-specific no-number/expiry strings avoid place wording.
- * Unknown tags return null and let the caller fall back to the raw message.
+ * Card outcomes carry English model-facing `message`/`manual` sentences; card actions never enter
+ * history, so their Toasts use these localized resources instead. Place/contact call card tags
+ * report what the call starter actually did (started, dial screen opened, permission, no
+ * phone/number, expiry); the contact-specific no-number/expiry strings avoid place wording.
+ * Unknown tags return null so the UI uses the localized generic done/failed string, never the
+ * English model message.
  */
 internal object CardActionFeedback {
 

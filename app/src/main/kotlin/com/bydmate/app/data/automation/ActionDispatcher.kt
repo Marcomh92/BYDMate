@@ -69,15 +69,44 @@ import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.math.ceil
 
+/** What a navigate action asked the target app to do: start a route, open search, or show a pin. */
+enum class NavigationMode {
+    /** Start a destination route. */
+    ROUTE,
+
+    /** Open the app's map search; no route starts from this action. */
+    SEARCH,
+
+    /** Drop a pin / show a point without building a route. */
+    SHOW,
+}
+
+/**
+ * The app-level effect of a navigation launch, before any foreground verification of the vehicle
+ * app. [providerId] is the effective navigator id (`google`, `yandex`, `dgis`, `maps` or `waze`).
+ * Destination coordinates are present only when the intent carried finite values.
+ */
+data class NavigationOutcome(
+    val providerId: String,
+    val mode: NavigationMode,
+    val destination: String?,
+    val destinationLat: Double? = null,
+    val destinationLon: Double? = null,
+    val waypoints: List<String> = emptyList(),
+)
+
 /**
  * [daemonRestarting]: the cluster projection failed because its daemon is restarting (retriable, not broken).
  * [errorCode]: optional machine-readable failure code for agent tools and diagnostics.
+ * [navigation]: set when a navigate action reached its app; callers commit route state only after
+ * foreground verification succeeds.
  */
 data class DispatchResult(
     val success: Boolean,
     val reason: String? = null,
     val daemonRestarting: Boolean = false,
     val errorCode: String? = null,
+    val navigation: NavigationOutcome? = null,
 )
 
 @Singleton
@@ -1561,9 +1590,27 @@ class ActionDispatcher @Inject @Suppress("LongParameterList") constructor( // Hi
         val (navigator, fallbackReason) = resolveNavigator()
         // app="maps" (voice: «…в Яндекс Картах») or Maps as the settings default mirror the
         // whole command set, Home/Work shortcut included, into Yandex Maps.
-        if (isMapsRequest(payload) || navigator == RouteNavigatorUris.MAPS) {
+        val mapsBranch = isMapsRequest(payload) || navigator == RouteNavigatorUris.MAPS
+        if (mapsBranch) {
             return navigateMaps(payload, shortcut)
+                .withNavigation(navigationOutcome(RouteNavigatorUris.MAPS, payload, shortcut))
         }
+        val providerId = when {
+            // Home/Work shortcuts always reach the Navigator's saved favorite, except Waze's own.
+            shortcut != null && navigator == RouteNavigatorUris.WAZE -> RouteNavigatorUris.WAZE
+            shortcut != null -> RouteNavigatorUris.YANDEX
+            else -> navigator
+        }
+        return sendIntentOnNavigator(payload, shortcut, navigator, fallbackReason)
+            .withNavigation(navigationOutcome(providerId, payload, shortcut))
+    }
+
+    private fun sendIntentOnNavigator(
+        payload: JSONObject,
+        shortcut: String?,
+        navigator: String,
+        fallbackReason: String?,
+    ): DispatchResult {
         // Navigator's own saved Home/Work: exported shortcut actions on its MapActivity
         // resolve the address internally, so no coordinates are needed. Undocumented
         // (launcher-shortcut contract); tryStartActivity degrades to a clear error if
@@ -1614,6 +1661,48 @@ class ActionDispatcher @Inject @Suppress("LongParameterList") constructor( // Hi
             RouteNavigatorUris.route(navigator, lat, lon),
             "navigate:$lat,$lon", fallbackReason,
         )
+    }
+
+    private fun DispatchResult.withNavigation(outcome: NavigationOutcome?): DispatchResult =
+        if (success && outcome != null) copy(navigation = outcome) else this
+
+    private fun navigationOutcome(
+        providerId: String,
+        payload: JSONObject,
+        shortcut: String?,
+    ): NavigationOutcome? {
+        val query = payload.optString("query").trim().takeIf { it.isNotEmpty() }
+        val lat = payload.optDouble("lat", Double.NaN)
+        val lon = payload.optDouble("lon", Double.NaN)
+        val coords = if (lat.isFinite() && lon.isFinite()) lat to lon else null
+        val label = payload.optString("label").trim().takeIf { it.isNotEmpty() }
+        return when {
+            shortcut != null -> NavigationOutcome(
+                providerId = providerId,
+                mode = NavigationMode.ROUTE,
+                destination = shortcut,
+            )
+            query != null -> NavigationOutcome(
+                providerId = providerId,
+                mode = NavigationMode.SEARCH,
+                destination = query,
+            )
+            coords != null && payload.optBoolean("show", false) -> NavigationOutcome(
+                providerId = providerId,
+                mode = NavigationMode.SHOW,
+                destination = label ?: "${coords.first},${coords.second}",
+                destinationLat = coords.first,
+                destinationLon = coords.second,
+            )
+            coords != null -> NavigationOutcome(
+                providerId = providerId,
+                mode = NavigationMode.ROUTE,
+                destination = "${coords.first},${coords.second}",
+                destinationLat = coords.first,
+                destinationLon = coords.second,
+            )
+            else -> null
+        }
     }
 
     /** Per-command target of a navigate payload: Maps only when the driver named it. */

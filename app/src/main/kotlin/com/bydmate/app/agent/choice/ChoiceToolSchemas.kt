@@ -6,8 +6,9 @@ import org.json.JSONObject
 /**
  * The `present_options` tool schema.
  *
- * The description is the contract with the model: call this instead of reading a list aloud, and
- * then ask which one. Kept short because the schema array is part of the cached prompt prefix.
+ * The description is the contract with the model: call this only for options the assistant
+ * assembled itself, then ask which one. Kept short because the schema array is part of the cached
+ * prompt prefix.
  *
  * The advertised shape matches what [ChoiceToolContributor] actually accepts: `options` is the only
  * required field (a blank `kind` becomes `generic`, a blank `id` is synthesised), and the five-option
@@ -19,15 +20,21 @@ internal fun presentOptionsSchema(): JSONObject = JSONObject().apply {
         put("name", "present_options")
         put(
             "description",
-            "Show the choice options as a list on the screen. Call it and immediately ask which option. " +
-                "Returns the number of options, not text. The list stays valid for about 60 seconds.",
+            "Present options you assembled yourself on screen and ask which one. Use only " +
+                "when no earlier tool already presented a choice list or card — follow its " +
+                "hint instead; calling this again replaces the current list. Returns status " +
+                "awaiting_selection (on screen) or spoken_only with returned option labels; " +
+                "it does not return a text answer. The list lasts about 60 seconds; expired " +
+                "means offer it again. Never invent options; id is opaque for " +
+                "selection/feedback. Validation failures return only error and hint.",
         )
         put("parameters", JSONObject().apply {
             put("type", "object")
             put("properties", JSONObject().apply {
                 put("kind", JSONObject().apply {
                     put("type", "string")
-                    put("description", "contact / destination / poi / charger / generic")
+                    put("enum", JSONArray(listOf("contact", "destination", "poi", "charger", "generic")))
+                    put("description", "List kind; blank becomes generic")
                 })
                 put("title", JSONObject().apply {
                     put("type", "string")
@@ -35,7 +42,7 @@ internal fun presentOptionsSchema(): JSONObject = JSONObject().apply {
                 })
                 put("options", JSONObject().apply {
                     put("type", "array")
-                    put("description", "Up to 5 options")
+                    put("description", "Up to 5 option objects with label (required) and optional id/detail; label/detail are shown or spoken, id is opaque")
                     put("maxItems", 5)
                     put("items", JSONObject().apply {
                         put("type", "object")

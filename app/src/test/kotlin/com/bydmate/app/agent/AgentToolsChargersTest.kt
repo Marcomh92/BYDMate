@@ -150,13 +150,13 @@ class AgentToolsChargersTest {
         assertTrue(out.has("note"))
     }
 
-    // (e) search failure -> Russian error, not the raw exception.
-    @Test fun find_chargers_search_failure_returns_russian_error() = runTest {
+    // (e) search failure -> fixed English error, not the raw exception.
+    @Test fun find_chargers_search_failure_returns_english_error() = runTest {
         tools.locationProvider = { 53.9 to 27.56 }
         coEvery { chargerSearchClient.find(53.9, 27.56, any(), any()) } returns
             Result.failure(RuntimeException("boom"))
         val out = findChargers()
-        assertEquals("сервис поиска зарядок недоступен, попробуй позже", out.getString("error"))
+        assertEquals("charger search service unavailable, try again later", out.getString("error"))
     }
 
     // (f) radius_km is capped at 100 even if the LLM asks for more.
@@ -181,11 +181,11 @@ class AgentToolsChargersTest {
         coVerify(exactly = 0) { weather.geocode(any()) }
     }
 
-    // (h) neither destination nor coordinates -> unchanged Russian error.
+    // (h) neither destination nor coordinates -> fixed English error.
     @Test fun navigate_to_without_destination_or_coordinates_reports_error() = runTest {
         val out = JSONObject(tools.execute(call("navigate_to", "{}")))
         assertFalse(out.has("ok"))
-        assertEquals("не указано, куда ехать", out.getString("error"))
+        assertEquals("destination not specified", out.getString("error"))
         coVerify(exactly = 0) { dispatcher.dispatch(any(), any()) }
     }
 
@@ -228,8 +228,16 @@ class AgentToolsChargersTest {
         assertFalse(first.has("connectors_unknown"))
         assertEquals("connector", out.getString("status_scope"))
         val note = out.getString("note")
-        assertTrue(note, note.contains("по прямой"))
+        assertTrue(note, note.contains("straight-line"))
         assertTrue(note, note.contains("navigate_to"))
+        assertTrue(note, note.contains("this replaces the active route and drops its stops"))
+        assertTrue(
+            note,
+            note.contains(
+                "if the driver wants to keep the current route and add the charger as a stop, " +
+                    "use navigation_add_stop when the active provider supports stops",
+            ),
+        )
     }
 
     // Type2-only №46 is left out for a GB/T car; busy and broken GB/T stations stay, marked.
@@ -301,7 +309,7 @@ class AgentToolsChargersTest {
         assertTrue(out.getBoolean("status_known"))
         // The status is the whole station's, not the car's connector's.
         assertEquals("station", out.getString("status_scope"))
-        assertTrue(out.getString("note").contains("занятость по станции целиком, про разъём машины неизвестно"))
+        assertTrue(out.getString("note").contains("occupancy is for the station as a whole; the car's connector occupancy is unknown"))
         val first = out.getJSONArray("chargers").getJSONObject(0)
         assertEquals("busy", first.getString("status"))
         assertFalse(first.has("connectors_total"))
@@ -325,7 +333,7 @@ class AgentToolsChargersTest {
             assertEquals(0, s.getInt("connectors_free"))
             assertEquals(unknown, s.getInt("connectors_unknown"))
         }
-        assertTrue(out.getString("note").contains("нет данных о занятости"))
+        assertTrue(out.getString("note").contains("no occupancy data"))
     }
 
     @Test fun openstreetmap_answer_says_connectors_and_status_are_unknown() = runTest {
@@ -423,7 +431,7 @@ class AgentToolsChargersTest {
         val out = findChargers()
         assertEquals(listOf("Позади"), out.chargerNames())
         assertEquals("behind", out.getJSONArray("chargers").getJSONObject(0).getString("position"))
-        assertTrue(out.getString("note").contains("впереди"))
+        assertTrue(out.getString("note").contains("no stations found ahead"))
     }
 
     @Test fun ahead_asked_while_parked_says_the_direction_is_unknown() = runTest {
@@ -431,7 +439,7 @@ class AgentToolsChargersTest {
         coEvery { chargerSearchClient.find(any(), any(), any(), any()) } returns osm(stationAt("Рядом", 1.0))
         val out = findChargers("""{"where":"ahead"}""")
         assertEquals("around", out.getString("where"))
-        assertTrue(out.getString("note").contains("направление движения неизвестно"))
+        assertTrue(out.getString("note").contains("direction of travel unknown"))
         assertFalse(out.getJSONArray("chargers").getJSONObject(0).has("position"))
     }
 
@@ -481,7 +489,10 @@ class AgentToolsChargersTest {
         assertEquals(listOf("around", "ahead"),
             props.getJSONObject("where").getJSONArray("enum").let { a -> (0 until a.length()).map { a.getString(it) } })
         val description = schema.getString("description")
-        assertTrue(description, description.contains("on the way"))
-        assertTrue(description, description.contains("navigate_to"))
+        assertTrue(description, description.contains("ahead on active route"))
+        assertTrue(description, description.contains("status_stale=true"))
+        assertTrue(description, description.contains("never 'free now'"))
+        assertTrue(description, description.contains("connector_known/status_known=false"))
+        assertTrue(description, description.contains("navigate_to(lat/lon): replaces route and drops stops"))
     }
 }

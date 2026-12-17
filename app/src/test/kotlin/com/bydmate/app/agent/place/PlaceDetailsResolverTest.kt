@@ -97,7 +97,7 @@ class PlaceDetailsResolverTest {
 
         assertTrue(result is PlaceLookupResult.Failed)
         assertEquals("key_missing", (result as PlaceLookupResult.Failed).status)
-        assertTrue(result.hint.contains("ключ"))
+        assertEquals("Google Maps Platform key required in settings", result.hint)
         coVerify(exactly = 0) { google.search(any(), any(), any(), any(), any()) }
         coVerify(exactly = 0) { overpass.search(any(), any(), any()) }
     }
@@ -123,7 +123,7 @@ class PlaceDetailsResolverTest {
 
         assertTrue(result is PlaceLookupResult.Failed)
         assertEquals("key_missing", (result as PlaceLookupResult.Failed).status)
-        assertTrue(result.hint.contains("ключ"))
+        assertEquals("Brave Search key required in settings", result.hint)
         coVerify(exactly = 0) { brave.placeSearch(any(), any()) }
     }
 

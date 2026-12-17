@@ -58,7 +58,7 @@ class GooglePlaceDetailsClient @Inject constructor(
         apiKey: String,
         language: String,
     ): Result<List<PlaceDetails>> = withContext(Dispatchers.IO) {
-        if (apiKey.isBlank()) return@withContext Result.failure(IOException("нет ключа Maps Platform"))
+        if (apiKey.isBlank()) return@withContext Result.failure(IOException("Maps Platform key required in settings"))
         try {
             val placesHttp = http.newBuilder().callTimeout(callTimeoutMs, TimeUnit.MILLISECONDS).build()
             val today = todayCalendar()

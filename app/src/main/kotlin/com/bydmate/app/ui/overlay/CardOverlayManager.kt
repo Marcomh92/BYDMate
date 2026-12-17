@@ -40,26 +40,34 @@ import kotlinx.coroutines.flow.MutableStateFlow
  * the close button and context actions must work while driving.
  *
  * Only one card is active at a time. State is memory-only; a new card replaces the previous one
- * and its fresh [AssistantCard.cardId] restarts the countdown ring. A card already visible when a
- * choice session starts stays only until its TTL; the next replacement is refused and the stale
- * card is dismissed. The auto-dismiss timer lives here on the main looper — not in a ViewModel —
- * because the card outlives any screen. A replacement card and a non-Call card action clear a
- * pending place/contact call confirmation through [PlaceCallDispatcher] and
- * [ContactCallDispatcher], except a replacement card's own Call/CallContact ref; a Call or
- * CallContact action leaves the opaque ref for [PlaceCallDispatcher.dialByRef] /
- * [ContactCallDispatcher.dialByRef] to consume. Close, hide, the auto-hide timeout, geometry loss
- * and refusal drop only the card UI: the pending confirmation and its own [SessionSurfaceLease]
- * stay alive until the dispatcher's 60 s TTL, consumption or an explicit cancel. All window work
- * runs on the main looper; teardown removes the view before destroying its lifecycle owner,
- * matching the other overlays in this package.
+ * and its fresh [AssistantCard.cardId] restarts the countdown ring. Foreground ownership and the
+ * FIFO queue behind choices/confirmations live in [CardSurfaceArbiter]: when it drains a queued
+ * card this manager attaches it through [show] and acquires the visible `card:<id>` lease while
+ * the queued `card-queue:<id>` lease is still held, so the surface count never dips; a queued
+ * informational card keeps that queue lease until it leaves the screen. A visible card replaced
+ * while a choice or confirmation is foreground is requeued by the broker rather than lost. The
+ * auto-dismiss timer lives here on the main looper — not in a ViewModel — because the card
+ * outlives any screen. A replacement card and a non-Call card action clear a pending
+ * place/contact call confirmation through [PlaceCallDispatcher] and [ContactCallDispatcher],
+ * except the incoming card's own Call/CallContact ref, queued cards' refs and an in-flight tap
+ * ref; a Call or CallContact action leaves the opaque ref for [PlaceCallDispatcher.dialByRef] /
+ * [ContactCallDispatcher.dialByRef] to consume. Close, hide, the auto-hide timeout and geometry
+ * loss drop the card UI and notify the broker to drain the next surface: the pending
+ * confirmation (unless replaced by a non-Call action) and its own [SessionSurfaceLease] stay
+ * alive until the dispatcher's 60 s TTL, consumption or an explicit cancel. A refusal returns false
+ * without attaching; the broker requeues the incoming card and has already requeued a replaced
+ * visible card when a choice or confirmation took the foreground. All window work runs
+ * on the main looper; teardown removes the view before destroying its lifecycle owner, matching
+ * the other overlays in this package.
  *
  * A card with [AssistantCard.actions] is awaiting the driver: while it is visible, this manager
  * holds an unbounded [SessionSurfaceLease] through a lease slot, so a replacement acquires the new
  * lease before dropping the old one and a delayed auto-hide timer can never let the lease expire
  * while the card is still on screen. An informational card without actions (e.g. weather) acquires
- * no lease. This card's lease is released on every path that takes the card off screen — action
- * dispatch, close, auto-hide timeout, replacement by an informational card, geometry/refusal
- * dismissal and attach failure.
+ * no visible lease unless it was queued, in which case the broker retains the queue lease. This
+ * card's lease is released on every path that takes the card off screen — action dispatch, close,
+ * auto-hide timeout, replacement by an informational card, geometry-loss dismissal and attach
+ * failure.
  */
 @Singleton
 @Suppress("TooManyFunctions") // window lifecycle, geometry and timer helpers live together
@@ -111,15 +119,16 @@ class CardOverlayManager @Inject constructor(
     /**
      * Attaches (or replaces) the visible card and reports whether it is really on screen.
      *
-     * Refuses when the overlay permission is missing, a choice session owns the surface, the
-     * assistant overlay is hidden, or the remaining vertical space is below the minimum available
-     * height enforced by [computeCardLayout].
+     * Refuses when the overlay permission is missing, a choice/confirmation foreground owns the
+     * screen (per [CardSurfaceArbiter.canShow]), the assistant overlay is hidden, or the remaining
+     * vertical space is below the minimum available height enforced by [computeCardLayout].
      * Like the choice overlay, a non-main caller waits for the posted attach result because the
      * tool result/hint depends on whether the card actually appeared.
      */
     @Suppress("TooGenericExceptionCaught") // main-looper boundary: attach failures return false
     override fun show(card: AssistantCard): Boolean {
         if (Looper.myLooper() == Looper.getMainLooper()) return attachSafely(card)
+        val previousId = state.value?.card?.cardId
         val latch = CountDownLatch(1)
         val attached = AtomicBoolean(false)
         if (!main.post {
@@ -129,6 +138,8 @@ class CardOverlayManager @Inject constructor(
                     Log.e(TAG, "attach failed: ${e.javaClass.simpleName}")
                     state.value = null
                     releaseLease()
+                    detach()
+                    arbiter.onCardDismissed(previousId ?: card.cardId)
                 } finally {
                     latch.countDown()
                 }
@@ -147,8 +158,11 @@ class CardOverlayManager @Inject constructor(
         attach(card)
     } catch (e: RuntimeException) {
         Log.e(TAG, "attach failed: ${e.javaClass.simpleName}")
+        val failedId = state.value?.card?.cardId
         state.value = null
         releaseLease()
+        detach()
+        if (failedId != null) arbiter.onCardDismissed(failedId)
         false
     }
 
@@ -172,19 +186,19 @@ class CardOverlayManager @Inject constructor(
             return false
         }
         if (!arbiter.canShow()) {
-            Log.i(TAG, "choice session active -- card suppressed")
-            dismissActive()
+            Log.i(TAG, "choice or confirmation foreground -- card suppressed")
             return false
         }
         val currentGeometry = geometry ?: return false
         val layout = layoutFor(currentGeometry) ?: return false
         // Replacing the previous card drops a stale pending call confirmation before the new card
-        // takes over, except the pending record created for this incoming card's own Call action.
-        // Place refs use the `place-call-` namespace and contact refs `contact-call-`, so passing
-        // the same exempt ref to both dispatchers can only match the owning dispatcher's pending.
-        val exemptRef = callRefOf(card)
-        placeCalls?.clearPending(exemptRef)
-        contactCalls?.clearPending(exemptRef)
+        // takes over, except call refs of this incoming card, cards still waiting in the queue and
+        // a Call/CallContact tap currently being consumed. Place refs use the `place-call-`
+        // namespace and contact refs `contact-call-`, so the shared exemption set maps only to
+        // the owning dispatcher's pending record.
+        val exemptRefs = arbiter.exemptRefsForIncoming(card)
+        placeCalls?.clearPendingExcept(exemptRefs)
+        contactCalls?.clearPendingExcept(exemptRefs)
         // Acquire the replacement card's unbounded lease before releasing the previous card's lease
         // so the active surface count never dips to zero during an actionable-card handoff; the
         // card's own auto-hide timer releases it when visible duration ends.
@@ -193,27 +207,19 @@ class CardOverlayManager @Inject constructor(
         } else {
             releaseLease()
         }
+        val previousId = state.value?.card?.cardId
         state.value = SurfaceState(card, layout.maxHeightPx)
         if (window == null) {
             window = try {
                 realAttach(layout)
             } catch (e: RuntimeException) {
-                attachFailed(e)
+                attachFailed(e, previousId)
             }
         }
         val handle = window ?: return false
         applyWindowLayout(handle, layout)
         scheduleAutoHide(card.cardId, card.ttlMs)
         return true
-    }
-
-    /** The opaque call ref carried by an incoming callable card, if any. */
-    private fun callRefOf(card: AssistantCard): String? = card.actions.firstNotNullOfOrNull { action ->
-        when (action) {
-            is CardAction.Call -> action.placeRef
-            is CardAction.CallContact -> action.contactRef
-            else -> null
-        }
     }
 
     private fun applyGeometry(newGeometry: OverlayGeometry?) {
@@ -295,6 +301,9 @@ class CardOverlayManager @Inject constructor(
 
     @Suppress("TooGenericExceptionCaught") // subscriber callback boundary: card must still dismiss
     private fun dispatchAction(action: CardAction) {
+        // A Call/CallContact tap's ref must stay live until the launched executor coroutine
+        // consumes it, even if draining the queue immediately shows the next queued card.
+        arbiter.protectCallRef(action)
         try {
             onAction?.invoke(action)
         } catch (e: RuntimeException) {
@@ -329,15 +338,18 @@ class CardOverlayManager @Inject constructor(
      * consumption or an explicit cancel/replace.
      */
     private fun dismissActive(clearPending: Boolean = false) {
+        val dismissedId = state.value?.card?.cardId
         releaseLease()
         if (clearPending) {
-            placeCalls?.clearPending()
-            contactCalls?.clearPending()
+            val exemptRefs = arbiter.exemptQueuedRefs()
+            placeCalls?.clearPendingExcept(exemptRefs)
+            contactCalls?.clearPendingExcept(exemptRefs)
         }
         autoHide?.let { main.removeCallbacks(it) }
         autoHide = null
         state.value = null
         detach()
+        if (dismissedId != null) arbiter.onCardDismissed(dismissedId)
     }
 
     /** Releases the visible card's session lease; safe when absent or already released. */
@@ -351,10 +363,12 @@ class CardOverlayManager @Inject constructor(
         handle.destroy()
     }
 
-    private fun attachFailed(e: RuntimeException): WindowHandle? {
+    private fun attachFailed(e: RuntimeException, previousId: String?): WindowHandle? {
         Log.e(TAG, "attach failed: ${e.javaClass.simpleName}")
         state.value = null
         releaseLease()
+        detach()
+        if (previousId != null) arbiter.onCardDismissed(previousId)
         return null
     }
 

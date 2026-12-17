@@ -1,9 +1,11 @@
 package com.bydmate.app.agent.place
 
+import com.bydmate.app.agent.cards.testCardEmissionGate
 import android.app.Application
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import com.bydmate.app.agent.AgentToolCall
+import com.bydmate.app.agent.SessionSurfaceLease
 import com.bydmate.app.agent.call.CallOutcome
 import com.bydmate.app.agent.call.CallStarter
 import com.bydmate.app.agent.call.CallStarterResolver
@@ -12,7 +14,9 @@ import com.bydmate.app.agent.call.PlaceDialOutcome
 import com.bydmate.app.agent.cards.AssistantCard
 import com.bydmate.app.agent.cards.CardAction
 import com.bydmate.app.agent.cards.CardEmissionGate
+import com.bydmate.app.agent.cards.CardSurfaceHints
 import com.bydmate.app.agent.cards.FakeCardPresenter
+import com.bydmate.app.agent.cards.testCardSurfaceArbiter
 import com.bydmate.app.agent.cards.TravelBasis
 import com.bydmate.app.agent.choice.ChoiceClock
 import com.bydmate.app.agent.choice.ChoiceOption
@@ -93,7 +97,7 @@ class PlaceDetailsToolContributorTest {
     private val location = FakeLocation()
     private lateinit var choices: ChoiceSessionManager
     private lateinit var choicePresenter: FakeChoicePresenter
-    private val gate = CardEmissionGate()
+    private val gate = testCardEmissionGate()
     private val navState = NavigationStateStore()
     private val navResolver = mockk<NavigationProviderResolver>()
     private lateinit var cards: FakeCardPresenter
@@ -279,7 +283,8 @@ class PlaceDetailsToolContributorTest {
         assertEquals(1500, result.getInt("travel_m"))
         assertEquals("traffic_aware", result.getString("travel_basis"))
         assertEquals("Аптека 36.6, Ленина 1", result.getString("destination"))
-        assertTrue(result.getString("hint").contains("Карточка"))
+        assertEquals("shown", result.getString("surface"))
+        assertTrue(result.getString("hint").contains("The place card is already on screen"))
 
         val card = cards.shown.single() as AssistantCard.Place
         assertEquals("Аптека 36.6", card.name)
@@ -300,11 +305,51 @@ class PlaceDetailsToolContributorTest {
             val result = JSONObject(contributor.execute(call(), args("Аптека"))!!)
 
             assertEquals("found", result.getString("status"))
-            assertTrue(result.getString("hint").contains("Экран недоступен"))
+            assertEquals("unavailable", result.getString("surface"))
+            assertTrue(result.getString("hint").contains("Screen unavailable: name only what is in the result"))
             assertTrue(cards.shown.isEmpty())
         } finally {
             gate.endTurn()
         }
+    }
+
+    // U2 §6: a live choice foreground queues the Place card; the found JSON stays
+    // complete but must report surface=queued with the shared queued hint.
+    @Test
+    fun `queued card keeps the found JSON with the queued surface and hint`() = runTest {
+        coEvery { resolver.lookup(any(), any(), any(), any()) } returns
+            PlaceLookupResult.Found("google", listOf(place()))
+        val lease = SessionSurfaceLease(ChoiceClock { 0L })
+        val arbiter = testCardSurfaceArbiter(lease)
+        arbiter.beginChoicePresentation("blocker-choice")
+        val local = PlaceDetailsToolContributor(
+            resolver, travel, settings, location, choices, CardEmissionGate(arbiter),
+            navState, navResolver, context, AppStrings(context),
+        ).apply { injectCardPresenter(cards) }
+
+        val result = JSONObject(local.execute(call(), args("Аптека"))!!)
+
+        assertEquals(true, result.getBoolean("ok"))
+        assertEquals("found", result.getString("status"))
+        assertEquals("queued", result.getString("surface"))
+        assertEquals(CardSurfaceHints.QUEUED, result.getString("hint"))
+        assertTrue(cards.shown.isEmpty())
+    }
+
+    // U2 §6: a presenter that refuses the card yields surface=failed with the shared
+    // failed hint; the found JSON is still returned in full.
+    @Test
+    fun `refused card keeps the found JSON with the failed surface and hint`() = runTest {
+        coEvery { resolver.lookup(any(), any(), any(), any()) } returns
+            PlaceLookupResult.Found("google", listOf(place()))
+        cards.showResult = false
+
+        val result = JSONObject(contributor.execute(call(), args("Аптека"))!!)
+
+        assertEquals(true, result.getBoolean("ok"))
+        assertEquals("found", result.getString("status"))
+        assertEquals("failed", result.getString("surface"))
+        assertEquals(CardSurfaceHints.FAILED, result.getString("hint"))
     }
 
     @Test
@@ -319,7 +364,7 @@ class PlaceDetailsToolContributorTest {
         assertEquals("estimate", result.getString("travel_basis"))
         assertEquals(900, result.getInt("travel_m"))
         assertTrue(!result.has("travel_s"))
-        assertTrue(result.getString("hint").contains("прямой"))
+        assertTrue(result.getString("hint").contains("straight-line distance"))
         assertEquals(1, cards.shown.size)
     }
 
@@ -333,8 +378,9 @@ class PlaceDetailsToolContributorTest {
 
         assertEquals(true, result.getBoolean("ok"))
         assertEquals("awaiting_selection", result.getString("status"))
+        assertEquals("shown", result.getString("surface"))
         assertEquals(3, result.getJSONArray("options").length())
-        assertTrue(result.getString("hint").contains("экране"))
+        assertTrue(result.getString("hint").contains("already on screen"))
         assertEquals("place", choices.current()?.kind)
         assertTrue(cards.shown.isEmpty())
     }
@@ -348,7 +394,8 @@ class PlaceDetailsToolContributorTest {
         val result = JSONObject(contributor.execute(call(), args("Аптека"))!!)
 
         assertEquals("spoken_only", result.getString("status"))
-        assertTrue(result.getString("hint").contains("номерам"))
+        assertEquals("unavailable", result.getString("surface"))
+        assertTrue(result.getString("hint").contains("list the options by number"))
         assertTrue(cards.shown.isEmpty())
     }
 

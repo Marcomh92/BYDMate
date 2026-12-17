@@ -168,7 +168,7 @@ class AgentToolsSearchTest {
         )
         coEvery { llmConnections.primary() } returns conn
         val out = JSONObject(tools().execute(AgentToolCall("1", "web_search", """{"query":"x"}""")))
-        assertEquals("поиск недоступен", out.getString("error"))
+        assertEquals("search unavailable", out.getString("error"))
         coVerify(exactly = 0) { openRouterClient.chatRaw(any(), any(), any(), any(), any(), any()) }
     }
 
@@ -178,7 +178,7 @@ class AgentToolsSearchTest {
         val conn = LlmConnection(LlmConnectionResolver.ID_CUSTOM, "Своё", "https://example.com/v1", "ck", "custom-model")
         coEvery { llmConnections.primary() } returns conn
         val out = JSONObject(tools().execute(AgentToolCall("1", "web_search", """{"query":"x"}""")))
-        assertEquals("поиск недоступен", out.getString("error"))
+        assertEquals("search unavailable", out.getString("error"))
         coVerify(exactly = 0) { openRouterClient.chatRaw(any(), any(), any(), any(), any(), any()) }
     }
 
@@ -187,6 +187,6 @@ class AgentToolsSearchTest {
         coEvery { settingsRepository.getString(SettingsRepository.KEY_EXA_API_KEY, "") } returns ""
         coEvery { llmConnections.primary() } returns null
         val out = JSONObject(tools().execute(AgentToolCall("1", "web_search", """{"query":"x"}""")))
-        assertEquals("поиск недоступен", out.getString("error"))
+        assertEquals("search unavailable", out.getString("error"))
     }
 }

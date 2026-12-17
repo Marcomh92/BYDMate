@@ -115,7 +115,7 @@ class Wave5A0LanguagesAndCacheTest {
     }.timeInMillis
 
     @Test
-    fun `dispatchJson passes localized non cjk errors with code and masks cjk or java exceptions`() = runTest {
+    fun `dispatchJson maps errors by code and hides raw localized text`() = runTest {
         every { gate.vehicleSnapshot() } returns AgentToolsReadTest.snapshot(speed = 0)
         val t = newTools()
         val localized = listOf(
@@ -128,7 +128,11 @@ class Wave5A0LanguagesAndCacheTest {
         for (res in localized) {
             coEvery { dispatcher.dispatch(any(), any()) } returns res
             val out = JSONObject(t.execute(AgentToolCall("1", "vehicle_control", """{"command":"windows_close_all"}""")))
-            assertEquals(res.reason, out.getString("error"))
+            // dispatchJson derives the model-facing text from the machine code only:
+            // park_required maps to the fixed English text; code-less localized reasons
+            // collapse to the generic English failure. Raw reasons never pass through.
+            val expectedError = if (res.errorCode == "park_required") "only when parked" else "action failed"
+            assertEquals("for ${res.reason}", expectedError, out.getString("error"))
             assertTrue("missing code for ${res.reason}: $out", out.optString("code").isNotBlank())
             if (res.errorCode != null) assertEquals(res.errorCode, out.getString("code"))
         }

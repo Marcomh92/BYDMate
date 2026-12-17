@@ -140,7 +140,11 @@ class SettlementSearchClientTest {
     @Test fun timeout_fails_instead_of_hanging() = runTest {
         client = newClient(OkHttpClient.Builder().readTimeout(200, TimeUnit.MILLISECONDS).build())
         server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
-        assertTrue(client.search(54.0, 27.0, 15_000, 50_000).isFailure)
+        val result = client.search(54.0, 27.0, 15_000, 50_000)
+        assertTrue(result.isFailure)
+        val message = result.exceptionOrNull()?.message.orEmpty()
+        assertTrue("message was: $message", message.startsWith("map servers unavailable: overpass "))
+        assertTrue("message was: $message", message.contains(", nominatim "))
     }
 
     // Review of 30f1f01d: Overpass reports runtime errors inside a 200 via "remark", with an
@@ -187,6 +191,10 @@ class SettlementSearchClientTest {
         val result = client.search(54.0, 27.0, 15_000, 50_000)
         val elapsedMs = (System.nanoTime() - t0) / 1_000_000
         assertTrue(result.isFailure)
+        assertTrue(
+            "message was: ${result.exceptionOrNull()?.message}",
+            result.exceptionOrNull()?.message.orEmpty().contains("map servers did not answer within"),
+        )
         assertTrue("took ${elapsedMs}ms", elapsedMs < 3_000)
     }
 

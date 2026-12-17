@@ -261,7 +261,7 @@ class AgentToolsReadTest {
         val t = tools()
         t.locationProvider = { null }
         val out = JSONObject(t.execute(AgentToolCall("1", "get_weather", "{}")))
-        assertEquals("нет GPS и не указан город", out.getString("error"))
+        assertEquals("no GPS and no city specified", out.getString("error"))
         coVerify(exactly = 0) { weather.forecast(any(), any()) }
         coVerify(exactly = 0) { weather.geocode(any()) }
     }
@@ -317,22 +317,22 @@ class AgentToolsReadTest {
     }
 
     // Pin: raw English exception messages ("timeout") must never leak into the error JSON.
-    @Test fun get_weather_forecast_failure_reports_russian_error() = runTest {
+    @Test fun get_weather_forecast_failure_reports_english_error() = runTest {
         val t = tools()
         t.locationProvider = { 55.0 to 37.0 }
         coEvery { weather.forecast(55.0, 37.0) } returns Result.failure(RuntimeException("timeout"))
         val out = JSONObject(t.execute(AgentToolCall("1", "get_weather", "{}")))
-        assertEquals("погода недоступна", out.getString("error"))
+        assertEquals("weather unavailable", out.getString("error"))
     }
 
-    // Pin: WeatherClient.UserError is the one failure whose Russian message passes through.
-    @Test fun get_weather_city_not_found_passes_russian_message_through() = runTest {
+    // Pin: WeatherClient.UserError is the one failure whose English message passes through.
+    @Test fun get_weather_city_not_found_passes_english_message_through() = runTest {
         val t = tools()
         t.locationProvider = { 55.0 to 37.0 }
         coEvery { weather.geocode("Хзгородск") } returns
-            Result.failure(WeatherClient.UserError("город не найден"))
+            Result.failure(WeatherClient.UserError("city not found"))
         val out = JSONObject(t.execute(AgentToolCall("1", "get_weather", """{"city":"Хзгородск"}""")))
-        assertEquals("город не найден", out.getString("error"))
+        assertEquals("city not found", out.getString("error"))
     }
 
     @Test fun query_trips_computes_avg_consumption() = runTest {
@@ -347,7 +347,7 @@ class AgentToolsReadTest {
     @Test fun query_trips_bad_period_reports_error() = runTest {
         val out = JSONObject(tools().execute(
             AgentToolCall("1", "query_trips", """{"period":"year"}""")))
-        assertEquals("укажи period (day/week/month) или даты from и to в формате ГГГГ-ММ-ДД", out.getString("error"))
+        assertEquals("specify period (day/week/month) or from and to dates in YYYY-MM-DD format", out.getString("error"))
     }
 
     @Test fun query_charges_includes_ac_dc_split() = runTest {
@@ -362,14 +362,14 @@ class AgentToolsReadTest {
 
     @Test fun unknown_tool_reports_error() = runTest {
         val out = JSONObject(tools().execute(AgentToolCall("1", "nope", "{}")))
-        assertEquals("неизвестный инструмент nope", out.getString("error"))
+        assertEquals("unknown tool nope", out.getString("error"))
     }
 
-    // Pin: malformed tool-call JSON must report a fixed Russian error, never leak the
-    // raw parser exception (which would be English).
-    @Test fun malformed_arguments_json_reports_russian_error() = runTest {
+    // Pin: malformed tool-call JSON must report a fixed English error, never leak the
+    // raw parser exception.
+    @Test fun malformed_arguments_json_reports_english_error() = runTest {
         val out = JSONObject(tools().execute(AgentToolCall("1", "get_vehicle_state", "{not json")))
-        assertEquals("некорректные аргументы", out.getString("error"))
+        assertEquals("invalid arguments", out.getString("error"))
     }
 
     @Test fun vehicle_state_maps_cabin_sensors() = runTest {

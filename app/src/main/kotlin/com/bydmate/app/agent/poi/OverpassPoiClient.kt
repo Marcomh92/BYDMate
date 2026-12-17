@@ -64,7 +64,7 @@ class OverpassPoiClient @Inject constructor(
             return@withContext Result.success(it)
         }
         val result = withTimeoutOrNull(totalTimeoutMs) { queryAnyHost(request.kind, box) }
-            ?: Result.failure(IOException("серверы POI не ответили за ${totalTimeoutMs / 1000} с"))
+            ?: Result.failure(IOException("POI servers did not answer within ${totalTimeoutMs / 1000} s"))
         result.getOrNull()?.let { cache.put(key, nowMs(), it) }
         result
     }
@@ -98,7 +98,7 @@ class OverpassPoiClient @Inject constructor(
                 throw e
             }
         }
-        return Result.failure(IOException("POI-серверы недоступны: ${lastError?.let(::mapOutcome)}"))
+        return Result.failure(IOException("POI servers unavailable: ${lastError?.let(::mapOutcome)}"))
     }
 
     private fun queryOf(kind: PoiKind, box: CorridorBounds): String {

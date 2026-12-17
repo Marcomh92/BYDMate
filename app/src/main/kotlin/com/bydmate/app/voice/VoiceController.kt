@@ -974,9 +974,10 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
 
     /**
      * A tap on a card context action: runs the allow-listed navigation tool on the controller scope
-     * at most one in-flight tap at a time, and surfaces its user-facing sentence (or a localized
-     * fallback) as a Toast. A tap while an action is running gets a localized busy Toast instead of
-     * being silently dropped. It never touches the mic session, TTS or the conversation history.
+     * at most one in-flight tap at a time, and surfaces the localized machine-tag feedback (or the
+     * generic localized done/failed fallback) as a Toast without displaying raw model-facing
+     * outcome text. A tap while an action is running gets a localized busy Toast instead of being
+     * silently dropped. It never touches the mic session, TTS or the conversation history.
      */
     @Suppress("TooGenericExceptionCaught") // boundary: a card action failure must not reach the process handler
     private fun onCardAction(action: CardAction) {
@@ -989,7 +990,6 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
             try {
                 val outcome = executor.execute(action)
                 val message = localizedCardFeedback(outcome)
-                    ?: outcome.message?.takeIf { it.isNotBlank() }
                     ?: when (outcome) {
                         is CardActionOutcome.Ok -> appStrings.get(R.string.card_action_done)
                         is CardActionOutcome.Failed -> appStrings.get(R.string.card_action_failed)
@@ -1003,7 +1003,7 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
         }
     }
 
-    /** Localizes feedback from machine tags; unmapped tags fall back to the navigator message. */
+    /** Localizes feedback from machine tags; unmapped tags return null for the generic fallback. */
     private fun localizedCardFeedback(outcome: CardActionOutcome): String? {
         val tags = listOfNotNull(outcome.reasonTag, outcome.manualTag)
         val resources = tags.map { CardActionFeedback.feedbackRes(it) }
@@ -1282,16 +1282,19 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
         val route = agentTools.routeHomeWork(shortcut, go)
         val name = route.placeName
         val lang = agentIdentity().language
-        val failure = route.error?.let { error ->
-            Failure(error, when {
+        val failure = if (route.error != null) {
+            val localized = when {
                 installedNavigator() == null -> VoiceOverlayText.noNavigator(lang)
                 route.viaPlace -> VoiceOverlayText.routeFailed(lang)
                 route.addressMissing -> VoiceOverlayText.addressNotFound(
                     lang, VoiceOverlayText.homeWorkPlaceName(lang, shortcut) ?: name,
                 )
-                // The action named its own reason (no accessibility, split restore): say that one.
-                else -> null
-            })
+                else -> VoiceOverlayText.routeFailed(lang)
+            }
+            // route.error is model-facing English; the UI overlay and journal stay localized.
+            Failure(localized, localized)
+        } else {
+            null
         }
         val via = if (route.viaPlace) "place" else "navigator"
         report("navigate=$shortcut", "cmd=navigate shortcut=$shortcut go=$go via=$via", failure, transcript, decodeMs)

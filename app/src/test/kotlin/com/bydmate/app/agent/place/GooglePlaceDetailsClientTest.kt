@@ -47,6 +47,7 @@ class GooglePlaceDetailsClientTest {
         val result = client.search("Аптека", null, anchor, "   ", "ru")
 
         assertTrue(result.isFailure)
+        assertEquals("Maps Platform key required in settings", result.exceptionOrNull()?.message)
         assertEquals(0, server.requestCount)
     }
 

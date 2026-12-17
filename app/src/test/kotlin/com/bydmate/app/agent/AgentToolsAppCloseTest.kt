@@ -66,7 +66,7 @@ class AgentToolsAppCloseTest {
         val t = tools()
         t.launcherAppsProvider = { listOf("Шахматы" to "com.example.chess") }
         val out = create(t, """[{"kind":"app_close","app":"тетрис"}]""")
-        assertTrue(out.getString("error").contains("не найдено"))
+        assertTrue(out.getString("error").contains("not found"))
     }
 
     @Test fun `create with media_key play and pause`() = runTest {

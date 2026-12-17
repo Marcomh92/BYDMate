@@ -116,7 +116,7 @@ class SettlementSearchClient @Inject constructor(private val http: OkHttpClient)
                 }
             } ?: run {
                 Log.w(TAG, "search: no answer within ${totalTimeoutMs}ms")
-                Result.failure(IOException("серверы карт не ответили за ${totalTimeoutMs / 1000} с"))
+                Result.failure(IOException("map servers did not answer within ${totalTimeoutMs / 1000} s"))
             }
         }
 
@@ -133,7 +133,10 @@ class SettlementSearchClient @Inject constructor(private val http: OkHttpClient)
             try {
                 reverse(lat, lon, language)
             } catch (e: IOException) {
-                throw IOException("серверы карт недоступны: overpass ${mapOutcome(overpassError)}, nominatim ${mapOutcome(e)}")
+                throw IOException(
+                    "map servers unavailable: overpass ${mapOutcome(overpassError)}, " +
+                        "nominatim ${mapOutcome(e)}",
+                )
             }
         }
 

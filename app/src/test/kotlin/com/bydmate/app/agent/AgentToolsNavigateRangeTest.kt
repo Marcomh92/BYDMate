@@ -85,7 +85,7 @@ class AgentToolsNavigateRangeTest {
         assertTrue(out.has("reserve_km"))
         // distance_km is straight-line × road factor, not the Navigator's routed distance —
         // the note keeps the LLM from voicing it as an exact figure (field report 2026-07-14)
-        assertTrue(out.getString("note").contains("примерн"))
+        assertTrue(out.getString("note").contains("approximate"))
         assertTrue(out.getString("note").contains("get_route_info"))
     }
 

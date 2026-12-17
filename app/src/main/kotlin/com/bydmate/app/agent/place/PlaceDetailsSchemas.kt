@@ -19,10 +19,15 @@ internal fun placeDetailsSchema(): JSONObject = JSONObject()
             .put("name", "place_details")
             .put(
                 "description",
-                "Finds the address, today's opening hours, phone and driving time from the car to a specific place. " +
-                    "Call when the driver asks about a specific place, its hours, phone, how to get there or to call it. " +
-                    "One match shows a Place card with route and Call actions when known; several matches ask to pick one. " +
-                    "Do not use for general web search, area/near-me searches or places along the route.",
+                "Look up one specific named place for address, today's opening hours, phone, " +
+                    "driving time and a Place card. Use first for one named place; not for " +
+                    "area/near-me (use brave_place_search when offered), on-route places (use " +
+                    "find_on_route) or general web search. One match returns details and a " +
+                    "Place card with route/Call actions when known (surface=queued means the " +
+                    "card is not on screen — follow the hint). Several matches ask the driver " +
+                    "to choose returned options (up to 5); no match/failure returns an honest " +
+                    "error. Fall back to brave_place_search when offered and this is " +
+                    "unavailable/no match or a requested call lacks a verified phone.",
             )
             .put(
                 "parameters",
@@ -35,13 +40,13 @@ internal fun placeDetailsSchema(): JSONObject = JSONObject()
                                 "query",
                                 JSONObject()
                                     .put("type", "string")
-                                    .put("description", "Place name and/or address, e.g. \"Apteka 36.6\""),
+                                    .put("description", "Place name/address, e.g. \"Apteka 36.6\"; do not add details the driver did not give"),
                             )
                             .put(
                                 "city",
                                 JSONObject()
                                     .put("type", "string")
-                                    .put("description", "City, if not named in query; optional"),
+                                    .put("description", "City if not named in query; optional"),
                             ),
                     )
                     .put("required", JSONArray().put("query")),

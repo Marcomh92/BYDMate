@@ -27,7 +27,7 @@ import org.junit.Test
 
 /**
  * Contract of [BraveToolContributor]: key gating, the five MCP tool schemas, execution mapping,
- * compact failure JSON (fixed Russian, no secrets), and the [AgentTools] miss taxonomy for
+ * compact English failure JSON `{error, hint}` (no secrets), and the [AgentTools] miss taxonomy for
  * key-gated packs. Tier T2: one test per distinct branch.
  */
 @Suppress("LargeClass") // one contributor harness for all five pack tools, every branch side by side
@@ -52,6 +52,15 @@ class BraveToolContributorTest {
     private fun schema(name: String): JSONObject =
         contributor().schemas().first { it.getJSONObject("function").getString("name") == name }
             .getJSONObject("function")
+
+    // A1: validation/error results are exactly {error, hint} — the original literal plus a
+    // non-blank corrective hint, never a renamed key or a message field.
+    private fun assertErrorOnly(out: String?, literal: String) {
+        val json = JSONObject(out!!)
+        assertEquals(literal, json.getString("error"))
+        assertTrue("hint for <$literal> must be non-blank", json.getString("hint").isNotBlank())
+        assertEquals("error result must carry only error+hint: $out", 2, json.length())
+    }
 
     // --- identity ---
 
@@ -139,23 +148,23 @@ class BraveToolContributorTest {
     @Test fun `brave pack schema descriptions pin the upstream defaults and ranges`() {
         fun props(name: String) = schema(name).getJSONObject("parameters").getJSONObject("properties")
         fun desc(name: String, prop: String) = props(name).getJSONObject(prop).getString("description")
-        assertEquals("Results per page 1-20, default 10", desc("brave_local_search", "count"))
+        assertEquals("Results 1-20, default 10", desc("brave_local_search", "count"))
         assertEquals(
-            "Content filtering: off|moderate|strict (default moderate)",
+            "Safesearch: off|moderate|strict, default moderate",
             desc("brave_local_search", "safesearch"),
         )
-        assertEquals("Enable spell checking (default true)", desc("brave_local_search", "spellcheck"))
-        assertEquals("Results per page 1-50, default 20", desc("brave_news_search", "count"))
-        assertEquals("Results per page 1-50, default 20", desc("brave_video_search", "count"))
-        assertEquals("Results per page 1-200, default 50", desc("brave_image_search", "count"))
+        assertEquals("Spellcheck, default true", desc("brave_local_search", "spellcheck"))
+        assertEquals("Results 1-50, default 20", desc("brave_news_search", "count"))
+        assertEquals("Results 1-50, default 20", desc("brave_video_search", "count"))
+        assertEquals("Results 1-200, default 50", desc("brave_image_search", "count"))
         assertEquals(
-            "Content filtering: off|strict (default strict)",
+            "Safesearch: off|strict, default strict",
             desc("brave_image_search", "safesearch"),
         )
-        assertEquals("Number of results to return 1-50, default 20.", desc("brave_place_search", "count"))
-        assertEquals("Distance units: metric or imperial (default metric).", desc("brave_place_search", "units"))
+        assertEquals("Results 1-50, default 20.", desc("brave_place_search", "count"))
+        assertEquals("Units: metric|imperial, default metric.", desc("brave_place_search", "units"))
         assertEquals(
-            "Safe search level: off|moderate|strict (default strict).",
+            "Safe search: off|moderate|strict, default strict.",
             desc("brave_place_search", "safesearch"),
         )
         // ui_lang ships on the web-style tools and on place search.
@@ -168,15 +177,15 @@ class BraveToolContributorTest {
     // place_details preference line is applied per assembled build by AgentTools (pinned in
     // AgentOrchestratorBraveFreezeTest), never baked into this shared schema.
     @Test fun `place tool static description is the base text and the builder only appends the preference line`() {
-        val base = "Searches for points of interest (POIs) in a specified geographic area using Brave's Place " +
-            "Search API. Returns title, address, phone, today's hours, rating, categories, coordinates " +
-            "and url. At least one of query, location, or latitude+longitude is required."
+        val base = "Area/near-me POI search: returns title, address, phone, today's hours, rating, " +
+            "categories, coordinates (when available) and url; no travel time/route. Requires " +
+            "query, location, or latitude+longitude."
         assertEquals(base, schema("brave_place_search").getString("description"))
         assertEquals(base, bravePlaceSearchDescription(placeDetailsAvailable = false))
         assertEquals(
-            base + " Prefer place_details for one specific named place (address, hours, travel time, phone or a " +
-                "call); use brave_place_search for area or near-me searches, or as the fallback when " +
-                "place_details finds nothing.",
+            base + " For one specific named place, use place_details first. Use brave_place_search for " +
+                "area/near-me searches, or when place_details is unavailable, finds no match, or returns " +
+                "no phone for a requested call; pick from its matches before falling back.",
             bravePlaceSearchDescription(placeDetailsAvailable = true),
         )
     }
@@ -200,17 +209,17 @@ class BraveToolContributorTest {
     @Test fun `missing query is a fixed error before the key is read`() = runTest {
         listOf("brave_local_search", "brave_news_search", "brave_video_search", "brave_image_search").forEach { name ->
             val blank = JSONObject().put("query", "  ")
-            assertEquals("""{"error":"не указан запрос"}""", contributor().execute(call(name), blank))
-            assertEquals("""{"error":"не указан запрос"}""", contributor().execute(call(name), JSONObject()))
+            assertErrorOnly(contributor().execute(call(name), blank), "query not specified")
+            assertErrorOnly(contributor().execute(call(name), JSONObject()), "query not specified")
         }
         coVerify(exactly = 0) { search.localSearch(any(), any(), any()) }
     }
 
-    @Test fun `missing key fails closed with the russian hint and never calls the client`() = runTest {
+    @Test fun `missing key fails closed with the english hint and never calls the client`() = runTest {
         val args = JSONObject().put("query", "погода")
-        assertEquals(
-            """{"error":"Brave Search недоступен: нет ключа"}""",
+        assertErrorOnly(
             contributor().execute(call("brave_local_search"), args),
+            "Brave Search unavailable: no key",
         )
         coVerify(exactly = 0) { search.localSearch(any(), any(), any()) }
         coVerify(exactly = 0) { search.newsSearch(any(), any(), any()) }
@@ -230,7 +239,7 @@ class BraveToolContributorTest {
         keyed()
         coEvery { search.newsSearch(any(), any(), any()) } returns Result.failure(RuntimeException("HTTP 429 quota crossed"))
         val out = contributor().execute(call("brave_news_search"), JSONObject().put("query", "q"))!!
-        assertEquals("""{"error":"поиск Brave не удался"}""", out)
+        assertErrorOnly(out, "Brave search failed")
         assertFalse(out.contains("brave-key"))
         assertFalse(out.contains("429"))
     }
@@ -436,16 +445,16 @@ class BraveToolContributorTest {
             JSONObject().put("latitude", 55.0),
             JSONObject().put("longitude", "далеко"),
         ).forEach { args ->
-            assertEquals("""{"error":"не указан запрос или место"}""", contributor().execute(call("brave_place_search"), args))
+            assertErrorOnly(contributor().execute(call("brave_place_search"), args), "query or place not specified")
         }
         coVerify(exactly = 0) { places.placeSearch(any(), any()) }
     }
 
     @Test fun `place without key fails closed`() = runTest {
         val args = JSONObject().put("query", "кофе")
-        assertEquals(
-            """{"error":"Brave Search недоступен: нет ключа"}""",
+        assertErrorOnly(
             contributor().execute(call("brave_place_search"), args),
+            "Brave Search unavailable: no key",
         )
         coVerify(exactly = 0) { places.placeSearch(any(), any()) }
     }
@@ -454,7 +463,7 @@ class BraveToolContributorTest {
         keyed()
         coEvery { places.placeSearch(any(), any()) } returns Result.failure(RuntimeException("HTTP 500"))
         val out = contributor().execute(call("brave_place_search"), JSONObject().put("query", "кофе"))!!
-        assertEquals("""{"error":"поиск Brave не удался"}""", out)
+        assertErrorOnly(out, "Brave search failed")
         assertFalse(out.contains("brave-key"))
     }
 
@@ -573,11 +582,11 @@ class BraveToolContributorTest {
                     1500,
                     TravelBasis.TRAFFIC_AWARE,
                 ),
-                shown = true,
+                disposition = com.bydmate.app.agent.cards.CardDisposition.SHOWN,
                 callRef = "place-call-1",
             )
         }
-        val turnGate = AgentTurnGate(com.bydmate.app.agent.cards.CardEmissionGate())
+        val turnGate = AgentTurnGate(com.bydmate.app.agent.cards.testCardEmissionGate())
         turnGate.beginTurn(true)
         val location = FixedLocation()
         val c = contributor().apply {
@@ -588,8 +597,18 @@ class BraveToolContributorTest {
             injectTurnGate(turnGate)
         }
 
-        c.execute(call("brave_place_search"), JSONObject().put("query", "кофе"))
+        val resultJson = JSONObject(
+            c.execute(call("brave_place_search"), JSONObject().put("query", "кофе"))!!,
+        )
 
+        // U2 §6: the single-candidate bridge carries the additive surface/hint contract,
+        // and selecting/emitting the card costs no second Brave API call.
+        assertEquals("shown", resultJson.getString("surface"))
+        assertEquals(
+            "The place card is on screen; use only the facts in this result.",
+            resultJson.getString("hint"),
+        )
+        coVerify(exactly = 1) { places.placeSearch(any(), any()) }
         coVerify(exactly = 1) { presenter.presentResolved(any(), any()) }
         // toPlaceDetails trims the name; interior length is preserved in full.
         assertEquals(longName.trim(), targetSlot.captured.place.name)
@@ -623,8 +642,13 @@ class BraveToolContributorTest {
             injectLocation(FixedLocation())
         }
 
-        c.execute(call("brave_place_search"), JSONObject().put("query", "кофе"))
+        val resultJson = JSONObject(
+            c.execute(call("brave_place_search"), JSONObject().put("query", "кофе"))!!,
+        )
 
+        // U2 §6: no card is emitted for a multi-candidate result, so the base results
+        // carry no surface key at all (additive-only contract).
+        assertFalse(resultJson.has("surface"))
         coVerify(exactly = 0) { presenter.presentResolved(any(), any()) }
         val resolved = store.resolve("Вторая, Тверская 1", null)
         assertEquals("+79161234562", resolved?.candidate?.place?.phone)
@@ -643,8 +667,12 @@ class BraveToolContributorTest {
             injectPlaceDetails(presenter)
         }
 
-        c.execute(call("brave_place_search"), JSONObject().put("query", "кофе"))
+        val resultJson = JSONObject(
+            c.execute(call("brave_place_search"), JSONObject().put("query", "кофе"))!!,
+        )
 
+        // U2 §6: a coord-less single result emits no card, so no surface key either.
+        assertFalse(resultJson.has("surface"))
         coVerify(exactly = 0) { presenter.presentResolved(any(), any()) }
         assertNull(store.resolve("Кофейня Уют, Тверская 1", null))
     }
@@ -663,7 +691,7 @@ class BraveToolContributorTest {
                 estimate = TravelEstimate(
                     basis = TravelBasis.DISTANCE_UNKNOWN,
                 ),
-                shown = false,
+                disposition = com.bydmate.app.agent.cards.CardDisposition.UNAVAILABLE,
                 callRef = null,
             )
         }
@@ -673,8 +701,13 @@ class BraveToolContributorTest {
             injectLocation(FixedLocation(anchor = null))
         }
 
-        c.execute(call("brave_place_search"), JSONObject().put("query", "кофе"))
+        val resultJson = JSONObject(
+            c.execute(call("brave_place_search"), JSONObject().put("query", "кофе"))!!,
+        )
 
+        // U2 §6: the UNAVAILABLE disposition still bridges, with its surface/hint pair.
+        assertEquals("unavailable", resultJson.getString("surface"))
+        assertEquals("Screen unavailable: no card is on screen.", resultJson.getString("hint"))
         assertNull(targetSlot.captured.origin)
         assertEquals("+79161234562", targetSlot.captured.place.phone)
     }
@@ -703,13 +736,13 @@ class BraveToolContributorTest {
     @Test fun `advertised but unexecuted pack reports the wiring message`() = runTest {
         keyed()
         val out = agentWithPacks(contributor(), GhostContributor()).execute(call("ghost_tool"))
-        assertEquals("""{"error":"инструмент ghost_tool объявлен, но не выполнен"}""", out)
+        assertErrorOnly(out, "tool ghost_tool is declared but was not executed")
     }
 
     @Test fun `supported but unavailable pack reports not-available-in-session`() = runTest {
         // No key in the dao: advertised set is empty while supports() still claims the names.
         val out = agentWithPacks(contributor()).execute(call("brave_local_search"))
-        assertEquals("""{"error":"инструмент brave_local_search недоступен в этой сессии"}""", out)
+        assertErrorOnly(out, "tool brave_local_search is unavailable in this session")
     }
 
     @Test fun `key removed mid-session fails the next execute closed`() = runTest {
@@ -721,9 +754,9 @@ class BraveToolContributorTest {
         )
         assertTrue(withKey.has("results"))
         dao.map.remove(SettingsRepository.KEY_BRAVE_API_KEY)
-        assertEquals(
-            """{"error":"инструмент brave_local_search недоступен в этой сессии"}""",
+        assertErrorOnly(
             tools.execute(call("brave_local_search")),
+            "tool brave_local_search is unavailable in this session",
         )
         // The post-removal execute fell back to the taxonomy without spending the client again.
         coVerify(exactly = 1) { search.localSearch(any(), any(), any()) }
@@ -731,9 +764,9 @@ class BraveToolContributorTest {
 
     @Test fun `unknown tool name reports unknown instrument`() = runTest {
         keyed()
-        assertEquals(
-            """{"error":"неизвестный инструмент nope"}""",
+        assertErrorOnly(
             agentWithPacks(contributor()).execute(call("nope")),
+            "unknown tool nope",
         )
     }
 
@@ -746,7 +779,7 @@ class BraveToolContributorTest {
             AgentToolCall("1", "brave_local_search", """{"query":"q"}"""),
             allowAutomationTools = false,
         )
-        assertEquals("""{"error":"инструмент brave_local_search недоступен в этой сессии"}""", out)
+        assertErrorOnly(out, "tool brave_local_search is unavailable in this session")
         coVerify(exactly = 0) { search.localSearch(any(), any(), any()) }
     }
 }

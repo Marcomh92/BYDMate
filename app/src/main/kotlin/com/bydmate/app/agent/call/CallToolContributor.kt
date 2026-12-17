@@ -53,10 +53,10 @@ class CallToolContributor @Inject constructor() : AgentToolContributor {
     }
 
     private suspend fun callContact(args: JSONObject): String =
-        contactCalls?.execute(args) ?: unavailableJson("Звонок контакту недоступен — попробуй ещё раз.")
+        contactCalls?.execute(args) ?: unavailableJson("Contact call unavailable — try again.")
 
     private suspend fun callPlace(args: JSONObject): String =
-        placeCalls?.execute(args) ?: unavailableJson("Звонок по месту недоступен — попробуй ещё раз.")
+        placeCalls?.execute(args) ?: unavailableJson("Place call unavailable — try again.")
 
     private fun unavailableJson(hint: String): String = JSONObject()
         .put("ok", false)

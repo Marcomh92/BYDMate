@@ -1,20 +1,10 @@
 package com.bydmate.app.agent
 
-import com.bydmate.app.agent.call.CallToolContributor
-import com.bydmate.app.agent.choice.ChoiceToolContributor
-import com.bydmate.app.agent.contacts.ContactsToolContributor
-import com.bydmate.app.agent.context.ContextToolContributor
-import com.bydmate.app.agent.nav.NavigationToolContributor
-import com.bydmate.app.agent.place.PlaceDetailsToolContributor
-import com.bydmate.app.agent.poi.BravePlacePoiClient
-import com.bydmate.app.agent.poi.PoiSearchCache
-import com.bydmate.app.agent.poi.PoiToolContributor
 import com.bydmate.app.data.local.LocalePreferences
 import com.bydmate.app.data.local.dao.FakeSettingsDao
 import com.bydmate.app.data.repository.SettingsRepository
 import io.mockk.mockk
 import kotlinx.coroutines.test.runTest
-import okhttp3.OkHttpClient
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -27,12 +17,13 @@ import org.junit.Test
  * off, and must stay byte-stable across repeated builds. Manually built: adding a Hilt
  * contributor without updating [fullContributorSet] silently narrows this measurement, so the
  * pack list below must be kept in sync with `di/BraveContributorModule` and the other
- * contributor modules. No absolute cap is asserted here: the 15,000-char gate stays on the
- * legacy-only fixture in [AgentSchemaPrefixTest], and the pre-existing full-set overage is
- * recorded in `known_issues/BUG-008-full-tool-schema-over-15k.md` (measured 2026-12-16
- * post-W1: keyed 22,477 chars / 22,479 bytes, keyless 16,783 / 16,785, legacy 12,558 / 12,560;
- * the keyed figure grew with the six-parameter `web_search` schema and the Brave-pack rewording —
- * BUG-008 still holds older numbers; see also the `SCHEMA_BUDGET` lines printed by this class).
+ * contributor modules. The 15,000-char gate stays on the legacy-only fixture in
+ * [AgentSchemaPrefixTest]; the full keyed set carries the A2 ratchet ceiling of 30,000 UTF-8
+ * bytes asserted below (no headroom above it). Measured 2026-12-17 (T1, post-A2 diet):
+ * legacy 14,466 chars / 14,471 bytes, keyed full 29,825 chars / 29,832 bytes, keyless full
+ * 24,188 chars / 24,195 bytes, keyed place-off 28,596 chars / 28,603 bytes; counts
+ * 53 keyed / 48 keyless / 52 place-off / 35 detached, all byte-stable over two builds — see
+ * the `SCHEMA_BUDGET` lines printed by this class.
  */
 class BraveSchemaBudgetTest {
 
@@ -43,49 +34,28 @@ class BraveSchemaBudgetTest {
         return SettingsRepository(dao, mockk<LocalePreferences>(relaxed = true))
     }
 
-    private fun fullContributorSet(settings: SettingsRepository): Set<AgentToolContributor> {
-        val http = OkHttpClient()
-        val brave = BraveToolContributor(
-            BraveSearchClient(http),
-            BravePlacePoiClient(http, PoiSearchCache()),
-            settings,
-        )
-        return setOf(
-            brave,
-            CallToolContributor(),
-            ChoiceToolContributor(mockk(relaxed = true)),
-            ContactsToolContributor(mockk(relaxed = true), mockk(relaxed = true), mockk(relaxed = true)),
-            ContextToolContributor(mockk(relaxed = true), mockk(relaxed = true)),
-            NavigationToolContributor(mockk(relaxed = true), mockk(relaxed = true)),
-            PlaceDetailsToolContributor(
-                mockk(relaxed = true),
-                mockk(relaxed = true),
-                mockk(relaxed = true),
-                mockk(relaxed = true),
-                mockk(relaxed = true),
-                mockk(relaxed = true),
-                mockk(relaxed = true),
-                mockk(relaxed = true),
-                mockk(relaxed = true),
-                mockk(relaxed = true),
-            ),
-            PoiToolContributor(
-                mockk(relaxed = true),
-                mockk(relaxed = true),
-                mockk(relaxed = true),
-                mockk(relaxed = true),
-                mockk(relaxed = true),
-                mockk(relaxed = true),
-            ),
-        )
-    }
+    // Shared with the offline eval harness (AgentToolsFixture.kt): one wiring for both.
+    private fun fullContributorSet(
+        settings: SettingsRepository,
+        includePlaceDetails: Boolean = true,
+    ): Set<AgentToolContributor> = fullContributorSetForTest(settings, includePlaceDetails)
 
-    private fun toolsWithFullSet(keyPresent: Boolean): AgentTools {
+    private fun toolsWithFullSet(
+        keyPresent: Boolean,
+        includePlaceDetails: Boolean = true,
+    ): AgentTools {
         val settings = settingsWithBrave(keyPresent)
         val tools = agentTools(settingsRepository = settings)
-        tools.injectAgentFeatureTools(AgentFeatureTools(fullContributorSet(settings)))
+        tools.injectAgentFeatureTools(
+            AgentFeatureTools(fullContributorSet(settings, includePlaceDetails)),
+        )
         return tools
     }
+
+    private fun functionNamed(schemas: org.json.JSONArray, name: String): org.json.JSONObject =
+        (0 until schemas.length())
+            .map { schemas.getJSONObject(it).getJSONObject("function") }
+            .first { it.getString("name") == name }
 
     private fun toolNames(schemas: org.json.JSONArray): List<String> =
         (0 until schemas.length()).map { schemas.getJSONObject(it).getJSONObject("function").getString("name") }
@@ -135,14 +105,57 @@ class BraveSchemaBudgetTest {
         val legacy = agentToolSchemas(true).toString()
         println("SCHEMA_BUDGET legacy chars=${legacy.length} bytes=${legacy.toByteArray(Charsets.UTF_8).size}")
         assertTrue("legacy fixture must be non-empty", legacy.length > 1_000)
-        // The binding cap lives in AgentSchemaPrefixTest; this records the number for the report.
+        // The binding cap also lives in AgentSchemaPrefixTest; this records the number here.
+        assertTrue(
+            "legacy fixture must stay <= 15,000 chars, got ${legacy.length}",
+            legacy.length <= 15_000,
+        )
+    }
+
+    // A2 ratchet: the full keyed schema must never creep back over 30,000 UTF-8 bytes.
+    // Measured post-diet: 29,832 bytes / 29,825 chars.
+    @Test fun `full keyed schema stays within the 30000 byte ratchet ceiling`() = runTest {
+        val keyed = toolsWithFullSet(keyPresent = true).schemas().toString()
+        val bytes = keyed.toByteArray(Charsets.UTF_8).size
+        println("SCHEMA_BUDGET ratchet keyed chars=${keyed.length} bytes=$bytes ceiling=30000")
+        assertTrue(
+            "full keyed schema is $bytes UTF-8 bytes, over the 30,000 ratchet ceiling",
+            bytes <= 30_000,
+        )
+    }
+
+    // Place-off and detached builds must be byte-stable over two builds, like keyed/keyless.
+    @Test fun `place-off and detached builds are byte-stable over two builds`() = runTest {
+        val placeOffFirst = toolsWithFullSet(keyPresent = true, includePlaceDetails = false)
+            .schemas().toString()
+        val placeOffSecond = toolsWithFullSet(keyPresent = true, includePlaceDetails = false)
+            .schemas().toString()
+        println(
+            "SCHEMA_BUDGET place-off-double chars=${placeOffFirst.length} " +
+                "bytes=${placeOffFirst.toByteArray(Charsets.UTF_8).size} stable=${placeOffFirst == placeOffSecond}",
+        )
+        assertEquals("place-off build must be byte-stable", placeOffFirst, placeOffSecond)
+
+        val detachedFirst = toolsWithFullSet(keyPresent = true)
+            .schemas(includeAutomationTools = false).toString()
+        val detachedSecond = toolsWithFullSet(keyPresent = true)
+            .schemas(includeAutomationTools = false).toString()
+        println(
+            "SCHEMA_BUDGET detached-double chars=${detachedFirst.length} " +
+                "bytes=${detachedFirst.toByteArray(Charsets.UTF_8).size} stable=${detachedFirst == detachedSecond}",
+        )
+        assertEquals("detached build must be byte-stable", detachedFirst, detachedSecond)
     }
 
     // U2-CORE acceptance criterion: adding `call_place` raises the live exposure by one
     // (53 keyed / 48 keyless) while the detached count stays 35 because call tools are not
     // offered in automation. The key gates only the five Brave tools; the automation filter
     // withholds run/set/create/guide plus remember/forget and every non-automation pack.
-    @Test fun `assembled exposure counts stay 53 keyed 48 keyless live and 35 detached`() = runTest {
+    @Test fun `assembled exposure counts stay 53 keyed 48 keyless 52 place-off live and 35 detached`() = runTest {
+        assertEquals(
+            52,
+            toolNames(toolsWithFullSet(keyPresent = true, includePlaceDetails = false).schemas()).size,
+        )
         assertEquals(53, toolNames(toolsWithFullSet(keyPresent = true).schemas()).size)
         assertEquals(48, toolNames(toolsWithFullSet(keyPresent = false).schemas()).size)
         assertEquals(
@@ -193,6 +206,34 @@ class BraveSchemaBudgetTest {
             val detached = toolsWithFullSet(keyPresent).schemas(includeAutomationTools = false).toString()
             assertFalse("Cyrillic leaked into keyed=$keyPresent detached schemas", CYRILLIC.containsMatchIn(detached))
         }
+    }
+
+    // U4: keyed with place_details withheld is 52 (53 minus place_details); the
+    // brave_place_search description then drops the preference/fallback line, and
+    // with place_details offered it carries exactly that line.
+    @Test fun `keyed place-off exposure is 52 and brave place description drops the preference line`() = runTest {
+        val placeOff = toolsWithFullSet(keyPresent = true, includePlaceDetails = false)
+        val schemas = placeOff.schemas()
+        val names = toolNames(schemas)
+        println(
+            "SCHEMA_BUDGET place-off chars=${schemas.toString().length} " +
+                "bytes=${schemas.toString().toByteArray(Charsets.UTF_8).size} count=${names.size}",
+        )
+        assertEquals(52, names.size)
+        assertFalse("place_details must be absent in the place-off build", "place_details" in names)
+        assertEquals(
+            bravePlaceSearchDescription(placeDetailsAvailable = false),
+            functionNamed(schemas, "brave_place_search").getString("description"),
+        )
+
+        val placeOn = toolsWithFullSet(keyPresent = true, includePlaceDetails = true).schemas()
+        assertEquals(53, toolNames(placeOn).size)
+        val description = functionNamed(placeOn, "brave_place_search").getString("description")
+        assertEquals(bravePlaceSearchDescription(placeDetailsAvailable = true), description)
+        assertTrue(
+            "preference line must point one named place at place_details first",
+            description.contains("For one specific named place, use place_details first."),
+        )
     }
 
     private companion object {

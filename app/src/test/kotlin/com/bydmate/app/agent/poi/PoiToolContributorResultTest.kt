@@ -12,7 +12,9 @@ import com.bydmate.app.agent.nav.NavigationStateStore
 import com.bydmate.app.util.AppStrings
 import com.bydmate.app.util.withAppLanguage
 import io.mockk.coEvery
+import io.mockk.coVerify
 import io.mockk.mockk
+import io.mockk.slot
 import java.io.IOException
 import kotlinx.coroutines.test.runTest
 import org.json.JSONObject
@@ -62,7 +64,7 @@ class PoiToolContributorResultTest {
         assertEquals("awaiting_selection", result.getString("status"))
         assertEquals("osm", result.getString("source"))
         assertEquals(listOf("Лукойл, Ленина 12", "Садко, Мира 3"), optionsOf(result))
-        assertTrue(result.getString("hint").contains("экране"))
+        assertTrue(result.getString("hint").contains("already on screen"))
     }
 
     @Test
@@ -75,7 +77,7 @@ class PoiToolContributorResultTest {
 
         assertEquals("spoken_only", result.getString("status"))
         assertEquals(listOf("Лукойл, Ленина 12"), optionsOf(result))
-        assertTrue(result.getString("hint").contains("номерам"))
+        assertTrue(result.getString("hint").contains("list the options by number"))
     }
 
     @Test
@@ -116,7 +118,7 @@ class PoiToolContributorResultTest {
 
         assertFalse(result.getBoolean("ok"))
         assertEquals("nothing_on_route", result.getString("status"))
-        assertTrue(result.getString("message").contains("Не нашёл по пути"))
+        assertTrue(result.getString("message").contains("Did not find anything along the route"))
         assertTrue(result.getString("message").contains("км"))
     }
 
@@ -128,13 +130,13 @@ class PoiToolContributorResultTest {
         coEvery { resolver.search(any(), any()) } returns PoiSearchResult.NoCandidates
 
         val near = JSONObject(contributor.execute(call(), args("fuel"))!!).getString("message")
-        assertFalse(near.contains("выборка"))
+        assertFalse(near.contains("sample"))
 
         geocodeOk("Мурманск", 68.97, 33.07)
         navigation.set(route(destination = "Мурманск", stops = listOf("Одинцово")))
 
         val far = JSONObject(contributor.execute(call(), args("fuel"))!!).getString("message")
-        assertTrue(far.contains("выборка"))
+        assertTrue(far.contains("sample"))
     }
 
     @Test
@@ -145,7 +147,7 @@ class PoiToolContributorResultTest {
         val result = JSONObject(contributor.execute(call(), args("fuel"))!!)
 
         assertEquals("not_enough_points", result.getString("status"))
-        assertTrue(result.getString("message").contains("Не хватает данных"))
+        assertTrue(result.getString("message").contains("Not enough location data"))
     }
 
     @Test
@@ -156,7 +158,7 @@ class PoiToolContributorResultTest {
         val result = JSONObject(contributor.execute(call(), args("fuel"))!!)
 
         assertEquals("unreachable", result.getString("status"))
-        assertEquals("До найденных мест нет автомобильного маршрута.", result.getString("message"))
+        assertEquals("There is no drivable route to the found places.", result.getString("message"))
     }
 
     @Test
@@ -180,7 +182,160 @@ class PoiToolContributorResultTest {
         val result = JSONObject(contributor.execute(call(), args("fuel"))!!)
 
         assertEquals("geocode_failed", result.getString("status"))
-        assertEquals("не нашёл на карте: $destination", result.getString("message"))
+        assertEquals("not found on the map: $destination", result.getString("message"))
+    }
+
+    // U3 §5: with both stored destination coordinates finite, anchorsOf uses them directly and
+    // never geocodes the destination text (even when the geocoder would fail for it).
+    @Test
+    fun `stored destination coordinates anchor the corridor without geocoding the destination`() = runTest {
+        geocodeOk("Одинцово", 55.67, 37.28)
+        coEvery { geocoder.geocode("Москва", any()) } returns Result.failure(IOException("must not be called"))
+        navigation.set(
+            NavigationStateStore.Route(
+                providerId = "test",
+                destination = "Москва",
+                waypoints = listOf("Одинцово"),
+                startedAtMs = System.currentTimeMillis(),
+                destinationLat = 55.75,
+                destinationLon = 37.61,
+            ),
+        )
+        val requestSlot = slot<PoiSearchRequest>()
+        coEvery { resolver.search(capture(requestSlot), any()) } returns PoiSearchResult.NoCandidates
+
+        val result = JSONObject(contributor.execute(call(), args("fuel"))!!)
+
+        assertEquals("nothing_on_route", result.getString("status"))
+        coVerify(exactly = 0) { geocoder.geocode("Москва", any()) }
+        val anchors = requestSlot.captured.anchors
+        assertEquals(RouteAnchor(55.67, 37.28), anchors[anchors.size - 2])
+        assertEquals(RouteAnchor(55.75, 37.61), anchors.last())
+    }
+
+    // U3 §5: a destination without both stored coordinates (label-only route) is geocoded.
+    @Test
+    fun `label-only destination is geocoded into the anchors`() = runTest {
+        geocodeOk("Москва", 55.75, 37.61)
+        navigation.set(route(destination = "Москва", stops = emptyList()))
+        val requestSlot = slot<PoiSearchRequest>()
+        coEvery { resolver.search(capture(requestSlot), any()) } returns PoiSearchResult.NoCandidates
+
+        val result = JSONObject(contributor.execute(call(), args("fuel"))!!)
+
+        assertEquals("nothing_on_route", result.getString("status"))
+        assertEquals(RouteAnchor(55.75, 37.61), requestSlot.captured.anchors.last())
+    }
+
+    // U3 §5: exactly one stored coordinate is not trusted; the label is geocoded instead.
+    @Test
+    fun `single stored coordinate falls back to geocoding the destination`() = runTest {
+        geocodeOk("Москва", 55.75, 37.61)
+        navigation.set(
+            NavigationStateStore.Route(
+                providerId = "test",
+                destination = "Москва",
+                waypoints = emptyList(),
+                startedAtMs = System.currentTimeMillis(),
+                destinationLat = 1.0,
+                destinationLon = null,
+            ),
+        )
+        val requestSlot = slot<PoiSearchRequest>()
+        coEvery { resolver.search(capture(requestSlot), any()) } returns PoiSearchResult.NoCandidates
+
+        contributor.execute(call(), args("fuel"))
+
+        assertEquals(RouteAnchor(55.75, 37.61), requestSlot.captured.anchors.last())
+        coVerify(exactly = 1) { geocoder.geocode("Москва", any()) }
+    }
+
+    // U3 §5: a waypoint the geocoder cannot place fails honestly before any search, naming it.
+    @Test
+    fun `unresolvable waypoint fails with geocode_failed and no search`() = runTest {
+        geocodeOk("Одинцово", 55.67, 37.28)
+        geocodeOk("Москва", 55.75, 37.61)
+        coEvery { geocoder.geocode("Незнайка", any()) } returns Result.failure(IOException("no such place"))
+        navigation.set(
+            route(destination = "Москва", stops = listOf("Одинцово", "Незнайка")),
+        )
+
+        val result = JSONObject(contributor.execute(call(), args("fuel"))!!)
+
+        assertEquals("geocode_failed", result.getString("status"))
+        assertEquals("not found on the map: Незнайка", result.getString("message"))
+        coVerify(exactly = 0) { resolver.search(any(), any()) }
+    }
+
+    // L1.5/U3 §5: non-finite stored coordinates are as untrusted as a missing half — the
+    // destination label is geocoded instead of anchoring the corridor on NaN.
+    @Test
+    fun `non-finite stored coordinates fall back to geocoding the destination`() = runTest {
+        geocodeOk("Москва", 55.75, 37.61)
+        navigation.set(
+            NavigationStateStore.Route(
+                providerId = "test",
+                destination = "Москва",
+                waypoints = emptyList(),
+                startedAtMs = System.currentTimeMillis(),
+                destinationLat = Double.NaN,
+                destinationLon = 37.61,
+            ),
+        )
+        val requestSlot = slot<PoiSearchRequest>()
+        coEvery { resolver.search(capture(requestSlot), any()) } returns PoiSearchResult.NoCandidates
+
+        contributor.execute(call(), args("fuel"))
+
+        assertEquals(RouteAnchor(55.75, 37.61), requestSlot.captured.anchors.last())
+        coVerify(exactly = 1) { geocoder.geocode("Москва", any()) }
+    }
+
+    // L1.5: a live GPS fix anchors the corridor first, ahead of the stops and destination.
+    @Test
+    fun `live location fix anchors the corridor first`() = runTest {
+        shortRoute()
+        val requestSlot = slot<PoiSearchRequest>()
+        coEvery { resolver.search(capture(requestSlot), any()) } returns PoiSearchResult.NoCandidates
+        val liveFix = android.location.Location("test").apply {
+            latitude = 55.0
+            longitude = 37.0
+        }
+        setLastLocationFix(com.bydmate.app.service.TrackingService.LocationFix(liveFix, isLive = true))
+        try {
+            contributor.execute(call(), args("fuel"))
+        } finally {
+            setLastLocationFix(null)
+        }
+
+        assertEquals(
+            listOf(RouteAnchor(55.0, 37.0), RouteAnchor(55.67, 37.28), RouteAnchor(55.75, 37.61)),
+            requestSlot.captured.anchors,
+        )
+    }
+
+    // L1.5: a stale (non-live) cached fix is omitted — it must not drag the corridor
+    // backwards over ground already driven.
+    @Test
+    fun `stale location fix is omitted from the anchors`() = runTest {
+        shortRoute()
+        val requestSlot = slot<PoiSearchRequest>()
+        coEvery { resolver.search(capture(requestSlot), any()) } returns PoiSearchResult.NoCandidates
+        val staleFix = android.location.Location("test").apply {
+            latitude = 55.0
+            longitude = 37.0
+        }
+        setLastLocationFix(com.bydmate.app.service.TrackingService.LocationFix(staleFix, isLive = false))
+        try {
+            contributor.execute(call(), args("fuel"))
+        } finally {
+            setLastLocationFix(null)
+        }
+
+        assertEquals(
+            listOf(RouteAnchor(55.67, 37.28), RouteAnchor(55.75, 37.61)),
+            requestSlot.captured.anchors,
+        )
     }
 
     @Test
@@ -291,6 +446,28 @@ class PoiToolContributorResultTest {
     @Test
     fun `closed-today model token stays raw russian`() {
         assertEquals("закрыто", BraveSearchClient.CLOSED_TODAY)
+    }
+
+    /** [TrackingService.lastLocationFix] has a private setter, so tests install the fix
+     *  through the companion backing field. The field's JVM name is mangled for the
+     *  `internal` companion property, so it is located by its LocationFix type. */
+    private fun setLastLocationFix(fix: com.bydmate.app.service.TrackingService.LocationFix?) {
+        val companionField =
+            com.bydmate.app.service.TrackingService::class.java.getDeclaredField("Companion")
+        companionField.isAccessible = true
+        val companion = companionField.get(null)
+        val candidates = listOf(
+            companion.javaClass to companion,
+            com.bydmate.app.service.TrackingService::class.java to null,
+        )
+        val (ownerClass, target) = candidates.first { (cls, _) ->
+            cls.declaredFields.any { it.type.simpleName == "LocationFix" }
+        }
+        val field = ownerClass.declaredFields.single {
+            it.type.simpleName == "LocationFix"
+        }
+        field.isAccessible = true
+        field.set(target, fix)
     }
 
     private fun call() = AgentToolCall("1", PoiToolContributor.TOOL_FIND_ON_ROUTE, "{}")

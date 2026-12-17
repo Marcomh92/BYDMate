@@ -27,9 +27,9 @@ internal object AgentOverlayText {
         VoiceLanguage.EN to AgentPack(
             forgotAllDone = "Done, I've cleared everything I remembered.", confirmTitle = "Voice assistant",
             confirmedStatus = "awaiting confirmation on screen",
-            deniedError = "screen confirmation is required, but overlay permission is not granted",
+            deniedError = "confirmation on screen is required, but overlay permission is not granted",
             failedFallback = "action failed",
-            screenOffSpeedUnknown = "speed is unknown, cannot turn off the screen",
+            screenOffSpeedUnknown = "speed unknown; cannot turn off the screen",
             screenOffMovingBlocked = "cannot turn off the screen while moving",
             dangerousActions = mapOf(
                 "front_trunk_open" to "Open front trunk", "rear_trunk_open" to "Open rear trunk",

@@ -96,9 +96,11 @@ class CardLayerBoundaryTest {
 
         /** The only cards-layer types the emission call-site may reference. */
         val CARD_SEAM_ALLOWLIST = setOf(
+            "com.bydmate.app.agent.cards.CardDisposition",
             "com.bydmate.app.agent.cards.CardEmissionGate",
             "com.bydmate.app.agent.cards.CardPayloads",
             "com.bydmate.app.agent.cards.CardPresenter",
+            "com.bydmate.app.agent.cards.CardSurfaceHints",
         )
 
         val CARDS_IMPORT = Regex("""^\s*import\s+(com\.bydmate\.app\.agent\.cards\.\S+)""")

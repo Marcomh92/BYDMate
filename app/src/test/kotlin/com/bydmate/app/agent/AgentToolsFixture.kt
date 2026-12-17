@@ -9,12 +9,24 @@ import com.bydmate.app.data.local.dao.RuleDao
 import com.bydmate.app.data.local.dao.TripDao
 import com.bydmate.app.data.remote.InsightsManager
 import com.bydmate.app.data.remote.OpenRouterClient
+import com.bydmate.app.agent.call.CallToolContributor
+import com.bydmate.app.agent.choice.ChoiceToolContributor
+import com.bydmate.app.agent.contacts.ContactsToolContributor
+import com.bydmate.app.agent.context.ContextToolContributor
+import com.bydmate.app.agent.nav.NavigationToolContributor
+import com.bydmate.app.agent.place.PlaceDetailsToolContributor
+import com.bydmate.app.agent.poi.BravePlacePoiClient
+import com.bydmate.app.agent.poi.PoiSearchCache
+import com.bydmate.app.agent.poi.PoiToolContributor
+import com.bydmate.app.data.local.LocalePreferences
+import com.bydmate.app.data.local.dao.FakeSettingsDao
 import com.bydmate.app.data.repository.PlaceRepository
 import com.bydmate.app.data.repository.SettingsRepository
 import com.bydmate.app.domain.battery.BatteryStateRepository
 import com.bydmate.app.domain.calculator.RangeCalculator
 import com.bydmate.app.voice.VoiceGate
 import io.mockk.mockk
+import okhttp3.OkHttpClient
 
 /**
  * Builds [AgentTools] for tests: every dependency defaults to a relaxed mock,
@@ -47,3 +59,69 @@ fun agentTools(
     settingsRepository, context, clusterVoiceControl, chargerSearchClient,
     insightsManager, llmConnections,
 )
+
+/**
+ * The full manually built contributor set (mirrors the Hilt `@IntoSet` set: Brave + Call +
+ * Choice + Contacts + Context + Navigation + Place + POI), shared by [BraveSchemaBudgetTest]
+ * and the offline eval harness so a newly added Hilt contributor is wired in exactly one
+ * place. [includePlaceDetails] models the place-off build (the PlaceDetails pack withheld).
+ */
+fun fullContributorSetForTest(
+    settings: SettingsRepository,
+    includePlaceDetails: Boolean = true,
+): Set<AgentToolContributor> {
+    val http = OkHttpClient()
+    val brave = BraveToolContributor(
+        BraveSearchClient(http),
+        BravePlacePoiClient(http, PoiSearchCache()),
+        settings,
+    )
+    return setOf(
+        brave,
+        CallToolContributor(),
+        ChoiceToolContributor(mockk(relaxed = true)),
+        ContactsToolContributor(mockk(relaxed = true), mockk(relaxed = true), mockk(relaxed = true)),
+        ContextToolContributor(mockk(relaxed = true), mockk(relaxed = true)),
+        NavigationToolContributor(mockk(relaxed = true), mockk(relaxed = true)),
+        *if (includePlaceDetails) arrayOf(
+            PlaceDetailsToolContributor(
+                mockk(relaxed = true),
+                mockk(relaxed = true),
+                mockk(relaxed = true),
+                mockk(relaxed = true),
+                mockk(relaxed = true),
+                mockk(relaxed = true),
+                mockk(relaxed = true),
+                mockk(relaxed = true),
+                mockk(relaxed = true),
+                mockk(relaxed = true),
+            ),
+        ) else emptyArray(),
+        PoiToolContributor(
+            mockk(relaxed = true),
+            mockk(relaxed = true),
+            mockk(relaxed = true),
+            mockk(relaxed = true),
+            mockk(relaxed = true),
+            mockk(relaxed = true),
+        ),
+    )
+}
+
+/** [agentTools] with [fullContributorSetForTest] injected and a Brave key present/absent. */
+fun fullAgentToolsForTest(
+    keyPresent: Boolean = true,
+    includePlaceDetails: Boolean = true,
+): AgentTools {
+    val settings = SettingsRepository(
+        FakeSettingsDao(
+            if (keyPresent) mapOf(SettingsRepository.KEY_BRAVE_API_KEY to "brave-key") else emptyMap(),
+        ),
+        mockk<LocalePreferences>(relaxed = true),
+    )
+    return agentTools(settingsRepository = settings).also {
+        it.injectAgentFeatureTools(
+            AgentFeatureTools(fullContributorSetForTest(settings, includePlaceDetails)),
+        )
+    }
+}

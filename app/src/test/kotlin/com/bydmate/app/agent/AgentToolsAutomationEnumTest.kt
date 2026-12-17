@@ -125,7 +125,7 @@ class AgentToolsAutomationEnumTest {
     @Test fun power_state_is_not_offered_to_the_agent() = runTest {
         val schemas = tools().schemas().toString()
         assertFalse(schemas.contains("PowerState"))
-        assertFalse(schemas.contains("DRIVE"))
+        assertFalse(schemas.contains("\"DRIVE\""))
     }
 
     @Test fun power_state_drive_from_the_agent_is_stored_as_the_app_start() = runTest {

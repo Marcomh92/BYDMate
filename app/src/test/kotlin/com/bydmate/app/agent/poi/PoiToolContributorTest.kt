@@ -3,6 +3,7 @@ package com.bydmate.app.agent.poi
 import android.app.Application
 import androidx.test.core.app.ApplicationProvider
 import com.bydmate.app.agent.AgentToolCall
+import com.bydmate.app.agent.ToolResultContract
 import com.bydmate.app.agent.WeatherClient
 import com.bydmate.app.agent.choice.ChoiceClock
 import com.bydmate.app.agent.choice.ChoiceSelectionBridge
@@ -72,19 +73,22 @@ class PoiToolContributorTest {
         coVerify { geocoder.geocode("Москва", VoiceLanguage.RU) }
     }
 
-    // U5: behavior is unchanged (Google auto / explicit brave override live in the backend
-    // resolver tests); only the description gained the no-route guidance.
+    // Behavior is unchanged (Google auto / explicit brave override live in the backend
+    // resolver tests); the description owns the no-route guidance and the pick contract.
     @Test
     fun `find_on_route description requires an active route and asks instead of guessing`() {
         val description = contributor.schemas().single().getJSONObject("function").getString("description")
 
-        assertTrue(description.contains("Finds places of the given type along the route"))
+        assertTrue(description.contains("Find places along the active app route"))
         assertTrue(
             description.contains(
-                "Requires an active route; if it returns no_route, ask the driver for the " +
-                    "destination instead of guessing.",
+                "on no_route/not_enough_points/geocode_failed ask the destination or say the route " +
+                    "could not be resolved \u2014 never guess the corridor",
             ),
         )
+        assertTrue(description.contains("not for a specific place (place_details when offered)"))
+        assertTrue(description.contains("EV chargers (find_chargers)"))
+        assertTrue(description.contains("call navigation_add_stop with the returned label/address"))
     }
 
     @Test
@@ -103,6 +107,10 @@ class PoiToolContributorTest {
         val result = JSONObject(contributor.execute(call(), args("warp"))!!)
 
         assertEquals("unknown_kind", result.getString("status"))
+        assertEquals(
+            ToolResultContract.hintForStatus("unknown_kind"),
+            result.getString("hint"),
+        )
         coVerify(exactly = 0) { resolver.search(any(), any()) }
     }
 
@@ -111,7 +119,7 @@ class PoiToolContributorTest {
         val result = JSONObject(contributor.execute(call(), args("fuel"))!!)
 
         assertEquals("no_route", result.getString("status"))
-        assertTrue(result.getString("message").contains("Маршрут не запущен"))
+        assertTrue(result.getString("message").contains("Route not started"))
         coVerify(exactly = 0) { resolver.search(any(), any()) }
     }
 

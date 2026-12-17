@@ -211,8 +211,17 @@ class AssistantIntegrationContractTest {
 
         val out = JSONObject(vehicleTools().execute(vehicleCall("""{"command":"车窗全开"}""")))
 
-        // The speed gate lives in the dispatcher; the agent surfaces its refusal verbatim.
-        assertEquals("Заблокировано: скорость выше 80 км/ч", out.getString("error"))
+        // The speed gate lives in the dispatcher; dispatchJson drops the localized raw
+        // reason and surfaces the fixed English failure for the (missing) machine code.
+        assertFalse(out.optBoolean("ok", false))
+        assertEquals("action failed", out.getString("error"))
+        assertFalse(out.getString("error").contains("Заблокировано"))
+
+        coEvery { dispatcher.dispatch(any(), any()) } returns
+            DispatchResult(false, "Заблокировано: скорость выше 80 км/ч", errorCode = "speed_limit")
+        val coded = JSONObject(vehicleTools().execute(vehicleCall("""{"command":"车窗全开"}""")))
+        assertEquals("blocked by speed limit", coded.getString("error"))
+        assertEquals("speed_limit", coded.getString("code"))
     }
 
     @Test

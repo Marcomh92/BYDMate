@@ -8,8 +8,9 @@ import javax.inject.Singleton
  *
  * Google Maps exposes no public way to read the active destination or route, so this store is the
  * only source of truth for "where are we going". It is filled when the assistant starts, extends or
- * replaces a route and cleared when it clears one. A route the driver started by hand is
- * deliberately unknown here: callers must ask instead of guessing a destination.
+ * replaces a route and cleared when it clears one or loses route certainty (for example a
+ * search-only fallback). A route the driver started by hand is deliberately unknown here: callers
+ * must ask instead of guessing a destination.
  */
 @Singleton
 class NavigationStateStore @Inject constructor() {
@@ -17,12 +18,17 @@ class NavigationStateStore @Inject constructor() {
     /**
      * @param startedAtMs epoch milliseconds, stamped when the route was issued, so cached searches
      *   keyed on this route can be invalidated cheaply.
+     * @param destinationLat latitude of [destination] when known; null for label-only routes such
+     *   as Home/Work shortcuts.
+     * @param destinationLon longitude of [destination] when known; null for label-only routes.
      */
     data class Route(
         val providerId: String,
         val destination: String,
         val waypoints: List<String>,
         val startedAtMs: Long,
+        val destinationLat: Double? = null,
+        val destinationLon: Double? = null,
     )
 
     private var route: Route? = null
@@ -47,4 +53,19 @@ class NavigationStateStore @Inject constructor() {
     companion object {
         const val MAX_ROUTE_AGE_MS = 4 * 60 * 60 * 1000L
     }
+}
+
+private val ROUTE_COORDINATES = Regex("""(-?\d{1,3}(?:\.\d+)?)\s*[,;]\s*(-?\d{1,3}(?:\.\d+)?)""")
+
+/**
+ * Parses a `"lat,lon"` / `"lat;lon"` route destination into finite in-range coordinates, or null.
+ *
+ * `matchEntire` keeps an address like "house 12, flat 3" from being read as a coordinate pair.
+ */
+internal fun parseRouteCoordinates(text: String): Pair<Double, Double>? {
+    val match = ROUTE_COORDINATES.matchEntire(text.trim()) ?: return null
+    val lat = match.groupValues[1].toDoubleOrNull() ?: return null
+    val lon = match.groupValues[2].toDoubleOrNull() ?: return null
+    if (lat !in -90.0..90.0 || lon !in -180.0..180.0) return null
+    return lat to lon
 }

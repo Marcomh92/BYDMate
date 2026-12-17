@@ -87,7 +87,7 @@ class BravePlacePoiClient @Inject constructor(
         apiKey: String,
         query: BravePlaceQuery,
     ): Result<List<BravePlace>> = withContext(Dispatchers.IO) {
-        if (apiKey.isBlank()) return@withContext Result.failure(IOException("нет ключа Brave Search"))
+        if (apiKey.isBlank()) return@withContext Result.failure(IOException("Brave Search key required in settings"))
         try {
             val placesHttp = http.newBuilder().callTimeout(callTimeoutMs, TimeUnit.MILLISECONDS).build()
             val places = placesHttp.newCall(requestOf(apiKey, query)).awaitRead { resp ->
@@ -115,7 +115,7 @@ class BravePlacePoiClient @Inject constructor(
         apiKey: String,
         language: String,
     ): Result<List<PoiCandidate>> {
-        if (apiKey.isBlank()) return Result.failure(IOException("нет ключа Brave Search"))
+        if (apiKey.isBlank()) return Result.failure(IOException("Brave Search key required in settings"))
         val box = CorridorBounds.of(request.anchors) ?: return Result.success(emptyList())
         val languageCode = braveSearchLang(language).orEmpty()
         val cacheKey = "b:${request.kind.name}:${box.key()}:${request.limit}:$languageCode"

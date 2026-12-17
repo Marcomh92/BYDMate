@@ -182,6 +182,7 @@ object AgentPersonaPrompt {
         "over conversation: if a phrase contains a command, perform it first. Style does not " +
         "override brevity: 1–2 short sentences."
 
+    /** Builds the dynamic persona block; Russian gender morphology is emitted only for RU sessions. */
     fun block(identity: AgentIdentity): String = buildString {
         append("\nCHARACTER: ").append(STYLE.getValue(identity.persona))
         if (identity.name.isNotBlank()) {
@@ -189,13 +190,15 @@ object AgentPersonaPrompt {
                 .append(". If asked what your name is, say this name.")
         }
         append("\n").append(SMALL_TALK)
-        append(
-            when (identity.gender) {
-                TtsGender.MALE ->
-                    "\nYou refer to yourself in the masculine gender: use masculine past-tense verb forms in Russian."
-                TtsGender.FEMALE ->
-                    "\nYou refer to yourself in the feminine gender: use feminine past-tense verb forms in Russian."
-            }
-        )
+        if (identity.language == VoiceLanguage.RU) {
+            append(
+                when (identity.gender) {
+                    TtsGender.MALE ->
+                        "\nYou refer to yourself in the masculine gender: use masculine past-tense verb forms in Russian."
+                    TtsGender.FEMALE ->
+                        "\nYou refer to yourself in the feminine gender: use feminine past-tense verb forms in Russian."
+                }
+            )
+        }
     }
 }

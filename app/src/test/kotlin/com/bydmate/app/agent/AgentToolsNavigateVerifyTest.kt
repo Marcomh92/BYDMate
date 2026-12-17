@@ -8,6 +8,7 @@ import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.test.runTest
 import org.json.JSONObject
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -43,7 +44,9 @@ class AgentToolsNavigateVerifyTest {
         }
         val out = JSONObject(t.execute(call("navigate_to", """{"lat":55.0,"lon":37.0}""")))
         assertTrue(out.has("error"))
-        assertTrue(out.getString("error").contains("не вышел на передний план"))
+        // U1: an unverified launch (success=false, reason set, no error code) collapses to the
+        // generic English navigator failure in the tool JSON.
+        assertEquals("failed to open Navigator", out.getString("error"))
     }
 
     /** Seam returns false on the first poll, true on the second: dispatch must be reported ok. */
@@ -73,8 +76,8 @@ class AgentToolsNavigateVerifyTest {
         assertFalse(out.has("ok"))
     }
 
-    /** When home shortcut dispatch succeeds but Navigator never surfaces, the error must say
-     *  "не вышел на передний план" rather than the generic "адрес не найден" fallback. */
+    /** When home shortcut dispatch succeeds but Navigator never surfaces, the error must be the
+     *  generic "failed to open Navigator" rather than the "address not found" fallback. */
     @Test fun `home shortcut failure reports foreground reason`() = runTest {
         coEvery { places.getAllSnapshot() } returns emptyList()
         coEvery { dispatcher.dispatch(any(), any()) } returns DispatchResult(true)
@@ -85,8 +88,8 @@ class AgentToolsNavigateVerifyTest {
         }
         val out = JSONObject(t.execute(call("navigate_to", """{"destination":"домой"}""")))
         assertTrue(out.has("error"))
-        assertTrue(out.getString("error").contains("не вышел на передний план"))
-        assertFalse(out.getString("error").contains("адрес не найден"))
+        assertEquals("failed to open Navigator", out.getString("error"))
+        assertFalse(out.getString("error").contains("address not found"))
     }
 
     /** #305: a route pinned to Waze is proven by Waze reaching the front, not the Navigator. */
@@ -114,7 +117,7 @@ class AgentToolsNavigateVerifyTest {
         }
         val out = JSONObject(t.execute(call("navigate_to", """{"lat":55.0,"lon":37.0}""")))
         assertTrue(out.has("error"))
-        assertTrue(out.getString("error"), out.getString("error").contains("Waze не вышел на передний план"))
+        assertEquals("failed to open Navigator", out.getString("error"))
     }
 
     /** #190: 2GIS had the same defect - the check now waits for its package as well. */
@@ -171,7 +174,7 @@ class AgentToolsNavigateVerifyTest {
         }
         val out = JSONObject(t.execute(call("navigate_to", """{"lat":55.0,"lon":37.0}""")))
         assertTrue(out.has("error"))
-        assertTrue(out.getString("error"), out.getString("error").contains("Google Maps не вышел на передний план"))
+        assertEquals("failed to open Navigator", out.getString("error"))
     }
 
     /** A non-Google package in the foreground must not prove a pinned Google route. */
@@ -185,6 +188,6 @@ class AgentToolsNavigateVerifyTest {
         }
         val out = JSONObject(t.execute(call("navigate_to", """{"lat":55.0,"lon":37.0}""")))
         assertTrue(out.has("error"))
-        assertTrue(out.getString("error"), out.getString("error").contains("Google Maps не вышел на передний план"))
+        assertEquals("failed to open Navigator", out.getString("error"))
     }
 }

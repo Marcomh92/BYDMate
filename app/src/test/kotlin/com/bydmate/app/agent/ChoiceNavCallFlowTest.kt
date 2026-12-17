@@ -1,5 +1,6 @@
 package com.bydmate.app.agent
 
+import com.bydmate.app.agent.cards.testCardEmissionGate
 import android.provider.ContactsContract
 import com.bydmate.app.agent.call.CallOutcome
 import com.bydmate.app.agent.call.CallStarter
@@ -151,6 +152,7 @@ class ChoiceNavCallFlowTest {
             choices.execute(AgentToolCall("1", "present_options", "{}"), presentArgs("poi", labels))!!,
         )
         assertEquals("awaiting_selection", presented.getString("status"))
+        assertEquals("shown", presented.getString("surface"))
 
         // Overlay tap on the second row resolves by id; the overlay handler stores the pick.
         val selection = (sessions.resolveOptionId("o2") as ChoiceOutcome.Selected).selection
@@ -185,6 +187,7 @@ class ChoiceNavCallFlowTest {
             choices.execute(AgentToolCall("1", "present_options", "{}"), presentArgs("poi", labels))!!,
         )
         assertEquals("spoken_only", presented.getString("status"))
+        assertEquals("unavailable", presented.getString("surface"))
 
         val live = sessions.current()!!
         val parsed = ChoiceIndexParser.parse("второй", live.options)
@@ -264,9 +267,10 @@ class ChoiceNavCallFlowTest {
 
         assertTrue(result.getBoolean("ok"))
         assertEquals(
-            "Маршрут перестроен с новой остановкой, навигация перезапущена.",
+            "Route rebuilt with the new stop; navigation restarted.",
             result.getString("message"),
         )
+        assertEquals("route_reissued_guidance_restarted", result.getString("reason"))
         assertFalse(
             "must not claim a plain stop insertion",
             result.getString("message").contains("stop added", ignoreCase = true),
@@ -292,7 +296,7 @@ class ChoiceNavCallFlowTest {
         val starter = FakeCallStarter()
         val resolver = mockk<CallStarterResolver>()
         every { resolver.resolve() } returns starter
-        val gate = CardEmissionGate()
+        val gate = testCardEmissionGate()
         val turnGate = AgentTurnGate(gate).also { it.beginTurn(true) }
         val sessions = ChoiceSessionManager(FakeChoicePresenter(), choiceClock, ChoiceSelectionBridge(choiceClock))
         val dispatcher = ContactCallDispatcher(resolver).apply { nowMs = { clock } }
@@ -334,6 +338,8 @@ class ChoiceNavCallFlowTest {
         // Presenting again replaces the probe: the search owns the live session now.
         assertEquals("contact", sessions.current()?.kind)
         assertTrue(result.getBoolean("ok"))
+        assertEquals("awaiting_selection", result.getString("status"))
+        assertEquals("shown", result.getString("surface"))
         val options = result.getJSONArray("options")
         assertEquals(2, options.length())
         assertTrue(options.getString(0).endsWith("+79161234561"))
@@ -365,6 +371,7 @@ class ChoiceNavCallFlowTest {
         // Two-step contract: the resolving turn shows the card and dials nothing.
         assertTrue(first.getBoolean("ok"))
         assertEquals("confirmation_requested", first.getString("status"))
+        assertEquals("shown", first.getString("surface"))
         assertNull(stack.starter.received)
 
         stack.turnGate.beginTurn(true)
@@ -422,6 +429,116 @@ class ChoiceNavCallFlowTest {
         assertEquals("call_failed", result.getString("status"))
         assertFalse(result.toString().contains("\"calling\""))
         assertEquals("+79161234567", stack.starter.received)
+    }
+
+    // ------------------------------------------------- U2 §6: queued hints --
+
+    @Test
+    fun `U2_contact_confirmation_behind_a_choice_carries_the_queued_surface_and_hint`() = runTest {
+        val provider = FakeContactsProvider()
+        provider.contacts = listOf(Contact(1L, "Маша", listOf(phone("+79161234567"))))
+        val starter = FakeCallStarter()
+        val starterResolver = mockk<CallStarterResolver>()
+        every { starterResolver.resolve() } returns starter
+        val lease = com.bydmate.app.agent.SessionSurfaceLease(choiceClock)
+        val arbiter = com.bydmate.app.agent.cards.testCardSurfaceArbiter(lease)
+        arbiter.beginChoicePresentation("blocker-choice")
+        val gate = CardEmissionGate(arbiter).also { it.beginTurn(true) }
+        val turnGate = AgentTurnGate(gate)
+        val sessions = ChoiceSessionManager(FakeChoicePresenter(), choiceClock, ChoiceSelectionBridge(choiceClock))
+        val dispatcher = ContactCallDispatcher(starterResolver).apply { nowMs = { clock } }
+        val flow = ContactCallFlow(
+            provider,
+            DriverMemoryAliasResolver(),
+            sessions,
+            dispatcher,
+            gate,
+            turnGate,
+            mockk(relaxed = true),
+        ).apply {
+            nowMs = { clock }
+            injectCardPresenter(FakeCardPresenter())
+        }
+        val contributor = CallToolContributor().apply { injectContactCallFlow(flow) }
+
+        // A live choice list owns the screen: the contact card queues behind it and the
+        // result must say so honestly instead of claiming the card is on screen.
+        val result = JSONObject(
+            contributor.execute(
+                AgentToolCall("1", "call_contact", "{}"),
+                JSONObject().put("contact", "Маша"),
+            )!!,
+        )
+
+        assertEquals("confirmation_requested", result.getString("status"))
+        assertEquals("queued", result.getString("surface"))
+        assertEquals(
+            com.bydmate.app.agent.cards.CardSurfaceHints.QUEUED,
+            result.getString("hint"),
+        )
+        assertNull(starter.received)
+    }
+
+    @Test
+    fun `U2_place_confirmation_behind_a_choice_carries_the_queued_surface_and_hint`() = runTest {
+        val place = com.bydmate.app.agent.place.PlaceDetails(
+            name = "Аптека Б",
+            address = "Мира 2",
+            lat = 55.752,
+            lon = 37.61,
+            hoursToday = null,
+            id = "osm:node/2",
+            phone = "+79161234562",
+        )
+        val resolver = mockk<com.bydmate.app.agent.place.PlaceDetailsResolver>()
+        coEvery { resolver.lookup(any(), any(), any(), any()) } returns
+            com.bydmate.app.agent.place.PlaceLookupResult.Found("osm", listOf(place))
+        val store = com.bydmate.app.agent.place.PlaceCandidateStore(choiceClock)
+        val starterResolver = mockk<CallStarterResolver>()
+        every { starterResolver.resolve() } returns FakeCallStarter()
+        val dispatcher = com.bydmate.app.agent.call.PlaceCallDispatcher(starterResolver, store)
+            .apply { nowMs = { clock } }
+        val mockPresenter = mockk<com.bydmate.app.agent.place.PlaceDetailsToolContributor>(relaxed = true)
+        coEvery { mockPresenter.presentResolved(any(), any(), any()) } answers {
+            val target = firstArg<com.bydmate.app.agent.place.PlaceCardTarget>()
+            val beforePublish = thirdArg<(String?) -> Unit>()
+            val ref = dispatcher.registerVerified(target.place, clock)
+            beforePublish(ref)
+            com.bydmate.app.agent.place.PlaceDetailsToolContributor.PlacePresentation(
+                place = target.place,
+                source = target.source,
+                destination = "dest",
+                estimate = com.bydmate.app.agent.place.TravelEstimate(
+                    300,
+                    1500,
+                    com.bydmate.app.agent.cards.TravelBasis.TRAFFIC_AWARE,
+                ),
+                disposition = com.bydmate.app.agent.cards.CardDisposition.QUEUED,
+                callRef = ref,
+            )
+        }
+        val gate = testCardEmissionGate().also { it.beginTurn(true) }
+        val flow = com.bydmate.app.agent.place.PlaceCallFlow(
+            resolver,
+            object : com.bydmate.app.agent.place.CurrentLocationSource {
+                override fun current() = com.bydmate.app.agent.poi.RouteAnchor(55.75, 37.61)
+            },
+            mockk<SettingsRepository>(relaxed = true),
+            store,
+            dispatcher,
+            mockPresenter,
+            gate,
+            AgentTurnGate(gate),
+        ).apply { nowMs = { clock } }
+
+        val result = JSONObject(flow.execute(JSONObject().put("query", "Аптека Б")))
+
+        assertEquals("confirmation_requested", result.getString("status"))
+        assertEquals("queued", result.getString("surface"))
+        assertEquals(
+            com.bydmate.app.agent.cards.CardSurfaceHints.QUEUED,
+            result.getString("hint"),
+        )
     }
 
     private suspend fun callContactOnce(stack: CallStack) {

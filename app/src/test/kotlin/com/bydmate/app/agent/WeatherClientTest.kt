@@ -107,10 +107,10 @@ class WeatherClientTest {
         val client = WeatherClient(clientFor(geocodeBody = """{"results": []}"""))
         val result = client.geocode("Несуществующий Город")
         assertTrue(result.isFailure)
-        // City-not-found is the one failure whose message is user-facing Russian text.
+        // City-not-found is the one failure whose message is the model-facing English text (U1).
         val e = result.exceptionOrNull()
         assertTrue(e is WeatherClient.UserError)
-        assertEquals("город не найден", e?.message)
+        assertEquals("city not found", e?.message)
     }
 
     // Pin: Open-Meteo defaults to km/h; the wind_ms field requires an explicit unit override.

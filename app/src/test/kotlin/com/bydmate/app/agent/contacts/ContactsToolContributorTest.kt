@@ -89,6 +89,8 @@ class ContactsToolContributorTest {
         val options = result.getJSONArray("options")
 
         assertEquals("awaiting_selection", result.getString("status"))
+        assertEquals("shown", result.getString("surface"))
+        assertEquals("List the options and ask which to choose", result.getString("hint"))
         assertEquals(2, options.length())
         assertTrue(options.getString(0).endsWith("+79161234561"))
         assertTrue(options.getString(1).endsWith("+79161234562"))
@@ -177,6 +179,7 @@ class ContactsToolContributorTest {
         val options = result.getJSONArray("options")
 
         assertEquals(ContactsToolContributor.CHOICE_PLACE_KIND, sessions.current()?.kind)
+        assertEquals("shown", result.getString("surface"))
         assertEquals(2, options.length())
         for (i in 0 until options.length()) {
             assertTrue("blank label unusable as a destination", options.getString(i).isNotBlank())
@@ -236,7 +239,7 @@ class ContactsToolContributorTest {
 
         assertEquals(ContactsToolContributor.CHOICE_PLACE_KIND, sessions.current()?.kind)
         assertEquals(4, options.length())
-        assertEquals("Показываю первые — уточни, если не тот", result.getString("hint"))
+        assertEquals("Showing the first ones — clarify if it is not the right one", result.getString("hint"))
         for (i in 0 until options.length()) {
             assertEquals("Маша ${i + 1}, Москва, ул. Ленина, ${i + 1}", options.getString(i))
         }
@@ -288,6 +291,7 @@ class ContactsToolContributorTest {
         val result = search("маша")
 
         assertEquals("spoken_only", result.getString("status"))
+        assertEquals("unavailable", result.getString("surface"))
         assertEquals(2, result.getJSONArray("options").length())
     }
 

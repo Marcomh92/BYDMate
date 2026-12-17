@@ -1,5 +1,6 @@
 package com.bydmate.app.agent.contacts
 
+import com.bydmate.app.agent.cards.testCardEmissionGate
 import android.app.Application
 import android.provider.ContactsContract.CommonDataKinds.Phone
 import androidx.test.core.app.ApplicationProvider
@@ -79,7 +80,7 @@ private class ContactFlowStarter(var outcome: CallOutcome = CallOutcome.Started)
 @Suppress("LargeClass") // one Robolectric harness drives call, choice-continuation and digit-form scenarios side by side
 class ContactCallFlowTest {
 
-    private val gate = CardEmissionGate()
+    private val gate = testCardEmissionGate()
     private val turnGate = AgentTurnGate(gate)
     private val starter = ContactFlowStarter()
     private lateinit var provider: FakeProvider
@@ -183,6 +184,13 @@ class ContactCallFlowTest {
 
         assertTrue(result.getBoolean("ok"))
         assertEquals("confirmation_requested", result.getString("status"))
+        assertEquals("shown", result.getString("surface"))
+        assertEquals(
+            "The contact card with all numbers is on screen. Ask which number to call; " +
+                "after the answer call call_contact with contact and phone_index " +
+                "(e.g. 2 — the second number) — the call will start.",
+            result.getString("hint"),
+        )
         assertTrue("first step must not dial", starter.calls.isEmpty())
         assertTrue(dispatcher.hasPending(atMs = now))
         assertFalse("result must carry no stored numbers: $result", result.toString().contains("123-45-6"))
@@ -222,6 +230,12 @@ class ContactCallFlowTest {
         val result = callContact(contact = "Маша")
 
         assertEquals("confirmation_requested", result.getString("status"))
+        assertEquals("shown", result.getString("surface"))
+        assertEquals(
+            "The contact card with a \"Call\" button is on screen. Ask for confirmation; " +
+                "after \"yes\" call call_contact again with the same contact — the call will start.",
+            result.getString("hint"),
+        )
         val card = lastCard()
         assertNull(card.photoUri)
         assertNull(card.note)
@@ -257,7 +271,93 @@ class ContactCallFlowTest {
         val again = callContact(contact = "Маша")
 
         assertEquals("confirmation_requested", again.getString("status"))
-        assertTrue(again.getString("hint").contains("этом ходу"))
+        // U2 §6: the same-turn repeat carries no surface key at all — only the exact
+        // same-turn hint, with no card disposition to contradict.
+        assertFalse(again.has("surface"))
+        assertEquals(
+            "The confirmation was requested in this turn; wait for the driver's confirmation " +
+                "and do not call in the same turn.",
+            again.getString("hint"),
+        )
+        assertTrue(starter.calls.isEmpty())
+    }
+
+    // --- U2 §6 surface/hint contract per disposition (local gate/arbiter rig) ---
+
+    private fun flowOnGate(localGate: CardEmissionGate): ContactCallFlow {
+        val context = ApplicationProvider.getApplicationContext<Application>()
+        return ContactCallFlow(
+            provider,
+            DriverMemoryAliasResolver(),
+            choices,
+            dispatcher,
+            localGate,
+            AgentTurnGate(localGate),
+            AppStrings(context),
+        ).apply {
+            nowMs = { now }
+            injectCardPresenter(cards)
+        }
+    }
+
+    private fun singlePhoneContact() {
+        addContact(Contact(1L, "Маша", listOf(phone("+79161234561"))))
+    }
+
+    @Test
+    fun `confirmation result carries the queued surface and hint`() = runTest {
+        singlePhoneContact()
+        val lease = com.bydmate.app.agent.SessionSurfaceLease(com.bydmate.app.agent.choice.ChoiceClock { now })
+        val arbiter = com.bydmate.app.agent.cards.testCardSurfaceArbiter(lease)
+        arbiter.beginChoicePresentation("choice-blocker")
+        val localGate = CardEmissionGate(arbiter)
+        localGate.beginTurn(true)
+
+        val result = JSONObject(flowOnGate(localGate).execute(JSONObject().put("contact", "Маша")))
+
+        assertEquals("confirmation_requested", result.getString("status"))
+        assertEquals("queued", result.getString("surface"))
+        assertEquals(
+            com.bydmate.app.agent.cards.CardSurfaceHints.QUEUED,
+            result.getString("hint"),
+        )
+        assertTrue(starter.calls.isEmpty())
+    }
+
+    @Test
+    fun `confirmation result carries the failed surface and hint`() = runTest {
+        singlePhoneContact()
+        cards.showResult = false
+        val localGate = com.bydmate.app.agent.cards.testCardEmissionGate()
+        localGate.beginTurn(true)
+
+        val result = JSONObject(flowOnGate(localGate).execute(JSONObject().put("contact", "Маша")))
+
+        assertEquals("confirmation_requested", result.getString("status"))
+        assertEquals("failed", result.getString("surface"))
+        assertEquals(
+            com.bydmate.app.agent.cards.CardSurfaceHints.FAILED,
+            result.getString("hint"),
+        )
+        assertTrue(starter.calls.isEmpty())
+    }
+
+    @Test
+    fun `confirmation result carries the unavailable surface and the spoken hint`() = runTest {
+        singlePhoneContact()
+        cards.available = false
+        val localGate = com.bydmate.app.agent.cards.testCardEmissionGate()
+        localGate.beginTurn(true)
+
+        val result = JSONObject(flowOnGate(localGate).execute(JSONObject().put("contact", "Маша")))
+
+        assertEquals("confirmation_requested", result.getString("status"))
+        assertEquals("unavailable", result.getString("surface"))
+        assertEquals(
+            "Screen unavailable: name the contact and ask for confirmation; " +
+                "after \"yes\" call call_contact again with the same contact — the call will start.",
+            result.getString("hint"),
+        )
         assertTrue(starter.calls.isEmpty())
     }
 
@@ -934,7 +1034,7 @@ class ContactCallFlowTest {
 
         assertTrue(result.getBoolean("ok"))
         assertEquals("dial_opened", result.getString("status"))
-        assertEquals("Нажми зелёную кнопку", result.getString("message"))
+        assertEquals("Tap the green button", result.getString("message"))
         assertEquals(listOf("+79161234567"), starter.calls)
     }
 

@@ -22,6 +22,8 @@ import com.bydmate.app.agent.contacts.ContactPhone
 import com.bydmate.app.agent.cards.AssistantCard
 import com.bydmate.app.agent.cards.CardAction
 import com.bydmate.app.agent.cards.CardSurfaceArbiter
+import com.bydmate.app.agent.cards.testCardSurfaceArbiter
+import com.bydmate.app.data.automation.ConfirmOverlayManager
 import com.bydmate.app.agent.cards.TravelBasis
 import com.bydmate.app.agent.choice.ChoiceClock
 import com.bydmate.app.agent.choice.ChoiceOption
@@ -66,8 +68,8 @@ import org.robolectric.shadows.ShadowSettings
  * Adversary notes (T2 + risk override: a leaked timer or a stale dismiss kills the wrong card):
  * - show() must return true only when the card is really on screen; permission, missing geometry,
  *   cramped space, and a live choice session each refuse with a clean (null) surface.
- * - the arbiter refusal dismisses the STALE card (U4 L1 decision), so a blocked replacement never
- *   leaves a ghost behind.
+ * - the arbiter refusal (U2) returns false WITHOUT dismissing the stale card: a refused
+ *   replacement never destroys the card already on screen.
  * - replacement restarts the countdown for the new id; the old id's timer/task must never touch
  *   the replacement (re-armed timer + id-guarded dismiss). The exact posted delay
  *   (card.ttlMs) is pinned by inspecting the main looper queue for the captured task.
@@ -115,13 +117,21 @@ class CardOverlayManagerTest {
         app = ApplicationProvider.getApplicationContext()
         ShadowSettings.setCanDrawOverlays(true)
         sessions = ChoiceSessionManager(FakeChoicePresenter(), ChoiceClock { 0L }, ChoiceSelectionBridge(ChoiceClock { 0L }))
-        manager = CardOverlayManager(app, CardSurfaceArbiter(sessions))
+        manager = CardOverlayManager(app, newArbiter())
         createdManagers += manager
         manager.onAnchor(geometry())
     }
 
+    /** Real broker arbiter wired so [sessions] presents take choice foreground under U2. */
+    private fun newArbiter(): CardSurfaceArbiter {
+        val arbiter = testCardSurfaceArbiter()
+        sessions.injectSurfaceArbiter(arbiter)
+        return arbiter
+    }
+
     @After
     fun tearDown() {
+        ConfirmOverlayManager.clearSurfaceListeners()
         createdManagers.forEach { m ->
             runCatching { activeCardId(m)?.let { m.hide(it) } }
         }
@@ -154,7 +164,7 @@ class CardOverlayManagerTest {
     }
 
     @Test fun `show while the assistant overlay is hidden refuses`() {
-        val bare = CardOverlayManager(app, CardSurfaceArbiter(sessions))
+        val bare = CardOverlayManager(app, newArbiter())
         createdManagers += bare
 
         assertFalse("no geometry anchor yet — nothing to dock under", bare.show(weatherCard("noanchor-1")))
@@ -173,21 +183,25 @@ class CardOverlayManagerTest {
         assertNull(autoHideTask())
     }
 
-    @Test fun `arbiter refusal reports false and dismisses the stale card`() {
+    @Test fun `arbiter refusal reports false without dismissing the stale card`() {
         assertTrue(manager.show(weatherCard("stale-9")))
         sessions.present("poi", null, listOf(ChoiceOption("o1", "Кафе")))
 
         assertFalse(manager.show(weatherCard("blocked-9")))
 
-        assertNull("the stale card must go, not linger under the choice list", activeCardId())
-        assertNull(windowParams())
-        assertNull(autoHideTask())
+        assertEquals(
+            "a refused replacement must not destroy the card already on screen",
+            "stale-9",
+            activeCardId(),
+        )
+        assertNotNull(windowParams())
+        assertNotNull(autoHideTask())
     }
 
     @Test fun `an addView failure reports false and leaves a clean surface`() {
         val wrapped = CardOverlayManager(
             throwingWindowContext(throwOnAddView = true, throwOnUpdate = false),
-            CardSurfaceArbiter(sessions),
+            newArbiter(),
         )
         createdManagers += wrapped
         wrapped.onAnchor(geometry())
@@ -202,7 +216,7 @@ class CardOverlayManagerTest {
     @Test fun `an updateViewLayout failure is swallowed and the card stays live`() {
         val wrapped = CardOverlayManager(
             throwingWindowContext(throwOnAddView = false, throwOnUpdate = true),
-            CardSurfaceArbiter(sessions),
+            newArbiter(),
         )
         createdManagers += wrapped
         wrapped.onAnchor(geometry())
@@ -742,10 +756,14 @@ class CardOverlayManagerTest {
 
         assertFalse(manager.show(placeCard("callrefuse-2")))
 
-        assertNull(activeCardId())
+        assertEquals(
+            "a refused replacement keeps the stale card on screen (U2)",
+            "callrefuse-1",
+            activeCardId(),
+        )
         assertEquals("refusal must not release the pending lease", 1, coordinator.activeCount())
         assertTrue(
-            "a refused replacement drops only the stale card UI, not the pending confirmation",
+            "a refused replacement keeps both the stale card and the pending confirmation",
             dispatcher.hasPending(atMs = 0L),
         )
         assertEquals(PlaceDialOutcome.Started, dispatcher.dialByRef(ref, atMs = 0L))
@@ -766,7 +784,7 @@ class CardOverlayManagerTest {
             .also { it.injectSurfaceLease(coordinator) }
         val wrapped = CardOverlayManager(
             throwingWindowContext(throwOnAddView = true, throwOnUpdate = false),
-            CardSurfaceArbiter(sessions),
+            newArbiter(),
         )
         createdManagers += wrapped
         wrapped.onAnchor(geometry())
@@ -818,7 +836,7 @@ class CardOverlayManagerTest {
     @Test fun `a background-thread attach failure latches false and clears the surface`() {
         val wrapped = CardOverlayManager(
             throwingWindowContext(throwOnAddView = true, throwOnUpdate = false),
-            CardSurfaceArbiter(sessions),
+            newArbiter(),
         )
         createdManagers += wrapped
         wrapped.onAnchor(geometry())
@@ -865,7 +883,7 @@ class CardOverlayManagerTest {
 
     private fun leasedManager(): Pair<CardOverlayManager, SessionSurfaceLease> {
         val coordinator = SessionSurfaceLease(ChoiceClock { 0L })
-        val leased = CardOverlayManager(app, CardSurfaceArbiter(sessions))
+        val leased = CardOverlayManager(app, newArbiter())
             .also { it.injectSurfaceLease(coordinator) }
         createdManagers += leased
         leased.onAnchor(geometry())
@@ -913,7 +931,7 @@ class CardOverlayManagerTest {
     @Test fun `actionable card lease is unbounded while the card stays visible`() {
         var leaseNowMs = 0L
         val coordinator = SessionSurfaceLease(ChoiceClock { leaseNowMs })
-        val leased = CardOverlayManager(app, CardSurfaceArbiter(sessions))
+        val leased = CardOverlayManager(app, newArbiter())
             .also { it.injectSurfaceLease(coordinator) }
         createdManagers += leased
         leased.onAnchor(geometry())
@@ -932,7 +950,7 @@ class CardOverlayManagerTest {
     @Test fun `actionable to actionable replacement beyond the display TTL never drops the lease`() {
         var leaseNowMs = 0L
         val coordinator = SessionSurfaceLease(ChoiceClock { leaseNowMs })
-        val leased = CardOverlayManager(app, CardSurfaceArbiter(sessions))
+        val leased = CardOverlayManager(app, newArbiter())
             .also { it.injectSurfaceLease(coordinator) }
         createdManagers += leased
         leased.onAnchor(geometry())
@@ -1019,8 +1037,8 @@ class CardOverlayManagerTest {
         sessions.present("poi", null, listOf(ChoiceOption("o1", "Кафе")))
 
         assertFalse(leased.show(placeCard("lease-refused-2", actions = arrayOf(CardAction.AddStop("Б")))))
-        assertEquals("arbiter refusal dismisses the stale card and its lease", 0, coordinator.activeCount())
-        assertNull(activeCardId(leased))
+        assertEquals("arbiter refusal keeps the stale card and its lease (U2)", 1, coordinator.activeCount())
+        assertEquals("lease-refused-1", activeCardId(leased))
 
         // Fresh arbiter with no live choice session: the wrapped manager must pass the
         // arbiter gate and actually reach the throwing addView (H1 regression guard).
@@ -1032,9 +1050,7 @@ class CardOverlayManagerTest {
                 throwOnUpdate = false,
                 onAddView = { addViewAttempted = true },
             ),
-            CardSurfaceArbiter(
-                ChoiceSessionManager(FakeChoicePresenter(), ChoiceClock { 0L }, ChoiceSelectionBridge(ChoiceClock { 0L })),
-            ),
+            testCardSurfaceArbiter(),
         ).also { it.injectSurfaceLease(wrappedCoordinator) }
         createdManagers += wrapped
         wrapped.onAnchor(geometry())

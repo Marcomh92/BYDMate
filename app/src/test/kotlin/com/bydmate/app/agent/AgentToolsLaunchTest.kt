@@ -135,11 +135,12 @@ class AgentToolsLaunchTest {
         assertEquals("go_back", captured.captured.kind)
     }
 
-    @Test fun go_back_failure_surfaces_the_reason() = runTest {
+    // U1: the raw dispatcher reason collapses to the fixed English error in the tool JSON.
+    @Test fun go_back_failure_collapses_to_action_failed() = runTest {
         coEvery { dispatcher.dispatch(any(), any()) } returns DispatchResult(false, "x")
         val out = JSONObject(tools().execute(AgentToolCall("1", "go_back", "{}")))
         assertFalse(out.has("ok"))
-        assertEquals("x", out.getString("error"))
+        assertEquals("failed", out.getString("error"))
     }
 
     @Test fun schemas_contain_headunit_back_and_automation_guide_lists_go_back() = runTest {
@@ -168,7 +169,7 @@ class AgentToolsLaunchTest {
         coVerify(exactly = 0) { dispatcher.dispatch(any(), any()) }
     }
 
-    // (f) dispatcher failure -> Russian error JSON.
+    // (f) dispatcher failure -> fixed English error JSON (U1: reason never passes through).
     @Test fun navigate_to_dispatch_failure_reports_error() = runTest {
         coEvery { dispatcher.dispatch(any(), any()) } returns
             DispatchResult(false, "не получилось открыть Навигатор")
@@ -176,7 +177,7 @@ class AgentToolsLaunchTest {
         val out = JSONObject(tools().execute(
             AgentToolCall("1", "navigate_to", """{"destination":"Сочи"}""")))
         assertFalse(out.has("ok"))
-        assertEquals("не получилось открыть Навигатор", out.getString("error"))
+        assertEquals("failed to open Navigator", out.getString("error"))
     }
 
     // (g) play_music without query -> Моя волна via mybeat mode.
@@ -217,13 +218,13 @@ class AgentToolsLaunchTest {
         assertEquals("Кино", payload.getString("query"))
     }
 
-    // (i) dispatcher failure -> Russian error JSON.
+    // (i) dispatcher failure -> fixed English error JSON.
     @Test fun play_music_dispatch_failure_reports_error() = runTest {
         coEvery { dispatcher.dispatch(any(), any()) } returns
             DispatchResult(false, "не получилось включить музыку")
         val out = JSONObject(tools().execute(AgentToolCall("1", "play_music", "{}")))
         assertFalse(out.has("ok"))
-        assertEquals("не получилось включить музыку", out.getString("error"))
+        assertEquals("failed to turn on music", out.getString("error"))
     }
 
     // --- youtube ---
@@ -366,7 +367,7 @@ class AgentToolsLaunchTest {
         val t = tools().apply { launcherAppsProvider = { launcherFixture } }
         val out = JSONObject(t.execute(AgentToolCall("1", "launch_app", """{"name":"калькулятор"}""")))
         assertFalse(out.has("ok"))
-        assertTrue(out.getString("error").contains("приложение не найдено"))
+        assertTrue(out.getString("error").contains("app not found"))
         coVerify(exactly = 0) { dispatcher.dispatch(any(), any()) }
     }
 
@@ -420,7 +421,7 @@ class AgentToolsLaunchTest {
             val out = JSONObject(t.execute(AgentToolCall("1", "launch_app", """{"name":"${c.name}"}""")))
             if (c.expectedPackage == null) {
                 assertFalse("case: ${c.label}: $out", out.has("ok"))
-                assertTrue("case: ${c.label}: $out", out.getString("error").contains("приложение не найдено"))
+                assertTrue("case: ${c.label}: $out", out.getString("error").contains("app not found"))
                 coVerify(exactly = 0) { dispatcher.dispatch(any(), any()) }
             } else {
                 assertTrue("case: ${c.label}: $out", out.getBoolean("ok"))
@@ -458,7 +459,7 @@ class AgentToolsLaunchTest {
         val out = JSONObject(tools().execute(
             AgentToolCall("1", "set_cluster_projection", """{"on":true}""")))
         assertTrue(out.getBoolean("ok"))
-        assertEquals("Навигатор уже на приборке", out.getString("note"))
+        assertEquals("Навигатор is already on the cluster", out.getString("note"))
         coVerify(exactly = 0) { dispatcher.dispatch(any(), any()) }
     }
 
@@ -474,7 +475,7 @@ class AgentToolsLaunchTest {
             AgentToolCall("1", "set_cluster_projection", """{"on":true}""")))
         assertFalse(out.has("ok"))
         val error = out.getString("error")
-        assertTrue(error.contains("Попробуй повторить"))
+        assertTrue(error.contains("Try repeating"))
         assertFalse(error.contains("Navi"))
     }
 
@@ -488,7 +489,7 @@ class AgentToolsLaunchTest {
             AgentToolCall("1", "set_cluster_projection", """{"on":true}""")))
         assertFalse(out.getBoolean("ok"))
         val note = out.getString("note")
-        assertTrue(note.contains("попробуй ещё раз"))
+        assertTrue(note.contains("try again in a minute"))
         assertFalse(note.contains("Navi"))
     }
 
@@ -511,7 +512,7 @@ class AgentToolsLaunchTest {
         val out = JSONObject(tools().execute(
             AgentToolCall("1", "set_cluster_projection", """{"on":false}""")))
         assertTrue(out.getBoolean("ok"))
-        assertEquals("проекции уже нет на приборке", out.getString("note"))
+        assertEquals("projection is not on the cluster", out.getString("note"))
         coVerify(exactly = 0) { dispatcher.dispatch(any(), any()) }
     }
 

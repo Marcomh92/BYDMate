@@ -1,5 +1,6 @@
 package com.bydmate.app.agent.place
 
+import com.bydmate.app.agent.cards.testCardEmissionGate
 import android.app.Application
 import androidx.test.core.app.ApplicationProvider
 import com.bydmate.app.agent.AgentToolCall
@@ -55,7 +56,7 @@ class PlaceDetailsResultCapTest {
     private val travel = mockk<PlaceTravelTime>()
     private val settings = mockk<SettingsRepository>()
     private lateinit var choices: ChoiceSessionManager
-    private val gate = CardEmissionGate()
+    private val gate = testCardEmissionGate()
     private val navState = NavigationStateStore()
     private val navResolver = mockk<NavigationProviderResolver>()
     private lateinit var cards: FakeCardPresenter

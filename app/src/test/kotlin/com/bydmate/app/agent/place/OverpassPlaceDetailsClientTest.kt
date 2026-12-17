@@ -348,6 +348,10 @@ class OverpassPlaceDetailsClientTest {
         val result = client.search("Аптека", anchor)
 
         assertTrue(result.isFailure)
+        assertTrue(
+            "message was: ${result.exceptionOrNull()?.message}",
+            result.exceptionOrNull()?.message?.startsWith("OSM servers unavailable:") == true,
+        )
         assertEquals(1, first.requestCount)
         assertEquals(1, second.requestCount)
     }

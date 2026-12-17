@@ -18,10 +18,15 @@ internal fun findOnRouteSchema(): JSONObject = JSONObject()
             .put("name", "find_on_route")
             .put(
                 "description",
-                "Finds places of the given type along the route and shows a list to choose from. " +
-                    "Call when the driver asks for \"a gas station/coffee/parking along the way\". " +
-                    "Requires an active route; if it returns no_route, ask the driver for the " +
-                    "destination instead of guessing.",
+                "Find places along the active app route and present a choice list (or " +
+                    "spoken_only labels without a screen). Use for gas/food/coffee/parking/" +
+                    "pharmacy/toilet/supermarket along the way; not for a specific place " +
+                    "(place_details when offered), nearby area search or EV chargers " +
+                    "(find_chargers). Requires a fresh active route: on no_route/" +
+                    "not_enough_points/geocode_failed ask the destination or say the route " +
+                    "could not be resolved — never guess the corridor. When an option is " +
+                    "picked, call navigation_add_stop with the returned label/address; report " +
+                    "unsupported honestly.",
             )
             .put(
                 "parameters",
@@ -40,13 +45,13 @@ internal fun findOnRouteSchema(): JSONObject = JSONObject()
                                             PoiKind.entries.map { it.name.lowercase() },
                                         ),
                                     )
-                                    .put("description", "Place type"),
+                                    .put("description", "Place type; use find_chargers for EV charging"),
                             )
                             .put(
                                 "max_detour_km",
                                 JSONObject()
                                     .put("type", "number")
-                                    .put("description", "Maximum detour in kilometres, default 4"),
+                                    .put("description", "Maximum detour in km, default 4"),
                             ),
                     )
                     .put("required", JSONArray().put("kind")),
