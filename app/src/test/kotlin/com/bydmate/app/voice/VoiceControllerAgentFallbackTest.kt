@@ -21,6 +21,9 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestCoroutineScheduler
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
@@ -34,7 +37,12 @@ import java.util.concurrent.atomic.AtomicReference
  * handed to AgentOrchestrator.ask(). Each test drives the continuous session with a single
  * scripted ContinuousAsrEvent.Utterance.
  */
+@OptIn(ExperimentalCoroutinesApi::class)
 class VoiceControllerAgentFallbackTest {
+
+    /** Virtual-time scheduler behind every controller built here (JUnit creates a fresh test
+     *  instance per method, so the scheduler is fresh per test too). */
+    private val testScheduler = TestCoroutineScheduler()
 
     /** A relaxed TtsEngine mock's `speaking` StateFlow<Boolean> property, being a mocked
      *  interface itself, has no real backing state -- its collect() completes without ever
@@ -51,18 +59,29 @@ class VoiceControllerAgentFallbackTest {
         override fun transcribe(pcm: Flow<ShortArray>): Flow<ContinuousAsrEvent> = events
     }
 
-    /** Polls [condition] instead of a blind Thread.sleep -- deterministic-ish and fails fast in
-     *  the common case. VoiceController's coroutine scope is a real, non-injected
-     *  CoroutineScope(SupervisorJob()) with no test-dispatcher seam, so true virtual-time control
-     *  (runTest) is not available without changing the production constructor; this is the closest
-     *  practical alternative. */
+    /** Virtual-time await: VoiceController's scope runs on a StandardTestDispatcher over
+     *  [testScheduler] (assigned via the `coroutineDispatcher` seam right after construction,
+     *  before the lazy scope is first used), so this drains tasks due now and then advances
+     *  the virtual clock in small steps until [condition] holds or the virtual timeout
+     *  elapses. Advancing only as far as the condition needs keeps later timers (reading
+     *  dwell, idle reset, speak-start grace) at their production offsets. */
     private fun awaitTrue(timeoutMs: Long = 10_000L, condition: () -> Boolean) {
-        val deadline = System.currentTimeMillis() + timeoutMs
-        while (System.currentTimeMillis() < deadline) {
+        var waitedMs = 0L
+        while (true) {
+            testScheduler.runCurrent()
             if (condition()) return
-            Thread.sleep(20)
+            if (waitedMs >= timeoutMs) fail("condition not met within ${timeoutMs}ms (virtual time)")
+            testScheduler.advanceTimeBy(20L)
+            waitedMs += 20L
         }
-        if (!condition()) fail("condition not met within ${timeoutMs}ms")
+    }
+
+    /** Advances virtual time by [ms] and runs everything due in that window. For negative
+     *  assertions: the relevant production delay/window has fully elapsed (in virtual time),
+     *  so anything it would have done is now observable. */
+    private fun advanceVirtualTime(ms: Long) {
+        testScheduler.advanceTimeBy(ms)
+        testScheduler.runCurrent()
     }
 
     /** `listening` flips true synchronously inside onPttPressed(), before the session coroutine
@@ -74,15 +93,18 @@ class VoiceControllerAgentFallbackTest {
     /** Same idea as [awaitTrue] but for a block of mockk verifications, which throw
      *  AssertionError on mismatch rather than returning a Boolean. */
     private fun awaitVerify(timeoutMs: Long = 10_000L, block: () -> Unit) {
-        val deadline = System.currentTimeMillis() + timeoutMs
+        var waitedMs = 0L
         var lastError: Throwable? = null
-        while (System.currentTimeMillis() < deadline) {
+        while (true) {
+            testScheduler.runCurrent()
             try {
                 block()
                 return
             } catch (t: Throwable) {
                 lastError = t
-                Thread.sleep(20)
+                if (waitedMs >= timeoutMs) break
+                testScheduler.advanceTimeBy(20L)
+                waitedMs += 20L
             }
         }
         block() // let the final failure surface with mockk's own message
@@ -126,13 +148,16 @@ class VoiceControllerAgentFallbackTest {
         every { agentOrchestrator.markTriggered() } just Runs
         every { agentOrchestrator.clearTrigger() } just Runs
 
-        return VoiceController(audioCapture, dispatcher, earcon, gate,
+        val controller = VoiceController(audioCapture, dispatcher, earcon, gate,
             automationEngine, automationResolver, agentOrchestrator, mockk<Context>(relaxed = true), ttsEngine, journal, continuousAsr,
             agentIdentity = agentIdentity,
             ttsModelManager = mockk(relaxed = true),
             ruStressMarker = RuStressMarker { null },
             selectedTtsVoice = { TtsVoiceCatalog.byId("dmitri") },
             appStrings = appStringsOver(mockk<Context>(relaxed = true)))
+        // Virtual-time seam: must be set before the lazy scope is first used.
+        controller.coroutineDispatcher = StandardTestDispatcher(testScheduler)
+        return controller
     }
 
     @Test fun `agent Answer becomes AgentAnswer state, earcon ok, orchestrator called once`() {
@@ -677,12 +702,10 @@ class VoiceControllerAgentFallbackTest {
     // would flash again on the next open), the turn is journaled as a hard stop, never a barge-in.
     @Test fun `hard stop mid-stream clears the half answer and journals a hard stop`() {
         val agentOrchestrator = mockk<AgentOrchestrator>()
-        val askStarted = java.util.concurrent.CountDownLatch(1)
         coEvery { agentOrchestrator.ask(any(), any(), any(), any()) } coAnswers {
             thirdArg<((AssistantMessage) -> Unit)?>()?.invoke(
                 AssistantMessage(0, AssistantMessageKind.INTERMEDIATE, "Маршрут проходит", false),
             )
-            askStarted.countDown()
             kotlinx.coroutines.awaitCancellation()
         }
         coEvery { agentOrchestrator.noteAction(any()) } returns Unit
@@ -739,7 +762,7 @@ class VoiceControllerAgentFallbackTest {
         fakeAsr.events.tryEmit(ContinuousAsrEvent.Utterance("расскажи про маршрут"))
         awaitTrue { shown.get() != null }
 
-        Thread.sleep(600)
+        advanceVirtualTime(600)
         assertTrue("the answer was cleared before it could be read", !cleared.get())
     }
 

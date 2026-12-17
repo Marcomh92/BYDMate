@@ -6,17 +6,20 @@ Scope: `:app:testDebugUnitTest` on this Windows host
 
 ## Summary
 
-Latest full-suite run (final assistant-clarity validation, 2026-12-17; excluding the hanging
-`WebhookTelemetryClientTest`): 11,052 completed, 19 failed (all pre-existing Windows/HEAD
-baseline), 2 skipped; `:app:lintDebug` passed and `:app:detekt` passed on the frozen
-baselines. Status remains OPEN — no new failures were attributed to that work, and the
-classes below (plus `RuleShareTest`/`BackupManagerRestoreTest` and `CodexR2PolishTest`,
-1 failure, in the same baseline run) stay the extended baseline.
+Latest full-suite run (test-speedup validation, 2026-12-17; `WebhookTelemetryClientTest`
+now included and no longer hanging — bounded request wait, 4 network tests fail fast on
+the pre-existing loopback issue, 3 pass): 11,060 completed, 23 failed (19 pre-existing
+Windows/HEAD baseline plus those 4), 2 skipped, BUILD FAILED in 2m40s; `:app:lintDebug`
+passed and `:app:detekt` passed on the frozen baselines. Status remains OPEN — no new
+failures were attributed to that work, and the classes below (plus
+`RuleShareTest`/`BackupManagerRestoreTest` and `CodexR2PolishTest`, 1 failure, in the
+same baseline run) stay the extended baseline. The previous run excluding the then-hanging
+class was 11,052 completed / 19 failed / 2 skipped.
 
-`AGENTS.md` documents `RuleShareTest`, `BackupManagerRestoreTest` and the hanging
-`WebhookTelemetryClientTest` as the known non-green parts of the Windows test baseline. A
-full chunked run (all packages except `WebhookTelemetryClientTest`) shows five more classes
-failing with **no change to either their production code or their test source** in the
+`AGENTS.md` documents `RuleShareTest`, `BackupManagerRestoreTest` and the fail-fast
+`WebhookTelemetryClientTest` network failures as the known non-green parts of the Windows
+test baseline. A full chunked run (all packages except `WebhookTelemetryClientTest`) shows
+five more classes failing with **no change to either their production code or their test source** in the
 assistant-integration branch:
 
 | Class | Failures | Also failing before this work? |

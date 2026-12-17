@@ -22,12 +22,44 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestCoroutineScheduler
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.fail
 import org.junit.Test
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+
+/** Installs a StandardTestDispatcher over [scheduler] as this controller's lazy scope
+ *  dispatcher (the `coroutineDispatcher` seam — not the controller's `clock` seam). Must be
+ *  applied before the scope is first used; chaining it onto the constructor call enforces
+ *  that here, since the lazy scope reads the seam only on its first launch. */
+@OptIn(ExperimentalCoroutinesApi::class) private fun VoiceController.withTestDispatcher(scheduler: TestCoroutineScheduler) = apply { coroutineDispatcher = StandardTestDispatcher(scheduler) }
+
+// Top-level (not class members) so this suite stays under detekt's LargeClass threshold;
+// the class delegates to them with one-line helpers below.
+@OptIn(ExperimentalCoroutinesApi::class) private fun TestCoroutineScheduler.awaitTrue(timeoutMs: Long = 10_000L, condition: () -> Boolean) {
+    var waitedMs = 0L
+    while (true) {
+        runCurrent()
+        if (condition()) return
+        if (waitedMs >= timeoutMs) fail("condition not met within ${timeoutMs}ms (virtual time)")
+        advanceTimeBy(20L)
+        waitedMs += 20L
+    }
+}
+
+private fun TestCoroutineScheduler.awaitVerify(block: () -> Unit) {
+    runCatching { awaitTrue { runCatching(block).isSuccess } }
+    block()
+}
+
+@OptIn(ExperimentalCoroutinesApi::class) private fun TestCoroutineScheduler.advanceVirtualTime(ms: Long) {
+    advanceTimeBy(ms)
+    runCurrent()
+}
 
 /**
  * Safety regression tests for VoiceGate integration in VoiceController.
@@ -37,6 +69,8 @@ import java.util.concurrent.atomic.AtomicReference
  * 2. Disabled VoiceGate prevents dispatch from ever being called.
  */
 class VoiceControllerSafetyTest {
+
+    private val testScheduler = TestCoroutineScheduler() // virtual clock; fresh per test (per-method JUnit instance)
 
     // Russian phrase recognized by NluParser as a window CLOSE command.
     // NluParser maps this to the DiPlus command "车窗关闭".
@@ -86,26 +120,13 @@ class VoiceControllerSafetyTest {
         }
     }
 
-    /** Polls [condition] instead of a blind Thread.sleep -- deterministic-ish and fails fast in
-     *  the common case. VoiceController's coroutine scope is a real, non-injected
-     *  CoroutineScope(SupervisorJob()) with no test-dispatcher seam, so true virtual-time control
-     *  (runTest) is not available without changing the production constructor; this is the closest
-     *  practical alternative. */
-    private fun awaitTrue(timeoutMs: Long = 10_000L, condition: () -> Boolean) {
-        val deadline = System.currentTimeMillis() + timeoutMs
-        while (System.currentTimeMillis() < deadline) {
-            if (condition()) return
-            Thread.sleep(20)
-        }
-        if (!condition()) fail("condition not met within ${timeoutMs}ms")
-    }
+    /** Virtual-time await (top-level scheduler extension above): drain tasks due now on
+     *  [testScheduler], then advance the virtual clock until [condition] holds or times out. */
+    private fun awaitTrue(timeoutMs: Long = 10_000L, condition: () -> Boolean) = testScheduler.awaitTrue(timeoutMs, condition)
 
-    /** Same idea as [awaitTrue] but for a block of mockk verifications; on timeout the last
-     *  block() surfaces mockk's own message. */
-    private fun awaitVerify(block: () -> Unit) {
-        runCatching { awaitTrue { runCatching(block).isSuccess } }
-        block()
-    }
+    /** Same idea as [awaitTrue] but for a block of mockk verifications (top-level scheduler
+     *  extension above); on timeout the last block() surfaces mockk's own message. */
+    private fun awaitVerify(block: () -> Unit) = testScheduler.awaitVerify(block)
 
     /** End-of-routing barrier: [entries] utterances are journaled AND the routing job's finally
      *  has run (routingJob is assigned before the job starts and cleared only in that finally),
@@ -162,7 +183,7 @@ class VoiceControllerSafetyTest {
             ttsModelManager = mockk(relaxed = true),
             ruStressMarker = RuStressMarker { null },
             selectedTtsVoice = { TtsVoiceCatalog.byId("dmitri") },
-            appStrings = appStringsOver(blockReasonContext()))
+            appStrings = appStringsOver(blockReasonContext())).withTestDispatcher(testScheduler)
     }
 
     private fun makeControllerWithAutomation(
@@ -203,13 +224,13 @@ class VoiceControllerSafetyTest {
             ttsModelManager = mockk(relaxed = true),
             ruStressMarker = RuStressMarker { null },
             selectedTtsVoice = { TtsVoiceCatalog.byId("dmitri") },
-            appStrings = appStringsOver(blockReasonContext()))
+            appStrings = appStringsOver(blockReasonContext())).withTestDispatcher(testScheduler)
     }
 
     /**
      * Assertion 1: execute() passes the live snapshot (not null) to dispatch.
      * Mocks gate.vehicleSnapshot() = DiParsData(speed=120), starts a continuous session and feeds
-     * it one utterance, waits for the internal coroutine (VoiceController uses Dispatchers.Default),
+     * it one utterance, waits for the internal coroutine (on the test scheduler, see awaitTrue),
      * then asserts the captured 'data' arg has speed=120.
      * Uses a CLOSE command so the null-snapshot fail-closed guard (Fix A) does not fire.
      */
@@ -512,7 +533,7 @@ class VoiceControllerSafetyTest {
             ttsModelManager = mockk(relaxed = true),
             ruStressMarker = RuStressMarker { null },
             selectedTtsVoice = { TtsVoiceCatalog.byId("dmitri") },
-            appStrings = appStringsOver(context))
+            appStrings = appStringsOver(context)).withTestDispatcher(testScheduler)
 
         controller.onPttPressed()
 
@@ -616,7 +637,7 @@ class VoiceControllerSafetyTest {
             ttsModelManager = mockk(relaxed = true),
             ruStressMarker = RuStressMarker { null },
             selectedTtsVoice = { TtsVoiceCatalog.byId("dmitri") },
-            appStrings = appStringsOver(blockReasonContext()))
+            appStrings = appStringsOver(blockReasonContext())).withTestDispatcher(testScheduler)
         val presented = AtomicReference<String?>(null)
         controller.showAnswerHook = { text -> presented.set(text) }
         // The routing job flips the pill to "thinking" when it starts and back to "listening" as
@@ -682,7 +703,7 @@ class VoiceControllerSafetyTest {
             ttsModelManager = mockk(relaxed = true),
             ruStressMarker = RuStressMarker { null },
             selectedTtsVoice = { TtsVoiceCatalog.byId("dmitri") },
-            appStrings = appStringsOver(blockReasonContext()))
+            appStrings = appStringsOver(blockReasonContext())).withTestDispatcher(testScheduler)
 
         controller.onPttPressed()
         awaitTrue { controller.listening.value }
@@ -756,7 +777,7 @@ class VoiceControllerSafetyTest {
             ttsModelManager = mockk(relaxed = true),
             ruStressMarker = RuStressMarker { null },
             selectedTtsVoice = { TtsVoiceCatalog.byId("dmitri") },
-            appStrings = appStringsOver(blockReasonContext()))
+            appStrings = appStringsOver(blockReasonContext())).withTestDispatcher(testScheduler)
 
         controller.onPttPressed()
         awaitTrue { controller.listening.value }
@@ -813,7 +834,7 @@ class VoiceControllerSafetyTest {
             ttsModelManager = mockk(relaxed = true),
             ruStressMarker = RuStressMarker { null },
             selectedTtsVoice = { TtsVoiceCatalog.byId("dmitri") },
-            appStrings = appStringsOver(context))
+            appStrings = appStringsOver(context)).withTestDispatcher(testScheduler)
         val feedbackCount = AtomicInteger(0)
         val presented = AtomicReference<String?>(null)
         controller.showAnswerHook = { text -> feedbackCount.incrementAndGet(); presented.set(text) }
@@ -821,8 +842,8 @@ class VoiceControllerSafetyTest {
         controller.onPttPressed()
         awaitTrue { feedbackCount.get() >= 1 }
         // The model-missing announce runs in its own launch with no completion signal to join, so
-        // a duplicate announce still gets a fixed window to show up in before the count is read.
-        Thread.sleep(300)
+        // a duplicate announce still gets a fixed (virtual 300 ms) window before the count is read.
+        testScheduler.advanceVirtualTime(300)
 
         assertEquals(1, feedbackCount.get())
         assertEquals(modelMissingMsg, presented.get())

@@ -1,12 +1,15 @@
 package com.bydmate.app.data.remote
 
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.test.runTest
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -30,38 +33,46 @@ class WebhookTelemetryClientTest {
         put("power", 12.5)
     }
 
-    @Test fun `posts telemetry json to the configured url`() = runTest {
+    // Bounded wait: if no request ever reaches the server (e.g. loopback is
+    // broken on Windows), fail fast instead of blocking forever in takeRequest().
+    private fun takeRequest(): RecordedRequest {
+        val recorded = server.takeRequest(5, TimeUnit.SECONDS)
+        assertNotNull("MockWebServer did not receive a request within 5 seconds", recorded)
+        return recorded!!
+    }
+
+    @Test(timeout = 60_000) fun `posts telemetry json to the configured url`() = runTest {
         server.enqueue(MockResponse().setResponseCode(200))
         val payload = telemetry()
 
         val result = client.send(server.url("/tlm").toString(), null, payload)
 
         assertTrue(result.isSuccess)
-        val recorded = server.takeRequest()
+        val recorded = takeRequest()
         assertEquals("POST", recorded.method)
         assertEquals("/tlm", recorded.path)
         assertEquals("application/json; charset=utf-8", recorded.getHeader("Content-Type"))
         assertEquals(payload.toString(), recorded.body.readUtf8())
     }
 
-    @Test fun `secret goes out as Authorization Bearer header`() = runTest {
+    @Test(timeout = 60_000) fun `secret goes out as Authorization Bearer header`() = runTest {
         server.enqueue(MockResponse().setResponseCode(204))
 
         val result = client.send(server.url("/tlm").toString(), "s3cret", telemetry())
 
         assertTrue(result.isSuccess)
-        assertEquals("Bearer s3cret", server.takeRequest().getHeader("Authorization"))
+        assertEquals("Bearer s3cret", takeRequest().getHeader("Authorization"))
     }
 
-    @Test fun `blank secret sends no Authorization header`() = runTest {
+    @Test(timeout = 60_000) fun `blank secret sends no Authorization header`() = runTest {
         server.enqueue(MockResponse().setResponseCode(200))
 
         client.send(server.url("/tlm").toString(), "   ", telemetry())
 
-        assertNull(server.takeRequest().getHeader("Authorization"))
+        assertNull(takeRequest().getHeader("Authorization"))
     }
 
-    @Test fun `non-2xx response returns failure`() = runTest {
+    @Test(timeout = 60_000) fun `non-2xx response returns failure`() = runTest {
         server.enqueue(MockResponse().setResponseCode(503).setBody("upstream down"))
 
         val result = client.send(server.url("/tlm").toString(), null, telemetry())
@@ -70,7 +81,7 @@ class WebhookTelemetryClientTest {
         assertEquals("HTTP 503", result.exceptionOrNull()?.message)
     }
 
-    @Test fun `invalid url fails without a network call`() = runTest {
+    @Test(timeout = 60_000) fun `invalid url fails without a network call`() = runTest {
         val result = client.send("ftp://example.com/tlm", null, telemetry())
 
         assertTrue(result.isFailure)
@@ -78,7 +89,7 @@ class WebhookTelemetryClientTest {
         assertEquals("no request must reach the network", 0, server.requestCount)
     }
 
-    @Test fun `plain http to a non-loopback host fails without a network call`() = runTest {
+    @Test(timeout = 60_000) fun `plain http to a non-loopback host fails without a network call`() = runTest {
         // network_security_config.xml allows cleartext only on localhost/127.0.0.1;
         // any other http host would be silently blocked by the platform, so reject it up front.
         val result = client.send("http://192.168.1.10:8123/api/webhook/x", null, telemetry())
@@ -88,7 +99,7 @@ class WebhookTelemetryClientTest {
         assertEquals("no request must reach the network", 0, server.requestCount)
     }
 
-    @Test fun `garbage url fails without a network call`() = runTest {
+    @Test(timeout = 60_000) fun `garbage url fails without a network call`() = runTest {
         val result = client.send("not a url", null, telemetry())
 
         assertTrue(result.isFailure)

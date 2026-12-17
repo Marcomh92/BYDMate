@@ -19,13 +19,21 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestCoroutineScheduler
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class Wave5CSpeechAndBargeInTest {
+
+    /** Virtual-time scheduler behind every controller built here (JUnit creates a fresh test
+     *  instance per method, so the scheduler is fresh per test too). */
+    private val testScheduler = TestCoroutineScheduler()
 
     private class FakeContinuousAsr : ContinuousAsr {
         val events = MutableSharedFlow<ContinuousAsrEvent>(extraBufferCapacity = 16)
@@ -34,23 +42,33 @@ class Wave5CSpeechAndBargeInTest {
             flow { emitAll(events) }
     }
 
+    /** Virtual-time awaits: VoiceController's scope runs on a StandardTestDispatcher over
+     *  [testScheduler] (assigned via the `coroutineDispatcher` seam right after construction,
+     *  before the lazy scope is first used), so these drain tasks due now and then advance
+     *  the virtual clock in small steps until the condition holds or the virtual timeout
+     *  elapses. */
     private fun awaitTrue(timeoutMs: Long = 10_000L, condition: () -> Boolean) {
-        val deadline = System.currentTimeMillis() + timeoutMs
-        while (System.currentTimeMillis() < deadline) {
+        var waitedMs = 0L
+        while (true) {
+            testScheduler.runCurrent()
             if (condition()) return
-            Thread.sleep(20)
+            if (waitedMs >= timeoutMs) fail("condition not met within ${timeoutMs}ms (virtual time)")
+            testScheduler.advanceTimeBy(20L)
+            waitedMs += 20L
         }
-        if (!condition()) fail("condition not met within ${timeoutMs}ms")
     }
 
     private fun awaitVerify(timeoutMs: Long = 10_000L, block: () -> Unit) {
-        val deadline = System.currentTimeMillis() + timeoutMs
-        while (System.currentTimeMillis() < deadline) {
+        var waitedMs = 0L
+        while (true) {
+            testScheduler.runCurrent()
             try {
                 block()
                 return
             } catch (_: Throwable) {
-                Thread.sleep(20)
+                if (waitedMs >= timeoutMs) break
+                testScheduler.advanceTimeBy(20L)
+                waitedMs += 20L
             }
         }
         block()
@@ -84,7 +102,7 @@ class Wave5CSpeechAndBargeInTest {
         val agentOrchestrator = mockk<AgentOrchestrator>(relaxed = true)
         coEvery { agentOrchestrator.expectsFollowUp() } returns false
 
-        return VoiceController(
+        val controller = VoiceController(
             audioCapture, dispatcher, earcon, gate,
             mockk<AutomationEngine>(relaxed = true), automationResolver, agentOrchestrator,
             mockk<Context>(relaxed = true), ttsEngine, journal,
@@ -95,6 +113,9 @@ class Wave5CSpeechAndBargeInTest {
             selectedTtsVoice = { TtsVoiceCatalog.byId("dmitri") },
             appStrings = mockk(relaxed = true),
         )
+        // Virtual-time seam: must be set before the lazy scope is first used.
+        controller.coroutineDispatcher = StandardTestDispatcher(testScheduler)
+        return controller
     }
 
     @Test fun `SpokenTextSanitizer strips markdown URLs and emoji`() {

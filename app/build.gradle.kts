@@ -99,10 +99,15 @@ android {
             // testable without requiring Robolectric for every test class.
             isReturnDefaultValues = true
             all { test ->
-                // The default 512m test-worker heap OOMs near the end of the 3.5k-test
-                // Robolectric suite on RAM-constrained CI runners (TtsModelManagerTest OOM,
-                // CI runs 2026-08-19/24); dev machines pass on GC luck. One worker → 2g is safe.
+                // The default 512m test-worker heap OOMs near the end of the
+                // Robolectric suite on RAM-constrained CI runners; 2g per worker is safe.
+                // Each forked worker gets its own heap (3 × 2g ≈ 6g peak, fits 4-vCPU/16 GB runners).
                 test.maxHeapSize = "2g"
+                test.maxParallelForks = 3
+                // Pin coroutine-test's runTest timeout at 60s (also the library default; pinned so a
+                // future library default change cannot silently drop it). JUnit 4 has no suite-wide
+                // per-test timeout; blocking calls still need explicit bounds.
+                test.systemProperty("kotlinx.coroutines.test.default_timeout", "60s")
                 // CI only: a failed test is rerun, but the run stays red even when the rerun
                 // passes. The rerun is there to tell in the log a test that fails at random
                 // (failed, then passed) from a real break (failed all 3 attempts); it no

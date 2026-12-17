@@ -6,19 +6,20 @@ import com.bydmate.app.diagnostics.TraceJournal
 import com.bydmate.app.voice.StreamProgress
 import com.bydmate.app.voice.TtsEngine
 import com.bydmate.app.voice.TtsGender
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.job
-import kotlinx.coroutines.joinAll
-import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestCoroutineScheduler
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -33,7 +34,6 @@ import java.io.File
 import java.io.IOException
 import java.util.Collections
 import java.util.concurrent.BlockingQueue
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -42,6 +42,7 @@ import java.util.concurrent.atomic.AtomicInteger
  * instant stop/barge-in, per-stream progress, first-audio tracing, local fallback without a
  * key, and phrase identity.
  */
+@OptIn(ExperimentalCoroutinesApi::class)
 class TtsRouterReconnectTest {
 
     @get:Rule val tmp = TemporaryFolder()
@@ -54,7 +55,6 @@ class TtsRouterReconnectTest {
         val offlineEnqueued: MutableList<String> = Collections.synchronizedList(mutableListOf())
         @Volatile var offlineFinished = false
         @Volatile var stopCalls = 0
-        @Volatile var streamPlayable = true
         /** Pins the settled-vs-delivered distinction: when set, the fake reports these
          *  settled frames instead of the delivered count, like a track head that lags
          *  buffered-but-unplayed chunks. */
@@ -88,22 +88,34 @@ class TtsRouterReconnectTest {
                 progress?.onPlaybackSettled(0)
                 return false
             }
-            val got = mutableListOf<Float>()
-            // No break/continue: the loop condition alone ends the drain, so a resurrected
-            // chunk after stop() cannot slip past a jump.
-            var done = released // the drain starts open; stop() closes it via released
-            while (!done) {
-                val chunk = chunks.poll(250, TimeUnit.MILLISECONDS)
-                if (chunk != null) {
-                    if (chunk.isEmpty()) done = true else got += chunk.toList()
+            // Virtual time: a blocking drain cannot run on the single-threaded test dispatcher
+            // (it would starve the producer coroutine sharing it), so the drain runs as a
+            // coroutine on the shared virtual scope that polls the queue between virtual
+            // delays. It accepts the stream immediately and settles the delivered frames when
+            // the end-of-stream marker lands, like the real engine settling after its drain.
+            // The router suspends on the clause outcome either way, and every scripted success
+            // here delivered audio, so immediate acceptance matches the settled result.
+            val drain = virtualScope.launch {
+                val got = mutableListOf<Float>()
+                // No break/continue: the loop condition alone ends the drain, so a resurrected
+                // chunk after stop() cannot slip past a jump.
+                var done = released // the drain starts open; stop() closes it via released
+                while (!done) {
+                    val chunk = chunks.poll()
+                    if (chunk != null) {
+                        if (chunk.isEmpty()) done = true else got += chunk.toList()
+                    } else {
+                        delay(DRAIN_POLL_MS)
+                    }
+                    done = done || released
                 }
-                done = done || released
+                streamCalls += got to sampleRate
+                // The real engine settles what the track head rendered, which lags the delivered
+                // chunks; tests pin the distinction by settling less than delivered.
+                progress?.onPlaybackSettled(settleOverride ?: got.size.toLong())
             }
-            streamCalls += got to sampleRate
-            // The real engine settles what the track head rendered, which lags the delivered
-            // chunks; tests pin the distinction by settling less than delivered.
-            progress?.onPlaybackSettled(settleOverride ?: got.size.toLong())
-            return streamPlayable && got.isNotEmpty()
+            drainJobs += drain
+            return true
         }
         override fun startQueue(): TtsEngine.SpeechQueue = object : TtsEngine.SpeechQueue {
             override fun enqueue(text: String): Boolean {
@@ -142,7 +154,25 @@ class TtsRouterReconnectTest {
 
     private fun chunk(value: Int, size: Int = 240) = FloatArray(size) { value.toFloat() }
 
-    private fun testScope() = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    // Virtual time (pattern from TtsRouterTest): the router's scope seam takes a
+    // StandardTestDispatcher-backed scope, so backend delay()s, retry backoffs, the first-chunk
+    // deadline and CompletableDeferred gates all play out on [scheduler] with no wall-clock
+    // waiting. The fake engine's stream drains are coroutines on the same scope (see
+    // ReconnectFakeEngine.playPcmStream) and are tracked in [drainJobs] so the helpers below
+    // can wait for them by advancing virtual time instead of polling real time. Every router
+    // in a test takes this one shared scope directly (uses are sequential; see awaitPlayed).
+    private val scheduler = TestCoroutineScheduler()
+    private val virtualErrors: MutableList<Throwable> = Collections.synchronizedList(mutableListOf())
+    private val drainJobs: MutableList<Job> = Collections.synchronizedList(mutableListOf())
+    private val virtualScope = CoroutineScope(
+        SupervisorJob() + StandardTestDispatcher(scheduler) +
+            CoroutineExceptionHandler { _, t -> virtualErrors += t },
+    )
+
+    private companion object {
+        const val DRAIN_POLL_MS = 1L
+        const val VIRTUAL_STEP_MS = 50L
+    }
 
     private val failures: MutableList<OnlineTtsFailure> = Collections.synchronizedList(mutableListOf())
 
@@ -162,24 +192,49 @@ class TtsRouterReconnectTest {
         onOnlineFailure = { failures += it },
     )
 
-    private fun awaitTrue(deadlineMs: Long = 10_000, pollMs: Long = 20L, condition: () -> Boolean) {
-        val deadline = System.currentTimeMillis() + deadlineMs
-        while (System.currentTimeMillis() < deadline) {
-            if (condition()) return
-            Thread.sleep(pollMs)
+    /**
+     * Advances virtual time in bounded steps until [condition] holds, checking after each
+     * step. Bounded advanceTimeBy (not advanceUntilIdle): a drain polling a still-gated
+     * producer reschedules itself forever, so the scheduler is never idle while a stream
+     * hangs -- the step bound is what lets a test intervene (stop() / gate completion) in
+     * that state instead of advancing past it.
+     */
+    private fun advanceUntil(what: String, budgetMs: Long = 60_000, condition: () -> Boolean): Long {
+        var advancedMs = 0L
+        while (true) {
+            scheduler.runCurrent()
+            if (condition()) return advancedMs
+            if (advancedMs >= budgetMs) {
+                fail("advanceUntil timed out after ${budgetMs}ms (virtual) waiting for $what")
+            }
+            scheduler.advanceTimeBy(VIRTUAL_STEP_MS)
+            advancedMs += VIRTUAL_STEP_MS
         }
-        throw AssertionError("awaitTrue timed out after ${deadlineMs}ms")
     }
 
-    private fun awaitIdle(scope: CoroutineScope) = runBlocking {
-        withTimeout(15_000) { scope.coroutineContext.job.children.toList().joinAll() }
+    private fun awaitIdle() {
+        advanceUntil("the stream drains to finish") { drainJobs.all { it.isCompleted } }
+        // Runs same-instant work queued behind the drains (e.g. phrase-cache disk writes)
+        // before the caller's assertions. Assumes awaitPlayed already joined the reply (the
+        // playReply path); unlike the old join-all wait it does not wait for future-delayed
+        // detached work, and no script in this file leaves any behind.
+        scheduler.runCurrent()
+    }
+
+    private fun awaitPlayed(queue: TtsEngine.SpeechQueue) {
+        val done = virtualScope.async { queue.awaitPlayed() }
+        advanceUntil("the reply to finish playing") {
+            done.isCompleted && drainJobs.all { it.isCompleted }
+        }
+        done.getCompletionExceptionOrNull()?.let { throw it }
+        scheduler.runCurrent()
     }
 
     private fun playReply(r: TtsRouter, vararg texts: String) {
         val queue = r.startQueue()!!
         texts.forEach { queue.enqueue(it) }
         queue.finish()
-        runBlocking { withTimeout(15_000) { queue.awaitPlayed() } }
+        awaitPlayed(queue)
     }
 
     /** Numeric trace field on a `area what key=value ...` line, or null when absent. */
@@ -188,6 +243,8 @@ class TtsRouterReconnectTest {
 
     @After fun tearDown() {
         Trace.install(null)
+        virtualScope.cancel()
+        assertTrue("router coroutines failed: $virtualErrors", virtualErrors.isEmpty())
     }
 
     // 1 — A1: the streaming path never consults the unary wall-clock cap.
@@ -200,13 +257,12 @@ class TtsRouterReconnectTest {
                 sink.onChunk(SpeechChunk(request.clauseId, i, chunk(i), 24_000))
             }
         }
-        val scope = testScope()
         // 400 ms of audio per clause against a 150 ms unary budget: a wall clock would cut it.
         playReply(
-            router(delegate, backend, scope, synthTimeoutMs = 150),
+            router(delegate, backend, virtualScope, synthTimeoutMs = 150),
             "Eerste lange zin voor de test. Tweede lange zin voor de test. Derde lange zin voor de test.",
         )
-        awaitIdle(scope)
+        awaitIdle()
         assertEquals(3, backend.calls.get())
         assertEquals("no chunk may be dropped", 12, delegate.streamCalls.sumOf { it.first.size / 240 })
         assertTrue(failures.isEmpty())
@@ -226,9 +282,8 @@ class TtsRouterReconnectTest {
             }
             repeat(5) { i -> sink.onChunk(SpeechChunk(request.clauseId, i, chunk(i), 24_000)) }
         }
-        val scope = testScope()
-        playReply(router(delegate, backend, scope), "Eerste lange zin voor de test.")
-        awaitIdle(scope)
+        playReply(router(delegate, backend, virtualScope), "Eerste lange zin voor de test.")
+        awaitIdle()
         assertEquals("same provider re-issues the clause", 2, backend.calls.get())
         assertEquals(backend.requests[0].text, backend.requests[1].text)
         assertEquals(backend.requests[0].clauseId, backend.requests[1].clauseId)
@@ -261,9 +316,8 @@ class TtsRouterReconnectTest {
             }
             sink.onChunk(SpeechChunk(request.clauseId, 0, chunk(1), 24_000, timings))
         }
-        val scope = testScope()
-        playReply(router(delegate, backend, scope), clause)
-        awaitIdle(scope)
+        playReply(router(delegate, backend, virtualScope), clause)
+        awaitIdle()
         assertEquals(2, backend.calls.get())
         // 240 frames at 24 kHz sounded before the cut: only word 0 (0-10 ms) was
         // heard; the resume narrows to the first unheard word, "lange ...".
@@ -291,9 +345,8 @@ class TtsRouterReconnectTest {
             }
             sink.onChunk(SpeechChunk(request.clauseId, 0, chunk(2), 24_000, timings))
         }
-        val scope = testScope()
-        playReply(router(delegate, backend, scope), clause)
-        awaitIdle(scope)
+        playReply(router(delegate, backend, virtualScope), clause)
+        awaitIdle()
         assertEquals(2, backend.calls.get())
         // Settled 240 frames = 10 ms: only word 0 was heard, so the resume starts at the
         // first unheard word. Delivered 480 frames = 20 ms would wrongly skip to word 2.
@@ -309,12 +362,11 @@ class TtsRouterReconnectTest {
             sink.onChunk(SpeechChunk(request.clauseId, 0, chunk(9), 24_000))
             throw IOException("connection reset")
         }
-        val scope = testScope()
         playReply(
-            router(delegate, backend, scope),
+            router(delegate, backend, virtualScope),
             "Eerste lange zin voor de test. Tweede lange zin voor de test.",
         )
-        awaitIdle(scope)
+        awaitIdle()
         // The failing clause is re-issued exactly three times (initial try plus two
         // reconnects); the next clause is prefetched at most once and never replayed.
         assertEquals("two reconnects, then local", 3, backend.requests.count { it.text.startsWith("Eerste") })
@@ -348,12 +400,11 @@ class TtsRouterReconnectTest {
             prefetchGate.await()
             sink.onChunk(SpeechChunk(request.clauseId, 0, chunk(3), 24_000))
         }
-        val scope = testScope()
         playReply(
-            router(delegate, backend, scope),
+            router(delegate, backend, virtualScope),
             "Eerste lange zin voor de test. Tweede lange zin voor de test.",
         )
-        awaitIdle(scope)
+        awaitIdle()
         // The first clause exhausted its budget (free retry + two reconnects); the prefetched
         // second clause must still be spoken exactly once, locally.
         assertEquals(
@@ -377,17 +428,18 @@ class TtsRouterReconnectTest {
                 throw e
             }
         }
-        val scope = testScope()
-        val r = router(delegate, backend, scope)
+        val r = router(delegate, backend, virtualScope)
         val queue = r.startQueue()!!
         queue.enqueue("Eerste lange stilstaande zin.")
         queue.finish()
-        awaitTrue { backend.calls.get() == 1 }
+        advanceUntil("the gated stream to start") { backend.calls.get() == 1 }
         r.stop()
-        awaitTrue { delegate.stopCalls >= 1 }
+        advanceUntil("the delegate stop to land") { delegate.stopCalls >= 1 }
         // The late backend answer must not play after the stop.
         gate.complete(Unit)
-        Thread.sleep(500)
+        advanceUntil("the stop to cancel the gated stream") {
+            backendCancelled && drainJobs.all { it.isCompleted }
+        }
         assertTrue("backend stream was cancelled", backendCancelled)
         assertTrue("no offline fallback after a user stop", delegate.offlineEnqueued.isEmpty())
         assertTrue("no online failure for a user stop", failures.isEmpty())
@@ -408,18 +460,22 @@ class TtsRouterReconnectTest {
             gate.await()
             sink.onChunk(SpeechChunk(request.clauseId, 1, chunk(4), 24_000))
         }
-        val scope = testScope()
-        val r = router(delegate, backend, scope)
+        val r = router(delegate, backend, virtualScope)
         val queue = r.startQueue()!!
         queue.enqueue("Eerste lange stilstaande zin.")
         queue.finish()
-        awaitTrue { backend.calls.get() == 1 }
+        // Drive virtual time to the state the script above describes: the first attempt
+        // failed after audio, the reconnect backoff elapsed, and the retry is now hung on
+        // the gate. (The real-time poll used to stop during the backoff, before the retry
+        // had even started.)
+        advanceUntil("the retry to hang on the gate") { backend.calls.get() == 2 }
         r.stop()
         // The late backend answer must not play after the stop.
         gate.complete(Unit)
-        Thread.sleep(500)
+        advanceUntil("the stop to land and the drains to finish") { drainJobs.all { it.isCompleted } }
         val streamCallsAfterStop = delegate.streamCalls.size
-        Thread.sleep(500)
+        scheduler.advanceTimeBy(1_000)
+        scheduler.runCurrent()
         assertTrue("no new playback after the stop", delegate.streamCalls.size == streamCallsAfterStop)
         assertTrue("no offline fallback after a user stop", delegate.offlineEnqueued.isEmpty())
         assertTrue("no online failure for a user stop", failures.isEmpty())
@@ -427,34 +483,73 @@ class TtsRouterReconnectTest {
         assertFalse(queue.enqueue("nog een zin"))
     }
 
-    // P1: the device refused playback while synthesis was still running — the router
-    // cancels the clause job instead of waiting for it to finish into a dead track.
+    // 5d — A6: stop() while the reconnect backoff is still pending cancels the backoff delay;
+    // the retry never starts. (Test 5c covers stop() once the retry is hung at the backend;
+    // this pins the other cancellation point, inside recoverClause's delay(backoff).)
     @Test
-    fun `a playback refusal while synthesis is still running cancels the clause and ends the reply`() {
+    fun `stop during the reconnect backoff cancels the pending retry`() {
+        val delegate = ReconnectFakeEngine()
+        val gate = CompletableDeferred<Unit>()
+        val backend = ScriptBackend { call, request, sink ->
+            if (call == 0) {
+                sink.onChunk(SpeechChunk(request.clauseId, 0, chunk(3), 24_000))
+                throw IOException("connection reset")
+            }
+            // If stop() missed the backoff, the retry would hang here and calls would reach 2.
+            gate.await()
+            sink.onChunk(SpeechChunk(request.clauseId, 1, chunk(4), 24_000))
+        }
+        val r = router(delegate, backend, virtualScope)
+        val queue = r.startQueue()!!
+        queue.enqueue("Eerste lange stilstaande zin.")
+        queue.finish()
+        // The first attempt failed with audio at virtual t=0 and playJob is now parked in the
+        // 150 ms reconnect backoff; advance 50 ms so we are still inside that window.
+        advanceUntil("the first attempt to fail") { backend.calls.get() == 1 }
+        scheduler.advanceTimeBy(50)
+        scheduler.runCurrent()
+        r.stop()
+        advanceUntil("the stop to land and the drains to finish") { drainJobs.all { it.isCompleted } }
+        // Advance well past the backoff: a retry that survived stop() would start here.
+        scheduler.advanceTimeBy(2_000)
+        scheduler.runCurrent()
+        assertEquals("the pending retry must not start after stop", 1, backend.calls.get())
+        assertTrue("no offline fallback after a user stop", delegate.offlineEnqueued.isEmpty())
+        assertTrue("no online failure for a user stop", failures.isEmpty())
+        assertTrue(delegate.stopCalls >= 1)
+        assertFalse(queue.enqueue("nog een zin"))
+    }
+
+    // P1: the device refused playback before synthesis could start — the router cancels the
+    // not-yet-started lazy clause job instead of waiting for it to finish into a dead track.
+    // On the single-threaded virtual dispatcher this is deterministic: playStreamed calls
+    // playPcmStream (which refuses synchronously) before the lazy clause job can first run,
+    // so the cancel always lands pre-start and the backend is never contacted. The
+    // parked-at-the-gate interleaving this produced on Dispatchers.IO cannot be reproduced
+    // here (it would need synthesis to run before playPcmStream returns false, which a
+    // blocking call cannot do without deadlocking the test dispatcher); only the pre-start
+    // cancel is covered by this test.
+    @Test
+    fun `a playback refusal cancels the not-yet-started clause job and ends the reply`() {
         val delegate = ReconnectFakeEngine().apply { refuseImmediately = true }
         val gate = CompletableDeferred<Unit>() // synthesis never finishes on its own
-        val synthesisCancelled = AtomicInteger(0)
         val backend = ScriptBackend { _, request, sink ->
-            try {
-                gate.await()
-                sink.onChunk(SpeechChunk(request.clauseId, 0, chunk(3), 24_000))
-            } catch (e: CancellationException) {
-                synthesisCancelled.incrementAndGet()
-                throw e
-            }
+            gate.await()
+            sink.onChunk(SpeechChunk(request.clauseId, 0, chunk(3), 24_000))
         }
-        val scope = testScope()
-        // Without the in-flight cancel the reply would hang on the gate past the timeout.
-        playReply(router(delegate, backend, scope), "Eerste lange stilstaande zin.")
-        awaitIdle(scope)
-        // The cancel may land while synthesis is parked in the backend (counted above) or
-        // before the lazy clause job first runs (nothing in flight to count: the backend was
-        // never contacted). Either way the clause job is stopped and the reply ends instead
-        // of hanging on the gate — a forgotten cancel would still fail via the playReply
-        // timeout, and the pins below still hold in both interleavings.
+        playReply(router(delegate, backend, virtualScope), "Eerste lange stilstaande zin.")
+        awaitIdle()
+        assertEquals(
+            "the clause job was cancelled before it first ran, so the backend was never contacted",
+            0,
+            backend.calls.get(),
+        )
+        // The refusal must end the clause now, not by waiting out the first-chunk deadline:
+        // with the refusal cancel removed, the deadline cancels the gated job at
+        // FIRST_CHUNK_MS and this bound fails.
         assertTrue(
-            "the in-flight synthesis was stopped",
-            synthesisCancelled.get() >= 1 || backend.calls.get() == 0,
+            "refusal must cancel the clause before the first-chunk deadline (virtual t=${scheduler.currentTime})",
+            scheduler.currentTime < TtsTimeouts.FIRST_CHUNK_MS,
         )
         assertEquals("a refused stream is attempted once, never retried", 1, delegate.streamCalls.size)
         // A device refusal is not a synthesis failure: nothing goes local and no online
@@ -485,14 +580,13 @@ class TtsRouterReconnectTest {
                 TtsPcm(floatArrayOf(0.1f), 24_000)
             },
         )
-        val scope = testScope()
-        val r = router(delegate, backend, scope)
+        val r = router(delegate, backend, virtualScope)
         assertFalse(r.speak("   "))
         assertSame(delegate.speaking, r.speaking)
         assertTrue(r.speak("Eerste lange zin voor de test."))
-        awaitTrue { backend.unaryCalls.get() == 1 }
+        advanceUntil("the single speak to enter synthesis") { backend.unaryCalls.get() == 1 }
         playReply(r, "Tweede lange zin voor de test.")
-        awaitIdle(scope)
+        awaitIdle()
         assertEquals(listOf(0), cancelled.toList())
         assertEquals("the superseded single never played", 1, delegate.streamCalls.size)
         assertEquals(1, backend.calls.get())
@@ -508,12 +602,11 @@ class TtsRouterReconnectTest {
         val backend = ScriptBackend { _, request, sink ->
             sink.onChunk(SpeechChunk(request.clauseId, 0, chunk(0), 24_000))
         }
-        val scope = testScope()
         playReply(
-            router(delegate, backend, scope),
+            router(delegate, backend, virtualScope),
             "Eerste lange zin voor de test. Tweede lange zin voor de test.",
         )
-        awaitIdle(scope)
+        awaitIdle()
         assertEquals(2, delegate.streamCalls.size)
         assertEquals(2, delegate.streamProgress.size)
         delegate.streamProgress.forEach { assertTrue("streaming must carry a progress", it != null) }
@@ -524,7 +617,7 @@ class TtsRouterReconnectTest {
     @Test
     fun `a failed stream records first_audio_ms in the trace`() {
         val dir = tmp.newFolder()
-        val journal = TraceJournal(File(dir, "trace.log"), Dispatchers.IO)
+        val journal = TraceJournal(File(dir, "trace.log"), StandardTestDispatcher(scheduler))
         Trace.install(journal)
         val delegate = ReconnectFakeEngine()
         // Audio sounds before every cut, so each failure is heard: the reply runs the full
@@ -533,12 +626,16 @@ class TtsRouterReconnectTest {
             sink.onChunk(SpeechChunk(request.clauseId, 0, chunk(9), 24_000))
             throw IOException("connection reset")
         }
-        val scope = testScope()
         try {
-            playReply(router(delegate, backend, scope), "Eerste lange zin voor de test.")
-            awaitIdle(scope)
+            playReply(router(delegate, backend, virtualScope), "Eerste lange zin voor de test.")
+            awaitIdle()
         } finally {
-            assertTrue(journal.flushBlocking(5_000))
+            // The journal worker shares the virtual scheduler: requesting a flush and
+            // running the current virtual instant writes the pending lines to the file
+            // synchronously, so no real-time flush wait is needed here.
+            journal.flush()
+            scheduler.runCurrent()
+            journal.close()
         }
         val lines = File(dir, "trace.log").readLines()
         // Stored lines carry an epoch-millis prefix before the padded area column, so match
@@ -552,9 +649,12 @@ class TtsRouterReconnectTest {
             assertTrue("line has no first_audio_ms value: $line", audioMs != null)
             assertTrue("line has no ms value: $line", totalMs != null)
             // The failure cut a stream whose first chunk already sounded: first audio is
-            // recorded, and it can never be later than the failed attempt itself. An
-            // end-time recorded as first audio (audioMs == totalMs on a slow attempt)
-            // would pass a presence check but fail this bound.
+            // recorded, and it can never be later than the failed attempt itself. Note this
+            // bound is a shape pin only under virtual time: both fields come from
+            // System.nanoTime() while every delay here is virtual, so both collapse to ~0 ms
+            // and the bound cannot discriminate an end-time recorded as first audio (equality
+            // satisfies <=). Pinning that distinction would need a clock seam in TtsRouter,
+            // not real sleeps; the presence and ok=false pins above/below are the coverage.
             assertTrue(
                 "first_audio_ms=$audioMs after ms=$totalMs: $line",
                 audioMs!! >= 0 && audioMs <= totalMs!!,
@@ -583,12 +683,11 @@ class TtsRouterReconnectTest {
             override suspend fun configured() = false
             override suspend fun streamCapabilities(): StreamCapabilities? = null
         }
-        val scope = testScope()
         playReply(
-            router(delegate, backend, scope),
+            router(delegate, backend, virtualScope),
             "Eerste lange zin voor de test. Tweede lange zin voor de test.",
         )
-        awaitIdle(scope)
+        awaitIdle()
         assertEquals(
             listOf("Eerste lange zin voor de test.", "Tweede lange zin voor de test."),
             delegate.offlineEnqueued.toList(),
@@ -619,34 +718,31 @@ class TtsRouterReconnectTest {
                 sink.onChunk(SpeechChunk(request.clauseId, 0, chunk(5), 24_000))
             }
         }
-        val scope = testScope()
-        val r = router(delegate, backend, scope, phraseDir = dir)
+        val r = router(delegate, backend, virtualScope, phraseDir = dir)
         // First speak fills the phrase cache tiers (memory and disk): one synthesis.
         playReply(r, "Klaar.")
-        awaitIdle(scope)
+        awaitIdle()
         assertEquals(1, backend.streams.get())
         assertEquals(1, delegate.streamCalls.size)
         assertTrue("the first take populates the memory tier", r.phraseCacheSizeForTest() > 0)
         // A restart (fresh router and delegate, same disk) reuses the persisted take: a
         // stale format would be ignored and re-synthesized instead.
         val delegate2 = ReconnectFakeEngine()
-        val scope2 = testScope()
-        playReply(router(delegate2, backend, scope2, phraseDir = dir), "Klaar.")
-        awaitIdle(scope2)
+        playReply(router(delegate2, backend, virtualScope, phraseDir = dir), "Klaar.")
+        awaitIdle()
         assertEquals("a restarted build reuses the disk take", 1, backend.streams.get())
         assertEquals(1, delegate2.streamCalls.size)
         // The disk copy is wiped: a speak on the original router can only hit its memory tier.
         dir.listFiles()?.forEach { it.deleteRecursively() }
         playReply(r, "Klaar.")
-        awaitIdle(scope)
+        awaitIdle()
         assertEquals("the memory tier serves the take without synthesis", 1, backend.streams.get())
         assertEquals(2, delegate.streamCalls.size)
         // A voice change re-synthesizes instead of replaying the old voice.
         identity = "elevenlabs|http|eleven_flash_v2_5|voice-b|pcm24000|nl"
         val delegate3 = ReconnectFakeEngine()
-        val scope3 = testScope()
-        playReply(router(delegate3, backend, scope3, phraseDir = dir), "Klaar.")
-        awaitIdle(scope3)
+        playReply(router(delegate3, backend, virtualScope, phraseDir = dir), "Klaar.")
+        awaitIdle()
         assertEquals(2, backend.streams.get())
         assertEquals(1, delegate3.streamCalls.size)
     }
@@ -673,22 +769,21 @@ class TtsRouterReconnectTest {
             }
         }
         val delegate = ReconnectFakeEngine()
-        val scope = testScope()
-        val r = router(delegate, backend, scope, phraseDir = dir)
+        val r = router(delegate, backend, virtualScope, phraseDir = dir)
         val queue = r.startQueue()!!
         queue.enqueue("Klaar.")
         queue.finish()
-        awaitTrue { backend.streams.get() == 1 }
+        advanceUntil("the first stream to start") { backend.streams.get() == 1 }
         identity = "elevenlabs|http|eleven_flash_v2_5|voice-b|pcm24000|nl"
         gate.complete(Unit)
-        runBlocking { withTimeout(15_000) { queue.awaitPlayed() } }
-        awaitIdle(scope)
+        awaitPlayed(queue)
+        awaitIdle()
         assertEquals("the streamed audio still plays once", 1, delegate.streamCalls.size)
         assertTrue("nothing may be cached under either voice key", (dir.listFiles() ?: emptyArray()).isEmpty())
         assertEquals(0, r.phraseCacheSizeForTest())
         // And the next speak re-synthesizes instead of replaying the flipped take.
         playReply(r, "Klaar.")
-        awaitIdle(scope)
+        awaitIdle()
         assertEquals(2, backend.streams.get())
     }
 }

@@ -35,6 +35,7 @@ import com.bydmate.app.util.AppStrings
 import com.bydmate.app.util.appLocalizedContext
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -151,8 +152,13 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
         overlay.onAnchor(ListeningOverlay.overlayGeometry.value)
     }
 
+    // Test seam: dispatcher of the controller's process-lifetime scope. The scope is created
+    // lazily on first use so tests can swap in a virtual-time dispatcher right after construction;
+    // a later write has no effect. Production keeps the default.
+    internal var coroutineDispatcher: CoroutineDispatcher = Dispatchers.Default
+
     // Process-lifetime scope (@Singleton): intentionally never cancelled.
-    private val scope = CoroutineScope(SupervisorJob())
+    private val scope: CoroutineScope by lazy { CoroutineScope(SupervisorJob() + coroutineDispatcher) }
     private val _state = MutableStateFlow<VoiceUiState>(VoiceUiState.Idle)
     val state: StateFlow<VoiceUiState> = _state.asStateFlow()
 

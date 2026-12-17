@@ -114,8 +114,11 @@ fork, do not present the suite as green):
 
 - `RuleShareTest` and `BackupManagerRestoreTest` (`app/src/test/kotlin/com/bydmate/app/data/`,
   `automation/` and `backup/`): 3 known failures on Windows.
-- `WebhookTelemetryClientTest` – `blank secret sends no Authorization header`
-  (`app/src/test/kotlin/com/bydmate/app/data/remote/`): hangs in this environment.
+- `WebhookTelemetryClientTest` (`app/src/test/kotlin/com/bydmate/app/data/remote/`):
+  the 4 network-request tests fail fast (~5 s each, pre-existing Windows loopback
+  issue; bounded request wait plus a 60 s JUnit timeout — the class no longer
+  hangs) and the 3 non-network tests pass. See `docs/TESTING.md` for the full
+  baseline counts (23 failures / 11,060 completed, 2026-12-17).
 
 Compare post-sync failures against that baseline: only **new** failures block the
 push to `origin`.
@@ -126,7 +129,7 @@ Reference: the v5.0.0 merge re-verified a scoped suite — the whole
 `SplitSwitcherAppsViewModelTest`, `WidgetSplitTapTest`,
 `ActionDispatcherSplitToggleTest` (51 classes / 668 tests, 0 failures) — with a
 per-class comparison against the pre-merge baseline showing an exact match. The
-three Windows defects above were excluded from that scope by design.
+Windows baseline failures above were excluded from that scope by design.
 
 On-car verification: **passed 2026-12-12** on the vehicle against the signed release
 APK (`5.0.0-fork.1`, versionCode 538) — the app behaved as expected and the

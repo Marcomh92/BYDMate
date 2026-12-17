@@ -33,7 +33,7 @@ JDK 17 bytecode target (`jvmTarget = "17"`), but Gradle itself must run on **JDK
 | `./gradlew :app:koverHtmlReportDebug` | coverage report only, no gate |
 
 - **Lint and detekt baselines are frozen** — `app/lint-baseline.xml` and `config/detekt/baseline.xml`; only new findings fail.
-- **Windows test baseline is not green** — `RuleShareTest` / `BackupManagerRestoreTest` (3 failures) and a hanging `WebhookTelemetryClientTest` are pre-existing; only new failures block (`docs/FORK_SYNC.md` §3).
+- **Windows test baseline is not green** — 19 documented baseline failures (incl. `RuleShareTest` / `BackupManagerRestoreTest`, 3) plus 4 `WebhookTelemetryClientTest` network tests that fail fast (~5s, pre-existing loopback) instead of hanging are pre-existing; only new failures block (`docs/FORK_SYNC.md` §3, `docs/TESTING.md`).
 
 ## Git
 

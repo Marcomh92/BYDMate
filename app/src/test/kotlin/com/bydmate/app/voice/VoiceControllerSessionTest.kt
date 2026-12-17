@@ -33,6 +33,9 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestCoroutineScheduler
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -54,7 +57,12 @@ import java.util.concurrent.atomic.AtomicReference
  * ALSO actually collecting the incoming pcm flow (recordedFrames / collecting), which is
  * what lets tests prove the mute filter and cancellation wiring, not just the routing.
  */
+@OptIn(ExperimentalCoroutinesApi::class)
 class VoiceControllerSessionTest {
+
+    /** Virtual-time scheduler behind every controller built here (JUnit creates a fresh test
+     *  instance per method, so the scheduler is fresh per test too). */
+    private val testScheduler = TestCoroutineScheduler()
 
     private class FakeContinuousAsr(var ready: Boolean) : ContinuousAsr {
         val events = MutableSharedFlow<ContinuousAsrEvent>(extraBufferCapacity = 16)
@@ -91,18 +99,47 @@ class VoiceControllerSessionTest {
         }
     }
 
-    /** Polls [condition] instead of a blind Thread.sleep -- deterministic-ish and fails fast in
-     *  the common case. VoiceController's coroutine scope is a real, non-injected
-     *  CoroutineScope(SupervisorJob()) with no test-dispatcher seam, so true virtual-time control
-     *  (runTest) is not available without changing the production constructor; this is the closest
-     *  practical alternative. */
+    /** Virtual-time await: VoiceController's scope runs on a StandardTestDispatcher over
+     *  [testScheduler] (assigned via the `coroutineDispatcher` seam right after construction,
+     *  before the lazy scope is first used), so this drains tasks due now and then advances
+     *  the virtual clock in small steps until [condition] holds or the virtual timeout
+     *  elapses. Advancing only as far as the condition needs keeps later timers (reading
+     *  dwell, idle reset, speak-start grace) at their production offsets. The Android 10
+     *  warm-up path is the exception: it launches on real Dispatchers.IO by design, so its
+     *  waits use [awaitIoTrue]. */
     private fun awaitTrue(timeoutMs: Long = 10_000L, condition: () -> Boolean) {
+        var waitedMs = 0L
+        while (true) {
+            testScheduler.runCurrent()
+            if (condition()) return
+            if (waitedMs >= timeoutMs) fail("condition not met within ${timeoutMs}ms (virtual time)")
+            testScheduler.advanceTimeBy(20L)
+            waitedMs += 20L
+        }
+    }
+
+    /** Advances virtual time by [ms] and runs everything due in that window. For negative
+     *  assertions: the relevant production delay/window has fully elapsed (in virtual time),
+     *  so anything it would have done is now observable. */
+    private fun advanceVirtualTime(ms: Long) {
+        testScheduler.advanceTimeBy(ms)
+        testScheduler.runCurrent()
+    }
+
+    /** Real-time barrier for the warm-up path only: startContinuousSessionWhenWarm launches
+     *  on Dispatchers.IO (kept real on purpose), so its progress happens on a real thread;
+     *  poll the wall clock while also draining the test dispatcher, since the session the
+     *  IO thread starts queues its coroutine there. Used only by the Android 10 warm-up
+     *  tests; every scope-delay wait goes through [awaitTrue] instead. */
+    private fun awaitIoTrue(timeoutMs: Long = 10_000L, condition: () -> Boolean) {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline) {
+            testScheduler.runCurrent()
             if (condition()) return
-            Thread.sleep(20)
+            Thread.sleep(10)
         }
-        if (!condition()) fail("condition not met within ${timeoutMs}ms")
+        testScheduler.runCurrent()
+        if (!condition()) fail("condition not met within ${timeoutMs}ms (real IO warm-up)")
     }
 
     /** `listening` flips true synchronously inside onPttPressed(), before the session coroutine
@@ -136,15 +173,18 @@ class VoiceControllerSessionTest {
     /** Same idea as [awaitTrue] but for a block of mockk verifications, which throw
      *  AssertionError on mismatch rather than returning a Boolean. */
     private fun awaitVerify(timeoutMs: Long = 10_000L, block: () -> Unit) {
-        val deadline = System.currentTimeMillis() + timeoutMs
+        var waitedMs = 0L
         var lastError: Throwable? = null
-        while (System.currentTimeMillis() < deadline) {
+        while (true) {
+            testScheduler.runCurrent()
             try {
                 block()
                 return
             } catch (t: Throwable) {
                 lastError = t
-                Thread.sleep(20)
+                if (waitedMs >= timeoutMs) break
+                testScheduler.advanceTimeBy(20L)
+                waitedMs += 20L
             }
         }
         block() // let the final failure surface with mockk's own message
@@ -197,13 +237,16 @@ class VoiceControllerSessionTest {
         every { agentOrchestrator.markTriggered() } just Runs
         every { agentOrchestrator.clearTrigger() } just Runs
 
-        return VoiceController(audioCapture, dispatcher, earcon, gate,
+        val controller = VoiceController(audioCapture, dispatcher, earcon, gate,
             automationEngine, automationResolver, agentOrchestrator, context,
             ttsEngine, journal, continuousAsr, agentIdentity = agentIdentity,
             ttsModelManager = mockk(relaxed = true),
             ruStressMarker = RuStressMarker { null },
             selectedTtsVoice = { TtsVoiceCatalog.byId("dmitri") },
             appStrings = appStringsOver(context))
+        // Virtual-time seam: must be set before the lazy scope is first used.
+        controller.coroutineDispatcher = StandardTestDispatcher(testScheduler)
+        return controller
     }
 
     // A voice whose archive moved on (Dmitri, tts-voices-v2) is fetched again when the driver
@@ -626,6 +669,7 @@ class VoiceControllerSessionTest {
             ruStressMarker = RuStressMarker { null },
             selectedTtsVoice = { TtsVoiceCatalog.byId("dmitri") },
             appStrings = appStringsOver(mockk<Context>(relaxed = true)))
+        controller.coroutineDispatcher = StandardTestDispatcher(testScheduler)
 
         controller.onPttPressed()
         awaitTrue { controller.listening.value }
@@ -823,6 +867,7 @@ class VoiceControllerSessionTest {
             ruStressMarker = RuStressMarker { null },
             selectedTtsVoice = { TtsVoiceCatalog.byId("dmitri") },
             appStrings = appStringsOver(mockk<Context>(relaxed = true)))
+        controller.coroutineDispatcher = StandardTestDispatcher(testScheduler)
         // The call-time stamp, then one read per captured frame.
         controller.clock = frameClock(1_000L, 1_100L, 1_500L)
 
@@ -886,6 +931,7 @@ class VoiceControllerSessionTest {
             ruStressMarker = RuStressMarker { null },
             selectedTtsVoice = { TtsVoiceCatalog.byId("dmitri") },
             appStrings = appStringsOver(mockk<Context>(relaxed = true)))
+        controller.coroutineDispatcher = StandardTestDispatcher(testScheduler)
 
         controller.onPttPressed()
         awaitTrue { controller.listening.value }
@@ -1216,7 +1262,7 @@ class VoiceControllerSessionTest {
         // Frames emitted after stop must never reach the recognizer (stopRequested blocks them).
         val framesBefore = fakeAsr.recordedFrames.size
         rawFrames.tryEmit(shortArrayOf(1, 2, 3))
-        Thread.sleep(100)
+        advanceVirtualTime(100)
         assertEquals(framesBefore, fakeAsr.recordedFrames.size)
 
         // Hard stop: routing is cancelled immediately; session tears down without calling
@@ -1306,8 +1352,7 @@ class VoiceControllerSessionTest {
         var cleared = false
         controller.clearDialogHook = { cleared = true }
         val answers = Collections.synchronizedList(mutableListOf<String>())
-        val firstAnswerMs = AtomicLong(0L)
-        controller.showAnswerHook = { text -> firstAnswerMs.compareAndSet(0L, System.currentTimeMillis()); answers.add(text) }
+        controller.showAnswerHook = { text -> answers.add(text) }
 
         controller.onPttPressed()
         awaitTrue { controller.listening.value }
@@ -1323,8 +1368,10 @@ class VoiceControllerSessionTest {
         fakeAsr.events.tryEmit(ContinuousAsrEvent.Utterance("закрой окна"))
         awaitTrue { secondStarted.get() }
 
-        // Past the first timer's 2.5 s: had it not been cancelled, clearDialogHook would have fired.
-        Thread.sleep((firstAnswerMs.get() + 3_000L - System.currentTimeMillis()).coerceAtLeast(0L))
+        // Past the first timer's 2.5 s (virtual time starts when the first answer armed it, and
+        // the second dispatch started within that same instant): had it not been cancelled,
+        // clearDialogHook would have fired by now.
+        advanceVirtualTime(3_000L)
         assertFalse(cleared)
 
         releaseSecond.set(true)
@@ -1539,9 +1586,11 @@ class VoiceControllerSessionTest {
         val rawFrames = MutableSharedFlow<ShortArray>()
         val audioCapture = mockk<AudioCapture>(relaxed = true)
         audioCapture.stubFrames(rawFrames)
-        // A slow off-cue widens the window between listening=false and the session's release, the
-        // window a press right after !listening used to fall into (dropped as ptt-ignored busy).
-        val earcon = mockk<VoiceEarcon>(relaxed = true) { every { off() } answers { Thread.sleep(300) } }
+        // No slow off-cue stub: under the single-threaded test scheduler a blocking sleep in
+        // the cue would only cost real time without widening any observable window (the old
+        // real-dispatcher race this used to widen is gone). awaitReleased below is the
+        // teardown barrier this test actually relies on.
+        val earcon = mockk<VoiceEarcon>(relaxed = true)
         val controller = makeController(fakeAsr, dispatcher, audioCapture = audioCapture, earcon = earcon)
         val answers = mutableListOf<String>()
         controller.showAnswerHook = { text -> answers.add(text) }
@@ -1646,7 +1695,7 @@ class VoiceControllerSessionTest {
         awaitTrue { controller.state.value is VoiceUiState.AgentAnswer && controller.routingJobForTest() == null }
 
         // While the reply is still being spoken the session must stay open...
-        Thread.sleep(500)
+        advanceVirtualTime(500)
         assertTrue(controller.listening.value)
         // ...and closes once playback ends.
         speaking.value = false
@@ -1676,10 +1725,10 @@ class VoiceControllerSessionTest {
         awaitTrue { controller.state.value is VoiceUiState.AgentAnswer && controller.routingJobForTest() == null }
 
         // The answer landed but playback has not begun: the session must NOT close.
-        Thread.sleep(500)
+        advanceVirtualTime(500)
         assertTrue(controller.listening.value)
         speaking.value = true    // playback finally starts
-        Thread.sleep(300)
+        advanceVirtualTime(300)
         assertTrue(controller.listening.value)   // still open while the reply plays
         speaking.value = false   // playback ends
         awaitTrue { !controller.listening.value }
@@ -1710,7 +1759,7 @@ class VoiceControllerSessionTest {
         assertEquals("""{"mode":"mybeat"}""", captured.get()?.payload)
         awaitTrue { controller.state.value is VoiceUiState.Done && controller.routingJobForTest() == null }
         // Open while "Готово" is being said, closed once it ends.
-        Thread.sleep(500)
+        advanceVirtualTime(500)
         assertTrue(controller.listening.value)
         speaking.value = false
         awaitTrue { !controller.listening.value }
@@ -1732,7 +1781,7 @@ class VoiceControllerSessionTest {
         fakeAsr.events.tryEmit(ContinuousAsrEvent.Utterance("расскажи анекдот"))
         awaitTrue { controller.state.value is VoiceUiState.AgentAnswer && controller.routingJobForTest() == null }
 
-        Thread.sleep(700)
+        advanceVirtualTime(700)
         assertTrue(controller.listening.value)   // still listening
     }
 
@@ -1770,7 +1819,7 @@ class VoiceControllerSessionTest {
         awaitTrue { controller.listening.value }
         speaking.value = false                  // ...and the old reply finally ends
 
-        Thread.sleep(700)
+        advanceVirtualTime(700)
         assertTrue(controller.listening.value)  // the new session must survive the stale close
     }
 
@@ -1799,21 +1848,24 @@ class VoiceControllerSessionTest {
         awaitSubscribed(asr.events)
     }
 
-    /** Stamps, on the controller's own threads, when the first answer reached the orb and when
-     *  the session hid its overlay on teardown. */
+    /** Stamps, on the controller's own (virtual) threads, when the first answer reached the orb
+     *  and when the session hid its overlay on teardown. Virtual scheduler time, not wall
+     *  clock: the reading dwell between the two stamps is a coroutine delay, which virtual
+     *  time advances without real milliseconds passing. */
     private fun stampAnswerAndClose(controller: VoiceController): Pair<AtomicLong, AtomicLong> {
-        val answeredMs = AtomicLong(0L)
-        val closedMs = AtomicLong(0L)
-        controller.showAnswerHook = { answeredMs.compareAndSet(0L, System.currentTimeMillis()) }
-        controller.hideListeningOverlay = { closedMs.set(System.currentTimeMillis()) }
+        // -1 sentinel: virtual time starts at 0 and the first answer is stamped at t=0.
+        val answeredMs = AtomicLong(-1L)
+        val closedMs = AtomicLong(-1L)
+        controller.showAnswerHook = { answeredMs.compareAndSet(-1L, testScheduler.currentTime) }
+        controller.hideListeningOverlay = { closedMs.set(testScheduler.currentTime) }
         return answeredMs to closedMs
     }
 
-    /** The session stayed open at least [minMs] after the answer appeared. Both ends are stamped
-     *  by the controller itself, so a late test thread cannot make this fail. */
+    /** The session stayed open at least [minMs] (virtual) after the answer appeared. Both ends
+     *  are stamped by the controller itself, so a late test thread cannot make this fail. */
     private fun assertOpenAtLeast(minMs: Long, answeredMs: AtomicLong, closedMs: AtomicLong) {
         val openMs = closedMs.get() - answeredMs.get()
-        assertTrue("closed $openMs ms after the answer", answeredMs.get() != 0L && openMs >= minMs)
+        assertTrue("closed $openMs ms after the answer", answeredMs.get() != -1L && openMs >= minMs)
     }
 
     // Longest unspoken reading dwell of the short outcome texts below with the 50 ms floor.
@@ -1827,7 +1879,7 @@ class VoiceControllerSessionTest {
 
         fakeAsr.events.tryEmit(ContinuousAsrEvent.Utterance("закрой окна"))
         awaitTrue { controller.state.value is VoiceUiState.Done && controller.routingJobForTest() == null }
-        Thread.sleep(shortDwellMs)
+        advanceVirtualTime(shortDwellMs)
         assertTrue(controller.listening.value)
     }
 
@@ -1840,10 +1892,10 @@ class VoiceControllerSessionTest {
 
         fakeAsr.events.tryEmit(ContinuousAsrEvent.Utterance("закрой окна"))
         awaitTrue { controller.state.value is VoiceUiState.Done }
-        Thread.sleep(500)
+        advanceVirtualTime(500)
         assertTrue(controller.listening.value)   // the reply has not started playing yet
         speaking.value = true
-        Thread.sleep(300)
+        advanceVirtualTime(300)
         assertTrue(controller.listening.value)   // still open while the reply plays
         speaking.value = false
         awaitTrue { !controller.listening.value }
@@ -1858,7 +1910,7 @@ class VoiceControllerSessionTest {
 
         fakeAsr.events.tryEmit(ContinuousAsrEvent.Utterance("расскажи анекдот"))
         awaitTrue { controller.state.value is VoiceUiState.AgentAnswer }
-        Thread.sleep(shortDwellMs)
+        advanceVirtualTime(shortDwellMs)
         assertTrue(controller.listening.value)
     }
 
@@ -1886,7 +1938,7 @@ class VoiceControllerSessionTest {
         awaitTrue { controller.state.value is VoiceUiState.Blocked && controller.routingJobForTest() == null }
         fakeAsr.events.tryEmit(ContinuousAsrEvent.Utterance("расскажи анекдот"))
         awaitTrue { controller.state.value is VoiceUiState.NotUnderstood }
-        Thread.sleep(shortDwellMs)
+        advanceVirtualTime(shortDwellMs)
         assertTrue(controller.listening.value)
     }
 
@@ -1913,7 +1965,7 @@ class VoiceControllerSessionTest {
         fakeAsr.events.tryEmit(ContinuousAsrEvent.Utterance("закрой окна"))
         awaitTrue { secondStarted.get() }
 
-        Thread.sleep(shortDwellMs)   // past the first close's reading dwell
+        advanceVirtualTime(shortDwellMs)   // past the first close's reading dwell
         assertTrue(controller.listening.value)
         releaseSecond.set(true)
     }
@@ -1927,7 +1979,7 @@ class VoiceControllerSessionTest {
 
         fakeAsr.events.tryEmit(ContinuousAsrEvent.Utterance("закрой окна"))
         awaitTrue { controller.state.value is VoiceUiState.Done }
-        awaitTrue { !controller.listening.value && closedMs.get() != 0L }
+        awaitTrue { !controller.listening.value && closedMs.get() != -1L }
         // the text was still being read 500 ms after it appeared
         assertOpenAtLeast(500L, answeredMs, closedMs)
     }
@@ -1947,7 +1999,7 @@ class VoiceControllerSessionTest {
         awaitTrue { controller.listening.value }
         speaking.value = false                  // the old reply finally ends
 
-        Thread.sleep(700)
+        advanceVirtualTime(700)
         assertTrue(controller.listening.value)
     }
 
@@ -1962,7 +2014,7 @@ class VoiceControllerSessionTest {
 
         fakeAsr.events.tryEmit(ContinuousAsrEvent.Utterance("закрой агента"))
         awaitTrue { controller.state.value is VoiceUiState.AgentAnswer }
-        awaitTrue { !controller.listening.value && closedMs.get() != 0L }
+        awaitTrue { !controller.listening.value && closedMs.get() != -1L }
         // the goodbye was still being read 500 ms after it appeared
         assertOpenAtLeast(500L, answeredMs, closedMs)
     }
@@ -1995,13 +2047,13 @@ class VoiceControllerSessionTest {
         fakeAsr.events.tryEmit(ContinuousAsrEvent.Utterance("расскажи анекдот"))
         awaitTrue { controller.state.value is VoiceUiState.AgentAnswer }
         speaking.value = true    // sentence 1 plays
-        Thread.sleep(200)
+        advanceVirtualTime(200)
         speaking.value = false   // the gap: sentence 2 is still being synthesized
-        Thread.sleep(700)
+        advanceVirtualTime(700)
         assertTrue(controller.listening.value)
         speaking.value = true    // sentence 2 plays
         played.complete(Unit)    // the queue handed out its last sentence
-        Thread.sleep(300)
+        advanceVirtualTime(300)
         assertTrue(controller.listening.value)
         speaking.value = false   // sentence 2 ends
         awaitTrue { !controller.listening.value }
@@ -2017,7 +2069,7 @@ class VoiceControllerSessionTest {
 
         fakeAsr.events.tryEmit(ContinuousAsrEvent.Utterance("расскажи анекдот"))
         awaitTrue { controller.state.value is VoiceUiState.AgentAnswer }
-        Thread.sleep(shortDwellMs)
+        advanceVirtualTime(shortDwellMs)
         assertTrue(controller.listening.value)
     }
 
@@ -2030,7 +2082,7 @@ class VoiceControllerSessionTest {
 
         fakeAsr.events.tryEmit(ContinuousAsrEvent.Utterance("закрой агента"))
         awaitTrue { controller.state.value is VoiceUiState.AgentAnswer }
-        Thread.sleep(shortDwellMs)
+        advanceVirtualTime(shortDwellMs)
         assertTrue(controller.listening.value)
     }
 
@@ -2103,6 +2155,7 @@ class VoiceControllerSessionTest {
             ruStressMarker = RuStressMarker { null },
             selectedTtsVoice = { TtsVoiceCatalog.byId("dmitri") },
             appStrings = appStringsOver(mockk<Context>(relaxed = true)))
+        controller.coroutineDispatcher = StandardTestDispatcher(testScheduler)
 
         controller.onPttPressed()
         awaitTrue { controller.listening.value }
@@ -2128,7 +2181,10 @@ class VoiceControllerSessionTest {
     // are built, so the first words after the start cue are recorded. Until then the press is
     // answered with the pill in its "Думаю" look. Other cars start at once, as before. ---
 
-    /** warmUp() blocks until the test opens [warmGate]; [warmFails] leaves the engine cold. */
+    /** warmUp() blocks until the test opens [warmGate]; [warmFails] leaves the engine cold.
+     *  The latch wait is residual real time by necessity: warmUp() is a blocking API that
+     *  production runs on a real Dispatchers.IO thread (the warm-up path stays real), and
+     *  the test thread must hold it there while asserting the pre-warm state. */
     private class WarmingAsr(private val requiresWarm: Boolean) : ContinuousAsr {
         val events = MutableSharedFlow<ContinuousAsrEvent>(extraBufferCapacity = 16)
         val warmGate = CountDownLatch(1)
@@ -2146,10 +2202,11 @@ class VoiceControllerSessionTest {
         override fun transcribe(pcm: Flow<ShortArray>): Flow<ContinuousAsrEvent> = events
     }
 
-    /** The warm-up job has started the session and is done: presses count again from here. */
+    /** The warm-up job has started the session and is done: presses count again from here.
+     *  Both signals happen on the real Dispatchers.IO warm-up thread, hence [awaitIoTrue]. */
     private fun awaitStartedAfterWarmUp(controller: VoiceController) {
-        awaitTrue { controller.listening.value }
-        awaitTrue { controller.warmupJobForTest()?.isActive != true }
+        awaitIoTrue { controller.listening.value }
+        awaitIoTrue { controller.warmupJobForTest()?.isActive != true }
     }
 
     @Test fun `android 10 - listening waits for the warm-up and starts right after it`() {
@@ -2162,7 +2219,7 @@ class VoiceControllerSessionTest {
         controller.updateListeningOverlay = { text -> updates.add(text) }
 
         controller.onPttPressed()
-        awaitTrue { asr.warmUps.get() == 1 }
+        awaitIoTrue { asr.warmUps.get() == 1 }
 
         assertEquals(listOf("Думаю"), shown)
         assertFalse(controller.listening.value)
@@ -2193,7 +2250,7 @@ class VoiceControllerSessionTest {
         val controller = makeController(asr, mockk(relaxed = true))
 
         controller.onPttPressed()
-        awaitTrue { asr.warmUps.get() == 1 }
+        awaitIoTrue { asr.warmUps.get() == 1 }
         controller.onPttPressed()
         asr.warmGate.countDown()
         awaitStartedAfterWarmUp(controller)
@@ -2248,7 +2305,7 @@ class VoiceControllerSessionTest {
 
         fakeAsr.events.tryEmit(ContinuousAsrEvent.Utterance("расскажи анекдот"))
         awaitTrue { controller.state.value is VoiceUiState.AgentAnswer }
-        Thread.sleep(shortDwellMs)
+        advanceVirtualTime(shortDwellMs)
         assertTrue(controller.listening.value)
     }
 
