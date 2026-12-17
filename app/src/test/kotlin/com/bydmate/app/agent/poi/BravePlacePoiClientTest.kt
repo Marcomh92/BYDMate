@@ -107,6 +107,28 @@ class BravePlacePoiClientTest {
         assertNull(server.takeRequest().requestUrl!!.queryParameter("search_lang"))
     }
 
+    // Regression: the cache key segment is the NORMALIZED language (shared allowlist helper),
+    // so messy variants of one code share an entry instead of each missing the cache.
+    @Test fun `cache key uses the normalized search lang`() = runTest {
+        server.enqueue(MockResponse().setBody("""{"results":[]}"""))
+        client.search(request(), "key", " RU ")
+        assertEquals("ru", server.takeRequest().requestUrl!!.queryParameter("search_lang"))
+
+        client.search(request(), "key", "ru").getOrThrow()
+
+        assertEquals("the normalized variant must hit the same cache entry", 1, server.requestCount)
+    }
+
+    @Test fun `different unsupported search langs share one cache entry`() = runTest {
+        server.enqueue(MockResponse().setBody("""{"results":[]}"""))
+        client.search(request(), "key", "kk")
+        assertNull(server.takeRequest().requestUrl!!.queryParameter("search_lang"))
+
+        client.search(request(), "key", "xx").getOrThrow()
+
+        assertEquals("both normalize to the empty segment, so one entry serves both", 1, server.requestCount)
+    }
+
     @Test fun `request carries the subscription key and the app user agent`() = runTest {
         server.enqueue(MockResponse().setBody("""{"results":[]}"""))
         client.search(request(), "secret-key", "ru")

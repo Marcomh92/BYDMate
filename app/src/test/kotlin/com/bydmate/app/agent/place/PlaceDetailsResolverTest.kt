@@ -221,6 +221,19 @@ class PlaceDetailsResolverTest {
         assertEquals(null, query.captured.searchLang)
     }
 
+    // Regression: the resolver normalizes the voice language through the shared allowlist
+    // helper before building the Brave query — messy case/whitespace must arrive as "ru".
+    @Test
+    fun `messy supported search language is normalized into the brave query`() = runTest {
+        source("brave", braveKey = "b")
+        val query = slot<com.bydmate.app.agent.poi.BravePlaceQuery>()
+        coEvery { brave.placeSearch(any(), capture(query)) } returns Result.success(emptyList())
+
+        resolver.lookup("Аптека", null, fix, " RU ")
+
+        assertEquals("ru", query.captured.searchLang)
+    }
+
     @Test
     fun `brave places without usable coordinates or names are dropped`() = runTest {
         source("brave", braveKey = "b")

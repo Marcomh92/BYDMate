@@ -63,8 +63,12 @@ class SessionSurfaceLease @Inject constructor(
     class Slot internal constructor(private val lease: SessionSurfaceLease?) {
         private var token: Token? = null
 
-        /** Acquires or replaces the lease for [surfaceId], releasing any prior token afterward. */
-        fun acquire(surfaceId: String, ttlMs: Long) {
+        /**
+         * Acquires or replaces the lease for [surfaceId], releasing any prior token afterward.
+         * A null [ttlMs] (the default) holds the lease until [release]; callers whose surface has
+         * its own hide timer should use it so a delayed timer cannot outlive a shorter TTL.
+         */
+        fun acquire(surfaceId: String, ttlMs: Long? = null) {
             val next = lease?.acquire(surfaceId, ttlMs)
             val previous = token
             token = next

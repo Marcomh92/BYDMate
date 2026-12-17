@@ -79,7 +79,7 @@ class BraveToolContributor @Inject constructor(
 
     override val offeredInAutomation: Boolean = false
 
-    /** Test seam for candidate snapshot timestamps. */
+    /** Test seam for the single-result card context timestamp. */
     internal var nowMs: () -> Long = { System.currentTimeMillis() }
 
     // Method injection keeps the three-argument constructor for tests that only check the pack.
@@ -204,7 +204,7 @@ class BraveToolContributor @Inject constructor(
             count = args.optInt("count", DEFAULT_PLACE_COUNT)
                 .coerceIn(1, BraveSearchClient.MAX_PLACE_COUNT),
             country = args.optTrimmedString("country"),
-            searchLang = args.optTrimmedString("search_lang"),
+            searchLang = braveSearchLang(args.optTrimmedString("search_lang")),
             uiLang = args.optTrimmedString("ui_lang"),
             units = args.optTrimmedString("units") ?: DEFAULT_PLACE_UNITS,
             safeSearch = args.optTrimmedString("safesearch") ?: DEFAULT_PLACE_SAFESEARCH,
@@ -223,7 +223,7 @@ class BraveToolContributor @Inject constructor(
     private suspend fun bridgePlaceResults(places: List<BravePlace>) {
         val candidates = places.mapNotNull(::toPlaceCandidate)
         val atMs = nowMs()
-        placeCandidates?.putSearchCandidates(city = null, candidates = candidates, nowMs = atMs)
+        placeCandidates?.putSearchCandidates(city = null, candidates = candidates)
         val selected = candidates.singleOrNull() ?: return
         placeDetails?.presentResolved(
             target = PlaceCardTarget(
@@ -256,7 +256,7 @@ class BraveToolContributor @Inject constructor(
         count = args.optInt("count", defaultCount).coerceIn(1, maxCount),
         freshness = args.optTrimmedString("freshness"),
         country = args.optTrimmedString("country"),
-        searchLang = args.optTrimmedString("search_lang"),
+        searchLang = braveSearchLang(args.optTrimmedString("search_lang")),
         uiLang = args.optTrimmedString("ui_lang"),
         safeSearch = args.optTrimmedString("safesearch") ?: defaultSafeSearch,
         spellcheck = args.optBooleanOrNull("spellcheck") ?: DEFAULT_SPELLCHECK,

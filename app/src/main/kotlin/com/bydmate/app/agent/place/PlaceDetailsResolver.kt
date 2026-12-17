@@ -1,7 +1,7 @@
 package com.bydmate.app.agent.place
 
 import android.util.Log
-import com.bydmate.app.agent.BRAVE_SEARCH_LANGS
+import com.bydmate.app.agent.braveSearchLang
 import com.bydmate.app.agent.poi.BravePlace
 import com.bydmate.app.agent.poi.BravePlacePoiClient
 import com.bydmate.app.agent.poi.BravePlaceQuery
@@ -176,7 +176,7 @@ class PlaceDetailsResolver @Inject constructor(
         radiusMeters = if (location != null) BRAVE_RADIUS_METERS else null,
         count = MAX_RESULTS,
         country = "ALL",
-        searchLang = language.takeIf { it in BRAVE_SEARCH_LANGS },
+        searchLang = braveSearchLang(language),
         // Brave's ui_lang enum only accepts <lang>-<REGION> locales; omit it like the on-route client.
         uiLang = null,
     )

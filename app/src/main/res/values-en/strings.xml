@@ -1458,7 +1458,7 @@
     <string name="settings_poi_source_google" tools:ignore="MissingTranslation">Google</string>
     <string name="settings_poi_source_brave" tools:ignore="MissingTranslation">Brave Place Search</string>
     <string name="settings_place_details_toggle_title" tools:ignore="MissingTranslation">Place details</string>
-    <string name="settings_place_details_toggle_hint" tools:ignore="MissingTranslation">When a Brave Search key is set, the assistant looks up a specific place with place_details: address, opening hours, travel time, phone and calling. Turn off to use Brave Place Search only. Without a Brave key place_details always works, so this switch stays hidden.</string>
+    <string name="settings_place_details_toggle_hint" tools:ignore="MissingTranslation">When a Brave Search key is set, the assistant looks up details about a specific place: address, opening hours, travel time, phone and calling. Turn off to use Brave place search only. Without a Brave key place details always work, so this switch stays hidden.</string>
     <string name="settings_maps_key_label" tools:ignore="MissingTranslation">Google Maps key</string>
     <string name="settings_maps_key_hint" tools:ignore="MissingTranslation">A separate Maps Platform key for Places and Routes; an AI Studio key does not replace it. Requires billing and quotas; a REST key can only be restricted by IP. Leave empty to search via OpenStreetMap.</string>
     <string name="settings_agent_memory_title">Driver memory</string>

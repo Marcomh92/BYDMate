@@ -427,6 +427,101 @@ class ChoiceSessionManagerTest {
         assertNotNull(leased.current())
     }
 
+    // --- choice-ended listeners: cancel/expiry/replacement notify, selection does not ---
+
+    @Test
+    fun `cancel notifies choice-ended listeners with the session id`() {
+        val ended = mutableListOf<String>()
+        manager.addChoiceEndedListener { ended += it }
+        manager.present("generic", null, options("A"))
+
+        assertTrue(manager.cancel())
+
+        assertEquals(listOf("c1"), ended)
+    }
+
+    @Test
+    fun `replacing a session notifies listeners with the previous id only`() {
+        val ended = mutableListOf<String>()
+        manager.addChoiceEndedListener { ended += it }
+        manager.present("generic", null, options("A"))
+        manager.present("generic", null, options("B"))
+
+        assertEquals(listOf("c1"), ended)
+        assertEquals("c2", manager.current()?.id)
+    }
+
+    @Test
+    fun `expiry through current notifies listeners exactly once`() {
+        val ended = mutableListOf<String>()
+        manager.addChoiceEndedListener { ended += it }
+        manager.present("generic", null, options("A"))
+        nowMs = ChoiceSessionManager.TTL_MS
+
+        assertNull(manager.current())
+        assertNull(manager.current())
+
+        assertEquals(listOf("c1"), ended)
+    }
+
+    @Test
+    fun `resolve after the TTL returns Expired and notifies listeners`() {
+        val ended = mutableListOf<String>()
+        manager.addChoiceEndedListener { ended += it }
+        manager.present("generic", null, options("A"))
+        nowMs = ChoiceSessionManager.TTL_MS
+
+        assertEquals(ChoiceOutcome.Expired, manager.resolveIndex(1))
+
+        assertEquals(listOf("c1"), ended)
+    }
+
+    @Test
+    fun `onExpired notifies only for the live session`() {
+        val ended = mutableListOf<String>()
+        manager.addChoiceEndedListener { ended += it }
+        manager.present("generic", null, options("A"))
+        manager.present("generic", null, options("B"))
+        ended.clear()
+
+        manager.onExpired("c1") // stale id: must not notify or drop the live session
+        assertEquals(emptyList<String>(), ended)
+        assertEquals("c2", manager.current()?.id)
+
+        manager.onExpired("c2")
+        assertEquals(listOf("c2"), ended)
+        assertNull(manager.current())
+    }
+
+    // A selection is not an "ended without a pick" event: continuation state bound to the
+    // session must survive it (the driver answered; the follow-up turn still needs the carry).
+    @Test
+    fun `selection does not notify choice-ended listeners`() {
+        val ended = mutableListOf<String>()
+        manager.addChoiceEndedListener { ended += it }
+        manager.present("generic", null, options("A", "B"))
+
+        assertTrue(manager.resolveIndex(1) is ChoiceOutcome.Selected)
+        assertEquals(emptyList<String>(), ended)
+
+        manager.present("generic", null, options("A", "B"))
+        assertTrue(manager.resolveOptionId("o1") is ChoiceOutcome.Selected)
+        assertEquals(emptyList<String>(), ended)
+    }
+
+    @Test
+    fun `a throwing listener is contained and later listeners still run`() {
+        val ended = mutableListOf<String>()
+        manager.addChoiceEndedListener { throw UnsupportedOperationException("listener boom") }
+        manager.addChoiceEndedListener { ended += it }
+        manager.present("generic", null, options("A"))
+
+        assertTrue(manager.cancel()) // must not throw
+
+        assertEquals(listOf("c1"), ended)
+        assertNull(manager.current())
+    }
+
     private fun options(vararg labels: String): List<ChoiceOption> =
         labels.mapIndexed { index, label -> ChoiceOption(id = "o${index + 1}", label = label) }
 

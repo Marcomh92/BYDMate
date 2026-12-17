@@ -44,8 +44,15 @@ class AgentPromptTest {
         // U5 assistant-context audit: a call result awaiting confirmation is not a started call,
         // in either screen or spoken-only mode, and a multi-number contact asks which number.
         Rule("confirmation_requested not started", "status \"confirmation_requested\" means the call is NOT yet started"),
-        Rule("confirmation_requested spoken fallback", "when the screen is unavailable, ask aloud"),
-        Rule("confirmation_requested several numbers ask", "when the contact has several numbers, ask which one"),
+        Rule("confirmation_requested spoken fallback", "when the screen is unavailable, ask the driver to confirm"),
+        Rule("confirmation_requested several numbers ask by position", "ask which number by its position (first, second, ...)"),
+        // Side-channel decision: stored numbers never travel in tool JSON, so the prompt must
+        // not promise to read a number aloud that the model never received.
+        Rule("no read-aloud promise in confirmation_requested", "do not read phone numbers aloud unless they appear in the tool result"),
+        Rule("no read-aloud promise for several numbers", "without reading the numbers aloud"),
+        Rule("old read-aloud promise stays deleted", "or read aloud when the screen is unavailable", present = false),
+        Rule("old reads-it-aloud promise stays deleted", "(or reads it aloud)", present = false),
+        Rule("old ask-aloud wording stays deleted", "when the screen is unavailable, ask aloud", present = false),
         Rule("calling two-step never dials first turn", "Both call tools never dial in the same turn as the first request"),
         Rule("calling started only from calling status", "say the call started only from a later result with status \"calling\" or \"dial_opened\""),
         Rule("phone index second means 2", "\"The second number\" / \"second\" means phone_index=2"),

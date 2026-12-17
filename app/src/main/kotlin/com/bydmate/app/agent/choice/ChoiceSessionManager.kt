@@ -2,6 +2,7 @@ package com.bydmate.app.agent.choice
 
 import com.bydmate.app.agent.SessionSurfaceLease
 import com.bydmate.app.agent.place.PlaceCandidateStore
+import java.util.concurrent.CopyOnWriteArrayList
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -24,6 +25,7 @@ import javax.inject.Singleton
  * the selected pick is handed to [ChoiceSelectionBridge] — acquiring the pick's lease before the
  * choice lease is released — so the follow-up turn stays pinned until the pick is consumed.
  */
+@Suppress("TooManyFunctions") // session lifecycle, lease hand-off and candidate-store hooks live together
 @Singleton
 class ChoiceSessionManager @Inject constructor(
     private val presenter: ChoicePresenter,
@@ -32,6 +34,17 @@ class ChoiceSessionManager @Inject constructor(
 ) {
     private var nextId = 1
     private var session: ChoiceSession? = null
+    private val choiceEndedListeners = CopyOnWriteArrayList<(String) -> Unit>()
+
+    /**
+     * Registers a listener invoked with the choice id when a list ends without a selection:
+     * cancellation, either expiry path, or replacement by a new presentation. Resolution does not
+     * invoke it, so a caller can carry a choice-bound continuation into the picked turn. The
+     * listener runs outside this manager's lock and its failures are contained.
+     */
+    internal fun addChoiceEndedListener(listener: (String) -> Unit) {
+        choiceEndedListeners += listener
+    }
 
     // Method injection keeps manual constructions in unit tests working; when present it clears
     // or selects the matching place candidate snapshot so the follow-up needs no API call.
@@ -87,6 +100,7 @@ class ChoiceSessionManager @Inject constructor(
         // A pick from the list being replaced must not land in a turn about the new one.
         selections.clear()
         placeCandidates?.onChoicePresented()
+        previous?.let(::notifyChoiceEnded)
         onSessionCreated?.invoke(created)
         previous?.let(presenter::hide)
         return PresentedChoice(created, presenter.show(created))
@@ -105,6 +119,7 @@ class ChoiceSessionManager @Inject constructor(
         }
         expired?.let {
             placeCandidates?.onChoiceClosed(it)
+            notifyChoiceEnded(it)
             presenter.hide(it)
         }
         return live
@@ -133,7 +148,10 @@ class ChoiceSessionManager @Inject constructor(
                 leaseSlot?.release()
             }
         }
-        expired?.let { id -> placeCandidates?.onChoiceClosed(id) }
+        expired?.let { id ->
+            placeCandidates?.onChoiceClosed(id)
+            notifyChoiceEnded(id)
+        }
         hide?.let(presenter::hide)
         notifiedSelection(outcome)
         return outcome
@@ -161,7 +179,10 @@ class ChoiceSessionManager @Inject constructor(
                 leaseSlot?.release()
             }
         }
-        expired?.let { id -> placeCandidates?.onChoiceClosed(id) }
+        expired?.let { id ->
+            placeCandidates?.onChoiceClosed(id)
+            notifyChoiceEnded(id)
+        }
         hide?.let(presenter::hide)
         notifiedSelection(outcome)
         return outcome
@@ -176,6 +197,7 @@ class ChoiceSessionManager @Inject constructor(
             current
         } ?: return false
         placeCandidates?.onChoiceClosed(live.id)
+        notifyChoiceEnded(live.id)
         presenter.hide(live.id)
         return true
     }
@@ -190,13 +212,18 @@ class ChoiceSessionManager @Inject constructor(
         }
         if (matched) {
             placeCandidates?.onChoiceClosed(choiceId)
+            notifyChoiceEnded(choiceId)
             presenter.hide(choiceId)
         }
     }
 
+    private fun notifyChoiceEnded(choiceId: String) {
+        choiceEndedListeners.forEach { listener -> runCatching { listener(choiceId) } }
+    }
+
     private fun notifiedSelection(outcome: ChoiceOutcome) {
         val selection = (outcome as? ChoiceOutcome.Selected)?.selection ?: return
-        placeCandidates?.onSelection(selection, clock.nowMs())
+        placeCandidates?.onSelection(selection)
     }
 
     private fun selected(live: ChoiceSession, option: ChoiceOption, index: Int): ChoiceOutcome.Selected =

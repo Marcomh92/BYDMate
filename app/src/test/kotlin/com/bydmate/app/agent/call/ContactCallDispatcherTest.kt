@@ -377,4 +377,62 @@ class ContactCallDispatcherTest {
         assertEquals(ContactDialOutcome.Expired, dispatcher.dialByRef(ref, 1, atMs = 1L))
         assertTrue(starter.calls.isEmpty())
     }
+
+    // Regression: card replacement passes the incoming card's own CallContact ref as the
+    // exemption — the pending record created for that very card (before publish) must survive
+    // replacement with its lease and ref intact.
+    @Test
+    fun `clearPending with the pending ref exempted keeps record lease and ref`() = runTest {
+        val ref = dispatcher.registerVerified(contact("+79161234561", "+79161234562"), atMs = 0L)!!
+        pending(ref = ref)
+        assertEquals(1, lease.activeCount())
+
+        dispatcher.clearPending(exceptRef = ref)
+
+        assertTrue(dispatcher.hasPending(atMs = 1L))
+        assertEquals(1, lease.activeCount())
+        assertEquals(ContactDialOutcome.Started, dispatcher.dialByRef(ref, 2, atMs = 1L))
+        assertEquals(listOf("+79161234562"), starter.calls)
+        assertEquals(0, lease.activeCount())
+    }
+
+    @Test
+    fun `clearPending with an unrelated exempt ref still clears record lease and ref`() = runTest {
+        val ref = dispatcher.registerVerified(contact("+79161234562"), atMs = 0L)!!
+        pending(ref = ref)
+        assertEquals(1, lease.activeCount())
+
+        dispatcher.clearPending(exceptRef = "contact-call-999")
+
+        assertFalse(dispatcher.hasPending(atMs = 1L))
+        assertEquals(0, lease.activeCount())
+        assertEquals(ContactDialOutcome.Expired, dispatcher.dialByRef(ref, 1, atMs = 1L))
+        assertTrue(starter.calls.isEmpty())
+    }
+
+    // Regression: createPending with a dead/missing ref returns null and must not disturb the
+    // previous pending record or its lease (the flow maps null to `expired`).
+    @Test
+    fun `createPending with a dead ref refuses without touching the live pending record`() = runTest {
+        val ref = dispatcher.registerVerified(contact("+79161234561", "+79161234562"), atMs = 0L)!!
+        val record = pending(ref = ref)!!
+        assertEquals(1, lease.activeCount())
+
+        val refused = pending(ref = "contact-call-999", atMs = 1L)
+
+        assertNull(refused)
+        assertEquals("the live lease is untouched by the refused create", 1, lease.activeCount())
+        assertEquals(record, dispatcher.matchPending("Маша", "", turnId = 2L, atMs = 2L)?.pending)
+        assertEquals(ContactDialOutcome.Started, dispatcher.confirmPending(record, 1, atMs = 3L))
+        assertEquals(listOf("+79161234561"), starter.calls)
+    }
+
+    @Test
+    fun `createPending with a dead ref and no live record stores nothing and takes no lease`() {
+        val refused = pending(ref = "contact-call-999")
+
+        assertNull(refused)
+        assertFalse(dispatcher.hasPending(atMs = 0L))
+        assertEquals(0, lease.activeCount())
+    }
 }

@@ -64,6 +64,8 @@ class AssistantIntegrationContractTest {
         // Push-only fids with no polled counterpart: unknown stays unknown, never a state.
         assertEquals("unavailable", out.getString("bsd"))
         assertEquals("unavailable", out.getString("nav_pilot"))
+        // The model-facing note is English so the prompt and the note share one language.
+        assertEquals("BSD and nav-pilot are push events only", out.getString("note"))
     }
 
     @Test

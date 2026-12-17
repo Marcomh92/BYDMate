@@ -155,6 +155,19 @@ class AndroidContactsProviderTest {
         assertEquals(listOf("Артем"), found.map { it.name })
     }
 
+    // Number-first search: the caller spells the number in canonical +7 form while the stored
+    // display form uses the 8 trunk. The prefilter's NORMALIZED_NUMBER leg (simulated by the
+    // fake via ContactNormalizer) must still fetch the row, and the ranker's phone-suffix tier
+    // must keep it.
+    @Test fun `canonical number search finds an 8-prefixed stored number`() = runTest {
+        grantContacts()
+        phones.rows = listOf(row(1L, "Маша", "8 (916) 123-45-67"))
+
+        val found = provider.search("+79161234567").getOrThrow()
+
+        assertEquals(listOf("Маша"), found.map { it.name })
+    }
+
     @Test fun `address lookup attaches the stored postal address`() = runTest {
         grantContacts()
         phones.rows = listOf(row(1L, "Маша Иванова", "+79161234567", Phone.TYPE_MOBILE))
@@ -668,10 +681,15 @@ class AndroidContactsProviderTest {
                 name
             }
             val digits = number.filter { it.isDigit() }
+            // NORMALIZED_NUMBER is the provider's canonical digit form (an 8-prefixed display
+            // number is stored in +7 form), so a canonical-form digit fragment must match even
+            // when the display digits differ — mirror that here via the production normalizer.
+            val normalizedDigits = ContactNormalizer.normalizeNumber(number).filter { it.isDigit() }
             return args.any { arg ->
                 val pattern = likePattern(arg)
                 candidate.contains(pattern, ignoreCase = true) ||
-                    (pattern.isNotEmpty() && pattern.all { it.isDigit() } && digits.contains(pattern))
+                    (pattern.isNotEmpty() && pattern.all { it.isDigit() } &&
+                        (digits.contains(pattern) || normalizedDigits.contains(pattern)))
             }
         }
 

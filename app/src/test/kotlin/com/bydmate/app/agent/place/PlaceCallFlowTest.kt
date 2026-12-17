@@ -12,6 +12,7 @@ import com.bydmate.app.agent.call.PlaceDialOutcome
 import com.bydmate.app.agent.cards.AssistantCard
 import com.bydmate.app.agent.cards.CardAction
 import com.bydmate.app.agent.cards.CardEmissionGate
+import com.bydmate.app.agent.cards.CardPresenter
 import com.bydmate.app.agent.cards.FakeCardPresenter
 import com.bydmate.app.agent.cards.TravelBasis
 import com.bydmate.app.agent.choice.ChoiceClock
@@ -28,6 +29,7 @@ import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.verify
 import kotlinx.coroutines.test.runTest
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -47,6 +49,21 @@ private class FlowChoicePresenter(var showResult: Boolean = true) : ChoicePresen
 
 private class FlowLocation(var fix: RouteAnchor? = RouteAnchor(55.75, 37.61)) : CurrentLocationSource {
     override fun current(): RouteAnchor? = fix
+}
+
+/** Records [onShow] at the moment the card reaches the presenter — i.e. at publish time. */
+private class PendingProbePresenter(var onShow: () -> Unit = {}) : CardPresenter {
+    val shown = mutableListOf<AssistantCard>()
+
+    override fun isAvailable(): Boolean = true
+
+    override fun show(card: AssistantCard): Boolean {
+        onShow()
+        shown += card
+        return true
+    }
+
+    override fun hide(cardId: String) = Unit
 }
 
 private class FlowStarter(var outcome: CallOutcome = CallOutcome.Started) : CallStarter {
@@ -78,7 +95,8 @@ class PlaceCallFlowTest {
     private val turnGate = AgentTurnGate(gate)
     private val navState = NavigationStateStore()
     private val navResolver = mockk<NavigationProviderResolver>()
-    private val store = PlaceCandidateStore()
+    private var now = 0L
+    private val store = PlaceCandidateStore(ChoiceClock { now })
     private val starter = FlowStarter()
     private lateinit var dispatcher: PlaceCallDispatcher
     private lateinit var choices: ChoiceSessionManager
@@ -86,7 +104,6 @@ class PlaceCallFlowTest {
     private lateinit var presenter: PlaceDetailsToolContributor
     private lateinit var flow: PlaceCallFlow
 
-    private var now = 0L
     private var poiSource = ""
     private var braveKey = ""
     private var placeDetailsEnabledValue = "true"
@@ -253,12 +270,14 @@ class PlaceCallFlowTest {
     }
 
     @Test
-    fun `dismissed card in the same turn still needs confirmation before dialling`() = runTest {
+    fun `explicitly cleared pending in the same turn still needs confirmation via the presented record`() = runTest {
         coEvery { resolver.lookup(any(), any(), any(), any()) } returns
             PlaceLookupResult.Found("osm", listOf(place()))
         placeDetails("Аптека Б")
-        // Card dismissal clears the pending record but keeps the last-resolved place; the
-        // same-turn guard must still hold on the cached path alone.
+        // An explicit clearPending() is the replacement/non-Call-action path (CardOverlayManager
+        // passes the incoming card's own ref as the exemption). Card close/auto-hide KEEP the
+        // pending record instead (INV-326) — that path is pinned in CardOverlayManagerTest.
+        // Here the cleared pending must not let the same-turn cached path dial directly.
         dispatcher.clearPending()
 
         val result = callPlace("Аптека Б")
@@ -273,7 +292,6 @@ class PlaceCallFlowTest {
         store.putSearchCandidates(
             city = null,
             candidates = listOf(PlaceCandidate(place(), "brave", "Аптека Б, Мира 2")),
-            nowMs = now,
         )
 
         val first = callPlace("Аптека Б, Мира 2")
@@ -292,7 +310,6 @@ class PlaceCallFlowTest {
         store.putSearchCandidates(
             city = null,
             candidates = listOf(PlaceCandidate(place(), "brave", "Аптека Б, Мира 2")),
-            nowMs = now,
         )
         callPlace("Аптека Б, Мира 2")
         newTurn()
@@ -406,7 +423,7 @@ class PlaceCallFlowTest {
         assertEquals("place", choices.current()?.kind)
         assertEquals(2, choices.current()?.options?.size)
         // The snapshot holds the complete candidates (phone/coords), not just labels.
-        val resolved = store.resolve("Аптека А, Мира 2", null, nowMs = now)
+        val resolved = store.resolve("Аптека А, Мира 2", null)
         assertEquals("+79161234561", resolved?.candidate?.place?.phone)
         assertEquals(55.752, resolved?.candidate?.place?.lat!!, 1e-9)
         assertEquals(37.61, resolved?.candidate?.place?.lon!!, 1e-9)
@@ -688,7 +705,6 @@ class PlaceCallFlowTest {
         store.putSearchCandidates(
             city = null,
             candidates = listOf(PlaceCandidate(place(), "brave", "Аптека Б, Мира 2")),
-            nowMs = now,
         )
         coEvery { resolver.lookup(any(), any(), any(), any()) } returns
             PlaceLookupResult.Found("osm", listOf(place()))
@@ -697,5 +713,75 @@ class PlaceCallFlowTest {
 
         assertEquals("confirmation_requested", result.getString("status"))
         coVerify(exactly = 1) { resolver.lookup(any(), any(), any(), any()) }
+    }
+
+    // Regression: the pending confirmation must already exist when the card reaches the
+    // presenter, so a tap in the same instant can never race ahead of the pending record.
+    @Test
+    fun `pending confirmation exists before the card is published`() = runTest {
+        coEvery { resolver.lookup(any(), any(), any(), any()) } returns
+            PlaceLookupResult.Found("osm", listOf(place()))
+        var pendingAtShow: Boolean? = null
+        val probe = PendingProbePresenter { pendingAtShow = dispatcher.hasPending(atMs = now) }
+        presenter.injectCardPresenter(probe)
+
+        val result = callPlace("Аптека Б")
+
+        assertEquals("confirmation_requested", result.getString("status"))
+        assertEquals(true, pendingAtShow)
+        assertTrue(starter.calls.isEmpty())
+        val card = probe.shown.single() as AssistantCard.Place
+        assertEquals(1, card.actions.count { it is CardAction.Call })
+        val ref = (card.actions.single { it is CardAction.Call } as CardAction.Call).placeRef
+        assertEquals(PlaceDialOutcome.Started, dispatcher.dialByRef(ref, atMs = now))
+        assertEquals(listOf("+79161234562"), starter.calls)
+    }
+
+    // Regression: when createPending rejects the just-registered ref as no longer live, the
+    // flow must answer `expired` instead of confirmation_requested. Unlike the contact path
+    // (which creates pending before publishing), the place presenter publishes inside
+    // presentResolved before the flow checks the callback result — so on this branch the
+    // card IS shown carrying the dead ref; pin that current contract explicitly instead of
+    // pretending no card appears. A tap on it consumes nothing (no pending behind the ref).
+    @Test
+    fun `dead call ref answers expired instead of confirmation`() = runTest {
+        coEvery { resolver.lookup(any(), any(), any(), any()) } returns
+            PlaceLookupResult.Found("osm", listOf(place()))
+        val deadRefDispatcher = mockk<PlaceCallDispatcher>()
+        every { deadRefDispatcher.matchPending(any(), any(), any(), any()) } returns null
+        every { deadRefDispatcher.clearPending(any()) } answers { Unit }
+        every { deadRefDispatcher.normalizedPhoneOf(any()) } returns "+79161234562"
+        every { deadRefDispatcher.registerVerified(any(), any()) } returns "place-call-1"
+        every { deadRefDispatcher.createPending(any(), any()) } returns null
+        // Flow and presenter must share the ONE dispatcher under test, so the ref registered
+        // by the presenter is the ref the flow's createPending rejects.
+        val context = ApplicationProvider.getApplicationContext<Application>()
+        val expiredPresenter = PlaceDetailsToolContributor(
+            resolver, travel, settings, location, choices, gate, navState, navResolver, context,
+            AppStrings(context),
+        ).apply {
+            injectCardPresenter(cards)
+            injectPlaceCandidates(store)
+            injectPlaceCallDispatcher(deadRefDispatcher)
+            injectTurnGate(turnGate)
+            nowMs = { now }
+        }
+        val expiredFlow = PlaceCallFlow(
+            resolver, location, settings, store, deadRefDispatcher, expiredPresenter, gate, turnGate,
+        )
+        expiredFlow.nowMs = { now }
+
+        val result = JSONObject(expiredFlow.execute(JSONObject().put("query", "Аптека Б")))
+
+        assertFalse(result.getBoolean("ok"))
+        assertEquals("expired", result.getString("status"))
+        assertTrue(starter.calls.isEmpty())
+        verify(exactly = 1) { deadRefDispatcher.registerVerified(any(), any()) }
+        verify(exactly = 1) { deadRefDispatcher.createPending(any(), any()) }
+        // Observable contract on this branch (see comment above): the card was published with
+        // the rejected ref's Call action before the flow answered expired.
+        val card = cards.shown.single() as AssistantCard.Place
+        val callAction = card.actions.single { it is CardAction.Call } as CardAction.Call
+        assertEquals("place-call-1", callAction.placeRef)
     }
 }

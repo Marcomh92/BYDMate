@@ -352,9 +352,8 @@ class SessionSurfaceLeaseTest {
         assertEquals(0, lease.activeCount())
     }
 
-    // The transient no-dip guarantee itself rests on SessionSurfaceLease.acquire replacing
-    // atomically under the coordinator lock (pinned by the same-id replacement test above);
-    // a single-threaded test can only observe the end state after each acquire.
+    // The end-state-only pin above is complemented by the clock-probe test below, which
+    // observes the lease count from inside the replacement acquire itself.
     @Test
     fun `slot handoff to the same surface id leaves exactly one lease`() {
         val slot = lease.slot()
@@ -379,6 +378,73 @@ class SessionSurfaceLeaseTest {
         slot.release()
         slot.release()
 
+        assertEquals(0, lease.activeCount())
+    }
+
+    // Regression: CardOverlayManager acquires through the default (unbounded) TTL — the card
+    // lease must survive any clock advance while the card is up and release only via the slot.
+    @Test
+    fun `slot default acquire is unbounded`() {
+        val slot = lease.slot()
+        slot.acquire("card:x")
+
+        nowMs = Long.MAX_VALUE / 2
+        assertEquals(1, lease.activeCount())
+        assertTrue(lease.isActive())
+
+        slot.release()
+        assertEquals(0, lease.activeCount())
+    }
+
+    // Regression (card handoff order): Slot.acquire must take the replacement BEFORE
+    // releasing the previous token, so the count never dips to 0 mid-handoff. The clock is
+    // consulted inside the coordinator lock before the new token is inserted, so a probe
+    // armed for the second acquire records the old token still held (1); a release-first
+    // implementation would record 0. The reentrancy guard stops activeCount()'s own clock
+    // consultation from overwriting the observation.
+    @Test
+    fun `slot acquire takes the replacement before releasing the previous token`() {
+        var probeArmed = false
+        var inProbe = false
+        var observedDuringAcquire = -1
+        lateinit var probeLease: SessionSurfaceLease
+        probeLease = SessionSurfaceLease(ChoiceClock {
+            if (probeArmed && !inProbe) {
+                inProbe = true
+                observedDuringAcquire = probeLease.activeCount()
+                inProbe = false
+            }
+            nowMs
+        })
+        val slot = probeLease.slot()
+        slot.acquire("card:x")
+        assertEquals(1, probeLease.activeCount())
+
+        probeArmed = true
+        slot.acquire("card:y")
+        probeArmed = false
+
+        assertEquals(
+            "the previous token must still be held while the replacement is acquired",
+            1,
+            observedDuringAcquire,
+        )
+        assertEquals(1, probeLease.activeCount())
+
+        slot.release()
+        assertEquals(0, probeLease.activeCount())
+    }
+
+    @Test
+    fun `slot unbounded acquire replaces a ttl acquire without expiry`() {
+        val slot = lease.slot()
+        slot.acquire("surface:a", ttlMs = 1_000L)
+        slot.acquire("surface:b")
+
+        nowMs = 5_000L
+        assertEquals("the unbounded replacement outlives the old TTL", 1, lease.activeCount())
+
+        slot.release()
         assertEquals(0, lease.activeCount())
     }
 }

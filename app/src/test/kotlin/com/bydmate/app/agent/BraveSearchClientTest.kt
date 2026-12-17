@@ -251,6 +251,38 @@ class BraveSearchClientTest {
         assertTrue(path, !path.contains("safesearch="))
     }
 
+    // Regression: search_lang goes through the shared allowlist helper at the HTTP boundary —
+    // messy case/whitespace is normalized, unsupported codes are omitted entirely.
+    @Test fun `search_lang is normalized or omitted at the web HTTP boundary`() = runTest {
+        server.enqueue(MockResponse().setBody("""{"results":[]}"""))
+        client.newsSearch("k", "q", BraveSearchOptions(searchLang = " FR "))
+        val unsupportedPath = server.takeRequest().path!!
+        assertTrue(unsupportedPath, !unsupportedPath.contains("search_lang"))
+
+        server.enqueue(MockResponse().setBody("""{"results":[]}"""))
+        client.newsSearch("k", "q", BraveSearchOptions(searchLang = " RU "))
+        val normalizedPath = server.takeRequest().path!!
+        assertTrue(normalizedPath, normalizedPath.contains("search_lang=ru"))
+    }
+
+    @Test fun `unsupported search_lang is omitted at the llm_context HTTP boundary`() = runTest {
+        server.enqueue(MockResponse().setBody(llmBody()))
+        client.llmContext("brave-key", "q", BraveLlmContextOptions(searchLang = " FR "))
+        val url = server.takeRequest().requestUrl!!
+        assertNull("unsupported search_lang must be omitted", url.queryParameter("search_lang"))
+    }
+
+    @Test fun `braveSearchLang trims lowercases and allowlists`() {
+        assertNull(braveSearchLang(null))
+        assertNull(braveSearchLang(" "))
+        assertEquals("ru", braveSearchLang(" RU "))
+        assertEquals("ru", braveSearchLang("Ru"))
+        assertEquals("en", braveSearchLang("en"))
+        assertNull(braveSearchLang("fr"))
+        assertNull(braveSearchLang("kk"))
+        assertNull(braveSearchLang("en-US"))
+    }
+
     // --- full output: no local byte, item or snippet clipping ---
 
     @Test fun `news_search returns every result in full beyond the old five-item and byte budgets`() = runTest {

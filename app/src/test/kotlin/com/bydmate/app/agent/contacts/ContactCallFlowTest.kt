@@ -13,8 +13,10 @@ import com.bydmate.app.agent.call.ContactDialOutcome
 import com.bydmate.app.agent.cards.AssistantCard
 import com.bydmate.app.agent.cards.CardAction
 import com.bydmate.app.agent.cards.CardEmissionGate
+import com.bydmate.app.agent.cards.CardPresenter
 import com.bydmate.app.agent.cards.FakeCardPresenter
 import com.bydmate.app.agent.choice.ChoiceClock
+import com.bydmate.app.agent.choice.ChoiceOutcome
 import com.bydmate.app.agent.choice.ChoicePresenter
 import com.bydmate.app.agent.choice.ChoiceSelectionBridge
 import com.bydmate.app.agent.choice.ChoiceSession
@@ -42,6 +44,21 @@ private class ContactFlowChoicePresenter : ChoicePresenter {
     override fun hide(choiceId: String) = Unit
 }
 
+/** Records [onShow] at the moment the card reaches the presenter — i.e. at publish time. */
+private class ContactPendingProbePresenter(var onShow: () -> Unit = {}) : CardPresenter {
+    val shown = mutableListOf<AssistantCard>()
+
+    override fun isAvailable(): Boolean = true
+
+    override fun show(card: AssistantCard): Boolean {
+        onShow()
+        shown += card
+        return true
+    }
+
+    override fun hide(cardId: String) = Unit
+}
+
 private class ContactFlowStarter(var outcome: CallOutcome = CallOutcome.Started) : CallStarter {
     val calls = mutableListOf<String>()
 
@@ -59,6 +76,7 @@ private class ContactFlowStarter(var outcome: CallOutcome = CallOutcome.Started)
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [29])
+@Suppress("LargeClass") // one Robolectric harness drives call, choice-continuation and digit-form scenarios side by side
 class ContactCallFlowTest {
 
     private val gate = CardEmissionGate()
@@ -107,6 +125,15 @@ class ContactCallFlowTest {
     private fun addContact(details: Contact, searchPhones: List<ContactPhone> = details.phones) {
         provider.searchContacts += details.copy(phones = searchPhones)
         provider.detailsById[details.id] = details
+    }
+
+    private fun addMashaPair() {
+        addContact(
+            Contact(1L, "Маша Иванова", listOf(phone("+79161234561"), phone("+79161234562"))),
+        )
+        addContact(
+            Contact(2L, "Маша Петрова", listOf(phone("+79161234564"), phone("+79161234565"))),
+        )
     }
 
     private fun masha(): Contact = Contact(
@@ -506,6 +533,207 @@ class ContactCallFlowTest {
         assertEquals(listOf("+79161234565"), starter.calls)
     }
 
+    // Regression: the choice continuation is bound to its choice session id and must survive
+    // the driver's actual overlay selection (selection fires no ended-listener) so the carried
+    // phone_index still wins over the picked label's embedded first number.
+    @Test
+    fun `choice continuation survives the overlay selection`() = runTest {
+        addMashaPair()
+
+        val first = callContact(contact = "Маша", phoneIndex = 2)
+        assertEquals("awaiting_selection", first.getString("status"))
+        val outcome = choices.resolveIndex(2)
+        assertTrue(outcome is ChoiceOutcome.Selected)
+
+        newTurn()
+        val picked = callContact(contact = "Маша Петрова, +79161234564")
+        assertEquals("confirmation_requested", picked.getString("status"))
+        assertTrue(starter.calls.isEmpty())
+
+        newTurn()
+        val confirmed = callContact(contact = "Маша Петрова")
+        assertEquals("calling", confirmed.getString("status"))
+        assertEquals(listOf("+79161234565"), starter.calls)
+    }
+
+    // Regression: cancelling the choice session clears its continuation (via the ended
+    // listener), so the picked label's embedded first number applies again.
+    @Test
+    fun `cancelling the choice session clears the carried phone_index`() = runTest {
+        addMashaPair()
+        assertEquals("awaiting_selection", callContact(contact = "Маша", phoneIndex = 2).getString("status"))
+
+        assertTrue(choices.cancel())
+
+        newTurn()
+        val picked = callContact(contact = "Маша Петрова, +79161234564")
+        assertEquals("confirmation_requested", picked.getString("status"))
+
+        newTurn()
+        val confirmed = callContact(contact = "Маша Петрова")
+        assertEquals("calling", confirmed.getString("status"))
+        assertEquals("embedded row 1 must win once the continuation is cleared", listOf("+79161234564"), starter.calls)
+    }
+
+    @Test
+    fun `expiring the choice session clears the carried phone_index`() = runTest {
+        addMashaPair()
+        assertEquals("awaiting_selection", callContact(contact = "Маша", phoneIndex = 2).getString("status"))
+
+        now = 60_000L
+        assertNull(choices.current()) // TTL expiry notifies the ended listener
+
+        newTurn()
+        val picked = callContact(contact = "Маша Петрова, +79161234564")
+        assertEquals("confirmation_requested", picked.getString("status"))
+
+        newTurn()
+        val confirmed = callContact(contact = "Маша Петрова")
+        assertEquals("calling", confirmed.getString("status"))
+        assertEquals(listOf("+79161234564"), starter.calls)
+    }
+
+    // Regression: a replacement choice session ends the previous one; its continuation must
+    // not leak onto a contact picked from the new list.
+    @Test
+    fun `replacing the choice session clears the previous carried phone_index`() = runTest {
+        addMashaPair()
+        addContact(Contact(3L, "Ольга Иванова", listOf(phone("+79161234571"), phone("+79161234572"))))
+        addContact(Contact(4L, "Ольга Петрова", listOf(phone("+79161234574"), phone("+79161234575"))))
+
+        assertEquals("awaiting_selection", callContact(contact = "Маша", phoneIndex = 2).getString("status"))
+        assertEquals("awaiting_selection", callContact(contact = "Ольга", phoneIndex = 1).getString("status"))
+
+        newTurn()
+        val picked = callContact(contact = "Маша Петрова, +79161234564")
+        assertEquals("confirmation_requested", picked.getString("status"))
+
+        newTurn()
+        val confirmed = callContact(contact = "Маша Петрова")
+        assertEquals("calling", confirmed.getString("status"))
+        assertEquals(listOf("+79161234564"), starter.calls)
+    }
+
+    // The continuation's own TTL still applies even when nobody touches the choice manager:
+    // after 60 s the carried index is dropped and the embedded number wins.
+    @Test
+    fun `carried phone_index expires by TTL without a manager touch`() = runTest {
+        addMashaPair()
+        assertEquals("awaiting_selection", callContact(contact = "Маша", phoneIndex = 2).getString("status"))
+
+        now = 60_000L
+        newTurn()
+        val picked = callContact(contact = "Маша Петрова, +79161234564")
+        assertEquals("confirmation_requested", picked.getString("status"))
+
+        newTurn()
+        val confirmed = callContact(contact = "Маша Петрова")
+        assertEquals("calling", confirmed.getString("status"))
+        assertEquals(listOf("+79161234564"), starter.calls)
+    }
+
+    // Regression (liveness guard): if the just-presented session already ended by the time
+    // presentChoices installs its continuation, nothing may be installed. Simulated by a
+    // listener that cancels the replacement session when the previous one ends.
+    @Test
+    fun `continuation is not installed when the presented session already ended`() = runTest {
+        addMashaPair()
+        choices.addChoiceEndedListener { endedId -> if (endedId == "c1") choices.cancel() }
+
+        assertEquals("awaiting_selection", callContact(contact = "Маша", phoneIndex = 2).getString("status"))
+        val second = callContact(contact = "Маша", phoneIndex = 2)
+
+        assertEquals("awaiting_selection", second.getString("status"))
+        assertNull("the replacement session was cancelled during presentation", choices.current())
+
+        newTurn()
+        val picked = callContact(contact = "Маша Петрова, +79161234564")
+        assertEquals("confirmation_requested", picked.getString("status"))
+
+        newTurn()
+        val confirmed = callContact(contact = "Маша Петрова")
+        assertEquals("calling", confirmed.getString("status"))
+        assertEquals("no continuation may be installed for a dead session", listOf("+79161234564"), starter.calls)
+    }
+
+    // Regression: digit extraction for picked labels uses only the digits after the last
+    // comma, so a digit inside the contact's own name must not pollute the number match.
+    @Test
+    fun `digit in a contact name does not break the embedded-number pick`() = runTest {
+        addContact(Contact(1L, "Маша 2", listOf(phone("+79161234561"), phone("+79161234562"))))
+
+        val picked = callContact(contact = "Маша 2, +79161234562")
+        assertEquals("confirmation_requested", picked.getString("status"))
+        assertTrue(starter.calls.isEmpty())
+
+        newTurn()
+        val confirmed = callContact(contact = "Маша 2")
+        assertEquals("calling", confirmed.getString("status"))
+        assertEquals(listOf("+79161234562"), starter.calls)
+    }
+
+    @Test
+    fun `digit in a contact name does not break ambiguous owner resolution`() = runTest {
+        addContact(Contact(1L, "Маша 2", listOf(phone("+79161234561"), phone("+79161234562"))))
+        addContact(Contact(2L, "Маша 3", listOf(phone("+79161234563"), phone("+79161234564"))))
+
+        val picked = callContact(contact = "Маша 2, +79161234562")
+        assertEquals(
+            "the number after the comma names the owner directly, no choice overlay",
+            "confirmation_requested",
+            picked.getString("status"),
+        )
+        assertTrue(starter.calls.isEmpty())
+
+        newTurn()
+        val confirmed = callContact(contact = "Маша 2")
+        assertEquals("calling", confirmed.getString("status"))
+        assertEquals(listOf("+79161234562"), starter.calls)
+    }
+
+    // Regression: the pending confirmation must already exist when the card reaches the
+    // presenter, so a tap in the same instant can never race ahead of the pending record.
+    @Test
+    fun `pending confirmation exists before the card is published`() = runTest {
+        addContact(masha().copy(phones = listOf(phone("+79161234567"))))
+        var pendingAtShow: Boolean? = null
+        val probe = ContactPendingProbePresenter { pendingAtShow = dispatcher.hasPending(atMs = now) }
+        flow.injectCardPresenter(probe)
+
+        val result = callContact(contact = "Маша")
+
+        assertEquals("confirmation_requested", result.getString("status"))
+        assertEquals(true, pendingAtShow)
+        assertTrue(starter.calls.isEmpty())
+        assertEquals(1, probe.shown.size)
+    }
+
+    // Regression: when createPending rejects the just-registered ref as no longer live, the
+    // flow must answer `expired` and must not publish a card for it.
+    @Test
+    fun `dead call ref answers expired and publishes no card`() = runTest {
+        addContact(masha().copy(phones = listOf(phone("+79161234567"))))
+        val deadRefDispatcher = mockk<ContactCallDispatcher>()
+        every { deadRefDispatcher.matchPending(any(), any(), any(), any()) } returns null
+        every { deadRefDispatcher.clearPending(any()) } answers { Unit }
+        every { deadRefDispatcher.registerVerified(any(), any()) } returns "contact-call-1"
+        every { deadRefDispatcher.createPending(any(), any()) } returns null
+        val context = ApplicationProvider.getApplicationContext<Application>()
+        val expiredFlow = ContactCallFlow(
+            provider, DriverMemoryAliasResolver(), choices, deadRefDispatcher, gate, turnGate, AppStrings(context),
+        ).apply {
+            nowMs = { now }
+            injectCardPresenter(cards)
+        }
+
+        val result = JSONObject(expiredFlow.execute(JSONObject().put("contact", "Маша")))
+
+        assertFalse(result.getBoolean("ok"))
+        assertEquals("expired", result.getString("status"))
+        assertTrue(starter.calls.isEmpty())
+        assertTrue("no card may be published for a dead ref", cards.shown.isEmpty())
+    }
+
     @Test
     fun `phone_index no offered candidate can satisfy is refused before the overlay`() = runTest {
         addContact(Contact(1L, "Маша Иванова", listOf(phone("+79161234561"))))
@@ -573,11 +801,16 @@ class ContactCallFlowTest {
         assertTrue(starter.calls.isEmpty())
     }
 
+    // An explicit clearPending() is the replacement/non-Call-action path: CardOverlayManager
+    // passes the incoming card's own ref as the exemption, and only a replacement whose ref
+    // does not match (or a non-Call action) actually clears. Card close/auto-hide KEEP the
+    // pending record instead (INV-326) — pinned in CardOverlayManagerTest. A cleared pending
+    // must start a fresh confirmation instead of dialling on the next turn.
     @Test
-    fun `dismissing the card clears the pending confirmation`() = runTest {
+    fun `explicitly cleared pending starts a fresh confirmation instead of dialling`() = runTest {
         addContact(masha().copy(phones = listOf(phone("+79161234567"))))
         callContact(contact = "Маша")
-        dispatcher.clearPending() // what CardOverlayManager does on close/timeout
+        dispatcher.clearPending()
         newTurn()
 
         val result = callContact(contact = "Маша")

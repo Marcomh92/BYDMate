@@ -45,18 +45,21 @@ import kotlinx.coroutines.flow.MutableStateFlow
  * card is dismissed. The auto-dismiss timer lives here on the main looper — not in a ViewModel —
  * because the card outlives any screen. A replacement card and a non-Call card action clear a
  * pending place/contact call confirmation through [PlaceCallDispatcher] and
- * [ContactCallDispatcher]; a Call or CallContact action leaves the opaque ref for
- * [PlaceCallDispatcher.dialByRef] / [ContactCallDispatcher.dialByRef] to consume. Close, hide, the
- * auto-hide timeout, geometry loss and refusal drop only the card UI: the pending confirmation and
- * its own [SessionSurfaceLease] stay alive until the dispatcher's 60 s TTL, consumption or an
- * explicit cancel. All window work runs on the main looper; teardown removes the view before
- * destroying its lifecycle owner, matching the other overlays in this package.
+ * [ContactCallDispatcher], except a replacement card's own Call/CallContact ref; a Call or
+ * CallContact action leaves the opaque ref for [PlaceCallDispatcher.dialByRef] /
+ * [ContactCallDispatcher.dialByRef] to consume. Close, hide, the auto-hide timeout, geometry loss
+ * and refusal drop only the card UI: the pending confirmation and its own [SessionSurfaceLease]
+ * stay alive until the dispatcher's 60 s TTL, consumption or an explicit cancel. All window work
+ * runs on the main looper; teardown removes the view before destroying its lifecycle owner,
+ * matching the other overlays in this package.
  *
  * A card with [AssistantCard.actions] is awaiting the driver: while it is visible, this manager
- * holds a [SessionSurfaceLease] so the assistant session cannot expire underneath it. An
- * informational card without actions (e.g. weather) acquires no lease. This card's lease is
- * released on every path that takes the card off screen — action dispatch, close, auto-hide
- * timeout, replacement by a new card, geometry/refusal dismissal and attach failure.
+ * holds an unbounded [SessionSurfaceLease] through a lease slot, so a replacement acquires the new
+ * lease before dropping the old one and a delayed auto-hide timer can never let the lease expire
+ * while the card is still on screen. An informational card without actions (e.g. weather) acquires
+ * no lease. This card's lease is released on every path that takes the card off screen — action
+ * dispatch, close, auto-hide timeout, replacement by an informational card, geometry/refusal
+ * dismissal and attach failure.
  */
 @Singleton
 @Suppress("TooManyFunctions") // window lifecycle, geometry and timer helpers live together
@@ -67,8 +70,7 @@ class CardOverlayManager @Inject constructor(
 
     private var placeCalls: PlaceCallDispatcher? = null
     private var contactCalls: ContactCallDispatcher? = null
-    private var surfaceLease: SessionSurfaceLease? = null
-    private var leaseToken: SessionSurfaceLease.Token? = null
+    private var leaseSlot: SessionSurfaceLease.Slot? = null
 
     /** Called by Hilt after construction; cancels pending place-call state on replacement/action. */
     @Inject
@@ -85,7 +87,7 @@ class CardOverlayManager @Inject constructor(
     /** Called by Hilt after construction; pins the assistant session while an actionable card is up. */
     @Inject
     internal fun injectSurfaceLease(lease: SessionSurfaceLease) {
-        surfaceLease = lease
+        leaseSlot = lease.slot()
     }
 
     /**
@@ -176,11 +178,21 @@ class CardOverlayManager @Inject constructor(
         }
         val currentGeometry = geometry ?: return false
         val layout = layoutFor(currentGeometry) ?: return false
-        // Replacing the previous card ends its lease and drops a stale pending call confirmation
-        // before the new card takes over.
-        releaseLease()
-        placeCalls?.clearPending()
-        contactCalls?.clearPending()
+        // Replacing the previous card drops a stale pending call confirmation before the new card
+        // takes over, except the pending record created for this incoming card's own Call action.
+        // Place refs use the `place-call-` namespace and contact refs `contact-call-`, so passing
+        // the same exempt ref to both dispatchers can only match the owning dispatcher's pending.
+        val exemptRef = callRefOf(card)
+        placeCalls?.clearPending(exemptRef)
+        contactCalls?.clearPending(exemptRef)
+        // Acquire the replacement card's unbounded lease before releasing the previous card's lease
+        // so the active surface count never dips to zero during an actionable-card handoff; the
+        // card's own auto-hide timer releases it when visible duration ends.
+        if (card.actions.isNotEmpty()) {
+            leaseSlot?.acquire(CARD_SURFACE_PREFIX + card.cardId)
+        } else {
+            releaseLease()
+        }
         state.value = SurfaceState(card, layout.maxHeightPx)
         if (window == null) {
             window = try {
@@ -192,12 +204,16 @@ class CardOverlayManager @Inject constructor(
         val handle = window ?: return false
         applyWindowLayout(handle, layout)
         scheduleAutoHide(card.cardId, card.ttlMs)
-        leaseToken = if (card.actions.isNotEmpty()) {
-            surfaceLease?.acquire(CARD_SURFACE_PREFIX + card.cardId, ttlMs = card.ttlMs)
-        } else {
-            null
-        }
         return true
+    }
+
+    /** The opaque call ref carried by an incoming callable card, if any. */
+    private fun callRefOf(card: AssistantCard): String? = card.actions.firstNotNullOfOrNull { action ->
+        when (action) {
+            is CardAction.Call -> action.placeRef
+            is CardAction.CallContact -> action.contactRef
+            else -> null
+        }
     }
 
     private fun applyGeometry(newGeometry: OverlayGeometry?) {
@@ -326,8 +342,7 @@ class CardOverlayManager @Inject constructor(
 
     /** Releases the visible card's session lease; safe when absent or already released. */
     private fun releaseLease() {
-        leaseToken?.release()
-        leaseToken = null
+        leaseSlot?.release()
     }
 
     private fun detach() {
@@ -339,6 +354,7 @@ class CardOverlayManager @Inject constructor(
     private fun attachFailed(e: RuntimeException): WindowHandle? {
         Log.e(TAG, "attach failed: ${e.javaClass.simpleName}")
         state.value = null
+        releaseLease()
         return null
     }
 

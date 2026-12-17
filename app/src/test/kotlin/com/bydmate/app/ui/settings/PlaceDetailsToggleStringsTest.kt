@@ -1,6 +1,7 @@
 package com.bydmate.app.ui.settings
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.w3c.dom.Element
@@ -76,18 +77,59 @@ class PlaceDetailsToggleStringsTest {
             }
         }
         // The EN hint must keep the gating facts the RU hint carries (Brave key shown only,
-        // place_details always works without one) — a translation that drops them misleads.
+        // place details always work without one) — a translation that drops them misleads.
+        // The hint describes the feature in user words; it must not expose the internal
+        // place_details tool id to the driver.
         val enHint = en[toggleKeys[1]]?.textContent.orEmpty()
         assertTrue("EN hint must mention the Brave key gate", enHint.contains("Brave"))
         assertTrue("EN hint must say the switch is hidden without a key", enHint.contains("hidden"))
         assertTrue("EN hint must state the no-key behaviour", enHint.contains("Without a Brave key"))
-        assertTrue("EN hint must say place_details always works without a key", enHint.contains("always works"))
-        assertTrue("EN hint must name the tool it gates", enHint.contains("place_details"))
+        assertTrue("EN hint must say details always work without a key", enHint.contains("always work"))
+        assertTrue("EN hint must describe the gated feature", enHint.contains("specific place"))
+        assertTrue("EN hint must not expose the internal tool id", !enHint.contains("place_details"))
+
+        val ruHint = ru[toggleKeys[1]]?.textContent.orEmpty()
+        assertTrue("RU hint must describe the gated feature", ruHint.contains("конкретном месте"))
+        assertTrue("RU hint must not expose the internal tool id", !ruHint.contains("place_details"))
 
         assertEquals(
             "Place details toggle string gaps:\n${gaps.joinToString("\n")}",
             emptyList<String>(),
             gaps,
+        )
+    }
+
+    // Without a Brave key the toggle row must stay hidden (place details always work then, so
+    // the switch would be a dead control). The row is pure Compose, so pin the guard at the
+    // source: the `isNotBlank` check must directly wrap the toggle title reference.
+    @Test
+    fun `toggle row stays hidden without a Brave key`() {
+        val source = listOf(
+            File("app/src/main/kotlin/com/bydmate/app/ui/settings/SettingsAssistant.kt"),
+            File("src/main/kotlin/com/bydmate/app/ui/settings/SettingsAssistant.kt"),
+        ).firstOrNull { it.isFile }?.readText()
+            ?: error("Could not locate SettingsAssistant.kt from user.dir=${System.getProperty("user.dir")}")
+
+        val guardIndex = source.indexOf("if (state.braveApiKey.isNotBlank())")
+        val titleIndex = source.indexOf("settings_place_details_toggle_title")
+
+        assertTrue("Brave-key guard must exist", guardIndex >= 0)
+        assertTrue("toggle title must be found", titleIndex >= 0)
+        assertTrue(
+            "the Brave-key guard must directly wrap the toggle row",
+            guardIndex < titleIndex,
+        )
+        // Structural pin instead of a char-distance window: the if-block opened by the guard
+        // must reach the toggle title before any closing brace — i.e. the title sits inside
+        // the guarded block, not merely somewhere below an unrelated guard.
+        val guardBlock = Regex(
+            """\{\s*SettingToggleRow[\s\S]*?settings_place_details_toggle_title""",
+        ).find(source, guardIndex)
+        assertNotNull("the guarded block must contain the toggle row before the title", guardBlock)
+        val blockText = guardBlock!!.value
+        assertTrue(
+            "no brace may close the guard block before the toggle title",
+            blockText.indexOf('}') < 0,
         )
     }
 }

@@ -51,7 +51,7 @@ Not green by default; only failures beyond this list block a change (`docs/FORK_
 - `RuleShareTest` / `BackupManagerRestoreTest` (`data/automation/`, `data/backup/`): 3 known failures on Windows (POSIX permission semantics and timing-sensitive latches).
 - `WebhookTelemetryClientTest` (`data/remote/`): hangs here — `takeRequest()` blocks with no timeout, so anything breaking loopback turns a failure into a hang.
 - `PendingReportsTest` (`helper/offreport/`): fails on `Files.getPosixFilePermissions` on Windows — environmental, file untouched.
-- Extended pre-existing list (more classes than the bullets above): `known_issues/BUG-004-windows-test-baseline-gaps.md` is the authoritative record. Latest full-suite run excluding the hanging `WebhookTelemetryClientTest`: 10,770 completed, 19 failed (all pre-existing Windows/HEAD baseline), 2 skipped; detekt + lintDebug clean — do not claim the full suite is green.
+- Extended pre-existing list (more classes than the bullets above): `known_issues/BUG-004-windows-test-baseline-gaps.md` is the authoritative record. Latest full-suite run excluding the hanging `WebhookTelemetryClientTest` (review-fix round on top of `5e36dda5`, 2026-12-17): 10,828 completed, 19 failed (all pre-existing Windows/HEAD baseline classes in BUG-004), 2 skipped; `:app:lintDebug` passed and `:app:detekt` passed with `--rerun-tasks` — do not claim the full suite is green.
 
 ## Theme and background gates
 

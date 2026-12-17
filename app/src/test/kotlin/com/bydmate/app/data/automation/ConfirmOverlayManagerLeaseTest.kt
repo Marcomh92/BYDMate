@@ -27,6 +27,8 @@ import org.robolectric.shadows.ShadowSettings
  * Session-lease lifecycle of [ConfirmOverlayManager] (U4): a leased confirmation holds
  * its lease from acceptance — through the queue wait and the visible window — and
  * releases it on confirm, cancel, timeout, show failure and queued permission loss.
+ * The visible lease is unbounded (dismiss releases it), and throwing terminal callbacks
+ * are contained so the queue always drains.
  * Overlapping confirmations queue instead of cancelling each other; the automation
  * [ConfirmOverlayManager.show] path and automation-origin leased shows never acquire.
  * Tier T1 via the risk override (a leaked lease pins the session forever; a dropped one
@@ -44,6 +46,12 @@ class ConfirmOverlayManagerLeaseTest {
     fun setUp() {
         app = ApplicationProvider.getApplicationContext()
         ShadowSettings.setCanDrawOverlays(true)
+        // Defensive isolation: the manager is a process-wide object singleton, so state left
+        // by an earlier class in the same Robolectric sandbox must not leak into the first
+        // test here (observed as order-dependent flake in paired runs).
+        queue().clear()
+        setActiveDismiss(null)
+        ShadowLooper.idleMainLooper()
         leaseNowMs = 0L
         lease = SessionSurfaceLease(ChoiceClock { leaseNowMs })
     }
@@ -213,8 +221,11 @@ class ConfirmOverlayManagerLeaseTest {
         assertNull(activeDismiss())
     }
 
+    // Regression: the visible lease is UNBOUNDED — a delayed main-looper timer must never let
+    // a TTL shorter than the answer window expire the lease under a still-visible overlay.
+    // It is released exactly when the posted timeout dismisses the overlay.
     @Test
-    fun `the posted timeout releases the visible lease at its ttl`() {
+    fun `the visible lease cannot expire before the posted timeout fires`() {
         val events = mutableListOf<String>()
         ConfirmOverlayManager.showLeased(
             app, "правило", "действие",
@@ -225,13 +236,149 @@ class ConfirmOverlayManagerLeaseTest {
         ShadowLooper.idleMainLooper()
         assertEquals(1, lease.activeCount())
 
-        leaseNowMs = 4_999L
-        assertTrue("the visible lease is timed with the overlay window", lease.isActive())
-
         leaseNowMs = 5_000L
+        assertTrue("the visible lease must survive the nominal timeout instant", lease.isActive())
+        assertEquals(1, lease.activeCount())
+
+        leaseNowMs = 60_000L
+        assertTrue("the visible lease is unbounded while the overlay is up", lease.isActive())
+        assertEquals(1, lease.activeCount())
+
         ShadowLooper.idleMainLooper(5, TimeUnit.SECONDS)
 
         assertEquals(listOf("timeout"), events)
+        assertEquals(0, lease.activeCount())
+        assertNull(activeDismiss())
+    }
+
+    // Regression: a throwing terminal callback must never strand the queue — dismiss()
+    // contains it and showNext() still runs in the finally.
+    @Test
+    fun `a throwing confirm callback is contained and the queued request still shows`() {
+        val events = mutableListOf<String>()
+        ConfirmOverlayManager.showLeased(
+            app, "первое", "действие 1",
+            { events += "confirm1"; throw UnsupportedOperationException("confirm boom") },
+            { events += "cancel1" },
+            surfaceLease = lease, timeoutMs = 3_600_000L,
+        )
+        ShadowLooper.idleMainLooper()
+        ConfirmOverlayManager.showLeased(
+            app, "второе", "действие 2", { events += "confirm2" }, { events += "cancel2" },
+            surfaceLease = lease, timeoutMs = 3_600_000L,
+        )
+        ShadowLooper.idleMainLooper()
+
+        dismissActive("confirm") // must not throw
+
+        assertEquals(listOf("confirm1"), events)
+        assertEquals("only the promoted request's lease remains", 1, lease.activeCount())
+        assertNotNull("the queued request is shown after the throwing callback", activeDismiss())
+
+        dismissActive("cancel")
+        assertEquals(listOf("confirm1", "cancel2"), events)
+        assertEquals(0, lease.activeCount())
+    }
+
+    @Test
+    fun `a throwing cancel callback is contained and releases the lease`() {
+        val events = mutableListOf<String>()
+        ConfirmOverlayManager.showLeased(
+            app, "правило", "действие",
+            { events += "confirm" },
+            { events += "cancel"; throw UnsupportedOperationException("cancel boom") },
+            surfaceLease = lease, timeoutMs = 3_600_000L,
+        )
+        ShadowLooper.idleMainLooper()
+        assertEquals(1, lease.activeCount())
+
+        dismissActive("cancel") // must not throw
+
+        assertEquals(listOf("cancel"), events)
+        assertEquals(0, lease.activeCount())
+        assertNull(activeDismiss())
+    }
+
+    @Test
+    fun `a throwing timeout callback is contained and releases the lease`() {
+        val events = mutableListOf<String>()
+        ConfirmOverlayManager.showLeased(
+            app, "правило", "действие",
+            { events += "confirm" },
+            CancelOrTimeout(
+                { events += "cancel" },
+                { events += "timeout"; throw UnsupportedOperationException("timeout boom") },
+            ),
+            surfaceLease = lease, timeoutMs = 3_600_000L,
+        )
+        ShadowLooper.idleMainLooper()
+        assertEquals(1, lease.activeCount())
+
+        dismissActive("timeout") // must not throw
+
+        assertEquals(listOf("timeout"), events)
+        assertEquals(0, lease.activeCount())
+        assertNull(activeDismiss())
+    }
+
+    // Regression: the show-failure path cancels the failing request; a throwing onCancel
+    // there must not stop the queued request from being shown next.
+    @Test
+    fun `a throwing cancel on the show-failure path still shows the queued request`() {
+        val events = mutableListOf<String>()
+        ConfirmOverlayManager.showLeased(
+            throwingWindowContext(), "первое", "действие 1",
+            { events += "confirm1" },
+            { events += "cancel1"; throw UnsupportedOperationException("cancel boom") },
+            surfaceLease = lease, timeoutMs = 3_600_000L,
+        )
+        ConfirmOverlayManager.showLeased(
+            app, "второе", "действие 2", { events += "confirm2" }, { events += "cancel2" },
+            surfaceLease = lease, timeoutMs = 3_600_000L,
+        )
+
+        ShadowLooper.idleMainLooper() // must not throw
+
+        assertEquals(listOf("cancel1"), events)
+        assertEquals("the queued request's lease survives the throwing cancel", 1, lease.activeCount())
+        assertNotNull("the queued request is shown after the failure", activeDismiss())
+
+        dismissActive("confirm")
+        assertEquals(listOf("cancel1", "confirm2"), events)
+        assertEquals(0, lease.activeCount())
+    }
+
+    // Regression: showNext() skips unshowable queued requests one by one; a throwing onCancel
+    // on a skipped request must not strand the rest of the queue.
+    @Test
+    fun `a throwing cancel while skipping unshowable queued requests still drains the queue`() {
+        val events = mutableListOf<String>()
+        ConfirmOverlayManager.showLeased(
+            app, "первое", "действие 1", { events += "confirm1" }, { events += "cancel1" },
+            surfaceLease = lease, timeoutMs = 3_600_000L,
+        )
+        ShadowLooper.idleMainLooper()
+        ConfirmOverlayManager.showLeased(
+            app, "второе", "действие 2",
+            { events += "confirm2" },
+            { events += "cancel2"; throw UnsupportedOperationException("cancel2 boom") },
+            surfaceLease = lease, timeoutMs = 3_600_000L,
+        )
+        ConfirmOverlayManager.showLeased(
+            app, "третье", "действие 3", { events += "confirm3" }, { events += "cancel3" },
+            surfaceLease = lease, timeoutMs = 3_600_000L,
+        )
+        ShadowLooper.idleMainLooper()
+        assertEquals(3, lease.activeCount())
+
+        ShadowSettings.setCanDrawOverlays(false)
+        dismissActive("confirm") // must not throw
+
+        assertEquals(
+            "both queued requests are skipped and cancelled despite the throwing callback",
+            listOf("confirm1", "cancel2", "cancel3"),
+            events,
+        )
         assertEquals(0, lease.activeCount())
         assertNull(activeDismiss())
     }
@@ -305,10 +452,14 @@ class ConfirmOverlayManagerLeaseTest {
  * leased beyond one window; automation show() and automation-origin showLeased() never
  * acquire; missing permission at acceptance acquires nothing; permission loss at promotion
  * cancels the queued request and releases it; a render failure releases only the failing
- * request while a queued lease survives; the posted timeout releases the visible lease
- * at its TTL. Not covered: the Handler.post-failure cleanup in showLeased — the paused
+ * request while a queued lease survives; the visible lease is unbounded and released by
+ * the posted timeout; throwing confirm/cancel/timeout callbacks and throwing cancels on
+ * the show-failure and showNext-skip paths are contained and the queue still drains.
+ * Not covered: the Handler.post-failure cleanup in showLeased — the paused
  * Robolectric looper cannot be made to refuse a post without mocking Handler itself;
- * accepted gap (S3).
+ * accepted gap (S3). Also not covered: the showNow catch's active != null branch
+ * (render throwing after activeDismiss was set) — the throwing tests here exercise the
+ * active == null / dismiss / showNext-skip containment paths instead.
  * Bugs Documented: none (no production defect found while writing these tests).
  * Fakes Updated: none shared (throwing WindowManager wrapper local to this file).
  * Review Status: not yet reviewed.

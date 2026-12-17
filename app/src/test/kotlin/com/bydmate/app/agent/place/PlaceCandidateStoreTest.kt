@@ -1,8 +1,11 @@
 package com.bydmate.app.agent.place
 
+import com.bydmate.app.agent.choice.ChoiceClock
 import com.bydmate.app.agent.choice.ChoiceSelection
 import com.bydmate.app.agent.choice.ChoiceSessionManager
+import javax.inject.Inject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -18,11 +21,14 @@ import org.junit.Test
  */
 class PlaceCandidateStoreTest {
 
+    private var nowMsValue = 0L
     private lateinit var store: PlaceCandidateStore
 
     @Before
     fun setup() {
+        nowMsValue = 0L
         store = PlaceCandidateStore()
+        store.nowMs = { nowMsValue }
     }
 
     private fun candidate(name: String, address: String?, phone: String?, index: Int): PlaceCandidate =
@@ -46,11 +52,14 @@ class PlaceCandidateStoreTest {
         candidate("Аптека В", "Садовая 3", null, 3),
     )
 
+    private fun cafe(): List<PlaceCandidate> =
+        listOf(candidate("Кафе Г", "Тверская 4", "+79161234564", 4))
+
     @Test
     fun `complete candidate resolves by spoken label with phone and coordinates`() {
-        store.putChoiceCandidates("c1", "Москва", three(), nowMs = 0L)
+        store.putChoiceCandidates("c1", "Москва", three())
 
-        val resolved = store.resolve("Аптека Б, Мира 2", "Москва", nowMs = 1L)
+        val resolved = store.resolve("Аптека Б, Мира 2", "Москва")
 
         assertEquals("+79161234562", resolved?.candidate?.place?.phone)
         assertEquals(55.752, resolved?.candidate?.place?.lat!!, 1e-9)
@@ -62,9 +71,9 @@ class PlaceCandidateStoreTest {
 
     @Test
     fun `candidate resolves by place name alone`() {
-        store.putChoiceCandidates("c1", null, three(), nowMs = 0L)
+        store.putChoiceCandidates("c1", null, three())
 
-        val resolved = store.resolve("Аптека А", null, nowMs = 1L)
+        val resolved = store.resolve("Аптека А", null)
 
         assertEquals("+79161234561", resolved?.candidate?.place?.phone)
         assertEquals(1, resolved?.index)
@@ -72,9 +81,9 @@ class PlaceCandidateStoreTest {
 
     @Test
     fun `candidate resolves by the spoken ordinal the second one`() {
-        store.putChoiceCandidates("c1", null, three(), nowMs = 0L)
+        store.putChoiceCandidates("c1", null, three())
 
-        val resolved = store.resolve("the second one", null, nowMs = 1L)
+        val resolved = store.resolve("the second one", null)
 
         assertEquals("Аптека Б", resolved?.candidate?.place?.name)
         assertEquals(2, resolved?.index)
@@ -82,9 +91,9 @@ class PlaceCandidateStoreTest {
 
     @Test
     fun `russian spoken ordinal resolves against the snapshot`() {
-        store.putChoiceCandidates("c1", null, three(), nowMs = 0L)
+        store.putChoiceCandidates("c1", null, three())
 
-        val resolved = store.resolve("третий", null, nowMs = 1L)
+        val resolved = store.resolve("третий", null)
 
         assertEquals("Аптека В", resolved?.candidate?.place?.name)
         assertEquals(3, resolved?.index)
@@ -92,13 +101,12 @@ class PlaceCandidateStoreTest {
 
     @Test
     fun `overlay selection moves the picked candidate into last resolved`() {
-        store.putChoiceCandidates("c1", "Москва", three(), nowMs = 0L)
+        store.putChoiceCandidates("c1", "Москва", three())
 
         store.onSelection(
             ChoiceSelection(choiceId = "c1", index = 2, optionId = "p2", label = "Аптека Б, Мира 2", kind = "place"),
-            nowMs = 5L,
         )
-        val resolved = store.resolve("Аптека Б, Мира 2", "москва", nowMs = 6L)
+        val resolved = store.resolve("Аптека Б, Мира 2", "москва")
 
         assertEquals("+79161234562", resolved?.candidate?.place?.phone)
         assertEquals(2, resolved?.index)
@@ -107,131 +115,109 @@ class PlaceCandidateStoreTest {
 
     @Test
     fun `selection for a different choice id does not move a candidate`() {
-        store.putChoiceCandidates("c1", null, three(), nowMs = 0L)
+        store.putChoiceCandidates("c1", null, three())
 
         store.onSelection(
             ChoiceSelection(choiceId = "other", index = 1, optionId = "p1", label = "Аптека А, Ленина 1", kind = "place"),
-            nowMs = 5L,
         )
 
         assertEquals("c1", store.activeChoiceId())
-        assertEquals("Аптека А", store.resolve("Аптека А, Ленина 1", null, 6L)?.candidate?.place?.name)
+        assertEquals("Аптека А", store.resolve("Аптека А, Ленина 1", null)?.candidate?.place?.name)
     }
 
     @Test
-    fun `selection with an out-of-range index falls back to the label`() {
-        store.putChoiceCandidates("c1", null, three(), nowMs = 0L)
+    fun `selection with an out-of-range index falls back to the label and records the matched position`() {
+        store.putChoiceCandidates("c1", null, three())
 
         store.onSelection(
             ChoiceSelection(choiceId = "c1", index = 99, optionId = "p99", label = "Аптека Б, Мира 2", kind = "place"),
-            nowMs = 5L,
         )
 
-        val resolved = store.resolve("Аптека Б, Мира 2", null, nowMs = 6L)
+        val resolved = store.resolve("Аптека Б, Мира 2", null)
         assertEquals("+79161234562", resolved?.candidate?.place?.phone)
-        assertEquals(99, resolved?.index)
+        // The fallback records the matched candidate's actual 1-based position, not the bogus 99.
+        assertEquals(2, resolved?.index)
         assertNull(store.activeChoiceId())
     }
 
     @Test
     fun `new candidate list drops the previously resolved place`() {
-        store.putChoiceCandidates("c1", null, three(), nowMs = 0L)
-        assertEquals("Аптека А", store.resolve("Аптека А, Ленина 1", null, 1L)?.candidate?.place?.name)
+        store.putChoiceCandidates("c1", null, three())
+        assertEquals("Аптека А", store.resolve("Аптека А, Ленина 1", null)?.candidate?.place?.name)
 
-        store.putSearchCandidates(
-            city = null,
-            candidates = listOf(candidate("Кафе Г", "Тверская 4", "+79161234564", 4)),
-            nowMs = 2L,
-        )
+        store.putSearchCandidates(city = null, candidates = cafe())
 
         assertNull(
             "the old last-resolved place must not survive a new search candidate list",
-            store.resolve("Аптека А, Ленина 1", null, 3L),
+            store.resolve("Аптека А, Ленина 1", null),
         )
 
         // Same guarantee for a fresh choice snapshot.
-        store.putChoiceCandidates("c2", null, three(), nowMs = 4L)
-        assertEquals("Аптека Б", store.resolve("Аптека Б, Мира 2", null, 5L)?.candidate?.place?.name)
-        store.putChoiceCandidates(
-            "c3",
-            null,
-            listOf(candidate("Кафе Г", "Тверская 4", "+79161234564", 4)),
-            nowMs = 6L,
-        )
+        store.putChoiceCandidates("c2", null, three())
+        assertEquals("Аптека Б", store.resolve("Аптека Б, Мира 2", null)?.candidate?.place?.name)
+        store.putChoiceCandidates("c3", null, cafe())
         assertNull(
             "the old last-resolved place must not survive a new choice candidate list",
-            store.resolve("Аптека Б, Мира 2", null, 7L),
+            store.resolve("Аптека Б, Мира 2", null),
         )
     }
 
     @Test
     fun `clearActiveSnapshot drops the snapshot but keeps the last resolved place`() {
-        store.putChoiceCandidates("c1", null, three(), nowMs = 0L)
-        store.rememberPresented(three()[0], city = null, turnId = 1L, nowMs = 1L)
+        store.putChoiceCandidates("c1", null, three())
+        store.rememberPresented(three()[0], city = null, turnId = 1L)
 
         store.clearActiveSnapshot()
 
         assertNull(store.activeChoiceId())
-        assertEquals("+79161234561", store.resolve("Аптека А, Ленина 1", null, 2L)?.candidate?.place?.phone)
-        assertNull("snapshot-only candidates must be gone", store.resolve("Аптека Б, Мира 2", null, 3L))
+        assertEquals("+79161234561", store.resolve("Аптека А, Ленина 1", null)?.candidate?.place?.phone)
+        assertNull("snapshot-only candidates must be gone", store.resolve("Аптека Б, Мира 2", null))
     }
 
     @Test
     fun `unmatched query clears the snapshot so stale options cannot leak`() {
-        store.putChoiceCandidates("c1", null, three(), nowMs = 0L)
+        store.putChoiceCandidates("c1", null, three())
 
-        assertNull(store.resolve("Совсем другое место", null, nowMs = 1L))
-        assertNull(store.resolve("Аптека А, Ленина 1", null, nowMs = 2L))
+        assertNull(store.resolve("Совсем другое место", null))
+        assertNull(store.resolve("Аптека А, Ленина 1", null))
     }
 
+    // Production never lets a search result displace a live choice snapshot: the overlay list
+    // behind the driver's pending pick must survive unrelated searches in later turns, and the
+    // ignored search candidates must not become resolvable. (Merged: both former tests pinned
+    // the same live-choice guard; the unmatched-resolve tail is owned by the unmatched-query
+    // tests below.)
     @Test
-    fun `new candidate list replaces the previous snapshot`() {
-        store.putChoiceCandidates("c1", null, three(), nowMs = 0L)
-        store.putSearchCandidates(
-            city = null,
-            candidates = listOf(candidate("Кафе Г", "Тверская 4", "+79161234564", 4)),
-            nowMs = 1L,
-        )
+    fun `search candidates never replace an active choice snapshot`() {
+        store.putChoiceCandidates("c1", null, three())
+        store.putSearchCandidates(city = null, candidates = cafe())
 
-        assertNull(store.resolve("Аптека А, Ленина 1", null, nowMs = 2L))
-        assertNull("unmatched resolve must have dropped the replacement too", store.activeChoiceId())
-    }
-
-    @Test
-    fun `replacement snapshot resolves its own candidates`() {
-        store.putChoiceCandidates("c1", null, three(), nowMs = 0L)
-        store.putSearchCandidates(
-            city = null,
-            candidates = listOf(candidate("Кафе Г", "Тверская 4", "+79161234564", 4)),
-            nowMs = 1L,
-        )
-
-        val resolved = store.resolve("Кафе Г, Тверская 4", null, nowMs = 2L)
-
-        assertEquals("+79161234564", resolved?.candidate?.place?.phone)
+        assertEquals("c1", store.activeChoiceId())
+        assertEquals("Аптека А", store.resolve("Аптека А, Ленина 1", null)?.candidate?.place?.name)
+        assertNull("the ignored search candidate must not be installed", store.resolve("Кафе Г, Тверская 4", null))
     }
 
     @Test
     fun `city mismatch fails closed and clears the snapshot`() {
-        store.putChoiceCandidates("c1", "Москва", three(), nowMs = 0L)
+        store.putChoiceCandidates("c1", "Москва", three())
 
-        assertNull(store.resolve("Аптека А, Ленина 1", "Казань", nowMs = 1L))
+        assertNull(store.resolve("Аптека А, Ленина 1", "Казань"))
         assertNull(store.activeChoiceId())
-        assertNull(store.resolve("Аптека А, Ленина 1", "Москва", nowMs = 2L))
+        assertNull(store.resolve("Аптека А, Ленина 1", "Москва"))
     }
 
     @Test
     fun `requested city never matches an unknown snapshot city`() {
-        store.putChoiceCandidates("c1", null, three(), nowMs = 0L)
+        store.putChoiceCandidates("c1", null, three())
 
-        assertNull(store.resolve("Аптека А, Ленина 1", "Москва", nowMs = 1L))
+        assertNull(store.resolve("Аптека А, Ленина 1", "Москва"))
     }
 
     @Test
     fun `missing requested city accepts a known snapshot city`() {
-        store.putChoiceCandidates("c1", "Москва", three(), nowMs = 0L)
+        store.putChoiceCandidates("c1", "Москва", three())
 
-        val resolved = store.resolve("Аптека А, Ленина 1", null, nowMs = 1L)
+        val resolved = store.resolve("Аптека А, Ленина 1", null)
 
         assertEquals("Москва", resolved?.city)
         assertEquals("+79161234561", resolved?.candidate?.place?.phone)
@@ -239,44 +225,51 @@ class PlaceCandidateStoreTest {
 
     @Test
     fun `snapshot resolves just before the TTL and expires exactly at it`() {
-        store.putChoiceCandidates("c1", null, three(), nowMs = 0L)
-        val before = store.resolve("Аптека А, Ленина 1", null, nowMs = ChoiceSessionManager.TTL_MS - 1)
+        store.putChoiceCandidates("c1", null, three())
+        nowMsValue = ChoiceSessionManager.TTL_MS - 1
+        val before = store.resolve("Аптека А, Ленина 1", null)
         assertEquals("Аптека А", before?.candidate?.place?.name)
 
+        nowMsValue = 0L
         val fresh = PlaceCandidateStore()
-        fresh.putChoiceCandidates("c1", null, three(), nowMs = 0L)
-        assertNull(fresh.resolve("Аптека А, Ленина 1", null, nowMs = ChoiceSessionManager.TTL_MS))
+        fresh.nowMs = { nowMsValue }
+        fresh.putChoiceCandidates("c1", null, three())
+        nowMsValue = ChoiceSessionManager.TTL_MS
+        assertNull(fresh.resolve("Аптека А, Ленина 1", null))
     }
 
     @Test
     fun `last resolved place expires at the TTL too`() {
-        store.putChoiceCandidates("c1", null, three(), nowMs = 0L)
-        store.resolve("Аптека А, Ленина 1", null, nowMs = 1L)
+        store.putChoiceCandidates("c1", null, three())
+        nowMsValue = 1L
+        assertEquals("Аптека А", store.resolve("Аптека А, Ленина 1", null)?.candidate?.place?.name)
 
-        assertTrue(store.resolve("Аптека А", null, nowMs = 1L + ChoiceSessionManager.TTL_MS - 1) != null)
-        assertNull(store.resolve("Аптека А", null, nowMs = 1L + ChoiceSessionManager.TTL_MS))
+        nowMsValue = 1L + ChoiceSessionManager.TTL_MS - 1
+        assertNotNull(store.resolve("Аптека А", null))
+        nowMsValue = 1L + ChoiceSessionManager.TTL_MS
+        assertNull(store.resolve("Аптека А", null))
     }
 
     @Test
     fun `closing the choice clears only its own snapshot`() {
-        store.putChoiceCandidates("c1", null, three(), nowMs = 0L)
+        store.putChoiceCandidates("c1", null, three())
 
         store.onChoiceClosed("other")
         assertEquals("c1", store.activeChoiceId())
 
         store.onChoiceClosed("c1")
         assertNull(store.activeChoiceId())
-        assertNull(store.resolve("Аптека А, Ленина 1", null, nowMs = 1L))
+        assertNull(store.resolve("Аптека А, Ленина 1", null))
     }
 
     @Test
     fun `a new choice presentation clears the previous snapshot`() {
-        store.putChoiceCandidates("c1", null, three(), nowMs = 0L)
+        store.putChoiceCandidates("c1", null, three())
 
         store.onChoicePresented()
 
         assertNull(store.activeChoiceId())
-        assertNull(store.resolve("Аптека А, Ленина 1", null, nowMs = 1L))
+        assertNull(store.resolve("Аптека А, Ленина 1", null))
     }
 
     @Test
@@ -285,41 +278,41 @@ class PlaceCandidateStoreTest {
             candidate("Аптека", "Ленина 1", "+79161234561", 1),
             candidate("Аптека", "Мира 2", "+79161234562", 2),
         )
-        store.putChoiceCandidates("c1", null, dupes, nowMs = 0L)
+        store.putChoiceCandidates("c1", null, dupes)
 
-        assertNull(store.resolve("Аптека", null, nowMs = 1L))
+        assertNull(store.resolve("Аптека", null))
     }
 
     @Test
     fun `blank query resolves nothing`() {
-        store.putChoiceCandidates("c1", null, three(), nowMs = 0L)
+        store.putChoiceCandidates("c1", null, three())
 
-        assertNull(store.resolve("   ", null, nowMs = 1L))
+        assertNull(store.resolve("   ", null))
         assertEquals("c1", store.activeChoiceId())
     }
 
     @Test
     fun `snapshot is bounded at fifty candidates`() {
         val many = (1..55).map { candidate("Место $it", "Адрес $it", "+791600000$it", it) }
-        store.putChoiceCandidates("c1", null, many, nowMs = 0L)
+        store.putChoiceCandidates("c1", null, many)
 
-        assertEquals("Место 50", store.resolve("Место 50, Адрес 50", null, nowMs = 1L)?.candidate?.place?.name)
+        assertEquals("Место 50", store.resolve("Место 50, Адрес 50", null)?.candidate?.place?.name)
     }
 
     @Test
     fun `fifty-first candidate is outside the bounded snapshot`() {
         val many = (1..55).map { candidate("Место $it", "Адрес $it", "+791600000$it", it) }
-        store.putChoiceCandidates("c1", null, many, nowMs = 0L)
+        store.putChoiceCandidates("c1", null, many)
 
-        assertNull(store.resolve("Место 51, Адрес 51", null, nowMs = 1L))
+        assertNull(store.resolve("Место 51, Адрес 51", null))
     }
 
     @Test
     fun `remembered presented place keeps its turn stamp for later resolution`() {
         val presented = three()[1]
 
-        store.rememberPresented(presented, "Москва", turnId = 7L, nowMs = 10L)
-        val resolved = store.resolve("Аптека Б", "Москва", nowMs = 11L)
+        store.rememberPresented(presented, "Москва", turnId = 7L)
+        val resolved = store.resolve("Аптека Б", "Москва")
 
         assertEquals(7L, resolved?.presentedTurnId)
         assertEquals("+79161234562", resolved?.candidate?.place?.phone)
@@ -327,14 +320,13 @@ class PlaceCandidateStoreTest {
 
     @Test
     fun `remembered place resolves by its selection ordinal`() {
-        store.putChoiceCandidates("c1", null, three(), nowMs = 0L)
+        store.putChoiceCandidates("c1", null, three())
         store.onSelection(
             ChoiceSelection(choiceId = "c1", index = 2, optionId = "p2", label = "Аптека Б, Мира 2", kind = "place"),
-            nowMs = 1L,
         )
-        store.rememberPresented(three()[1], null, turnId = 3L, nowMs = 2L)
+        store.rememberPresented(three()[1], null, turnId = 3L)
 
-        val resolved = store.resolve("второй", null, nowMs = 3L)
+        val resolved = store.resolve("второй", null)
 
         assertEquals("Аптека Б", resolved?.candidate?.place?.name)
         assertEquals(3L, resolved?.presentedTurnId)
@@ -342,20 +334,132 @@ class PlaceCandidateStoreTest {
 
     @Test
     fun `clearPresented drops the last resolved place`() {
-        store.putChoiceCandidates("c1", null, three(), nowMs = 0L)
-        store.resolve("Аптека А, Ленина 1", null, nowMs = 1L)
+        store.putChoiceCandidates("c1", null, three())
+        store.resolve("Аптека А, Ленина 1", null)
 
         store.clearPresented()
 
-        assertNull(store.resolve("Аптека А", null, nowMs = 2L))
+        assertNull(store.resolve("Аптека А", null))
     }
 
     @Test
     fun `label prefix resolves a unique candidate`() {
-        store.putChoiceCandidates("c1", null, three(), nowMs = 0L)
+        store.putChoiceCandidates("c1", null, three())
 
-        val resolved = store.resolve("Аптека Б, Ми", null, nowMs = 1L)
+        val resolved = store.resolve("Аптека Б, Ми", null)
 
         assertEquals("Аптека Б", resolved?.candidate?.place?.name)
+    }
+
+    // Regression: the store must stamp and prune in ONE clock domain — the injected monotonic
+    // ChoiceClock. Small monotonic stamps (~0) must never be pruned by a wall-clock-sized
+    // instant, and a selection stamped on the monotonic domain stays resolvable. The clock
+    // counter also pins the stamp side: every mutating entry point must consult the injected
+    // clock (a method bypassing it for wall time would leave the counter unchanged).
+    @Test
+    fun `injected monotonic clock domain keeps snapshot and selection live`() {
+        var monoMs = 0L
+        var clockCalls = 0
+        val monoStore = PlaceCandidateStore(ChoiceClock { clockCalls++; monoMs })
+
+        fun assertConsulted(before: Int, method: String) {
+            assertTrue("$method must consult the injected clock", clockCalls > before)
+        }
+
+        var before = clockCalls
+        monoStore.putChoiceCandidates("c1", null, three())
+        assertConsulted(before, "putChoiceCandidates")
+
+        before = clockCalls
+        monoStore.putSearchCandidates(city = null, candidates = cafe())
+        assertConsulted(before, "putSearchCandidates")
+
+        monoMs += 5_000L
+        before = clockCalls
+        monoStore.onSelection(
+            ChoiceSelection(choiceId = "c1", index = 2, optionId = "p2", label = "Аптека Б, Мира 2", kind = "place"),
+        )
+        assertConsulted(before, "onSelection")
+
+        before = clockCalls
+        monoStore.rememberPresented(three()[1], city = null, turnId = 1L)
+        assertConsulted(before, "rememberPresented")
+
+        monoMs += 5_000L
+        before = clockCalls
+        val resolved = monoStore.resolve("Аптека Б, Мира 2", null)
+        assertConsulted(before, "resolve")
+
+        assertEquals("+79161234562", resolved?.candidate?.place?.phone)
+        assertEquals(2, resolved?.index)
+    }
+
+    // Regression: an empty search result must not erase the last resolved place (the old code
+    // installed an empty snapshot and cleared lastResolved).
+    @Test
+    fun `empty search candidate list does not drop the last resolved place`() {
+        store.putChoiceCandidates("c1", null, three())
+        assertEquals("Аптека А", store.resolve("Аптека А, Ленина 1", null)?.candidate?.place?.name)
+
+        store.putSearchCandidates(city = null, candidates = emptyList())
+
+        assertEquals("Аптека А", store.resolve("Аптека А, Ленина 1", null)?.candidate?.place?.name)
+    }
+
+    @Test
+    fun `empty search candidate list does not clear an active choice snapshot`() {
+        store.putChoiceCandidates("c1", null, three())
+
+        store.putSearchCandidates(city = null, candidates = emptyList())
+
+        assertEquals("c1", store.activeChoiceId())
+        assertEquals("Аптека А", store.resolve("Аптека А, Ленина 1", null)?.candidate?.place?.name)
+    }
+
+    // The live-choice guard also protects lastResolved: a search arriving while the presented
+    // place is still behind an open choice must not clear the presented record.
+    @Test
+    fun `search candidates do not drop the presented place while a choice snapshot is live`() {
+        store.putChoiceCandidates("c1", null, three())
+        store.rememberPresented(three()[0], city = null, turnId = 1L)
+
+        store.putSearchCandidates(city = null, candidates = cafe())
+
+        val resolved = store.resolve("Аптека А, Ленина 1", null)
+        assertEquals("+79161234561", resolved?.candidate?.place?.phone)
+        assertEquals(1L, resolved?.presentedTurnId)
+    }
+
+    // Prune runs before the live-choice guard: once the choice snapshot is past its TTL, a new
+    // search list is accepted instead of being blocked forever by the stale snapshot.
+    @Test
+    fun `expired choice snapshot is pruned before the search guard so new candidates are accepted`() {
+        store.putChoiceCandidates("c1", null, three())
+        nowMsValue = ChoiceSessionManager.TTL_MS + 1_000L
+
+        store.putSearchCandidates(city = null, candidates = cafe())
+
+        assertNull(store.activeChoiceId())
+        assertEquals("+79161234564", store.resolve("Кафе Г, Тверская 4", null)?.candidate?.place?.phone)
+    }
+
+    // Regression: normalize folds ё→е on both stored labels and queries (spoken queries and
+    // provider labels routinely disagree on ё).
+    @Test
+    fun `yo-folded query resolves a yo-stored candidate`() {
+        val yo = listOf(candidate("Аптека Ёлочка", "Ленина 1", "+79161234565", 1))
+        store.putChoiceCandidates("c1", null, yo)
+
+        val resolved = store.resolve("Аптека Елочка, Ленина 1", null)
+
+        assertEquals("+79161234565", resolved?.candidate?.place?.phone)
+    }
+
+    @Test
+    fun `primary constructor is the injected monotonic-clock constructor`() {
+        val injected = PlaceCandidateStore::class.java.constructors
+            .single { it.getAnnotation(Inject::class.java) != null }
+
+        assertEquals(listOf(ChoiceClock::class.java), injected.parameterTypes.toList())
     }
 }

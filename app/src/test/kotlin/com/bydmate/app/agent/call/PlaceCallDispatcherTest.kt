@@ -259,6 +259,79 @@ class PlaceCallDispatcherTest {
         assertTrue(starter.calls.isEmpty())
     }
 
+    // Regression: card replacement passes the incoming card's own Call ref as the exemption —
+    // the pending record created for that very card (before publish) must survive replacement
+    // with its lease and ref intact.
+    @Test
+    fun `clearPending with the pending ref exempted keeps record lease and ref`() = runTest {
+        val ref = dispatcher.registerVerified(candidate().place, atMs = 0L)!!
+        dispatcher.createPending(
+            PlaceCallDispatcher.PendingRequest(candidate(), "Аптека Б", null, turnId = 1L, ref = ref),
+            atMs = 0L,
+        )!!
+        assertEquals(1, lease.activeCount())
+
+        dispatcher.clearPending(exceptRef = ref)
+
+        assertTrue(dispatcher.hasPending(atMs = 1L))
+        assertEquals(1, lease.activeCount())
+        assertEquals(PlaceDialOutcome.Started, dispatcher.dialByRef(ref, atMs = 1L))
+        assertEquals(listOf("+79161234562"), starter.calls)
+        assertEquals(0, lease.activeCount())
+    }
+
+    @Test
+    fun `clearPending with an unrelated exempt ref still clears record lease and ref`() = runTest {
+        val ref = dispatcher.registerVerified(candidate().place, atMs = 0L)!!
+        dispatcher.createPending(
+            PlaceCallDispatcher.PendingRequest(candidate(), "Аптека Б", null, turnId = 1L, ref = ref),
+            atMs = 0L,
+        )!!
+        assertEquals(1, lease.activeCount())
+
+        dispatcher.clearPending(exceptRef = "place-call-999")
+
+        assertFalse(dispatcher.hasPending(atMs = 1L))
+        assertEquals(0, lease.activeCount())
+        assertEquals(PlaceDialOutcome.Expired, dispatcher.dialByRef(ref, atMs = 1L))
+        assertTrue(starter.calls.isEmpty())
+    }
+
+    // Regression: createPending with a dead/missing ref returns null and must not disturb the
+    // previous pending record or its lease (the flow maps null to `expired`).
+    @Test
+    fun `createPending with a dead ref refuses without touching the live pending record`() = runTest {
+        val ref = dispatcher.registerVerified(candidate().place, atMs = 0L)!!
+        val record = dispatcher.createPending(
+            PlaceCallDispatcher.PendingRequest(candidate(), "Аптека Б", null, turnId = 1L, ref = ref),
+            atMs = 0L,
+        )!!
+        assertEquals(1, lease.activeCount())
+
+        val refused = dispatcher.createPending(
+            PlaceCallDispatcher.PendingRequest(candidate(), "Аптека Б", null, turnId = 1L, ref = "place-call-999"),
+            atMs = 1L,
+        )
+
+        assertNull(refused)
+        assertEquals("the live lease is untouched by the refused create", 1, lease.activeCount())
+        assertEquals(record, dispatcher.matchPending("Аптека Б", null, turnId = 2L, atMs = 2L)?.pending)
+        assertEquals(PlaceDialOutcome.Started, dispatcher.confirmPending(record, atMs = 3L))
+        assertEquals(listOf("+79161234562"), starter.calls)
+    }
+
+    @Test
+    fun `createPending with a dead ref and no live record stores nothing and takes no lease`() {
+        val refused = dispatcher.createPending(
+            PlaceCallDispatcher.PendingRequest(candidate(), "Аптека Б", null, turnId = 1L, ref = "place-call-999"),
+            atMs = 0L,
+        )
+
+        assertNull(refused)
+        assertFalse(dispatcher.hasPending(atMs = 0L))
+        assertEquals(0, lease.activeCount())
+    }
+
     @Test
     fun `createPending refuses a place without a verified phone`() {
         val created = dispatcher.createPending(

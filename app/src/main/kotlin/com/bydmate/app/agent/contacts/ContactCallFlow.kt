@@ -69,6 +69,10 @@ class ContactCallFlow @Inject constructor(
     /** `phone_index` requested with an ambiguous choice, carried to the selected contact's turn. */
     private var choiceContinuation: ChoiceContinuation? = null
 
+    init {
+        choices.addChoiceEndedListener(::onChoiceEnded)
+    }
+
     /** Called by Hilt after construction; call manually in unit tests that show a Contact card. */
     @Inject
     internal fun injectCardPresenter(presenter: CardPresenter) {
@@ -242,7 +246,7 @@ class ContactCallFlow @Inject constructor(
         contactQuery: String,
         step: CallStep,
     ): String {
-        val digits = contactQuery.filter { it.isDigit() }
+        val digits = phoneDigits(contactQuery)
         if (digits.length >= MIN_PHONE_DIGITS) {
             val wanted = ContactNormalizer.normalizeNumber(digits)
             when (val owner = findOwnerIn(contacts, wanted, HashSet())) {
@@ -367,8 +371,8 @@ class ContactCallFlow @Inject constructor(
     }
 
     /**
-     * First step of a direct contact call: publishes the Contact card with a Call action per
-     * dialable stored number, stores the turn-stamped pending confirmation and reports
+     * First step of a direct contact call: creates the turn-stamped pending confirmation before
+     * publishing the Contact card with a Call action per dialable stored number, then reports
      * `confirmation_requested`. Never dials in this turn.
      */
     private suspend fun requestConfirmation(
@@ -382,8 +386,7 @@ class ContactCallFlow @Inject constructor(
             publishCard(contact, callRef = null)
             return failure("no_number", NO_NUMBER_HINT)
         }
-        val shown = publishCard(contact, callRef)
-        dispatcher.createPending(
+        val pending = dispatcher.createPending(
             ContactCallDispatcher.PendingRequest(
                 contactId = contact.id,
                 name = contact.name,
@@ -394,7 +397,13 @@ class ContactCallFlow @Inject constructor(
                 ref = callRef,
             ),
             atMs = step.atMs,
-        ) ?: return failure("no_number", NO_NUMBER_HINT)
+        )
+        if (pending == null) {
+            // The phone list was verified when the ref was registered; null means the freshly
+            // registered ref was rejected as no longer live.
+            return failure("expired", EXPIRED_HINT)
+        }
+        val shown = publishCard(contact, callRef)
         val asksWhich = selectedIndex == null
         return confirmationJson(contact.name, query, contact.phones.size, hintFor(shown, asksWhich))
     }
@@ -444,7 +453,6 @@ class ContactCallFlow @Inject constructor(
                 return json
             }
         }
-        rememberChoiceContinuation(shown, requestedIndex, step.atMs)
         val options = shown.mapIndexed { index, contact ->
             ChoiceOption(
                 id = "c${index + 1}",
@@ -456,6 +464,15 @@ class ContactCallFlow @Inject constructor(
             kind = ContactsToolContributor.CHOICE_KIND,
             title = strings.get(R.string.contact_call_choice_title),
             options = options,
+            onSessionCreated = { session ->
+                // Guard the tiny window between session creation and this callback: if the
+                // choice was cancelled/expired already, never install a continuation for it.
+                if (choices.current()?.id == session.id) {
+                    rememberChoiceContinuation(shown, requestedIndex, step.atMs, session.id)
+                } else {
+                    clearChoiceContinuation()
+                }
+            },
         )
         val hint = choiceHint(
             shownOnScreen = presented.shownOnScreen,
@@ -487,12 +504,27 @@ class ContactCallFlow @Inject constructor(
         return failure("invalid_phone_index", INVALID_INDEX_HINT)
     }
 
-    /** Remembers the requested 1-based [phoneIndex] for the offered candidates, or clears it. */
-    private fun rememberChoiceContinuation(shown: List<Contact>, phoneIndex: Int?, atMs: Long) {
+    /**
+     * Remembers the requested 1-based [phoneIndex] for the offered candidates, keyed to
+     * [choiceId] so [onChoiceEnded] clears it when that choice session ends without a selection;
+     * a null [phoneIndex] clears any prior continuation.
+     */
+    private fun rememberChoiceContinuation(
+        shown: List<Contact>,
+        phoneIndex: Int?,
+        atMs: Long,
+        choiceId: String,
+    ) {
         synchronized(continuationLock) {
             choiceContinuation = phoneIndex
                 ?.takeIf { shown.isNotEmpty() }
-                ?.let { ChoiceContinuation(shown.map { it.id }.toSet(), it, atMs) }
+                ?.let { ChoiceContinuation(shown.map { it.id }.toSet(), it, atMs, choiceId) }
+        }
+    }
+
+    private fun onChoiceEnded(choiceId: String) {
+        synchronized(continuationLock) {
+            if (choiceContinuation?.choiceId == choiceId) choiceContinuation = null
         }
     }
 
@@ -580,11 +612,20 @@ class ContactCallFlow @Inject constructor(
 
     /** A stored phone index matching a number embedded in a picked label, if any. */
     private fun embeddedIndex(contact: Contact, query: String): Int? {
-        val digits = query.filter { it.isDigit() }
+        val digits = phoneDigits(query)
         if (digits.length < MIN_PHONE_DIGITS) return null
         val wanted = ContactNormalizer.normalizeNumber(digits)
         if (wanted.isEmpty()) return null
         return contact.phones.indexOfFirst { it.normalized == wanted }.takeIf { it >= 0 }
+    }
+
+    /**
+     * Phone digits of a query: for a picked contact label (`"<name>, <phone>"`) only the phone
+     * segment after the last comma counts, so digits in the contact's name never join the number.
+     */
+    private fun phoneDigits(query: String): String {
+        val segment = if (query.contains(',')) query.substringAfterLast(',') else query
+        return segment.filter { it.isDigit() }
     }
 
     private fun pendingKeys(contact: Contact, query: String): Set<String> = buildSet {
@@ -657,11 +698,16 @@ class ContactCallFlow @Inject constructor(
         val fromChoiceContinuation: Boolean,
     )
 
-    /** A `phone_index` requested with an ambiguous choice, keyed to the offered candidate ids. */
+    /**
+     * A `phone_index` requested with an ambiguous choice, keyed to the offered candidate ids and
+     * the choice session [choiceId] (cleared on that choice's cancel/expire/replacement, kept on
+     * selection until consumed or expired by [CHOICE_TTL_MS]).
+     */
     private data class ChoiceContinuation(
         val candidateIds: Set<Long>,
         val phoneIndex: Int,
         val createdAtMs: Long,
+        val choiceId: String,
     )
 
     /** Outcome of resolving the first-step phone row: a nullable selected index or honest refusal. */

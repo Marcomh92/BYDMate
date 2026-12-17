@@ -1605,7 +1605,7 @@
     <string name="settings_poi_source_google" tools:ignore="MissingTranslation">Google</string>
     <string name="settings_poi_source_brave" tools:ignore="MissingTranslation">Brave Place Search</string>
     <string name="settings_place_details_toggle_title" tools:ignore="MissingTranslation">Подробности о месте</string>
-    <string name="settings_place_details_toggle_hint" tools:ignore="MissingTranslation">Когда задан ключ Brave Search, помощник ищет подробности конкретного места через place_details: адрес, часы работы, время в пути, телефон и звонок. Выключите, чтобы оставить только Brave Place Search. Без ключа Brave place_details работает всегда, поэтому переключатель скрыт.</string>
+    <string name="settings_place_details_toggle_hint" tools:ignore="MissingTranslation">Когда задан ключ Brave Search, помощник ищет подробности о конкретном месте: адрес, часы работы, время в пути, телефон и звонок. Выключите, чтобы искать места только через Brave. Без ключа Brave поиск подробностей работает всегда, поэтому переключатель скрыт.</string>
     <string name="settings_maps_key_label" tools:ignore="MissingTranslation">Ключ Google Maps</string>
     <string name="settings_maps_key_hint" tools:ignore="MissingTranslation">Отдельный ключ Maps Platform для Places и Routes: ключ AI Studio его не заменяет. Нужен включённый биллинг и лимиты; у REST-ключа ограничение только по IP. Пустое поле — поиск через OpenStreetMap.</string>
     <string name="settings_agent_memory_title">Память о водителе</string>

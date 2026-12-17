@@ -8,6 +8,7 @@ import com.bydmate.app.agent.call.CallOutcome
 import com.bydmate.app.agent.call.CallStarter
 import com.bydmate.app.agent.call.CallStarterResolver
 import com.bydmate.app.agent.call.PlaceCallDispatcher
+import com.bydmate.app.agent.call.PlaceDialOutcome
 import com.bydmate.app.agent.cards.AssistantCard
 import com.bydmate.app.agent.cards.CardAction
 import com.bydmate.app.agent.cards.CardEmissionGate
@@ -40,6 +41,7 @@ import kotlinx.coroutines.test.runTest
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -600,11 +602,16 @@ class PlaceDetailsToolContributorTest {
     fun `snapshot expires after the choice TTL`() = runTest {
         coEvery { resolver.lookup(any(), any(), any(), any()) } returns
             PlaceLookupResult.Found("osm", listOf(place("А"), place("Б")))
-        contributor.nowMs = { 0L }
+        // The store owns the clock now (no per-call nowMs): drive its seam, not the contributor's.
+        var nowValue = 0L
+        val store = PlaceCandidateStore()
+        store.nowMs = { nowValue }
+        contributor.injectPlaceCandidates(store)
+        choices.injectPlaceCandidates(store)
 
         val first = JSONObject(contributor.execute(call(), args("Аптека"))!!)
         assertEquals("awaiting_selection", first.getString("status"))
-        contributor.nowMs = { ChoiceSessionManager.TTL_MS }
+        nowValue = ChoiceSessionManager.TTL_MS
         val followUp = JSONObject(contributor.execute(call(), args("А, Ленина 1"))!!)
 
         assertEquals("awaiting_selection", followUp.getString("status"))
@@ -885,6 +892,74 @@ class PlaceDetailsToolContributorTest {
         val card = cards.shown.single() as AssistantCard.Place
         assertNull(card.phone)
         assertTrue(card.actions.none { it is CardAction.Call })
+    }
+
+    // Regression: an undialable backend phone must never reach the model-facing JSON (the
+    // model would read a placeholder like "-" aloud as if it were a number) nor the card.
+    @Test
+    fun `undialable phone values are omitted from the JSON result and the card`() = runTest {
+        val starter = FakePlaceStarter()
+        val resolverMock = mockk<CallStarterResolver>()
+        every { resolverMock.resolve() } returns starter
+        contributor.injectPlaceCallDispatcher(PlaceCallDispatcher(resolverMock, PlaceCandidateStore()))
+
+        for (badPhone in listOf("-", "   ", "—", "no digits here")) {
+            cards.reset()
+            coEvery { resolver.lookup(any(), any(), any(), any()) } returns
+                PlaceLookupResult.Found("google", listOf(place().copy(phone = badPhone)))
+
+            val result = JSONObject(contributor.execute(call(), args("Аптека"))!!)
+
+            assertEquals("found", result.getString("status"))
+            assertFalse("undialable phone '$badPhone' must not reach the JSON: $result", result.has("phone"))
+            val card = cards.shown.single() as AssistantCard.Place
+            assertNull(card.phone)
+            assertTrue(card.actions.none { it is CardAction.Call })
+        }
+        assertTrue(starter.calls.isEmpty())
+    }
+
+    // Regression: the 3-arg presentResolved must register the verified ref, run beforePublish,
+    // and only then publish — so a caller can create its pending record before any tap can
+    // consume the ref. A live ref inside the callback proves registration already happened.
+    @Test
+    fun `beforePublish runs after ref registration and before the card is visible`() = runTest {
+        val starter = FakePlaceStarter()
+        val resolverMock = mockk<CallStarterResolver>()
+        every { resolverMock.resolve() } returns starter
+        val dispatcher = PlaceCallDispatcher(resolverMock, PlaceCandidateStore())
+        contributor.injectPlaceCallDispatcher(dispatcher)
+        val presented = place().copy(phone = "+7 (916) 123-45-62")
+        var refInCallback: String? = null
+        var shownInCallback: Boolean? = null
+        var pendingInCallback: Boolean? = null
+
+        val presentation = contributor.presentResolved(
+            PlaceCardTarget(presented, "osm", RouteAnchor(55.75, 37.61), null),
+            PlaceCardContext(PlaceDetailsToolContributor.TOOL_NAME, 0L, 1L),
+        ) { callRef ->
+            refInCallback = callRef
+            shownInCallback = cards.shown.isNotEmpty()
+            pendingInCallback = dispatcher.createPending(
+                PlaceCallDispatcher.PendingRequest(
+                    candidate = PlaceCandidate(presented, "osm", "Аптека 36.6, Ленина 1"),
+                    query = "Аптека 36.6",
+                    city = null,
+                    turnId = 1L,
+                    ref = callRef,
+                ),
+                atMs = 0L,
+            ) != null
+        }
+
+        assertNotNull(presentation.callRef)
+        assertEquals(presentation.callRef, refInCallback)
+        assertEquals(false, shownInCallback)
+        assertEquals("pending must be creatable inside the callback (live ref)", true, pendingInCallback)
+        val card = cards.shown.single() as AssistantCard.Place
+        assertTrue(card.actions.any { it is CardAction.Call && it.placeRef == presentation.callRef })
+        assertEquals(PlaceDialOutcome.Started, dispatcher.dialByRef(presentation.callRef!!, atMs = 0L))
+        assertEquals(listOf("+79161234562"), starter.calls)
     }
 
     @Test

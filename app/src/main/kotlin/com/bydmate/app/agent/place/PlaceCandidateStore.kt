@@ -1,5 +1,6 @@
 package com.bydmate.app.agent.place
 
+import com.bydmate.app.agent.choice.ChoiceClock
 import com.bydmate.app.agent.choice.ChoiceIndexParser
 import com.bydmate.app.agent.choice.ChoiceOption
 import com.bydmate.app.agent.choice.ChoiceSelection
@@ -51,7 +52,15 @@ internal fun cityMatches(presentedCity: String?, requestedCity: String?): Boolea
  */
 @Suppress("TooManyFunctions") // snapshot and last-resolved store with test seams
 @Singleton
-class PlaceCandidateStore @Inject constructor() {
+class PlaceCandidateStore @Inject constructor(
+    private val clock: ChoiceClock,
+) {
+    /** Manual-test constructor: one self-consistent wall-clock domain; Hilt injects the monotonic [ChoiceClock]. */
+    internal constructor() : this(ChoiceClock { System.currentTimeMillis() })
+
+    /** Test seam — the same monotonic millis domain the choice and surface TTLs use. */
+    internal var nowMs: () -> Long = { clock.nowMs() }
+
     private class Snapshot(
         val choiceId: String?,
         val city: String?,
@@ -79,23 +88,29 @@ class PlaceCandidateStore @Inject constructor() {
         choiceId: String,
         city: String?,
         candidates: List<PlaceCandidate>,
-        nowMs: Long,
     ) {
-        snapshot = Snapshot(choiceId, trimCity(city), nowMs, bounded(candidates))
+        snapshot = Snapshot(choiceId, trimCity(city), nowMs(), bounded(candidates))
         lastResolved = null
     }
 
     /**
      * Stores the complete candidate list a search tool returned (e.g. `brave_place_search`),
-     * replacing any previous candidate list. [city] narrows reuse exactly like the overlay path.
+     * replacing any previous search candidate list. An empty result is ignored and a live choice
+     * snapshot is never replaced, so an unrelated empty search cannot erase the list behind an
+     * open overlay or the last selected/presented place. [city] narrows reuse exactly like the
+     * overlay path.
      */
     @Synchronized
     internal fun putSearchCandidates(
         city: String?,
         candidates: List<PlaceCandidate>,
-        nowMs: Long,
     ) {
-        snapshot = Snapshot(null, trimCity(city), nowMs, bounded(candidates))
+        val limited = bounded(candidates)
+        if (limited.isEmpty()) return
+        val now = nowMs()
+        prune(now)
+        if (snapshot?.choiceId != null) return
+        snapshot = Snapshot(null, trimCity(city), now, limited)
         lastResolved = null
     }
 
@@ -116,14 +131,20 @@ class PlaceCandidateStore @Inject constructor() {
      * The record keeps the full backend place (phone included) for the follow-up tool turn.
      */
     @Synchronized
-    internal fun onSelection(selection: ChoiceSelection, nowMs: Long) {
+    internal fun onSelection(selection: ChoiceSelection) {
         val active = snapshot ?: return
         if (active.choiceId != selection.choiceId) return
         val byIndex = active.candidates.getOrNull(selection.index - 1)
         val candidate = byIndex ?: active.candidates.firstOrNull {
             normalize(it.label) == normalize(selection.label)
         } ?: return
-        lastResolved = Record(candidate, active.city, nowMs, presentedTurnId = null, index = selection.index)
+        lastResolved = Record(
+            candidate,
+            active.city,
+            nowMs(),
+            presentedTurnId = null,
+            index = active.candidates.indexOf(candidate) + 1,
+        )
         snapshot = null
     }
 
@@ -137,8 +158,9 @@ class PlaceCandidateStore @Inject constructor() {
      * presented place stays until replaced or expired.
      */
     @Synchronized
-    internal fun resolve(query: String, city: String?, nowMs: Long): ResolvedPlace? {
-        prune(nowMs)
+    internal fun resolve(query: String, city: String?): ResolvedPlace? {
+        val now = nowMs()
+        prune(now)
         val normalized = normalize(query)
         if (normalized.isEmpty()) return null
         val requestedCity = trimCity(city)
@@ -157,7 +179,7 @@ class PlaceCandidateStore @Inject constructor() {
             return null
         }
         val index = active.candidates.indexOf(candidate) + 1
-        lastResolved = Record(candidate, active.city, nowMs, presentedTurnId = null, index = index)
+        lastResolved = Record(candidate, active.city, now, presentedTurnId = null, index = index)
         snapshot = null
         return ResolvedPlace(candidate, active.city, presentedTurnId = null, index = index)
     }
@@ -172,12 +194,11 @@ class PlaceCandidateStore @Inject constructor() {
         candidate: PlaceCandidate,
         city: String?,
         turnId: Long,
-        nowMs: Long,
     ) {
         val existingIndex = lastResolved
             ?.takeIf { it.candidate.place == candidate.place }
             ?.index
-        lastResolved = Record(candidate, trimCity(city), nowMs, turnId, existingIndex)
+        lastResolved = Record(candidate, trimCity(city), nowMs(), turnId, existingIndex)
     }
 
     /** Drops the last-resolved place, e.g. once a call was placed from it. */
@@ -251,7 +272,7 @@ class PlaceCandidateStore @Inject constructor() {
     private fun trimCity(raw: String?): String? = raw?.trim()?.takeIf { it.isNotEmpty() }
 
     private fun normalize(value: String): String =
-        value.trim().lowercase(Locale.ROOT).replace(WHITESPACE, " ")
+        value.trim().lowercase(Locale.ROOT).replace('ё', 'е').replace(WHITESPACE, " ")
 
     private companion object {
         /** Provider ceiling (Brave place count max); bounds the single in-memory snapshot. */

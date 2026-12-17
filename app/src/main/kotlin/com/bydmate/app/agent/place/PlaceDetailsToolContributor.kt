@@ -90,7 +90,7 @@ class PlaceDetailsToolContributor @Inject @Suppress("LongParameterList") constru
         true
     }
 
-    /** Test seam for the add-stop freshness check, snapshot TTL and call refs. */
+    /** Test seam for the add-stop freshness check and call refs; candidate snapshot TTL uses `PlaceCandidateStore.nowMs`. */
     internal var nowMs: () -> Long = { System.currentTimeMillis() }
 
     // Method injection keeps this pack optional for unit tests that only exercise result shapes.
@@ -149,7 +149,7 @@ class PlaceDetailsToolContributor @Inject @Suppress("LongParameterList") constru
         val origin = location.current()
         val atMs = nowMs()
         dropSupersededSnapshot()
-        candidates.resolve(query, city, atMs)?.let { cached ->
+        candidates.resolve(query, city)?.let { cached ->
             return presentSingle(
                 PlaceCardTarget(
                     place = cached.candidate.place,
@@ -170,7 +170,7 @@ class PlaceDetailsToolContributor @Inject @Suppress("LongParameterList") constru
                         PlaceCardTarget(unique.first(), result.source, origin, city),
                         PlaceCardContext(TOOL_NAME, atMs, currentTurnId()),
                     )
-                    else -> presentChoices(unique, result.source, city, atMs)
+                    else -> presentChoices(unique, result.source, city)
                 }
             }
         }
@@ -194,14 +194,25 @@ class PlaceDetailsToolContributor @Inject @Suppress("LongParameterList") constru
     internal suspend fun presentResolved(
         target: PlaceCardTarget,
         context: PlaceCardContext,
+    ): PlacePresentation = presentResolved(target, context) { }
+
+    /**
+     * Same card emission as the two-argument overload, invoking [beforePublish] with the freshly
+     * registered verified call ref after registration and before the card becomes visible, so a
+     * caller can install matching pending state before a tap can consume the ref.
+     */
+    internal suspend fun presentResolved(
+        target: PlaceCardTarget,
+        context: PlaceCardContext,
+        beforePublish: (String?) -> Unit,
     ): PlacePresentation {
         val place = target.place
         val mapsKey = settings.getString(SettingsRepository.KEY_GOOGLE_MAPS_API_KEY, "").trim()
         val destination = destinationOf(place)
         val estimate = travel.estimate(target.origin, RouteAnchor(place.lat, place.lon), mapsKey)
-        val displayPhone = place.phone?.trim()?.takeIf { it.isNotEmpty() }
-            ?.takeIf { dialablePlacePhone(place) != null }
+        val displayPhone = place.phone?.trim()?.takeIf { dialablePlacePhone(place) != null }
         val callRef = callDispatcher?.registerVerified(place, context.atMs)
+        beforePublish(callRef)
         val actions = actionsFor(destination, callRef, context.atMs)
         val data = PlaceCardData(
             name = place.name,
@@ -219,7 +230,6 @@ class PlaceDetailsToolContributor @Inject @Suppress("LongParameterList") constru
             candidate = PlaceCandidate(place, target.source, choiceLabelOf(place)),
             city = target.city,
             turnId = context.turnId,
-            nowMs = context.atMs,
         )
         return PlacePresentation(place, target.source, destination, estimate, shown, callRef)
     }
@@ -248,7 +258,6 @@ class PlaceDetailsToolContributor @Inject @Suppress("LongParameterList") constru
         places: List<PlaceDetails>,
         source: String,
         city: String?,
-        atMs: Long,
     ): String {
         val paired = places
             .map { place -> PlaceCandidate(place, source, choiceLabelOf(place)) }
@@ -265,7 +274,7 @@ class PlaceDetailsToolContributor @Inject @Suppress("LongParameterList") constru
             title = strings.get(R.string.place_choice_title),
             options = options,
             onSessionCreated = { session ->
-                candidates.putChoiceCandidates(session.id, city, paired, atMs)
+                candidates.putChoiceCandidates(session.id, city, paired)
             },
         )
         val hint = if (presented.shownOnScreen) HINT_AWAITING else HINT_SPOKEN
@@ -327,7 +336,7 @@ class PlaceDetailsToolContributor @Inject @Suppress("LongParameterList") constru
             json.put("hours", it)
             json.put("hours_status", "today")
         }
-        place.phone?.let { json.put("phone", it) }
+        place.phone?.takeIf { dialablePlacePhone(place) != null }?.let { json.put("phone", it) }
         estimate.seconds?.let { json.put("travel_s", it) }
         estimate.meters?.let { json.put("travel_m", it) }
         json.put("travel_basis", estimate.basis.wire)

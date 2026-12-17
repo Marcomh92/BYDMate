@@ -44,7 +44,7 @@ class PlaceCallFlow @Inject constructor(
     private val turnGate: AgentTurnGate,
 ) {
 
-    /** Test seam for call/pending/snapshot timestamps. */
+    /** Test seam for pending/ref and card-context timestamps. */
     internal var nowMs: () -> Long = { System.currentTimeMillis() }
 
     /**
@@ -63,7 +63,7 @@ class PlaceCallFlow @Inject constructor(
         }
         dispatcher.clearPending()
         val origin = location.current()
-        candidates.resolve(query, city, atMs)?.let { cached ->
+        candidates.resolve(query, city)?.let { cached ->
             return handleCached(cached, query, city, origin, turnId, atMs)
         }
         return when (val lookup = activeLookup(query, city, origin)) {
@@ -128,7 +128,7 @@ class PlaceCallFlow @Inject constructor(
         val unique = lookup.places.distinctBy(presenter::placeIdentity).take(MAX_CHOICES)
         return when {
             unique.isEmpty() -> failure("not_found", notFoundHint(query))
-            unique.size > 1 -> presenter.presentChoices(unique, lookup.source, city, atMs)
+            unique.size > 1 -> presenter.presentChoices(unique, lookup.source, city)
             else -> handleSingle(unique.first(), lookup.source, query, city, origin, turnId, atMs)
         }
     }
@@ -154,8 +154,9 @@ class PlaceCallFlow @Inject constructor(
     }
 
     /**
-     * First step of a direct place call: emits the selected Place card and stores a turn-stamped
-     * pending confirmation. Never dials in this turn.
+     * First step of a direct place call: creates the turn-stamped pending confirmation inside the
+     * card presenter's before-publish callback (so it exists before the card can be tapped), then
+     * emits the selected Place card and returns `confirmation_requested`. Never dials in this turn.
      */
     private suspend fun requestConfirmation(
         candidate: PlaceCandidate,
@@ -165,20 +166,27 @@ class PlaceCallFlow @Inject constructor(
         turnId: Long,
         atMs: Long,
     ): String {
+        var pending: PlaceCallDispatcher.PendingPlaceCall? = null
         val presentation = presenter.presentResolved(
             PlaceCardTarget(candidate.place, candidate.source, origin, city),
             PlaceCardContext(CallToolContributor.TOOL_CALL_PLACE, atMs, turnId),
-        )
-        val pending = dispatcher.createPending(
-            PlaceCallDispatcher.PendingRequest(
-                candidate = candidate,
-                query = query,
-                city = city,
-                turnId = turnId,
-                ref = presentation.callRef,
-            ),
-            atMs = atMs,
-        ) ?: return failure("no_phone", NO_PHONE_HINT)
+        ) { callRef ->
+            pending = dispatcher.createPending(
+                PlaceCallDispatcher.PendingRequest(
+                    candidate = candidate,
+                    query = query,
+                    city = city,
+                    turnId = turnId,
+                    ref = callRef,
+                ),
+                atMs = atMs,
+            )
+        }
+        if (pending == null) {
+            // The phone was already verified above; null here means the just-registered ref was
+            // rejected as no longer live.
+            return failure("expired", EXPIRED_HINT)
+        }
         val hint = if (presentation.shown) HINT_CONFIRM_CARD else HINT_CONFIRM_SPOKEN
         return confirmationJson(candidate.place, candidate.source, query, hint)
     }
@@ -240,10 +248,7 @@ class PlaceCallFlow @Inject constructor(
             )
             PlaceDialOutcome.Failed -> failure("call_failed", "Не смог позвонить — попробуй ещё раз.")
             PlaceDialOutcome.NoPhone -> failure("no_phone", NO_PHONE_HINT)
-            PlaceDialOutcome.Expired -> failure(
-                "expired",
-                "Подтверждение звонка устарело — попроси найти место заново.",
-            )
+            PlaceDialOutcome.Expired -> failure("expired", EXPIRED_HINT)
             PlaceDialOutcome.AlreadyConsumed -> failure(
                 "already_consumed",
                 "Подтверждение уже использовано или отменено — не повторяй.",
@@ -263,6 +268,7 @@ class PlaceCallFlow @Inject constructor(
         const val MAX_CHOICES = 5
         const val TAP_GREEN_BUTTON = "Нажми зелёную кнопку"
         const val NO_PHONE_HINT = "У этого места нет проверенного номера — звонить некуда."
+        const val EXPIRED_HINT = "Подтверждение звонка устарело — попроси найти место заново."
         const val MISSING_QUERY_HINT = "Не указано место — назови, куда звонить."
         const val AUTOMATION_HINT = "Звонок недоступен в автоматическом сценарии."
         const val HINT_SAME_TURN =

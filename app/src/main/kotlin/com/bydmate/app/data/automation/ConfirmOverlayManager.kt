@@ -74,9 +74,9 @@ class CancelOrTimeout(private val onCancel: () -> Unit, val onTimeout: () -> Uni
  * request gets its own full answer window and its own terminal callback (confirm, cancel or
  * timeout), and the next queued request is shown after the current one is torn down. An assistant
  * confirmation shown through [showLeased] also holds a [SessionSurfaceLease] from acceptance while
- * it waits in the queue and then while it is visible (the visible lease is timed with the overlay
- * timer); it is released when the request leaves the queue or on confirm, cancel or timeout. [show]
- * (automation rules) carries no lease, and automation-origin tool calls never acquire one.
+ * it waits in the queue and while it is visible; it is released when the request leaves the queue
+ * or on confirm, cancel or timeout. [show] (automation rules) carries no lease, and
+ * automation-origin tool calls never acquire one.
  */
 object ConfirmOverlayManager {
 
@@ -139,11 +139,11 @@ object ConfirmOverlayManager {
 
     /**
      * Shows a confirmation, queued behind any overlay still visible. When [surfaceLease] is
-     * non-null it holds a surface lease for the request from acceptance through the queue wait,
-     * then for the visible overlay timed with its [timeoutMs] window, so the assistant session
-     * that requested confirmation survives a delayed answer. The lease is released when a queued
-     * request is cancelled or fails to show, and on confirm, cancel or timeout; a request that
-     * cannot be shown calls its own [onCancel]. An automation-origin call acquires no lease.
+     * non-null it holds a surface lease for the request from acceptance through the queue wait and
+     * while the overlay is visible, so the assistant session that requested confirmation survives
+     * a delayed answer. The lease is released when a queued request is cancelled or fails to show,
+     * and on confirm, cancel or timeout; a request that cannot be shown calls its own [onCancel].
+     * An automation-origin call acquires no lease.
      */
     @Suppress("LongParameterList") // mirrors the baseline-exempt show() signature plus the lease
     fun showLeased(
@@ -169,7 +169,7 @@ object ConfirmOverlayManager {
         )
         if (acceptedLease != null && leaseId != null) {
             // Queue-time lease: unbounded because the queue wait can exceed one answer window;
-            // render replaces it with the visible window's timed lease.
+            // render replaces it with the visible overlay's unbounded lease on the same id.
             request.leaseToken = acceptedLease.acquire(leaseId)
         }
         val posted = Handler(Looper.getMainLooper()).post { enqueue(request) }
@@ -198,9 +198,12 @@ object ConfirmOverlayManager {
             request.releaseLease()
             val active = activeDismiss
             if (active != null) {
-                active("cancel")
+                runCatching { active("cancel") }
+                // dismiss() drains the queue in its finally; re-run showNext only if that dismiss
+                // did not leave a next overlay active (e.g. it threw before reaching the finally).
+                if (activeDismiss == null) showNext()
             } else {
-                request.onCancel()
+                runCatching { request.onCancel() }
                 showNext()
             }
         }
@@ -212,7 +215,7 @@ object ConfirmOverlayManager {
             if (!canShow(next.context)) {
                 Log.w(TAG, "SYSTEM_ALERT_WINDOW not granted — queued confirmation cancelled")
                 next.releaseLease()
-                next.onCancel()
+                runCatching { next.onCancel() }
                 continue
             }
             showNow(next)
@@ -265,11 +268,13 @@ object ConfirmOverlayManager {
                     Log.w(TAG, "dismiss failed: ${e.message}")
                 }
                 try {
-                    when (outcome) {
-                        "confirm" -> onConfirm()
-                        "timeout" -> if (onCancel is CancelOrTimeout) onCancel.onTimeout() else onCancel()
-                        else -> onCancel()
-                    }
+                    runCatching {
+                        when (outcome) {
+                            "confirm" -> onConfirm()
+                            "timeout" -> if (onCancel is CancelOrTimeout) onCancel.onTimeout() else onCancel()
+                            else -> onCancel()
+                        }
+                    }.onFailure { Log.w(TAG, "confirm callback failed: ${it.javaClass.simpleName}") }
                 } finally {
                     showNext()
                 }
@@ -377,9 +382,11 @@ object ConfirmOverlayManager {
         wm.addView(composeView, params)
         activeDismiss = dismiss
         playSound(context)
-        // Replace the queue-time token with the visible TTL so it never expires before the timer.
+        // Keep the lease unbounded while the overlay is visible: it is released exactly in dismiss
+        // (confirm, cancel or the timeout handler), so a delayed main-looper timer can never let a
+        // shorter TTL expire the session lease before the overlay itself times out.
         if (!handled && request.surfaceLease != null && request.leaseId != null) {
-            request.leaseToken = request.surfaceLease.acquire(request.leaseId, ttlMs = timeoutMs)
+            request.leaseToken = request.surfaceLease.acquire(request.leaseId)
         }
         if (!handled) {
             handler.postDelayed({ dismiss("timeout") }, timeoutMs)

@@ -1,8 +1,8 @@
 package com.bydmate.app.agent.poi
 
 import android.util.Log
-import com.bydmate.app.agent.BRAVE_SEARCH_LANGS
 import com.bydmate.app.agent.BraveSearchClient
+import com.bydmate.app.agent.braveSearchLang
 import com.bydmate.app.data.charging.MAP_USER_AGENT
 import com.bydmate.app.data.charging.awaitRead
 import com.bydmate.app.data.charging.mapOutcome
@@ -117,7 +117,7 @@ class BravePlacePoiClient @Inject constructor(
     ): Result<List<PoiCandidate>> {
         if (apiKey.isBlank()) return Result.failure(IOException("нет ключа Brave Search"))
         val box = CorridorBounds.of(request.anchors) ?: return Result.success(emptyList())
-        val languageCode = language.trim()
+        val languageCode = braveSearchLang(language).orEmpty()
         val cacheKey = "b:${request.kind.name}:${box.key()}:${request.limit}:$languageCode"
         cache.get(cacheKey, nowMs())?.let {
             Log.i(TAG, "brave places cache hit: ${request.kind.name} ${it.size}")
@@ -169,7 +169,7 @@ class BravePlacePoiClient @Inject constructor(
         query.radiusMeters?.let { builder.addQueryParameter("radius", it.coerceAtLeast(0).toString()) }
         builder.addQueryParameter("count", query.count.coerceIn(1, BraveSearchClient.MAX_PLACE_COUNT).toString())
         builder.addIfPresent("country", query.country)
-        builder.addIfPresent("search_lang", query.searchLang)
+        builder.addIfPresent("search_lang", braveSearchLang(query.searchLang))
         builder.addIfPresent("ui_lang", query.uiLang)
         builder.addIfPresent("units", query.units)
         builder.addIfPresent("safesearch", query.safeSearch)
@@ -231,8 +231,7 @@ class BravePlacePoiClient @Inject constructor(
         "${lat ?: 0.0}|${lon ?: 0.0}|$name"
 
     /** Brave rejects languages outside its `search_lang` allowlist; omit unsupported codes. */
-    private fun searchLangOf(language: String): String? =
-        language.takeIf { it in BRAVE_SEARCH_LANGS }
+    private fun searchLangOf(language: String): String? = braveSearchLang(language)
 
     private companion object {
         const val TAG = "BravePlacePoi"

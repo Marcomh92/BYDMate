@@ -6,10 +6,12 @@ Scope: `:app:testDebugUnitTest` on this Windows host
 
 ## Summary
 
-Latest full-suite run for the Brave/two-step-calling feature set (excluding the hanging
-`WebhookTelemetryClientTest`): 10,770 completed, 19 failed (all pre-existing Windows/HEAD
-baseline), 2 skipped; detekt + lintDebug clean. Status remains OPEN — no new failures were
-attributed to that work, and the classes below stay the extended baseline.
+Latest full-suite run (review-fix round on top of `5e36dda5`, 2026-12-17; excluding the hanging
+`WebhookTelemetryClientTest`): 10,828 completed, 19 failed (all pre-existing Windows/HEAD
+baseline), 2 skipped; `:app:lintDebug` passed and `:app:detekt` passed with `--rerun-tasks`.
+Status remains OPEN — no new failures were attributed to that work, and the classes below
+(plus `RuleShareTest`/`BackupManagerRestoreTest` and `CodexR2PolishTest`, 1 failure, in the
+same baseline run) stay the extended baseline.
 
 `AGENTS.md` documents `RuleShareTest`, `BackupManagerRestoreTest` and the hanging
 `WebhookTelemetryClientTest` as the known non-green parts of the Windows test baseline. A
@@ -27,6 +29,7 @@ assistant-integration branch:
 | `ActionDispatcherFailureLocaleTest` | 1 `step reasons follow the app language…` | yes — `ActionDispatcher.kt`, the test and `split/` are untouched |
 | `CarAuditReviewR1FixTest` | 1 `C7 AgentOrchestrator expectsFollowUp stays enabled…` | yes — `AgentOrchestrator.clearStaleHistory` calls `settingsRepository.sessionResumeWindowSec()` at HEAD while the test's strict mock only answers `isAgentEnabled`; neither that path nor the test is changed by the Brave Search integration |
 | `LegacyHeadUnitBranchesTest` | 3 (`assistant's voice keeps the voice stream`, `goes to the navigation stream`) | yes — failure is an unrelated log-format expectation (`route=auto … gain=1.0` missing at HEAD); no Brave Search file touches the audio/voice-stream code |
+| `CodexR2PolishTest` | 1 | yes — present in the pre-existing Windows/HEAD baseline run of 2026-12-17 (see Summary); not attributed to the review-fix changes |
 
 ## Detail worth its own follow-up: `split_screen_toggle` throws
 

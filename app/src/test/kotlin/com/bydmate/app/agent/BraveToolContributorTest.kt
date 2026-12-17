@@ -30,6 +30,7 @@ import org.junit.Test
  * compact failure JSON (fixed Russian, no secrets), and the [AgentTools] miss taxonomy for
  * key-gated packs. Tier T2: one test per distinct branch.
  */
+@Suppress("LargeClass") // one contributor harness for all five pack tools, every branch side by side
 class BraveToolContributorTest {
 
     private val dao = FakeSettingsDao()
@@ -243,7 +244,7 @@ class BraveToolContributorTest {
         contributor().execute(
             call("brave_local_search"),
             JSONObject().put("query", "q").put("count", 3).put("freshness", "pw")
-                .put("country", "RU").put("search_lang", "ru").put("safesearch", "strict"),
+                .put("country", "RU").put("search_lang", " RU ").put("safesearch", "strict"),
         )
         val o = opts.captured
         assertEquals(3, o.count)
@@ -253,7 +254,7 @@ class BraveToolContributorTest {
         assertEquals("strict", o.safeSearch)
     }
 
-    @Test fun `news forwards options and drops blank values`() = runTest {
+    @Test fun `news forwards options and drops blank and unsupported language values`() = runTest {
         keyed()
         val opts = slot<BraveSearchOptions>()
         coEvery { search.newsSearch(any(), any(), capture(opts)) } returns Result.success("""{"results":[]}""")
@@ -265,7 +266,8 @@ class BraveToolContributorTest {
         val o = opts.captured
         assertEquals("pm", o.freshness)
         assertNull(o.country)
-        assertEquals("be", o.searchLang)
+        // "be" is outside the shared allowlist, so search_lang is omitted rather than forwarded.
+        assertNull(o.searchLang)
         assertEquals("off", o.safeSearch)
     }
 
@@ -276,7 +278,7 @@ class BraveToolContributorTest {
         contributor().execute(
             call("brave_video_search"),
             JSONObject().put("query", "q").put("freshness", "py").put("country", "US")
-                .put("search_lang", "en").put("safesearch", "moderate"),
+                .put("search_lang", "EN").put("safesearch", "moderate"),
         )
         val o = opts.captured
         assertEquals("py", o.freshness)
@@ -292,7 +294,7 @@ class BraveToolContributorTest {
         contributor().execute(
             call("brave_image_search"),
             JSONObject().put("query", "q").put("country", "PL")
-                .put("search_lang", "pl").put("safesearch", "strict"),
+                .put("search_lang", " pl ").put("safesearch", "strict"),
         )
         val o = opts.captured
         assertNull(o.freshness)
@@ -307,7 +309,7 @@ class BraveToolContributorTest {
         coEvery { places.placeSearch(any(), capture(queries)) } returns Result.success(emptyList())
         contributor().execute(
             call("brave_place_search"),
-            JSONObject().put("location", "Минск").put("country", "BY").put("search_lang", "ru")
+            JSONObject().put("location", "Минск").put("country", "BY").put("search_lang", " RU ")
                 .put("ui_lang", "ru-RU").put("units", "metric").put("safesearch", "moderate"),
         )
         val q = queries.captured
@@ -321,6 +323,35 @@ class BraveToolContributorTest {
         assertNull(q.query)
         assertNull(q.latitude)
         assertNull(q.longitude)
+    }
+
+    // Regression: the shared allowlist helper must drop unsupported codes on ALL five pack
+    // tools at the contributor boundary (messy case/whitespace must not smuggle one through).
+    @Test fun `unsupported search_lang is dropped by every brave tool`() = runTest {
+        keyed()
+        val opts = slot<BraveSearchOptions>()
+        coEvery { search.localSearch(any(), any(), capture(opts)) } returns Result.success("""{"results":[]}""")
+        coEvery { search.newsSearch(any(), any(), capture(opts)) } returns Result.success("""{"results":[]}""")
+        coEvery { search.videoSearch(any(), any(), capture(opts)) } returns Result.success("""{"results":[]}""")
+        coEvery { search.imageSearch(any(), any(), capture(opts)) } returns Result.success("""{"results":[]}""")
+        val queries = slot<BravePlaceQuery>()
+        coEvery { places.placeSearch(any(), capture(queries)) } returns Result.success(emptyList())
+
+        fun webArgs() = JSONObject().put("query", "q").put("search_lang", " FR ")
+
+        contributor().execute(call("brave_local_search"), webArgs())
+        assertNull("brave_local_search", opts.captured.searchLang)
+        contributor().execute(call("brave_news_search"), webArgs())
+        assertNull("brave_news_search", opts.captured.searchLang)
+        contributor().execute(call("brave_video_search"), webArgs())
+        assertNull("brave_video_search", opts.captured.searchLang)
+        contributor().execute(call("brave_image_search"), webArgs())
+        assertNull("brave_image_search", opts.captured.searchLang)
+        contributor().execute(
+            call("brave_place_search"),
+            JSONObject().put("location", "Минск").put("search_lang", " FR "),
+        )
+        assertNull("brave_place_search", queries.captured.searchLang)
     }
 
     @Test fun `count is clamped to each family maximum`() = runTest {
@@ -569,7 +600,7 @@ class BraveToolContributorTest {
         assertEquals(turnGate.currentTurnId(), contextSlot.captured.turnId)
         assertEquals(100L, contextSlot.captured.atMs)
         // The complete candidate is cached for a zero-API follow-up selection/call.
-        val resolved = store.resolve("${longName.trim()}, Тверская 1", null, nowMs = 101L)
+        val resolved = store.resolve("${longName.trim()}, Тверская 1", null)
         assertEquals("+79161234562", resolved?.candidate?.place?.phone)
         assertEquals(55.75, resolved?.candidate?.place?.lat!!, 1e-9)
     }
@@ -595,7 +626,7 @@ class BraveToolContributorTest {
         c.execute(call("brave_place_search"), JSONObject().put("query", "кофе"))
 
         coVerify(exactly = 0) { presenter.presentResolved(any(), any()) }
-        val resolved = store.resolve("Вторая, Тверская 1", null, nowMs = 101L)
+        val resolved = store.resolve("Вторая, Тверская 1", null)
         assertEquals("+79161234562", resolved?.candidate?.place?.phone)
         assertEquals(2, resolved?.index)
     }
@@ -615,7 +646,7 @@ class BraveToolContributorTest {
         c.execute(call("brave_place_search"), JSONObject().put("query", "кофе"))
 
         coVerify(exactly = 0) { presenter.presentResolved(any(), any()) }
-        assertNull(store.resolve("Кофейня Уют, Тверская 1", null, nowMs = 101L))
+        assertNull(store.resolve("Кофейня Уют, Тверская 1", null))
     }
 
     @Test fun `single brave place without a live fix still bridges with a null origin`() = runTest {

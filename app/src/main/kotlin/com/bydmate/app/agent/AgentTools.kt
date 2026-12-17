@@ -1002,7 +1002,7 @@ class AgentTools @Inject @Suppress("LongParameterList") constructor( // Hilt-inj
         ),
         freshness = args.optTrimmedString("freshness"),
         country = args.optTrimmedString("country"),
-        searchLang = currentVoiceLanguage().code.trim().takeIf { it in BRAVE_SEARCH_LANGS },
+        searchLang = braveSearchLang(currentVoiceLanguage().code),
         spellcheck = args.optBooleanOrNull("spellcheck"),
     )
 

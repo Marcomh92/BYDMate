@@ -137,8 +137,9 @@ class PlaceCallDispatcher @Inject constructor(
     /**
      * Creates the single pending confirmation record for [request]'s candidate with its earlier
      * card ref. Replaces any previous pending record (invalidation on replacement). Returns null
-     * when the place has no verified phone, in which case nothing is promised and no Call action
-     * exists.
+     * when the place has no verified phone, or when a supplied `ref` is no longer live in the
+     * dispatcher's ref set (dead/missing ref); in either case nothing is stored and no lease is
+     * taken.
      */
     internal fun createPending(
         request: PendingRequest,
@@ -158,6 +159,7 @@ class PlaceCallDispatcher @Inject constructor(
         )
         synchronized(this) {
             pruneLocked(atMs)
+            if (request.ref != null && request.ref !in refs) return null
             val old = pending
             pending = record
             if (old?.ref != null && old.ref != request.ref) refs.remove(old.ref)
@@ -252,14 +254,16 @@ class PlaceCallDispatcher @Inject constructor(
      * query, card replacement or a non-Call card action); other live refs expire naturally. Card
      * close and auto-hide do not call this, so the pending confirmation survives the card's 15 s
      * TTL until this dispatcher's 60 s TTL or consumption; a Call tap leaves its ref for
-     * [dialByRef].
+     * [dialByRef]. [exceptRef] exempts the pending record whose card ref matches the incoming
+     * card so a replacement card never clears pending state created just before its own publish.
      */
-    internal fun clearPending() {
+    internal fun clearPending(exceptRef: String? = null) {
         synchronized(this) {
-            val old = pending
+            val old = pending ?: return
+            if (exceptRef != null && old.ref == exceptRef) return
             pending = null
             releaseLeaseLocked()
-            old?.ref?.let { refs.remove(it) }
+            old.ref?.let { refs.remove(it) }
         }
     }
 

@@ -4,6 +4,7 @@ import com.bydmate.app.data.charging.MAP_USER_AGENT
 import com.bydmate.app.data.charging.awaitRead
 import com.bydmate.app.data.charging.text
 import java.io.IOException
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -20,6 +21,13 @@ import org.json.JSONObject
  * this allowlist, so callers omit unsupported languages instead of sending them.
  */
 internal val BRAVE_SEARCH_LANGS = setOf("ar", "de", "en", "es", "nl", "pl", "ro", "ru", "tr", "uk")
+
+/**
+ * Normalized `search_lang` value accepted by Brave: trimmed, lowercase, and only when it is in
+ * [BRAVE_SEARCH_LANGS]; anything else is omitted from the request.
+ */
+internal fun braveSearchLang(raw: String?): String? =
+    raw?.trim()?.lowercase(Locale.ROOT)?.takeIf { it in BRAVE_SEARCH_LANGS }
 
 /** Query options shared by the Brave web-style tools (the upstream web-search option subset). */
 internal data class BraveSearchOptions(
@@ -166,7 +174,7 @@ class BraveSearchClient @Inject constructor(private val http: OkHttpClient) {
         add("maximum_number_of_tokens" to tokens.toString())
         options.freshness?.trim()?.takeIf { it.isNotEmpty() }?.let { add("freshness" to it) }
         options.country?.trim()?.takeIf { it.isNotEmpty() }?.let { add("country" to it) }
-        options.searchLang?.trim()?.takeIf { it.isNotEmpty() }?.let { add("search_lang" to it) }
+        braveSearchLang(options.searchLang)?.let { add("search_lang" to it) }
         options.spellcheck?.let { add("spellcheck" to it.toString()) }
     }
 
@@ -209,7 +217,7 @@ class BraveSearchClient @Inject constructor(private val http: OkHttpClient) {
         spec.resultFilter?.let { add("result_filter" to it) }
         if (spec.includeFreshness) options.freshness?.trim()?.takeIf { it.isNotEmpty() }?.let { add("freshness" to it) }
         options.country?.trim()?.takeIf { it.isNotEmpty() }?.let { add("country" to it) }
-        options.searchLang?.trim()?.takeIf { it.isNotEmpty() }?.let { add("search_lang" to it) }
+        braveSearchLang(options.searchLang)?.let { add("search_lang" to it) }
         if (spec.includeUiLang) options.uiLang?.trim()?.takeIf { it.isNotEmpty() }?.let { add("ui_lang" to it) }
         options.safeSearch?.trim()?.takeIf { it.isNotEmpty() }?.let { add("safesearch" to it) }
         options.spellcheck?.let { add("spellcheck" to it.toString()) }

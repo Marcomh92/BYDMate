@@ -99,7 +99,7 @@ internal object ContextSnapshotFormatter {
         .toString()
 
     private const val MAX_AGE_MS = 5_000L
-    private const val NOTE_ADAS = "BSD и nav-pilot — только push-события"
+    private const val NOTE_ADAS = "BSD and nav-pilot are push events only"
     private const val STATUS_NO_DATA = "no_vehicle_data"
     private const val STATUS_NO_ROUTE = "no_active_route"
 }
