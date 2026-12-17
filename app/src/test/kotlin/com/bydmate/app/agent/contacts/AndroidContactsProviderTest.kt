@@ -7,9 +7,13 @@ import android.content.ContentValues
 import android.database.Cursor
 import android.database.MatrixCursor
 import android.net.Uri
+import android.provider.ContactsContract
+import android.provider.ContactsContract.CommonDataKinds.Email
+import android.provider.ContactsContract.CommonDataKinds.Note
 import android.provider.ContactsContract.CommonDataKinds.Phone
 import android.provider.ContactsContract.CommonDataKinds.StructuredPostal
 import androidx.test.core.app.ApplicationProvider
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -26,7 +30,9 @@ import java.util.Locale
 /**
  * Pins [AndroidContactsProvider] against a stubbed phone book: the permission gate, duplicate
  * collapsing, the three-number mobile-first cap, reordered-name lookup, the BUG-003 ё-fold, the
- * postal address seam, and the empty-query guard. The fake honours the query's selection string
+ * postal address seam, the empty-query guard, and the `details()` rich-data contract (every phone
+ * uncapped in stored order, all addresses/emails, first note, photo URI with thumbnail fallback,
+ * missing-id/missing-section handling). The fake honours the query's selection string
  * — a folded `REPLACE(...) LIKE` clause matches against the folded display name, a plain
  * `DISPLAY_NAME LIKE` matches the raw one — so a prefilter regression that filters "Артём" out
  * for an е-query fails here instead of being masked by an answer-all-rows stub. Ordering stays
@@ -191,6 +197,324 @@ class AndroidContactsProviderTest {
         assertEquals(0, phones.postalQueries)
     }
 
+    @Test fun `details without READ_CONTACTS fails with ContactsAccessDenied before the resolver`() = runTest {
+        phones.rows = listOf(row(1L, "Маша", "+79161234567"))
+
+        val result = provider.details(1L)
+
+        assertTrue(result.isFailure)
+        assertTrue(result.exceptionOrNull() is ContactsAccessDenied)
+        assertEquals(0, phones.queryCalls)
+    }
+
+    @Test fun `details for an unknown id returns success null`() = runTest {
+        grantContacts()
+        phones.rows = listOf(row(1L, "Маша", "+79161234567"))
+
+        val result = provider.details(999L)
+
+        assertTrue(result.isSuccess)
+        assertNull(result.getOrThrow())
+    }
+
+    // The spoken phone index is defined only on details(): every stored number in stored
+    // (_ID ASC) order. The same rows through search come back mobile-first and capped at three,
+    // so the second entry names a different number — an index verified against search would
+    // dial the wrong number.
+    @Test fun `details returns every phone uncapped in stored order while search caps mobile-first`() = runTest {
+        grantContacts()
+        phones.rows = listOf(
+            row(1L, "Маша", "+79160000001", Phone.TYPE_HOME),
+            row(1L, "Маша", "+79160000002", Phone.TYPE_WORK),
+            row(1L, "Маша", "+79160000003", Phone.TYPE_CUSTOM, "дача"),
+            row(1L, "Маша", "+79160000004", Phone.TYPE_MAIN),
+            row(1L, "Маша", "+79160000005", Phone.TYPE_MOBILE),
+        )
+
+        val details = provider.details(1L).getOrThrow()
+        val searched = provider.search("маша").getOrThrow().single()
+
+        assertEquals(
+            listOf("+79160000001", "+79160000002", "+79160000003", "+79160000004", "+79160000005"),
+            details?.phones?.map { it.number },
+        )
+        assertEquals("+79160000002", details?.phones?.get(1)?.number)
+        // The stored order above is only meaningful because the provider asks for it: the detail
+        // phone query and every section-values query must request deterministic `_ID ASC`.
+        assertEquals("${Phone._ID} ASC", phones.detailPhoneSortOrder)
+        assertEquals(
+            listOf("${ContactsContract.Data._ID} ASC", "${ContactsContract.Data._ID} ASC", "${ContactsContract.Data._ID} ASC"),
+            phones.sectionSortOrders,
+        )
+        assertEquals(
+            listOf("+79160000005", "+79160000001", "+79160000002"),
+            searched.phones.map { it.number },
+        )
+    }
+
+    @Test fun `details collapses duplicate digit forms and skips blank numbers keeping the first`() = runTest {
+        grantContacts()
+        phones.rows = listOf(
+            // The provider only stores a label on custom-type rows.
+            row(1L, "Маша", "+79161234567", Phone.TYPE_CUSTOM, "личный"),
+            row(1L, "Маша", "8 916 123-45-67", Phone.TYPE_HOME),
+            row(1L, "Маша", "", Phone.TYPE_WORK),
+            row(1L, "Маша", "   ", Phone.TYPE_WORK),
+            row(1L, "Маша", "+79161234568", Phone.TYPE_WORK),
+        )
+
+        val found = provider.details(1L).getOrThrow()
+
+        assertEquals(2, found?.phones?.size)
+        assertEquals("+79161234567", found?.phones?.first()?.number)
+        assertEquals(Phone.TYPE_CUSTOM, found?.phones?.first()?.type)
+        assertEquals("личный", found?.phones?.first()?.typeLabel)
+        assertEquals("+79161234568", found?.phones?.last()?.number)
+    }
+
+    @Test fun `details trims custom phone labels and maps blank labels to null`() = runTest {
+        grantContacts()
+        phones.rows = listOf(
+            row(1L, "Маша", "+79161234561", Phone.TYPE_CUSTOM, "  дача  "),
+            row(1L, "Маша", "+79161234562", Phone.TYPE_HOME, "   "),
+            row(1L, "Маша", "+79161234563", Phone.TYPE_MOBILE, null),
+        )
+
+        val found = provider.details(1L).getOrThrow()
+
+        assertEquals(listOf("дача", null, null), found?.phones?.map { it.typeLabel })
+        assertEquals(
+            listOf(Phone.TYPE_CUSTOM, Phone.TYPE_HOME, Phone.TYPE_MOBILE),
+            found?.phones?.map { it.type },
+        )
+    }
+
+    @Test fun `details falls back to TYPE_OTHER when the stored phone type is null`() = runTest {
+        grantContacts()
+        phones.rows = listOf(arrayOf<Any?>(1L, "Маша", "+79161234567", null, null))
+
+        val found = provider.details(1L).getOrThrow()
+
+        assertEquals(Phone.TYPE_OTHER, found?.phones?.single()?.type)
+    }
+
+    @Test fun `details returns every address trimmed and deduplicated with address as the first`() = runTest {
+        grantContacts()
+        phones.rows = listOf(row(1L, "Маша", "+79161234567"))
+        phones.addressLists = mapOf(
+            1L to listOf("  Москва, ул. Ленина, 12 ", "", "Москва, ул. Ленина, 12", "   ", "МО, г. Химки"),
+        )
+
+        val found = provider.details(1L).getOrThrow()
+
+        assertEquals(listOf("Москва, ул. Ленина, 12", "МО, г. Химки"), found?.addresses)
+        assertEquals("Москва, ул. Ленина, 12", found?.address)
+        // The postal section is the first values query of loadDetails, in `_ID ASC` order.
+        assertEquals("${ContactsContract.Data._ID} ASC", phones.sectionSortOrders.firstOrNull())
+    }
+
+    @Test fun `details returns every email trimmed and deduplicated skipping blanks`() = runTest {
+        grantContacts()
+        phones.rows = listOf(row(1L, "Маша", "+79161234567"))
+        phones.emails = mapOf(
+            1L to listOf("  masha@example.com ", "masha@example.com", "", null, "second@example.com"),
+        )
+
+        val found = provider.details(1L).getOrThrow()
+
+        assertEquals(listOf("masha@example.com", "second@example.com"), found?.emails)
+    }
+
+    @Test fun `details picks the first non-blank note trimmed`() = runTest {
+        grantContacts()
+        phones.rows = listOf(row(1L, "Маша", "+79161234567"))
+        phones.notes = mapOf(1L to listOf("", "   ", "  Первая заметка  ", "Вторая заметка"))
+
+        val found = provider.details(1L).getOrThrow()
+
+        assertEquals("Первая заметка", found?.note)
+        // Notes share the Data table with phones/emails: without the MIME predicate, other
+        // kinds' values could be read back as the note.
+        assertTrue(
+            "note query must filter by mimetype: ${phones.lastNoteSelection}",
+            phones.lastNoteSelection.orEmpty().contains(ContactsContract.Data.MIMETYPE),
+        )
+        assertTrue(
+            "note query must bind the note mimetype: ${phones.lastNoteSelectionArgs}",
+            Note.CONTENT_ITEM_TYPE in phones.lastNoteSelectionArgs,
+        )
+    }
+
+    @Test fun `details for a contact without stored sections returns empty lists and nulls`() = runTest {
+        grantContacts()
+        phones.headers = mapOf(1L to FakePhonesProvider.Header("Маша", null, null))
+
+        val found = provider.details(1L).getOrThrow()
+
+        assertEquals("Маша", found?.name)
+        assertEquals(emptyList<ContactPhone>(), found?.phones)
+        assertEquals(emptyList<String>(), found?.addresses)
+        assertEquals(emptyList<String>(), found?.emails)
+        assertNull(found?.address)
+        assertNull(found?.note)
+        assertNull(found?.photoUri)
+    }
+
+    @Test fun `details trims the header name and prefers the full photo URI over the thumbnail`() = runTest {
+        grantContacts()
+        phones.rows = listOf(row(1L, "Маша", "+79161234567"))
+        phones.headers = mapOf(
+            1L to FakePhonesProvider.Header(
+                "  Маша Иванова  ",
+                "content://com.android.contacts/contacts/1/photo",
+                "content://com.android.contacts/contacts/1/thumbnail",
+            ),
+        )
+
+        val found = provider.details(1L).getOrThrow()
+
+        assertEquals("Маша Иванова", found?.name)
+        assertEquals("content://com.android.contacts/contacts/1/photo", found?.photoUri)
+    }
+
+    @Test fun `details falls back to the thumbnail URI when the full photo URI is blank`() = runTest {
+        grantContacts()
+        phones.rows = listOf(row(1L, "Маша", "+79161234567"))
+        phones.headers = mapOf(
+            1L to FakePhonesProvider.Header(
+                "Маша",
+                "  ",
+                "content://com.android.contacts/contacts/1/thumbnail",
+            ),
+        )
+
+        val found = provider.details(1L).getOrThrow()
+
+        assertEquals("content://com.android.contacts/contacts/1/thumbnail", found?.photoUri)
+    }
+
+    // Per-kind queries keyed by contact id: rows of one kind must never multiply or leak into
+    // another contact's sections (the join this design avoided).
+    @Test fun `details keeps other contacts sections out and does not multiply rows across kinds`() = runTest {
+        grantContacts()
+        phones.rows = listOf(
+            row(1L, "Маша", "+79161234561", Phone.TYPE_MOBILE),
+            row(2L, "Петя", "+79161234563", Phone.TYPE_MOBILE),
+            row(1L, "Маша", "+79161234562", Phone.TYPE_HOME),
+            row(2L, "Петя", "+79161234564", Phone.TYPE_HOME),
+        )
+        phones.emails = mapOf(
+            1L to listOf("masha@example.com", "masha2@example.com"),
+            2L to listOf("petya@example.com"),
+        )
+        phones.addressLists = mapOf(
+            1L to listOf("Москва, ул. Ленина, 12", "МО, г. Химки"),
+            2L to listOf("Казань, ул. Мира, 1"),
+        )
+
+        val found = provider.details(1L).getOrThrow()
+
+        assertEquals(listOf("+79161234561", "+79161234562"), found?.phones?.map { it.number })
+        assertEquals(listOf("masha@example.com", "masha2@example.com"), found?.emails)
+        assertEquals(listOf("Москва, ул. Ленина, 12", "МО, г. Химки"), found?.addresses)
+    }
+
+    @Test fun `details returns failure instead of throwing when the provider query fails`() = runTest {
+        grantContacts()
+        phones.rows = listOf(row(1L, "Маша", "+79161234567"))
+        phones.injectedFailure = IllegalStateException("phone book unavailable")
+        phones.failingUri = ContactsContract.Contacts.CONTENT_URI.toString()
+
+        val result = provider.details(1L)
+        val error = result.exceptionOrNull()
+
+        assertTrue(result.isFailure)
+        // The stable reason must stay the provider failure, never a misleading permission denial.
+        assertTrue(
+            "expected the injected IllegalStateException, got $error",
+            error is IllegalStateException || error?.cause is IllegalStateException,
+        )
+        assertTrue(error !is ContactsAccessDenied)
+    }
+
+    @Test fun `search returns failure instead of throwing when the provider query fails`() = runTest {
+        grantContacts()
+        phones.rows = listOf(row(1L, "Маша", "+79161234567"))
+        phones.injectedFailure = IllegalStateException("phone book unavailable")
+        phones.failingUri = Phone.CONTENT_URI.toString()
+
+        val result = provider.search("маша")
+        val error = result.exceptionOrNull()
+
+        assertTrue(result.isFailure)
+        assertTrue(
+            "expected the injected IllegalStateException, got $error",
+            error is IllegalStateException || error?.cause is IllegalStateException,
+        )
+        assertTrue(error !is ContactsAccessDenied)
+    }
+
+    // Cancellation must propagate, not be wrapped as a failure the contributor reports as a
+    // false `permission_denied`/`search_failed`/`details_failed` during session stop. The postal
+    // query runs after the header query, so this also proves a mid-load cancellation is honoured.
+    @Test fun `details propagates cancellation instead of returning failure`() = runTest {
+        grantContacts()
+        phones.rows = listOf(row(1L, "Маша", "+79161234567"))
+        phones.injectedFailure = CancellationException("cancelled")
+        phones.failingUri = StructuredPostal.CONTENT_URI.toString()
+
+        try {
+            provider.details(1L)
+            assertTrue("expected CancellationException", false)
+        } catch (e: CancellationException) {
+            assertEquals("cancelled", e.message)
+        }
+    }
+
+    @Test fun `search propagates cancellation instead of returning failure`() = runTest {
+        grantContacts()
+        phones.rows = listOf(row(1L, "Маша", "+79161234567"))
+        phones.injectedFailure = CancellationException("cancelled")
+        phones.failingUri = Phone.CONTENT_URI.toString()
+
+        try {
+            provider.search("маша")
+            assertTrue("expected CancellationException", false)
+        } catch (e: CancellationException) {
+            assertEquals("cancelled", e.message)
+        }
+    }
+
+    @Test fun `search with addresses attaches every address with the first as address`() = runTest {
+        grantContacts()
+        phones.rows = listOf(row(1L, "Маша Иванова", "+79161234567", Phone.TYPE_MOBILE))
+        phones.addressLists = mapOf(1L to listOf("Москва, ул. Ленина, 12", "МО, г. Химки"))
+
+        val found = provider.search("маша", includeAddresses = true).getOrThrow()
+
+        assertEquals(listOf("Москва, ул. Ленина, 12", "МО, г. Химки"), found.single().addresses)
+        assertEquals("Москва, ул. Ленина, 12", found.single().address)
+    }
+
+    @Test fun `search without addresses leaves address fields empty even when stored`() = runTest {
+        grantContacts()
+        phones.rows = listOf(row(1L, "Маша Иванова", "+79161234567", Phone.TYPE_MOBILE))
+        phones.addressLists = mapOf(1L to listOf("Москва, ул. Ленина, 12"))
+
+        val found = provider.search("маша", includeAddresses = false).getOrThrow()
+
+        assertNull(found.single().address)
+        assertEquals(emptyList<String>(), found.single().addresses)
+        assertEquals(0, phones.postalQueries)
+    }
+
+    /**
+     * Stub phone book for both seams. Search reads [rows] through the LIKE prefilter simulation
+     * below; `details()` reads the same [rows] list per contact id (list order stands in for the
+     * `_ID ASC` provider order) plus one section map each for headers, addresses, emails, and
+     * notes. [addressLists] wins over the legacy single-address [addresses] map when set.
+     * [injectedFailure] is thrown for queries whose URI starts with [failingUri].
+     */
     private class FakePhonesProvider(
         var rows: List<Array<Any?>> = emptyList(),
         var addresses: Map<Long, String> = emptyMap(),
@@ -199,6 +523,19 @@ class AndroidContactsProviderTest {
         var postalQueries = 0
         var lastSelection: String? = null
         var lastSelectionArgs: List<String> = emptyList()
+        var headers: Map<Long, Header> = emptyMap()
+        var addressLists: Map<Long, List<String?>> = emptyMap()
+        var emails: Map<Long, List<String?>> = emptyMap()
+        var notes: Map<Long, List<String?>> = emptyMap()
+        var injectedFailure: Throwable? = null
+        var failingUri: String? = null
+        var lastSortOrder: String? = null
+        var detailPhoneSortOrder: String? = null
+        val sectionSortOrders = mutableListOf<String?>()
+        var lastNoteSelection: String? = null
+        var lastNoteSelectionArgs: List<String> = emptyList()
+
+        data class Header(val name: String?, val photoUri: String?, val thumbnailUri: String?)
 
         override fun onCreate(): Boolean = true
 
@@ -210,9 +547,41 @@ class AndroidContactsProviderTest {
             sortOrder: String?,
         ): Cursor {
             queryCalls++
-            if (uri.toString().startsWith(StructuredPostal.CONTENT_URI.toString())) {
-                return postalCursor(selectionArgs)
+            lastSortOrder = sortOrder
+            val uriString = uri.toString()
+            val failure = injectedFailure
+            val failing = failingUri
+            if (failure != null && failing != null && uriString.startsWith(failing)) throw failure
+            // `Data.CONTENT_URI` is a prefix of the phone/postal/email URIs, so it is checked last.
+            return when {
+                uriString.startsWith(StructuredPostal.CONTENT_URI.toString()) -> {
+                    sectionSortOrders += sortOrder
+                    postalCursor(selectionArgs)
+                }
+                uriString.startsWith(Email.CONTENT_URI.toString()) -> {
+                    sectionSortOrders += sortOrder
+                    valuesCursor(Email.ADDRESS, emails, selectionArgs)
+                }
+                uriString.startsWith(ContactsContract.Contacts.CONTENT_URI.toString()) ->
+                    headerCursor(selectionArgs)
+                uriString.startsWith(Phone.CONTENT_URI.toString()) ->
+                    if (projection != null && Phone.DISPLAY_NAME in projection) {
+                        searchCursor(selection, selectionArgs)
+                    } else {
+                        detailPhoneSortOrder = sortOrder
+                        detailPhoneCursor(selectionArgs)
+                    }
+                uriString.startsWith(ContactsContract.Data.CONTENT_URI.toString()) -> {
+                    sectionSortOrders += sortOrder
+                    lastNoteSelection = selection
+                    lastNoteSelectionArgs = selectionArgs?.toList().orEmpty()
+                    valuesCursor(Note.NOTE, notes, selectionArgs)
+                }
+                else -> searchCursor(selection, selectionArgs)
             }
+        }
+
+        private fun searchCursor(selection: String?, selectionArgs: Array<out String>?): Cursor {
             lastSelection = selection
             lastSelectionArgs = selectionArgs?.toList().orEmpty()
             val cursor = MatrixCursor(
@@ -228,12 +597,53 @@ class AndroidContactsProviderTest {
             return cursor
         }
 
+        private fun contactIdArg(selectionArgs: Array<out String>?): Long? =
+            selectionArgs?.firstOrNull()?.toLongOrNull()
+
+        private fun headerCursor(selectionArgs: Array<out String>?): Cursor {
+            val cursor = MatrixCursor(
+                arrayOf(
+                    ContactsContract.Contacts.DISPLAY_NAME,
+                    ContactsContract.Contacts.PHOTO_URI,
+                    ContactsContract.Contacts.PHOTO_THUMBNAIL_URI,
+                ),
+            )
+            val id = contactIdArg(selectionArgs)
+            val header = headers[id]
+                ?: rows.firstOrNull { it[0] == id }?.let { Header(it[1] as? String, null, null) }
+            if (header != null) {
+                cursor.addRow(arrayOf<Any?>(header.name, header.photoUri, header.thumbnailUri))
+            }
+            return cursor
+        }
+
+        private fun detailPhoneCursor(selectionArgs: Array<out String>?): Cursor {
+            val cursor = MatrixCursor(arrayOf(Phone.NUMBER, Phone.TYPE, Phone.LABEL))
+            val id = contactIdArg(selectionArgs)
+            rows.filter { it[0] == id }.forEach { row ->
+                cursor.addRow(arrayOf<Any?>(row[2], row[3], row[4]))
+            }
+            return cursor
+        }
+
+        private fun valuesCursor(
+            column: String,
+            valuesById: Map<Long, List<String?>>,
+            selectionArgs: Array<out String>?,
+        ): Cursor {
+            val cursor = MatrixCursor(arrayOf(column))
+            valuesById[contactIdArg(selectionArgs)].orEmpty().forEach {
+                cursor.addRow(arrayOf<Any?>(it))
+            }
+            return cursor
+        }
+
         private fun postalCursor(selectionArgs: Array<out String>?): Cursor {
             postalQueries++
             val cursor = MatrixCursor(arrayOf(StructuredPostal.FORMATTED_ADDRESS))
-            selectionArgs?.firstOrNull()?.toLongOrNull()?.let { addresses[it] }?.let {
-                cursor.addRow(arrayOf<Any?>(it))
-            }
+            val id = contactIdArg(selectionArgs)
+            val values = addressLists[id] ?: addresses[id]?.let { listOf(it) }.orEmpty()
+            values.forEach { cursor.addRow(arrayOf<Any?>(it)) }
             return cursor
         }
 

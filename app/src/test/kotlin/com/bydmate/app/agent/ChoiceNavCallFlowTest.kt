@@ -5,6 +5,10 @@ import com.bydmate.app.agent.call.CallOutcome
 import com.bydmate.app.agent.call.CallStarter
 import com.bydmate.app.agent.call.CallStarterResolver
 import com.bydmate.app.agent.call.CallToolContributor
+import com.bydmate.app.agent.call.ContactCallDispatcher
+import com.bydmate.app.agent.cards.CardEmissionGate
+import com.bydmate.app.agent.cards.FakeCardPresenter
+import com.bydmate.app.agent.contacts.ContactCallFlow
 import com.bydmate.app.agent.choice.ChoiceClock
 import com.bydmate.app.agent.choice.ChoiceIndexParser
 import com.bydmate.app.agent.choice.ChoiceOption
@@ -51,8 +55,8 @@ import org.junit.Test
  *   as a synthetic tool message.
  * - A3: `navigation_add_stop` on the Google provider reports the
  *   `route_reissued_guidance_restarted` wording, never "stop added".
- * - A4: two-plus contact matches always go through the choice session; a single match goes straight
- *   to `place_call`; `place_call` never claims `calling` without an `Ok` outcome.
+ * - A4: two-plus contact matches always go through the choice session; a single match goes to
+ *   `call_contact`'s confirmation step; `call_contact` never claims `calling` without an `Ok` outcome.
  */
 class ChoiceNavCallFlowTest {
 
@@ -98,6 +102,9 @@ class ChoiceNavCallFlowTest {
             queries += query
             return Result.success(ContactNormalizer.rank(contacts, query).take(limit.coerceAtLeast(1)))
         }
+
+        override suspend fun details(contactId: Long): Result<Contact?> =
+            Result.success(contacts.firstOrNull { it.id == contactId })
     }
 
     private class FakeCallStarter(var outcome: CallOutcome = CallOutcome.Started) : CallStarter {
@@ -274,11 +281,38 @@ class ChoiceNavCallFlowTest {
         return Triple(provider, sessions, ContactsToolContributor(provider, DriverMemoryAliasResolver(), sessions))
     }
 
-    private fun callStack(provider: FakeContactsProvider): Pair<FakeCallStarter, CallToolContributor> {
+    private class CallStack(
+        val starter: FakeCallStarter,
+        val contributor: CallToolContributor,
+        val turnGate: AgentTurnGate,
+        val sessions: ChoiceSessionManager,
+    )
+
+    private fun callStack(provider: FakeContactsProvider): CallStack {
         val starter = FakeCallStarter()
         val resolver = mockk<CallStarterResolver>()
         every { resolver.resolve() } returns starter
-        return starter to CallToolContributor(provider, DriverMemoryAliasResolver(), resolver)
+        val gate = CardEmissionGate()
+        val turnGate = AgentTurnGate(gate).also { it.beginTurn(true) }
+        val sessions = ChoiceSessionManager(FakeChoicePresenter(), choiceClock, ChoiceSelectionBridge(choiceClock))
+        val dispatcher = ContactCallDispatcher(resolver).apply { nowMs = { clock } }
+        val flow = ContactCallFlow(
+            provider,
+            DriverMemoryAliasResolver(),
+            sessions,
+            dispatcher,
+            gate,
+            turnGate,
+            // Relaxed AppStrings is intentional here: the A4 cases never read card labels,
+            // and real label strings (incl. standard phone types) are pinned in
+            // ContactCallFlowTest with a real AppStrings.
+            mockk(relaxed = true),
+        ).apply {
+            nowMs = { clock }
+            injectCardPresenter(FakeCardPresenter())
+        }
+        val contributor = CallToolContributor().apply { injectContactCallFlow(flow) }
+        return CallStack(starter, contributor, turnGate, sessions)
     }
 
     @Test
@@ -307,7 +341,7 @@ class ChoiceNavCallFlowTest {
     }
 
     @Test
-    fun `A4_single_contact_match_goes_straight_to_place_call`() = runTest {
+    fun `A4_single_contact_match_goes_to_call_contact_confirmation_then_dials`() = runTest {
         val (provider, _, contacts) = contactsStack()
         provider.contacts = listOf(Contact(1L, "Маша", listOf(phone("+79161234567"))))
 
@@ -321,50 +355,65 @@ class ChoiceNavCallFlowTest {
         assertEquals("found", found.getString("status"))
         assertEquals("+79161234567", found.getString("number"))
 
-        val (starter, call) = callStack(provider)
-        val result = JSONObject(
-            call.execute(
-                AgentToolCall("2", "place_call", "{}"),
+        val stack = callStack(provider)
+        val first = JSONObject(
+            stack.contributor.execute(
+                AgentToolCall("2", "call_contact", "{}"),
                 JSONObject().put("contact", "Маша"),
             )!!,
         )
-        assertTrue(result.getBoolean("ok"))
-        assertEquals("calling", result.getString("status"))
-        assertEquals("+79161234567", starter.received)
+        // Two-step contract: the resolving turn shows the card and dials nothing.
+        assertTrue(first.getBoolean("ok"))
+        assertEquals("confirmation_requested", first.getString("status"))
+        assertNull(stack.starter.received)
+
+        stack.turnGate.beginTurn(true)
+        val confirmed = JSONObject(
+            stack.contributor.execute(
+                AgentToolCall("3", "call_contact", "{}"),
+                JSONObject().put("contact", "Маша"),
+            )!!,
+        )
+        assertTrue(confirmed.getBoolean("ok"))
+        assertEquals("calling", confirmed.getString("status"))
+        assertEquals("+79161234567", stack.starter.received)
     }
 
     @Test
-    fun `A4_place_call_name_only_with_two_matches_refuses_ambiguous`() = runTest {
+    fun `A4_call_contact_name_only_with_two_matches_presents_contact_choices`() = runTest {
         val provider = FakeContactsProvider()
         provider.contacts = listOf(
             Contact(1L, "Маша", listOf(phone("+79161234561"))),
             Contact(2L, "Маша", listOf(phone("+79161234562"))),
         )
-        val (starter, call) = callStack(provider)
+        val stack = callStack(provider)
 
         val result = JSONObject(
-            call.execute(
-                AgentToolCall("1", "place_call", "{}"),
+            stack.contributor.execute(
+                AgentToolCall("1", "call_contact", "{}"),
                 JSONObject().put("contact", "Маша"),
             )!!,
         )
 
-        // Two-plus matches never dial blind: the model must disambiguate via search_contacts first.
-        assertFalse(result.getBoolean("ok"))
-        assertEquals("ambiguous", result.getString("status"))
-        assertNull(starter.received)
+        // Two-plus matches never dial blind: the contact choice overlay asks first.
+        assertTrue(result.getBoolean("ok"))
+        assertEquals("awaiting_selection", result.getString("status"))
+        assertEquals("contact", stack.sessions.current()?.kind)
+        assertNull(stack.starter.received)
     }
 
     @Test
-    fun `A4_place_call_failure_never_claims_calling`() = runTest {
+    fun `A4_call_contact_failure_never_claims_calling`() = runTest {
         val provider = FakeContactsProvider()
         provider.contacts = listOf(Contact(1L, "Маша", listOf(phone("+79161234567"))))
-        val (starter, call) = callStack(provider)
-        starter.outcome = CallOutcome.Failed("boom")
+        val stack = callStack(provider)
+        callContactOnce(stack)
+        stack.starter.outcome = CallOutcome.Failed("boom")
+        stack.turnGate.beginTurn(true)
 
         val result = JSONObject(
-            call.execute(
-                AgentToolCall("1", "place_call", "{}"),
+            stack.contributor.execute(
+                AgentToolCall("2", "call_contact", "{}"),
                 JSONObject().put("contact", "Маша"),
             )!!,
         )
@@ -372,6 +421,14 @@ class ChoiceNavCallFlowTest {
         assertFalse(result.getBoolean("ok"))
         assertEquals("call_failed", result.getString("status"))
         assertFalse(result.toString().contains("\"calling\""))
+        assertEquals("+79161234567", stack.starter.received)
+    }
+
+    private suspend fun callContactOnce(stack: CallStack) {
+        stack.contributor.execute(
+            AgentToolCall("1", "call_contact", "{}"),
+            JSONObject().put("contact", "Маша"),
+        )
     }
 }
 
@@ -385,8 +442,9 @@ class ChoiceNavCallFlowTest {
  * - A3: the Google reissue tag route_reissued_guidance_restarted maps to the restarted-guidance
  *   sentence, never a "stop added" claim.
  * - A4: 2+ matches present a "contact" choice session carrying the numbers; a single match
- *   returns the number and place_call dials it (calling only on Started); name-only with 2+
- *   matches refuses ambiguous without dialling; a failed starter never reports calling.
+ *   returns the number and call_contact confirms first, then dials in a later turn (calling only
+ *   on Started); name-only with 2+ matches presents choices without dialling; a failed starter
+ *   never reports calling.
  * Bugs Documented: none found while writing these tests.
  * Fakes Updated: none (local private fakes only: presenters, providers, starter, backend).
  * Review Status: not yet reviewed.

@@ -36,7 +36,8 @@ internal fun navigationClearSchema(): JSONObject = toolSchema(
 
 internal fun navigationStatusSchema(): JSONObject = toolSchema(
     name = "navigation_status",
-    description = "Which navigator is being controlled and which route the app launched.",
+    description = "Which navigator is being controlled and which route the app launched " +
+        "(status only; live guidance is get_navigation_context).",
     properties = JSONObject(),
 )
 

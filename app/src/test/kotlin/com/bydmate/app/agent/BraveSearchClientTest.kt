@@ -24,8 +24,9 @@ import org.junit.Test
 import java.util.concurrent.TimeUnit
 
 /**
- * Contract of [BraveSearchClient]: endpoint paths/headers, per-family parsing and mapping,
- * compact output budget, failure mapping, cancellation, and [BraveSearchClient.currentDayHours].
+ * Contract of [BraveSearchClient]: endpoint paths/headers, per-family full parsing and mapping
+ * (no local byte/item/snippet clipping), `llm_context` option mapping/clamping, failure mapping,
+ * cancellation, and [BraveSearchClient.currentDayHours].
  */
 class BraveSearchClientTest {
 
@@ -54,15 +55,17 @@ class BraveSearchClientTest {
         val request = server.takeRequest()
         val path = request.path!!
         assertTrue(path, path.startsWith("/res/v1/llm/context?"))
-        assertTrue(path, path.contains("count=5"))
+        assertTrue(path, path.contains("count=4"))
         assertTrue(path, path.contains("maximum_number_of_tokens=4096"))
         assertTrue(path, path.contains("q="))
+        // The key travels in the header only, never in the URL query.
+        assertFalse(path, path.contains("brave-key"))
         assertEquals("brave-key", request.getHeader("X-Subscription-Token"))
         assertEquals("application/json", request.getHeader("Accept"))
         assertTrue(request.getHeader("User-Agent")!!.startsWith("BYDMate/"))
     }
 
-    @Test fun `llm_context merges generic poi and map items into compact results`() = runTest {
+    @Test fun `llm_context merges generic poi and map items into full results`() = runTest {
         server.enqueue(MockResponse().setBody(llmBody(
             generic = """[{"title":"T1","url":"https://t1.example","snippets":["s1","s2"]}]""",
             poi = """{"name":"Кафе","url":"https://cafe.example","snippets":["вкусно"]}""",
@@ -248,34 +251,107 @@ class BraveSearchClientTest {
         assertTrue(path, !path.contains("safesearch="))
     }
 
-    // --- compact budget ---
+    // --- full output: no local byte, item or snippet clipping ---
 
-    @Test fun `compact output stays within the byte budget and keeps at most five items`() = runTest {
+    @Test fun `news_search returns every result in full beyond the old five-item and byte budgets`() = runTest {
         val big = "x".repeat(500)
         server.enqueue(MockResponse().setBody(
             """{"results":[${(1..10).joinToString(",") { """{"title":"$big","url":"https://e.example/$it"}""" }}]}"""))
         val body = client.newsSearch("k", "q", BraveSearchOptions()).getOrThrow()
-        assertTrue(body.toByteArray(Charsets.UTF_8).size <= BraveSearchClient.MAX_OUTPUT_BYTES)
-        assertTrue(JSONObject(body).getJSONArray("results").length() <= BraveSearchClient.MAX_OUTPUT_ITEMS)
+        assertTrue(
+            "expected full output past the removed byte budget, got ${body.length} chars",
+            body.toByteArray(Charsets.UTF_8).size > 1_200,
+        )
+        val results = JSONObject(body).getJSONArray("results")
+        assertEquals(10, results.length())
+        assertEquals(big, results.getJSONObject(9).getString("title"))
+        assertEquals("https://e.example/10", results.getJSONObject(9).getString("url"))
     }
 
-    @Test fun `a single oversized first item is still returned rather than dropped`() {
+    @Test fun `resultsJson returns every item in full including one oversized item`() {
         val item = JSONObject().put("title", "x".repeat(2_000)).put("url", "https://e.example")
-        val body = BraveSearchClient.compactResults(listOf(item))
-        // Known limitation: the first item is kept whole even past the byte budget.
-        assertTrue(body.toByteArray(Charsets.UTF_8).size > BraveSearchClient.MAX_OUTPUT_BYTES)
-        assertEquals(1, JSONObject(body).getJSONArray("results").length())
+        val body = BraveSearchClient.resultsJson(listOf(item, item))
+        val results = JSONObject(body).getJSONArray("results")
+        assertEquals(2, results.length())
+        assertEquals("x".repeat(2_000), results.getJSONObject(0).getString("title"))
     }
 
-    @Test fun `clip never splits a surrogate pair`() {
-        assertEquals("A".repeat(90), BraveSearchClient.clip("A".repeat(200), 90))
-        assertEquals("short", BraveSearchClient.clip("short", 90))
-        // U+1F602 is a surrogate pair: a cut between its halves backs off instead.
-        assertTrue(Character.isHighSurrogate("😂"[0]))
-        // Full string fits: returned as-is.
-        assertEquals("A".repeat(88) + "😂", BraveSearchClient.clip("A".repeat(88) + "😂", 90))
-        // Cut would land on the high surrogate at index 89: back off to 89.
-        assertEquals("A".repeat(89), BraveSearchClient.clip("A".repeat(89) + "😂", 90))
+    @Test fun `llm_context keeps full snippet text including a surrogate pair`() = runTest {
+        val longSnippet = "s".repeat(2_000) + "😂" + "tail"
+        server.enqueue(MockResponse().setBody(llmBody(
+            generic = """[{"title":"T","url":"https://t.example","snippets":["$longSnippet"]}]""",
+        )))
+        val results = JSONObject(client.llmContext("k", "q").getOrThrow()).getJSONArray("results")
+        assertEquals(1, results.length())
+        assertEquals(longSnippet, results.getJSONObject(0).getString("text"))
+    }
+
+    // --- llm_context option mapping: defaults, clamps, trimming, omission ---
+
+    @Suppress("LongMethod") // one table of option combinations per clamp/trim/omission rule
+    @Test fun `llm_context maps options with clamps trimming and omission of absent params`() = runTest {
+        data class Case(
+            val options: BraveLlmContextOptions,
+            val expected: Map<String, String>,
+            val absent: List<String>,
+        )
+        val cases = listOf(
+            Case(
+                BraveLlmContextOptions(),
+                mapOf("count" to "4", "maximum_number_of_tokens" to "4096"),
+                listOf("freshness", "country", "search_lang", "spellcheck"),
+            ),
+            Case(
+                BraveLlmContextOptions(count = 0, maximumNumberOfTokens = 100),
+                mapOf("count" to "1", "maximum_number_of_tokens" to "1024"),
+                emptyList(),
+            ),
+            Case(
+                BraveLlmContextOptions(count = 999, maximumNumberOfTokens = 99_999),
+                mapOf("count" to "50", "maximum_number_of_tokens" to "8192"),
+                emptyList(),
+            ),
+            Case(
+                BraveLlmContextOptions(
+                    count = 7,
+                    maximumNumberOfTokens = 2048,
+                    freshness = " pw ",
+                    country = " RU ",
+                    searchLang = " ru ",
+                    spellcheck = false,
+                ),
+                mapOf(
+                    "count" to "7",
+                    "maximum_number_of_tokens" to "2048",
+                    "freshness" to "pw",
+                    "country" to "RU",
+                    "search_lang" to "ru",
+                    "spellcheck" to "false",
+                ),
+                emptyList(),
+            ),
+            Case(
+                BraveLlmContextOptions(freshness = "  ", country = "", searchLang = " ", spellcheck = true),
+                mapOf("spellcheck" to "true"),
+                listOf("freshness", "country", "search_lang"),
+            ),
+        )
+        for (case in cases) {
+            server.enqueue(MockResponse().setBody(llmBody()))
+            client.llmContext("brave-key", "q", case.options)
+            val request = server.takeRequest()
+            val url = request.requestUrl!!
+            assertEquals("llm_context path", "/res/v1/llm/context", url.encodedPath)
+            assertEquals("q", url.queryParameter("q"))
+            for ((name, value) in case.expected) {
+                assertEquals("param $name for ${case.options}", value, url.queryParameter(name))
+            }
+            for (name in case.absent) {
+                assertNull("param $name must be omitted for ${case.options}", url.queryParameter(name))
+            }
+            assertFalse("key leaked into the URL for ${case.options}", request.path!!.contains("brave-key"))
+            assertEquals("brave-key", request.getHeader("X-Subscription-Token"))
+        }
     }
 
     // --- failures ---

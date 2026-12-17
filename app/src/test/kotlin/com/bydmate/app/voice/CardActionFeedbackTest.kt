@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import com.bydmate.app.R
 import com.bydmate.app.agent.AgentToolCall
+import com.bydmate.app.agent.cards.CardActionExecutor
 import com.bydmate.app.agent.nav.GoogleMapsNavigationProvider
 import com.bydmate.app.agent.nav.GoogleMapsPackageResolver
 import com.bydmate.app.agent.nav.LegacyNavigationProvider
@@ -101,6 +102,55 @@ class CardActionFeedbackTest {
             exact.toSet(),
             EN_FEEDBACK.keys,
         )
+    }
+
+    @Test
+    fun `every place-call tag resolves to a feedback resource`() {
+        // Production-derived vocabulary (CardActionExecutor TAG_CALL_* constants), so a renamed
+        // or newly added tag fails here instead of falling through to a null Toast.
+        val derived = executorCallTags()
+        for (tag in derived) {
+            assertNotNull("call tag without feedback mapping: $tag", CardActionFeedback.feedbackRes(tag))
+        }
+        assertEquals(
+            "RU call wording table drifted from the production tag vocabulary",
+            derived,
+            CALL_RU_FEEDBACK.keys,
+        )
+        assertEquals(
+            "EN call wording table drifted from the production tag vocabulary",
+            derived,
+            CALL_EN_FEEDBACK.keys,
+        )
+    }
+
+    @Test
+    fun `russian call feedback matches the bundled strings`() {
+        locale.setLanguage("ru")
+
+        for ((tag, expected) in CALL_RU_FEEDBACK) {
+            assertEquals(tag, expected, strings.get(resOf(tag)))
+        }
+    }
+
+    @Test
+    fun `english call feedback matches the bundled strings`() {
+        locale.setLanguage("en")
+
+        for ((tag, expected) in CALL_EN_FEEDBACK) {
+            assertEquals(tag, expected, strings.get(resOf(tag)))
+        }
+    }
+
+    @Test
+    fun `place phone and call action labels ship in russian and english`() {
+        locale.setLanguage("ru")
+        assertEquals("Телефон: +79161234562", strings.get(R.string.card_place_phone, "+79161234562"))
+        assertEquals("Позвонить", strings.get(R.string.card_action_call))
+
+        locale.setLanguage("en")
+        assertEquals("Phone: +79161234562", strings.get(R.string.card_place_phone, "+79161234562"))
+        assertEquals("Call", strings.get(R.string.card_action_call))
     }
 
     @Test
@@ -242,6 +292,18 @@ class CardActionFeedbackTest {
             "PlaceBody must keep wrapping the localized hours in card_place_hours",
             source.contains("R.string.card_place_hours"),
         )
+        assertTrue(
+            "PlaceBody must render the phone line only for a non-blank card phone",
+            source.contains("card.phone?.takeIf { it.isNotBlank() }"),
+        )
+        assertTrue(
+            "PlaceBody must keep rendering the phone with card_place_phone",
+            source.contains("R.string.card_place_phone"),
+        )
+        assertTrue(
+            "CardActionButton must keep labelling Call with card_action_call",
+            source.contains("is CardAction.Call -> stringResource(R.string.card_action_call)"),
+        )
     }
 
     @Test
@@ -265,6 +327,40 @@ class CardActionFeedbackTest {
      * Reads the production MESSAGES map (private companion) so the drift guard enumerates the
      * contributor's tag vocabulary instead of trusting a hand-written list.
      */
+    /**
+     * Reads the production `TAG_CALL_*` constants ([CardActionExecutor] companion; const vals sit
+     * on the owner class, plain vals on the companion instance) so the call-tag drift guard
+     * enumerates the executor's real vocabulary instead of a hand-written list.
+     */
+    @Suppress("SwallowedException") // reflection probe: a field that cannot be read is simply not a tag
+    private fun executorCallTags(): Set<String> {
+        val owner = CardActionExecutor::class.java
+        val companionField = owner.declaredFields
+            .firstOrNull { it.type.simpleName.endsWith("Companion") }
+            ?.apply { isAccessible = true }
+        val companion = companionField?.get(null)
+        val fields = owner.declaredFields.toList() +
+            companion?.javaClass?.declaredFields?.toList().orEmpty()
+        val values = fields
+            .filter { it.name.startsWith("TAG_CALL_") || it.name.startsWith("TAG_CONTACT_") }
+            .mapNotNull { field ->
+                field.isAccessible = true
+                val raw = try {
+                    field.get(if (field.declaringClass === owner) null else companion)
+                } catch (e: RuntimeException) {
+                    null
+                }
+                raw as? String
+            }
+            .toSet()
+        assertTrue(
+            "expected TAG_CALL_* constants on CardActionExecutor, fields=" +
+                fields.filter { it.name.startsWith("TAG_CALL_") }.map { it.name },
+            values.isNotEmpty(),
+        )
+        return values
+    }
+
     private fun contributorMessageTags(): Set<String> {
         val candidates = NavigationToolContributor::class.java.declaredFields.toList() +
             (companionInstance()?.javaClass?.declaredFields?.toList().orEmpty())
@@ -449,6 +545,28 @@ class CardActionFeedbackTest {
     }
 
     private companion object {
+
+        val CALL_RU_FEEDBACK: Map<String, String> = mapOf(
+            "call_started" to "Звоню.",
+            "call_dial_opened" to "Открыл экран набора — нажми зелёную кнопку.",
+            "call_permission_denied" to "Нет разрешения на звонки — разреши и повтори.",
+            "call_failed" to "Не смог позвонить — попробуй ещё раз.",
+            "call_no_phone" to "У этого места нет проверенного номера.",
+            "call_expired" to "Номер устарел — найди место заново.",
+            "contact_call_no_phone" to "У этого контакта нет номера.",
+            "contact_call_expired" to "Карточка контакта устарела — попроси найти контакт заново.",
+        )
+
+        val CALL_EN_FEEDBACK: Map<String, String> = mapOf(
+            "call_started" to "Calling.",
+            "call_dial_opened" to "Dialer opened — tap the green button.",
+            "call_permission_denied" to "No call permission — grant it and try again.",
+            "call_failed" to "Could not place the call — try again.",
+            "call_no_phone" to "No verified phone number for this place.",
+            "call_expired" to "This number expired — look up the place again.",
+            "contact_call_no_phone" to "This contact has no number.",
+            "contact_call_expired" to "This contact card expired — ask for the contact again.",
+        )
 
         val RU_FEEDBACK: Map<String, String> = mapOf(
             "guidance_started" to "Навигация запущена.",

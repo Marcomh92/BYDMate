@@ -81,6 +81,9 @@ class CardEmissionGateTest {
     fun `publish returns false when the card kind mismatches the tool`() {
         assertFalse(gate.publish("get_weather", presenter, placeCard()))
         assertFalse(gate.publish("place_details", presenter, weatherCard()))
+        assertFalse(gate.publish("call_contact", presenter, placeCard()))
+        assertFalse(gate.publish("call_place", presenter, contactCard()))
+        assertFalse(gate.publish("call_contact", presenter, weatherCard()))
         assertEquals(0, presenter.showCalls)
     }
 
@@ -117,6 +120,18 @@ class CardEmissionGateTest {
     }
 
     @Test
+    fun `publish forwards a contact card only for call_contact and never on an automation turn`() {
+        val card = contactCard()
+
+        assertTrue(gate.publish("call_contact", presenter, card))
+        assertEquals(listOf(card), presenter.shown)
+
+        gate.beginTurn(userPresent = false)
+        assertFalse(gate.publish("call_contact", presenter, contactCard()))
+        assertEquals(1, presenter.showCalls)
+    }
+
+    @Test
     fun `publish swallows a throwing show and returns false`() {
         presenter.showThrows = IllegalStateException("overlay gone")
 
@@ -140,6 +155,17 @@ class CardEmissionGateTest {
         windMs = null,
         humidityPct = null,
         days = emptyList(),
+    )
+
+    private fun contactCard() = AssistantCard.Contact(
+        cardId = "contact-1",
+        name = "Маша",
+        photoUri = null,
+        phones = listOf(AssistantCard.Contact.Phone("мобильный", "+79161234567", CardAction.CallContact("contact-call-1", 1))),
+        addresses = emptyList(),
+        emails = emptyList(),
+        note = null,
+        actions = listOf(CardAction.CallContact("contact-call-1", 1)),
     )
 
     private fun placeCard() = AssistantCard.Place(

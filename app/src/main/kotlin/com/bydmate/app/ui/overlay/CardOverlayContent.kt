@@ -1,5 +1,8 @@
+@file:Suppress("TooManyFunctions") // one Compose file holds the bodies and buttons for every card kind
+
 package com.bydmate.app.ui.overlay
 
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -13,9 +16,11 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
@@ -25,9 +30,13 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -46,9 +55,13 @@ import java.util.Locale
  * sized to whatever vertical space the overlay window gives it.
  *
  * Weather cards show current conditions and up to three forecast days; place cards show today's
- * hours, the honest travel figure and the context actions the emitter attached. Nullable fields
- * are omitted rather than replaced with guesses. Every interactive target is at least 48 dp and
- * carries a button role for the accessibility layer.
+ * hours, the optional backend phone line when present, the honest travel figure and the context
+ * actions the emitter attached; contact cards show the optional photo only when it actually
+ * loads (no placeholder), every stored phone with its own Call button, and only the populated
+ * address/email/note sections. Renderer text is never clipped: long values wrap and the body
+ * scrolls inside the card's height cap. Nullable fields are omitted rather than replaced with
+ * guesses. Every interactive target is at least 48 dp and carries a button role for the
+ * accessibility layer.
  */
 @Composable
 internal fun CardOverlayContent(
@@ -78,8 +91,12 @@ internal fun CardOverlayContent(
                     current.location?.takeIf { it.isNotBlank() }
                         ?: stringResource(R.string.card_weather_title)
                 is AssistantCard.Place -> current.name
+                is AssistantCard.Contact -> current.name
             }
-            val subtitle = (current as? AssistantCard.Place)?.address?.takeIf { it.isNotBlank() }
+            val subtitle = when (current) {
+                is AssistantCard.Place -> current.address?.takeIf { it.isNotBlank() }
+                else -> null
+            }
             CardHeader(title = title, subtitle = subtitle, card = current, onClose = onClose)
             Column(
                 modifier = Modifier
@@ -90,6 +107,7 @@ internal fun CardOverlayContent(
                 when (current) {
                     is AssistantCard.Weather -> WeatherBody(current)
                     is AssistantCard.Place -> PlaceBody(current, onAction)
+                    is AssistantCard.Contact -> ContactBody(current, onAction)
                 }
             }
         }
@@ -260,6 +278,14 @@ private fun PlaceBody(card: AssistantCard.Place, onAction: (CardAction) -> Unit)
             modifier = Modifier.padding(bottom = 4.dp),
         )
     }
+    card.phone?.takeIf { it.isNotBlank() }?.let { phone ->
+        Text(
+            text = stringResource(R.string.card_place_phone, phone),
+            fontSize = 13.sp,
+            color = colors.textPrimary,
+            modifier = Modifier.padding(bottom = 4.dp),
+        )
+    }
     if (card.actions.isNotEmpty()) {
         BoxWithConstraints(
             modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
@@ -299,6 +325,105 @@ private fun PlaceBody(card: AssistantCard.Place, onAction: (CardAction) -> Unit)
                 modifier = Modifier.padding(top = 6.dp),
             )
         }
+    }
+}
+
+@Composable
+private fun ContactBody(card: AssistantCard.Contact, onAction: (CardAction) -> Unit) {
+    val dispatched = remember(card.cardId) { mutableStateOf(false) }
+    val dispatch: (CardAction) -> Unit = { action ->
+        if (!dispatched.value) {
+            dispatched.value = true
+            onAction(action)
+        }
+    }
+    rememberContactPhoto(card.photoUri)?.let { photo ->
+        Image(
+            bitmap = photo,
+            contentDescription = stringResource(R.string.card_contact_photo),
+            contentScale = ContentScale.Crop,
+            modifier = Modifier
+                .padding(bottom = 8.dp)
+                .size(56.dp)
+                .clip(CircleShape),
+        )
+    }
+    card.phones.forEach { phone ->
+        ContactPhoneRow(phone = phone, enabled = !dispatched.value, onCall = dispatch)
+    }
+    if (card.addresses.isNotEmpty()) {
+        ContactSection(title = stringResource(R.string.card_contact_addresses), lines = card.addresses)
+    }
+    if (card.emails.isNotEmpty()) {
+        ContactSection(title = stringResource(R.string.card_contact_emails), lines = card.emails)
+    }
+    card.note?.takeIf { it.isNotBlank() }?.let { note ->
+        ContactSection(title = stringResource(R.string.card_contact_note), lines = listOf(note))
+    }
+}
+
+@Composable
+private fun ContactPhoneRow(
+    phone: AssistantCard.Contact.Phone,
+    enabled: Boolean,
+    onCall: (CardAction) -> Unit,
+) {
+    val colors = BydTheme.colors
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp),
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            phone.label?.takeIf { it.isNotBlank() }?.let { label ->
+                Text(
+                    text = label,
+                    fontSize = 12.sp,
+                    color = colors.textSecondary,
+                )
+            }
+            Text(
+                text = phone.number,
+                fontSize = 14.sp,
+                color = colors.textPrimary,
+            )
+        }
+        phone.action?.let { action ->
+            val description = stringResource(R.string.card_contact_call_number, phone.number)
+            Spacer(Modifier.width(8.dp))
+            CardActionButton(
+                action = action,
+                enabled = enabled,
+                onClick = { onCall(action) },
+                modifier = Modifier.semantics { contentDescription = description },
+            )
+        }
+    }
+}
+
+@Composable
+private fun ContactSection(title: String, lines: List<String>) {
+    val colors = BydTheme.colors
+    Spacer(Modifier.height(8.dp))
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(1.dp)
+            .background(colors.divider),
+    )
+    Spacer(Modifier.height(6.dp))
+    Text(
+        text = title,
+        fontSize = 12.sp,
+        fontWeight = FontWeight.SemiBold,
+        color = colors.textSecondary,
+    )
+    lines.forEach { line ->
+        Text(
+            text = line,
+            fontSize = 13.sp,
+            color = colors.textPrimary,
+            modifier = Modifier.padding(top = 2.dp),
+        )
     }
 }
 
@@ -358,12 +483,15 @@ private fun CardActionButton(
     val label = when (action) {
         is CardAction.StartRoute -> stringResource(R.string.card_action_start_route)
         is CardAction.AddStop -> stringResource(R.string.card_action_add_stop)
+        is CardAction.Call -> stringResource(R.string.card_action_call)
+        is CardAction.CallContact -> stringResource(R.string.card_action_call)
     }
     val isPrimary = action is CardAction.StartRoute
     Box(
         contentAlignment = Alignment.Center,
         modifier = modifier
             .heightIn(min = 48.dp)
+            .widthIn(min = 48.dp)
             .background(
                 if (isPrimary) colors.accentGreen else colors.cardSurfaceElevated,
                 RoundedCornerShape(12.dp),

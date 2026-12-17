@@ -1,6 +1,7 @@
 package com.bydmate.app.agent.place
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -53,6 +54,27 @@ class PlaceDetailsSchemasTest {
         assertTrue(description.isNotBlank())
         assertTrue(description.contains("specific place"))
         assertTrue(description.contains("Do not use for general web search"))
+    }
+
+    // U5: the description also covers phone/call use and the Place card, and excludes
+    // area/near-me and on-route searches (those route to brave_place_search / find_on_route).
+    @Test
+    fun `description covers phone and card and excludes area and on-route searches`() {
+        val description = function().getString("description")
+
+        assertTrue(description.contains("phone"))
+        assertTrue(description.contains("to call it"))
+        assertTrue(description.contains("Place card with route and Call actions"))
+        assertTrue(description.contains("several matches ask to pick one"))
+        assertTrue(
+            description.contains(
+                "Do not use for general web search, area/near-me searches or places along the route.",
+            ),
+        )
+        assertFalse(
+            "schema instructions stay English-only",
+            Regex("[\\u0400-\\u04FF]").containsMatchIn(description),
+        )
     }
 
     @Test

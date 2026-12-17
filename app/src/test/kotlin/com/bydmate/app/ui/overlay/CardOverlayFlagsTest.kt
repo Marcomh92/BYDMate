@@ -307,9 +307,21 @@ class CardOverlayFlagsTest {
 
     private fun cardKeysFromSources(): Set<String> {
         val refs = """R\.string\.(card_\w+)""".toRegex()
-        val overlay = mainSource("ui/overlay/CardOverlayContent.kt")
-        val voice = mainSource("voice/VoiceController.kt")
-        return (refs.findAll(overlay) + refs.findAll(voice)).map { it.groupValues[1] }.toSet()
+        // Every production site that resolves a card_* string for a card or its feedback:
+        // the overlay renderer, the voice feedback toasts, the contact phone-type label
+        // mapping (U3: card_contact_phone_*), and the place-word producers. A new producer
+        // must join this list — the coded-vs-XML equality below then forces its strings to
+        // ship in RU+EN (scanning all of main would instead phantom-match commented-out refs).
+        val producers = listOf(
+            "ui/overlay/CardOverlayContent.kt",
+            "voice/VoiceController.kt",
+            "agent/contacts/ContactResults.kt",
+            "agent/poi/PoiDisplayWords.kt",
+            "agent/place/PlaceDetailsToolContributor.kt",
+        )
+        return producers.flatMap { relative -> refs.findAll(mainSource(relative)) }
+            .map { it.groupValues[1] }
+            .toSet()
     }
 
     private fun cardKeysFromXml(xml: String): Set<String> =

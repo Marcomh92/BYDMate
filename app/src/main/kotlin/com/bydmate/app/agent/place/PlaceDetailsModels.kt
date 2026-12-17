@@ -7,10 +7,11 @@ import java.security.MessageDigest
 /**
  * One place found by a details lookup, normalised across the Google / OSM / Brave backends.
  *
- * Only values a backend actually returned are set: an unknown address, opening hours or coordinate
- * stays null so the presentation layer can omit it instead of inventing one. Text fields are
- * bounded by [placeName], [placeAddress] and [placeHours] so the JSON result, the card and the
- * choice rows all see the same clipped values.
+ * Only values a backend actually returned are set: an unknown address, opening hours, phone or
+ * coordinate stays null so the presentation layer can omit it instead of inventing one. Display
+ * text fields are backend-trimmed and otherwise unbounded so the JSON result, the card and the
+ * choice rows all see the complete values; [phone] is trimmed only and never clipped because a
+ * truncated number would be wrong and undialable.
  */
 internal data class PlaceDetails(
     val name: String,
@@ -20,25 +21,12 @@ internal data class PlaceDetails(
     /** Today's opening hours as returned or parsed; null when unknown or unparseable. */
     val hoursToday: String?,
     val id: String = "",
+    /** Backend-returned business phone number, trimmed; null when the backend gave none. */
+    val phone: String? = null,
 )
 
-/** UTF-8 byte budgets shared by every place text path (JSON result, card, choice detail). */
-internal object PlaceTextBudget {
-    const val NAME_BYTES = 100
-    const val ADDRESS_BYTES = 160
-    const val HOURS_BYTES = 110
-}
-
-/** Normalises a backend place name to the shared unbounded-input-safe budget. */
-internal fun placeName(raw: String): String = clipBytes(raw.trim(), PlaceTextBudget.NAME_BYTES)
-
-/** Normalises a backend address, or null when absent, to the shared budget. */
-internal fun placeAddress(raw: String?): String? =
-    raw?.trim()?.takeIf { it.isNotEmpty() }?.let { clipBytes(it, PlaceTextBudget.ADDRESS_BYTES) }
-
-/** Normalises backend opening hours, or null when absent, to the shared budget. */
-internal fun placeHours(raw: String?): String? =
-    raw?.trim()?.takeIf { it.isNotEmpty() }?.let { clipBytes(it, PlaceTextBudget.HOURS_BYTES) }
+/** Normalises a backend phone number to trimmed non-blank text, or null when absent. */
+internal fun placePhone(raw: String?): String? = raw?.trim()?.takeIf { it.isNotEmpty() }
 
 /** Appends [city] to [query] unless the query already names it. */
 internal fun queryWithCity(query: String, city: String?): String {
@@ -70,30 +58,4 @@ internal sealed interface PlaceLookupResult {
 
     /** [status] is a stable machine tag (`key_missing`, `no_fix`, `timeout`, `failed`). */
     data class Failed(val status: String, val hint: String) : PlaceLookupResult
-}
-
-/**
- * Clips [value] so its UTF-8 encoding fits [maxBytes], never splitting a surrogate pair, and marks
- * a cut with a trailing ellipsis. Used to keep place results inside the 1,200-byte append cap.
- */
-internal fun clipBytes(value: String, maxBytes: Int): String {
-    if (value.toByteArray(Charsets.UTF_8).size <= maxBytes) return value
-    val ellipsis = "…"
-    val ellipsisBytes = ellipsis.toByteArray(Charsets.UTF_8).size
-    if (maxBytes <= ellipsisBytes) return ""
-    val budget = maxBytes - ellipsisBytes
-    var used = 0
-    val out = StringBuilder()
-    var index = 0
-    while (index < value.length) {
-        val codePoint = value.codePointAt(index)
-        val chars = Character.charCount(codePoint)
-        val piece = value.substring(index, index + chars)
-        val pieceBytes = piece.toByteArray(Charsets.UTF_8).size
-        if (used + pieceBytes > budget) break
-        out.append(piece)
-        used += pieceBytes
-        index += chars
-    }
-    return out.append(ellipsis).toString()
 }

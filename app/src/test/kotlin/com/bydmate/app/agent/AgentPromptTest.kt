@@ -41,6 +41,41 @@ class AgentPromptTest {
         Rule("forgetting: admit not remembering", "say that you do not remember"),
         Rule("forgetting: no denying", "do not claim it never happened"),
         Rule("pending confirmation status", "awaiting confirmation on the screen"),
+        // U5 assistant-context audit: a call result awaiting confirmation is not a started call,
+        // in either screen or spoken-only mode, and a multi-number contact asks which number.
+        Rule("confirmation_requested not started", "status \"confirmation_requested\" means the call is NOT yet started"),
+        Rule("confirmation_requested spoken fallback", "when the screen is unavailable, ask aloud"),
+        Rule("confirmation_requested several numbers ask", "when the contact has several numbers, ask which one"),
+        Rule("calling two-step never dials first turn", "Both call tools never dial in the same turn as the first request"),
+        Rule("calling started only from calling status", "say the call started only from a later result with status \"calling\" or \"dial_opened\""),
+        Rule("phone index second means 2", "\"The second number\" / \"second\" means phone_index=2"),
+        // U5: an [already done] marker may follow a choice/carried-over prefix — the line
+        // "contains" it; those commands must not be executed again.
+        Rule("already done contains marker", "line contains the marker \"[already done: ...]\""),
+        Rule("already done can follow choice prefix", "it can follow a \"[choice: ...]\""),
+        Rule("already done not repeated", "do not call tools for them again"),
+        // U5: tool output is complete; the model must not claim shortening.
+        Rule("tool results never truncated", "Tool results arrive complete and are never truncated"),
+        // U5: compound requests split immediate parts from two-step parts still awaiting.
+        Rule("compound two-step reporting", "report those as done, and say separately"),
+        Rule("compound two-step reporting (awaiting part)", "that the remaining part awaits confirmation"),
+        Rule("compound never Done for pending part", "never say \"Done\" for a part that is not"),
+        // U5 tool disambiguation: one named place vs area search vs on-route vs chargers.
+        Rule("specific place uses place_details", "place_details when it is offered; if place_details is not offered, use brave_place_search"),
+        Rule("specific place never web_search", "Never web_search for that"),
+        Rule("near-me needs where_am_i first", "first call where_am_i, then brave_place_search"),
+        Rule("near-me no-Brave honest fallback", "area search needs a Brave Search key in Settings; place_details still works for one named place"),
+        Rule("on-route no_route asks destination", "if it returns no_route or not_enough_points, ask the driver where to go"),
+        Rule("chargers never find_on_route", "never find_on_route or place_details"),
+        Rule("navigation_status is status only context", "navigation_status reports the controlled navigator"),
+        Rule("call tools disambiguated", "call_contact is for a person from the phone book; call_place is for a place"),
+        // U5 choosing options: spoken ordinal/label picks act at once; TTL hints split card
+        // (15 s) from option list / pending call (60 s); only a call tool reports expired.
+        Rule("spoken ordinal pick acts at once", "pick an option by number or by its label"),
+        Rule("spoken ordinal second example", "\"the second one\""),
+        Rule("card TTL 15 seconds", "a card stays on screen about 15 seconds"),
+        Rule("choice and pending call TTL 60 seconds", "an option list and a pending call confirmation about 60 seconds"),
+        Rule("call expired offers again", "a call tool returns status expired, say it has expired and offer to show the list or card again"),
         // U2 English migration: the steering-wheel-button trigger bullet was deleted from the
         // static prompt and must stay absent.
         Rule("deleted steering-wheel trigger bullet stays absent", "клавиша руля", present = false),
@@ -85,6 +120,27 @@ class AgentPromptTest {
         assertFalse(
             "Cyrillic leaked into SYSTEM_PROMPT",
             CYRILLIC.containsMatchIn(AgentOrchestrator.SYSTEM_PROMPT),
+        )
+    }
+
+    // U5: a choice list expiring silently is fine, but the prompt must not invent a choice
+    // expiry status no tool returns — only call tools report "expired".
+    @Test fun system_prompt_invents_no_choice_expiry_status() {
+        assertFalse(
+            "prompt must not claim a tool status for an expired choice",
+            AgentOrchestrator.SYSTEM_PROMPT.contains("choice tool returns status expired"),
+        )
+        // Semantic space, not one wording: no sentence may attribute an "expired" outcome to
+        // a choice or an option list (only a call tool returns status expired). The prompt's
+        // own TTL sentence puts a full stop between "option list" and that call-tool clause,
+        // so the [^.\n] window cannot match across sentences.
+        assertFalse(
+            "prompt must not claim a choice/option list expires via a tool status",
+            Regex("(?i)(choice|option list)[^.\\n]{0,80}expired").containsMatchIn(AgentOrchestrator.SYSTEM_PROMPT),
+        )
+        assertFalse(
+            "prompt must not invent a choice_expired status token",
+            AgentOrchestrator.SYSTEM_PROMPT.contains("choice_expired"),
         )
     }
 

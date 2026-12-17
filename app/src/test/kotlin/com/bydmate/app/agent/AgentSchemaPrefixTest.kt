@@ -154,6 +154,94 @@ class AgentSchemaPrefixTest {
         val CYRILLIC = Regex("[\\u0400-\\u04FF]")
     }
 
+    // W1/A1: the keyed web_search variant exposes exactly the six grounding params with the
+    // client defaults/ranges; the keyless variant is the legacy minimal {query} schema.
+    // search_lang is derived from the app voice language and never exposed to the model.
+    @Test fun `keyed web_search schema exposes exactly six params with defaults and ranges`() {
+        val fn = function(agentToolSchemas(true, braveWebSearch = true), "web_search")!!
+        assertEquals(
+            "Brave grounding web search: returns relevant search results with extracted page content " +
+                "(title, url, page snippets). Raise maximum_number_of_tokens for deeper answers.",
+            fn.getString("description"),
+        )
+        val params = fn.getJSONObject("parameters")
+        val props = params.getJSONObject("properties")
+        assertEquals(
+            setOf("query", "count", "maximum_number_of_tokens", "freshness", "country", "spellcheck"),
+            (0 until props.length()).map { props.names()!!.getString(it) }.toSet(),
+        )
+        assertEquals("string", props.getJSONObject("query").getString("type"))
+        assertEquals("integer", props.getJSONObject("count").getString("type"))
+        assertEquals("results 1..50, default 4", props.getJSONObject("count").getString("description"))
+        assertEquals("integer", props.getJSONObject("maximum_number_of_tokens").getString("type"))
+        assertEquals(
+            "page content budget 1024..8192 tokens, default 4096",
+            props.getJSONObject("maximum_number_of_tokens").getString("description"),
+        )
+        assertEquals("string", props.getJSONObject("freshness").getString("type"))
+        assertEquals(
+            "time filter: pd|pw|pm|py or YYYY-MM-DDtoYYYY-MM-DD",
+            props.getJSONObject("freshness").getString("description"),
+        )
+        assertEquals("string", props.getJSONObject("country").getString("type"))
+        assertEquals("boolean", props.getJSONObject("spellcheck").getString("type"))
+        assertFalse(props.has("search_lang"))
+        assertEquals(
+            listOf("query"),
+            (0 until params.getJSONArray("required").length()).map { params.getJSONArray("required").getString(it) },
+        )
+        // No separate brave_web_search tool is advertised in either variant.
+        assertNull(function(agentToolSchemas(true, braveWebSearch = true), "brave_web_search"))
+        // The defaults in the schema mirror the client constants.
+        assertEquals(4, BraveLlmContextOptions.DEFAULT_COUNT)
+        assertEquals(50, BraveLlmContextOptions.MAX_COUNT)
+        assertEquals(4096, BraveLlmContextOptions.DEFAULT_MAX_TOKENS)
+        assertEquals(1024, BraveLlmContextOptions.MIN_TOKENS)
+        assertEquals(8192, BraveLlmContextOptions.MAX_TOKENS)
+    }
+
+    @Test fun `keyless web_search schema stays the legacy minimal query schema`() {
+        for (live in listOf(true, false)) {
+            val fn = function(agentToolSchemas(live, braveWebSearch = false), "web_search")!!
+            assertEquals("Web search outside other tools.", fn.getString("description"))
+            val params = fn.getJSONObject("parameters")
+            val props = params.getJSONObject("properties")
+            assertEquals(1, props.length())
+            assertEquals("string", props.getJSONObject("query").getString("type"))
+            assertEquals(
+                listOf("query"),
+                (0 until params.getJSONArray("required").length()).map {
+                    params.getJSONArray("required").getString(it)
+                },
+            )
+        }
+        // The default (no brave flag) keeps legacy callers keyless.
+        val byDefault = function(agentToolSchemas(true), "web_search")!!
+        assertEquals(1, byDefault.getJSONObject("parameters").getJSONObject("properties").length())
+    }
+
+    // U5: remember_fact/forget_fact document the pinned slot values in the property
+    // description, derived from the same enum the schema advertises — the two must never drift.
+    @Test fun `memory slot descriptions match the advertised slot enum`() {
+        val expectedSlots = DriverMemory.Slot.entries.map { it.key }
+        assertEquals(listOf("name", "climate_pref", "seat_pref", "charge_pref", "nav_pref"), expectedSlots)
+        for (tool in listOf("remember_fact", "forget_fact")) {
+            val slot = function(agentToolSchemas(true), tool)!!
+                .getJSONObject("parameters").getJSONObject("properties").getJSONObject("slot")
+            assertEquals(
+                "$tool slot description",
+                "Pinned slot: " + expectedSlots.joinToString(", "),
+                slot.getString("description"),
+            )
+            val enumValues = slot.getJSONArray("enum")
+            assertEquals(
+                "$tool slot enum must equal DriverMemory.Slot keys",
+                expectedSlots,
+                (0 until enumValues.length()).map { enumValues.getString(it) },
+            )
+        }
+    }
+
     @Test fun `core schemas expose 35 live tools and 29 detached tools`() {
         val live = agentToolSchemas(true)
         val detached = agentToolSchemas(false)
@@ -170,5 +258,8 @@ class AgentSchemaPrefixTest {
         assertTrue(withheld.all { it in liveNames })
         assertTrue(withheld.none { it in detachedNames })
         assertEquals(liveNames - withheld, detachedNames)
+        // The keyed web_search variant replaces the tool in place: counts are unchanged.
+        assertEquals(35, agentToolSchemas(true, braveWebSearch = true).length())
+        assertEquals(29, agentToolSchemas(false, braveWebSearch = true).length())
     }
 }

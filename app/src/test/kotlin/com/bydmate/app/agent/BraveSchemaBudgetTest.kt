@@ -29,10 +29,10 @@ import org.junit.Test
  * pack list below must be kept in sync with `di/BraveContributorModule` and the other
  * contributor modules. No absolute cap is asserted here: the 15,000-char gate stays on the
  * legacy-only fixture in [AgentSchemaPrefixTest], and the pre-existing full-set overage is
- * recorded in `known_issues/BUG-008-full-tool-schema-over-15k.md` (measured 2026-12-16:
- * keyed 20,016 chars / 20,018 bytes, keyless 16,783 / 16,785, legacy 12,558 / 12,560; the
- * fixture now also includes the place pack and U2 reworded descriptions since the 12-15
- * measurement — BUG-008 still holds the old numbers).
+ * recorded in `known_issues/BUG-008-full-tool-schema-over-15k.md` (measured 2026-12-16
+ * post-W1: keyed 22,477 chars / 22,479 bytes, keyless 16,783 / 16,785, legacy 12,558 / 12,560;
+ * the keyed figure grew with the six-parameter `web_search` schema and the Brave-pack rewording —
+ * BUG-008 still holds older numbers; see also the `SCHEMA_BUDGET` lines printed by this class).
  */
 class BraveSchemaBudgetTest {
 
@@ -52,7 +52,7 @@ class BraveSchemaBudgetTest {
         )
         return setOf(
             brave,
-            CallToolContributor(mockk(relaxed = true), mockk(relaxed = true), mockk(relaxed = true)),
+            CallToolContributor(),
             ChoiceToolContributor(mockk(relaxed = true)),
             ContactsToolContributor(mockk(relaxed = true), mockk(relaxed = true), mockk(relaxed = true)),
             ContextToolContributor(mockk(relaxed = true), mockk(relaxed = true)),
@@ -138,12 +138,13 @@ class BraveSchemaBudgetTest {
         // The binding cap lives in AgentSchemaPrefixTest; this records the number for the report.
     }
 
-    // U2 acceptance criterion 3: tool exposure stays 47/52 live and 35 detached. The key gates
-    // only the five Brave tools; the automation filter withholds run/set/create/guide plus
-    // remember/forget and every non-automation feature pack.
-    @Test fun `assembled exposure counts stay 52 keyed 47 keyless live and 35 detached`() = runTest {
-        assertEquals(52, toolNames(toolsWithFullSet(keyPresent = true).schemas()).size)
-        assertEquals(47, toolNames(toolsWithFullSet(keyPresent = false).schemas()).size)
+    // U2-CORE acceptance criterion: adding `call_place` raises the live exposure by one
+    // (53 keyed / 48 keyless) while the detached count stays 35 because call tools are not
+    // offered in automation. The key gates only the five Brave tools; the automation filter
+    // withholds run/set/create/guide plus remember/forget and every non-automation pack.
+    @Test fun `assembled exposure counts stay 53 keyed 48 keyless live and 35 detached`() = runTest {
+        assertEquals(53, toolNames(toolsWithFullSet(keyPresent = true).schemas()).size)
+        assertEquals(48, toolNames(toolsWithFullSet(keyPresent = false).schemas()).size)
         assertEquals(
             35,
             toolNames(toolsWithFullSet(keyPresent = true).schemas(includeAutomationTools = false)).size,
@@ -151,6 +152,33 @@ class BraveSchemaBudgetTest {
         assertEquals(
             35,
             toolNames(toolsWithFullSet(keyPresent = false).schemas(includeAutomationTools = false)).size,
+        )
+    }
+
+    // W1/A1: in the full set the keyed web_search carries the six grounding params and the
+    // keyless one stays minimal. The 53/48/35 exposure counts themselves are pinned by the
+    // neighboring `assembled exposure counts stay 53 keyed 48 keyless live and 35 detached` test.
+    @Test fun `full set web_search variant follows the brave key`() = runTest {
+        suspend fun webSearch(keyPresent: Boolean): org.json.JSONObject {
+            val schemas = toolsWithFullSet(keyPresent).schemas()
+            return (0 until schemas.length())
+                .map { schemas.getJSONObject(it).getJSONObject("function") }
+                .first { it.getString("name") == "web_search" }
+        }
+        val keyed = webSearch(true)
+        assertEquals(
+            6,
+            keyed.getJSONObject("parameters").getJSONObject("properties").length(),
+        )
+        assertEquals(
+            1,
+            webSearch(false).getJSONObject("parameters").getJSONObject("properties").length(),
+        )
+        val on = toolsWithFullSet(true).schemas().toString()
+        val off = toolsWithFullSet(false).schemas().toString()
+        println(
+            "SCHEMA_BUDGET w1 keyed chars=${on.length} bytes=${on.toByteArray(Charsets.UTF_8).size} " +
+                "keyless chars=${off.length} bytes=${off.toByteArray(Charsets.UTF_8).size}",
         )
     }
 

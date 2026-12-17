@@ -1,6 +1,7 @@
 package com.bydmate.app.agent.place
 
 import android.util.Log
+import com.bydmate.app.agent.BRAVE_SEARCH_LANGS
 import com.bydmate.app.agent.poi.BravePlace
 import com.bydmate.app.agent.poi.BravePlacePoiClient
 import com.bydmate.app.agent.poi.BravePlaceQuery
@@ -13,6 +14,27 @@ import java.util.Locale
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.CancellationException
+
+/**
+ * Maps one Brave place result to a complete [PlaceDetails], or null when it has no finite
+ * coordinates or name. Shared by the resolver and `brave_place_search` candidate caching.
+ */
+internal fun BravePlace.toPlaceDetails(): PlaceDetails? {
+    val lat = latitude ?: return null
+    val lon = longitude ?: return null
+    if (!lat.isFinite() || !lon.isFinite()) return null
+    val trimmedName = name.trim()
+    if (trimmedName.isEmpty()) return null
+    return PlaceDetails(
+        id = "brave:$id",
+        name = trimmedName,
+        address = address?.trim()?.takeIf { it.isNotEmpty() },
+        lat = lat,
+        lon = lon,
+        hoursToday = todayHours?.trim()?.takeIf { it.isNotEmpty() },
+        phone = placePhone(phone),
+    )
+}
 
 /**
  * Picks the backend for `place_details` and owns the honest-key rule.
@@ -71,6 +93,19 @@ class PlaceDetailsResolver @Inject constructor(
         }
     }
 
+    /**
+     * Resolves [query] through the Brave place backend only, using the live Brave key and cache.
+     * `call_place` uses this as its fallback only when the primary place lookup fails while a
+     * Brave key is configured and `poi_source` is left auto/blank; the honest `key_missing`
+     * failure is returned when no key exists.
+     */
+    internal suspend fun lookupBrave(
+        query: String,
+        city: String?,
+        location: RouteAnchor?,
+        language: String,
+    ): PlaceLookupResult = brave(query, city, location, language)
+
     private suspend fun auto(
         query: String,
         city: String?,
@@ -117,7 +152,7 @@ class PlaceDetailsResolver @Inject constructor(
         if (apiKey.isEmpty()) return PlaceLookupResult.Failed("key_missing", BRAVE_KEY_MISSING)
         return cachedLookup(Lookup(SOURCE_BRAVE, query, city, location, language)) {
             braveClient.placeSearch(apiKey, braveQuery(query, city, location, language))
-                .map { places -> places.mapNotNull(::toPlaceDetails) }
+                .map { places -> places.mapNotNull { it.toPlaceDetails() } }
         }
     }
 
@@ -145,22 +180,6 @@ class PlaceDetailsResolver @Inject constructor(
         // Brave's ui_lang enum only accepts <lang>-<REGION> locales; omit it like the on-route client.
         uiLang = null,
     )
-
-    private fun toPlaceDetails(place: BravePlace): PlaceDetails? {
-        val lat = place.latitude ?: return null
-        val lon = place.longitude ?: return null
-        if (!lat.isFinite() || !lon.isFinite()) return null
-        val name = placeName(place.name)
-        if (name.isEmpty()) return null
-        return PlaceDetails(
-            id = "brave:${place.id}",
-            name = name,
-            address = placeAddress(place.address),
-            lat = lat,
-            lon = lon,
-            hoursToday = placeHours(place.todayHours),
-        )
-    }
 
     private suspend fun cachedLookup(
         lookup: Lookup,
@@ -218,8 +237,6 @@ class PlaceDetailsResolver @Inject constructor(
         const val SOURCE_BRAVE = "brave"
         const val MAX_RESULTS = 5
         const val BRAVE_RADIUS_METERS = 20_000
-
-        val BRAVE_SEARCH_LANGS = setOf("ar", "de", "en", "es", "nl", "pl", "ro", "ru", "tr", "uk")
 
         const val GOOGLE_KEY_MISSING = "нужен ключ Google Maps Platform в настройках"
         const val BRAVE_KEY_MISSING = "нужен ключ Brave Search в настройках"

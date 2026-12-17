@@ -11,6 +11,7 @@ import com.bydmate.app.BuildConfig
 import com.bydmate.app.agent.cards.CardEmissionGate
 import com.bydmate.app.agent.cards.CardPayloads
 import com.bydmate.app.agent.cards.CardPresenter
+import com.bydmate.app.agent.place.PlaceDetailsToolContributor
 import com.bydmate.app.cluster.ClusterMode
 import com.bydmate.app.cluster.ClusterVoiceControl
 import com.bydmate.app.camera.BlindSpotPreferences
@@ -126,7 +127,7 @@ import kotlin.math.roundToInt
  * Tool registry + executor for the voice agent. Tools are the ONLY surface the
  * LLM sees: reads go through existing repositories, writes go exclusively through
  * ActionDispatcher (kind="param"/"media_volume") so every safety gate applies.
- * Executor results are compact JSON strings fed back as tool-role messages.
+ * Executor results are tool-role message strings (JSON or the tool's natural text form).
  */
 @Singleton
 class AgentTools @Inject @Suppress("LongParameterList") constructor( // Hilt-injected dependencies
@@ -225,6 +226,16 @@ class AgentTools @Inject @Suppress("LongParameterList") constructor( // Hilt-inj
     internal fun injectCardEmission(presenter: CardPresenter, gate: CardEmissionGate) {
         cardPresenter = presenter
         cardEmissionGate = gate
+    }
+
+    // Same method-injection reason as splitPrefs above. Null until Hilt injects it; a dangerous
+    // action's confirmation overlay is then shown without pinning the assistant session.
+    private var surfaceLease: SessionSurfaceLease? = null
+
+    /** Called by Hilt after construction; call manually in unit tests of the confirmation pin. */
+    @Inject
+    internal fun injectSurfaceLease(lease: SessionSurfaceLease) {
+        surfaceLease = lease
     }
 
     /** Callback wired by [AgentOrchestrator] to drop active conversation history on forget_fact(all=true). */
@@ -375,7 +386,9 @@ class AgentTools @Inject @Suppress("LongParameterList") constructor( // Hilt-inj
     /** Test seam — overlay confirm gate for dangerous agent actions (П7). */
     internal var confirmGate: (Context, String, String, () -> Unit, () -> Unit) -> Boolean =
         { ctx, ruleName, summary, onConfirm, onCancel ->
-            ConfirmOverlayManager.show(ctx, ruleName, summary, onConfirm, onCancel)
+            ConfirmOverlayManager.showLeased(
+                ctx, ruleName, summary, onConfirm, onCancel, surfaceLease = surfaceLease,
+            )
         }
 
     /** Test seam — scope that runs a confirmed dangerous dispatch off the UI thread. */
@@ -521,12 +534,49 @@ class AgentTools @Inject @Suppress("LongParameterList") constructor( // Hilt-inj
         }
     }
 
-    suspend fun schemas(includeAutomationTools: Boolean = true): JSONArray =
-        agentToolSchemas(includeAutomationTools).apply {
+    /**
+     * Tool schemas for this turn: the legacy set (whose `web_search` variant follows the live
+     * Brave key) plus the available feature packs. `brave_place_search` gets its
+     * `place_details` preference line only when both tools are in this build. The caller freezes
+     * one build per session.
+     */
+    suspend fun schemas(includeAutomationTools: Boolean = true): JSONArray {
+        val assembled = agentToolSchemas(includeAutomationTools, braveWebSearch = hasBraveKey()).apply {
             // Appended from the same registry execute() dispatches to. A name held by a legacy
             // branch below is shadowed by that branch, so pack names must stay disjoint from it.
             featureTools?.availableSchemas(includeAutomationTools)?.forEach { put(it) }
         }
+        applyPlaceSearchPreference(assembled)
+        return assembled
+    }
+
+    /**
+     * Gives `brave_place_search` its conditional description for this build: the preference line
+     * only when `place_details` is in the same array, base text otherwise. Copies the schema
+     * objects before editing so the contributors' shared static schemas stay untouched. A Brave
+     * key or `place_details_enabled` write drops the session freeze, so the next session rebuilds.
+     */
+    private fun applyPlaceSearchPreference(schemas: JSONArray) {
+        val functions = (0 until schemas.length()).mapNotNull { i ->
+            schemas.optJSONObject(i)?.optJSONObject("function")?.let { i to it }
+        }
+        val placeDetailsOffered =
+            functions.any { it.second.optString("name") == PlaceDetailsToolContributor.TOOL_NAME }
+        val (index, entry) = functions
+            .firstOrNull { it.second.optString("name") == BraveToolContributor.TOOL_PLACE } ?: return
+        val updatedFunction = JSONObject(entry.toString()).put(
+            "description",
+            bravePlaceSearchDescription(placeDetailsOffered),
+        )
+        val updatedEntry = schemas.optJSONObject(index)?.let { JSONObject(it.toString()) } ?: return
+        updatedEntry.put("function", updatedFunction)
+        schemas.put(index, updatedEntry)
+    }
+
+    /** True while a nonblank Brave key is configured; a failed settings read counts as no key. */
+    private suspend fun hasBraveKey(): Boolean = runCatchingCancellable {
+        settingsRepository.getString(SettingsRepository.KEY_BRAVE_API_KEY, "").isNotBlank()
+    }.getOrDefault(false)
 
     // runCatching swallows CancellationException (it is an Exception subtype), which would turn
     // a PTT-stop cancellation mid-suspend-call (e.g. ruleDao.getEnabled(), findByName()) into a
@@ -919,7 +969,8 @@ class AgentTools @Inject @Suppress("LongParameterList") constructor( // Hilt-inj
     // A Brave failure falls through to Exa, then to the primary connection's native search; only
     // when the whole chain fails does it collapse to the fixed Russian string: raw Throwable
     // messages from search engines are English and must never reach the LLM. A 200 with an empty
-    // grounding list is a Brave success (an honest "nothing found"), not a fallthrough.
+    // grounding list is a Brave success (an honest "nothing found"), not a fallthrough. The
+    // focused llm_context parameters ride the Brave leg only; Exa and native stay query-only.
     private suspend fun webSearch(args: JSONObject): String {
         val query = args.optString("query").trim()
         if (query.isEmpty()) return """{"error":"не указан запрос"}"""
@@ -928,7 +979,7 @@ class AgentTools @Inject @Suppress("LongParameterList") constructor( // Hilt-inj
         }.getOrDefault("")
         val brave = braveSearchClient
         if (braveKey.isNotBlank() && brave != null) {
-            brave.llmContext(braveKey, query).onSuccess { return it }
+            brave.llmContext(braveKey, query, llmContextOptions(args)).onSuccess { return it }
         }
         val exaKey = runCatchingCancellable {
             settingsRepository.getString(SettingsRepository.KEY_EXA_API_KEY, "")
@@ -939,6 +990,21 @@ class AgentTools @Inject @Suppress("LongParameterList") constructor( // Hilt-inj
         }
         return nativeSearch(query)
     }
+
+    /** Defensive read of the keyed `web_search` parameters; the client clamps count and tokens,
+     *  and `search_lang` follows the app's voice language instead of the model, omitted when the
+     *  language is outside Brave's [BRAVE_SEARCH_LANGS] allowlist. */
+    private fun llmContextOptions(args: JSONObject): BraveLlmContextOptions = BraveLlmContextOptions(
+        count = args.optInt("count", BraveLlmContextOptions.DEFAULT_COUNT),
+        maximumNumberOfTokens = args.optInt(
+            "maximum_number_of_tokens",
+            BraveLlmContextOptions.DEFAULT_MAX_TOKENS,
+        ),
+        freshness = args.optTrimmedString("freshness"),
+        country = args.optTrimmedString("country"),
+        searchLang = currentVoiceLanguage().code.trim().takeIf { it in BRAVE_SEARCH_LANGS },
+        spellcheck = args.optBooleanOrNull("spellcheck"),
+    )
 
     /** Native search of the PRIMARY connection; Google direct and custom connections have none. */
     private suspend fun nativeSearch(query: String): String {

@@ -33,6 +33,7 @@ import io.mockk.mockk
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.runTest
 import org.json.JSONArray
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -43,7 +44,7 @@ import org.robolectric.annotation.Config
 
 /**
  * Regressions from the 2026-12-10 Leopard 3 live drive:
- * 1. History is append-only, so a stored `find_chargers` result is never rewritten: a capped
+ * 1. History is append-only, so a stored `find_chargers` result is never rewritten: the full
  *    tool result keeps its bytes on every later turn and `navigate_to` always sees the same
  *    coordinates the model acted on.
  * 2. Exiting `split37` while BYDMate covered the split started relaunching NavigatorActivity;
@@ -82,11 +83,9 @@ class VoiceNavigationRegressionTest {
             """"direction_from_car":"северо-восток","lat":55.7620,"lon":37.6310,"status":"free","connectors_total":2,""" +
             """"connectors_free":1,"max_power_kw":80,"price_per_kwh":0.58,"currency":"BYN"}],""" +
             """"note":"distance_km по прямой; когда водитель выберет станцию, вызови navigate_to с её lat и lon"}"""
-        val fixtureBytes = chargersJson.toByteArray(Charsets.UTF_8).size
-        // Precondition for this regression test (not the cap path itself — that is pinned by the
-        // R1-30 trio): the live-drive fixture must stay under the 1 200-byte append cap so it is
-        // stored verbatim, and every later turn must replay those exact bytes.
-        assertTrue("fixture must stay under the 1200 B append cap: $fixtureBytes", fixtureBytes < 1_200)
+        // No append cap remains: the live-drive fixture is stored verbatim whatever its size,
+        // and every later turn must replay those exact bytes (the oversized-append cases are
+        // pinned by the R1-30 trio). The exact-equality assertions below are the invariant.
 
         val settings = mockk<SettingsRepository>(relaxed = true) {
             coEvery { isAgentEnabled() } returns true
@@ -127,6 +126,7 @@ class VoiceNavigationRegressionTest {
         assertTrue("expected the stored tool result in the replayed history", toolContents.any { it.isNotEmpty() })
         val stored = toolContents.first { it.isNotEmpty() }
         assertEquals("each request must carry exactly the one stored tool result", listOf(chargersJson), stored)
+        assertFalse("stored result must carry no truncated marker", JSONObject(stored.first()).has("truncated"))
         toolContents.filter { it.isNotEmpty() }.forEach { assertEquals("a later turn rewrote the stored tool result", stored, it) }
         assertTrue("lost charger coordinates: ${stored.first()}", stored.first().contains("55.762"))
         assertTrue("lost charger name: ${stored.first()}", stored.first().contains("Станция Южная"))

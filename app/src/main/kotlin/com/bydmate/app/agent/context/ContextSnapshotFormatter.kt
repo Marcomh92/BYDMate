@@ -10,12 +10,12 @@ import org.json.JSONObject
 /**
  * Compact JSON for the read-only context tools.
  *
- * The output is bounded ([MAX_JSON_CHARS]) because it re-enters the model's history and is paid for
- * on every later turn of the session; the caps are sized for the *escaped* length, since `org.json`
- * turns a `"` into two characters. Unknown stays unknown: a value the snapshot lacks is omitted,
- * never written as zero, and a stale snapshot reports its freshness instead of a state the car may
- * no longer be in (DPP-003). Field names follow the existing tools (`street`, `maneuver` as the
- * spoken phrase) so two answers about the same route cannot disagree on vocabulary.
+ * Values are returned in full: no field is clipped and no result is dropped for length, so the
+ * model sees the same strings the snapshot holds. Unknown stays unknown: a value the snapshot
+ * lacks is omitted, never written as zero, and a stale snapshot reports its freshness instead of
+ * a state the car may no longer be in (DPP-003). Field names follow the existing tools (`street`,
+ * `maneuver` as the spoken phrase) so two answers about the same route cannot disagree on
+ * vocabulary.
  */
 internal object ContextSnapshotFormatter {
 
@@ -42,7 +42,7 @@ internal object ContextSnapshotFormatter {
         json.put("bsd", "unavailable")
         json.put("nav_pilot", "unavailable")
         json.put("note", NOTE_ADAS)
-        return bounded(json, optional = listOf("cruise_mode", "note"))
+        return json.toString()
     }
 
     /** What the app launched, plus the live guidance the hub holds for it. */
@@ -51,10 +51,10 @@ internal object ContextSnapshotFormatter {
         val json = JSONObject().put("ok", true)
         if (route != null) {
             json.put("route_source", "app")
-            json.put("provider", clip(route.providerId, MAX_PROVIDER))
-            json.put("destination", clip(route.destination, MAX_DESTINATION))
+            json.put("provider", route.providerId)
+            json.put("destination", route.destination)
             if (route.waypoints.isNotEmpty()) {
-                json.put("stops", JSONArray(route.waypoints.take(2).map { clip(it, MAX_STOP) }))
+                json.put("stops", JSONArray(route.waypoints))
             }
             val ageMs = (nowMs - route.startedAtMs).coerceAtLeast(0L)
             json.put("route_age_s", ageMs / 1000)
@@ -70,16 +70,16 @@ internal object ContextSnapshotFormatter {
             NavManeuverCodes.gaodePhrase(snapshot.maneuverGaode)?.let { json.put("maneuver", it) }
             if (snapshot.maneuverGaode > 0) json.put("maneuver_code", snapshot.maneuverGaode)
             if (snapshot.maneuverRaw.isNotBlank()) {
-                json.put("maneuver_text", clip(snapshot.maneuverRaw, MAX_MANEUVER_TEXT))
+                json.put("maneuver_text", snapshot.maneuverRaw)
             }
             // 0 is the hub's "never read", not "at the turn".
             if (snapshot.distanceMeters > 0) json.put("distance_m", snapshot.distanceMeters)
-            if (snapshot.road.isNotBlank()) json.put("street", clip(snapshot.road, MAX_STREET))
+            if (snapshot.road.isNotBlank()) json.put("street", snapshot.road)
             if (snapshot.etaSeconds > 0) json.put("eta_s", snapshot.etaSeconds)
             if (snapshot.totalDistMeters > 0) json.put("total_m", snapshot.totalDistMeters)
             if (snapshot.speedLimit > 0) json.put("speed_limit", snapshot.speedLimit)
         }
-        return bounded(json, optional = listOf("maneuver_code", "maneuver_text", "stops", "street"))
+        return json.toString()
     }
 
     /** 2 = off, 5 = throttle override, the rest of 3..7 = active; anything else is not a state. */
@@ -98,41 +98,8 @@ internal object ContextSnapshotFormatter {
         .put("message", reason)
         .toString()
 
-    /**
-     * Serializes [json], dropping [optional] fields from the least essential on until the string
-     * fits [MAX_JSON_CHARS]. The caps above are already sized to fit; this is the guard that keeps a
-     * future field from silently doubling the cost of every later turn.
-     */
-    private fun bounded(json: JSONObject, optional: List<String>): String {
-        var out = json.toString()
-        for (key in optional) {
-            if (out.length <= MAX_JSON_CHARS) return out
-            json.remove(key)
-            out = json.toString()
-        }
-        // The mandatory fields alone must fit; if a future field breaks that, answer honestly
-        // instead of shipping a result the budget cannot pay for on every later turn.
-        return if (out.length <= MAX_JSON_CHARS) out else error(STATUS_TOO_LARGE, NOTE_TOO_LARGE)
-    }
-
-    private fun clip(value: String, max: Int): String {
-        if (value.length <= max) return value
-        var end = max - 1
-        // Never split a surrogate pair: the JSON string would carry a lone surrogate.
-        if (end > 0 && Character.isHighSurrogate(value[end - 1])) end--
-        return value.take(end) + "…"
-    }
-
-    private const val MAX_JSON_CHARS = 400
     private const val MAX_AGE_MS = 5_000L
-    private const val MAX_DESTINATION = 40
-    private const val MAX_STOP = 20
-    private const val MAX_PROVIDER = 12
-    private const val MAX_MANEUVER_TEXT = 28
-    private const val MAX_STREET = 20
     private const val NOTE_ADAS = "BSD и nav-pilot — только push-события"
-    private const val NOTE_TOO_LARGE = "ответ не влез в бюджет контекста"
     private const val STATUS_NO_DATA = "no_vehicle_data"
     private const val STATUS_NO_ROUTE = "no_active_route"
-    private const val STATUS_TOO_LARGE = "result_too_large"
 }

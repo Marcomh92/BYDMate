@@ -11,8 +11,8 @@ import org.junit.Test
 
 /**
  * Result-body contract of [PoiPresentation]: the model gets labels only (never a detour number),
- * the hint is worded per screen availability, long routes carry a sampling caveat, and the
- * worst case fits the 400-character budget.
+ * the hint is worded per screen availability, long routes carry a sampling caveat, and labels
+ * are carried in full — no character budget clips them.
  */
 class PoiPresentationResultTest {
 
@@ -119,9 +119,8 @@ class PoiPresentationResultTest {
     }
 
     @Test
-    fun `five max-length labels fit the character budget in both modes`() {
-        val labels = listOf("Б", "В", "Г", "Д", "Е").map { "А".repeat(39) + it }
-        assertTrue(labels.all { it.length == 40 })
+    fun `five long labels are carried in full in both modes`() {
+        val labels = listOf("Б", "В", "Г", "Д", "Е").map { "А".repeat(79) + it }
         val ranked = labels.mapIndexed { index, label ->
             RankedPoi(
                 PoiCandidate("id-$index", label, PoiKind.FUEL, 55.0, 37.0, null),
@@ -133,15 +132,29 @@ class PoiPresentationResultTest {
         val options = PoiPresentation.options(ranked, DetourBasis.ESTIMATE, words)
 
         assertEquals(labels, options.map { it.label })
-        assertTrue(PoiPresentation.resultJson(options, DetourBasis.ESTIMATE, shownOnScreen = false).length <= 400)
-        assertTrue(PoiPresentation.resultJson(options, DetourBasis.ESTIMATE, shownOnScreen = true).length <= 400)
+        for (shownOnScreen in listOf(false, true)) {
+            val json = JSONObject(PoiPresentation.resultJson(options, DetourBasis.ESTIMATE, shownOnScreen))
+            val carried = json.getJSONArray("options")
+            assertEquals(labels, (0 until carried.length()).map { carried.getString(it) })
+        }
     }
 
     @Test
-    fun `clip never splits a surrogate pair`() {
-        val clipped = PoiPresentation.clip("A".repeat(38) + "\uD83D\uDE00" + "B".repeat(10), 40)
+    fun `a long label with an emoji is preserved in full`() {
+        val name = "A".repeat(38) + "\uD83D\uDE00" + "B".repeat(20)
+        val ranked = listOf(
+            RankedPoi(
+                PoiCandidate("id-1", name, PoiKind.FUEL, 55.0, 37.0, null),
+                detourMeters = 100,
+                progressFraction = 0.5,
+                basis = DetourBasis.ESTIMATE,
+            ),
+        )
+        val options = PoiPresentation.options(ranked, DetourBasis.ESTIMATE, words)
 
-        assertEquals("A".repeat(38) + "…", clipped)
+        assertEquals(name, options.single().label)
+        val json = JSONObject(PoiPresentation.resultJson(options, DetourBasis.ESTIMATE, shownOnScreen = false))
+        assertEquals(name, json.getJSONArray("options").getString(0))
     }
 
     @Test
@@ -155,6 +168,6 @@ class PoiPresentationResultTest {
 }
 
 // Logic verified: model result body (labels only, source mapping, hint wording, caveat,
-// 400-char budget, surrogate-safe clip, formatKm) with the RU display-words seam wired in.
+// full long labels including surrogate-pair emoji, formatKm) with the RU display-words seam.
 // Bugs documented: none. Fakes updated: none (uses ruPoiDisplayWords() fixture).
 // Review status: self-reviewed against PoiPresentation contract.

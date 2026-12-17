@@ -6,10 +6,10 @@ import org.json.JSONObject
 /**
  * Schemas for the two contact tools.
  *
- * Terse on purpose: the whole tool block rides every request, and the pair must stay within the
- * 1,200-character budget. `search_contacts` returns the number only for a single match; several
- * matches come back as a pick list the model must offer. `navigate_to_contact` only resolves a
- * stored postal address — the model then calls `navigation_start` itself.
+ * Terse on purpose: the whole tool block rides every request. `search_contacts` returns the
+ * number only for a single match; several matches come back as a pick list the model must offer.
+ * `navigate_to_contact` only resolves a stored postal address — the model then calls
+ * `navigation_start` itself.
  */
 internal fun searchContactsSchema(): JSONObject = toolSchema(
     name = ContactsToolContributor.TOOL_SEARCH,

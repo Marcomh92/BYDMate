@@ -32,6 +32,12 @@ class ChoiceToolContributorTest {
         val function = contributor.schemas().single().getJSONObject("function")
 
         assertEquals("present_options", function.getString("name"))
+        // U5: the 60-second choice TTL is part of the model-facing description.
+        assertEquals(
+            "Show the choice options as a list on the screen. Call it and immediately ask which option. " +
+                "Returns the number of options, not text. The list stays valid for about 60 seconds.",
+            function.getString("description"),
+        )
         assertTrue(contributor.supports(function.getString("name")))
         val optionsSchema = function.getJSONObject("parameters")
             .getJSONObject("properties").getJSONObject("options")
@@ -154,10 +160,11 @@ class ChoiceToolContributorTest {
     }
 
     @Test
-    fun `long title is truncated`() = runTest {
-        contributor.execute(call(), rawArgs(JSONObject().put("label", "A"), title = "T".repeat(60)))
+    fun `long title is preserved in full`() = runTest {
+        val title = "T".repeat(60)
+        contributor.execute(call(), rawArgs(JSONObject().put("label", "A"), title = title))
 
-        assertEquals("T".repeat(48), sessions.current()?.title)
+        assertEquals(title, sessions.current()?.title)
     }
 
     @Test
@@ -168,12 +175,13 @@ class ChoiceToolContributorTest {
     }
 
     @Test
-    fun `long detail is truncated`() = runTest {
-        val options = arrayOf(JSONObject().put("label", "A").put("detail", "D".repeat(60)))
+    fun `long detail is preserved in full`() = runTest {
+        val detail = "D".repeat(60)
+        val options = arrayOf(JSONObject().put("label", "A").put("detail", detail))
 
         contributor.execute(call(), rawArgs(*options))
 
-        assertEquals("D".repeat(48), sessions.current()?.options?.single()?.detail)
+        assertEquals(detail, sessions.current()?.options?.single()?.detail)
     }
 
     @Test
@@ -186,17 +194,18 @@ class ChoiceToolContributorTest {
     }
 
     @Test
-    fun `long kind id and label are truncated`() = runTest {
-        val options = arrayOf(
-            JSONObject().put("id", "I".repeat(30)).put("label", "L".repeat(100)),
-        )
+    fun `long kind id and label are preserved in full`() = runTest {
+        val kind = "K".repeat(30)
+        val id = "I".repeat(30)
+        val label = "L".repeat(100)
+        val options = arrayOf(JSONObject().put("id", id).put("label", label))
 
-        contributor.execute(call(), rawArgs(*options, kind = "K".repeat(30)))
+        contributor.execute(call(), rawArgs(*options, kind = kind))
 
-        assertEquals("K".repeat(24), sessions.current()?.kind)
+        assertEquals(kind, sessions.current()?.kind)
         val option = sessions.current()?.options?.single()
-        assertEquals("I".repeat(24), option?.id)
-        assertEquals("L".repeat(64), option?.label)
+        assertEquals(id, option?.id)
+        assertEquals(label, option?.label)
     }
 
     @Test
@@ -216,13 +225,14 @@ class ChoiceToolContributorTest {
     }
 
     @Test
-    fun `spoken labels are truncated for the voice fallback`() = runTest {
+    fun `spoken labels are preserved in full for the voice fallback`() = runTest {
         presenter.showResult = false
-        val long = "L".repeat(40)
+        val long = "L".repeat(120)
 
         val result = JSONObject(contributor.execute(call(), args(long))!!)
 
-        assertEquals("L".repeat(24), result.getJSONArray("options").getString(0))
+        assertEquals(long, result.getJSONArray("options").getString(0))
+        assertEquals(long, sessions.current()?.options?.single()?.label)
     }
 
     @Test

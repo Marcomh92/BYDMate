@@ -62,6 +62,20 @@ class AgentOrchestratorFollowUpTest {
         assertFalse(o.expectsFollowUp())
     }
 
+    // U3: call_contact/call_place are two-step tools — the confirmation question after their
+    // result ("Позвонить Маше?") must route the driver's answer back to the agent, not NLU.
+    @Test fun follow_up_expected_after_call_tool_confirmation_questions() = runTest {
+        for (tool in listOf("call_contact", "call_place")) {
+            coEvery { tools.execute(any(), any()) } returns
+                """{"ok":true,"status":"confirmation_requested"}"""
+            val o = orchestrator(FakeBackend(replies = ArrayDeque(listOf(
+                toolCall(tool), answer("Позвонить?"),
+            ))))
+            o.ask("позвони")
+            assertTrue("follow-up must be expected after $tool", o.expectsFollowUp())
+        }
+    }
+
     @Test fun no_follow_up_before_any_turn() = runTest {
         assertFalse(orchestrator(FakeBackend()).expectsFollowUp())
     }

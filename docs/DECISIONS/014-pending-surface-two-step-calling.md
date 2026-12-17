@@ -1,0 +1,32 @@
+---
+description: Why pending assistant surfaces hold a session lease, why place/contact calls are two-step turn-stamped flows, and why tool results are no longer capped on append.
+keywords: [session-lease, two-step-calling, candidate-reuse, brave]
+status: Accepted
+related: [011-assistant-session-continuity.md, ../features/ASSISTANT.md, ../ARCHITECTURE.md]
+---
+# ADR-014 Pending-surface session lease and two-step calling
+
+Status: Accepted
+
+## Context
+
+Three assistant behaviours conflicted with each other:
+
+- A driver answering a slow on-screen surface (choice list, confirmation, actionable card, pending call) after the inactivity window or past the session budget lost the conversation the surface belonged to, because stale-clear/renewal ran regardless of the pending surface.
+- Calling a place or a contact in one turn let the model dial a number it supplied or guessed, with no place to check the target first.
+- The once-on-append 1,200-byte tool-result cap silently clipped grounding and place/contact results, so the model answered from truncated data while history claimed completeness.
+
+## Decision
+
+- **No append cap (amends ADR-011).** Tool results are appended complete in `agent/AgentOrchestrator.kt`; no global byte cap, no artificial field-length clipping, and no `"truncated":true` rewriting in the Brave/Exa/place/contact/choice/POI/context contributors. The 60 KB / 60-message session renewal budget remains the only size boundary.
+- **Pending-surface lease.** Thread-safe `agent/SessionSurfaceLease.kt` (reference-counted tokens, saturating monotonic TTLs) defers stale-clear and budget renewal in `AgentOrchestrator.clearStaleHistory` while any lease is active. Actionable cards, queued assistant confirmations, choice surfaces, and pending calls acquire leases; automation origin never acquires one. Normal expiry resumes once leases reach zero.
+- **Two-step calling.** `call_place{query, city?}` and `call_contact{contact, phone_index?, number?}` (`agent/place/PlaceCallFlow.kt`, `agent/contacts/ContactCallFlow.kt`, dispatchers in `agent/call/`) resolve a backend-verified target on the first turn, show the Place/Contact card, and create a turn-stamped, consume-once pending call (60 s TTL). Only a later turn, a card tap, or an overlay confirmation dials, once. Place candidates are reused from the in-memory `agent/place/PlaceCandidateStore.kt` snapshot without a second API lookup. Card auto-hide at the 15 s card TTL keeps the pending call and its separate lease alive.
+- **Keyed schema invalidation.** A Brave key change or a `place_details_enabled` change invalidates the frozen session schema/system cache once, without rewriting history.
+
+## Consequences
+
+Full tool results cost more session budget, so renewal with a handover note (ADR-011) happens sooner on search-heavy conversations; that is the accepted cost of honest grounding. A session can live past its resume window while a surface is pending, and a pending call can outlive its card by up to the 60 s pending TTL.
+
+## Compliance
+
+Automation turns never place calls and never acquire leases; contact/call trace data stays redacted with no PII logs; history stays append-only; no new write-to-car commands (DPP-002 untouched) and no model/firmware branches (DPP-005).

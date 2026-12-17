@@ -16,6 +16,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.CopyOnWriteArrayList
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -30,6 +31,29 @@ open class SettingsRepository @Inject constructor(
     private val settingsDao: SettingsDao,
     private val localePreferences: LocalePreferences,
 ) {
+    private val braveKeyChangeListeners = CopyOnWriteArrayList<() -> Unit>()
+
+    /**
+     * Registers [listener] to run after a setting that changes the frozen session schema is
+     * written through [setString] or [setStrings]: [KEY_BRAVE_API_KEY] or
+     * [KEY_PLACE_DETAILS_ENABLED]. The agent orchestrator uses it to drop its frozen session
+     * system/schema cache, whose `web_search` variant and `place_details` availability depend on
+     * those settings.
+     *
+     * Listeners run synchronously on the writer's coroutine thread right after the write and
+     * must not block or throw; a throwing listener is isolated and does not affect other
+     * listeners or the write. Registration stays active until [removeBraveKeyChangeListener] or
+     * process end, so long-lived callers should register once per process.
+     */
+    fun addBraveKeyChangeListener(listener: () -> Unit) {
+        braveKeyChangeListeners += listener
+    }
+
+    /** Unregisters a listener previously added with [addBraveKeyChangeListener]; no-op if absent. */
+    fun removeBraveKeyChangeListener(listener: () -> Unit) {
+        braveKeyChangeListeners -= listener
+    }
+
     companion object {
         const val KEY_BATTERY_CAPACITY = "battery_capacity_kwh"
         const val KEY_HOME_TARIFF = "home_tariff"
@@ -73,6 +97,11 @@ open class SettingsRepository @Inject constructor(
         const val KEY_EXA_API_KEY = "exa_api_key"
         /** Brave Search API BYOK: enables Brave `llm_context` in web_search and the Brave tool pack. */
         const val KEY_BRAVE_API_KEY = "brave_api_key"
+        /**
+         * "false" hides `place_details` while Brave is configured; absent or any other value means
+         * offered. Ignored with no Brave key: `place_details` is then always available.
+         */
+        const val KEY_PLACE_DETAILS_ENABLED = "place_details_enabled"
         // Wave J: multi-provider LLM connections for the voice agent
         /** Legacy key kept only so old backups restore it and LlmConnectionMigration can move it. */
         const val KEY_ZAI_API_KEY = "zai_api_key"
@@ -286,12 +315,37 @@ open class SettingsRepository @Inject constructor(
 
     fun observeString(key: String): Flow<String?> = settingsDao.observe(key)
 
-    suspend fun setString(key: String, value: String) =
-        settingsDao.set(SettingEntity(key, value))
+    /**
+     * Whether `place_details` is offered while a Brave API key is configured. Default true and for
+     * any stored value other than "false"; with no Brave key the tool is always offered and this
+     * setting is ignored.
+     */
+    suspend fun isPlaceDetailsEnabled(): Boolean =
+        !getString(KEY_PLACE_DETAILS_ENABLED, "true").trim().equals("false", ignoreCase = true)
 
-    /** Writes all key/value pairs in one Room transaction (all or nothing). */
-    suspend fun setStrings(values: Map<String, String>) =
+    /** Stores one setting; writing a schema-affecting setting ([KEY_BRAVE_API_KEY] or
+     *  [KEY_PLACE_DETAILS_ENABLED]) notifies [addBraveKeyChangeListener] listeners. */
+    suspend fun setString(key: String, value: String) {
+        settingsDao.set(SettingEntity(key, value))
+        if (invalidatesFrozenSchema(key)) notifyBraveKeyChanged()
+    }
+
+    /** Writes all key/value pairs in one Room transaction (all or nothing); a write containing
+     *  [KEY_BRAVE_API_KEY] or [KEY_PLACE_DETAILS_ENABLED] notifies [addBraveKeyChangeListener]
+     *  listeners once. */
+    suspend fun setStrings(values: Map<String, String>) {
         settingsDao.setAll(values.map { (k, v) -> SettingEntity(k, v) })
+        if (values.keys.any(::invalidatesFrozenSchema)) notifyBraveKeyChanged()
+    }
+
+    private fun invalidatesFrozenSchema(key: String): Boolean =
+        key == KEY_BRAVE_API_KEY || key == KEY_PLACE_DETAILS_ENABLED
+
+    private fun notifyBraveKeyChanged() {
+        for (listener in braveKeyChangeListeners) {
+            runCatching { listener() }
+        }
+    }
 
     suspend fun getBatteryCapacity(): Double =
         getString(KEY_BATTERY_CAPACITY, DEFAULT_BATTERY_CAPACITY).parseNumericSetting() ?: 72.9

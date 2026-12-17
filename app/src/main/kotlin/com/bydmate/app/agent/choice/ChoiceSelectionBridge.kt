@@ -1,5 +1,6 @@
 package com.bydmate.app.agent.choice
 
+import com.bydmate.app.agent.SessionSurfaceLease
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -14,6 +15,10 @@ import javax.inject.Singleton
  * A stale pick is dropped rather than replayed: if the next turn arrives after [TTL_MS], attaching
  * it would silently answer a question the user has long moved on from. Both timestamps come from the
  * injected [ChoiceClock], the same monotonic domain the session TTL uses.
+ *
+ * While a pick waits here it holds a [SessionSurfaceLease] (bounded by [TTL_MS]), so the response
+ * turn that resolves the choice still finds the conversation the option list came from even after
+ * the resume window elapsed; consuming, clearing or replacing the pick releases the lease.
  */
 @Singleton
 class ChoiceSelectionBridge @Inject constructor(
@@ -22,15 +27,29 @@ class ChoiceSelectionBridge @Inject constructor(
     private var pending: ChoiceSelection? = null
     private var pendingAtMs = 0L
 
+    // Method injection: keeps manual constructions in unit tests working; null until Hilt injects
+    // it, where the pick still routes but never pins a session in tests without a lease coordinator.
+    private var leaseSlot: SessionSurfaceLease.Slot? = null
+
+    /** Called by Hilt after construction; call manually in unit tests of the pending-surface pin. */
+    @Inject
+    internal fun injectSurfaceLease(lease: SessionSurfaceLease) {
+        leaseSlot = lease.slot()
+    }
+
     @Synchronized
     fun put(selection: ChoiceSelection) {
         pending = selection
         pendingAtMs = clock.nowMs()
+        // Same-id replacement is atomic inside the coordinator, so a repeated put never lets the
+        // active lease count drop in between.
+        leaseSlot?.acquire(SELECTION_SURFACE_ID, TTL_MS)
     }
 
     /** Consumes the pending pick when it is still fresh; null otherwise. */
     @Synchronized
     fun take(): ChoiceSelection? {
+        leaseSlot?.release()
         val value = pending ?: return null
         pending = null
         // Strictly older than the session TTL: at exactly TTL_MS the list behind the pick is
@@ -42,33 +61,34 @@ class ChoiceSelectionBridge @Inject constructor(
     @Synchronized
     fun clear() {
         pending = null
+        leaseSlot?.release()
     }
 
     /**
      * The note [AgentOrchestrator] prepends so the model knows what the user picked.
      *
-     * The label can come from a contact or a place name in later units, so it is flattened to one
-     * line and stripped of the brackets this note itself uses: a newline inside a label would
-     * otherwise forge an `[already done: …]` prefix, the strongest false claim in the prompt.
+     * The label can carry a full contact address or phone number, and the model passes it straight
+     * back into the follow-up tool call, so the round-trip value is never shortened. It is only
+     * flattened to one line and stripped of the brackets this note itself uses: a newline inside a
+     * label would otherwise forge an `[already done: …]` prefix, the strongest false claim in the
+     * prompt. The overlay ellipsizes long rows visually instead.
      */
     fun note(selection: ChoiceSelection): String {
-        val kind = clean(selection.kind, MAX_KIND).ifBlank { "unknown" }
-        val label = clean(selection.label, MAX_LABEL).ifBlank { "-" }
+        val kind = clean(selection.kind).ifBlank { "unknown" }
+        val label = clean(selection.label).ifBlank { "-" }
         return "[choice: $kind, option ${selection.index}, $label] "
     }
 
-    private fun clean(raw: String, max: Int): String = raw
+    private fun clean(raw: String): String = raw
         .replace(UNSAFE, " ")
         .replace(WHITESPACE, " ")
         .trim()
-        .take(max)
 
     companion object {
         /** Matches the choice-session TTL: a selection cannot outlive the list it came from. */
         const val TTL_MS = ChoiceSessionManager.TTL_MS
+        private const val SELECTION_SURFACE_ID = "choice-selection"
 
-        private const val MAX_KIND = 24
-        private const val MAX_LABEL = 64
         private val UNSAFE = Regex("[\\p{Cntrl}\\[\\]<>]")
         private val WHITESPACE = Regex("\\s+")
     }

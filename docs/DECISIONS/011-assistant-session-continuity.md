@@ -2,7 +2,7 @@
 description: Why the assistant keeps one append-only session per conversation and renews it with a handover note.
 keywords: [agent, session, prefix-cache]
 status: Accepted
-related: [../features/ASSISTANT.md, ../ARCHITECTURE.md]
+related: [../features/ASSISTANT.md, ../ARCHITECTURE.md, 014-pending-surface-two-step-calling.md]
 ---
 # ADR-011 Append-only assistant session for prefix-cache validity
 
@@ -16,8 +16,8 @@ The owner asked for one conversation per session whose history never changes, so
 
 `agent/AgentOrchestrator.kt` keeps one session per conversation with append-only history:
 
-- A per-message tool result is capped once on append (`TOOL_RESULT_APPEND_CAP_BYTES = 1_200`, valid JSON, `"truncated":true`, `charge_note`/`ok` kept first) and never rewritten.
-- Past `SESSION_MAX_BODY_BYTES = 60_000` or `SESSION_MAX_MESSAGES = 60` the session is renewed with a ≤400-char handover note instead of truncating.
+- A per-message tool result is appended complete and never rewritten. (Amended by ADR-014: the former once-on-append 1,200-byte cap with `"truncated":true` is removed; the cap removal does not weaken append-only history.)
+- Past `SESSION_MAX_BODY_BYTES = 60_000` or `SESSION_MAX_MESSAGES = 60` the session is renewed with a ≤400-char handover note instead of truncating. Renewal is deferred while a pending-surface lease is active (ADR-014).
 - The whole dynamic system block is frozen at session start (`frozenSystem`), so both system messages are byte-stable for the session's life.
 - The inactivity window (`session_resume_window_sec`, default 45 s, clamp 10–300) is judged at trigger time against the previous answer's completion.
 

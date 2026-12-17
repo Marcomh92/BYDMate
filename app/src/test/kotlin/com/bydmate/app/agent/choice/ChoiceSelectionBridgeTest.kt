@@ -1,7 +1,10 @@
 package com.bydmate.app.agent.choice
 
+import com.bydmate.app.agent.SessionSurfaceLease
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 
@@ -111,10 +114,18 @@ class ChoiceSelectionBridgeTest {
     }
 
     @Test
-    fun `note truncates long kind and label`() {
+    fun `note preserves long kind and label in full`() {
         val note = bridge.note(selection(kind = "k".repeat(30), label = "l".repeat(100)))
 
-        assertEquals("[choice: ${"k".repeat(24)}, option 1, ${"l".repeat(64)}] ", note)
+        assertEquals("[choice: ${"k".repeat(30)}, option 1, ${"l".repeat(100)}] ", note)
+    }
+
+    @Test
+    fun `note preserves a long label in full while stripping unsafe characters`() {
+        val label = "A[<" + 0.toChar() + "\n" + "L".repeat(100) + "]>"
+        val note = bridge.note(selection(label = label))
+
+        assertEquals("[choice: poi, option 1, A ${"L".repeat(100)}] ", note)
     }
 
     @Test
@@ -122,6 +133,75 @@ class ChoiceSelectionBridgeTest {
         val note = bridge.note(selection(kind = "   ", label = ""))
 
         assertEquals("[choice: unknown, option 1, -] ", note)
+    }
+
+    // --- session-lease pin (U4): a waiting pick holds the lease until consumed/cleared ---
+
+    private fun leasedBridge(): Pair<ChoiceSelectionBridge, SessionSurfaceLease> {
+        val coordinator = SessionSurfaceLease(ChoiceClock { nowMs })
+        return ChoiceSelectionBridge(ChoiceClock { nowMs })
+            .also { it.injectSurfaceLease(coordinator) } to coordinator
+    }
+
+    @Test
+    fun `put acquires the lease and take releases it while delivering once`() {
+        val (leased, coordinator) = leasedBridge()
+        val pick = selection()
+        leased.put(pick)
+        assertTrue(coordinator.isActive())
+        assertEquals(1, coordinator.activeCount())
+
+        assertEquals(pick, leased.take())
+
+        assertFalse(coordinator.isActive())
+        assertEquals(0, coordinator.activeCount())
+    }
+
+    @Test
+    fun `replacing the pick keeps exactly one lease and take releases it`() {
+        val (leased, coordinator) = leasedBridge()
+        leased.put(selection(label = "First"))
+        leased.put(selection(label = "Second"))
+        assertEquals(1, coordinator.activeCount())
+
+        assertEquals("Second", leased.take()?.label)
+        assertEquals(0, coordinator.activeCount())
+    }
+
+    @Test
+    fun `an expired take releases the lease and delivers nothing`() {
+        val (leased, coordinator) = leasedBridge()
+        leased.put(selection())
+        nowMs = ChoiceSelectionBridge.TTL_MS
+
+        assertNull(leased.take())
+        assertEquals(0, coordinator.activeCount())
+        assertFalse(coordinator.isActive())
+    }
+
+    @Test
+    fun `clear releases the lease and a second clear does not underflow`() {
+        val (leased, coordinator) = leasedBridge()
+        leased.put(selection())
+
+        leased.clear()
+        assertEquals(0, coordinator.activeCount())
+        leased.clear()
+        assertEquals(0, coordinator.activeCount())
+        assertNull(leased.take())
+    }
+
+    @Test
+    fun `take with no pick releases nothing and a later put re-acquires`() {
+        val (leased, coordinator) = leasedBridge()
+
+        assertNull(leased.take())
+        assertEquals(0, coordinator.activeCount())
+
+        leased.put(selection())
+        assertEquals(1, coordinator.activeCount())
+        leased.take()
+        assertEquals(0, coordinator.activeCount())
     }
 
     private fun selection(

@@ -229,10 +229,10 @@ class Wave5CMemoryAndDialogTest {
         assertEquals("", m.promptBlock(localAt(10, 5)))
     }
 
-    // History is append-only: a tool result over the 1 200-byte append cap is stored once as
-    // valid JSON with "truncated":true (critical keys survive) and replayed byte-identical on
-    // later turns — never rewritten, so the provider prefix stays valid.
-    @Test fun `oversized tool result is capped once as valid JSON and replayed byte-identical`() = runTest {
+    // History is append-only with no append cap: an oversized tool result is stored once in
+    // full (no "truncated" marker, no field loss) and replayed byte-identical on later
+    // turns — never rewritten, so the provider prefix stays valid.
+    @Test fun `oversized tool result is appended in full once and replayed byte-identical`() = runTest {
         val largeJson = JSONObject()
             .put("ok", true)
             .put("charge_note", "по пути есть зарядка")
@@ -253,14 +253,15 @@ class Wave5CMemoryAndDialogTest {
 
         orch.ask("найди зарядки")
         val stored = backend.requests[1].filterIsInstance<AgentMessage.Tool>().single().content
-        assertTrue(
-            "capped tool output ${stored.toByteArray(Charsets.UTF_8).size} bytes > 1200: $stored",
-            stored.toByteArray(Charsets.UTF_8).size <= 1_200,
-        )
-        val parsed = JSONObject(stored)  // must stay valid JSON, not a cut string
-        assertTrue("missing truncated marker: $stored", parsed.optBoolean("truncated"))
+        assertEquals("oversized result must be appended in full, not capped", largeJson, stored)
+        val parsed = JSONObject(stored)  // the full payload stays valid JSON
+        assertFalse("no truncated marker may be added: $stored", parsed.has("truncated"))
         assertTrue("critical ok dropped: $stored", parsed.optBoolean("ok"))
         assertTrue("critical charge_note dropped: $stored", parsed.has("charge_note"))
+        assertEquals(
+            "A".repeat(1500),
+            parsed.getJSONArray("stations").getJSONObject(0).getString("name"),
+        )
 
         // Follow-up turns replay the stored bytes verbatim — nothing is ever re-compacted.
         orch.ask("покажи ещё")

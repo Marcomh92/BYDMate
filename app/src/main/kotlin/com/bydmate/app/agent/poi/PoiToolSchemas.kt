@@ -19,7 +19,9 @@ internal fun findOnRouteSchema(): JSONObject = JSONObject()
             .put(
                 "description",
                 "Finds places of the given type along the route and shows a list to choose from. " +
-                    "Call when the driver asks for \"a gas station/coffee/parking along the way\".",
+                    "Call when the driver asks for \"a gas station/coffee/parking along the way\". " +
+                    "Requires an active route; if it returns no_route, ask the driver for the " +
+                    "destination instead of guessing.",
             )
             .put(
                 "parameters",

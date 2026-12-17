@@ -29,7 +29,8 @@ class ContactTracePrivacyTest {
             knownTools = setOf(
                 "search_contacts",
                 "navigate_to_contact",
-                "place_call",
+                "call_contact",
+                "call_place",
                 "present_options",
                 "find_on_route",
                 "navigation_start",
@@ -61,18 +62,22 @@ class ContactTracePrivacyTest {
         }
     }
 
-    @Test fun `place_call trace line carries no name or number but keeps name verdict and timing`() {
-        val lines = traceLines("place_call", "ok", """{"ok":true,"status":"calling","number":"$number"}""")
+    @Test fun `call_contact trace line carries no name or number but keeps name verdict and timing`() {
+        val args = """{"contact":"$name","query":"$name","number":"$number"}"""
+        val result = """{"ok":true,"status":"calling","number":"$number"}"""
+        val lines = traceLines("call_contact", "ok", result, args)
 
         assertNoLeak(lines)
-        val line = lines.single { it.startsWith("tool place_call") }
-        assertTrue("tool name missing in trace: $line", line.contains("place_call"))
+        val line = lines.single { it.startsWith("tool call_contact") }
+        assertTrue("tool name missing in trace: $line", line.contains("call_contact"))
         assertTrue("verdict missing in trace: $line", line.contains("-> ok"))
         assertTrue("timing missing in trace: $line", line.contains("12ms"))
+        assertTrue("args must be a length only: $line", line.contains("<${args.length} chars, redacted>"))
+        assertTrue("result must be a length only: $line", line.contains("<${result.length} chars, redacted>"))
     }
 
     @Test fun `contact tool error verdict still redacts args and results`() {
-        val lines = traceLines("place_call", "error", """{"error":"некорректные аргументы"}""")
+        val lines = traceLines("call_contact", "error", """{"error":"некорректные аргументы"}""")
 
         assertNoLeak(lines)
         assertTrue(lines.single { it.startsWith("tool ") }.contains("-> error"))
@@ -84,8 +89,24 @@ class ContactTracePrivacyTest {
         assertNoLeak(lines)
     }
 
+    // call_place carries the place label in its args and the resolved name in its result on
+    // every verdict, so both sides are a length only — same policy as call_contact.
+    @Test fun `call_place trace line carries no place label or number but keeps name verdict and timing`() {
+        val args = """{"query":"$name, Москва","city":"Москва"}"""
+        val result = """{"ok":true,"status":"confirmation_requested","name":"$name","number":"$number"}"""
+        val lines = traceLines("call_place", "ok", result, args)
+
+        assertNoLeak(lines)
+        val line = lines.single { it.startsWith("tool call_place") }
+        assertTrue("tool name missing in trace: $line", line.contains("call_place"))
+        assertTrue("verdict missing in trace: $line", line.contains("-> ok"))
+        assertTrue("timing missing in trace: $line", line.contains("12ms"))
+        assertTrue("args must be a length only: $line", line.contains("<${args.length} chars, redacted>"))
+        assertTrue("result must be a length only: $line", line.contains("<${result.length} chars, redacted>"))
+    }
+
     @Test fun `every contact tool redacts its args and results in the trace`() {
-        for (tool in listOf("search_contacts", "navigate_to_contact", "place_call")) {
+        for (tool in listOf("search_contacts", "navigate_to_contact", "call_contact", "call_place")) {
             assertNoLeak(
                 traceLines(tool, "ok", """{"ok":true,"number":"$number","destination":"Москва"}"""),
             )

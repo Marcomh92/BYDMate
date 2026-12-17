@@ -1430,12 +1430,24 @@
     <string name="card_place_less_minute" tools:ignore="MissingTranslation">меньше минуты</string>
     <string name="card_place_meters" tools:ignore="MissingTranslation">%1$d м</string>
     <string name="card_place_km" tools:ignore="MissingTranslation">%1$s км</string>
+    <string name="card_place_phone" tools:ignore="MissingTranslation">Телефон: %1$s</string>
     <string name="card_action_start_route" tools:ignore="MissingTranslation">Маршрут</string>
     <string name="card_action_add_stop" tools:ignore="MissingTranslation">Добавить остановку</string>
+    <string name="card_action_call" tools:ignore="MissingTranslation">Позвонить</string>
     <string name="card_place_add_stop_note" tools:ignore="MissingTranslation">Добавление остановки перезапустит навигацию</string>
     <string name="card_action_done" tools:ignore="MissingTranslation">Готово</string>
     <string name="card_action_failed" tools:ignore="MissingTranslation">Не удалось выполнить действие</string>
     <string name="card_action_busy" tools:ignore="MissingTranslation">Действие уже выполняется</string>
+    <string name="card_contact_photo" tools:ignore="MissingTranslation">Фото контакта</string>
+    <string name="card_contact_addresses" tools:ignore="MissingTranslation">Адреса</string>
+    <string name="card_contact_emails" tools:ignore="MissingTranslation">Почта</string>
+    <string name="card_contact_note" tools:ignore="MissingTranslation">Заметка</string>
+    <string name="card_contact_call_number" tools:ignore="MissingTranslation">Позвонить: %1$s</string>
+    <string name="card_contact_phone_mobile" tools:ignore="MissingTranslation">мобильный</string>
+    <string name="card_contact_phone_home" tools:ignore="MissingTranslation">домашний</string>
+    <string name="card_contact_phone_work" tools:ignore="MissingTranslation">рабочий</string>
+    <string name="card_contact_phone_main" tools:ignore="MissingTranslation">основной</string>
+    <string name="contact_call_choice_title" tools:ignore="MissingTranslation">Кому звоним</string>
     <string name="place_choice_title" tools:ignore="MissingTranslation">Уточните место</string>
     <string name="place_choice_today_hours" tools:ignore="MissingTranslation">сегодня %1$s</string>
     <!-- Localized POI choice overlay title and detour wording (BUG-015) -->
@@ -1466,6 +1478,15 @@
     <string name="nav_feedback_no_active_route" tools:ignore="MissingTranslation">Маршрут не запущен — сначала назови конечную точку.</string>
     <string name="nav_feedback_too_many_stops" tools:ignore="MissingTranslation">Больше 5 остановок не добавлю.</string>
     <string name="nav_feedback_provider_changed" tools:ignore="MissingTranslation">Навигатор сменился после запуска маршрута — перезапусти маршрут, чтобы добавить остановку.</string>
+    <!-- Localized card-action feedback for place-call outcomes -->
+    <string name="call_feedback_started" tools:ignore="MissingTranslation">Звоню.</string>
+    <string name="call_feedback_dial_opened" tools:ignore="MissingTranslation">Открыл экран набора — нажми зелёную кнопку.</string>
+    <string name="call_feedback_permission_denied" tools:ignore="MissingTranslation">Нет разрешения на звонки — разреши и повтори.</string>
+    <string name="call_feedback_failed" tools:ignore="MissingTranslation">Не смог позвонить — попробуй ещё раз.</string>
+    <string name="call_feedback_no_phone" tools:ignore="MissingTranslation">У этого места нет проверенного номера.</string>
+    <string name="call_feedback_expired" tools:ignore="MissingTranslation">Номер устарел — найди место заново.</string>
+    <string name="call_feedback_contact_no_number" tools:ignore="MissingTranslation">У этого контакта нет номера.</string>
+    <string name="call_feedback_contact_expired" tools:ignore="MissingTranslation">Карточка контакта устарела — попроси найти контакт заново.</string>
     <string name="voice_error_model_missing">Голосовая модель не загружена. Скачайте её в Настройках, раздел Помощник.</string>
     <string name="voice_error_cloud_stt_missing">Для распознавания речи на этом языке нужны ключ OpenRouter и детектор речи. Откройте страницу «Язык» в Настройках, раздел Помощник.</string>
     <string name="voice_block_park_required">Требуется паркинг</string>
@@ -1583,6 +1604,8 @@
     <string name="settings_poi_source_osm" tools:ignore="MissingTranslation">OpenStreetMap</string>
     <string name="settings_poi_source_google" tools:ignore="MissingTranslation">Google</string>
     <string name="settings_poi_source_brave" tools:ignore="MissingTranslation">Brave Place Search</string>
+    <string name="settings_place_details_toggle_title" tools:ignore="MissingTranslation">Подробности о месте</string>
+    <string name="settings_place_details_toggle_hint" tools:ignore="MissingTranslation">Когда задан ключ Brave Search, помощник ищет подробности конкретного места через place_details: адрес, часы работы, время в пути, телефон и звонок. Выключите, чтобы оставить только Brave Place Search. Без ключа Brave place_details работает всегда, поэтому переключатель скрыт.</string>
     <string name="settings_maps_key_label" tools:ignore="MissingTranslation">Ключ Google Maps</string>
     <string name="settings_maps_key_hint" tools:ignore="MissingTranslation">Отдельный ключ Maps Platform для Places и Routes: ключ AI Studio его не заменяет. Нужен включённый биллинг и лимиты; у REST-ключа ограничение только по IP. Пустое поле — поиск через OpenStreetMap.</string>
     <string name="settings_agent_memory_title">Память о водителе</string>

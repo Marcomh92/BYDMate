@@ -1,15 +1,16 @@
 package com.bydmate.app.agent.contacts
 
 import android.provider.ContactsContract.CommonDataKinds.Phone
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
-import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * Pins the pick-list label budgets shared by the contacts and call packs: a call label keeps the
- * full number even behind a 40-char name, and every address label ends with the address while
- * fitting the overlay width.
+ * Pins the pick-list label contract shared by the contacts and call packs: labels carry the
+ * full name, the full number, and the full address — never shortened — so the round-trip value
+ * the model passes back (the number for a call, the address for navigation) survives intact.
  */
 class ContactLabelTest {
 
@@ -19,50 +20,53 @@ class ContactLabelTest {
         type = Phone.TYPE_MOBILE,
     )
 
-    // The number is the round-trip value the model passes back, so the name is clipped first.
-    @Test fun `forty-char name still leaves the full number in a call label`() {
-        val number = "+79161234567"
-        val label = contactOptionLabel(Contact(1L, "Н".repeat(40), listOf(phone(number))))
+    @Test fun `a long name still leaves the full number in a call label`() {
+        val name = "Н".repeat(120)
+        val number = "+791612345678901234567890"
+        val label = contactOptionLabel(Contact(1L, name, listOf(phone(number))))
 
-        assertTrue("number clipped out of label: $label", label.endsWith(number))
-        assertTrue("label over budget: $label", label.length <= CONTACTS_MAX_LABEL)
+        assertEquals("$name, $number", label)
     }
 
-    // The address *is* the navigation query, so it is clipped last: a fitting address survives
-    // in full at the end of the label.
-    @Test fun `place labels end with the address and fit the overlay width`() {
+    @Test fun `a long number survives in full behind a short name`() {
+        val number = "+7" + "916".repeat(20)
+        val label = contactOptionLabel(Contact(1L, "Маша", listOf(phone(number))))
+
+        assertEquals("Маша, $number", label)
+    }
+
+    @Test fun `place labels end with the full address`() {
         val cases = listOf(
             Contact(1L, "Маша", listOf(phone("+79161234567")), address = "Москва, ул. Ленина, 12"),
             Contact(2L, "Александр Сергеевич Пушкин", listOf(phone("+79161234568")), address = "ул. Пушкина, 1"),
             Contact(3L, "Н".repeat(40), listOf(phone("+79161234569")), address = "ул. Ленина, 12, кв. 34"),
         )
         for (contact in cases) {
-            val address = contact.address.orEmpty()
-            val label = contactPlaceLabel(contact)
-
-            assertTrue("address clipped out of label: $label", label.endsWith(address))
-            assertTrue("label over overlay width: $label", label.length <= PLACE_MAX_LABEL)
+            assertEquals("${contact.name}, ${contact.address}", contactPlaceLabel(contact))
         }
     }
 
-    // A 100-char address cannot fit: the label clips the address but stays a real label —
-    // non-blank, with the full name budget and the head of the input address.
-    @Test fun `an overflowing address is clipped but the label still fits`() {
+    @Test fun `an overflowing address is preserved in full in the label`() {
+        val name = "Н".repeat(40)
         val address = "А".repeat(100)
         val contact = Contact(
             id = 1L,
-            name = "Н".repeat(40),
+            name = name,
             phones = listOf(phone("+79161234567")),
             address = address,
         )
-        val label = contactPlaceLabel(contact)
 
-        assertTrue("label over overlay width: $label", label.length <= PLACE_MAX_LABEL)
-        assertTrue("label must stay a label: $label", label.isNotBlank())
-        val nameHalf = label.substringBefore(", ")
-        assertTrue("name clipped below its floor: $label", nameHalf.length >= CONTACTS_MIN_NAME)
-        val addressHalf = label.substringAfter(", ")
-        assertTrue("address head lost: $label", address.startsWith(addressHalf.dropLast(1)))
+        assertEquals("$name, $address", contactPlaceLabel(contact))
+    }
+
+    @Test fun `a long failure message is preserved in full`() {
+        val message = "M".repeat(200)
+
+        val json = JSONObject(contactFailure("search_failed", message))
+
+        assertFalse(json.getBoolean("ok"))
+        assertEquals("search_failed", json.getString("status"))
+        assertEquals(message, json.getString("message"))
     }
 
     @Test fun `a call label without a phone is just the name`() {

@@ -43,6 +43,7 @@ class CardEmissionGate @Inject constructor() {
         val matches = when (kind) {
             CardEligibility.Kind.WEATHER -> card is AssistantCard.Weather
             CardEligibility.Kind.PLACE -> card is AssistantCard.Place
+            CardEligibility.Kind.CONTACT -> card is AssistantCard.Contact
         }
         if (!matches) return false
         return try {

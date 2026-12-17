@@ -95,7 +95,7 @@ class PoiToolContributor @Inject @Suppress("LongParameterList") constructor(
                     PoiPresentation.sampleCaveat(anchors),
             )
             PoiSearchResult.Unreachable -> failure("unreachable", UNREACHABLE_MESSAGE)
-            is PoiSearchResult.Failed -> failure("search_failed", PoiPresentation.clip(result.reason, MAX_REASON))
+            is PoiSearchResult.Failed -> failure("search_failed", result.reason)
         }
     }
 
@@ -127,7 +127,7 @@ class PoiToolContributor @Inject @Suppress("LongParameterList") constructor(
         for (name in route.waypoints + route.destination) {
             currentCoroutineContext().ensureActive()
             val point = geocode(name)
-                ?: return Result.failure(IOException("не нашёл на карте: ${PoiPresentation.clip(name, MAX_NAME)}"))
+                ?: return Result.failure(IOException("не нашёл на карте: $name"))
             out += RouteAnchor(point.lat, point.lon)
         }
         return Result.success(out)
@@ -149,7 +149,7 @@ class PoiToolContributor @Inject @Suppress("LongParameterList") constructor(
     private fun failure(status: String, message: String): String = JSONObject()
         .put("ok", false)
         .put("status", status)
-        .put("message", PoiPresentation.clip(message, MAX_REASON))
+        .put("message", message)
         .toString()
 
     companion object {
@@ -161,8 +161,6 @@ class PoiToolContributor @Inject @Suppress("LongParameterList") constructor(
         private const val DEFAULT_DETOUR_KM = 4.0
         private const val MIN_DETOUR_KM = 1
         private const val MAX_DETOUR_KM = 15
-        private const val MAX_NAME = 40
-        private const val MAX_REASON = 120
         private const val NO_ROUTE_MESSAGE = "Маршрут не запущен — сначала назови конечную точку."
         private const val NOT_ENOUGH_POINTS_MESSAGE =
             "Не хватает данных о положении — не могу построить маршрут по пути."

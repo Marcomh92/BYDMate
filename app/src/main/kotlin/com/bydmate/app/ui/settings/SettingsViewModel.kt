@@ -317,6 +317,8 @@ data class SettingsUiState(
     /** POI backend for `find_on_route`: blank = auto (Google with a Maps key, else OSM), or
      *  `osm` / `google` / `brave` (explicit Brave requires a Brave Search key). */
     val poiSource: String = "",
+    /** Whether `place_details` is offered while a Brave key is set; ignored without a Brave key. */
+    val placeDetailsEnabled: Boolean = true,
     /** Maps Platform key — separate from the AI Studio key on purpose; enables Places/Routes detours. */
     val googleMapsApiKey: String = "",
     /** Long-term facts the agent remembered about the driver (DriverMemory). */
@@ -760,6 +762,7 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
         val openRouterModelName: String,
         val exaApiKey: String,
         val braveApiKey: String,
+        val placeDetailsEnabled: Boolean,
         val minimaxKeySet: Boolean,
         val elevenLabsKeySet: Boolean,
         val googleApiKey: String,
@@ -785,6 +788,7 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
         val openRouterModel = settingsRepository.getString(SettingsRepository.KEY_OPENROUTER_MODEL, "")
         val exaApiKey = settingsRepository.getString(SettingsRepository.KEY_EXA_API_KEY, "")
         val braveApiKey = settingsRepository.getString(SettingsRepository.KEY_BRAVE_API_KEY, "")
+        val placeDetailsEnabled = settingsRepository.isPlaceDetailsEnabled()
         val minimaxKeySet = settingsRepository.getString(SettingsRepository.KEY_MINIMAX_TTS_KEY, "").isNotBlank()
         val elevenLabsKeySet = settingsRepository.getString(SettingsRepository.KEY_ELEVENLABS_API_KEY, "").isNotBlank()
         val googleApiKey = settingsRepository.getString(SettingsRepository.KEY_GOOGLE_API_KEY, "")
@@ -803,6 +807,7 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
             openRouterModelName = openRouterModel.substringAfterLast("/").substringBefore(":"),
             exaApiKey = exaApiKey,
             braveApiKey = braveApiKey,
+            placeDetailsEnabled = placeDetailsEnabled,
             minimaxKeySet = minimaxKeySet,
             elevenLabsKeySet = elevenLabsKeySet,
             googleApiKey = googleApiKey,
@@ -824,6 +829,7 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
         openRouterModelName = c.openRouterModelName,
         exaApiKey = c.exaApiKey,
         braveApiKey = c.braveApiKey,
+        placeDetailsEnabled = c.placeDetailsEnabled,
         minimaxKeySet = c.minimaxKeySet,
         elevenLabsKeySet = c.elevenLabsKeySet,
         googleApiKey = c.googleApiKey,
@@ -1118,6 +1124,14 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
         _uiState.update { it.copy(braveApiKey = value) }
         viewModelScope.launch {
             settingsRepository.setString(SettingsRepository.KEY_BRAVE_API_KEY, value)
+        }
+    }
+
+    /** Toggles `place_details` availability while Brave is configured; ignored without a Brave key. */
+    fun setPlaceDetailsEnabled(enabled: Boolean) {
+        _uiState.update { it.copy(placeDetailsEnabled = enabled) }
+        viewModelScope.launch {
+            settingsRepository.setString(SettingsRepository.KEY_PLACE_DETAILS_ENABLED, enabled.toString())
         }
     }
 

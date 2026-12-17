@@ -18,7 +18,6 @@ import com.bydmate.app.agent.choice.ChoiceIndexParser
 import com.bydmate.app.agent.choice.ChoiceOutcome
 import com.bydmate.app.agent.choice.ChoiceSelection
 import com.bydmate.app.agent.choice.ChoiceSessionManager
-import com.bydmate.app.agent.choice.ChoiceSelectionBridge
 import com.bydmate.app.agent.choice.ParsedChoice
 import com.bydmate.app.voice.online.TtsRouter
 import com.bydmate.app.voice.online.effectiveTtsSource
@@ -125,16 +124,13 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
     // Method injection: every dependency here is optional. Tests and builds where the overlay
     // permission was never granted simply never present a list -- routing is unchanged then.
     @Volatile private var choiceSessions: ChoiceSessionManager? = null
-    @Volatile private var choiceSelections: ChoiceSelectionBridge? = null
 
     @Inject
     internal fun injectChoice(
         sessions: ChoiceSessionManager,
-        selections: ChoiceSelectionBridge,
         overlay: ChoiceOverlayManager,
     ) {
         choiceSessions = sessions
-        choiceSelections = selections
         overlay.onOptionTapped = ::onChoiceTapped
         overlay.onCancelled = ::onChoiceCancelled
         overlay.onExpired = sessions::onExpired
@@ -858,7 +854,8 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
     /**
      * Resolves [utterance] against the live option list, when one is showing.
      *
-     * A pick is seeded into [ChoiceSelectionBridge] and [ChoiceRouting.Selected] is returned, so the
+     * A pick is recorded in the selection bridge by [ChoiceSessionManager.resolveIndex] /
+     * [ChoiceSessionManager.resolveOptionId] and [ChoiceRouting.Selected] is returned, so the
      * caller sends the phrase to the agent even if a local resolver would have claimed it: the model
      * must execute the chosen option rather than re-interpret the words. A cancel closes the list and
      * is consumed here. Anything else leaves routing untouched — the list stays on screen until its
@@ -878,12 +875,9 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
         }
     }
 
-    /** Hands a completed pick to the next agent turn; unknown or expired outcomes change nothing. */
-    private fun seedSelection(outcome: ChoiceOutcome): ChoiceRouting {
-        val selected = outcome as? ChoiceOutcome.Selected ?: return ChoiceRouting.None
-        choiceSelections?.put(selected.selection)
-        return ChoiceRouting.Selected
-    }
+    /** Routes a completed pick to the next agent turn; unknown or expired outcomes change nothing. */
+    private fun seedSelection(outcome: ChoiceOutcome): ChoiceRouting =
+        if (outcome is ChoiceOutcome.Selected) ChoiceRouting.Selected else ChoiceRouting.None
 
     /**
      * A tap on the option list. It is a user trigger exactly like a spoken phrase.
@@ -897,7 +891,6 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
     private fun onChoiceTapped(optionId: String) {
         val sessions = choiceSessions ?: return
         val selected = sessions.resolveOptionId(optionId) as? ChoiceOutcome.Selected ?: return
-        choiceSelections?.put(selected.selection)
         val asking = sessionJob
         if (asking != null) stopContinuousSession("choice-tap")
         // That stop is the tap's, not the driver's; an orb press sets it again and the wait below

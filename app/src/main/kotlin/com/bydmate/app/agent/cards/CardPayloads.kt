@@ -53,7 +53,35 @@ internal object CardPayloads {
             source = data.source,
             destination = data.destination,
             actions = actions,
+            phone = data.phone,
         )
+
+    /**
+     * Builds a contact card from phone-book details; each phone row keeps its per-number Call
+     * action and the card-level [AssistantCard.Contact.actions] list mirrors those same row
+     * actions in display order. The mirror carries no independent buttons: the Contact body
+     * renders each row's own action, while generic actionable-card checks can inspect the
+     * card-level list.
+     */
+    fun contact(data: ContactCardData): AssistantCard.Contact {
+        val phones = data.phones.map { phone ->
+            AssistantCard.Contact.Phone(
+                label = phone.label,
+                number = phone.number,
+                action = phone.callAction,
+            )
+        }
+        return AssistantCard.Contact(
+            cardId = nextId("contact"),
+            name = data.name,
+            photoUri = data.photoUri,
+            phones = phones,
+            addresses = data.addresses,
+            emails = data.emails,
+            note = data.note,
+            actions = phones.mapNotNull { it.action },
+        )
+    }
 
     private fun daysOf(json: JSONObject): List<AssistantCard.Weather.Day> {
         val array = json.optJSONArray("days") ?: return emptyList()

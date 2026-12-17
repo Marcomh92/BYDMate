@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
 import android.database.Cursor
+import android.net.Uri
 import android.provider.ContactsContract
 import android.util.Log
 import androidx.core.content.ContextCompat
@@ -12,20 +13,25 @@ import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
 /**
  * [ContactsProvider] over the on-device phone book (`ContactsContract`).
  *
- * Runs on the IO dispatcher with every cursor closed in `use`. The SQL prefilter is deliberately
- * wide — one `LIKE` per query word plus a digit fragment against both `NORMALIZED_NUMBER` and
+ * Runs on the IO dispatcher with every cursor closed in `use`. [search] keeps the wide SQL
+ * prefilter — one `LIKE` per query word plus a digit fragment against both `NORMALIZED_NUMBER` and
  * `NUMBER`, capped by a provider-side limit — and [ContactNormalizer.rank] decides the order, so a
- * reordered name ("иванова маша") still reaches the ranker. A missing `READ_CONTACTS` grant
- * returns [Result.failure] with a [ContactsAccessDenied] reason instead of throwing out of the
- * tool. Its own logs carry counts only; contact args and results are additionally redacted in the
- * agent trace.
+ * reordered name ("иванова маша") still reaches the ranker. [details] reads the complete entry for
+ * one contact id through one bounded query per data kind (contact header with photo, phones,
+ * postal addresses, emails, note) so rows of different kinds are never joined or duplicated. A
+ * missing `READ_CONTACTS` grant returns [Result.failure] with a [ContactsAccessDenied] reason
+ * instead of throwing out of the tool. Its own logs carry exception class names only; contact
+ * args and results are additionally redacted in the agent trace.
  */
 @Singleton
+@Suppress("TooManyFunctions") // search plus the rich-details sections and their cursor readers, kept with the provider
 class AndroidContactsProvider @Inject constructor(
     @ApplicationContext private val context: Context,
 ) : ContactsProvider {
@@ -35,11 +41,7 @@ class AndroidContactsProvider @Inject constructor(
         limit: Int,
         includeAddresses: Boolean,
     ): Result<List<Contact>> {
-        if (ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CONTACTS) !=
-            PackageManager.PERMISSION_GRANTED
-        ) {
-            return Result.failure(ContactsAccessDenied())
-        }
+        if (!hasReadPermission()) return Result.failure(ContactsAccessDenied())
         val needle = ContactNormalizer.normalizeQuery(query)
         if (needle.isEmpty()) return Result.success(emptyList())
         return withContext(Dispatchers.IO) {
@@ -55,6 +57,170 @@ class AndroidContactsProvider @Inject constructor(
             error?.let { Log.w(TAG, "contacts search failed: ${it.javaClass.simpleName}") }
             result
         }
+    }
+
+    override suspend fun details(contactId: Long): Result<Contact?> {
+        if (!hasReadPermission()) return Result.failure(ContactsAccessDenied())
+        return withContext(Dispatchers.IO) {
+            val result = runCatching { loadDetails(contactId) }
+            val error = result.exceptionOrNull()
+            if (error is CancellationException) throw error
+            error?.let { Log.w(TAG, "contact details failed: ${it.javaClass.simpleName}") }
+            result
+        }
+    }
+
+    private fun hasReadPermission(): Boolean =
+        ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CONTACTS) ==
+            PackageManager.PERMISSION_GRANTED
+
+    /**
+     * Loads every data kind with its own query keyed by contact id, so the sections cannot
+     * cross-multiply rows. Missing sections fall back to empty/null; a missing contact header
+     * (deleted or unknown id) means there is no entry to return. A cancellation checkpoint runs
+     * between section queries so a cancelled caller does not wait through all provider round-trips.
+     */
+    private suspend fun loadDetails(contactId: Long): Contact? {
+        val header = queryContactHeader(contactId) ?: return null
+        currentCoroutineContext().ensureActive()
+        val addresses = queryDetailValues(
+            ContactsContract.CommonDataKinds.StructuredPostal.CONTENT_URI,
+            ContactsContract.CommonDataKinds.StructuredPostal.FORMATTED_ADDRESS,
+            ContactsContract.CommonDataKinds.StructuredPostal.CONTACT_ID,
+            contactId,
+        )
+        currentCoroutineContext().ensureActive()
+        val emails = queryDetailValues(
+            ContactsContract.CommonDataKinds.Email.CONTENT_URI,
+            ContactsContract.CommonDataKinds.Email.ADDRESS,
+            ContactsContract.CommonDataKinds.Email.CONTACT_ID,
+            contactId,
+        )
+        currentCoroutineContext().ensureActive()
+        val phones = queryDetailPhones(contactId)
+        currentCoroutineContext().ensureActive()
+        val notes = queryDetailValues(
+            ContactsContract.Data.CONTENT_URI,
+            ContactsContract.CommonDataKinds.Note.NOTE,
+            ContactsContract.Data.CONTACT_ID,
+            contactId,
+            ContactsContract.CommonDataKinds.Note.CONTENT_ITEM_TYPE,
+        )
+        return Contact(
+            id = contactId,
+            name = header.name,
+            phones = phones,
+            address = addresses.firstOrNull(),
+            addresses = addresses,
+            emails = emails,
+            note = notes.firstOrNull(),
+            photoUri = header.photoUri,
+        )
+    }
+
+    /** Contact-table row for [contactId]: display name and photo URI, thumbnail as fallback. */
+    private fun queryContactHeader(contactId: Long): ContactHeader? {
+        val projection = arrayOf(
+            ContactsContract.Contacts.DISPLAY_NAME,
+            ContactsContract.Contacts.PHOTO_URI,
+            ContactsContract.Contacts.PHOTO_THUMBNAIL_URI,
+        )
+        return context.contentResolver.query(
+            ContactsContract.Contacts.CONTENT_URI,
+            projection,
+            "${ContactsContract.Contacts._ID} = ?",
+            arrayOf(contactId.toString()),
+            null,
+        )?.use { cursor ->
+            if (!cursor.moveToFirst()) return@use null
+            val photoUri = cursor.stringOrNull(ContactsContract.Contacts.PHOTO_URI)
+                ?.takeIf { it.isNotBlank() }
+                ?: cursor.stringOrNull(ContactsContract.Contacts.PHOTO_THUMBNAIL_URI)
+                    ?.takeIf { it.isNotBlank() }
+            ContactHeader(
+                name = cursor.stringOrNull(ContactsContract.Contacts.DISPLAY_NAME)?.trim().orEmpty(),
+                photoUri = photoUri,
+            )
+        }
+    }
+
+    /**
+     * Every stored phone row of [contactId] in row id order (`_ID` ascending), duplicate digit
+     * forms collapsed. No three-number cap: the Contact card lists all of them, and this order is
+     * what the spoken 1-based phone index refers to.
+     */
+    private fun queryDetailPhones(contactId: Long): List<ContactPhone> {
+        val phones = ArrayList<ContactPhone>()
+        context.contentResolver.query(
+            ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+            arrayOf(
+                ContactsContract.CommonDataKinds.Phone.NUMBER,
+                ContactsContract.CommonDataKinds.Phone.TYPE,
+                ContactsContract.CommonDataKinds.Phone.LABEL,
+            ),
+            "${ContactsContract.CommonDataKinds.Phone.CONTACT_ID} = ?",
+            arrayOf(contactId.toString()),
+            "${ContactsContract.CommonDataKinds.Phone._ID} ASC",
+        )?.use { cursor ->
+            while (cursor.moveToNext()) {
+                val number = cursor.stringOrNull(ContactsContract.CommonDataKinds.Phone.NUMBER)
+                    ?.trim().orEmpty()
+                if (number.isEmpty()) continue
+                phones += ContactPhone(
+                    number = number,
+                    normalized = ContactNormalizer.normalizeNumber(number),
+                    type = cursor.intOr(
+                        ContactsContract.CommonDataKinds.Phone.TYPE,
+                        ContactsContract.CommonDataKinds.Phone.TYPE_OTHER,
+                    ),
+                    typeLabel = cursor.stringOrNull(ContactsContract.CommonDataKinds.Phone.LABEL)
+                        ?.trim()
+                        ?.takeIf { it.isNotEmpty() },
+                )
+            }
+        }
+        return phones.distinctBy { it.normalized.ifEmpty { it.number } }
+    }
+
+    /**
+     * Non-empty trimmed values of [valueColumn] stored under [contactId] for one data kind
+     * (addresses, emails, notes), deduplicated while preserving deterministic row id (`_ID`)
+     * order. [mimeType] narrows a shared table (notes live in `ContactsContract.Data`) to one data
+     * kind.
+     */
+    private fun queryDetailValues(
+        uri: Uri,
+        valueColumn: String,
+        contactIdColumn: String,
+        contactId: Long,
+        mimeType: String? = null,
+    ): List<String> {
+        val values = ArrayList<String>()
+        val selection = if (mimeType == null) {
+            "$contactIdColumn = ?"
+        } else {
+            "$contactIdColumn = ? AND ${ContactsContract.Data.MIMETYPE} = ?"
+        }
+        val args = if (mimeType == null) {
+            arrayOf(contactId.toString())
+        } else {
+            arrayOf(contactId.toString(), mimeType)
+        }
+        context.contentResolver.query(
+            uri,
+            arrayOf(valueColumn),
+            selection,
+            args,
+            "${ContactsContract.Data._ID} ASC",
+        )?.use { cursor ->
+            val column = cursor.getColumnIndex(valueColumn)
+            if (column < 0) return@use
+            while (cursor.moveToNext()) {
+                val value = cursor.getString(column)?.trim().orEmpty()
+                if (value.isNotEmpty()) values += value
+            }
+        }
+        return values.distinct()
     }
 
     private fun queryPhones(needle: String): List<Contact> {
@@ -151,32 +317,24 @@ class AndroidContactsProvider @Inject constructor(
             .take(MAX_PHONES)
 
     /**
-     * Adds the first postal row per contact. Address lookup needs one query per contact, so it
-     * runs only for the already-limited final list — and only when the caller asked for addresses.
+     * Adds postal rows per contact (one query per contact, only when the caller asked for
+     * addresses). The first formatted address goes into [Contact.address] for navigation and every
+     * formatted address fills [Contact.addresses].
      */
     private fun attachAddresses(contacts: List<Contact>): List<Contact> {
         if (contacts.isEmpty()) return contacts
         return contacts.map { contact ->
-            contact.copy(address = queryAddress(contact.id))
+            val addresses = runCatching {
+                queryDetailValues(
+                    ContactsContract.CommonDataKinds.StructuredPostal.CONTENT_URI,
+                    ContactsContract.CommonDataKinds.StructuredPostal.FORMATTED_ADDRESS,
+                    ContactsContract.CommonDataKinds.StructuredPostal.CONTACT_ID,
+                    contact.id,
+                )
+            }.getOrNull().orEmpty()
+            contact.copy(address = addresses.firstOrNull(), addresses = addresses)
         }
     }
-
-    private fun queryAddress(contactId: Long): String? = runCatching {
-        context.contentResolver.query(
-            ContactsContract.CommonDataKinds.StructuredPostal.CONTENT_URI,
-            arrayOf(ContactsContract.CommonDataKinds.StructuredPostal.FORMATTED_ADDRESS),
-            "${ContactsContract.CommonDataKinds.StructuredPostal.CONTACT_ID} = ?",
-            arrayOf(contactId.toString()),
-            null,
-        )?.use { cursor ->
-            val col = cursor.getColumnIndex(ContactsContract.CommonDataKinds.StructuredPostal.FORMATTED_ADDRESS)
-            while (cursor.moveToNext()) {
-                val address = cursor.getString(col)?.trim()
-                if (!address.isNullOrEmpty()) return address
-            }
-            null
-        }
-    }.getOrNull()
 
     private fun escapeLike(value: String): String {
         val out = StringBuilder(value.length)
@@ -186,6 +344,18 @@ class AndroidContactsProvider @Inject constructor(
         }
         return out.toString()
     }
+
+    private fun Cursor.stringOrNull(column: String): String? {
+        val index = getColumnIndex(column)
+        return if (index >= 0 && !isNull(index)) getString(index) else null
+    }
+
+    private fun Cursor.intOr(column: String, fallback: Int): Int {
+        val index = getColumnIndex(column)
+        return if (index >= 0 && !isNull(index)) getInt(index) else fallback
+    }
+
+    private data class ContactHeader(val name: String, val photoUri: String?)
 
     private companion object {
         const val TAG = "ContactsProvider"

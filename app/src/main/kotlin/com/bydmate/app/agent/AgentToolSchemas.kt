@@ -1,3 +1,5 @@
+@file:Suppress("TooManyFunctions") // one schema builder per tool family, aggregated by agentToolSchemas
+
 package com.bydmate.app.agent
 
 import com.bydmate.app.data.charging.ChargeConnector
@@ -25,13 +27,20 @@ internal val AUTOMATION_ACTION_KINDS = listOf(
 /**
  * Static tool schemas for the voice agent. Byte-identical across turns and rule edits so
  * LLM prompt caching stays warm; total serialized size stays compact (<= 15 KB).
+ *
+ * @param braveWebSearch true when a Brave API key is configured: `web_search` then exposes the
+ *   focused `/res/v1/llm/context` parameter subset; false keeps the minimal `{query}` schema.
+ *   The caller picks one variant per session and freezes it.
  */
-internal fun agentToolSchemas(includeAutomationTools: Boolean): JSONArray = JSONArray().apply {
+internal fun agentToolSchemas(
+    includeAutomationTools: Boolean,
+    braveWebSearch: Boolean = false,
+): JSONArray = JSONArray().apply {
     addVehicleAndStatsSchemas()
     addControlSchemas()
     addMediaAndAppSchemas()
     addNavigationSchemas()
-    addInfoSchemas()
+    addInfoSchemas(braveWebSearch)
     addAutomationSchemas(includeAutomationTools)
     addPlaceAndMemorySchemas(includeAutomationTools)
 }
@@ -182,7 +191,7 @@ private fun JSONArray.addNavigationSchemas() {
     put(tool("range_to_destination", "Whether the charge is enough to reach the point (approx. ×1.25). reserve_km<20% — suggest charging.", JSONObject().put("destination", prop("string")), listOf("destination")))
 }
 
-private fun JSONArray.addInfoSchemas() {
+private fun JSONArray.addInfoSchemas(braveWebSearch: Boolean) {
     put(tool("get_route_info", "Navigator guidance: manoeuvre, remaining, ETA, speed limit, SOC, energy_estimate.", JSONObject(), emptyList()))
     put(tool("get_weather", "Weather now and for 3 days. Without city — by GPS.", JSONObject().put("city", prop("string")), emptyList()))
     put(tool(
@@ -190,7 +199,7 @@ private fun JSONArray.addInfoSchemas() {
         "Where the car is: nearest settlements (OSM) to their centre. Centres known: how close, not which place it is in. For \"where am I\"; do not look up coordinates via web_search.",
         JSONObject(), emptyList(),
     ))
-    put(tool("web_search", "Web search outside other tools.", JSONObject().put("query", prop("string")), listOf("query")))
+    put(webSearchSchema(braveWebSearch))
     put(tool(
         "get_app_status",
         "BYDMate service status and (include_hu_load=true) head-unit load (CPU/RAM/t°/top-3). Read-only.",
@@ -214,6 +223,36 @@ private fun JSONArray.addInfoSchemas() {
         emptyList(),
     ))
 }
+
+/**
+ * `web_search`: without a Brave key the legacy minimal schema stays `{query}`; with a key the
+ * model gets the focused Brave grounding subset (Brave `/res/v1/llm/context`) returning relevant
+ * search results with extracted page content. `count` and `maximum_number_of_tokens` defaults and
+ * ranges mirror the executor/client.
+ */
+private fun webSearchSchema(braveWebSearch: Boolean): JSONObject =
+    if (!braveWebSearch) {
+        tool(
+            "web_search",
+            "Web search outside other tools.",
+            JSONObject().put("query", prop("string")),
+            listOf("query"),
+        )
+    } else {
+        tool(
+            "web_search",
+            "Brave grounding web search: returns relevant search results with extracted page content " +
+                "(title, url, page snippets). Raise maximum_number_of_tokens for deeper answers.",
+            JSONObject()
+                .put("query", prop("string"))
+                .put("count", prop("integer", "results 1..50, default 4"))
+                .put("maximum_number_of_tokens", prop("integer", "page content budget 1024..8192 tokens, default 4096"))
+                .put("freshness", prop("string", "time filter: pd|pw|pm|py or YYYY-MM-DDtoYYYY-MM-DD"))
+                .put("country", prop("string", "2-letter country code, e.g. US, or ALL"))
+                .put("spellcheck", prop("boolean", "spellcheck the query")),
+            listOf("query"),
+        )
+    }
 
 private fun JSONArray.addAutomationSchemas(includeAutomationTools: Boolean) {
     if (includeAutomationTools) {
@@ -279,7 +318,7 @@ private fun JSONArray.addPlaceAndMemorySchemas(includeAutomationTools: Boolean) 
         "Remember a fact about the driver (slot for name/habits, replace_id for edits).",
         JSONObject()
             .put("fact", prop("string"))
-            .put("slot", prop("string", enum = slotEnum))
+            .put("slot", prop("string", "Pinned slot: " + slotEnum.joinToString(", "), enum = slotEnum))
             .put("replace_id", prop("string", "ID, e.g. f1")),
         listOf("fact"),
     ))
@@ -288,7 +327,7 @@ private fun JSONArray.addPlaceAndMemorySchemas(includeAutomationTools: Boolean) 
         "Forget a driver fact (id, slot, fact or all=true).",
         JSONObject()
             .put("id", prop("string"))
-            .put("slot", prop("string", enum = slotEnum))
+            .put("slot", prop("string", "Pinned slot: " + slotEnum.joinToString(", "), enum = slotEnum))
             .put("fact", prop("string"))
             .put("all", prop("boolean")),
         emptyList(),

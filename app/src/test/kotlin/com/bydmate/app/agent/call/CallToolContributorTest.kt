@@ -1,16 +1,12 @@
 package com.bydmate.app.agent.call
 
-import android.provider.ContactsContract.CommonDataKinds.Phone
 import com.bydmate.app.agent.AgentFeatureTools
 import com.bydmate.app.agent.AgentToolCall
-import com.bydmate.app.agent.contacts.Contact
-import com.bydmate.app.agent.contacts.ContactNormalizer
-import com.bydmate.app.agent.contacts.ContactPhone
-import com.bydmate.app.agent.contacts.ContactsAccessDenied
-import com.bydmate.app.agent.contacts.ContactsProvider
-import com.bydmate.app.agent.contacts.DriverMemoryAliasResolver
-import io.mockk.every
+import com.bydmate.app.agent.contacts.ContactCallFlow
+import com.bydmate.app.agent.place.PlaceCallFlow
+import io.mockk.coEvery
 import io.mockk.mockk
+import io.mockk.slot
 import kotlinx.coroutines.test.runTest
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -21,254 +17,163 @@ import org.junit.Before
 import org.junit.Test
 
 /**
- * Pins the `place_call` contract: number-first resolution across same-name contacts (including
- * the digit-fragment fallback), refusal of numbers nobody owns, ambiguity without a number, the
- * Started/NeedsUserTap/Failed outcome map, and the automation blackout.
+ * Pins the call contributor contract after U3: exactly `call_contact` + `call_place` (no
+ * `place_call`), English schema text, `offeredInAutomation=false`, verbatim delegation to the
+ * injected flows, and honest `unavailable` when a flow was never injected. Dialing behavior
+ * itself lives in [ContactCallFlowTest] / place flow tests.
  */
 class CallToolContributorTest {
 
-    private lateinit var provider: FakeContactsProvider
-    private lateinit var starter: FakeCallStarter
     private lateinit var contributor: CallToolContributor
 
     @Before
     fun setup() {
-        provider = FakeContactsProvider()
-        starter = FakeCallStarter()
-        val resolver = mockk<CallStarterResolver>()
-        every { resolver.resolve() } returns starter
-        contributor = CallToolContributor(provider, DriverMemoryAliasResolver(), resolver)
+        contributor = CallToolContributor()
     }
 
-    private fun phone(number: String): ContactPhone = ContactPhone(
-        number = number,
-        normalized = ContactNormalizer.normalizeNumber(number),
-        type = Phone.TYPE_MOBILE,
-    )
+    private fun schemaOf(name: String): JSONObject =
+        contributor.schemas().first {
+            it.getJSONObject("function").getString("name") == name
+        }.getJSONObject("function")
 
-    private fun args(contact: String = "", number: String = ""): JSONObject =
-        JSONObject().put("contact", contact).put("number", number)
+    @Test fun `schemas agree with supports and execute, and place_call is gone`() = runTest {
+        val names = contributor.schemas().map { it.getJSONObject("function").getString("name") }
 
-    private fun call(): AgentToolCall = AgentToolCall("1", CallToolContributor.TOOL_PLACE_CALL, "{}")
-
-    private suspend fun place(contact: String = "", number: String = ""): JSONObject =
-        JSONObject(contributor.execute(call(), args(contact, number))!!)
-
-    // Two contacts share the display name; the number picks the owner, and the starter receives
-    // exactly that second number. The name pick already contains the owner, so the
-    // digit-fragment fallback correctly stays idle: a single round-trip.
-    @Test fun `number-first round trip dials the second of two same-name numbers`() = runTest {
-        provider.contacts = listOf(
-            Contact(1L, "Маша", listOf(phone("+79161234561"))),
-            Contact(2L, "Маша", listOf(phone("+79161234562"))),
+        assertEquals(
+            listOf(CallToolContributor.TOOL_CALL_CONTACT, CallToolContributor.TOOL_CALL_PLACE),
+            names,
         )
-
-        val result = place(contact = "Маша", number = "89161234562")
-
-        assertTrue(result.getBoolean("ok"))
-        assertEquals("calling", result.getString("status"))
-        assertEquals("+79161234562", starter.received)
-        assertEquals(listOf("Маша"), provider.queries)
+        assertFalse("retired name must not be advertised", names.contains("place_call"))
+        assertTrue(contributor.supports(CallToolContributor.TOOL_CALL_CONTACT))
+        assertTrue(contributor.supports(CallToolContributor.TOOL_CALL_PLACE))
+        assertFalse(contributor.supports("place_call"))
+        assertFalse(contributor.supports("no_such_tool"))
+        assertNull(contributor.execute(AgentToolCall("1", "no_such_tool", "{}"), JSONObject()))
+        assertNull(contributor.execute(AgentToolCall("1", "place_call", "{}"), JSONObject()))
+        assertFalse(contributor.offeredInAutomation)
     }
 
-    // The name lookup owns nothing diallable here, so the digit-fragment fallback must find the
-    // owner on the second lookup — deleting it would refuse a picked label.
-    @Test fun `digit-fragment fallback resolves a label the name lookup cannot own`() = runTest {
-        provider.contacts = listOf(
-            Contact(1L, "Маша", listOf(phone("+79161234561"))),
-            Contact(2L, "Иван", listOf(phone("+79161234562"))),
-        )
-
-        val result = place(contact = "Маша", number = "+79161234562")
-
-        assertTrue(result.getBoolean("ok"))
-        assertEquals("calling", result.getString("status"))
-        assertEquals("+79161234562", starter.received)
-        assertEquals(listOf("Маша", "+79161234562"), provider.queries)
-    }
-
-    @Test fun `a number owned by nobody is refused as not_a_contact`() = runTest {
-        provider.contacts = listOf(
-            Contact(1L, "Маша", listOf(phone("+79161234561"))),
-            Contact(2L, "Маша", listOf(phone("+79161234562"))),
-        )
-
-        val result = place(contact = "Маша", number = "+70000000000")
-
-        assertFalse(result.getBoolean("ok"))
-        assertEquals("not_a_contact", result.getString("status"))
-        assertNull(starter.received)
-    }
-
-    @Test fun `name-only with two stored numbers is ambiguous`() = runTest {
-        provider.contacts = listOf(
-            Contact(3L, "Петя", listOf(phone("+79161234561"), phone("+79161234562"))),
-        )
-
-        val result = place(contact = "Петя")
-
-        assertFalse(result.getBoolean("ok"))
-        assertEquals("ambiguous", result.getString("status"))
-        assertNull(starter.received)
-    }
-
-    @Test fun `Started maps to calling`() = runTest {
-        provider.contacts = listOf(Contact(1L, "Маша", listOf(phone("+79161234567"))))
-
-        val result = place(contact = "Маша")
-
-        assertTrue(result.getBoolean("ok"))
-        assertEquals("calling", result.getString("status"))
-        assertEquals("+79161234567", starter.received)
-    }
-
-    @Test fun `NeedsUserTap maps to dial_opened`() = runTest {
-        starter.outcome = CallOutcome.NeedsUserTap("tel:contact")
-        provider.contacts = listOf(Contact(1L, "Маша", listOf(phone("+79161234567"))))
-
-        val result = place(contact = "Маша")
-
-        assertTrue(result.getBoolean("ok"))
-        assertEquals("dial_opened", result.getString("status"))
-    }
-
-    @Test fun `Failed maps to call_failed`() = runTest {
-        starter.outcome = CallOutcome.Failed("boom")
-        provider.contacts = listOf(Contact(1L, "Маша", listOf(phone("+79161234567"))))
-
-        val result = place(contact = "Маша")
-
-        assertFalse(result.getBoolean("ok"))
-        assertEquals("call_failed", result.getString("status"))
-    }
-
-    @Test fun `CALL_PHONE denial maps to permission_denied`() = runTest {
-        starter.outcome = CallOutcome.Failed(AndroidCallStarter.REASON_PERMISSION_DENIED)
-        provider.contacts = listOf(Contact(1L, "Маша", listOf(phone("+79161234567"))))
-
-        val result = place(contact = "Маша")
-
-        assertFalse(result.getBoolean("ok"))
-        assertEquals("permission_denied", result.getString("status"))
-    }
-
-    @Test fun `a denied grant degrades to permission_denied without dialling`() = runTest {
-        provider.failure = ContactsAccessDenied()
-        provider.contacts = listOf(Contact(1L, "Маша", listOf(phone("+79161234567"))))
-
-        val result = place(contact = "Маша", number = "+79161234567")
-
-        assertFalse(result.getBoolean("ok"))
-        assertEquals("permission_denied", result.getString("status"))
-        assertNull(starter.received)
-    }
-
-    @Test fun `a provider crash degrades to search_failed without dialling`() = runTest {
-        provider.failure = IllegalStateException("cursor gone")
-        provider.contacts = listOf(Contact(1L, "Маша", listOf(phone("+79161234567"))))
-
-        val result = place(contact = "Маша", number = "+79161234567")
-
-        assertFalse(result.getBoolean("ok"))
-        assertEquals("search_failed", result.getString("status"))
-        assertNull(starter.received)
-    }
-
-    @Test fun `missing contact and number refuses without dialling`() = runTest {
-        val result = place()
-
-        assertEquals("missing_contact", result.getString("status"))
-        assertNull(starter.received)
-    }
-
-    @Test fun `a phoneless contact is an honest no_number`() = runTest {
-        provider.contacts = listOf(Contact(9L, "Маша", emptyList()))
-
-        val result = place(contact = "Маша")
-
-        assertFalse(result.getBoolean("ok"))
-        assertEquals("no_number", result.getString("status"))
-        assertNull(starter.received)
-    }
-
-    // A single phone without digits yields no diallable number, so the current code answers with
-    // the several-numbers message rather than attempting a dial.
-    @Test fun `a single digitless phone is ambiguous rather than dialled`() = runTest {
-        provider.contacts = listOf(
-            Contact(9L, "Маша", listOf(ContactPhone("—", "", Phone.TYPE_MOBILE))),
-        )
-
-        val result = place(contact = "Маша")
-
-        assertFalse(result.getBoolean("ok"))
-        assertEquals("ambiguous", result.getString("status"))
-        assertNull(starter.received)
-    }
-
-    @Test fun `schema declares the contact and number contract the tool reads`() {
-        val parameters = contributor.schemas().single()
-            .getJSONObject("function").getJSONObject("parameters")
+    @Test fun `call_contact schema declares contact required plus optional phone_index and number`() {
+        val fn = schemaOf(CallToolContributor.TOOL_CALL_CONTACT)
+        val parameters = fn.getJSONObject("parameters")
+        val properties = parameters.getJSONObject("properties")
         val required = parameters.getJSONArray("required")
 
-        assertTrue(parameters.getJSONObject("properties").has("contact"))
-        assertTrue(parameters.getJSONObject("properties").has("number"))
+        assertTrue(properties.has("contact"))
+        assertTrue(properties.has("phone_index"))
+        assertTrue(properties.has("number"))
         assertEquals(
             listOf("contact"),
             (0 until required.length()).map { required.getString(it) },
         )
+        assertEquals("string", properties.getJSONObject("contact").getString("type"))
+        val index = properties.getJSONObject("phone_index")
+        assertEquals("integer", index.getString("type"))
+        assertEquals(1, index.getInt("minimum"))
+        // U5: the spoken "second/third number" mapping is spelled out for the model.
+        assertEquals(
+            "1-based number index when the contact has several numbers (2 = second, 3 = third)",
+            index.getString("description"),
+        )
+        assertEquals("string", properties.getJSONObject("number").getString("type"))
+        assertFalse("call_contact must never accept a raw phone argument", properties.has("phone"))
+        // Tool descriptions stay English (no Cyrillic instructions leak into schemas).
+        val allText = fn.getString("description") + properties.getJSONObject("contact").getString("description") +
+            index.getString("description") + properties.getJSONObject("number").getString("description")
+        assertFalse("Cyrillic in call_contact schema: $allText", Regex("[\\u0400-\\u04FF]").containsMatchIn(allText))
     }
 
-    @Test fun `place_call executes through the schema-declared keys`() = runTest {
-        provider.contacts = listOf(Contact(1L, "Маша", listOf(phone("+79161234567"))))
-        val required = contributor.schemas().single()
-            .getJSONObject("function").getJSONObject("parameters").getJSONArray("required")
-        val schemaArgs = JSONObject()
-        for (i in 0 until required.length()) schemaArgs.put(required.getString(i), "Маша")
+    @Test fun `call_place schema requires query, allows optional city and carries no phone parameter`() {
+        val parameters = schemaOf(CallToolContributor.TOOL_CALL_PLACE)
+            .getJSONObject("parameters")
+        val properties = parameters.getJSONObject("properties")
+        val required = parameters.getJSONArray("required")
 
-        val result = JSONObject(contributor.execute(call(), schemaArgs)!!)
-
-        assertEquals("calling", result.getString("status"))
+        assertTrue(properties.has("query"))
+        assertTrue(properties.has("city"))
+        assertFalse("call_place must never accept a model-supplied phone", properties.has("phone"))
+        assertFalse("call_place must never accept a model-supplied number", properties.has("number"))
+        assertFalse(properties.has("contact"))
+        assertEquals(
+            listOf("query"),
+            (0 until required.length()).map { required.getString(it) },
+        )
+        assertEquals("string", properties.getJSONObject("query").getString("type"))
+        assertEquals("string", properties.getJSONObject("city").getString("type"))
     }
 
-    @Test fun `schemas agree with supports and execute`() = runTest {
-        val names = contributor.schemas().map { it.getJSONObject("function").getString("name") }
+    // Without Hilt injection the contributor stays honest instead of crashing.
+    @Test fun `both calls without an injected flow answer unavailable`() = runTest {
+        val contact = JSONObject(
+            contributor.execute(
+                AgentToolCall("1", CallToolContributor.TOOL_CALL_CONTACT, "{}"),
+                JSONObject().put("contact", "Маша"),
+            )!!,
+        )
+        assertFalse(contact.getBoolean("ok"))
+        assertEquals("unavailable", contact.getString("status"))
 
-        assertEquals(listOf(CallToolContributor.TOOL_PLACE_CALL), names)
-        assertTrue(contributor.supports(CallToolContributor.TOOL_PLACE_CALL))
-        assertFalse(contributor.supports("no_such_tool"))
-        assertNull(contributor.execute(AgentToolCall("1", "no_such_tool", "{}"), args()))
-        assertFalse(contributor.offeredInAutomation)
+        val place = JSONObject(
+            contributor.execute(
+                AgentToolCall("1", CallToolContributor.TOOL_CALL_PLACE, "{}"),
+                JSONObject().put("query", "Аптека"),
+            )!!,
+        )
+        assertFalse(place.getBoolean("ok"))
+        assertEquals("unavailable", place.getString("status"))
     }
 
-    // A call needs the driver in front of it: automation turns get neither the schema nor the run.
-    @Test fun `automation turns neither advertise nor execute place_call`() = runTest {
+    @Test fun `call_contact delegates the args object to the injected flow and returns its result`() = runTest {
+        val flow = mockk<ContactCallFlow>()
+        val captured = slot<JSONObject>()
+        val flowResult = JSONObject().put("ok", true).put("status", "confirmation_requested").toString()
+        coEvery { flow.execute(capture(captured)) } returns flowResult
+        contributor.injectContactCallFlow(flow)
+        val args = JSONObject().put("contact", "Маша").put("phone_index", 2)
+
+        val result = contributor.execute(AgentToolCall("1", CallToolContributor.TOOL_CALL_CONTACT, "{}"), args)
+
+        assertEquals(flowResult, result)
+        assertTrue("the flow must receive the same args object", captured.captured === args)
+        assertEquals(2, captured.captured.getInt("phone_index"))
+    }
+
+    @Test fun `call_place delegates the args object to the injected flow and returns its result`() = runTest {
+        val flow = mockk<PlaceCallFlow>()
+        val captured = slot<JSONObject>()
+        val flowResult = JSONObject().put("ok", true).put("status", "confirmation_requested").toString()
+        coEvery { flow.execute(capture(captured)) } returns flowResult
+        contributor.injectPlaceCallFlow(flow)
+        val args = JSONObject().put("query", "Аптека").put("city", "Москва")
+
+        val result = contributor.execute(AgentToolCall("1", CallToolContributor.TOOL_CALL_PLACE, "{}"), args)
+
+        assertEquals(flowResult, result)
+        assertTrue("the flow must receive the same args object", captured.captured === args)
+        assertEquals("Аптека", captured.captured.getString("query"))
+    }
+
+    // A call needs the driver in front of it: automation turns get neither schema nor run.
+    @Test fun `automation turns neither advertise nor execute call_contact or call_place`() = runTest {
         val tools = AgentFeatureTools(setOf(contributor))
 
-        assertFalse(tools.advertised(CallToolContributor.TOOL_PLACE_CALL, includeAutomationTools = false))
-        assertNull(tools.execute(call(), args(), allowAutomationTools = false))
-        assertTrue(tools.advertised(CallToolContributor.TOOL_PLACE_CALL, includeAutomationTools = true))
-    }
-
-    private class FakeContactsProvider : ContactsProvider {
-        var contacts: List<Contact> = emptyList()
-        var failure: Throwable? = null
-        val queries = mutableListOf<String>()
-        var lastLimit: Int? = null
-
-        override suspend fun search(query: String, limit: Int, includeAddresses: Boolean): Result<List<Contact>> {
-            queries += query
-            lastLimit = limit
-            return failure?.let { Result.failure(it) }
-                ?: Result.success(ContactNormalizer.rank(contacts, query).take(limit.coerceAtLeast(1)))
-        }
-    }
-
-    private class FakeCallStarter(var outcome: CallOutcome = CallOutcome.Started) : CallStarter {
-        var received: String? = null
-
-        override suspend fun start(normalizedNumber: String): CallOutcome {
-            received = normalizedNumber
-            return outcome
-        }
+        assertFalse(tools.advertised(CallToolContributor.TOOL_CALL_CONTACT, includeAutomationTools = false))
+        assertFalse(tools.advertised(CallToolContributor.TOOL_CALL_PLACE, includeAutomationTools = false))
+        assertNull(
+            tools.execute(
+                AgentToolCall("1", CallToolContributor.TOOL_CALL_CONTACT, "{}"),
+                JSONObject().put("contact", "Маша"),
+                allowAutomationTools = false,
+            ),
+        )
+        assertNull(
+            tools.execute(
+                AgentToolCall("1", CallToolContributor.TOOL_CALL_PLACE, "{}"),
+                JSONObject().put("query", "Аптека"),
+                allowAutomationTools = false,
+            ),
+        )
+        assertTrue(tools.advertised(CallToolContributor.TOOL_CALL_CONTACT, includeAutomationTools = true))
+        assertTrue(tools.advertised(CallToolContributor.TOOL_CALL_PLACE, includeAutomationTools = true))
     }
 }

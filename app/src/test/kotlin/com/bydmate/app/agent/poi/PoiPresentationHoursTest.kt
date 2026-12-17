@@ -12,7 +12,7 @@ import org.junit.Test
 /**
  * Opening-hours contract of [PoiPresentation]: hours ride the overlay detail first, align with
  * options in `hoursOf`/`resultJson`, never leak into labels, and the honest `brave` source.
- * The hours-less 400-char baseline stays pinned in [PoiPresentationResultTest].
+ * Hours are carried in full, with no length clipping.
  */
 class PoiPresentationHoursTest {
 
@@ -66,14 +66,11 @@ class PoiPresentationHoursTest {
         assertFalse(options.single().label.contains("09:00"))
     }
 
-    @Test fun `hours are clipped to forty chars in detail and hoursOf`() {
+    @Test fun `long hours are preserved in full in detail and hoursOf`() {
         val long = "09:00–21:00".repeat(10)
-        // clip() keeps max-1 chars plus the ellipsis, surrogate-safe.
-        val clipped = long.take(39) + "…"
         val options = PoiPresentation.options(listOf(ranked("Кафе", hours = long)), DetourBasis.ESTIMATE, words)
-        assertTrue(options.single().detail.orEmpty().contains(clipped))
-        assertFalse(options.single().detail.orEmpty().contains(long))
-        assertEquals(clipped, PoiPresentation.hoursOf(listOf(ranked("Кафе", hours = long))).single())
+        assertEquals("сегодня $long · крюк 567 м (оценка)", options.single().detail)
+        assertEquals(long, PoiPresentation.hoursOf(listOf(ranked("Кафе", hours = long))).single())
     }
 
     @Test fun `hoursOf aligns with options after label dedup`() {
@@ -108,20 +105,22 @@ class PoiPresentationHoursTest {
         assertFalse(json.has("hours"))
     }
 
-    @Test fun `hours may extend the baseline result but stay under the tool append cap`() {
-        val ranked = listOf("Б", "В", "Г", "Д", "Е").map { "А".repeat(39) + it }.map { label ->
-            ranked(label, hours = "09:00–12:00, 13:00–21:00")
-        }
+    @Test fun `hours travel in the aligned array alongside the full labels`() {
+        // 80-char labels: strictly above the removed 40-char label cap, asserted against literals.
+        val labels = listOf("Б", "В", "Г", "Д", "Е").map { "А".repeat(79) + it }
+        val ranked = labels.map { label -> ranked(label, hours = "09:00–12:00, 13:00–21:00") }
         val options = PoiPresentation.options(ranked, DetourBasis.ESTIMATE, words)
         val body = PoiPresentation.resultJson(
             options, DetourBasis.ESTIMATE, shownOnScreen = false,
             source = "brave", hours = PoiPresentation.hoursOf(ranked),
         )
-        assertTrue(body.length > 400)
-        assertTrue(body.toByteArray(Charsets.UTF_8).size <= 1_200)
-        // Hours travel only in the aligned array: the 40-char navigation labels carry none.
+        // Hours travel only in the aligned array: the navigation labels carry none.
         assertTrue(options.none { it.label.contains("09:00") })
-        val hours = JSONObject(body).getJSONArray("hours")
+        assertEquals(labels, options.map { it.label })
+        val json = JSONObject(body)
+        val carriedLabels = json.getJSONArray("options")
+        assertEquals(labels, (0 until carriedLabels.length()).map { carriedLabels.getString(it) })
+        val hours = json.getJSONArray("hours")
         assertEquals(5, hours.length())
         assertEquals("09:00–12:00, 13:00–21:00", hours.getString(0))
     }
@@ -271,7 +270,7 @@ class PoiPresentationHoursTest {
 }
 
 // Logic verified: today-prefix/detour composition in RU (ranges, closed, always-open,
-// mixed, clipped, dedup-aligned) and EN (closed/always/mixed/ranges, traffic/estimate),
-// RU byte-identical pins, no-Russian leak in EN, model hours array alignment.
+// mixed, long hours preserved in full, dedup-aligned) and EN (closed/always/mixed/ranges,
+// traffic/estimate), RU byte-identical pins, no-Russian leak in EN, model hours alignment.
 // Bugs documented: none. Fakes updated: none (uses ru/enPoiDisplayWords() fixtures).
 // Review status: self-reviewed against PoiPresentation contract.

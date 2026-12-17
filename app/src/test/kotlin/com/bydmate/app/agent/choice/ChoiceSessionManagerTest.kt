@@ -1,5 +1,6 @@
 package com.bydmate.app.agent.choice
 
+import com.bydmate.app.agent.SessionSurfaceLease
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -262,6 +263,168 @@ class ChoiceSessionManagerTest {
 
         assertNull(bridge.take())
         assertNotNull(manager.current())
+    }
+
+    // --- session-lease pin (U4): a live choice holds the lease until a terminal transition ---
+
+    private fun leasedManager(): Triple<ChoiceSessionManager, SessionSurfaceLease, ChoiceSelectionBridge> {
+        val coordinator = SessionSurfaceLease(ChoiceClock { nowMs })
+        val leasedBridge = ChoiceSelectionBridge(ChoiceClock { nowMs })
+            .also { it.injectSurfaceLease(coordinator) }
+        val leased = ChoiceSessionManager(presenter, ChoiceClock { nowMs }, leasedBridge)
+            .also { it.injectSurfaceLease(coordinator) }
+        return Triple(leased, coordinator, leasedBridge)
+    }
+
+    @Test
+    fun `present acquires the lease even when the overlay cannot show`() {
+        presenter.showResult = false
+        val (leased, coordinator, leasedBridge) = leasedManager()
+
+        leased.present("generic", null, options("A"))
+
+        assertEquals(1, coordinator.activeCount())
+        assertTrue("a spoken-only session still awaits the driver's answer", coordinator.isActive())
+    }
+
+    @Test
+    fun `resolving by index hands the lease to the selection without dropping it`() {
+        val (leased, coordinator, leasedBridge) = leasedManager()
+        leased.present("generic", null, options("A", "B"))
+        assertEquals(1, coordinator.activeCount())
+
+        val outcome = leased.resolveIndex(1)
+
+        assertTrue(outcome is ChoiceOutcome.Selected)
+        assertEquals(
+            "the pick lease replaces the choice lease in the same handoff",
+            1,
+            coordinator.activeCount(),
+        )
+        // The manager itself publishes the pick into the bridge (no manual put): taking it
+        // delivers the resolved selection and releases the handoff lease.
+        assertEquals(
+            (outcome as ChoiceOutcome.Selected).selection,
+            leasedBridge.take(),
+        )
+        assertEquals(0, coordinator.activeCount())
+    }
+
+    @Test
+    fun `resolving by option id hands the lease to the selection`() {
+        val (leased, coordinator, leasedBridge) = leasedManager()
+        leased.present("generic", null, options("A", "B"))
+
+        val outcome = leased.resolveOptionId("o2")
+
+        assertTrue(outcome is ChoiceOutcome.Selected)
+        val selection = (outcome as ChoiceOutcome.Selected).selection
+        assertEquals("o2", selection.optionId)
+        assertEquals(2, selection.index)
+        assertEquals(
+            "the pick lease replaces the choice lease in the same handoff",
+            1,
+            coordinator.activeCount(),
+        )
+        assertEquals(selection, leasedBridge.take())
+        assertEquals(0, coordinator.activeCount())
+    }
+
+    @Test
+    fun `present replacing a session clears a waiting pick and its lease`() {
+        val (leased, coordinator, leasedBridge) = leasedManager()
+        leased.present("generic", null, options("A", "B"))
+        assertTrue(leased.resolveIndex(1) is ChoiceOutcome.Selected)
+        assertEquals("the waiting pick holds the handoff lease", 1, coordinator.activeCount())
+
+        leased.present("generic", null, options("C", "D"))
+
+        assertEquals(
+            "present() clears the stale pick (releasing its lease) and holds only the new choice lease",
+            1,
+            coordinator.activeCount(),
+        )
+        assertNull("the pick from the replaced list must not land in the new turn", leasedBridge.take())
+        assertEquals("taking the cleared pick must not drop the new choice lease", 1, coordinator.activeCount())
+        assertTrue(leased.cancel())
+        assertEquals(0, coordinator.activeCount())
+    }
+
+    @Test
+    fun `replacing a session keeps exactly one lease for the new list`() {
+        val (leased, coordinator, leasedBridge) = leasedManager()
+        leased.present("generic", null, options("A"))
+        leased.present("generic", null, options("B"))
+
+        assertEquals(1, coordinator.activeCount())
+        val outcome = leased.resolveIndex(1)
+        assertTrue(outcome is ChoiceOutcome.Selected)
+        assertEquals("c2", (outcome as ChoiceOutcome.Selected).selection.choiceId)
+    }
+
+    @Test
+    fun `cancel releases the lease and a second cancel does not underflow`() {
+        val (leased, coordinator, leasedBridge) = leasedManager()
+        leased.present("generic", null, options("A"))
+
+        assertTrue(leased.cancel())
+        assertEquals(0, coordinator.activeCount())
+        assertFalse(leased.cancel())
+        assertEquals(0, coordinator.activeCount())
+    }
+
+    @Test
+    fun `expiry through current releases the lease`() {
+        val (leased, coordinator, leasedBridge) = leasedManager()
+        leased.present("generic", null, options("A"))
+        nowMs = ChoiceSessionManager.TTL_MS
+
+        assertNull(leased.current())
+        assertEquals(0, coordinator.activeCount())
+    }
+
+    @Test
+    fun `a resolve after the TTL releases the lease and records no pick`() {
+        val (leased, coordinator, leasedBridge) = leasedManager()
+        leased.present("generic", null, options("A"))
+        nowMs = ChoiceSessionManager.TTL_MS
+
+        assertEquals(ChoiceOutcome.Expired, leased.resolveIndex(1))
+        assertEquals(0, coordinator.activeCount())
+    }
+
+    @Test
+    fun `onExpired for the live session releases the lease`() {
+        val (leased, coordinator, leasedBridge) = leasedManager()
+        leased.present("generic", null, options("A"))
+
+        leased.onExpired("c1")
+
+        assertEquals(0, coordinator.activeCount())
+    }
+
+    @Test
+    fun `onExpired for a replaced session leaves the live lease alone`() {
+        val (leased, coordinator, leasedBridge) = leasedManager()
+        leased.present("generic", null, options("A"))
+        leased.present("generic", null, options("B"))
+
+        leased.onExpired("c1")
+
+        assertEquals(1, coordinator.activeCount())
+        assertNotNull(leased.current())
+    }
+
+    @Test
+    fun `unknown index and unknown option keep the lease`() {
+        val (leased, coordinator, leasedBridge) = leasedManager()
+        leased.present("generic", null, options("A", "B"))
+
+        assertTrue(leased.resolveIndex(99) is ChoiceOutcome.Unknown)
+        assertTrue(leased.resolveOptionId("nope") is ChoiceOutcome.Unknown)
+
+        assertEquals(1, coordinator.activeCount())
+        assertNotNull(leased.current())
     }
 
     private fun options(vararg labels: String): List<ChoiceOption> =

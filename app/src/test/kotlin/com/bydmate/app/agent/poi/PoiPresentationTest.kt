@@ -1,7 +1,6 @@
 package com.bydmate.app.agent.poi
 
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -51,15 +50,16 @@ class PoiPresentationTest {
     }
 
     @Test
-    fun `options applies the forty-char label clip`() {
+    fun `options preserves a long label in full`() {
+        val name = "A".repeat(30)
+        val address = "B".repeat(14)
         val options = PoiPresentation.options(
-            listOf(ranked("A".repeat(30), address = "B".repeat(14))),
+            listOf(ranked(name, address = address)),
             DetourBasis.ESTIMATE,
             words,
         )
 
-        assertEquals(40, options.single().label.length)
-        assertTrue(options.single().label.endsWith("…"))
+        assertEquals("$name, $address", options.single().label)
     }
 
     @Test
@@ -134,7 +134,7 @@ class PoiPresentationTest {
     )
 }
 
-// Logic verified: label composition, duplicate-label collapse, 40-char clip, RU detour
+// Logic verified: label composition, duplicate-label collapse, full long labels, RU detour
 // wording (estimate/traffic/under-minute/estimate-fallback) and every RU choice title.
 // Bugs documented: none. Fakes updated: none (uses ruPoiDisplayWords() fixture).
 // Review status: self-reviewed against PoiPresentation contract.

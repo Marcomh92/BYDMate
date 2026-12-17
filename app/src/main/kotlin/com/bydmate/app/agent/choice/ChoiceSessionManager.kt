@@ -1,5 +1,7 @@
 package com.bydmate.app.agent.choice
 
+import com.bydmate.app.agent.SessionSurfaceLease
+import com.bydmate.app.agent.place.PlaceCandidateStore
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -15,6 +17,12 @@ import javax.inject.Singleton
  * tap, the window's own timer) and from the agent's coroutine (presenting, spoken ordinals). The
  * presenter is always called *outside* the lock: it may wait on the main thread to attach a window,
  * and the main thread itself takes this lock for a tap.
+ *
+ * A live session awaits the driver's pick — even when the screen is unavailable and the list is
+ * spoken-only — so it holds a [SessionSurfaceLease] for its whole life (bounded by [TTL_MS]). The
+ * lease is released on resolution, cancellation, replacement and both expiry paths. On resolution
+ * the selected pick is handed to [ChoiceSelectionBridge] — acquiring the pick's lease before the
+ * choice lease is released — so the follow-up turn stays pinned until the pick is consumed.
  */
 @Singleton
 class ChoiceSessionManager @Inject constructor(
@@ -25,15 +33,42 @@ class ChoiceSessionManager @Inject constructor(
     private var nextId = 1
     private var session: ChoiceSession? = null
 
+    // Method injection keeps manual constructions in unit tests working; when present it clears
+    // or selects the matching place candidate snapshot so the follow-up needs no API call.
+    private var placeCandidates: PlaceCandidateStore? = null
+
+    /** Called by Hilt after construction; call manually in unit tests that verify snapshot reuse. */
+    @Inject
+    internal fun injectPlaceCandidates(store: PlaceCandidateStore) {
+        placeCandidates = store
+    }
+
+    // Method injection again: null until Hilt injects it, where a manual construction keeps the
+    // session behavior of tests that do not exercise the pending-surface pin.
+    private var leaseSlot: SessionSurfaceLease.Slot? = null
+
+    /** Called by Hilt after construction; call manually in unit tests of the pending-surface pin. */
+    @Inject
+    internal fun injectSurfaceLease(lease: SessionSurfaceLease) {
+        leaseSlot = lease.slot()
+    }
+
     /**
      * Creates and shows a new session.
      *
      * @param kind domain tag handed back in [ChoiceSelection.kind] so the caller can tell an
      *   option from a phone-contact list from one from a destination list.
+     * @param onSessionCreated invoked after the session is live and before the overlay is shown,
+     *   so callers can install payload keyed by [ChoiceSession.id] without racing the first tap.
      * @throws IllegalArgumentException when [options] is empty — a list with nothing to pick is a
      *   caller bug, not a user-visible state.
      */
-    fun present(kind: String, title: String?, options: List<ChoiceOption>): PresentedChoice {
+    fun present(
+        kind: String,
+        title: String?,
+        options: List<ChoiceOption>,
+        onSessionCreated: ((ChoiceSession) -> Unit)? = null,
+    ): PresentedChoice {
         require(options.isNotEmpty()) { "a choice session needs at least one option" }
         val created: ChoiceSession
         val previous: String?
@@ -47,9 +82,12 @@ class ChoiceSessionManager @Inject constructor(
             )
             previous = session?.id
             session = created
+            leaseSlot?.acquire(CHOICE_SURFACE_PREFIX + created.id, TTL_MS)
         }
         // A pick from the list being replaced must not land in a turn about the new one.
         selections.clear()
+        placeCandidates?.onChoicePresented()
+        onSessionCreated?.invoke(created)
         previous?.let(presenter::hide)
         return PresentedChoice(created, presenter.show(created))
     }
@@ -61,21 +99,28 @@ class ChoiceSessionManager @Inject constructor(
             val candidate = session ?: return@synchronized null
             if (clock.nowMs() - candidate.createdAtMs < TTL_MS) return@synchronized candidate
             session = null
+            leaseSlot?.release()
             expired = candidate.id
             null
         }
-        expired?.let(presenter::hide)
+        expired?.let {
+            placeCandidates?.onChoiceClosed(it)
+            presenter.hide(it)
+        }
         return live
     }
 
     /** Resolves a 1-based ordinal as announced to the user. */
     fun resolveIndex(index: Int): ChoiceOutcome {
         var hide: String? = null
+        var expired: String? = null
         val outcome = synchronized(this) {
             val live = session ?: return@synchronized ChoiceOutcome.Expired
             if (clock.nowMs() - live.createdAtMs >= TTL_MS) {
                 session = null
+                leaseSlot?.release()
                 hide = live.id
+                expired = live.id
                 return@synchronized ChoiceOutcome.Expired
             }
             if (index < 1 || index > live.options.size) {
@@ -83,29 +128,42 @@ class ChoiceSessionManager @Inject constructor(
             }
             session = null
             hide = live.id
-            selected(live, live.options[index - 1], index)
+            selected(live, live.options[index - 1], index).also { outcome ->
+                selections.put(outcome.selection)
+                leaseSlot?.release()
+            }
         }
+        expired?.let { id -> placeCandidates?.onChoiceClosed(id) }
         hide?.let(presenter::hide)
+        notifiedSelection(outcome)
         return outcome
     }
 
     /** Resolves an option id, used by an overlay tap. Ids are validated against the live session. */
     fun resolveOptionId(optionId: String): ChoiceOutcome {
         var hide: String? = null
+        var expired: String? = null
         val outcome = synchronized(this) {
             val live = session ?: return@synchronized ChoiceOutcome.Expired
             if (clock.nowMs() - live.createdAtMs >= TTL_MS) {
                 session = null
+                leaseSlot?.release()
                 hide = live.id
+                expired = live.id
                 return@synchronized ChoiceOutcome.Expired
             }
             val index = live.options.indexOfFirst { it.id == optionId }
             if (index < 0) return@synchronized ChoiceOutcome.Unknown("неизвестный вариант")
             session = null
             hide = live.id
-            selected(live, live.options[index], index + 1)
+            selected(live, live.options[index], index + 1).also { outcome ->
+                selections.put(outcome.selection)
+                leaseSlot?.release()
+            }
         }
+        expired?.let { id -> placeCandidates?.onChoiceClosed(id) }
         hide?.let(presenter::hide)
+        notifiedSelection(outcome)
         return outcome
     }
 
@@ -114,8 +172,10 @@ class ChoiceSessionManager @Inject constructor(
         val live = synchronized(this) {
             val current = session ?: return@synchronized null
             session = null
+            leaseSlot?.release()
             current
         } ?: return false
+        placeCandidates?.onChoiceClosed(live.id)
         presenter.hide(live.id)
         return true
     }
@@ -125,12 +185,21 @@ class ChoiceSessionManager @Inject constructor(
         val matched = synchronized(this) {
             if (session?.id != choiceId) return@synchronized false
             session = null
+            leaseSlot?.release()
             true
         }
-        if (matched) presenter.hide(choiceId)
+        if (matched) {
+            placeCandidates?.onChoiceClosed(choiceId)
+            presenter.hide(choiceId)
+        }
     }
 
-    private fun selected(live: ChoiceSession, option: ChoiceOption, index: Int): ChoiceOutcome =
+    private fun notifiedSelection(outcome: ChoiceOutcome) {
+        val selection = (outcome as? ChoiceOutcome.Selected)?.selection ?: return
+        placeCandidates?.onSelection(selection, clock.nowMs())
+    }
+
+    private fun selected(live: ChoiceSession, option: ChoiceOption, index: Int): ChoiceOutcome.Selected =
         ChoiceOutcome.Selected(
             ChoiceSelection(
                 choiceId = live.id,
@@ -145,5 +214,6 @@ class ChoiceSessionManager @Inject constructor(
         /** Mirrors `AgentOrchestrator.FOLLOW_UP_WINDOW_MS` (60 s, private there): the list must not
          *  outlive the mic turn that would let the user answer it. Keep the two in sync. */
         const val TTL_MS = 60_000L
+        private const val CHOICE_SURFACE_PREFIX = "choice:"
     }
 }

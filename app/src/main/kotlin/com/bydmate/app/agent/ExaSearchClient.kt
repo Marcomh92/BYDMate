@@ -14,16 +14,18 @@ import javax.inject.Singleton
 
 /**
  * Exa (api.exa.ai) client for the web_search tool, BYOK (bring your own API key).
+ *
+ * The request omits `numResults`, so Exa applies its own page-size default; every result the
+ * provider returns is forwarded with its full text — no local result or character cap.
  */
 @Singleton
 class ExaSearchClient @Inject constructor(private val http: OkHttpClient) {
 
-    /** Up to [MAX_RESULTS] results, text truncated to keep the tool JSON compact for the LLM. */
+    /** Full Exa results for [query]; the provider response bounds the size, never a local clip. */
     suspend fun search(apiKey: String, query: String): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             val payload = JSONObject().apply {
                 put("query", query)
-                put("numResults", MAX_RESULTS)
                 put("contents", JSONObject().put("text", true))
             }
             val request = Request.Builder()
@@ -44,19 +46,17 @@ class ExaSearchClient @Inject constructor(private val http: OkHttpClient) {
 
     companion object {
         private const val SEARCH_URL = "https://api.exa.ai/search"
-        internal const val MAX_RESULTS = 5
-        private const val TEXT_LIMIT = 1500
 
-        /** The web_search tool's JSON: up to [MAX_RESULTS] {title, url, text} entries, text cut to
-         *  [TEXT_LIMIT]; [urlKey] and [textKey] name the engine's own fields. */
+        /** The web_search tool's JSON: every `{title, url, text}` entry with its full text;
+         *  [urlKey] and [textKey] name the engine's own fields. */
         internal fun resultsJson(results: JSONArray, urlKey: String, textKey: String): String {
             val out = JSONArray()
-            for (i in 0 until minOf(results.length(), MAX_RESULTS)) {
+            for (i in 0 until results.length()) {
                 val r = results.getJSONObject(i)
                 out.put(JSONObject().apply {
                     put("title", r.optString("title"))
                     put("url", r.optString(urlKey))
-                    put("text", r.optString(textKey).take(TEXT_LIMIT))
+                    put("text", r.optString(textKey))
                 })
             }
             return JSONObject().put("results", out).toString()

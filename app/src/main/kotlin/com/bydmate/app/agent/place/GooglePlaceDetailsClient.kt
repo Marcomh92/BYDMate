@@ -26,12 +26,13 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 
 /**
- * Places API (New) text search for one place's details, including opening hours.
+ * Places API (New) text search for one place's details, including opening hours and phone.
  *
  * This client exists separately from `GooglePlacesPoiClient` exactly because its field mask asks
  * for opening hours: that moves a call to the Places Enterprise SKU. The on-route POI search stays
  * on its deliberately narrow Pro-tier mask; widening this client's [FIELD_MASK] never raises the
- * cost of `find_on_route`.
+ * cost of `find_on_route`. Phone fields are Enterprise-tier too, so requesting them here does not
+ * raise this client's SKU.
  *
  * The key is header-only and never logged. A blank key is a failure, not an empty result.
  */
@@ -115,7 +116,7 @@ class GooglePlaceDetailsClient @Inject constructor(
             // A permanently closed place is not an offer the driver can use.
             if (place.text("businessStatus") == "CLOSED_PERMANENTLY") return@mapNotNull null
             val rawName = place.optJSONObject("displayName")?.text("text") ?: return@mapNotNull null
-            val name = placeName(rawName)
+            val name = rawName.trim()
             if (name.isEmpty()) return@mapNotNull null
             val location = place.optJSONObject("location") ?: return@mapNotNull null
             val lat = location.optDouble("latitude", Double.NaN)
@@ -126,13 +127,19 @@ class GooglePlaceDetailsClient @Inject constructor(
             PlaceDetails(
                 id = id,
                 name = name,
-                address = placeAddress(place.text("formattedAddress")),
+                address = place.text("formattedAddress")?.trim()?.takeIf { it.isNotEmpty() },
                 lat = lat,
                 lon = lon,
-                hoursToday = placeHours(todayHoursOf(place, today, language)),
+                hoursToday = todayHoursOf(place, today, language)?.trim()?.takeIf { it.isNotEmpty() },
+                phone = phoneOf(place),
             )
         }.take(MAX_RESULTS)
     }
+
+    /** Prefers the national phone number and falls back to the international format when absent. */
+    private fun phoneOf(place: JSONObject): String? =
+        placePhone(place.text("nationalPhoneNumber"))
+            ?: placePhone(place.text("internationalPhoneNumber"))
 
     /** Prefers current (holiday-aware) hours, falling back to regular hours for today's line. */
     private fun todayHoursOf(place: JSONObject, today: Calendar, language: String): String? =
@@ -204,7 +211,8 @@ class GooglePlaceDetailsClient @Inject constructor(
         const val BIAS_RADIUS_METERS = 50_000.0
         const val FIELD_MASK =
             "places.id,places.displayName,places.formattedAddress,places.location," +
-                "places.businessStatus,places.currentOpeningHours,places.regularOpeningHours"
+                "places.businessStatus,places.currentOpeningHours,places.regularOpeningHours," +
+                "places.nationalPhoneNumber,places.internationalPhoneNumber"
         val JSON = "application/json; charset=utf-8".toMediaType()
         val COMBINING_MARKS = Regex("\\p{M}+")
     }

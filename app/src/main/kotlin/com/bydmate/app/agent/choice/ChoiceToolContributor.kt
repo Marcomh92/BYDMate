@@ -10,10 +10,11 @@ import org.json.JSONObject
 /**
  * Implements `present_options`: turns the model's candidate list into a live [ChoiceSession].
  *
- * The result returned to the model is deliberately tiny — status, session id, count, and at most a
- * few truncated labels when the screen is unavailable. The candidates themselves stay in the
- * session, so the model cannot invent a sixth option or paraphrase one into the wrong action; it
- * only learns which one the user picked, through the bridge note on the next turn.
+ * The result returned to the model is deliberately tiny — status, session id, count, and the full
+ * labels when the screen is unavailable. The candidates themselves stay in the session, so the
+ * model cannot invent a sixth option or paraphrase one into the wrong action; it only learns
+ * which one the user picked, through the bridge note on the next turn. Labels, details, ids,
+ * titles, and kinds are kept as given; the only cap is the overlay's five-option limit.
  */
 @Singleton
 class ChoiceToolContributor @Inject constructor(
@@ -41,15 +42,15 @@ class ChoiceToolContributor @Inject constructor(
         // Ids are the selection key; a duplicate would make resolveOptionId pick the first silently.
         if (options.map { it.id }.distinct().size != options.size) return DUPLICATE_IDS
 
-        val kind = args.optString("kind").trim().ifBlank { "generic" }.take(MAX_KIND)
-        val title = args.optString("title").trim().takeIf { it.isNotEmpty() }?.take(MAX_TITLE)
+        val kind = args.optString("kind").trim().ifBlank { "generic" }
+        val title = args.optString("title").trim().takeIf { it.isNotEmpty() }
         val presented = sessions.present(kind, title, options)
         val id = presented.session.id
 
         return if (presented.shownOnScreen) {
             """{"status":"awaiting_selection","choice_id":"$id","count":${options.size},"hint":"$AWAITING_HINT"}"""
         } else {
-            val spoken = JSONArray(options.map { it.label.take(SPOKEN_LABEL_MAX) })
+            val spoken = JSONArray(options.map { it.label })
             """{"status":"spoken_only","choice_id":"$id","count":${options.size},"options":$spoken,"hint":"$SPOKEN_HINT"}"""
         }
     }
@@ -62,23 +63,17 @@ class ChoiceToolContributor @Inject constructor(
     private fun JSONObject.toChoiceOption(index: Int): ChoiceOption? {
         val label = optString("label").trim().takeIf { it.isNotEmpty() } ?: return null
         return ChoiceOption(
-            id = optString("id").trim().ifBlank { "o${index + 1}" }.take(MAX_ID),
-            label = label.take(MAX_LABEL),
-            detail = optString("detail").trim().takeIf { it.isNotEmpty() }?.take(MAX_DETAIL),
+            id = optString("id").trim().ifBlank { "o${index + 1}" },
+            label = label,
+            detail = optString("detail").trim().takeIf { it.isNotEmpty() },
         )
     }
 
     private companion object {
         const val TOOL_NAME = "present_options"
-        const val MAX_OPTIONS = 5
-        const val MAX_ID = 24
-        const val MAX_KIND = 24
-        const val MAX_TITLE = 48
-        const val MAX_LABEL = 64
-        const val MAX_DETAIL = 48
 
-        /** Labels are read aloud only when the overlay cannot be drawn; keep that result < 400 B. */
-        const val SPOKEN_LABEL_MAX = 24
+        /** Choice overlay option limit; the executor and the schema both reject a longer list. */
+        const val MAX_OPTIONS = 5
 
         const val BAD_OPTIONS = """{"error":"нужен непустой список options с label"}"""
         const val TOO_MANY = """{"error":"максимум 5 вариантов"}"""

@@ -28,8 +28,8 @@ import org.junit.Test
  *
  * This file pins the contracts *between* packs and the cross-cutting session rules, not the packs
  * themselves (each pack proves its own internals in its own suite):
- * - A1: the context pack is bounded (≤400 chars) and reports `unavailable` for BSD/nav-pilot
- *   instead of inventing values; navigation context reports route freshness.
+ * - A1: the context pack reports `unavailable` for BSD/nav-pilot instead of inventing values,
+ *   navigation context reports route freshness, and long route text is carried in full.
  * - A2/A7: a car-control call still routes through [ActionDispatcher] (speed gate + allow-list) —
  *   the feature seam never bypasses [AgentTools]' vehicle path.
  * - A9/A10/A12: one session per conversation — resume window, append-only history, frozen prompt.
@@ -64,7 +64,6 @@ class AssistantIntegrationContractTest {
         // Push-only fids with no polled counterpart: unknown stays unknown, never a state.
         assertEquals("unavailable", out.getString("bsd"))
         assertEquals("unavailable", out.getString("nav_pilot"))
-        assertTrue("result over 400-char budget: ${out.length()}", out.toString().length <= 400)
     }
 
     @Test
@@ -105,11 +104,19 @@ class AssistantIntegrationContractTest {
     }
 
     @Test
-    fun `A1_long_route_text_stays_within_400_chars`() {
+    fun `A1_long_route_text_is_preserved_in_full`() {
+        val provider = "test-provider-".repeat(20)
+        val destination = "Д".repeat(500)
+        // Three waypoints: a restored two-stop cap would drop the third and fail below.
+        val waypoints = listOf(
+            "Первая остановка ".repeat(10),
+            "Вторая остановка ".repeat(10),
+            "Третья остановка ".repeat(10),
+        )
         val route = NavigationStateStore.Route(
-            providerId = "test-provider-id",
-            destination = "Д".repeat(500),
-            waypoints = listOf("Остановка ".repeat(30)),
+            providerId = provider,
+            destination = destination,
+            waypoints = waypoints,
             startedAtMs = 8_000_000_000L,
         )
         val guidance = NavGuidanceHub.Snapshot(
@@ -118,10 +125,16 @@ class AssistantIntegrationContractTest {
             maneuverRaw = "поверните ".repeat(60),
         )
 
-        val out = ContextSnapshotFormatter.navigation(route, guidance, 8_000_000_000L)
+        val json = JSONObject(ContextSnapshotFormatter.navigation(route, guidance, 8_000_000_000L))
 
-        assertTrue("navigation result over budget: ${out.length}", out.length <= 400)
-        assertTrue(JSONObject(out).getBoolean("ok"))
+        assertTrue(json.getBoolean("ok"))
+        assertEquals(provider, json.getString("provider"))
+        assertEquals(destination, json.getString("destination"))
+        val stops = json.getJSONArray("stops")
+        assertEquals(waypoints.size, stops.length())
+        assertEquals(waypoints, (0 until stops.length()).map { stops.getString(it) })
+        assertEquals(guidance.road, json.getString("street"))
+        assertEquals(guidance.maneuverRaw, json.getString("maneuver_text"))
     }
 
     @Test
@@ -135,7 +148,7 @@ class AssistantIntegrationContractTest {
     }
 
     @Test
-    fun `A1_contributor_adas_is_bounded_and_reports_unavailable`() = runTest {
+    fun `A1_contributor_adas_reports_unavailable`() = runTest {
         val gate = mockk<VoiceGate>()
         every { gate.vehicleSnapshot() } returns snapshot(speed = 0, cruiseMode = 2)
         every { gate.snapshotAgeMs() } returns 500L
@@ -147,7 +160,6 @@ class AssistantIntegrationContractTest {
         assertEquals("off", out.getString("cruise"))
         assertEquals("unavailable", out.getString("bsd"))
         assertEquals("unavailable", out.getString("nav_pilot"))
-        assertTrue(out.toString().length <= 400)
     }
 
     @Test
@@ -365,7 +377,7 @@ class AssistantIntegrationContractTest {
 
 /*
  * Logic Verified:
- * - A1: context formatter bounds (≤400), bsd/nav_pilot unavailable, stale→unknown, honest
+ * - A1: context formatter full long values, bsd/nav_pilot unavailable, stale→unknown, honest
  *   no-data/no-route envelopes, route freshness flags, plus the contributor seam for both tools.
  * - A2/A7: vehicle_control delegates to ActionDispatcher with kind=param, dispatcher refusals
  *   surface verbatim, unknown commands never dispatch, and a feature pack claiming
@@ -375,5 +387,5 @@ class AssistantIntegrationContractTest {
  * - A11: window read from sessionResumeWindowSec(); expectsFollowUp clamped by minOf(60 s, window).
  * Bugs Documented: none found while writing these tests.
  * Fakes Updated: none (local private fakes only: ShadowVehicleContributor, FakeBackend).
- * Review Status: not yet reviewed.
+ * Review Status: U2-CAPS test-reviewer round 1 findings addressed by the test creator (this round).
  */

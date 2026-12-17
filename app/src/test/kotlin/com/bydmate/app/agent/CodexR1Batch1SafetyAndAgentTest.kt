@@ -338,13 +338,13 @@ class CodexR1Batch1SafetyAndAgentTest {
         assertFalse("mid-session driver fact leaked into the frozen block: $sys1Turn2", sys1Turn2.contains("Андрей"))
     }
 
-    // ── R1-30: Oversized tool result capped once, then byte-identical ───────
-    // History is append-only: a result over the 1 200-byte append cap is stored once as valid
-    // JSON with "truncated":true (critical keys survive) and replayed byte-identical — never
-    // rewritten, so the provider prefix stays valid (A10).
+    // ── R1-30: Oversized tool result appended in full once, then byte-identical ───────
+    // History is append-only with no append cap: a result over 1 200 bytes is stored once in
+    // full (no "truncated" marker, critical keys and the Cyrillic field intact) and replayed
+    // byte-identical — never rewritten, so the provider prefix stays valid (A10).
 
     @Test
-    fun `R1-30 oversized Cyrillic tool result is capped once as valid JSON and stays byte-identical`() = runTest {
+    fun `R1-30 oversized Cyrillic tool result is appended in full and stays byte-identical`() = runTest {
         coEvery { settingsRepository.isAgentEnabled() } returns true
         coEvery { settingsRepository.sessionResumeWindowSec() } returns 45
         val largeCyrillicJson = JSONObject()
@@ -369,12 +369,15 @@ class CodexR1Batch1SafetyAndAgentTest {
 
         orch.ask("найди зарядки")
         val stored = backend.requests.last().filterIsInstance<AgentMessage.Tool>().single().content
-        val storedBytes = stored.toByteArray(Charsets.UTF_8).size
-        assertTrue("capped tool output $storedBytes bytes > 1200: $stored", storedBytes <= 1_200)
-        val parsed = JSONObject(stored)  // must stay valid JSON, not a cut string
-        assertTrue("missing truncated marker: $stored", parsed.optBoolean("truncated"))
+        assertEquals("oversized result must be appended in full, not capped", largeCyrillicJson, stored)
+        val parsed = JSONObject(stored)  // the full payload stays valid JSON
+        assertFalse("no truncated marker may be added: $stored", parsed.has("truncated"))
         assertTrue("critical ok dropped: $stored", parsed.optBoolean("ok"))
         assertTrue("critical charge_note dropped: $stored", parsed.has("charge_note"))
+        assertEquals(
+            "Ж".repeat(600),
+            parsed.getJSONArray("stations").getJSONObject(0).getString("name"),
+        )
 
         orch.ask("подробнее")
         assertEquals(stored, backend.requests.last().filterIsInstance<AgentMessage.Tool>().single().content)

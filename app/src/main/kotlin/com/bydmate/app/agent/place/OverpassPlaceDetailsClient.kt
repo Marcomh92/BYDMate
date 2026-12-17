@@ -33,7 +33,9 @@ import org.json.JSONObject
  * Overpass has no geocoder: a lookup is a search around the current position for either a name
  * regex or a small bilingual category keyword map (pharmacy/аптека, …). Opening hours come from
  * the `opening_hours` tag and are reduced to today's line by [OpeningHoursParser]; an unparseable
- * tag yields no hours rather than a guess.
+ * tag yields no hours rather than a guess. Phone is the first non-blank number from the `phone` or
+ * `contact:phone` tag (OSM separates multiple numbers with `;`), trimmed, and stays null when
+ * neither tag carries one.
  *
  * Same transport rules as `OverpassPoiClient`: form-encoded Overpass QL, shared User-Agent, a per
  * mirror timeout and one total deadline so a slow mirror leaves the next one its turn.
@@ -171,17 +173,26 @@ class OverpassPlaceDetailsClient @Inject constructor(
         val tags = element.optJSONObject("tags") ?: return null
         if (city != null && !matchesCity(tags, city)) return null
         val rawName = nameOf(tags) ?: return null
-        val name = placeName(rawName)
+        val name = rawName.trim()
         if (name.isEmpty()) return null
         return PlaceDetails(
             id = "osm:${element.optString("type")}/${element.optLong("id")}",
             name = name,
-            address = placeAddress(addressOf(tags)),
+            address = addressOf(tags)?.trim()?.takeIf { it.isNotEmpty() },
             lat = lat,
             lon = lon,
-            hoursToday = placeHours(tags.text("opening_hours")?.let { OpeningHoursParser.today(it, today) }),
+            hoursToday = tags.text("opening_hours")?.trim()?.takeIf { it.isNotEmpty() }
+                ?.let { OpeningHoursParser.today(it, today) }
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() },
+            phone = phoneOf(tags),
         )
     }
+
+    /** Returns the first non-blank `;`-separated number from `phone` or `contact:phone`, or null. */
+    private fun phoneOf(tags: JSONObject): String? =
+        listOf(tags.text("phone"), tags.text("contact:phone"))
+            .firstNotNullOfOrNull { raw -> raw?.split(';')?.firstNotNullOfOrNull(::placePhone) }
 
     private fun coordinatesOf(element: JSONObject): Pair<Double, Double>? {
         val center = element.optJSONObject("center")

@@ -191,8 +191,10 @@ object AgentPersonaPrompt {
         append("\n").append(SMALL_TALK)
         append(
             when (identity.gender) {
-                TtsGender.MALE -> "\nYou refer to yourself in the masculine gender (сделал, включил)."
-                TtsGender.FEMALE -> "\nYou refer to yourself in the feminine gender (сделала, включила)."
+                TtsGender.MALE ->
+                    "\nYou refer to yourself in the masculine gender: use masculine past-tense verb forms in Russian."
+                TtsGender.FEMALE ->
+                    "\nYou refer to yourself in the feminine gender: use feminine past-tense verb forms in Russian."
             }
         )
     }

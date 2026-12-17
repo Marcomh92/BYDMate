@@ -3,6 +3,7 @@ package com.bydmate.app.agent.place
 import android.app.Application
 import androidx.test.core.app.ApplicationProvider
 import com.bydmate.app.agent.AgentToolCall
+import com.bydmate.app.agent.cards.AssistantCard
 import com.bydmate.app.agent.cards.CardEmissionGate
 import com.bydmate.app.agent.cards.FakeCardPresenter
 import com.bydmate.app.agent.cards.TravelBasis
@@ -18,7 +19,6 @@ import com.bydmate.app.data.repository.SettingsRepository
 import com.bydmate.app.util.AppStrings
 import io.mockk.coEvery
 import io.mockk.mockk
-import java.nio.charset.StandardCharsets
 import kotlinx.coroutines.test.runTest
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -40,9 +40,12 @@ private class CapLocation : CurrentLocationSource {
 }
 
 /**
- * Byte-budget contract of [PlaceDetailsToolContributor]: every result shape the tool returns —
- * single found, multi-match choice, failures — fits the 1,200-byte append cap (INV-301) even
- * with escaping-heavy content, rounds coordinates to 5 decimals, and omits unknown fields.
+ * No-cap contract of [PlaceDetailsToolContributor]: the removed 1,200-byte append budget and
+ * field clipping helpers must not shrink model-visible JSON, the Place card, or choice rows.
+ * Long names/addresses/hours/events survive verbatim (escaping-heavy and multi-byte content
+ * included); the only remaining limits are semantic (the 5-option overlay ceiling, unknown
+ * fields omitted, coordinates rounded to 5 decimals). The removed `clipBytes` helper is gone
+ * with the budget it served.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [29])
@@ -75,7 +78,7 @@ class PlaceDetailsResultCapTest {
     }
 
     @Test
-    fun `escaping-heavy single found still fits 1200 bytes`() = runTest {
+    fun `escaping-heavy single found keeps every field in full past 1200 bytes`() = runTest {
         val hostile = PlaceDetails(
             name = """"Экранированная" \ аптека 😂 ${"あ".repeat(150)}""",
             address = """Улица "Ленина", д. 1 \\ подъезд ${"中".repeat(60)}""",
@@ -89,15 +92,23 @@ class PlaceDetailsResultCapTest {
 
         val text = contributor.execute(call(), args("Аптека"))!!
 
-        assertTrue(text.toByteArray(StandardCharsets.UTF_8).size <= 1_200)
+        assertTrue(text.toByteArray(Charsets.UTF_8).size > 1_200)
         val result = JSONObject(text)
         assertEquals(true, result.getBoolean("ok"))
         assertEquals("found", result.getString("status"))
-        assertTrue(result.getString("name").isNotBlank())
+        assertEquals(hostile.name, result.getString("name"))
+        assertEquals(hostile.address, result.getString("address"))
+        assertEquals(hostile.hoursToday, result.getString("hours"))
+        assertEquals("${hostile.name}, ${hostile.address}", result.getString("destination"))
+
+        val card = cards.shown.single() as AssistantCard.Place
+        assertEquals(hostile.name, card.name)
+        assertEquals(hostile.address, card.address)
+        assertEquals(hostile.hoursToday, card.hours)
     }
 
     @Test
-    fun `five max-length options fit 1200 bytes`() = runTest {
+    fun `five options stay semantic while labels keep full length`() = runTest {
         val many = (1..6).map {
             PlaceDetails("$it-" + "А".repeat(60), "Ленина $it", 55.75 + it * 0.001, 37.61, null, id = "osm:node/$it")
         }
@@ -106,8 +117,12 @@ class PlaceDetailsResultCapTest {
 
         val text = contributor.execute(call(), args("Аптека"))!!
 
-        assertTrue(text.toByteArray(StandardCharsets.UTF_8).size <= 1_200)
-        assertEquals(5, JSONObject(text).getJSONArray("options").length())
+        val options = JSONObject(text).getJSONArray("options")
+        assertEquals(5, options.length())
+        for (index in 0 until 5) {
+            assertEquals(many[index].name + ", " + many[index].address, options.getString(index))
+        }
+        assertEquals(many.take(5).map { "${it.name}, ${it.address}" }, choices.current()?.options?.map { it.label })
     }
 
     @Test
@@ -125,6 +140,7 @@ class PlaceDetailsResultCapTest {
         assertTrue(!result.has("address"))
         assertTrue(!result.has("hours"))
         assertTrue(!result.has("hours_status"))
+        assertTrue(!result.has("phone"))
         assertTrue(!result.has("travel_s"))
         assertTrue(!result.has("travel_m"))
         assertEquals("distance_unknown", result.getString("travel_basis"))
@@ -149,7 +165,7 @@ class PlaceDetailsResultCapTest {
     }
 
     @Test
-    fun `choice detail clips to 60 bytes with the today prefix`() = runTest {
+    fun `choice detail keeps long hours in full behind the today prefix`() = runTest {
         val longHours = "09:00–18:00, перерыв 13:00–14:00, " + "дополнительная информация ".repeat(10)
         coEvery { resolver.lookup(any(), any(), any(), any()) } returns
             PlaceLookupResult.Found(
@@ -162,18 +178,7 @@ class PlaceDetailsResultCapTest {
 
         contributor.execute(call(), args("Аптека"))
 
-        val detail = choices.current()?.options?.first()?.detail
-        assertTrue(detail != null && detail.startsWith("сегодня "))
-        assertTrue(detail!!.toByteArray(StandardCharsets.UTF_8).size <= 60)
-    }
-
-    @Test
-    fun `clipBytes returns empty at or below the ellipsis budget`() {
-        // The ellipsis itself costs 3 bytes: anything at or below that cannot carry content.
-        assertEquals("", clipBytes("abcd", 2))
-        assertEquals("", clipBytes("abcd", 3))
-        assertEquals("abcd", clipBytes("abcd", 4))
-        assertEquals("a…", clipBytes("abcde", 4))
+        assertEquals("сегодня $longHours", choices.current()?.options?.first()?.detail)
     }
 
     @Test
@@ -181,13 +186,11 @@ class PlaceDetailsResultCapTest {
         coEvery { resolver.lookup(any(), any(), any(), any()) } returns
             PlaceLookupResult.Failed("not_found", "ничего рядом")
 
-        val text = contributor.execute(call(), args("Аптека"))!!
-        val result = JSONObject(text)
+        val result = JSONObject(contributor.execute(call(), args("Аптека"))!!)
 
         assertEquals(false, result.getBoolean("ok"))
         assertEquals("not_found", result.getString("status"))
         assertEquals("ничего рядом", result.getString("hint"))
-        assertTrue(text.toByteArray(StandardCharsets.UTF_8).size <= 1_200)
     }
 
     private fun call() = AgentToolCall("1", PlaceDetailsToolContributor.TOOL_NAME, "{}")

@@ -14,6 +14,8 @@ data class PoiCandidate(
     val address: String? = null,
     /** Today's opening hours from the provider, or null when the provider gave none. */
     val openingHours: String? = null,
+    /** Backend-returned business phone number, trimmed; null when the provider gave none. */
+    val phone: String? = null,
 )
 
 /**

@@ -46,10 +46,12 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.setViewTreeLifecycleOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import com.bydmate.app.R
+import com.bydmate.app.agent.SessionSurfaceLease
 import com.bydmate.app.ui.overlay.OverlayLifecycleOwner
 import com.bydmate.app.ui.theme.BYDMateOverlayTheme
 import com.bydmate.app.ui.theme.BydTheme
 import com.bydmate.app.util.appLocalizedContext
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * A show() onCancel that tells «Отмена» from «nobody answered»: the timeout runs [onTimeout]
@@ -65,13 +67,53 @@ class CancelOrTimeout(private val onCancel: () -> Unit, val onTimeout: () -> Uni
  * for rules that have `confirmBeforeExecute = true`.
  *
  * Caller passes callbacks; the manager handles timeout auto-cancel, sound,
- * and teardown. Stateless singleton object (same shape as OverlayNotificationManager).
+ * and teardown. Singleton object (same shape as OverlayNotificationManager) that remembers the
+ * overlay currently on screen and queues newer requests behind it.
+ *
+ * Overlapping confirmations are queued on the main thread instead of replacing each other: each
+ * request gets its own full answer window and its own terminal callback (confirm, cancel or
+ * timeout), and the next queued request is shown after the current one is torn down. An assistant
+ * confirmation shown through [showLeased] also holds a [SessionSurfaceLease] from acceptance while
+ * it waits in the queue and then while it is visible (the visible lease is timed with the overlay
+ * timer); it is released when the request leaves the queue or on confirm, cancel or timeout. [show]
+ * (automation rules) carries no lease, and automation-origin tool calls never acquire one.
  */
 object ConfirmOverlayManager {
 
     private const val TAG = "ConfirmOverlay"
     private const val DEFAULT_TIMEOUT_MS = 15_000L
+    private const val SURFACE_ID = "confirm-overlay"
     private val TEXT_MAX_HEIGHT = 300.dp
+    private val nextLeaseRequestId = AtomicLong(0)
+
+    /** One queued or visible confirmation request. */
+    @Suppress("LongParameterList") // mirrors the show() call surface
+    private class PendingConfirm(
+        val context: Context,
+        val ruleName: String,
+        val actionsSummary: String,
+        val onConfirm: () -> Unit,
+        val onCancel: () -> Unit,
+        val timeoutMs: Long,
+        val surfaceLease: SessionSurfaceLease?,
+        val leaseId: String?,
+    ) {
+        @Volatile
+        var leaseToken: SessionSurfaceLease.Token? = null
+
+        /** Releases whichever queue-time or visible token this request currently holds. */
+        fun releaseLease() {
+            leaseToken?.release()
+            leaseToken = null
+        }
+    }
+
+    /** Dismisses the overlay currently on screen, if any; main thread only. */
+    @Volatile
+    private var activeDismiss: ((String) -> Unit)? = null
+
+    /** Requests waiting for the visible overlay to finish; main thread only. */
+    private val queue = ArrayDeque<PendingConfirm>()
 
     fun canShow(context: Context): Boolean = Settings.canDrawOverlays(context)
 
@@ -82,6 +124,10 @@ object ConfirmOverlayManager {
         return lc.getString(R.string.confirm_overlay_cancel) to lc.getString(R.string.confirm_overlay_run)
     }
 
+    /**
+     * Shows an automation-rule confirmation. Carries no [SessionSurfaceLease], so automation
+     * prompts never acquire a lease; queueing is described on the object KDoc.
+     */
     fun show(
         context: Context,
         ruleName: String,
@@ -89,31 +135,99 @@ object ConfirmOverlayManager {
         onConfirm: () -> Unit,
         onCancel: () -> Unit,
         timeoutMs: Long = DEFAULT_TIMEOUT_MS,
-    ): Boolean {
-        if (!canShow(context)) {
-            Log.w(TAG, "SYSTEM_ALERT_WINDOW not granted — caller must fall back")
-            return false
-        }
-        val main = Handler(Looper.getMainLooper())
-        main.post {
-            try {
-                render(context, ruleName, actionsSummary, onConfirm, onCancel, timeoutMs)
-            } catch (e: Exception) {
-                Log.e(TAG, "show failed: ${e.message}")
-                onCancel()
-            }
-        }
-        return true
-    }
+    ): Boolean = showLeased(context, ruleName, actionsSummary, onConfirm, onCancel, null, timeoutMs)
 
-    private fun render(
+    /**
+     * Shows a confirmation, queued behind any overlay still visible. When [surfaceLease] is
+     * non-null it holds a surface lease for the request from acceptance through the queue wait,
+     * then for the visible overlay timed with its [timeoutMs] window, so the assistant session
+     * that requested confirmation survives a delayed answer. The lease is released when a queued
+     * request is cancelled or fails to show, and on confirm, cancel or timeout; a request that
+     * cannot be shown calls its own [onCancel]. An automation-origin call acquires no lease.
+     */
+    @Suppress("LongParameterList") // mirrors the baseline-exempt show() signature plus the lease
+    fun showLeased(
         context: Context,
         ruleName: String,
         actionsSummary: String,
         onConfirm: () -> Unit,
         onCancel: () -> Unit,
-        timeoutMs: Long,
-    ) {
+        surfaceLease: SessionSurfaceLease?,
+        timeoutMs: Long = DEFAULT_TIMEOUT_MS,
+    ): Boolean {
+        if (!canShow(context)) {
+            Log.w(TAG, "SYSTEM_ALERT_WINDOW not granted — caller must fall back")
+            return false
+        }
+        // Decided on the caller's thread: an automation-origin tool call gets no lease even
+        // though the overlay itself is rendered later on the main thread.
+        val acceptedLease = surfaceLease?.takeIf { it.allowsAcquire() }
+        val leaseId = acceptedLease?.let { "$SURFACE_ID#${nextLeaseRequestId.incrementAndGet()}" }
+        val request = PendingConfirm(
+            context, ruleName, actionsSummary, onConfirm, onCancel, timeoutMs,
+            acceptedLease, leaseId,
+        )
+        if (acceptedLease != null && leaseId != null) {
+            // Queue-time lease: unbounded because the queue wait can exceed one answer window;
+            // render replaces it with the visible window's timed lease.
+            request.leaseToken = acceptedLease.acquire(leaseId)
+        }
+        val posted = Handler(Looper.getMainLooper()).post { enqueue(request) }
+        if (!posted) {
+            request.releaseLease()
+            Log.w(TAG, "post failed — confirmation not shown")
+            return false
+        }
+        return true
+    }
+
+    private fun enqueue(request: PendingConfirm) {
+        if (activeDismiss != null || queue.isNotEmpty()) {
+            queue.addLast(request)
+            return
+        }
+        showNow(request)
+    }
+
+    @Suppress("TooGenericExceptionCaught") // main-looper boundary: a failed show cancels only itself
+    private fun showNow(request: PendingConfirm) {
+        try {
+            render(request)
+        } catch (e: Exception) {
+            Log.e(TAG, "show failed: ${e.message}")
+            request.releaseLease()
+            val active = activeDismiss
+            if (active != null) {
+                active("cancel")
+            } else {
+                request.onCancel()
+                showNext()
+            }
+        }
+    }
+
+    private fun showNext() {
+        while (true) {
+            val next = queue.removeFirstOrNull() ?: return
+            if (!canShow(next.context)) {
+                Log.w(TAG, "SYSTEM_ALERT_WINDOW not granted — queued confirmation cancelled")
+                next.releaseLease()
+                next.onCancel()
+                continue
+            }
+            showNow(next)
+            return
+        }
+    }
+
+    @Suppress("LongMethod", "NestedBlockDepth") // pre-existing baseline shape
+    private fun render(request: PendingConfirm) {
+        val context = request.context
+        val ruleName = request.ruleName
+        val actionsSummary = request.actionsSummary
+        val onConfirm = request.onConfirm
+        val onCancel = request.onCancel
+        val timeoutMs = request.timeoutMs
         val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
 
         val lifecycleOwner = OverlayLifecycleOwner()
@@ -140,6 +254,8 @@ object ConfirmOverlayManager {
         val dismiss: (String) -> Unit = { outcome ->
             if (!handled) {
                 handled = true
+                activeDismiss = null
+                request.releaseLease()
                 try {
                     // removeView must precede onDestroy: detach triggers composition dispose,
                     // so the recomposer is torn down cleanly before the lifecycle is destroyed.
@@ -148,10 +264,14 @@ object ConfirmOverlayManager {
                 } catch (e: Exception) {
                     Log.w(TAG, "dismiss failed: ${e.message}")
                 }
-                when (outcome) {
-                    "confirm" -> onConfirm()
-                    "timeout" -> if (onCancel is CancelOrTimeout) onCancel.onTimeout() else onCancel()
-                    else -> onCancel()
+                try {
+                    when (outcome) {
+                        "confirm" -> onConfirm()
+                        "timeout" -> if (onCancel is CancelOrTimeout) onCancel.onTimeout() else onCancel()
+                        else -> onCancel()
+                    }
+                } finally {
+                    showNext()
                 }
             }
         }
@@ -255,8 +375,15 @@ object ConfirmOverlayManager {
         }
 
         wm.addView(composeView, params)
+        activeDismiss = dismiss
         playSound(context)
-        handler.postDelayed({ dismiss("timeout") }, timeoutMs)
+        // Replace the queue-time token with the visible TTL so it never expires before the timer.
+        if (!handled && request.surfaceLease != null && request.leaseId != null) {
+            request.leaseToken = request.surfaceLease.acquire(request.leaseId, ttlMs = timeoutMs)
+        }
+        if (!handled) {
+            handler.postDelayed({ dismiss("timeout") }, timeoutMs)
+        }
     }
 
     private fun playSound(context: Context) {

@@ -4,6 +4,9 @@ import android.content.Context
 import com.bydmate.app.R
 import com.bydmate.app.agent.AgentToolCall
 import com.bydmate.app.agent.AgentToolContributor
+import com.bydmate.app.agent.AgentTurnGate
+import com.bydmate.app.agent.call.PlaceCallDispatcher
+import com.bydmate.app.agent.call.dialablePlacePhone
 import com.bydmate.app.agent.cards.CardAction
 import com.bydmate.app.agent.cards.CardEmissionGate
 import com.bydmate.app.agent.cards.CardPayloads
@@ -22,17 +25,36 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import java.util.Locale
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlinx.coroutines.CancellationException
 import org.json.JSONArray
 import org.json.JSONObject
 
+/** The place and resolved origin/city context a Place card is emitted for. */
+internal data class PlaceCardTarget(
+    val place: PlaceDetails,
+    val source: String,
+    val origin: RouteAnchor?,
+    val city: String?,
+)
+
+/** Which tool emitted a Place card request, with its turn and timestamp stamps. */
+internal data class PlaceCardContext(
+    val toolName: String,
+    val atMs: Long,
+    val turnId: Long,
+)
+
 /**
- * `place_details` — one place's address, today's opening hours and travel time from the car, with
- * an optional rich card carrying "Start route" and, when a live route accepts stops, "Add stop".
+ * `place_details` — one place's address, today's opening hours, phone and travel time from the
+ * car, with an optional rich card carrying "Start route", "Add stop" when a live route accepts
+ * stops, and "Call" only when the backend returned a verified phone.
  *
- * The tool result stays a small JSON string the model reads; the card payload is built from the
- * same structured values and published through [CardEmissionGate] only when the turn allows cards
- * and a presenter is available. Multiple matches go to [ChoiceSessionManager] (kind `"place"`) so
- * the model sees labels, never coordinates or a fabricated pick.
+ * Multi-match candidates are kept as complete [PlaceDetails] objects in [PlaceCandidateStore] so
+ * the overlay, a spoken label, or a spoken ordinal resolves the selected place from cache without
+ * another resolver/API call. The card payload is side-channel only and published through
+ * [CardEmissionGate] when the turn allows cards and a presenter is available; tool results carry
+ * complete values without local byte/field clipping. [PlaceCallDispatcher] holds the card's
+ * verified phone behind an opaque ref so a Call tap never depends on model-supplied input.
  */
 @Suppress("TooManyFunctions") // one tool family: result, card payload, choices and hints
 @Singleton
@@ -54,19 +76,51 @@ class PlaceDetailsToolContributor @Inject @Suppress("LongParameterList") constru
     /** No driver is in front of the overlay during an automation-origin turn. */
     override val offeredInAutomation: Boolean = false
 
-    /** The OSM path needs no key, so the tool is always offered; per-source keys gate at execute. */
-    override suspend fun available(): Boolean = true
+    /**
+     * Offered by default: the OSM path needs no key, so with no Brave key the tool is always
+     * available and the `place_details_enabled` toggle is ignored. With a Brave key configured it
+     * follows [SettingsRepository.isPlaceDetailsEnabled]; a failed settings read offers the tool.
+     */
+    override suspend fun available(): Boolean = try {
+        val braveConfigured = settings.getString(SettingsRepository.KEY_BRAVE_API_KEY, "").isNotBlank()
+        !braveConfigured || settings.isPlaceDetailsEnabled()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Throwable) {
+        true
+    }
 
-    /** Test seam for the add-stop freshness check and follow-up snapshot TTL. */
+    /** Test seam for the add-stop freshness check, snapshot TTL and call refs. */
     internal var nowMs: () -> Long = { System.currentTimeMillis() }
 
     // Method injection keeps this pack optional for unit tests that only exercise result shapes.
     private var cardPresenter: CardPresenter? = null
+    private var candidates: PlaceCandidateStore = PlaceCandidateStore()
+    private var callDispatcher: PlaceCallDispatcher? = null
+    private var turnGate: AgentTurnGate? = null
 
     /** Called by Hilt after construction; call manually in unit tests that emit cards. */
     @Inject
     internal fun injectCardPresenter(presenter: CardPresenter) {
         cardPresenter = presenter
+    }
+
+    /** Called by Hilt after construction; shares the snapshot store with the choice manager. */
+    @Inject
+    internal fun injectPlaceCandidates(store: PlaceCandidateStore) {
+        candidates = store
+    }
+
+    /** Called by Hilt after construction; registers verified card phone refs. */
+    @Inject
+    internal fun injectPlaceCallDispatcher(dispatcher: PlaceCallDispatcher) {
+        callDispatcher = dispatcher
+    }
+
+    /** Called by Hilt after construction; stamps presented cards with the live turn id. */
+    @Inject
+    internal fun injectTurnGate(gate: AgentTurnGate) {
+        turnGate = gate
     }
 
     override fun schemas(): List<JSONObject> = listOf(placeDetailsSchema())
@@ -78,19 +132,14 @@ class PlaceDetailsToolContributor @Inject @Suppress("LongParameterList") constru
         return details(args)
     }
 
-    private var lastPresented: PresentedChoices? = null
-
-    private data class PresentedChoices(
-        val choiceId: String,
-        val city: String?,
-        val presentedAtMs: Long,
-        val options: List<PresentedChoice>,
-    )
-
-    private data class PresentedChoice(
-        val label: String,
+    /** One card emission's side-channel facts, reused by `call_place` for the selected place. */
+    internal data class PlacePresentation(
         val place: PlaceDetails,
         val source: String,
+        val destination: String,
+        val estimate: TravelEstimate,
+        val shown: Boolean,
+        val callRef: String?,
     )
 
     private suspend fun details(args: JSONObject): String {
@@ -98,121 +147,62 @@ class PlaceDetailsToolContributor @Inject @Suppress("LongParameterList") constru
         if (query.isEmpty()) return failure("missing_query", "Не указано место.")
         val city = args.optString("city").trim().takeIf { it.isNotEmpty() }
         val origin = location.current()
-        resolvePresented(query, city)?.let { chosen ->
-            lastPresented = null
-            return presentSingle(chosen.place, chosen.source, origin)
+        val atMs = nowMs()
+        dropSupersededSnapshot()
+        candidates.resolve(query, city, atMs)?.let { cached ->
+            return presentSingle(
+                PlaceCardTarget(
+                    place = cached.candidate.place,
+                    source = cached.candidate.source,
+                    origin = origin,
+                    city = cached.city ?: city,
+                ),
+                PlaceCardContext(TOOL_NAME, atMs, currentTurnId()),
+            )
         }
         return when (val result = resolver.lookup(query, city, origin, voiceLanguage().code)) {
             is PlaceLookupResult.Failed -> failure(result.status, result.hint)
             is PlaceLookupResult.Found -> {
                 val unique = result.places.distinctBy(::placeIdentity).take(MAX_CHOICES)
                 when {
-                    unique.isEmpty() -> failure(
-                        "not_found",
-                        "Не нашёл место «${clipBytes(query, MAX_QUERY_BYTES)}».",
+                    unique.isEmpty() -> failure("not_found", "Не нашёл место «$query».")
+                    unique.size == 1 -> presentSingle(
+                        PlaceCardTarget(unique.first(), result.source, origin, city),
+                        PlaceCardContext(TOOL_NAME, atMs, currentTurnId()),
                     )
-                    unique.size == 1 -> {
-                        lastPresented = null
-                        presentSingle(unique.first(), result.source, origin)
-                    }
-                    else -> presentChoices(unique, result.source, city)
+                    else -> presentChoices(unique, result.source, city, atMs)
                 }
             }
         }
     }
 
     /**
-     * Resolves a follow-up query naming a previously presented option (label or unique name).
-     *
-     * The snapshot lives for one choice TTL, is dropped when a different choice session is live,
-     * and rejects a request for another city so stale options never bypass the resolver. A picked
-     * option consumes its live session before the follow-up turn, so a null live session stays
-     * valid within the TTL.
+     * A live choice session from another tool supersedes a stale candidate snapshot even when
+     * tests construct the choice manager without Hilt injection; the store hook remains the
+     * authoritative path in production.
      */
-    private fun resolvePresented(query: String, city: String?): PresentedChoice? {
-        val snapshot = lastPresented ?: return null
-        val normalized = normalizePlaceQuery(query)
-        if (normalized.isEmpty()) return null
-        if (!isPresentedSnapshotValid(snapshot, city)) {
-            lastPresented = null
-            return null
-        }
-        val exact = snapshot.options.filter {
-            normalizePlaceQuery(it.label) == normalized || normalizePlaceQuery(it.place.name) == normalized
-        }
-        if (exact.size == 1) return exact.first()
-        val prefix = snapshot.options.filter { normalizePlaceQuery(it.label).startsWith(normalized) }
-        val match = prefix.singleOrNull()
-        if (match == null) lastPresented = null
-        return match
+    private fun dropSupersededSnapshot() {
+        val liveChoiceId = choices.current()?.id ?: return
+        if (liveChoiceId != candidates.activeChoiceId()) candidates.clearActiveSnapshot()
     }
 
-    private fun isPresentedSnapshotValid(snapshot: PresentedChoices, city: String?): Boolean {
-        val live = choices.current()
-        if (live != null && live.id != snapshot.choiceId) return false
-        if (nowMs() - snapshot.presentedAtMs >= ChoiceSessionManager.TTL_MS) return false
-        val requestedCity = city?.trim()?.takeIf { it.isNotEmpty() } ?: return true
-        val presentedCity = snapshot.city?.trim()?.takeIf { it.isNotEmpty() } ?: return false
-        return requestedCity.equals(presentedCity, ignoreCase = true)
-    }
-
-    private fun normalizePlaceQuery(value: String): String =
-        value.trim().lowercase(Locale.ROOT).replace(Regex("\\s+"), " ")
-
-    private fun presentChoices(places: List<PlaceDetails>, source: String, city: String?): String {
-        val paired = places.mapIndexed { index, place ->
-            Triple("p${index + 1}", place, choiceLabelOf(place))
-        }.distinctBy { it.third }
-        val options = paired.map { (id, place, label) ->
-            ChoiceOption(
-                id = id,
-                label = label,
-                detail = place.hoursToday?.let { hours ->
-                    val localized = OpeningHoursDisplay.localize(
-                        hours,
-                        strings.get(R.string.card_place_closed),
-                        strings.get(R.string.card_place_open_24_7),
-                    )
-                    clipBytes(
-                        strings.get(R.string.place_choice_today_hours, localized),
-                        MAX_CHOICE_DETAIL_BYTES,
-                    )
-                },
-            )
-        }
-        lastPresented = null
-        val presented = choices.present(
-            kind = CHOICE_KIND,
-            title = strings.get(R.string.place_choice_title),
-            options = options,
-        )
-        lastPresented = PresentedChoices(
-            choiceId = presented.session.id,
-            city = city,
-            presentedAtMs = nowMs(),
-            options = paired.map { (_, place, label) -> PresentedChoice(label, place, source) },
-        )
-        val hint = if (presented.shownOnScreen) HINT_AWAITING else HINT_SPOKEN
-        return boundedJson { scale ->
-            JSONObject()
-                .put("ok", true)
-                .put("status", if (presented.shownOnScreen) "awaiting_selection" else "spoken_only")
-                .put(
-                    "options",
-                    JSONArray(options.map { clipBytes(it.label, scaled(MAX_OPTION_BYTES, scale)) }),
-                )
-                .put("hint", clipBytes(hint, scaled(MAX_HINT_BYTES, scale)))
-        }
-    }
-
-    private suspend fun presentSingle(
-        place: PlaceDetails,
-        source: String,
-        origin: RouteAnchor?,
-    ): String {
+    /**
+     * Emits the selected Place card for [target] and remembers it as the last resolved/presented
+     * place for follow-up reuse. Shared with `call_place`, which passes its own eligible tool name
+     * in [context] so the card gate allow-list stays closed.
+     */
+    internal suspend fun presentResolved(
+        target: PlaceCardTarget,
+        context: PlaceCardContext,
+    ): PlacePresentation {
+        val place = target.place
         val mapsKey = settings.getString(SettingsRepository.KEY_GOOGLE_MAPS_API_KEY, "").trim()
         val destination = destinationOf(place)
-        val estimate = travel.estimate(origin, RouteAnchor(place.lat, place.lon), mapsKey)
+        val estimate = travel.estimate(target.origin, RouteAnchor(place.lat, place.lon), mapsKey)
+        val displayPhone = place.phone?.trim()?.takeIf { it.isNotEmpty() }
+            ?.takeIf { dialablePlacePhone(place) != null }
+        val callRef = callDispatcher?.registerVerified(place, context.atMs)
+        val actions = actionsFor(destination, callRef, context.atMs)
         val data = PlaceCardData(
             name = place.name,
             address = place.address,
@@ -220,25 +210,98 @@ class PlaceDetailsToolContributor @Inject @Suppress("LongParameterList") constru
             travelSeconds = estimate.seconds,
             travelMeters = estimate.meters,
             travelBasis = estimate.basis,
-            source = source,
+            source = target.source,
             destination = destination,
+            phone = displayPhone,
         )
-        val shown = gate.publish(TOOL_NAME, cardPresenter, CardPayloads.place(data, actionsFor(destination)))
-        return foundJson(place, source, destination, estimate, shown)
+        val shown = gate.publish(context.toolName, cardPresenter, CardPayloads.place(data, actions))
+        candidates.rememberPresented(
+            candidate = PlaceCandidate(place, target.source, choiceLabelOf(place)),
+            city = target.city,
+            turnId = context.turnId,
+            nowMs = context.atMs,
+        )
+        return PlacePresentation(place, target.source, destination, estimate, shown, callRef)
     }
 
-    private fun actionsFor(destination: String): List<CardAction> = buildList {
-        add(CardAction.StartRoute(destination))
-        if (canAddStop()) add(CardAction.AddStop(destination))
+    private suspend fun presentSingle(
+        target: PlaceCardTarget,
+        context: PlaceCardContext,
+    ): String {
+        val presentation = presentResolved(target, context)
+        return foundJson(
+            target.place,
+            target.source,
+            presentation.destination,
+            presentation.estimate,
+            presentation.shown,
+        )
     }
+
+    /**
+     * Presents the complete multi-match candidate list through the existing choice overlay and
+     * stores the same complete candidates (backend phone and coordinates included) keyed by its
+     * choice id before the overlay is shown, so an immediate tap or spoken pick resolves from the
+     * snapshot. Unbounded output: labels and hours detail are not clipped.
+     */
+    internal fun presentChoices(
+        places: List<PlaceDetails>,
+        source: String,
+        city: String?,
+        atMs: Long,
+    ): String {
+        val paired = places
+            .map { place -> PlaceCandidate(place, source, choiceLabelOf(place)) }
+            .distinctBy { it.label }
+        val options = paired.mapIndexed { index, candidate ->
+            ChoiceOption(
+                id = "p${index + 1}",
+                label = candidate.label,
+                detail = choiceDetailOf(candidate.place),
+            )
+        }
+        val presented = choices.present(
+            kind = CHOICE_KIND,
+            title = strings.get(R.string.place_choice_title),
+            options = options,
+            onSessionCreated = { session ->
+                candidates.putChoiceCandidates(session.id, city, paired, atMs)
+            },
+        )
+        val hint = if (presented.shownOnScreen) HINT_AWAITING else HINT_SPOKEN
+        val status = if (presented.shownOnScreen) "awaiting_selection" else "spoken_only"
+        return JSONObject()
+            .put("ok", true)
+            .put("status", status)
+            .put("options", JSONArray(options.map { it.label }))
+            .put("hint", hint)
+            .toString()
+    }
+
+    private fun choiceDetailOf(place: PlaceDetails): String? =
+        place.hoursToday?.let { hours ->
+            val localized = OpeningHoursDisplay.localize(
+                hours,
+                strings.get(R.string.card_place_closed),
+                strings.get(R.string.card_place_open_24_7),
+            )
+            strings.get(R.string.place_choice_today_hours, localized)
+        }
+
+    private fun actionsFor(destination: String, callRef: String?, atMs: Long): List<CardAction> =
+        buildList {
+            add(CardAction.StartRoute(destination))
+            if (canAddStop(atMs)) add(CardAction.AddStop(destination))
+            if (callRef != null) add(CardAction.Call(callRef))
+        }
 
     /**
      * Mirrors the `navigation_add_stop` preconditions: a fresh assistant-tracked route on the same
      * provider that still accepts a stop, so the button is never shown for a call that would fail.
      */
-    private fun canAddStop(): Boolean {
+    private fun canAddStop(atMs: Long): Boolean {
         val route = navState.current() ?: return false
-        if (nowMs() - route.startedAtMs > NavigationStateStore.MAX_ROUTE_AGE_MS) return false
+        if (atMs - route.startedAtMs > NavigationStateStore.MAX_ROUTE_AGE_MS) return false
         val provider = runCatching { navResolver.resolve() }.getOrNull() ?: return false
         return provider.capabilities.canAddStop &&
             provider.id == route.providerId &&
@@ -252,47 +315,26 @@ class PlaceDetailsToolContributor @Inject @Suppress("LongParameterList") constru
         estimate: TravelEstimate,
         shown: Boolean,
     ): String {
-        val hint = hintFor(shown, estimate.basis)
-        return boundedJson { scale ->
-            val json = JSONObject()
-                .put("ok", true)
-                .put("status", "found")
-                .put("source", source)
-                .put("name", clipBytes(place.name, scaled(PlaceTextBudget.NAME_BYTES, scale)))
-                .put("lat", round5(place.lat))
-                .put("lon", round5(place.lon))
-            place.address?.let {
-                val budget = scaled(PlaceTextBudget.ADDRESS_BYTES, scale)
-                if (budget > 0) json.put("address", clipBytes(it, budget))
-            }
-            place.hoursToday?.let {
-                val budget = scaled(PlaceTextBudget.HOURS_BYTES, scale)
-                if (budget > 0) {
-                    json.put("hours", clipBytes(it, budget))
-                    json.put("hours_status", "today")
-                }
-            }
-            estimate.seconds?.let { json.put("travel_s", it) }
-            estimate.meters?.let { json.put("travel_m", it) }
-            json.put("travel_basis", estimate.basis.wire)
-            json.put("destination", clipBytes(destination, scaled(MAX_DESTINATION_BYTES, scale)))
-            json.put("hint", clipBytes(hint, scaled(MAX_HINT_BYTES, scale)))
+        val json = JSONObject()
+            .put("ok", true)
+            .put("status", "found")
+            .put("source", source)
+            .put("name", place.name)
+            .put("lat", round5(place.lat))
+            .put("lon", round5(place.lon))
+        place.address?.let { json.put("address", it) }
+        place.hoursToday?.let {
+            json.put("hours", it)
+            json.put("hours_status", "today")
         }
+        place.phone?.let { json.put("phone", it) }
+        estimate.seconds?.let { json.put("travel_s", it) }
+        estimate.meters?.let { json.put("travel_m", it) }
+        json.put("travel_basis", estimate.basis.wire)
+        json.put("destination", destination)
+        json.put("hint", hintFor(shown, estimate.basis))
+        return json.toString()
     }
-
-    /**
-     * Serialises a result and re-clips it at a smaller scale whenever JSON escaping pushes it past
-     * the 1,200-byte append cap (INV-301); worst-case escaping still converges to a small payload.
-     */
-    private fun boundedJson(build: (scale: Double) -> JSONObject): String {
-        for (percent in 100 downTo 0 step 20) {
-            val text = build(percent / 100.0).toString()
-            if (percent == 0 || text.toByteArray(Charsets.UTF_8).size <= MAX_RESULT_BYTES) return text
-        }
-        return "{}"
-    }
-
-    private fun scaled(bytes: Int, scale: Double): Int = (bytes * scale).toInt()
 
     private fun hintFor(shown: Boolean, basis: TravelBasis): String = when (basis) {
         TravelBasis.TRAFFIC_AWARE ->
@@ -303,22 +345,21 @@ class PlaceDetailsToolContributor @Inject @Suppress("LongParameterList") constru
             if (shown) HINT_SHOWN_UNKNOWN else HINT_NO_CARD_UNKNOWN
     }
 
-    /** Navigation destination: "name, address" clipped, or precise coordinates when no address exists. */
+    /** Navigation destination: "name, address", or precise coordinates when no address exists. */
     private fun destinationOf(place: PlaceDetails): String {
         val address = place.address?.trim().orEmpty()
-        if (address.isNotEmpty()) {
-            return clipBytes("${place.name.trim()}, $address", MAX_DESTINATION_BYTES)
-        }
+        if (address.isNotEmpty()) return "${place.name.trim()}, $address"
         return String.format(Locale.US, "%.5f,%.5f", place.lat, place.lon)
     }
 
-    private fun choiceLabelOf(place: PlaceDetails): String {
+    /** The full label shown in the choice overlay and echoed to the model. */
+    internal fun choiceLabelOf(place: PlaceDetails): String {
         val address = place.address?.trim().orEmpty()
-        val label = if (address.isEmpty()) place.name else "${place.name}, $address"
-        return clipBytes(label, MAX_OPTION_BYTES)
+        return if (address.isEmpty()) place.name else "${place.name}, $address"
     }
 
-    private fun placeIdentity(place: PlaceDetails): String =
+    /** Stable backend identity used to drop duplicate candidates. */
+    internal fun placeIdentity(place: PlaceDetails): String =
         if (place.id.isNotBlank()) {
             place.id
         } else {
@@ -330,11 +371,13 @@ class PlaceDetailsToolContributor @Inject @Suppress("LongParameterList") constru
     private fun failure(status: String, hint: String): String = JSONObject()
         .put("ok", false)
         .put("status", status)
-        .put("hint", clipBytes(hint, MAX_HINT_BYTES))
+        .put("hint", hint)
         .toString()
 
+    private fun currentTurnId(): Long = turnGate?.currentTurnId() ?: 0L
+
     /** The assistant's configured language, matching the other geocode-backed tools. */
-    private fun voiceLanguage(): VoiceLanguage = runCatching {
+    internal fun voiceLanguage(): VoiceLanguage = runCatching {
         VoiceLanguage.fromCode(
             context.getSharedPreferences("voice", Context.MODE_PRIVATE)
                 .getString(VoiceLanguage.PREF_KEY, null),
@@ -347,16 +390,9 @@ class PlaceDetailsToolContributor @Inject @Suppress("LongParameterList") constru
         /** The session kind the pick comes back as; the orchestrator's note names it. */
         const val CHOICE_KIND = "place"
 
+        /** Overlay design limit (matches the other choice-list producers); not text clipping. */
         private const val MAX_CHOICES = 5
         private const val MAX_STOPS = 5
-
-        // UTF-8 byte budgets keep the worst-case result under the 1,200-byte append cap (INV-301).
-        private const val MAX_DESTINATION_BYTES = 170
-        private const val MAX_HINT_BYTES = 220
-        private const val MAX_OPTION_BYTES = 60
-        private const val MAX_CHOICE_DETAIL_BYTES = 60
-        private const val MAX_QUERY_BYTES = 60
-        private const val MAX_RESULT_BYTES = 1_200
 
         private const val HINT_AWAITING =
             "Спроси, какой вариант из списка выбрать — список уже на экране."

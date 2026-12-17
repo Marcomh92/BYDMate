@@ -139,19 +139,56 @@ class BravePlacePoiClientTest {
         assertEquals(37.05, c.lon, 1e-9)
         assertEquals("ул. Ленина 1", c.address)
         assertEquals("09:00–21:00", c.openingHours)
-        // The corridor-mapped candidate drops Brave-only fields; the raw parse keeps them.
+        assertEquals("+375 17 000-00-00", c.phone)
+        // The corridor-mapped candidate drops Brave-only fields (rating, categories, url)
+        // but keeps the phone; the raw parse keeps every field.
         server.enqueue(MockResponse().setBody(
             """{"results":[{""" +
                 """"id":"abc","title":"Кафе","coordinates":[55.05,37.05],""" +
-                """"contact":{"telephone":"+375 17 000-00-00"},""" +
+                """"contact":{"telephone":"  +375 17 000-00-00  "},""" +
                 """"rating":{"ratingValue":4.5},""" +
                 """"categories":["cafe","coffee"],""" +
                 """"profile":{"url":"https://profile.example/x"}}]}"""))
         val raw = runPlaceSearchRaw("key", BravePlaceQuery(query = "q")).single()
+        // The raw parse itself trims the telephone, before any candidate mapping.
         assertEquals("+375 17 000-00-00", raw.phone)
         assertEquals("4.5", raw.rating)
         assertEquals(listOf("cafe", "coffee"), raw.categories)
         assertEquals("https://profile.example/x", raw.url)
+    }
+
+    @Test fun `candidate phone is trimmed`() = runTest {
+        server.enqueue(MockResponse().setBody(
+            """{"results":[${placeJson(extra = "," + """"contact":{"telephone":"  +375 17 111-11-11  "}""")}]}"""))
+        val candidates = client.search(request(), "key", "ru").getOrThrow()
+        assertEquals("+375 17 111-11-11", candidates.single().phone)
+    }
+
+    @Test fun `absent or blank telephone yields null candidate phone`() = runTest {
+        server.enqueue(MockResponse().setBody(
+            """{"results":[""" +
+                """{"title":"Без телефона","coordinates":[55.05,37.05]},""" +
+                """{"title":"Пустой телефон","coordinates":[55.06,37.06],""" +
+                """"contact":{"telephone":"   "}},""" +
+                """{"title":"Контакт без телефона","coordinates":[55.07,37.07],""" +
+                """"contact":{"email":"cafe@example.com"}}]}"""))
+        val candidates = client.search(request(), "key", "ru").getOrThrow()
+        assertEquals(3, candidates.size)
+        assertNull(candidates.first { it.name == "Без телефона" }.phone)
+        assertNull(candidates.first { it.name == "Пустой телефон" }.phone)
+        assertNull(candidates.first { it.name == "Контакт без телефона" }.phone)
+    }
+
+    @Test fun `cached corridor search keeps candidate phone without a second request`() = runTest {
+        server.enqueue(MockResponse().setBody(
+            """{"results":[${placeJson(extra = "," + """"contact":{"telephone":"+375 17 222-22-22"}""")}]}"""))
+        val first = client.search(request(), "key", "ru").getOrThrow()
+        assertEquals("+375 17 222-22-22", first.single().phone)
+
+        val secondResult = client.search(request(), "key", "ru").getOrThrow()
+
+        assertEquals("+375 17 222-22-22", secondResult.single().phone)
+        assertEquals(1, server.requestCount)
     }
 
     @Test fun `profile url wins over the top-level url and the top level is the fallback`() = runTest {

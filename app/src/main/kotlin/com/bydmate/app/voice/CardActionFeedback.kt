@@ -6,10 +6,23 @@ import com.bydmate.app.R
  * Maps card-action machine reason tags to localized feedback resources.
  *
  * The navigator's tool JSON keeps its Russian `message`/`manual` sentences for the model; card
- * actions never enter history, so their Toasts use these resources instead. Unknown tags return
- * null and let the caller fall back to the raw navigator message.
+ * actions never enter history, so their Toasts use these resources instead. Place/contact call
+ * card tags report what the call starter actually did (started, dial screen opened, permission,
+ * no phone/number, expiry); the contact-specific no-number/expiry strings avoid place wording.
+ * Unknown tags return null and let the caller fall back to the raw message.
  */
 internal object CardActionFeedback {
+
+    private val CALL_FEEDBACK_RES: Map<String, Int> = mapOf(
+        "call_started" to R.string.call_feedback_started,
+        "call_dial_opened" to R.string.call_feedback_dial_opened,
+        "call_permission_denied" to R.string.call_feedback_permission_denied,
+        "call_failed" to R.string.call_feedback_failed,
+        "call_no_phone" to R.string.call_feedback_no_phone,
+        "call_expired" to R.string.call_feedback_expired,
+        "contact_call_no_phone" to R.string.call_feedback_contact_no_number,
+        "contact_call_expired" to R.string.call_feedback_contact_expired,
+    )
 
     private val NAV_FEEDBACK_RES: Map<String, Int> = mapOf(
         "guidance_started" to R.string.nav_feedback_guidance_started,
@@ -33,7 +46,7 @@ internal object CardActionFeedback {
     )
 
     fun feedbackRes(tag: String): Int? =
-        if (tag.startsWith("waypoints_dropped_")) {
+        CALL_FEEDBACK_RES[tag] ?: if (tag.startsWith("waypoints_dropped_")) {
             R.string.nav_feedback_waypoints_dropped
         } else {
             NAV_FEEDBACK_RES[tag]

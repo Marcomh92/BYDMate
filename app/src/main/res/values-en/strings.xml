@@ -1283,12 +1283,24 @@
     <string name="card_place_less_minute" tools:ignore="MissingTranslation">less than a minute</string>
     <string name="card_place_meters" tools:ignore="MissingTranslation">%1$d m</string>
     <string name="card_place_km" tools:ignore="MissingTranslation">%1$s km</string>
+    <string name="card_place_phone" tools:ignore="MissingTranslation">Phone: %1$s</string>
     <string name="card_action_start_route" tools:ignore="MissingTranslation">Route</string>
     <string name="card_action_add_stop" tools:ignore="MissingTranslation">Add stop</string>
+    <string name="card_action_call" tools:ignore="MissingTranslation">Call</string>
     <string name="card_place_add_stop_note" tools:ignore="MissingTranslation">Adding a stop restarts navigation</string>
     <string name="card_action_done" tools:ignore="MissingTranslation">Done</string>
     <string name="card_action_failed" tools:ignore="MissingTranslation">Action failed</string>
     <string name="card_action_busy" tools:ignore="MissingTranslation">Action already in progress</string>
+    <string name="card_contact_photo" tools:ignore="MissingTranslation">Contact photo</string>
+    <string name="card_contact_addresses" tools:ignore="MissingTranslation">Addresses</string>
+    <string name="card_contact_emails" tools:ignore="MissingTranslation">Email</string>
+    <string name="card_contact_note" tools:ignore="MissingTranslation">Note</string>
+    <string name="card_contact_call_number" tools:ignore="MissingTranslation">Call: %1$s</string>
+    <string name="card_contact_phone_mobile" tools:ignore="MissingTranslation">mobile</string>
+    <string name="card_contact_phone_home" tools:ignore="MissingTranslation">home</string>
+    <string name="card_contact_phone_work" tools:ignore="MissingTranslation">work</string>
+    <string name="card_contact_phone_main" tools:ignore="MissingTranslation">main</string>
+    <string name="contact_call_choice_title" tools:ignore="MissingTranslation">Who to call</string>
     <string name="place_choice_title" tools:ignore="MissingTranslation">Clarify the place</string>
     <string name="place_choice_today_hours" tools:ignore="MissingTranslation">today %1$s</string>
     <!-- Localized POI choice overlay title and detour wording (BUG-015) -->
@@ -1319,6 +1331,15 @@
     <string name="nav_feedback_no_active_route" tools:ignore="MissingTranslation">Route not started — name the final destination first.</string>
     <string name="nav_feedback_too_many_stops" tools:ignore="MissingTranslation">I can add at most 5 stops.</string>
     <string name="nav_feedback_provider_changed" tools:ignore="MissingTranslation">The navigator changed after the route started — restart the route to add a stop.</string>
+    <!-- Localized card-action feedback for place-call outcomes -->
+    <string name="call_feedback_started" tools:ignore="MissingTranslation">Calling.</string>
+    <string name="call_feedback_dial_opened" tools:ignore="MissingTranslation">Dialer opened — tap the green button.</string>
+    <string name="call_feedback_permission_denied" tools:ignore="MissingTranslation">No call permission — grant it and try again.</string>
+    <string name="call_feedback_failed" tools:ignore="MissingTranslation">Could not place the call — try again.</string>
+    <string name="call_feedback_no_phone" tools:ignore="MissingTranslation">No verified phone number for this place.</string>
+    <string name="call_feedback_expired" tools:ignore="MissingTranslation">This number expired — look up the place again.</string>
+    <string name="call_feedback_contact_no_number" tools:ignore="MissingTranslation">This contact has no number.</string>
+    <string name="call_feedback_contact_expired" tools:ignore="MissingTranslation">This contact card expired — ask for the contact again.</string>
     <string name="voice_error_model_missing">Voice model is not downloaded. Get it in Settings, Assistant section.</string>
     <string name="voice_error_cloud_stt_missing">Speech recognition for this language needs an OpenRouter key and the speech detector. Open the Language page in Settings, Assistant section.</string>
     <string name="voice_block_park_required">Park required</string>
@@ -1436,6 +1457,8 @@
     <string name="settings_poi_source_osm" tools:ignore="MissingTranslation">OpenStreetMap</string>
     <string name="settings_poi_source_google" tools:ignore="MissingTranslation">Google</string>
     <string name="settings_poi_source_brave" tools:ignore="MissingTranslation">Brave Place Search</string>
+    <string name="settings_place_details_toggle_title" tools:ignore="MissingTranslation">Place details</string>
+    <string name="settings_place_details_toggle_hint" tools:ignore="MissingTranslation">When a Brave Search key is set, the assistant looks up a specific place with place_details: address, opening hours, travel time, phone and calling. Turn off to use Brave Place Search only. Without a Brave key place_details always works, so this switch stays hidden.</string>
     <string name="settings_maps_key_label" tools:ignore="MissingTranslation">Google Maps key</string>
     <string name="settings_maps_key_hint" tools:ignore="MissingTranslation">A separate Maps Platform key for Places and Routes; an AI Studio key does not replace it. Requires billing and quotas; a REST key can only be restricted by IP. Leave empty to search via OpenStreetMap.</string>
     <string name="settings_agent_memory_title">Driver memory</string>

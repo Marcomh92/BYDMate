@@ -17,8 +17,9 @@ import org.junit.Test
 
 /**
  * Transport contract of [GooglePlaceDetailsClient]: the request carries the isolated extended
- * field mask (opening hours live only here, never in the on-route POI mask), and today's hours
- * are matched by localized weekday name — never by position.
+ * field mask (opening hours and phone live only here, never in the on-route POI mask), today's
+ * hours are matched by localized weekday name — never by position — and the phone prefers the
+ * national number, falls back to the international one, and stays null when neither is given.
  */
 class GooglePlaceDetailsClientTest {
 
@@ -50,7 +51,7 @@ class GooglePlaceDetailsClientTest {
     }
 
     @Test
-    fun `field mask carries the isolated extended opening-hours mask`() = runTest {
+    fun `field mask carries the isolated extended opening-hours and phone mask`() = runTest {
         server.enqueue(MockResponse().setBody("""{"places":[]}"""))
 
         client.search("Аптека", null, anchor, "test-key", "ru")
@@ -58,7 +59,8 @@ class GooglePlaceDetailsClientTest {
         val recorded = server.takeRequest(5, TimeUnit.SECONDS)
         assertEquals(
             "places.id,places.displayName,places.formattedAddress,places.location," +
-                "places.businessStatus,places.currentOpeningHours,places.regularOpeningHours",
+                "places.businessStatus,places.currentOpeningHours,places.regularOpeningHours," +
+                "places.nationalPhoneNumber,places.internationalPhoneNumber",
             recorded!!.getHeader("X-Goog-FieldMask"),
         )
         assertEquals("test-key", recorded.getHeader("X-Goog-Api-Key"))
@@ -226,7 +228,9 @@ class GooglePlaceDetailsClientTest {
     }
 
     @Test
-    fun `overlong names are clipped to the shared budget`() = runTest {
+    fun `overlong names are returned unclipped, never truncated`() = runTest {
+        // The shared name clip was removed (U1 cap-removal): a name is only trimmed, so an
+        // overlong value must survive intact — no byte budget and no ellipsis.
         server.enqueue(
             MockResponse().setBody(
                 placesJson(listOf("Monday: 09:00–18:00"), name = "А".repeat(300)),
@@ -236,8 +240,7 @@ class GooglePlaceDetailsClientTest {
 
         val place = client.search("Аптека", null, anchor, "test-key", "en").getOrThrow().single()
 
-        assertTrue(place.name.toByteArray(Charsets.UTF_8).size <= 100)
-        assertTrue(place.name.endsWith("…"))
+        assertEquals("А".repeat(300), place.name)
     }
 
     @Test
@@ -260,6 +263,118 @@ class GooglePlaceDetailsClientTest {
 
         assertEquals(listOf("Аптека"), places.map { it.name })
         assertEquals("Ленина 1", places.single().address)
+    }
+
+    @Test
+    fun `national phone wins over international and is trimmed`() = runTest {
+        server.enqueue(
+            MockResponse().setBody(
+                placesJson(
+                    listOf("Monday: 09:00–18:00"),
+                    nationalPhone = "  +7 495 000-00-00  ",
+                    internationalPhone = "+7 495 999-99-99",
+                ),
+            ),
+        )
+        todayIs(Calendar.MONDAY)
+
+        val place = client.search("Аптека", null, anchor, "test-key", "en").getOrThrow().single()
+
+        assertEquals("+7 495 000-00-00", place.phone)
+    }
+
+    @Test
+    fun `international phone is the fallback when national is absent`() = runTest {
+        server.enqueue(
+            MockResponse().setBody(
+                placesJson(listOf("Monday: 09:00–18:00"), internationalPhone = "+7 495 111-11-11"),
+            ),
+        )
+        todayIs(Calendar.MONDAY)
+
+        val place = client.search("Аптека", null, anchor, "test-key", "en").getOrThrow().single()
+
+        assertEquals("+7 495 111-11-11", place.phone)
+    }
+
+    @Test
+    fun `blank national phone falls back to international`() = runTest {
+        server.enqueue(
+            MockResponse().setBody(
+                placesJson(
+                    listOf("Monday: 09:00–18:00"),
+                    nationalPhone = "   ",
+                    internationalPhone = "  +7 495 222-22-22 ",
+                ),
+            ),
+        )
+        todayIs(Calendar.MONDAY)
+
+        val place = client.search("Аптека", null, anchor, "test-key", "en").getOrThrow().single()
+
+        assertEquals("+7 495 222-22-22", place.phone)
+    }
+
+    @Test
+    fun `absent phone fields yield null phone, never a blank string`() = runTest {
+        server.enqueue(MockResponse().setBody(placesJson(listOf("Monday: 09:00–18:00"))))
+        todayIs(Calendar.MONDAY)
+
+        val place = client.search("Аптека", null, anchor, "test-key", "en").getOrThrow().single()
+
+        assertNull(place.phone)
+    }
+
+    @Test
+    fun `blank phone fields yield null phone, never a blank string`() = runTest {
+        server.enqueue(
+            MockResponse().setBody(
+                placesJson(
+                    listOf("Monday: 09:00–18:00"),
+                    nationalPhone = "  ",
+                    internationalPhone = " ",
+                ),
+            ),
+        )
+        todayIs(Calendar.MONDAY)
+
+        val place = client.search("Аптека", null, anchor, "test-key", "en").getOrThrow().single()
+
+        assertNull(place.phone)
+    }
+
+    @Test
+    fun `explicit json null national phone falls back to international`() = runTest {
+        server.enqueue(
+            MockResponse().setBody(
+                """{"places":[{"id":"ChIJ1","displayName":{"text":"Аптека"},"formattedAddress":"Ленина 1",
+                    "location":{"latitude":55.751,"longitude":37.618},"businessStatus":"OPERATIONAL",
+                    "nationalPhoneNumber":null,"internationalPhoneNumber":"+7 495 777-77-77"}]}""",
+            ),
+        )
+        todayIs(Calendar.MONDAY)
+
+        val place = client.search("Аптека", null, anchor, "test-key", "en").getOrThrow().single()
+
+        assertEquals("+7 495 777-77-77", place.phone)
+    }
+
+    @Test
+    fun `overlong phone is returned unclipped, never truncated`() = runTest {
+        // Phone is only trimmed, never clipped to the name/address byte budgets: a truncated
+        // number would be wrong and undialable, so an overlong value must survive intact.
+        val longPhone = "+7 495 000-00-00 ext " + "1".repeat(200)
+        assertTrue(longPhone.toByteArray(Charsets.UTF_8).size > 160)
+        server.enqueue(
+            MockResponse().setBody(
+                placesJson(listOf("Monday: 09:00–18:00"), nationalPhone = "  $longPhone  "),
+            ),
+        )
+        todayIs(Calendar.MONDAY)
+
+        val place = client.search("Аптека", null, anchor, "test-key", "en").getOrThrow().single()
+
+        assertEquals(longPhone, place.phone)
     }
 
     @Test
@@ -297,20 +412,25 @@ class GooglePlaceDetailsClientTest {
         "Sunday: 10:00–14:00",
     )
 
+    @Suppress("LongParameterList") // test factory: one knob per response field the cases vary
     private fun placesJson(
         descriptions: List<String>,
         hoursKey: String = "currentOpeningHours",
         regular: List<String>? = null,
         id: String? = "ChIJ1",
         name: String = "Аптека",
+        nationalPhone: String? = null,
+        internationalPhone: String? = null,
     ): String {
         val descriptionsJson = descriptions.joinToString(",", "[", "]") { "\"$it\"" }
         val idJson = if (id == null) "" else """"id":"$id","""
         val regularJson = regular?.let {
             ""","regularOpeningHours":{"weekdayDescriptions":[${it.joinToString(",") { d -> "\"$d\"" }}]}"""
         }.orEmpty()
+        val nationalJson = nationalPhone?.let { ""","nationalPhoneNumber":"$it"""" }.orEmpty()
+        val internationalJson = internationalPhone?.let { ""","internationalPhoneNumber":"$it"""" }.orEmpty()
         return """{"places":[{${idJson}"displayName":{"text":"$name"},"formattedAddress":"Ленина 1",
             "location":{"latitude":55.751,"longitude":37.618},"businessStatus":"OPERATIONAL",
-            "$hoursKey":{"weekdayDescriptions":$descriptionsJson}$regularJson}]}"""
+            "$hoursKey":{"weekdayDescriptions":$descriptionsJson}$regularJson$nationalJson$internationalJson}]}"""
     }
 }

@@ -80,7 +80,9 @@ internal class AgentTrace(
      *  report can be read straight out of the user's log. Contact tools carry names, numbers and
      *  addresses on both sides of every verdict — an error may quote the value it failed on — and
      *  `present_options` echoes the same labels in its args and its `spoken_only` result, so both
-     *  sides are a length only for it. Place tools (`where_am_i`, `find_chargers`, `find_on_route`,
+     *  sides are a length only for it. Call tools (`call_contact`, `call_place`) carry
+     *  contact/place labels and resolved names in both args and results, so both sides are
+     *  redacted too. Place tools (`where_am_i`, `find_chargers`, `find_on_route`,
      *  `navigation_status`) quote settlement, station, stop and destination names in their results,
      *  error texts included; the navigation commands and `find_chargers` carry the place in their
      *  args. Both sides of those are a length only too. Legacy `navigate_to` keeps its destination
@@ -128,8 +130,8 @@ internal class AgentTrace(
             "navigation_start", "navigation_add_stop", "find_chargers",
         )
 
-        /** Tools whose args and results carry contact names, numbers or addresses: both redacted. */
-        private val CONTACT_TOOLS = setOf("search_contacts", "navigate_to_contact", "place_call")
+        /** Tools whose args and results carry contact/place names, numbers or addresses: both redacted. */
+        private val CONTACT_TOOLS = setOf("search_contacts", "navigate_to_contact", "call_contact", "call_place")
 
         /** The choice list: its args hold the candidate labels (a contact pick holds name+number). */
         private const val PRESENT_OPTIONS = "present_options"

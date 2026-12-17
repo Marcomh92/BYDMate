@@ -14,7 +14,8 @@ import org.json.JSONObject
  * model must ask, without a screen it must enumerate. Both wordings are deliberately free of numbers.
  *
  * The source field names the provider that answered (`google`, `osm`, `brave`); null keeps the
- * legacy derivation from [DetourBasis] so older callers and their tests stay unchanged.
+ * legacy derivation from [DetourBasis] so older callers and their tests stay unchanged. Labels
+ * and opening hours are returned in full; the overlay ellipsizes long rows visually.
  */
 internal object PoiPresentation {
 
@@ -96,29 +97,12 @@ internal object PoiPresentation {
     fun formatKm(meters: Int): String =
         if (meters < 1_000) "$meters м" else String.format(Locale.getDefault(), "%.1f км", meters / 1_000.0)
 
-    /** Surrogate-safe clip; the label is what the model reads, so it must not end in half a pair. */
-    fun clip(value: String, max: Int): String {
-        if (value.length <= max) return value
-        var end = max - 1
-        if (end > 0 && Character.isHighSurrogate(value[end - 1])) end--
-        return value.take(end) + "…"
-    }
-
-    private fun labelOf(poi: RankedPoi): String = clip(
-        poi.candidate.address?.let { "${poi.candidate.name}, $it" } ?: poi.candidate.name,
-        MAX_LABEL,
-    )
+    private fun labelOf(poi: RankedPoi): String =
+        poi.candidate.address?.let { "${poi.candidate.name}, $it" } ?: poi.candidate.name
 
     private fun todayHoursOf(poi: RankedPoi): String? =
-        poi.candidate.openingHours?.trim()?.takeIf { it.isNotEmpty() }?.let { clip(it, MAX_HOURS) }
+        poi.candidate.openingHours?.trim()?.takeIf { it.isNotEmpty() }
 
-    /**
-     * 40 characters keeps five labels plus the hint inside the 400-character baseline result
-     * budget; optional clipped hours can extend the payload but stay under the 1,200-byte tool
-     * append cap.
-     */
-    private const val MAX_LABEL = 40
-    private const val MAX_HOURS = 40
     private const val WIDE_CORRIDOR_KM = 200.0
     private const val KM_PER_DEGREE = 111.0
     private const val HINT_ON_SCREEN = "Спроси, какой вариант выбрать — список уже на экране."

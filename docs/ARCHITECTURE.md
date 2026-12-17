@@ -2,7 +2,7 @@
 description: Layer responsibilities, entry points, and data flow of the BYDMate Android app.
 keywords: [dilink, foreground-service]
 status: Current
-related: [DESIGN_PRINCIPLES.md, TESTING.md, MASTER.md, features/SPLIT_SCREEN.md, features/ASSISTANT.md, features/TTS.md, 011-assistant-session-continuity.md]
+related: [DESIGN_PRINCIPLES.md, TESTING.md, MASTER.md, features/SPLIT_SCREEN.md, features/ASSISTANT.md, features/TTS.md, 011-assistant-session-continuity.md, 014-pending-surface-two-step-calling.md]
 ---
 # Architecture
 
@@ -25,7 +25,7 @@ Single-module Android app (`:app`) plus `:bydauto-stubs` (BYD framework stubs, c
 
 | Package | Responsibility |
 |---|---|
-| `agent/` | LLM voice-agent loop: one session per conversation with append-only history, tool set, charger/weather/search clients. Feature tools plug in through `Set<AgentToolContributor>` (`choice/`, `nav/`, `poi/`, `place/`, `contacts/`, `call/`, `context/`); card-emitting tools publish through the `cards/` side-channel; Google Maps is the default navigator; choice lists and info cards render through the non-focus-stealing overlay (`ui/overlay/`). Full contract in `docs/features/ASSISTANT.md` |
+| `agent/` | LLM voice-agent loop: one session per conversation with append-only history, tool set, charger/weather/search clients. Feature tools plug in through `Set<AgentToolContributor>` (`choice/`, `nav/`, `poi/`, `place/`, `contacts/`, `call/`, `context/`); card-emitting tools publish through the `cards/` side-channel; Google Maps is the default navigator; choice lists and info cards render through the non-focus-stealing overlay (`ui/overlay/`); pending surfaces (cards, confirmations, choices, two-step calls) hold a `SessionSurfaceLease` that defers stale-clear/renewal (`agent/SessionSurfaceLease.kt`, ADR-014). Full contract in `docs/features/ASSISTANT.md` |
 | `camera/` | Head-unit camera probes (reflective `PathClassLoader`) and blind-spot overlay |
 | `cluster/` | Instrument-cluster projection and steering-key capture |
 | `data/` | Persistence + vehicle access: `local/` (Room), `repository/`, `vehicle/`, `nativestack/`, `automation/` |

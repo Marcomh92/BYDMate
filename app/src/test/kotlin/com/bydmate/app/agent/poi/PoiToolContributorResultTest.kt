@@ -27,7 +27,7 @@ import org.robolectric.annotation.Config
 
 /**
  * Result-mapping contract of [PoiToolContributor]: every [PoiSearchResult] has its own message,
- * the body fits the 400-character budget, and the spoken body never carries a detour number.
+ * labels and failure reasons are carried in full, and the spoken body never carries a detour number.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [29])
@@ -96,15 +96,15 @@ class PoiToolContributorResultTest {
     }
 
     @Test
-    fun `five max-length labels fit the budget`() = runTest {
+    fun `five long labels are returned in full in both modes`() = runTest {
         shortRoute()
-        val labels = listOf("Б", "В", "Г", "Д", "Е").map { "А".repeat(39) + it }
+        val labels = listOf("Б", "В", "Г", "Д", "Е").map { "А".repeat(79) + it }
         coEvery { resolver.search(any(), any()) } returns estimate(*labels.toTypedArray())
 
         presenter.showResult = true
-        assertTrue(contributor.execute(call(), args("fuel"))!!.length <= 400)
+        assertEquals(labels, optionsOf(JSONObject(contributor.execute(call(), args("fuel"))!!)))
         presenter.showResult = false
-        assertTrue(contributor.execute(call(), args("fuel"))!!.length <= 400)
+        assertEquals(labels, optionsOf(JSONObject(contributor.execute(call(), args("fuel"))!!)))
     }
 
     @Test
@@ -160,22 +160,36 @@ class PoiToolContributorResultTest {
     }
 
     @Test
-    fun `failed reason is clipped`() = runTest {
+    fun `failed reason is preserved in full`() = runTest {
         shortRoute()
-        coEvery { resolver.search(any(), any()) } returns PoiSearchResult.Failed("R".repeat(500))
+        val reason = "R".repeat(500)
+        coEvery { resolver.search(any(), any()) } returns PoiSearchResult.Failed(reason)
 
         val result = JSONObject(contributor.execute(call(), args("fuel"))!!)
 
         assertEquals("search_failed", result.getString("status"))
-        assertTrue(result.getString("message").length <= 120)
+        assertEquals(reason, result.getString("message"))
+    }
+
+    @Test
+    fun `geocode failure preserves a long destination name in full`() = runTest {
+        val destination = "Н".repeat(80)
+        navigation.set(route(destination = destination, stops = emptyList()))
+        coEvery { geocoder.geocode(destination, any()) } returns Result.failure(IOException("no such place"))
+
+        val result = JSONObject(contributor.execute(call(), args("fuel"))!!)
+
+        assertEquals("geocode_failed", result.getString("status"))
+        assertEquals("не нашёл на карте: $destination", result.getString("message"))
     }
 
     @Test
     fun `brave found wires the honest source and aligned hours into the result`() = runTest {
         shortRoute()
+        val longHours = "09:00–21:00".repeat(5)
         val ranked = listOf(
             RankedPoi(
-                PoiCandidate("b-1", "Кафе", PoiKind.FOOD, 55.05, 37.05, openingHours = "09:00–21:00"),
+                PoiCandidate("b-1", "Кафе", PoiKind.FOOD, 55.05, 37.05, openingHours = longHours),
                 detourMeters = 800,
                 progressFraction = 0.2,
                 basis = DetourBasis.ESTIMATE,
@@ -197,11 +211,11 @@ class PoiToolContributorResultTest {
         assertEquals("brave", result.getString("source"))
         val hours = result.getJSONArray("hours")
         assertEquals(2, hours.length())
-        assertEquals("09:00–21:00", hours.getString(0))
+        assertEquals(longHours, hours.getString(0))
         assertTrue(hours.isNull(1))
         // The presented choice detail leads with today's hours, not the detour.
         val detail = presenter.lastSession?.options?.first()?.detail.orEmpty()
-        assertTrue("detail was: $detail", detail.startsWith("сегодня 09:00–21:00"))
+        assertTrue("detail was: $detail", detail.startsWith("сегодня $longHours"))
     }
 
     @Test
@@ -349,7 +363,8 @@ class PoiToolContributorResultTest {
     }
 }
 
-// Logic verified: result mapping per PoiSearchResult, budget, EN display (title, detail
-// with/without hours, no-Russian leak) with raw model hours, and the raw CLOSED_TODAY token.
+// Logic verified: result mapping per PoiSearchResult, full long labels and failure reasons,
+// EN display (title, detail with/without hours, no-Russian leak) with raw model hours, and
+// the raw CLOSED_TODAY token.
 // Bugs documented: none. Fakes updated: none.
 // Review status: self-reviewed against PoiToolContributor contract.

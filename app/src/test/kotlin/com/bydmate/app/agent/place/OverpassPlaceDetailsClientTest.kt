@@ -11,6 +11,7 @@ import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.SocketPolicy
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -21,7 +22,8 @@ import org.robolectric.annotation.Config
 /**
  * Transport contract of [OverpassPlaceDetailsClient]: category keywords map to tag filters,
  * free text becomes an escaped name regex, city keeps untagged entries and drops mismatches,
- * and mirror/total-timeout failures stay honest.
+ * the phone is the first non-blank `;`-separated number from `phone` then `contact:phone`
+ * (trimmed, or null when neither tag carries one), and mirror/total-timeout failures stay honest.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [29])
@@ -151,6 +153,135 @@ class OverpassPlaceDetailsClientTest {
     }
 
     @Test
+    fun `phone tag is trimmed and wins over contact phone`() = runTest {
+        second.enqueue(
+            MockResponse().setBody(
+                elements(
+                    node(
+                        tags = """"name":"Аптека","phone":"  +7 495 111-11-11 ","contact:phone":"+7 495 222-22-22"""",
+                    ),
+                ),
+            ),
+        )
+        client.endpoints = listOf(second.url("/interpreter").toString())
+
+        val places = client.search("Аптека", anchor).getOrThrow()
+
+        assertEquals("+7 495 111-11-11", places.single().phone)
+    }
+
+    @Test
+    fun `contact phone is used when the phone tag is absent`() = runTest {
+        second.enqueue(
+            MockResponse().setBody(
+                elements(node(tags = """"name":"Аптека","contact:phone":"  +7 495 222-22-22"""")),
+            ),
+        )
+        client.endpoints = listOf(second.url("/interpreter").toString())
+
+        val places = client.search("Аптека", anchor).getOrThrow()
+
+        assertEquals("+7 495 222-22-22", places.single().phone)
+    }
+
+    @Test
+    fun `contact phone is used when the phone tag is blank`() = runTest {
+        second.enqueue(
+            MockResponse().setBody(
+                elements(
+                    node(tags = """"name":"Аптека","phone":"   ","contact:phone":"+7 495 333-33-33""""),
+                ),
+            ),
+        )
+        client.endpoints = listOf(second.url("/interpreter").toString())
+
+        val places = client.search("Аптека", anchor).getOrThrow()
+
+        assertEquals("+7 495 333-33-33", places.single().phone)
+    }
+
+    @Test
+    fun `semicolon separated numbers keep the first one trimmed`() = runTest {
+        second.enqueue(
+            MockResponse().setBody(
+                elements(node(tags = """"name":"Аптека","phone":"  +7 495 111-11-11 ; +7 495 222-22-22"""")),
+            ),
+        )
+        client.endpoints = listOf(second.url("/interpreter").toString())
+
+        val places = client.search("Аптека", anchor).getOrThrow()
+
+        assertEquals("+7 495 111-11-11", places.single().phone)
+    }
+
+    @Test
+    fun `blank semicolon segments are skipped for the first non-blank number`() = runTest {
+        second.enqueue(
+            MockResponse().setBody(
+                elements(node(tags = """"name":"Аптека","phone":" ;  +7 495 222-22-22 ; +7 495 333-33-33"""")),
+            ),
+        )
+        client.endpoints = listOf(second.url("/interpreter").toString())
+
+        val places = client.search("Аптека", anchor).getOrThrow()
+
+        assertEquals("+7 495 222-22-22", places.single().phone)
+    }
+
+    @Test
+    fun `all-blank semicolon phone falls through to contact phone`() = runTest {
+        second.enqueue(
+            MockResponse().setBody(
+                elements(
+                    node(tags = """"name":"Аптека","phone":" ; ","contact:phone":"+7 495 444-44-44""""),
+                ),
+            ),
+        )
+        client.endpoints = listOf(second.url("/interpreter").toString())
+
+        val places = client.search("Аптека", anchor).getOrThrow()
+
+        assertEquals("+7 495 444-44-44", places.single().phone)
+    }
+
+    @Test
+    fun `contact phone semicolon list keeps the first non-blank number`() = runTest {
+        second.enqueue(
+            MockResponse().setBody(
+                elements(
+                    node(
+                        tags = """"name":"Аптека","contact:phone":" ; +7 495 555-55-55 ; +7 495 666-66-66"""",
+                    ),
+                ),
+            ),
+        )
+        client.endpoints = listOf(second.url("/interpreter").toString())
+
+        val places = client.search("Аптека", anchor).getOrThrow()
+
+        assertEquals("+7 495 555-55-55", places.single().phone)
+    }
+
+    @Test
+    fun `missing or blank phone tags yield null phone, never a blank string`() = runTest {
+        second.enqueue(
+            MockResponse().setBody(
+                elements(
+                    node(id = 1, tags = """"name":"Без телефона""""),
+                    node(id = 2, tags = """"name":"Пустой телефон","phone":"  ","contact:phone":" ;""""),
+                ),
+            ),
+        )
+        client.endpoints = listOf(second.url("/interpreter").toString())
+
+        val places = client.search("Аптека", anchor).getOrThrow()
+
+        assertEquals(2, places.size)
+        assertNull(places.first { it.name == "Без телефона" }.phone)
+        assertNull(places.first { it.name == "Пустой телефон" }.phone)
+    }
+
+    @Test
     fun `city keeps untagged entries and drops mismatched tagged ones`() = runTest {
         second.enqueue(
             MockResponse().setBody(
@@ -241,7 +372,7 @@ class OverpassPlaceDetailsClientTest {
     }
 
     @Test
-    fun `untrusted tags normalize - long names clip, nameless and coordless drop`() = runTest {
+    fun `untrusted tags normalize - long names stay unclipped, nameless and coordless drop`() = runTest {
         second.enqueue(
             MockResponse().setBody(
                 elements(
@@ -257,7 +388,9 @@ class OverpassPlaceDetailsClientTest {
         val places = client.search("Аптека", anchor).getOrThrow()
 
         assertEquals(2, places.size)
-        assertTrue(places[0].name.toByteArray(Charsets.UTF_8).size <= 100)
+        // The shared name clip was removed (U1 cap-removal): an overlong tag value is only
+        // trimmed, so it survives intact — no byte budget and no ellipsis.
+        assertEquals("А".repeat(300), places[0].name)
         assertEquals("Сеть", places[1].name)
         assertEquals("Ленина, 1", places[1].address)
         assertEquals("osm:way/7", places[1].id)

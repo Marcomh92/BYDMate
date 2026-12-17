@@ -16,7 +16,8 @@ internal fun adasStateSchema(): JSONObject = contextToolSchema(
 
 internal fun navigationContextSchema(): JSONObject = contextToolSchema(
     name = "get_navigation_context",
-    description = "The route launched by the app and the current navigator guidance.",
+    description = "The route launched by the app and the current navigator guidance " +
+        "(next manoeuvre, remaining distance, ETA).",
 )
 
 private fun contextToolSchema(name: String, description: String): JSONObject = JSONObject().apply {

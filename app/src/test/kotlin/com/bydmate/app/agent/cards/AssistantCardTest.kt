@@ -210,6 +210,55 @@ class AssistantCardTest {
     }
 
     @Test
+    fun `place builder passes the backend phone through`() {
+        val card = CardPayloads.place(placeData().copy(phone = "+375 17 000-00-00"), actions = emptyList())
+
+        assertEquals("+375 17 000-00-00", card.phone)
+    }
+
+    @Test
+    fun `contact builder passes every field through and mirrors per-phone actions`() {
+        val first = CardAction.CallContact("contact-call-1", 1)
+        val card = CardPayloads.contact(
+            ContactCardData(
+                name = "Маша",
+                photoUri = "content://photo/1",
+                phones = listOf(
+                    ContactCardPhone("мобильный", "+79161234561", first),
+                    ContactCardPhone(null, "—", null),
+                ),
+                addresses = listOf("Мира 2"),
+                emails = listOf("masha@example.com"),
+                note = "коллега",
+            ),
+        )
+
+        assertEquals(AssistantCard.CARD_TTL_MS, card.ttlMs)
+        assertEquals("Маша", card.name)
+        assertEquals("content://photo/1", card.photoUri)
+        assertEquals(2, card.phones.size)
+        assertEquals("мобильный", card.phones[0].label)
+        assertEquals("+79161234561", card.phones[0].number)
+        assertEquals(first, card.phones[0].action)
+        assertNull("an undialable row keeps its text with no button", card.phones[1].action)
+        assertEquals(listOf(first), card.actions)
+        assertEquals(listOf("Мира 2"), card.addresses)
+        assertEquals(listOf("masha@example.com"), card.emails)
+        assertEquals("коллега", card.note)
+        assertTrue(card.cardId.isNotBlank())
+
+        val again = CardPayloads.contact(ContactCardData(name = "Маша"))
+        assertNotEquals(card.cardId, again.cardId)
+        assertNull(again.photoUri)
+        assertNull(again.note)
+        assertTrue(again.addresses.isEmpty() && again.emails.isEmpty() && again.phones.isEmpty())
+    }
+
+    // Ref opacity itself is a dispatcher property and is pinned in PlaceCallDispatcherTest
+    // (`registerVerified refs are opaque and distinct for the same place`); constructing the
+    // data class here would only assert the field round-trips.
+
+    @Test
     fun `place builder keeps nulls and defaults the source`() {
         val card = CardPayloads.place(
             PlaceCardData(name = "Depot", destination = "Depot"),
@@ -222,6 +271,7 @@ class AssistantCardTest {
         assertNull(card.travelMeters)
         assertNull(card.travelBasis)
         assertEquals("", card.source)
+        assertNull(card.phone)
     }
 
     private fun weatherCard(cardId: String) = AssistantCard.Weather(

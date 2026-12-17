@@ -20,7 +20,7 @@ internal fun presentOptionsSchema(): JSONObject = JSONObject().apply {
         put(
             "description",
             "Show the choice options as a list on the screen. Call it and immediately ask which option. " +
-                "Returns the number of options, not text.",
+                "Returns the number of options, not text. The list stays valid for about 60 seconds.",
         )
         put("parameters", JSONObject().apply {
             put("type", "object")

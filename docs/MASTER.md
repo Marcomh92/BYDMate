@@ -31,7 +31,8 @@ Kotlin, Jetpack Compose (Material3), Android 10+. Gradle build. Vehicle data is 
 - **Allow-list** — the closed set of vehicle commands the app may send; anything else is refused (DPP-002)
 - **Snapshot** — the latest vehicle-data sample held by the service; a missing or stale snapshot blocks gated actions (DPP-003)
 - **Output message** — one shown-and-spoken unit of an assistant turn (`agent/AssistantOutput.kt`); a turn can yield several, separated by a 300 ms rendered pause (INV-318/319, INV-409)
-- **Info card** — an ephemeral on-screen card under the assistant dialog for a weather or place tool result (`agent/cards/`); presentation-only, never history, 15 s TTL (INV-320/321)
+- **Info card** — an ephemeral on-screen card under the assistant dialog for a weather, place, or contact tool result (`agent/cards/`); presentation-only, never history, 15 s TTL (INV-320/321)
+- **Session-surface lease** — a pending assistant surface (card, confirmation, choice, or two-step call) pinning the live session past its normal expiry/renewal until released (`agent/SessionSurfaceLease.kt`, ADR-014)
 
 ## Where to start
 

@@ -45,15 +45,27 @@ object ChoiceIndexParser {
      * contains one — "one moment", "wait two seconds", "just a second" — stays [ParsedChoice.None]
      * so the model interprets it, because such phrases are common in the supported languages and a
      * false pick executes the wrong call.
+     *
+     * "the second one" combines a true ordinal with the cardinal pronoun "one" trailing it; when
+     * the only conflict is such a trailing pronoun, the true ordinal wins. The exception needs at
+     * least one non-cardinal ordinal token and applies only when the pronoun comes last, so
+     * "one two" and "one second" still refuse.
      */
     private fun ordinalFromWord(text: String): Int? {
         val tokens = text.split(' ').filter { it.isNotEmpty() && it !in FILLERS }
         if (tokens.isEmpty()) return null
-        val indices = tokens.map { token ->
-            ORDINAL_WORDS.entries.firstOrNull { token in it.value }?.key ?: return null
-        }
-        return indices.distinct().singleOrNull()
+        val indices = tokens.map { token -> indexOfWord(token) ?: return null }
+        indices.distinct().singleOrNull()?.let { return it }
+        if (tokens.last() !in CARDINAL_PRONOUNS) return null
+        val rest = tokens.dropLast(1)
+        val restIndices = rest.mapNotNull { indexOfWord(it) }.distinct()
+        if (restIndices.size != 1) return null
+        if (rest.none { it !in CARDINAL_WORDS }) return null
+        return restIndices.single()
     }
+
+    private fun indexOfWord(token: String): Int? =
+        ORDINAL_WORDS.entries.firstOrNull { token in it.value }?.key
 
     private fun ordinalFromNumberPhrase(text: String): Int? =
         NUMBER_PHRASE.matchEntire(text)?.groupValues?.get(1)?.toIntOrNull()
@@ -103,6 +115,12 @@ object ChoiceIndexParser {
 
     /** Four characters is the point where a substring hit stops being accidental. */
     private const val MIN_LABEL_MATCH = 4
+
+    /** Cardinal number words that also appear in [ORDINAL_WORDS] (existing compatibility). */
+    private val CARDINAL_WORDS = setOf("one", "two", "three", "four", "five")
+
+    /** "one" in "the second one" acts as a pronoun, not a competing ordinal. */
+    private val CARDINAL_PRONOUNS = setOf("one")
 
     private val CANCEL_WORDS = setOf(
         "отмена", "отмени", "отменить", "отбой", "забудь", "не надо", "ничего",

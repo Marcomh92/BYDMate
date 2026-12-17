@@ -72,6 +72,21 @@ class PoiToolContributorTest {
         coVerify { geocoder.geocode("Москва", VoiceLanguage.RU) }
     }
 
+    // U5: behavior is unchanged (Google auto / explicit brave override live in the backend
+    // resolver tests); only the description gained the no-route guidance.
+    @Test
+    fun `find_on_route description requires an active route and asks instead of guessing`() {
+        val description = contributor.schemas().single().getJSONObject("function").getString("description")
+
+        assertTrue(description.contains("Finds places of the given type along the route"))
+        assertTrue(
+            description.contains(
+                "Requires an active route; if it returns no_route, ask the driver for the " +
+                    "destination instead of guessing.",
+            ),
+        )
+    }
+
     @Test
     fun `unknown names are not supported and execute returns null`() = runTest {
         assertFalse(contributor.supports("navigate"))

@@ -16,7 +16,8 @@ import org.junit.Test
 /**
  * Policy contract of [PlaceDetailsResolver]: `auto` prefers Google with an OSM fallback and never
  * touches Brave, explicit backends fail honestly on a missing key, keys are read live, lookups are
- * cached for 180 s under normalized hashed keys, and transport failures map to honest statuses.
+ * cached for 180 s under normalized hashed keys (cached results keep the phone with no extra
+ * backend call), and transport failures map to honest statuses.
  */
 class PlaceDetailsResolverTest {
 
@@ -162,6 +163,51 @@ class PlaceDetailsResolverTest {
 
         assertEquals("09:00–18:00", places.single().hoursToday)
         assertTrue(places.single().id.startsWith("brave:"))
+    }
+
+    @Test
+    fun `explicit brave phone is trimmed and carried into the place details`() = runTest {
+        source("brave", braveKey = "b")
+        coEvery { brave.placeSearch(any(), any()) } returns
+            Result.success(listOf(bravePlace(phone = "  +375 17 000-00-00  ")))
+
+        val places = (resolver.lookup("Аптека", null, fix, "ru") as PlaceLookupResult.Found).places
+
+        assertEquals("+375 17 000-00-00", places.single().phone)
+    }
+
+    @Test
+    fun `explicit brave blank or absent phone yields null phone`() = runTest {
+        source("brave", braveKey = "b")
+        coEvery { brave.placeSearch(any(), any()) } returnsMany listOf(
+            Result.success(listOf(bravePlace(phone = "   "))),
+            Result.success(listOf(bravePlace(phone = null))),
+        )
+
+        val blankPhone = (resolver.lookup("Аптека", null, fix, "ru") as PlaceLookupResult.Found).places
+        val absentPhone = (resolver.lookup("Больница", null, fix, "ru") as PlaceLookupResult.Found).places
+
+        assertNull(blankPhone.single().phone)
+        assertNull(absentPhone.single().phone)
+        // Both queries must reach the backend: a query-insensitive cache hit would still
+        // satisfy the null assertions above, so pin the fetch count.
+        coVerify(exactly = 2) { brave.placeSearch(any(), any()) }
+    }
+
+    @Test
+    fun `brave phone survives the cache without a second backend call`() = runTest {
+        source("brave", braveKey = "b")
+        coEvery { brave.placeSearch(any(), any()) } returns
+            Result.success(listOf(bravePlace(phone = "+375 17 000-00-00")))
+        resolver.nowMs = { 0L }
+
+        val first = (resolver.lookup("Аптека", null, fix, "ru") as PlaceLookupResult.Found).places
+        resolver.nowMs = { 179_999L }
+        val second = (resolver.lookup("Аптека", null, fix, "ru") as PlaceLookupResult.Found).places
+
+        assertEquals("+375 17 000-00-00", first.single().phone)
+        assertEquals("+375 17 000-00-00", second.single().phone)
+        coVerify(exactly = 1) { brave.placeSearch(any(), any()) }
     }
 
     @Test
@@ -337,13 +383,14 @@ class PlaceDetailsResolverTest {
         name: String = "Аптека 36.6",
         lat: Double? = 55.751,
         todayHours: String? = null,
+        phone: String? = null,
     ): com.bydmate.app.agent.poi.BravePlace = com.bydmate.app.agent.poi.BravePlace(
         id = "ephemeral-1",
         name = name,
         address = "Ленина 1",
         latitude = lat,
         longitude = 37.618,
-        phone = null,
+        phone = phone,
         todayHours = todayHours,
         rating = null,
         categories = emptyList(),

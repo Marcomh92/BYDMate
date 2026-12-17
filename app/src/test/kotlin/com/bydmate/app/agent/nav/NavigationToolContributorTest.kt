@@ -39,6 +39,20 @@ class NavigationToolContributorTest {
     private fun startArgs(destination: String, waypoints: List<String> = emptyList()): JSONObject =
         JSONObject().put("destination", destination).put("waypoints", JSONArray(waypoints))
 
+    // U5: navigation_status is status-only; live guidance belongs to get_navigation_context.
+    @Test
+    fun `navigation_status schema description points live guidance to get_navigation_context`() {
+        val function = contributor.schemas()
+            .map { it.getJSONObject("function") }
+            .single { it.getString("name") == "navigation_status" }
+
+        assertEquals(
+            "Which navigator is being controlled and which route the app launched " +
+                "(status only; live guidance is get_navigation_context).",
+            function.getString("description"),
+        )
+    }
+
     private suspend fun start(destination: String, waypoints: List<String> = emptyList()): JSONObject {
         every { resolver.resolve() } returns provider
         return JSONObject(

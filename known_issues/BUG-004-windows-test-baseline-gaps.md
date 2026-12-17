@@ -6,6 +6,11 @@ Scope: `:app:testDebugUnitTest` on this Windows host
 
 ## Summary
 
+Latest full-suite run for the Brave/two-step-calling feature set (excluding the hanging
+`WebhookTelemetryClientTest`): 10,770 completed, 19 failed (all pre-existing Windows/HEAD
+baseline), 2 skipped; detekt + lintDebug clean. Status remains OPEN — no new failures were
+attributed to that work, and the classes below stay the extended baseline.
+
 `AGENTS.md` documents `RuleShareTest`, `BackupManagerRestoreTest` and the hanging
 `WebhookTelemetryClientTest` as the known non-green parts of the Windows test baseline. A
 full chunked run (all packages except `WebhookTelemetryClientTest`) shows five more classes

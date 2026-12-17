@@ -22,7 +22,8 @@ import org.junit.Test
  * `"contact"` pick whose labels carry the number, `navigate_to_contact` returns the stored
  * address or an honest failure, and several addressed matches present `"contact_place"` labels
  * the model can pass straight to `navigation_start`. Also pins the query/limit plumbing, the
- * failure map, the pick budgets, and the automation blackout.
+ * failure map, the pick option caps, and the automation blackout. Names, numbers, and addresses
+ * are returned in full — no length clipping.
  */
 class ContactsToolContributorTest {
 
@@ -164,7 +165,7 @@ class ContactsToolContributorTest {
     }
 
     // `navigation_start` rejects only a blank destination (NavigationToolContributor.start), so a
-    // non-blank label that fits the overlay is directly usable as its destination argument.
+    // non-blank label carrying the full address is directly usable as its destination argument.
     @Test fun `navigate with two matches presents place labels usable as navigation destinations`() = runTest {
         presenter.showResult = true
         provider.contacts = listOf(
@@ -178,12 +179,16 @@ class ContactsToolContributorTest {
         assertEquals(ContactsToolContributor.CHOICE_PLACE_KIND, sessions.current()?.kind)
         assertEquals(2, options.length())
         for (i in 0 until options.length()) {
-            val label = options.getString(i)
-            assertTrue("blank label unusable as a destination: $label", label.isNotBlank())
-            assertTrue("label over overlay width: $label", label.length <= PLACE_MAX_LABEL)
+            assertTrue("blank label unusable as a destination", options.getString(i).isNotBlank())
         }
-        assertTrue(options.getString(0).endsWith("Москва, ул. Ленина, 12"))
-        assertTrue(options.getString(1).endsWith("Москва, ул. Пушкина, 1"))
+        assertEquals(
+            "Маша Иванова, Москва, ул. Ленина, 12",
+            options.getString(0),
+        )
+        assertEquals(
+            "Маша Петрова, Москва, ул. Пушкина, 1",
+            options.getString(1),
+        )
     }
 
     @Test fun `navigate with one addressed match among two presents a single-option pick`() = runTest {
@@ -201,24 +206,62 @@ class ContactsToolContributorTest {
         assertTrue(options.getString(0).endsWith("Москва, ул. Ленина, 12"))
     }
 
-    // Four maxed-out labels plus the hint must stay within the 400-char result budget.
-    @Test fun `navigate with four maxed-out address labels plus hint stays within budget`() = runTest {
+    // Labels are built strictly above the removed 64-char place-label cap, so a restored clip
+    // would change them and fail here. (The four-option count cap has its own test below.)
+    @Test fun `navigate with four long address labels preserves them in full`() = runTest {
         presenter.showResult = true
+        val name = "Н".repeat(60)
+        val address = "ул. Ленина, 12, кв. 34, подъезд 7"
         provider.contacts = (1L..4L).map { id ->
-            contact(id, "Н".repeat(40), "+7916123456$id", address = "ул. Ленина, 12, кв. 34")
+            contact(id, name, "+7916123456$id", address = address)
         }
 
-        val raw = contributor.execute(call(ContactsToolContributor.TOOL_NAVIGATE), args("н"))!!
-        val result = JSONObject(raw)
+        val result = navigate("н")
         val options = result.getJSONArray("options")
 
         assertEquals(4, options.length())
         for (i in 0 until options.length()) {
-            val label = options.getString(i)
-            assertTrue("label over overlay width: $label", label.length <= PLACE_MAX_LABEL)
-            assertTrue("address clipped out of label: $label", label.endsWith("ул. Ленина, 12, кв. 34"))
+            assertEquals("$name, $address", options.getString(i))
         }
-        assertTrue("four-option pick over budget (${raw.length} chars)", raw.length <= 400)
+    }
+
+    @Test fun `navigate with more than four addressed matches shows four with the overflow hint`() = runTest {
+        presenter.showResult = true
+        provider.contacts = (1L..6L).map { id ->
+            contact(id, "Маша $id", "+7916123456$id", address = "Москва, ул. Ленина, $id")
+        }
+
+        val result = navigate("маша")
+        val options = result.getJSONArray("options")
+
+        assertEquals(ContactsToolContributor.CHOICE_PLACE_KIND, sessions.current()?.kind)
+        assertEquals(4, options.length())
+        assertEquals("Показываю первые — уточни, если не тот", result.getString("hint"))
+        for (i in 0 until options.length()) {
+            assertEquals("Маша ${i + 1}, Москва, ул. Ленина, ${i + 1}", options.getString(i))
+        }
+    }
+
+    @Test fun `search with a single long-named match returns the full name and number`() = runTest {
+        val name = "Маша " + "И".repeat(100)
+        val number = "+7" + "916".repeat(15)
+        provider.contacts = listOf(contact(1L, name, number))
+
+        val result = search("маша")
+
+        assertEquals(name, result.getString("contact"))
+        assertEquals(number, result.getString("number"))
+    }
+
+    @Test fun `navigate with a single match returns the full long address`() = runTest {
+        val address = "Москва, " + "ул. Ленина, 12, ".repeat(10)
+        provider.contacts = listOf(
+            contact(1L, "Маша", "+79161234567", address = address),
+        )
+
+        val result = navigate("маша")
+
+        assertEquals(address, result.getString("destination"))
     }
 
     @Test fun `more matches than shown use the overflow hint`() = runTest {
@@ -337,6 +380,11 @@ class ContactsToolContributorTest {
             lastIncludeAddresses = includeAddresses
             return failure?.let { Result.failure(it) }
                 ?: Result.success(ContactNormalizer.rank(contacts, query).take(limit.coerceAtLeast(1)))
+        }
+
+        override suspend fun details(contactId: Long): Result<Contact?> {
+            return failure?.let { Result.failure(it) }
+                ?: Result.success(contacts.firstOrNull { it.id == contactId })
         }
     }
 

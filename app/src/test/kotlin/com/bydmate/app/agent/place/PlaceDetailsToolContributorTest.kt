@@ -4,6 +4,11 @@ import android.app.Application
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import com.bydmate.app.agent.AgentToolCall
+import com.bydmate.app.agent.call.CallOutcome
+import com.bydmate.app.agent.call.CallStarter
+import com.bydmate.app.agent.call.CallStarterResolver
+import com.bydmate.app.agent.call.PlaceCallDispatcher
+import com.bydmate.app.agent.cards.AssistantCard
 import com.bydmate.app.agent.cards.CardAction
 import com.bydmate.app.agent.cards.CardEmissionGate
 import com.bydmate.app.agent.cards.FakeCardPresenter
@@ -20,6 +25,8 @@ import com.bydmate.app.agent.nav.NavigationProvider
 import com.bydmate.app.agent.nav.NavigationProviderResolver
 import com.bydmate.app.agent.nav.NavigationStateStore
 import com.bydmate.app.agent.poi.RouteAnchor
+import com.bydmate.app.data.local.LocalePreferences
+import com.bydmate.app.data.local.dao.FakeSettingsDao
 import com.bydmate.app.data.repository.SettingsRepository
 import com.bydmate.app.util.AppStrings
 import com.bydmate.app.util.withAppLanguage
@@ -28,7 +35,7 @@ import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
-import java.nio.charset.StandardCharsets
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.test.runTest
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -59,6 +66,15 @@ private class FakeLocation(var fix: RouteAnchor? = RouteAnchor(55.75, 37.61)) : 
     override fun current(): RouteAnchor? = fix
 }
 
+private class FakePlaceStarter : CallStarter {
+    val calls = mutableListOf<String>()
+
+    override suspend fun start(normalizedNumber: String): CallOutcome {
+        calls += normalizedNumber
+        return CallOutcome.Started
+    }
+}
+
 /**
  * Flow contract of [PlaceDetailsToolContributor]: schema/support/execute agreement, honest
  * failure shapes, single-found card emission only when the gate allows, multi-match choice
@@ -66,6 +82,7 @@ private class FakeLocation(var fix: RouteAnchor? = RouteAnchor(55.75, 37.61)) : 
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [29])
+@Suppress("LargeClass") // one contributor harness, many flow scenarios side by side
 class PlaceDetailsToolContributorTest {
 
     private val resolver = mockk<PlaceDetailsResolver>()
@@ -95,6 +112,10 @@ class PlaceDetailsToolContributorTest {
         )
         contributor.injectCardPresenter(cards)
         coEvery { settings.getString(SettingsRepository.KEY_GOOGLE_MAPS_API_KEY, "") } returns "test-key"
+        // U5: available() reads the Brave key first; stub it blank so the shared contributor
+        // exercises the real keyless branch instead of leaking a MockKException into the
+        // production fail-open catch. The explicit throws stubs below still pin fail-open.
+        coEvery { settings.getString(SettingsRepository.KEY_BRAVE_API_KEY, "") } returns ""
         coEvery { travel.estimate(any(), any(), any()) } returns
             TravelEstimate(300, 1500, TravelBasis.TRAFFIC_AWARE)
     }
@@ -107,6 +128,84 @@ class PlaceDetailsToolContributorTest {
         assertTrue(contributor.supports(PlaceDetailsToolContributor.TOOL_NAME))
         assertFalse(contributor.supports("navigate"))
         assertNull(contributor.execute(call("navigate"), JSONObject()))
+    }
+
+    // U5 availability matrix: without a Brave key the toggle is ineffective (the OSM path is
+    // always offered); with a Brave key the persisted toggle gates the tool.
+    private fun contributorWith(repo: SettingsRepository): PlaceDetailsToolContributor =
+        PlaceDetailsToolContributor(
+            resolver, travel, repo, location, choices, gate, navState, navResolver, context,
+            AppStrings(context),
+        )
+
+    private fun repoWith(vararg entries: Pair<String, String>): SettingsRepository =
+        SettingsRepository(FakeSettingsDao(mapOf(*entries)), mockk<LocalePreferences>(relaxed = true))
+
+    @Test
+    fun `available with no brave key ignores a disabled toggle`() = runTest {
+        val repo = repoWith(SettingsRepository.KEY_PLACE_DETAILS_ENABLED to "false")
+        assertTrue(contributorWith(repo).available())
+    }
+
+    @Test
+    fun `available with a blank brave key ignores a disabled toggle`() = runTest {
+        val repo = repoWith(
+            SettingsRepository.KEY_BRAVE_API_KEY to "   ",
+            SettingsRepository.KEY_PLACE_DETAILS_ENABLED to "false",
+        )
+        assertTrue(contributorWith(repo).available())
+    }
+
+    @Test
+    fun `available with brave key and absent toggle defaults to offered`() = runTest {
+        val repo = repoWith(SettingsRepository.KEY_BRAVE_API_KEY to "brave-key")
+        assertTrue(contributorWith(repo).available())
+    }
+
+    @Test
+    fun `available with brave key and disabled toggle hides the tool`() = runTest {
+        val repo = repoWith(
+            SettingsRepository.KEY_BRAVE_API_KEY to "brave-key",
+            SettingsRepository.KEY_PLACE_DETAILS_ENABLED to "false",
+        )
+        assertFalse(contributorWith(repo).available())
+    }
+
+    @Test
+    fun `available with brave key and enabled toggle offers the tool`() = runTest {
+        val repo = repoWith(
+            SettingsRepository.KEY_BRAVE_API_KEY to "brave-key",
+            SettingsRepository.KEY_PLACE_DETAILS_ENABLED to "true",
+        )
+        assertTrue(contributorWith(repo).available())
+    }
+
+    @Test
+    fun `available fails open when the brave key read throws`() = runTest {
+        coEvery { settings.getString(SettingsRepository.KEY_BRAVE_API_KEY, "") } throws
+            RuntimeException("db gone")
+        assertTrue(contributor.available())
+    }
+
+    @Test
+    fun `available fails open when the toggle read throws`() = runTest {
+        val broken = mockk<SettingsRepository>()
+        coEvery { broken.getString(SettingsRepository.KEY_BRAVE_API_KEY, "") } returns "brave-key"
+        coEvery { broken.isPlaceDetailsEnabled() } throws RuntimeException("db gone")
+        assertTrue(contributorWith(broken).available())
+    }
+
+    @Test
+    fun `available propagates cancellation`() = runTest {
+        val cancelling = mockk<SettingsRepository>()
+        coEvery { cancelling.getString(SettingsRepository.KEY_BRAVE_API_KEY, "") } throws
+            CancellationException("stop")
+        try {
+            contributorWith(cancelling).available()
+            assertTrue("expected CancellationException", false)
+        } catch (e: CancellationException) {
+            assertEquals("stop", e.message)
+        }
     }
 
     @Test
@@ -180,7 +279,7 @@ class PlaceDetailsToolContributorTest {
         assertEquals("Аптека 36.6, Ленина 1", result.getString("destination"))
         assertTrue(result.getString("hint").contains("Карточка"))
 
-        val card = cards.shown.single() as com.bydmate.app.agent.cards.AssistantCard.Place
+        val card = cards.shown.single() as AssistantCard.Place
         assertEquals("Аптека 36.6", card.name)
         assertEquals("Ленина 1", card.address)
         assertEquals("09:00–18:00", card.hours)
@@ -291,7 +390,7 @@ class PlaceDetailsToolContributorTest {
 
         contributor.execute(call(), args("Аптека"))
 
-        val card = cards.shown.single() as com.bydmate.app.agent.cards.AssistantCard.Place
+        val card = cards.shown.single() as AssistantCard.Place
         assertEquals(
             listOf(
                 CardAction.StartRoute("Аптека 36.6, Ленина 1"),
@@ -316,7 +415,7 @@ class PlaceDetailsToolContributorTest {
 
         contributor.execute(call(), args("Аптека"))
 
-        val card = cards.shown.single() as com.bydmate.app.agent.cards.AssistantCard.Place
+        val card = cards.shown.single() as AssistantCard.Place
         assertEquals(listOf(CardAction.StartRoute("Аптека 36.6, Ленина 1")), card.actions)
     }
 
@@ -425,7 +524,7 @@ class PlaceDetailsToolContributorTest {
     }
 
     private fun assertOnlyStartRoute() {
-        val card = cards.shown.single() as com.bydmate.app.agent.cards.AssistantCard.Place
+        val card = cards.shown.single() as AssistantCard.Place
         assertEquals(listOf(CardAction.StartRoute("Аптека 36.6, Ленина 1")), card.actions)
     }
 
@@ -443,8 +542,12 @@ class PlaceDetailsToolContributorTest {
         assertEquals(1, cards.shown.size)
         coVerify(exactly = 1) { resolver.lookup(any(), any(), any(), any()) }
 
-        contributor.execute(call(), args("А, Ленина 1"))
-        coVerify(exactly = 2) { resolver.lookup(any(), any(), any(), any()) }
+        // U2-CORE reuse contract: the consumed selection stays as the last-resolved place
+        // within the TTL, so a repeated follow-up with the same label still resolves from
+        // the snapshot record instead of hitting the resolver again.
+        val repeated = JSONObject(contributor.execute(call(), args("А, Ленина 1"))!!)
+        assertEquals("found", repeated.getString("status"))
+        coVerify(exactly = 1) { resolver.lookup(any(), any(), any(), any()) }
     }
 
     @Test
@@ -709,7 +812,7 @@ class PlaceDetailsToolContributorTest {
     }
 
     @Test
-    fun `english choice detail still fits the 60-byte budget after localization`() = runTest {
+    fun `english choice detail keeps long localized hours in full`() = runTest {
         val longHours = "09:00–18:00, перерыв 13:00–14:00, " + "дополнительная информация ".repeat(10)
         coEvery { resolver.lookup(any(), any(), any(), any()) } returns
             PlaceLookupResult.Found(
@@ -722,10 +825,143 @@ class PlaceDetailsToolContributorTest {
         withLanguage("en") {
             contributor.execute(call(), args("Pharmacy"))
 
-            val detail = choices.current()?.options?.first()?.detail
-            assertTrue(detail != null && detail.startsWith("today "))
-            assertTrue(detail!!.toByteArray(StandardCharsets.UTF_8).size <= 60)
+            assertEquals("today $longHours", choices.current()?.options?.first()?.detail)
         }
+    }
+
+    @Test
+    fun `single found with a backend phone shows the phone and a Call action`() = runTest {
+        val starter = FakePlaceStarter()
+        val resolverMock = mockk<CallStarterResolver>()
+        every { resolverMock.resolve() } returns starter
+        val dispatcher = PlaceCallDispatcher(resolverMock, PlaceCandidateStore())
+        contributor.injectPlaceCallDispatcher(dispatcher)
+        coEvery { resolver.lookup(any(), any(), any(), any()) } returns
+            PlaceLookupResult.Found("google", listOf(place().copy(phone = "+7 (916) 123-45-62")))
+
+        val result = JSONObject(contributor.execute(call(), args("Аптека"))!!)
+
+        assertEquals("+7 (916) 123-45-62", result.getString("phone"))
+        val card = cards.shown.single() as AssistantCard.Place
+        assertEquals("+7 (916) 123-45-62", card.phone)
+        assertEquals(2, card.actions.size)
+        assertEquals(CardAction.StartRoute("Аптека 36.6, Ленина 1"), card.actions[0])
+        val callAction = card.actions[1] as CardAction.Call
+        assertFalse("call ref must be opaque, was: ${callAction.placeRef}", callAction.placeRef.contains("916"))
+        assertTrue(starter.calls.isEmpty())
+    }
+
+    @Test
+    fun `single found without a phone shows no Call action and no phone line`() = runTest {
+        val starter = FakePlaceStarter()
+        val resolverMock = mockk<CallStarterResolver>()
+        every { resolverMock.resolve() } returns starter
+        contributor.injectPlaceCallDispatcher(
+            PlaceCallDispatcher(resolverMock, PlaceCandidateStore()),
+        )
+        coEvery { resolver.lookup(any(), any(), any(), any()) } returns
+            PlaceLookupResult.Found("google", listOf(place()))
+
+        contributor.execute(call(), args("Аптека"))
+
+        val card = cards.shown.single() as AssistantCard.Place
+        assertNull(card.phone)
+        assertEquals(listOf(CardAction.StartRoute("Аптека 36.6, Ленина 1")), card.actions)
+    }
+
+    @Test
+    fun `undialable phone text is hidden from the card with no Call action`() = runTest {
+        val starter = FakePlaceStarter()
+        val resolverMock = mockk<CallStarterResolver>()
+        every { resolverMock.resolve() } returns starter
+        contributor.injectPlaceCallDispatcher(
+            PlaceCallDispatcher(resolverMock, PlaceCandidateStore()),
+        )
+        coEvery { resolver.lookup(any(), any(), any(), any()) } returns
+            PlaceLookupResult.Found("google", listOf(place().copy(phone = "—")))
+
+        contributor.execute(call(), args("Аптека"))
+
+        val card = cards.shown.single() as AssistantCard.Place
+        assertNull(card.phone)
+        assertTrue(card.actions.none { it is CardAction.Call })
+    }
+
+    @Test
+    fun `overlay tap selection resolves the full candidate without a second lookup`() = runTest {
+        val store = PlaceCandidateStore()
+        contributor.nowMs = { 0L }
+        contributor.injectPlaceCandidates(store)
+        choices.injectPlaceCandidates(store)
+        val bridgeClock = com.bydmate.app.agent.choice.ChoiceClock { 0L }
+        val second = place("Б").copy(phone = "+79161234562", lat = 55.76, lon = 37.62)
+        coEvery { resolver.lookup(any(), any(), any(), any()) } returns
+            PlaceLookupResult.Found("osm", listOf(place("А").copy(phone = "+79161234561"), second))
+
+        val first = JSONObject(contributor.execute(call(), args("Аптека"))!!)
+        assertEquals("awaiting_selection", first.getString("status"))
+
+        val outcome = choices.resolveOptionId("p2")
+        assertTrue(outcome is ChoiceOutcome.Selected)
+        val selection = (outcome as ChoiceOutcome.Selected).selection
+        val bridge = com.bydmate.app.agent.choice.ChoiceSelectionBridge(bridgeClock)
+        assertTrue(bridge.note(selection).contains("Б, Ленина 1"))
+
+        val followUp = JSONObject(contributor.execute(call(), args("Б, Ленина 1"))!!)
+
+        assertEquals("found", followUp.getString("status"))
+        assertEquals("Б", followUp.getString("name"))
+        assertEquals("+79161234562", followUp.getString("phone"))
+        assertEquals(55.76, followUp.getDouble("lat"), 0.0)
+        coVerify(exactly = 1) { resolver.lookup(any(), any(), any(), any()) }
+        val card = cards.shown.single() as AssistantCard.Place
+        assertEquals("Б", card.name)
+        assertEquals("+79161234562", card.phone)
+    }
+
+    @Test
+    fun `spoken ordinal follow-up resolves the candidate without a second lookup`() = runTest {
+        coEvery { resolver.lookup(any(), any(), any(), any()) } returns
+            PlaceLookupResult.Found("osm", listOf(place("А"), place("Б").copy(phone = "+79161234562")))
+
+        contributor.execute(call(), args("Аптека"))
+        val followUp = JSONObject(contributor.execute(call(), args("the second one"))!!)
+
+        assertEquals("found", followUp.getString("status"))
+        assertEquals("Б", followUp.getString("name"))
+        coVerify(exactly = 1) { resolver.lookup(any(), any(), any(), any()) }
+    }
+
+    @Test
+    fun `null-city snapshot fails closed for a city-qualified follow-up`() = runTest {
+        coEvery { resolver.lookup(any(), any(), any(), any()) } returns
+            PlaceLookupResult.Found("osm", listOf(place("А"), place("Б")))
+
+        contributor.execute(call(), args("Аптека"))
+        val followUp = JSONObject(
+            contributor.execute(call(), args("А, Ленина 1").put("city", "Москва"))!!,
+        )
+
+        assertEquals("awaiting_selection", followUp.getString("status"))
+        assertTrue(cards.shown.isEmpty())
+        coVerify(exactly = 2) { resolver.lookup(any(), any(), any(), any()) }
+    }
+
+    @Test
+    fun `cancelled choice clears the snapshot so the follow-up looks up again`() = runTest {
+        val store = PlaceCandidateStore()
+        contributor.injectPlaceCandidates(store)
+        choices.injectPlaceCandidates(store)
+        coEvery { resolver.lookup(any(), any(), any(), any()) } returns
+            PlaceLookupResult.Found("osm", listOf(place("А"), place("Б")))
+
+        contributor.execute(call(), args("Аптека"))
+        assertTrue(choices.cancel())
+
+        val followUp = JSONObject(contributor.execute(call(), args("А, Ленина 1"))!!)
+
+        assertEquals("awaiting_selection", followUp.getString("status"))
+        coVerify(exactly = 2) { resolver.lookup(any(), any(), any(), any()) }
     }
 
     /**

@@ -1,6 +1,7 @@
 package com.bydmate.app.agent.poi
 
 import android.util.Log
+import com.bydmate.app.agent.BRAVE_SEARCH_LANGS
 import com.bydmate.app.agent.BraveSearchClient
 import com.bydmate.app.data.charging.MAP_USER_AGENT
 import com.bydmate.app.data.charging.awaitRead
@@ -152,6 +153,8 @@ class BravePlacePoiClient @Inject constructor(
             lon = lon,
             address = place.address,
             openingHours = place.todayHours,
+            // Mirrors placePhone; poi does not depend on the place package.
+            phone = place.phone?.trim()?.takeIf { it.isNotEmpty() },
         )
     }
 
@@ -229,14 +232,13 @@ class BravePlacePoiClient @Inject constructor(
 
     /** Brave rejects languages outside its `search_lang` allowlist; omit unsupported codes. */
     private fun searchLangOf(language: String): String? =
-        language.takeIf { it in SUPPORTED_SEARCH_LANGS }
+        language.takeIf { it in BRAVE_SEARCH_LANGS }
 
     private companion object {
         const val TAG = "BravePlacePoi"
         const val MIN_POI_COUNT = 5
         const val MAX_POI_COUNT = 20
         const val SEARCH_COUNTRY_ALL = "ALL"
-        val SUPPORTED_SEARCH_LANGS = setOf("ar", "de", "en", "es", "nl", "pl", "ro", "ru", "tr", "uk")
         val QUERY_OF = mapOf(
             PoiKind.FUEL to "gas station",
             PoiKind.CHARGING to "electric vehicle charging station",

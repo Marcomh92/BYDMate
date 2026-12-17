@@ -145,6 +145,22 @@ class SettingsSearchIndexTest {
         }
     }
 
+    // U5: the place_details toggle is findable by its setting key, tool name, and the
+    // Russian phrasings of the toggle title/hint.
+    @Test
+    fun `search resolves place details toggle queries to the assistant section`() {
+        listOf(
+            "place_details",
+            "place_details_enabled",
+            "place details",
+            "подробности о месте",
+            "детали места",
+            "карточка места",
+        ).forEach {
+            assertMatchesSection(it, SettingsSection.ASSISTANT)
+        }
+    }
+
     @Test
     fun `search never leaks hidden SMART_HOME section`() {
         listOf("smart", "smart home", "умный дом", "алиса", "alice", "a", "е", "о").forEach { query ->

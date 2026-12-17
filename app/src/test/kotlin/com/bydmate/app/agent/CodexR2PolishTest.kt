@@ -700,15 +700,14 @@ class CodexR2PolishTest {
         assertEquals("Всё ок", (detached as AgentResult.Answer).text)
     }
 
-    // ── 12. R1-30: Surrogate-safe write-once cap ────────────────────────────
-    // History is append-only: an oversized result is clipped once at append (code-point safe,
-    // never splitting a surrogate pair) into valid JSON with "truncated":true, then replayed
-    // byte-identical — never rewritten. The clipped field below is surrogate-dense on purpose:
-    // the cut must land mid-pair for a byte cutter, so only the code-point-safe clip keeps the
-    // stored payload (and the clipped field) free of lone surrogates.
+    // ── 12. R1-30: Full write-once append of a surrogate-dense result ────────────────────────────
+    // History is append-only with no append cap: an oversized result is stored once in full,
+    // then replayed byte-identical — never rewritten. The padding below is surrogate-dense on
+    // purpose: a byte cutter would split a pair, so the full append must keep every emoji whole
+    // and free of lone surrogates, with no "truncated" marker added.
 
     @Test
-    fun `R1-30 write-once cap never splits UTF-16 surrogate pair in clipped field`() = runTest {
+    fun `R1-30 oversized tool result is appended in full with surrogate pairs intact`() = runTest {
         val settings = mockk<SettingsRepository>(relaxed = true).also {
             coEvery { it.isAgentEnabled() } returns true
             coEvery { it.sessionResumeWindowSec() } returns 45
@@ -736,32 +735,22 @@ class CodexR2PolishTest {
 
         orch.ask("найди зарядки")
         val stored = backend.requests.last().filterIsInstance<AgentMessage.Tool>().single().content
-        assertTrue(
-            "Capped tool JSON exceeds 1200 UTF-8 bytes: ${stored.toByteArray(Charsets.UTF_8).size}",
-            stored.toByteArray(Charsets.UTF_8).size <= 1_200,
-        )
-        assertTrue("cap must shorten the payload, not replay it: ${stored.length}", stored.length < largeJson.length)
-        assertTrue("cap must clip structurally, not discard the payload: $stored", stored != """{"truncated":true}""")
-        val parsed = JSONObject(stored)  // must stay valid JSON, not a cut string
-        assertTrue("missing truncated marker: $stored", parsed.optBoolean("truncated"))
-        assertFalse("Capped JSON contains lone UTF-16 surrogate: $stored", hasLoneSurrogate(stored))
-        // The clipped field is the surrogate-dense one: it must stay a non-empty clean prefix
-        // of the original run (whole emoji only), with no lone surrogate of its own.
+        assertEquals("oversized result must be appended in full, not clipped", largeJson, stored)
+        assertFalse("Stored JSON contains lone UTF-16 surrogate: $stored", hasLoneSurrogate(stored))
+        val parsed = JSONObject(stored)  // the full payload stays valid JSON
+        assertFalse("no truncated marker may be added: $stored", parsed.has("truncated"))
+        // The surrogate-dense field is kept whole: every emoji, no lone surrogate of its own.
         val keptPadding = parsed.optString("padding")
-        assertTrue("clipped padding must be non-empty: $stored", keptPadding.isNotEmpty())
-        assertTrue("clipped padding must be shorter than the original run", keptPadding.length < surrogateDensePadding.length)
-        assertTrue("clipped padding must be a clean prefix of the original run: $stored",
-            surrogateDensePadding.startsWith(keptPadding))
+        assertEquals("padding must be kept in full", surrogateDensePadding, keptPadding)
         assertFalse(
-            "Capped padding field contains lone UTF-16 surrogate",
+            "Padding field contains lone UTF-16 surrogate",
             hasLoneSurrogate(keptPadding),
         )
         assertFalse(
-            "Capped note field contains lone UTF-16 surrogate",
+            "Note field contains lone UTF-16 surrogate",
             hasLoneSurrogate(parsed.optString("note")),
         )
-        // The small note (emoji included) fits the budget whole, so it survives the clip intact.
-        assertTrue("emoji note did not survive the cap: $stored", parsed.optString("note").contains("\uD83D\uDE97"))
+        assertEquals("emoji note must survive intact", noteWithBoundaryEmoji, parsed.optString("note"))
 
         orch.ask("что дальше")
         assertEquals(stored, backend.requests.last().filterIsInstance<AgentMessage.Tool>().single().content)

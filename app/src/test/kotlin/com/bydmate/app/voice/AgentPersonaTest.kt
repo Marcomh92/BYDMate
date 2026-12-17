@@ -63,10 +63,23 @@ class AgentPersonaTest {
     }
 
     @Test fun `prompt block carries gender line matching identity gender`() {
-        val male = AgentPersonaPrompt.block(AgentIdentity("Лео", AgentPersona.NAVIGATOR, TtsGender.MALE))
-        assertTrue(male.contains("\nYou refer to yourself in the masculine gender (сделал, включил)."))
-        val female = AgentPersonaPrompt.block(AgentIdentity("Лео", AgentPersona.NAVIGATOR, TtsGender.FEMALE))
-        assertTrue(female.contains("\nYou refer to yourself in the feminine gender (сделала, включила)."))
+        // U5: the gender lines are English-only LLM-facing instructions (no Cyrillic examples).
+        val male = AgentPersonaPrompt.block(AgentIdentity("Leo", AgentPersona.NAVIGATOR, TtsGender.MALE))
+        assertTrue(
+            male.contains(
+                "\nYou refer to yourself in the masculine gender: " +
+                    "use masculine past-tense verb forms in Russian.",
+            ),
+        )
+        assertFalse("gender line must stay English-only", Regex("[\\u0400-\\u04FF]").containsMatchIn(male))
+        val female = AgentPersonaPrompt.block(AgentIdentity("Leo", AgentPersona.NAVIGATOR, TtsGender.FEMALE))
+        assertTrue(
+            female.contains(
+                "\nYou refer to yourself in the feminine gender: " +
+                    "use feminine past-tense verb forms in Russian.",
+            ),
+        )
+        assertFalse("gender line must stay English-only", Regex("[\\u0400-\\u04FF]").containsMatchIn(female))
     }
 
     @Test fun `fillerPhrase returns a phrase from the persona's own filler pool`() {

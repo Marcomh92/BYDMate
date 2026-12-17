@@ -15,42 +15,87 @@ import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
 
-/** Query options shared by the Brave web-style tools. */
+/**
+ * Language codes Brave accepts in its `search_lang` query parameter. Brave rejects codes outside
+ * this allowlist, so callers omit unsupported languages instead of sending them.
+ */
+internal val BRAVE_SEARCH_LANGS = setOf("ar", "de", "en", "es", "nl", "pl", "ro", "ru", "tr", "uk")
+
+/** Query options shared by the Brave web-style tools (the upstream web-search option subset). */
 internal data class BraveSearchOptions(
     val count: Int = DEFAULT_RESULT_COUNT,
     val freshness: String? = null,
     val country: String? = null,
     val searchLang: String? = null,
+    val uiLang: String? = null,
     val safeSearch: String? = null,
+    val spellcheck: Boolean? = null,
 ) {
     companion object {
-        const val DEFAULT_RESULT_COUNT = 5
+        /** Upstream `brave_web_search` default page size; the local tool shares its option set. */
+        const val DEFAULT_RESULT_COUNT = 10
     }
 }
 
 /**
+ * Request options of the `web_search` Brave grounding path (`/res/v1/llm/context`): the focused
+ * subset the keyed tool schema exposes plus [searchLang], which the app derives from its locale
+ * rather than exposing to the model. [count] and [maximumNumberOfTokens] are clamped to the
+ * app-approved schema ranges ([MAX_COUNT], [MIN_TOKENS]..[MAX_TOKENS]); Brave's own token range is
+ * wider, so 8192 is the approved contract maximum, not a provider limit.
+ */
+data class BraveLlmContextOptions(
+    val count: Int = DEFAULT_COUNT,
+    val maximumNumberOfTokens: Int = DEFAULT_MAX_TOKENS,
+    val freshness: String? = null,
+    val country: String? = null,
+    val searchLang: String? = null,
+    val spellcheck: Boolean? = null,
+) {
+    companion object {
+        const val DEFAULT_COUNT = 4
+        const val MAX_COUNT = 50
+        const val DEFAULT_MAX_TOKENS = 4096
+        const val MIN_TOKENS = 1024
+        const val MAX_TOKENS = 8192
+    }
+}
+
+/**
+ * Endpoint-specific request shape for the Brave web-style search endpoints: [maxCount] clamps the
+ * page size, [resultFilter] adds `result_filter` when set, and the two flags drop query parameters
+ * the endpoint does not accept.
+ */
+private data class SearchEndpointSpec(
+    val maxCount: Int,
+    val resultFilter: String? = null,
+    val includeFreshness: Boolean = true,
+    val includeUiLang: Boolean = true,
+)
+
+/**
  * Brave Search API client (BYOK) for `web_search` (`llm_context`) and the Brave MCP-style tools.
  *
- * Results are pre-compacted to stay under the tool append cap (~1,200 bytes) so the orchestrator
- * does not have to truncate the JSON. The API key travels only in the `X-Subscription-Token` header
- * and is never logged.
+ * Results are parsed in full: there is no local byte, item or snippet clipping, so only the
+ * requested `count` / `maximum_number_of_tokens` bound the output. The API key travels only in the
+ * `X-Subscription-Token` header and is never logged.
  */
 @Singleton
-@Suppress("TooManyFunctions") // one client per endpoint family plus their compact parsers
+@Suppress("TooManyFunctions") // one client per endpoint family plus their full-result parsers
 class BraveSearchClient @Inject constructor(private val http: OkHttpClient) {
     internal var endpoint: String = BASE_URL
     internal var callTimeoutMs: Long = DEFAULT_TIMEOUT_MS
 
-    /** `web_search` grounding context. An empty 200 answer is a success with no results. */
-    suspend fun llmContext(apiKey: String, query: String): Result<String> = getBody(
-        apiKey,
-        PATH_LLM_CONTEXT,
-        listOf(
-            "q" to query,
-            "count" to LLM_CONTEXT_COUNT.toString(),
-            "maximum_number_of_tokens" to LLM_CONTEXT_TOKENS.toString(),
-        ),
-    ).mapCatching { body -> parseLlmContext(body) }
+    /**
+     * `web_search` grounding context. An empty 200 answer is a success with no results; [options]
+     * is the only depth control ([count], [BraveLlmContextOptions.maximumNumberOfTokens]).
+     */
+    suspend fun llmContext(
+        apiKey: String,
+        query: String,
+        options: BraveLlmContextOptions = BraveLlmContextOptions(),
+    ): Result<String> = getBody(apiKey, PATH_LLM_CONTEXT, llmContextParams(query, options))
+        .mapCatching { body -> parseLlmContext(body) }
 
     /** Localized web + locations search. Falls back to plain web results when no locations came back. */
     internal suspend fun localSearch(
@@ -61,7 +106,7 @@ class BraveSearchClient @Inject constructor(private val http: OkHttpClient) {
         val body = getBody(
             apiKey,
             PATH_WEB_SEARCH,
-            searchParams(query, options, resultFilter = "web,locations", maxCount = MAX_LOCAL_COUNT),
+            searchParams(query, options, SearchEndpointSpec(maxCount = MAX_LOCAL_COUNT, resultFilter = "web,locations")),
         ).getOrElse { return Result.failure(it) }
         return try {
             Result.success(parseLocal(apiKey, body))
@@ -79,7 +124,7 @@ class BraveSearchClient @Inject constructor(private val http: OkHttpClient) {
     ): Result<String> = getBody(
         apiKey,
         PATH_NEWS_SEARCH,
-        searchParams(query, options, maxCount = MAX_NEWS_COUNT),
+        searchParams(query, options, SearchEndpointSpec(maxCount = MAX_NEWS_COUNT)),
     ).mapCatching { body -> parseNews(body) }
 
     internal suspend fun videoSearch(
@@ -89,7 +134,7 @@ class BraveSearchClient @Inject constructor(private val http: OkHttpClient) {
     ): Result<String> = getBody(
         apiKey,
         PATH_VIDEO_SEARCH,
-        searchParams(query, options, maxCount = MAX_VIDEO_COUNT),
+        searchParams(query, options, SearchEndpointSpec(maxCount = MAX_VIDEO_COUNT)),
     ).mapCatching { body -> parseVideo(body) }
 
     internal suspend fun imageSearch(
@@ -99,8 +144,31 @@ class BraveSearchClient @Inject constructor(private val http: OkHttpClient) {
     ): Result<String> = getBody(
         apiKey,
         PATH_IMAGE_SEARCH,
-        searchParams(query, options, maxCount = MAX_IMAGE_COUNT, includeFreshness = false),
+        searchParams(
+            query,
+            options,
+            SearchEndpointSpec(
+                maxCount = MAX_IMAGE_COUNT,
+                includeFreshness = false,
+                includeUiLang = false,
+            ),
+        ),
     ).mapCatching { body -> parseImages(body) }
+
+    private fun llmContextParams(
+        query: String,
+        options: BraveLlmContextOptions,
+    ): List<Pair<String, String>> = buildList {
+        add("q" to query)
+        add("count" to options.count.coerceIn(1, BraveLlmContextOptions.MAX_COUNT).toString())
+        val tokens = options.maximumNumberOfTokens
+            .coerceIn(BraveLlmContextOptions.MIN_TOKENS, BraveLlmContextOptions.MAX_TOKENS)
+        add("maximum_number_of_tokens" to tokens.toString())
+        options.freshness?.trim()?.takeIf { it.isNotEmpty() }?.let { add("freshness" to it) }
+        options.country?.trim()?.takeIf { it.isNotEmpty() }?.let { add("country" to it) }
+        options.searchLang?.trim()?.takeIf { it.isNotEmpty() }?.let { add("search_lang" to it) }
+        options.spellcheck?.let { add("spellcheck" to it.toString()) }
+    }
 
     private suspend fun getBody(
         apiKey: String,
@@ -134,17 +202,17 @@ class BraveSearchClient @Inject constructor(private val http: OkHttpClient) {
     private fun searchParams(
         query: String,
         options: BraveSearchOptions,
-        resultFilter: String? = null,
-        maxCount: Int,
-        includeFreshness: Boolean = true,
+        spec: SearchEndpointSpec,
     ): List<Pair<String, String>> = buildList {
         add("q" to query)
-        add("count" to options.count.coerceIn(1, maxCount).toString())
-        resultFilter?.let { add("result_filter" to it) }
-        if (includeFreshness) options.freshness?.trim()?.takeIf { it.isNotEmpty() }?.let { add("freshness" to it) }
+        add("count" to options.count.coerceIn(1, spec.maxCount).toString())
+        spec.resultFilter?.let { add("result_filter" to it) }
+        if (spec.includeFreshness) options.freshness?.trim()?.takeIf { it.isNotEmpty() }?.let { add("freshness" to it) }
         options.country?.trim()?.takeIf { it.isNotEmpty() }?.let { add("country" to it) }
         options.searchLang?.trim()?.takeIf { it.isNotEmpty() }?.let { add("search_lang" to it) }
+        if (spec.includeUiLang) options.uiLang?.trim()?.takeIf { it.isNotEmpty() }?.let { add("ui_lang" to it) }
         options.safeSearch?.trim()?.takeIf { it.isNotEmpty() }?.let { add("safesearch" to it) }
+        options.spellcheck?.let { add("spellcheck" to it.toString()) }
     }
 
     private fun parseLlmContext(body: String): String {
@@ -153,7 +221,7 @@ class BraveSearchClient @Inject constructor(private val http: OkHttpClient) {
         grounding?.optJSONArray("generic")?.let { appendLlmItems(items, it) }
         grounding?.optJSONObject("poi")?.let { llmItem(it) }?.let { items += it }
         grounding?.optJSONArray("map")?.let { appendLlmItems(items, it) }
-        return compactResults(items)
+        return resultsJson(items)
     }
 
     private fun appendLlmItems(target: MutableList<JSONObject>, array: JSONArray) {
@@ -178,9 +246,9 @@ class BraveSearchClient @Inject constructor(private val http: OkHttpClient) {
             }
         }
         return JSONObject()
-            .put("title", clip(title, MAX_TITLE))
-            .put("url", clip(url, MAX_URL))
-            .put("text", clip(snippets.joinToString("\n"), MAX_TEXT))
+            .put("title", title)
+            .put("url", url)
+            .put("text", snippets.joinToString("\n"))
     }
 
     private suspend fun parseLocal(apiKey: String, body: String): String {
@@ -193,8 +261,8 @@ class BraveSearchClient @Inject constructor(private val http: OkHttpClient) {
         } else {
             emptyList()
         }
-        if (locationItems.isNotEmpty()) return compactResults(locationItems)
-        return compactResults(webItems(root.optJSONObject("web")?.optJSONArray("results")))
+        if (locationItems.isNotEmpty()) return resultsJson(locationItems)
+        return resultsJson(webItems(root.optJSONObject("web")?.optJSONArray("results")))
     }
 
     private fun extractIds(locations: JSONArray): List<String> = buildList {
@@ -226,18 +294,18 @@ class BraveSearchClient @Inject constructor(private val http: OkHttpClient) {
         itemsOf(locations) { obj ->
             val title = obj.text("title")?.trim().orEmpty()
             if (title.isEmpty()) return@itemsOf null
-            val out = JSONObject().put("title", clip(title, MAX_TITLE))
-            obj.text("url")?.trim()?.takeIf { it.isNotEmpty() }?.let { out.put("url", clip(it, MAX_URL)) }
+            val out = JSONObject().put("title", title)
+            obj.text("url")?.trim()?.takeIf { it.isNotEmpty() }?.let { out.put("url", it) }
             val id = obj.text("id")?.trim().orEmpty()
             val description = descriptions[id] ?: obj.text("description")?.trim().orEmpty()
-            description.takeIf { it.isNotEmpty() }?.let { out.put("description", clip(it, MAX_TEXT)) }
+            description.takeIf { it.isNotEmpty() }?.let { out.put("description", it) }
             obj.optJSONObject("postal_address")?.text("displayAddress")?.trim()?.takeIf { it.isNotEmpty() }
-                ?.let { out.put("address", clip(it, MAX_ADDRESS)) }
+                ?.let { out.put("address", it) }
             obj.optJSONObject("contact")?.text("telephone")?.trim()?.takeIf { it.isNotEmpty() }
-                ?.let { out.put("phone", clip(it, MAX_PHONE)) }
-            currentDayHours(obj.optJSONObject("opening_hours"))?.let { out.put("hours", clip(it, MAX_HOURS)) }
+                ?.let { out.put("phone", it) }
+            currentDayHours(obj.optJSONObject("opening_hours"))?.let { out.put("hours", it) }
             obj.optJSONObject("rating")?.text("ratingValue")?.trim()?.takeIf { it.isNotEmpty() }
-                ?.let { out.put("rating", clip(it, MAX_RATING)) }
+                ?.let { out.put("rating", it) }
             out
         }
 
@@ -248,51 +316,51 @@ class BraveSearchClient @Inject constructor(private val http: OkHttpClient) {
             val title = obj.text("title")?.trim().orEmpty()
             if (title.isEmpty() && url.isEmpty()) return@itemsOf null
             JSONObject()
-                .put("title", clip(title.ifEmpty { url }, MAX_TITLE))
-                .put("url", clip(url, MAX_URL))
-                .put("description", clip(obj.text("description").orEmpty(), MAX_TEXT))
+                .put("title", title.ifEmpty { url })
+                .put("url", url)
+                .put("description", obj.text("description").orEmpty())
         }
     }
 
-    private fun parseNews(body: String): String = compactResults(
+    private fun parseNews(body: String): String = resultsJson(
         itemsOf(JSONObject(body).optJSONArray("results")) { obj ->
             val url = obj.text("url")?.trim().orEmpty()
             val title = obj.text("title")?.trim().orEmpty()
             if (title.isEmpty() && url.isEmpty()) return@itemsOf null
             JSONObject()
-                .put("title", clip(title.ifEmpty { url }, MAX_TITLE))
-                .put("url", clip(url, MAX_URL))
-                .put("description", clip(obj.text("description").orEmpty(), MAX_TEXT))
-                .put("age", clip(obj.text("age").orEmpty(), MAX_AGE))
+                .put("title", title.ifEmpty { url })
+                .put("url", url)
+                .put("description", obj.text("description").orEmpty())
+                .put("age", obj.text("age").orEmpty())
         },
     )
 
-    private fun parseVideo(body: String): String = compactResults(
+    private fun parseVideo(body: String): String = resultsJson(
         itemsOf(JSONObject(body).optJSONArray("results")) { obj ->
             val url = obj.text("url")?.trim().orEmpty()
             val title = obj.text("title")?.trim().orEmpty()
             if (title.isEmpty() && url.isEmpty()) return@itemsOf null
             val video = obj.optJSONObject("video")
             JSONObject()
-                .put("title", clip(title.ifEmpty { url }, MAX_TITLE))
-                .put("url", clip(url, MAX_URL))
-                .put("description", clip(obj.text("description").orEmpty(), MAX_TEXT))
-                .put("age", clip(obj.text("age").orEmpty(), MAX_AGE))
-                .put("creator", clip(video?.text("creator") ?: obj.text("creator").orEmpty(), MAX_CREATOR))
-                .put("duration", clip(video?.text("duration") ?: obj.text("duration").orEmpty(), MAX_DURATION))
+                .put("title", title.ifEmpty { url })
+                .put("url", url)
+                .put("description", obj.text("description").orEmpty())
+                .put("age", obj.text("age").orEmpty())
+                .put("creator", video?.text("creator") ?: obj.text("creator").orEmpty())
+                .put("duration", video?.text("duration") ?: obj.text("duration").orEmpty())
         },
     )
 
-    private fun parseImages(body: String): String = compactResults(
+    private fun parseImages(body: String): String = resultsJson(
         itemsOf(JSONObject(body).optJSONArray("results")) { obj ->
             val imageUrl = obj.optJSONObject("properties")?.text("url")?.trim().orEmpty()
             val pageUrl = obj.text("url")?.trim().orEmpty()
             val title = obj.text("title")?.trim().orEmpty()
             if (imageUrl.isEmpty() && pageUrl.isEmpty()) return@itemsOf null
             JSONObject()
-                .put("title", clip(title.ifEmpty { pageUrl }, MAX_TITLE))
-                .put("url", clip(pageUrl, MAX_URL))
-                .put("image", clip(imageUrl, MAX_URL))
+                .put("title", title.ifEmpty { pageUrl })
+                .put("url", pageUrl)
+                .put("image", imageUrl)
         },
     )
 
@@ -307,8 +375,6 @@ class BraveSearchClient @Inject constructor(private val http: OkHttpClient) {
 
     companion object {
         internal const val BASE_URL = "https://api.search.brave.com"
-        internal const val MAX_OUTPUT_BYTES = 1_150
-        internal const val MAX_OUTPUT_ITEMS = 5
         private const val DEFAULT_TIMEOUT_MS = 15_000L
         private const val PATH_LLM_CONTEXT = "/res/v1/llm/context"
         private const val PATH_WEB_SEARCH = "/res/v1/web/search"
@@ -316,24 +382,12 @@ class BraveSearchClient @Inject constructor(private val http: OkHttpClient) {
         private const val PATH_NEWS_SEARCH = "/res/v1/news/search"
         private const val PATH_VIDEO_SEARCH = "/res/v1/videos/search"
         private const val PATH_IMAGE_SEARCH = "/res/v1/images/search"
-        private const val LLM_CONTEXT_COUNT = 5
-        private const val LLM_CONTEXT_TOKENS = 4096
         private const val DESCRIPTIONS_LIMIT = 20
         internal const val MAX_LOCAL_COUNT = 20
         internal const val MAX_NEWS_COUNT = 50
         internal const val MAX_VIDEO_COUNT = 50
         internal const val MAX_IMAGE_COUNT = 200
         internal const val MAX_PLACE_COUNT = 50
-        internal const val MAX_TITLE = 90
-        internal const val MAX_URL = 120
-        internal const val MAX_TEXT = 180
-        internal const val MAX_ADDRESS = 120
-        internal const val MAX_PHONE = 40
-        internal const val MAX_AGE = 40
-        internal const val MAX_CREATOR = 60
-        internal const val MAX_DURATION = 20
-        internal const val MAX_HOURS = 40
-        internal const val MAX_RATING = 16
         internal const val CLOSED_TODAY = "закрыто"
 
         /**
@@ -356,28 +410,30 @@ class BraveSearchClient @Inject constructor(private val http: OkHttpClient) {
             return intervals.joinToString(", ").ifEmpty { null }
         }
 
-        /** Compact result list; stops adding entries before the JSON exceeds [MAX_OUTPUT_BYTES]. */
-        internal fun compactResults(items: List<JSONObject>): String {
-            val chosen = ArrayList<JSONObject>()
-            for (item in items.take(MAX_OUTPUT_ITEMS)) {
-                chosen += item
-                if (chosen.size > 1 && jsonBytes(chosen) > MAX_OUTPUT_BYTES) {
-                    chosen.removeAt(chosen.size - 1)
-                    break
-                }
-            }
-            return JSONObject().put("results", JSONArray(chosen)).toString()
-        }
+        /** Full result list as the tool JSON `{"results":[...]}`: every item, no byte or item cap. */
+        internal fun resultsJson(items: List<JSONObject>): String =
+            JSONObject().put("results", JSONArray(items)).toString()
+    }
+}
 
-        private fun jsonBytes(items: List<JSONObject>): Int =
-            JSONObject().put("results", JSONArray(items)).toString().toByteArray(Charsets.UTF_8).size
+/** Trimmed non-blank string argument for [name]; null when absent, JSON null or blank. */
+internal fun JSONObject.optTrimmedString(name: String): String? =
+    if (!has(name) || isNull(name)) null else optString(name).trim().takeIf { it.isNotEmpty() }
 
-        /** Clips [value] to [max] chars without splitting a surrogate pair. */
-        internal fun clip(value: String, max: Int): String {
-            if (value.length <= max) return value
-            var end = max
-            if (end > 0 && Character.isHighSurrogate(value[end - 1])) end -= 1
-            return value.substring(0, end)
+/**
+ * Strict optional boolean argument for [name]: a JSON boolean or a `"true"`/`"false"` string,
+ * any other shape is treated as absent. `org.json`'s `optBoolean` would turn an unexpected value
+ * into `false`, which silently disables the flag instead of falling back to the default.
+ */
+internal fun JSONObject.optBooleanOrNull(name: String): Boolean? {
+    if (!has(name) || isNull(name)) return null
+    return when (val value = opt(name)) {
+        is Boolean -> value
+        is String -> when (value.trim().lowercase()) {
+            "true" -> true
+            "false" -> false
+            else -> null
         }
+        else -> null
     }
 }

@@ -8,6 +8,17 @@ import android.os.MessageQueue
 import android.os.SystemClock
 import android.view.WindowManager
 import androidx.test.core.app.ApplicationProvider
+import com.bydmate.app.agent.SessionSurfaceLease
+import com.bydmate.app.agent.call.CallOutcome
+import com.bydmate.app.agent.call.CallStarter
+import com.bydmate.app.agent.call.CallStarterResolver
+import com.bydmate.app.agent.call.ContactCallDispatcher
+import com.bydmate.app.agent.call.ContactDialOutcome
+import com.bydmate.app.agent.call.PlaceCallDispatcher
+import com.bydmate.app.agent.call.PlaceDialOutcome
+import com.bydmate.app.agent.contacts.Contact
+import com.bydmate.app.agent.contacts.ContactNormalizer
+import com.bydmate.app.agent.contacts.ContactPhone
 import com.bydmate.app.agent.cards.AssistantCard
 import com.bydmate.app.agent.cards.CardAction
 import com.bydmate.app.agent.cards.CardSurfaceArbiter
@@ -18,12 +29,18 @@ import com.bydmate.app.agent.choice.ChoicePresenter
 import com.bydmate.app.agent.choice.ChoiceSelectionBridge
 import com.bydmate.app.agent.choice.ChoiceSession
 import com.bydmate.app.agent.choice.ChoiceSessionManager
+import com.bydmate.app.agent.place.PlaceCandidate
+import com.bydmate.app.agent.place.PlaceCandidateStore
+import com.bydmate.app.agent.place.PlaceDetails
+import io.mockk.every
+import io.mockk.mockk
 import java.lang.reflect.Proxy
 import java.util.concurrent.Callable
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -79,6 +96,7 @@ import org.robolectric.shadows.ShadowSettings
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [29])
+@Suppress("LargeClass") // one Robolectric harness drives attach, lifecycle and lease-pin scenarios side by side
 class CardOverlayManagerTest {
 
     private lateinit var app: Context
@@ -334,6 +352,342 @@ class CardOverlayManagerTest {
         assertNull(autoHideTask())
     }
 
+    // --- place-call pending lifecycle (U2-CORE two-step calling) ---
+    // Production creates the pending record after the card is shown, so seed it post-show:
+    // attach() itself clears any stale pending when a card goes up.
+
+    @Test fun `call action tap keeps the verified ref consumable after the card dismisses`() = runTest {
+        val starter = CountingCallStarter()
+        val dispatcher = placeCallDispatcher(starter)
+        manager.injectPlaceCalls(dispatcher)
+        assertTrue(manager.show(placeCard("calltap-1")))
+        val ref = seedPending(dispatcher)
+        val received = mutableListOf<CardAction>()
+        manager.onAction = { received.add(it) }
+
+        invokePrivate("dispatchAction", CardAction.Call(ref))
+
+        assertEquals(listOf(CardAction.Call(ref)), received)
+        assertNull("the card still dismisses on a Call tap", activeCardId())
+        assertNull(windowParams())
+        // The opaque ref survived dismissal for the executor coroutine to consume exactly once.
+        assertEquals(PlaceDialOutcome.Started, dispatcher.dialByRef(ref, atMs = 0L))
+        assertEquals(listOf("+79161234562"), starter.calls)
+        assertEquals(PlaceDialOutcome.Expired, dispatcher.dialByRef(ref, atMs = 0L))
+    }
+
+    @Test fun `non-call action tap clears the pending place confirmation and its lease`() {
+        val coordinator = SessionSurfaceLease(ChoiceClock { 0L })
+        val dispatcher = placeCallDispatcher(CountingCallStarter())
+            .also { it.injectSurfaceLease(coordinator) }
+        manager.injectPlaceCalls(dispatcher)
+        assertTrue(manager.show(placeCard("calltap-2")))
+        seedPending(dispatcher)
+        assertTrue("seeded pending must be live before the tap", dispatcher.hasPending(atMs = 0L))
+        assertEquals("the pending confirmation holds its own lease", 1, coordinator.activeCount())
+
+        invokePrivate("dispatchAction", CardAction.StartRoute("Кафе, ул. Ленина, 1"))
+
+        assertNull(activeCardId())
+        assertFalse("a non-Call tap must drop the pending confirmation", dispatcher.hasPending(atMs = 0L))
+        assertNull(dispatcher.matchPending("Кафе", null, turnId = 2L, atMs = 0L))
+        assertEquals("clearing the pending confirmation must release its lease (no leak)", 0, coordinator.activeCount())
+    }
+
+    @Test fun `auto-hide timeout keeps the pending place confirmation usable for a later spoken confirmation`() = runTest {
+        val starter = CountingCallStarter()
+        var leaseNowMs = 0L
+        val coordinator = SessionSurfaceLease(ChoiceClock { leaseNowMs })
+        val dispatcher = placeCallDispatcher(starter)
+            .also { it.injectSurfaceLease(coordinator); manager.injectSurfaceLease(coordinator) }
+        manager.injectPlaceCalls(dispatcher)
+        assertTrue(manager.show(placeCard("callttl-1", ttlMs = 5_000L, CardAction.Call("place-call-x"))))
+        seedPending(dispatcher)
+        assertEquals("card lease + pending-call lease", 2, coordinator.activeCount())
+        val timer = autoHideTask() ?: error("a live card must hold its auto-hide timer")
+
+        timer.run()
+
+        assertNull(activeCardId())
+        assertNull(autoHideTask())
+        assertEquals(
+            "auto-hide releases only the card lease; the pending lease must survive",
+            1,
+            coordinator.activeCount(),
+        )
+        assertTrue("the pending confirmation must survive the card auto-hide", dispatcher.hasPending(atMs = 0L))
+        // The surviving pending lease is itself bounded at the dispatcher's 60 s TTL on the
+        // coordinator clock: still active at 59_999 ms, pruned at 60_000 ms — independently
+        // of the dispatcher's own record TTL (still live at atMs=0 below).
+        leaseNowMs = 59_999L
+        assertEquals("pending lease must still be active just inside its TTL", 1, coordinator.activeCount())
+        leaseNowMs = 60_000L
+        assertEquals("pending lease must expire at its 60 s TTL", 0, coordinator.activeCount())
+        assertFalse("no surface may remain leased past the pending TTL", coordinator.isActive())
+        assertTrue("dispatcher record TTL is independent of the lease clock", dispatcher.hasPending(atMs = 0L))
+        leaseNowMs = 59_999L
+        // A later-turn spoken confirmation inside the 60 s pending TTL dials exactly once,
+        // without a second confirmation prompt.
+        val match = dispatcher.matchPending("Кафе", null, turnId = 2L, atMs = 59_999L)
+        assertNotNull("the surviving pending must still match in a later turn", match)
+        assertTrue("a strictly later turn may dial", match!!.canDial)
+        assertEquals(PlaceDialOutcome.Started, dispatcher.confirmPending(match.pending, atMs = 59_999L))
+        assertEquals(listOf("+79161234562"), starter.calls)
+        assertEquals(PlaceDialOutcome.AlreadyConsumed, dispatcher.confirmPending(match.pending, atMs = 59_999L))
+        assertEquals(listOf("+79161234562"), starter.calls)
+        assertEquals("confirming must release the pending lease", 0, coordinator.activeCount())
+        assertFalse(dispatcher.hasPending(atMs = 59_999L))
+    }
+
+    @Test fun `replacement card clears the pending place confirmation and its lease`() {
+        val coordinator = SessionSurfaceLease(ChoiceClock { 0L })
+        val dispatcher = placeCallDispatcher(CountingCallStarter())
+            .also { it.injectSurfaceLease(coordinator) }
+        manager.injectPlaceCalls(dispatcher)
+        assertTrue(manager.show(placeCard("callrepl-1")))
+        seedPending(dispatcher)
+        assertTrue("seeded pending must be live before replacement", dispatcher.hasPending(atMs = 0L))
+        assertEquals(1, coordinator.activeCount())
+
+        assertTrue(manager.show(placeCard("callrepl-2")))
+
+        assertEquals("callrepl-2", activeCardId())
+        assertFalse("attaching a replacement card must drop the stale pending", dispatcher.hasPending(atMs = 0L))
+        assertEquals("replacement must release the stale pending lease (no leak)", 0, coordinator.activeCount())
+    }
+
+    // --- contact-call pending lifecycle (U3 two-step contact calling) ---
+
+    @Test fun `contact call tap keeps the verified ref consumable after the card dismisses`() = runTest {
+        val starter = CountingCallStarter()
+        val dispatcher = contactCallDispatcher(starter)
+        manager.injectContactCalls(dispatcher)
+        assertTrue(manager.show(contactCard("ctap-1")))
+        val action = seedContactPending(dispatcher)
+        val received = mutableListOf<CardAction>()
+        manager.onAction = { received.add(it) }
+
+        invokePrivate("dispatchAction", action)
+
+        assertEquals(listOf(action), received)
+        assertNull("the card still dismisses on a CallContact tap", activeCardId())
+        assertNull(windowParams())
+        // The opaque ref survived dismissal for the executor coroutine to consume exactly once.
+        assertEquals(
+            ContactDialOutcome.Started,
+            dispatcher.dialByRef(action.contactRef, action.phoneIndex, atMs = 0L),
+        )
+        assertEquals(listOf("+79161234562"), starter.calls)
+        assertEquals(
+            ContactDialOutcome.Expired,
+            dispatcher.dialByRef(action.contactRef, action.phoneIndex, atMs = 0L),
+        )
+    }
+
+    @Test fun `non-call tap clears the pending contact confirmation but close keeps it usable`() = runTest {
+        val starter = CountingCallStarter()
+        val dispatcher = contactCallDispatcher(starter)
+        manager.injectContactCalls(dispatcher)
+        assertTrue(manager.show(contactCard("ctap-2")))
+        seedContactPending(dispatcher)
+        assertTrue("seeded pending must be live before the tap", dispatcher.hasPending(atMs = 0L))
+
+        invokePrivate("dispatchAction", CardAction.StartRoute("Кафе, ул. Ленина, 1"))
+
+        assertNull(activeCardId())
+        assertFalse("a non-Call tap must drop the pending contact confirmation", dispatcher.hasPending(atMs = 0L))
+
+        assertTrue(manager.show(contactCard("ctap-3")))
+        val action = seedContactPending(dispatcher)
+        invokePrivate("closeCard", "ctap-3")
+        assertNull(activeCardId())
+        assertTrue(
+            "closing (✕) drops only the card: the pending contact confirmation must survive",
+            dispatcher.hasPending(atMs = 0L),
+        )
+        // The surviving ref is still consumable exactly once after the close.
+        assertEquals(
+            ContactDialOutcome.Started,
+            dispatcher.dialByRef(action.contactRef, action.phoneIndex, atMs = 0L),
+        )
+        assertEquals(listOf("+79161234562"), starter.calls)
+        assertEquals(
+            ContactDialOutcome.Expired,
+            dispatcher.dialByRef(action.contactRef, action.phoneIndex, atMs = 0L),
+        )
+    }
+
+    @Test fun `auto-hide timeout keeps the pending contact confirmation usable for a later spoken confirmation`() = runTest {
+        val starter = CountingCallStarter()
+        var leaseNowMs = 0L
+        val coordinator = SessionSurfaceLease(ChoiceClock { leaseNowMs })
+        val dispatcher = contactCallDispatcher(starter)
+            .also { it.injectSurfaceLease(coordinator); manager.injectSurfaceLease(coordinator) }
+        manager.injectContactCalls(dispatcher)
+        assertTrue(manager.show(contactCard("ctimeout-1")))
+        val action = seedContactPending(dispatcher)
+        assertTrue("seeded pending must be live before the timeout", dispatcher.hasPending(atMs = 0L))
+        assertEquals("card lease (CallContact actions) + pending-call lease", 2, coordinator.activeCount())
+        val timer = autoHideTask() ?: error("a live card must hold its auto-hide timer")
+
+        timer.run()
+
+        assertNull(activeCardId())
+        assertEquals(
+            "auto-hide releases only the card lease; the pending lease must survive",
+            1,
+            coordinator.activeCount(),
+        )
+        assertTrue(
+            "auto-hide drops only the card: the pending contact confirmation must survive",
+            dispatcher.hasPending(atMs = 0L),
+        )
+        // Same 60 s bound on the contact dispatcher's pending lease (coordinator clock).
+        leaseNowMs = 59_999L
+        assertEquals("pending lease must still be active just inside its TTL", 1, coordinator.activeCount())
+        leaseNowMs = 60_000L
+        assertEquals("pending lease must expire at its 60 s TTL", 0, coordinator.activeCount())
+        assertFalse(coordinator.isActive())
+        assertTrue("dispatcher record TTL is independent of the lease clock", dispatcher.hasPending(atMs = 0L))
+        leaseNowMs = 59_999L
+        // A later-turn spoken confirmation inside the 60 s pending TTL dials exactly once.
+        val match = dispatcher.matchPending("Маша", "", turnId = 2L, atMs = 59_999L)
+        assertNotNull("the surviving pending must still match in a later turn", match)
+        assertTrue("a strictly later turn may dial", match!!.canDial)
+        assertEquals(ContactDialOutcome.Started, dispatcher.confirmPending(match.pending, 2, atMs = 59_999L))
+        assertEquals(listOf("+79161234562"), starter.calls)
+        assertEquals(ContactDialOutcome.AlreadyConsumed, dispatcher.confirmPending(match.pending, 2, atMs = 59_999L))
+        assertEquals(listOf("+79161234562"), starter.calls)
+        // The consumed ref/pending cannot be reused by a late card tap either.
+        assertEquals(
+            ContactDialOutcome.Expired,
+            dispatcher.dialByRef(action.contactRef, action.phoneIndex, atMs = 59_999L),
+        )
+        assertFalse(dispatcher.hasPending(atMs = 59_999L))
+    }
+
+    @Test fun `close tap keeps the pending place confirmation consumable via its ref`() = runTest {
+        val starter = CountingCallStarter()
+        val coordinator = SessionSurfaceLease(ChoiceClock { 0L })
+        val dispatcher = placeCallDispatcher(starter)
+            .also { it.injectSurfaceLease(coordinator) }
+        manager.injectPlaceCalls(dispatcher)
+        assertTrue(manager.show(placeCard("callclose-1")))
+        val ref = seedPending(dispatcher)
+        assertTrue("seeded pending must be live before the close tap", dispatcher.hasPending(atMs = 0L))
+        assertEquals("only the pending lease is held (card has no actions)", 1, coordinator.activeCount())
+
+        invokePrivate("closeCard", "callclose-1")
+
+        assertNull(activeCardId())
+        assertEquals("close must not release the pending lease", 1, coordinator.activeCount())
+        assertTrue(
+            "closing (✕) drops only the card: the pending place confirmation must survive",
+            dispatcher.hasPending(atMs = 0L),
+        )
+        assertEquals(PlaceDialOutcome.Started, dispatcher.dialByRef(ref, atMs = 0L))
+        assertEquals(listOf("+79161234562"), starter.calls)
+        assertEquals("consuming the ref releases the pending lease", 0, coordinator.activeCount())
+        assertEquals(PlaceDialOutcome.Expired, dispatcher.dialByRef(ref, atMs = 0L))
+        assertFalse(dispatcher.hasPending(atMs = 0L))
+    }
+
+    @Test fun `losing the anchor keeps the pending place confirmation and its lease`() {
+        val coordinator = SessionSurfaceLease(ChoiceClock { 0L })
+        val dispatcher = placeCallDispatcher(CountingCallStarter())
+            .also { it.injectSurfaceLease(coordinator); manager.injectSurfaceLease(coordinator) }
+        manager.injectPlaceCalls(dispatcher)
+        assertTrue(manager.show(placeCard("callanchor-1", actions = arrayOf(CardAction.Call("place-call-x")))))
+        seedPending(dispatcher)
+        assertEquals("card lease + pending-call lease", 2, coordinator.activeCount())
+
+        manager.onAnchor(null)
+
+        assertNull(activeCardId())
+        assertEquals(
+            "geometry loss releases only the card lease; the pending lease must survive",
+            1,
+            coordinator.activeCount(),
+        )
+        assertTrue("the pending confirmation must survive geometry loss", dispatcher.hasPending(atMs = 0L))
+        dispatcher.clearPending()
+        assertEquals("an explicit cancel releases the surviving pending lease", 0, coordinator.activeCount())
+
+        // The cramped-space branch is a separate dismiss call site in applyGeometry; pin it
+        // the same way so it cannot grow its own clear-pending behaviour unnoticed.
+        manager.onAnchor(geometry())
+        assertTrue(manager.show(placeCard("callanchor-2", actions = arrayOf(CardAction.Call("place-call-x")))))
+        seedPending(dispatcher)
+        assertEquals("card lease + pending-call lease", 2, coordinator.activeCount())
+
+        manager.onAnchor(geometry(app.resources.displayMetrics.heightPixels - 10))
+
+        assertNull(activeCardId())
+        assertEquals(
+            "cramped geometry releases only the card lease; the pending lease must survive",
+            1,
+            coordinator.activeCount(),
+        )
+        assertTrue("the pending confirmation must survive cramped geometry", dispatcher.hasPending(atMs = 0L))
+        dispatcher.clearPending()
+        assertEquals("an explicit cancel releases the surviving pending lease", 0, coordinator.activeCount())
+    }
+
+    @Test fun `arbiter refusal keeps the pending place confirmation alive`() = runTest {
+        val starter = CountingCallStarter()
+        val coordinator = SessionSurfaceLease(ChoiceClock { 0L })
+        val dispatcher = placeCallDispatcher(starter)
+            .also { it.injectSurfaceLease(coordinator) }
+        manager.injectPlaceCalls(dispatcher)
+        assertTrue(manager.show(placeCard("callrefuse-1")))
+        val ref = seedPending(dispatcher)
+        assertEquals("only the pending lease is held (card has no actions)", 1, coordinator.activeCount())
+        sessions.present("poi", null, listOf(ChoiceOption("o1", "Кафе")))
+
+        assertFalse(manager.show(placeCard("callrefuse-2")))
+
+        assertNull(activeCardId())
+        assertEquals("refusal must not release the pending lease", 1, coordinator.activeCount())
+        assertTrue(
+            "a refused replacement drops only the stale card UI, not the pending confirmation",
+            dispatcher.hasPending(atMs = 0L),
+        )
+        assertEquals(PlaceDialOutcome.Started, dispatcher.dialByRef(ref, atMs = 0L))
+        assertEquals(listOf("+79161234562"), starter.calls)
+        assertEquals("consuming the ref releases the pending lease", 0, coordinator.activeCount())
+    }
+
+    @Test fun `addView failing replacement clears the pending confirmation and its lease`() = runTest {
+        // Current production semantics, pinned as-is: attach() clears any pending call
+        // BEFORE the window attach is attempted, so a replacement that fails at addView
+        // still invalidates the prior pending confirmation (unlike the pre-attach refusals
+        // above, which return earlier). If production moves the clear after a successful
+        // attach, this test — not the code — is what must change deliberately.
+        val starter = CountingCallStarter()
+        val coordinator = SessionSurfaceLease(ChoiceClock { 0L })
+        val dispatcher = placeCallDispatcher(starter)
+            .also { it.injectSurfaceLease(coordinator) }
+        val wrapped = CardOverlayManager(
+            throwingWindowContext(throwOnAddView = true, throwOnUpdate = false),
+            CardSurfaceArbiter(sessions),
+        )
+        wrapped.onAnchor(geometry())
+        wrapped.injectPlaceCalls(dispatcher)
+        val ref = seedPending(dispatcher)
+        assertEquals("seeded pending holds its lease", 1, coordinator.activeCount())
+
+        assertFalse(wrapped.show(placeCard("addfail-pending-1")))
+
+        assertNull(activeCardId(wrapped))
+        assertFalse(
+            "attach clears pending before addView, so the failed replacement drops it",
+            dispatcher.hasPending(atMs = 0L),
+        )
+        assertEquals("the dropped pending lease must not leak", 0, coordinator.activeCount())
+        assertEquals(PlaceDialOutcome.Expired, dispatcher.dialByRef(ref, atMs = 0L))
+        assertTrue(starter.calls.isEmpty())
+    }
+
     @Test fun `show from a background thread attaches once the main looper runs`() {
         val executor = Executors.newSingleThreadExecutor()
         try {
@@ -408,6 +762,154 @@ class CardOverlayManagerTest {
         assertTrue(manager.show(weatherCard("close-2")))
     }
 
+    // --- session-lease pin (U4): an actionable card holds the lease only while visible ---
+
+    private fun leasedManager(): Pair<CardOverlayManager, SessionSurfaceLease> {
+        val coordinator = SessionSurfaceLease(ChoiceClock { 0L })
+        val leased = CardOverlayManager(app, CardSurfaceArbiter(sessions))
+            .also { it.injectSurfaceLease(coordinator) }
+        leased.onAnchor(geometry())
+        return leased to coordinator
+    }
+
+    @Test fun `actionable card acquires the lease on show and releases it on hide`() {
+        val (leased, coordinator) = leasedManager()
+
+        assertTrue(leased.show(placeCard("lease-1", actions = arrayOf(CardAction.AddStop("Остановка")))))
+        assertEquals(1, coordinator.activeCount())
+
+        leased.hide("lease-1")
+        assertEquals(0, coordinator.activeCount())
+        assertNull(activeCardId(leased))
+    }
+
+    @Test fun `informational card acquires no lease while visible`() {
+        val (leased, coordinator) = leasedManager()
+
+        assertTrue(leased.show(weatherCard("lease-info-1")))
+
+        assertEquals("lease-info-1", activeCardId(leased))
+        assertEquals(0, coordinator.activeCount())
+        leased.hide("lease-info-1")
+        assertEquals(0, coordinator.activeCount())
+    }
+
+    @Test fun `replacing an actionable card keeps exactly one lease until the new card goes`() {
+        val (leased, coordinator) = leasedManager()
+        assertTrue(leased.show(placeCard("lease-repl-1", actions = arrayOf(CardAction.AddStop("А")))))
+        assertEquals(1, coordinator.activeCount())
+
+        assertTrue(leased.show(placeCard("lease-repl-2", actions = arrayOf(CardAction.AddStop("Б")))))
+        assertEquals("replacement must not stack or drop the pin", 1, coordinator.activeCount())
+
+        val timer = autoHideTask(leased) ?: error("the replacement must arm its timer")
+        timer.run()
+        assertEquals(0, coordinator.activeCount())
+        assertNull(activeCardId(leased))
+    }
+
+    @Test fun `replacing an actionable card with an informational one releases the lease`() {
+        val (leased, coordinator) = leasedManager()
+        assertTrue(leased.show(placeCard("lease-swap-1", actions = arrayOf(CardAction.AddStop("А")))))
+        assertEquals(1, coordinator.activeCount())
+
+        assertTrue(leased.show(weatherCard("lease-swap-2")))
+
+        assertEquals("lease-swap-2", activeCardId(leased))
+        assertEquals(0, coordinator.activeCount())
+    }
+
+    @Test fun `timeout close and throwing-subscriber dispatch each release the lease`() {
+        val (leased, coordinator) = leasedManager()
+        assertTrue(leased.show(placeCard("lease-ttl-1", actions = arrayOf(CardAction.AddStop("А")))))
+        (autoHideTask(leased) ?: error("timer must be armed")).run()
+        assertEquals("auto-hide timeout must release", 0, coordinator.activeCount())
+
+        assertTrue(leased.show(placeCard("lease-close-1", actions = arrayOf(CardAction.AddStop("А")))))
+        invokeOn(leased, "closeCard", "lease-close-1")
+        assertEquals("close must release", 0, coordinator.activeCount())
+
+        assertTrue(leased.show(placeCard("lease-throw-1", actions = arrayOf(CardAction.AddStop("А")))))
+        leased.onAction = { throw UnsupportedOperationException("subscriber boom") }
+        invokeOn(leased, "dispatchAction", CardAction.AddStop("А"))
+        assertEquals("a throwing subscriber must still release", 0, coordinator.activeCount())
+        assertNull(activeCardId(leased))
+    }
+
+    @Test fun `call tap releases only the card lease while the pending dispatch lease remains`() = runTest {
+        val starter = CountingCallStarter()
+        val coordinator = SessionSurfaceLease(ChoiceClock { 0L })
+        val dispatcher = placeCallDispatcher(starter)
+            .also { it.injectSurfaceLease(coordinator); manager.injectSurfaceLease(coordinator) }
+        manager.injectPlaceCalls(dispatcher)
+        assertTrue(manager.show(placeCard("lease-call-1", actions = arrayOf(CardAction.Call("place-call-x")))))
+        assertEquals("the visible actionable card holds its lease", 1, coordinator.activeCount())
+        val ref = seedPending(dispatcher)
+        assertEquals("card lease + pending-call lease", 2, coordinator.activeCount())
+        manager.onAction = {}
+
+        invokePrivate("dispatchAction", CardAction.Call(ref))
+
+        assertNull(activeCardId())
+        assertEquals("the card lease is gone but the pending pin survives the tap", 1, coordinator.activeCount())
+        assertEquals(PlaceDialOutcome.Started, dispatcher.dialByRef(ref, atMs = 0L))
+        assertEquals("consuming the ref releases the pending pin", 0, coordinator.activeCount())
+    }
+
+    @Test fun `refused and failed attaches release or never take the lease`() {
+        val (leased, coordinator) = leasedManager()
+        assertTrue(leased.show(placeCard("lease-refused-1", actions = arrayOf(CardAction.AddStop("А")))))
+        assertEquals(1, coordinator.activeCount())
+        sessions.present("poi", null, listOf(ChoiceOption("o1", "Кафе")))
+
+        assertFalse(leased.show(placeCard("lease-refused-2", actions = arrayOf(CardAction.AddStop("Б")))))
+        assertEquals("arbiter refusal dismisses the stale card and its lease", 0, coordinator.activeCount())
+        assertNull(activeCardId(leased))
+
+        // Fresh arbiter with no live choice session: the wrapped manager must pass the
+        // arbiter gate and actually reach the throwing addView (H1 regression guard).
+        val wrappedCoordinator = SessionSurfaceLease(ChoiceClock { 0L })
+        var addViewAttempted = false
+        val wrapped = CardOverlayManager(
+            throwingWindowContext(
+                throwOnAddView = true,
+                throwOnUpdate = false,
+                onAddView = { addViewAttempted = true },
+            ),
+            CardSurfaceArbiter(
+                ChoiceSessionManager(FakeChoicePresenter(), ChoiceClock { 0L }, ChoiceSelectionBridge(ChoiceClock { 0L })),
+            ),
+        ).also { it.injectSurfaceLease(wrappedCoordinator) }
+        wrapped.onAnchor(geometry())
+
+        assertFalse(
+            wrapped.show(placeCard("lease-addfail-1", actions = arrayOf(CardAction.AddStop("А")))),
+        )
+        assertTrue("the attach must have reached the throwing addView, not an earlier gate", addViewAttempted)
+        assertEquals("a failed attach must not leak a lease", 0, wrappedCoordinator.activeCount())
+        assertNull(activeCardId(wrapped))
+    }
+
+    @Test fun `losing the anchor releases the lease`() {
+        val (leased, coordinator) = leasedManager()
+        assertTrue(leased.show(placeCard("lease-anchor-1", actions = arrayOf(CardAction.AddStop("А")))))
+        assertEquals(1, coordinator.activeCount())
+
+        leased.onAnchor(null)
+
+        assertEquals(0, coordinator.activeCount())
+        assertNull(activeCardId(leased))
+    }
+
+    private fun invokeOn(target: CardOverlayManager, name: String, vararg args: Any?) {
+        val method = when (name) {
+            "closeCard" -> CLOSE_METHOD
+            "dispatchAction" -> DISPATCH_METHOD
+            else -> error("unknown manager entry: $name")
+        }
+        method.invoke(target, *args)
+    }
+
     private fun geometry(dialogBottomY: Int = -1): OverlayGeometry {
         val screenH = app.resources.displayMetrics.heightPixels
         val dialog = if (dialogBottomY < 0) (screenH / 4).coerceAtLeast(50) else dialogBottomY
@@ -441,6 +943,84 @@ class CardOverlayManagerTest {
         actions = actions.toList(),
     )
 
+    private fun placeCallDispatcher(starter: CountingCallStarter): PlaceCallDispatcher {
+        val resolver = mockk<CallStarterResolver>()
+        every { resolver.resolve() } returns starter
+        return PlaceCallDispatcher(resolver, PlaceCandidateStore()).apply { nowMs = { 0L } }
+    }
+
+    /** Registers the card Call ref and stamps the pending confirmation, as the place-call flow does after showing. */
+    private fun seedPending(dispatcher: PlaceCallDispatcher): String {
+        val place = PlaceDetails(
+            name = "Кафе",
+            address = "ул. Ленина, 1",
+            lat = 55.75,
+            lon = 37.61,
+            hoursToday = null,
+            id = "osm:node/1",
+            phone = "+7 (916) 123-45-62",
+        )
+        val ref = dispatcher.registerVerified(place, atMs = 0L)!!
+        val created = dispatcher.createPending(
+            PlaceCallDispatcher.PendingRequest(
+                candidate = PlaceCandidate(place, "osm", "Кафе, ул. Ленина, 1"),
+                query = "Кафе",
+                city = null,
+                turnId = 1L,
+                ref = ref,
+            ),
+            atMs = 0L,
+        )
+        assertNotNull("seeded pending must be created for a dialable place", created)
+        return ref
+    }
+
+    private fun contactCard(id: String) = AssistantCard.Contact(
+        cardId = id,
+        name = "Маша",
+        photoUri = null,
+        phones = listOf(
+            AssistantCard.Contact.Phone("мобильный", "+79161234562", CardAction.CallContact("contact-call-1", 1)),
+        ),
+        addresses = emptyList(),
+        emails = emptyList(),
+        note = null,
+        actions = listOf(CardAction.CallContact("contact-call-1", 1)),
+    )
+
+    private fun contactCallDispatcher(starter: CountingCallStarter): ContactCallDispatcher {
+        val resolver = mockk<CallStarterResolver>()
+        every { resolver.resolve() } returns starter
+        return ContactCallDispatcher(resolver).apply { nowMs = { 0L } }
+    }
+
+    /** Registers a per-phone CallContact ref and stamps the pending confirmation, as the contact flow does. */
+    private fun seedContactPending(dispatcher: ContactCallDispatcher): CardAction.CallContact {
+        val contact = Contact(
+            id = 3L,
+            name = "Маша",
+            phones = listOf(
+                ContactPhone("+79161234561", ContactNormalizer.normalizeNumber("+79161234561"), 2),
+                ContactPhone("+79161234562", ContactNormalizer.normalizeNumber("+79161234562"), 2),
+            ),
+        )
+        val ref = dispatcher.registerVerified(contact, atMs = 0L)!!
+        val created = dispatcher.createPending(
+            ContactCallDispatcher.PendingRequest(
+                contactId = contact.id,
+                name = contact.name,
+                normalizedPhones = contact.phones.map { it.normalized },
+                keys = setOf("маша"),
+                selectedIndex = 1,
+                turnId = 1L,
+                ref = ref,
+            ),
+            atMs = 0L,
+        )
+        assertNotNull("seeded pending must be created for a dialable contact", created)
+        return CardAction.CallContact(ref, 2)
+    }
+
     private fun activeCardId(m: CardOverlayManager = manager): String? {
         val surface = (STATE_FIELD.get(m) as StateFlow<*>).value ?: return null
         val card = surface.javaClass.getDeclaredField("card").apply { isAccessible = true }.get(surface)
@@ -460,7 +1040,11 @@ class CardOverlayManagerTest {
 
     private fun autoHideTask(m: CardOverlayManager = manager): Runnable? = AUTOHIDE_FIELD.get(m) as Runnable?
 
-    private fun throwingWindowContext(throwOnAddView: Boolean, throwOnUpdate: Boolean): Context =
+    private fun throwingWindowContext(
+        throwOnAddView: Boolean,
+        throwOnUpdate: Boolean,
+        onAddView: () -> Unit = {},
+    ): Context =
         object : ContextWrapper(app) {
             override fun getSystemService(name: String): Any {
                 if (name != Context.WINDOW_SERVICE) return super.getSystemService(name)
@@ -469,7 +1053,10 @@ class CardOverlayManagerTest {
                     real.javaClass.classLoader,
                     arrayOf(WindowManager::class.java),
                 ) { _, method, args ->
-                    if (method.name == "addView" && throwOnAddView) throw UnsupportedOperationException("addView boom")
+                    if (method.name == "addView" && throwOnAddView) {
+                        onAddView()
+                        throw UnsupportedOperationException("addView boom")
+                    }
                     if (method.name == "updateViewLayout" && throwOnUpdate) throw UnsupportedOperationException("update boom")
                     method.invoke(real, *(args ?: emptyArray()))
                 } as WindowManager
@@ -500,6 +1087,15 @@ class CardOverlayManagerTest {
         method.invoke(manager, *args)
     }
 
+    private class CountingCallStarter : CallStarter {
+        val calls = mutableListOf<String>()
+
+        override suspend fun start(normalizedNumber: String): CallOutcome {
+            calls += normalizedNumber
+            return CallOutcome.Started
+        }
+    }
+
     private class FakeChoicePresenter : ChoicePresenter {
         override fun isAvailable(): Boolean = true
         override fun show(session: ChoiceSession): Boolean = true
@@ -523,11 +1119,22 @@ class CardOverlayManagerTest {
 // exact posted delay via queue inspection; addView-failure containment (main + background latch)
 // + update-failure survival; hide cancel/no-op-for-unknown/surviving timer; un-anchor +
 // cramped re-anchor dismissal; re-anchor layout move without TTL restart; subscriber dispatch
-// then dismiss; throwing-subscriber and no-subscriber still dismiss; background-thread latch
+// then dismiss; throwing-subscriber and no-subscriber still dismiss; place/contact-call pending
+// lifecycle (Call tap keeps the ref consumable; auto-hide/close/anchor loss incl. cramped
+// geometry/arbiter refusal drop only the card and keep the pending confirmation usable within
+// the dispatcher's 60 s TTL — spoken confirm or ref dial exactly once — with the pending lease's
+// survival and 60 s bound pinned on the coordinator clock for auto-hide, and its survival pinned
+// (frozen clock) for close/refusal/anchor loss; a non-Call tap or a replacement card — including
+// one that then fails at addView, since attach clears pending before attaching — clears the
+// pending record and releases its lease); background-thread latch
 // attach; close-tap dismiss + cancel incl. null/stale safety; no leaked timer callbacks after
-// every exit path.
+// every exit path; U4 session-lease pin: actionable card acquires on show and releases on
+// hide/close/timeout/action (incl. throwing subscriber)/replacement/un-anchor, informational
+// cards never acquire, arbiter refusal and a genuinely-reached addView failure leak nothing,
+// and a Call tap releases only the card lease while the pending-call lease survives to dialByRef.
 // Bugs Documented: none (no production defect found while writing these tests).
 // Fakes Updated: none shared (local FakeChoicePresenter + fake ChoiceClock + throwing
 // WindowManager ContextWrapper; no shared doubles).
 // Review Status: reviewer round 1 findings applied (M1, M2, L1, L4, L5-note, L8-n/a here, L9,
-// N1-n/a here, S2).
+// N1-n/a here, S2); integrated-fixes round: dedicated reviewer-1 Low/Nitpick hardening applied
+// (lease-TTL clock pins, cramped-geometry + addView-failure pending pins, footer correction).

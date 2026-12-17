@@ -17,11 +17,12 @@ import org.json.JSONObject
  * two or more matches always go through [ChoiceSessionManager] (kind `"contact"`, or
  * `"contact_place"` for an address lookup) because the pick comes back only as a label: a call
  * label carries `"<name>, <number>"` so the number survives the round trip, and an address label
- * carries `"<name>, <address>"` so the model can pass it straight to `navigation_start`. Every
- * result is clipped to 400 characters; a denied permission, an empty book, or a contact without an
- * address is an honest `ok=false`, never a silent no-op. Hidden from automation turns: a pick list
- * with no driver in front of it would leak into the next real conversation. Its own logs carry
- * counts and kinds only; the agent trace redacts contact args and results.
+ * carries `"<name>, <address>"` so the model can pass it straight to `navigation_start`. Names,
+ * numbers, and addresses are returned in full; the only limit is the choice overlay's option
+ * count. A denied permission, an empty book, or a contact without an address is an honest
+ * `ok=false`, never a silent no-op. Hidden from automation turns: a pick list with no driver in
+ * front of it would leak into the next real conversation. Its own logs carry counts and kinds
+ * only; the agent trace redacts contact args and results.
  */
 @Singleton
 class ContactsToolContributor @Inject constructor(
@@ -100,8 +101,8 @@ class ContactsToolContributor @Inject constructor(
         return JSONObject()
             .put("ok", true)
             .put("status", "found")
-            .put("contact", clipText(contact.name, MAX_NAME))
-            .put("number", clipText(phone.number, CONTACTS_MAX_NUMBER))
+            .put("contact", contact.name)
+            .put("number", phone.number)
             .toString()
     }
 
@@ -109,7 +110,7 @@ class ContactsToolContributor @Inject constructor(
         Log.i(TAG, "contacts address resolved")
         return JSONObject()
             .put("ok", true)
-            .put("destination", clipText(contact.address.orEmpty(), MAX_ADDRESS))
+            .put("destination", contact.address.orEmpty())
             .toString()
     }
 
@@ -155,10 +156,13 @@ class ContactsToolContributor @Inject constructor(
         const val CHOICE_PLACE_KIND = "contact_place"
 
         private const val TAG = "ContactsTools"
+
+        /** Choice overlay option cap for a call pick; extra matches are summarised by [MANY_HINT]. */
         private const val MAX_OPTIONS = 5
+
+        /** Choice overlay option cap for an address pick. */
         private const val MAX_PLACE_OPTIONS = 4
-        private const val MAX_NAME = 48
-        private const val MAX_ADDRESS = 120
+
         private const val HINT = "Перечисли варианты и спроси, какой выбрать"
         private const val MANY_HINT = "Показываю первые — уточни, если не тот"
     }

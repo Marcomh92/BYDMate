@@ -14,6 +14,9 @@ import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.lifecycle.setViewTreeLifecycleOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
+import com.bydmate.app.agent.SessionSurfaceLease
+import com.bydmate.app.agent.call.ContactCallDispatcher
+import com.bydmate.app.agent.call.PlaceCallDispatcher
 import com.bydmate.app.agent.cards.AssistantCard
 import com.bydmate.app.agent.cards.CardAction
 import com.bydmate.app.agent.cards.CardPresenter
@@ -40,8 +43,20 @@ import kotlinx.coroutines.flow.MutableStateFlow
  * and its fresh [AssistantCard.cardId] restarts the countdown ring. A card already visible when a
  * choice session starts stays only until its TTL; the next replacement is refused and the stale
  * card is dismissed. The auto-dismiss timer lives here on the main looper — not in a ViewModel —
- * because the card outlives any screen. All window work runs on the main looper; teardown removes
- * the view before destroying its lifecycle owner, matching the other overlays in this package.
+ * because the card outlives any screen. A replacement card and a non-Call card action clear a
+ * pending place/contact call confirmation through [PlaceCallDispatcher] and
+ * [ContactCallDispatcher]; a Call or CallContact action leaves the opaque ref for
+ * [PlaceCallDispatcher.dialByRef] / [ContactCallDispatcher.dialByRef] to consume. Close, hide, the
+ * auto-hide timeout, geometry loss and refusal drop only the card UI: the pending confirmation and
+ * its own [SessionSurfaceLease] stay alive until the dispatcher's 60 s TTL, consumption or an
+ * explicit cancel. All window work runs on the main looper; teardown removes the view before
+ * destroying its lifecycle owner, matching the other overlays in this package.
+ *
+ * A card with [AssistantCard.actions] is awaiting the driver: while it is visible, this manager
+ * holds a [SessionSurfaceLease] so the assistant session cannot expire underneath it. An
+ * informational card without actions (e.g. weather) acquires no lease. This card's lease is
+ * released on every path that takes the card off screen — action dispatch, close, auto-hide
+ * timeout, replacement by a new card, geometry/refusal dismissal and attach failure.
  */
 @Singleton
 @Suppress("TooManyFunctions") // window lifecycle, geometry and timer helpers live together
@@ -49,6 +64,29 @@ class CardOverlayManager @Inject constructor(
     @ApplicationContext private val context: Context,
     private val arbiter: CardSurfaceArbiter,
 ) : CardPresenter {
+
+    private var placeCalls: PlaceCallDispatcher? = null
+    private var contactCalls: ContactCallDispatcher? = null
+    private var surfaceLease: SessionSurfaceLease? = null
+    private var leaseToken: SessionSurfaceLease.Token? = null
+
+    /** Called by Hilt after construction; cancels pending place-call state on replacement/action. */
+    @Inject
+    internal fun injectPlaceCalls(dispatcher: PlaceCallDispatcher) {
+        placeCalls = dispatcher
+    }
+
+    /** Called by Hilt after construction; cancels pending contact-call state on replacement/action. */
+    @Inject
+    internal fun injectContactCalls(dispatcher: ContactCallDispatcher) {
+        contactCalls = dispatcher
+    }
+
+    /** Called by Hilt after construction; pins the assistant session while an actionable card is up. */
+    @Inject
+    internal fun injectSurfaceLease(lease: SessionSurfaceLease) {
+        surfaceLease = lease
+    }
 
     /**
      * Set by the voice layer: receives the action of a tapped card button. Invoked on the main
@@ -88,6 +126,7 @@ class CardOverlayManager @Inject constructor(
                 } catch (e: RuntimeException) {
                     Log.e(TAG, "attach failed: ${e.javaClass.simpleName}")
                     state.value = null
+                    releaseLease()
                 } finally {
                     latch.countDown()
                 }
@@ -107,6 +146,7 @@ class CardOverlayManager @Inject constructor(
     } catch (e: RuntimeException) {
         Log.e(TAG, "attach failed: ${e.javaClass.simpleName}")
         state.value = null
+        releaseLease()
         false
     }
 
@@ -136,6 +176,11 @@ class CardOverlayManager @Inject constructor(
         }
         val currentGeometry = geometry ?: return false
         val layout = layoutFor(currentGeometry) ?: return false
+        // Replacing the previous card ends its lease and drops a stale pending call confirmation
+        // before the new card takes over.
+        releaseLease()
+        placeCalls?.clearPending()
+        contactCalls?.clearPending()
         state.value = SurfaceState(card, layout.maxHeightPx)
         if (window == null) {
             window = try {
@@ -147,6 +192,11 @@ class CardOverlayManager @Inject constructor(
         val handle = window ?: return false
         applyWindowLayout(handle, layout)
         scheduleAutoHide(card.cardId, card.ttlMs)
+        leaseToken = if (card.actions.isNotEmpty()) {
+            surfaceLease?.acquire(CARD_SURFACE_PREFIX + card.cardId, ttlMs = card.ttlMs)
+        } else {
+            null
+        }
         return true
     }
 
@@ -234,7 +284,12 @@ class CardOverlayManager @Inject constructor(
         } catch (e: RuntimeException) {
             Log.w(TAG, "onAction failed: ${e.javaClass.simpleName}")
         } finally {
-            dismissActive()
+            // A Call/CallContact tap's ref must stay live for the launched executor coroutine to consume.
+            if (action is CardAction.Call || action is CardAction.CallContact) {
+                dismissActive(clearPending = false)
+            } else {
+                dismissActive(clearPending = true)
+            }
         }
     }
 
@@ -250,11 +305,29 @@ class CardOverlayManager @Inject constructor(
         dismissActive()
     }
 
-    private fun dismissActive() {
+    /**
+     * Takes the active card off screen and releases this card's surface lease. [clearPending] is
+     * true only for a non-Call card action, which cancels the pending place/contact call
+     * confirmation; a close, hide, auto-hide timeout, geometry loss or refusal drops only the card
+     * and keeps the pending confirmation and its own lease until the dispatcher's 60 s TTL,
+     * consumption or an explicit cancel/replace.
+     */
+    private fun dismissActive(clearPending: Boolean = false) {
+        releaseLease()
+        if (clearPending) {
+            placeCalls?.clearPending()
+            contactCalls?.clearPending()
+        }
         autoHide?.let { main.removeCallbacks(it) }
         autoHide = null
         state.value = null
         detach()
+    }
+
+    /** Releases the visible card's session lease; safe when absent or already released. */
+    private fun releaseLease() {
+        leaseToken?.release()
+        leaseToken = null
     }
 
     private fun detach() {
@@ -291,5 +364,6 @@ class CardOverlayManager @Inject constructor(
     private companion object {
         const val TAG = "CardOverlay"
         const val ATTACH_TIMEOUT_MS = 500L
+        const val CARD_SURFACE_PREFIX = "card:"
     }
 }
