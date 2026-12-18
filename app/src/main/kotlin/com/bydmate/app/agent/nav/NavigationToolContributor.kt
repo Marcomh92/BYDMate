@@ -3,6 +3,8 @@ package com.bydmate.app.agent.nav
 import com.bydmate.app.agent.AgentToolCall
 import com.bydmate.app.agent.AgentToolContributor
 import com.bydmate.app.agent.ToolResultContract
+import com.bydmate.app.navdata.NavGuidanceHub
+import com.bydmate.app.navdata.NavRouteFacts
 import javax.inject.Inject
 import javax.inject.Singleton
 import org.json.JSONArray
@@ -90,7 +92,15 @@ class NavigationToolContributor @Inject constructor(
 
     private fun status(): String {
         val provider = resolver.resolve()
-        val route = state.current()
+        val now = nowMs()
+        val snapshot = NavGuidanceHub.snapshot(now)
+        val facts = snapshot.routeFacts
+        val hubFamily = NavGuidanceHub.activeFamily()
+        val route = state.current()?.takeIf {
+            now - it.startedAtMs <= NavigationStateStore.MAX_ROUTE_AGE_MS &&
+                it.destination.isNotBlank() &&
+                (hubFamily == null || hubFamily == it.guidanceFamily())
+        }
         return JSONObject().apply {
             put("ok", true)
             put("provider", provider.id)
@@ -99,10 +109,20 @@ class NavigationToolContributor @Inject constructor(
             if (route == null) {
                 put("active_route", false)
             } else {
-                put("destination", route.destination.take(MAX_TEXT))
                 put("stops", JSONArray(route.waypoints.map { it.take(MAX_TEXT) }))
-                put("age_min", ((nowMs() - route.startedAtMs) / 60_000L).coerceAtLeast(0L))
+                put("age_min", ((now - route.startedAtMs) / 60_000L).coerceAtLeast(0L))
             }
+            val destination = route?.destination?.takeIf { it.isNotBlank() }
+                ?: facts.destination.takeIf { it.isNotBlank() }
+            destination?.let { put("destination", it.take(MAX_TEXT)) }
+            val destinationKnown = destination != null
+            put("guidance_active", snapshot.active)
+            put("destination_known", destinationKnown)
+            val hasLiveRoute = snapshot.active || facts.hasData || route != null
+            if (!destinationKnown && hasLiveRoute) {
+                put("hint", NavRouteFacts.DESTINATION_UNKNOWN_HINT)
+            }
+            RouteFactsJson.put(this, facts, now)
             put("note", STATUS_NOTE)
         }.toString()
     }
@@ -228,7 +248,8 @@ class NavigationToolContributor @Inject constructor(
         )
         const val PROVIDER_CHANGED =
             "The navigator changed after the route started — restart the route to add a stop."
-        const val STATUS_NOTE = "Live guidance is in the trip context; here is only the launched route."
+        const val STATUS_NOTE =
+            "Launched route fields are included; live guidance and route facts are shown when available."
 
         private fun navFailure(status: String, reason: String, message: String): String = JSONObject()
             .put("ok", false)

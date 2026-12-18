@@ -29,26 +29,40 @@ internal data class ResolvedPlace(
     val index: Int?,
 )
 
+/** Outcome of resolving a place tool call against the cached selection state. */
+internal sealed interface PlaceResolution {
+    /** A cached/selected candidate matched; no backend lookup is needed. */
+    data class Resolved(val place: ResolvedPlace) : PlaceResolution
+
+    /** The supplied selection did not identify one returned option; keep the snapshot alive. */
+    data class Unmatched(val options: List<String>) : PlaceResolution
+
+    /** No cached candidate matched; the caller may perform a fresh backend lookup. */
+    data object None : PlaceResolution
+}
+
 /**
- * Fail-closed city compatibility between a known/presented city and a requested city.
- * A missing requested city accepts any known city; a requested city never matches an unknown city.
+ * City compatibility for reusing a cached answer. A cached snapshot whose city was never known
+ * accepts an answer that names a city, because the candidate itself was returned for the current
+ * lookup and the model only repeats the city for context.
  */
-internal fun cityMatches(presentedCity: String?, requestedCity: String?): Boolean {
+internal fun cityMatchesForAnswer(presentedCity: String?, requestedCity: String?): Boolean {
     if (requestedCity == null) return true
-    if (presentedCity == null) return false
+    if (presentedCity == null) return true
     return presentedCity.equals(requestedCity, ignoreCase = true)
 }
 
 /**
- * Bounded in-memory snapshots for place selection: the multi-match candidate list a choice
- * overlay or `brave_place_search` returned, and the last selected/presented place.
+ * Bounded in-memory snapshots for place selection: the multi-match candidate list a model-first
+ * result or choice overlay returned, and the last selected/presented place.
  *
- * Selection from the overlay, a spoken label, or a spoken ordinal resolves from these complete
- * [PlaceDetails] objects — including the backend phone and coordinates — so showing the chosen
- * Place card needs no second resolver/API call. A snapshot expires with the 60 s choice TTL
- * ([ChoiceSessionManager.TTL_MS]), is replaced by a newer candidate list, and is cleared on
- * consumption, selection, cancellation, or expiry. At most one candidate list ([MAX_CANDIDATES]
- * entries: the provider ceiling) and one selected/presented place are held.
+ * Selection from the overlay, a spoken label, a model `selection` argument, or a spoken ordinal
+ * resolves from these complete [PlaceDetails] objects — including the backend phone and
+ * coordinates — so showing the chosen Place card needs no second resolver/API call. A snapshot
+ * expires with the 60 s choice TTL ([ChoiceSessionManager.TTL_MS]), is replaced by a newer
+ * candidate list, and is cleared on consumption, selection, cancellation, or expiry. At most one
+ * candidate list ([MAX_CANDIDATES] entries: the provider ceiling) and one selected/presented place
+ * are held.
  */
 @Suppress("TooManyFunctions") // snapshot and last-resolved store with test seams
 @Singleton
@@ -63,21 +77,48 @@ class PlaceCandidateStore @Inject constructor(
 
     private class Snapshot(
         val choiceId: String?,
+        val query: String?,
         val city: String?,
         val atMs: Long,
         val candidates: List<PlaceCandidate>,
     )
 
-    private class Record(
+    private data class Record(
         val candidate: PlaceCandidate,
         val city: String?,
         val atMs: Long,
         val presentedTurnId: Long?,
         val index: Int?,
+        val sourceQuery: String?,
+        val fromSelection: Boolean,
     )
 
     private var snapshot: Snapshot? = null
     private var lastResolved: Record? = null
+
+    /**
+     * Stores a model-first candidate list from `multiple_matches` without a choice session, keyed
+     * by [query] so a repeated call or `selection` resolves from it. An empty result is ignored.
+     * A new list replaces any earlier snapshot: callers cancel a live place overlay first so the
+     * overlay cannot point at candidates the list just superseded.
+     */
+    @Synchronized
+    internal fun putCandidates(
+        query: String,
+        city: String?,
+        candidates: List<PlaceCandidate>,
+    ) {
+        val limited = bounded(candidates)
+        if (limited.isEmpty()) return
+        snapshot = Snapshot(
+            choiceId = null,
+            query = query.trim().takeIf { it.isNotEmpty() },
+            city = trimCity(city),
+            atMs = nowMs(),
+            candidates = limited,
+        )
+        lastResolved = null
+    }
 
     /**
      * Stores the complete candidate list behind an overlay choice [choiceId], replacing any
@@ -88,36 +129,35 @@ class PlaceCandidateStore @Inject constructor(
         choiceId: String,
         city: String?,
         candidates: List<PlaceCandidate>,
+        query: String? = null,
     ) {
-        snapshot = Snapshot(choiceId, trimCity(city), nowMs(), bounded(candidates))
+        snapshot = Snapshot(
+            choiceId = choiceId,
+            query = query?.trim()?.takeIf { it.isNotEmpty() },
+            city = trimCity(city),
+            atMs = nowMs(),
+            candidates = bounded(candidates),
+        )
         lastResolved = null
     }
 
-    /**
-     * Stores the complete candidate list a search tool returned (e.g. `brave_place_search`),
-     * replacing any previous search candidate list. An empty result is ignored and a live choice
-     * snapshot is never replaced, so an unrelated empty search cannot erase the list behind an
-     * open overlay or the last selected/presented place. [city] narrows reuse exactly like the
-     * overlay path.
-     */
+    /** Compatibility wrapper for a candidate list stored without a query key (existing tests). */
     @Synchronized
     internal fun putSearchCandidates(
         city: String?,
         candidates: List<PlaceCandidate>,
     ) {
-        val limited = bounded(candidates)
-        if (limited.isEmpty()) return
-        val now = nowMs()
-        prune(now)
-        if (snapshot?.choiceId != null) return
-        snapshot = Snapshot(null, trimCity(city), now, limited)
-        lastResolved = null
+        putCandidates("", city, candidates)
     }
 
-    /** A new choice session replaces the previous one, so its candidate snapshot is stale. */
+    /**
+     * A new choice session replaces the previous place choice, so its candidate snapshot is stale.
+     * Non-place choices leave the place snapshot intact so presenting another list cannot erase a
+     * live place selection.
+     */
     @Synchronized
-    internal fun onChoicePresented() {
-        snapshot = null
+    internal fun onChoicePresented(kind: String) {
+        if (kind == "place") snapshot = null
     }
 
     /** A choice session for [choiceId] was resolved, cancelled, replaced, or expired. */
@@ -128,60 +168,150 @@ class PlaceCandidateStore @Inject constructor(
 
     /**
      * Moves the option picked in [selection] from the snapshot into the last-resolved record.
-     * The record keeps the full backend place (phone included) for the follow-up tool turn.
+     * The record keeps the full backend place (phone included) and is consumed deterministically
+     * by the next place tool call, even if that call repeats or paraphrases the query.
      */
     @Synchronized
     internal fun onSelection(selection: ChoiceSelection) {
         val active = snapshot ?: return
-        if (active.choiceId != selection.choiceId) return
+        if (active.choiceId == null || active.choiceId != selection.choiceId) return
         val byIndex = active.candidates.getOrNull(selection.index - 1)
         val candidate = byIndex ?: active.candidates.firstOrNull {
             normalize(it.label) == normalize(selection.label)
+        } ?: active.candidates.firstOrNull {
+            normalize(it.place.name) == normalize(selection.label)
         } ?: return
         lastResolved = Record(
-            candidate,
-            active.city,
-            nowMs(),
+            candidate = candidate,
+            city = active.city,
+            atMs = nowMs(),
             presentedTurnId = null,
             index = active.candidates.indexOf(candidate) + 1,
+            sourceQuery = active.query,
+            fromSelection = true,
         )
         snapshot = null
     }
 
     /**
-     * Returns the cached candidate matching [query] (label, place name, label prefix, or a spoken
-     * ordinal against the candidate list) and [city], without touching any backend.
+     * Resolves a place tool answer against the cached selection state without touching the backend.
      *
-     * A match in the active snapshot consumes it and becomes the last-resolved record. A match on
-     * the last selected/presented place returns it with its earlier card turn. An unmatched query
-     * drops the active snapshot so stale options cannot leak into a different lookup; the last
-     * presented place stays until replaced or expired.
+     * Order: (1) a pick from the overlay is consumed once regardless of the repeated query/city;
+     * (2) an explicit model [selection] resolves from the active snapshot (or last resolved place)
+     * and returns [PlaceResolution.Unmatched] without dropping the snapshot when it matches
+     * nothing; (3) the active snapshot is matched by query/address/ordinal; (4) the last presented
+     * place is reused for a matching query. An unmatched query keeps the active snapshot so the
+     * caller can re-offer the same candidates instead of re-running the lookup.
      */
     @Synchronized
-    internal fun resolve(query: String, city: String?): ResolvedPlace? {
+    internal fun resolveAnswer(
+        query: String,
+        city: String?,
+        selection: String?,
+    ): PlaceResolution {
         val now = nowMs()
         prune(now)
-        val normalized = normalize(query)
-        if (normalized.isEmpty()) return null
+        consumeOverlayPick()?.let { return it }
         val requestedCity = trimCity(city)
-        lastResolved?.let { record ->
-            if (cityMatches(record.city, requestedCity) && recordMatches(record, query, normalized)) {
-                return ResolvedPlace(record.candidate, record.city, record.presentedTurnId, record.index)
+        val normalizedQuery = normalize(query)
+        val explicitSelection = selection?.trim()?.takeIf { it.isNotEmpty() }
+        return if (explicitSelection != null) {
+            resolveExplicitSelection(query, normalizedQuery, explicitSelection, requestedCity, now)
+        } else {
+            resolveByQuery(query, normalizedQuery, requestedCity, now)
+        }
+    }
+
+    private fun consumeOverlayPick(): PlaceResolution.Resolved? {
+        val record = lastResolved ?: return null
+        if (!record.fromSelection) return null
+        lastResolved = record.copy(fromSelection = false)
+        return record.resolved(presentedTurnId = null)
+    }
+
+    private fun resolveExplicitSelection(
+        query: String,
+        normalizedQuery: String,
+        explicitSelection: String,
+        requestedCity: String?,
+        now: Long,
+    ): PlaceResolution {
+        val normalizedSelection = normalize(explicitSelection)
+        val active = snapshot
+        if (active != null && normalizedSelection.isNotEmpty() &&
+            snapshotMatchesQuery(active, query, normalizedQuery)
+        ) {
+            val candidate = matchCandidate(active.candidates, explicitSelection, normalizedSelection)
+            return if (candidate != null) {
+                consume(active, candidate, requestedCity, now)
+            } else {
+                PlaceResolution.Unmatched(active.candidates.map { it.label })
             }
         }
+        val record = lastResolved
+        if (record != null && normalizedSelection.isNotEmpty() &&
+            recordMatches(record, explicitSelection, normalizedSelection)
+        ) {
+            return record.resolved()
+        }
+        return PlaceResolution.Unmatched(emptyList())
+    }
+
+    private fun resolveByQuery(
+        query: String,
+        normalizedQuery: String,
+        requestedCity: String?,
+        now: Long,
+    ): PlaceResolution {
+        if (normalizedQuery.isEmpty()) return PlaceResolution.None
+        val active = snapshot
+        if (active != null && cityMatchesForAnswer(active.city, requestedCity)) {
+            matchCandidate(active.candidates, query, normalizedQuery)?.let { candidate ->
+                return consume(active, candidate, requestedCity, now)
+            }
+        }
+        val record = lastResolved
+        if (record != null && cityMatchesForAnswer(record.city, requestedCity) &&
+            recordMatches(record, query, normalizedQuery)
+        ) {
+            return record.resolved()
+        }
+        return PlaceResolution.None
+    }
+
+    private fun Record.resolved(presentedTurnId: Long? = this.presentedTurnId): PlaceResolution.Resolved =
+        PlaceResolution.Resolved(
+            ResolvedPlace(candidate, city, presentedTurnId = presentedTurnId, index = index),
+        )
+
+    /** Legacy helper returning only a resolved cached place (existing tests). */
+    @Synchronized
+    internal fun resolve(query: String, city: String?): ResolvedPlace? =
+        when (val result = resolveAnswer(query, city, selection = null)) {
+            is PlaceResolution.Resolved -> result.place
+            is PlaceResolution.Unmatched -> null
+            PlaceResolution.None -> null
+        }
+
+    /**
+     * The live candidate list when it belongs to [query]/[city], for `show_choices` or re-offering
+     * a `multiple_matches` result without another backend lookup. Null when no compatible list is
+     * live.
+     */
+    @Synchronized
+    internal fun activeCandidates(query: String, city: String?): List<PlaceCandidate>? {
+        prune(nowMs())
         val active = snapshot ?: return null
-        if (!cityMatches(active.city, requestedCity)) {
-            snapshot = null
-            return null
+        if (!cityMatchesForAnswer(active.city, trimCity(city))) return null
+        val normalizedQuery = normalize(query)
+        if (normalizedQuery.isEmpty()) return active.candidates
+        if (active.query != null && normalize(active.query) == normalizedQuery) {
+            return active.candidates
         }
-        val candidate = matchCandidate(active.candidates, query, normalized) ?: run {
-            snapshot = null
-            return null
+        if (matchCandidate(active.candidates, query, normalizedQuery) != null) {
+            return active.candidates
         }
-        val index = active.candidates.indexOf(candidate) + 1
-        lastResolved = Record(candidate, active.city, now, presentedTurnId = null, index = index)
-        snapshot = null
-        return ResolvedPlace(candidate, active.city, presentedTurnId = null, index = index)
+        return null
     }
 
     /**
@@ -195,10 +325,16 @@ class PlaceCandidateStore @Inject constructor(
         city: String?,
         turnId: Long,
     ) {
-        val existingIndex = lastResolved
-            ?.takeIf { it.candidate.place == candidate.place }
-            ?.index
-        lastResolved = Record(candidate, trimCity(city), nowMs(), turnId, existingIndex)
+        val existing = lastResolved?.takeIf { it.candidate.place == candidate.place }
+        lastResolved = Record(
+            candidate = candidate,
+            city = trimCity(city),
+            atMs = nowMs(),
+            presentedTurnId = turnId,
+            index = existing?.index,
+            sourceQuery = existing?.sourceQuery,
+            fromSelection = false,
+        )
     }
 
     /** Drops the last-resolved place, e.g. once a call was placed from it. */
@@ -213,9 +349,16 @@ class PlaceCandidateStore @Inject constructor(
         snapshot = null
     }
 
-    /** The choice session id the active snapshot belongs to, or null for search-result snapshots. */
+    /** The choice session id the active snapshot belongs to, or null for model-first snapshots. */
     @Synchronized
     internal fun activeChoiceId(): String? = snapshot?.choiceId
+
+    /** The city the active candidate snapshot was scoped to, if any. */
+    @Synchronized
+    internal fun activeCity(): String? {
+        prune(nowMs())
+        return snapshot?.city
+    }
 
     /** Clears all cached place state; test seam and cancellation hook. */
     @Synchronized
@@ -232,12 +375,43 @@ class PlaceCandidateStore @Inject constructor(
     private fun bounded(candidates: List<PlaceCandidate>): List<PlaceCandidate> =
         candidates.take(MAX_CANDIDATES)
 
+    private fun consume(
+        active: Snapshot,
+        candidate: PlaceCandidate,
+        requestedCity: String?,
+        now: Long,
+    ): PlaceResolution.Resolved {
+        val index = active.candidates.indexOf(candidate) + 1
+        val record = Record(
+            candidate = candidate,
+            city = active.city ?: requestedCity,
+            atMs = now,
+            presentedTurnId = null,
+            index = index,
+            sourceQuery = active.query,
+            fromSelection = false,
+        )
+        lastResolved = record
+        snapshot = null
+        return PlaceResolution.Resolved(
+            ResolvedPlace(candidate, record.city, presentedTurnId = null, index = index),
+        )
+    }
+
+    private fun snapshotMatchesQuery(active: Snapshot, rawQuery: String, normalized: String): Boolean {
+        if (normalized.isEmpty()) return true
+        if (active.query != null && normalize(active.query) == normalized) return true
+        return matchCandidate(active.candidates, rawQuery, normalized) != null
+    }
+
     private fun recordMatches(record: Record, rawQuery: String, normalized: String): Boolean {
         val candidate = record.candidate
         if (normalize(candidate.label) == normalized || normalize(candidate.place.name) == normalized) {
             return true
         }
-        if (normalize(candidate.label).startsWith(normalized)) return true
+        if (normalized.isNotEmpty() && normalize(candidate.label).startsWith(normalized)) return true
+        if (normalized.isNotEmpty() && record.sourceQuery?.let { normalize(it) } == normalized) return true
+        if (matchesTokens(candidate, normalized)) return true
         val index = record.index ?: return false
         return ordinalIndex(rawQuery, index) == index
     }
@@ -247,6 +421,7 @@ class PlaceCandidateStore @Inject constructor(
         rawQuery: String,
         normalized: String,
     ): PlaceCandidate? {
+        if (normalized.isEmpty()) return null
         val exact = candidates.filter {
             normalize(it.label) == normalized || normalize(it.place.name) == normalized
         }
@@ -254,13 +429,38 @@ class PlaceCandidateStore @Inject constructor(
         if (exact.size > 1) return null
         val prefix = candidates.filter { normalize(it.label).startsWith(normalized) }
         prefix.singleOrNull()?.let { return it }
-        if (candidates.size <= 1) return null
-        val options = candidates.mapIndexed { index, candidate ->
-            ChoiceOption("o${index + 1}", candidate.label)
+        if (normalized.length >= MIN_CONTAINMENT) {
+            val contained = candidates.filter { normalize(it.label).contains(normalized) }
+            contained.singleOrNull()?.let { return it }
         }
-        val parsed = ChoiceIndexParser.parse(rawQuery, options)
-        return (parsed as? ParsedChoice.Ordinal)?.let { candidates.getOrNull(it.index - 1) }
+        if (candidates.size > 1) {
+            val options = candidates.mapIndexed { index, candidate ->
+                ChoiceOption("o${index + 1}", candidate.label)
+            }
+            val parsed = ChoiceIndexParser.parse(rawQuery, options)
+            (parsed as? ParsedChoice.Ordinal)?.let { return candidates.getOrNull(it.index - 1) }
+        }
+        val tokenMatches = candidates.filter { candidate -> matchesTokens(candidate, normalized) }
+        return tokenMatches.singleOrNull()
     }
+
+    private fun matchesTokens(candidate: PlaceCandidate, normalizedQuery: String): Boolean {
+        val queryTokens = tokensOf(normalizedQuery)
+        if (queryTokens.isEmpty()) return false
+        val haystack = normalize(
+            listOf(
+                candidate.label,
+                candidate.place.name,
+                candidate.place.address.orEmpty(),
+            ).joinToString(" "),
+        )
+        return queryTokens.all { token -> haystack.contains(token) }
+    }
+
+    private fun tokensOf(normalized: String): List<String> =
+        normalized.split(' ').filter { token ->
+            token.length >= MIN_TOKEN_LENGTH && token !in STOPWORDS
+        }
 
     private fun ordinalIndex(rawQuery: String, maxIndex: Int): Int? {
         if (maxIndex < 1) return null
@@ -272,11 +472,24 @@ class PlaceCandidateStore @Inject constructor(
     private fun trimCity(raw: String?): String? = raw?.trim()?.takeIf { it.isNotEmpty() }
 
     private fun normalize(value: String): String =
-        value.trim().lowercase(Locale.ROOT).replace('ё', 'е').replace(WHITESPACE, " ")
+        value.trim()
+            .lowercase(Locale.ROOT)
+            .replace('ё', 'е')
+            .replace(PUNCTUATION, " ")
+            .replace(WHITESPACE, " ")
+            .trim()
 
     private companion object {
         /** Provider ceiling (Brave place count max); bounds the single in-memory snapshot. */
         const val MAX_CANDIDATES = 50
+        const val MIN_CONTAINMENT = 4
+        const val MIN_TOKEN_LENGTH = 2
         val WHITESPACE = Regex("\\s+")
+        val PUNCTUATION = Regex("[«»\"'`.,!?;:()\\[\\]—–-]")
+        val STOPWORDS = setOf(
+            "on", "at", "in", "of", "the", "one", "near", "by", "and", "to",
+            "street", "st", "place", "address", "city",
+            "на", "в", "и", "ул", "улица", "д", "дом", "рядом", "возле",
+        )
     }
 }

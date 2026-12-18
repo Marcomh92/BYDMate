@@ -6,7 +6,7 @@ import com.bydmate.app.agent.contacts.ContactNormalizer
 import com.bydmate.app.agent.place.PlaceCandidate
 import com.bydmate.app.agent.place.PlaceCandidateStore
 import com.bydmate.app.agent.place.PlaceDetails
-import com.bydmate.app.agent.place.cityMatches
+import com.bydmate.app.agent.place.cityMatchesForAnswer
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
@@ -170,25 +170,54 @@ class PlaceCallDispatcher @Inject constructor(
     }
 
     /**
-     * Finds the live pending confirmation whose keys/city match [query], or null after clearing an
-     * expired one. [PendingMatch.canDial] is true only when the pending record was created in a
-     * strictly earlier turn; a same-turn call never dials.
+     * Finds the live pending confirmation whose keys/city match [query] or [selection], or null
+     * after clearing an expired one. [PendingMatch.canDial] is true only when the pending record
+     * was created in a strictly earlier turn; a same-turn call never dials. A pending record with
+     * no known city accepts an answer that names one.
      */
     internal fun matchPending(
         query: String,
         city: String?,
         turnId: Long,
         atMs: Long = nowMs(),
+        selection: String? = null,
     ): PendingMatch? {
-        val normalized = normalize(query)
-        if (normalized.isEmpty()) return null
+        val candidates = listOfNotNull(
+            normalize(query).takeIf { it.isNotEmpty() },
+            selection?.trim()?.takeIf { it.isNotEmpty() }?.let(::normalize)?.takeIf { it.isNotEmpty() },
+        )
+        if (candidates.isEmpty()) return null
         synchronized(this) {
             pruneLocked(atMs)
             val active = pending ?: return null
-            if (normalized !in active.keys) return null
-            if (!cityMatches(active.city, city?.trim()?.takeIf { it.isNotEmpty() })) return null
+            if (candidates.none { matchesPendingKeys(it, active.keys) }) return null
+            if (!cityMatchesForAnswer(active.city, city?.trim()?.takeIf { it.isNotEmpty() })) return null
             return PendingMatch(active, canDial = active.createdTurnId < turnId)
         }
+    }
+
+    private fun matchesPendingKeys(normalized: String, keys: Set<String>): Boolean {
+        if (normalized in keys) return true
+        // Only a shorter query abbreviation of a pending key may match: a longer new query that
+        // merely starts with the earlier query names a different place (for example "pizza" vs
+        // "Pizza Hut") and must never consume the pending confirmation.
+        if (normalized.length >= MIN_PREFIX_MATCH && keys.any { it.startsWith(normalized) }) {
+            return true
+        }
+        val tokens = normalized.split(' ').filter { it.isNotEmpty() && it !in STOPWORDS }
+        if (tokens.isEmpty()) return false
+        // Every non-stopword query token must match a token of one pending key, so a
+        // single-letter qualifier (for example "А" vs "Б") still tells two places apart.
+        return keys.any { key ->
+            val keyTokens = key.split(' ')
+            tokens.all { token -> keyTokens.any { keyToken -> tokenMatches(token, keyToken) } }
+        }
+    }
+
+    private fun tokenMatches(queryToken: String, keyToken: String): Boolean {
+        if (queryToken == keyToken) return true
+        if (queryToken.length < MIN_PREFIX_MATCH || keyToken.length < MIN_PREFIX_MATCH) return false
+        return keyToken.startsWith(queryToken)
     }
 
     /**
@@ -370,13 +399,25 @@ class PlaceCallDispatcher @Inject constructor(
         if (place.id.isNotBlank()) place.id else "${place.name}|${place.address.orEmpty()}"
 
     private fun normalize(value: String): String =
-        value.trim().lowercase(Locale.ROOT).replace(WHITESPACE, " ")
+        value.trim()
+            .lowercase(Locale.ROOT)
+            .replace('ё', 'е')
+            .replace(PUNCTUATION, " ")
+            .replace(WHITESPACE, " ")
+            .trim()
 
     private companion object {
         const val TAG = "PlaceCall"
         const val TTL_MS = 60_000L
         const val MAX_REFS = 8
         const val PENDING_SURFACE_ID = "place-call-pending"
+        const val MIN_PREFIX_MATCH = 4
         val WHITESPACE = Regex("\\s+")
+        val PUNCTUATION = Regex("[«»\"'`.,!?;:()\\[\\]—–-]")
+        val STOPWORDS = setOf(
+            "on", "at", "in", "of", "the", "one", "near", "by", "and", "to",
+            "street", "st", "place", "address", "city",
+            "на", "в", "и", "ул", "улица", "д", "дом", "рядом", "возле",
+        )
     }
 }

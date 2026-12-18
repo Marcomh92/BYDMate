@@ -7,26 +7,24 @@ import com.bydmate.app.agent.call.PlaceDialOutcome
 import com.bydmate.app.agent.cards.CardDisposition
 import com.bydmate.app.agent.cards.CardEmissionGate
 import com.bydmate.app.agent.cards.CardSurfaceHints
-import com.bydmate.app.agent.poi.PoiBackendResolver
 import com.bydmate.app.agent.poi.RouteAnchor
-import com.bydmate.app.data.repository.SettingsRepository
-import java.util.Locale
 import javax.inject.Inject
 import javax.inject.Singleton
 import org.json.JSONObject
 
 /**
- * Executes `call_place{query, city?}`: resolves a place, shows its Place card, and enforces the
- * two-step calling contract.
+ * Executes `call_place{query, city?, selection?, show_choices?}`: resolves a place, shows its
+ * Place card, and enforces the two-step calling contract.
  *
- * Resolution order: (1) a pending confirmation matching the query created in a strictly earlier
- * turn consumes once and dials; (2) a cached/selected/presented place from [PlaceCandidateStore]
- * (selected snapshot, `place_details`, or `brave_place_search`) reuses the backend `PlaceDetails`
- * with no API call — if its result was presented in an earlier turn it dials directly without
- * extra confirmation, otherwise it displays the selected card and asks confirmation; (3) an
- * active place lookup handles zero, one, or several results, falling back to the Brave backend
- * only when a Brave key is configured and `poi_source` is left auto/blank. Multiple matches use
- * the existing choice overlay and store the complete candidate list.
+ * Resolution order: (1) a pending confirmation matching the query/selection created in a strictly
+ * earlier turn consumes once and dials; (2) a cached/selected/presented place from
+ * [PlaceCandidateStore] (overlay pick, `place_details`, or a model-first candidate list) reuses
+ * the backend `PlaceDetails` with no API call — if its result was presented in an earlier turn it
+ * dials directly without extra confirmation, otherwise it displays the selected card and asks
+ * confirmation; (3) the active configured place lookup handles zero, one, or several results.
+ * Multiple matches return their option labels to the model first (`multiple_matches`); choosing
+ * with `selection` resolves from cache, while `show_choices=true` shows the choice overlay only
+ * when the model judges the match truly ambiguous.
  *
  * A direct "call place X" never dials in the same tool-execution turn: it shows the selected Place
  * card and returns `confirmation_requested` (a pending record stamped with the current turn id),
@@ -41,7 +39,6 @@ import org.json.JSONObject
 class PlaceCallFlow @Inject constructor(
     private val resolver: PlaceDetailsResolver,
     private val location: CurrentLocationSource,
-    private val settings: SettingsRepository,
     private val candidates: PlaceCandidateStore,
     private val dispatcher: PlaceCallDispatcher,
     private val presenter: PlaceDetailsToolContributor,
@@ -61,19 +58,35 @@ class PlaceCallFlow @Inject constructor(
         val query = args.optString("query").trim()
         if (query.isEmpty()) return failure("missing_query", MISSING_QUERY_HINT)
         val city = args.optString("city").trim().takeIf { it.isNotEmpty() }
+        val selection = args.optString("selection").trim().takeIf { it.isNotEmpty() }
+        val showChoices = args.optBoolean("show_choices", false)
         val turnId = turnGate.currentTurnId()
         val atMs = nowMs()
-        dispatcher.matchPending(query, city, turnId, atMs)?.let { match ->
+        dispatcher.matchPending(query, city, turnId, atMs, selection)?.let { match ->
             return handlePending(match, query)
         }
         dispatcher.clearPending()
         val origin = location.current()
-        candidates.resolve(query, city)?.let { cached ->
-            return handleCached(cached, query, city, origin, turnId, atMs)
+        when (val answer = candidates.resolveAnswer(query, city, selection)) {
+            is PlaceResolution.Resolved -> {
+                return handleCached(answer.place, query, city, origin, turnId, atMs)
+            }
+            is PlaceResolution.Unmatched -> return presenter.selectionUnmatchedJson(answer.options)
+            PlaceResolution.None -> Unit
         }
-        return when (val lookup = activeLookup(query, city, origin)) {
+        val active = candidates.activeCandidates(query, city)
+        if (active != null) {
+            return if (showChoices) {
+                presenter.presentChoicesFromCandidates(active, candidates.activeCity() ?: city, query)
+            } else {
+                presenter.multipleMatchesJson(active.map { it.label }, CallToolContributor.TOOL_CALL_PLACE)
+            }
+        }
+        val lookup = resolver.lookup(query, city, origin, presenter.voiceLanguage().code)
+        return when (lookup) {
             is PlaceLookupResult.Failed -> failure(lookup.status, lookup.hint)
-            is PlaceLookupResult.Found -> handleLookup(lookup, query, city, origin, turnId, atMs)
+            is PlaceLookupResult.Found ->
+                handleLookup(lookup, query, city, origin, turnId, atMs, showChoices)
         }
     }
 
@@ -129,12 +142,27 @@ class PlaceCallFlow @Inject constructor(
         origin: RouteAnchor?,
         turnId: Long,
         atMs: Long,
+        showChoices: Boolean,
     ): String {
         val unique = lookup.places.distinctBy(presenter::placeIdentity).take(MAX_CHOICES)
+        val paired = unique.map { place ->
+            PlaceCandidate(place, lookup.source, presenter.choiceLabelOf(place))
+        }
         return when {
-            unique.isEmpty() -> failure("not_found", notFoundHint(query))
-            unique.size > 1 -> presenter.presentChoices(unique, lookup.source, city)
-            else -> handleSingle(unique.first(), lookup.source, query, city, origin, turnId, atMs)
+            paired.isEmpty() -> failure("not_found", notFoundHint(query))
+            paired.size > 1 -> {
+                if (showChoices) {
+                    presenter.presentChoicesFromCandidates(paired, city, query)
+                } else {
+                    presenter.cancelLivePlaceChoice()
+                    candidates.putCandidates(query, city, paired)
+                    presenter.multipleMatchesJson(
+                        paired.map { it.label },
+                        CallToolContributor.TOOL_CALL_PLACE,
+                    )
+                }
+            }
+            else -> handleSingle(paired.first().place, lookup.source, query, city, origin, turnId, atMs)
         }
     }
 
@@ -200,28 +228,6 @@ class PlaceCallFlow @Inject constructor(
             CardDisposition.UNAVAILABLE -> HINT_CONFIRM_SPOKEN
         }
         return confirmationJson(candidate.place, candidate.source, query, hint, disposition)
-    }
-
-    /**
-     * The active place lookup. Falls back to the Brave place backend only when the primary lookup
-     * fails, a Brave API key is configured, and `poi_source` is left blank/auto. An explicit
-     * `poi_source` (`google`, `osm`, `brave`) is an honest promise: its failure is returned as-is
-     * instead of silently switching backends.
-     */
-    private suspend fun activeLookup(
-        query: String,
-        city: String?,
-        origin: RouteAnchor?,
-    ): PlaceLookupResult {
-        val language = presenter.voiceLanguage().code
-        val primary = resolver.lookup(query, city, origin, language)
-        if (primary !is PlaceLookupResult.Failed) return primary
-        val source = settings.getString(SettingsRepository.KEY_POI_SOURCE, "").trim().lowercase(Locale.ROOT)
-        if (source.isNotEmpty() && source != PoiBackendResolver.SOURCE_AUTO) return primary
-        val braveKey = settings.getString(SettingsRepository.KEY_BRAVE_API_KEY, "").trim()
-        if (braveKey.isEmpty()) return primary
-        val brave = resolver.lookupBrave(query, city, origin, language)
-        return if (brave is PlaceLookupResult.Found) brave else primary
     }
 
     private fun confirmationJson(

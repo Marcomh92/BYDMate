@@ -21,7 +21,7 @@ internal fun findOnRouteSchema(): JSONObject = JSONObject()
                 "Find places along the active app route and present a choice list (or " +
                     "spoken_only labels without a screen). Use for gas/food/coffee/parking/" +
                     "pharmacy/toilet/supermarket along the way; not for a specific place " +
-                    "(place_details when offered), nearby area search or EV chargers " +
+                    "(place_details), nearby area search or EV chargers " +
                     "(find_chargers). Requires a fresh active route: on no_route/" +
                     "not_enough_points/geocode_failed ask the destination or say the route " +
                     "could not be resolved — never guess the corridor. When an option is " +

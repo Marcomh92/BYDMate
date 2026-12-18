@@ -12,6 +12,7 @@ import com.bydmate.app.diagnostics.Trace
 import com.bydmate.app.diagnostics.TraceArea
 import com.bydmate.app.navdata.NavGuidanceHub
 import com.bydmate.app.navdata.NavPackages
+import com.bydmate.app.navdata.NavRouteFacts
 import com.bydmate.app.navdata.UnknownManeuverGate
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -23,8 +24,9 @@ import java.util.concurrent.ConcurrentHashMap
  *  (2) it mirrors the Yandex Navigator/Maps ongoing notification into NaviRouteHolder
  *  (raw text for the get_route_info voice tool) and into NavGuidanceHub through the rich
  *  RemoteViews parser (donor port: cameras, maneuver PNGs, minimized-window guidance).
- *  No other package's notifications are read or stored. Listener access is self-granted
- *  through the helper daemon (see MediaSessionGrant). */
+ *  Google Maps notifications take a separate path: its own parser reads route facts only
+ *  (never the Yandex parser or holder). No other package's notifications are read or stored.
+ *  Listener access is self-granted through the helper daemon (see MediaSessionGrant). */
 @Suppress("TooManyFunctions") // framework callbacks plus the pure parsing helpers they share
 class MediaSessionListenerService : NotificationListenerService() {
 
@@ -68,10 +70,16 @@ class MediaSessionListenerService : NotificationListenerService() {
     /** Where the unknown-maneuver lines go; logcat in production, a collector in tests. */
     internal var unknownManeuverSink: (String) -> Unit = { Log.i(TAG, it) }
     internal var emptyShapeSink: (String) -> Unit = { Log.i(TAG, it) }
+    /** Where shape-only Google Maps notification lines go; logcat in production, a collector in tests. */
+    internal var googleShapeSink: (String) -> Unit = { Log.i(TAG, it) }
     // Maneuver icon names this lane could not map, a line per name per 5 min (lane thread).
     private val unknownManeuvers = UnknownManeuverGate(UnknownManeuverGate.MIN_INTERVAL_MS)
     /** One shape line per outcome kind per 5 min (#301). */
     private val emptyShapes = UnknownManeuverGate(UnknownManeuverGate.MIN_INTERVAL_MS)
+    /** Shape-only Google Maps diagnostic, gated like the other field logs. */
+    private val googleShapes = UnknownManeuverGate(UnknownManeuverGate.MIN_INTERVAL_MS)
+    /** Id of the latest Google navigation notification that produced route facts. */
+    @Volatile private var latestGoogleNotifId: Int? = null
 
     /** Where the notification trace goes (issue #199); logcat in production, a collector in tests. */
     internal var naviNotifSink: (String) -> Unit = { Log.i(TAG, it) }
@@ -117,6 +125,19 @@ class MediaSessionListenerService : NotificationListenerService() {
             val pkg = sbn.packageName
             val id = sbn.id
             if (isMediaNotification(notification)) return
+            if (NavPackages.isGoogle(pkg)) {
+                if (!GoogleMapsNotificationParser.isNavigationNotification(notification)) return
+                val googleLane = lane
+                if (googleLane != null) {
+                    googleLane.onPosted(
+                        richTask = Runnable { processGooglePost(notification, pkg, id) },
+                        legacyStep = Runnable { },
+                    )
+                } else {
+                    processGooglePost(notification, pkg, id)
+                }
+                return
+            }
             // Enqueue-first (spec R3): the lane task enters the queue BEFORE the
             // legacy step so rich processing follows binder callback order.
             // Null lane (onDestroy teardown race): rich channel is gone, but the
@@ -139,6 +160,16 @@ class MediaSessionListenerService : NotificationListenerService() {
         if (sbn == null) return
         runCatching {
             if (sbn.packageName !in NavPackages.NOTIFICATION_SOURCES) return
+            if (NavPackages.isGoogle(sbn.packageName)) {
+                val id = sbn.id
+                val googleLane = lane
+                if (googleLane != null) {
+                    googleLane.enqueue(Runnable { processGoogleRemoval(id) })
+                } else {
+                    processGoogleRemoval(id)
+                }
+                return
+            }
             // Donor removal semantics: never deactivate immediately - Navigator
             // flickers its notification on refresh. The debounced grace check runs
             // on the lane; the raw-text holder clears right away as before.
@@ -192,6 +223,51 @@ class MediaSessionListenerService : NotificationListenerService() {
             System.currentTimeMillis(),
             parsed,
         )
+    }
+
+    /** Google Maps route facts, lane thread: parse its own navigation notification layout and
+     *  feed the hub's Google family only. Never routed through the Yandex parser or holder. */
+    private fun processGooglePost(notification: Notification, pkg: String, id: Int) {
+        val nowMs = System.currentTimeMillis()
+        val resolver = naviResourceResolver(pkg)
+        val parsed = if (GoogleMapsNotificationParser.isNavigationNotification(notification)) {
+            runCatching { GoogleMapsNotificationParser.parse(notification) }.getOrNull()
+        } else {
+            null
+        }
+        if (parsed == null || !parsed.hasRouteFacts) {
+            logGoogleShape(pkg, notification, resolver, nowMs)
+            return
+        }
+        val facts = NavRouteFacts(
+            destination = parsed.destination,
+            remainingTimeSec = parsed.remainingTimeSec,
+            remainingDistanceMeters = parsed.remainingDistanceMeters,
+            arrivalTime = parsed.arrivalTime,
+            source = "google_notification",
+        )
+        latestGoogleNotifId = id
+        NavGuidanceHub.updateRouteFacts(facts, NavGuidanceHub.GuidanceFamily.GOOGLE, nowMs)
+        logGoogleShape(pkg, notification, resolver, nowMs)
+    }
+
+    /** Clears notification-sourced Google facts only when the notification that supplied them goes
+     *  and no newer navigation notification replaced it; a11y-sourced facts stay untouched. */
+    private fun processGoogleRemoval(id: Int) {
+        if (latestGoogleNotifId != id) return
+        latestGoogleNotifId = null
+        NavGuidanceHub.clearRouteFacts(NavGuidanceHub.GuidanceFamily.GOOGLE, "google_notification")
+    }
+
+    /** Shape-only Google diagnostics: extras keys, lengths and icon name; never route text. */
+    private fun logGoogleShape(
+        pkg: String,
+        notification: Notification,
+        resolver: (Int) -> String?,
+        nowMs: Long,
+    ) {
+        val line = GoogleMapsNotificationParser.shapeLine(pkg, notification, resolver)
+        if (googleShapes.take(line, nowMs)) googleShapeSink(line)
     }
 
     /** Rich channel, lane thread. Discriminated outcomes (spec §5): RICH (navi signal

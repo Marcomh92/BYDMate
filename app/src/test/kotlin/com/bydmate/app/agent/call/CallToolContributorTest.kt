@@ -101,6 +101,19 @@ class CallToolContributorTest {
         )
         assertEquals("string", properties.getJSONObject("query").getString("type"))
         assertEquals("string", properties.getJSONObject("city").getString("type"))
+        // U1/U2: call_place carries the same model-first selection surface as place_details.
+        assertEquals(
+            setOf("query", "city", "selection", "show_choices"),
+            (0 until properties.length()).map { properties.names().getString(it) }.toSet(),
+        )
+        assertEquals("string", properties.getJSONObject("selection").getString("type"))
+        assertEquals("boolean", properties.getJSONObject("show_choices").getString("type"))
+        val allText = properties.getJSONObject("selection").getString("description") +
+            properties.getJSONObject("show_choices").getString("description")
+        assertFalse(
+            "Cyrillic in call_place selection schema: $allText",
+            Regex("[\\u0400-\\u04FF]").containsMatchIn(allText),
+        )
     }
 
     // Without Hilt injection the contributor stays honest instead of crashing.

@@ -81,14 +81,16 @@ internal fun callPlaceSchema(): JSONObject = JSONObject()
                 "Call a place or business (two-step). Use for a place by name or a picked place " +
                     "option; not for a person — use call_contact. Resolve place and phone from " +
                     "the cached/presented place or active lookup; never supply or invent a " +
-                    "number. Several matches return a choice list (awaiting_selection, or " +
-                    "spoken_only with options and surface=unavailable). Otherwise the first " +
-                    "request returns confirmation_requested with a Place card (surface " +
-                    "shown/queued/failed) or surface=unavailable — ask aloud. queued/failed " +
-                    "means no card on screen — follow the hint; expired means ask to repeat; " +
-                    "no_phone means no verified dialable phone. Confirm via the card's Call tap " +
-                    "or a later repeat with the same query or card option, which places the " +
-                    "call.",
+                    "number. Several matches return status=multiple_matches with options and no " +
+                    "card: choose with selection when the context identifies one, otherwise " +
+                    "call with show_choices=true to show the choice list (awaiting_selection, or " +
+                    "spoken_only with options and surface=unavailable) or ask; never re-ask " +
+                    "after a pick. Otherwise the first request returns confirmation_requested " +
+                    "with a Place card (surface shown/queued/failed) or surface=unavailable — " +
+                    "ask aloud. queued/failed means no card on screen — follow the hint; expired " +
+                    "means ask to repeat; no_phone means no verified dialable phone. Confirm via " +
+                    "the card's Call tap or a later repeat with the same query or card option, " +
+                    "which places the call.",
             )
             .put(
                 "parameters",
@@ -108,6 +110,18 @@ internal fun callPlaceSchema(): JSONObject = JSONObject()
                                 JSONObject()
                                     .put("type", "string")
                                     .put("description", "City if not in query; optional"),
+                            )
+                            .put(
+                                "selection",
+                                JSONObject()
+                                    .put("type", "string")
+                                    .put("description", "Option number, label or address/branch text from a prior multiple_matches result or the driver's pick; resolves from cache without a second lookup"),
+                            )
+                            .put(
+                                "show_choices",
+                                JSONObject()
+                                    .put("type", "boolean")
+                                    .put("description", "True only when several matches remain truly ambiguous and the on-screen choice list should ask the driver; omit when selection can resolve the place"),
                             ),
                     )
                     .put("required", JSONArray().put("query")),

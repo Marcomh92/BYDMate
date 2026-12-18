@@ -13,7 +13,7 @@ related: [ARCHITECTURE.md, PATTERNS.md]
 | Push to `main` | skipped (PR-only) | runs | runs |
 | Pull request | runs | runs | runs |
 
-Rationale in the workflow file: pushes to `main` already passed locally before release; the ~3.5k-test suite is too slow to re-run on the CI runner. Failure uploads `app/build/reports/` (14-day retention).
+Rationale in the workflow file: pushes to `main` already passed locally before release; the unit suite (11,240 completed in the latest Windows full run below) is too slow to re-run on the CI runner. Failure uploads `app/build/reports/` (14-day retention).
 
 ## Commands
 
@@ -53,7 +53,7 @@ Not green by default; only failures beyond this list block a change (`docs/FORK_
 - `RuleShareTest` / `BackupManagerRestoreTest` (`data/automation/`, `data/backup/`): 3 known failures on Windows (POSIX permission semantics and timing-sensitive latches).
 - `WebhookTelemetryClientTest` (`data/remote/`): 4 network-request tests fail fast on the pre-existing Windows loopback issue (~5 s each; bounded `takeRequest(5, TimeUnit.SECONDS)` plus `@Test(timeout = 60_000)` on all 7 tests — the class no longer hangs) and 3 non-network tests pass.
 - `PendingReportsTest` (`helper/offreport/`): fails on `Files.getPosixFilePermissions` on Windows — environmental, file untouched.
-- Extended pre-existing list (more classes than the bullets above): `known_issues/BUG-004-windows-test-baseline-gaps.md` is the authoritative record. Latest full-suite run, `WebhookTelemetryClientTest` included (test-speedup validation, 2026-12-17): 11,060 completed, 23 failed (19 documented Windows baseline failures in BUG-004 plus the 4 `WebhookTelemetryClientTest` loopback failures above), 2 skipped, BUILD FAILED in 2m40s with no hang; `:app:lintDebug` and `:app:detekt` passed on the frozen baselines — do not claim the full suite is green. The previous baseline excluding the then-hanging class was 11,052 completed / 19 failed / 2 skipped (~5m54s test execution, ~8m45s total, one worker).
+- Extended pre-existing list (more classes than the bullets above): `known_issues/BUG-004-windows-test-baseline-gaps.md` is the authoritative record. Latest full-suite run on the shipped tree (2026-12-18): `:app:testDebugUnitTest` = 11,240 completed, 23 failed (exactly the documented Windows baseline: 19 BUG-004 failures including `SettingsViewModelTest` 3, plus the 4 fail-fast `WebhookTelemetryClientTest` loopback failures above), 2 skipped; `:app:lintDebug` and `:app:detekt` passed on the frozen baselines — do not claim the full suite is green, and only failures beyond this baseline block a change. The previous baseline (2026-12-17) was 11,060 completed / 23 failed / 2 skipped.
 
 ## Theme and background gates
 

@@ -22,7 +22,7 @@ import kotlinx.coroutines.withTimeoutOrNull
  * costs at most 1 Places + 8 Routes requests, and the direct legs are cached per segment for the
  * duration of that search.
  *
- * `brave` is an explicit-only source: Brave Place Search ranks geometrically ([DetourBasis.ESTIMATE])
+ * `brave` is an explicit-only source: the Brave place lookup ranks geometrically ([DetourBasis.ESTIMATE])
  * and never falls back to another provider, so a missing key fails with a hint instead of silently
  * switching. `auto` keeps its published contract: Google when a Maps key is set, else OSM.
  */
@@ -50,6 +50,7 @@ class PoiBackendResolver @Inject constructor(
     suspend fun search(request: PoiSearchRequest, language: String): PoiSearchResult {
         // A corridor needs two anchors: with one there is no "on the way".
         if (request.anchors.size < 2) return PoiSearchResult.NoRoute
+        settings.migrateLegacyPlaceDetailsToggle()
         return when (settings.getString(SettingsRepository.KEY_POI_SOURCE, "").trim().lowercase()) {
             SOURCE_OSM -> osm(request)
             SOURCE_GOOGLE -> {

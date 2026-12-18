@@ -318,9 +318,7 @@ object SettingsSearchIndex {
             titleEn = "Web search and places along the route (Brave, Exa, Google, OSM)",
             keywords = listOf(
                 "brave",
-                "brave_place_search",
                 "place_details",
-                "place_details_enabled",
                 "place details",
                 "exa",
                 "web_search",

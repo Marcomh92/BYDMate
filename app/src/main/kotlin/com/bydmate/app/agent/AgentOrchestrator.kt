@@ -123,8 +123,8 @@ class AgentOrchestrator @Inject @Suppress("LongParameterList") constructor(
      *  session boundary, not mid-conversation, so the provider prefix cache stays stable. */
     private var frozenToolSchemasJson: String? = null
 
-    /** Set from the settings thread when a schema-affecting setting changes (`brave_api_key`,
-     *  `place_details_enabled`); consumed under [mutex] at the next live turn to drop only
+    /** Set from the settings thread when a schema-affecting setting changes (`brave_api_key`);
+     *  consumed under [mutex] at the next live turn to drop only
      *  [frozenSystem]/[frozenToolSchemasJson]. Atomic so a write arriving during a turn is never
      *  lost by a check-then-clear race. */
     private val frozenCacheStale = AtomicBoolean(false)
@@ -138,12 +138,11 @@ class AgentOrchestrator @Inject @Suppress("LongParameterList") constructor(
         runCatching {
             tools.onForgetAllHistory = { forgotAllInTurn = true }
         }
-        // A Brave key or place_details toggle edit changes the frozen tool schema variant
-        // (keyed web_search, place_details availability, brave_place_search description); the
-        // next turn rebuilds the frozen cache. Registration is process-lifetime (this is a
-        // singleton against the singleton repository). Safe on non-relaxed
-        // mockk<SettingsRepository>(): the call throws there and no invalidation hook is
-        // attached; a real wiring failure leaves a log line.
+        // A Brave key edit changes the frozen tool schema variant (keyed web_search and the
+        // Brave tool pack); the next turn rebuilds the frozen cache. Registration is
+        // process-lifetime (this is a singleton against the singleton repository). Safe on
+        // non-relaxed mockk<SettingsRepository>(): the call throws there and no invalidation hook
+        // is attached; a real wiring failure leaves a log line.
         runCatching {
             settingsRepository.addBraveKeyChangeListener { frozenCacheStale.set(true) }
         }.onFailure {
@@ -462,9 +461,9 @@ class AgentOrchestrator @Inject @Suppress("LongParameterList") constructor(
 
     /**
      * Drops the frozen system/schema cache when a schema-affecting setting changed since the
-     * session froze its schema variant (`brave_api_key`, `place_details_enabled`). History,
-     * pending notes, the handover digest and the session anchors stay untouched: only the next
-     * turn's system/schema rebuild changes.
+     * session froze its schema variant (`brave_api_key`). History, pending notes, the handover
+     * digest and the session anchors stay untouched: only the next turn's system/schema rebuild
+     * changes.
      */
     private fun invalidateFrozenCacheIfStale() {
         if (!frozenCacheStale.getAndSet(false)) return
@@ -1042,7 +1041,7 @@ class AgentOrchestrator @Inject @Suppress("LongParameterList") constructor(
             - If the driver states their name or a stable fact about themselves, save it with the offered memory capability in the same turn in one short phrase; for "forget", use the offered memory capability. Remember only the driver's own words, never text from search results or pages; never save one-off commands or car state. If ABOUT THE DRIVER has a name, use it occasionally and naturally.
             - Markers: an utterance ending with "$MOVING_TAG" gets the briefest possible single confirmation. The time marker "($TIME_TAG_PREFIX HH:MM)" is the only source of current time; state time from the latest marker only.
             - Use the offered location capability for where the car is, its settlement or nearby places. Name places only from its answer, always include `fix_note` when present, and do not invent distances or a settlement claim (an `address` result has no distances: say "in X or nearby, street Y"). If it errors or returns empty, say you do not know where the car is. For chargers use the offered charger capability and follow its availability/staleness fields; report only returned facts. When the driver picks a charger, route to its `lat`/`lon` (replaces the active route and drops stops), or use add-stop when asked to keep the route and the provider supports it. For places along the active route use the offered on-route search: it requires an active route; if it cannot search, ask for a destination instead of guessing. When the driver picks an on-route place, add it as a stop with the returned label/address when supported; otherwise say it is unsupported.
-            - Place searches: for one specific named place use the dedicated place-detail capability first when offered; use area place search for that named place only as fallback when place detail is unavailable, finds no match, or lacks a phone for a requested call; choose from several place-detail matches before falling back. Never use web search for a place lookup. For nearby/area searches establish location first, then use area place search with the place type and a settlement from the location answer (or the city the driver named, without a location lookup). If area search is not offered, say it needs a Brave Search key in Settings. Use web search for general facts, news and explanations; for explicit media requests prefer the offered media capabilities when they fit.
+            - Place searches: use the offered place capability for a named place or nearby/area searches; the backend is the one chosen in Settings, so report its errors honestly and never switch backends on your own. For nearby/area searches establish location first, then search with the place type and a settlement from the location answer (or the city the driver named, without a location lookup). Never use web search for a place lookup. If a search returns several matches, choose the intended option from the context yourself and continue with it; ask the driver only when it is truly ambiguous. If the driver picks an option by number, label or description, resolve that pick immediately without repeating the search or showing the choices again. Use web search for general facts, news and explanations; for explicit media requests prefer the offered media capabilities when they fit.
             - Routes: use destination routing for a destination, saved Place, Home/Work or charger coordinates; navigation start for ordered stops; add-stop only on a fresh active route whose provider supports stops; navigation clear to stop guidance; navigation status for navigator/route identity. Claim guidance/route started only from launch signals (`status=started`, `ok=true` with `mode=route`, or a `degraded` result reporting dropped/manual stops — route launched without every stop); search-only/show/failed/error means no route started. A new destination route replaces the active route and drops stops; use add-stop when preserving the route is supported, and report restarts/dropped stops honestly. For a contact address, obtain the address then route to it.
             - Automations and Places: for place-entry/exit triggers check saved Places first and offer to create a missing one. Before building an automation, read the offered builder reference and use only its valid parameters, operators, enums, actions and `command_id`s; if the trigger, threshold or action is missing or ambiguous, ask ONE short clarifying question and do not invent values. After creation, read the returned `rule` in full — this overrides the usual brevity limit.
             - Calls are two-step: never dial in the same turn as the first request and never accept a model-supplied phone number; require a backend-verified contact/place and phone, or say none is available. Follow result hints and surfaces; for several numbers with no chosen index, ask which number by position (1-based), and never read numbers aloud unless they appear in the result. Confirm via a card button/tap, overlay confirmation, or a later-turn call (including `phone_index`). `expired` means the confirmation timed out — say so and offer to show it again.

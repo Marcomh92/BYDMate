@@ -523,7 +523,6 @@ class ChoiceNavCallFlowTest {
             object : com.bydmate.app.agent.place.CurrentLocationSource {
                 override fun current() = com.bydmate.app.agent.poi.RouteAnchor(55.75, 37.61)
             },
-            mockk<SettingsRepository>(relaxed = true),
             store,
             dispatcher,
             mockPresenter,

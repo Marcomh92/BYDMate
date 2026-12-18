@@ -24,151 +24,134 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
 /**
- * Backend selection for two-step place calling: explicit `poi_source` backends never
- * fall back silently to Brave, a blank/auto source falls back only with a Brave key,
- * expired or unrelated pending confirmations never dial, and automation never dials.
+ * Backend selection for two-step place calling (U1): `poi_source` alone picks the backend
+ * inside the single unified lookup — explicit backends fail honestly with no fallback and
+ * auto never picks Brave; expired or unrelated pending confirmations never dial, and
+ * automation never dials.
  * The confirmation/dial happy paths live in [PlaceCallFlowTest].
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [29])
 class PlaceCallFlowFallbackTest : PlaceCallFlowTestRig() {
 
-    // --- backend selection / brave fallback ---
+    // --- backend selection (U1: one unified lookup, poi_source decides, no hidden Brave) ---
 
     @Test
-    fun `explicit google poi_source failure never falls back to brave`() = runTest {
+    fun `explicit google poi_source failure is reported without a second lookup`() = runTest {
         poiSource = "google"
         braveKey = "brave-key"
         coEvery { resolver.lookup(any(), any(), any(), any()) } returns
-            PlaceLookupResult.Failed("failed", "поиск места в Google не удался")
-        coEvery { resolver.lookupBrave(any(), any(), any(), any()) } returns
-            PlaceLookupResult.Found("brave", listOf(place()))
+            PlaceLookupResult.Failed("failed", "google lookup failed")
 
         val result = callPlace("Аптека Б")
 
         assertFalse(result.getBoolean("ok"))
         assertEquals("failed", result.getString("status"))
-        assertEquals("поиск места в Google не удался", result.getString("hint"))
-        coVerify(exactly = 0) { resolver.lookupBrave(any(), any(), any(), any()) }
+        assertEquals("google lookup failed", result.getString("hint"))
+        coVerify(exactly = 1) { resolver.lookup(any(), any(), any(), any()) }
         assertTrue(starter.calls.isEmpty())
     }
 
     @Test
-    fun `explicit osm poi_source failure never falls back to brave`() = runTest {
+    fun `explicit osm poi_source failure is reported without a second lookup`() = runTest {
         poiSource = "osm"
         braveKey = "brave-key"
         coEvery { resolver.lookup(any(), any(), any(), any()) } returns
-            PlaceLookupResult.Failed("timeout", "поиск места в OSM не удался")
-        coEvery { resolver.lookupBrave(any(), any(), any(), any()) } returns
-            PlaceLookupResult.Found("brave", listOf(place()))
+            PlaceLookupResult.Failed("timeout", "osm lookup failed")
 
         val result = callPlace("Аптека Б")
 
         assertEquals("timeout", result.getString("status"))
-        coVerify(exactly = 0) { resolver.lookupBrave(any(), any(), any(), any()) }
+        coVerify(exactly = 1) { resolver.lookup(any(), any(), any(), any()) }
     }
 
     @Test
-    fun `explicit brave poi_source failure returns the primary failure without a second brave lookup`() = runTest {
+    fun `explicit brave poi_source uses the brave outcome from the single lookup`() = runTest {
+        poiSource = "brave"
+        braveKey = "brave-key"
+        coEvery { resolver.lookup(any(), any(), any(), any()) } returns
+            PlaceLookupResult.Found("brave", listOf(place()))
+
+        val result = callPlace("Аптека Б")
+
+        assertEquals("confirmation_requested", result.getString("status"))
+        assertEquals("brave", result.getString("source"))
+        coVerify(exactly = 1) { resolver.lookup(any(), any(), any(), any()) }
+        assertTrue(starter.calls.isEmpty())
+    }
+
+    @Test
+    fun `explicit brave poi_source failure returns that failure with no fallback`() = runTest {
         poiSource = "brave"
         braveKey = "brave-key"
         coEvery { resolver.lookup(any(), any(), any(), any()) } returns
             PlaceLookupResult.Failed("failed", "brave lookup failed")
-        coEvery { resolver.lookupBrave(any(), any(), any(), any()) } returns
-            PlaceLookupResult.Found("brave", listOf(place()))
 
         val result = callPlace("Аптека Б")
 
         assertFalse(result.getBoolean("ok"))
         assertEquals("failed", result.getString("status"))
         assertEquals("brave lookup failed", result.getString("hint"))
-        coVerify(exactly = 0) { resolver.lookupBrave(any(), any(), any(), any()) }
+        coVerify(exactly = 1) { resolver.lookup(any(), any(), any(), any()) }
         assertTrue(starter.calls.isEmpty())
     }
 
     @Test
-    fun `blank poi_source with a brave key falls back to brave only after primary failure`() = runTest {
+    fun `blank poi_source with a brave key never falls back to brave after primary failure`() = runTest {
         braveKey = "brave-key"
         coEvery { resolver.lookup(any(), any(), any(), any()) } returns
             PlaceLookupResult.Failed("failed", "primary down")
-        coEvery { resolver.lookupBrave(any(), any(), any(), any()) } returns
-            PlaceLookupResult.Found("brave", listOf(place()))
 
         val result = callPlace("Аптека Б")
 
-        assertEquals("confirmation_requested", result.getString("status"))
-        assertEquals("brave", result.getString("source"))
-        coVerify(exactly = 1) { resolver.lookupBrave(any(), any(), any(), any()) }
+        assertEquals("failed", result.getString("status"))
+        assertEquals("primary down", result.getString("hint"))
+        coVerify(exactly = 1) { resolver.lookup(any(), any(), any(), any()) }
         assertTrue(starter.calls.isEmpty())
     }
 
-    // U5 contract: hiding place_details (Brave key + place_details_enabled=false) must not
-    // break call_place — it still resolves through the Brave fallback after a primary
-    // failure. The presenter availability assert proves the disabled state is actually
-    // seeded, so this cannot pass by silently running with the toggle at its default.
+    // U1: the retired toggle no longer hides anything. A stored legacy "false" leaves
+    // place_details always available, and call_place resolves through the single lookup
+    // (the configured backend) — never a hidden Brave fallback.
     @Test
-    fun `disabled place_details toggle with a brave key still resolves call_place via brave fallback`() = runTest {
+    fun `legacy disabled toggle never hides place_details and call_place uses the single lookup`() = runTest {
         braveKey = "brave-key"
         placeDetailsEnabledValue = "false"
-        assertFalse(
-            "seeded toggle must really hide place_details",
-            presenter.available(),
-        )
+        assertTrue("place_details must always be available", presenter.available())
         coEvery { resolver.lookup(any(), any(), any(), any()) } returns
-            PlaceLookupResult.Failed("failed", "primary down")
-        coEvery { resolver.lookupBrave(any(), any(), any(), any()) } returns
-            PlaceLookupResult.Found("brave", listOf(place()))
+            PlaceLookupResult.Found("google", listOf(place()))
 
         val result = callPlace("Аптека Б")
 
         assertEquals("confirmation_requested", result.getString("status"))
-        assertEquals("brave", result.getString("source"))
+        assertEquals("google", result.getString("source"))
         assertFalse(result.getString("status") == "key_missing")
-        coVerify(exactly = 1) { resolver.lookupBrave(any(), any(), any(), any()) }
+        coVerify(exactly = 1) { resolver.lookup(any(), any(), any(), any()) }
         assertTrue(starter.calls.isEmpty())
     }
 
     @Test
-    fun `auto poi_source with a brave key also falls back to brave`() = runTest {
+    fun `auto poi_source with a brave key also never falls back to brave`() = runTest {
         poiSource = "auto"
         braveKey = "brave-key"
         coEvery { resolver.lookup(any(), any(), any(), any()) } returns
             PlaceLookupResult.Failed("failed", "primary down")
-        coEvery { resolver.lookupBrave(any(), any(), any(), any()) } returns
-            PlaceLookupResult.Found("brave", listOf(place()))
 
         val result = callPlace("Аптека Б")
 
-        assertEquals("confirmation_requested", result.getString("status"))
-        assertEquals("brave", result.getString("source"))
-        coVerify(exactly = 1) { resolver.lookupBrave(any(), any(), any(), any()) }
+        assertEquals("failed", result.getString("status"))
+        coVerify(exactly = 1) { resolver.lookup(any(), any(), any(), any()) }
     }
 
     @Test
     fun `blank poi_source without a brave key returns the primary failure`() = runTest {
         coEvery { resolver.lookup(any(), any(), any(), any()) } returns
             PlaceLookupResult.Failed("failed", "primary down")
-        coEvery { resolver.lookupBrave(any(), any(), any(), any()) } returns
-            PlaceLookupResult.Found("brave", listOf(place()))
 
         val result = callPlace("Аптека Б")
 
         assertEquals("failed", result.getString("status"))
-        coVerify(exactly = 0) { resolver.lookupBrave(any(), any(), any(), any()) }
-    }
-
-    @Test
-    fun `brave fallback failure keeps the primary honest failure`() = runTest {
-        braveKey = "brave-key"
-        coEvery { resolver.lookup(any(), any(), any(), any()) } returns
-            PlaceLookupResult.Failed("failed", "primary down")
-        coEvery { resolver.lookupBrave(any(), any(), any(), any()) } returns
-            PlaceLookupResult.Failed("key_missing", "brave down")
-
-        val result = callPlace("Аптека Б")
-
-        assertEquals("failed", result.getString("status"))
-        assertEquals("primary down", result.getString("hint"))
+        coVerify(exactly = 1) { resolver.lookup(any(), any(), any(), any()) }
     }
 
     // --- expiry / replacement / gates / starter outcomes ---
@@ -280,8 +263,10 @@ class PlaceCallFlowFallbackTest : PlaceCallFlowTestRig() {
         assertEquals("dial_opened", result.getString("status"))
     }
 
+    // U2: a snapshot with unknown city accepts a city-qualified follow-up (the candidates
+    // were returned for the current lookup), so the call reuses the cache with no lookup.
     @Test
-    fun `city-qualified call against an unknown-city cache falls through to lookup`() = runTest {
+    fun `city-qualified call against an unknown-city cache resolves from cache`() = runTest {
         store.putSearchCandidates(
             city = null,
             candidates = listOf(PlaceCandidate(place(), "brave", "Аптека Б, Мира 2")),
@@ -292,7 +277,7 @@ class PlaceCallFlowFallbackTest : PlaceCallFlowTestRig() {
         val result = callPlace("Аптека Б, Мира 2", city = "Москва")
 
         assertEquals("confirmation_requested", result.getString("status"))
-        coVerify(exactly = 1) { resolver.lookup(any(), any(), any(), any()) }
+        coVerify(exactly = 0) { resolver.lookup(any(), any(), any(), any()) }
     }
 
     // Regression: the pending confirmation must already exist when the card reaches the
@@ -347,7 +332,7 @@ class PlaceCallFlowFallbackTest : PlaceCallFlowTestRig() {
             nowMs = { now }
         }
         val expiredFlow = PlaceCallFlow(
-            resolver, location, settings, store, deadRefDispatcher, expiredPresenter, gate, turnGate,
+            resolver, location, store, deadRefDispatcher, expiredPresenter, gate, turnGate,
         )
         expiredFlow.nowMs = { now }
 

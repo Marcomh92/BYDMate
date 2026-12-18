@@ -18,7 +18,8 @@ import org.junit.Test
 
 /**
  * Two-step state machine of [PlaceCallDispatcher]: opaque verified refs and the single
- * turn-stamped pending record are consume-once, expire at 60 s, fail closed on city mismatch,
+ * turn-stamped pending record are consume-once, expire at 60 s, fail closed on a known-city
+ * mismatch (a pending record whose city was never known accepts an answer that names one),
  * and only ever dial the backend-verified normalized phone — never a model-supplied number.
  *
  * Tier T1 (a duplicate or wrong-number dial is the failure this unit exists to prevent).
@@ -163,7 +164,11 @@ class PlaceCallDispatcherTest {
 
         assertNotNull(dispatcher.matchPending("Аптека Б, Мира 2", "Москва", turnId = 2L, atMs = 1L))
         assertNotNull(dispatcher.matchPending("аптека б", "москва", turnId = 2L, atMs = 1L))
+        // Tightened per-token matching: a shorter query abbreviation still matches, but a
+        // different single-letter qualifier or a distinct word never does.
+        assertNotNull(dispatcher.matchPending("Аптека", "Москва", turnId = 2L, atMs = 1L))
         assertNull(dispatcher.matchPending("Аптека А", "Москва", turnId = 2L, atMs = 1L))
+        assertNull(dispatcher.matchPending("Кафе Б", "Москва", turnId = 2L, atMs = 1L))
     }
 
     @Test
@@ -174,11 +179,14 @@ class PlaceCallDispatcherTest {
         assertNotNull(dispatcher.matchPending("Аптека Б", null, turnId = 2L, atMs = 1L))
     }
 
+    // U2 cityMatchesForAnswer: a pending record whose city was never known accepts an answer
+    // that names a city (the candidate came from the current lookup); a known-city mismatch
+    // still fails closed (see the test above).
     @Test
-    fun `requested city never matches a pending record with unknown city`() {
+    fun `requested city matches a pending record with unknown city`() {
         pending(city = null)
 
-        assertNull(dispatcher.matchPending("Аптека Б", "Москва", turnId = 2L, atMs = 1L))
+        assertNotNull(dispatcher.matchPending("Аптека Б", "Москва", turnId = 2L, atMs = 1L))
         assertNotNull(dispatcher.matchPending("Аптека Б", null, turnId = 2L, atMs = 1L))
     }
 

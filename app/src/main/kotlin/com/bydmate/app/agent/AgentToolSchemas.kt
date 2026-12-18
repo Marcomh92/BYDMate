@@ -313,9 +313,8 @@ private fun webSearchSchema(braveWebSearch: Boolean): JSONObject =
             "web_search",
             "Brave grounding search for facts, news and explanations: returns results with " +
                 "extracted page content (title, url, snippets). Raise maximum_number_of_tokens " +
-                "for deeper answers. Not for one named place (place_details when offered), " +
-                "area/near-me search (brave_place_search), chargers (find_chargers) or " +
-                "on-route places (find_on_route).",
+                "for deeper answers. Not for place lookups or nearby place search " +
+                "(place_details), chargers (find_chargers) or on-route places (find_on_route).",
             JSONObject()
                 .put("query", prop("string"))
                 .put("count", prop("integer", "1..50, default 4"))

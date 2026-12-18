@@ -48,3 +48,7 @@ Per architecture follow-up (`08-architect`, 2026-12-15):
 ## Revisit trigger
 
 **Fired and acted on (2026-12-17):** the pre-diet full Hilt set exceeded 25,000 UTF-8 bytes in every measured configuration (32,718 keyed place-on / 31,166 keyed place-off / 25,899 keyless); the diet above brought the keyed set to 29,832 bytes. The trigger fires again if the 30,000-byte ratchet is breached or if a provider reports cache/cost problems attributable to the tool-schema prefix.
+
+## Update 2026-12-18 (single place tool task)
+
+The table and counts above are historical. `brave_place_search` was removed (ADR-015) and the `place_details_enabled` toggle was retired, so the place-on/place-off distinction no longer exists: current exposure is 52 keyed / 48 keyless / 35 automation-origin, pinned by `BraveSchemaBudgetTest`, with no build advertising `brave_place_search`. The full keyed set remains under the enforced ≤30,000 UTF-8-byte ratchet in `BraveSchemaBudgetTest` (byte-stable over two calls) and the legacy fixture remains under the ≤15,000-char gate in `AgentSchemaPrefixTest`; status stays FIXED.

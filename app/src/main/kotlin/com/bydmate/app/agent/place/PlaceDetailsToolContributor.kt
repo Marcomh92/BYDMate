@@ -27,7 +27,6 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import java.util.Locale
 import javax.inject.Inject
 import javax.inject.Singleton
-import kotlinx.coroutines.CancellationException
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -51,9 +50,12 @@ internal data class PlaceCardContext(
  * car, with an optional rich card carrying "Start route", "Add stop" when a live route accepts
  * stops, and "Call" only when the backend returned a verified phone.
  *
- * Multi-match candidates are kept as complete [PlaceDetails] objects in [PlaceCandidateStore] so
- * the overlay, a spoken label, or a spoken ordinal resolves the selected place from cache without
- * another resolver/API call. The card payload is side-channel only and published through
+ * Multi-match candidates are kept as complete [PlaceDetails] objects in [PlaceCandidateStore].
+ * The first multi-match call returns its option labels to the model without showing an overlay;
+ * the model resolves a clearly identified option with `selection`, or asks for the choice list
+ * with `show_choices=true` only when truly ambiguous. A pick from the overlay, a spoken label,
+ * `selection`, or a spoken ordinal resolves the selected place from cache without another
+ * resolver/API call. The card payload is side-channel only and published through
  * [CardEmissionGate] when the turn allows cards and a presenter is available; tool results carry
  * complete values without local byte/field clipping, plus the additive `surface` disposition and
  * English hint for one-card (`shown`/`queued`/`unavailable`/`failed`) and multi-match choice
@@ -80,19 +82,8 @@ class PlaceDetailsToolContributor @Inject @Suppress("LongParameterList") constru
     /** No driver is in front of the overlay during an automation-origin turn. */
     override val offeredInAutomation: Boolean = false
 
-    /**
-     * Offered by default: the OSM path needs no key, so with no Brave key the tool is always
-     * available and the `place_details_enabled` toggle is ignored. With a Brave key configured it
-     * follows [SettingsRepository.isPlaceDetailsEnabled]; a failed settings read offers the tool.
-     */
-    override suspend fun available(): Boolean = try {
-        val braveConfigured = settings.getString(SettingsRepository.KEY_BRAVE_API_KEY, "").isNotBlank()
-        !braveConfigured || settings.isPlaceDetailsEnabled()
-    } catch (e: CancellationException) {
-        throw e
-    } catch (_: Throwable) {
-        true
-    }
+    /** Always offered; the backend is the `poi_source` setting, never a tool-availability switch. */
+    override suspend fun available(): Boolean = true
 
     /** Test seam for the add-stop freshness check and call refs; candidate snapshot TTL uses `PlaceCandidateStore.nowMs`. */
     internal var nowMs: () -> Long = { System.currentTimeMillis() }
@@ -153,44 +144,88 @@ class PlaceDetailsToolContributor @Inject @Suppress("LongParameterList") constru
         val query = args.optString("query").trim()
         if (query.isEmpty()) return failure("missing_query", "Place not specified.")
         val city = args.optString("city").trim().takeIf { it.isNotEmpty() }
+        val selection = args.optString("selection").trim().takeIf { it.isNotEmpty() }
+        val showChoices = args.optBoolean("show_choices", false)
         val origin = location.current()
         val atMs = nowMs()
         dropSupersededSnapshot()
-        candidates.resolve(query, city)?.let { cached ->
-            return presentSingle(
-                PlaceCardTarget(
-                    place = cached.candidate.place,
-                    source = cached.candidate.source,
-                    origin = origin,
-                    city = cached.city ?: city,
-                ),
-                PlaceCardContext(TOOL_NAME, atMs, currentTurnId()),
-            )
+        when (val cached = candidates.resolveAnswer(query, city, selection)) {
+            is PlaceResolution.Resolved -> {
+                val resolved = cached.place
+                return presentSingle(
+                    PlaceCardTarget(
+                        place = resolved.candidate.place,
+                        source = resolved.candidate.source,
+                        origin = origin,
+                        city = resolved.city ?: city,
+                    ),
+                    PlaceCardContext(TOOL_NAME, atMs, currentTurnId()),
+                )
+            }
+            is PlaceResolution.Unmatched -> return selectionUnmatchedJson(cached.options)
+            PlaceResolution.None -> Unit
+        }
+        val active = candidates.activeCandidates(query, city)
+        if (active != null) {
+            return if (showChoices) {
+                presentChoicesFromCandidates(active, candidates.activeCity() ?: city, query)
+            } else {
+                multipleMatchesJson(active.map { it.label }, TOOL_NAME)
+            }
         }
         return when (val result = resolver.lookup(query, city, origin, voiceLanguage().code)) {
             is PlaceLookupResult.Failed -> failure(result.status, result.hint)
-            is PlaceLookupResult.Found -> {
-                val unique = result.places.distinctBy(::placeIdentity).take(MAX_CHOICES)
-                when {
-                    unique.isEmpty() -> failure("not_found", "Did not find place \"$query\".")
-                    unique.size == 1 -> presentSingle(
-                        PlaceCardTarget(unique.first(), result.source, origin, city),
-                        PlaceCardContext(TOOL_NAME, atMs, currentTurnId()),
-                    )
-                    else -> presentChoices(unique, result.source, city)
-                }
+            is PlaceLookupResult.Found -> handleLookup(
+                result,
+                LookupRequest(
+                    query = query,
+                    city = city,
+                    origin = origin,
+                    context = PlaceCardContext(TOOL_NAME, atMs, currentTurnId()),
+                    showChoices = showChoices,
+                ),
+            )
+        }
+    }
+
+    private data class LookupRequest(
+        val query: String,
+        val city: String?,
+        val origin: RouteAnchor?,
+        val context: PlaceCardContext,
+        val showChoices: Boolean,
+    )
+
+    private suspend fun handleLookup(result: PlaceLookupResult.Found, request: LookupRequest): String {
+        val unique = result.places.distinctBy(::placeIdentity).take(MAX_CHOICES)
+        val paired = unique.map { place ->
+            PlaceCandidate(place, result.source, choiceLabelOf(place))
+        }
+        return when {
+            paired.isEmpty() -> failure("not_found", "Did not find place \"${request.query}\".")
+            paired.size == 1 -> presentSingle(
+                PlaceCardTarget(paired.first().place, result.source, request.origin, request.city),
+                request.context,
+            )
+            request.showChoices -> presentChoicesFromCandidates(paired, request.city, request.query)
+            else -> {
+                cancelLivePlaceChoice()
+                candidates.putCandidates(request.query, request.city, paired)
+                multipleMatchesJson(paired.map { it.label }, TOOL_NAME)
             }
         }
     }
 
     /**
-     * A live choice session from another tool supersedes a stale candidate snapshot even when
+     * A live choice session from another tool supersedes a stale place choice snapshot even when
      * tests construct the choice manager without Hilt injection; the store hook remains the
-     * authoritative path in production.
+     * authoritative path in production. Model-first candidate lists have no choice id and are
+     * left alone so another tool's list cannot erase a pending place selection.
      */
     private fun dropSupersededSnapshot() {
         val liveChoiceId = choices.current()?.id ?: return
-        if (liveChoiceId != candidates.activeChoiceId()) candidates.clearActiveSnapshot()
+        val activeChoiceId = candidates.activeChoiceId() ?: return
+        if (liveChoiceId != activeChoiceId) candidates.clearActiveSnapshot()
     }
 
     /**
@@ -256,20 +291,27 @@ class PlaceDetailsToolContributor @Inject @Suppress("LongParameterList") constru
     }
 
     /**
-     * Presents the complete multi-match candidate list through the existing choice overlay and
-     * stores the same complete candidates (backend phone and coordinates included) keyed by its
-     * choice id before the overlay is shown, so an immediate tap or spoken pick resolves from the
-     * snapshot. Unbounded output: labels and hours detail are not clipped.
+     * Cancels a live place choice overlay before a model-first candidate list supersedes its
+     * snapshot, so an open overlay can never point at candidates the new list just replaced.
+     * Non-place overlays stay untouched.
      */
-    internal fun presentChoices(
-        places: List<PlaceDetails>,
-        source: String,
+    internal fun cancelLivePlaceChoice() {
+        val live = choices.current() ?: return
+        if (live.kind == CHOICE_KIND) choices.cancel()
+    }
+
+    /**
+     * Shows [paired] in the choice overlay and stores the same complete candidates keyed by the
+     * choice session id before the overlay is shown, so an immediate tap or spoken pick resolves
+     * from the snapshot. [query] keeps the originating query for model `selection` context.
+     */
+    internal fun presentChoicesFromCandidates(
+        paired: List<PlaceCandidate>,
         city: String?,
+        query: String? = null,
     ): String {
-        val paired = places
-            .map { place -> PlaceCandidate(place, source, choiceLabelOf(place)) }
-            .distinctBy { it.label }
-        val options = paired.mapIndexed { index, candidate ->
+        val distinct = paired.distinctBy { it.label }
+        val options = distinct.mapIndexed { index, candidate ->
             ChoiceOption(
                 id = "p${index + 1}",
                 label = candidate.label,
@@ -281,7 +323,7 @@ class PlaceDetailsToolContributor @Inject @Suppress("LongParameterList") constru
             title = strings.get(R.string.place_choice_title),
             options = options,
             onSessionCreated = { session ->
-                candidates.putChoiceCandidates(session.id, city, paired)
+                candidates.putChoiceCandidates(session.id, city, distinct, query)
             },
         )
         val hint = if (presented.shownOnScreen) HINT_AWAITING else HINT_SPOKEN
@@ -298,6 +340,42 @@ class PlaceDetailsToolContributor @Inject @Suppress("LongParameterList") constru
             .put("options", JSONArray(options.map { it.label }))
             .put("hint", hint)
             .toString()
+    }
+
+    /** Model-first multi-match result: options without an overlay or card. */
+    internal fun multipleMatchesJson(labels: List<String>, toolName: String): String {
+        val action = if (toolName == TOOL_NAME) "open its Place card directly" else "call it directly"
+        return JSONObject()
+            .put("ok", true)
+            .put("status", "multiple_matches")
+            .put("options", JSONArray(labels))
+            .put(
+                "hint",
+                "Several places match. If the context identifies one option, call $toolName again " +
+                    "with selection set to its number or label to $action. Only if still " +
+                    "ambiguous, call $toolName again with show_choices=true to show the choice " +
+                    "list or ask the driver ONE short question. Do not re-ask when the context " +
+                    "already identifies the place.",
+            )
+            .toString()
+    }
+
+    internal fun selectionUnmatchedJson(options: List<String>): String {
+        val json = JSONObject()
+            .put("ok", false)
+            .put("status", "selection_unmatched")
+            .put(
+                "hint",
+                if (options.isEmpty()) {
+                    "No place options are waiting for a selection — repeat the lookup without " +
+                        "selection."
+                } else {
+                    "The selection did not match one returned option; choose one of the returned " +
+                        "options with selection, or call again with show_choices=true to ask the driver."
+                },
+            )
+        if (options.isNotEmpty()) json.put("options", JSONArray(options))
+        return json.toString()
     }
 
     private fun choiceDetailOf(place: PlaceDetails): String? =
@@ -424,9 +502,13 @@ class PlaceDetailsToolContributor @Inject @Suppress("LongParameterList") constru
         private const val MAX_STOPS = 5
 
         private const val HINT_AWAITING =
-            "Ask which option from the list to choose — the list is already on screen."
+            "The choice list is on screen. Ask which option to choose; after the driver picks, " +
+                "proceed with the chosen place using its label or selection — never show the " +
+                "same choices again."
         private const val HINT_SPOKEN =
-            "Screen unavailable: list the options by number and ask which to choose."
+            "Screen unavailable: list the options by number and ask which to choose; after the " +
+                "pick, proceed with the chosen place using its label or selection — never show " +
+                "the same choices again."
         private const val HINT_SHOWN_TRAFFIC =
             "The place card is already on screen — do not read it all out; name only what is in the result."
         private const val HINT_NO_CARD_TRAFFIC =

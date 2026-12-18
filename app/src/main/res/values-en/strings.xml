@@ -1451,14 +1451,12 @@
     <string name="settings_session_window_label" tools:ignore="MissingTranslation">Keep the conversation</string>
     <string name="settings_session_window_hint" tools:ignore="MissingTranslation">How many seconds after the answer the assistant still continues the same conversation when you press the button again. Checked at the moment of the press.</string>
     <string name="settings_session_window_value" tools:ignore="MissingTranslation">%1$d s</string>
-    <string name="settings_poi_source_label" tools:ignore="MissingTranslation">Places along the route</string>
-    <string name="settings_poi_source_hint" tools:ignore="MissingTranslation">Auto uses Google when a Maps key is set, otherwise OpenStreetMap. Google factors traffic into the detour estimate; OSM estimates by distance. Brave Place Search is explicit only and requires a Brave Search key on the Connection page; opening hours are shown when Brave returns them.</string>
+    <string name="settings_poi_source_label" tools:ignore="MissingTranslation">Place search</string>
+    <string name="settings_poi_source_hint" tools:ignore="MissingTranslation">One backend for place details, calling places and places along the route. Auto uses Google when a Maps key is set, otherwise OpenStreetMap. Google factors traffic into the detour estimate; OSM estimates by distance. Brave is explicit only and requires a Brave Search key on the Connection page; opening hours are shown when the source returns them.</string>
     <string name="settings_poi_source_auto" tools:ignore="MissingTranslation">Auto</string>
     <string name="settings_poi_source_osm" tools:ignore="MissingTranslation">OpenStreetMap</string>
     <string name="settings_poi_source_google" tools:ignore="MissingTranslation">Google</string>
-    <string name="settings_poi_source_brave" tools:ignore="MissingTranslation">Brave Place Search</string>
-    <string name="settings_place_details_toggle_title" tools:ignore="MissingTranslation">Place details</string>
-    <string name="settings_place_details_toggle_hint" tools:ignore="MissingTranslation">When a Brave Search key is set, the assistant looks up details about a specific place: address, opening hours, travel time, phone and calling. Turn off to use Brave place search only. Without a Brave key place details always work, so this switch stays hidden.</string>
+    <string name="settings_poi_source_brave" tools:ignore="MissingTranslation">Brave Search</string>
     <string name="settings_maps_key_label" tools:ignore="MissingTranslation">Google Maps key</string>
     <string name="settings_maps_key_hint" tools:ignore="MissingTranslation">A separate Maps Platform key for Places and Routes; an AI Studio key does not replace it. Requires billing and quotas; a REST key can only be restricted by IP. Leave empty to search via OpenStreetMap.</string>
     <string name="settings_agent_memory_title">Driver memory</string>

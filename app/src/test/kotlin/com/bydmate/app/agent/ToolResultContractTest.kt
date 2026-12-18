@@ -376,7 +376,6 @@ class ToolResultContractTest {
         val expected = mapOf(
             BraveToolContributor.ERROR_NO_KEY to "Brave Search unavailable: no key",
             BraveToolContributor.ERROR_NO_QUERY to "query not specified",
-            BraveToolContributor.ERROR_NEED_ANCHOR to "query or place not specified",
             BraveToolContributor.ERROR_FAILED to "Brave search failed",
         )
         for ((constant, literal) in expected) {

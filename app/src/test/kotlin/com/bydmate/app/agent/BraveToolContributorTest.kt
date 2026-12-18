@@ -1,14 +1,5 @@
 package com.bydmate.app.agent
 
-import com.bydmate.app.agent.cards.TravelBasis
-import com.bydmate.app.agent.place.PlaceCandidateStore
-import com.bydmate.app.agent.place.PlaceCardContext
-import com.bydmate.app.agent.place.PlaceCardTarget
-import com.bydmate.app.agent.place.PlaceDetailsToolContributor
-import com.bydmate.app.agent.place.TravelEstimate
-import com.bydmate.app.agent.poi.BravePlace
-import com.bydmate.app.agent.poi.BravePlacePoiClient
-import com.bydmate.app.agent.poi.BravePlaceQuery
 import com.bydmate.app.data.local.LocalePreferences
 import com.bydmate.app.data.local.dao.FakeSettingsDao
 import com.bydmate.app.data.repository.SettingsRepository
@@ -26,19 +17,18 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * Contract of [BraveToolContributor]: key gating, the five MCP tool schemas, execution mapping,
+ * Contract of [BraveToolContributor]: key gating, the four MCP tool schemas, execution mapping,
  * compact English failure JSON `{error, hint}` (no secrets), and the [AgentTools] miss taxonomy for
  * key-gated packs. Tier T2: one test per distinct branch.
  */
-@Suppress("LargeClass") // one contributor harness for all five pack tools, every branch side by side
+@Suppress("LargeClass") // one contributor harness for all four pack tools, every branch side by side
 class BraveToolContributorTest {
 
     private val dao = FakeSettingsDao()
     private val settings = SettingsRepository(dao, mockk<LocalePreferences>(relaxed = true))
     private val search = mockk<BraveSearchClient>()
-    private val places = mockk<BravePlacePoiClient>()
 
-    private fun contributor() = BraveToolContributor(search, places, settings)
+    private fun contributor() = BraveToolContributor(search, settings)
 
     private fun keyed() {
         dao.map[SettingsRepository.KEY_BRAVE_API_KEY] = "brave-key"
@@ -81,14 +71,14 @@ class BraveToolContributorTest {
     @Test fun `available is false when the settings read throws`() = runTest {
         val broken = mockk<SettingsRepository>()
         coEvery { broken.getString(any(), any()) } throws RuntimeException("db gone")
-        assertFalse(BraveToolContributor(search, places, broken).available())
+        assertFalse(BraveToolContributor(search, broken).available())
     }
 
     @Test fun `available propagates cancellation`() = runTest {
         val cancelling = mockk<SettingsRepository>()
         coEvery { cancelling.getString(any(), any()) } throws CancellationException("stop")
         try {
-            BraveToolContributor(search, places, cancelling).available()
+            BraveToolContributor(search, cancelling).available()
             assertTrue("expected CancellationException", false)
         } catch (e: CancellationException) {
             assertEquals("stop", e.message)
@@ -97,17 +87,21 @@ class BraveToolContributorTest {
 
     // --- schemas ---
 
-    @Test fun `schemas list exactly the five brave tools`() {
+    @Test fun `schemas list exactly the four brave tools and never brave_place_search`() {
         assertEquals(
             listOf(
                 "brave_local_search",
                 "brave_news_search",
                 "brave_video_search",
                 "brave_image_search",
-                "brave_place_search",
             ),
             schemaNames(),
         )
+        assertFalse("brave_place_search must not be supported", contributor().supports("brave_place_search"))
+        assertFalse("brave_web_search must not be supported", contributor().supports("brave_web_search"))
+        assertFalse("brave_llm_context must not be supported", contributor().supports("brave_llm_context"))
+        assertFalse("brave_answers must not be supported", contributor().supports("brave_answers"))
+        assertFalse("brave_summarizer must not be supported", contributor().supports("brave_summarizer"))
     }
 
     @Test fun `supports agrees with schemas`() {
@@ -161,43 +155,15 @@ class BraveToolContributorTest {
             "Safesearch: off|strict, default strict",
             desc("brave_image_search", "safesearch"),
         )
-        assertEquals("Results 1-50, default 20.", desc("brave_place_search", "count"))
-        assertEquals("Units: metric|imperial, default metric.", desc("brave_place_search", "units"))
-        assertEquals(
-            "Safe search: off|moderate|strict, default strict.",
-            desc("brave_place_search", "safesearch"),
-        )
-        // ui_lang ships on the web-style tools and on place search.
-        listOf("brave_local_search", "brave_news_search", "brave_video_search", "brave_place_search").forEach {
+        // ui_lang ships on the web-style tools.
+        listOf("brave_local_search", "brave_news_search", "brave_video_search").forEach {
             assertTrue("$it must carry ui_lang", props(it).has("ui_lang"))
         }
     }
 
-    // U5: the contributor's static schema always carries the base description; the
-    // place_details preference line is applied per assembled build by AgentTools (pinned in
-    // AgentOrchestratorBraveFreezeTest), never baked into this shared schema.
-    @Test fun `place tool static description is the base text and the builder only appends the preference line`() {
-        val base = "Area/near-me POI search: returns title, address, phone, today's hours, rating, " +
-            "categories, coordinates (when available) and url; no travel time/route. Requires " +
-            "query, location, or latitude+longitude."
-        assertEquals(base, schema("brave_place_search").getString("description"))
-        assertEquals(base, bravePlaceSearchDescription(placeDetailsAvailable = false))
-        assertEquals(
-            base + " For one specific named place, use place_details first. Use brave_place_search for " +
-                "area/near-me searches, or when place_details is unavailable, finds no match, or returns " +
-                "no phone for a requested call; pick from its matches before falling back.",
-            bravePlaceSearchDescription(placeDetailsAvailable = true),
-        )
-    }
-
-    @Test fun `place tool takes an anchor triple and has no required params`() {
-        val fn = schema("brave_place_search")
-        val props = fn.getJSONObject("parameters").getJSONObject("properties")
-        listOf("query", "latitude", "longitude", "location", "radius", "count", "country",
-            "search_lang", "ui_lang", "units", "safesearch", "spellcheck").forEach {
-            assertTrue("place schema lacks $it", props.has(it))
-        }
-        assertEquals(0, fn.getJSONObject("parameters").getJSONArray("required").length())
+    @Test fun `removed brave_place_search executes to null and is never advertised`() = runTest {
+        assertNull(contributor().execute(call("brave_place_search"), JSONObject().put("query", "кофе")))
+        assertFalse(schemaNames().contains("brave_place_search"))
     }
 
     @Test fun `unknown names execute to null`() = runTest {
@@ -312,29 +278,7 @@ class BraveToolContributorTest {
         assertEquals("strict", o.safeSearch)
     }
 
-    @Test fun `place forwards the tool-specific query mapping`() = runTest {
-        keyed()
-        val queries = slot<BravePlaceQuery>()
-        coEvery { places.placeSearch(any(), capture(queries)) } returns Result.success(emptyList())
-        contributor().execute(
-            call("brave_place_search"),
-            JSONObject().put("location", "Минск").put("country", "BY").put("search_lang", " RU ")
-                .put("ui_lang", "ru-RU").put("units", "metric").put("safesearch", "moderate"),
-        )
-        val q = queries.captured
-        assertEquals("Минск", q.location)
-        assertEquals("BY", q.country)
-        assertEquals("ru", q.searchLang)
-        assertEquals("ru-RU", q.uiLang)
-        assertEquals("metric", q.units)
-        assertEquals("moderate", q.safeSearch)
-        // A location anchor carries no query string and leaks no coordinates.
-        assertNull(q.query)
-        assertNull(q.latitude)
-        assertNull(q.longitude)
-    }
-
-    // Regression: the shared allowlist helper must drop unsupported codes on ALL five pack
+    // Regression: the shared allowlist helper must drop unsupported codes on ALL four pack
     // tools at the contributor boundary (messy case/whitespace must not smuggle one through).
     @Test fun `unsupported search_lang is dropped by every brave tool`() = runTest {
         keyed()
@@ -343,9 +287,6 @@ class BraveToolContributorTest {
         coEvery { search.newsSearch(any(), any(), capture(opts)) } returns Result.success("""{"results":[]}""")
         coEvery { search.videoSearch(any(), any(), capture(opts)) } returns Result.success("""{"results":[]}""")
         coEvery { search.imageSearch(any(), any(), capture(opts)) } returns Result.success("""{"results":[]}""")
-        val queries = slot<BravePlaceQuery>()
-        coEvery { places.placeSearch(any(), capture(queries)) } returns Result.success(emptyList())
-
         fun webArgs() = JSONObject().put("query", "q").put("search_lang", " FR ")
 
         contributor().execute(call("brave_local_search"), webArgs())
@@ -356,11 +297,6 @@ class BraveToolContributorTest {
         assertNull("brave_video_search", opts.captured.searchLang)
         contributor().execute(call("brave_image_search"), webArgs())
         assertNull("brave_image_search", opts.captured.searchLang)
-        contributor().execute(
-            call("brave_place_search"),
-            JSONObject().put("location", "Минск").put("search_lang", " FR "),
-        )
-        assertNull("brave_place_search", queries.captured.searchLang)
     }
 
     @Test fun `count is clamped to each family maximum`() = runTest {
@@ -425,291 +361,6 @@ class BraveToolContributorTest {
         )
         assertEquals(false, offOpts.captured.spellcheck)
         assertEquals("en-US", offOpts.captured.uiLang)
-        // Place defaults: count 20, metric units, strict safesearch, spellcheck on.
-        val queries = slot<BravePlaceQuery>()
-        coEvery { places.placeSearch(any(), capture(queries)) } returns Result.success(emptyList())
-        contributor().execute(call("brave_place_search"), JSONObject().put("query", "кофе"))
-        val q = queries.captured
-        assertEquals(20, q.count)
-        assertEquals("metric", q.units)
-        assertEquals("strict", q.safeSearch)
-        assertEquals(true, q.spellcheck)
-    }
-
-    // --- place ---
-
-    @Test fun `place without any anchor is rejected before the key is read`() = runTest {
-        listOf(
-            JSONObject(),
-            JSONObject().put("query", "  "),
-            JSONObject().put("latitude", 55.0),
-            JSONObject().put("longitude", "далеко"),
-        ).forEach { args ->
-            assertErrorOnly(contributor().execute(call("brave_place_search"), args), "query or place not specified")
-        }
-        coVerify(exactly = 0) { places.placeSearch(any(), any()) }
-    }
-
-    @Test fun `place without key fails closed`() = runTest {
-        val args = JSONObject().put("query", "кофе")
-        assertErrorOnly(
-            contributor().execute(call("brave_place_search"), args),
-            "Brave Search unavailable: no key",
-        )
-        coVerify(exactly = 0) { places.placeSearch(any(), any()) }
-    }
-
-    @Test fun `place failure collapses to the fixed error`() = runTest {
-        keyed()
-        coEvery { places.placeSearch(any(), any()) } returns Result.failure(RuntimeException("HTTP 500"))
-        val out = contributor().execute(call("brave_place_search"), JSONObject().put("query", "кофе"))!!
-        assertErrorOnly(out, "Brave search failed")
-        assertFalse(out.contains("brave-key"))
-    }
-
-    private fun bigPlace(): BravePlace = BravePlace(
-        id = "p1",
-        name = "N".repeat(200),
-        address = "A".repeat(200),
-        latitude = 55.123456789,
-        longitude = 37.987654321,
-        phone = "+375 17 000-00-00",
-        todayHours = "09:00–21:00",
-        rating = "4.5",
-        categories = listOf("cafe", "coffee", "food", "bar", "extra"),
-        url = "https://p.example/" + "x".repeat(200),
-    )
-
-    @Test fun `place success maps full fields with coordinate rounding and all categories`() = runTest {
-        keyed()
-        coEvery { places.placeSearch(any(), any()) } returns Result.success(listOf(bigPlace()))
-        val item = JSONObject(
-            contributor().execute(call("brave_place_search"), JSONObject().put("query", "кофе"))!!,
-        ).getJSONArray("results").getJSONObject(0)
-        // Full fields: no name/address/url clipping and no category cap (only coordinates round).
-        assertEquals("N".repeat(200), item.getString("title"))
-        assertEquals("A".repeat(200), item.getString("address"))
-        assertEquals(55.12346, item.getDouble("lat"), 1e-9)
-        assertEquals(37.98765, item.getDouble("lon"), 1e-9)
-        assertEquals("cafe, coffee, food, bar, extra", item.getString("categories"))
-        assertEquals("09:00–21:00", item.getString("hours"))
-        assertEquals("https://p.example/" + "x".repeat(200), item.getString("url"))
-    }
-
-    @Test fun `place output is returned in full past the removed append budget`() = runTest {
-        keyed()
-        coEvery { places.placeSearch(any(), any()) } returns Result.success(List(5) { bigPlace().copy(id = "p$it") })
-        val body = contributor().execute(call("brave_place_search"), JSONObject().put("query", "кофе"))!!
-        assertTrue(body.toByteArray(Charsets.UTF_8).size > 1_200)
-        val results = JSONObject(body).getJSONArray("results")
-        assertEquals(5, results.length())
-        assertEquals("N".repeat(200), results.getJSONObject(4).getString("title"))
-        assertFalse(JSONObject(body).has("truncated"))
-    }
-
-    @Test fun `place count is clamped to fifty and radius coerced`() = runTest {
-        keyed()
-        val queries = slot<BravePlaceQuery>()
-        coEvery { places.placeSearch(any(), capture(queries)) } returns Result.success(emptyList())
-        contributor().execute(
-            call("brave_place_search"),
-            JSONObject().put("latitude", 55.0).put("longitude", 37.0).put("count", 999).put("radius", -5),
-        )
-        assertEquals(50, queries.captured.count)
-        // Negative radius is not a radius: omitted rather than sent.
-        assertNull(queries.captured.radiusMeters)
-        contributor().execute(
-            call("brave_place_search"),
-            JSONObject().put("latitude", 55.0).put("longitude", 37.0).put("radius", 2_000_000),
-        )
-        assertEquals(1_000_000, queries.captured.radiusMeters)
-    }
-
-    @Test fun `place spellcheck defaults to true and an explicit false is honored`() = runTest {
-        keyed()
-        val queries = slot<BravePlaceQuery>()
-        coEvery { places.placeSearch(any(), capture(queries)) } returns Result.success(emptyList())
-        contributor().execute(call("brave_place_search"), JSONObject().put("query", "кофе"))
-        assertEquals(true, queries.captured.spellcheck)
-        contributor().execute(call("brave_place_search"), JSONObject().put("query", "кофе").put("spellcheck", false))
-        assertEquals(false, queries.captured.spellcheck)
-    }
-
-    // --- place candidate bridging (brave_place_search -> Place card / call_place cache) ---
-
-    private fun bravePlace(
-        id: String = "p1",
-        name: String = "Кофейня Уют",
-        phone: String? = "+79161234562",
-        latitude: Double? = 55.75,
-        longitude: Double? = 37.61,
-    ): BravePlace = BravePlace(
-        id = id,
-        name = name,
-        address = "Тверская 1",
-        latitude = latitude,
-        longitude = longitude,
-        phone = phone,
-        todayHours = "09:00–21:00",
-        rating = "4.5",
-        categories = listOf("cafe"),
-        url = "https://p.example/",
-    )
-
-    private class FixedLocation(
-        var anchor: com.bydmate.app.agent.poi.RouteAnchor? =
-            com.bydmate.app.agent.poi.RouteAnchor(55.75, 37.61),
-    ) : com.bydmate.app.agent.place.CurrentLocationSource {
-        override fun current(): com.bydmate.app.agent.poi.RouteAnchor? = anchor
-    }
-
-    @Test fun `single brave place emits the selected card with the live origin and caches the candidate`() = runTest {
-        keyed()
-        val longName = "Кофейня " + "Уютная ".repeat(20)
-        coEvery { places.placeSearch(any(), any()) } returns
-            Result.success(listOf(bravePlace(name = longName)))
-        val store = PlaceCandidateStore()
-        val presenter = mockk<PlaceDetailsToolContributor>()
-        val targetSlot = slot<PlaceCardTarget>()
-        val contextSlot = slot<PlaceCardContext>()
-        coEvery { presenter.presentResolved(capture(targetSlot), capture(contextSlot)) } answers {
-            PlaceDetailsToolContributor.PlacePresentation(
-                place = targetSlot.captured.place,
-                source = targetSlot.captured.source,
-                destination = "dest",
-                estimate = TravelEstimate(
-                    300,
-                    1500,
-                    TravelBasis.TRAFFIC_AWARE,
-                ),
-                disposition = com.bydmate.app.agent.cards.CardDisposition.SHOWN,
-                callRef = "place-call-1",
-            )
-        }
-        val turnGate = AgentTurnGate(com.bydmate.app.agent.cards.testCardEmissionGate())
-        turnGate.beginTurn(true)
-        val location = FixedLocation()
-        val c = contributor().apply {
-            nowMs = { 100L }
-            injectPlaceCandidates(store)
-            injectPlaceDetails(presenter)
-            injectLocation(location)
-            injectTurnGate(turnGate)
-        }
-
-        val resultJson = JSONObject(
-            c.execute(call("brave_place_search"), JSONObject().put("query", "кофе"))!!,
-        )
-
-        // U2 §6: the single-candidate bridge carries the additive surface/hint contract,
-        // and selecting/emitting the card costs no second Brave API call.
-        assertEquals("shown", resultJson.getString("surface"))
-        assertEquals(
-            "The place card is on screen; use only the facts in this result.",
-            resultJson.getString("hint"),
-        )
-        coVerify(exactly = 1) { places.placeSearch(any(), any()) }
-        coVerify(exactly = 1) { presenter.presentResolved(any(), any()) }
-        // toPlaceDetails trims the name; interior length is preserved in full.
-        assertEquals(longName.trim(), targetSlot.captured.place.name)
-        assertEquals("+79161234562", targetSlot.captured.place.phone)
-        assertEquals("brave", targetSlot.captured.source)
-        assertEquals(location.anchor, targetSlot.captured.origin)
-        assertEquals("brave_place_search", contextSlot.captured.toolName)
-        assertEquals(turnGate.currentTurnId(), contextSlot.captured.turnId)
-        assertEquals(100L, contextSlot.captured.atMs)
-        // The complete candidate is cached for a zero-API follow-up selection/call.
-        val resolved = store.resolve("${longName.trim()}, Тверская 1", null)
-        assertEquals("+79161234562", resolved?.candidate?.place?.phone)
-        assertEquals(55.75, resolved?.candidate?.place?.lat!!, 1e-9)
-    }
-
-    @Test fun `multi brave places cache every candidate without emitting a card`() = runTest {
-        keyed()
-        coEvery { places.placeSearch(any(), any()) } returns
-            Result.success(
-                listOf(
-                    bravePlace(id = "p1", name = "Первая", phone = "+79161234561"),
-                    bravePlace(id = "p2", name = "Вторая", phone = "+79161234562"),
-                ),
-            )
-        val store = PlaceCandidateStore()
-        val presenter = mockk<PlaceDetailsToolContributor>()
-        val c = contributor().apply {
-            nowMs = { 100L }
-            injectPlaceCandidates(store)
-            injectPlaceDetails(presenter)
-            injectLocation(FixedLocation())
-        }
-
-        val resultJson = JSONObject(
-            c.execute(call("brave_place_search"), JSONObject().put("query", "кофе"))!!,
-        )
-
-        // U2 §6: no card is emitted for a multi-candidate result, so the base results
-        // carry no surface key at all (additive-only contract).
-        assertFalse(resultJson.has("surface"))
-        coVerify(exactly = 0) { presenter.presentResolved(any(), any()) }
-        val resolved = store.resolve("Вторая, Тверская 1", null)
-        assertEquals("+79161234562", resolved?.candidate?.place?.phone)
-        assertEquals(2, resolved?.index)
-    }
-
-    @Test fun `brave places without coordinates are excluded from the candidate cache`() = runTest {
-        keyed()
-        coEvery { places.placeSearch(any(), any()) } returns
-            Result.success(listOf(bravePlace(latitude = null, longitude = null)))
-        val store = PlaceCandidateStore()
-        val presenter = mockk<PlaceDetailsToolContributor>()
-        val c = contributor().apply {
-            nowMs = { 100L }
-            injectPlaceCandidates(store)
-            injectPlaceDetails(presenter)
-        }
-
-        val resultJson = JSONObject(
-            c.execute(call("brave_place_search"), JSONObject().put("query", "кофе"))!!,
-        )
-
-        // U2 §6: a coord-less single result emits no card, so no surface key either.
-        assertFalse(resultJson.has("surface"))
-        coVerify(exactly = 0) { presenter.presentResolved(any(), any()) }
-        assertNull(store.resolve("Кофейня Уют, Тверская 1", null))
-    }
-
-    @Test fun `single brave place without a live fix still bridges with a null origin`() = runTest {
-        keyed()
-        coEvery { places.placeSearch(any(), any()) } returns
-            Result.success(listOf(bravePlace()))
-        val presenter = mockk<PlaceDetailsToolContributor>()
-        val targetSlot = slot<PlaceCardTarget>()
-        coEvery { presenter.presentResolved(capture(targetSlot), any()) } answers {
-            PlaceDetailsToolContributor.PlacePresentation(
-                place = targetSlot.captured.place,
-                source = targetSlot.captured.source,
-                destination = "dest",
-                estimate = TravelEstimate(
-                    basis = TravelBasis.DISTANCE_UNKNOWN,
-                ),
-                disposition = com.bydmate.app.agent.cards.CardDisposition.UNAVAILABLE,
-                callRef = null,
-            )
-        }
-        val c = contributor().apply {
-            injectPlaceCandidates(PlaceCandidateStore())
-            injectPlaceDetails(presenter)
-            injectLocation(FixedLocation(anchor = null))
-        }
-
-        val resultJson = JSONObject(
-            c.execute(call("brave_place_search"), JSONObject().put("query", "кофе"))!!,
-        )
-
-        // U2 §6: the UNAVAILABLE disposition still bridges, with its surface/hint pair.
-        assertEquals("unavailable", resultJson.getString("surface"))
-        assertEquals("Screen unavailable: no card is on screen.", resultJson.getString("hint"))
-        assertNull(targetSlot.captured.origin)
-        assertEquals("+79161234562", targetSlot.captured.place.phone)
     }
 
     // --- registry taxonomy ---

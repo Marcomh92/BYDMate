@@ -118,9 +118,7 @@ class PlaceDetailsToolContributorTest {
         )
         contributor.injectCardPresenter(cards)
         coEvery { settings.getString(SettingsRepository.KEY_GOOGLE_MAPS_API_KEY, "") } returns "test-key"
-        // U5: available() reads the Brave key first; stub it blank so the shared contributor
-        // exercises the real keyless branch instead of leaking a MockKException into the
-        // production fail-open catch. The explicit throws stubs below still pin fail-open.
+        // available() reads no setting (U1); the stub stays so any incidental read is harmless.
         coEvery { settings.getString(SettingsRepository.KEY_BRAVE_API_KEY, "") } returns ""
         coEvery { travel.estimate(any(), any(), any()) } returns
             TravelEstimate(300, 1500, TravelBasis.TRAFFIC_AWARE)
@@ -136,8 +134,8 @@ class PlaceDetailsToolContributorTest {
         assertNull(contributor.execute(call("navigate"), JSONObject()))
     }
 
-    // U5 availability matrix: without a Brave key the toggle is ineffective (the OSM path is
-    // always offered); with a Brave key the persisted toggle gates the tool.
+    // U1 availability matrix: place_details is always offered. A Brave key, a blank key,
+    // or a stored legacy "false" never hides it, and the contributor reads no setting at all.
     private fun contributorWith(repo: SettingsRepository): PlaceDetailsToolContributor =
         PlaceDetailsToolContributor(
             resolver, travel, repo, location, choices, gate, navState, navResolver, context,
@@ -148,70 +146,24 @@ class PlaceDetailsToolContributorTest {
         SettingsRepository(FakeSettingsDao(mapOf(*entries)), mockk<LocalePreferences>(relaxed = true))
 
     @Test
-    fun `available with no brave key ignores a disabled toggle`() = runTest {
+    fun `available with no brave key ignores a disabled legacy toggle`() = runTest {
         val repo = repoWith(SettingsRepository.KEY_PLACE_DETAILS_ENABLED to "false")
         assertTrue(contributorWith(repo).available())
     }
 
     @Test
-    fun `available with a blank brave key ignores a disabled toggle`() = runTest {
-        val repo = repoWith(
-            SettingsRepository.KEY_BRAVE_API_KEY to "   ",
-            SettingsRepository.KEY_PLACE_DETAILS_ENABLED to "false",
-        )
-        assertTrue(contributorWith(repo).available())
-    }
-
-    @Test
-    fun `available with brave key and absent toggle defaults to offered`() = runTest {
-        val repo = repoWith(SettingsRepository.KEY_BRAVE_API_KEY to "brave-key")
-        assertTrue(contributorWith(repo).available())
-    }
-
-    @Test
-    fun `available with brave key and disabled toggle hides the tool`() = runTest {
+    fun `available with a brave key and disabled legacy toggle still offers the tool`() = runTest {
         val repo = repoWith(
             SettingsRepository.KEY_BRAVE_API_KEY to "brave-key",
             SettingsRepository.KEY_PLACE_DETAILS_ENABLED to "false",
         )
-        assertFalse(contributorWith(repo).available())
-    }
-
-    @Test
-    fun `available with brave key and enabled toggle offers the tool`() = runTest {
-        val repo = repoWith(
-            SettingsRepository.KEY_BRAVE_API_KEY to "brave-key",
-            SettingsRepository.KEY_PLACE_DETAILS_ENABLED to "true",
-        )
         assertTrue(contributorWith(repo).available())
     }
 
     @Test
-    fun `available fails open when the brave key read throws`() = runTest {
-        coEvery { settings.getString(SettingsRepository.KEY_BRAVE_API_KEY, "") } throws
-            RuntimeException("db gone")
-        assertTrue(contributor.available())
-    }
-
-    @Test
-    fun `available fails open when the toggle read throws`() = runTest {
-        val broken = mockk<SettingsRepository>()
-        coEvery { broken.getString(SettingsRepository.KEY_BRAVE_API_KEY, "") } returns "brave-key"
-        coEvery { broken.isPlaceDetailsEnabled() } throws RuntimeException("db gone")
+    fun `available does not read settings so a broken repository still offers the tool`() = runTest {
+        val broken = mockk<SettingsRepository>(relaxed = true)
         assertTrue(contributorWith(broken).available())
-    }
-
-    @Test
-    fun `available propagates cancellation`() = runTest {
-        val cancelling = mockk<SettingsRepository>()
-        coEvery { cancelling.getString(SettingsRepository.KEY_BRAVE_API_KEY, "") } throws
-            CancellationException("stop")
-        try {
-            contributorWith(cancelling).available()
-            assertTrue("expected CancellationException", false)
-        } catch (e: CancellationException) {
-            assertEquals("stop", e.message)
-        }
     }
 
     @Test
@@ -368,8 +320,10 @@ class PlaceDetailsToolContributorTest {
         assertEquals(1, cards.shown.size)
     }
 
+    // U2 model-first: a plain multi-match returns its labels to the model with NO overlay
+    // and NO card; the full candidates are cached for a zero-lookup selection follow-up.
     @Test
-    fun `multi-match presents kind place and awaits selection with no card`() = runTest {
+    fun `multi-match without show_choices returns multiple_matches with no overlay and no card`() = runTest {
         coEvery { resolver.lookup(any(), any(), any(), any()) } returns
             PlaceLookupResult.Found("osm", listOf(place("А"), place("Б"), place("В")))
         choicePresenter.showResult = true
@@ -377,10 +331,28 @@ class PlaceDetailsToolContributorTest {
         val result = JSONObject(contributor.execute(call(), args("Аптека"))!!)
 
         assertEquals(true, result.getBoolean("ok"))
+        assertEquals("multiple_matches", result.getString("status"))
+        assertEquals(3, result.getJSONArray("options").length())
+        val hint = result.getString("hint")
+        assertTrue("hint must point at selection: $hint", hint.contains("selection"))
+        assertTrue("hint must mention show_choices: $hint", hint.contains("show_choices"))
+        assertEquals(null, choices.current())
+        assertTrue(cards.shown.isEmpty())
+    }
+
+    @Test
+    fun `multi-match with show_choices presents kind place and awaits selection with no card`() = runTest {
+        coEvery { resolver.lookup(any(), any(), any(), any()) } returns
+            PlaceLookupResult.Found("osm", listOf(place("А"), place("Б"), place("В")))
+        choicePresenter.showResult = true
+
+        val result = JSONObject(contributor.execute(call(), args("Аптека").put("show_choices", true))!!)
+
+        assertEquals(true, result.getBoolean("ok"))
         assertEquals("awaiting_selection", result.getString("status"))
         assertEquals("shown", result.getString("surface"))
         assertEquals(3, result.getJSONArray("options").length())
-        assertTrue(result.getString("hint").contains("already on screen"))
+        assertTrue(result.getString("hint").contains("choice list is on screen"))
         assertEquals("place", choices.current()?.kind)
         assertTrue(cards.shown.isEmpty())
     }
@@ -391,7 +363,7 @@ class PlaceDetailsToolContributorTest {
             PlaceLookupResult.Found("osm", listOf(place("А"), place("Б")))
         choicePresenter.showResult = false
 
-        val result = JSONObject(contributor.execute(call(), args("Аптека"))!!)
+        val result = JSONObject(contributor.execute(call(), args("Аптека").put("show_choices", true))!!)
 
         assertEquals("spoken_only", result.getString("status"))
         assertEquals("unavailable", result.getString("surface"))
@@ -406,7 +378,7 @@ class PlaceDetailsToolContributorTest {
 
         val result = JSONObject(contributor.execute(call(), args("Аптека"))!!)
 
-        assertEquals("awaiting_selection", result.getString("status"))
+        assertEquals("multiple_matches", result.getString("status"))
         assertEquals(2, result.getJSONArray("options").length())
     }
 
@@ -583,7 +555,7 @@ class PlaceDetailsToolContributorTest {
             PlaceLookupResult.Found("osm", listOf(place("А"), place("Б")))
 
         val first = JSONObject(contributor.execute(call(), args("Аптека"))!!)
-        assertEquals("awaiting_selection", first.getString("status"))
+        assertEquals("multiple_matches", first.getString("status"))
         val followUp = JSONObject(contributor.execute(call(), args("А, Ленина 1"))!!)
 
         assertEquals("found", followUp.getString("status"))
@@ -637,10 +609,10 @@ class PlaceDetailsToolContributorTest {
             )
 
         val first = JSONObject(contributor.execute(call(), args("Аптека"))!!)
-        assertEquals("awaiting_selection", first.getString("status"))
+        assertEquals("multiple_matches", first.getString("status"))
         val followUp = JSONObject(contributor.execute(call(), args("А"))!!)
 
-        assertEquals("awaiting_selection", followUp.getString("status"))
+        assertEquals("multiple_matches", followUp.getString("status"))
         assertTrue(cards.shown.isEmpty())
         coVerify(exactly = 2) { resolver.lookup(any(), any(), any(), any()) }
     }
@@ -657,11 +629,11 @@ class PlaceDetailsToolContributorTest {
         choices.injectPlaceCandidates(store)
 
         val first = JSONObject(contributor.execute(call(), args("Аптека"))!!)
-        assertEquals("awaiting_selection", first.getString("status"))
+        assertEquals("multiple_matches", first.getString("status"))
         nowValue = ChoiceSessionManager.TTL_MS
         val followUp = JSONObject(contributor.execute(call(), args("А, Ленина 1"))!!)
 
-        assertEquals("awaiting_selection", followUp.getString("status"))
+        assertEquals("multiple_matches", followUp.getString("status"))
         assertTrue(cards.shown.isEmpty())
         coVerify(exactly = 2) { resolver.lookup(any(), any(), any(), any()) }
     }
@@ -672,12 +644,12 @@ class PlaceDetailsToolContributorTest {
             PlaceLookupResult.Found("osm", listOf(place("А"), place("Б")))
 
         val first = JSONObject(contributor.execute(call(), args("Аптека").put("city", "Москва"))!!)
-        assertEquals("awaiting_selection", first.getString("status"))
+        assertEquals("multiple_matches", first.getString("status"))
         val followUp = JSONObject(
             contributor.execute(call(), args("А, Ленина 1").put("city", "Казань"))!!,
         )
 
-        assertEquals("awaiting_selection", followUp.getString("status"))
+        assertEquals("multiple_matches", followUp.getString("status"))
         assertTrue(cards.shown.isEmpty())
         coVerify(exactly = 2) { resolver.lookup(any(), any(), any(), any()) }
     }
@@ -698,11 +670,13 @@ class PlaceDetailsToolContributorTest {
     }
 
     @Test
-    fun `different live choice session supersedes the snapshot`() = runTest {
+    fun `non-place choice presentation keeps the model-first snapshot`() = runTest {
         coEvery { resolver.lookup(any(), any(), any(), any()) } returns
             PlaceLookupResult.Found("osm", listOf(place("А"), place("Б")))
 
-        contributor.execute(call(), args("Аптека"))
+        val first = JSONObject(contributor.execute(call(), args("Аптека"))!!)
+        assertEquals("multiple_matches", first.getString("status"))
+        // U2 selective clearing: a contact choice must not wipe the place snapshot.
         choices.present(
             kind = "contact",
             title = "Кому позвонить",
@@ -710,9 +684,10 @@ class PlaceDetailsToolContributorTest {
         )
         val followUp = JSONObject(contributor.execute(call(), args("А, Ленина 1"))!!)
 
-        assertEquals("awaiting_selection", followUp.getString("status"))
-        assertTrue(cards.shown.isEmpty())
-        coVerify(exactly = 2) { resolver.lookup(any(), any(), any(), any()) }
+        assertEquals("found", followUp.getString("status"))
+        assertEquals("А", followUp.getString("name"))
+        assertEquals(1, cards.shown.size)
+        coVerify(exactly = 1) { resolver.lookup(any(), any(), any(), any()) }
     }
 
     @Test
@@ -720,7 +695,7 @@ class PlaceDetailsToolContributorTest {
         coEvery { resolver.lookup(any(), any(), any(), any()) } returns
             PlaceLookupResult.Found("osm", listOf(place("А"), place("Б")))
 
-        contributor.execute(call(), args("Аптека"))
+        contributor.execute(call(), args("Аптека").put("show_choices", true))
         assertTrue(choices.resolveOptionId("p1") is ChoiceOutcome.Selected)
         val followUp = JSONObject(contributor.execute(call(), args("А, Ленина 1"))!!)
 
@@ -731,21 +706,23 @@ class PlaceDetailsToolContributorTest {
     }
 
     @Test
-    fun `unmatched follow-up clears the snapshot`() = runTest {
+    fun `unmatched follow-up preserves the snapshot for a later label pick`() = runTest {
         coEvery { resolver.lookup(any(), any(), any(), any()) } returnsMany listOf(
             PlaceLookupResult.Found("osm", listOf(place("А"), place("Б"))),
             PlaceLookupResult.Found("osm", emptyList()),
-            PlaceLookupResult.Found("osm", listOf(place("А"), place("Б"))),
         )
 
-        contributor.execute(call(), args("Аптека"))
+        val first = JSONObject(contributor.execute(call(), args("Аптека"))!!)
+        assertEquals("multiple_matches", first.getString("status"))
         val unrelated = JSONObject(contributor.execute(call(), args("Что-то другое"))!!)
         assertEquals("not_found", unrelated.getString("status"))
+        // U2: the unmatched lookup did not drop the cached candidates — the label pick
+        // still resolves with no further backend call.
         val followUp = JSONObject(contributor.execute(call(), args("А, Ленина 1"))!!)
 
-        assertEquals("awaiting_selection", followUp.getString("status"))
-        assertTrue(cards.shown.isEmpty())
-        coVerify(exactly = 3) { resolver.lookup(any(), any(), any(), any()) }
+        assertEquals("found", followUp.getString("status"))
+        assertEquals("А", followUp.getString("name"))
+        coVerify(exactly = 2) { resolver.lookup(any(), any(), any(), any()) }
     }
 
     @Test
@@ -754,7 +731,7 @@ class PlaceDetailsToolContributorTest {
             PlaceLookupResult.Found("osm", listOf(place("А"), place("Б")))
         choicePresenter.showResult = true
 
-        val result = JSONObject(contributor.execute(call(), args("Аптека"))!!)
+        val result = JSONObject(contributor.execute(call(), args("Аптека").put("show_choices", true))!!)
 
         assertEquals("Уточните место", choices.current()?.title)
         assertEquals("awaiting_selection", result.getString("status"))
@@ -767,7 +744,7 @@ class PlaceDetailsToolContributorTest {
         choicePresenter.showResult = true
 
         val result = withLanguage("en") {
-            JSONObject(contributor.execute(call(), args("Pharmacy"))!!)
+            JSONObject(contributor.execute(call(), args("Pharmacy").put("show_choices", true))!!)
         }
 
         assertEquals("Clarify the place", choices.current()?.title)
@@ -788,7 +765,7 @@ class PlaceDetailsToolContributorTest {
                 listOf(place("А").copy(hoursToday = "закрыто"), place("Б")),
             )
 
-        contributor.execute(call(), args("Аптека"))
+        contributor.execute(call(), args("Аптека").put("show_choices", true))
 
         assertEquals("сегодня закрыто", choices.current()?.options?.first()?.detail)
     }
@@ -801,7 +778,7 @@ class PlaceDetailsToolContributorTest {
                 listOf(place("А").copy(hoursToday = "круглосуточно"), place("Б")),
             )
 
-        contributor.execute(call(), args("Аптека"))
+        contributor.execute(call(), args("Аптека").put("show_choices", true))
 
         assertEquals("сегодня круглосуточно", choices.current()?.options?.first()?.detail)
     }
@@ -811,7 +788,7 @@ class PlaceDetailsToolContributorTest {
         coEvery { resolver.lookup(any(), any(), any(), any()) } returns
             PlaceLookupResult.Found("osm", listOf(place("А"), place("Б")))
 
-        contributor.execute(call(), args("Аптека"))
+        contributor.execute(call(), args("Аптека").put("show_choices", true))
 
         assertEquals("сегодня 09:00–18:00", choices.current()?.options?.first()?.detail)
     }
@@ -828,7 +805,7 @@ class PlaceDetailsToolContributorTest {
                 ),
             )
         withLanguage("en") {
-            contributor.execute(call(), args("Pharmacy"))
+            contributor.execute(call(), args("Pharmacy").put("show_choices", true))
 
             val details = choices.current()?.options?.map { it.detail }
             assertEquals(
@@ -860,7 +837,7 @@ class PlaceDetailsToolContributorTest {
                 listOf(place("А").copy(hoursToday = null), place("Б")),
             )
 
-        contributor.execute(call(), args("Аптека"))
+        contributor.execute(call(), args("Аптека").put("show_choices", true))
 
         assertNull(choices.current()?.options?.first()?.detail)
     }
@@ -877,7 +854,7 @@ class PlaceDetailsToolContributorTest {
                 ),
             )
         withLanguage("en") {
-            contributor.execute(call(), args("Pharmacy"))
+            contributor.execute(call(), args("Pharmacy").put("show_choices", true))
 
             assertEquals("today $longHours", choices.current()?.options?.first()?.detail)
         }
@@ -1020,7 +997,7 @@ class PlaceDetailsToolContributorTest {
         coEvery { resolver.lookup(any(), any(), any(), any()) } returns
             PlaceLookupResult.Found("osm", listOf(place("А").copy(phone = "+79161234561"), second))
 
-        val first = JSONObject(contributor.execute(call(), args("Аптека"))!!)
+        val first = JSONObject(contributor.execute(call(), args("Аптека").put("show_choices", true))!!)
         assertEquals("awaiting_selection", first.getString("status"))
 
         val outcome = choices.resolveOptionId("p2")
@@ -1055,18 +1032,21 @@ class PlaceDetailsToolContributorTest {
     }
 
     @Test
-    fun `null-city snapshot fails closed for a city-qualified follow-up`() = runTest {
+    fun `unknown-city snapshot accepts a city-qualified follow-up`() = runTest {
         coEvery { resolver.lookup(any(), any(), any(), any()) } returns
             PlaceLookupResult.Found("osm", listOf(place("А"), place("Б")))
 
-        contributor.execute(call(), args("Аптека"))
+        val first = JSONObject(contributor.execute(call(), args("Аптека"))!!)
+        assertEquals("multiple_matches", first.getString("status"))
+        // U2: the snapshot city was never known, so a requested city does not reject it.
         val followUp = JSONObject(
             contributor.execute(call(), args("А, Ленина 1").put("city", "Москва"))!!,
         )
 
-        assertEquals("awaiting_selection", followUp.getString("status"))
-        assertTrue(cards.shown.isEmpty())
-        coVerify(exactly = 2) { resolver.lookup(any(), any(), any(), any()) }
+        assertEquals("found", followUp.getString("status"))
+        assertEquals("А", followUp.getString("name"))
+        assertEquals(1, cards.shown.size)
+        coVerify(exactly = 1) { resolver.lookup(any(), any(), any(), any()) }
     }
 
     @Test
@@ -1077,12 +1057,12 @@ class PlaceDetailsToolContributorTest {
         coEvery { resolver.lookup(any(), any(), any(), any()) } returns
             PlaceLookupResult.Found("osm", listOf(place("А"), place("Б")))
 
-        contributor.execute(call(), args("Аптека"))
+        contributor.execute(call(), args("Аптека").put("show_choices", true))
         assertTrue(choices.cancel())
 
         val followUp = JSONObject(contributor.execute(call(), args("А, Ленина 1"))!!)
 
-        assertEquals("awaiting_selection", followUp.getString("status"))
+        assertEquals("multiple_matches", followUp.getString("status"))
         coVerify(exactly = 2) { resolver.lookup(any(), any(), any(), any()) }
     }
 

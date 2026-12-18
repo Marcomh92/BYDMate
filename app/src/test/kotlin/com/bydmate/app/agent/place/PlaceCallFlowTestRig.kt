@@ -112,7 +112,7 @@ open class PlaceCallFlowTestRig {
         presenter.injectPlaceCallDispatcher(dispatcher)
         presenter.injectTurnGate(turnGate)
         presenter.nowMs = { now }
-        flow = PlaceCallFlow(resolver, location, settings, store, dispatcher, presenter, gate, turnGate)
+        flow = PlaceCallFlow(resolver, location, store, dispatcher, presenter, gate, turnGate)
         flow.nowMs = { now }
 
         coEvery { settings.getString(any(), any()) } coAnswers {
@@ -123,11 +123,8 @@ open class PlaceCallFlowTestRig {
                 else -> "test-key"
             }
         }
-        // Seeded from the same raw value so a flow that ever reads the toggle through the
-        // repository helper sees the same state as the raw key read above.
-        coEvery { settings.isPlaceDetailsEnabled() } coAnswers {
-            !placeDetailsEnabledValue.trim().equals("false", ignoreCase = true)
-        }
+        // The legacy key stays readable (backups) but no longer gates anything; the raw
+        // read above still serves it so a stored "false" cannot hide place_details.
         coEvery { travel.estimate(any(), any(), any()) } returns
             TravelEstimate(300, 1500, TravelBasis.TRAFFIC_AWARE)
         turnGate.beginTurn(true)
@@ -149,15 +146,31 @@ open class PlaceCallFlowTestRig {
 
     protected fun newTurn(userPresent: Boolean = true) = turnGate.beginTurn(userPresent)
 
-    protected suspend fun callPlace(query: String, city: String? = null): JSONObject =
+    protected suspend fun callPlace(
+        query: String,
+        city: String? = null,
+        selection: String? = null,
+        showChoices: Boolean? = null,
+    ): JSONObject =
         JSONObject(flow.execute(JSONObject().put("query", query).apply {
             if (city != null) put("city", city)
+            if (selection != null) put("selection", selection)
+            if (showChoices != null) put("show_choices", showChoices)
         }))
 
-    protected suspend fun placeDetails(query: String, city: String? = null): JSONObject =
+    protected suspend fun placeDetails(
+        query: String,
+        city: String? = null,
+        selection: String? = null,
+        showChoices: Boolean? = null,
+    ): JSONObject =
         JSONObject(presenter.execute(
             AgentToolCall("1", PlaceDetailsToolContributor.TOOL_NAME, "{}"),
-            JSONObject().put("query", query).apply { if (city != null) put("city", city) },
+            JSONObject().put("query", query).apply {
+                if (city != null) put("city", city)
+                if (selection != null) put("selection", selection)
+                if (showChoices != null) put("show_choices", showChoices)
+            },
         )!!)
 
     protected fun lastCard(): AssistantCard.Place = cards.shown.last() as AssistantCard.Place
@@ -186,7 +199,7 @@ open class PlaceCallFlowTestRig {
             val target = firstArg<PlaceCardTarget>()
             presentation(target, dispatcher.registerVerified(target.place, now))
         }
-        return PlaceCallFlow(resolver, location, settings, store, dispatcher, mockPresenter, gate, turnGate)
+        return PlaceCallFlow(resolver, location, store, dispatcher, mockPresenter, gate, turnGate)
             .apply { nowMs = { now } }
     }
 }

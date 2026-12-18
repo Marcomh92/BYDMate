@@ -1,5 +1,6 @@
 package com.bydmate.app.agent.nav
 
+import com.bydmate.app.navdata.NavGuidanceHub
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -54,6 +55,11 @@ class NavigationStateStore @Inject constructor() {
         const val MAX_ROUTE_AGE_MS = 4 * 60 * 60 * 1000L
     }
 }
+
+/** Guidance family owning this tracked route; only the Google Maps provider is Google. */
+internal fun NavigationStateStore.Route.guidanceFamily(): NavGuidanceHub.GuidanceFamily =
+    if (providerId == GoogleMapsNavigationProvider.ID) NavGuidanceHub.GuidanceFamily.GOOGLE
+    else NavGuidanceHub.GuidanceFamily.YANDEX
 
 private val ROUTE_COORDINATES = Regex("""(-?\d{1,3}(?:\.\d+)?)\s*[,;]\s*(-?\d{1,3}(?:\.\d+)?)""")
 

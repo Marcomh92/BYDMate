@@ -521,6 +521,120 @@ class AndroidContactsProviderTest {
         assertEquals(0, phones.postalQueries)
     }
 
+    // -- U4/M3: invisible directory union, raw-contact fallback, cancellation seams --
+
+    @Test fun `search unions invisible directory rows the visible table does not have`() = runTest {
+        grantContacts()
+        phones.rows = listOf(row(1L, "Маша Видимая", "+79161234561"))
+        phones.invisibleRows = listOf(row(2L, "Маша Скрытая", "+79161234562"))
+
+        val found = provider.search("маша").getOrThrow()
+
+        assertEquals(listOf("Маша Видимая", "Маша Скрытая"), found.map { it.name }.sorted())
+    }
+
+    @Test fun `search merges the same contact across visible and invisible directories`() = runTest {
+        grantContacts()
+        phones.rows = listOf(row(1L, "Маша", "+79161234561", Phone.TYPE_HOME))
+        phones.invisibleRows = listOf(row(1L, "Маша", "+79161234562", Phone.TYPE_MOBILE))
+
+        val found = provider.search("маша").getOrThrow()
+
+        assertEquals(1, found.size)
+        assertEquals(setOf("+79161234561", "+79161234562"), found.single().phones.map { it.number }.toSet())
+    }
+
+    @Test fun `details of an invisible-only contact reads header and sections from the invisible directory`() = runTest {
+        grantContacts()
+        phones.invisibleRows = listOf(row(7L, "Скрытый Контакт", "+79161234567", Phone.TYPE_MOBILE))
+        phones.invisibleHeaders = mapOf(
+            7L to FakePhonesProvider.Header(
+                "Скрытый Контакт",
+                "content://com.android.contacts/contacts/7/photo",
+                null,
+            ),
+        )
+        phones.invisibleAddressLists = mapOf(7L to listOf("Москва, ул. Скрытая, 1"))
+        phones.invisibleEmails = mapOf(7L to listOf("hidden@example.com"))
+        phones.invisibleNotes = mapOf(7L to listOf("заметка из скрытой директории"))
+        // Visible sections for the same id must not win over the invisible header's sections.
+        phones.addressLists = mapOf(7L to listOf("Видимый адрес"))
+        phones.emails = mapOf(7L to listOf("visible@example.com"))
+
+        val found = provider.details(7L).getOrThrow()
+
+        assertEquals("Скрытый Контакт", found?.name)
+        assertEquals("content://com.android.contacts/contacts/7/photo", found?.photoUri)
+        assertEquals(listOf("+79161234567"), found?.phones?.map { it.number })
+        assertEquals(listOf("Москва, ул. Скрытая, 1"), found?.addresses)
+        assertEquals(listOf("hidden@example.com"), found?.emails)
+        assertEquals("заметка из скрытой директории", found?.note)
+    }
+
+    @Test fun `raw fallback search encodes ids below the base and details round-trips them`() = runTest {
+        grantContacts()
+        phones.rawContacts = listOf(42L to "Сырой Контакт")
+        phones.rawPhones = listOf(
+            arrayOf<Any?>(42L, "+79161234561", Phone.TYPE_WORK, null),
+            arrayOf<Any?>(42L, "+79161234562", Phone.TYPE_MOBILE, "личный"),
+        )
+        phones.rawAddresses = mapOf(42L to listOf("Москва, ул. Сырая, 42"))
+        phones.rawEmails = mapOf(42L to listOf("raw@example.com"))
+        phones.rawNotes = mapOf(42L to listOf("сырая заметка"))
+
+        val found = provider.search("сырой").getOrThrow()
+        val raw = found.single()
+        assertTrue("raw id must be encoded at or below the base: ${raw.id}", raw.id <= -1_000_000_000_000L)
+        assertEquals(-1_000_000_000_000L - 42L, raw.id)
+
+        val details = provider.details(raw.id).getOrThrow()
+        assertEquals(raw.id, details?.id)
+        assertEquals("Сырой Контакт", details?.name)
+        assertEquals(listOf("+79161234561", "+79161234562"), details?.phones?.map { it.number })
+        assertEquals(listOf("Москва, ул. Сырая, 42"), details?.addresses)
+        assertEquals(listOf("raw@example.com"), details?.emails)
+        assertEquals("сырая заметка", details?.note)
+        assertNull(details?.photoUri)
+    }
+
+    @Test fun `raw fallback stays dormant while visible rows exist`() = runTest {
+        grantContacts()
+        phones.rows = listOf(row(1L, "Маша Видимая", "+79161234561"))
+        phones.rawContacts = listOf(42L to "Маша Сырая")
+        phones.rawPhones = listOf(arrayOf<Any?>(42L, "+79161234562", Phone.TYPE_MOBILE, null))
+
+        val found = provider.search("маша").getOrThrow()
+
+        assertEquals(listOf("Маша Видимая"), found.map { it.name })
+    }
+
+    @Test fun `invisible directory cancellation propagates out of search instead of a failure result`() = runTest {
+        grantContacts()
+        phones.invisibleRows = listOf(row(2L, "Маша Скрытая", "+79161234562"))
+        phones.invisibleFailure = CancellationException("cancelled in invisible query")
+
+        try {
+            provider.search("маша")
+            assertTrue("expected CancellationException", false)
+        } catch (e: CancellationException) {
+            assertEquals("cancelled in invisible query", e.message)
+        }
+    }
+
+    @Test fun `address attach cancellation propagates out of search with addresses`() = runTest {
+        grantContacts()
+        phones.rows = listOf(row(1L, "Маша", "+79161234567"))
+        phones.injectedFailure = CancellationException("cancelled in postal query")
+        phones.failingUri = StructuredPostal.CONTENT_URI.toString()
+
+        try {
+            provider.search("маша", includeAddresses = true)
+            assertTrue("expected CancellationException", false)
+        } catch (e: CancellationException) {
+            assertEquals("cancelled in postal query", e.message)
+        }
+    }
+
     /**
      * Stub phone book for both seams. Search reads [rows] through the LIKE prefilter simulation
      * below; `details()` reads the same [rows] list per contact id (list order stands in for the
@@ -547,6 +661,19 @@ class AndroidContactsProviderTest {
         val sectionSortOrders = mutableListOf<String?>()
         var lastNoteSelection: String? = null
         var lastNoteSelectionArgs: List<String> = emptyList()
+        // Invisible-directory lane (directory query param present): separate rows/headers/sections.
+        var invisibleRows: List<Array<Any?>> = emptyList()
+        var invisibleHeaders: Map<Long, Header> = emptyMap()
+        var invisibleAddressLists: Map<Long, List<String?>> = emptyMap()
+        var invisibleEmails: Map<Long, List<String?>> = emptyMap()
+        var invisibleNotes: Map<Long, List<String?>> = emptyMap()
+        var invisibleFailure: Throwable? = null
+        // Raw-contact fallback lane: raw_contacts names plus Data rows keyed by raw_contact_id.
+        var rawContacts: List<Pair<Long, String>> = emptyList()
+        var rawPhones: List<Array<Any?>> = emptyList()
+        var rawAddresses: Map<Long, List<String?>> = emptyMap()
+        var rawEmails: Map<Long, List<String?>> = emptyMap()
+        var rawNotes: Map<Long, List<String?>> = emptyMap()
 
         data class Header(val name: String?, val photoUri: String?, val thumbnailUri: String?)
 
@@ -562,39 +689,119 @@ class AndroidContactsProviderTest {
             queryCalls++
             lastSortOrder = sortOrder
             val uriString = uri.toString()
-            val failure = injectedFailure
-            val failing = failingUri
-            if (failure != null && failing != null && uriString.startsWith(failing)) throw failure
+            val invisible = uri.getQueryParameter(ContactsContract.DIRECTORY_PARAM_KEY) != null
+            throwIfInjected(uriString, invisible)
             // `Data.CONTENT_URI` is a prefix of the phone/postal/email URIs, so it is checked last.
             return when {
                 uriString.startsWith(StructuredPostal.CONTENT_URI.toString()) -> {
                     sectionSortOrders += sortOrder
-                    postalCursor(selectionArgs)
+                    postalCursor(selectionArgs, if (invisible) invisibleAddressLists else addressLists)
                 }
                 uriString.startsWith(Email.CONTENT_URI.toString()) -> {
                     sectionSortOrders += sortOrder
-                    valuesCursor(Email.ADDRESS, emails, selectionArgs)
+                    valuesCursor(Email.ADDRESS, if (invisible) invisibleEmails else emails, selectionArgs)
                 }
+                uriString.startsWith(ContactsContract.RawContacts.CONTENT_URI.toString()) ->
+                    rawNamesCursor()
                 uriString.startsWith(ContactsContract.Contacts.CONTENT_URI.toString()) ->
-                    headerCursor(selectionArgs)
+                    headerCursor(selectionArgs, invisible)
                 uriString.startsWith(Phone.CONTENT_URI.toString()) ->
-                    if (projection != null && Phone.DISPLAY_NAME in projection) {
-                        searchCursor(selection, selectionArgs)
-                    } else {
-                        detailPhoneSortOrder = sortOrder
-                        detailPhoneCursor(selectionArgs)
-                    }
+                    phoneCursor(projection, selection, selectionArgs, sortOrder, invisible)
                 uriString.startsWith(ContactsContract.Data.CONTENT_URI.toString()) -> {
                     sectionSortOrders += sortOrder
-                    lastNoteSelection = selection
-                    lastNoteSelectionArgs = selectionArgs?.toList().orEmpty()
-                    valuesCursor(Note.NOTE, notes, selectionArgs)
+                    dataCursor(selection, selectionArgs, invisible)
                 }
-                else -> searchCursor(selection, selectionArgs)
+                else -> searchCursor(selection, selectionArgs, rows)
             }
         }
 
-        private fun searchCursor(selection: String?, selectionArgs: Array<out String>?): Cursor {
+        private fun throwIfInjected(uriString: String, invisible: Boolean) {
+            val failure = injectedFailure
+            val failing = failingUri
+            if (failure != null && failing != null && uriString.startsWith(failing)) throw failure
+            if (invisible && invisibleFailure != null &&
+                uriString.startsWith(Phone.CONTENT_URI.toString())
+            ) {
+                throw invisibleFailure!!
+            }
+        }
+
+        private fun phoneCursor(
+            projection: Array<out String>?,
+            selection: String?,
+            selectionArgs: Array<out String>?,
+            sortOrder: String?,
+            invisible: Boolean,
+        ): Cursor {
+            val source = if (invisible) invisibleRows else rows
+            return if (projection != null && Phone.DISPLAY_NAME in projection) {
+                searchCursor(selection, selectionArgs, source)
+            } else {
+                detailPhoneSortOrder = sortOrder
+                detailPhoneCursor(selectionArgs, source)
+            }
+        }
+
+        private fun dataCursor(
+            selection: String?,
+            selectionArgs: Array<out String>?,
+            invisible: Boolean,
+        ): Cursor = when {
+            selection.orEmpty().contains(ContactsContract.Data.RAW_CONTACT_ID) ->
+                rawDataCursor(selectionArgs)
+            selectionArgs?.size == 1 && selectionArgs[0] == Phone.CONTENT_ITEM_TYPE ->
+                rawPhoneScanCursor()
+            else -> {
+                lastNoteSelection = selection
+                lastNoteSelectionArgs = selectionArgs?.toList().orEmpty()
+                valuesCursor(Note.NOTE, if (invisible) invisibleNotes else notes, selectionArgs)
+            }
+        }
+
+        /** Raw fallback phone scan: mimetype-only selection over every raw id. */
+        private fun rawPhoneScanCursor(): Cursor {
+            val cursor = MatrixCursor(
+                arrayOf(
+                    ContactsContract.Data.RAW_CONTACT_ID,
+                    Phone.NUMBER,
+                    Phone.TYPE,
+                    Phone.LABEL,
+                ),
+            )
+            rawPhones.forEach { cursor.addRow(it) }
+            return cursor
+        }
+
+        private fun rawNamesCursor(): Cursor {
+            val cursor = MatrixCursor(arrayOf(ContactsContract.RawContacts._ID, "display_name"))
+            rawContacts.forEach { (id, name) -> cursor.addRow(arrayOf<Any?>(id, name)) }
+            return cursor
+        }
+
+        private fun rawDataCursor(selectionArgs: Array<out String>?): Cursor {
+            val rawId = selectionArgs?.firstOrNull()?.toLongOrNull()
+            val mime = selectionArgs?.getOrNull(1)
+            return when (mime) {
+                Phone.CONTENT_ITEM_TYPE -> {
+                    val cursor = MatrixCursor(arrayOf(Phone.NUMBER, Phone.TYPE, Phone.LABEL))
+                    rawPhones.filter { it[0] == rawId }.forEach { row ->
+                        cursor.addRow(arrayOf<Any?>(row[1], row[2], row[3]))
+                    }
+                    cursor
+                }
+                StructuredPostal.CONTENT_ITEM_TYPE ->
+                    valuesCursor(StructuredPostal.FORMATTED_ADDRESS, rawAddresses, selectionArgs)
+                Email.CONTENT_ITEM_TYPE ->
+                    valuesCursor(Email.ADDRESS, rawEmails, selectionArgs)
+                else -> valuesCursor(Note.NOTE, rawNotes, selectionArgs)
+            }
+        }
+
+        private fun searchCursor(
+            selection: String?,
+            selectionArgs: Array<out String>?,
+            sourceRows: List<Array<Any?>>,
+        ): Cursor {
             lastSelection = selection
             lastSelectionArgs = selectionArgs?.toList().orEmpty()
             val cursor = MatrixCursor(
@@ -606,14 +813,14 @@ class AndroidContactsProviderTest {
                     Phone.LABEL,
                 ),
             )
-            rows.filter { matches(selection, selectionArgs, it) }.forEach(cursor::addRow)
+            sourceRows.filter { matches(selection, selectionArgs, it) }.forEach(cursor::addRow)
             return cursor
         }
 
         private fun contactIdArg(selectionArgs: Array<out String>?): Long? =
             selectionArgs?.firstOrNull()?.toLongOrNull()
 
-        private fun headerCursor(selectionArgs: Array<out String>?): Cursor {
+        private fun headerCursor(selectionArgs: Array<out String>?, invisible: Boolean): Cursor {
             val cursor = MatrixCursor(
                 arrayOf(
                     ContactsContract.Contacts.DISPLAY_NAME,
@@ -622,18 +829,27 @@ class AndroidContactsProviderTest {
                 ),
             )
             val id = contactIdArg(selectionArgs)
-            val header = headers[id]
-                ?: rows.firstOrNull { it[0] == id }?.let { Header(it[1] as? String, null, null) }
+            val header = if (invisible) {
+                invisibleHeaders[id]
+                    ?: invisibleRows.firstOrNull { it[0] == id }
+                        ?.let { Header(it[1] as? String, null, null) }
+            } else {
+                headers[id]
+                    ?: rows.firstOrNull { it[0] == id }?.let { Header(it[1] as? String, null, null) }
+            }
             if (header != null) {
                 cursor.addRow(arrayOf<Any?>(header.name, header.photoUri, header.thumbnailUri))
             }
             return cursor
         }
 
-        private fun detailPhoneCursor(selectionArgs: Array<out String>?): Cursor {
+        private fun detailPhoneCursor(
+            selectionArgs: Array<out String>?,
+            sourceRows: List<Array<Any?>>,
+        ): Cursor {
             val cursor = MatrixCursor(arrayOf(Phone.NUMBER, Phone.TYPE, Phone.LABEL))
             val id = contactIdArg(selectionArgs)
-            rows.filter { it[0] == id }.forEach { row ->
+            sourceRows.filter { it[0] == id }.forEach { row ->
                 cursor.addRow(arrayOf<Any?>(row[2], row[3], row[4]))
             }
             return cursor
@@ -651,11 +867,14 @@ class AndroidContactsProviderTest {
             return cursor
         }
 
-        private fun postalCursor(selectionArgs: Array<out String>?): Cursor {
+        private fun postalCursor(
+            selectionArgs: Array<out String>?,
+            lists: Map<Long, List<String?>>,
+        ): Cursor {
             postalQueries++
             val cursor = MatrixCursor(arrayOf(StructuredPostal.FORMATTED_ADDRESS))
             val id = contactIdArg(selectionArgs)
-            val values = addressLists[id] ?: addresses[id]?.let { listOf(it) }.orEmpty()
+            val values = lists[id] ?: addresses[id]?.let { listOf(it) }.orEmpty()
             values.forEach { cursor.addRow(arrayOf<Any?>(it)) }
             return cursor
         }

@@ -60,13 +60,17 @@ class AgentPromptTest {
         Rule("charger pick can keep the route with add-stop", "or use add-stop when asked to keep the route and the provider supports it"),
         Rule("on-route search requires an active route", "it requires an active route; if it cannot search, ask for a destination instead of guessing"),
         Rule("on-route pick adds a stop or reports unsupported", "add it as a stop with the returned label/address when supported; otherwise say it is unsupported"),
-        // Place precedence: one named place first, area fallback triggers, never web search.
-        Rule("specific place uses place-detail capability", "use the dedicated place-detail capability first when offered"),
-        Rule("specific place area fallback triggers", "only as fallback when place detail is unavailable, finds no match, or lacks a phone for a requested call"),
-        Rule("several place matches chosen before fallback", "choose from several place-detail matches before falling back"),
+        // U1/U2 place guidance: one place capability for named and nearby searches, the
+        // Settings-chosen backend is reported honestly (never switched), several matches
+        // are model-resolved first, and a driver pick is never re-searched or re-shown.
+        Rule("place capability covers named and nearby", "use the offered place capability for a named place or nearby/area searches"),
+        Rule("backend honesty: never switch backends", "the backend is the one chosen in Settings, so report its errors honestly and never switch backends on your own"),
+        Rule("several matches resolved by the model first", "choose the intended option from the context yourself and continue with it; ask the driver only when it is truly ambiguous"),
         Rule("specific place never general web search", "Never use web search for a place lookup"),
-        Rule("near-me needs location first", "establish location first, then use area place search"),
-        Rule("near-me no-Brave honest fallback", "If area search is not offered, say it needs a Brave Search key in Settings"),
+        Rule("near-me needs location first", "establish location first, then search with the place type and a settlement from the location answer"),
+        Rule("driver pick resolves without re-search", "resolve that pick immediately without repeating the search or showing the choices again"),
+        Rule("old brave fallback trigger stays deleted", "only as fallback when place detail is unavailable", present = false),
+        Rule("old brave-key area hint stays deleted", "needs a Brave Search key in Settings", present = false),
         Rule("web search for general facts, media prefers media capabilities", "for explicit media requests prefer the offered media capabilities when they fit"),
         // Route launch signals and replacement honesty.
         Rule("route launch signals", "Claim guidance/route started only from launch signals (`status=started`, `ok=true` with `mode=route`, or a `degraded` result reporting dropped/manual stops — route launched without every stop)"),

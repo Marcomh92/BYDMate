@@ -16,6 +16,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.Locale
 import java.util.concurrent.CopyOnWriteArrayList
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -32,13 +33,13 @@ open class SettingsRepository @Inject constructor(
     private val localePreferences: LocalePreferences,
 ) {
     private val braveKeyChangeListeners = CopyOnWriteArrayList<() -> Unit>()
+    private val placeSources = setOf("osm", "google", "brave")
 
     /**
      * Registers [listener] to run after a setting that changes the frozen session schema is
-     * written through [setString] or [setStrings]: [KEY_BRAVE_API_KEY] or
-     * [KEY_PLACE_DETAILS_ENABLED]. The agent orchestrator uses it to drop its frozen session
-     * system/schema cache, whose `web_search` variant and `place_details` availability depend on
-     * those settings.
+     * written through [setString] or [setStrings]: [KEY_BRAVE_API_KEY]. The agent orchestrator
+     * uses it to drop its frozen session system/schema cache, whose `web_search` variant depends
+     * on that key.
      *
      * Listeners run synchronously on the writer's coroutine thread right after the write and
      * must not block or throw; a throwing listener is isolated and does not affect other
@@ -98,8 +99,8 @@ open class SettingsRepository @Inject constructor(
         /** Brave Search API BYOK: enables Brave `llm_context` in web_search and the Brave tool pack. */
         const val KEY_BRAVE_API_KEY = "brave_api_key"
         /**
-         * "false" hides `place_details` while Brave is configured; absent or any other value means
-         * offered. Ignored with no Brave key: `place_details` is then always available.
+         * Legacy toggle kept readable for old backups only; ignored by current code. A stored
+         * "false" is migrated once by [migrateLegacyPlaceDetailsToggle] to `poi_source=brave`.
          */
         const val KEY_PLACE_DETAILS_ENABLED = "place_details_enabled"
         // Wave J: multi-provider LLM connections for the voice agent
@@ -110,7 +111,8 @@ open class SettingsRepository @Inject constructor(
          *  because a Gemini key does not enable Maps APIs. Blank = OSM only. */
         const val KEY_GOOGLE_MAPS_API_KEY = "google_maps_api_key"
         /** "auto" | "osm" | "google" | "brave"; blank = auto = Google when
-         *  [KEY_GOOGLE_MAPS_API_KEY] is set, else OSM. "brave" is explicit only. */
+         *  [KEY_GOOGLE_MAPS_API_KEY] is set, else OSM. "brave" is explicit only. This is the
+         *  single backend choice for `place_details`, `call_place` and on-route POI search. */
         const val KEY_POI_SOURCE = "poi_source"
 
         /** Seconds a re-trigger still continues the conversation; blank = [DEFAULT_SESSION_RESUME_WINDOW_SEC]. */
@@ -316,30 +318,40 @@ open class SettingsRepository @Inject constructor(
     fun observeString(key: String): Flow<String?> = settingsDao.observe(key)
 
     /**
-     * Whether `place_details` is offered while a Brave API key is configured. Default true and for
-     * any stored value other than "false"; with no Brave key the tool is always offered and this
-     * setting is ignored.
+     * One-time migration of the retired `place_details_enabled` toggle: a stored "false" moves
+     * the user's intent to `poi_source=brave` when no explicit backend was chosen, and marks the
+     * legacy key "true" so the migration is not repeated. Existing `place_details`, `call_place`
+     * and on-route searches all follow `poi_source`; the legacy key stays readable for backups.
+     * Called at every backend read path: `PlaceDetailsResolver.lookup` and
+     * `PoiBackendResolver.search`.
      */
-    suspend fun isPlaceDetailsEnabled(): Boolean =
-        !getString(KEY_PLACE_DETAILS_ENABLED, "true").trim().equals("false", ignoreCase = true)
+    suspend fun migrateLegacyPlaceDetailsToggle() {
+        val legacy = getString(KEY_PLACE_DETAILS_ENABLED, "")
+        if (!legacy.trim().equals("false", ignoreCase = true)) return
+        val source = getString(KEY_POI_SOURCE, "").trim().lowercase(Locale.ROOT)
+        val values = buildMap {
+            put(KEY_PLACE_DETAILS_ENABLED, "true")
+            // Blank, "auto" and unknown values all mean auto; only an explicit known backend stays.
+            if (source !in placeSources) put(KEY_POI_SOURCE, "brave")
+        }
+        setStrings(values)
+    }
 
-    /** Stores one setting; writing a schema-affecting setting ([KEY_BRAVE_API_KEY] or
-     *  [KEY_PLACE_DETAILS_ENABLED]) notifies [addBraveKeyChangeListener] listeners. */
+    /** Stores one setting; writing a schema-affecting setting ([KEY_BRAVE_API_KEY]) notifies
+     *  [addBraveKeyChangeListener] listeners. */
     suspend fun setString(key: String, value: String) {
         settingsDao.set(SettingEntity(key, value))
         if (invalidatesFrozenSchema(key)) notifyBraveKeyChanged()
     }
 
     /** Writes all key/value pairs in one Room transaction (all or nothing); a write containing
-     *  [KEY_BRAVE_API_KEY] or [KEY_PLACE_DETAILS_ENABLED] notifies [addBraveKeyChangeListener]
-     *  listeners once. */
+     *  [KEY_BRAVE_API_KEY] notifies [addBraveKeyChangeListener] listeners once. */
     suspend fun setStrings(values: Map<String, String>) {
         settingsDao.setAll(values.map { (k, v) -> SettingEntity(k, v) })
         if (values.keys.any(::invalidatesFrozenSchema)) notifyBraveKeyChanged()
     }
 
-    private fun invalidatesFrozenSchema(key: String): Boolean =
-        key == KEY_BRAVE_API_KEY || key == KEY_PLACE_DETAILS_ENABLED
+    private fun invalidatesFrozenSchema(key: String): Boolean = key == KEY_BRAVE_API_KEY
 
     private fun notifyBraveKeyChanged() {
         for (listener in braveKeyChangeListeners) {

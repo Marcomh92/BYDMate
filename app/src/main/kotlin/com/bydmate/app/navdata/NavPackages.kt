@@ -40,21 +40,21 @@ object NavPackages {
     /**
      * All packages treated as guidance sources (a11y feed, notification mirror, HUD).
      *
-     * Google Maps is a source for the *feed* only: its guidance panel is read from visible text
-     * ([GoogleMapsA11yExtractor]) because it exposes no stable view ids, and its notifications are
-     * deliberately not parsed by the Yandex notification parser.
+     * Google Maps is read from visible text ([GoogleMapsA11yExtractor]) because it exposes no
+     * stable view ids, and its ongoing navigation notification is parsed by
+     * [com.bydmate.app.media.GoogleMapsNotificationParser] for route facts only.
      */
     val GUIDANCE_SOURCES = YANDEX_NAVI + YANDEX_MAPS + GOOGLE_MAPS
 
     /**
-     * Packages whose *notifications* the Yandex parsers understand.
+     * Packages whose notifications the listener handles.
      *
-     * Google Maps is deliberately absent: [NaviNotificationParser] and the rich parser are built on
-     * the Yandex notification layout, and a Maps notification fed through them yields nonsense that
-     * can activate the hub for a route nobody is driving. Google guidance is read from the a11y
-     * panel instead ([GoogleMapsA11yExtractor]), never from its notifications.
+     * Yandex Navigator/Maps feed the Yandex parsers and NaviRouteHolder. Google Maps takes a
+     * separate dedicated parser ([com.bydmate.app.media.GoogleMapsNotificationParser]) that reads
+     * route facts only; it is never fed through the Yandex notification parser, whose layout does
+     * not match and would otherwise activate guidance for a route nobody is driving.
      */
-    val NOTIFICATION_SOURCES = YANDEX_NAVI + YANDEX_MAPS
+    val NOTIFICATION_SOURCES = YANDEX_NAVI + YANDEX_MAPS + GOOGLE_MAPS
 
     /** True for an app whose view ids and notification layout the parsers were built against. */
     fun isYandex(pkg: String): Boolean = pkg in YANDEX_NAVI || pkg in YANDEX_MAPS

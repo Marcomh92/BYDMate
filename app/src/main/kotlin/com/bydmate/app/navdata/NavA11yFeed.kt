@@ -51,7 +51,11 @@ object NavA11yFeed {
                 resetTimer(start = true)
             }
             // A blind spell does not outlive the feed it was seen by.
-            if (value != field) NavGuidanceHub.a11yBlind(false)
+            if (value != field) {
+                NavGuidanceHub.a11yBlind(false)
+                lastGoogleGuidanceMs = 0L
+                lastGoogleFactsShape = ""
+            }
             field = value
             if (!value) resetTimer(start = false)
         }
@@ -123,11 +127,12 @@ object NavA11yFeed {
     }
 
     /** Timer tick (main looper, like the events): the same window read as [onEvent] when a
-     *  route is guided and neither events nor the timer read for [TIMER_READ_MS]. An
-     *  unreachable window says nothing here either, and there is no event source to fall
-     *  back to. */
+     *  route is guided or route facts are known and neither events nor the timer read for
+     *  [TIMER_READ_MS]. An unreachable window says nothing here either, and there is no event
+     *  source to fall back to. */
     internal fun onTimer(service: SteeringWheelKeyService?, nowMs: Long) {
-        if (!shouldTimerRead(enabled, NavGuidanceHub.snapshot(nowMs).active, nowMs, lastProcessMs)) return
+        val snapshot = NavGuidanceHub.snapshot(nowMs)
+        if (!shouldTimerRead(enabled, snapshot.active || snapshot.routeFacts.hasData, nowMs, lastProcessMs)) return
         service ?: return
         lastProcessMs = nowMs
         val root = runCatching { service.findNavigatorRoot() }.getOrNull() ?: run {
@@ -183,6 +188,7 @@ object NavA11yFeed {
     /** Last code/bucket logged: this path reads ~1×/s for the whole drive, so log edges only. */
     @Volatile private var lastLoggedCode = -1
     @Volatile private var lastLoggedBucket = -1
+    @Volatile private var lastGoogleFactsShape = ""
 
     /** Google Maps: its panel is read from visible text, so the Yandex id probes and the widget
      *  counts do not apply. The weaker [GoogleMapsA11yExtractor.Result.Panel] keeps a live route
@@ -190,28 +196,54 @@ object NavA11yFeed {
     private fun readGoogleWindow(root: AccessibilityNodeInfo, nowMs: Long, src: String): Boolean =
         when (val result = GoogleMapsA11yExtractor.read(root)) {
             is GoogleMapsA11yExtractor.Result.Guidance -> {
-                NavGuidanceHub.update(result.data, NavGuidanceHub.Source.A11Y, nowMs)
+                NavGuidanceHub.updateGoogle(result.data, nowMs)
                 lastGoogleGuidanceMs = nowMs
                 // No tree dump here: the dump is an id walk built for the Yandex layouts.
                 logGoogleGuidance(src, result.data.maneuverGaode, result.data.distanceMeters)
+                logGoogleFacts(src, result.data.routeFacts)
                 traceGuidanceAgain(src, nowMs)
                 true
             }
             is GoogleMapsA11yExtractor.Result.Panel -> {
-                NavGuidanceHub.countA11yNoGuidance()
-                // Only a panel seen while guidance was read recently keeps the route alive: an
-                // unconditional refresh would let a finished route's summary outlive its route.
-                if (nowMs - lastGoogleGuidanceMs <= GOOGLE_KEEPALIVE_WINDOW_MS) {
-                    NavGuidanceHub.keepAlive(nowMs)
+                // Only a panel seen while guidance was read recently may feed facts or keep the
+                // route alive; a foreign active family is left untouched.
+                if (googleOwnsHub()) {
+                    if (lastGoogleGuidanceMs > 0L && nowMs - lastGoogleGuidanceMs <= GOOGLE_KEEPALIVE_WINDOW_MS) {
+                        feedGoogleFacts(result.routeFacts, nowMs, src)
+                        NavGuidanceHub.keepAlive(nowMs)
+                    }
+                    NavGuidanceHub.countA11yNoGuidance()
                 }
                 false
             }
             is GoogleMapsA11yExtractor.Result.None -> {
-                NavGuidanceHub.countA11yNoGuidance()
+                if (googleOwnsHub()) NavGuidanceHub.countA11yNoGuidance()
                 if (result.truncated) Log.w(TAG, "google read truncated at ${result.visited} nodes")
                 false
             }
         }
+
+    /** The hub is empty or owned by Google; a foreign active route must not be touched. */
+    private fun googleOwnsHub(): Boolean {
+        val family = NavGuidanceHub.activeFamily()
+        return family == null || family == NavGuidanceHub.GuidanceFamily.GOOGLE
+    }
+
+    private fun feedGoogleFacts(facts: NavRouteFacts, nowMs: Long, src: String) {
+        if (!facts.hasData) return
+        NavGuidanceHub.updateRouteFacts(facts, NavGuidanceHub.GuidanceFamily.GOOGLE, nowMs)
+        logGoogleFacts(src, facts)
+    }
+
+    /** Shape-only edge log: whether each route fact is present, never its text or route. */
+    private fun logGoogleFacts(src: String, facts: NavRouteFacts) {
+        if (!facts.hasData) return
+        val shape = "time=${facts.remainingTimeSec > 0} dist=${facts.remainingDistanceMeters > 0} " +
+            "arrival=${facts.arrivalTime.isNotBlank()} src=$src"
+        if (shape == lastGoogleFactsShape) return
+        lastGoogleFactsShape = shape
+        Log.i(TAG, "google route facts: $shape")
+    }
 
     /** One line per maneuver/distance bucket: this path reads the panel ~1×/s while driving. */
     private fun logGoogleGuidance(src: String, code: Int, meters: Int) {

@@ -4,6 +4,7 @@ import com.bydmate.app.navdata.NavGuidanceHub
 import com.bydmate.app.navdata.NavGuidanceParser
 import com.bydmate.app.navdata.NavManeuverCodes
 import com.bydmate.app.navdata.NavManeuverRaw
+import com.bydmate.app.navdata.NavRouteFactsParser
 
 /**
  * Donor YandexNaviNotificationListener post-processing (lines 65-166) split out as
@@ -61,6 +62,7 @@ object NaviRichPostProcessor {
                 rich.maneuverGaode != null -> NavManeuverRaw.name("res", rich.maneuverRes)
                 else -> NavManeuverRaw.text("text", rich.instruction)
             },
+            arrivalTime = rich.arrivalTime.trim(),
         )
     }
 
@@ -89,6 +91,8 @@ object NaviRichPostProcessor {
         val distanceMeters = parsedDistance ?: 0
         val road = extractRoad(title, text)
         val etaSeconds = parseEtaSeconds(extraSubText ?: "")
+        val arrivalTime = NavRouteFactsParser.parse(listOfNotNull(extraTitle, extraText, extraSubText))
+            .arrivalTime
 
         if (isIdleOrNotice(smallIconName, distanceMeters, parsedDistance != null, maneuver, road)) return null
 
@@ -104,6 +108,7 @@ object NaviRichPostProcessor {
             maneuverPng = null,
             applyCamera = false,
             maneuverRaw = extrasRaw(mergeManeuver, maneuverFromText != 0, "$title $text", smallIconName),
+            arrivalTime = arrivalTime,
         )
     }
 
@@ -130,6 +135,7 @@ object NaviRichPostProcessor {
 
     internal fun parseEtaSeconds(s: String): Int {
         if (s.isBlank()) return 0
+        NavRouteFactsParser.parse(s).remainingTimeSec.takeIf { it > 0 }?.let { return it }
         val h = ETA_H.find(s)?.groupValues?.get(1)?.toIntOrNull() ?: 0
         val m = ETA_MIN.find(s)?.groupValues?.get(1)?.toIntOrNull() ?: 0
         return h * 3600 + m * 60

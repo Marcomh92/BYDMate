@@ -12,83 +12,136 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * U5 contract of the `place_details_enabled` setting: persisted default true (absent key — an
- * old backup without it — reads enabled), only an explicit "false" (trimmed, case-insensitive)
- * disables, a write through the repository notifies the frozen-schema listeners exactly like a
- * Brave key write, and the key travels in the default SETTINGS backup part (never KEYS/TABLES/
- * RUNTIME), so a round-trip preserves it and an old backup defaults to true. Tier T1/T2.
+ * U1 contract of the retired `place_details_enabled` toggle: the key stays readable for
+ * backups, but nothing reads it as a gate any more. [SettingsRepository.migrateLegacyPlaceDetailsToggle]
+ * runs one time on the place/POI read paths: a stored "false" (trim/case-insensitive) is
+ * rewritten to "true" and moves the backend intent to `poi_source=brave` only when no explicit
+ * known backend was chosen. Only a `brave_api_key` write invalidates the frozen schema;
+ * writing `poi_source` or the legacy key must not. Tier T1.
  */
 class PlaceDetailsEnabledSettingTest {
 
     private val dao = FakeSettingsDao()
     private val repo = SettingsRepository(dao, mockk<LocalePreferences>(relaxed = true))
 
-    @Test fun `absent place_details_enabled defaults to true`() = runTest {
-        assertTrue(repo.isPlaceDetailsEnabled())
-    }
+    private fun legacy(): String? = dao.map[SettingsRepository.KEY_PLACE_DETAILS_ENABLED]
+    private fun poiSource(): String? = dao.map[SettingsRepository.KEY_POI_SOURCE]
 
-    @Test fun `only an explicit false disables place_details`() = runTest {
+    @Test fun `stored false with blank poi_source migrates to true and brave`() = runTest {
         dao.map[SettingsRepository.KEY_PLACE_DETAILS_ENABLED] = "false"
-        assertFalse(repo.isPlaceDetailsEnabled())
-        dao.map[SettingsRepository.KEY_PLACE_DETAILS_ENABLED] = " FALSE "
-        assertFalse("trimmed case-insensitive false must disable", repo.isPlaceDetailsEnabled())
-        dao.map[SettingsRepository.KEY_PLACE_DETAILS_ENABLED] = "False"
-        assertFalse(repo.isPlaceDetailsEnabled())
+        repo.migrateLegacyPlaceDetailsToggle()
+        assertEquals("true", legacy())
+        assertEquals("brave", poiSource())
     }
 
-    @Test fun `any other stored value reads as enabled`() = runTest {
-        // One angle per value would be redundant: they all take the same "not false" branch;
-        // the loop still pins the boundary values a future parser might special-case.
-        for (value in listOf("true", "TRUE", "", "0", "no", "garbage")) {
-            dao.map[SettingsRepository.KEY_PLACE_DETAILS_ENABLED] = value
-            assertTrue("value '$value' must read enabled", repo.isPlaceDetailsEnabled())
+    @Test fun `stored false with auto poi_source migrates to brave`() = runTest {
+        dao.map[SettingsRepository.KEY_PLACE_DETAILS_ENABLED] = " FALSE "
+        dao.map[SettingsRepository.KEY_POI_SOURCE] = "auto"
+        repo.migrateLegacyPlaceDetailsToggle()
+        assertEquals("true", legacy())
+        assertEquals("brave", poiSource())
+    }
+
+    @Test fun `stored false with unknown poi_source migrates to brave`() = runTest {
+        dao.map[SettingsRepository.KEY_PLACE_DETAILS_ENABLED] = "False"
+        dao.map[SettingsRepository.KEY_POI_SOURCE] = "garbage"
+        repo.migrateLegacyPlaceDetailsToggle()
+        assertEquals("true", legacy())
+        assertEquals("brave", poiSource())
+    }
+
+    @Test fun `stored false preserves an explicit known poi_source`() = runTest {
+        for (source in listOf("google", "osm", "brave", " GOOGLE ", "Osm")) {
+            dao.map.clear()
+            dao.map[SettingsRepository.KEY_PLACE_DETAILS_ENABLED] = "false"
+            dao.map[SettingsRepository.KEY_POI_SOURCE] = source
+            repo.migrateLegacyPlaceDetailsToggle()
+            assertEquals("true", legacy())
+            assertEquals("explicit backend '$source' must be preserved verbatim", source, poiSource())
         }
     }
 
-    @Test fun `setString persists the toggle value verbatim`() = runTest {
-        repo.setString(SettingsRepository.KEY_PLACE_DETAILS_ENABLED, "false")
-        assertEquals("false", dao.map[SettingsRepository.KEY_PLACE_DETAILS_ENABLED])
-        assertFalse(repo.isPlaceDetailsEnabled())
-
-        repo.setString(SettingsRepository.KEY_PLACE_DETAILS_ENABLED, "true")
-        assertEquals("true", dao.map[SettingsRepository.KEY_PLACE_DETAILS_ENABLED])
-        assertTrue(repo.isPlaceDetailsEnabled())
+    @Test fun `migration runs once and a second call is a no-op`() = runTest {
+        dao.map[SettingsRepository.KEY_PLACE_DETAILS_ENABLED] = "false"
+        repo.migrateLegacyPlaceDetailsToggle()
+        // Even if the backend is changed afterwards, the marked-true legacy key stops migration.
+        dao.map[SettingsRepository.KEY_POI_SOURCE] = "osm"
+        repo.migrateLegacyPlaceDetailsToggle()
+        assertEquals("true", legacy())
+        assertEquals("osm", poiSource())
     }
 
-    @Test fun `place_details write fires frozen-schema listeners once per write`() = runTest {
+    @Test fun `stored true blank or absent is a complete no-op`() = runTest {
+        for (value in listOf("true", "TRUE", "", "garbage")) {
+            dao.map.clear()
+            dao.map[SettingsRepository.KEY_PLACE_DETAILS_ENABLED] = value
+            repo.migrateLegacyPlaceDetailsToggle()
+            assertEquals("value '$value' must not be rewritten", value, legacy())
+            assertEquals(null, poiSource())
+        }
+        dao.map.clear()
+        repo.migrateLegacyPlaceDetailsToggle()
+        assertTrue("absent legacy key must stay absent", dao.map.isEmpty())
+    }
+
+    @Test fun `only brave_api_key writes invalidate the frozen schema`() = runTest {
         var fires = 0
         repo.addBraveKeyChangeListener { fires++ }
 
         repo.setString(SettingsRepository.KEY_AGENT_ENABLED, "true")
-        assertEquals("unrelated write must not fire", 0, fires)
-
+        repo.setString(SettingsRepository.KEY_POI_SOURCE, "brave")
         repo.setString(SettingsRepository.KEY_PLACE_DETAILS_ENABLED, "false")
-        assertEquals("toggle write must fire", 1, fires)
+        assertEquals("poi_source/legacy writes must not fire", 0, fires)
 
-        // A batch carrying both schema-affecting keys fires once, not twice.
+        repo.setString(SettingsRepository.KEY_BRAVE_API_KEY, "brave-key")
+        assertEquals("brave key write must fire once", 1, fires)
+
         repo.setStrings(
             mapOf(
-                SettingsRepository.KEY_BRAVE_API_KEY to "brave-key",
+                SettingsRepository.KEY_BRAVE_API_KEY to "brave-key-2",
+                SettingsRepository.KEY_POI_SOURCE to "osm",
                 SettingsRepository.KEY_PLACE_DETAILS_ENABLED to "true",
             ),
         )
-        assertEquals("batch with both keys fires once", 2, fires)
+        assertEquals("batch containing the brave key fires exactly once", 2, fires)
 
-        repo.setStrings(mapOf(SettingsRepository.KEY_PLACE_DETAILS_ENABLED to "false"))
-        assertEquals(3, fires)
-        assertFalse(repo.isPlaceDetailsEnabled())
+        repo.setStrings(
+            mapOf(
+                SettingsRepository.KEY_POI_SOURCE to "google",
+                SettingsRepository.KEY_PLACE_DETAILS_ENABLED to "false",
+            ),
+        )
+        assertEquals("batch without the brave key must not fire", 2, fires)
+        // The legacy key and poi_source remain stored/readable for backups.
+        assertEquals("false", dao.map[SettingsRepository.KEY_PLACE_DETAILS_ENABLED])
+        assertEquals("google", dao.map[SettingsRepository.KEY_POI_SOURCE])
     }
 
     @Suppress("TooGenericExceptionThrown") // the throwing listener is the point: isolation is under test
-    @Test fun `a throwing listener does not block the toggle write or other listeners`() = runTest {
+    @Test fun `a throwing listener does not block the write or other listeners`() = runTest {
         var fires = 0
         repo.addBraveKeyChangeListener { throw RuntimeException("listener boom") }
         repo.addBraveKeyChangeListener { fires++ }
 
-        repo.setString(SettingsRepository.KEY_PLACE_DETAILS_ENABLED, "false")
+        repo.setString(SettingsRepository.KEY_BRAVE_API_KEY, "brave-key")
 
         assertEquals(1, fires)
-        assertFalse(repo.isPlaceDetailsEnabled())
+        assertEquals("brave-key", dao.map[SettingsRepository.KEY_BRAVE_API_KEY])
+    }
+
+    @Test fun `setStrings writes legacy and poi_source together in one transaction`() = runTest {
+        repo.setStrings(
+            mapOf(
+                SettingsRepository.KEY_PLACE_DETAILS_ENABLED to "false",
+                SettingsRepository.KEY_POI_SOURCE to "brave",
+            ),
+        )
+        assertEquals("false", legacy())
+        assertEquals("brave", poiSource())
+        // And the migration then preserves the explicit brave backend.
+        repo.migrateLegacyPlaceDetailsToggle()
+        assertEquals("true", legacy())
+        assertEquals("brave", poiSource())
     }
 
     @Test fun `place_details key belongs to the default SETTINGS backup part only`() {
@@ -97,10 +150,8 @@ class PlaceDetailsEnabledSettingTest {
         assertFalse("must not be a secrets-only KEYS entry", key in BackupParts.KEYS_SETTINGS_KEYS)
         assertFalse("must not be tied to tables", key in BackupParts.TABLES_SETTINGS_KEYS)
         assertFalse("must not be runtime-only", key in BackupParts.RUNTIME_SETTINGS_KEYS)
-        // The SETTINGS filter is NOT-IN over the other lists, so absence from all three puts
-        // the key in SETTINGS — which the default backup (TABLES+SETTINGS) includes.
         val settingsExcluded = BackupParts.settingsKeyFilter(BackupPart.SETTINGS).second
-        assertFalse("SETTINGS part must include the toggle key", key in settingsExcluded)
+        assertFalse("SETTINGS part must include the legacy key", key in settingsExcluded)
         assertTrue(BackupPart.SETTINGS in BackupPart.DEFAULT)
         assertFalse(BackupPart.KEYS in BackupPart.DEFAULT)
     }

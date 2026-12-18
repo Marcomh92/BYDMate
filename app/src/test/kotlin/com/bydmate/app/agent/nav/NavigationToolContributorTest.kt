@@ -293,6 +293,126 @@ class NavigationToolContributorTest {
             assertTrue("static failures never reach the provider", provider.commands.isEmpty())
         }
 
+    // U3: navigation_status carries hub route facts additively; a tracked route from the
+    // other guidance family is omitted whole (no stops/age/destination of the wrong route).
+    private suspend fun status(): JSONObject {
+        every { resolver.resolve() } returns provider
+        return JSONObject(
+            contributor.execute(AgentToolCall("9", "navigation_status", "{}"), JSONObject())!!,
+        )
+    }
+
+    private fun hubFacts(
+        destination: String = "",
+        timeSec: Int = 720,
+        atMs: Long,
+        source: String = "google_notification",
+    ) = com.bydmate.app.navdata.NavRouteFacts(destination, timeSec, 5400, "19:42", source, atMs)
+
+    @Test
+    fun `navigation_status carries hub route facts with destination and age`() = runTest {
+        com.bydmate.app.navdata.NavGuidanceHub.reset()
+        val now = System.currentTimeMillis()
+        com.bydmate.app.navdata.NavGuidanceHub.updateRouteFacts(
+            hubFacts(destination = "ТЦ Европа", atMs = now - 65_000),
+            com.bydmate.app.navdata.NavGuidanceHub.GuidanceFamily.GOOGLE,
+            nowMs = now - 65_000,
+        )
+
+        val result = status()
+
+        assertTrue(result.getBoolean("destination_known"))
+        assertEquals("ТЦ Европа", result.getString("destination"))
+        assertEquals(720, result.getInt("remaining_time_s"))
+        assertEquals(5400, result.getInt("remaining_distance_m"))
+        assertEquals("19:42", result.getString("arrival_time"))
+        assertEquals("google_notification", result.getString("route_facts_source"))
+        assertTrue(result.getLong("route_facts_age_s") in 60..75)
+        assertFalse(result.has("hint"))
+        assertFalse(result.has("stops"))
+    }
+
+    @Test
+    fun `navigation_status with live facts but unknown destination carries the honest hint`() = runTest {
+        com.bydmate.app.navdata.NavGuidanceHub.reset()
+        val now = System.currentTimeMillis()
+        com.bydmate.app.navdata.NavGuidanceHub.updateRouteFacts(
+            hubFacts(atMs = now - 1000),
+            com.bydmate.app.navdata.NavGuidanceHub.GuidanceFamily.GOOGLE,
+            nowMs = now - 1000,
+        )
+
+        val result = status()
+
+        assertFalse(result.getBoolean("destination_known"))
+        assertEquals(
+            com.bydmate.app.navdata.NavRouteFacts.DESTINATION_UNKNOWN_HINT,
+            result.getString("hint"),
+        )
+        assertEquals(720, result.getInt("remaining_time_s"))
+        assertFalse(result.has("destination"))
+    }
+
+    @Test
+    fun `navigation_status omits a tracked route from the other guidance family`() = runTest {
+        com.bydmate.app.navdata.NavGuidanceHub.reset()
+        val now = System.currentTimeMillis()
+        state.set(
+            NavigationStateStore.Route(
+                GoogleMapsNavigationProvider.ID, "Казань", listOf("АЗС"), now - 120_000,
+            ),
+        )
+        com.bydmate.app.navdata.NavGuidanceHub.updateRouteFacts(
+            hubFacts(atMs = now - 1000),
+            com.bydmate.app.navdata.NavGuidanceHub.GuidanceFamily.YANDEX,
+            nowMs = now - 1000,
+        )
+
+        val result = status()
+
+        assertFalse(result.getBoolean("active_route"))
+        assertFalse("wrong-family stops must not leak", result.has("stops"))
+        assertFalse("wrong-family age must not leak", result.has("age_min"))
+        assertFalse("wrong-family destination must not leak", result.has("destination"))
+        assertFalse(result.getBoolean("destination_known"))
+    }
+
+    @Test
+    fun `navigation_status keeps a matching tracked route stops and age beside the facts`() = runTest {
+        com.bydmate.app.navdata.NavGuidanceHub.reset()
+        val now = System.currentTimeMillis()
+        state.set(NavigationStateStore.Route("test", "Казань", listOf("АЗС"), now - 120_000))
+        com.bydmate.app.navdata.NavGuidanceHub.updateRouteFacts(
+            hubFacts(atMs = now - 1000, source = "yandex_notification"),
+            com.bydmate.app.navdata.NavGuidanceHub.GuidanceFamily.YANDEX,
+            nowMs = now - 1000,
+        )
+
+        val result = status()
+
+        // The tracked-route branch signals liveness with stops/age instead of active_route.
+        assertFalse(result.has("active_route"))
+        assertEquals("АЗС", result.getJSONArray("stops").getString(0))
+        assertEquals(2L, result.getLong("age_min"))
+        assertEquals("Казань", result.getString("destination"))
+        assertTrue(result.getBoolean("destination_known"))
+        assertEquals(720, result.getInt("remaining_time_s"))
+    }
+
+    @Test
+    fun `navigation_status with nothing live omits facts and the hint`() = runTest {
+        com.bydmate.app.navdata.NavGuidanceHub.reset()
+        state.clear()
+
+        val result = status()
+
+        assertFalse(result.getBoolean("active_route"))
+        assertFalse(result.getBoolean("destination_known"))
+        assertFalse(result.has("hint"))
+        assertFalse(result.has("remaining_time_s"))
+        assertFalse(result.has("route_facts_age_s"))
+    }
+
     private class FakeNavProvider(
         override var id: String = "test",
         override var capabilities: NavigationCapabilities = NavigationCapabilities(

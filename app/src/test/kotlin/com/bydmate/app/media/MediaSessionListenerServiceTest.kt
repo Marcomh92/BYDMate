@@ -43,8 +43,8 @@ class MediaSessionListenerServiceTest {
         service.lane = NaviNotificationLane(exec)
     }
 
-    private fun sbn(pkg: String, n: Notification) = StatusBarNotification(
-        pkg, pkg, 1, null, 0, 0, 0, n, Process.myUserHandle(), System.currentTimeMillis())
+    private fun sbn(pkg: String, n: Notification, id: Int = 1) = StatusBarNotification(
+        pkg, pkg, id, null, 0, 0, 0, n, Process.myUserHandle(), System.currentTimeMillis())
 
     @Test
     fun `guidance source notification enqueues rich task and feeds legacy`() {
@@ -261,6 +261,117 @@ class MediaSessionListenerServiceTest {
     fun `maps maneuver dropped for the hub's known one is no unknown maneuver`() {
         NavGuidanceHub.update(NavGuidance(maneuverGaode = 2, distanceMeters = 300), NavGuidanceHub.Source.A11Y)
         assertTrue(postAndRun("ru.yandex.yandexmaps", "500 м", "Тверская").isEmpty())
+    }
+
+    // -- Google Maps lane (U3/M2): facts only, never the Yandex holder or parser --
+
+    private fun googleNotification(subText: String? = null, title: String? = null): Notification {
+        val builder = Notification.Builder(
+            org.robolectric.RuntimeEnvironment.getApplication(), "nav",
+        ).setSmallIcon(android.R.drawable.ic_dialog_info).setOngoing(true)
+        if (title != null) builder.setContentTitle(title)
+        if (subText != null) builder.setSubText(subText)
+        return builder.build()
+    }
+
+    private fun drainLane() {
+        exec.executed.forEach { it.run() }
+        exec.executed.clear()
+    }
+
+    private fun googlePost(subText: String = "12 мин · 5,4 км · Прибытие 19:42", id: Int = 1) {
+        service.onNotificationPosted(
+            sbn(NavPackages.GOOGLE_MAPS_ORIGINAL, googleNotification(subText = subText), id),
+        )
+        drainLane()
+    }
+
+    @Test
+    fun `google navigation post feeds hub route facts and never the yandex holder`() {
+        googlePost()
+        val s = NavGuidanceHub.snapshot()
+        assertEquals(720, s.routeFacts.remainingTimeSec)
+        assertEquals(5400, s.routeFacts.remainingDistanceMeters)
+        assertEquals("19:42", s.routeFacts.arrivalTime)
+        assertEquals("google_notification", s.routeFacts.source)
+        assertEquals(NavGuidanceHub.GuidanceFamily.GOOGLE, NavGuidanceHub.activeFamily())
+        assertNull("google facts must not enter the yandex holder", NaviRouteHolder.latest)
+    }
+
+    @Test
+    fun `google post without summary facts leaves the hub untouched`() {
+        service.onNotificationPosted(
+            sbn(
+                NavPackages.GOOGLE_MAPS_ORIGINAL,
+                googleNotification(title = "Поверните налево · 200 м"),
+            ),
+        )
+        drainLane()
+        val s = NavGuidanceHub.snapshot()
+        assertFalse(s.routeFacts.hasData)
+        assertNull(NavGuidanceHub.activeFamily())
+    }
+
+    @Test
+    fun `plain finished google notification is not navigation and enqueues nothing`() {
+        val built = Notification.Builder(
+            org.robolectric.RuntimeEnvironment.getApplication(), "nav",
+        ).setSmallIcon(android.R.drawable.ic_dialog_info).setOngoing(false)
+            .setSubText("12 мин · 5,4 км · Прибытие 19:42").build()
+        service.onNotificationPosted(sbn(NavPackages.GOOGLE_MAPS_ORIGINAL, built))
+        drainLane()
+        assertEquals(0, exec.executed.size)
+        assertFalse(NavGuidanceHub.snapshot().routeFacts.hasData)
+    }
+
+    @Test
+    fun `google removal clears its notification facts only for the supplying notification id`() {
+        googlePost(id = 1)
+        assertTrue(NavGuidanceHub.snapshot().routeFacts.hasData)
+
+        // A newer navigation notification replaces the supplier; removing the old id is a no-op.
+        googlePost(subText = "10 мин · 4,0 км · Прибытие 19:30", id = 2)
+        service.onNotificationRemoved(
+            sbn(NavPackages.GOOGLE_MAPS_ORIGINAL, googleNotification(), id = 1),
+        )
+        drainLane()
+        assertTrue("stale removal must not clear the newer facts", NavGuidanceHub.snapshot().routeFacts.hasData)
+        assertEquals("19:30", NavGuidanceHub.snapshot().routeFacts.arrivalTime)
+
+        service.onNotificationRemoved(
+            sbn(NavPackages.GOOGLE_MAPS_ORIGINAL, googleNotification(), id = 2),
+        )
+        drainLane()
+        assertFalse(NavGuidanceHub.snapshot().routeFacts.hasData)
+    }
+
+    @Test
+    fun `google removal never clears a11y-sourced facts it did not supply`() {
+        val realNow = System.currentTimeMillis()
+        NavGuidanceHub.updateRouteFacts(
+            com.bydmate.app.navdata.NavRouteFacts("", 900, 7000, "20:05", "google_a11y", realNow),
+            NavGuidanceHub.GuidanceFamily.GOOGLE,
+            nowMs = realNow,
+        )
+        service.onNotificationRemoved(
+            sbn(NavPackages.GOOGLE_MAPS_ORIGINAL, googleNotification(), id = 1),
+        )
+        drainLane()
+        val s = NavGuidanceHub.snapshot()
+        assertTrue(s.routeFacts.hasData)
+        assertEquals(900, s.routeFacts.remainingTimeSec)
+        assertEquals("google_a11y", s.routeFacts.source)
+    }
+
+    @Test
+    fun `google lane works inline and clears inline when the lane is torn down`() {
+        service.lane = null
+        googlePost()
+        assertTrue(NavGuidanceHub.snapshot().routeFacts.hasData)
+        service.onNotificationRemoved(
+            sbn(NavPackages.GOOGLE_MAPS_ORIGINAL, googleNotification(), id = 1),
+        )
+        assertFalse(NavGuidanceHub.snapshot().routeFacts.hasData)
     }
 
     @Test

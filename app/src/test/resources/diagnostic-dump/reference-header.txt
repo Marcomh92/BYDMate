@@ -97,7 +97,7 @@ someip_services={}
 someip_fire_rc={}
 amap_capable=false amap_frames=0 amap_stops=0
 amap_cluster: frames=0 kills=0 last_frame_ts=0
-hub_snapshot=Snapshot(active=false, maneuverGaode=0, maneuverGaodeMs=0, distanceMeters=0, road_script=empty road_len=0, etaSeconds=0, totalDistMeters=0, speedLimit=0, speedLimitMs=0, lastUpdateMs=0, maneuverPng=null, cameraAlert=, cameraDistanceMeters=0, cameraIconPng=null, maneuverSource=, maneuverRaw=)
+hub_snapshot=Snapshot(active=false, maneuverGaode=0, maneuverGaodeMs=0, distanceMeters=0, road_script=empty road_len=0, etaSeconds=0, totalDistMeters=0, speedLimit=0, speedLimitMs=0, lastUpdateMs=0, maneuverPng=null, cameraAlert=, cameraDistanceMeters=0, cameraIconPng=null, maneuverSource=, maneuverRaw=, routeFacts=NavRouteFacts(destination=, remainingTimeSec=0, remainingDistanceMeters=0, arrivalTime=, source=, updatedAtMs=0))
 route_summary: (no route)
 maneuver history:
   (none)

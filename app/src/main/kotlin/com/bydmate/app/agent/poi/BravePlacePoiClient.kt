@@ -21,7 +21,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
 
-/** Inputs of a Brave place search; mirrors the `brave_place_search` tool fields. */
+/** Inputs of a Brave place lookup. */
 @Suppress("LongParameterList") // one flat input per API query parameter
 internal data class BravePlaceQuery(
     val query: String? = null,
@@ -66,7 +66,7 @@ internal data class BravePlace(
  * budget. The cache key is prefixed with `b:` so it can never serve an OSM or Google list.
  *
  * Brave's `country` defaults to `US` when omitted. A route search sends `country=ALL` because the
- * car's country is not known; the `brave_place_search` tool exposes `country` for explicit requests.
+ * car's country is not known.
  */
 @Singleton
 @Suppress("TooManyFunctions") // endpoint request, compact parser and corridor mapper live together
@@ -80,8 +80,8 @@ class BravePlacePoiClient @Inject constructor(
     internal var nowMs: () -> Long = { System.currentTimeMillis() }
 
     /**
-     * Raw place search for the `brave_place_search` tool. A blank [apiKey] is a failure, not an
-     * empty result.
+     * Raw Brave place lookup used by the place resolver and on-route POI search. A blank [apiKey]
+     * is a failure, not an empty result.
      */
     internal suspend fun placeSearch(
         apiKey: String,

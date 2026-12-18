@@ -21,7 +21,11 @@ import com.bydmate.app.diagnostics.TraceArea
  *    one or more, drops the held one at once too (#294); a rounding step never doubles it;
  *  - a Navigator-window read WITHOUT guidance widgets ends nothing, as in the donor: on some
  *    cars the window loses its widgets mid-route (issue #199), so only silence ends a route;
- *  - a read whose widgets are there but carry no text keeps the route alive (keepAlive).
+ *  - a read whose widgets are there but carry no text keeps the route alive (keepAlive);
+ *  - route facts live in their own optional record with a 90 s TTL and never activate guidance;
+ *    facts-only updates never switch/reset another family's active route;
+ *  - switching the guidance family (Yandex <-> Google) drops the previous route's guidance,
+ *    route facts and route stats together so fields from two apps are never mixed.
  *
  *  A route's start and end are one HUD trace line each, the end followed by one route-summary
  *  line of [NavRouteStats] counters: reads and frames are counted, never traced one by one. */
@@ -48,8 +52,13 @@ object NavGuidanceHub {
      *  so the distance to the next maneuver multiplies it. */
     const val DISTANCE_JUMP_M = 50
     const val A11Y_PRIORITY_MS = 10_000L
+    /** Route facts stay usable for 90 s after their last update, independent of guidance. */
+    const val ROUTE_FACTS_TIMEOUT_MS = 90_000L
 
     enum class Source { A11Y, NOTIFICATION }
+
+    /** Which navigator family owns the held snapshot; switching clears the previous route's data. */
+    enum class GuidanceFamily { YANDEX, GOOGLE }
 
     data class Snapshot(
         val active: Boolean = false,
@@ -71,6 +80,7 @@ object NavGuidanceHub {
         // Where the held maneuver was read (#294): Source name and the raw input behind the code.
         val maneuverSource: String = "",
         val maneuverRaw: String = "",
+        val routeFacts: NavRouteFacts = NavRouteFacts(),
     )
 
     /** Rich notification payload (donor listener merge). applyCamera=false is the
@@ -87,9 +97,11 @@ object NavGuidanceHub {
         val cameraIconPng: ByteArray? = null,
         val applyCamera: Boolean = true,
         val maneuverRaw: String = "",
+        val arrivalTime: String = "",
     )
 
     @Volatile private var current = Snapshot()
+    @Volatile private var family: GuidanceFamily? = null
     @Volatile private var lastA11yMs = 0L
     private var lastNotifMs = 0L
     private val stats = NavRouteStats()
@@ -145,6 +157,7 @@ object NavGuidanceHub {
         cameraAlert = "",
         cameraDistanceMeters = 0,
         cameraIconPng = null,
+        routeFacts = NavRouteFacts(),
     )
 
     // @Synchronized because expiry writes back: an unsynchronized write here could
@@ -156,6 +169,7 @@ object NavGuidanceHub {
             val ended = s
             s = deactivated(s)
             current = s
+            family = null
             Log.i(TAG, "guidance inactive: no source updated for ${ACTIVE_TIMEOUT_MS / 1000}s")
             traceOff(OFF_SILENCE, ended, nowMs)
         }
@@ -177,8 +191,19 @@ object NavGuidanceHub {
             current = s
             Log.i(TAG, "maneuver expired: no maneuver read for ${MANEUVER_TIMEOUT_MS / 1000}s")
         }
+        if (s.routeFacts.hasData && s.routeFacts.updatedAtMs > 0L &&
+            nowMs - s.routeFacts.updatedAtMs > ROUTE_FACTS_TIMEOUT_MS
+        ) {
+            s = s.copy(routeFacts = NavRouteFacts())
+            if (!s.active) family = null
+            current = s
+        }
         return s
     }
+
+    /** Which navigator family currently owns the hub snapshot, or null when none is active. */
+    @Synchronized
+    fun activeFamily(): GuidanceFamily? = family
 
     /** The held maneuver is past [MANEUVER_TIMEOUT_MS] and a source spoke without one since it
      *  was read (#301); a route that ended takes its maneuver with it either way. */
@@ -193,6 +218,63 @@ object NavGuidanceHub {
 
     @Synchronized
     fun update(data: NavGuidance, source: Source, nowMs: Long = System.currentTimeMillis()) {
+        applyGuidance(data, source, nowMs, GuidanceFamily.YANDEX, "yandex_${source.label()}")
+    }
+
+    /** Google Maps a11y entry: its panel feeds a separate family so Yandex fields never leak in. */
+    @Synchronized
+    fun updateGoogle(data: NavGuidance, nowMs: Long = System.currentTimeMillis()) {
+        applyGuidance(
+            data, Source.A11Y, nowMs, GuidanceFamily.GOOGLE,
+            data.routeFacts.source.ifBlank { "google_a11y" },
+        )
+    }
+
+    /**
+     * Route facts from a notification-only or a11y-only read: updates the family's facts without
+     * activating guidance, so a notification summary cannot make the HUD claim a maneuver.
+     */
+    @Synchronized
+    fun updateRouteFacts(
+        facts: NavRouteFacts,
+        family: GuidanceFamily = GuidanceFamily.YANDEX,
+        nowMs: Long = System.currentTimeMillis(),
+    ) {
+        if (!facts.hasData) return
+        val existingFamily = this.family
+        // A facts-only read from another family must never deactivate/reset an active route.
+        if (existingFamily != null && existingFamily != family && current.active) return
+        switchFamily(family, nowMs)
+        current = current.copy(routeFacts = mergeRouteFacts(current.routeFacts, facts, nowMs))
+    }
+
+    /**
+     * Drops the family's route facts, e.g. when the Google Maps navigation notification goes.
+     * When [source] is supplied only a record whose last merging lane carries that source prefix
+     * is cleared; a record last written by another lane is left untouched. Provenance is
+     * record-level (see [NavRouteFacts]), so clearing a record last written by the notification
+     * drops fields merged from other lanes; the a11y feed refreshes its own facts on the next read.
+     */
+    @Synchronized
+    fun clearRouteFacts(
+        family: GuidanceFamily = GuidanceFamily.GOOGLE,
+        source: String? = null,
+    ) {
+        if (this.family != null && this.family != family) return
+        if (source != null && !current.routeFacts.source.startsWith(source)) return
+        if (!current.routeFacts.hasData) return
+        current = current.copy(routeFacts = NavRouteFacts())
+        if (!current.active) this.family = null
+    }
+
+    private fun applyGuidance(
+        data: NavGuidance,
+        source: Source,
+        nowMs: Long,
+        targetFamily: GuidanceFamily,
+        factsSource: String,
+    ) {
+        switchFamily(targetFamily, nowMs)
         val prev = dropOnDistanceJump(
             dropOnStreetChange(current, data.maneuverGaode, if (data.roadIsNextStreet) data.road else "", source),
             data.maneuverGaode, data.distanceMeters, source, nowMs,
@@ -206,7 +288,7 @@ object NavGuidanceHub {
         }
         if (source == Source.A11Y) stats.a11yGuidance++
         countRead(prev, data.maneuverGaode, data.distanceMeters)
-        current = prev.copy(
+        val merged = prev.copy(
             active = true,
             maneuverGaode = if (data.maneuverGaode > 0) data.maneuverGaode else prev.maneuverGaode,
             maneuverGaodeMs = if (data.maneuverGaode > 0) nowMs else prev.maneuverGaodeMs,
@@ -220,11 +302,66 @@ object NavGuidanceHub {
             speedLimitMs = if (data.speedLimit > 0) nowMs else prev.speedLimitMs,
             lastUpdateMs = nowMs,
         )
+        current = withDerivedFacts(merged, data, factsSource, nowMs)
         if (source == Source.A11Y) {
             lastA11yMs = nowMs
             lastA11yUndescribed = data.maneuverUndescribed
             noteNotifManeuverLane()
         }
+    }
+
+    private fun withDerivedFacts(
+        snapshot: Snapshot,
+        data: NavGuidance,
+        defaultSource: String,
+        nowMs: Long,
+    ): Snapshot {
+        val incoming = NavRouteFacts(
+            destination = data.routeFacts.destination,
+            remainingTimeSec = data.routeFacts.remainingTimeSec.takeIf { it > 0 } ?: data.etaSeconds,
+            remainingDistanceMeters = data.routeFacts.remainingDistanceMeters.takeIf { it > 0 }
+                ?: data.totalDistMeters,
+            arrivalTime = data.routeFacts.arrivalTime,
+            source = data.routeFacts.source.ifBlank { defaultSource },
+        )
+        if (!incoming.hasData) return snapshot
+        return snapshot.copy(routeFacts = mergeRouteFacts(snapshot.routeFacts, incoming, nowMs))
+    }
+
+    private fun mergeRouteFacts(prev: NavRouteFacts, incoming: NavRouteFacts, nowMs: Long): NavRouteFacts {
+        if (!incoming.hasData) return prev
+        return NavRouteFacts(
+            destination = incoming.destination.ifBlank { prev.destination },
+            remainingTimeSec = incoming.remainingTimeSec.takeIf { it > 0 } ?: prev.remainingTimeSec,
+            remainingDistanceMeters = incoming.remainingDistanceMeters.takeIf { it > 0 }
+                ?: prev.remainingDistanceMeters,
+            arrivalTime = incoming.arrivalTime.ifBlank { prev.arrivalTime },
+            source = incoming.source.ifBlank { prev.source },
+            updatedAtMs = nowMs,
+        )
+    }
+
+    /** Switching between Yandex and Google drops the old route's guidance and facts together. */
+    private fun switchFamily(target: GuidanceFamily, nowMs: Long) {
+        val old = family
+        if (old == target) return
+        if (old != null) {
+            val prev = current
+            if (prev.active) {
+                Log.i(TAG, "guidance inactive: source changed ($old -> $target)")
+                traceOff(OFF_FAMILY_SWITCH, prev, nowMs)
+            }
+            current = Snapshot()
+            stats.reset(0L)
+            lastA11yMs = 0L
+            lastNotifMs = 0L
+            nextStreet = ""
+            distanceSource = null
+            maneuverExpiryArmed = false
+            lastA11yUndescribed = false
+            notifManeuverLane = false
+        }
+        family = target
     }
 
     /**
@@ -245,10 +382,21 @@ object NavGuidanceHub {
         if (rich.maneuverGaode == 0 && rich.distanceMeters == 0 && rich.road.isEmpty() &&
             rich.etaSeconds == 0 && rich.totalDistMeters == 0 && rich.cameraAlert.isEmpty()
         ) {
+            if (rich.arrivalTime.isNotBlank() && family != GuidanceFamily.GOOGLE) {
+                if (family == null) family = GuidanceFamily.YANDEX
+                current = current.copy(
+                    routeFacts = mergeRouteFacts(
+                        current.routeFacts,
+                        NavRouteFacts(arrivalTime = rich.arrivalTime, source = "yandex_notification"),
+                        nowMs,
+                    ),
+                )
+            }
             if (current.active) stats.notifEmpty++
             maneuverExpiryArmed = true
             return
         }
+        switchFamily(GuidanceFamily.YANDEX, nowMs)
         val prev = current
         if (!prev.active) {
             Log.i(TAG, "guidance active (source=NOTIFICATION)")
@@ -272,9 +420,28 @@ object NavGuidanceHub {
         }
         maneuverExpiryArmed = !arrowOnly && (a11yFresh || rich.maneuverGaode <= 0)
         val base = guidanceFields(prev, rich, a11yFresh, arrowOnly, nowMs)
-        current = base.copy(
-            active = true,
-            lastUpdateMs = nowMs,
+        val withFacts = withNotificationFacts(base, rich, a11yFresh, nowMs)
+        current = withNotificationCamera(withFacts, prev, rich).copy(active = true, lastUpdateMs = nowMs)
+    }
+
+    private fun withNotificationFacts(
+        base: Snapshot,
+        rich: RichUpdate,
+        a11yFresh: Boolean,
+        nowMs: Long,
+    ): Snapshot {
+        val facts = NavRouteFacts(
+            remainingTimeSec = if (!a11yFresh) rich.etaSeconds else 0,
+            remainingDistanceMeters = if (!a11yFresh) rich.totalDistMeters else 0,
+            arrivalTime = rich.arrivalTime,
+            source = "yandex_notification",
+        )
+        if (!facts.hasData) return base
+        return base.copy(routeFacts = mergeRouteFacts(base.routeFacts, facts, nowMs))
+    }
+
+    private fun withNotificationCamera(base: Snapshot, prev: Snapshot, rich: RichUpdate): Snapshot =
+        base.copy(
             cameraAlert = if (rich.applyCamera) rich.cameraAlert else prev.cameraAlert,
             cameraDistanceMeters = when {
                 !rich.applyCamera -> prev.cameraDistanceMeters
@@ -287,7 +454,6 @@ object NavGuidanceHub {
                 else -> rich.cameraIconPng ?: prev.cameraIconPng
             },
         )
-    }
 
     /** The guidance fields a notification leaves: a fresh a11y read keeps its own, save the arrow
      *  of [arrowOnly] (#325); otherwise the notification merges field-wise after the drops. */
@@ -393,6 +559,7 @@ object NavGuidanceHub {
         if (!s.active) return
         if (nowMs - s.lastUpdateMs < ACTIVE_TIMEOUT_MS) return
         current = deactivated(s)
+        family = null
         Log.i(TAG, "guidance inactive: notification removed, grace expired")
         traceOff(OFF_NOTIF_GRACE, s, nowMs)
     }
@@ -480,9 +647,11 @@ object NavGuidanceHub {
         gatewaylessClusterPath = false
         lastA11yUndescribed = false
         notifManeuverLane = false
+        family = null
         stats.reset(0L)
     }
 
     private const val OFF_SILENCE = "silence-90s"
     private const val OFF_NOTIF_GRACE = "notif-grace"
+    private const val OFF_FAMILY_SWITCH = "family-switch"
 }

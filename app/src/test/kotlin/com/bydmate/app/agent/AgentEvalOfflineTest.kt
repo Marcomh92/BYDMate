@@ -149,7 +149,8 @@ class AgentEvalOfflineTest {
             .toSet()
         val missing = AgentEvalCases.ROUTING.mapNotNull { it.tool }.distinct().filterNot { it in names }
         assertTrue("routing eval expects tools the model is never shown: $missing", missing.isEmpty())
-        assertEquals(53, names.size)
+        // U1 removed brave_place_search from the Brave pack: keyed exposure is 52 tools.
+        assertEquals(52, names.size)
         // Argument-level drift: every ROUTING args fragment must be a real schema property
         // of its tool (e.g. phone_index, waypoints, lat/lon), not dead expectation data.
         val byName = (0 until schemas.length())

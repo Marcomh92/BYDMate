@@ -33,7 +33,20 @@ class PlaceDetailsResolverTest {
     @Before
     fun setup() {
         cache.clear()
+        // U1: lookup runs the legacy-toggle migration before reading poi_source.
+        coEvery { settings.migrateLegacyPlaceDetailsToggle() } returns Unit
         resolver = PlaceDetailsResolver(settings, google, overpass, brave, cache)
+    }
+
+    @Test
+    fun `lookup migrates the legacy toggle exactly once per lookup`() = runTest {
+        source("osm")
+        coEvery { overpass.search(any(), any(), any()) } returns success("osm")
+
+        val result = resolver.lookup("Аптека", null, fix, "ru")
+
+        assertTrue(result is PlaceLookupResult.Found)
+        coVerify(exactly = 1) { settings.migrateLegacyPlaceDetailsToggle() }
     }
 
     @Test

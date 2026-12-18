@@ -17,7 +17,7 @@ import kotlinx.coroutines.CancellationException
 
 /**
  * Maps one Brave place result to a complete [PlaceDetails], or null when it has no finite
- * coordinates or name. Shared by the resolver and `brave_place_search` candidate caching.
+ * coordinates or name.
  */
 internal fun BravePlace.toPlaceDetails(): PlaceDetails? {
     val lat = latitude ?: return null
@@ -37,12 +37,13 @@ internal fun BravePlace.toPlaceDetails(): PlaceDetails? {
 }
 
 /**
- * Picks the backend for `place_details` and owns the honest-key rule.
+ * Picks the backend for `place_details` and `call_place` and owns the honest-key rule.
  *
- * Settings decide with the same policy as the on-route POI search: `auto` uses Google when a Maps
- * Platform key is set and falls back to OSM when Google fails, otherwise OSM; `auto` never picks
- * Brave. An explicit `google` or `brave` setting is a promise: a missing key or backend failure is
- * reported honestly instead of silently switching providers. Keys are read live on every call.
+ * `poi_source` is the single backend choice shared with the on-route POI search: `auto` uses
+ * Google when a Maps Platform key is set and falls back to OSM when Google fails, otherwise OSM;
+ * `auto` never picks Brave. An explicit `google` or `brave` setting is a promise: a missing key or
+ * backend failure is reported honestly instead of silently switching providers. Keys are read
+ * live on every call.
  */
 @Suppress("TooManyFunctions") // backend policy, key lookup, caching and result mapping for one tool
 @Singleton
@@ -67,6 +68,7 @@ class PlaceDetailsResolver @Inject constructor(
         location: RouteAnchor?,
         language: String,
     ): PlaceLookupResult {
+        settings.migrateLegacyPlaceDetailsToggle()
         val sourceSetting = settings.getString(SettingsRepository.KEY_POI_SOURCE, "")
             .trim()
             .lowercase(Locale.ROOT)
@@ -92,19 +94,6 @@ class PlaceDetailsResolver @Inject constructor(
             }
         }
     }
-
-    /**
-     * Resolves [query] through the Brave place backend only, using the live Brave key and cache.
-     * `call_place` uses this as its fallback only when the primary place lookup fails while a
-     * Brave key is configured and `poi_source` is left auto/blank; the honest `key_missing`
-     * failure is returned when no key exists.
-     */
-    internal suspend fun lookupBrave(
-        query: String,
-        city: String?,
-        location: RouteAnchor?,
-        language: String,
-    ): PlaceLookupResult = brave(query, city, location, language)
 
     private suspend fun auto(
         query: String,

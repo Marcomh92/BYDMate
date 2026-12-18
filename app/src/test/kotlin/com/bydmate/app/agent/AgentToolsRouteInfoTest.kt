@@ -15,8 +15,11 @@ import com.bydmate.app.domain.calculator.RangeEstimate
 import com.bydmate.app.media.NaviNotificationParser
 import com.bydmate.app.media.NaviRouteHolder
 import com.bydmate.app.media.NaviScreenReader
+import com.bydmate.app.agent.nav.GoogleMapsNavigationProvider
+import com.bydmate.app.agent.nav.NavigationStateStore
 import com.bydmate.app.navdata.NavGuidance
 import com.bydmate.app.navdata.NavGuidanceHub
+import com.bydmate.app.navdata.NavRouteFacts
 import com.bydmate.app.voice.VoiceGate
 import io.mockk.coEvery
 import io.mockk.every
@@ -283,5 +286,131 @@ class AgentToolsRouteInfoTest {
         val out = JSONObject(t.execute(AgentToolCall("1", "get_route_info", "{}")))
         assertEquals("10 мин", out.getString("remaining_time"))
         assertEquals("500 м", out.getString("remaining_distance"))
+    }
+
+    // ---- U3/M1: google route facts through get_route_info ----
+
+    private fun googleFacts(destination: String = "") = NavRouteFacts(
+        destination = destination,
+        remainingTimeSec = 720,
+        remainingDistanceMeters = 5400,
+        arrivalTime = "19:42",
+        source = "google_notification",
+        updatedAtMs = 1_000_000_000_000L - 5_000L,
+    )
+
+    @Test fun `google facts only returns destination and formatted facts and never yandex raw fields`() = runTest {
+        NavGuidanceHub.updateRouteFacts(
+            googleFacts(destination = "Останкино"),
+            NavGuidanceHub.GuidanceFamily.GOOGLE,
+            nowMs = 1_000_000_000_000L - 5_000L,
+        )
+        NaviRouteHolder.update(
+            NaviRouteHolder.NAVI_PACKAGE, "5 км", null, null, 1_000_000_000_000L,
+            NaviNotificationParser.Parsed(
+                maneuver = "направо", maneuverResource = null,
+                distance = "300 м", street = "улица Ленина", bigTexts = emptyList(),
+            ),
+        )
+        val t = tools()
+        t.naviScreenProvider = { fullScreen() }
+        val out = JSONObject(t.execute(AgentToolCall("1", "get_route_info", "{}")))
+        assertFalse(out.has("error"))
+        assertTrue(out.getBoolean("destination_known"))
+        assertEquals("Останкино", out.getString("destination"))
+        assertEquals("12 мин", out.getString("remaining_time"))
+        assertEquals("5.4 км", out.getString("remaining_distance"))
+        assertEquals("19:42", out.getString("arrival_time"))
+        assertEquals(720, out.getInt("remaining_time_s"))
+        assertEquals("google_notification", out.getString("route_facts_source"))
+        assertEquals(5L, out.getLong("route_facts_age_s"))
+        assertFalse("google routes must not leak yandex notification fields", out.has("raw_title"))
+        assertFalse("google routes must not leak yandex screen fields", out.has("speed_limit"))
+        assertFalse(out.has("hint"))
+    }
+
+    @Test fun `google facts without destination stay honest with destination_known false and hint`() = runTest {
+        NavGuidanceHub.updateRouteFacts(
+            googleFacts(),
+            NavGuidanceHub.GuidanceFamily.GOOGLE,
+            nowMs = 1_000_000_000_000L - 5_000L,
+        )
+        val t = tools()
+        t.naviScreenProvider = { null }
+        val out = JSONObject(t.execute(AgentToolCall("1", "get_route_info", "{}")))
+        assertFalse(out.has("error"))
+        assertFalse(out.getBoolean("destination_known"))
+        assertFalse(out.has("destination"))
+        assertEquals(NavRouteFacts.DESTINATION_UNKNOWN_HINT, out.getString("hint"))
+        assertEquals("19:42", out.getString("arrival_time"))
+    }
+
+    @Test fun `tracked destination of another family is hidden behind google facts`() = runTest {
+        val t = tools()
+        val store = NavigationStateStore().apply {
+            set(
+                NavigationStateStore.Route(
+                    providerId = "yandex",
+                    destination = "Яндекс адрес",
+                    waypoints = emptyList(),
+                    startedAtMs = 1_000_000_000_000L - 60_000L,
+                ),
+            )
+        }
+        t.injectNavigationStateStore(store)
+        NavGuidanceHub.updateRouteFacts(
+            googleFacts(destination = "Google адрес"),
+            NavGuidanceHub.GuidanceFamily.GOOGLE,
+            nowMs = 1_000_000_000_000L - 5_000L,
+        )
+        t.naviScreenProvider = { null }
+        val out = JSONObject(t.execute(AgentToolCall("1", "get_route_info", "{}")))
+        assertEquals("Google адрес", out.getString("destination"))
+    }
+
+    @Test fun `tracked google destination wins over blank facts destination when families match`() = runTest {
+        val t = tools()
+        val store = NavigationStateStore().apply {
+            set(
+                NavigationStateStore.Route(
+                    providerId = GoogleMapsNavigationProvider.ID,
+                    destination = "Google адрес",
+                    waypoints = emptyList(),
+                    startedAtMs = 1_000_000_000_000L - 60_000L,
+                ),
+            )
+        }
+        t.injectNavigationStateStore(store)
+        NavGuidanceHub.updateRouteFacts(
+            googleFacts(),
+            NavGuidanceHub.GuidanceFamily.GOOGLE,
+            nowMs = 1_000_000_000_000L - 5_000L,
+        )
+        t.naviScreenProvider = { null }
+        val out = JSONObject(t.execute(AgentToolCall("1", "get_route_info", "{}")))
+        assertTrue(out.getBoolean("destination_known"))
+        assertEquals("Google адрес", out.getString("destination"))
+        assertFalse(out.has("hint"))
+    }
+
+    @Test fun `tracked route alone without live facts or guidance does not satisfy get_route_info`() = runTest {
+        val t = tools()
+        val store = NavigationStateStore().apply {
+            set(
+                NavigationStateStore.Route(
+                    providerId = GoogleMapsNavigationProvider.ID,
+                    destination = "Google адрес",
+                    waypoints = emptyList(),
+                    startedAtMs = 1_000_000_000_000L - 60_000L,
+                ),
+            )
+        }
+        t.injectNavigationStateStore(store)
+        t.naviScreenProvider = { null }
+        val out = JSONObject(t.execute(AgentToolCall("1", "get_route_info", "{}")))
+        assertTrue(
+            "hasRouteInfo counts live sources only, a tracked destination alone is not route data",
+            out.has("error"),
+        )
     }
 }

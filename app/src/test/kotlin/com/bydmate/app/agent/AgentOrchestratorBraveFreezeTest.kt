@@ -15,8 +15,6 @@ import com.bydmate.app.agent.place.CurrentLocationSource
 import com.bydmate.app.agent.place.PlaceDetailsResolver
 import com.bydmate.app.agent.place.PlaceDetailsToolContributor
 import com.bydmate.app.agent.place.PlaceTravelTime
-import com.bydmate.app.agent.poi.BravePlacePoiClient
-import com.bydmate.app.agent.poi.PoiSearchCache
 import com.bydmate.app.agent.poi.PoiToolContributor
 import com.bydmate.app.data.local.LocalePreferences
 import com.bydmate.app.data.local.dao.FakeSettingsDao
@@ -33,11 +31,13 @@ import org.junit.Test
 
 /**
  * Session schema freeze for key-gated packs: [AgentOrchestrator] advertises the tool list
- * frozen at session start across a mid-session **direct-DAO** key/toggle change (which bypasses
- * the listener by design), while a Brave key or `place_details_enabled` write through
- * [SettingsRepository.setString] / `setStrings` invalidates the frozen system/schema cache on
- * the next live turn — without rewriting append-only history. Also pins the U5 conditional
- * `brave_place_search` description variants and the automation-turn capability block.
+ * frozen at session start across a mid-session **direct-DAO** key change (which bypasses
+ * the listener by design), while a Brave key write through [SettingsRepository.setString] /
+ * `setStrings` invalidates the frozen system/schema cache on the next live turn — without
+ * rewriting append-only history. Since U1 only the Brave key invalidates: `poi_source` and
+ * the legacy `place_details_enabled` key never rebuild the frozen schema, `place_details`
+ * is always offered, and `brave_place_search` is never advertised. Also pins the
+ * automation-turn capability block.
  * Tier T2: session-boundary behavior, not implementation.
  */
 class AgentOrchestratorBraveFreezeTest {
@@ -76,15 +76,13 @@ class AgentOrchestratorBraveFreezeTest {
         return fn.getJSONObject("parameters").getJSONObject("properties").length()
     }
 
-    /** The Brave contributor handed to [realTools], kept so tests can prove the assembled
-     *  `brave_place_search` preference line never mutates the contributor's static schema. */
+    /** The Brave contributor handed to [realTools]. */
     private var lastBraveContributor: BraveToolContributor? = null
 
     private fun realTools(settings: SettingsRepository): AgentTools {
         val http = OkHttpClient()
         val brave = BraveToolContributor(
             BraveSearchClient(http),
-            BravePlacePoiClient(http, PoiSearchCache()),
             settings,
         ).also { lastBraveContributor = it }
         val placeDetails = PlaceDetailsToolContributor(
@@ -124,15 +122,10 @@ class AgentOrchestratorBraveFreezeTest {
         val orchestrator: AgentOrchestrator,
     )
 
-    private fun rig(braveKey: String?, placeDetailsEnabled: String? = null): Rig {
+    private fun rig(braveKey: String?): Rig {
         val localDao = FakeSettingsDao(
             mapOf(SettingsRepository.KEY_AGENT_ENABLED to "true") +
-                (if (braveKey != null) mapOf(SettingsRepository.KEY_BRAVE_API_KEY to braveKey) else emptyMap()) +
-                (if (placeDetailsEnabled != null) {
-                    mapOf(SettingsRepository.KEY_PLACE_DETAILS_ENABLED to placeDetailsEnabled)
-                } else {
-                    emptyMap()
-                }),
+                (if (braveKey != null) mapOf(SettingsRepository.KEY_BRAVE_API_KEY to braveKey) else emptyMap()),
         )
         val localSettings = SettingsRepository(localDao, mockk<LocalePreferences>(relaxed = true))
         val backend = CapturingBackend()
@@ -142,14 +135,6 @@ class AgentOrchestratorBraveFreezeTest {
             backend,
             AgentOrchestrator(backend, realTools(localSettings), localSettings),
         )
-    }
-
-    private fun descriptionOf(schemasJson: String, toolName: String): String? {
-        val schemas = JSONArray(schemasJson)
-        return (0 until schemas.length())
-            .map { schemas.getJSONObject(it).getJSONObject("function") }
-            .firstOrNull { it.getString("name") == toolName }
-            ?.getString("description")
     }
 
     private fun systemText(backend: CapturingBackend, turn: Int): String =
@@ -205,11 +190,11 @@ class AgentOrchestratorBraveFreezeTest {
         assertEquals(3, backend.toolsSeen.size)
     }
 
-    // U5: the place_details toggle takes the same listener path as the Brave key — a repository
-    // write drops only the frozen system/schema cache on the next live turn, history replayed
-    // verbatim. With the toggle off, place_details leaves the schema, brave_place_search falls
-    // back to its base description, and call_place stays offered (it resolves places itself).
-    @Test fun `place details toggle through repository rebuilds frozen schemas without rewriting history`() = runTest {
+    // U1: poi_source and the legacy place_details_enabled key are NOT schema-affecting.
+    // Writing either through the repository must leave the frozen system/schema payload
+    // byte-identical on the next live turn, place_details stays offered (52 keyed tools),
+    // and brave_place_search never appears.
+    @Test fun `poi_source and legacy toggle writes never rebuild frozen schemas`() = runTest {
         val rig = rig(braveKey = "brave-key")
         val backend = rig.backend
         val orchestrator = rig.orchestrator
@@ -219,79 +204,44 @@ class AgentOrchestratorBraveFreezeTest {
         assertTrue(orchestrator.ask("привет") is AgentResult.Answer)
         assertTrue(backend.toolsSeen.last().contains("place_details"))
         assertTrue(backend.toolsSeen.last().contains("call_place"))
-        // Enabled baseline from BraveSchemaBudgetTest: 53 keyed live tools.
-        assertEquals(53, backend.toolsSeen.last().size)
-        val keyedDesc = descriptionOf(backend.schemasSeen.last(), "brave_place_search")!!
-        assertTrue(
-            "preference line expected while place_details is offered: $keyedDesc",
-            keyedDesc.contains("use place_details first"),
-        )
-        assertTrue(keyedDesc.endsWith("pick from its matches before falling back."))
+        assertFalse(backend.toolsSeen.last().contains("brave_place_search"))
+        // U1 keyed baseline: 52 live tools (brave_place_search removed).
+        assertEquals(52, backend.toolsSeen.last().size)
         val historyTurn1 = backend.messagesSeen.last().filter { it !is AgentMessage.System }
 
         rig.settings.setString(SettingsRepository.KEY_PLACE_DETAILS_ENABLED, "false")
+        rig.settings.setString(SettingsRepository.KEY_POI_SOURCE, "brave")
         assertTrue(orchestrator.ask("еще раз") is AgentResult.Answer)
-        assertFalse("disabled place_details must leave the frozen schema", backend.toolsSeen.last().contains("place_details"))
-        // Exactly one tool drops: the 53-tool keyed baseline minus place_details.
+        assertEquals("frozen schemas must stay byte-identical", backend.schemasSeen[0], backend.schemasSeen[1])
+        assertTrue("place_details must stay offered", backend.toolsSeen.last().contains("place_details"))
         assertEquals(52, backend.toolsSeen.last().size)
-        assertTrue("call_place must stay offered without place_details", backend.toolsSeen.last().contains("call_place"))
-        assertTrue(backend.toolsSeen.last().contains("brave_place_search"))
-        val baseDesc = descriptionOf(backend.schemasSeen.last(), "brave_place_search")!!
-        assertFalse("preference line must drop with the toggle", baseDesc.contains("use place_details first"))
-        assertTrue(baseDesc.startsWith("Area/near-me POI search:"))
         val historyTurn2 = backend.messagesSeen.last().filter { it !is AgentMessage.System }
         assertEquals(
-            "history must be replayed verbatim across the toggle rebuild",
+            "history must be replayed verbatim across the non-invalidating writes",
             historyTurn1,
             historyTurn2.subList(0, historyTurn1.size),
         )
 
-        // The contributor's own static schema stays at the base text: the preference line is
-        // applied to copies during assembly, never to the shared static schema.
-        val staticDesc = lastBraveContributor!!.schemas()
-            .first { it.getJSONObject("function").getString("name") == "brave_place_search" }
-            .getJSONObject("function").getString("description")
-        assertEquals(baseDesc, staticDesc)
-
-        // Re-enabling through the repository restores both the tool and the preference line.
-        rig.settings.setString(SettingsRepository.KEY_PLACE_DETAILS_ENABLED, "true")
-        assertTrue(orchestrator.ask("третий раз") is AgentResult.Answer)
-        assertTrue(backend.toolsSeen.last().contains("place_details"))
-        assertEquals(keyedDesc, descriptionOf(backend.schemasSeen.last(), "brave_place_search"))
-        assertEquals(3, backend.toolsSeen.size)
-    }
-
-    // U5: a direct-DAO toggle write bypasses the listener by design — the frozen schema keeps
-    // place_details until the session renews past the resume window.
-    @Test fun `direct dao toggle write keeps the frozen place_details schema until renewal`() = runTest {
-        val rig = rig(braveKey = "brave-key")
-        val backend = rig.backend
-        val orchestrator = rig.orchestrator
-        var now = 1_700_000_000_000L
-        orchestrator.nowMs = { now }
-
-        assertTrue(orchestrator.ask("привет") is AgentResult.Answer)
-        assertTrue(backend.toolsSeen.last().contains("place_details"))
-
+        // A direct-DAO legacy write is equally inert, even past the resume window.
         rig.dao.map[SettingsRepository.KEY_PLACE_DETAILS_ENABLED] = "false"
-        assertTrue(orchestrator.ask("еще раз") is AgentResult.Answer)
-        assertEquals(backend.toolsSeen[0], backend.toolsSeen[1])
-        // The frozen payload itself — not only the names — must stay byte-identical, so a
-        // per-turn re-assembly dropping the preference line would fail here.
-        assertEquals(backend.schemasSeen[0], backend.schemasSeen[1])
-        assertTrue(backend.toolsSeen.last().contains("place_details"))
-
         now = pastTheWindow(now)
         assertTrue(orchestrator.ask("после перерыва") is AgentResult.Answer)
-        assertFalse(backend.toolsSeen.last().contains("place_details"))
-        assertTrue(backend.toolsSeen.last().contains("call_place"))
-        assertTrue(backend.toolsSeen.last().contains("brave_place_search"))
+        assertTrue("place_details must stay offered after renewal", backend.toolsSeen.last().contains("place_details"))
+        assertFalse(backend.toolsSeen.last().contains("brave_place_search"))
+        assertEquals(3, backend.toolsSeen.size)
+        // The contributor itself never advertises the removed tool.
+        assertTrue(
+            lastBraveContributor!!.schemas().none {
+                it.getJSONObject("function").getString("name") == "brave_place_search"
+            },
+        )
     }
 
-    // U5: without a Brave key the toggle is ineffective — place_details is offered even when
-    // stored disabled, and brave_place_search is absent entirely (no preference line anywhere).
-    @Test fun `keyless session offers place_details despite a disabled toggle`() = runTest {
-        val rig = rig(braveKey = null, placeDetailsEnabled = "false")
+    // U1: without a Brave key place_details is still offered even with a stored legacy
+    // "false", and brave_place_search is absent entirely.
+    @Test fun `keyless session offers place_details despite a disabled legacy toggle`() = runTest {
+        val rig = rig(braveKey = null)
+        rig.dao.map[SettingsRepository.KEY_PLACE_DETAILS_ENABLED] = "false"
         val backend = rig.backend
         val orchestrator = rig.orchestrator
         orchestrator.nowMs = { 1_700_000_000_000L }
@@ -301,8 +251,8 @@ class AgentOrchestratorBraveFreezeTest {
         assertFalse(backend.toolsSeen.last().contains("brave_place_search"))
     }
 
-    // U5: the automation-turn capability line rides only on detached turns; a detached build
-    // carries neither brave_place_search nor place_details, so no preference line can appear.
+    // The automation-turn capability line rides only on detached turns; a detached build
+    // carries neither brave_place_search (removed) nor place_details.
     @Test fun `detached automation turn carries the automation block and no place tools`() = runTest {
         val rig = rig(braveKey = "brave-key")
         val backend = rig.backend
@@ -316,7 +266,7 @@ class AgentOrchestratorBraveFreezeTest {
         assertTrue(detachedSystem.contains("must not be offered or promised"))
         assertFalse(backend.toolsSeen.last().contains("brave_place_search"))
         assertFalse(backend.toolsSeen.last().contains("place_details"))
-        assertFalse(backend.schemasSeen.last().contains("use place_details first"))
+        assertFalse(backend.schemasSeen.last().contains("brave_place_search"))
 
         assertTrue(orchestrator.ask("привет") is AgentResult.Answer)
         assertFalse(
@@ -367,12 +317,12 @@ class AgentOrchestratorBraveFreezeTest {
         assertEquals(3, backend.toolsSeen.size)
     }
 
-    // The listener contract itself: only schema-affecting writes (Brave key, U5
-    // place_details_enabled) through the repository API fire, setStrings fires once for a
-    // batch containing either key, a throwing listener is isolated, and a removed listener
-    // no longer fires.
+    // The listener contract itself: only schema-affecting writes (the Brave key) through
+    // the repository API fire; poi_source and the legacy place_details_enabled key never
+    // fire, a batch fires once only when it contains the Brave key, a throwing listener is
+    // isolated, and a removed listener no longer fires.
     @Suppress("TooGenericExceptionThrown") // the throwing listener is the point: isolation is under test
-    @Test fun `settings repository schema listeners fire only for brave key and place toggle writes`() = runTest {
+    @Test fun `settings repository schema listeners fire only for brave key writes`() = runTest {
         val localDao = FakeSettingsDao(mapOf(SettingsRepository.KEY_BRAVE_API_KEY to "k1"))
         val repo = SettingsRepository(localDao, mockk<LocalePreferences>(relaxed = true))
         var fires = 0
@@ -393,15 +343,19 @@ class AgentOrchestratorBraveFreezeTest {
         assertEquals(2, fires)
 
         repo.setString(SettingsRepository.KEY_PLACE_DETAILS_ENABLED, "false")
-        assertEquals("place_details toggle write must fire", 3, fires)
+        assertEquals("legacy toggle write must not fire", 2, fires)
+
+        repo.setString(SettingsRepository.KEY_POI_SOURCE, "brave")
+        assertEquals("poi_source write must not fire", 2, fires)
 
         repo.setStrings(
             mapOf(
                 SettingsRepository.KEY_BRAVE_API_KEY to "k5",
                 SettingsRepository.KEY_PLACE_DETAILS_ENABLED to "true",
+                SettingsRepository.KEY_POI_SOURCE to "osm",
             ),
         )
-        assertEquals("batch with both schema keys fires once", 4, fires)
+        assertEquals("batch with the brave key fires once", 3, fires)
 
         // Adding and removing a listener on the same repository proves unregistration
         // (the remaining counting listener still fires below).
@@ -411,6 +365,6 @@ class AgentOrchestratorBraveFreezeTest {
         repo.removeBraveKeyChangeListener(listener)
         repo.setString(SettingsRepository.KEY_BRAVE_API_KEY, "k4")
         assertEquals("removed listener must not fire", 0, removedFires)
-        assertEquals("remaining listener still fires", 5, fires)
+        assertEquals("remaining listener still fires", 4, fires)
     }
 }

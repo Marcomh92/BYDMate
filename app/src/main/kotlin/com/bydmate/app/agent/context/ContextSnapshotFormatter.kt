@@ -2,9 +2,12 @@ package com.bydmate.app.agent.context
 
 import com.bydmate.app.agent.ToolResultContract
 import com.bydmate.app.agent.nav.NavigationStateStore
+import com.bydmate.app.agent.nav.RouteFactsJson
+import com.bydmate.app.agent.nav.guidanceFamily
 import com.bydmate.app.data.remote.DiParsData
 import com.bydmate.app.navdata.NavGuidanceHub
 import com.bydmate.app.navdata.NavManeuverCodes
+import com.bydmate.app.navdata.NavRouteFacts
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -46,43 +49,98 @@ internal object ContextSnapshotFormatter {
         return json.toString()
     }
 
-    /** What the app launched, plus the live guidance the hub holds for it. */
-    fun navigation(route: NavigationStateStore.Route?, snapshot: NavGuidanceHub.Snapshot, nowMs: Long): String {
-        if (route == null && !snapshot.active) {
+    /**
+     * What the app launched, plus the live guidance and route facts the hub holds for it.
+     * [hubFamily] is the family owning the live hub metrics; the tracked destination is omitted
+     * when it disagrees, so two navigator apps' routes are never mixed in one answer.
+     */
+    fun navigation(
+        route: NavigationStateStore.Route?,
+        snapshot: NavGuidanceHub.Snapshot,
+        nowMs: Long,
+        hubFamily: NavGuidanceHub.GuidanceFamily? = null,
+    ): String {
+        val facts = snapshot.routeFacts
+        if (route == null && !snapshot.active && !facts.hasData) {
             return error(STATUS_NO_ROUTE, "no active route or navigation")
         }
+        val freshRoute = freshTrackedRoute(route, hubFamily, nowMs)
+        val destination = freshRoute?.destination?.takeIf { it.isNotBlank() }
+            ?: facts.destination.takeIf { it.isNotBlank() }
         val json = JSONObject().put("ok", true)
-        if (route != null) {
-            json.put("route_source", "app")
-            json.put("provider", route.providerId)
-            json.put("destination", route.destination)
-            if (route.waypoints.isNotEmpty()) {
-                json.put("stops", JSONArray(route.waypoints))
-            }
-            val ageMs = (nowMs - route.startedAtMs).coerceAtLeast(0L)
-            json.put("route_age_s", ageMs / 1000)
-            // Same window the nav tools use for "this is still the route we started".
-            json.put("route_fresh", ageMs <= NavigationStateStore.MAX_ROUTE_AGE_MS)
+        val keepStaleLaunchedShape = route != null && !snapshot.active && !facts.hasData
+        if (route != null && (freshRoute != null || keepStaleLaunchedShape)) {
+            putLaunchedRoute(json, route, nowMs, destination)
         } else {
-            // Guidance from a route the user started by hand: the app cannot know the destination.
-            json.put("route_source", "external")
+            putExternalRoute(json, destination)
         }
+        putDestinationState(json, destination, snapshot, facts.hasData, freshRoute != null)
         json.put("guidance_active", snapshot.active)
-        if (snapshot.active) {
-            // The phrase is the spoken vocabulary of get_route_info; the code keeps precision.
-            NavManeuverCodes.gaodePhrase(snapshot.maneuverGaode)?.let { json.put("maneuver", it) }
-            if (snapshot.maneuverGaode > 0) json.put("maneuver_code", snapshot.maneuverGaode)
-            if (snapshot.maneuverRaw.isNotBlank()) {
-                json.put("maneuver_text", snapshot.maneuverRaw)
-            }
-            // 0 is the hub's "never read", not "at the turn".
-            if (snapshot.distanceMeters > 0) json.put("distance_m", snapshot.distanceMeters)
-            if (snapshot.road.isNotBlank()) json.put("street", snapshot.road)
-            if (snapshot.etaSeconds > 0) json.put("eta_s", snapshot.etaSeconds)
-            if (snapshot.totalDistMeters > 0) json.put("total_m", snapshot.totalDistMeters)
-            if (snapshot.speedLimit > 0) json.put("speed_limit", snapshot.speedLimit)
-        }
+        if (snapshot.active) putGuidance(json, snapshot)
+        RouteFactsJson.put(json, facts, nowMs)
         return json.toString()
+    }
+
+    private fun freshTrackedRoute(
+        route: NavigationStateStore.Route?,
+        hubFamily: NavGuidanceHub.GuidanceFamily?,
+        nowMs: Long,
+    ): NavigationStateStore.Route? {
+        if (route == null) return null
+        if (hubFamily != null && hubFamily != route.guidanceFamily()) return null
+        if (route.destination.isBlank()) return null
+        if (nowMs - route.startedAtMs > NavigationStateStore.MAX_ROUTE_AGE_MS) return null
+        return route
+    }
+
+    private fun putLaunchedRoute(
+        json: JSONObject,
+        route: NavigationStateStore.Route,
+        nowMs: Long,
+        destination: String?,
+    ) {
+        json.put("route_source", "app")
+        json.put("provider", route.providerId)
+        destination?.let { json.put("destination", it) }
+        if (route.waypoints.isNotEmpty()) json.put("stops", JSONArray(route.waypoints))
+        val ageMs = (nowMs - route.startedAtMs).coerceAtLeast(0L)
+        json.put("route_age_s", ageMs / 1000)
+        // Same window the nav tools use for "this is still the route we started".
+        json.put("route_fresh", ageMs <= NavigationStateStore.MAX_ROUTE_AGE_MS)
+    }
+
+    private fun putExternalRoute(json: JSONObject, destination: String?) {
+        // Guidance from a route the user started by hand: the app cannot know the destination
+        // unless the source itself reported one; never guess it.
+        json.put("route_source", "external")
+        destination?.let { json.put("destination", it) }
+    }
+
+    private fun putDestinationState(
+        json: JSONObject,
+        destination: String?,
+        snapshot: NavGuidanceHub.Snapshot,
+        hasFacts: Boolean,
+        hasFreshRoute: Boolean,
+    ) {
+        json.put("destination_known", destination != null)
+        val hasLiveRoute = snapshot.active || hasFacts || hasFreshRoute
+        if (destination == null && hasLiveRoute) {
+            json.put("hint", NavRouteFacts.DESTINATION_UNKNOWN_HINT)
+        }
+    }
+
+    private fun putGuidance(json: JSONObject, snapshot: NavGuidanceHub.Snapshot) {
+        // The phrase is the spoken vocabulary of get_route_info; the code keeps precision.
+        NavManeuverCodes.gaodePhrase(snapshot.maneuverGaode)?.let { json.put("maneuver", it) }
+        if (snapshot.maneuverGaode > 0) json.put("maneuver_code", snapshot.maneuverGaode)
+        if (snapshot.maneuverRaw.isNotBlank()) json.put("maneuver_text", snapshot.maneuverRaw)
+        // 0 is the hub's "never read", not "at the turn".
+        if (snapshot.distanceMeters > 0) json.put("distance_m", snapshot.distanceMeters)
+        if (snapshot.road.isNotBlank()) json.put("street", snapshot.road)
+        if (snapshot.etaSeconds > 0) json.put("eta_s", snapshot.etaSeconds)
+        if (snapshot.totalDistMeters > 0) json.put("total_m", snapshot.totalDistMeters)
+        if (snapshot.speedLimit > 0) json.put("speed_limit", snapshot.speedLimit)
     }
 
     /** 2 = off, 5 = throttle override, the rest of 3..7 = active; anything else is not a state. */

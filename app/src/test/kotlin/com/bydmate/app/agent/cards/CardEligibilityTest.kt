@@ -23,7 +23,6 @@ class CardEligibilityTest {
             mapOf(
                 "get_weather" to CardEligibility.Kind.WEATHER,
                 "place_details" to CardEligibility.Kind.PLACE,
-                "brave_place_search" to CardEligibility.Kind.PLACE,
                 "call_place" to CardEligibility.Kind.PLACE,
                 "call_contact" to CardEligibility.Kind.CONTACT,
             ),
@@ -32,10 +31,12 @@ class CardEligibilityTest {
     }
 
     @Test
-    fun `allows the weather place and contact card emitters incl brave place search and call_place`() {
+    fun `allows the weather place and contact card emitters incl call_place`() {
         assertTrue(CardEligibility.allows("get_weather"))
         assertTrue(CardEligibility.allows("place_details"))
-        assertTrue(CardEligibility.allows("brave_place_search"))
+        assertFalse("brave_place_search is no longer a tool and must not emit cards",
+            CardEligibility.allows("brave_place_search"))
+        assertNull(CardEligibility.kindOf("brave_place_search"))
         assertTrue(CardEligibility.allows("call_place"))
         assertTrue(CardEligibility.allows("call_contact"))
     }
@@ -60,8 +61,7 @@ class CardEligibilityTest {
 
     @Test
     fun `web-search set pins the five search shaped tools without the place exception`() {
-        // brave_place_search moved to SOURCES: it alone may emit a Place card; every other
-        // web-search shaped tool stays never-eligible.
+        // brave_place_search is removed entirely: it is neither a source nor a web-search tool.
         assertEquals(
             setOf(
                 "web_search",
@@ -84,7 +84,6 @@ class CardEligibilityTest {
     fun `kindOf resolves each emitter to its card kind`() {
         assertEquals(CardEligibility.Kind.WEATHER, CardEligibility.kindOf("get_weather"))
         assertEquals(CardEligibility.Kind.PLACE, CardEligibility.kindOf("place_details"))
-        assertEquals(CardEligibility.Kind.PLACE, CardEligibility.kindOf("brave_place_search"))
         assertEquals(CardEligibility.Kind.PLACE, CardEligibility.kindOf("call_place"))
         assertEquals(CardEligibility.Kind.CONTACT, CardEligibility.kindOf("call_contact"))
     }
@@ -101,18 +100,14 @@ class CardEligibilityTest {
             BraveToolContributor(
                 mockk(relaxed = true),
                 mockk(relaxed = true),
-                mockk(relaxed = true),
             ).schemas(),
         ).toSet()
         val legacyNames = schemaNames(agentToolSchemas(includeAutomationTools = true)) +
             schemaNames(agentToolSchemas(includeAutomationTools = false))
 
         assertTrue("web_search must stay advertised", legacyNames.contains("web_search"))
-        // brave_place_search is the single narrow exception: card-eligible as PLACE, so it is
-        // subtracted here explicitly rather than living in the never-eligible set.
-        assertTrue("brave_place_search must stay advertised", braveNames.contains("brave_place_search"))
-        val uncovered = (braveNames + "web_search") - CardEligibility.WEB_SEARCH_TOOLS -
-            setOf("brave_place_search")
+        assertFalse("brave_place_search must no longer be advertised", braveNames.contains("brave_place_search"))
+        val uncovered = (braveNames + "web_search") - CardEligibility.WEB_SEARCH_TOOLS
         assertTrue(
             "search tools missing from the never-eligible set: $uncovered",
             uncovered.isEmpty(),

@@ -10,7 +10,7 @@ import org.robolectric.annotation.Config
 
 /**
  * Schema contract of [placeDetailsSchema]: the single-place lookup takes a required `query`
- * with an optional `city`, and nothing else.
+ * with optional `city`, `selection`, and `show_choices`, and nothing else.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [29])
@@ -27,11 +27,14 @@ class PlaceDetailsSchemasTest {
     }
 
     @Test
-    fun `query is required and city is optional`() {
+    fun `query is required and city selection and show_choices are optional`() {
         val properties = parameters().getJSONObject("properties")
 
         assertTrue(properties.has("query"))
         assertTrue(properties.has("city"))
+        assertTrue(properties.has("selection"))
+        assertTrue(properties.has("show_choices"))
+        assertFalse("no model-visible phone argument", properties.has("phone"))
 
         val required = parameters().getJSONArray("required")
         assertEquals(1, required.length())
@@ -39,12 +42,14 @@ class PlaceDetailsSchemasTest {
     }
 
     @Test
-    fun `parameters object carries exactly query and city`() {
+    fun `parameters object carries exactly query city selection and show_choices`() {
         val properties = parameters().getJSONObject("properties")
 
-        assertEquals(2, properties.length())
+        assertEquals(4, properties.length())
         assertEquals("string", properties.getJSONObject("query").getString("type"))
         assertEquals("string", properties.getJSONObject("city").getString("type"))
+        assertEquals("string", properties.getJSONObject("selection").getString("type"))
+        assertEquals("boolean", properties.getJSONObject("show_choices").getString("type"))
     }
 
     @Test
@@ -53,26 +58,24 @@ class PlaceDetailsSchemasTest {
 
         assertTrue(description.isNotBlank())
         assertTrue(description.contains("one specific named place"))
-        assertTrue(description.contains("Use first for one named place"))
-        assertTrue(description.contains("or general web search"))
+        assertTrue(description.contains("find places nearby/in an area"))
+        assertTrue(description.contains("general web search"))
     }
 
-    // The description also covers phone/call use and the Place card, and excludes
-    // area/near-me and on-route searches (those route to brave_place_search / find_on_route).
+    // The description also covers the Place card, the model-first multiple_matches flow,
+    // and selection/show_choices; it never routes the model to a removed tool.
     @Test
-    fun `description covers phone and card and excludes area and on-route searches`() {
+    fun `description covers phone and card and the model-first selection flow`() {
         val description = function().getString("description")
 
         assertTrue(description.contains("phone"))
-        assertTrue(description.contains("lacks a verified phone"))
-        assertTrue(description.contains("Place card with route/Call actions"))
+        assertTrue(description.contains("Place card with route/Call"))
         assertTrue(description.contains("surface=queued"))
-        assertTrue(description.contains("Several matches ask the driver to choose returned options (up to 5)"))
-        assertTrue(description.contains("area/near-me (use brave_place_search when offered)"))
-        assertTrue(description.contains("on-route places (use find_on_route)"))
-        assertTrue(
-            description.contains("Fall back to brave_place_search when offered and this is unavailable/no match"),
-        )
+        assertTrue(description.contains("status=multiple_matches"))
+        assertTrue(description.contains("selection set to its number or label"))
+        assertTrue(description.contains("show_choices=true"))
+        assertTrue(description.contains("Backend is selected in Settings"))
+        assertFalse(description.contains("brave_place_search"))
         assertFalse(
             "schema instructions stay English-only",
             Regex("[\\u0400-\\u04FF]").containsMatchIn(description),

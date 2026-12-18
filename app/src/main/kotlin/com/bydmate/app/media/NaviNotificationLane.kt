@@ -87,6 +87,15 @@ class NaviNotificationLane(
         }
     }
 
+    /** Enqueues a lightweight task in callback order without touching the Yandex removal grace. */
+    fun enqueue(task: Runnable) {
+        try {
+            executor.execute(Runnable { runCatching { task.run() } })
+        } catch (_: RejectedExecutionException) {
+            Log.w(TAG, "lane rejected task (shutting down)")
+        }
+    }
+
     /** A guidance post reached the hub - cancel the pending removal grace (donor). */
     fun markGuidancePosted() {
         removePostedMs = 0L

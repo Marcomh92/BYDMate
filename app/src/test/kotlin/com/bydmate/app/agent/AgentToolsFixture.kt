@@ -15,8 +15,6 @@ import com.bydmate.app.agent.contacts.ContactsToolContributor
 import com.bydmate.app.agent.context.ContextToolContributor
 import com.bydmate.app.agent.nav.NavigationToolContributor
 import com.bydmate.app.agent.place.PlaceDetailsToolContributor
-import com.bydmate.app.agent.poi.BravePlacePoiClient
-import com.bydmate.app.agent.poi.PoiSearchCache
 import com.bydmate.app.agent.poi.PoiToolContributor
 import com.bydmate.app.data.local.LocalePreferences
 import com.bydmate.app.data.local.dao.FakeSettingsDao
@@ -73,7 +71,6 @@ fun fullContributorSetForTest(
     val http = OkHttpClient()
     val brave = BraveToolContributor(
         BraveSearchClient(http),
-        BravePlacePoiClient(http, PoiSearchCache()),
         settings,
     )
     return setOf(

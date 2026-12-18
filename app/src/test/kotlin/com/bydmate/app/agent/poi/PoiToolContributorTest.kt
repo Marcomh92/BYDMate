@@ -86,7 +86,8 @@ class PoiToolContributorTest {
                     "could not be resolved \u2014 never guess the corridor",
             ),
         )
-        assertTrue(description.contains("not for a specific place (place_details when offered)"))
+        assertTrue(description.contains("not for a specific place (place_details)"))
+        assertFalse(description.contains("when offered"))
         assertTrue(description.contains("EV chargers (find_chargers)"))
         assertTrue(description.contains("call navigation_add_stop with the returned label/address"))
     }

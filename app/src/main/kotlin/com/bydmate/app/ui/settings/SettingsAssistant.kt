@@ -702,15 +702,6 @@ private fun AssistantPersonaAndMemory(state: SettingsUiState, viewModel: Setting
                     .coerceAtLeast(0),
                 onSelect = { viewModel.setPoiSource(poiSourceIds[it]) },
             )
-            if (state.braveApiKey.isNotBlank()) {
-                SettingToggleRow(
-                    title = stringResource(R.string.settings_place_details_toggle_title),
-                    description = stringResource(R.string.settings_place_details_toggle_hint),
-                    checked = state.placeDetailsEnabled,
-                    onCheckedChange = { viewModel.setPlaceDetailsEnabled(it) },
-                    traceId = "set_place_details_enabled",
-                )
-            }
             SettingsTextField(
                 label = stringResource(R.string.settings_maps_key_label),
                 value = state.googleMapsApiKey,

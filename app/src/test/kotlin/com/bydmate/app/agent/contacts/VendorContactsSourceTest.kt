@@ -1,0 +1,284 @@
+package com.bydmate.app.agent.contacts
+
+import android.content.ContentResolver
+import android.content.Context
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageInfo
+import android.content.pm.PackageManager
+import android.content.pm.ProviderInfo
+import android.database.Cursor
+import android.database.MatrixCursor
+import android.net.Uri
+import android.provider.ContactsContract.CommonDataKinds.Phone
+import androidx.test.core.app.ApplicationProvider
+import io.mockk.every
+import io.mockk.mockk
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+
+/**
+ * U4 vendor lane: flat vendor tables group by a real contact-id column or by normalized
+ * name (never by the row `_id`), MIME-shaped Data rows assemble one contact, unreadable
+ * providers degrade to empty, and the 60 s cache serves repeat reads without re-querying.
+ */
+@OptIn(ExperimentalCoroutinesApi::class)
+@RunWith(RobolectricTestRunner::class)
+class VendorContactsSourceTest {
+
+    private val context: Context get() = ApplicationProvider.getApplicationContext()
+    private var now = 500_000L
+    private val queriedAuthorities = mutableListOf<String>()
+    private var cursorByAuthority: (String) -> Cursor? = { null }
+    private var queryError: Throwable? = null
+
+    private lateinit var resolver: ContentResolver
+    private lateinit var source: VendorContactsSource
+
+    // The production discovery lambda, captured in setup before the seam is overwritten
+    // with the fixed test authority; discovery tests reinstall it over a mocked
+    // PackageManager to exercise the real discovery logic.
+    private var defaultAuthorityProvider: () -> List<String> = { emptyList() }
+
+    @Before fun setup() {
+        now = 500_000L
+        queriedAuthorities.clear()
+        cursorByAuthority = { null }
+        queryError = null
+        resolver = mockk {
+            every { query(any<Uri>(), any(), any(), any(), any()) } answers {
+                val authority = firstArg<Uri>().authority.orEmpty()
+                queriedAuthorities += authority
+                queryError?.let { throw it }
+                cursorByAuthority(authority)
+            }
+        }
+        source = VendorContactsSource(context, UnconfinedTestDispatcher())
+        source.contentResolver = resolver
+        source.packageManager = null
+        defaultAuthorityProvider = source.authorityProvider
+        source.authorityProvider = { listOf("vendor.flat") }
+        source.nowMs = { now }
+    }
+
+    private fun matrix(columns: Array<String>, vararg rows: Array<Any?>): MatrixCursor {
+        val cursor = MatrixCursor(columns)
+        for (row in rows) cursor.addRow(row)
+        return cursor
+    }
+
+    @Test fun `flat rows group by normalized name, never by row id`() {
+        cursorByAuthority = {
+            matrix(
+                arrayOf("_id", "display_name", "number", "type"),
+                arrayOf(1, "Иван Петров", "+79161111111", "2"),
+                arrayOf(2, "Иван Петров", "+79162222222", "1"),
+                arrayOf(3, "Мария Соколова", "+79163333333", "2"),
+            )
+        }
+        runBlocking {
+            val contacts = source.contacts()
+            assertEquals(2, contacts.size)
+            val ivan = contacts.single { it.name == "Иван Петров" }
+            assertEquals(0L, ivan.id)
+            assertEquals(2, ivan.phones.size)
+            assertEquals(Phone.TYPE_MOBILE, ivan.phones[0].type)
+            assertEquals(Phone.TYPE_HOME, ivan.phones[1].type)
+        }
+    }
+
+    @Test fun `a real contact-id column groups rows even when names differ`() {
+        cursorByAuthority = {
+            matrix(
+                arrayOf("contact_id", "display_name", "number"),
+                arrayOf("10", "Иван Петров", "+79161111111"),
+                arrayOf("10", "Иван П.", "+79162222222"),
+                arrayOf("20", "Иван Петров", "+79163333333"),
+            )
+        }
+        runBlocking {
+            val contacts = source.contacts()
+            assertEquals(2, contacts.size)
+            assertEquals(2, contacts.maxOf { it.phones.size })
+        }
+    }
+
+    @Test fun `mime data rows assemble phones email postal note and photo`() {
+        cursorByAuthority = {
+            matrix(
+                arrayOf("contact_id", "mimetype", "data1", "type"),
+                arrayOf("7", "vnd.android.cursor.item/name", "Иван Петров", null),
+                arrayOf("7", "vnd.android.cursor.item/phone_v2", "+79161111111", "2"),
+                arrayOf("7", "vnd.android.cursor.item/email_v2", "ivan@example.com", null),
+                arrayOf("7", "vnd.android.cursor.item/postal-address_v2", "ул. Ленина, 5", null),
+                arrayOf("7", "vnd.android.cursor.item/note", "важная заметка", null),
+                arrayOf("7", "vnd.android.cursor.item/photo", "content://media/photo/7", null),
+            )
+        }
+        runBlocking {
+            val contact = source.contacts().single()
+            assertEquals("Иван Петров", contact.name)
+            assertEquals(listOf("+79161111111"), contact.phones.map { it.normalized })
+            assertEquals(listOf("ivan@example.com"), contact.emails)
+            assertEquals("ул. Ленина, 5", contact.address)
+            assertEquals("важная заметка", contact.note)
+            assertEquals("content://media/photo/7", contact.photoUri)
+        }
+    }
+
+    @Test fun `rows without any name or contact id are skipped`() {
+        cursorByAuthority = {
+            matrix(
+                arrayOf("display_name", "number"),
+                arrayOf(null, "+79161111111"),
+                arrayOf("  ", "+79162222222"),
+                arrayOf("Иван Петров", "+79163333333"),
+            )
+        }
+        runBlocking {
+            val contacts = source.contacts()
+            assertEquals(listOf("Иван Петров"), contacts.map { it.name })
+        }
+    }
+
+    @Test fun `standard contacts authority and blank authorities are never queried`() {
+        source.authorityProvider = { listOf("", "com.android.contacts", "vendor.flat") }
+        cursorByAuthority = {
+            matrix(arrayOf("display_name", "number"), arrayOf("Иван Петров", "+79161111111"))
+        }
+        runBlocking {
+            source.contacts()
+        }
+        assertEquals(listOf("vendor.flat"), queriedAuthorities)
+    }
+
+    @Test fun `provider errors degrade to empty instead of throwing`() {
+        queryError = SecurityException("nope")
+        runBlocking {
+            assertEquals(emptyList<Contact>(), source.contacts())
+        }
+    }
+
+    @Test fun `authority discovery failure degrades to empty`() {
+        source.authorityProvider = { throw IllegalStateException("pm gone") }
+        runBlocking {
+            assertEquals(emptyList<Contact>(), source.contacts())
+        }
+        assertTrue(queriedAuthorities.isEmpty())
+    }
+
+    @Test fun `contacts are cached for the ttl and clearCache drops the cache`() {
+        cursorByAuthority = {
+            matrix(arrayOf("display_name", "number"), arrayOf("Иван Петров", "+79161111111"))
+        }
+        runBlocking {
+            source.contacts()
+            source.contacts()
+            assertEquals(1, queriedAuthorities.size)
+            now += 60_000L
+            source.contacts()
+            assertEquals(1, queriedAuthorities.size)
+            now += 1
+            source.contacts()
+            assertEquals(2, queriedAuthorities.size)
+            source.clearCache()
+            source.contacts()
+            assertEquals(3, queriedAuthorities.size)
+        }
+    }
+
+    @Test fun `discovery includes exported relevant providers and the byd allowlist when installed`() {
+        val ownPackage = context.packageName
+        fun pkg(name: String, vararg providers: ProviderInfo): PackageInfo = PackageInfo().apply {
+            packageName = name
+            this.providers = providers
+            applicationInfo = ApplicationInfo()
+        }
+        fun provider(authority: String, exported: Boolean) = ProviderInfo().apply {
+            this.authority = authority
+            this.exported = exported
+        }
+        val pm = mockk<PackageManager> {
+            every { getInstalledPackages(PackageManager.GET_PROVIDERS) } returns listOf(
+                pkg("com.byd.bluetoothcall", provider("custom.byd.bt", true), provider("hidden.byd.bt", false)),
+                pkg("com.example.contacts", provider("com.example.contacts.provider", true)),
+                pkg(ownPackage, provider("com.own.provider", true)),
+                pkg("org.unrelated.player", provider("org.unrelated.player.provider", true)),
+            )
+        }
+        source.packageManager = pm
+        source.authorityProvider = { defaultAuthorityProvider() }
+        cursorByAuthority = {
+            matrix(arrayOf("display_name", "number"), arrayOf("Иван Петров", "+79161111111"))
+        }
+        runBlocking {
+            source.contacts()
+        }
+        assertTrue("custom.byd.bt queried: $queriedAuthorities", "custom.byd.bt" in queriedAuthorities)
+        assertTrue("com.example.contacts.provider queried: $queriedAuthorities", "com.example.contacts.provider" in queriedAuthorities)
+        assertTrue("unrelated provider skipped: $queriedAuthorities", "org.unrelated.player.provider" !in queriedAuthorities)
+        assertTrue("non-exported provider skipped: $queriedAuthorities", "hidden.byd.bt" !in queriedAuthorities)
+        assertTrue("known byd authority added when installed: $queriedAuthorities", "com.byd.bluetoothcall" in queriedAuthorities)
+    }
+
+    @Test fun `discovery omits the byd allowlist authority when the package is absent`() {
+        fun pkg(name: String, vararg providers: ProviderInfo): PackageInfo = PackageInfo().apply {
+            packageName = name
+            this.providers = providers
+            applicationInfo = ApplicationInfo()
+        }
+        fun provider(authority: String, exported: Boolean) = ProviderInfo().apply {
+            this.authority = authority
+            this.exported = exported
+        }
+        val pm = mockk<PackageManager> {
+            every { getInstalledPackages(PackageManager.GET_PROVIDERS) } returns listOf(
+                pkg("com.example.contacts", provider("com.example.contacts.provider", true)),
+            )
+        }
+        source.packageManager = pm
+        source.authorityProvider = { defaultAuthorityProvider() }
+        cursorByAuthority = {
+            matrix(arrayOf("display_name", "number"), arrayOf("Иван Петров", "+79161111111"))
+        }
+        runBlocking {
+            source.contacts()
+        }
+        assertTrue("relevant provider queried: $queriedAuthorities", "com.example.contacts.provider" in queriedAuthorities)
+        assertTrue(
+            "absent byd package must not add its allowlist authority: $queriedAuthorities",
+            "com.byd.bluetoothcall" !in queriedAuthorities,
+        )
+    }
+
+    @Test fun `concurrent readers coalesce behind the cache mutex into one query round`() {
+        val slowResolver = mockk<ContentResolver> {
+            every { query(any<Uri>(), any(), any(), any(), any()) } answers {
+                // Widen the race window: without the mutex every concurrent reader would
+                // see an empty cache and issue its own query round.
+                Thread.sleep(50)
+                queriedAuthorities += firstArg<Uri>().authority.orEmpty()
+                matrix(arrayOf("display_name", "number"), arrayOf("Иван Петров", "+79161111111"))
+            }
+        }
+        val concurrent = VendorContactsSource(context, kotlinx.coroutines.Dispatchers.Default).apply {
+            contentResolver = slowResolver
+            authorityProvider = { listOf("vendor.flat") }
+            nowMs = { now }
+        }
+        runBlocking {
+            val results = kotlinx.coroutines.coroutineScope {
+                (1..5).map { async { concurrent.contacts() } }.map { it.await() }
+            }
+            assertTrue(results.all { it.single().name == "Иван Петров" })
+        }
+        assertEquals(1, queriedAuthorities.size)
+    }
+}

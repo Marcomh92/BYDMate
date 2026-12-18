@@ -14,7 +14,7 @@ import com.bydmate.app.agent.cards.CardPayloads
 import com.bydmate.app.agent.cards.CardPresenter
 import com.bydmate.app.agent.cards.CardSurfaceHints
 import com.bydmate.app.agent.nav.NavigationStateStore
-import com.bydmate.app.agent.place.PlaceDetailsToolContributor
+
 import com.bydmate.app.cluster.ClusterMode
 import com.bydmate.app.cluster.ClusterVoiceControl
 import com.bydmate.app.camera.BlindSpotPreferences
@@ -78,6 +78,8 @@ import com.bydmate.app.data.vehicle.CommandTranslator
 import com.bydmate.app.data.vehicle.DriveMode
 import com.bydmate.app.data.vehicle.HelperClient
 import com.bydmate.app.data.vehicle.WriteAllowlist
+import com.bydmate.app.agent.nav.RouteFactsJson
+import com.bydmate.app.agent.nav.guidanceFamily
 import com.bydmate.app.domain.battery.BatteryStateRepository
 import com.bydmate.app.domain.calculator.RangeCalculator
 import com.bydmate.app.domain.calculator.RangeEstimate
@@ -91,7 +93,9 @@ import com.bydmate.app.data.camera.CameraStateMonitor
 import com.bydmate.app.media.MediaSessionListenerService
 import com.bydmate.app.media.NaviRouteHolder
 import com.bydmate.app.media.NaviScreenReader
+import com.bydmate.app.navdata.NavGuidanceHub
 import com.bydmate.app.navdata.NavPackages
+import com.bydmate.app.navdata.NavRouteFacts
 import com.bydmate.app.service.TrackingService
 import com.bydmate.app.ui.automation.OPERATORS
 import com.bydmate.app.ui.automation.TRIGGER_PARAMS
@@ -586,42 +590,14 @@ class AgentTools @Inject @Suppress("LongParameterList") constructor( // Hilt-inj
 
     /**
      * Tool schemas for this turn: the legacy set (whose `web_search` variant follows the live
-     * Brave key) plus the available feature packs. `brave_place_search` gets its
-     * `place_details` preference line only when both tools are in this build. The caller freezes
-     * one build per session.
+     * Brave key) plus the available feature packs. The caller freezes one build per session.
      */
-    suspend fun schemas(includeAutomationTools: Boolean = true): JSONArray {
-        val assembled = agentToolSchemas(includeAutomationTools, braveWebSearch = hasBraveKey()).apply {
+    suspend fun schemas(includeAutomationTools: Boolean = true): JSONArray =
+        agentToolSchemas(includeAutomationTools, braveWebSearch = hasBraveKey()).apply {
             // Appended from the same registry execute() dispatches to. A name held by a legacy
             // branch below is shadowed by that branch, so pack names must stay disjoint from it.
             featureTools?.availableSchemas(includeAutomationTools)?.forEach { put(it) }
         }
-        applyPlaceSearchPreference(assembled)
-        return assembled
-    }
-
-    /**
-     * Gives `brave_place_search` its conditional description for this build: the preference line
-     * only when `place_details` is in the same array, base text otherwise. Copies the schema
-     * objects before editing so the contributors' shared static schemas stay untouched. A Brave
-     * key or `place_details_enabled` write drops the session freeze, so the next session rebuilds.
-     */
-    private fun applyPlaceSearchPreference(schemas: JSONArray) {
-        val functions = (0 until schemas.length()).mapNotNull { i ->
-            schemas.optJSONObject(i)?.optJSONObject("function")?.let { i to it }
-        }
-        val placeDetailsOffered =
-            functions.any { it.second.optString("name") == PlaceDetailsToolContributor.TOOL_NAME }
-        val (index, entry) = functions
-            .firstOrNull { it.second.optString("name") == BraveToolContributor.TOOL_PLACE } ?: return
-        val updatedFunction = JSONObject(entry.toString()).put(
-            "description",
-            bravePlaceSearchDescription(placeDetailsOffered),
-        )
-        val updatedEntry = schemas.optJSONObject(index)?.let { JSONObject(it.toString()) } ?: return
-        updatedEntry.put("function", updatedFunction)
-        schemas.put(index, updatedEntry)
-    }
 
     /** True while a nonblank Brave key is configured; a failed settings read counts as no key. */
     private suspend fun hasBraveKey(): Boolean = runCatchingCancellable {
@@ -2253,15 +2229,36 @@ class AgentTools @Inject @Suppress("LongParameterList") constructor( // Hilt-inj
     }
 
     private suspend fun routeInfo(): String {
-        val snap = NaviRouteHolder.latest
+        val now = nowMs()
+        // The hub keeps the last 90 s of guidance/facts from the a11y feed and notification
+        // channel. A Google-family route must not be mixed with the Yandex-only raw sources.
+        val hub = NavGuidanceHub.snapshot(now)
+        val facts = hub.routeFacts
+        val hubFamily = NavGuidanceHub.activeFamily()
+        val tracked = navigationState.current()?.takeIf {
+            it.destination.isNotBlank() && now - it.startedAtMs <= NavigationStateStore.MAX_ROUTE_AGE_MS
+        }
+        val yandexGuided = hubFamily == NavGuidanceHub.GuidanceFamily.YANDEX && hub.active
+        val googleFamily = hubFamily == NavGuidanceHub.GuidanceFamily.GOOGLE ||
+            facts.source.startsWith("google_") ||
+            (tracked?.guidanceFamily() == NavGuidanceHub.GuidanceFamily.GOOGLE && !yandexGuided)
+        val rawSnap = NaviRouteHolder.latest
+        val snap = if (googleFamily) null else rawSnap?.takeIf { now - it.postedAtMs <= RAW_ROUTE_MAX_AGE_MS }
         // Screen is windows-aware: findNavigatorRoot() sees the Navigator minimized or
-        // projected to the cluster. The hub keeps the last 90 s of guidance from the
-        // a11y feed / notification channel for moments when no window read succeeds.
-        val screen = runCatching { naviScreenProvider() }.getOrNull()
-        val hub = com.bydmate.app.navdata.NavGuidanceHub.snapshot(nowMs())
-        if (snap == null && screen == null && !hub.active)
+        // projected to the cluster. It stays a Yandex-era source and is ignored for Google routes.
+        val screen = if (googleFamily) null else runCatching { naviScreenProvider() }.getOrNull()
+        if (!hasRouteInfo(snap, screen, hub))
             return """{"error":"Navigator is not guiding a route, or there is no data: no notification, Navigator window not found and no fresh guidance data"}"""
+        val trackedDestination = tracked
+            ?.takeIf { hubFamily == null || hubFamily == it.guidanceFamily() }
+            ?.destination
+            ?.takeIf { it.isNotBlank() }
+        val destination = trackedDestination
+            ?: facts.destination.takeIf { it.isNotBlank() }
         return JSONObject().apply {
+            put("destination_known", destination != null)
+            destination?.let { put("destination", it) }
+            if (destination == null) put("hint", NavRouteFacts.DESTINATION_UNKNOWN_HINT)
             snap?.maneuver?.let { put("maneuver", it) }
             if (snap?.maneuver == null) snap?.maneuverIcon?.let { put("maneuver_icon", it) }
             (snap?.maneuverDistance ?: screen?.maneuverDistance)?.let { put("maneuver_distance", it) }
@@ -2291,7 +2288,19 @@ class AgentTools @Inject @Suppress("LongParameterList") constructor( // Hilt-inj
                     put("remaining_distance", formatMeters(hub.totalDistMeters))
                 if (!has("remaining_time") && hub.etaSeconds > 0)
                     put("remaining_time", formatEtaSeconds(hub.etaSeconds))
-                put("hub_age_sec", (nowMs() - hub.lastUpdateMs) / 1000L)
+                put("hub_age_sec", (now - hub.lastUpdateMs) / 1000L)
+            }
+            if (facts.hasData) {
+                if (!has("remaining_time") && facts.remainingTimeSec > 0) {
+                    put("remaining_time", formatEtaSeconds(facts.remainingTimeSec))
+                }
+                if (!has("remaining_distance") && facts.remainingDistanceMeters > 0) {
+                    put("remaining_distance", formatMeters(facts.remainingDistanceMeters))
+                }
+                if (!has("arrival_time") && facts.arrivalTime.isNotBlank()) {
+                    put("arrival_time", facts.arrivalTime)
+                }
+                RouteFactsJson.put(this, facts, now)
             }
             // Capture SOC, range, and detailed estimate for energy projection.
             // A DM-i hybrid reports dashboard EV + fuel ranges directly; SOC x capacity would
@@ -2302,6 +2311,7 @@ class AgentTools @Inject @Suppress("LongParameterList") constructor( // Hilt-inj
             // Remaining route length: hub numeric first, else the Navigator screen string.
             val remainingRouteKm: Double? =
                 if (hub.active && hub.totalDistMeters > 0) hub.totalDistMeters / 1000.0
+                else if (facts.remainingDistanceMeters > 0) facts.remainingDistanceMeters / 1000.0
                 else parseDistanceKm(screen?.remainingDistance)
             // Guard capacityKwh > 0 so the division for soc_at_arrival never produces NaN.
             if (routeEst != null && routeEst.capacityKwh > 0 && routeEst.avgKwhPer100 > 0
@@ -2323,8 +2333,20 @@ class AgentTools @Inject @Suppress("LongParameterList") constructor( // Hilt-inj
             // Screen values are live; notification age matters only when it is the source.
             put("age_min", if (snap != null) ((nowMs() - snap.postedAtMs) / 60_000L) else 0L)
             put("note", "data from the Navigator notification, its window (including the cluster and " +
-                "minimized mode) and accumulated guidance data (hub_age_sec is their age)")
+                "minimized mode), accumulated guidance data and Google Maps route facts " +
+                "(hub_age_sec and route_facts_age_s are their ages)")
         }.toString()
+    }
+
+    private fun hasRouteInfo(
+        snap: NaviRouteHolder.RouteSnapshot?,
+        screen: NaviScreenReader.ScreenInfo?,
+        hub: NavGuidanceHub.Snapshot,
+    ): Boolean {
+        if (snap != null) return true
+        if (screen != null) return true
+        if (hub.active) return true
+        return hub.routeFacts.hasData
     }
 
     private suspend fun putRouteRange(json: JSONObject, d: DiParsData): RangeEstimate? {
@@ -3264,6 +3286,7 @@ class AgentTools @Inject @Suppress("LongParameterList") constructor( // Hilt-inj
         private const val OK = """{"ok":true}"""
         private const val SEARCH_ERROR = """{"error":"search unavailable"}"""
         private const val MAX_AUTOMATIONS = 50
+        private const val RAW_ROUTE_MAX_AGE_MS = NavigationStateStore.MAX_ROUTE_AGE_MS
         // The display names buildTrigger gives a service_start and a Gear == 4 trigger.
         private val AGENT_POWER_LABELS = PowerStateRuleMigration.Labels("Запуск приложения", "Gear == D")
         private const val MAX_PLACES = 50

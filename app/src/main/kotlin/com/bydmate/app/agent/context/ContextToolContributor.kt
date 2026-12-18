@@ -31,7 +31,12 @@ class ContextToolContributor @Inject constructor(
         TOOL_ADAS -> ContextSnapshotFormatter.adas(gate.vehicleSnapshot(), gate.snapshotAgeMs())
         TOOL_NAVIGATION -> {
             val now = System.currentTimeMillis()
-            ContextSnapshotFormatter.navigation(navigation.current(), NavGuidanceHub.snapshot(now), now)
+            ContextSnapshotFormatter.navigation(
+                navigation.current(),
+                NavGuidanceHub.snapshot(now),
+                now,
+                NavGuidanceHub.activeFamily(),
+            )
         }
         else -> null
     }

@@ -1,6 +1,7 @@
 package com.bydmate.app.ui.settings
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -145,13 +146,13 @@ class SettingsSearchIndexTest {
         }
     }
 
-    // U5: the place_details toggle is findable by its setting key, tool name, and the
-    // Russian phrasings of the toggle title/hint.
+    // U1: the dedicated place_details toggle row is retired — no entry is keyed to the
+    // legacy toggle, while place queries still resolve to the assistant search/keys entry
+    // (which carries the poi_source/backend keywords).
     @Test
-    fun `search resolves place details toggle queries to the assistant section`() {
+    fun `search resolves place queries to the assistant section with no toggle entry`() {
         listOf(
             "place_details",
-            "place_details_enabled",
             "place details",
             "подробности о месте",
             "детали места",
@@ -159,6 +160,17 @@ class SettingsSearchIndexTest {
         ).forEach {
             assertMatchesSection(it, SettingsSection.ASSISTANT)
         }
+        val toggleEntries = SettingsSearchIndex.entries.filter {
+            it.id.contains("place_details_enabled") || (it.id.contains("toggle") && it.id.contains("place"))
+        }
+        assertTrue(
+            "no dedicated place-details toggle entry may remain, found: ${toggleEntries.map { it.id }}",
+            toggleEntries.isEmpty(),
+        )
+        assertFalse(
+            "the legacy toggle key must not be a search entry id",
+            SettingsSearchIndex.entries.any { it.id == "place_details_enabled" },
+        )
     }
 
     @Test

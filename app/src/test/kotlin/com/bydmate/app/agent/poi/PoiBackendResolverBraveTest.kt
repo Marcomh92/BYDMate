@@ -31,6 +31,7 @@ class PoiBackendResolverBraveTest {
     private val mid = PoiCandidate("brave:x", "Кафе", PoiKind.FOOD, 55.05, 37.05, "ул. Ленина 1", "09:00–21:00")
 
     private fun source(value: String, braveKey: String = "", mapsKey: String = "") {
+        coEvery { settings.migrateLegacyPlaceDetailsToggle() } returns Unit
         coEvery { settings.getString(SettingsRepository.KEY_POI_SOURCE, "") } returns value
         coEvery { settings.getString(SettingsRepository.KEY_BRAVE_API_KEY, "") } returns braveKey
         coEvery { settings.getString(SettingsRepository.KEY_GOOGLE_MAPS_API_KEY, "") } returns mapsKey

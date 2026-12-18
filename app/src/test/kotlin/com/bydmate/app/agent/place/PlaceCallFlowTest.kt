@@ -227,7 +227,6 @@ class PlaceCallFlowTest : PlaceCallFlowTestRig() {
         assertEquals("calling", second.getString("status"))
         assertEquals(listOf("+79161234562"), starter.calls)
         coVerify(exactly = 0) { resolver.lookup(any(), any(), any(), any()) }
-        coVerify(exactly = 0) { resolver.lookupBrave(any(), any(), any(), any()) }
     }
 
     @Test
@@ -331,7 +330,7 @@ class PlaceCallFlowTest : PlaceCallFlowTestRig() {
     }
 
     @Test
-    fun `multiple lookup results present choices and store the full candidates`() = runTest {
+    fun `multiple lookup results return multiple_matches and store the full candidates`() = runTest {
         coEvery { resolver.lookup(any(), any(), any(), any()) } returns
             PlaceLookupResult.Found(
                 "osm",
@@ -343,15 +342,36 @@ class PlaceCallFlowTest : PlaceCallFlowTestRig() {
 
         val result = callPlace("Аптека")
 
-        assertEquals("awaiting_selection", result.getString("status"))
+        // U2 model-first: no overlay, no dial; labels go back to the model and the full
+        // candidates (phone/coords) are cached for a zero-lookup selection follow-up.
+        assertEquals("multiple_matches", result.getString("status"))
+        assertTrue(result.getBoolean("ok"))
+        assertEquals(2, result.getJSONArray("options").length())
         assertTrue(starter.calls.isEmpty())
-        assertEquals("place", choices.current()?.kind)
-        assertEquals(2, choices.current()?.options?.size)
-        // The snapshot holds the complete candidates (phone/coords), not just labels.
+        assertEquals(null, choices.current())
         val resolved = store.resolve("Аптека А, Мира 2", null)
         assertEquals("+79161234561", resolved?.candidate?.place?.phone)
         assertEquals(55.752, resolved?.candidate?.place?.lat!!, 1e-9)
         assertEquals(37.61, resolved?.candidate?.place?.lon!!, 1e-9)
+    }
+
+    @Test
+    fun `multiple lookup results with show_choices present the choice overlay`() = runTest {
+        coEvery { resolver.lookup(any(), any(), any(), any()) } returns
+            PlaceLookupResult.Found(
+                "osm",
+                listOf(
+                    place(name = "Аптека А", phone = "+79161234561", id = "osm:node/1"),
+                    place(),
+                ),
+            )
+
+        val result = callPlace("Аптека", showChoices = true)
+
+        assertEquals("awaiting_selection", result.getString("status"))
+        assertTrue(starter.calls.isEmpty())
+        assertEquals("place", choices.current()?.kind)
+        assertEquals(2, choices.current()?.options?.size)
     }
 
     @Test

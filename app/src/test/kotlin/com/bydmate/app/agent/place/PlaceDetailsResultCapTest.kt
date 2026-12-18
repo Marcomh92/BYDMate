@@ -116,7 +116,7 @@ class PlaceDetailsResultCapTest {
         coEvery { resolver.lookup(any(), any(), any(), any()) } returns
             PlaceLookupResult.Found("osm", many)
 
-        val text = contributor.execute(call(), args("Аптека"))!!
+        val text = contributor.execute(call(), args("Аптека").put("show_choices", true))!!
 
         val options = JSONObject(text).getJSONArray("options")
         assertEquals(5, options.length())
@@ -177,7 +177,7 @@ class PlaceDetailsResultCapTest {
                 ),
             )
 
-        contributor.execute(call(), args("Аптека"))
+        contributor.execute(call(), args("Аптека").put("show_choices", true))
 
         assertEquals("сегодня $longHours", choices.current()?.options?.first()?.detail)
     }

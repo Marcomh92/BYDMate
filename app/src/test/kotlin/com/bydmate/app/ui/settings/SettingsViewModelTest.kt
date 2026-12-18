@@ -3495,54 +3495,21 @@ class SettingsViewModelTest {
         assertEquals("qr-brave-key", vm.uiState.value.braveApiKey)
     }
 
-    // U5: place_details toggle state — default true, persisted through the repository, and
-    // refreshed by reloadConnections (the snapshot path loadSettings shares).
+    // U1: the place_details toggle is retired. The UI state carries no toggle field and
+    // the ViewModel exposes no setter; a stored legacy "false" is migration input for the
+    // backend read paths, not a UI state. poi_source remains the single backend selector.
     @Test
-    fun `place details toggle defaults to enabled when nothing is stored`() = runTest {
-        assertEquals(true, SettingsUiState().placeDetailsEnabled)
-        val vm = buildViewModel()
-        testDispatcher.scheduler.advanceUntilIdle()
-        assertEquals(true, vm.uiState.value.placeDetailsEnabled)
-    }
-
-    @Test
-    fun `startup load picks up a stored false place details toggle`() = runTest {
-        // Seeded before construction so the initial loadSettings() path (not a later
-        // reloadConnections) is what surfaces the disabled toggle.
-        val vm = buildViewModel(
-            settingsSeed = mapOf(SettingsRepository.KEY_PLACE_DETAILS_ENABLED to "false"),
+    fun `settings state and viewmodel carry no place details toggle`() {
+        val fieldNames = SettingsUiState::class.java.declaredFields.map { it.name }
+        assertFalse(
+            "SettingsUiState must not carry placeDetailsEnabled: $fieldNames",
+            fieldNames.contains("placeDetailsEnabled"),
         )
-        testDispatcher.scheduler.advanceUntilIdle()
-        assertEquals(false, vm.uiState.value.placeDetailsEnabled)
-    }
-
-    @Test
-    fun `setPlaceDetailsEnabled updates state and persists the toggle`() = runTest {
-        val vm = buildViewModel()
-        testDispatcher.scheduler.advanceUntilIdle()
-
-        vm.setPlaceDetailsEnabled(false)
-        testDispatcher.scheduler.advanceUntilIdle()
-        assertEquals(false, vm.uiState.value.placeDetailsEnabled)
-        assertEquals("false", settingsDao.map[SettingsRepository.KEY_PLACE_DETAILS_ENABLED])
-
-        vm.setPlaceDetailsEnabled(true)
-        testDispatcher.scheduler.advanceUntilIdle()
-        assertEquals(true, vm.uiState.value.placeDetailsEnabled)
-        assertEquals("true", settingsDao.map[SettingsRepository.KEY_PLACE_DETAILS_ENABLED])
-    }
-
-    @Test
-    fun `reloadConnections picks up a place details toggle written outside the viewmodel`() = runTest {
-        val vm = buildViewModel()
-        testDispatcher.scheduler.advanceUntilIdle()
-        assertEquals(true, vm.uiState.value.placeDetailsEnabled)
-
-        settingsDao.map[SettingsRepository.KEY_PLACE_DETAILS_ENABLED] = "false"
-        vm.reloadConnections()
-        testDispatcher.scheduler.advanceUntilIdle()
-
-        assertEquals(false, vm.uiState.value.placeDetailsEnabled)
+        val methodNames = SettingsViewModel::class.java.declaredMethods.map { it.name }
+        assertFalse(
+            "SettingsViewModel must not expose setPlaceDetailsEnabled: $methodNames",
+            methodNames.contains("setPlaceDetailsEnabled"),
+        )
     }
 
     @Test

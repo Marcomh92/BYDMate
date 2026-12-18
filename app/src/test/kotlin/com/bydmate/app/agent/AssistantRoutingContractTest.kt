@@ -9,7 +9,6 @@ import com.bydmate.app.agent.context.navigationContextSchema
 import com.bydmate.app.agent.nav.navigationStartSchema
 import com.bydmate.app.agent.nav.navigationStatusSchema
 import com.bydmate.app.agent.place.placeDetailsSchema
-import com.bydmate.app.agent.poi.BravePlacePoiClient
 import com.bydmate.app.agent.poi.findOnRouteSchema
 import com.bydmate.app.data.repository.SettingsRepository
 import io.mockk.mockk
@@ -165,39 +164,41 @@ class AssistantRoutingContractTest {
 
     // ── Place cluster ──────────────────────────────────────────────────────────
 
-    @Test fun `place_details owns one named place with qualified fallbacks`() {
+    @Test fun `place_details owns one named place and nearby area search`() {
         val fn = functionOf(placeDetailsSchema())
         assertDescriptionContains(
             fn,
-            "Use first for one named place",
-            "area/near-me (use brave_place_search when offered)",
-            "on-route places (use find_on_route) or general web search",
-            "Fall back to brave_place_search when offered and this is unavailable/no match " +
-                "or a requested call lacks a verified phone",
-            "surface=queued means the card is not on screen \u2014 follow the hint",
+            "Look up one specific named place or find places nearby/in an area",
+            "Backend is selected in Settings",
+            "Not for on-route",
+            "places (find_on_route), chargers (find_chargers) or general web search",
+            "status=multiple_matches",
+            "surface=queued means the card is not on screen",
+        )
+        assertFalse(
+            "place_details description must not advertise the removed tool",
+            fn.getString("description").contains("brave_place_search"),
         )
     }
 
-    @Test fun `brave place search description switches only on place_details availability`() {
-        val base = bravePlaceSearchDescription(placeDetailsAvailable = false)
-        val preferred = bravePlaceSearchDescription(placeDetailsAvailable = true)
-        assertFalse(base.contains("place_details first"))
-        assertTrue(preferred.startsWith(base))
-        assertTrue(
-            preferred.contains("For one specific named place, use place_details first."),
+    @Test fun `brave pack never advertises brave_place_search`() {
+        val names = BraveToolContributor(
+            mockk<BraveSearchClient>(relaxed = true),
+            mockk<SettingsRepository>(relaxed = true),
+        ).schemas().map { it.getJSONObject("function").getString("name") }
+        assertEquals(
+            listOf("brave_local_search", "brave_news_search", "brave_video_search", "brave_image_search"),
+            names,
         )
-        assertTrue(preferred.contains("pick from its matches before falling back."))
-        assertTrue(base.contains("no travel time/route"))
-        assertTrue(base.contains("Requires query, location, or latitude+longitude"))
     }
 
     @Test fun `find_on_route owns on-route places and hands picks to navigation_add_stop`() {
         val fn = functionOf(findOnRouteSchema())
         assertDescriptionContains(
             fn,
-            "not for a specific place (place_details when offered)",
-            "nearby area search or EV chargers (find_chargers)",
-            "Requires a fresh active route",
+            "not for a specific place ",
+            "(place_details), nearby area search or EV chargers ",
+            "(find_chargers). Requires a fresh active route:",
             "call navigation_add_stop with the returned label/address",
         )
         val kind = properties(fn).getJSONObject("kind")
@@ -224,8 +225,8 @@ class AssistantRoutingContractTest {
         )
         assertDescriptionContains(
             coreFunction("web_search", brave = true),
-            "Not for one named place (place_details when offered)",
-            "area/near-me search (brave_place_search), chargers (find_chargers) or on-route places (find_on_route)",
+            "Not for place lookups or nearby place search ",
+            "(place_details), chargers (find_chargers) or on-route places (find_on_route).",
         )
     }
 
@@ -275,7 +276,6 @@ class AssistantRoutingContractTest {
         // Brave codes: freshness/safesearch/count stay description ranges, never JSON enums.
         val braveSchemas = BraveToolContributor(
             mockk<BraveSearchClient>(relaxed = true),
-            mockk<BravePlacePoiClient>(relaxed = true),
             mockk<SettingsRepository>(relaxed = true),
         ).schemas()
         for (schema in braveSchemas) {

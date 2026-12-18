@@ -21,8 +21,9 @@ import org.junit.Test
  * [AgentSchemaPrefixTest]; the full keyed set carries the A2 ratchet ceiling of 30,000 UTF-8
  * bytes asserted below (no headroom above it). Measured 2026-12-17 (T1, post-A2 diet):
  * legacy 14,466 chars / 14,471 bytes, keyed full 29,825 chars / 29,832 bytes, keyless full
- * 24,188 chars / 24,195 bytes, keyed place-off 28,596 chars / 28,603 bytes; counts
- * 53 keyed / 48 keyless / 52 place-off / 35 detached, all byte-stable over two builds — see
+ * 24,188 chars / 24,195 bytes (pre-U1 measurement). U1 removes `brave_place_search`:
+ * re-measured counts are 52 keyed / 48 keyless / 35 detached, all byte-stable over two
+ * builds; the full keyed set stays within the 30,000-byte ratchet — see
  * the `SCHEMA_BUDGET` lines printed by this class.
  */
 class BraveSchemaBudgetTest {
@@ -52,15 +53,10 @@ class BraveSchemaBudgetTest {
         return tools
     }
 
-    private fun functionNamed(schemas: org.json.JSONArray, name: String): org.json.JSONObject =
-        (0 until schemas.length())
-            .map { schemas.getJSONObject(it).getJSONObject("function") }
-            .first { it.getString("name") == name }
-
     private fun toolNames(schemas: org.json.JSONArray): List<String> =
         (0 until schemas.length()).map { schemas.getJSONObject(it).getJSONObject("function").getString("name") }
 
-    @Test fun `full set with brave key on is measured stable and carries the five brave tools`() = runTest {
+    @Test fun `full set with brave key on is measured stable and carries the four brave tools`() = runTest {
         val first = toolsWithFullSet(keyPresent = true).schemas().toString()
         // A second freshly built set (not the same instance) must serialize identically.
         val second = toolsWithFullSet(keyPresent = true).schemas().toString()
@@ -69,10 +65,10 @@ class BraveSchemaBudgetTest {
         println("SCHEMA_BUDGET brave=on chars=$chars bytes=$bytes stable=${first == second}")
         assertTrue("byte-stability violated", first == second)
         val names = toolNames(toolsWithFullSet(keyPresent = true).schemas())
-        assertTrue("expected 5 brave tools, got: $names", BRAVE_TOOLS.all { it in names })
+        assertTrue("expected 4 brave tools, got: $names", BRAVE_TOOLS.all { it in names })
     }
 
-    @Test fun `full set with brave key off is measured stable and hides the five brave tools`() = runTest {
+    @Test fun `full set with brave key off is measured stable and hides the four brave tools`() = runTest {
         val first = toolsWithFullSet(keyPresent = false).schemas().toString()
         val second = toolsWithFullSet(keyPresent = false).schemas().toString()
         val chars = first.length
@@ -147,16 +143,17 @@ class BraveSchemaBudgetTest {
         assertEquals("detached build must be byte-stable", detachedFirst, detachedSecond)
     }
 
-    // U2-CORE acceptance criterion: adding `call_place` raises the live exposure by one
-    // (53 keyed / 48 keyless) while the detached count stays 35 because call tools are not
-    // offered in automation. The key gates only the five Brave tools; the automation filter
-    // withholds run/set/create/guide plus remember/forget and every non-automation pack.
-    @Test fun `assembled exposure counts stay 53 keyed 48 keyless 52 place-off live and 35 detached`() = runTest {
+    // U1 acceptance criterion: removing `brave_place_search` drops the keyed exposure by
+    // one (52 keyed / 48 keyless) while the detached count stays 35 because call tools are
+    // not offered in automation. The key gates only the four Brave tools; the automation
+    // filter withholds run/set/create/guide plus remember/forget and every pack. The
+    // place-off fixture (PlaceDetails pack withheld) is 51 = keyed minus place_details.
+    @Test fun `assembled exposure counts stay 52 keyed 48 keyless 51 place-off live and 35 detached`() = runTest {
         assertEquals(
-            52,
+            51,
             toolNames(toolsWithFullSet(keyPresent = true, includePlaceDetails = false).schemas()).size,
         )
-        assertEquals(53, toolNames(toolsWithFullSet(keyPresent = true).schemas()).size)
+        assertEquals(52, toolNames(toolsWithFullSet(keyPresent = true).schemas()).size)
         assertEquals(48, toolNames(toolsWithFullSet(keyPresent = false).schemas()).size)
         assertEquals(
             35,
@@ -170,7 +167,7 @@ class BraveSchemaBudgetTest {
 
     // W1/A1: in the full set the keyed web_search carries the six grounding params and the
     // keyless one stays minimal. The 53/48/35 exposure counts themselves are pinned by the
-    // neighboring `assembled exposure counts stay 53 keyed 48 keyless live and 35 detached` test.
+    // neighboring `assembled exposure counts stay 52 keyed 48 keyless 51 place-off live and 35 detached` test.
     @Test fun `full set web_search variant follows the brave key`() = runTest {
         suspend fun webSearch(keyPresent: Boolean): org.json.JSONObject {
             val schemas = toolsWithFullSet(keyPresent).schemas()
@@ -208,10 +205,9 @@ class BraveSchemaBudgetTest {
         }
     }
 
-    // U4: keyed with place_details withheld is 52 (53 minus place_details); the
-    // brave_place_search description then drops the preference/fallback line, and
-    // with place_details offered it carries exactly that line.
-    @Test fun `keyed place-off exposure is 52 and brave place description drops the preference line`() = runTest {
+    // U1: keyed exposure is 52 and no build ever advertises brave_place_search; the
+    // place-off fixture (PlaceDetails pack withheld) drops exactly place_details (51).
+    @Test fun `keyed exposure is 52 with no brave_place_search anywhere and place-off is 51`() = runTest {
         val placeOff = toolsWithFullSet(keyPresent = true, includePlaceDetails = false)
         val schemas = placeOff.schemas()
         val names = toolNames(schemas)
@@ -219,20 +215,18 @@ class BraveSchemaBudgetTest {
             "SCHEMA_BUDGET place-off chars=${schemas.toString().length} " +
                 "bytes=${schemas.toString().toByteArray(Charsets.UTF_8).size} count=${names.size}",
         )
-        assertEquals(52, names.size)
+        assertEquals(51, names.size)
         assertFalse("place_details must be absent in the place-off build", "place_details" in names)
-        assertEquals(
-            bravePlaceSearchDescription(placeDetailsAvailable = false),
-            functionNamed(schemas, "brave_place_search").getString("description"),
-        )
+        assertFalse("brave_place_search must be absent in the place-off build", "brave_place_search" in names)
 
         val placeOn = toolsWithFullSet(keyPresent = true, includePlaceDetails = true).schemas()
-        assertEquals(53, toolNames(placeOn).size)
-        val description = functionNamed(placeOn, "brave_place_search").getString("description")
-        assertEquals(bravePlaceSearchDescription(placeDetailsAvailable = true), description)
-        assertTrue(
-            "preference line must point one named place at place_details first",
-            description.contains("For one specific named place, use place_details first."),
+        val placeOnNames = toolNames(placeOn)
+        assertEquals(52, placeOnNames.size)
+        assertTrue("place_details must be offered in the full build", "place_details" in placeOnNames)
+        assertFalse("brave_place_search must never be advertised", "brave_place_search" in placeOnNames)
+        assertFalse(
+            "no schema may mention the removed tool",
+            placeOn.toString().contains("brave_place_search"),
         )
     }
 
@@ -243,7 +237,6 @@ class BraveSchemaBudgetTest {
             "brave_news_search",
             "brave_video_search",
             "brave_image_search",
-            "brave_place_search",
         )
     }
 }

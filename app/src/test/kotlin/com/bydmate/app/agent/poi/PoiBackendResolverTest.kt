@@ -29,6 +29,17 @@ class PoiBackendResolverTest {
     private val mid = PoiCandidate("osm:node/1", "Лукойл", PoiKind.FUEL, 55.05, 37.05, "Ленина 1")
 
     @Test
+    fun `search migrates the legacy toggle exactly once per search`() = runTest {
+        source("osm")
+        coEvery { overpass.search(any()) } returns Result.success(listOf(mid))
+
+        val result = resolver.search(request(), "ru")
+
+        assertTrue(result is PoiSearchResult.Found)
+        coVerify(exactly = 1) { settings.migrateLegacyPlaceDetailsToggle() }
+    }
+
+    @Test
     fun `measured but over budget is no candidates`() = runTest {
         source("google")
         coEvery { places.search(any(), any(), any()) } returns Result.success(listOf(mid))
@@ -276,6 +287,9 @@ class PoiBackendResolverTest {
     ) = PoiSearchRequest(PoiKind.FUEL, anchors, limit = limit)
 
     private fun source(value: String, key: String = "key") {
+        // U1: search runs the legacy-toggle migration before reading poi_source (real
+        // SettingsRepository would no-op on a blank legacy key; the mock only stamps it).
+        coEvery { settings.migrateLegacyPlaceDetailsToggle() } returns Unit
         coEvery { settings.getString(SettingsRepository.KEY_GOOGLE_MAPS_API_KEY, "") } returns key
         coEvery { settings.getString(SettingsRepository.KEY_POI_SOURCE, "") } returns value
     }

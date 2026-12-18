@@ -137,7 +137,7 @@ class ChoiceSessionManager @Inject constructor(
         }
         // A pick from the list being replaced must not land in a turn about the new one.
         selections.clear()
-        placeCandidates?.onChoicePresented()
+        placeCandidates?.onChoicePresented(kind)
         previous?.let(::notifyChoiceEnded)
         onSessionCreated?.invoke(created)
         if (!automation) previous?.let(presenter::hide)
