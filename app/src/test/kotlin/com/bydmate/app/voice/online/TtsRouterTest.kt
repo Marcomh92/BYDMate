@@ -31,6 +31,7 @@ import java.util.concurrent.BlockingQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
+@Suppress("LargeClass") // one router harness; audio-start callback scenarios sit beside the routing ones
 class TtsRouterTest {
 
     /** Records every call so tests can assert on what the router delegated. */
@@ -43,6 +44,12 @@ class TtsRouterTest {
         var stopCalls = 0
         var warmUpCalls = 0
         var playPcmResult = true
+        /** When true, the 3-arg stream reports cumulative frames per chunk like the real engine. */
+        @Volatile var reportStreamProgress = false
+        /** When true, the fake offline queue fires its speech-start listener on enqueue. */
+        @Volatile var fireQueueListenerOnEnqueue = false
+        @Volatile var queueListenersInstalled = 0
+        @Volatile var lastQueue: FakeQueue? = null
         /** Released once playPcmStream has taken its first chunk: the player is really playing. */
         val streamChunkTaken = CountDownLatch(1)
 
@@ -61,21 +68,42 @@ class TtsRouterTest {
         // Takes chunks until the end marker (or a 5 s gap), like the engine's pump.
         // An empty stream reports false, like the real engine: played needs at least one
         // frame written (SherpaTtsEngine.StreamPumpResult.played).
-        override fun playPcmStream(chunks: BlockingQueue<FloatArray>, sampleRate: Int): Boolean {
+        override fun playPcmStream(chunks: BlockingQueue<FloatArray>, sampleRate: Int): Boolean =
+            playPcmStream(chunks, sampleRate, null)
+
+        override fun playPcmStream(
+            chunks: BlockingQueue<FloatArray>,
+            sampleRate: Int,
+            progress: com.bydmate.app.voice.StreamProgress?,
+        ): Boolean {
             val got = mutableListOf<Float>()
             var chunk = chunks.poll(5, TimeUnit.SECONDS)
             while (chunk != null && chunk.isNotEmpty()) {
                 got += chunk.toList()
                 streamChunkTaken.countDown()
+                if (reportStreamProgress) progress?.onFramesWritten(got.size.toLong())
                 chunk = chunks.poll(5, TimeUnit.SECONDS)
             }
             playStreamCalls += got to sampleRate
+            progress?.onPlaybackSettled(0L)
             return got.isNotEmpty()
         }
-        override fun startQueue(): TtsEngine.SpeechQueue = object : TtsEngine.SpeechQueue {
-            override fun enqueue(text: String): Boolean { queueEnqueued += text; return true }
+
+        inner class FakeQueue : TtsEngine.SpeechQueue {
+            @Volatile var listener: (() -> Unit)? = null
+            override fun enqueue(text: String): Boolean {
+                queueEnqueued += text
+                if (fireQueueListenerOnEnqueue) listener?.invoke()
+                return true
+            }
             override fun finish() { queueFinished = true }
+            override fun setSpeechStartListener(listener: (() -> Unit)?) {
+                this.listener = listener
+                queueListenersInstalled++
+            }
         }
+
+        override fun startQueue(): TtsEngine.SpeechQueue = FakeQueue().also { lastQueue = it }
     }
 
     private class FakeBackend(
@@ -156,6 +184,69 @@ class TtsRouterTest {
         val router = TtsRouter(delegate = delegate, selectedSource = { TtsRouter.OFFLINE })
         assertFalse(router.speak("   "))
         assertTrue(delegate.speakCalls.isEmpty())
+    }
+
+    // --- U4: audio-started callbacks travel through every router route exactly once ---
+
+    @Test
+    fun `offline speak forwards the audio-started callback to the delegate`() {
+        val delegate = FakeTtsEngine()
+        val router = TtsRouter(delegate = delegate, selectedSource = { TtsRouter.OFFLINE })
+        var calls = 0
+
+        assertTrue(router.speak("привет") { calls++ })
+        assertEquals(listOf("привет"), delegate.speakCalls)
+        assertEquals(1, calls)
+    }
+
+    @Test
+    fun `online speak fires the callback when the synthesized PCM plays`() {
+        val delegate = FakeTtsEngine()
+        val router = TtsRouter(delegate = delegate, backends = listOf(FakeBackend()), selectedSource = { "gemini" })
+        val calls = Collections.synchronizedList(mutableListOf<Unit>())
+
+        assertTrue(router.speak("hello") { calls += Unit })
+        awaitTrue { calls.isNotEmpty() }
+        assertEquals(1, calls.size)
+        assertEquals(1, delegate.playPcmCalls.size)
+    }
+
+    @Test
+    fun `online speak forwards the callback to the offline fallback when synthesis fails`() {
+        val delegate = FakeTtsEngine()
+        val router = TtsRouter(
+            delegate = delegate,
+            backends = listOf(FakeBackend(fail = true)),
+            selectedSource = { "gemini" },
+        )
+        val calls = Collections.synchronizedList(mutableListOf<Unit>())
+
+        assertTrue(router.speak("hello") { calls += Unit })
+        awaitTrue { delegate.speakCalls.isNotEmpty() }
+        awaitTrue { calls.isNotEmpty() }
+        assertEquals(listOf("hello"), delegate.speakCalls)
+        assertEquals(1, calls.size)
+    }
+
+    @Test
+    fun `playPcm forwards the audio-started callback to the delegate`() {
+        val delegate = FakeTtsEngine()
+        val router = TtsRouter(delegate = delegate, selectedSource = { TtsRouter.OFFLINE })
+        var calls = 0
+
+        assertTrue(router.playPcm(floatArrayOf(0.1f), 16_000) { calls++ })
+        assertEquals(1, calls)
+        assertEquals(1, delegate.playPcmCalls.size)
+    }
+
+    @Test
+    fun `playPcm does not fire the callback when the delegate refuses playback`() {
+        val delegate = FakeTtsEngine().apply { playPcmResult = false }
+        val router = TtsRouter(delegate = delegate, selectedSource = { TtsRouter.OFFLINE })
+        var calls = 0
+
+        assertFalse(router.playPcm(floatArrayOf(0.1f), 16_000) { calls++ })
+        assertEquals(0, calls)
     }
 
     // --- speak(): online source success plays PCM through the delegate ---
@@ -596,6 +687,100 @@ class TtsRouterTest {
         assertEquals(listOf(listOf(1f, 2f) to 24_000, listOf(3f) to 24_000), delegate.playStreamCalls.toList())
         assertTrue(delegate.playPcmCalls.isEmpty())
         assertTrue(backend.synthesized.isEmpty())
+    }
+
+    // The streamed clause reports progress per chunk, but the queue listener fires once
+    // for the clause's first frames — and a throwing listener never breaks playback.
+    @Test
+    fun `streamed queue notifies speech start once per clause and contains listener failures`() {
+        val first = "The first test sentence plays now."
+        val backend = StreamingBackend(mapOf(first to listOf(f(1f), f(2f), f(3f))))
+        val delegate = FakeTtsEngine().apply { reportStreamProgress = true }
+        val router = TtsRouter(delegate = delegate, backends = listOf(backend), selectedSource = { "minimax" })
+        val queue = router.startQueue()!!
+        val calls = Collections.synchronizedList(mutableListOf<Unit>())
+        queue.setSpeechStartListener {
+            calls += Unit
+            error("listener boom")
+        }
+        queue.enqueue(first)
+        queue.finish()
+        awaitTrue { delegate.playStreamCalls.size == 1 }
+        assertEquals(listOf(listOf(1f, 2f, 3f) to 24_000), delegate.playStreamCalls.toList())
+        assertEquals(1, calls.size)
+    }
+
+    @Test
+    fun `whole-synthesis queue notifies speech start when the clause PCM plays`() {
+        val backend = CountingBackend()
+        val delegate = FakeTtsEngine()
+        val router = TtsRouter(delegate = delegate, backends = listOf(backend), selectedSource = { "minimax" })
+        val queue = router.startQueue()!!
+        val calls = Collections.synchronizedList(mutableListOf<Unit>())
+        queue.setSpeechStartListener { calls += Unit }
+        queue.enqueue("Первое.")
+        queue.finish()
+        awaitTrue { delegate.playPcmCalls.size == 1 }
+        awaitTrue { calls.isNotEmpty() }
+        assertEquals(1, calls.size)
+    }
+
+    // When the online stream refuses every attempt, the remainder hands off to the local
+    // queue — and the router must install its speech-start forwarder on that local queue
+    // before the clauses are enqueued there.
+    @Test
+    fun `offline handoff installs the speech-start forwarder on the local queue`() {
+        val first = "The first test sentence breaks now."
+        val second = "The second test sentence plays next."
+        val backend = StreamingBackend(
+            mapOf(second to listOf(f(3f))),
+            failBefore = setOf(first),
+        )
+        val delegate = FakeTtsEngine().apply { fireQueueListenerOnEnqueue = true }
+        val router = TtsRouter(delegate = delegate, backends = listOf(backend), selectedSource = { "minimax" })
+        val queue = router.startQueue()!!
+        val calls = Collections.synchronizedList(mutableListOf<Unit>())
+        queue.setSpeechStartListener { calls += Unit }
+        queue.enqueue("$first $second")
+        queue.finish()
+        awaitTrue { delegate.queueEnqueued.size == 2 }
+        // The fake fires the installed forwarder on every local enqueue: exactly one
+        // notification per handed-off clause, in clause order — no more, no fewer.
+        awaitTrue { calls.size == 2 }
+        assertEquals(listOf(first, second), delegate.queueEnqueued.toList())
+        assertEquals(1, delegate.queueListenersInstalled)
+        assertEquals(2, calls.size)
+    }
+
+    // After stop() supersedes the reply queue, a late speech-start from the handed-off
+    // local queue must not reach the caller's listener (notifySpeechStart guard).
+    @Test
+    fun `superseded queue speech start does not forward after stop`() {
+        val first = "The first test sentence breaks now."
+        val second = "The second test sentence plays next."
+        val backend = StreamingBackend(
+            mapOf(second to listOf(f(3f))),
+            failBefore = setOf(first),
+        )
+        val delegate = FakeTtsEngine().apply { fireQueueListenerOnEnqueue = true }
+        val router = TtsRouter(delegate = delegate, backends = listOf(backend), selectedSource = { "minimax" })
+        val queue = router.startQueue()!!
+        val calls = Collections.synchronizedList(mutableListOf<Unit>())
+        queue.setSpeechStartListener { calls += Unit }
+        queue.enqueue("$first $second")
+        queue.finish()
+        awaitTrue { delegate.queueEnqueued.size == 2 }
+        awaitTrue { calls.size == 2 }
+        assertEquals(2, calls.size)
+
+        router.stop()
+        // Invoke the forwarder the router installed on the local queue, as a late
+        // first-audio write from the delegate would.
+        val forwarder = delegate.lastQueue?.listener
+        assertTrue("handoff must have installed a local-queue forwarder", forwarder != null)
+        forwarder?.invoke()
+
+        assertEquals(2, calls.size)
     }
 
     @Test

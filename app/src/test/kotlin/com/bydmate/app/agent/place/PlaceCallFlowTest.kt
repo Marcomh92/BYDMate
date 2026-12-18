@@ -92,6 +92,20 @@ class PlaceCallFlowTest : PlaceCallFlowTestRig() {
     }
 
     @Test
+    fun `confirmation result carries the deferred surface and hint`() = runTest {
+        coEvery { resolver.lookup(any(), any(), any(), any()) } returns
+            PlaceLookupResult.Found("osm", listOf(place()))
+
+        val result = JSONObject(flowWithPresenterDisposition(CardDisposition.DEFERRED)
+            .execute(JSONObject().put("query", "Аптека Б")))
+
+        assertEquals("confirmation_requested", result.getString("status"))
+        assertEquals("deferred", result.getString("surface"))
+        assertEquals(CardSurfaceHints.DEFERRED, result.getString("hint"))
+        assertTrue(starter.calls.isEmpty())
+    }
+
+    @Test
     fun `confirmation result carries the failed surface and hint`() = runTest {
         coEvery { resolver.lookup(any(), any(), any(), any()) } returns
             PlaceLookupResult.Found("osm", listOf(place()))
@@ -136,6 +150,23 @@ class PlaceCallFlowTest : PlaceCallFlowTestRig() {
         assertEquals("queued", result.getString("surface"))
         assertEquals(
             "This place has no verified number — there is nowhere to call. ${CardSurfaceHints.QUEUED}",
+            result.getString("hint"),
+        )
+    }
+
+    @Test
+    fun `no-phone failure carries the deferred surface and the suffixed hint`() = runTest {
+        coEvery { resolver.lookup(any(), any(), any(), any()) } returns
+            PlaceLookupResult.Found("osm", listOf(place(phone = null)))
+
+        val result = JSONObject(flowWithPresenterDisposition(CardDisposition.DEFERRED)
+            .execute(JSONObject().put("query", "Аптека Б")))
+
+        assertFalse(result.getBoolean("ok"))
+        assertEquals("no_phone", result.getString("status"))
+        assertEquals("deferred", result.getString("surface"))
+        assertEquals(
+            "This place has no verified number — there is nowhere to call. ${CardSurfaceHints.DEFERRED}",
             result.getString("hint"),
         )
     }

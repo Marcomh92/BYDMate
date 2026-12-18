@@ -5,6 +5,20 @@ import com.bydmate.app.agent.AgentOrchestrator
 import com.bydmate.app.agent.AgentResult
 import com.bydmate.app.agent.AssistantMessage
 import com.bydmate.app.agent.AssistantMessageKind
+import com.bydmate.app.agent.SessionSurfaceLease
+import com.bydmate.app.agent.cards.AssistantCard
+import com.bydmate.app.agent.cards.CardDisposition
+import com.bydmate.app.agent.cards.CardEmissionGate
+import com.bydmate.app.agent.cards.FakeCardPresenter
+import com.bydmate.app.agent.cards.testCardEmissionGate
+import com.bydmate.app.agent.cards.testCardSurfaceArbiter
+import com.bydmate.app.agent.choice.ChoiceClock
+import com.bydmate.app.agent.choice.ChoiceOption
+import com.bydmate.app.agent.choice.ChoicePresenter
+import com.bydmate.app.agent.choice.ChoiceSelectionBridge
+import com.bydmate.app.agent.choice.ChoiceSession
+import com.bydmate.app.agent.choice.ChoiceSessionManager
+import com.bydmate.app.ui.overlay.ChoiceOverlayManager
 import com.bydmate.app.data.automation.ActionDispatcher
 import com.bydmate.app.data.automation.AutomationEngine
 import com.bydmate.app.data.automation.DispatchResult
@@ -21,6 +35,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestCoroutineScheduler
@@ -28,6 +43,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
+import java.util.Collections
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
@@ -118,6 +134,7 @@ class VoiceControllerAgentFallbackTest {
     private fun awaitRouted(controller: VoiceController, journal: VoiceJournal) =
         awaitTrue { journal.entries.value.isNotEmpty() && controller.routingJobForTest() == null }
 
+    @Suppress("LongParameterList") // test factory: every collaborator is an overridable default
     private fun makeController(
         agentOrchestrator: AgentOrchestrator,
         dispatcher: ActionDispatcher = mockk(relaxed = true),
@@ -126,11 +143,16 @@ class VoiceControllerAgentFallbackTest {
         journal: VoiceJournal = VoiceJournal(),
         agentIdentity: () -> AgentIdentity = { AgentIdentity("", AgentPersona.NAVIGATOR) },
         continuousAsr: ContinuousAsr = FakeContinuousAsr(),
+        cardGate: CardEmissionGate? = null,
+        closeAfterCommandAnswer: Boolean? = null,
     ): VoiceController {
         val gate = mockk<VoiceGate>()
         every { gate.isEnabled() } returns true
         every { gate.vehicleSnapshot() } returns null
         every { gate.ttsEnabled() } returns ttsEnabled
+        if (closeAfterCommandAnswer != null) {
+            every { gate.closeAfterCommand() } returns closeAfterCommandAnswer
+        }
 
         val audioCapture = mockk<AudioCapture>(relaxed = true)
         every { audioCapture.captureSession(any(), any<(ShortArray) -> Any?>()) } returns flow { /* empty — completes immediately */ }
@@ -157,6 +179,7 @@ class VoiceControllerAgentFallbackTest {
             appStrings = appStringsOver(mockk<Context>(relaxed = true)))
         // Virtual-time seam: must be set before the lazy scope is first used.
         controller.coroutineDispatcher = StandardTestDispatcher(testScheduler)
+        if (cardGate != null) controller.injectCardEmissionGate(cardGate)
         return controller
     }
 
@@ -554,7 +577,7 @@ class VoiceControllerAgentFallbackTest {
             agentOrchestrator = agentOrchestrator, journal = journal,
             ttsEnabled = false, ttsEngine = ttsEngine, continuousAsr = fakeAsr,
         )
-        val messagesHookCalls = java.util.Collections.synchronizedList(mutableListOf<List<String>>())
+        val messagesHookCalls = Collections.synchronizedList(mutableListOf<List<String>>())
         controller.showMessagesHook = { msgs -> messagesHookCalls.add(msgs.toList()) }
         val answerHookCalls = mutableListOf<String>()
         controller.showAnswerHook = { text -> answerHookCalls.add(text) }
@@ -615,7 +638,7 @@ class VoiceControllerAgentFallbackTest {
             agentOrchestrator = agentOrchestrator,
             ttsEnabled = true, ttsEngine = ttsEngine, continuousAsr = fakeAsr,
         )
-        val answerHookCalls = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val answerHookCalls = Collections.synchronizedList(mutableListOf<String>())
         controller.showAnswerHook = { text -> answerHookCalls.add(text) }
 
         controller.onPttPressed()
@@ -653,7 +676,7 @@ class VoiceControllerAgentFallbackTest {
             agentOrchestrator = agentOrchestrator,
             ttsEnabled = true, ttsEngine = ttsEngine, continuousAsr = fakeAsr,
         )
-        val answerHookCalls = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val answerHookCalls = Collections.synchronizedList(mutableListOf<String>())
         controller.showAnswerHook = { text -> answerHookCalls.add(text) }
 
         controller.onPttPressed()
@@ -684,7 +707,7 @@ class VoiceControllerAgentFallbackTest {
             agentOrchestrator = agentOrchestrator,
             ttsEnabled = false, ttsEngine = ttsEngine, continuousAsr = fakeAsr,
         )
-        val answerHookCalls = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val answerHookCalls = Collections.synchronizedList(mutableListOf<String>())
         controller.showAnswerHook = { text -> answerHookCalls.add(text) }
 
         controller.onPttPressed()
@@ -903,5 +926,681 @@ class VoiceControllerAgentFallbackTest {
             assertTrue(spoken.captured in ruFailedPool)
             assertTrue(spoken.captured != VoiceLanguage.DE.failed)
         }
+    }
+
+    // --- U4: speech-delayed cards (SpeechHold lifecycle through VoiceController) ---
+
+    private fun holdWeatherCard(id: String) = AssistantCard.Weather(
+        cardId = id,
+        location = "Riga",
+        tempC = 18,
+        feelsC = null,
+        summary = "Clear",
+        windMs = null,
+        humidityPct = null,
+        days = emptyList(),
+    )
+
+    private fun holdRig(): Triple<CardEmissionGate, SessionSurfaceLease, FakeCardPresenter> {
+        val lease = SessionSurfaceLease(ChoiceClock { 0L })
+        val gate = testCardEmissionGate(testCardSurfaceArbiter(lease))
+        return Triple(gate, lease, FakeCardPresenter())
+    }
+
+    /** Fake streamed queue: [played] gates awaitPlayed(), the speech-start listener is captured. */
+    private class HoldQueue {
+        val played = CompletableDeferred<Unit>()
+
+        @Volatile var speechStartListener: (() -> Unit)? = null
+
+        @Volatile var enqueueResult = true
+
+        val queue: TtsEngine.SpeechQueue = mockk<TtsEngine.SpeechQueue>(relaxed = true).also { q ->
+            every { q.enqueue(any()) } answers { enqueueResult }
+            every { q.finish() } just Runs
+            coEvery { q.awaitPlayed() } coAnswers { played.await() }
+            every { q.setSpeechStartListener(any()) } answers {
+                speechStartListener = invocation.args[0] as (() -> Unit)?
+            }
+        }
+    }
+
+    private fun startHoldSession(controller: VoiceController, fakeAsr: FakeContinuousAsr) {
+        controller.onPttPressed()
+        awaitTrue { controller.listening.value }
+        awaitSubscribed(fakeAsr.events)
+    }
+
+    @Test fun `queued turn defers the card until the queue speech-start listener fires`() {
+        val (gate, lease, presenter) = holdRig()
+        val card = holdWeatherCard("weather-queued")
+        val dispositions = Collections.synchronizedList(mutableListOf<CardDisposition>())
+        val agentOrchestrator = mockk<AgentOrchestrator>()
+        val ttsEngine = quietTtsEngine()
+        val holdQueue = HoldQueue()
+        every { ttsEngine.startQueue() } returns holdQueue.queue
+        coEvery { agentOrchestrator.ask(any(), any(), any(), any()) } coAnswers {
+            dispositions += gate.publish("get_weather", presenter, card)
+            (invocation.args[3] as ((String) -> Unit)?)?.invoke("Погода ясная.")
+            AgentResult.Answer("Погода ясная.")
+        }
+
+        val fakeAsr = FakeContinuousAsr()
+        val journal = VoiceJournal()
+        val controller = makeController(
+            agentOrchestrator = agentOrchestrator, journal = journal,
+            ttsEnabled = true, ttsEngine = ttsEngine, continuousAsr = fakeAsr, cardGate = gate,
+        )
+        startHoldSession(controller, fakeAsr)
+        fakeAsr.events.tryEmit(ContinuousAsrEvent.Utterance("навигатор"))
+        awaitRouted(controller, journal)
+
+        assertEquals(listOf(CardDisposition.DEFERRED), dispositions.toList())
+        assertTrue("held card must not be on screen before speech starts", presenter.shown.isEmpty())
+        assertTrue("held card must hold its queue lease", lease.activeCount() > 0)
+
+        holdQueue.speechStartListener?.invoke()
+        awaitTrue { presenter.shown == listOf(card) }
+
+        // Completing playback lets the hold watcher finish; the card shows exactly once.
+        holdQueue.played.complete(Unit)
+        advanceVirtualTime(50L)
+        assertEquals(1, presenter.shown.size)
+    }
+
+    @Test fun `queued silent success flushes the held card when playback settles`() {
+        val (gate, _, presenter) = holdRig()
+        val card = holdWeatherCard("weather-silent-queued")
+        val agentOrchestrator = mockk<AgentOrchestrator>()
+        val ttsEngine = quietTtsEngine()
+        val holdQueue = HoldQueue()
+        every { ttsEngine.startQueue() } returns holdQueue.queue
+        coEvery { agentOrchestrator.ask(any(), any(), any(), any()) } coAnswers {
+            gate.publish("get_weather", presenter, card)
+            (invocation.args[3] as ((String) -> Unit)?)?.invoke("Погода ясная.")
+            AgentResult.Answer("Погода ясная.")
+        }
+
+        val fakeAsr = FakeContinuousAsr()
+        val journal = VoiceJournal()
+        val controller = makeController(
+            agentOrchestrator = agentOrchestrator, journal = journal,
+            ttsEnabled = true, ttsEngine = ttsEngine, continuousAsr = fakeAsr, cardGate = gate,
+        )
+        startHoldSession(controller, fakeAsr)
+        fakeAsr.events.tryEmit(ContinuousAsrEvent.Utterance("навигатор"))
+        awaitRouted(controller, journal)
+        assertTrue(presenter.shown.isEmpty())
+
+        holdQueue.played.complete(Unit)
+        awaitTrue { presenter.shown == listOf(card) }
+
+        // The finished hold is cleared, not tombstoned: a later publish goes straight
+        // to screen instead of UNAVAILABLE (cancelled-unfinished) or DEFERRED (still held).
+        val after = holdWeatherCard("weather-after-flush")
+        assertEquals(CardDisposition.SHOWN, gate.publish("get_weather", presenter, after))
+        assertEquals(listOf(card, after), presenter.shown)
+    }
+
+    @Test fun `legacy speak audio-start callback releases the held card`() {
+        val (gate, _, presenter) = holdRig()
+        val card = holdWeatherCard("weather-legacy")
+        val dispositions = Collections.synchronizedList(mutableListOf<CardDisposition>())
+        val callbacks = Collections.synchronizedList(mutableListOf<(() -> Unit)?>())
+        val agentOrchestrator = mockk<AgentOrchestrator>()
+        val ttsEngine = quietTtsEngine()
+        val holdQueue = HoldQueue()
+        every { ttsEngine.startQueue() } returns holdQueue.queue
+        every { ttsEngine.speak(any(), any()) } answers {
+            callbacks += invocation.args[1] as (() -> Unit)?
+            true
+        }
+        coEvery { agentOrchestrator.ask(any(), any(), any(), any()) } coAnswers {
+            dispositions += gate.publish("get_weather", presenter, card)
+            AgentResult.Answer("Ответ.")
+        }
+
+        val fakeAsr = FakeContinuousAsr()
+        val journal = VoiceJournal()
+        val controller = makeController(
+            agentOrchestrator = agentOrchestrator, journal = journal,
+            ttsEnabled = true, ttsEngine = ttsEngine, continuousAsr = fakeAsr, cardGate = gate,
+        )
+        startHoldSession(controller, fakeAsr)
+        fakeAsr.events.tryEmit(ContinuousAsrEvent.Utterance("навигатор"))
+        awaitRouted(controller, journal)
+
+        assertEquals(listOf(CardDisposition.DEFERRED), dispositions.toList())
+        assertTrue(presenter.shown.isEmpty())
+        awaitTrue { callbacks.isNotEmpty() }
+        callbacks[0]?.invoke()
+        awaitTrue { presenter.shown == listOf(card) }
+    }
+
+    @Test fun `legacy watchdog flushes the held card when audio never starts`() {
+        val (gate, _, presenter) = holdRig()
+        val card = holdWeatherCard("weather-watchdog")
+        val agentOrchestrator = mockk<AgentOrchestrator>()
+        val ttsEngine = quietTtsEngine()
+        val holdQueue = HoldQueue()
+        every { ttsEngine.startQueue() } returns holdQueue.queue
+        every { ttsEngine.speak(any(), any()) } returns true
+        coEvery { agentOrchestrator.ask(any(), any(), any(), any()) } coAnswers {
+            gate.publish("get_weather", presenter, card)
+            AgentResult.Answer("Ответ.")
+        }
+
+        val fakeAsr = FakeContinuousAsr()
+        val journal = VoiceJournal()
+        val controller = makeController(
+            agentOrchestrator = agentOrchestrator, journal = journal,
+            ttsEnabled = true, ttsEngine = ttsEngine, continuousAsr = fakeAsr, cardGate = gate,
+        )
+        controller.speechHoldWatchdogMs = 2_000L
+        startHoldSession(controller, fakeAsr)
+        fakeAsr.events.tryEmit(ContinuousAsrEvent.Utterance("навигатор"))
+        awaitRouted(controller, journal)
+        assertTrue(presenter.shown.isEmpty())
+
+        advanceVirtualTime(2_100L)
+        awaitTrue { presenter.shown == listOf(card) }
+    }
+
+    @Test fun `refused legacy speak flushes the held card on a successful turn`() {
+        val (gate, _, presenter) = holdRig()
+        val card = holdWeatherCard("weather-refused")
+        val agentOrchestrator = mockk<AgentOrchestrator>()
+        val ttsEngine = quietTtsEngine()
+        val holdQueue = HoldQueue()
+        every { ttsEngine.startQueue() } returns holdQueue.queue
+        every { ttsEngine.speak(any(), any()) } returns false
+        coEvery { agentOrchestrator.ask(any(), any(), any(), any()) } coAnswers {
+            gate.publish("get_weather", presenter, card)
+            AgentResult.Answer("Ответ.")
+        }
+
+        val fakeAsr = FakeContinuousAsr()
+        val journal = VoiceJournal()
+        val controller = makeController(
+            agentOrchestrator = agentOrchestrator, journal = journal,
+            ttsEnabled = true, ttsEngine = ttsEngine, continuousAsr = fakeAsr, cardGate = gate,
+        )
+        startHoldSession(controller, fakeAsr)
+        fakeAsr.events.tryEmit(ContinuousAsrEvent.Utterance("навигатор"))
+        awaitRouted(controller, journal)
+
+        assertEquals(listOf(card), presenter.shown)
+    }
+
+    @Test fun `hard stop mid-ask discards the held card and its lease`() {
+        val (gate, lease, presenter) = holdRig()
+        val card = holdWeatherCard("weather-hardstop")
+        val dispositions = Collections.synchronizedList(mutableListOf<CardDisposition>())
+        val agentOrchestrator = mockk<AgentOrchestrator>()
+        val ttsEngine = quietTtsEngine()
+        val holdQueue = HoldQueue()
+        every { ttsEngine.startQueue() } returns holdQueue.queue
+        coEvery { agentOrchestrator.ask(any(), any(), any(), any()) } coAnswers {
+            dispositions += gate.publish("get_weather", presenter, card)
+            kotlinx.coroutines.awaitCancellation()
+        }
+
+        val fakeAsr = FakeContinuousAsr()
+        val journal = VoiceJournal()
+        val controller = makeController(
+            agentOrchestrator = agentOrchestrator, journal = journal,
+            ttsEnabled = true, ttsEngine = ttsEngine, continuousAsr = fakeAsr, cardGate = gate,
+        )
+        startHoldSession(controller, fakeAsr)
+        fakeAsr.events.tryEmit(ContinuousAsrEvent.Utterance("навигатор"))
+        awaitTrue { dispositions.isNotEmpty() }
+        assertEquals(listOf(CardDisposition.DEFERRED), dispositions.toList())
+        assertTrue(presenter.shown.isEmpty())
+        assertTrue(lease.activeCount() > 0)
+
+        controller.onPttPressed()
+        awaitTrue { !controller.listening.value && controller.routingJobForTest() == null }
+        advanceVirtualTime(100L)
+
+        assertTrue("hard-stopped held card must never appear", presenter.shown.isEmpty())
+        assertEquals(0, lease.activeCount())
+    }
+
+    @Test fun `disabled result discards the held card and its lease`() {
+        val (gate, lease, presenter) = holdRig()
+        val card = holdWeatherCard("weather-disabled")
+        val agentOrchestrator = mockk<AgentOrchestrator>()
+        val ttsEngine = quietTtsEngine()
+        val holdQueue = HoldQueue()
+        every { ttsEngine.startQueue() } returns holdQueue.queue
+        coEvery { agentOrchestrator.ask(any(), any(), any(), any()) } coAnswers {
+            gate.publish("get_weather", presenter, card)
+            AgentResult.Disabled
+        }
+
+        val fakeAsr = FakeContinuousAsr()
+        val journal = VoiceJournal()
+        val controller = makeController(
+            agentOrchestrator = agentOrchestrator, journal = journal,
+            ttsEnabled = true, ttsEngine = ttsEngine, continuousAsr = fakeAsr, cardGate = gate,
+        )
+        startHoldSession(controller, fakeAsr)
+        fakeAsr.events.tryEmit(ContinuousAsrEvent.Utterance("навигатор"))
+        awaitRouted(controller, journal)
+
+        assertTrue(presenter.shown.isEmpty())
+        assertEquals(0, lease.activeCount())
+    }
+
+    @Test fun `without an injected gate the card publishes immediately during the ask`() {
+        val (gate, _, presenter) = holdRig()
+        val card = holdWeatherCard("weather-nogate")
+        val dispositions = Collections.synchronizedList(mutableListOf<CardDisposition>())
+        val shownAtPublish = AtomicInteger(-1)
+        val agentOrchestrator = mockk<AgentOrchestrator>()
+        val ttsEngine = quietTtsEngine()
+        val holdQueue = HoldQueue()
+        every { ttsEngine.startQueue() } returns holdQueue.queue
+        coEvery { agentOrchestrator.ask(any(), any(), any(), any()) } coAnswers {
+            dispositions += gate.publish("get_weather", presenter, card)
+            shownAtPublish.set(presenter.shown.size)
+            (invocation.args[3] as ((String) -> Unit)?)?.invoke("Погода ясная.")
+            AgentResult.Answer("Погода ясная.")
+        }
+
+        val fakeAsr = FakeContinuousAsr()
+        val journal = VoiceJournal()
+        val controller = makeController(
+            agentOrchestrator = agentOrchestrator, journal = journal,
+            ttsEnabled = true, ttsEngine = ttsEngine, continuousAsr = fakeAsr,
+        )
+        startHoldSession(controller, fakeAsr)
+        fakeAsr.events.tryEmit(ContinuousAsrEvent.Utterance("навигатор"))
+        awaitRouted(controller, journal)
+
+        assertEquals(listOf(CardDisposition.SHOWN), dispositions.toList())
+        assertEquals(1, shownAtPublish.get())
+        assertEquals(listOf(card), presenter.shown)
+    }
+
+    @Test fun `with the gate injected but tts off the card still publishes immediately`() {
+        val (gate, _, presenter) = holdRig()
+        val card = holdWeatherCard("weather-ttsoff")
+        val dispositions = Collections.synchronizedList(mutableListOf<CardDisposition>())
+        val shownAtPublish = AtomicInteger(-1)
+        val agentOrchestrator = mockk<AgentOrchestrator>()
+        val ttsEngine = quietTtsEngine()
+        coEvery { agentOrchestrator.ask(any(), any(), any(), any()) } coAnswers {
+            dispositions += gate.publish("get_weather", presenter, card)
+            shownAtPublish.set(presenter.shown.size)
+            AgentResult.Answer("Погода ясная.")
+        }
+
+        val fakeAsr = FakeContinuousAsr()
+        val journal = VoiceJournal()
+        val controller = makeController(
+            agentOrchestrator = agentOrchestrator, journal = journal,
+            ttsEnabled = false, ttsEngine = ttsEngine, continuousAsr = fakeAsr, cardGate = gate,
+        )
+        startHoldSession(controller, fakeAsr)
+        fakeAsr.events.tryEmit(ContinuousAsrEvent.Utterance("навигатор"))
+        awaitRouted(controller, journal)
+
+        assertEquals(listOf(CardDisposition.SHOWN), dispositions.toList())
+        assertEquals(1, shownAtPublish.get())
+        verify(exactly = 0) { ttsEngine.startQueue() }
+    }
+
+    @Test fun `play music close flushes the closing turn held card exactly once`() {
+        val (gate, _, presenter) = holdRig()
+        val card = holdWeatherCard("weather-playmusic")
+        val agentOrchestrator = mockk<AgentOrchestrator>()
+        val ttsEngine = quietTtsEngine()
+        val holdQueue = HoldQueue()
+        every { ttsEngine.startQueue() } returns holdQueue.queue
+        coEvery { agentOrchestrator.ask(any(), any(), any(), any()) } coAnswers {
+            gate.publish("get_weather", presenter, card)
+            (invocation.args[3] as ((String) -> Unit)?)?.invoke("Включаю музыку.")
+            AgentResult.Answer(
+                "Включаю музыку.",
+                listOf(com.bydmate.app.agent.AgentToolOutcome("play_music", true)),
+            )
+        }
+
+        val fakeAsr = FakeContinuousAsr()
+        val journal = VoiceJournal()
+        val controller = makeController(
+            agentOrchestrator = agentOrchestrator, journal = journal,
+            ttsEnabled = true, ttsEngine = ttsEngine, continuousAsr = fakeAsr, cardGate = gate,
+        )
+        startHoldSession(controller, fakeAsr)
+        fakeAsr.events.tryEmit(ContinuousAsrEvent.Utterance("навигатор"))
+        awaitRouted(controller, journal)
+        assertTrue(presenter.shown.isEmpty())
+
+        holdQueue.played.complete(Unit)
+        awaitTrue { presenter.shown == listOf(card) }
+        advanceVirtualTime(100L)
+        assertEquals(1, presenter.shown.size)
+    }
+
+    @Test fun `play music close surviving into a newer turn never flushes the newer hold`() {
+        val (gate, lease, presenter) = holdRig()
+        val card1 = holdWeatherCard("weather-turn1")
+        val card2 = holdWeatherCard("weather-turn2")
+        val dispositions = Collections.synchronizedList(mutableListOf<CardDisposition>())
+        val askCount = AtomicInteger(0)
+        val agentOrchestrator = mockk<AgentOrchestrator>()
+        val ttsEngine = quietTtsEngine()
+        val queue1 = HoldQueue()
+        val queue2 = HoldQueue()
+        val pendingQueues = mutableListOf(queue1.queue, queue2.queue)
+        every { ttsEngine.startQueue() } answers { pendingQueues.removeAt(0) }
+        coEvery { agentOrchestrator.ask(any(), any(), any(), any()) } coAnswers {
+            val onSentence = invocation.args[3] as ((String) -> Unit)?
+            if (askCount.incrementAndGet() == 1) {
+                dispositions += gate.publish("get_weather", presenter, card1)
+                onSentence?.invoke("Первое.")
+                AgentResult.Answer(
+                    "Первое.",
+                    listOf(com.bydmate.app.agent.AgentToolOutcome("play_music", true)),
+                )
+            } else {
+                dispositions += gate.publish("get_weather", presenter, card2)
+                onSentence?.invoke("Второе.")
+                AgentResult.Answer("Второе.")
+            }
+        }
+
+        val fakeAsr = FakeContinuousAsr()
+        val journal = VoiceJournal()
+        val controller = makeController(
+            agentOrchestrator = agentOrchestrator, journal = journal,
+            ttsEnabled = true, ttsEngine = ttsEngine, continuousAsr = fakeAsr, cardGate = gate,
+        )
+        startHoldSession(controller, fakeAsr)
+        fakeAsr.events.tryEmit(ContinuousAsrEvent.Utterance("навигатор"))
+        awaitRouted(controller, journal)
+        assertEquals(listOf(CardDisposition.DEFERRED), dispositions.toList())
+        assertTrue(presenter.shown.isEmpty())
+
+        fakeAsr.events.tryEmit(ContinuousAsrEvent.Utterance("что там на трассе"))
+        awaitTrue { dispositions.size == 2 }
+        assertEquals(listOf(CardDisposition.DEFERRED, CardDisposition.DEFERRED), dispositions.toList())
+        assertTrue("turn2 card must still be held in its own hold", presenter.shown.isEmpty())
+
+        queue1.played.complete(Unit)
+        awaitTrue { lease.activeCount() == 0 }
+        advanceVirtualTime(200L)
+
+        assertTrue("neither turn card may appear", presenter.shown.isEmpty())
+        assertEquals(0, lease.activeCount())
+    }
+
+    @Test fun `stale legacy watcher deadline never clears a newer turn hold`() {
+        val (gate, _, presenter) = holdRig()
+        val card1 = holdWeatherCard("weather-stale1")
+        val card2 = holdWeatherCard("weather-stale2")
+        val dispositions = Collections.synchronizedList(mutableListOf<CardDisposition>())
+        val callbacks = Collections.synchronizedList(mutableListOf<(() -> Unit)?>())
+        val askCount = AtomicInteger(0)
+        val agentOrchestrator = mockk<AgentOrchestrator>()
+        val ttsEngine = quietTtsEngine()
+        val holdQueue = HoldQueue()
+        every { ttsEngine.startQueue() } returns holdQueue.queue
+        every { ttsEngine.speak(any(), any()) } answers {
+            callbacks += invocation.args[1] as (() -> Unit)?
+            true
+        }
+        coEvery { agentOrchestrator.ask(any(), any(), any(), any()) } coAnswers {
+            val card = if (askCount.incrementAndGet() == 1) card1 else card2
+            dispositions += gate.publish("get_weather", presenter, card)
+            AgentResult.Answer("Ответ.")
+        }
+
+        val fakeAsr = FakeContinuousAsr()
+        val journal = VoiceJournal()
+        val controller = makeController(
+            agentOrchestrator = agentOrchestrator, journal = journal,
+            ttsEnabled = true, ttsEngine = ttsEngine, continuousAsr = fakeAsr, cardGate = gate,
+        )
+        controller.speechHoldWatchdogMs = 2_000L
+        startHoldSession(controller, fakeAsr)
+        fakeAsr.events.tryEmit(ContinuousAsrEvent.Utterance("навигатор"))
+        awaitRouted(controller, journal)
+        awaitTrue { callbacks.isNotEmpty() }
+        assertTrue(presenter.shown.isEmpty())
+
+        controller.speechHoldWatchdogMs = 100_000L
+        fakeAsr.events.tryEmit(ContinuousAsrEvent.Utterance("что там на трассе"))
+        awaitTrue { callbacks.size == 2 }
+
+        advanceVirtualTime(2_100L)
+        testScheduler.runCurrent()
+        assertTrue("stale watcher must not flush or clear the newer hold", presenter.shown.isEmpty())
+
+        callbacks[1]?.invoke()
+        awaitTrue { presenter.shown == listOf(card2) }
+        assertEquals(listOf(CardDisposition.DEFERRED, CardDisposition.DEFERRED), dispositions.toList())
+    }
+
+    @Test fun `gate injected but queue refuses to start publishes the card immediately`() {
+        val (gate, _, presenter) = holdRig()
+        val card = holdWeatherCard("weather-noqueue")
+        val dispositions = Collections.synchronizedList(mutableListOf<CardDisposition>())
+        val shownAtPublish = AtomicInteger(-1)
+        val agentOrchestrator = mockk<AgentOrchestrator>()
+        val ttsEngine = quietTtsEngine()
+        every { ttsEngine.startQueue() } returns null
+        coEvery { agentOrchestrator.ask(any(), any(), any(), any()) } coAnswers {
+            dispositions += gate.publish("get_weather", presenter, card)
+            shownAtPublish.set(presenter.shown.size)
+            (invocation.args[3] as ((String) -> Unit)?)?.invoke("Погода ясная.")
+            AgentResult.Answer("Погода ясная.")
+        }
+
+        val fakeAsr = FakeContinuousAsr()
+        val journal = VoiceJournal()
+        val controller = makeController(
+            agentOrchestrator = agentOrchestrator, journal = journal,
+            ttsEnabled = true, ttsEngine = ttsEngine, continuousAsr = fakeAsr, cardGate = gate,
+        )
+        startHoldSession(controller, fakeAsr)
+        fakeAsr.events.tryEmit(ContinuousAsrEvent.Utterance("навигатор"))
+        awaitRouted(controller, journal)
+
+        assertEquals(listOf(CardDisposition.SHOWN), dispositions.toList())
+        assertEquals(1, shownAtPublish.get())
+    }
+
+    @Test fun `gate injected but queue start throws publishes the card immediately`() {
+        val (gate, _, presenter) = holdRig()
+        val card = holdWeatherCard("weather-queue-throws")
+        val dispositions = Collections.synchronizedList(mutableListOf<CardDisposition>())
+        val shownAtPublish = AtomicInteger(-1)
+        val agentOrchestrator = mockk<AgentOrchestrator>()
+        val ttsEngine = quietTtsEngine()
+        every { ttsEngine.startQueue() } throws IllegalStateException("model gone")
+        coEvery { agentOrchestrator.ask(any(), any(), any(), any()) } coAnswers {
+            dispositions += gate.publish("get_weather", presenter, card)
+            shownAtPublish.set(presenter.shown.size)
+            AgentResult.Answer("Погода ясная.")
+        }
+
+        val fakeAsr = FakeContinuousAsr()
+        val journal = VoiceJournal()
+        val controller = makeController(
+            agentOrchestrator = agentOrchestrator, journal = journal,
+            ttsEnabled = true, ttsEngine = ttsEngine, continuousAsr = fakeAsr, cardGate = gate,
+        )
+        startHoldSession(controller, fakeAsr)
+        fakeAsr.events.tryEmit(ContinuousAsrEvent.Utterance("навигатор"))
+        awaitRouted(controller, journal)
+
+        assertEquals(listOf(CardDisposition.SHOWN), dispositions.toList())
+        assertEquals(1, shownAtPublish.get())
+    }
+
+    @Test fun `agent error discards the held card and its lease`() {
+        val (gate, lease, presenter) = holdRig()
+        val card = holdWeatherCard("weather-error")
+        val dispositions = Collections.synchronizedList(mutableListOf<CardDisposition>())
+        val agentOrchestrator = mockk<AgentOrchestrator>()
+        val ttsEngine = quietTtsEngine()
+        val holdQueue = HoldQueue()
+        every { ttsEngine.startQueue() } returns holdQueue.queue
+        coEvery { agentOrchestrator.ask(any(), any(), any(), any()) } coAnswers {
+            dispositions += gate.publish("get_weather", presenter, card)
+            (invocation.args[3] as ((String) -> Unit)?)?.invoke("Погода ясная.")
+            AgentResult.Error("нет сети")
+        }
+
+        val fakeAsr = FakeContinuousAsr()
+        val journal = VoiceJournal()
+        val controller = makeController(
+            agentOrchestrator = agentOrchestrator, journal = journal,
+            ttsEnabled = true, ttsEngine = ttsEngine, continuousAsr = fakeAsr, cardGate = gate,
+        )
+        startHoldSession(controller, fakeAsr)
+        fakeAsr.events.tryEmit(ContinuousAsrEvent.Utterance("навигатор"))
+        awaitRouted(controller, journal)
+
+        assertEquals(listOf(CardDisposition.DEFERRED), dispositions.toList())
+        assertTrue(presenter.shown.isEmpty())
+        assertEquals(0, lease.activeCount())
+    }
+
+    @Test fun `close-after-command auto-close flushes the closing turn held card`() {
+        val (gate, _, presenter) = holdRig()
+        val card = holdWeatherCard("weather-autoclose")
+        val agentOrchestrator = mockk<AgentOrchestrator>()
+        val ttsEngine = quietTtsEngine()
+        val holdQueue = HoldQueue()
+        every { ttsEngine.startQueue() } returns holdQueue.queue
+        coEvery { agentOrchestrator.ask(any(), any(), any(), any()) } coAnswers {
+            gate.publish("get_weather", presenter, card)
+            (invocation.args[3] as ((String) -> Unit)?)?.invoke("Готово.")
+            AgentResult.Answer("Готово.")
+        }
+
+        val fakeAsr = FakeContinuousAsr()
+        val journal = VoiceJournal()
+        val controller = makeController(
+            agentOrchestrator = agentOrchestrator, journal = journal,
+            ttsEnabled = true, ttsEngine = ttsEngine, continuousAsr = fakeAsr, cardGate = gate,
+            closeAfterCommandAnswer = true,
+        )
+        startHoldSession(controller, fakeAsr)
+        fakeAsr.events.tryEmit(ContinuousAsrEvent.Utterance("навигатор"))
+        awaitRouted(controller, journal)
+        assertTrue(presenter.shown.isEmpty())
+
+        holdQueue.played.complete(Unit)
+        awaitTrue { presenter.shown == listOf(card) }
+        advanceVirtualTime(100L)
+        assertEquals(1, presenter.shown.size)
+    }
+
+    @Test fun `barge-in while audible discards the held card and its lease`() {
+        val (gate, lease, presenter) = holdRig()
+        val card = holdWeatherCard("weather-bargein")
+        val dispositions = Collections.synchronizedList(mutableListOf<CardDisposition>())
+        val agentOrchestrator = mockk<AgentOrchestrator>()
+        val ttsEngine = quietTtsEngine()
+        val holdQueue = HoldQueue()
+        every { ttsEngine.startQueue() } returns holdQueue.queue
+        coEvery { agentOrchestrator.ask(any(), any(), any(), any()) } coAnswers {
+            dispositions += gate.publish("get_weather", presenter, card)
+            kotlinx.coroutines.awaitCancellation()
+        }
+
+        val fakeAsr = FakeContinuousAsr()
+        val journal = VoiceJournal()
+        val controller = makeController(
+            agentOrchestrator = agentOrchestrator, journal = journal,
+            ttsEnabled = true, ttsEngine = ttsEngine, continuousAsr = fakeAsr, cardGate = gate,
+        )
+        startHoldSession(controller, fakeAsr)
+        fakeAsr.events.tryEmit(ContinuousAsrEvent.Utterance("навигатор"))
+        awaitTrue { dispositions.isNotEmpty() }
+        assertEquals(listOf(CardDisposition.DEFERRED), dispositions.toList())
+        assertTrue(lease.activeCount() > 0)
+
+        every { ttsEngine.audible() } returns true
+        controller.onPttPressed()
+        awaitTrue { lease.activeCount() == 0 }
+        advanceVirtualTime(100L)
+
+        assertTrue("barge-in must discard the held card", presenter.shown.isEmpty())
+        assertEquals(0, lease.activeCount())
+    }
+
+    @Test fun `choice tap turn discards the stale held card and only the tap turn card appears`() {
+        val (gate, lease, presenter) = holdRig()
+        val card1 = holdWeatherCard("weather-before-tap")
+        val card2 = holdWeatherCard("weather-after-tap")
+        val dispositions = Collections.synchronizedList(mutableListOf<CardDisposition>())
+        val askTranscripts = Collections.synchronizedList(mutableListOf<String>())
+        val askCount = AtomicInteger(0)
+        val agentOrchestrator = mockk<AgentOrchestrator>()
+        val ttsEngine = quietTtsEngine()
+        val queue1 = HoldQueue()
+        val queue2 = HoldQueue()
+        val pendingQueues = mutableListOf(queue1.queue, queue2.queue)
+        every { ttsEngine.startQueue() } answers { pendingQueues.removeAt(0) }
+        coEvery { agentOrchestrator.ask(any(), any(), any(), any()) } coAnswers {
+            askTranscripts += invocation.args[0] as String
+            val onSentence = invocation.args[3] as ((String) -> Unit)?
+            if (askCount.incrementAndGet() == 1) {
+                dispositions += gate.publish("get_weather", presenter, card1)
+                onSentence?.invoke("Первое.")
+            } else {
+                dispositions += gate.publish("get_weather", presenter, card2)
+                onSentence?.invoke("Второе.")
+            }
+            AgentResult.Answer("Ответ.")
+        }
+
+        val fakeAsr = FakeContinuousAsr()
+        val journal = VoiceJournal()
+        val controller = makeController(
+            agentOrchestrator = agentOrchestrator, journal = journal,
+            ttsEnabled = true, ttsEngine = ttsEngine, continuousAsr = fakeAsr, cardGate = gate,
+        )
+        val choiceClock = ChoiceClock { 0L }
+        val sessions = ChoiceSessionManager(
+            object : ChoicePresenter {
+                override fun isAvailable(): Boolean = true
+                override fun show(session: ChoiceSession): Boolean = true
+                override fun hide(choiceId: String) = Unit
+            },
+            choiceClock,
+            ChoiceSelectionBridge(choiceClock),
+        )
+        val overlay = mockk<ChoiceOverlayManager>(relaxed = true)
+        var onTapped: ((String) -> Unit)? = null
+        every { overlay.onOptionTapped = any() } answers { onTapped = firstArg() }
+        controller.injectChoice(sessions, overlay)
+        assertTrue("injectChoice must wire the tap callback", onTapped != null)
+
+        startHoldSession(controller, fakeAsr)
+        fakeAsr.events.tryEmit(ContinuousAsrEvent.Utterance("навигатор"))
+        awaitRouted(controller, journal)
+        assertEquals(listOf(CardDisposition.DEFERRED), dispositions.toList())
+        assertTrue(presenter.shown.isEmpty())
+
+        sessions.present("place", null, listOf(ChoiceOption("o1", "Depot, Riga")))
+        onTapped?.invoke("o1")
+        awaitTrue { dispositions.size == 2 }
+        assertEquals("вариант 1", askTranscripts[1])
+
+        // Settling the stale turn's playback must not resurrect its discarded card;
+        // only the tap turn's own card flushes when its playback settles.
+        queue1.played.complete(Unit)
+        queue2.played.complete(Unit)
+        awaitTrue { presenter.shown == listOf(card2) }
+        advanceVirtualTime(100L)
+        assertEquals(listOf(card2), presenter.shown)
+        assertEquals(listOf(CardDisposition.DEFERRED, CardDisposition.DEFERRED), dispositions.toList())
     }
 }

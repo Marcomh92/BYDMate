@@ -152,7 +152,10 @@ class SherpaTtsEngine(
         }
     }
 
-    override fun speak(text: String): Boolean {
+    override fun speak(text: String): Boolean = speak(text, null)
+
+    @Suppress("LongMethod", "CyclomaticComplexMethod") // existing speak body, newly parameterized by start callback
+    override fun speak(text: String, onAudioStarted: (() -> Unit)?): Boolean {
         // Snapshot the decision inputs so the log reflects the exact values the
         // branch was taken on; blank text short-circuits without calling isReady().
         val blank = text.isBlank()
@@ -215,7 +218,10 @@ class SherpaTtsEngine(
                             stillCurrent = { generation.get() == myGen },
                             retract = { pendingTarget = null; audibleUntilMs = 0L },
                         )
-                        if (written > 0) trackFramesWritten += written
+                        if (written > 0) {
+                            trackFramesWritten += written
+                            if (generation.get() == myGen) notifyAudioStarted(onAudioStarted)
+                        }
                     }
                     // Skip the drain wait if a newer speak()/stop() has already superseded us --
                     // that caller owns (or already reset) the speaking flag now.
@@ -294,7 +300,9 @@ class SherpaTtsEngine(
      *  false and logs when write produced 0 / short bytes with no interruption -- that is silence
      *  on a dead or wrong output route, and the caller (TtsRouter) drops the rest of the reply.
      *  The drain wait continues on the worker thread after the caller unblocks. */
-    override fun playPcm(samples: FloatArray, sampleRate: Int): Boolean {
+    override fun playPcm(samples: FloatArray, sampleRate: Int): Boolean = playPcm(samples, sampleRate, null)
+
+    override fun playPcm(samples: FloatArray, sampleRate: Int, onAudioStarted: (() -> Unit)?): Boolean {
         if (samples.isEmpty()) return false
         Log.i(TAG, "playPcm: samples=${samples.size} rate=$sampleRate")
         val calledNs = System.nanoTime()
@@ -336,6 +344,7 @@ class SherpaTtsEngine(
                         if (written > 0) {
                             framesWritten += written
                             trackFramesWritten += written
+                            if (generation.get() == myGen) notifyAudioStarted(onAudioStarted)
                         }
                     }
                     val interrupted = generation.get() != myGen
@@ -652,8 +661,13 @@ class SherpaTtsEngine(
         // trailing pause on finish() and no leading pause before the first enqueued message.
         private val pausePending = AtomicBoolean(false)
         private val hasEnqueuedText = AtomicBoolean(false)
+        @Volatile private var speechStartListener: (() -> Unit)? = null
 
         override suspend fun awaitPlayed() = played.await()
+
+        override fun setSpeechStartListener(listener: (() -> Unit)?) {
+            speechStartListener = listener
+        }
 
         override fun endMessage() {
             if (hasEnqueuedText.get()) pausePending.set(true)
@@ -718,10 +732,18 @@ class SherpaTtsEngine(
                     if (written > 0) {
                         totalFramesWritten += written
                         trackFramesWritten += written
+                        if (generation.get() == myGen) notifySpeechStart()
                     }
                 }
                 // No drain and no speaking=false here: the queue stays hot for the next sentence.
             }.onFailure { Log.w(TAG, "tts enqueue failed", it) }
+        }
+
+        private fun notifySpeechStart() {
+            if (generation.get() != myGen) return
+            val listener = speechStartListener ?: return
+            runCatching { listener() }
+                .onFailure { Log.w(TAG, "speech start listener failed: ${it.javaClass.simpleName}") }
         }
 
         /** Writes the inter-message pause as silence into the shared track. Runs on the worker
@@ -789,6 +811,12 @@ class SherpaTtsEngine(
                 }
             }
         }
+    }
+
+    private fun notifyAudioStarted(callback: (() -> Unit)?) {
+        val listener = callback ?: return
+        runCatching { listener() }
+            .onFailure { Log.w(TAG, "audio start callback failed: ${it.javaClass.simpleName}") }
     }
 
     private fun generateSentence(

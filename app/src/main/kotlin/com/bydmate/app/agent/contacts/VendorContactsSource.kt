@@ -76,7 +76,13 @@ class VendorContactsSource @Inject constructor(
             emptyList()
         }
         val merged = LinkedHashMap<String, Contact>()
-        for (authority in authorities) {
+        val ordered = authorities
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && it != ContactsContract.AUTHORITY }
+            .distinct()
+            .sortedBy { if (it in KNOWN_AUTHORITIES) 0 else 1 }
+            .take(MAX_AUTHORITIES)
+        for (authority in ordered) {
             currentCoroutineContext().ensureActive()
             val parsed = runCatching { readAuthority(authority) }.getOrElse { e ->
                 if (e is CancellationException) throw e
@@ -93,11 +99,17 @@ class VendorContactsSource @Inject constructor(
         if (authority.isBlank() || authority == ContactsContract.AUTHORITY) return emptyList()
         val uri = Uri.parse("content://$authority")
         val builders = LinkedHashMap<String, RowBuilder>()
+        var rowCount = 0
         contentResolver.query(uri, null, null, null, null)?.use { cursor ->
             val columns = ColumnMap(cursor)
             while (cursor.moveToNext()) {
+                if (rowCount >= MAX_ROWS_PER_AUTHORITY) {
+                    Log.w(TAG, "vendor provider rows capped at $MAX_ROWS_PER_AUTHORITY")
+                    break
+                }
                 currentCoroutineContext().ensureActive()
                 columns.readRow(cursor, builders)
+                rowCount++
             }
         }
         val contacts = builders.values.mapNotNull { it.build() }
@@ -326,6 +338,10 @@ class VendorContactsSource @Inject constructor(
     companion object {
         private const val TAG = "VendorContacts"
         private const val CACHE_TTL_MS = 60_000L
+
+        /** Discovery is bounded to the first six authorities (known allowlist first) and 2000 rows each. */
+        private const val MAX_AUTHORITIES = 6
+        private const val MAX_ROWS_PER_AUTHORITY = 2_000
         private const val BYD_CALL_PACKAGE = "com.byd.bluetoothcall"
         private val KNOWN_AUTHORITIES = listOf(
             BYD_CALL_PACKAGE,

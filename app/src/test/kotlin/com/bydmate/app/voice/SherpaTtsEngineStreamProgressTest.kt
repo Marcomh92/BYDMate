@@ -15,7 +15,12 @@ import org.junit.Test
  *  settle, supersession settlement, and a throwing observer never aborting a healthy pump.
  *  The track is primed via [SherpaTtsEngine.primeAudibleStateForTest] and its rate is stubbed
  *  to the requested one, so the engine reuses it and no AudioTrack/JNI is ever constructed
- *  on the JVM (same seam pattern as [SherpaTtsEngineTest]). */
+ *  on the JVM (same seam pattern as [SherpaTtsEngineTest]).
+ *
+ *  U4 audio-started callback: covered here for `playPcm` (first-write notify, zero-write /
+ *  stale-generation silence). The queued-speech inter-message-pause notify path is bound to
+ *  the JNI synthesis worker (createTts fails on the JVM), so it is covered only by the router
+ *  once-per-clause guard tests and device validation. */
 class SherpaTtsEngineStreamProgressTest {
 
     /** A track whose writes land instantly and advance the head in lockstep. */
@@ -25,6 +30,8 @@ class SherpaTtsEngineStreamProgressTest {
         var writeLimit = Int.MAX_VALUE
         /** Extra head advance per write, to script a head that ran ahead of this stream. */
         var headExtraPerWrite = 0
+        /** Runs inside every write, before the frame count lands (e.g. a mid-write stop()). */
+        var onWrite: (() -> Unit)? = null
         val track: AudioTrack = mockk(relaxed = true)
 
         init {
@@ -35,6 +42,7 @@ class SherpaTtsEngineStreamProgressTest {
             every { track.sampleRate } returns sampleRate
             every { track.playState } returns AudioTrack.PLAYSTATE_STOPPED
             every { track.write(any<FloatArray>(), any(), any(), any()) } answers {
+                onWrite?.invoke()
                 val size = thirdArg<Int>()
                 val n = minOf(size, writeLimit)
                 headFrames += n + headExtraPerWrite
@@ -91,6 +99,56 @@ class SherpaTtsEngineStreamProgressTest {
     @Test
     fun `the two-arg overload plays without a progress observer`() {
         assertTrue(engineWithTrack(ScriptedTrack(8000)).playPcmStream(fullStream(), 8000))
+    }
+
+    // U4: the first audible write of a playPcm call fires the audio-started callback
+    // exactly once; a short/zero write and a throwing callback must not fire or break it.
+    @Test
+    fun `playPcm fires the audio-started callback once on the first written frames`() {
+        val engine = engineWithTrack(ScriptedTrack(8000))
+        var calls = 0
+
+        assertTrue(engine.playPcm(chunk(8000), 8000) { calls++ })
+        assertEquals(1, calls)
+    }
+
+    @Test
+    fun `playPcm does not fire the callback when the track writes zero frames`() {
+        val script = ScriptedTrack(8000).apply { writeLimit = 0 }
+        val engine = engineWithTrack(script)
+        var calls = 0
+
+        assertFalse(engine.playPcm(chunk(8000), 8000) { calls++ })
+        assertEquals(0, calls)
+    }
+
+    @Test
+    fun `playPcm contains a throwing audio-started callback`() {
+        val engine = engineWithTrack(ScriptedTrack(8000))
+
+        assertTrue(engine.playPcm(chunk(8000), 8000) { error("listener boom") })
+    }
+
+    @Test
+    fun `playPcm with empty samples fires no callback and returns false`() {
+        val engine = engineWithTrack(ScriptedTrack(8000))
+        var calls = 0
+
+        assertFalse(engine.playPcm(FloatArray(0), 8000) { calls++ })
+        assertEquals(0, calls)
+    }
+
+    // A stop() landing during the write supersedes the generation: the interrupted outcome
+    // is still a deliberate-interruption success, but the stale write must not notify.
+    @Test
+    fun `playPcm does not fire the callback when superseded during the write`() {
+        val script = ScriptedTrack(8000)
+        val engine = engineWithTrack(script)
+        script.onWrite = { engine.stop() }
+        var calls = 0
+
+        assertTrue(engine.playPcm(chunk(8000), 8000) { calls++ })
+        assertEquals(0, calls)
     }
 
     @Test

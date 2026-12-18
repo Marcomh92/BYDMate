@@ -70,6 +70,8 @@ class AndroidContactsProviderTest {
 
         assertTrue(result.isFailure)
         assertTrue(result.exceptionOrNull() is ContactsAccessDenied)
+        // The gate runs before any provider query, including the unfiltered snapshot.
+        assertEquals(0, phones.queryCalls)
     }
 
     @Test fun `blank queries return empty without touching the resolver`() = runTest {
@@ -153,6 +155,91 @@ class AndroidContactsProviderTest {
         val found = result.getOrThrow()
 
         assertEquals(listOf("Артем"), found.map { it.name })
+    }
+
+    // The unfiltered snapshot (null selection, visible then invisible) must run BEFORE the
+    // folded filtered prefilter, so the filtered query stays the last observable one; the
+    // snapshot rescues Title-case Cyrillic rows the ASCII-only SQLite LIKE misses.
+    @Test fun `unfiltered snapshot runs before the filtered prefilter for a non-ASCII query`() = runTest {
+        grantContacts()
+        phones.rows = listOf(row(1L, "Маша", "+79161234567", Phone.TYPE_MOBILE))
+
+        val found = provider.search("маша").getOrThrow()
+
+        assertEquals(listOf("Маша"), found.map { it.name })
+        assertEquals(4, phones.phoneSelections.size)
+        assertEquals(listOf(null, null), phones.phoneSelections.take(2))
+        assertTrue(
+            "filtered queries must come last: ${phones.phoneSelections}",
+            phones.phoneSelections.drop(2).all { it.orEmpty().contains("REPLACE(") },
+        )
+        assertTrue(phones.lastSelection.orEmpty().contains("REPLACE("))
+        for (arg in phones.lastSelectionArgs) {
+            assertEquals("prefilter arg must be lowercase: $arg", arg.lowercase(Locale.ROOT), arg)
+        }
+    }
+
+    @Test fun `upper-case yo query finds the Title-case stored contact through the snapshot`() = runTest {
+        grantContacts()
+        phones.rows = listOf(row(1L, "Артём", "+79161234567", Phone.TYPE_MOBILE))
+
+        val found = provider.search("АРТЁМ").getOrThrow()
+
+        assertEquals(listOf("Артём"), found.map { it.name })
+        assertTrue("snapshot queries must have run", phones.phoneSelections.any { it == null })
+    }
+
+    @Test fun `mixed-case yo query finds the lowercase ye-stored contact`() = runTest {
+        grantContacts()
+        phones.rows = listOf(row(1L, "артем", "+79161234567", Phone.TYPE_MOBILE))
+
+        val found = provider.search("АрТёМ").getOrThrow()
+
+        assertEquals(listOf("артем"), found.map { it.name })
+    }
+
+    // ASCII query, nothing ranks: the filtered queries run first, the raw lane runs once
+    // (aggregates empty), then the unfiltered snapshot runs WITHOUT the raw lane a second time.
+    @Test fun `empty ASCII ranking triggers the unfiltered snapshot without rerunning raw fallback`() = runTest {
+        grantContacts()
+        phones.rows = listOf(row(1L, "Маша", "+79161234567", Phone.TYPE_MOBILE))
+
+        val found = provider.search("zebra").getOrThrow()
+
+        assertEquals(emptyList<Contact>(), found)
+        assertEquals(
+            "filtered pair first, snapshot pair after: ${phones.phoneSelections}",
+            listOf(false, false, true, true),
+            phones.phoneSelections.map { it == null },
+        )
+        assertEquals("raw fallback runs only inside the filtered query", 1, phones.rawNameQueries)
+    }
+
+    // 200 fillers match one LIKE word as a substring but never rank (no full-name, prefix or
+    // stem hit for the two-word query); the target sits past the filtered provider limit, so
+    // only the bounded snapshot (limit 2000) can rescue it after the empty ranking.
+    @Test fun `empty ASCII ranking falls back to the snapshot past the filtered provider limit`() = runTest {
+        grantContacts()
+        val fillers = (1..200).map { row(it.toLong(), "Xanna$it", "+79160000001") }
+        phones.rows = fillers + listOf(row(201L, "Anna Smith", "+79161234567", Phone.TYPE_MOBILE))
+
+        val found = provider.search("anna smith").getOrThrow()
+
+        assertEquals(listOf("Anna Smith"), found.map { it.name })
+        assertTrue("snapshot must have rescued the ranking", phones.phoneSelections.any { it == null })
+    }
+
+    // The snapshot reads at most MAX_ROWS_PER_QUERY cursor rows per table: a match beyond
+    // the cap is unreachable even though it exists, and the search stays honest-empty.
+    @Test fun `unfiltered snapshot stops at the per-query row cap`() = runTest {
+        grantContacts()
+        val fillers = (1..MAX_ROWS_PER_QUERY).map { row(it.toLong(), "Запас$it", "+79160000001") }
+        phones.rows = fillers + listOf(row(MAX_ROWS_PER_QUERY + 1L, "Маша Последняя", "+79161234567", Phone.TYPE_MOBILE))
+
+        val found = provider.search("маша").getOrThrow()
+
+        assertEquals(emptyList<Contact>(), found)
+        assertEquals(2_000, MAX_ROWS_PER_QUERY)
     }
 
     // Number-first search: the caller spells the number in canonical +7 form while the stored
@@ -599,13 +686,16 @@ class AndroidContactsProviderTest {
 
     @Test fun `raw fallback stays dormant while visible rows exist`() = runTest {
         grantContacts()
-        phones.rows = listOf(row(1L, "Маша Видимая", "+79161234561"))
-        phones.rawContacts = listOf(42L to "Маша Сырая")
+        // ASCII query: the fake LIKE folds ASCII case like SQLite, so the visible filtered
+        // query genuinely returns the row and the raw lane must stay dormant.
+        phones.rows = listOf(row(1L, "Masha Visible", "+79161234561"))
+        phones.rawContacts = listOf(42L to "Masha Raw")
         phones.rawPhones = listOf(arrayOf<Any?>(42L, "+79161234562", Phone.TYPE_MOBILE, null))
 
-        val found = provider.search("маша").getOrThrow()
+        val found = provider.search("masha").getOrThrow()
 
-        assertEquals(listOf("Маша Видимая"), found.map { it.name })
+        assertEquals(listOf("Masha Visible"), found.map { it.name })
+        assertEquals(0, phones.rawNameQueries)
     }
 
     @Test fun `invisible directory cancellation propagates out of search instead of a failure result`() = runTest {
@@ -650,6 +740,9 @@ class AndroidContactsProviderTest {
         var postalQueries = 0
         var lastSelection: String? = null
         var lastSelectionArgs: List<String> = emptyList()
+        /** Every phone-search selection in query order; null marks the unfiltered snapshot. */
+        val phoneSelections = mutableListOf<String?>()
+        var rawNameQueries = 0
         var headers: Map<Long, Header> = emptyMap()
         var addressLists: Map<Long, List<String?>> = emptyMap()
         var emails: Map<Long, List<String?>> = emptyMap()
@@ -657,6 +750,7 @@ class AndroidContactsProviderTest {
         var injectedFailure: Throwable? = null
         var failingUri: String? = null
         var lastSortOrder: String? = null
+        var currentSortOrder: String? = null
         var detailPhoneSortOrder: String? = null
         val sectionSortOrders = mutableListOf<String?>()
         var lastNoteSelection: String? = null
@@ -688,6 +782,7 @@ class AndroidContactsProviderTest {
         ): Cursor {
             queryCalls++
             lastSortOrder = sortOrder
+            currentSortOrder = sortOrder
             val uriString = uri.toString()
             val invisible = uri.getQueryParameter(ContactsContract.DIRECTORY_PARAM_KEY) != null
             throwIfInjected(uriString, invisible)
@@ -706,7 +801,7 @@ class AndroidContactsProviderTest {
                 uriString.startsWith(ContactsContract.Contacts.CONTENT_URI.toString()) ->
                     headerCursor(selectionArgs, invisible)
                 uriString.startsWith(Phone.CONTENT_URI.toString()) ->
-                    phoneCursor(projection, selection, selectionArgs, sortOrder, invisible)
+                    phoneCursor(projection, selection, selectionArgs, invisible, uri)
                 uriString.startsWith(ContactsContract.Data.CONTENT_URI.toString()) -> {
                     sectionSortOrders += sortOrder
                     dataCursor(selection, selectionArgs, invisible)
@@ -730,14 +825,15 @@ class AndroidContactsProviderTest {
             projection: Array<out String>?,
             selection: String?,
             selectionArgs: Array<out String>?,
-            sortOrder: String?,
             invisible: Boolean,
+            uri: Uri,
         ): Cursor {
+            val limit = uri.getQueryParameter("limit")?.toIntOrNull()
             val source = if (invisible) invisibleRows else rows
             return if (projection != null && Phone.DISPLAY_NAME in projection) {
-                searchCursor(selection, selectionArgs, source)
+                searchCursor(selection, selectionArgs, source, limit)
             } else {
-                detailPhoneSortOrder = sortOrder
+                detailPhoneSortOrder = currentSortOrder
                 detailPhoneCursor(selectionArgs, source)
             }
         }
@@ -773,6 +869,7 @@ class AndroidContactsProviderTest {
         }
 
         private fun rawNamesCursor(): Cursor {
+            rawNameQueries++
             val cursor = MatrixCursor(arrayOf(ContactsContract.RawContacts._ID, "display_name"))
             rawContacts.forEach { (id, name) -> cursor.addRow(arrayOf<Any?>(id, name)) }
             return cursor
@@ -801,9 +898,11 @@ class AndroidContactsProviderTest {
             selection: String?,
             selectionArgs: Array<out String>?,
             sourceRows: List<Array<Any?>>,
+            limit: Int? = null,
         ): Cursor {
             lastSelection = selection
             lastSelectionArgs = selectionArgs?.toList().orEmpty()
+            phoneSelections += selection
             val cursor = MatrixCursor(
                 arrayOf(
                     Phone.CONTACT_ID,
@@ -813,7 +912,10 @@ class AndroidContactsProviderTest {
                     Phone.LABEL,
                 ),
             )
-            sourceRows.filter { matches(selection, selectionArgs, it) }.forEach(cursor::addRow)
+            // The real provider applies its `limit` query parameter in stored order.
+            sourceRows.filter { matches(selection, selectionArgs, it) }
+                .let { if (limit != null) it.take(limit) else it }
+                .forEach(cursor::addRow)
             return cursor
         }
 
@@ -884,14 +986,16 @@ class AndroidContactsProviderTest {
          * argument must match either the display name or the digits. A folded
          * `REPLACE(...) LIKE` clause matches against the folded name; a plain `DISPLAY_NAME
          * LIKE` matches the raw one — that distinction is what catches a prefilter that
-         * forgot the fold. Case is folded on both sides (Kotlin's Unicode-aware containment,
-         * wider than SQLite's ASCII-only `LIKE`, which only matters for rows the tests never
-         * build); `ё` folding follows the selection string exactly. A blank selection matches
-         * nothing: the provider always builds a WHERE clause, so a blank one means the
-         * prefilter was dropped and must fail loudly instead of silently returning all rows.
+         * forgot the fold. Case folding mirrors SQLite `LIKE`: ASCII letters fold, non-ASCII
+         * letters compare case-sensitively — that gap is exactly what the production
+         * unfiltered snapshot exists to rescue, so the fake must not paper over it. `ё`
+         * folding follows the selection string exactly. A null selection is the unfiltered
+         * snapshot and matches every row; a blank one matches nothing, so a dropped
+         * prefilter still fails loudly instead of silently returning all rows.
          */
         private fun matches(selection: String?, args: Array<out String>?, row: Array<Any?>): Boolean {
-            if (selection.isNullOrBlank() || args.isNullOrEmpty()) return false
+            if (selection == null) return true
+            if (selection.isBlank() || args.isNullOrEmpty()) return false
             val name = (row[1] as? String).orEmpty()
             val number = (row[2] as? String).orEmpty()
             val candidate = if (selection.contains("REPLACE")) {
@@ -906,11 +1010,19 @@ class AndroidContactsProviderTest {
             val normalizedDigits = ContactNormalizer.normalizeNumber(number).filter { it.isDigit() }
             return args.any { arg ->
                 val pattern = likePattern(arg)
-                candidate.contains(pattern, ignoreCase = true) ||
+                likeContains(candidate, pattern) ||
                     (pattern.isNotEmpty() && pattern.all { it.isDigit() } &&
                         (digits.contains(pattern) || normalizedDigits.contains(pattern)))
             }
         }
+
+        /** SQLite `LIKE` containment: ASCII folds case, non-ASCII compares exactly. */
+        private fun likeContains(candidate: String, pattern: String): Boolean =
+            if (pattern.all { it.code < 128 }) {
+                candidate.contains(pattern, ignoreCase = true)
+            } else {
+                candidate.contains(pattern)
+            }
 
         /**
          * Turns a `%…%` `LIKE` argument back into a literal: strips the wrapping wildcards and

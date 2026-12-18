@@ -4,6 +4,7 @@ import com.bydmate.app.agent.ToolResultContract
 import com.bydmate.app.agent.nav.NavigationStateStore
 import com.bydmate.app.agent.nav.RouteFactsJson
 import com.bydmate.app.agent.nav.guidanceFamily
+import com.bydmate.app.agent.nav.routeDestinationLabel
 import com.bydmate.app.data.remote.DiParsData
 import com.bydmate.app.navdata.NavGuidanceHub
 import com.bydmate.app.navdata.NavManeuverCodes
@@ -65,8 +66,7 @@ internal object ContextSnapshotFormatter {
             return error(STATUS_NO_ROUTE, "no active route or navigation")
         }
         val freshRoute = freshTrackedRoute(route, hubFamily, nowMs)
-        val destination = freshRoute?.destination?.takeIf { it.isNotBlank() }
-            ?: facts.destination.takeIf { it.isNotBlank() }
+        val destination = routeDestinationLabel(freshRoute?.destination, facts.destination)
         val json = JSONObject().put("ok", true)
         val keepStaleLaunchedShape = route != null && !snapshot.active && !facts.hasData
         if (route != null && (freshRoute != null || keepStaleLaunchedShape)) {

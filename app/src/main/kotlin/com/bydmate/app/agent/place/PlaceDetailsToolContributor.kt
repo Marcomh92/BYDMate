@@ -58,7 +58,8 @@ internal data class PlaceCardContext(
  * resolver/API call. The card payload is side-channel only and published through
  * [CardEmissionGate] when the turn allows cards and a presenter is available; tool results carry
  * complete values without local byte/field clipping, plus the additive `surface` disposition and
- * English hint for one-card (`shown`/`queued`/`unavailable`/`failed`) and multi-match choice
+ * English hint for one-card (`shown`/`deferred`/`queued`/`unavailable`/`failed`; a deferred card is
+ * held until the turn's speech starts and is not yet on screen) and multi-match choice
  * (`shown`/`unavailable`) attempts. [PlaceCallDispatcher] holds the card's verified phone behind
  * an opaque ref so a Call tap never depends on model-supplied input.
  */
@@ -444,6 +445,7 @@ class PlaceDetailsToolContributor @Inject @Suppress("LongParameterList") constru
             TravelBasis.DISTANCE_UNKNOWN -> HINT_SHOWN_UNKNOWN
         }
         CardDisposition.QUEUED -> CardSurfaceHints.QUEUED
+        CardDisposition.DEFERRED -> CardSurfaceHints.DEFERRED
         CardDisposition.FAILED -> CardSurfaceHints.FAILED
         CardDisposition.UNAVAILABLE -> when (basis) {
             TravelBasis.TRAFFIC_AWARE -> HINT_NO_CARD_TRAFFIC
@@ -452,12 +454,9 @@ class PlaceDetailsToolContributor @Inject @Suppress("LongParameterList") constru
         }
     }
 
-    /** Navigation destination: "name, address", or precise coordinates when no address exists. */
-    private fun destinationOf(place: PlaceDetails): String {
-        val address = place.address?.trim().orEmpty()
-        if (address.isNotEmpty()) return "${place.name.trim()}, $address"
-        return String.format(Locale.US, "%.5f,%.5f", place.lat, place.lon)
-    }
+    /** Navigation destination: precise coordinates so both Google Maps and legacy navigators route, never search. */
+    private fun destinationOf(place: PlaceDetails): String =
+        String.format(Locale.US, "%.5f,%.5f", place.lat, place.lon)
 
     /** The full label shown in the choice overlay and echoed to the model. */
     internal fun choiceLabelOf(place: PlaceDetails): String {

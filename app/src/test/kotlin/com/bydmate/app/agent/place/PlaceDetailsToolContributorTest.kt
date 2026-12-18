@@ -234,7 +234,7 @@ class PlaceDetailsToolContributorTest {
         assertEquals(300, result.getInt("travel_s"))
         assertEquals(1500, result.getInt("travel_m"))
         assertEquals("traffic_aware", result.getString("travel_basis"))
-        assertEquals("Аптека 36.6, Ленина 1", result.getString("destination"))
+        assertEquals("55.75123,37.61789", result.getString("destination"))
         assertEquals("shown", result.getString("surface"))
         assertTrue(result.getString("hint").contains("The place card is already on screen"))
 
@@ -244,8 +244,8 @@ class PlaceDetailsToolContributorTest {
         assertEquals("09:00–18:00", card.hours)
         assertEquals(300, card.travelSeconds)
         assertEquals("google", card.source)
-        assertEquals("Аптека 36.6, Ленина 1", card.destination)
-        assertEquals(listOf(CardAction.StartRoute("Аптека 36.6, Ленина 1")), card.actions)
+        assertEquals("55.75123,37.61789", card.destination)
+        assertEquals(listOf(CardAction.StartRoute("55.75123,37.61789")), card.actions)
     }
 
     @Test
@@ -286,6 +286,37 @@ class PlaceDetailsToolContributorTest {
         assertEquals("queued", result.getString("surface"))
         assertEquals(CardSurfaceHints.QUEUED, result.getString("hint"))
         assertTrue(cards.shown.isEmpty())
+    }
+
+    // U4: during a speech hold the found JSON reports surface=deferred with the shared
+    // deferred hint and the coordinate destination; the card appears only on speech start.
+    @Test
+    fun `held card keeps the found JSON with the deferred surface and hint until speech starts`() = runTest {
+        coEvery { resolver.lookup(any(), any(), any(), any()) } returns
+            PlaceLookupResult.Found("google", listOf(place()))
+        val dispatched = mutableListOf<() -> Unit>()
+        val heldGate = testCardEmissionGate()
+        val hold = heldGate.beginSpeechHold { dispatched += it }
+        val local = PlaceDetailsToolContributor(
+            resolver, travel, settings, location, choices, heldGate,
+            navState, navResolver, context, AppStrings(context),
+        ).apply { injectCardPresenter(cards) }
+
+        val result = JSONObject(local.execute(call(), args("Аптека"))!!)
+
+        assertEquals(true, result.getBoolean("ok"))
+        assertEquals("found", result.getString("status"))
+        assertEquals("deferred", result.getString("surface"))
+        assertEquals(CardSurfaceHints.DEFERRED, result.getString("hint"))
+        assertEquals("55.75123,37.61789", result.getString("destination"))
+        assertTrue(cards.shown.isEmpty())
+
+        hold.onSpeechStarted()
+        dispatched.forEach { it() }
+
+        val card = cards.shown.single() as AssistantCard.Place
+        assertEquals("55.75123,37.61789", card.destination)
+        assertEquals(listOf(CardAction.StartRoute("55.75123,37.61789")), card.actions)
     }
 
     // U2 §6: a presenter that refuses the card yields surface=failed with the shared
@@ -414,8 +445,8 @@ class PlaceDetailsToolContributorTest {
         val card = cards.shown.single() as AssistantCard.Place
         assertEquals(
             listOf(
-                CardAction.StartRoute("Аптека 36.6, Ленина 1"),
-                CardAction.AddStop("Аптека 36.6, Ленина 1"),
+                CardAction.StartRoute("55.75123,37.61789"),
+                CardAction.AddStop("55.75123,37.61789"),
             ),
             card.actions,
         )
@@ -437,7 +468,7 @@ class PlaceDetailsToolContributorTest {
         contributor.execute(call(), args("Аптека"))
 
         val card = cards.shown.single() as AssistantCard.Place
-        assertEquals(listOf(CardAction.StartRoute("Аптека 36.6, Ленина 1")), card.actions)
+        assertEquals(listOf(CardAction.StartRoute("55.75123,37.61789")), card.actions)
     }
 
     @Test
@@ -546,7 +577,7 @@ class PlaceDetailsToolContributorTest {
 
     private fun assertOnlyStartRoute() {
         val card = cards.shown.single() as AssistantCard.Place
-        assertEquals(listOf(CardAction.StartRoute("Аптека 36.6, Ленина 1")), card.actions)
+        assertEquals(listOf(CardAction.StartRoute("55.75123,37.61789")), card.actions)
     }
 
     @Test
@@ -876,7 +907,7 @@ class PlaceDetailsToolContributorTest {
         val card = cards.shown.single() as AssistantCard.Place
         assertEquals("+7 (916) 123-45-62", card.phone)
         assertEquals(2, card.actions.size)
-        assertEquals(CardAction.StartRoute("Аптека 36.6, Ленина 1"), card.actions[0])
+        assertEquals(CardAction.StartRoute("55.75123,37.61789"), card.actions[0])
         val callAction = card.actions[1] as CardAction.Call
         assertFalse("call ref must be opaque, was: ${callAction.placeRef}", callAction.placeRef.contains("916"))
         assertTrue(starter.calls.isEmpty())
@@ -897,7 +928,7 @@ class PlaceDetailsToolContributorTest {
 
         val card = cards.shown.single() as AssistantCard.Place
         assertNull(card.phone)
-        assertEquals(listOf(CardAction.StartRoute("Аптека 36.6, Ленина 1")), card.actions)
+        assertEquals(listOf(CardAction.StartRoute("55.75123,37.61789")), card.actions)
     }
 
     @Test
@@ -966,7 +997,7 @@ class PlaceDetailsToolContributorTest {
             shownInCallback = cards.shown.isNotEmpty()
             pendingInCallback = dispatcher.createPending(
                 PlaceCallDispatcher.PendingRequest(
-                    candidate = PlaceCandidate(presented, "osm", "Аптека 36.6, Ленина 1"),
+                    candidate = PlaceCandidate(presented, "osm", "55.75123,37.61789"),
                     query = "Аптека 36.6",
                     city = null,
                     turnId = 1L,

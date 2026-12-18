@@ -6,15 +6,16 @@ Scope: `:app:testDebugUnitTest` on this Windows host
 
 ## Summary
 
-Latest full-suite run on the shipped tree (2026-12-18): `:app:testDebugUnitTest` =
-11,240 completed, 23 failed (exactly the documented Windows baseline: the 19 failures
-below including `SettingsViewModelTest` 3, plus the 4 fail-fast
-`WebhookTelemetryClientTest` loopback failures), 2 skipped; `:app:lintDebug` and
-`:app:detekt` passed on the frozen baselines. Status remains OPEN — no new failures
-were attributed to that work, and the classes below (plus
+Latest full-suite run (2026-12-18, assistant-reported-bugs validation):
+`:app:testDebugUnitTest` ran 11,334 tests, 23 failed (exactly the documented Windows
+baseline: the 19 failures below including `SettingsViewModelTest` 3, plus the 4
+fail-fast `WebhookTelemetryClientTest` loopback failures), 2 skipped;
+`:app:lintDebug` and `:app:detekt` passed on the frozen baselines. Status remains
+OPEN — no new failures were attributed to that work, and the classes below (plus
 `RuleShareTest`/`BackupManagerRestoreTest` and `CodexR2PolishTest`, 1 failure, in the
-same baseline run) stay the extended baseline. The previous run (2026-12-17) was
-11,060 completed / 23 failed / 2 skipped.
+same baseline run) stay the extended baseline. The previous run (2026-12-18 shipped
+tree) was 11,240 completed / 23 failed / 2 skipped; the run before that (2026-12-17)
+was 11,060 completed / 23 failed / 2 skipped.
 
 `AGENTS.md` documents `RuleShareTest`, `BackupManagerRestoreTest` and the fail-fast
 `WebhookTelemetryClientTest` network failures as the known non-green parts of the Windows

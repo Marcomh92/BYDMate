@@ -70,7 +70,7 @@ class PlaceDetailsSchemasTest {
 
         assertTrue(description.contains("phone"))
         assertTrue(description.contains("Place card with route/Call"))
-        assertTrue(description.contains("surface=queued"))
+        assertTrue(description.contains("surface=deferred or queued"))
         assertTrue(description.contains("status=multiple_matches"))
         assertTrue(description.contains("selection set to its number or label"))
         assertTrue(description.contains("show_choices=true"))

@@ -11,8 +11,11 @@ import io.mockk.mockk
 import java.io.IOException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -327,6 +330,55 @@ class CompositeContactsProviderTest {
             val result = composite.search("Иван", limit = 2)
             assertEquals(2, result.getOrThrow().size)
         }
+    }
+
+    // Virtual time: the vendor layer stalls for a minute but the composite budget cuts it
+    // at 2.5 s and the search still completes honestly-empty instead of hanging.
+    @Test fun `stalled vendor layer times out at exactly 2500ms without hanging the search`() = runTest {
+        coEvery { vendor.contacts() } coAnswers {
+            delay(60_000L)
+            listOf(contact(0, "Иван Вендор", phone("+79161234567")))
+        }
+        val local = CompositeContactsProvider(
+            context, primary, vendor, pbap,
+            StandardTestDispatcher(testScheduler),
+        ).also { it.nowMs = { now } }
+
+        val result = local.search("Иван")
+
+        assertTrue(result.isSuccess)
+        assertEquals(emptyList<Contact>(), result.getOrThrow())
+        assertEquals(2_500L, testScheduler.currentTime)
+    }
+
+    @Test fun `stalled pbap layer times out at exactly its 11s budget without hanging the search`() = runTest {
+        assertEquals(11_000L, PbapContactsSource.TOTAL_TIMEOUT_MS + 1_000L)
+        coEvery { pbap.contacts() } coAnswers {
+            delay(60_000L)
+            listOf(contact(0, "Иван PBAP", phone("+79161234567")))
+        }
+        val local = CompositeContactsProvider(
+            context, primary, vendor, pbap,
+            StandardTestDispatcher(testScheduler),
+        ).also { it.nowMs = { now } }
+
+        val result = local.search("Иван")
+
+        assertTrue(result.isSuccess)
+        assertEquals(emptyList<Contact>(), result.getOrThrow())
+        assertEquals(11_000L, testScheduler.currentTime)
+    }
+
+    @Test fun `primary permission denial is not masked by layer hits`() {
+        permissionAnswer = PackageManager.PERMISSION_DENIED
+        coEvery { vendor.contacts() } returns listOf(contact(0, "Иван Вендор", phone("+79161234567")))
+        coEvery { pbap.contacts() } returns listOf(contact(0, "Иван PBAP", phone("+79161234567")))
+        runBlocking {
+            val result = composite.search("Иван")
+            assertTrue(result.exceptionOrNull() is ContactsAccessDenied)
+        }
+        coVerify(exactly = 0) { vendor.contacts() }
+        coVerify(exactly = 0) { pbap.contacts() }
     }
 
     @Test fun `a thrown primary error is contained as a failure result when all layers are empty`() {

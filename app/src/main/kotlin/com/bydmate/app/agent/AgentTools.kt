@@ -14,6 +14,7 @@ import com.bydmate.app.agent.cards.CardPayloads
 import com.bydmate.app.agent.cards.CardPresenter
 import com.bydmate.app.agent.cards.CardSurfaceHints
 import com.bydmate.app.agent.nav.NavigationStateStore
+import com.bydmate.app.agent.nav.routeDestinationLabel
 
 import com.bydmate.app.cluster.ClusterMode
 import com.bydmate.app.cluster.ClusterVoiceControl
@@ -1010,6 +1011,7 @@ class AgentTools @Inject @Suppress("LongParameterList") constructor( // Hilt-inj
             CardDisposition.SHOWN ->
                 "The weather card is on screen; use only the forecast data in this result."
             CardDisposition.QUEUED -> CardSurfaceHints.QUEUED
+            CardDisposition.DEFERRED -> CardSurfaceHints.DEFERRED
             CardDisposition.FAILED -> CardSurfaceHints.FAILED
             CardDisposition.UNAVAILABLE -> CardSurfaceHints.UNAVAILABLE
         }
@@ -2253,8 +2255,7 @@ class AgentTools @Inject @Suppress("LongParameterList") constructor( // Hilt-inj
             ?.takeIf { hubFamily == null || hubFamily == it.guidanceFamily() }
             ?.destination
             ?.takeIf { it.isNotBlank() }
-        val destination = trackedDestination
-            ?: facts.destination.takeIf { it.isNotBlank() }
+        val destination = routeDestinationLabel(trackedDestination, facts.destination)
         return JSONObject().apply {
             put("destination_known", destination != null)
             destination?.let { put("destination", it) }

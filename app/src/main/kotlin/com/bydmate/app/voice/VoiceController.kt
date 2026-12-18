@@ -14,6 +14,7 @@ import com.bydmate.app.agent.DriverMemory
 import com.bydmate.app.agent.cards.CardAction
 import com.bydmate.app.agent.cards.CardActionExecutor
 import com.bydmate.app.agent.cards.CardActionOutcome
+import com.bydmate.app.agent.cards.CardEmissionGate
 import com.bydmate.app.agent.choice.ChoiceIndexParser
 import com.bydmate.app.agent.choice.ChoiceOutcome
 import com.bydmate.app.agent.choice.ChoiceSelection
@@ -35,6 +36,7 @@ import com.bydmate.app.util.AppStrings
 import com.bydmate.app.util.appLocalizedContext
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.CoroutineScope
@@ -57,6 +59,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -152,6 +155,15 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
         overlay.onAnchor(ListeningOverlay.overlayGeometry.value)
     }
 
+    // Method injection too; null in tests that predate speech-delayed cards, which keeps the
+    // old immediate-publish behavior there and leaves existing constructor calls intact.
+    @Volatile private var cardEmissionGate: CardEmissionGate? = null
+
+    @Inject
+    internal fun injectCardEmissionGate(gate: CardEmissionGate) {
+        cardEmissionGate = gate
+    }
+
     // Test seam: dispatcher of the controller's process-lifetime scope. The scope is created
     // lazily on first use so tests can swap in a virtual-time dispatcher right after construction;
     // a later write has no effect. Production keeps the default.
@@ -209,6 +221,12 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
     // half-commanded. processingUtterance is retained as a flag for the busy-drop path.
     @Volatile private var processingUtterance = false
     private val stopRequested = AtomicBoolean(false)
+    private val activeSpeechHold = AtomicReference<CardEmissionGate.SpeechHold?>(null)
+    // Test seam: bounded wait for a legacy single-utterance speak() whose audio-start callback
+    // never fires; on expiry the successful turn's held cards are flushed instead of staying lost.
+    // The bound is wall-clock, so a synthesis slower than this may flush held cards before its
+    // first audible write.
+    internal var speechHoldWatchdogMs: Long = SPEECH_HOLD_WATCHDOG_MS
     // Playback window of the continuous session: while our own TTS is audible and for
     // TTS_ECHO_GRACE_MS after it, the mic hears the agent's voice too, and the car has no working
     // echo cancellation. Frames captured in the window never reach the recognizer: the echo would
@@ -456,6 +474,7 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
         // Cancel any preview sample still queued or decoding before barge-in stops TTS.
         runCatching { voiceSamples?.stop() }
         // Barge-in: kill any ongoing TTS so it neither talks over the user nor bleeds into capture.
+        cancelSpeechHold()
         runCatching { ttsEngine.stop() }
         lastSpeakingSeenMs = 0L
         processingUtterance = false
@@ -734,6 +753,7 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
      *  down the continuous listening session, then cues the driver that the mic is open. */
     private fun bargeInPlayback(cause: Long) {
         Trace.event(TraceArea.VOICE, "barge-in", "by" to "ptt", by = cause)
+        cancelSpeechHold()
         runCatching { ttsEngine.stop() }
         lastSpeakingSeenMs = 0L
         pendingClose?.takeIf { it.job.isActive }?.job?.cancel()
@@ -763,6 +783,7 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
         // entry point (settings test, automation) and must judge its own instant.
         agentOrchestrator.clearTrigger()
         stopRequested.set(true)   // (1) gate every continuation before cancelling anything
+        cancelSpeechHold()
         runCatching { ttsEngine.stop() }
         // The half-streamed answer would otherwise flash again when the next session opens.
         runCatching { clearDialogHook() }
@@ -939,6 +960,7 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
         var duckLease: AutoVoiceDuck.Lease? = null
         var syncDuck: Int? = null
         try {
+            cancelSpeechHold()
             runCatching { ttsEngine.stop() }
             lastSpeakingSeenMs = 0L
             pendingClose?.takeIf { it.job.isActive }?.job?.cancel()
@@ -1137,19 +1159,32 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
     /** Close-after-command toggle: a done command or a final agent answer closes the session once
      *  the reply is heard, or, when nothing was said aloud, once the text had time to be read.
      *  The gate read is guarded: a failed settings read keeps the session open, as before. */
-    private fun closeAfterCommand(text: String, spoken: Boolean, reply: TtsEngine.SpeechQueue? = null) {
+    private fun closeAfterCommand(
+        text: String,
+        spoken: Boolean,
+        reply: TtsEngine.SpeechQueue? = null,
+        hold: CardEmissionGate.SpeechHold? = null,
+    ) {
         if (sessionJob == null || !runCatching { gate.closeAfterCommand() }.getOrDefault(false)) return
-        scheduleSessionClose("auto-close", waitForSpeech = spoken, dwellMs = readingDwellMs(text, spoken = false), reply = reply)
+        scheduleSessionClose(
+            "auto-close",
+            waitForSpeech = spoken,
+            dwellMs = readingDwellMs(text, spoken = false),
+            reply = reply,
+            closingHold = hold,
+        )
     }
 
     /** Closes the running session after the reply: with [waitForSpeech] once playback began and
      *  ended (the whole [reply] queue when the reply was queued), else after [dwellMs]. [reason]
-     *  goes to the session-stop trace. A newer close replaces a pending one. */
+     *  goes to the session-stop trace. A newer close replaces a pending one. [closingHold] is the
+     *  closing turn's speech hold; only it may be flushed before stop, never a newer turn's. */
     private fun scheduleSessionClose(
         reason: String,
         waitForSpeech: Boolean,
         dwellMs: Long = 0L,
         reply: TtsEngine.SpeechQueue? = null,
+        closingHold: CardEmissionGate.SpeechHold? = null,
     ) {
         val closingJob = sessionJob ?: return
         Log.i(TAG, "$reason auto-close armed: waitForSpeech=$waitForSpeech queued=${reply != null} dwellMs=$dwellMs")
@@ -1176,7 +1211,13 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
             // PTT restarting a session stops TTS -- the very signal this coroutine
             // waits for -- so only close the session this reply belongs to, never a
             // newer one the user has already started.
-            if (sessionJob === closingJob) stopContinuousSession(reason)
+            if (sessionJob === closingJob) {
+                // Flush only the closing turn's still-held cards before stop cancels the hold, so a
+                // silent reply's valid card is not discarded by the close racing the hold watcher,
+                // while a newer turn's hold (kept across a play_music close) is left for stop.
+                flushSpeechHoldForClose(closingHold)
+                stopContinuousSession(reason)
+            }
         }
         pendingClose = PendingClose(reason, job)
         job.start()
@@ -1443,6 +1484,13 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
             return
         }
         val queue = if (gate.ttsEnabled()) runCatching { ttsEngine.startQueue() }.getOrNull() else null
+        val speechHold = beginSpeechHold(queue)
+        val holdHandedOff = AtomicBoolean(speechHold == null)
+        if (speechHold != null) {
+            currentCoroutineContext()[Job]?.invokeOnCompletion {
+                if (!holdHandedOff.get()) finishSpeechHold(speechHold, flush = false)
+            }
+        }
         // Output messages shown in the orb dialog, indexed by the orchestrator's message id:
         // a later snapshot of the same message replaces its row.
         val shownMessages = mutableListOf<String>()
@@ -1513,10 +1561,12 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
                 cancellableAskJob = null
             }
         }
+        speechHold?.sealAcceptance()
         runCatching { queue?.finish() }
         // Null only when the ask was cancelled, which only the hard stop does: when the ask ended
         // before this turn saw its own cancellation, join() returned normally.
         val result = r ?: run {
+            finishSpeechHold(speechHold, flush = false)
             if (stopRequested.get()) journalAskHardStop(transcript, decodeMs)
             return
         }
@@ -1524,6 +1574,7 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
         // the answer must not resurrect state, TTS, or the orb dialog (the path below has
         // no suspension point that would deliver the cancellation).
         if (stopRequested.get()) {
+            finishSpeechHold(speechHold, flush = false)
             record(VoiceJournalEntry(transcript = transcript, route = VoiceJournalEntry.Route.AGENT,
                 detail = withDecodeMs(transcript, decodeMs), outcome = VoiceJournalEntry.Outcome.ERROR,
                 refusal = VoiceRefusal.HARD_STOP, asrMs = decodeMs), "Agent answer suppressed: hard stop")
@@ -1548,14 +1599,24 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
                     tools = result.tools, answer = result.text, refusal = why, asrMs = decodeMs),
                     "Agent answered: transcript=\"$transcript\" tools=${result.tools.size}")
                 var didSpeak = queuedAny || fillerQueued
+                if (queuedAny && speechHold != null && queue != null) {
+                    holdHandedOff.set(true)
+                    startQueuedHoldWatcher(speechHold, queue)
+                }
                 if (!queuedAny && gate.ttsEnabled()) {
                     // See announce() for why this is stamped at call time, not only per-frame,
                     // and only when speak() actually enqueued playback.
                     val spoken = sanitizeForTts(result.text)
-                    if (spoken.isNotEmpty() && runCatching { ttsEngine.speak(spoken) }.getOrDefault(false)) {
+                    if (speakLegacyAnswer(spoken, speechHold, holdHandedOff)) {
                         noteOwnSpeech(spoken)
                         didSpeak = true
                     }
+                }
+                if (speechHold != null && !holdHandedOff.get()) {
+                    // Successful turn without queued/legacy audio (blank text, enqueue refusal,
+                    // TTS off after a queue existed): silent success still owns the held cards.
+                    finishSpeechHold(speechHold, flush = true)
+                    holdHandedOff.set(true)
                 }
                 // Orb dialog: the orchestrator already fed every output message through
                 // showMessagesHook as it arrived. When no message arrived (ask mocked without
@@ -1573,15 +1634,22 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
                 val reply = queue.takeIf { queuedAny }
                 if (sessionJob != null) when {
                     result.tools.any { it.name == "play_music" && it.ok } ->
-                        scheduleSessionClose(REASON_PLAY_MUSIC, waitForSpeech = true, reply = reply)
+                        scheduleSessionClose(
+                            REASON_PLAY_MUSIC,
+                            waitForSpeech = true,
+                            reply = reply,
+                            closingHold = speechHold,
+                        )
                     result.tools.any { it.name == "end_conversation" && it.ok } ->
                         scheduleSessionClose("user-stop", waitForSpeech = didSpeak,
-                            dwellMs = readingDwellMs(dialogText, spoken = false), reply = reply)
+                            dwellMs = readingDwellMs(dialogText, spoken = false), reply = reply,
+                            closingHold = speechHold)
                     !VoiceText.isQuestion(result.text) && result.tools.all { it.ok } ->
-                        closeAfterCommand(dialogText, didSpeak, reply)
+                        closeAfterCommand(dialogText, didSpeak, reply, speechHold)
                 }
             }
             AgentResult.Disabled -> {
+                finishSpeechHold(speechHold, flush = false)
                 earcon.fail(); _state.value = VoiceUiState.NotUnderstood(transcript)
                 record(VoiceJournalEntry(transcript = transcript, route = VoiceJournalEntry.Route.REFUSED,
                     detail = withDecodeMs(transcript, decodeMs), outcome = VoiceJournalEntry.Outcome.NOT_UNDERSTOOD,
@@ -1589,6 +1657,7 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
                 announce(VoiceOverlayText.notUnderstood(agentIdentity().language, transcript), "Не понял")
             }
             is AgentResult.Error -> {
+                finishSpeechHold(speechHold, flush = false)
                 val lang = agentIdentity().language
                 val reason = VoiceOverlayText.localizeKnownError(lang, result.message)
                 earcon.fail(); _state.value = VoiceUiState.Blocked(reason)
@@ -1597,6 +1666,96 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
                     reason = result.message, refusal = why, asrMs = decodeMs),
                     "Agent error: ${result.message} transcript=\"$transcript\"")
                 announce(VoiceOverlayText.refused(lang, transcript, reason), "Не получилось")
+            }
+        }
+    }
+
+    /**
+     * Speaks a final answer through the legacy single-utterance engine. With a hold, the
+     * audio-start callback reports the first audible write and hands the hold to a watcher; a
+     * blank/refused utterance returns false so the caller flushes the successful turn instead.
+     */
+    private fun speakLegacyAnswer(
+        spoken: String,
+        hold: CardEmissionGate.SpeechHold?,
+        holdHandedOff: AtomicBoolean,
+    ): Boolean {
+        if (spoken.isEmpty()) return false
+        if (hold == null) return runCatching { ttsEngine.speak(spoken) }.getOrDefault(false)
+        val started = CompletableDeferred<Unit>()
+        val accepted = runCatching {
+            ttsEngine.speak(spoken, onAudioStarted = {
+                hold.onSpeechStarted()
+                started.complete(Unit)
+            })
+        }.getOrDefault(false)
+        if (!accepted) return false
+        holdHandedOff.set(true)
+        startLegacyHoldWatcher(hold, started)
+        return true
+    }
+
+    /**
+     * Starts the speech-delayed card hold for this voice turn, if the gate is injected and a TTS
+     * queue was created. The queue's speech-start listener forwards each sentence's first audible
+     * write to the hold; a failed listener install leaves the hold to be flushed on success.
+     */
+    private fun beginSpeechHold(queue: TtsEngine.SpeechQueue?): CardEmissionGate.SpeechHold? {
+        val gate = cardEmissionGate ?: return null
+        if (queue == null) return null
+        val hold = gate.beginSpeechHold { block -> scope.launch { block() } }
+        activeSpeechHold.set(hold)
+        runCatching { queue.setSpeechStartListener { hold.onSpeechStarted() } }
+            .onFailure { Log.w(TAG, "speech start listener install failed: ${it.javaClass.simpleName}") }
+        return hold
+    }
+
+    /** Cancels the active hold (tombstone kept until the turn/watcher finishes it). */
+    private fun cancelSpeechHold() {
+        activeSpeechHold.get()?.cancel()
+    }
+
+    /** Finishes [hold] now and releases the active slot only when it still holds [hold]. */
+    private fun finishSpeechHold(hold: CardEmissionGate.SpeechHold?, flush: Boolean) {
+        if (hold == null) return
+        hold.finish(flush)
+        activeSpeechHold.compareAndSet(hold, null)
+    }
+
+    /**
+     * Natural auto-close path: flush the closing turn's still-held cards before stop. Only takes
+     * the slot when [hold] is still active, so a newer turn's in-flight hold is never flushed.
+     */
+    private fun flushSpeechHoldForClose(hold: CardEmissionGate.SpeechHold?) {
+        if (hold == null) return
+        if (!activeSpeechHold.compareAndSet(hold, null)) return
+        hold.finish(flush = true)
+    }
+
+    /** Keeps the hold alive through playback and flushes silent success when the queue settles. */
+    private fun startQueuedHoldWatcher(hold: CardEmissionGate.SpeechHold, queue: TtsEngine.SpeechQueue) {
+        scope.launch {
+            try {
+                queue.awaitPlayed()
+            } finally {
+                hold.finish(flush = true)
+                activeSpeechHold.compareAndSet(hold, null)
+            }
+        }
+    }
+
+    /**
+     * Keeps a legacy single-utterance hold alive until its audio-start callback fires, bounded by
+     * [speechHoldWatchdogMs] so a silent/failed engine cannot leave the card hidden forever; a
+     * synthesis slower than the wall-clock bound may flush held cards before its first write.
+     */
+    private fun startLegacyHoldWatcher(hold: CardEmissionGate.SpeechHold, started: CompletableDeferred<Unit>) {
+        scope.launch {
+            try {
+                withTimeoutOrNull(speechHoldWatchdogMs.coerceAtLeast(1L)) { started.await() }
+            } finally {
+                hold.finish(flush = true)
+                activeSpeechHold.compareAndSet(hold, null)
             }
         }
     }
@@ -1691,6 +1850,10 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
         // begin (speaking=false -> true) before giving up and closing anyway. Covers offline
         // synth latency and the online 2 s per-sentence timeout with margin.
         private const val SPEAK_START_GRACE_MS = 5_000L
+
+        // Legacy-speak card hold watchdog: a silent/failed engine that never reports its first
+        // audible write must still flush the successful turn's held cards instead of hiding them.
+        private const val SPEECH_HOLD_WATCHDOG_MS = 10_000L
 
         // Session-stop reason of the play_music close; a new phrase never cancels that one.
         private const val REASON_PLAY_MUSIC = "play_music"

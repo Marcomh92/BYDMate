@@ -34,6 +34,28 @@ class SherpaTtsEngineTest {
         engine.speak("   ")      // blank check happens before any JNI path
     }
 
+    // U4: with no audible write there is no audio-started callback — a refused or blank
+    // speak must stay silent on the callback channel too.
+    @Test
+    fun `three-arg speak fires no callback when the model is not ready`() {
+        every { modelManager.isReady(any()) } returns false
+        val engine = SherpaTtsEngine(modelManager)
+        var calls = 0
+
+        assertFalse(engine.speak("привет") { calls++ })
+        assertEquals(0, calls)
+    }
+
+    @Test
+    fun `three-arg speak fires no callback on blank text`() {
+        every { modelManager.isReady(any()) } returns true
+        val engine = SherpaTtsEngine(modelManager)
+        var calls = 0
+
+        assertFalse(engine.speak("   ") { calls++ })
+        assertEquals(0, calls)
+    }
+
     @Test
     fun `stop before any speak does not throw`() {
         every { modelManager.isReady(any()) } returns false

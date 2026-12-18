@@ -30,9 +30,10 @@ import org.json.JSONObject
  * card and returns `confirmation_requested` (a pending record stamped with the current turn id),
  * unless the place has no backend-verified phone, in which case it returns `no_phone` and the card
  * carries no Call action. The phone always comes from backend data, never a model-supplied argument.
- * Card results carry the additive `surface` disposition (`shown`, `queued`, `failed` or
- * `unavailable`) and an English hint telling the model not to claim a card that is still queued
- * or failed; existing status values and result keys stay unchanged.
+ * Card results carry the additive `surface` disposition (`shown`, `deferred`, `queued`, `failed`
+ * or `unavailable`) and an English hint telling the model not to claim a card that is deferred,
+ * still queued or failed; a deferred card is held until the turn's speech starts and is not yet on
+ * screen. Existing status values and result keys stay unchanged.
  */
 @Suppress("TooManyFunctions", "LongParameterList") // one tool flow with its honest JSON branches
 @Singleton
@@ -224,6 +225,7 @@ class PlaceCallFlow @Inject constructor(
         val hint = when (disposition) {
             CardDisposition.SHOWN -> HINT_CONFIRM_CARD
             CardDisposition.QUEUED -> CardSurfaceHints.QUEUED
+            CardDisposition.DEFERRED -> CardSurfaceHints.DEFERRED
             CardDisposition.FAILED -> CardSurfaceHints.FAILED
             CardDisposition.UNAVAILABLE -> HINT_CONFIRM_SPOKEN
         }
@@ -293,6 +295,7 @@ class PlaceCallFlow @Inject constructor(
     private fun noPhoneHint(disposition: CardDisposition): String = when (disposition) {
         CardDisposition.SHOWN -> NO_PHONE_HINT
         CardDisposition.QUEUED -> "$NO_PHONE_HINT ${CardSurfaceHints.QUEUED}"
+        CardDisposition.DEFERRED -> "$NO_PHONE_HINT ${CardSurfaceHints.DEFERRED}"
         CardDisposition.FAILED -> "$NO_PHONE_HINT ${CardSurfaceHints.FAILED}"
         CardDisposition.UNAVAILABLE -> "$NO_PHONE_HINT ${CardSurfaceHints.UNAVAILABLE}"
     }

@@ -49,8 +49,9 @@ import org.json.JSONObject
  * any dialable number shows its card without Call buttons and answers `no_number`. Card data is
  * side-channel only and never enters the tool result or the conversation history; automation
  * turns never resolve, present or dial. Card results carry the additive `surface` disposition
- * (`shown`, `queued`, `failed` or `unavailable`) with an English hint; existing status values and
- * result keys stay unchanged.
+ * (`shown`, `deferred`, `queued`, `failed` or `unavailable`) with an English hint; a deferred
+ * card is held until the turn's speech starts and is not yet on screen. Existing status values
+ * and result keys stay unchanged.
  */
 @Suppress("TooManyFunctions", "LongParameterList") // one contact-call flow: dependencies, resolve/card/pending branches
 @Singleton
@@ -654,15 +655,12 @@ class ContactCallFlow @Inject constructor(
     private fun normalizeKey(value: String): String =
         value.trim().lowercase(Locale.ROOT).replace('ё', 'е').replace(WHITESPACE, " ")
 
-    private fun hintFor(disposition: CardDisposition, asksWhich: Boolean): String = when {
-        asksWhich && disposition == CardDisposition.SHOWN -> HINT_ASK_CARD
-        asksWhich && disposition == CardDisposition.QUEUED -> CardSurfaceHints.QUEUED
-        asksWhich && disposition == CardDisposition.FAILED -> CardSurfaceHints.FAILED
-        asksWhich -> HINT_ASK_SPOKEN
-        disposition == CardDisposition.SHOWN -> HINT_CONFIRM_CARD
-        disposition == CardDisposition.QUEUED -> CardSurfaceHints.QUEUED
-        disposition == CardDisposition.FAILED -> CardSurfaceHints.FAILED
-        else -> HINT_CONFIRM_SPOKEN
+    private fun hintFor(disposition: CardDisposition, asksWhich: Boolean): String = when (disposition) {
+        CardDisposition.SHOWN -> if (asksWhich) HINT_ASK_CARD else HINT_CONFIRM_CARD
+        CardDisposition.QUEUED -> CardSurfaceHints.QUEUED
+        CardDisposition.DEFERRED -> CardSurfaceHints.DEFERRED
+        CardDisposition.FAILED -> CardSurfaceHints.FAILED
+        CardDisposition.UNAVAILABLE -> if (asksWhich) HINT_ASK_SPOKEN else HINT_CONFIRM_SPOKEN
     }
 
     private fun confirmationJson(
@@ -724,6 +722,7 @@ class ContactCallFlow @Inject constructor(
     private fun noNumberHint(disposition: CardDisposition): String = when (disposition) {
         CardDisposition.SHOWN -> NO_NUMBER_HINT
         CardDisposition.QUEUED -> "$NO_NUMBER_HINT ${CardSurfaceHints.QUEUED}"
+        CardDisposition.DEFERRED -> "$NO_NUMBER_HINT ${CardSurfaceHints.DEFERRED}"
         CardDisposition.FAILED -> "$NO_NUMBER_HINT ${CardSurfaceHints.FAILED}"
         CardDisposition.UNAVAILABLE -> "$NO_NUMBER_HINT ${CardSurfaceHints.UNAVAILABLE}"
     }

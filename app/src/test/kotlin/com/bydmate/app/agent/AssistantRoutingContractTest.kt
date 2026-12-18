@@ -173,7 +173,7 @@ class AssistantRoutingContractTest {
             "Not for on-route",
             "places (find_on_route), chargers (find_chargers) or general web search",
             "status=multiple_matches",
-            "surface=queued means the card is not on screen",
+            "surface=deferred or queued means the card is not on screen yet",
         )
         assertFalse(
             "place_details description must not advertise the removed tool",
@@ -312,9 +312,11 @@ class AssistantRoutingContractTest {
     @Test fun `call descriptions promise the conditional surfaces the flows emit`() {
         val contact = functionOf(callContactSchema()).getString("description")
         assertTrue(contact.contains("awaiting_selection, or spoken_only with options and surface=unavailable"))
-        assertTrue(contact.contains("confirmation_requested with a Contact card (surface shown/queued/failed) or surface=unavailable"))
+        assertTrue(contact.contains("confirmation_requested with a Contact card (surface shown/deferred/queued/failed) or surface=unavailable"))
+        assertTrue(contact.contains("deferred/queued/failed means no card on screen yet"))
         val place = functionOf(callPlaceSchema()).getString("description")
-        assertTrue(place.contains("confirmation_requested with a Place card (surface shown/queued/failed) or surface=unavailable"))
+        assertTrue(place.contains("confirmation_requested with a Place card (surface shown/deferred/queued/failed) or surface=unavailable"))
+        assertTrue(place.contains("deferred/queued/failed means no card on screen yet"))
     }
 
     @Test fun `create_automation description keeps the guide-first contract`() {

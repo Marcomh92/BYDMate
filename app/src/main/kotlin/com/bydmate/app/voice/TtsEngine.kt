@@ -15,6 +15,18 @@ interface TtsEngine {
      *  know whether a mute window stamped around the call corresponds to real audio in flight. */
     fun speak(text: String): Boolean
 
+    /**
+     * [speak] variant that invokes [onAudioStarted] once when the engine actually starts writing
+     * the utterance's first audible frames (not when it is merely accepted or synthesized without
+     * output). Engines that cannot report the start invoke the default, which reports a true
+     * enqueue immediately. A callback failure never surfaces to the caller.
+     */
+    fun speak(text: String, onAudioStarted: (() -> Unit)?): Boolean {
+        val started = speak(text)
+        if (started) runCatching { onAudioStarted?.invoke() }
+        return started
+    }
+
     /** Synthesize and play [text] through the LOCAL (offline) engine, bypassing any online source
      *  that may be selected. Intended for previews that must always demonstrate the local voice.
      *  Default delegates to [speak] so plain engines are unaffected. */
@@ -51,6 +63,17 @@ interface TtsEngine {
     /** Plays raw mono PCM float samples through the same track/mute machinery as speak().
      *  Returns false when not ready / superseded. */
     fun playPcm(samples: FloatArray, sampleRate: Int): Boolean = false
+
+    /**
+     * [playPcm] variant that invokes [onAudioStarted] once when playback starts writing audible
+     * frames. Defaults to reporting a true playback immediately; engines with a real audio track
+     * override it. Callback failures never surface to the caller.
+     */
+    fun playPcm(samples: FloatArray, sampleRate: Int, onAudioStarted: (() -> Unit)?): Boolean {
+        val played = playPcm(samples, sampleRate)
+        if (played) runCatching { onAudioStarted?.invoke() }
+        return played
+    }
 
     /** Streaming twin of [playPcm]: plays mono PCM chunks taken from [chunks] as they arrive; an
      *  EMPTY array marks the end of the stream. Blocks the caller until the stream drained or
@@ -97,6 +120,10 @@ interface TtsEngine {
          *  playback. No trailing pause is played when no further text arrives. Default no-op for
          *  engines without boundary support. */
         fun endMessage() {}
+        /** Installs a listener invoked once when each sentence's first audible audio frames are
+         *  written (never for inter-message pauses or failed/superseded writes). Null clears it.
+         *  Must be non-blocking; listener failures never break playback. Default no-op. */
+        fun setSpeechStartListener(listener: (() -> Unit)?) {}
     }
 
     companion object {

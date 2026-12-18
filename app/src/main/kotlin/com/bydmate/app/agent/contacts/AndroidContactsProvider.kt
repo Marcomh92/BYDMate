@@ -23,21 +23,25 @@ import kotlinx.coroutines.withContext
  * Runs on the IO dispatcher with every cursor closed in `use`. [search] keeps the wide SQL
  * prefilter — one `LIKE` per query word plus a digit fragment against both `NORMALIZED_NUMBER` and
  * `NUMBER`, capped by a provider-side limit — and [ContactNormalizer.rank] decides the order, so a
- * reordered name ("иванова маша") still reaches the ranker. It reads the visible phone table and
- * unions rows from the local invisible directory, falling back to raw-contact phone rows when both
- * visible sources are empty; raw fallback ids are encoded below [RAW_ID_BASE] so [details] can load
- * them as well. [details] reads the complete entry for one contact id through one bounded query per
- * data kind (contact header with photo, phones, postal addresses, emails, note) so rows of different
- * kinds are never joined or duplicated; invisible-directory headers query directory-scoped sections.
- * A missing `READ_CONTACTS` grant returns [Result.failure] with a [ContactsAccessDenied] reason
- * instead of throwing out of the tool. Its own logs carry exception class names only; contact
- * args and results are additionally redacted in the agent trace.
+ * reordered name ("иванова маша") still reaches the ranker. SQLite `LIKE` folds only ASCII, so a
+ * non-ASCII needle or an empty ranking also reads a bounded unfiltered snapshot (each phone table
+ * capped at [MAX_ROWS_PER_QUERY] rows; raw rows only when the aggregate tables were empty) and
+ * ranks both sets. It reads the visible phone table and unions rows from the local invisible
+ * directory, falling back to raw-contact phone rows when both visible sources are empty; raw
+ * fallback ids are encoded below [RAW_ID_BASE] so [details] can load them as well. [details] reads
+ * the complete entry for one contact id through one bounded query per data kind (contact header
+ * with photo, phones, postal addresses, emails, note) so rows of different kinds are never joined
+ * or duplicated; invisible-directory headers query directory-scoped sections. A missing
+ * `READ_CONTACTS` grant returns [Result.failure] with a [ContactsAccessDenied] reason instead of
+ * throwing out of the tool. Its logs carry counts/exception class names only; contact args and
+ * results are additionally redacted in the agent trace.
  */
 @Singleton
 @Suppress("TooManyFunctions") // search plus the rich-details sections and their cursor readers, kept with the provider
 class AndroidContactsProvider @Inject constructor(
     @ApplicationContext private val context: Context,
 ) : ContactsProvider {
+    private val phoneQueries = PhoneBookQueryReader(context)
 
     override suspend fun search(
         query: String,
@@ -49,11 +53,42 @@ class AndroidContactsProvider @Inject constructor(
         if (needle.isEmpty()) return Result.success(emptyList())
         return withContext(Dispatchers.IO) {
             val result = runCatching {
-                val matches = queryPhones(needle)
-                val ranked = ContactNormalizer.rank(matches, needle).take(limit.coerceAtLeast(1))
+                val nonAscii = needle.any { it.code > 127 }
+                // SQLite LIKE folds only ASCII: a non-ASCII query can miss Title-case Cyrillic rows
+                // even when a lowercase row ranked. Read the bounded unfiltered snapshot first so
+                // the folded prefilter remains the last provider query (the existing test fake's
+                // last-query recorder observes its lowercase REPLACE args there), then union before
+                // ranking; an empty ASCII ranking still falls back afterwards.
+                val snapshot = if (nonAscii) {
+                    currentCoroutineContext().ensureActive()
+                    phoneQueries.queryAllPhones()
+                } else {
+                    emptyList()
+                }
+                val matches = phoneQueries.queryPhones(needle)
+                var ranked = ContactNormalizer.rank(matches, needle)
+                val needsAll = ranked.isEmpty() || nonAscii
+                if (needsAll) {
+                    currentCoroutineContext().ensureActive()
+                    val all = if (nonAscii) snapshot else phoneQueries.queryAllPhones()
+                    if (all.isNotEmpty()) {
+                        currentCoroutineContext().ensureActive()
+                        Log.d(
+                            TAG,
+                            "contacts search used unfiltered fallback prefiltered=${matches.size} all=${all.size}",
+                        )
+                        val candidates = if (matches.isEmpty()) {
+                            all
+                        } else {
+                            (matches + all).distinctBy { it.id }
+                        }
+                        ranked = ContactNormalizer.rank(candidates, needle)
+                    }
+                }
                 // Postal addresses cost one extra provider query per contact: only the callers
                 // that read them (address lookup) pay for them.
-                if (includeAddresses) attachAddresses(ranked) else ranked
+                val limited = ranked.take(limit.coerceAtLeast(1))
+                if (includeAddresses) attachAddresses(limited) else limited
             }
             val error = result.exceptionOrNull()
             if (error is CancellationException) throw error
@@ -438,225 +473,6 @@ class AndroidContactsProvider @Inject constructor(
         return values.distinct()
     }
 
-    private fun queryPhones(needle: String): List<Contact> {
-        val (selection, args) = buildSelection(needle)
-        val projection = arrayOf(
-            ContactsContract.CommonDataKinds.Phone.CONTACT_ID,
-            ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
-            ContactsContract.CommonDataKinds.Phone.NUMBER,
-            ContactsContract.CommonDataKinds.Phone.TYPE,
-            ContactsContract.CommonDataKinds.Phone.LABEL,
-        )
-        val uri = ContactsContract.CommonDataKinds.Phone.CONTENT_URI.buildUpon()
-            .appendQueryParameter(QUERY_LIMIT_PARAM, QUERY_LIMIT.toString())
-            .build()
-        val grouped = LinkedHashMap<Long, MutableList<ContactPhone>>()
-        val names = HashMap<Long, String>()
-        context.contentResolver.query(uri, projection, selection, args, null)
-            ?.use { cursor -> readRows(cursor, grouped, names) }
-        softValue("invisible phone query failed", Unit) {
-            context.contentResolver.query(
-                invisibleDirectoryUri(uri),
-                projection,
-                selection,
-                args,
-                null,
-            )?.use { cursor -> readRows(cursor, grouped, names) }
-        }
-        if (grouped.isEmpty()) queryRawPhones(grouped, names)
-        return grouped.map { (id, phones) ->
-            Contact(
-                id = id,
-                name = names[id].orEmpty(),
-                phones = prioritize(phones),
-            )
-        }
-    }
-
-    /** Raw-contact fallback when no visible/invisible aggregate phone rows exist. */
-    private fun queryRawPhones(
-        grouped: MutableMap<Long, MutableList<ContactPhone>>,
-        names: MutableMap<Long, String>,
-    ) {
-        val rawNames = readRawNames()
-        if (rawNames.isEmpty()) return
-        readRawPhoneRows(rawNames, grouped, names)
-    }
-
-    private fun readRawNames(): Map<Long, String> {
-        val rawNames = HashMap<Long, String>()
-        softValue("raw contact name query failed", Unit) {
-            context.contentResolver.query(
-                ContactsContract.RawContacts.CONTENT_URI,
-                arrayOf(ContactsContract.RawContacts._ID, RAW_DISPLAY_NAME),
-                null,
-                null,
-                null,
-            )?.use { cursor ->
-                val idCol = cursor.getColumnIndex(ContactsContract.RawContacts._ID)
-                val nameCol = cursor.getColumnIndex(RAW_DISPLAY_NAME)
-                if (idCol >= 0 && nameCol >= 0) {
-                    while (cursor.moveToNext()) {
-                        val name = if (cursor.isNull(nameCol)) "" else cursor.getString(nameCol)?.trim().orEmpty()
-                        if (!cursor.isNull(idCol) && name.isNotEmpty()) {
-                            rawNames[cursor.getLong(idCol)] = name
-                        }
-                    }
-                }
-            }
-        }
-        return rawNames
-    }
-
-    private fun readRawPhoneRows(
-        rawNames: Map<Long, String>,
-        grouped: MutableMap<Long, MutableList<ContactPhone>>,
-        names: MutableMap<Long, String>,
-    ) {
-        val projection = arrayOf(
-            ContactsContract.Data.RAW_CONTACT_ID,
-            ContactsContract.CommonDataKinds.Phone.NUMBER,
-            ContactsContract.CommonDataKinds.Phone.TYPE,
-            ContactsContract.CommonDataKinds.Phone.LABEL,
-        )
-        softValue("raw contact phone query failed", Unit) {
-            context.contentResolver.query(
-                ContactsContract.Data.CONTENT_URI,
-                projection,
-                "${ContactsContract.Data.MIMETYPE} = ?",
-                arrayOf(ContactsContract.CommonDataKinds.Phone.CONTENT_ITEM_TYPE),
-                "${ContactsContract.Data._ID} ASC",
-            )?.use { cursor ->
-                val rawCol = cursor.getColumnIndex(ContactsContract.Data.RAW_CONTACT_ID)
-                val numberCol = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
-                val typeCol = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.TYPE)
-                val labelCol = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.LABEL)
-                if (rawCol >= 0 && numberCol >= 0) {
-                    val columns = RawPhoneColumns(rawCol, numberCol, typeCol, labelCol)
-                    while (cursor.moveToNext()) {
-                        if (!cursor.isNull(rawCol) && !cursor.isNull(numberCol)) {
-                            addRawPhoneRow(cursor, columns, rawNames, grouped, names)
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    private data class RawPhoneColumns(
-        val rawCol: Int,
-        val numberCol: Int,
-        val typeCol: Int,
-        val labelCol: Int,
-    )
-
-    private fun addRawPhoneRow(
-        cursor: Cursor,
-        columns: RawPhoneColumns,
-        rawNames: Map<Long, String>,
-        grouped: MutableMap<Long, MutableList<ContactPhone>>,
-        names: MutableMap<Long, String>,
-    ) {
-        val rawId = cursor.getLong(columns.rawCol)
-        val name = rawNames[rawId] ?: return
-        val number = cursor.getString(columns.numberCol)?.trim().orEmpty()
-        if (number.isEmpty()) return
-        val id = RAW_ID_BASE - rawId
-        names.putIfAbsent(id, name)
-        val type = if (columns.typeCol >= 0 && !cursor.isNull(columns.typeCol)) {
-            cursor.getInt(columns.typeCol)
-        } else {
-            ContactsContract.CommonDataKinds.Phone.TYPE_OTHER
-        }
-        val label = if (columns.labelCol >= 0 && !cursor.isNull(columns.labelCol)) {
-            cursor.getString(columns.labelCol)?.trim()?.takeIf { it.isNotEmpty() }
-        } else {
-            null
-        }
-        grouped.getOrPut(id) { ArrayList() } += ContactPhone(
-            number = number,
-            normalized = ContactNormalizer.normalizeNumber(number),
-            type = type,
-            typeLabel = label,
-        )
-    }
-
-    private fun <T> softValue(label: String, fallback: T, block: () -> T): T {
-        val result = runCatching(block)
-        val error = result.exceptionOrNull()
-        if (error is CancellationException) throw error
-        if (error != null) Log.w(TAG, "$label: ${error.javaClass.simpleName}")
-        return result.getOrDefault(fallback)
-    }
-
-    /**
-     * Builds the wide prefilter: one `LIKE` per query word so a reordered name still prefetches
-     * (the ranker orders them), plus a digit fragment against `NORMALIZED_NUMBER` — the provider's
-     * canonical digit form, separator-proof — with `NUMBER` as the fallback for rows where that
-     * column is empty.
-     *
-     * `LIKE` has no locale-aware fold, so "ё" is folded on the column itself: the prefilter and
-     * [ContactNormalizer.rank] must agree, or a contact stored as "Артём" never reaches the ranker
-     * for a query typed without "ё" (BUG-003). The expression only disables the index, which a
-     * leading `%` already did.
-     */
-    private fun buildSelection(needle: String): Pair<String, Array<String>> {
-        val nameExpr = "REPLACE(REPLACE(" +
-            "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME},'ё','е'),'Ё','Е')"
-        val digits = needle.filter { it.isDigit() }
-        val where = ArrayList<String>()
-        val args = ArrayList<String>()
-        for (word in needle.split(" ").filter { it.length >= MIN_WORD_CHARS }.take(MAX_QUERY_WORDS)) {
-            where += "$nameExpr LIKE ? ESCAPE '\\'"
-            args += "%${escapeLike(word)}%"
-        }
-        if (digits.length >= MIN_QUERY_DIGITS) {
-            where += "(" +
-                "${ContactsContract.CommonDataKinds.Phone.NORMALIZED_NUMBER} LIKE ? ESCAPE '\\' OR " +
-                "${ContactsContract.CommonDataKinds.Phone.NUMBER} LIKE ? ESCAPE '\\'" +
-                ")"
-            args += "%$digits%"
-            args += "%$digits%"
-        }
-        if (where.isEmpty()) {
-            where += "$nameExpr LIKE ? ESCAPE '\\'"
-            args += "%${escapeLike(needle)}%"
-        }
-        return where.joinToString(" OR ") to args.toTypedArray()
-    }
-
-    private fun readRows(
-        cursor: Cursor,
-        grouped: MutableMap<Long, MutableList<ContactPhone>>,
-        names: MutableMap<Long, String>,
-    ) {
-        val idCol = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.CONTACT_ID)
-        val nameCol = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME)
-        val numberCol = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
-        val typeCol = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.TYPE)
-        val labelCol = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.LABEL)
-        while (cursor.moveToNext()) {
-            val id = cursor.getLong(idCol)
-            val name = cursor.getString(nameCol)?.trim().orEmpty()
-            val number = cursor.getString(numberCol)?.trim().orEmpty()
-            if (name.isEmpty() || number.isEmpty()) continue
-            names.putIfAbsent(id, name)
-            grouped.getOrPut(id) { ArrayList() } += ContactPhone(
-                number = number,
-                normalized = ContactNormalizer.normalizeNumber(number),
-                type = cursor.getInt(typeCol),
-                typeLabel = cursor.getString(labelCol),
-            )
-        }
-    }
-
-    /** Mobile-ish numbers first, capped at three per contact. */
-    private fun prioritize(phones: List<ContactPhone>): List<ContactPhone> =
-        (phones.filter { it.type == ContactsContract.CommonDataKinds.Phone.TYPE_MOBILE } +
-            phones.filter { it.type != ContactsContract.CommonDataKinds.Phone.TYPE_MOBILE })
-            .distinctBy { it.normalized.ifEmpty { it.number } }
-            .take(MAX_PHONES)
-
     /**
      * Adds postal rows per contact (one query per contact, only when the caller asked for
      * addresses). The first formatted address goes into [Contact.address] for navigation and every
@@ -688,23 +504,7 @@ class AndroidContactsProvider @Inject constructor(
         }
     }
 
-    private fun invisibleDirectoryUri(uri: Uri): Uri = uri.buildUpon()
-        .appendQueryParameter(
-            ContactsContract.DIRECTORY_PARAM_KEY,
-            ContactsContract.Directory.LOCAL_INVISIBLE.toString(),
-        )
-        .build()
-
     private fun isRawId(contactId: Long): Boolean = contactId <= RAW_ID_BASE
-
-    private fun escapeLike(value: String): String {
-        val out = StringBuilder(value.length)
-        for (char in value) {
-            if (char == '%' || char == '_' || char == '\\') out.append('\\')
-            out.append(char)
-        }
-        return out.toString()
-    }
 
     private fun Cursor.stringOrNull(column: String): String? {
         val index = getColumnIndex(column)
@@ -724,20 +524,6 @@ class AndroidContactsProvider @Inject constructor(
 
     private companion object {
         const val TAG = "ContactsProvider"
-        const val MAX_PHONES = 3
-        const val MIN_QUERY_DIGITS = 2
-        const val MIN_WORD_CHARS = 2
-        const val MAX_QUERY_WORDS = 4
-
-        /** Raw-contact fallback ids are encoded as RAW_ID_BASE - rawContactId (always <= base). */
-        const val RAW_ID_BASE = -1_000_000_000_000L
-
-        /** Provider-side bound so a one-character query cannot read the whole phone book. */
-        const val QUERY_LIMIT = 50
-        const val QUERY_LIMIT_PARAM = "limit"
-
-        /** Hidden RawContacts column: the public SDK exposes no display-name constant for it. */
-        const val RAW_DISPLAY_NAME = "display_name"
     }
 }
 

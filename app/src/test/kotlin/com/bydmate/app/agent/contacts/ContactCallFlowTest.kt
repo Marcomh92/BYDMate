@@ -1,10 +1,13 @@
 package com.bydmate.app.agent.contacts
 
+import com.bydmate.app.agent.cards.testCardDispatchers
 import com.bydmate.app.agent.cards.testCardEmissionGate
+import com.bydmate.app.agent.cards.testCardSurfaceArbiter
 import android.app.Application
 import android.provider.ContactsContract.CommonDataKinds.Phone
 import androidx.test.core.app.ApplicationProvider
 import com.bydmate.app.agent.AgentTurnGate
+import com.bydmate.app.agent.SessionSurfaceLease
 import com.bydmate.app.agent.call.AndroidCallStarter
 import com.bydmate.app.agent.call.CallOutcome
 import com.bydmate.app.agent.call.CallStarter
@@ -15,6 +18,7 @@ import com.bydmate.app.agent.cards.AssistantCard
 import com.bydmate.app.agent.cards.CardAction
 import com.bydmate.app.agent.cards.CardEmissionGate
 import com.bydmate.app.agent.cards.CardPresenter
+import com.bydmate.app.agent.cards.CardSurfaceHints
 import com.bydmate.app.agent.cards.FakeCardPresenter
 import com.bydmate.app.agent.choice.ChoiceClock
 import com.bydmate.app.agent.choice.ChoiceOutcome
@@ -307,8 +311,8 @@ class ContactCallFlowTest {
     @Test
     fun `confirmation result carries the queued surface and hint`() = runTest {
         singlePhoneContact()
-        val lease = com.bydmate.app.agent.SessionSurfaceLease(com.bydmate.app.agent.choice.ChoiceClock { now })
-        val arbiter = com.bydmate.app.agent.cards.testCardSurfaceArbiter(lease)
+        val lease = SessionSurfaceLease(ChoiceClock { now })
+        val arbiter = testCardSurfaceArbiter(lease)
         arbiter.beginChoicePresentation("choice-blocker")
         val localGate = CardEmissionGate(arbiter)
         localGate.beginTurn(true)
@@ -318,17 +322,58 @@ class ContactCallFlowTest {
         assertEquals("confirmation_requested", result.getString("status"))
         assertEquals("queued", result.getString("surface"))
         assertEquals(
-            com.bydmate.app.agent.cards.CardSurfaceHints.QUEUED,
+            CardSurfaceHints.QUEUED,
             result.getString("hint"),
         )
         assertTrue(starter.calls.isEmpty())
     }
 
     @Test
+    fun `confirmation result carries the deferred surface and hint while held for speech`() = runTest {
+        singlePhoneContact()
+        // The flow and the arbiter must share one contact dispatcher, or the held card's
+        // verified ref looks dead to the arbiter on release.
+        val lease = SessionSurfaceLease(ChoiceClock { now })
+        val dispatchers = testCardDispatchers(lease, nowMs = { now })
+        val localGate = CardEmissionGate(testCardSurfaceArbiter(lease, dispatchers))
+        localGate.beginTurn(true)
+        val dispatched = mutableListOf<() -> Unit>()
+        val hold = localGate.beginSpeechHold { dispatched += it }
+        val context = ApplicationProvider.getApplicationContext<Application>()
+        val flow = ContactCallFlow(
+            provider,
+            DriverMemoryAliasResolver(),
+            choices,
+            dispatchers.contactCalls,
+            localGate,
+            AgentTurnGate(localGate),
+            AppStrings(context),
+        ).apply {
+            nowMs = { now }
+            injectCardPresenter(cards)
+        }
+
+        val result = JSONObject(flow.execute(JSONObject().put("contact", "Маша")))
+
+        assertEquals("confirmation_requested", result.getString("status"))
+        assertEquals("deferred", result.getString("surface"))
+        assertEquals(
+            CardSurfaceHints.DEFERRED,
+            result.getString("hint"),
+        )
+        assertTrue(cards.shown.isEmpty())
+        assertTrue(dispatchers.starter.calls.isEmpty())
+
+        hold.onSpeechStarted()
+        dispatched.forEach { it() }
+        assertEquals(1, cards.shown.size)
+    }
+
+    @Test
     fun `confirmation result carries the failed surface and hint`() = runTest {
         singlePhoneContact()
         cards.showResult = false
-        val localGate = com.bydmate.app.agent.cards.testCardEmissionGate()
+        val localGate = testCardEmissionGate()
         localGate.beginTurn(true)
 
         val result = JSONObject(flowOnGate(localGate).execute(JSONObject().put("contact", "Маша")))
@@ -336,7 +381,7 @@ class ContactCallFlowTest {
         assertEquals("confirmation_requested", result.getString("status"))
         assertEquals("failed", result.getString("surface"))
         assertEquals(
-            com.bydmate.app.agent.cards.CardSurfaceHints.FAILED,
+            CardSurfaceHints.FAILED,
             result.getString("hint"),
         )
         assertTrue(starter.calls.isEmpty())
@@ -346,7 +391,7 @@ class ContactCallFlowTest {
     fun `confirmation result carries the unavailable surface and the spoken hint`() = runTest {
         singlePhoneContact()
         cards.available = false
-        val localGate = com.bydmate.app.agent.cards.testCardEmissionGate()
+        val localGate = testCardEmissionGate()
         localGate.beginTurn(true)
 
         val result = JSONObject(flowOnGate(localGate).execute(JSONObject().put("contact", "Маша")))

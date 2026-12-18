@@ -19,11 +19,11 @@ private const val CALL_CONTACT_DESCRIPTION =
         "option; not for a place — use call_place. Resolve from the phone book only. Several " +
         "matches return a choice list (awaiting_selection, or spoken_only with options and " +
         "surface=unavailable). Otherwise the first request never dials: confirmation_requested " +
-        "with a Contact card (surface shown/queued/failed) or surface=unavailable — ask aloud. " +
+        "with a Contact card (surface shown/deferred/queued/failed) or surface=unavailable — ask aloud. " +
         "Confirm by a card Call tap or a later call with the same contact, optionally " +
         "phone_index or a verified number from a prior lookup (if both are given they must name " +
         "the same row, else invalid_phone_index). Several numbers with no phone_index: ask by " +
-        "position (first, second, …). queued/failed means no card on screen — follow the hint; " +
+        "position (first, second, …). deferred/queued/failed means no card on screen yet — follow the hint; " +
         "no_number means no callable stored number — never invent one."
 
 internal fun callContactSchema(): JSONObject = JSONObject()
@@ -86,8 +86,8 @@ internal fun callPlaceSchema(): JSONObject = JSONObject()
                     "call with show_choices=true to show the choice list (awaiting_selection, or " +
                     "spoken_only with options and surface=unavailable) or ask; never re-ask " +
                     "after a pick. Otherwise the first request returns confirmation_requested " +
-                    "with a Place card (surface shown/queued/failed) or surface=unavailable — " +
-                    "ask aloud. queued/failed means no card on screen — follow the hint; expired " +
+                    "with a Place card (surface shown/deferred/queued/failed) or surface=unavailable — " +
+                    "ask aloud. deferred/queued/failed means no card on screen yet — follow the hint; expired " +
                     "means ask to repeat; no_phone means no verified dialable phone. Confirm via " +
                     "the card's Call tap or a later repeat with the same query or card option, " +
                     "which places the call.",

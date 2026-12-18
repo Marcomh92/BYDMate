@@ -61,6 +61,18 @@ internal fun NavigationStateStore.Route.guidanceFamily(): NavGuidanceHub.Guidanc
     if (providerId == GoogleMapsNavigationProvider.ID) NavGuidanceHub.GuidanceFamily.GOOGLE
     else NavGuidanceHub.GuidanceFamily.YANDEX
 
+/**
+ * Destination label for route-status output: a coordinate-only tracked destination (for example
+ * one started from a Place card) yields to the live human-readable route-fact destination, while a
+ * text destination or a route with no fact label stays as tracked.
+ */
+internal fun routeDestinationLabel(trackedDestination: String?, factsDestination: String?): String? {
+    val tracked = trackedDestination?.takeIf { it.isNotBlank() }
+    val facts = factsDestination?.takeIf { it.isNotBlank() }
+    if (tracked != null && facts != null && parseRouteCoordinates(tracked) != null) return facts
+    return tracked ?: facts
+}
+
 private val ROUTE_COORDINATES = Regex("""(-?\d{1,3}(?:\.\d+)?)\s*[,;]\s*(-?\d{1,3}(?:\.\d+)?)""")
 
 /**

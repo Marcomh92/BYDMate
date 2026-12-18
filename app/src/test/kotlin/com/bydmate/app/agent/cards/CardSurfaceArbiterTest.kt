@@ -34,11 +34,16 @@ import org.junit.Test
  * the lock), confirm preemption, >30-card FIFO drain, presenter unavailable /
  * show-false / show-throws at drain, foreground taken mid-show, dead queued
  * call refs (newer pending survives), protected tap refs, automation origin,
- * and presenter callbacks re-entering the broker without deadlock.
+ * presenter callbacks re-entering the broker without deadlock, and held-for-
+ * speech cards: queue-token hold, epoch/hold-scoped release in order, info
+ * token retention vs actionable presenter-lease swap (exact generation()
+ * operation counts), FAILED release dropping token+refs, dead-ref drops that
+ * spare newer pending, and discard releasing leases exactly once.
  *
  * Tier T1 (a leaked lease pins a stale session forever; a lost queued card
  * loses a call confirmation).
  */
+@Suppress("LargeClass") // one arbiter harness; held-card scenarios sit beside the publish/queue ones they release into
 class CardSurfaceArbiterTest {
 
     private var nowMs = 0L
@@ -587,6 +592,232 @@ class CardSurfaceArbiterTest {
 
         assertFalse(dispatchers.contactCalls.hasPending(atMs = nowMs))
         assertEquals(0, lease.activeCount())
+    }
+
+    // --- held-for-speech cards ---
+
+    @Test
+    fun `held card takes a queue lease without showing and release shows it in place of the token`() {
+        val card = placeCard("p-held")
+
+        assertEquals(CardDisposition.DEFERRED, arbiter.holdCard(presenter, card, holdId = 7L, acceptedEpoch = 0L))
+        assertTrue(presenter.shown.isEmpty())
+        assertEquals("held card owns the queue lease", 1, lease.activeCount())
+        // generation() counts effective lease operations: one acquire for the hold token.
+        val genAfterHold = lease.generation()
+
+        arbiter.releaseHeld(holdId = 7L, upToEpoch = 1L)
+
+        assertEquals(listOf(card), presenter.shown)
+        assertEquals("queue token released, presenter card lease held", 1, lease.activeCount())
+        // Exactly two effective operations on release: queue token released, presenter
+        // `card:<id>` lease acquired by the actionable show. No double release.
+        assertEquals(genAfterHold + 2, lease.generation())
+
+        dismissCard("p-held")
+        assertEquals(0, lease.activeCount())
+        assertEquals(genAfterHold + 3, lease.generation())
+    }
+
+    @Test
+    fun `holding with an unavailable presenter is unavailable and leases nothing`() {
+        presenter.available = false
+
+        assertEquals(
+            CardDisposition.UNAVAILABLE,
+            arbiter.holdCard(presenter, weatherCard("w-held"), holdId = 7L, acceptedEpoch = 0L),
+        )
+        assertEquals(0, lease.activeCount())
+        assertEquals(0, presenter.showCalls)
+    }
+
+    @Test
+    fun `holding under an automation origin is unavailable and leases nothing`() = runTest {
+        val result = lease.asAutomationOrigin {
+            arbiter.holdCard(presenter, weatherCard("w-auto-held"), holdId = 7L, acceptedEpoch = 0L)
+        }
+
+        assertEquals(CardDisposition.UNAVAILABLE, result)
+        assertEquals(0, lease.activeCount())
+    }
+
+    @Test
+    fun `releaseHeld touches only entries of its hold accepted before the epoch`() {
+        arbiter.holdCard(presenter, weatherCard("w-epoch"), holdId = 7L, acceptedEpoch = 1L)
+        arbiter.holdCard(presenter, weatherCard("w-other"), holdId = 8L, acceptedEpoch = 0L)
+
+        arbiter.releaseHeld(holdId = 7L, upToEpoch = 1L)
+
+        assertTrue("accepted at the epoch itself is not before it", presenter.shown.isEmpty())
+        assertEquals(2, lease.activeCount())
+
+        arbiter.releaseHeld(holdId = 7L, upToEpoch = 2L)
+
+        assertEquals(listOf("w-epoch"), presenter.shown.map { it.cardId })
+
+        // The other hold's entry survived both releases untouched.
+        arbiter.releaseHeld(holdId = 8L, upToEpoch = 1L)
+        assertEquals(listOf("w-epoch", "w-other"), presenter.shown.map { it.cardId })
+
+        dismissCard("w-other")
+        assertEquals(0, lease.activeCount())
+    }
+
+    @Test
+    fun `releaseHeld shows held cards in acceptance order`() {
+        arbiter.holdCard(presenter, weatherCard("w-h1"), holdId = 7L, acceptedEpoch = 0L)
+        arbiter.holdCard(presenter, weatherCard("w-h2"), holdId = 7L, acceptedEpoch = 0L)
+        arbiter.holdCard(presenter, weatherCard("w-h3"), holdId = 7L, acceptedEpoch = 0L)
+
+        arbiter.releaseHeld(holdId = 7L, upToEpoch = 1L)
+
+        assertEquals(listOf("w-h1", "w-h2", "w-h3"), presenter.shown.map { it.cardId })
+    }
+
+    @Test
+    fun `discardHeld releases held leases and a later release shows nothing`() {
+        arbiter.holdCard(presenter, weatherCard("w-doomed"), holdId = 7L, acceptedEpoch = 0L)
+        assertEquals(1, lease.activeCount())
+
+        arbiter.discardHeld(holdId = 7L)
+        arbiter.releaseHeld(holdId = 7L, upToEpoch = Long.MAX_VALUE)
+
+        assertTrue(presenter.shown.isEmpty())
+        assertEquals(0, lease.activeCount())
+        assertEquals(0, presenter.showCalls)
+    }
+
+    @Test
+    fun `held card released behind a choice foreground queues and drains after the choice ends`() {
+        sessions.present("place", null, listOf(ChoiceOption("o1", "Depot, Riga")))
+        val card = placeCard("p-held-queued")
+        assertEquals(CardDisposition.DEFERRED, arbiter.holdCard(presenter, card, holdId = 7L, acceptedEpoch = 0L))
+
+        arbiter.releaseHeld(holdId = 7L, upToEpoch = 1L)
+
+        assertTrue("released behind a foreground it queues instead of showing", presenter.shown.isEmpty())
+        assertEquals("choice lease + queue lease", 2, lease.activeCount())
+
+        sessions.cancel()
+
+        assertEquals(listOf(card), presenter.shown)
+        assertEquals(1, lease.activeCount())
+        dismissCard("p-held-queued")
+        assertEquals(0, lease.activeCount())
+    }
+
+    @Test
+    fun `held card whose presenter went away before release is dropped with its lease`() {
+        arbiter.holdCard(presenter, weatherCard("w-gone"), holdId = 7L, acceptedEpoch = 0L)
+        presenter.available = false
+
+        arbiter.releaseHeld(holdId = 7L, upToEpoch = 1L)
+
+        assertTrue(presenter.shown.isEmpty())
+        assertEquals(0, lease.activeCount())
+        assertEquals(0, presenter.showCalls)
+    }
+
+    @Test
+    fun `held call refs are exempt like queued refs and a dead held ref drops only its card`() {
+        val ref = registerPlaceRef()
+        seedPlacePending(ref)
+        assertEquals(
+            CardDisposition.DEFERRED,
+            arbiter.holdCard(presenter, placeCallCard("p-held-call", ref), holdId = 7L, acceptedEpoch = 0L),
+        )
+        assertTrue("held ref must be exempt from pending clears", arbiter.exemptQueuedRefs().contains(ref))
+        assertTrue(arbiter.exemptRefsForIncoming(placeCard("p-next")).contains(ref))
+
+        // A newer pending kills the held card's ref; releasing must drop only that card.
+        val refB = registerPlaceRef(name = "Кофейня")
+        seedPlacePending(refB, query = "Кофейня")
+        assertFalse(dispatchers.placeCalls.isRefLive(ref, atMs = nowMs))
+        // Pending-B lease + held queue token are the two active leases before release.
+        assertEquals(2, lease.activeCount())
+
+        arbiter.releaseHeld(holdId = 7L, upToEpoch = 1L)
+
+        assertTrue("dead-ref held card must be dropped before show", presenter.shown.isEmpty())
+        assertTrue("newer pending must survive the dead held drop", dispatchers.placeCalls.isRefLive(refB, atMs = nowMs))
+        // The dropped held card's queue token is released (no leak); B's pending lease remains.
+        assertEquals(1, lease.activeCount())
+    }
+
+    @Test
+    fun `discarding a held call card drops its pending ref and lease`() {
+        val ref = registerPlaceRef()
+        seedPlacePending(ref)
+        arbiter.holdCard(presenter, placeCallCard("p-held-drop", ref), holdId = 7L, acceptedEpoch = 0L)
+
+        arbiter.discardHeld(holdId = 7L)
+
+        assertFalse(dispatchers.placeCalls.hasPending(atMs = nowMs))
+        assertFalse(arbiter.exemptQueuedRefs().contains(ref))
+        assertEquals(0, lease.activeCount())
+    }
+
+    @Test
+    fun `held informational card keeps its queue token as the visible lease until dismissed`() {
+        val genBeforeHold = lease.generation()
+
+        assertEquals(
+            CardDisposition.DEFERRED,
+            arbiter.holdCard(presenter, weatherCard("w-held-info"), holdId = 7L, acceptedEpoch = 0L),
+        )
+        assertEquals(genBeforeHold + 1, lease.generation())
+
+        arbiter.releaseHeld(holdId = 7L, upToEpoch = 1L)
+
+        assertEquals(listOf("w-held-info"), presenter.shown.map { it.cardId })
+        assertEquals("retained queue token is the visible lease", 1, lease.activeCount())
+        // Informational show retains the provided queue token: zero effective lease
+        // operations during release (contrast the actionable swap: exactly two).
+        assertEquals(genBeforeHold + 1, lease.generation())
+
+        dismissCard("w-held-info")
+
+        assertEquals(0, lease.activeCount())
+        assertEquals(genBeforeHold + 2, lease.generation())
+    }
+
+    @Test
+    fun `held card released against a refusing presenter fails and drops token and call ref`() {
+        val ref = registerPlaceRef()
+        seedPlacePending(ref)
+        arbiter.holdCard(presenter, placeCallCard("p-held-failed", ref), holdId = 7L, acceptedEpoch = 0L)
+        assertEquals("pending lease + held queue token", 2, lease.activeCount())
+        val genAfterHold = lease.generation()
+        presenter.showResult = false
+
+        arbiter.releaseHeld(holdId = 7L, upToEpoch = 1L)
+
+        assertEquals(1, presenter.showCalls)
+        // FAILED releases the queue token and dropDeadRefs releases the pending lease;
+        // the refusing presenter never acquires a card lease. Nothing leaks.
+        assertEquals(0, lease.activeCount())
+        assertEquals(genAfterHold + 2, lease.generation())
+        assertFalse("failed release must drop the held call pending", dispatchers.placeCalls.hasPending(atMs = nowMs))
+    }
+
+    @Test
+    fun `held card released against a throwing presenter fails once and releases its token exactly once`() {
+        arbiter.holdCard(presenter, weatherCard("w-held-throws"), holdId = 7L, acceptedEpoch = 0L)
+        val genAfterHold = lease.generation()
+        presenter.showThrows = IllegalStateException("overlay gone")
+
+        arbiter.releaseHeld(holdId = 7L, upToEpoch = 1L)
+
+        assertTrue(presenter.shown.isEmpty())
+        assertEquals(0, lease.activeCount())
+        assertEquals(genAfterHold + 1, lease.generation())
+
+        // A second release finds no held entry: no double release, no resurrection.
+        arbiter.releaseHeld(holdId = 7L, upToEpoch = Long.MAX_VALUE)
+
+        assertTrue(presenter.shown.isEmpty())
+        assertEquals(0, lease.activeCount())
+        assertEquals(genAfterHold + 1, lease.generation())
     }
 
     /**

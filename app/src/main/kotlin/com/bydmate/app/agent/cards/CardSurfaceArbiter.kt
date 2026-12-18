@@ -24,8 +24,11 @@ import javax.inject.Singleton
  * live pending-call refs before display. Draining acquires the next actionable card's
  * `card:<cardId>` lease (inside the card presenter's `show`) before releasing its queue lease; a
  * queued informational card keeps its `card-queue:<cardId>` lease until it leaves the screen.
- * Queued call refs are exempt from another card's pending-call clearing. Presenter calls run
- * outside this broker's lock. Automation-origin calls never queue or show a surface.
+ * Cards held for speech start already hold the same queue lease from acceptance and are released
+ * into the normal show/replace-or-queue path in acceptance order; held entries share the pending
+ * ref exemption and drop their refs when discarded. Queued call refs are exempt from another
+ * card's pending-call clearing. Presenter calls run outside this broker's lock. Automation-origin
+ * calls never queue or show a surface.
  */
 @Suppress("TooManyFunctions") // single foreground state machine, queue and lease hand-off
 @Singleton
@@ -38,6 +41,7 @@ class CardSurfaceArbiter @Inject constructor(
     private var choiceForegroundId: String? = null
     private var visible: VisibleCard? = null
     private val queue = ArrayDeque<QueuedCard>()
+    private val held = ArrayList<HeldCard>()
     private var showing = false
     private val protectedPlaceRefs = LinkedHashSet<String>()
     private val protectedContactRefs = LinkedHashSet<String>()
@@ -53,6 +57,15 @@ class CardSurfaceArbiter @Inject constructor(
         val card: AssistantCard,
         val presenter: CardPresenter,
         val callRefs: CallRefs,
+        val queueToken: SessionSurfaceLease.Token?,
+    )
+
+    private class HeldCard(
+        val card: AssistantCard,
+        val presenter: CardPresenter,
+        val callRefs: CallRefs,
+        val holdId: Long,
+        val acceptedEpoch: Long,
         val queueToken: SessionSurfaceLease.Token?,
     )
 
@@ -100,49 +113,163 @@ class CardSurfaceArbiter @Inject constructor(
     fun publishCard(presenter: CardPresenter, card: AssistantCard): CardDisposition {
         if (!lease.allowsAcquire()) return CardDisposition.UNAVAILABLE
         if (!presenterAvailable(presenter)) return CardDisposition.UNAVAILABLE
+        return showOrQueue(presenter, card, callRefsOf(card), providedToken = null)
+    }
+
+    /**
+     * Reserves a speech-delayed card at acceptance: validates the lease/presenter, takes the same
+     * unbounded queue lease a queued card owns, and returns [CardDisposition.DEFERRED] without
+     * touching the screen. Later [releaseHeld] moves accepted entries into the normal show or
+     * queue path; [discardHeld] drops them and clears their pending-call refs.
+     */
+    internal fun holdCard(
+        presenter: CardPresenter,
+        card: AssistantCard,
+        holdId: Long,
+        acceptedEpoch: Long,
+    ): CardDisposition {
+        if (!lease.allowsAcquire()) return CardDisposition.UNAVAILABLE
+        if (!presenterAvailable(presenter)) return CardDisposition.UNAVAILABLE
         val refs = callRefsOf(card)
-        val mustQueue: Boolean
+        val token = lease.acquire(QUEUE_SURFACE_PREFIX + card.cardId)
         synchronized(lock) {
-            val blocked = isBlockedLocked()
-            if (blocked || showing) {
-                enqueueLocked(card, presenter, refs)
-                mustQueue = true
+            held += HeldCard(card, presenter, refs, holdId, acceptedEpoch, token)
+        }
+        return CardDisposition.DEFERRED
+    }
+
+    /** Releases held entries of [holdId] accepted before [upToEpoch], in acceptance order. */
+    internal fun releaseHeld(holdId: Long, upToEpoch: Long) {
+        val entries = synchronized(lock) {
+            removeHeldLocked(holdId) { it.acceptedEpoch < upToEpoch }
+        }
+        for (entry in entries) releaseHeldEntry(entry)
+    }
+
+    /** Drops every held entry of [holdId], releasing leases and clearing held call refs. */
+    internal fun discardHeld(holdId: Long) {
+        val entries = synchronized(lock) {
+            removeHeldLocked(holdId) { true }
+        }
+        for (entry in entries) dropHeldEntry(entry)
+    }
+
+    private fun removeHeldLocked(
+        holdId: Long,
+        shouldRemove: (HeldCard) -> Boolean,
+    ): List<HeldCard> {
+        val removed = ArrayList<HeldCard>()
+        val iterator = held.iterator()
+        while (iterator.hasNext()) {
+            val entry = iterator.next()
+            if (entry.holdId == holdId && shouldRemove(entry)) {
+                iterator.remove()
+                removed += entry
+            }
+        }
+        return removed
+    }
+
+    private fun releaseHeldEntry(entry: HeldCard) {
+        if (!lease.allowsAcquire() || !refsLive(entry.callRefs) || !presenterAvailable(entry.presenter)) {
+            dropHeldEntry(entry)
+            return
+        }
+        val disposition = showOrQueue(entry.presenter, entry.card, entry.callRefs, entry.queueToken)
+        if (disposition == CardDisposition.FAILED) dropDeadRefs(entry.callRefs)
+    }
+
+    private fun dropHeldEntry(entry: HeldCard) {
+        entry.queueToken?.release()
+        dropDeadRefs(entry.callRefs)
+    }
+
+    /**
+     * Shared show-or-queue path for immediate and previously held cards. [providedToken] is an
+     * already-owned queue lease from a held entry; it is reused for queueing, kept as the retained
+     * lease of a shown informational card, or released once an actionable card has attached (the
+     * presenter acquires its visible `card:<id>` lease inside show).
+     */
+    private fun showOrQueue(
+        presenter: CardPresenter,
+        card: AssistantCard,
+        refs: CallRefs,
+        providedToken: SessionSurfaceLease.Token?,
+    ): CardDisposition {
+        val mustQueue = synchronized(lock) {
+            if (isBlockedLocked() || showing) {
+                val token = providedToken ?: lease.acquire(QUEUE_SURFACE_PREFIX + card.cardId)
+                queue.addLast(QueuedCard(card, presenter, refs, token))
+                true
             } else {
                 showing = true
-                mustQueue = false
+                false
             }
         }
         if (mustQueue) return CardDisposition.QUEUED
         val shown = safeShow(presenter, card)
-        var requeued = false
-        var hideCard = false
-        synchronized(lock) {
+        val tokensToRelease = ArrayList<SessionSurfaceLease.Token>()
+        val request = ShowRequest(presenter, card, refs, providedToken)
+        val resolution = synchronized(lock) {
             showing = false
-            val blockedNow = isBlockedLocked()
-            if (shown && !blockedNow) {
-                visible?.retainedQueueToken?.release()
-                visible = VisibleCard(card, presenter, refs, retainedQueueToken = null)
-            } else if (shown) {
-                // A higher-priority surface took the foreground while the card was attaching:
-                // keep it queued and take it back off screen instead of owning two surfaces.
-                visible?.retainedQueueToken?.release()
-                visible = null
-                enqueueLocked(card, presenter, refs)
-                requeued = true
-                hideCard = true
-            } else if (blockedNow) {
-                enqueueLocked(card, presenter, refs)
-                requeued = true
-            }
+            resolvePresentedLocked(request, shown, tokensToRelease)
         }
-        if (hideCard) hideCardOnPresenter(presenter, card.cardId)
-        if (shown && !hideCard) return CardDisposition.SHOWN
-        if (requeued) {
-            drain()
-            return CardDisposition.QUEUED
-        }
+        tokensToRelease.forEach(SessionSurfaceLease.Token::release)
+        if (resolution.hideCard) hideCardOnPresenter(presenter, card.cardId)
+        if (resolution.disposition == CardDisposition.SHOWN) return CardDisposition.SHOWN
         drain()
-        return CardDisposition.FAILED
+        return resolution.disposition
+    }
+
+    private class ShowResolution(
+        val disposition: CardDisposition,
+        val hideCard: Boolean = false,
+    )
+
+    private class ShowRequest(
+        val presenter: CardPresenter,
+        val card: AssistantCard,
+        val refs: CallRefs,
+        val providedToken: SessionSurfaceLease.Token?,
+    )
+
+    /**
+     * Classifies the post-show outcome under the lock; appends tokens whose release must happen
+     * outside the lock (a replaced retained token or an unused provided queue token).
+     */
+    private fun resolvePresentedLocked(
+        request: ShowRequest,
+        shown: Boolean,
+        tokensToRelease: MutableList<SessionSurfaceLease.Token>,
+    ): ShowResolution {
+        val presenter = request.presenter
+        val card = request.card
+        val refs = request.refs
+        val providedToken = request.providedToken
+        val blockedNow = isBlockedLocked()
+        if (shown && !blockedNow) {
+            visible?.retainedQueueToken?.let(tokensToRelease::add)
+            val retained = providedToken?.takeIf { card.actions.isEmpty() }
+            if (providedToken != null && card.actions.isNotEmpty()) tokensToRelease += providedToken
+            visible = VisibleCard(card, presenter, refs, retainedQueueToken = retained)
+            return ShowResolution(CardDisposition.SHOWN)
+        }
+        if (shown) {
+            // A higher-priority surface took the foreground while the card was attaching:
+            // keep it queued and take it back off screen instead of owning two surfaces.
+            visible?.retainedQueueToken?.let(tokensToRelease::add)
+            visible = null
+            val token = providedToken ?: lease.acquire(QUEUE_SURFACE_PREFIX + card.cardId)
+            queue.addLast(QueuedCard(card, presenter, refs, token))
+            return ShowResolution(CardDisposition.QUEUED, hideCard = true)
+        }
+        if (blockedNow) {
+            val token = providedToken ?: lease.acquire(QUEUE_SURFACE_PREFIX + card.cardId)
+            queue.addLast(QueuedCard(card, presenter, refs, token))
+            return ShowResolution(CardDisposition.QUEUED)
+        }
+        if (providedToken != null) tokensToRelease += providedToken
+        return ShowResolution(CardDisposition.FAILED)
     }
 
     /**
@@ -215,6 +342,7 @@ class CardSurfaceArbiter @Inject constructor(
         buildSet {
             addAll(callRefsOf(card).all)
             queue.forEach { addAll(it.callRefs.all) }
+            held.forEach { addAll(it.callRefs.all) }
             addAll(protectedPlaceRefs)
             addAll(protectedContactRefs)
         }
@@ -225,6 +353,7 @@ class CardSurfaceArbiter @Inject constructor(
         pruneProtectedRefsLocked()
         buildSet {
             queue.forEach { addAll(it.callRefs.all) }
+            held.forEach { addAll(it.callRefs.all) }
             addAll(protectedPlaceRefs)
             addAll(protectedContactRefs)
         }
@@ -316,15 +445,6 @@ class CardSurfaceArbiter @Inject constructor(
         // the old handle anyway in case a presenter gave the card a different id.
         current.retainedQueueToken?.release()
         return current
-    }
-
-    private fun enqueueLocked(
-        card: AssistantCard,
-        presenter: CardPresenter,
-        callRefs: CallRefs,
-    ) {
-        val token = lease.acquire(QUEUE_SURFACE_PREFIX + card.cardId)
-        queue.addLast(QueuedCard(card, presenter, callRefs, token))
     }
 
     private fun dropQueuedEntry(entry: QueuedCard) {

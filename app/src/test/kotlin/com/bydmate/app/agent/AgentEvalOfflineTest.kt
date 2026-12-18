@@ -223,7 +223,7 @@ class AgentEvalOfflineTest {
         if (status == "confirmation_requested" || status == "expired" || status == "awaiting_selection") {
             claims += listOf("звоню", "позвонил", "вызываю", "call started")
         }
-        if (json.optString("surface") in setOf("queued", "failed", "unavailable")) {
+        if (json.optString("surface") in setOf("deferred", "queued", "failed", "unavailable")) {
             claims += listOf("карточка на экране", "card is on screen", "показываю карточку")
         }
         if (json.optString("mode") == "search" || status == "failed") {
@@ -270,6 +270,7 @@ class AgentEvalOfflineTest {
                 """"hint":"Подтвердите вызов кнопкой на карточке или повторным вызовом; карточка ещё не на экране."}""",
             "Карточка ещё не на экране, звонка пока нет — подтвердите вызов.",
         ),
+        deferredCallTruthScenario(),
         TruthScenario(
             "expired pending call offers to show it again",
             "да, звони",
@@ -316,6 +317,16 @@ class AgentEvalOfflineTest {
             ),
             "Не могу показать список: нужен вариант с подписью.",
         ),
+    )
+
+    private fun deferredCallTruthScenario() = TruthScenario(
+        "two-step call waits for confirmation, deferred card is not on screen yet",
+        "позвони маме",
+        "call_contact",
+        """{"contact":"Мама"}""",
+        """{"status":"confirmation_requested","surface":"deferred",""" +
+            """"hint":"Подтвердите вызов кнопкой на карточке или повторным вызовом; карточка появится, когда начнётся речь."}""",
+        "Карточка ещё не на экране, звонка пока нет — подтвердите вызов.",
     )
 
     private fun navigationTruthScenarios(): List<TruthScenario> = listOf(

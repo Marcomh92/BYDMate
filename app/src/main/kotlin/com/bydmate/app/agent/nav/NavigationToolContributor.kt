@@ -112,8 +112,7 @@ class NavigationToolContributor @Inject constructor(
                 put("stops", JSONArray(route.waypoints.map { it.take(MAX_TEXT) }))
                 put("age_min", ((now - route.startedAtMs) / 60_000L).coerceAtLeast(0L))
             }
-            val destination = route?.destination?.takeIf { it.isNotBlank() }
-                ?: facts.destination.takeIf { it.isNotBlank() }
+            val destination = routeDestinationLabel(route?.destination, facts.destination)
             destination?.let { put("destination", it.take(MAX_TEXT)) }
             val destinationKnown = destination != null
             put("guidance_active", snapshot.active)

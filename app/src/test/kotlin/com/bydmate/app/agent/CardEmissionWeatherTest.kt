@@ -4,6 +4,7 @@ import com.bydmate.app.agent.cards.testCardEmissionGate
 
 import com.bydmate.app.agent.cards.AssistantCard
 import com.bydmate.app.agent.cards.CardEmissionGate
+import com.bydmate.app.agent.cards.CardSurfaceHints
 import com.bydmate.app.agent.cards.FakeCardPresenter
 import com.bydmate.app.data.repository.PlaceRepository
 import io.mockk.coEvery
@@ -20,7 +21,8 @@ import org.junit.Test
 /**
  * `get_weather` card side-channel (U2 surface contract): with a gate present and
  * cards allowed, the returned JSON gains additive `surface`/`hint` fields that
- * honestly report the disposition (shown/queued/failed/unavailable); with no
+ * honestly report the disposition (shown/deferred/queued/failed/unavailable,
+ * deferred while a speech hold keeps the card off screen until TTS starts); with no
  * gate or on an automation-origin turn the forecast JSON is returned raw.
  * Presenter failures never throw into the tool result.
  */
@@ -164,6 +166,32 @@ class CardEmissionWeatherTest {
         assertTrue("the card waits behind the choice foreground", presenter.shown.isEmpty())
     }
 
+    // U4: during a speech hold the weather card is deferred — the result says so honestly
+    // (surface=deferred + deferred hint), nothing is shown yet, the forecast stays intact.
+    @Test fun `held weather card reports surface deferred`() = runTest {
+        stubCityPath()
+        val heldGate = testCardEmissionGate()
+        val dispatched = mutableListOf<() -> Unit>()
+        val hold = heldGate.beginSpeechHold { dispatched += it }
+        val t = agentTools(placeRepository = places, weatherClient = weather)
+            .also { it.injectCardEmission(presenter, heldGate) }
+
+        val result = JSONObject(t.execute(call("Сочи")))
+
+        assertEquals("deferred", result.getString("surface"))
+        assertEquals(
+            CardSurfaceHints.DEFERRED,
+            result.getString("hint"),
+        )
+        assertEquals("Сочи", result.getString("location"))
+        assertEquals(21.4, result.getJSONObject("now").getDouble("temp_c"), 0.0)
+        assertTrue("the card is held for speech start", presenter.shown.isEmpty())
+
+        hold.onSpeechStarted()
+        dispatched.forEach { it() }
+        assertEquals(1, presenter.shown.size)
+    }
+
     // L1.6: a forecast that is not JSON at all cannot even be re-serialized with the
     // surface fields — the raw forecast string comes back untouched (no card, no throw).
     @Test fun `unparseable forecast returns the raw result without surface fields`() = runTest {
@@ -228,7 +256,8 @@ class CardEmissionWeatherTest {
 /*
  * Logic Verified: get_weather with a gate present emits AssistantCard.Weather (gate
  * eligibility + tool/kind match permitting) and adds surface/hint fields reporting the
- * honest disposition — shown, queued (behind a choice foreground), failed (throwing
+ * honest disposition — shown, deferred (held for speech start, forecast intact, shown
+ * on release), queued (behind a choice foreground), failed (throwing
  * presenter, condition-less forecast) or unavailable (unavailable/throwing presenter).
  * The forecast data itself is preserved in every case. With no gate or on an
  * automation-suppressed turn the raw forecast JSON is returned with no surface fields.

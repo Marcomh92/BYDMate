@@ -29,6 +29,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import java.util.Locale
 
 private class CapChoicePresenter(var showResult: Boolean = true) : ChoicePresenter {
     override fun isAvailable(): Boolean = true
@@ -100,9 +101,15 @@ class PlaceDetailsResultCapTest {
         assertEquals(hostile.name, result.getString("name"))
         assertEquals(hostile.address, result.getString("address"))
         assertEquals(hostile.hoursToday, result.getString("hours"))
-        assertEquals("${hostile.name}, ${hostile.address}", result.getString("destination"))
+        val coordinateDestination = String.format(Locale.US, "%.5f,%.5f", hostile.lat, hostile.lon)
+        assertEquals(coordinateDestination, result.getString("destination"))
 
         val card = cards.shown.single() as AssistantCard.Place
+        assertEquals(coordinateDestination, card.destination)
+        assertEquals(
+            com.bydmate.app.agent.cards.CardAction.StartRoute(coordinateDestination),
+            card.actions.single(),
+        )
         assertEquals(hostile.name, card.name)
         assertEquals(hostile.address, card.address)
         assertEquals(hostile.hoursToday, card.hours)

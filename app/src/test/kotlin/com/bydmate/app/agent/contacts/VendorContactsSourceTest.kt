@@ -18,6 +18,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -256,6 +257,73 @@ class VendorContactsSourceTest {
             "absent byd package must not add its allowlist authority: $queriedAuthorities",
             "com.byd.bluetoothcall" !in queriedAuthorities,
         )
+    }
+
+    @Test fun `known authorities are queried first with trimming and duplicates removed`() {
+        source.authorityProvider = {
+            listOf(
+                "zzz.unknown",
+                " com.byd.bluetoothcall.phonebook ",
+                "com.byd.bluetoothcall",
+                "zzz.unknown",
+                "",
+                "com.android.contacts",
+                "aaa.unknown",
+            )
+        }
+        cursorByAuthority = {
+            matrix(arrayOf("display_name", "number"), arrayOf("Иван Петров", "+79161111111"))
+        }
+        runBlocking { source.contacts() }
+        assertEquals(
+            listOf(
+                "com.byd.bluetoothcall.phonebook",
+                "com.byd.bluetoothcall",
+                "zzz.unknown",
+                "aaa.unknown",
+            ),
+            queriedAuthorities,
+        )
+    }
+
+    @Test fun `authority discovery is capped at six with known authorities first`() {
+        source.authorityProvider = {
+            listOf(
+                "u1.unknown", "u2.unknown", "u3.unknown", "u4.unknown",
+                "u5.unknown", "u6.unknown", "u7.unknown", "com.byd.bluetoothcall",
+            )
+        }
+        cursorByAuthority = {
+            matrix(arrayOf("display_name", "number"), arrayOf("Иван Петров", "+79161111111"))
+        }
+        runBlocking { source.contacts() }
+        assertEquals(6, queriedAuthorities.size)
+        assertEquals("com.byd.bluetoothcall", queriedAuthorities.first())
+        assertEquals(
+            listOf("u1.unknown", "u2.unknown", "u3.unknown", "u4.unknown", "u5.unknown"),
+            queriedAuthorities.drop(1),
+        )
+    }
+
+    @Test fun `rows per authority are capped at two thousand`() {
+        cursorByAuthority = {
+            val cursor = MatrixCursor(arrayOf("display_name", "number"))
+            for (i in 1..2_001) cursor.addRow(arrayOf<Any?>("Контакт $i", "+79160000001"))
+            cursor
+        }
+        runBlocking {
+            val contacts = source.contacts()
+            assertEquals(2_000, contacts.size)
+            assertTrue(contacts.none { it.name == "Контакт 2001" })
+            assertTrue(contacts.any { it.name == "Контакт 2000" })
+        }
+    }
+
+    @Test fun `cancellation from a provider query propagates instead of degrading to empty`() {
+        queryError = kotlinx.coroutines.CancellationException("cancelled")
+        assertThrows(kotlinx.coroutines.CancellationException::class.java) {
+            runBlocking { source.contacts() }
+        }
     }
 
     @Test fun `concurrent readers coalesce behind the cache mutex into one query round`() {

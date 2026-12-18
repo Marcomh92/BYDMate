@@ -12,6 +12,7 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Composite phone-book provider behind the [ContactsProvider] port.
@@ -24,9 +25,10 @@ import kotlinx.coroutines.withContext
  *
  * The permission gate always runs first; vendor/PBAP failures are swallowed (cancellation still
  * propagates) and contacts from layered sources receive stable negative synthetic ids resolved by
- * [details]. Search results keep the existing view contract (mobile-first at most three numbers,
- * address only when requested) while details returns the complete entry. Logs carry counts and
- * exception class names only.
+ * [details]. Vendor and PBAP layers run under bounded budgets so a stalled provider cannot hang the
+ * composite lookup. Search results keep the existing view contract (mobile-first at most three
+ * numbers, address only when requested) while details returns the complete entry. Logs carry counts
+ * and exception class names only.
  */
 @Suppress("TooManyFunctions")
 class CompositeContactsProvider(
@@ -96,10 +98,24 @@ class CompositeContactsProvider(
     }
 
     private suspend fun loadVendor(): List<Contact> =
-        softRun("vendor search", emptyList()) { vendor.contacts() }
+        boundedLayer("vendor search", VENDOR_TIMEOUT_MS) { vendor.contacts() }
 
     private suspend fun loadPbap(): List<Contact> =
-        softRun("pbap search", emptyList()) { pbap.contacts() }
+        boundedLayer("pbap search", PBAP_TIMEOUT_MS) { pbap.contacts() }
+
+    private suspend fun boundedLayer(
+        label: String,
+        timeoutMs: Long,
+        block: suspend () -> List<Contact>,
+    ): List<Contact> = softRun(label, emptyList()) {
+        val contacts = withTimeoutOrNull(timeoutMs) { block() }
+        if (contacts == null) {
+            Log.w(TAG, "$label timed out after ${timeoutMs}ms")
+            emptyList()
+        } else {
+            contacts
+        }
+    }
 
     private suspend fun <T> guardedResult(
         label: String,
@@ -236,5 +252,12 @@ class CompositeContactsProvider(
         const val TAG = "CompositeContacts"
         const val MAX_SEARCH_PHONES = 3
         const val SYNTHETIC_ID_TTL_MS = 10 * 60_000L
+        const val VENDOR_TIMEOUT_MS = 2_500L
+
+        /**
+         * Stays above [PbapContactsSource.TOTAL_TIMEOUT_MS] so PBAP can exhaust its own budget,
+         * close its socket and log before the composite cancels the layer.
+         */
+        const val PBAP_TIMEOUT_MS = PbapContactsSource.TOTAL_TIMEOUT_MS + 1_000L
     }
 }

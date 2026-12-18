@@ -74,6 +74,37 @@ class RouteCoordinatesAndStateTest {
         assertNull(store.current())
     }
 
+    @Test fun `coordinate-only tracked destination yields to the facts label`() {
+        assertEquals(
+            "Аптека 36.6, Ленина 1",
+            routeDestinationLabel("55.75123,37.61789", "Аптека 36.6, Ленина 1"),
+        )
+        // The semicolon spelling is a coordinate destination too.
+        assertEquals("Facts Label", routeDestinationLabel("55.75123;37.61789", "Facts Label"))
+    }
+
+    @Test fun `coordinate tracked destination stays when the facts label is blank or missing`() {
+        assertEquals("55.75123,37.61789", routeDestinationLabel("55.75123,37.61789", ""))
+        assertEquals("55.75123,37.61789", routeDestinationLabel("55.75123,37.61789", "   "))
+        assertEquals("55.75123,37.61789", routeDestinationLabel("55.75123,37.61789", null))
+    }
+
+    @Test fun `text tracked destination wins over a differing facts label`() {
+        assertEquals("Tracked Address", routeDestinationLabel("Tracked Address", "Facts Address"))
+        // An out-of-range pair is not a coordinate destination, so it stays as tracked text.
+        assertEquals("999,999", routeDestinationLabel("999,999", "Facts Address"))
+    }
+
+    @Test fun `blank tracked destination falls back to facts and both blank is null`() {
+        assertEquals("Facts Address", routeDestinationLabel("", "Facts Address"))
+        assertEquals("Facts Address", routeDestinationLabel(null, "Facts Address"))
+        assertEquals("Facts Address", routeDestinationLabel("   ", "Facts Address"))
+        assertNull(routeDestinationLabel(null, null))
+        assertNull(routeDestinationLabel("", ""))
+        assertNull(routeDestinationLabel("  ", null))
+        assertNull(routeDestinationLabel(null, "  "))
+    }
+
     @Test fun `route freshness window stays four hours`() {
         assertEquals(4 * 60 * 60 * 1000L, NavigationStateStore.MAX_ROUTE_AGE_MS)
     }

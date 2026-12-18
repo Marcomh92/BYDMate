@@ -84,7 +84,7 @@ class AgentPromptTest {
         Rule("confirmation_requested not started", "means the call has NOT started: follow its hint"),
         Rule("calling started only from calling status", "Only `calling` or `dial_opened` means a call started"),
         Rule("never Done for a call awaiting confirmation", "never say \"Done\" for a call awaiting confirmation"),
-        Rule("queued/failed surface means no card on screen", "`surface=queued` or `surface=failed` means no card is on screen — never claim otherwise"),
+        Rule("deferred/queued/failed surface means no card on screen", "`surface=deferred` means the card is held until this reply starts speaking (or a silent turn ends) and is not on screen yet; `surface=queued` or `surface=failed` also means no card is on screen — never claim otherwise before a `shown` result"),
         Rule("phantom awaiting-confirmation status stays removed", "awaiting confirmation on the screen", present = false),
         // Calls are two-step; stored numbers never travel in tool JSON, so the prompt must
         // not promise to read a number aloud that the model never received.

@@ -154,6 +154,17 @@ class ContextSnapshotFormatterNavigationTest {
         )
     }
 
+    @Test fun `coordinate tracked destination displays the facts label while the route stays launched`() {
+        val out = navigation(
+            route(destination = "55.75123,37.61789"),
+            snapshot(facts(destination = "Аптека 36.6, Ленина 1", distM = 1200)),
+            hubFamily = NavGuidanceHub.GuidanceFamily.GOOGLE,
+        )
+        assertEquals("Аптека 36.6, Ленина 1", out.getString("destination"))
+        assertEquals("app", out.getString("route_source"))
+        assertTrue(out.getBoolean("destination_known"))
+    }
+
     @Test fun `contributor passes the hub family so a mismatched tracked route stays hidden`() = runTest {
         val realNow = System.currentTimeMillis()
         NavGuidanceHub.updateRouteFacts(

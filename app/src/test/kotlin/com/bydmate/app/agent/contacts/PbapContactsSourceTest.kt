@@ -258,15 +258,90 @@ class PbapContactsSourceTest {
         }
     }
 
-    @Test fun `empty parsed phonebook still counts as a successful fetch for the cache`() {
+    // An empty parse is a failed attempt, not a 5-minute success: both UUIDs are tried,
+    // the empty result is cached only for the brief failure window, then retried.
+    @Test fun `empty parsed phonebook retries both uuids and caches only briefly`() {
         source = newSource(adapterOf(enabled = true, device("AA:00:00:00:00:01")))
         parserContacts = emptyList()
         runBlocking {
             assertEquals(emptyList<Contact>(), source.contacts())
+            assertEquals(PbapObexClient.SERVICE_UUIDS.size, attemptedUuids.size)
             val calls = attemptedDevices.size
             source.contacts()
-            assertEquals(calls, attemptedDevices.size)
+            assertEquals("inside the brief failure window no refetch happens", calls, attemptedDevices.size)
+            now += PbapContactsSource.FAILURE_RETRY_MS + 1
+            source.contacts()
+            assertTrue(
+                "past the failure window (still inside 5 minutes) the source retries",
+                attemptedDevices.size > calls,
+            )
         }
+    }
+
+    @Test fun `empty attempt continues to the next device and returns its phonebook`() {
+        source = newSource(
+            adapterOf(
+                enabled = true,
+                device("AA:00:00:00:00:01"),
+                device("AA:00:00:00:00:02"),
+            ),
+        )
+        var parses = 0
+        source.vCardParser = {
+            parses++
+            if (parses <= PbapObexClient.SERVICE_UUIDS.size) emptyList() else listOf(stubContact("Иван PBAP"))
+        }
+        runBlocking {
+            assertEquals(listOf("Иван PBAP"), source.contacts().map { it.name })
+        }
+        assertTrue(
+            "both devices were attempted: $attemptedDevices",
+            attemptedDevices.toSet().size == 2,
+        )
+    }
+
+    @Test fun `successful fetch closes its socket`() {
+        source = newSource(adapterOf(enabled = true, device("AA:00:00:00:00:01")))
+        runBlocking {
+            assertEquals(listOf("Иван PBAP"), source.contacts().map { it.name })
+        }
+        assertTrue("finally must close the socket", sockets.isNotEmpty() && sockets.all { it.closed.get() })
+    }
+
+    // The total budget caps the whole multi-attempt fetch: with a huge per-attempt cap but a
+    // tiny total budget, the first hung attempt times out at the remaining budget and no
+    // second UUID attempt is started.
+    @Test fun `total budget bounds the whole fetch across attempts`() {
+        val addr = "AA:00:00:00:00:01"
+        source = newSource(adapterOf(enabled = true, device(addr)), Dispatchers.IO)
+        source.fetchTimeoutMs = 60_000L
+        source.totalTimeoutMs = 200L
+        source.nowMs = { System.currentTimeMillis() }
+        blocking.set(true)
+        try {
+            runBlocking {
+                val started = System.currentTimeMillis()
+                val result = source.contacts()
+                val elapsed = System.currentTimeMillis() - started
+                assertEquals(emptyList<Contact>(), result)
+                // The 200 ms budget is a real withTimeoutOrNull on Dispatchers.IO (the fake
+                // exchange blocks a latch, so virtual dispatch would deadlock the scheduler
+                // thread); the deterministic pin is the single-attempt assertion below.
+                assertTrue("total budget took ${elapsed}ms", elapsed < 2_000)
+                assertEquals("no second attempt starts past the total budget", 1, attemptedUuids.size)
+                assertTrue(sockets.any { it.closed.get() })
+            }
+        } finally {
+            blocking.set(false)
+            exchangeLatch.countDown()
+        }
+    }
+
+    @Test fun `total timeout constant is ten seconds`() {
+        assertEquals(10_000L, PbapContactsSource.TOTAL_TIMEOUT_MS)
+        source = newSource(adapterOf(enabled = true, device("AA:00:00:00:00:01")))
+        assertEquals(PbapContactsSource.TOTAL_TIMEOUT_MS, source.totalTimeoutMs)
+        assertEquals(8_000L, source.fetchTimeoutMs)
     }
 
     @Test fun `clearCache forces a refetch inside the ttl`() {

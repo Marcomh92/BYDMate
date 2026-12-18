@@ -24,8 +24,8 @@ internal fun placeDetailsSchema(): JSONObject = JSONObject()
                     "today's opening hours, phone, driving time and a Place card with route/Call " +
                     "actions when known. Backend is selected in Settings. Not for on-route " +
                     "places (find_on_route), chargers (find_chargers) or general web search. " +
-                    "One match returns found and a Place card (surface=queued means the card is " +
-                    "not on screen — follow the hint). Several matches return " +
+                    "One match returns found and a Place card (surface=deferred or queued means the card is " +
+                    "not on screen yet — follow the hint). Several matches return " +
                     "status=multiple_matches with options and no card: if the context identifies " +
                     "one, call again with selection set to its number or label to open it " +
                     "directly; only if still ambiguous call with show_choices=true to show the " +

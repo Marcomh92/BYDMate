@@ -59,6 +59,7 @@ class PbapContactsSource @Inject constructor(
     }
     internal var nowMs: () -> Long = { SystemClock.elapsedRealtime() }
     internal var fetchTimeoutMs: Long = FETCH_TIMEOUT_MS
+    internal var totalTimeoutMs: Long = TOTAL_TIMEOUT_MS
     internal var ioDispatcher: CoroutineDispatcher = io
 
     private val connected: MutableSet<String> = ConcurrentHashMap.newKeySet()
@@ -96,7 +97,14 @@ class PbapContactsSource @Inject constructor(
         }
     }
 
-    /** Returns cached PBAP contacts, refreshing per-device on TTL or Bluetooth connection change. */
+    /**
+     * Returns cached PBAP contacts, refreshing per-device on TTL or Bluetooth connection change.
+     *
+     * A non-empty phonebook is cached for [CACHE_TTL_MS]; an empty parse or failed fetch is treated
+     * as a failure and cached only for [FAILURE_RETRY_MS], so a transient empty reply does not
+     * suppress retries for five minutes. Fetches share a [totalTimeoutMs] budget across the
+     * per-UUID attempts, each itself bounded by [fetchTimeoutMs].
+     */
     suspend fun contacts(): List<Contact> = withContext(ioDispatcher) {
         mutex.withLock {
             val adapter = adapterOrNull() ?: return@withLock emptyList()
@@ -194,17 +202,25 @@ class PbapContactsSource @Inject constructor(
         adapter: BluetoothAdapter,
         devices: List<BluetoothDevice>,
     ): Pair<String, List<Contact>>? {
+        val deadline = nowMs() + totalTimeoutMs.coerceAtLeast(1L)
         for (device in devices.take(MAX_DEVICE_ATTEMPTS)) {
             currentCoroutineContext().ensureActive()
             val address = addressOf(device)
             for (uuid in PbapObexClient.SERVICE_UUIDS) {
                 currentCoroutineContext().ensureActive()
-                val fetched = runCatching { fetchFromDevice(adapter, device, uuid) }.getOrElse { error ->
+                val remaining = deadline - nowMs()
+                if (remaining <= 0L) {
+                    Log.w(TAG, "pbap fetch budget exhausted")
+                    return null
+                }
+                val attemptTimeout = minOf(fetchTimeoutMs.coerceAtLeast(1L), remaining)
+                val fetched = runCatching { fetchFromDevice(adapter, device, uuid, attemptTimeout) }.getOrElse { error ->
                     if (error is CancellationException) throw error
                     Log.w(TAG, "pbap device fetch failed: ${error.javaClass.simpleName}")
                     null
                 }
-                if (fetched != null) return (address ?: "") to fetched
+                if (fetched != null && fetched.isNotEmpty()) return (address ?: "") to fetched
+                if (fetched != null) Log.d(TAG, "pbap attempt returned an empty phonebook")
             }
         }
         return null
@@ -214,6 +230,7 @@ class PbapContactsSource @Inject constructor(
         adapter: BluetoothAdapter,
         device: BluetoothDevice,
         uuid: UUID,
+        timeoutMs: Long,
     ): List<Contact>? {
         runCatching { adapter.cancelDiscovery() }.onFailure { error ->
             Log.w(TAG, "pbap cancelDiscovery failed: ${error.javaClass.simpleName}")
@@ -222,7 +239,7 @@ class PbapContactsSource @Inject constructor(
         return try {
             val active = socketFactory(device, uuid)
             socket = active
-            val result = withTimeoutOrNull(fetchTimeoutMs) {
+            val result = withTimeoutOrNull(timeoutMs) {
                 val exchange = async { blockingFetch(active) }
                 try {
                     FetchResult(exchange.await())
@@ -274,7 +291,12 @@ class PbapContactsSource @Inject constructor(
         private const val TAG = "PbapContacts"
         const val CACHE_TTL_MS = 5 * 60_000L
         const val FAILURE_RETRY_MS = 30_000L
+        // Per-attempt cap keeps the 8 s tolerance for slow RFCOMM phonebooks; the 10 s total
+        // budget below bounds multi-device/UUID retries and lets PBAP close its own socket.
         private const val FETCH_TIMEOUT_MS = 8_000L
+
+        /** Total PBAP budget shared across UUID/device attempts; the composite layer outlives it. */
+        internal const val TOTAL_TIMEOUT_MS = 10_000L
         private const val MAX_DEVICE_ATTEMPTS = 3
     }
 }

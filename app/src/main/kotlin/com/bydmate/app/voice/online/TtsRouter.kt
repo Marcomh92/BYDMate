@@ -93,16 +93,20 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
         return runCatching { runBlocking { backend.configured() } }.getOrDefault(false)
     }
 
-    override fun speak(text: String): Boolean {
+    override fun speak(text: String): Boolean = speak(text, null)
+
+    override fun speak(text: String, onAudioStarted: (() -> Unit)?): Boolean {
         if (text.isBlank()) return false
         val backend = onlineBackend()
         Log.i(TAG, "route: source=${backend?.id ?: OFFLINE}")
-        if (backend == null) return delegate.speak(text)
+        if (backend == null) return delegate.speak(text, onAudioStarted)
         // A new reply supersedes an agent reply queue still awaiting synthesis: its sentences must
         // not play after (or between) the new audio. A previous single speak() is left alone, so
         // an automation's consecutive "speak" actions all still play.
         // Lazy: registered before it can run, so a stop() racing this call cancels it too.
-        val job = scope.launch(start = CoroutineStart.LAZY) { speakOnline(backend, text) }
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            speakOnline(backend, text, onAudioStarted)
+        }
         val entry = InFlight(isQueue = false) { job.cancel() }
         replaceInFlight(entry) { it.isQueue }
         job.invokeOnCompletion { synchronized(inFlightLock) { inFlight.remove(entry) } }
@@ -114,16 +118,24 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
      *  the offline delegate, regardless of which source is currently selected. */
     override fun speakOffline(text: String): Boolean = delegate.speak(text)
 
-    private suspend fun speakOnline(backend: OnlineTtsBackend, text: String) {
+    private suspend fun speakOnline(
+        backend: OnlineTtsBackend,
+        text: String,
+        onAudioStarted: (() -> Unit)?,
+    ) {
         val result = synthesizeOnline(backend, text)
         // A cache hit never suspends, so a stop() that already cancelled this job must be
         // observed here or the interrupted phrase would still play.
         currentCoroutineContext().ensureActive()
         val pcm = result.getOrElse { cause ->
-            reportOnlineFailure(backend, cause, spokenOffline = delegate.isReady() && delegate.speak(text))
+            reportOnlineFailure(
+                backend,
+                cause,
+                spokenOffline = delegate.isReady() && delegate.speak(text, onAudioStarted),
+            )
             return
         }
-        val played = delegate.playPcm(pcm.samples, pcm.sampleRate)
+        val played = delegate.playPcm(pcm.samples, pcm.sampleRate, onAudioStarted)
         Log.i(TAG, "online pcm: samples=${pcm.samples.size} rate=${pcm.sampleRate} played=$played")
         if (!played) Log.w(TAG, "online playback failed; reply stays silent")
     }
@@ -185,6 +197,9 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
     override fun audible(): Boolean = delegate.audible()
 
     override fun playPcm(samples: FloatArray, sampleRate: Int): Boolean = delegate.playPcm(samples, sampleRate)
+
+    override fun playPcm(samples: FloatArray, sampleRate: Int, onAudioStarted: (() -> Unit)?): Boolean =
+        delegate.playPcm(samples, sampleRate, onAudioStarted)
 
     override fun playPcmStream(chunks: BlockingQueue<FloatArray>, sampleRate: Int): Boolean =
         delegate.playPcmStream(chunks, sampleRate)
@@ -290,13 +305,14 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
      *  settled this clause's stream. The value is relative to the stream call and drives the
      *  resume offset, so a reconnect repeats at most the clause (or, with word timings, the word)
      *  that was cut. */
-    private class SettledProgress : StreamProgress {
+    private class SettledProgress(private val onFrameProgress: (Long) -> Unit) : StreamProgress {
         @Volatile
         var settledFrames: Long = 0L
             private set
 
-        // Intentionally unused: synthesis progress is tracked by SessionStream.delivered in onStreamChunk.
-        override fun onFramesWritten(frames: Long) = Unit
+        // Synthesis progress is tracked by SessionStream.delivered in onStreamChunk; playback
+        // frame progress only signals the first audible write of this clause.
+        override fun onFramesWritten(frames: Long) = onFrameProgress(frames)
 
         override fun onPlaybackSettled(frames: Long) {
             settledFrames = frames
@@ -421,6 +437,7 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
         private var prefetchedSession: ClauseSession? = null
         private val prefetchReady = Channel<Unit>(Channel.CONFLATED)
         private val sessionJobs = mutableSetOf<Job>()
+        @Volatile private var speechStartListener: (() -> Unit)? = null
         private val retry = RetryPolicy()
         private val streams = ClauseStreams()
 
@@ -531,7 +548,10 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
 
         private suspend fun playStreamed(session: ClauseSession): ClauseOutcome {
             currentCoroutineContext().ensureActive() // see speakOnline
-            val progress = SettledProgress()
+            val started = AtomicBoolean(false)
+            val progress = SettledProgress { frames ->
+                if (frames > 0 && started.compareAndSet(false, true)) notifySpeechStart()
+            }
             val played = delegate.playPcmStream(session.chunks, session.sampleRate, progress)
             if (!played && !session.outcome.isCompleted) {
                 // The device refused playback while the stream was still running: stop it now,
@@ -575,6 +595,7 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
                     delegate.startQueue().also { offline = it }
                 }
             }
+            queue?.setSpeechStartListener { notifySpeechStart() }
             reportOnlineFailure(backend, cause, spokenOffline = queue != null)
             val (claimed, claimedSession, lost) = streams.takePrefetchHandoff()
             claimedSession?.job?.cancel(CancellationException("switching to local"))
@@ -621,6 +642,17 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
         override fun endMessage() {
             if (synchronized(lock) { superseded }) return
             pending.trySend(QueueInput.MessageEnd)
+        }
+
+        override fun setSpeechStartListener(listener: (() -> Unit)?) {
+            speechStartListener = listener
+        }
+
+        private fun notifySpeechStart() {
+            if (synchronized(lock) { superseded }) return
+            val listener = speechStartListener ?: return
+            runCatching { listener() }
+                .onFailure { Log.w(TAG, "speech start listener failed: ${it.javaClass.simpleName}") }
         }
 
         override fun finish() { pending.close() }
@@ -874,7 +906,7 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
                 val result = synthesizeOnline(backend, clause.text)
                 val pcm = result.getOrElse { return ClauseOutcome(ClauseFailure(it, heard = false), 0, 0) }
                 currentCoroutineContext().ensureActive() // see speakOnline
-                val played = delegate.playPcm(pcm.samples, pcm.sampleRate)
+                val played = delegate.playPcm(pcm.samples, pcm.sampleRate, { notifySpeechStart() })
                 Log.i(TAG, "online clause pcm: samples=${pcm.samples.size} rate=${pcm.sampleRate} played=$played")
                 if (!played) silenced = true
                 return ClauseOutcome(null, pcm.samples.size.toLong(), pcm.sampleRate)
