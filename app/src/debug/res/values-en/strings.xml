@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <!-- Debug-only QA data for the P2-U3 card fixture (never merged into release builds).
+         Every value is at or near the CardValidator limits so screenshots stress wrapping and ellipsis. -->
+    <string name="assistant_fixture_confirm_label" tools:ignore="MissingTranslation">Call this number</string>
+    <string name="assistant_fixture_cancel" tools:ignore="MissingTranslation">Cancel</string>
+    <string name="assistant_fixture_number_mobile" tools:ignore="MissingTranslation">mobile</string>
+    <string name="assistant_fixture_number_home" tools:ignore="MissingTranslation">home</string>
+    <string name="assistant_fixture_number_work" tools:ignore="MissingTranslation">work</string>
+
+    <string name="assistant_fixture_place_title" tools:ignore="MissingTranslation">Albert Heijn Centrum Station</string>
+    <string name="assistant_fixture_place_primary" tools:ignore="MissingTranslation">Stationsplein 112, Amsterdam</string>
+    <string name="assistant_fixture_place_sec1" tools:ignore="MissingTranslation">12.4 km · Open until 23:30</string>
+    <string name="assistant_fixture_place_sec2" tools:ignore="MissingTranslation">0.4 km · Open right now</string>
+
+    <string name="assistant_fixture_contact_title" tools:ignore="MissingTranslation">Anna de Vries-van der Berg</string>
+    <string name="assistant_fixture_contact_sec1" tools:ignore="MissingTranslation">3 min · on the way · 0.4 km</string>
+    <string name="assistant_fixture_contact_sec2" tools:ignore="MissingTranslation">Open until 23:30 · 12.4 km</string>
+
+    <string name="assistant_fixture_weather_location" tools:ignore="MissingTranslation">Amsterdam</string>
+    <string name="assistant_fixture_weather_temp" tools:ignore="MissingTranslation">-12</string>
+    <string name="assistant_fixture_weather_condition" tools:ignore="MissingTranslation">light snow</string>
+    <string name="assistant_fixture_weather_feels" tools:ignore="MissingTranslation">-18</string>
+    <string name="assistant_fixture_weather_wind" tools:ignore="MissingTranslation">8.4</string>
+
+    <string name="assistant_fixture_list_refs_title" tools:ignore="MissingTranslation">Which store to drive to?</string>
+    <string name="assistant_fixture_list_name1" tools:ignore="MissingTranslation">Albert Heijn Centrum Station</string>
+    <string name="assistant_fixture_list_name2" tools:ignore="MissingTranslation">Albert Heijn Damrak</string>
+    <string name="assistant_fixture_list_name3" tools:ignore="MissingTranslation">Albert Heijn Rokin</string>
+    <string name="assistant_fixture_list_name4" tools:ignore="MissingTranslation">Albert Heijn Nieuwendijk</string>
+    <string name="assistant_fixture_list_sec1" tools:ignore="MissingTranslation">0.4 km · Open until 23:30</string>
+    <string name="assistant_fixture_list_sec2" tools:ignore="MissingTranslation">0.6 km · Open until 22:00</string>
+    <string name="assistant_fixture_list_sec3" tools:ignore="MissingTranslation">0.9 km · Open until 23:00</string>
+    <string name="assistant_fixture_list_sec4" tools:ignore="MissingTranslation">1.1 km · Open until 23:00</string>
+
+    <string name="assistant_fixture_list_opts_title" tools:ignore="MissingTranslation">Which option do you prefer?</string>
+    <string name="assistant_fixture_list_opt1" tools:ignore="MissingTranslation">Albert Heijn Centrum Station</string>
+    <string name="assistant_fixture_list_opt2" tools:ignore="MissingTranslation">Albert Heijn Damrak Centre</string>
+    <string name="assistant_fixture_list_opt3" tools:ignore="MissingTranslation">Albert Heijn Rokin Centre</string>
+    <string name="assistant_fixture_list_opt4" tools:ignore="MissingTranslation">Albert Heijn Nieuwendijk 2</string>
+
+    <string name="assistant_fixture_metrics_title" tools:ignore="MissingTranslation">Charging right now</string>
+    <string name="assistant_fixture_metric_label1" tools:ignore="MissingTranslation">Battery level</string>
+    <string name="assistant_fixture_metric_label2" tools:ignore="MissingTranslation">To full charge</string>
+    <string name="assistant_fixture_metric_label3" tools:ignore="MissingTranslation">Range reserve</string>
+    <string name="assistant_fixture_metric_value1" tools:ignore="MissingTranslation">78.45678</string>
+    <string name="assistant_fixture_metric_value2" tools:ignore="MissingTranslation">118.4567</string>
+    <string name="assistant_fixture_metric_value3" tools:ignore="MissingTranslation">312.4567</string>
+    <string name="assistant_fixture_metric_unit1" tools:ignore="MissingTranslation">%</string>
+    <string name="assistant_fixture_metric_unit2" tools:ignore="MissingTranslation">min</string>
+    <string name="assistant_fixture_metric_unit3" tools:ignore="MissingTranslation">kWh</string>
+    <string name="assistant_fixture_button_show_chargers" tools:ignore="MissingTranslation">Show chargers</string>
+    <string name="assistant_fixture_button_climate" tools:ignore="MissingTranslation">Open climate</string>
+    <string name="assistant_fixture_button_find_charger" tools:ignore="MissingTranslation">Find a charger</string>
+
+    <string name="assistant_fixture_rows_title" tools:ignore="MissingTranslation">Trip to work</string>
+    <string name="assistant_fixture_row_label1" tools:ignore="MissingTranslation">Travel time</string>
+    <string name="assistant_fixture_row_label2" tools:ignore="MissingTranslation">Battery on arr</string>
+    <string name="assistant_fixture_row_value1" tools:ignore="MissingTranslation">24 min · 6.1 km · 14:15</string>
+    <string name="assistant_fixture_row_value2" tools:ignore="MissingTranslation">58% · enough reserve</string>
+
+    <string name="assistant_fixture_confirm_call_title" tools:ignore="MissingTranslation">Call Anna de Vries now?</string>
+    <string name="assistant_fixture_confirm_call_target" tools:ignore="MissingTranslation">Anna de Vries-van der Berg · +31 6 1234 48214 · mobile · ext. 204, office 4th floor</string>
+    <string name="assistant_fixture_confirm_numbers_title" tools:ignore="MissingTranslation">Which number to dial?</string>
+    <string name="assistant_fixture_confirm_numbers_target" tools:ignore="MissingTranslation">Anna de Vries-van der Berg, Amsterdam</string>
+</resources>

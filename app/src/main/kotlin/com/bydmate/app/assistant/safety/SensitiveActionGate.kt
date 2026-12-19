@@ -1,0 +1,359 @@
+package com.bydmate.app.assistant.safety
+
+import com.bydmate.app.assistant.core.SystemConfirmationSurfaces
+import com.bydmate.app.assistant.entities.PresentationLog
+import kotlinx.coroutines.CancellationException
+
+/** Status returned to the model when the gate stages a confirmation (Section 4.9). */
+enum class ConfirmationStatus(val wire: String) {
+    /** A yes/no confirmation card: ask "Call <name>?" and wait. */
+    NEEDS_CONFIRMATION("needs_confirmation"),
+
+    /** A number-choice confirmation card: ask which number. */
+    CHOOSE_NUMBER("choose_number"),
+}
+
+/** Why the gate refused an action outright. */
+enum class GateDenyReason(val wire: String) {
+    NOT_IN_AUTOMATION("not_in_automation"),
+
+    /** The action and target do not form a routed pair, e.g. a call to a non-callable entity. */
+    INVALID_TARGET("invalid_target"),
+
+    /**
+     * A system confirmation surface (the automation-rule confirmation overlay in
+     * `ConfirmOverlayManager`) is accepted or visible; no sensitive action may run under it.
+     */
+    CONFIRMATION_VISIBLE("confirmation_visible"),
+}
+
+/** Everything the gate needs about the turn and the call site for one decision. */
+data class GateContext(
+    val origin: ActionOrigin,
+    val turnId: Long,
+    /** The "Always confirm calls" setting: skips the presentation rule for `call`. */
+    val confirmAllCalls: Boolean = false,
+    /** The harness card whose button the driver tapped; only present for [ActionOrigin.CARD_ACTION]. */
+    val tappedCard: TappedCardAction? = null,
+    /**
+     * True when the target has several numbers and the driver has not chosen one yet: a call
+     * then always stages a [ConfirmationStatus.CHOOSE_NUMBER] card so it carries one button per
+     * number, instead of taking the presentation or proposal shortcuts.
+     */
+    val chooseNumber: Boolean = false,
+)
+
+/** Result of [SensitiveActionGate.check]. */
+sealed interface GateDecision {
+    /** The action may run now. */
+    data object Allowed : GateDecision
+
+    /**
+     * The driver must confirm first. The gate staged the confirmation card
+     * `ConfirmCard(action, target)` and recorded [proposal]; [status] is the wire status the tool
+     * returns to the model.
+     */
+    data class ConfirmationRequired(
+        val proposal: Proposal,
+        val status: ConfirmationStatus,
+    ) : GateDecision
+
+    /** The action is refused outright; [reason] names the wire reason. */
+    data class Denied(val reason: GateDenyReason) : GateDecision
+}
+
+/**
+ * The harness gate for sensitive actions (AV-04, Section 4.9).
+ *
+ * Decision order for [check]:
+ * 1. an automation turn is denied with `not_in_automation`;
+ * 2. an invalid action/target pair is denied with `invalid_target`;
+ * 3. while a system confirmation surface is accepted or visible ([SystemConfirmationSurfaces]),
+ *    every sensitive action is denied with `confirmation_visible`, so no new action runs under
+ *    the pending confirmation;
+ * 4. a CARD_ACTION turn whose tapped harness card carries this action and target is allowed (the
+ *    tap confirms), and any open proposal for the pair is marked confirmed;
+ * 5. a call is allowed when its entity target was presented in an earlier turn within 10 minutes
+ *    ([PresentationLog]), unless "Always confirm calls" skips that rule for calls;
+ * 6. a VOICE retry while the harness has armed voice confirmation ([armVoiceConfirmation], the
+ *    answer arrived inside the post-question listening window) that repeats a pair with an open
+ *    proposal from an earlier turn confirms that proposal and is allowed;
+ * 7. otherwise a proposal for (action, target) that was shown on a confirmation card (or confirmed
+ *    by an accepted voice confirmation) in an earlier turn within 10 minutes and was not cancelled
+ *    allows the action, so a chosen number completes the confirmation — and any open proposal for
+ *    the pair is marked CONFIRMED so its state reflects the accepted confirmation;
+ * 8. otherwise the gate stages `ConfirmCard(action, target)`, records the proposal and returns
+ *    [ConfirmationStatus.NEEDS_CONFIRMATION] or [ConfirmationStatus.CHOOSE_NUMBER].
+ *
+ * Steps 5-7 are skipped for a call that still needs a number choice ([GateContext.chooseNumber]):
+ * the number buttons exist only on a confirmation card, so a `CHOOSE_NUMBER` proposal and card
+ * are always staged until the driver names or taps a number.
+ *
+ * The gate is per conversation, like its [PresentationLog]: entity refs restart with a new
+ * conversation, so a new conversation gets a fresh gate.
+ *
+ * The default [systemConfirmationVisible] probe reads the process-wide
+ * [SystemConfirmationSurfaces] registry, so any code in this process that leaves a registered
+ * confirmation also denies sensitive actions here. The probe is fail-closed: an exception from a
+ * supplied probe is logged and treated as visible for that check. `ConfirmOverlayManager`
+ * releases the registration on every terminal outcome, including a failed render, so a broken
+ * overlay cannot keep the gate closed until restart.
+ */
+@Suppress("TooManyFunctions") // decision table plus the proposal lifecycle API
+class SensitiveActionGate(
+    private val presentations: PresentationLog,
+    private val clock: () -> Long = { System.nanoTime() / NANOS_PER_MS },
+    /**
+     * True while a system confirmation surface outside the gate is accepted or visible.
+     * Defaults to the process-wide [SystemConfirmationSurfaces] registry; tests that drive the
+     * real overlay without a terminal outcome must release it or inject `{ false }`.
+     */
+    private val systemConfirmationVisible: () -> Boolean = { SystemConfirmationSurfaces.isVisible() },
+) {
+    private val records = mutableListOf<Proposal>()
+    private var nextProposalId = 1
+    private var voiceConfirmationArmed = false
+
+    /** Runs the Section 4.9 decision table for [action] on [target] in [ctx]. */
+    @Synchronized
+    fun check(action: SensitiveActionKind, target: ActionTarget, ctx: GateContext): GateDecision {
+        denialReason(action, target, ctx)?.let { return GateDecision.Denied(it) }
+        val now = clock()
+        if (ctx.origin == ActionOrigin.CARD_ACTION && ctx.tappedCard == TappedCardAction(action, target)) {
+            confirm(action, target, now)
+            return GateDecision.Allowed
+        }
+        if (allowedByPresentationOrConfirmation(action, target, ctx, now)) {
+            return GateDecision.Allowed
+        }
+        val proposal = stage(action, target, ctx.turnId, now)
+        val status = if (ctx.chooseNumber) ConfirmationStatus.CHOOSE_NUMBER else ConfirmationStatus.NEEDS_CONFIRMATION
+        return GateDecision.ConfirmationRequired(proposal, status)
+    }
+
+    /**
+     * The non-staging allow rules of the decision table: an earlier presentation, the armed
+     * voice confirmation (Section 4.9), or an earlier shown/confirmed proposal. An open proposal
+     * for the pair is marked CONFIRMED whenever one of them allows the action.
+     */
+    private fun allowedByPresentationOrConfirmation(
+        action: SensitiveActionKind,
+        target: ActionTarget,
+        ctx: GateContext,
+        now: Long,
+    ): Boolean {
+        val skipPresentation = action == SensitiveActionKind.CALL && ctx.confirmAllCalls
+        // A pending number choice always needs a card: the number buttons exist only there.
+        val chooseNumberPending = action == SensitiveActionKind.CALL && ctx.chooseNumber
+        val presentationRuleActive = !skipPresentation && !chooseNumberPending
+        val entityTarget = target as? ActionTarget.Entity
+        val targetWasPresented = presentationRuleActive && entityTarget != null &&
+            presentations.wasPresented(
+                entityTarget.ref,
+                ctx.turnId,
+                now,
+                PresentationLog.PRESENTED_WINDOW_MS,
+            )
+        // A VOICE answer accepted while the post-question listening window was open: the harness
+        // armed this turn from the window (the bridge owns the window), and the retry itself is
+        // the confirmation of an earlier open proposal for the same pair.
+        val voiceConfirmed = ctx.origin == ActionOrigin.VOICE &&
+            voiceConfirmationArmed &&
+            !chooseNumberPending &&
+            confirmOpenEarlierProposal(action, target, ctx.turnId, now)
+        if (targetWasPresented || voiceConfirmed) {
+            confirmOpenEarlierProposal(action, target, ctx.turnId, now)
+            return true
+        }
+        if (!chooseNumberPending && hasAllowingProposal(action, target, ctx.turnId, now)) {
+            confirmOpenEarlierProposal(action, target, ctx.turnId, now)
+            return true
+        }
+        return false
+    }
+
+    /**
+     * Arms or clears the voice-confirmation acceptance for the VOICE turn the harness is about to
+     * run (Section 4.9): set by the bridge only when the driver's answer arrives inside the
+     * post-question listening window, and cleared when the turn ends. While armed, a `check` that
+     * retries a pair with an open proposal from an earlier turn confirms that proposal and
+     * allows the action; a retry outside the window is not armed and stages a new proposal.
+     */
+    @Synchronized
+    fun armVoiceConfirmation(armed: Boolean) {
+        voiceConfirmationArmed = armed
+    }
+
+    /** The first outright denial of the decision table (steps 1-3), or null to continue. */
+    private fun denialReason(
+        action: SensitiveActionKind,
+        target: ActionTarget,
+        ctx: GateContext,
+    ): GateDenyReason? = when {
+        ctx.origin == ActionOrigin.AUTOMATION -> GateDenyReason.NOT_IN_AUTOMATION
+        !isRoutedPair(action, target) -> GateDenyReason.INVALID_TARGET
+        confirmationVisible() -> GateDenyReason.CONFIRMATION_VISIBLE
+        else -> null
+    }
+
+    /**
+     * Whether a system confirmation surface is visible, fail-closed: a throwing probe is logged
+     * (class name only) and treated as visible for this check instead of crashing the gate.
+     */
+    @Suppress("TooGenericExceptionCaught") // a broken probe must deny, not crash, the safety check
+    private fun confirmationVisible(): Boolean = try {
+        systemConfirmationVisible()
+    } catch (cancel: CancellationException) {
+        throw cancel
+    } catch (error: Exception) {
+        android.util.Log.w(GATE_TAG, "confirmation-surface probe failed: ${error.javaClass.simpleName}")
+        true
+    }
+
+    /**
+     * Marks the open proposal for (action, target) as shown: its confirmation card just became
+     * visible. An entity target is also recorded as a `CONFIRM_CARD` presentation for the
+     * proposal's turn (AV-04 (a)), stamped by the log's own clock. Returns the shown proposal, or
+     * null when the pair has no open proposal.
+     */
+    @Synchronized
+    fun markShown(action: SensitiveActionKind, target: ActionTarget, atMs: Long = clock()): Proposal? {
+        val index = openProposalIndex(action, target) ?: return null
+        val current = records[index]
+        if (current.state == ProposalState.SHOWN) return current
+        val shown = current.copy(state = ProposalState.SHOWN, shownAtMs = atMs)
+        records[index] = shown
+        val entity = target as? ActionTarget.Entity
+        if (entity != null) presentations.recordConfirmCard(entity.ref, shown.turnId)
+        return shown
+    }
+
+    /**
+     * Confirms the open proposal for (action, target): a tap on the confirmation card's Call or
+     * number button, and any other harness-accepted confirmation. The voice confirmation retry
+     * marks its open proposal CONFIRMED inside [check] when voice confirmation is armed. Returns
+     * false when the pair has no open proposal.
+     */
+    @Synchronized
+    fun confirm(action: SensitiveActionKind, target: ActionTarget, atMs: Long = clock()): Boolean =
+        close(action, target, ProposalState.CONFIRMED, atMs)
+
+    /**
+     * Cancels the open proposal when the driver closes the confirmation. Also the transition for
+     * a staged card that was dropped or superseded before it became visible.
+     */
+    @Synchronized
+    fun cancel(action: SensitiveActionKind, target: ActionTarget, atMs: Long = clock()): Boolean =
+        close(action, target, ProposalState.CANCELLED, atMs)
+
+    /**
+     * Expires the shown proposal for (action, target) when its confirmation card times out
+     * unanswered. A staged card that never became visible cannot expire: returns false.
+     */
+    @Synchronized
+    fun expire(action: SensitiveActionKind, target: ActionTarget, atMs: Long = clock()): Boolean {
+        val index = records.indexOfLast {
+            it.action == action && it.target == target && it.state == ProposalState.SHOWN
+        }
+        if (index < 0) return false
+        records[index] = records[index].copy(state = ProposalState.EXPIRED, closedAtMs = atMs)
+        return true
+    }
+
+    /** The latest open (staged or shown) proposal for (action, target), or null when none is open. */
+    @Synchronized
+    fun openProposal(action: SensitiveActionKind, target: ActionTarget): Proposal? =
+        openProposalIndex(action, target)?.let { records[it] }
+
+    /** True while a confirmation card is visible; the conversation's idle expiry stays suspended. */
+    @Synchronized
+    fun hasVisibleConfirmation(nowMs: Long = clock()): Boolean = records.any { proposal ->
+        proposal.state == ProposalState.SHOWN &&
+            proposal.windowStartMs?.let { start ->
+                (nowMs - start) in 0..PresentationLog.PRESENTED_WINDOW_MS
+            } == true
+    }
+
+    /** Snapshot of every proposal recorded in this conversation, oldest first. */
+    @Synchronized
+    fun proposals(): List<Proposal> = records.toList()
+
+    /** Drops every proposal and resets ids; called when the conversation ends. */
+    @Synchronized
+    fun clear() {
+        records.clear()
+        nextProposalId = 1
+    }
+
+    private fun close(action: SensitiveActionKind, target: ActionTarget, state: ProposalState, atMs: Long): Boolean {
+        val index = openProposalIndex(action, target) ?: return false
+        records[index] = records[index].copy(state = state, closedAtMs = atMs)
+        return true
+    }
+
+    private fun openProposalIndex(action: SensitiveActionKind, target: ActionTarget): Int? =
+        records.indexOfLast { it.action == action && it.target == target && it.isOpen }.takeIf { it >= 0 }
+
+    private fun hasAllowingProposal(
+        action: SensitiveActionKind,
+        target: ActionTarget,
+        currentTurnId: Long,
+        now: Long,
+    ): Boolean = records.any { proposal ->
+        proposal.action == action &&
+            proposal.target == target &&
+            proposal.turnId < currentTurnId &&
+            proposal.allowsLater &&
+            proposal.windowStartMs?.let { start ->
+                (now - start) in 0..PresentationLog.PRESENTED_WINDOW_MS
+            } == true
+    }
+
+    /**
+     * Marks the open proposal for (action, target) staged in an earlier turn as CONFIRMED: the
+     * action is running now through the presentation or voice-confirmation allow rule, so the
+     * proposal state reflects reality (Section 4.9). Returns true when such a proposal was
+     * closed as confirmed.
+     */
+    private fun confirmOpenEarlierProposal(
+        action: SensitiveActionKind,
+        target: ActionTarget,
+        currentTurnId: Long,
+        now: Long,
+    ): Boolean {
+        val index = records.indexOfLast {
+            it.action == action &&
+                it.target == target &&
+                it.isOpen &&
+                it.turnId < currentTurnId
+        }
+        if (index < 0) return false
+        records[index] = records[index].copy(state = ProposalState.CONFIRMED, closedAtMs = now)
+        return true
+    }
+
+    private fun stage(action: SensitiveActionKind, target: ActionTarget, turnId: Long, now: Long): Proposal {
+        val alreadyStaged = records.lastOrNull {
+            it.action == action && it.target == target && it.turnId == turnId && it.state == ProposalState.STAGED
+        }
+        if (alreadyStaged != null) return alreadyStaged
+        records.indices.forEach { index ->
+            val previous = records[index]
+            if (previous.action == action && previous.target == target && previous.state == ProposalState.STAGED) {
+                records[index] = previous.copy(state = ProposalState.CANCELLED, closedAtMs = now)
+            }
+        }
+        val proposal = Proposal(
+            id = "pr${nextProposalId++}",
+            action = action,
+            target = target,
+            turnId = turnId,
+            stagedAtMs = now,
+        )
+        records += proposal
+        return proposal
+    }
+}
+
+private const val GATE_TAG = "SensitiveActionGate"
+private const val NANOS_PER_MS = 1_000_000L

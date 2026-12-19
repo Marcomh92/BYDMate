@@ -52,7 +52,7 @@ class VoiceJournalViewModel @Inject constructor(
     fun clear() = journal.clear()
 }
 
-/** Debug-only screen (RU hardcoded, like AgentChatScreen): the last MAX voice sessions from
+/** Debug-only screen: the last MAX voice sessions from
  *  VoiceJournal (kept across restarts) — what ASR heard, how it routed, the command or the
  *  refusal code, and the outcome. */
 @Composable
@@ -78,7 +78,7 @@ fun VoiceJournalScreen(
             BydBackButton(onClick = onBack)
             Spacer(Modifier.width(12.dp))
             Text(
-                text = "Журнал голоса",
+                text = stringResource(R.string.voice_journal_title),
                 color = colors.textPrimary,
                 style = MaterialTheme.typography.headlineLarge,
                 modifier = Modifier.weight(1f),
@@ -87,7 +87,7 @@ fun VoiceJournalScreen(
                 onClick = { viewModel.clear() },
                 modifier = Modifier.heightIn(min = 48.dp),
             ) {
-                Text("Очистить", color = colors.textSecondary)
+                Text(stringResource(R.string.voice_journal_clear), color = colors.textSecondary)
             }
         }
         Spacer(Modifier.height(8.dp))

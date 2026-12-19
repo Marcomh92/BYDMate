@@ -654,6 +654,8 @@ private fun SettingsDetailCard(
                     viewModel = viewModel,
                     onNavigateToVoiceJournal = onNavigateToVoiceJournal,
                     onNavigateToAgentChat = onNavigateToAgentChat,
+                    activeSubpage = activeSubpage,
+                    onSelectSubpage = onSelectSubpage,
                     onOpenAssistantSetup = onOpenAssistantSetup,
                     paneScrollState = paneScrollState,
                 )

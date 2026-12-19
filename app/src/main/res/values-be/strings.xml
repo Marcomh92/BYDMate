@@ -1393,8 +1393,6 @@
 
     <!-- Voice control (Phase 0) -->
     <string name="settings_section_voice_agent">Памочнік</string>
-    <string name="settings_voice_close_after_command_label">Закрываць агента пасля выкананай каманды</string>
-    <string name="settings_voice_close_after_command_description">Пасля выкананай каманды або адказу агент закрыецца сам. Калі агент задаў пытанне, ён дачакаецца адказу.</string>
     <string name="settings_voice_model_downloading">Загрузка… %1$d%%</string>
     <string name="settings_voice_model_unpacking">Распакоўка… %1$d%%</string>
     <string name="voice_listening">Слухаю</string>
@@ -1485,12 +1483,8 @@
     <string name="settings_agent_memory_add_title">Дадаць у памяць</string>
     <string name="settings_agent_memory_edit_title">Змяніць запіс</string>
     <string name="settings_agent_memory_field_label">Факт або звычка</string>
-    <string name="settings_agent_memory_slot_free">Факт</string>
-    <string name="settings_agent_memory_slot_name">Імя</string>
     <string name="settings_agent_memory_slot_climate">Клімат</string>
     <string name="settings_agent_memory_slot_seat">Сядзенні</string>
-    <string name="settings_agent_memory_slot_charge">Зарадка</string>
-    <string name="settings_agent_memory_slot_nav">Навігацыя</string>
 
     <!-- Voice agent (Phase 1) -->
     <string name="agent_enable_desc">З інтэрнэтам адказвае на любыя пытанні сваімі словамі. Без яго працуюць толькі каманды машыне.</string>

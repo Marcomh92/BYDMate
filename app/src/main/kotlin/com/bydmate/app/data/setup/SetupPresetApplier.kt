@@ -1,5 +1,6 @@
 package com.bydmate.app.data.setup
 
+import com.bydmate.app.assistant.core.AssistantSettings
 import com.bydmate.app.cluster.ClusterProjectionManager
 import com.bydmate.app.data.automation.RouteNavigatorUris
 import com.bydmate.app.data.repository.SettingsRepository
@@ -229,7 +230,7 @@ class SetupPresetApplier(
     companion object {
         internal const val KEY_AGENT_PERSONA = "agent_persona"
         internal const val KEY_AGENT_GENDER = "agent_gender"
-        internal const val KEY_CLOSE_AFTER_COMMAND = "close_after_command"
+        internal const val KEY_FOLLOW_UP_SEC = AssistantSettings.KEY_FOLLOW_UP_SEC
         internal const val KEY_TTS_RATE = "tts_rate"
         internal const val KEY_TTS_LIVELINESS = "tts_liveliness"
 
@@ -257,7 +258,7 @@ class SetupPresetApplier(
         private val VOICE_PREF_KEYS: List<Pair<SetupField, String>> = listOf(
             SetupField.SYSTEM_ROUTE_NAVIGATOR to RouteNavigatorUris.KEY_ROUTE_NAVIGATOR,
             SetupField.ASSISTANT_AGENT_PERSONA to KEY_AGENT_PERSONA,
-            SetupField.ASSISTANT_CLOSE_AFTER_COMMAND to KEY_CLOSE_AFTER_COMMAND,
+            SetupField.ASSISTANT_FOLLOW_UP_SEC to KEY_FOLLOW_UP_SEC,
             SetupField.ASSISTANT_TTS_ENABLED to SettingsRepository.KEY_TTS_ENABLED,
             SetupField.ASSISTANT_TTS_RATE to KEY_TTS_RATE,
             SetupField.ASSISTANT_TTS_LIVELINESS to KEY_TTS_LIVELINESS,

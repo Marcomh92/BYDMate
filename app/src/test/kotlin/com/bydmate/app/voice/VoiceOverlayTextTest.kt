@@ -1,6 +1,6 @@
 package com.bydmate.app.voice
 
-import com.bydmate.app.agent.AgentOrchestrator
+import com.bydmate.app.assistant.core.AssistantFailure
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -47,7 +47,10 @@ class VoiceOverlayTextTest {
             "Адрес «Дом» не найден. Добавь Место «Дом» в BYDMate или сохрани точку «Дом» в навигаторе",
             VoiceOverlayText.addressNotFound(VoiceLanguage.RU, "Дом"),
         )
-        assertEquals(AgentOrchestrator.NOT_CONFIGURED_TEXT, VoiceOverlayText.agentNotConfigured(VoiceLanguage.RU))
+        assertEquals(
+            VoiceOverlayText.failurePhrase(VoiceLanguage.RU, AssistantFailure.NOT_CONFIGURED),
+            VoiceOverlayText.agentNotConfigured(VoiceLanguage.RU),
+        )
     }
 
     @Test
@@ -114,15 +117,15 @@ class VoiceOverlayTextTest {
     }
 
     @Test
-    fun `localizeKnownError translates AgentOrchestrator NOT_CONFIGURED_TEXT and preserves arbitrary messages`() {
+    fun `localizeKnownError translates the NOT_CONFIGURED key and preserves arbitrary messages`() {
         assertEquals(
-            AgentOrchestrator.NOT_CONFIGURED_TEXT,
-            VoiceOverlayText.localizeKnownError(VoiceLanguage.RU, AgentOrchestrator.NOT_CONFIGURED_TEXT),
+            VoiceOverlayText.failurePhrase(VoiceLanguage.RU, AssistantFailure.NOT_CONFIGURED),
+            VoiceOverlayText.localizeKnownError(VoiceLanguage.RU, AssistantFailure.NOT_CONFIGURED.key),
         )
         for (lang in VoiceLanguage.entries.filter { it != VoiceLanguage.RU }) {
-            val localized = VoiceOverlayText.localizeKnownError(lang, AgentOrchestrator.NOT_CONFIGURED_TEXT)
+            val localized = VoiceOverlayText.localizeKnownError(lang, AssistantFailure.NOT_CONFIGURED.key)
             assertEquals("$lang localizeKnownError", VoiceOverlayText.agentNotConfigured(lang), localized)
-            assertNotEquals("$lang localizeKnownError still RU", AgentOrchestrator.NOT_CONFIGURED_TEXT, localized)
+            assertNotEquals("$lang localizeKnownError still RU", AssistantFailure.NOT_CONFIGURED.key, localized)
         }
         for (lang in VoiceLanguage.entries) {
             assertEquals(
@@ -141,15 +144,25 @@ class VoiceOverlayTextTest {
     private val cyrillicPattern = Regex("[\\u0400-\\u04FF]")
 
     @Test
-    fun `localizeKnownError translates all built-in AgentOrchestrator errors for every non-Russian language`() {
-        val rawErrors = listOf(
-            AgentOrchestrator.NO_CONNECTION_TEXT,
-            AgentOrchestrator.EMPTY_REPLY_TEXT,
-            AgentOrchestrator.LOOP_TEXT,
-            AgentOrchestrator.TOO_MANY_TOOL_ROUNDS_TEXT,
+    fun `localizeKnownError translates all built-in failure keys for every non-Russian language`() {
+        val failures = listOf(
+            AssistantFailure.NO_CONNECTION,
+            AssistantFailure.EMPTY_REPLY,
+            AssistantFailure.LOOP_DETECTED,
+            AssistantFailure.TOO_MANY_TOOL_ROUNDS,
+            AssistantFailure.DISABLED,
+            // L6: TIMEOUT/HARD_DEADLINE route to the Stage pack, INTERNAL_ERROR to its
+            // own phrase; all three must exist localized for every language.
+            AssistantFailure.TIMEOUT,
+            AssistantFailure.HARD_DEADLINE,
+            AssistantFailure.INTERNAL_ERROR,
         )
-        for (raw in rawErrors) {
-            assertEquals(raw, VoiceOverlayText.localizeKnownError(VoiceLanguage.RU, raw))
+        for (failure in failures) {
+            val raw = failure.key
+            assertEquals(
+                VoiceOverlayText.failurePhrase(VoiceLanguage.RU, failure),
+                VoiceOverlayText.localizeKnownError(VoiceLanguage.RU, raw),
+            )
             for (lang in VoiceLanguage.entries.filter { it != VoiceLanguage.RU }) {
                 val localized = VoiceOverlayText.localizeKnownError(lang, raw)
                 assertTrue("$lang localized error is blank for $raw", localized.isNotBlank())
@@ -160,6 +173,20 @@ class VoiceOverlayTextTest {
                         cyrillicPattern.containsMatchIn(localized),
                     )
                 }
+            }
+        }
+    }
+
+    @Test
+    fun `the DISABLED failure phrase exists in every language without Cyrillic on Latin or Arabic scripts`() {
+        val russian = VoiceOverlayText.failurePhrase(VoiceLanguage.RU, AssistantFailure.DISABLED)
+        assertTrue("RU DISABLED phrase is blank", russian.isNotBlank())
+        for (lang in VoiceLanguage.entries.filter { it != VoiceLanguage.RU }) {
+            val phrase = VoiceOverlayText.failurePhrase(lang, AssistantFailure.DISABLED)
+            assertTrue("$lang DISABLED phrase is blank", phrase.isNotBlank())
+            assertNotEquals("$lang DISABLED phrase matches RU", russian, phrase)
+            if (lang in latinAndArabicLanguages) {
+                assertFalse("$lang DISABLED phrase contains Cyrillic: $phrase", cyrillicPattern.containsMatchIn(phrase))
             }
         }
     }

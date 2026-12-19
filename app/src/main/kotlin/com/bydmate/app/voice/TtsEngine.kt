@@ -1,5 +1,6 @@
 package com.bydmate.app.voice
 
+import android.util.Log
 import kotlinx.coroutines.flow.StateFlow
 import java.util.concurrent.BlockingQueue
 
@@ -101,6 +102,15 @@ interface TtsEngine {
         return played
     }
 
+    /**
+     * Blocks the caller until audio already handed to the output device has finished playing
+     * (or was superseded by [stop] / newer speech). [playPcm] returns once its frame write
+     * completes, which can be seconds before a look-ahead buffer has drained; callers that
+     * report end-of-message or drained events await this first. The default returns immediately
+     * for engines whose playback calls already block until audio drained.
+     */
+    fun awaitPlaybackDrained() {}
+
     /** A speech queue for streamed replies: sentences enqueued one by one play back-to-back
      *  on the same audio track, and [speaking] stays true from the first played sample until
      *  finish() drains the tail. stop() on the engine cancels the whole queue. */
@@ -117,13 +127,47 @@ interface TtsEngine {
         /** Marks the end of one displayed output message. The next [enqueue] starts a new message:
          *  playback inserts a short natural pause ([TtsEngine.INTER_MESSAGE_PAUSE_MS]) before its
          *  first audio, while its synthesis/prefetch may already overlap the previous message's
-         *  playback. No trailing pause is played when no further text arrives. Default no-op for
-         *  engines without boundary support. */
+         *  playback. No trailing pause is played when no further text arrives. Text enqueued
+         *  before the k-th boundary carries message id k - 1 (see [setMessageListener]). Default
+         *  no-op for engines without boundary support. */
         fun endMessage() {}
         /** Installs a listener invoked once when each sentence's first audible audio frames are
          *  written (never for inter-message pauses or failed/superseded writes). Null clears it.
          *  Must be non-blocking; listener failures never break playback. Default no-op. */
         fun setSpeechStartListener(listener: (() -> Unit)?) {}
+
+        /** Receives the message-level audio timeline of this queue; every callback has a no-op
+         *  default. Callbacks run on the queue's playback/event thread, outside every lock that
+         *  [TtsEngine.stop]/`speak`/`enqueue`/`endMessage` need, and must be non-blocking.
+         *  Listener failures are caught and swallowed so playback is never affected. */
+        interface MessageListener {
+            /** Message [id]'s first audible frame starts: the first write of audible frames,
+             *  or in a look-ahead offline queue the moment playback reaches that first frame.
+             *  Fires once per message, never for failed or superseded writes. */
+            fun onMessageAudioStart(id: Int) {}
+
+            /** Message [id]'s audio finished playing out (not merely written to the audio
+             *  buffer), before the next message's audio starts. Only called for a message whose
+             *  start was delivered. */
+            fun onMessageAudioEnd(id: Int) {}
+
+            /** The queue finished and all of its audio has drained after the last message. */
+            fun onDrained() {}
+        }
+
+        /** Installs [listener] for message-level audio events; null clears it. Default no-op.
+         *
+         *  Message ids start at 0 and advance by one at every [endMessage] boundary, so text
+         *  enqueued before the k-th boundary belongs to message id k - 1. Online, local and
+         *  local-fallback playback of the same enqueue/endMessage sequence emit the same ids,
+         *  in order: one start then one end per message that actually started audio, then one
+         *  drained after [finish] completed and the audio drained. Install the listener before
+         *  speaking: events emitted earlier are not replayed, and a listener installed between a
+         *  message's start and end only receives the events that follow. After [TtsEngine.stop]
+         *  or a superseding utterance cancelled the queue no further event is dispatched; an
+         *  event callback already running concurrently may still finish because stop() never
+         *  blocks on the listener. */
+        fun setMessageListener(listener: MessageListener?) {}
     }
 
     companion object {
@@ -136,4 +180,75 @@ interface TtsEngine {
     /** Starts a speech queue, superseding any current speech. Null when the engine is not
      *  ready (model missing) or the implementation does not support queued speech. */
     fun startQueue(): SpeechQueue? = null
+}
+
+/**
+ * Message-level event delivery shared by the online router and the offline engine.
+ *
+ * Emits at most one start per message id, an end only for a message that started (once), and at
+ * most one drained, in that order. Delivery is serialized by a private lock that [cancel] and
+ * [setListener] never take, so a listener callback never blocks `stop()`/`speak()`/`enqueue()`;
+ * [cancel] only sets a volatile flag and does not wait for an in-flight callback to return.
+ * Listener failures are swallowed: a throwing listener must never break playback.
+ */
+internal class SpeechMessageEvents {
+    private val deliveryLock = Any()
+    @Volatile private var listener: TtsEngine.SpeechQueue.MessageListener? = null
+    @Volatile private var cancelled = false
+    private var drainedSent = false
+    private val started = mutableSetOf<Int>()
+    private val ended = mutableSetOf<Int>()
+
+    fun setListener(listener: TtsEngine.SpeechQueue.MessageListener?) {
+        this.listener = listener
+    }
+
+    /** [isCurrent] runs under the delivery lock right before the event is decided, so a stop/
+     *  supersede flag checked there is atomic with the decision (the callback itself runs
+     *  outside every engine lock). */
+    fun messageStarted(id: Int, isCurrent: () -> Boolean = { true }) {
+        synchronized(deliveryLock) {
+            val target = listener ?: return
+            if (!canDeliver(isCurrent) || !started.add(id)) return
+            invoke(target) { it.onMessageAudioStart(id) }
+        }
+    }
+
+    fun messageEnded(id: Int, isCurrent: () -> Boolean = { true }) {
+        synchronized(deliveryLock) {
+            val target = listener ?: return
+            if (!canDeliver(isCurrent) || id !in started) return
+            if (!ended.add(id)) return
+            invoke(target) { it.onMessageAudioEnd(id) }
+        }
+    }
+
+    fun drained(isCurrent: () -> Boolean = { true }) {
+        synchronized(deliveryLock) {
+            if (!canDeliver(isCurrent)) return
+            drainedSent = true
+            val target = listener ?: return
+            invoke(target) { it.onDrained() }
+        }
+    }
+
+    private fun canDeliver(isCurrent: () -> Boolean): Boolean =
+        !cancelled && !drainedSent && isCurrent()
+
+    fun cancel() {
+        cancelled = true
+    }
+
+    private fun invoke(
+        target: TtsEngine.SpeechQueue.MessageListener,
+        event: (TtsEngine.SpeechQueue.MessageListener) -> Unit,
+    ) {
+        if (cancelled) return
+        runCatching { event(target) }
+            .onFailure { Log.w(TAG, "message listener failed: ${it.javaClass.simpleName}") }
+    }
+
+    private companion object {
+        private const val TAG = "SpeechMessageEvents"
+    }
 }

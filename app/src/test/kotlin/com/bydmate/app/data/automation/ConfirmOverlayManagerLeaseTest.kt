@@ -4,8 +4,8 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.view.WindowManager
 import androidx.test.core.app.ApplicationProvider
-import com.bydmate.app.agent.SessionSurfaceLease
-import com.bydmate.app.agent.choice.ChoiceClock
+import com.bydmate.app.assistant.core.ConfirmationSurfacePin
+import com.bydmate.app.assistant.core.ConfirmationSurfacePinToken
 import java.lang.reflect.Proxy
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.runBlocking
@@ -39,8 +39,29 @@ import org.robolectric.shadows.ShadowSettings
 class ConfirmOverlayManagerLeaseTest {
 
     private lateinit var app: Context
-    private lateinit var lease: SessionSurfaceLease
-    private var leaseNowMs = 0L
+    private lateinit var pin: FakePin
+
+    /**
+     * Fake confirmation pin: per-surface-id holds; re-acquiring an id replaces its hold.
+     * Exercised only through this fake: no production caller passes a pin since the v2
+     * cutover (automation-origin denial is SensitiveActionGate's not_in_automation); the
+     * pin contract itself is production code in ConfirmOverlayManager.showLeased.
+     */
+    private class FakePin(var allows: Boolean = true) : ConfirmationSurfacePin {
+        private val holds = mutableMapOf<String, ConfirmationSurfacePinToken>()
+        val activeCount: Int get() = holds.size
+
+        override fun allowsAcquire(): Boolean = allows
+
+        override fun acquire(surfaceId: String): ConfirmationSurfacePinToken {
+            lateinit var token: ConfirmationSurfacePinToken
+            token = ConfirmationSurfacePinToken {
+                if (holds[surfaceId] === token) holds.remove(surfaceId)
+            }
+            holds[surfaceId] = token
+            return token
+        }
+    }
 
     @Before
     fun setUp() {
@@ -52,8 +73,7 @@ class ConfirmOverlayManagerLeaseTest {
         queue().clear()
         setActiveDismiss(null)
         ShadowLooper.idleMainLooper()
-        leaseNowMs = 0L
-        lease = SessionSurfaceLease(ChoiceClock { leaseNowMs })
+        pin = FakePin()
     }
 
     @After
@@ -78,20 +98,20 @@ class ConfirmOverlayManagerLeaseTest {
 
         val shown = ConfirmOverlayManager.showLeased(
             app, "правило", "действие", { events += "confirm" }, { events += "cancel" },
-            surfaceLease = lease, timeoutMs = 60_000L,
+            confirmationPin = pin, timeoutMs = 60_000L,
         )
 
         assertTrue(shown)
-        assertEquals("the queue-time lease is taken on the caller thread", 1, lease.activeCount())
+        assertEquals("the queue-time lease is taken on the caller thread", 1, pin.activeCount)
         assertTrue(events.isEmpty())
 
         ShadowLooper.idleMainLooper()
         assertNotNull("the overlay must be rendered after the looper runs", activeDismiss())
-        assertEquals(1, lease.activeCount())
+        assertEquals(1, pin.activeCount)
 
         dismissActive("confirm")
         assertEquals(listOf("confirm"), events)
-        assertEquals(0, lease.activeCount())
+        assertEquals(0, pin.activeCount)
     }
 
     @Test
@@ -99,7 +119,7 @@ class ConfirmOverlayManagerLeaseTest {
         val events = mutableListOf<String>()
         ConfirmOverlayManager.showLeased(
             app, "первое", "действие 1", { events += "confirm1" }, { events += "cancel1" },
-            surfaceLease = lease, timeoutMs = 3_600_000L,
+            confirmationPin = pin, timeoutMs = 3_600_000L,
         )
         ShadowLooper.idleMainLooper()
         val firstDismiss = activeDismiss() ?: error("the first overlay must be visible")
@@ -108,12 +128,11 @@ class ConfirmOverlayManagerLeaseTest {
             app, "второе", "действие 2",
             { events += "confirm2" },
             CancelOrTimeout({ events += "cancel2" }, { events += "timeout2" }),
-            surfaceLease = lease, timeoutMs = 3_600_000L,
+            confirmationPin = pin, timeoutMs = 3_600_000L,
         )
 
-        assertEquals("both requests hold leases while the second waits", 2, lease.activeCount())
-        leaseNowMs += 600_000L
-        assertEquals("the queue wait is covered beyond one answer window", 2, lease.activeCount())
+        assertEquals("both requests hold leases while the second waits", 2, pin.activeCount)
+        assertEquals("the queue wait holds both pins", 2, pin.activeCount)
         assertTrue("queueing must not fire the visible request's terminal callback", events.isEmpty())
 
         ShadowLooper.idleMainLooper()
@@ -121,7 +140,7 @@ class ConfirmOverlayManagerLeaseTest {
 
         dismissActive("cancel")
         assertEquals(listOf("cancel1"), events)
-        assertEquals("only the promoted request's lease remains", 1, lease.activeCount())
+        assertEquals("only the promoted request's lease remains", 1, pin.activeCount)
         assertNotNull("the queued request is shown next", activeDismiss())
 
         dismissActive("timeout")
@@ -130,7 +149,7 @@ class ConfirmOverlayManagerLeaseTest {
             listOf("cancel1", "timeout2"),
             events,
         )
-        assertEquals(0, lease.activeCount())
+        assertEquals(0, pin.activeCount)
     }
 
     @Test
@@ -145,11 +164,11 @@ class ConfirmOverlayManagerLeaseTest {
 
         assertTrue(shown)
         assertNotNull(activeDismiss())
-        assertEquals(0, lease.activeCount())
+        assertEquals(0, pin.activeCount)
 
         dismissActive("confirm")
         assertEquals(listOf("confirm"), events)
-        assertEquals(0, lease.activeCount())
+        assertEquals(0, pin.activeCount)
     }
 
     @Test
@@ -159,11 +178,11 @@ class ConfirmOverlayManagerLeaseTest {
 
         val shown = ConfirmOverlayManager.showLeased(
             app, "правило", "действие", { events += "confirm" }, { events += "cancel" },
-            surfaceLease = lease, timeoutMs = 60_000L,
+            confirmationPin = pin, timeoutMs = 60_000L,
         )
 
         assertFalse(shown)
-        assertEquals(0, lease.activeCount())
+        assertEquals(0, pin.activeCount)
         assertTrue(events.isEmpty())
     }
 
@@ -172,15 +191,15 @@ class ConfirmOverlayManagerLeaseTest {
         val events = mutableListOf<String>()
         ConfirmOverlayManager.showLeased(
             app, "первое", "действие 1", { events += "confirm1" }, { events += "cancel1" },
-            surfaceLease = lease, timeoutMs = 60_000L,
+            confirmationPin = pin, timeoutMs = 60_000L,
         )
         ShadowLooper.idleMainLooper()
         ConfirmOverlayManager.showLeased(
             app, "второе", "действие 2", { events += "confirm2" }, { events += "cancel2" },
-            surfaceLease = lease, timeoutMs = 60_000L,
+            confirmationPin = pin, timeoutMs = 60_000L,
         )
         ShadowLooper.idleMainLooper() // runs the posted enqueue: the second request is now queued
-        assertEquals(2, lease.activeCount())
+        assertEquals(2, pin.activeCount)
 
         ShadowSettings.setCanDrawOverlays(false)
         dismissActive("confirm")
@@ -190,7 +209,7 @@ class ConfirmOverlayManagerLeaseTest {
             listOf("confirm1", "cancel2"),
             events,
         )
-        assertEquals(0, lease.activeCount())
+        assertEquals(0, pin.activeCount)
         assertNull(activeDismiss())
     }
 
@@ -201,24 +220,24 @@ class ConfirmOverlayManagerLeaseTest {
 
         val shown = ConfirmOverlayManager.showLeased(
             wrapped, "первое", "действие 1", { events += "confirm1" }, { events += "cancel1" },
-            surfaceLease = lease, timeoutMs = 60_000L,
+            confirmationPin = pin, timeoutMs = 60_000L,
         )
         ConfirmOverlayManager.showLeased(
             app, "второе", "действие 2", { events += "confirm2" }, { events += "cancel2" },
-            surfaceLease = lease, timeoutMs = 60_000L,
+            confirmationPin = pin, timeoutMs = 60_000L,
         )
-        assertEquals("both requests hold leases before the looper runs", 2, lease.activeCount())
+        assertEquals("both requests hold leases before the looper runs", 2, pin.activeCount)
 
         ShadowLooper.idleMainLooper()
 
         assertTrue(shown)
         assertEquals("only the failing request cancels", listOf("cancel1"), events)
-        assertEquals("the queued request's lease survives the failure", 1, lease.activeCount())
+        assertEquals("the queued request's lease survives the failure", 1, pin.activeCount)
         assertNotNull("the queued request is shown after the failure", activeDismiss())
 
         dismissActive("confirm")
         assertEquals(listOf("cancel1", "confirm2"), events)
-        assertEquals(0, lease.activeCount())
+        assertEquals(0, pin.activeCount)
         assertNull(activeDismiss())
     }
 
@@ -232,23 +251,17 @@ class ConfirmOverlayManagerLeaseTest {
             app, "правило", "действие",
             { events += "confirm" },
             CancelOrTimeout({ events += "cancel" }, { events += "timeout" }),
-            surfaceLease = lease, timeoutMs = 5_000L,
+            confirmationPin = pin, timeoutMs = 5_000L,
         )
         ShadowLooper.idleMainLooper()
-        assertEquals(1, lease.activeCount())
+        assertEquals(1, pin.activeCount)
 
-        leaseNowMs = 5_000L
-        assertTrue("the visible lease must survive the nominal timeout instant", lease.isActive())
-        assertEquals(1, lease.activeCount())
-
-        leaseNowMs = 60_000L
-        assertTrue("the visible lease is unbounded while the overlay is up", lease.isActive())
-        assertEquals(1, lease.activeCount())
+        assertEquals(1, pin.activeCount)
 
         ShadowLooper.idleMainLooper(5, TimeUnit.SECONDS)
 
         assertEquals(listOf("timeout"), events)
-        assertEquals(0, lease.activeCount())
+        assertEquals(0, pin.activeCount)
         assertNull(activeDismiss())
     }
 
@@ -261,24 +274,24 @@ class ConfirmOverlayManagerLeaseTest {
             app, "первое", "действие 1",
             { events += "confirm1"; throw UnsupportedOperationException("confirm boom") },
             { events += "cancel1" },
-            surfaceLease = lease, timeoutMs = 3_600_000L,
+            confirmationPin = pin, timeoutMs = 3_600_000L,
         )
         ShadowLooper.idleMainLooper()
         ConfirmOverlayManager.showLeased(
             app, "второе", "действие 2", { events += "confirm2" }, { events += "cancel2" },
-            surfaceLease = lease, timeoutMs = 3_600_000L,
+            confirmationPin = pin, timeoutMs = 3_600_000L,
         )
         ShadowLooper.idleMainLooper()
 
         dismissActive("confirm") // must not throw
 
         assertEquals(listOf("confirm1"), events)
-        assertEquals("only the promoted request's lease remains", 1, lease.activeCount())
+        assertEquals("only the promoted request's lease remains", 1, pin.activeCount)
         assertNotNull("the queued request is shown after the throwing callback", activeDismiss())
 
         dismissActive("cancel")
         assertEquals(listOf("confirm1", "cancel2"), events)
-        assertEquals(0, lease.activeCount())
+        assertEquals(0, pin.activeCount)
     }
 
     @Test
@@ -288,15 +301,15 @@ class ConfirmOverlayManagerLeaseTest {
             app, "правило", "действие",
             { events += "confirm" },
             { events += "cancel"; throw UnsupportedOperationException("cancel boom") },
-            surfaceLease = lease, timeoutMs = 3_600_000L,
+            confirmationPin = pin, timeoutMs = 3_600_000L,
         )
         ShadowLooper.idleMainLooper()
-        assertEquals(1, lease.activeCount())
+        assertEquals(1, pin.activeCount)
 
         dismissActive("cancel") // must not throw
 
         assertEquals(listOf("cancel"), events)
-        assertEquals(0, lease.activeCount())
+        assertEquals(0, pin.activeCount)
         assertNull(activeDismiss())
     }
 
@@ -310,15 +323,15 @@ class ConfirmOverlayManagerLeaseTest {
                 { events += "cancel" },
                 { events += "timeout"; throw UnsupportedOperationException("timeout boom") },
             ),
-            surfaceLease = lease, timeoutMs = 3_600_000L,
+            confirmationPin = pin, timeoutMs = 3_600_000L,
         )
         ShadowLooper.idleMainLooper()
-        assertEquals(1, lease.activeCount())
+        assertEquals(1, pin.activeCount)
 
         dismissActive("timeout") // must not throw
 
         assertEquals(listOf("timeout"), events)
-        assertEquals(0, lease.activeCount())
+        assertEquals(0, pin.activeCount)
         assertNull(activeDismiss())
     }
 
@@ -331,22 +344,22 @@ class ConfirmOverlayManagerLeaseTest {
             throwingWindowContext(), "первое", "действие 1",
             { events += "confirm1" },
             { events += "cancel1"; throw UnsupportedOperationException("cancel boom") },
-            surfaceLease = lease, timeoutMs = 3_600_000L,
+            confirmationPin = pin, timeoutMs = 3_600_000L,
         )
         ConfirmOverlayManager.showLeased(
             app, "второе", "действие 2", { events += "confirm2" }, { events += "cancel2" },
-            surfaceLease = lease, timeoutMs = 3_600_000L,
+            confirmationPin = pin, timeoutMs = 3_600_000L,
         )
 
         ShadowLooper.idleMainLooper() // must not throw
 
         assertEquals(listOf("cancel1"), events)
-        assertEquals("the queued request's lease survives the throwing cancel", 1, lease.activeCount())
+        assertEquals("the queued request's lease survives the throwing cancel", 1, pin.activeCount)
         assertNotNull("the queued request is shown after the failure", activeDismiss())
 
         dismissActive("confirm")
         assertEquals(listOf("cancel1", "confirm2"), events)
-        assertEquals(0, lease.activeCount())
+        assertEquals(0, pin.activeCount)
     }
 
     // Regression: showNext() skips unshowable queued requests one by one; a throwing onCancel
@@ -356,21 +369,21 @@ class ConfirmOverlayManagerLeaseTest {
         val events = mutableListOf<String>()
         ConfirmOverlayManager.showLeased(
             app, "первое", "действие 1", { events += "confirm1" }, { events += "cancel1" },
-            surfaceLease = lease, timeoutMs = 3_600_000L,
+            confirmationPin = pin, timeoutMs = 3_600_000L,
         )
         ShadowLooper.idleMainLooper()
         ConfirmOverlayManager.showLeased(
             app, "второе", "действие 2",
             { events += "confirm2" },
             { events += "cancel2"; throw UnsupportedOperationException("cancel2 boom") },
-            surfaceLease = lease, timeoutMs = 3_600_000L,
+            confirmationPin = pin, timeoutMs = 3_600_000L,
         )
         ConfirmOverlayManager.showLeased(
             app, "третье", "действие 3", { events += "confirm3" }, { events += "cancel3" },
-            surfaceLease = lease, timeoutMs = 3_600_000L,
+            confirmationPin = pin, timeoutMs = 3_600_000L,
         )
         ShadowLooper.idleMainLooper()
-        assertEquals(3, lease.activeCount())
+        assertEquals(3, pin.activeCount)
 
         ShadowSettings.setCanDrawOverlays(false)
         dismissActive("confirm") // must not throw
@@ -380,29 +393,29 @@ class ConfirmOverlayManagerLeaseTest {
             listOf("confirm1", "cancel2", "cancel3"),
             events,
         )
-        assertEquals(0, lease.activeCount())
+        assertEquals(0, pin.activeCount)
         assertNull(activeDismiss())
     }
 
     // runBlocking, not runTest: the Robolectric main looper must stay on the caller thread
-    // while asAutomationOrigin marks that thread (there is no virtual time to control here).
+    // while the Robolectric main looper stays on the caller thread (no virtual time here).
     @Test
     fun `an automation-origin leased show is refused without acquiring`() = runBlocking {
         // U2: an automation-origin leased confirmation must not orphan a card/session pin on
         // screen, so showLeased refuses it outright (false, nothing rendered, no lease, and
         // the cancel callback is not queued either — the caller owns the refusal).
         val events = mutableListOf<String>()
-        val shown = lease.asAutomationOrigin {
-            ConfirmOverlayManager.showLeased(
-                app, "правило", "действие", { events += "confirm" }, { events += "cancel" },
-                surfaceLease = lease, timeoutMs = 60_000L,
-            )
-        }
+        val deniedPin = FakePin(allows = false)
+        val shown = ConfirmOverlayManager.showLeased(
+            app, "правило", "действие", { events += "confirm" }, { events += "cancel" },
+            confirmationPin = deniedPin, timeoutMs = 60_000L,
+        )
         ShadowLooper.idleMainLooper()
 
         assertFalse(shown)
         assertNull(activeDismiss())
-        assertEquals("automation-origin shows never acquire", 0, lease.activeCount())
+        assertEquals("automation-origin shows never acquire", 0, deniedPin.activeCount)
+        assertEquals(0, pin.activeCount)
         assertTrue("nothing was queued, so no callback fires", events.isEmpty())
     }
 
@@ -420,7 +433,7 @@ class ConfirmOverlayManagerLeaseTest {
         }
 
         val shown = ConfirmOverlayManager.showLeased(
-            app, "правило", "действие", {}, {}, surfaceLease = lease, timeoutMs = 60_000L,
+            app, "правило", "действие", {}, {}, confirmationPin = pin, timeoutMs = 60_000L,
         )
 
         assertTrue(shown)
@@ -441,11 +454,11 @@ class ConfirmOverlayManagerLeaseTest {
         ShadowSettings.setCanDrawOverlays(false)
         assertFalse(
             ConfirmOverlayManager.showLeased(
-                app, "правило", "действие", {}, {}, surfaceLease = lease, timeoutMs = 60_000L,
+                app, "правило", "действие", {}, {}, confirmationPin = pin, timeoutMs = 60_000L,
             ),
         )
         assertEquals("permission refusal must not notify", 0, fgCount)
-        assertEquals(0, lease.activeCount())
+        assertEquals(0, pin.activeCount)
     }
 
     @Test
@@ -453,15 +466,15 @@ class ConfirmOverlayManagerLeaseTest {
         var fgCount = 0
         ConfirmOverlayManager.setForegroundListener { fgCount++ }
 
-        val shown = lease.asAutomationOrigin {
-            ConfirmOverlayManager.showLeased(
-                app, "правило", "действие", {}, {}, surfaceLease = lease, timeoutMs = 60_000L,
-            )
-        }
+        val deniedPin = FakePin(allows = false)
+        val shown = ConfirmOverlayManager.showLeased(
+            app, "правило", "действие", {}, {}, confirmationPin = deniedPin, timeoutMs = 60_000L,
+        )
 
         assertFalse(shown)
         assertEquals("automation-origin refusal must not notify", 0, fgCount)
-        assertEquals(0, lease.activeCount())
+        assertEquals(0, deniedPin.activeCount)
+        assertEquals(0, pin.activeCount)
     }
 
     @Test
@@ -485,11 +498,11 @@ class ConfirmOverlayManagerLeaseTest {
         ConfirmOverlayManager.setReleaseListener { releaseCount++ }
 
         ConfirmOverlayManager.showLeased(
-            app, "первое", "действие 1", {}, {}, surfaceLease = lease, timeoutMs = 3_600_000L,
+            app, "первое", "действие 1", {}, {}, confirmationPin = pin, timeoutMs = 3_600_000L,
         )
         ShadowLooper.idleMainLooper()
         ConfirmOverlayManager.showLeased(
-            app, "второе", "действие 2", {}, {}, surfaceLease = lease, timeoutMs = 3_600_000L,
+            app, "второе", "действие 2", {}, {}, confirmationPin = pin, timeoutMs = 3_600_000L,
         )
         ShadowLooper.idleMainLooper()
         assertEquals(0, releaseCount)
@@ -510,7 +523,7 @@ class ConfirmOverlayManagerLeaseTest {
         ConfirmOverlayManager.showLeased(
             app, "правило", "действие", {},
             CancelOrTimeout({}, {}),
-            surfaceLease = lease, timeoutMs = 3_600_000L,
+            confirmationPin = pin, timeoutMs = 3_600_000L,
         )
         ShadowLooper.idleMainLooper()
         assertEquals("still outstanding before the timeout dismiss", 0, releaseCount)
@@ -530,11 +543,11 @@ class ConfirmOverlayManagerLeaseTest {
         ConfirmOverlayManager.setReleaseListener { releaseCount++ }
 
         ConfirmOverlayManager.showLeased(
-            app, "первое", "действие 1", {}, {}, surfaceLease = lease, timeoutMs = 3_600_000L,
+            app, "первое", "действие 1", {}, {}, confirmationPin = pin, timeoutMs = 3_600_000L,
         )
         ShadowLooper.idleMainLooper()
         ConfirmOverlayManager.showLeased(
-            app, "второе", "действие 2", {}, {}, surfaceLease = lease, timeoutMs = 3_600_000L,
+            app, "второе", "действие 2", {}, {}, confirmationPin = pin, timeoutMs = 3_600_000L,
         )
         ShadowLooper.idleMainLooper()
         assertEquals(0, releaseCount)
@@ -551,13 +564,13 @@ class ConfirmOverlayManagerLeaseTest {
         assertFalse("idle at start", ConfirmOverlayManager.hasVisible())
 
         ConfirmOverlayManager.showLeased(
-            app, "первое", "действие 1", {}, {}, surfaceLease = lease, timeoutMs = 3_600_000L,
+            app, "первое", "действие 1", {}, {}, confirmationPin = pin, timeoutMs = 3_600_000L,
         )
         assertTrue("accepted-but-not-rendered counts as visible", ConfirmOverlayManager.hasVisible())
         ShadowLooper.idleMainLooper()
 
         ConfirmOverlayManager.showLeased(
-            app, "второе", "действие 2", {}, {}, surfaceLease = lease, timeoutMs = 3_600_000L,
+            app, "второе", "действие 2", {}, {}, confirmationPin = pin, timeoutMs = 3_600_000L,
         )
         ShadowLooper.idleMainLooper()
         assertTrue(ConfirmOverlayManager.hasVisible())
@@ -578,7 +591,7 @@ class ConfirmOverlayManagerLeaseTest {
         ConfirmOverlayManager.clearSurfaceListeners()
 
         ConfirmOverlayManager.showLeased(
-            app, "правило", "действие", {}, {}, surfaceLease = lease, timeoutMs = 60_000L,
+            app, "правило", "действие", {}, {}, confirmationPin = pin, timeoutMs = 60_000L,
         )
         assertEquals(0, fgCount)
         assertTrue("visibility tracking is independent of the hooks", ConfirmOverlayManager.hasVisible())

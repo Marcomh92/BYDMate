@@ -1,0 +1,285 @@
+package com.bydmate.app.assistant.services
+
+import com.bydmate.app.agent.WeatherClient
+import com.bydmate.app.assistant.core.AssistantSettings
+import com.bydmate.app.assistant.entities.Entity
+import com.bydmate.app.assistant.ports.LocationOutcome
+import com.bydmate.app.assistant.ports.LocationPort
+import com.bydmate.app.assistant.ports.MemoryPort
+import com.bydmate.app.assistant.ports.PlaceSlotOutcome
+import com.bydmate.app.assistant.ports.PortFailure
+import com.bydmate.app.assistant.ports.RouteStatusOutcome
+import com.bydmate.app.assistant.ports.RouteStatusPort
+import com.bydmate.app.assistant.ports.SavedPlaceOutcome
+import com.bydmate.app.assistant.ports.SavedPlacesPort
+import com.bydmate.app.assistant.ports.WeatherOutcome
+import com.bydmate.app.assistant.ports.WeatherPort
+import com.bydmate.app.assistant.ports.WeatherReport
+import com.bydmate.app.assistant.ports.WeatherRequest
+import com.bydmate.app.data.automation.PlaceGeometry
+import com.bydmate.app.data.repository.PlaceRepository
+import com.bydmate.app.voice.VoiceLanguage
+import java.io.InterruptedIOException
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
+import javax.inject.Inject
+import javax.inject.Singleton
+import org.json.JSONArray
+import org.json.JSONObject
+
+/**
+ * Dependencies of [WeatherService], bundled so the service constructor stays short; Hilt injects
+ * it through its `@Inject` constructor (`di/AssistantPortsModule.kt` supplies `LocationPort`,
+ * `RouteStatusPort`, `MemoryPort` and `SavedPlacesPort`).
+ */
+data class WeatherSources @Inject constructor(
+    val weatherClient: WeatherClient,
+    val location: LocationPort,
+    val routeStatus: RouteStatusPort,
+    val memory: MemoryPort,
+    val savedPlaces: SavedPlacesPort,
+    val placeRepository: PlaceRepository,
+    val assistantSettings: AssistantSettings,
+)
+
+/**
+ * [WeatherPort] over [WeatherClient], the car's location and the saved place memory
+ * (Section 4.7; the `get_weather` tool registers the returned report as a weather entity).
+ *
+ * `where` resolves `here` (default), `destination` (the active route's destination), `home`,
+ * `work` or a place name through the memory slots, saved places and the geocoder. A location with
+ * no saved Place around it is named `here` rather than left blank. `when` narrows the returned
+ * forecast to the asked day; an unknown day or unrecognised `when` text fails with
+ * [PortFailure.NOT_FOUND] instead of returning another day's weather.
+ */
+@Singleton
+class WeatherService @Inject constructor(
+    private val sources: WeatherSources,
+) : WeatherPort {
+    /** Test seam: wall clock that anchors `tomorrow` and weekday names. */
+    internal var nowMs: () -> Long = { System.currentTimeMillis() }
+
+    private sealed interface LocationResult {
+        data class Resolved(val lat: Double, val lon: Double, val name: String) : LocationResult
+        data class Failed(val reason: PortFailure) : LocationResult
+    }
+
+    override suspend fun report(request: WeatherRequest): WeatherOutcome {
+        val language = sources.assistantSettings.voiceLanguage()
+        val whereKey = request.where?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }
+        val resolved = when (whereKey) {
+            null, WHERE_HERE -> resolveHere()
+            WHERE_DESTINATION -> resolveDestination(language)
+            WHERE_HOME -> resolveHomeWork(LABEL_HOME, language)
+            WHERE_WORK -> resolveHomeWork(LABEL_WORK, language)
+            else -> geocode(request.where?.trim().orEmpty(), language)
+        }
+        val target = when (resolved) {
+            is LocationResult.Failed -> return WeatherOutcome.Failure(resolved.reason)
+            is LocationResult.Resolved -> resolved
+        }
+        val forecastJson = sources.weatherClient.forecast(target.lat, target.lon, language)
+            .getOrElse { return WeatherOutcome.Failure(WeatherErrors.map(it)) }
+        val parsed = WeatherJson.parse(forecastJson) ?: return WeatherOutcome.Failure(PortFailure.FAILED)
+        val forecast = WeatherTime.filter(parsed.days, request.whenText, nowMs())
+            ?: return WeatherOutcome.Failure(PortFailure.NOT_FOUND)
+        val locationName = target.name.ifBlank { placeNameAt(target.lat, target.lon) ?: DEFAULT_LOCATION }
+        return WeatherOutcome.Found(
+            WeatherReport(location = locationName, now = parsed.now, forecast = forecast, backend = BACKEND),
+        )
+    }
+
+    private suspend fun resolveHere(): LocationResult {
+        return when (val outcome = sources.location.currentFix()) {
+            is LocationOutcome.Failure -> LocationResult.Failed(outcome.reason)
+            is LocationOutcome.Fix -> {
+                val fix = outcome.fix
+                LocationResult.Resolved(fix.lat, fix.lon, placeNameAt(fix.lat, fix.lon).orEmpty())
+            }
+        }
+    }
+
+    private suspend fun resolveDestination(language: VoiceLanguage): LocationResult {
+        return when (val current = sources.routeStatus.current()) {
+            is RouteStatusOutcome.Failure -> LocationResult.Failed(current.reason)
+            RouteStatusOutcome.None -> LocationResult.Failed(PortFailure.NO_ROUTE)
+            is RouteStatusOutcome.Active -> {
+                val destination = current.route.destination.trim()
+                if (destination.isEmpty()) return LocationResult.Failed(PortFailure.NO_ROUTE)
+                val direct = geocode(destination, language)
+                if (direct !is LocationResult.Failed) return direct
+                // A route label reads "Label \u00B7 Street, City": retry with the address tail when
+                // the whole label does not geocode.
+                val tail = destination.substringAfterLast('\u00B7').substringAfterLast(',').trim()
+                if (tail.isEmpty() || tail == destination) direct else geocode(tail, language)
+            }
+        }
+    }
+
+    private suspend fun resolveHomeWork(label: String, language: VoiceLanguage): LocationResult {
+        return when (val outcome = sources.memory.placeSlot(label)) {
+            is PlaceSlotOutcome.Failure -> LocationResult.Failed(outcome.reason)
+            PlaceSlotOutcome.NotSet -> resolveSavedPlace(label, label)
+            is PlaceSlotOutcome.Found -> {
+                val slot = outcome.slot
+                val lat = slot.lat
+                val lon = slot.lon
+                when {
+                    lat != null && lon != null ->
+                        LocationResult.Resolved(lat, lon, slot.address?.takeIf { it.isNotBlank() } ?: label)
+                    slot.address.isNullOrBlank() -> resolveSavedPlace(label, label)
+                    else -> geocode(slot.address.trim(), language)
+                }
+            }
+        }
+    }
+
+    private suspend fun resolveSavedPlace(name: String, fallbackName: String?): LocationResult {
+        return when (val outcome = sources.savedPlaces.findSavedPlace(name)) {
+            is SavedPlaceOutcome.Found -> LocationResult.Resolved(
+                outcome.place.lat,
+                outcome.place.lon,
+                outcome.place.name.ifBlank { fallbackName ?: name },
+            )
+            SavedPlaceOutcome.NotFound -> LocationResult.Failed(PortFailure.NOT_FOUND)
+            is SavedPlaceOutcome.Failure -> LocationResult.Failed(outcome.reason)
+        }
+    }
+
+    private suspend fun geocode(query: String, language: VoiceLanguage): LocationResult {
+        if (query.isBlank()) return LocationResult.Failed(PortFailure.NO_LOCATION)
+        val point = sources.weatherClient.geocode(query, language)
+            .getOrElse { return LocationResult.Failed(WeatherErrors.map(it)) }
+        return LocationResult.Resolved(point.lat, point.lon, point.name.ifBlank { query })
+    }
+
+    /** Open-Meteo has no reverse geocoding; the forecast is named after the saved Place we are in. */
+    private suspend fun placeNameAt(lat: Double, lon: Double): String? =
+        safeCallCancellable { sources.placeRepository.getAllSnapshot() }.getOrNull()
+            ?.firstOrNull { PlaceGeometry.isInside(lat, lon, it.lat, it.lon, it.radiusM) }
+            ?.name
+
+    private companion object {
+        const val BACKEND = "open_meteo"
+        const val WHERE_HERE = "here"
+        const val WHERE_DESTINATION = "destination"
+        const val WHERE_HOME = "home"
+        const val WHERE_WORK = "work"
+        const val LABEL_HOME = "home"
+        const val LABEL_WORK = "work"
+        const val DEFAULT_LOCATION = "here"
+    }
+}
+
+/** Maps [WeatherClient] failures to typed port failures. */
+private object WeatherErrors {
+    fun map(error: Throwable): PortFailure = when {
+        error is WeatherClient.UserError -> PortFailure.NOT_FOUND
+        error is WeatherClient.HttpError -> if (error.code == 404) PortFailure.NOT_FOUND else PortFailure.FAILED
+        error is InterruptedIOException -> PortFailure.TIMEOUT
+        else -> PortFailure.FAILED
+    }
+}
+
+/** Turns the forecast JSON produced by [WeatherClient.forecast] into entity weather values. */
+private object WeatherJson {
+    data class Parsed(val now: Entity.WeatherNow, val days: List<Entity.WeatherDay>)
+
+    fun parse(json: String): Parsed? {
+        val root = safeCallCancellable { JSONObject(json) }.getOrNull() ?: return null
+        val nowNode = root.optJSONObject("now") ?: return null
+        val tempC = double(nowNode, "temp_c") ?: return null
+        val days = parseDays(root.optJSONArray("days"))
+        val now = Entity.WeatherNow(
+            tempC = tempC,
+            text = nowNode.optString("text"),
+            feelsC = double(nowNode, "feels_c"),
+            windMs = double(nowNode, "wind_ms"),
+            humidityPct = int(nowNode, "humidity"),
+            precipChancePct = int(nowNode, "precip_prob") ?: days.firstOrNull()?.precipChancePct,
+        )
+        return Parsed(now, days)
+    }
+
+    private fun parseDays(array: JSONArray?): List<Entity.WeatherDay> {
+        if (array == null) return emptyList()
+        return (0 until array.length()).mapNotNull { index -> parseDay(array.optJSONObject(index)) }
+    }
+
+    private fun parseDay(node: JSONObject?): Entity.WeatherDay? {
+        if (node == null) return null
+        val date = node.optString("date").takeIf { it.isNotBlank() } ?: return null
+        return Entity.WeatherDay(
+            date = date,
+            text = node.optString("text"),
+            minC = double(node, "min_c"),
+            maxC = double(node, "max_c"),
+            precipChancePct = int(node, "precip_prob"),
+        )
+    }
+
+    private fun double(node: JSONObject, key: String): Double? {
+        if (!node.has(key) || node.isNull(key)) return null
+        return node.optDouble(key).takeIf { it.isFinite() }
+    }
+
+    private fun int(node: JSONObject, key: String): Int? {
+        if (!node.has(key) || node.isNull(key)) return null
+        return node.optInt(key)
+    }
+}
+
+/** Narrows a forecast to the day the driver asked for. */
+private object WeatherTime {
+    private const val DAY_MS = 24L * 3600_000L
+    private val ISO_DAY = Regex("""\d{4}-\d{2}-\d{2}""")
+    private val USE_FULL_FORECAST = setOf("now", "today", "tonight")
+    private val WEEKDAYS = mapOf(
+        "sunday" to Calendar.SUNDAY,
+        "sun" to Calendar.SUNDAY,
+        "monday" to Calendar.MONDAY,
+        "mon" to Calendar.MONDAY,
+        "tuesday" to Calendar.TUESDAY,
+        "tue" to Calendar.TUESDAY,
+        "tues" to Calendar.TUESDAY,
+        "wednesday" to Calendar.WEDNESDAY,
+        "wed" to Calendar.WEDNESDAY,
+        "thursday" to Calendar.THURSDAY,
+        "thu" to Calendar.THURSDAY,
+        "thurs" to Calendar.THURSDAY,
+        "friday" to Calendar.FRIDAY,
+        "fri" to Calendar.FRIDAY,
+        "saturday" to Calendar.SATURDAY,
+        "sat" to Calendar.SATURDAY,
+    )
+
+    /**
+     * Returns the days from the asked one on, or null when the forecast has no matching day or
+     * `whenText` names no day this filter understands.
+     */
+    fun filter(days: List<Entity.WeatherDay>, whenText: String?, nowMs: Long): List<Entity.WeatherDay>? {
+        val key = whenText?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() } ?: return days
+        if (key in USE_FULL_FORECAST) return days
+        val targetIso = when {
+            key == "tomorrow" -> isoDay(nowMs + DAY_MS)
+            ISO_DAY.matches(key) -> key
+            else -> weekdayTargetIso(WEEKDAYS[key], nowMs) ?: return null
+        }
+        return days.filter { it.date >= targetIso }.takeIf { it.isNotEmpty() }
+    }
+
+    private fun isoDay(ms: Long): String = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(ms))
+
+    private fun weekdayTargetIso(weekday: Int?, nowMs: Long): String? {
+        if (weekday == null) return null
+        val calendar = Calendar.getInstance()
+        for (offset in 0..6) {
+            val candidate = nowMs + offset * DAY_MS
+            calendar.timeInMillis = candidate
+            if (calendar.get(Calendar.DAY_OF_WEEK) == weekday) return isoDay(candidate)
+        }
+        return null
+    }
+}

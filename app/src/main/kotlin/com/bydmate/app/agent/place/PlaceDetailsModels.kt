@@ -1,6 +1,5 @@
 package com.bydmate.app.agent.place
 
-import com.bydmate.app.agent.cards.TravelBasis
 import java.io.IOException
 import java.security.MessageDigest
 
@@ -44,6 +43,13 @@ internal fun sha256Hex(value: String, bytes: Int = 12): String {
 
 /** Total-deadline expiry reported as the honest `timeout` status. */
 internal class PlaceTimeoutException : IOException("timeout")
+
+/** How the travel figure for a place was obtained; wire names match the tool result JSON. */
+enum class TravelBasis(val wire: String) {
+    TRAFFIC_AWARE("traffic_aware"),
+    ESTIMATE("estimate"),
+    DISTANCE_UNKNOWN("distance_unknown"),
+}
 
 /** Travel from the current position to a place; see [TravelBasis] for the honesty rules. */
 internal data class TravelEstimate(

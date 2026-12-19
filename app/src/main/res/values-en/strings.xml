@@ -1254,14 +1254,14 @@
 
     <!-- Voice control (Phase 0) -->
     <string name="settings_section_voice_agent">Assistant</string>
-    <string name="settings_voice_close_after_command_label">Close the agent after a completed command</string>
-    <string name="settings_voice_close_after_command_description">After a completed command or an answer, the agent closes by itself. If the agent asked a question, it waits for your answer.</string>
     <string name="settings_voice_model_downloading">Downloading… %1$d%%</string>
     <string name="settings_voice_model_unpacking">Unpacking… %1$d%%</string>
     <string name="voice_listening">Listening</string>
     <string name="voice_thinking">Thinking</string>
     <string name="voice_choice_cancelled">Cancelled</string>
     <string name="voice_choice_cancel">Cancel</string>
+    <string name="voice_local_command_music" tools:ignore="MissingTranslation">Music</string>
+    <string name="voice_local_command_open_navigator" tools:ignore="MissingTranslation">Launch navigator</string>
 
     <!-- Assistant info cards: tool-emitted ephemeral cards under the assistant dialog -->
     <string name="card_close" tools:ignore="MissingTranslation">Close card</string>
@@ -1363,6 +1363,10 @@
     <string name="voice_journal_route_agent">Agent</string>
     <string name="voice_journal_route_refused">Refused</string>
     <string name="voice_journal_timing">Recognized in %1$d ms, done in %2$d ms</string>
+    <string name="voice_journal_title" tools:ignore="MissingTranslation">Voice journal</string>
+    <string name="voice_journal_clear" tools:ignore="MissingTranslation">Clear</string>
+    <string name="voice_journal_reason_no_speech" tools:ignore="MissingTranslation">speech could not be isolated from noise</string>
+    <string name="voice_journal_reason_echo" tools:ignore="MissingTranslation">echo of own speech</string>
 
     <!-- TTS: offline synthesis of agent replies (Phase 2) -->
     <string name="settings_tts_toggle">Speak agent replies aloud</string>
@@ -1449,8 +1453,8 @@
     <string name="settings_route_navigator_waze">Waze</string>
     <string name="settings_route_navigator_hint">Which app opens for routes and map search</string>
     <string name="settings_session_window_label" tools:ignore="MissingTranslation">Keep the conversation</string>
-    <string name="settings_session_window_hint" tools:ignore="MissingTranslation">How many seconds after the answer the assistant still continues the same conversation when you press the button again. Checked at the moment of the press.</string>
-    <string name="settings_session_window_value" tools:ignore="MissingTranslation">%1$d s</string>
+    <string name="settings_session_window_hint" tools:ignore="MissingTranslation">How many minutes after an answer the assistant keeps the same conversation when you press the button or speak again. Checked at the moment you start. Default 10 minutes.</string>
+    <string name="settings_session_window_value" tools:ignore="MissingTranslation">%1$d min</string>
     <string name="settings_poi_source_label" tools:ignore="MissingTranslation">Place search</string>
     <string name="settings_poi_source_hint" tools:ignore="MissingTranslation">One backend for place details, calling places and places along the route. Auto uses Google when a Maps key is set, otherwise OpenStreetMap. Google factors traffic into the detour estimate; OSM estimates by distance. Brave is explicit only and requires a Brave Search key on the Connection page; opening hours are shown when the source returns them.</string>
     <string name="settings_poi_source_auto" tools:ignore="MissingTranslation">Auto</string>
@@ -1460,7 +1464,7 @@
     <string name="settings_maps_key_label" tools:ignore="MissingTranslation">Google Maps key</string>
     <string name="settings_maps_key_hint" tools:ignore="MissingTranslation">A separate Maps Platform key for Places and Routes; an AI Studio key does not replace it. Requires billing and quotas; a REST key can only be restricted by IP. Leave empty to search via OpenStreetMap.</string>
     <string name="settings_agent_memory_title">Driver memory</string>
-    <string name="settings_agent_memory_hint">The agent remembers your name and lasting preferences when you tell it to. Say “forget …” to drop a single fact</string>
+    <string name="settings_agent_memory_hint">What the assistant remembers about you: places, comfort preferences and facts. Changes here apply right away and take effect in the next conversation.</string>
     <string name="settings_agent_memory_empty">Nothing remembered yet</string>
     <string name="settings_agent_memory_forget_all">Forget everything</string>
     <string name="settings_agent_memory_forget_one">Forget</string>
@@ -1470,23 +1474,107 @@
     <string name="settings_agent_memory_add_title">Add to memory</string>
     <string name="settings_agent_memory_edit_title">Edit entry</string>
     <string name="settings_agent_memory_field_label">Fact or preference</string>
-    <string name="settings_agent_memory_slot_free">Fact</string>
-    <string name="settings_agent_memory_slot_name">Name</string>
     <string name="settings_agent_memory_slot_climate">Climate</string>
     <string name="settings_agent_memory_slot_seat">Seats</string>
-    <string name="settings_agent_memory_slot_charge">Charging</string>
-    <string name="settings_agent_memory_slot_nav">Navigation</string>
     <string name="settings_agent_memory_limit_title" tools:ignore="MissingTranslation">Fact limit</string>
-    <string name="settings_agent_memory_limit_hint" tools:ignore="MissingTranslation">How many separate facts the assistant keeps in memory. Pinned slots (name, habits) do not count toward the limit. The new limit applies to new facts right away; the assistant\'s memory list updates in the next conversation.</string>
+    <string name="settings_agent_memory_limit_hint" tools:ignore="MissingTranslation">How many separate facts the assistant keeps in memory. Default 30, allowed range 5 to 50. Existing facts are kept; at the limit no new facts are added.</string>
     <string name="settings_agent_memory_limit_field_label" tools:ignore="MissingTranslation">Maximum facts</string>
     <string name="settings_agent_memory_limit_range" tools:ignore="MissingTranslation">From %1$d to %2$d</string>
     <string name="settings_agent_memory_limit_error_range" tools:ignore="MissingTranslation">Enter a number from %1$d to %2$d</string>
-    <string name="settings_agent_memory_limit_error_too_low" tools:ignore="MissingTranslation">Limit %1$d: %2$d facts are already saved. Remove some facts first.</string>
+    <string name="settings_agent_memory_limit_error_too_low" tools:ignore="MissingTranslation">Limit %1$d: %2$d facts are already saved. They stay; new facts cannot be added until you remove some.</string>
+
+    <!-- Assistant memory v3 page (P3-U7) -->
+    <string name="settings_assistant_memory_proactive_title" tools:ignore="MissingTranslation">Save what I tell it</string>
+    <string name="settings_assistant_memory_proactive_hint" tools:ignore="MissingTranslation">The agent saves lasting things right away: preferences, people, habits. Off: it saves only when you ask. The change applies from the next conversation.</string>
+    <string name="settings_assistant_memory_places_title" tools:ignore="MissingTranslation">Places</string>
+    <string name="settings_assistant_memory_place_home" tools:ignore="MissingTranslation">Home</string>
+    <string name="settings_assistant_memory_place_work" tools:ignore="MissingTranslation">Work</string>
+    <string name="settings_assistant_memory_other_places" tools:ignore="MissingTranslation">Other places</string>
+    <string name="settings_assistant_memory_other_places_hint" tools:ignore="MissingTranslation">Places you name in a request, for example “gym” or “country house”.</string>
+    <string name="settings_assistant_memory_not_set" tools:ignore="MissingTranslation">Not set</string>
+    <string name="settings_assistant_memory_set" tools:ignore="MissingTranslation">Set</string>
+    <string name="settings_assistant_memory_clear" tools:ignore="MissingTranslation">Clear</string>
+    <string name="settings_assistant_memory_coordinates" tools:ignore="MissingTranslation">%1$.5f, %2$.5f</string>
+    <string name="settings_assistant_memory_place_add_title" tools:ignore="MissingTranslation">Add place</string>
+    <string name="settings_assistant_memory_place_edit_title" tools:ignore="MissingTranslation">Edit place</string>
+    <string name="settings_assistant_memory_place_label_field" tools:ignore="MissingTranslation">Place name</string>
+    <string name="settings_assistant_memory_place_address_field" tools:ignore="MissingTranslation">Address</string>
+    <string name="settings_assistant_memory_place_search" tools:ignore="MissingTranslation">Find</string>
+    <string name="settings_assistant_memory_place_searching" tools:ignore="MissingTranslation">Searching…</string>
+    <string name="settings_assistant_memory_place_no_results" tools:ignore="MissingTranslation">No matching addresses</string>
+    <string name="settings_assistant_memory_place_search_failed" tools:ignore="MissingTranslation">Address search failed. Check the connection or enter the address manually.</string>
+    <string name="settings_assistant_memory_place_use_current" tools:ignore="MissingTranslation">Use current location</string>
+    <string name="settings_assistant_memory_place_no_location" tools:ignore="MissingTranslation">Current location is unavailable</string>
+    <string name="settings_assistant_memory_place_save_failed" tools:ignore="MissingTranslation">Could not save the place</string>
+    <string name="settings_assistant_memory_place_name_reserved" tools:ignore="MissingTranslation">Home and Work have their own rows</string>
+    <string name="settings_assistant_memory_place_name_exists" tools:ignore="MissingTranslation">A place with this name already exists and will be replaced</string>
+    <string name="settings_assistant_memory_comfort_title" tools:ignore="MissingTranslation">Comfort</string>
+    <string name="settings_assistant_memory_comfort_hint" tools:ignore="MissingTranslation">Values for the voice commands “set the climate” and “heat the seat” when you do not name a number.</string>
+    <string name="settings_assistant_memory_comfort_field" tools:ignore="MissingTranslation">Value</string>
+    <string name="settings_assistant_memory_facts_title" tools:ignore="MissingTranslation">Facts</string>
+    <string name="settings_assistant_memory_fact_count" tools:ignore="MissingTranslation">Facts saved: %1$d of %2$d</string>
+    <string name="settings_assistant_memory_you_said" tools:ignore="MissingTranslation">You said: %1$s</string>
+    <string name="settings_assistant_memory_source_settings" tools:ignore="MissingTranslation">Added in Settings</string>
+    <string name="settings_assistant_memory_source_migrated" tools:ignore="MissingTranslation">Migrated from the old memory</string>
+    <string name="settings_assistant_memory_topic_label" tools:ignore="MissingTranslation">Topic</string>
+    <string name="settings_assistant_memory_topic_preference" tools:ignore="MissingTranslation">Preference</string>
+    <string name="settings_assistant_memory_topic_person" tools:ignore="MissingTranslation">Person</string>
+    <string name="settings_assistant_memory_topic_routine" tools:ignore="MissingTranslation">Routine</string>
+    <string name="settings_assistant_memory_topic_vehicle" tools:ignore="MissingTranslation">Vehicle</string>
+    <string name="settings_assistant_memory_topic_other" tools:ignore="MissingTranslation">Other</string>
+    <string name="settings_assistant_memory_fact_duplicate" tools:ignore="MissingTranslation">This fact is already saved</string>
+    <string name="settings_assistant_memory_fact_full" tools:ignore="MissingTranslation">Memory is full (%1$d facts). Delete a fact or raise the fact limit.</string>
+    <string name="settings_assistant_memory_fact_failed" tools:ignore="MissingTranslation">Could not save the fact</string>
+    <string name="settings_assistant_memory_forget_all_confirm" tools:ignore="MissingTranslation">Delete all places, comfort preferences, facts and the earlier-today digests? This cannot be undone.</string>
+    <string name="settings_assistant_memory_forget_all_hint" tools:ignore="MissingTranslation">Clears all places, comfort preferences, facts and the earlier-today digests</string>
+
+    <!-- Assistant settings (Section 4.20, P5-U1) -->
+    <string name="settings_assistant_conversation_section" tools:ignore="MissingTranslation">Conversation</string>
+    <string name="settings_assistant_cards_section" tools:ignore="MissingTranslation">Cards</string>
+    <string name="settings_assistant_calls_section" tools:ignore="MissingTranslation">Calls</string>
+    <string name="settings_assistant_follow_up_label" tools:ignore="MissingTranslation">Follow-up listening</string>
+    <string name="settings_assistant_follow_up_hint" tools:ignore="MissingTranslation">How many seconds the microphone stays open after you speak so you can continue without pressing the button. Off closes it right away.</string>
+    <string name="settings_assistant_follow_up_off" tools:ignore="MissingTranslation">Off</string>
+    <string name="settings_assistant_follow_up_value" tools:ignore="MissingTranslation">%1$d s</string>
+    <string name="settings_assistant_wait_cue_label" tools:ignore="MissingTranslation">Wait cue</string>
+    <string name="settings_assistant_wait_cue_hint" tools:ignore="MissingTranslation">When the reply takes more than a couple of seconds, the assistant says a short phrase like “One moment”.</string>
+    <string name="settings_assistant_reply_style_label" tools:ignore="MissingTranslation">Reply style</string>
+    <string name="settings_assistant_reply_style_hint" tools:ignore="MissingTranslation">Brief gives shorter answers, Normal gives fuller ones. Applies from the next conversation.</string>
+    <string name="settings_assistant_reply_style_brief" tools:ignore="MissingTranslation">Brief</string>
+    <string name="settings_assistant_reply_style_normal" tools:ignore="MissingTranslation">Normal</string>
+    <string name="settings_assistant_earlier_today_label" tools:ignore="MissingTranslation">Earlier today</string>
+    <string name="settings_assistant_earlier_today_hint" tools:ignore="MissingTranslation">The assistant keeps short notes about what happened earlier today: trips, requests, events.</string>
+    <string name="settings_assistant_cards_label" tools:ignore="MissingTranslation">Show cards</string>
+    <string name="settings_assistant_cards_hint" tools:ignore="MissingTranslation">Show place, contact, weather, list and confirmation cards on screen. Applies from the next conversation.</string>
+    <string name="settings_assistant_card_seconds_label" tools:ignore="MissingTranslation">Card time</string>
+    <string name="settings_assistant_card_seconds_hint" tools:ignore="MissingTranslation">How many seconds a card stays on screen. Lists and confirmations stay 10 seconds longer. Used when Show cards is on.</string>
+    <string name="settings_assistant_card_seconds_value" tools:ignore="MissingTranslation">%1$d s</string>
+    <string name="settings_assistant_card_text_size_label" tools:ignore="MissingTranslation">Card text size</string>
+    <string name="settings_assistant_card_text_size_hint" tools:ignore="MissingTranslation">Large text is easier to read while driving. Used when Show cards is on.</string>
+    <string name="settings_assistant_card_text_size_standard" tools:ignore="MissingTranslation">Standard</string>
+    <string name="settings_assistant_card_text_size_large" tools:ignore="MissingTranslation">Large</string>
+    <string name="settings_assistant_confirm_all_calls_label" tools:ignore="MissingTranslation">Always confirm calls</string>
+    <string name="settings_assistant_confirm_all_calls_hint" tools:ignore="MissingTranslation">The assistant asks before every call, even when the number is already known.</string>
+    <string name="settings_assistant_announce_calls_label" tools:ignore="MissingTranslation">Announce calls</string>
+    <string name="settings_assistant_announce_calls_hint" tools:ignore="MissingTranslation">Before dialing, the assistant says “Calling …”.</string>
+    <string name="settings_assistant_reasoning_effort_label" tools:ignore="MissingTranslation">Thinking effort</string>
+    <string name="settings_assistant_reasoning_effort_hint" tools:ignore="MissingTranslation">How long the model thinks before replying: Minimal is faster, Medium is more thorough. Applies to OpenRouter and Google.</string>
+    <string name="settings_assistant_reasoning_minimal" tools:ignore="MissingTranslation">Minimal</string>
+    <string name="settings_assistant_reasoning_low" tools:ignore="MissingTranslation">Low</string>
+    <string name="settings_assistant_reasoning_medium" tools:ignore="MissingTranslation">Medium</string>
+    <string name="settings_google_model_label" tools:ignore="MissingTranslation">Google model (id)</string>
+    <string name="settings_google_model_hint" tools:ignore="MissingTranslation">Google AI Studio model ID. Leave blank for the default %1$s.</string>
 
     <!-- Voice agent (Phase 1) -->
     <string name="agent_enable_desc">With the internet, answers any question in its own words. Off: car commands only, without the internet.</string>
     <string name="agent_model_shared_caption">The key and model are configured on the Connection page in Assistant.</string>
     <string name="agent_chat_open">Agent chat (debug)</string>
+    <string name="agent_chat_hint" tools:ignore="MissingTranslation">Question or command…</string>
+    <string name="agent_chat_send" tools:ignore="MissingTranslation">Send</string>
+    <string name="agent_chat_cancelled" tools:ignore="MissingTranslation">Turn cancelled</string>
+    <string name="agent_chat_no_reply" tools:ignore="MissingTranslation">(no reply)</string>
+    <string name="agent_chat_disabled" tools:ignore="MissingTranslation">Smart assistant is off (Settings → Assistant → Connection)</string>
+    <string name="agent_chat_error" tools:ignore="MissingTranslation">Error: %1$s</string>
     <string name="agent_test_model_button">Test model</string>
     <string name="agent_test_model_running">Testing model...</string>
     <string name="agent_test_model_result">%1$s: answered in %2$.1f s - \"%3$s\"</string>
@@ -3011,4 +3099,47 @@
     <string name="yir_unlock_footer_picked">✓ %1$s enabled! Switch anytime in Settings → Assistant</string>
     <string name="yir_unlock_later">Later</string>
     <string name="yir_unlock_done">Done</string>
+
+    <!-- Assistant v3 cards (P2-U3): template labels, RU + EN only. Never prefix these with card_: that namespace is guarded. -->
+    <string name="assistant_card_close" tools:ignore="MissingTranslation">Close card</string>
+    <string name="assistant_card_list_which_one" tools:ignore="MissingTranslation">Which one?</string>
+    <string name="assistant_card_action_navigate" tools:ignore="MissingTranslation">Navigate</string>
+    <string name="assistant_card_action_add_stop" tools:ignore="MissingTranslation">Add stop</string>
+    <string name="assistant_card_action_call" tools:ignore="MissingTranslation">Call</string>
+    <string name="assistant_card_action_call_number" tools:ignore="MissingTranslation">Call %1$s</string>
+    <string name="assistant_card_open_until" tools:ignore="MissingTranslation">Open until %1$s</string>
+    <string name="assistant_card_opens_at" tools:ignore="MissingTranslation">Opens at %1$s</string>
+    <string name="assistant_card_open_now" tools:ignore="MissingTranslation">Open now</string>
+    <string name="assistant_card_closed" tools:ignore="MissingTranslation">Closed</string>
+    <string name="assistant_card_distance_km" tools:ignore="MissingTranslation">%1$s km</string>
+    <string name="assistant_card_travel_min" tools:ignore="MissingTranslation">%1$s min</string>
+    <string name="assistant_card_weather_title" tools:ignore="MissingTranslation">Weather</string>
+    <string name="assistant_card_weather_title_at" tools:ignore="MissingTranslation">Weather · %1$s</string>
+    <string name="assistant_card_weather_temp" tools:ignore="MissingTranslation">%1$s°</string>
+    <string name="assistant_card_weather_temp_condition" tools:ignore="MissingTranslation">%1$s° · %2$s</string>
+    <string name="assistant_card_weather_feels" tools:ignore="MissingTranslation">Feels like %1$s°</string>
+    <string name="assistant_card_weather_wind" tools:ignore="MissingTranslation">Wind %1$s m/s</string>
+    <string name="assistant_card_weather_rain" tools:ignore="MissingTranslation">Rain %1$s%%</string>
+    <string name="assistant_card_weather_humidity" tools:ignore="MissingTranslation">Humidity %1$s%%</string>
+    <string name="assistant_card_charger_power" tools:ignore="MissingTranslation">%1$s kW</string>
+    <string name="assistant_card_charger_free" tools:ignore="MissingTranslation">%1$s free</string>
+    <string name="assistant_card_eta" tools:ignore="MissingTranslation">ETA %1$s</string>
+    <string name="assistant_card_next_maneuver" tools:ignore="MissingTranslation">Next: %1$s</string>
+    <string name="assistant_card_stops" tools:ignore="MissingTranslation">Stops: %1$s</string>
+    <string name="assistant_card_arrival_battery" tools:ignore="MissingTranslation">Battery %1$s%% at arrival</string>
+    <string name="assistant_card_confirm_call_title" tools:ignore="MissingTranslation">Call %1$s?</string>
+    <string name="assistant_card_confirm_generic_title" tools:ignore="MissingTranslation">Confirm %1$s?</string>
+    <string name="assistant_card_confirm_target" tools:ignore="MissingTranslation">%1$s · %2$s</string>
+    <string name="assistant_card_confirm_target_labeled" tools:ignore="MissingTranslation">%1$s · %2$s · %3$s</string>
+    <string name="assistant_card_confirm_cancel" tools:ignore="MissingTranslation">Cancel</string>
+    <string name="assistant_card_confirm_button" tools:ignore="MissingTranslation">Confirm</string>
+    <string name="assistant_card_confirm_vehicle_title" tools:ignore="MissingTranslation">Confirm: %1$s?</string>
+    <string name="assistant_card_confirm_vehicle_button" tools:ignore="MissingTranslation">Run</string>
+    <string name="assistant_card_confirm_forget_title" tools:ignore="MissingTranslation">Erase all memory?</string>
+    <string name="assistant_card_confirm_forget_button" tools:ignore="MissingTranslation">Erase</string>
+    <string name="assistant_card_confirm_cmd_doors_unlock" tools:ignore="MissingTranslation">unlock the doors</string>
+    <string name="assistant_card_confirm_cmd_trunk_open" tools:ignore="MissingTranslation">open the trunk</string>
+    <string name="assistant_card_confirm_cmd_front_trunk_open" tools:ignore="MissingTranslation">open the front trunk</string>
+    <string name="assistant_card_confirm_cmd_sentry_off" tools:ignore="MissingTranslation">turn guard mode off</string>
+    <string name="assistant_connection_custom_default" tools:ignore="MissingTranslation">Custom</string>
 </resources>

@@ -3,6 +3,7 @@ package com.bydmate.app.voice.online
 import android.util.Log
 import com.bydmate.app.diagnostics.Trace
 import com.bydmate.app.diagnostics.TraceArea
+import com.bydmate.app.voice.SpeechMessageEvents
 import com.bydmate.app.voice.StreamProgress
 import com.bydmate.app.voice.TtsEngine
 import com.bydmate.app.voice.TtsGender
@@ -195,6 +196,8 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
     }
 
     override fun audible(): Boolean = delegate.audible()
+
+    override fun awaitPlaybackDrained() = delegate.awaitPlaybackDrained()
 
     override fun playPcm(samples: FloatArray, sampleRate: Int): Boolean = delegate.playPcm(samples, sampleRate)
 
@@ -440,6 +443,28 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
         @Volatile private var speechStartListener: (() -> Unit)? = null
         private val retry = RetryPolicy()
         private val streams = ClauseStreams()
+        private val messageEvents = SpeechMessageEvents()
+        // Message boundary (segmenter messageIndex) whose audio is current; -1 before any clause
+        // arrived. Written by the play job, read by the offline hand-off's drained bridge.
+        @Volatile private var playingMessageIndex = -1
+        // Offline fallback message ids (0, 1, ... handed-off groups) -> this queue's message ids.
+        private val handoffLock = Any()
+        private val handoffMessageIds = mutableListOf<Int>()
+        private val offlineMessageListener = object : TtsEngine.SpeechQueue.MessageListener {
+            override fun onMessageAudioStart(id: Int) {
+                val mapped = handoffMessageIndex(id) ?: return
+                closeOnlineMessageBefore(mapped)
+                notifyMessageStart(mapped)
+            }
+
+            override fun onMessageAudioEnd(id: Int) {
+                val mapped = handoffMessageIndex(id) ?: return
+                closeOnlineMessageBefore(mapped)
+                notifyMessageEnd(mapped)
+            }
+
+            override fun onDrained() = finishMessageAudio()
+        }
 
         @Suppress("TooGenericExceptionCaught") // a failed segmenter must only silence this reply
         private val segmentJob: Job = queueScope.launch {
@@ -471,6 +496,13 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
                 Log.w(TAG, "online reply playback failed", e)
             } finally {
                 offline?.finish()
+                if (offline == null && queueJob.isActive) {
+                    // playPcm returns when the buffer write completed; the online message end and
+                    // drained must wait for the audio itself to play out (streaming and pause
+                    // paths already block until drained; the default engine hook is a no-op).
+                    delegate.awaitPlaybackDrained()
+                    finishMessageAudio()
+                }
             }
         }
 
@@ -480,6 +512,7 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
             val rate = capabilities?.sampleRate ?: DEFAULT_STREAM_RATE
             var current = clauses.receiveCatching().getOrNull() ?: return
             var currentMessageIndex = current.messageIndex
+            playingMessageIndex = currentMessageIndex
             var lastPlayedRate = rate
             var session: ClauseSession? =
                 if (capabilities != null) streams.startSession(current, rate, previousClauseText) else null
@@ -505,12 +538,18 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
                 current = next.clause
                 session = next.session
                 if (current.messageIndex != currentMessageIndex) {
+                    // Unary playPcm reports after its buffer write, seconds before the audio
+                    // drained; end the message only once the previous message's audio played out.
+                    delegate.awaitPlaybackDrained()
+                    if (synchronized(lock) { superseded } || silenced) return
+                    notifyMessageEnd(currentMessageIndex)
                     if (!insertInterMessagePause(lastPlayedRate)) {
                         silenced = true
                         return
                     }
                     previousClauseText = null
                     currentMessageIndex = current.messageIndex
+                    playingMessageIndex = currentMessageIndex
                 }
             }
         }
@@ -550,7 +589,10 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
             currentCoroutineContext().ensureActive() // see speakOnline
             val started = AtomicBoolean(false)
             val progress = SettledProgress { frames ->
-                if (frames > 0 && started.compareAndSet(false, true)) notifySpeechStart()
+                if (frames > 0 && started.compareAndSet(false, true)) {
+                    notifySpeechStart()
+                    notifyMessageStart(session.clause.messageIndex)
+                }
             }
             val played = delegate.playPcmStream(session.chunks, session.sampleRate, progress)
             if (!played && !session.outcome.isCompleted) {
@@ -596,6 +638,7 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
                 }
             }
             queue?.setSpeechStartListener { notifySpeechStart() }
+            queue?.setMessageListener(offlineMessageListener)
             reportOnlineFailure(backend, cause, spokenOffline = queue != null)
             val (claimed, claimedSession, lost) = streams.takePrefetchHandoff()
             claimedSession?.job?.cancel(CancellationException("switching to local"))
@@ -605,12 +648,17 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
             // Hand the unplayed remainder to the local queue in clause order, preserving message
             // boundaries: a messageIndex change marks the end of a message with endMessage().
             var lastMessageIndex = clause.messageIndex
+            var lastOfflineGroup = -1
             val queuedIds = mutableSetOf<Int>()
             fun handOff(next: SpeechClause) {
                 if (!queuedIds.add(next.id)) return
                 if (next.messageIndex != lastMessageIndex) {
                     queue.endMessage()
                     lastMessageIndex = next.messageIndex
+                }
+                if (next.messageIndex != lastOfflineGroup) {
+                    lastOfflineGroup = next.messageIndex
+                    synchronized(handoffLock) { handoffMessageIds += next.messageIndex }
                 }
                 queue.enqueue(next.text)
             }
@@ -648,11 +696,51 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
             speechStartListener = listener
         }
 
+        override fun setMessageListener(listener: TtsEngine.SpeechQueue.MessageListener?) {
+            messageEvents.setListener(listener)
+        }
+
         private fun notifySpeechStart() {
             if (synchronized(lock) { superseded }) return
             val listener = speechStartListener ?: return
             runCatching { listener() }
                 .onFailure { Log.w(TAG, "speech start listener failed: ${it.javaClass.simpleName}") }
+        }
+
+        private fun notifyMessageStart(messageIndex: Int) {
+            if (synchronized(lock) { superseded }) return
+            messageEvents.messageStarted(messageIndex) { synchronized(lock) { !superseded } }
+        }
+
+        private fun notifyMessageEnd(messageIndex: Int) {
+            if (synchronized(lock) { superseded }) return
+            messageEvents.messageEnded(messageIndex) { synchronized(lock) { !superseded } }
+        }
+
+        private fun handoffMessageIndex(offlineId: Int): Int? =
+            synchronized(handoffLock) { handoffMessageIds.getOrNull(offlineId) }
+
+        /** Offline fallback emitted audio for a later message while the online path's last
+         *  message never reported its end (its hand-off group produced no audio): end it first
+         *  so events stay ordered start(k), end(k) before start(k+1). */
+        private fun closeOnlineMessageBefore(nextMessageIndex: Int) {
+            val stale = synchronized(lock) {
+                val current = playingMessageIndex
+                if (!superseded && current >= 0 && current < nextMessageIndex) {
+                    playingMessageIndex = -1
+                    current
+                } else {
+                    -1
+                }
+            }
+            if (stale >= 0) notifyMessageEnd(stale)
+        }
+
+        private fun finishMessageAudio() {
+            if (synchronized(lock) { superseded }) return
+            val current = playingMessageIndex
+            if (current >= 0) notifyMessageEnd(current)
+            messageEvents.drained { synchronized(lock) { !superseded } }
         }
 
         override fun finish() { pending.close() }
@@ -676,6 +764,7 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
                 sessionJobs.clear()
                 (offline != null) to list
             }
+            messageEvents.cancel()
             segmentJob.cancel()
             playJob.cancel()
             synchronized(lock) { prefetchJob }?.cancel()
@@ -906,7 +995,10 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
                 val result = synthesizeOnline(backend, clause.text)
                 val pcm = result.getOrElse { return ClauseOutcome(ClauseFailure(it, heard = false), 0, 0) }
                 currentCoroutineContext().ensureActive() // see speakOnline
-                val played = delegate.playPcm(pcm.samples, pcm.sampleRate, { notifySpeechStart() })
+                val played = delegate.playPcm(pcm.samples, pcm.sampleRate, {
+                    notifySpeechStart()
+                    notifyMessageStart(clause.messageIndex)
+                })
                 Log.i(TAG, "online clause pcm: samples=${pcm.samples.size} rate=${pcm.sampleRate} played=$played")
                 if (!played) silenced = true
                 return ClauseOutcome(null, pcm.samples.size.toLong(), pcm.sampleRate)

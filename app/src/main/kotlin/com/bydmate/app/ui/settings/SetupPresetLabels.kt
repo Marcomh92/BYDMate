@@ -105,7 +105,7 @@ object SetupPresetLabels {
         SetupField.ASSISTANT_VOICE_LANGUAGE to R.string.settings_assistant_lang_page_title,
         SetupField.ASSISTANT_AGENT_GENDER to R.string.settings_preset_field_agent_gender,
         SetupField.ASSISTANT_AGENT_PERSONA to R.string.settings_agent_persona_label,
-        SetupField.ASSISTANT_CLOSE_AFTER_COMMAND to R.string.settings_voice_close_after_command_label,
+        SetupField.ASSISTANT_FOLLOW_UP_SEC to R.string.settings_assistant_follow_up_label,
         SetupField.ASSISTANT_TTS_ENABLED to R.string.settings_tts_toggle,
         SetupField.ASSISTANT_TTS_RATE to R.string.settings_tts_rate_label,
         SetupField.ASSISTANT_TTS_LIVELINESS to R.string.settings_tts_liveliness_label,
@@ -239,6 +239,9 @@ object SetupPresetLabels {
         field == SetupField.BLIND_SPOT_MAX_SHOW_SEC ->
             if (value == 0) context.getString(R.string.settings_blindspot_max_show_off)
             else context.getString(R.string.settings_blindspot_max_show_value, value)
+        field == SetupField.ASSISTANT_FOLLOW_UP_SEC ->
+            if (value == 0) context.getString(R.string.settings_assistant_follow_up_off)
+            else context.getString(R.string.settings_assistant_follow_up_value, value)
         field == SetupField.HUD_MODE ->
             HUD_MODE_RES[value]?.let(context::getString) ?: value.toString()
         else -> value.toString()

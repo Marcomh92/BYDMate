@@ -146,7 +146,11 @@ data class AgentIdentity(
     val language: VoiceLanguage = VoiceLanguage.RU,
 )
 
-/** Runtime system-prompt addition. Appended AFTER the const SYSTEM_PROMPT, never edits it. */
+/**
+ * Builds the System[1] persona block that follows System[0]: the character style, the optional
+ * name, the standing small-talk rule and, for Russian sessions only, the gender line. The text
+ * is English for every language; the voice phrase pools above are the only localized content.
+ */
 object AgentPersonaPrompt {
     private val STYLE = mapOf(
         AgentPersona.SNARKY to "You are a biting, sarcastic partner. Be snide, tease, " +
@@ -182,15 +186,21 @@ object AgentPersonaPrompt {
         "over conversation: if a phrase contains a command, perform it first. Style does not " +
         "override brevity: 1–2 short sentences."
 
-    /** Builds the dynamic persona block; Russian gender morphology is emitted only for RU sessions. */
-    fun block(identity: AgentIdentity): String = buildString {
+    /**
+     * Builds the dynamic persona block for a session answering in [language]; the Russian
+     * past-tense gender instruction is emitted only when [language] is Russian, even when the
+     * identity carries another language. `ContextAssembler.system1` passes the session language
+     * explicitly; callers without a session language default to [AgentIdentity.language], which
+     * the production settings fill from the voice language.
+     */
+    fun block(identity: AgentIdentity, language: VoiceLanguage = identity.language): String = buildString {
         append("\nCHARACTER: ").append(STYLE.getValue(identity.persona))
         if (identity.name.isNotBlank()) {
             append("\nYour name is ").append(identity.name)
                 .append(". If asked what your name is, say this name.")
         }
         append("\n").append(SMALL_TALK)
-        if (identity.language == VoiceLanguage.RU) {
+        if (language == VoiceLanguage.RU) {
             append(
                 when (identity.gender) {
                     TtsGender.MALE ->

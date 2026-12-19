@@ -1,0 +1,169 @@
+package com.bydmate.app.assistant.core
+
+import com.bydmate.app.assistant.entities.EntityRef
+import com.bydmate.app.assistant.safety.ActionOrigin
+import com.bydmate.app.assistant.safety.TappedCardAction
+import com.bydmate.app.assistant.tools.ToolOrigin
+
+/** Where a turn comes from (Section 4.3). */
+enum class TurnOrigin {
+    /** The driver's spoken utterance. */
+    VOICE,
+
+    /** A typed utterance (debug chat, settings connection test). */
+    TYPED,
+
+    /** A tap on a list row or a composed-card button. */
+    CARD_TAP,
+
+    /** An entity-card button the harness ran that failed or carries a warning. */
+    CARD_ACTION,
+
+    /** A detached automation prompt; no history, restricted tools, no surfaces. */
+    AUTOMATION,
+
+    /** Reserved for future proactive triggers (enum value only). */
+    SYSTEM,
+}
+
+/** Maps a turn origin to the tool framework's origin for the turn's `ToolContext`. */
+fun TurnOrigin.toToolOrigin(): ToolOrigin = when (this) {
+    TurnOrigin.VOICE -> ToolOrigin.VOICE
+    TurnOrigin.TYPED -> ToolOrigin.TYPED
+    TurnOrigin.CARD_TAP -> ToolOrigin.CARD_TAP
+    TurnOrigin.CARD_ACTION -> ToolOrigin.CARD_ACTION
+    TurnOrigin.AUTOMATION -> ToolOrigin.AUTOMATION
+    TurnOrigin.SYSTEM -> ToolOrigin.SYSTEM
+}
+
+/** Maps a turn origin to the sensitive-action gate's origin for the turn's `CapabilityScope`. */
+fun TurnOrigin.toActionOrigin(): ActionOrigin = when (this) {
+    TurnOrigin.VOICE -> ActionOrigin.VOICE
+    TurnOrigin.TYPED -> ActionOrigin.TYPED
+    TurnOrigin.CARD_TAP -> ActionOrigin.CARD_TAP
+    TurnOrigin.CARD_ACTION -> ActionOrigin.CARD_ACTION
+    TurnOrigin.AUTOMATION -> ActionOrigin.AUTOMATION
+    TurnOrigin.SYSTEM -> ActionOrigin.SYSTEM
+}
+
+/**
+ * One turn request handed to the assistant (Section 4.3): the driver's words, a card tap, or the
+ * result of a harness card action.
+ *
+ * [Automation] prompts run detached through `AssistantEngine.runDetached`, never through the live
+ * turn path; a [SystemTrigger] is reserved for future proactive triggers.
+ */
+sealed interface TurnInput {
+    /** The turn origin used for tool selection, the gate and the turn trace. */
+    val origin: TurnOrigin
+
+    /** The driver block of the turn's user message (Appendix B). */
+    fun driverInput(): TurnDriverInput
+
+    /** The driver's utterance or pick label stored as a memory write's source (AV-09). */
+    fun driverSource(): String
+
+    /**
+     * The harness card action a [Action] turn belongs to, when known, so the gate may treat the
+     * tap as the driver's confirmation (Section 4.9).
+     */
+    fun tappedCard(): TappedCardAction? = null
+
+    /** A spoken (`VOICE`) or typed (`TYPED`) utterance. */
+    data class Utterance(override val origin: TurnOrigin, val text: String) : TurnInput {
+        init {
+            require(origin == TurnOrigin.VOICE || origin == TurnOrigin.TYPED) {
+                "An utterance turn is VOICE or TYPED, not $origin."
+            }
+        }
+
+        override fun driverInput(): TurnDriverInput = TurnDriverInput.Utterance(text)
+
+        override fun driverSource(): String = text
+    }
+
+    /** A tap on a list row or a composed-card button (`CARD_TAP`); [ref] is null for an option row. */
+    data class Pick(
+        val cardId: String,
+        val option: Int,
+        val label: String,
+        val ref: EntityRef? = null,
+    ) : TurnInput {
+        override val origin: TurnOrigin get() = TurnOrigin.CARD_TAP
+
+        override fun driverInput(): TurnDriverInput = TurnDriverInput.Pick(cardId, option, label, ref)
+
+        override fun driverSource(): String = label
+    }
+
+    /** A tap on a composed-card `say` button (`CARD_TAP`). */
+    data class Button(val cardId: String, val text: String) : TurnInput {
+        override val origin: TurnOrigin get() = TurnOrigin.CARD_TAP
+
+        override fun driverInput(): TurnDriverInput = TurnDriverInput.Button(cardId, text)
+
+        override fun driverSource(): String = text
+    }
+
+    /**
+     * A harness entity-card button that failed or carries a warning (`CARD_ACTION`). [tapped] is
+     * the action and target the tapped card carried when the card is still known.
+     */
+    data class Action(
+        val cardId: String,
+        val button: String,
+        val result: String,
+        val tapped: TappedCardAction? = null,
+    ) : TurnInput {
+        override val origin: TurnOrigin get() = TurnOrigin.CARD_ACTION
+
+        override fun driverInput(): TurnDriverInput = TurnDriverInput.Action(cardId, button, result)
+
+        override fun driverSource(): String = button
+
+        override fun tappedCard(): TappedCardAction? = tapped
+    }
+
+    /** A detached automation prompt (`AUTOMATION`); run through `AssistantEngine.runDetached`. */
+    data class Automation(val prompt: String) : TurnInput {
+        override val origin: TurnOrigin get() = TurnOrigin.AUTOMATION
+
+        override fun driverInput(): TurnDriverInput = TurnDriverInput.Utterance(prompt)
+
+        override fun driverSource(): String = prompt
+    }
+
+    /** A proactive trigger (`SYSTEM`; reserved for future use). */
+    data class SystemTrigger(val text: String) : TurnInput {
+        override val origin: TurnOrigin get() = TurnOrigin.SYSTEM
+
+        override fun driverInput(): TurnDriverInput = TurnDriverInput.SystemTrigger(text)
+
+        override fun driverSource(): String = text
+    }
+
+    companion object {
+        /** A spoken utterance. */
+        fun voice(text: String): TurnInput = Utterance(TurnOrigin.VOICE, text)
+
+        /** A typed utterance. */
+        fun typed(text: String): TurnInput = Utterance(TurnOrigin.TYPED, text)
+
+        /** A tap on a list row or a composed-card button. */
+        fun pick(cardId: String, option: Int, label: String, ref: EntityRef? = null): TurnInput =
+            Pick(cardId, option, label, ref)
+
+        /** A tap on a composed-card `say` button. */
+        fun button(cardId: String, text: String): TurnInput = Button(cardId, text)
+
+        /** A failed or warning harness card action. */
+        fun action(cardId: String, button: String, result: String, tapped: TappedCardAction? = null): TurnInput =
+            Action(cardId, button, result, tapped)
+
+        /** A detached automation prompt. */
+        fun automation(prompt: String): TurnInput = Automation(prompt)
+
+        /** A reserved proactive trigger. */
+        fun system(text: String): TurnInput = SystemTrigger(text)
+    }
+}

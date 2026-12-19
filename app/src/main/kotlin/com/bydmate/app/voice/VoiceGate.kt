@@ -20,6 +20,12 @@ interface VoiceGate {
     /** True when the user enabled spoken agent answers (Settings mirror). */
     fun ttsEnabled(): Boolean
 
-    /** True when the session closes itself after a done command or a final agent answer. */
-    fun closeAfterCommand(): Boolean = false
+    /**
+     * Seconds the mic stays open after a statement (`assistant_follow_up_sec`); 0 closes right
+     * away. Defaults to 8 s, matching `AssistantSettings.DEFAULT_FOLLOW_UP_SEC`.
+     */
+    fun followUpSeconds(): Int = 8
+
+    /** True when the session closes itself after a done command or a final agent answer; 0 s follow-up. */
+    fun closeAfterCommand(): Boolean = followUpSeconds() <= 0
 }

@@ -1,0 +1,899 @@
+package com.bydmate.app.assistant.services
+
+import android.app.usage.UsageStatsManager
+import android.content.Context
+import android.content.Intent
+import android.util.Log
+import com.bydmate.app.agent.nav.GoogleMapsNavigationProvider
+import com.bydmate.app.agent.nav.GoogleMapsPackageResolver
+import com.bydmate.app.agent.nav.GoogleMapsUris
+import com.bydmate.app.agent.nav.LegacyNavigationProvider
+import com.bydmate.app.agent.nav.NavigationCommand
+import com.bydmate.app.agent.nav.NavigationProvider
+import com.bydmate.app.agent.nav.NavigationProviderResolver
+import com.bydmate.app.agent.nav.NavigationResult
+import com.bydmate.app.agent.nav.NavigationStateStore
+import com.bydmate.app.agent.nav.NavigationUriLauncher
+import com.bydmate.app.agent.nav.guidanceFamily
+import com.bydmate.app.assistant.core.ConversationEvent
+import com.bydmate.app.assistant.core.ConversationEvents
+import com.bydmate.app.assistant.ports.AddressResolveOutcome
+import com.bydmate.app.assistant.ports.MemoryPort
+import com.bydmate.app.assistant.ports.NavigatorAppsPort
+import com.bydmate.app.assistant.ports.PlaceSlot
+import com.bydmate.app.assistant.ports.PlaceSlotOutcome
+import com.bydmate.app.assistant.ports.PortFailure
+import com.bydmate.app.assistant.ports.RouteAssessment
+import com.bydmate.app.assistant.ports.RouteDestination
+import com.bydmate.app.assistant.ports.RouteLaunchFailure
+import com.bydmate.app.assistant.ports.RouteLaunchOutcome
+import com.bydmate.app.assistant.ports.RouteLaunchRequest
+import com.bydmate.app.assistant.ports.RouteLauncherPort
+import com.bydmate.app.assistant.ports.RouteMode
+import com.bydmate.app.assistant.ports.TravelTimeOutcome
+import com.bydmate.app.assistant.ports.TravelTimePort
+import com.bydmate.app.assistant.ports.TravelTimeRequest
+import com.bydmate.app.cluster.SteeringWheelKeyService
+import com.bydmate.app.data.automation.DispatchResult
+import com.bydmate.app.data.automation.NavigateSplitFlow
+import com.bydmate.app.data.automation.RouteNavigatorUris
+import com.bydmate.app.data.camera.CameraStateMonitor
+import com.bydmate.app.media.NaviGoButton
+import com.bydmate.app.navdata.NavGuidanceHub
+import com.bydmate.app.navdata.NavPackages
+import com.bydmate.app.split.SplitPair
+import com.bydmate.app.split.SplitSessionManager
+import com.bydmate.app.split.SplitSessionState
+import com.bydmate.app.split.SplitStartResult
+import com.bydmate.app.util.AppStrings
+import java.math.BigDecimal
+import java.math.RoundingMode
+import java.util.Locale
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+
+/**
+ * [RouteLauncherPort] over `agent.nav`: the one route-start path for `navigate`, entity-card
+ * buttons and the offline voice commands (Section 4.13, AV-10).
+ *
+ * Launch rules:
+ * - the configured navigator is honored through [NavigationProviderResolver] (Google Maps by
+ *   default; Google Maps variants are resolved by [GoogleMapsPackageResolver] per INV-315);
+ * - `app` is honored only when it names a navigator that is installed;
+ * - coordinates go to the provider as `lat,lon`; a text-only destination goes as its query text,
+ *   which real navigation starts on Google Maps and which legacy navigators can only search;
+ * - `via` waypoints use the provider's own waypoint support (Google Maps); a navigator without
+ *   waypoint support reports [RouteLaunchFailure.UNSUPPORTED] instead of starting a route without
+ *   them; stops the navigator dropped from its route link are reported as warnings, never hidden;
+ * - `add_stop` requires a live tracked route (young, non-blank destination, compatible with the
+ *   active guidance family when the hub holds one) and re-issues the whole route through the
+ *   provider (INV-307); there is no `clear` command;
+ * - route state is committed only by a successful launch, inside the providers, through
+ *   [NavigationStateStore] (INV-327); after a successful start of a coordinate destination the
+ *   tracked destination is relabelled with the destination's label, keeping the provider's
+ *   coordinates, so `route_status` and the route-ended event name the place (Appendix A/B);
+ * - a started route's assessment comes from [TravelTimePort]: `etaMin` only when the estimate
+ *   computed minutes, never invented (Section 4.13); a text-only destination is not assessed
+ *   because no point is known for it;
+ * - the foreground check runs in the background after a successful launch and never blocks or
+ *   changes the outcome: when the navigator is not in the foreground within [FOREGROUND_WAIT_MS],
+ *   [NavigationEventSink] receives the `navigator did not come to the foreground` event for the
+ *   next turn.
+ *
+ * [launchHomeWork] is the offline "navigate home/work" path (Section 4.17): the slot from
+ * [MemoryPort] first; only when no usable slot exists, the saved Home/Work shortcut of the
+ * configured navigator is used, and that shortcut only while that navigator is configured
+ * (Section 4.13). Its [go][launchHomeWork] flag keeps the offline start-driving distinction: when
+ * true, a launch that lands on Yandex Navigator's route preview also presses its own Go button
+ * (the one navigator whose start is not in the deep link), so the driver still gets active
+ * guidance; providers that start guidance from the link (Google Maps, Waze) ignore it.
+ *
+ * Every start (including both Home/Work paths) runs through [NavigateSplitFlow], the same
+ * split-aware launch the automation navigate action uses: with an active split session the
+ * split is exited and restored around the launch (the firmware otherwise recreates the
+ * Navigator inside the split root and loses the route), and a requested auto-go is waited for
+ * and pressed there. A failed launch, a missing or refused Go press, a stale preview or a split
+ * that does not come back ends as [RouteLaunchOutcome.Failure] so the driver hears the failure
+ * instead of a false success.
+ *
+ * Plain class: the P3 integration round provides it. [events] and [scope] have no defaults, so a
+ * forgotten wire is a compile error instead of silently dropped events: [events] is the engine's
+ * event-queue sink ([NavigationEventSink.None] only in tests) and [scope] is the application
+ * scope the background foreground check runs in. [appStrings] and [splitSession] are wired by
+ * DI; standalone tests may omit them (the reason text falls back to the app context strings and
+ * no split session is seen). [nowMs], [foregroundPackagesSince], [shortcutIntentLauncher],
+ * [autoGoAccessibilityConnected], [autoGoButtonVisible], [autoGoClick], [routeLaunchWait],
+ * [splitActivePair], [splitExit] and [splitRestore] are seams for deterministic tests.
+ */
+@Suppress("LongParameterList", "TooManyFunctions") // DI dependencies and one helper per resolution step and navigator family
+class RouteStarter(
+    private val context: Context,
+    private val resolver: NavigationProviderResolver,
+    private val googleMaps: GoogleMapsNavigationProvider,
+    private val googlePackages: GoogleMapsPackageResolver,
+    private val state: NavigationStateStore,
+    private val launcher: NavigationUriLauncher,
+    private val navigatorApps: NavigatorAppsPort,
+    private val geocode: GeocodeChain,
+    private val travelTime: TravelTimePort,
+    private val memory: MemoryPort,
+    private val events: NavigationEventSink,
+    private val scope: CoroutineScope,
+    private val appStrings: AppStrings? = null,
+    private val splitSession: SplitSessionManager? = null,
+) : RouteLauncherPort {
+
+    /** Test seam: wall clock for the foreground-check window and event timestamps. */
+    internal var nowMs: () -> Long = { System.currentTimeMillis() }
+
+    /**
+     * Test seam: packages that came to the foreground since the epoch-millisecond argument;
+     * defaults to the usage-stats resume event plus the live accessibility window package.
+     */
+    internal var foregroundPackagesSince: (Long) -> List<String> = { sinceMs -> probeForeground(sinceMs) }
+
+    /** Test seam: starts a Home/Work shortcut intent action pinned to a package; true when started. */
+    internal var shortcutIntentLauncher: (String, String) -> Boolean = { action, packageName ->
+        startShortcutIntent(action, packageName)
+    }
+
+    /** Test seam: the accessibility service is connected and can read the Navigator window. */
+    internal var autoGoAccessibilityConnected: () -> Boolean = {
+        SteeringWheelKeyService.isConnected && SteeringWheelKeyService.instance != null
+    }
+
+    /** Test seam: the Navigator's route preview with its Go button is on screen. */
+    internal var autoGoButtonVisible: () -> Boolean = {
+        withNavigatorRoot { NaviGoButton.visible(it) }
+    }
+
+    /** Test seam: presses the Navigator's Go button; false when absent or refused. */
+    internal var autoGoClick: () -> Boolean = {
+        withNavigatorRoot { NaviGoButton.click(it) }
+    }
+
+    /** Test seam: the pause the split-aware launch and auto-go wait use. */
+    internal var routeLaunchWait: suspend (Long) -> Unit = { delay(it) }
+
+    /** Test seam: the split pair standing before a route launch, or null when none is active. */
+    internal var splitActivePair: () -> SplitPair? = {
+        (splitSession?.state?.value as? SplitSessionState.Active)?.pair
+    }
+
+    /** Test seam: exits the active split session; true when it is no longer active. */
+    internal var splitExit: suspend () -> Boolean = {
+        val session = splitSession
+        if (session == null) {
+            false
+        } else {
+            session.exit()
+            session.state.value !is SplitSessionState.Active
+        }
+    }
+
+    /** Test seam: restarts the split pair; true when the split came back. */
+    internal var splitRestore: suspend (SplitPair) -> Boolean = { pair ->
+        splitSession?.start(pair) == SplitStartResult.OK
+    }
+
+    @Suppress("TooGenericExceptionCaught") // a failing geocode chain falls back to the text itself
+    override suspend fun resolveAddress(query: String): AddressResolveOutcome = try {
+        geocode.resolve(query)
+    } catch (cancel: CancellationException) {
+        throw cancel
+    } catch (error: Exception) {
+        Log.w(TAG, "address resolve failed: ${error.javaClass.simpleName}")
+        AddressResolveOutcome.Unresolved
+    }
+
+    @Suppress("TooGenericExceptionCaught") // any unexpected failure becomes a typed launch failure
+    override suspend fun launch(request: RouteLaunchRequest): RouteLaunchOutcome = try {
+        when (request.mode) {
+            RouteMode.START -> startRoute(request)
+            RouteMode.ADD_STOP -> addStop(request)
+            RouteMode.PREVIEW -> preview(request)
+        }
+    } catch (cancel: CancellationException) {
+        throw cancel
+    } catch (error: Exception) {
+        Log.w(TAG, "route launch failed: ${error.javaClass.simpleName}")
+        RouteLaunchOutcome.Failure(RouteLaunchFailure.FAILED)
+    }
+
+    /**
+     * Starts the driver's Home or Work for the offline voice path (Section 4.17).
+     *
+     * The slot from [MemoryPort] is used first: its coordinates when it has them, its address
+     * text otherwise. Only when no usable slot exists does this fall back to the configured
+     * navigator's own saved Home/Work shortcut (Waze favourites; the shortcut action on Yandex
+     * Navigator or Yandex Maps). A shortcut falls back to the Yandex Navigator one only when the
+     * configured app is not installed, the same fallback routes use; an installed app that
+     * refuses the launch fails with [RouteLaunchFailure.LAUNCH_FAILED] instead of opening another
+     * navigator behind the driver's back (AV-10). With any other configured navigator and no
+     * usable slot there is no shortcut to use and the outcome is [RouteLaunchFailure.NOT_FOUND].
+     * A launched shortcut commits the route state with the `Home`/`Work` label, because the
+     * shortcut's destination is the app's own saved place.
+     *
+     * [go] is the offline start-driving flag: true starts guidance where the navigator's deep
+     * link only opens the route preview (Yandex Navigator, press its Go button); false (build the
+     * route only) leaves the preview for the driver. Default true keeps existing callers' path.
+     * A requested auto-go that does not complete, or a split session that does not come back,
+     * returns [RouteLaunchFailure.FAILED] instead of reporting a route start that did not
+     * surface guidance.
+     */
+    @Suppress("TooGenericExceptionCaught") // any unexpected failure becomes a typed launch failure
+    suspend fun launchHomeWork(slot: HomeWorkSlot, go: Boolean = true): RouteLaunchOutcome = try {
+        homeWorkRoute(slot, go)
+    } catch (cancel: CancellationException) {
+        throw cancel
+    } catch (error: Exception) {
+        Log.w(TAG, "home/work launch failed: ${error.javaClass.simpleName}")
+        RouteLaunchOutcome.Failure(RouteLaunchFailure.FAILED)
+    }
+
+    private suspend fun homeWorkRoute(slot: HomeWorkSlot, go: Boolean): RouteLaunchOutcome {
+        when (val outcome = memory.placeSlot(slot.key)) {
+            is PlaceSlotOutcome.Found -> slotDestination(slot, outcome.slot)?.let { destination ->
+                return launch(RouteLaunchRequest(destination = destination, autoGo = go))
+            }
+            PlaceSlotOutcome.NotSet -> Unit
+            is PlaceSlotOutcome.Failure -> {
+                val failure = if (outcome.reason == PortFailure.UNAVAILABLE) {
+                    RouteLaunchFailure.UNAVAILABLE
+                } else {
+                    RouteLaunchFailure.FAILED
+                }
+                return RouteLaunchOutcome.Failure(failure)
+            }
+        }
+        return launchShortcut(slot, go)
+    }
+
+    /** The slot as a destination: coordinates when known, its address text otherwise, null when empty. */
+    private fun slotDestination(slot: HomeWorkSlot, place: PlaceSlot): RouteDestination? {
+        val title = slotTitle(slot, place)
+        val lat = place.lat
+        val lon = place.lon
+        val address = place.address?.trim()?.takeIf { it.isNotEmpty() }
+        return when {
+            lat != null && lon != null -> RouteDestination.Coordinates(lat, lon, title)
+            address != null -> RouteDestination.Text(address, title)
+            else -> null
+        }
+    }
+
+    /** `Home`/`Work` title of a slot, matching the label format of the destination resolver. */
+    private fun slotTitle(slot: HomeWorkSlot, place: PlaceSlot): String {
+        val address = place.address?.trim()?.takeIf { it.isNotEmpty() } ?: return slot.display
+        return "${slot.display} \u00B7 $address"
+    }
+
+    /**
+     * The configured navigator's saved Home/Work shortcut. A configured app that is not installed
+     * falls back to the Yandex Navigator shortcut - the same fallback
+     * [NavigationProviderResolver] applies to routes - and only then; an installed app that
+     * refuses the launch fails with [RouteLaunchFailure.LAUNCH_FAILED], never opening another
+     * navigator behind the driver's back (AV-10).
+     */
+    private suspend fun launchShortcut(slot: HomeWorkSlot, go: Boolean): RouteLaunchOutcome {
+        val installed = navigatorApps.installedApps().map { it.packageName }.toSet()
+        return when (resolver.chosen()) {
+            RouteNavigatorUris.WAZE -> if (RouteNavigatorUris.WAZE_PACKAGE in installed) {
+                wazeShortcut(slot, go)
+            } else {
+                navigatorShortcut(slot, installed, go)
+            }
+            RouteNavigatorUris.MAPS -> {
+                val mapsPackages = NavPackages.YANDEX_MAPS.filter { it in installed }
+                if (mapsPackages.isEmpty()) {
+                    navigatorShortcut(slot, installed, go)
+                } else {
+                    mapsShortcut(slot, mapsPackages, go)
+                }
+            }
+            RouteNavigatorUris.YANDEX -> navigatorShortcut(slot, installed, go)
+            else -> RouteLaunchOutcome.Failure(RouteLaunchFailure.NOT_FOUND)
+        }
+    }
+
+    private suspend fun wazeShortcut(slot: HomeWorkSlot, go: Boolean): RouteLaunchOutcome =
+        launchWithSplit(go = go, autoGoSupported = false) {
+            val uri = RouteNavigatorUris.wazeFavorite(slot.key)
+            if (launcher.launch(uri, RouteNavigatorUris.WAZE_PACKAGE)) {
+                shortcutStarted(RouteNavigatorUris.WAZE, slot)
+            } else {
+                RouteLaunchOutcome.Failure(RouteLaunchFailure.LAUNCH_FAILED)
+            }
+        }
+
+    private suspend fun mapsShortcut(
+        slot: HomeWorkSlot,
+        packages: List<String>,
+        go: Boolean,
+    ): RouteLaunchOutcome = launchWithSplit(go = go, autoGoSupported = false) {
+        val action = shortcutAction(slot)
+        if (packages.any { packageName -> shortcutIntentLauncher(action, packageName) }) {
+            shortcutStarted(RouteNavigatorUris.MAPS, slot)
+        } else {
+            RouteLaunchOutcome.Failure(RouteLaunchFailure.LAUNCH_FAILED)
+        }
+    }
+
+    private suspend fun navigatorShortcut(slot: HomeWorkSlot, installed: Set<String>, go: Boolean): RouteLaunchOutcome {
+        if (RouteNavigatorUris.YANDEX_PACKAGE !in installed) {
+            return RouteLaunchOutcome.Failure(RouteLaunchFailure.NAVIGATOR_NOT_INSTALLED)
+        }
+        return launchWithSplit(go = go, autoGoSupported = true) {
+            if (shortcutIntentLauncher(shortcutAction(slot), RouteNavigatorUris.YANDEX_PACKAGE)) {
+                shortcutStarted(RouteNavigatorUris.YANDEX, slot)
+            } else {
+                RouteLaunchOutcome.Failure(RouteLaunchFailure.LAUNCH_FAILED)
+            }
+        }
+    }
+
+    private fun shortcutAction(slot: HomeWorkSlot): String =
+        "ru.yandex.yandexmaps.action.ROUTE_TO_${slot.name}_SHORTCUT"
+
+    private fun shortcutStarted(navigator: String, slot: HomeWorkSlot): RouteLaunchOutcome {
+        state.set(
+            NavigationStateStore.Route(
+                providerId = navigator,
+                destination = slot.display,
+                waypoints = emptyList(),
+                startedAtMs = nowMs(),
+            ),
+        )
+        checkForeground(navigator)
+        return RouteLaunchOutcome.Started(provider = providerName(navigator), destination = slot.display)
+    }
+
+    private suspend fun startRoute(request: RouteLaunchRequest): RouteLaunchOutcome {
+        val provider = resolveProvider(request.app)
+            ?: return RouteLaunchOutcome.Failure(RouteLaunchFailure.NAVIGATOR_NOT_INSTALLED)
+        if (!provider.capabilities.canStart) return RouteLaunchOutcome.Failure(RouteLaunchFailure.UNSUPPORTED)
+        val destination = routingText(request.destination)
+        if (destination.isEmpty()) return RouteLaunchOutcome.Failure(RouteLaunchFailure.FAILED)
+        val waypoints = request.via.map(::routingText).filter { it.isNotEmpty() }
+        val autoGoSupported = provider.id == RouteNavigatorUris.YANDEX
+        return launchWithSplit(go = request.autoGo, autoGoSupported = autoGoSupported) {
+            when (val result = provider.execute(NavigationCommand.Start(destination = destination, waypoints = waypoints))) {
+                is NavigationResult.Ok -> startedOutcome(provider, request.destination)
+                is NavigationResult.Degraded -> degradedStart(provider, request.destination, result)
+                is NavigationResult.Unsupported -> RouteLaunchOutcome.Failure(RouteLaunchFailure.UNSUPPORTED)
+                is NavigationResult.Failed -> launchFailure(result.reason)
+            }
+        }
+    }
+
+    /**
+     * Runs one route-start attempt through [NavigateSplitFlow], the same split-aware flow the
+     * automation navigate action uses: an active split is exited, the launch runs fullscreen
+     * with one retry on a transient failure after a real exit, a Yandex Navigator route screen
+     * is waited for and its Go button pressed when requested, and the split pair is restored.
+     * A launch that returns [RouteLaunchOutcome.Failure] keeps its typed failure; a launched
+     * route whose auto-go or split restore then fails clears any tracked route the launch
+     * committed and becomes [RouteLaunchFailure.FAILED].
+     */
+    @Suppress("TooGenericExceptionCaught") // a refused launch is reported typed; cancellation propagates
+    private suspend fun launchWithSplit(
+        go: Boolean,
+        autoGoSupported: Boolean,
+        launch: suspend () -> RouteLaunchOutcome,
+    ): RouteLaunchOutcome {
+        var launched: RouteLaunchOutcome? = null
+        val flow = NavigateSplitFlow(object : NavigateSplitFlow.Env {
+            override fun activeSplitPair(): SplitPair? = splitActivePair()
+
+            override suspend fun exitSplit(): Boolean = splitExit()
+
+            override suspend fun restoreSplit(pair: SplitPair): String? =
+                if (splitRestore(pair)) null else "split screen was not restored"
+
+            override suspend fun sendIntent(): DispatchResult = try {
+                val outcome = launch()
+                launched = outcome
+                when (outcome) {
+                    is RouteLaunchOutcome.Failure -> DispatchResult(
+                        success = false,
+                        reason = outcome.reason.name,
+                        errorCode = if (outcome.reason.isTransient()) "failed" else null,
+                    )
+                    else -> DispatchResult(true)
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (error: Exception) {
+                Log.w(TAG, "route launch failed: ${error.javaClass.simpleName}")
+                launched = RouteLaunchOutcome.Failure(RouteLaunchFailure.FAILED)
+                DispatchResult(success = false, reason = RouteLaunchFailure.FAILED.name, errorCode = "failed")
+            }
+
+            override fun a11yConnected(): Boolean = autoGoAccessibilityConnected()
+
+            override fun goButtonVisible(): Boolean = autoGoButtonVisible()
+
+            override fun clickGo(): Boolean = autoGoClick()
+
+            override suspend fun wait(ms: Long) = routeLaunchWait(ms)
+
+            override fun log(line: String) {
+                Log.i(TAG, line)
+            }
+
+            override fun text(id: Int, vararg args: Any): String =
+                appStrings?.get(id, *args) ?: context.getString(id, *args)
+        })
+        val result = flow.run(go = go, autoGoSupported = autoGoSupported)
+        val outcome = launched ?: return RouteLaunchOutcome.Failure(RouteLaunchFailure.FAILED)
+        if (outcome is RouteLaunchOutcome.Failure) return outcome
+        if (result.success) return outcome
+        Log.i(TAG, "route launch did not complete: ${result.reason}")
+        // A failure outcome must not leave a route the launch already committed tracked.
+        state.clear()
+        return RouteLaunchOutcome.Failure(RouteLaunchFailure.FAILED)
+    }
+
+    /** Failures a split exit can transiently provoke: worth one retry after the real exit. */
+    private fun RouteLaunchFailure.isTransient(): Boolean =
+        this == RouteLaunchFailure.LAUNCH_FAILED || this == RouteLaunchFailure.FAILED
+
+    private suspend fun degradedStart(
+        provider: NavigationProvider,
+        destination: RouteDestination,
+        result: NavigationResult.Degraded,
+    ): RouteLaunchOutcome = if (provider.id == GoogleMapsNavigationProvider.ID) {
+        // Google Maps started the route but dropped stops that did not fit its route link (INV-307).
+        startedOutcome(provider, destination, droppedWaypointWarnings(result.reason))
+    } else {
+        // A legacy navigator opened its search screen: no route is running (INV-307 honesty).
+        Log.i(TAG, "start degraded by ${provider.id}: ${result.reason}")
+        RouteLaunchOutcome.Failure(RouteLaunchFailure.UNSUPPORTED)
+    }
+
+    /** Model-facing warnings for waypoints that did not fit the navigator's route link. */
+    private fun droppedWaypointWarnings(reason: String): List<String> {
+        if (!reason.startsWith(DROPPED_WAYPOINTS_PREFIX)) return emptyList()
+        val count = reason.removePrefix(DROPPED_WAYPOINTS_PREFIX).toIntOrNull()?.takeIf { it > 0 }
+            ?: return emptyList()
+        val text = if (count == 1) {
+            "1 stop did not fit in the navigation link and was not added"
+        } else {
+            "$count stops did not fit in the navigation link and were not added"
+        }
+        return listOf(text)
+    }
+
+    private suspend fun startedOutcome(
+        provider: NavigationProvider,
+        destination: RouteDestination,
+        warnings: List<String> = emptyList(),
+    ): RouteLaunchOutcome {
+        if (destination is RouteDestination.Coordinates) {
+            restoreTrackedDestination(provider.id, destination.label)
+        }
+        checkForeground(provider.id)
+        return RouteLaunchOutcome.Started(
+            provider = providerName(provider.id),
+            destination = destination.label,
+            assessment = assess(destination),
+            warnings = warnings,
+        )
+    }
+
+    private suspend fun addStop(request: RouteLaunchRequest): RouteLaunchOutcome {
+        val route = liveRoute() ?: return RouteLaunchOutcome.Failure(RouteLaunchFailure.NO_ACTIVE_ROUTE)
+        val provider = providerFor(route.providerId)
+        if (!provider.capabilities.canAddStop) return RouteLaunchOutcome.Failure(RouteLaunchFailure.UNSUPPORTED)
+        if (route.waypoints.size >= MAX_STOPS) return RouteLaunchOutcome.Failure(RouteLaunchFailure.UNSUPPORTED)
+        val stop = routingText(request.destination)
+        if (stop.isEmpty()) return RouteLaunchOutcome.Failure(RouteLaunchFailure.FAILED)
+        val result = provider.execute(
+            NavigationCommand.AddStop(
+                origin = null,
+                destination = reissueDestination(route),
+                waypoints = route.waypoints + stop,
+            ),
+        )
+        return when (result) {
+            is NavigationResult.Ok -> stopAdded(provider, request.destination, route.destination)
+            is NavigationResult.Degraded ->
+                // Google re-issued the route without a stop that did not fit its link limit: not added.
+                RouteLaunchOutcome.Failure(RouteLaunchFailure.UNSUPPORTED)
+            is NavigationResult.Unsupported -> RouteLaunchOutcome.Failure(RouteLaunchFailure.UNSUPPORTED)
+            is NavigationResult.Failed -> launchFailure(result.reason)
+        }
+    }
+
+    /**
+     * Destination text for re-issuing the tracked route: its coordinates when known, because the
+     * tracked destination itself is the human label after a start; the stored text otherwise.
+     */
+    private fun reissueDestination(route: NavigationStateStore.Route): String {
+        val lat = route.destinationLat
+        val lon = route.destinationLon
+        return if (lat != null && lon != null) formatCoordinates(lat, lon) else route.destination
+    }
+
+    private fun stopAdded(
+        provider: NavigationProvider,
+        stop: RouteDestination,
+        routeLabel: String,
+    ): RouteLaunchOutcome {
+        restoreTrackedDestination(provider.id, routeLabel)
+        checkForeground(provider.id)
+        return RouteLaunchOutcome.StopAdded(provider = providerName(provider.id), destination = stop.label)
+    }
+
+    /**
+     * Restores the human destination text after the provider stored its routing text (`lat,lon`
+     * or the query). Coordinates and waypoints stay in the provider's record, so `add_stop`
+     * re-issues by coordinates while `route_status` and the route-ended event name the place
+     * (Appendix A/B).
+     */
+    private fun restoreTrackedDestination(providerId: String, label: String) {
+        val human = label.trim()
+        if (human.isEmpty()) return
+        val tracked = state.current() ?: return
+        if (tracked.providerId != providerId || tracked.destination == human) return
+        state.set(tracked.copy(destination = human))
+    }
+
+    /** The tracked route when it is live for the guidance family the hub holds. */
+    private fun liveRoute(): NavigationStateStore.Route? =
+        state.current().liveForGuidance(nowMs(), NavGuidanceHub.activeFamily())
+
+    private suspend fun preview(request: RouteLaunchRequest): RouteLaunchOutcome {
+        val provider = resolveProvider(request.app)
+            ?: return RouteLaunchOutcome.Failure(RouteLaunchFailure.NAVIGATOR_NOT_INSTALLED)
+        val uri = previewUri(provider.id, request.destination)
+            ?: return RouteLaunchOutcome.Failure(RouteLaunchFailure.FAILED)
+        return launchWithSplit(go = false, autoGoSupported = false) {
+            val failure = if (provider.id == GoogleMapsNavigationProvider.ID) {
+                launchGoogleUri(uri)
+            } else {
+                launchLegacyUri(uri)
+            }
+            if (failure != null) {
+                failure
+            } else {
+                checkForeground(provider.id)
+                RouteLaunchOutcome.PreviewShown(
+                    provider = providerName(provider.id),
+                    destination = request.destination.label,
+                )
+            }
+        }
+    }
+
+    private fun previewUri(providerId: String, destination: RouteDestination): String? = when (destination) {
+        is RouteDestination.Coordinates -> coordinatesPreviewUri(providerId, destination)
+        is RouteDestination.Text -> textPreviewUri(providerId, destination.query.trim())
+    }
+
+    private fun coordinatesPreviewUri(providerId: String, destination: RouteDestination.Coordinates): String =
+        when (providerId) {
+            GoogleMapsNavigationProvider.ID -> GoogleMapsUris.showPoint(destination.lat, destination.lon)
+            RouteNavigatorUris.MAPS -> RouteNavigatorUris.mapsShowPoint(destination.lat, destination.lon)
+            else -> RouteNavigatorUris.showPoint(
+                navigator = providerId,
+                lat = destination.lat,
+                lon = destination.lon,
+                label = destination.label.takeIf { it.isNotBlank() },
+            )
+        }
+
+    private fun textPreviewUri(providerId: String, query: String): String? {
+        if (query.isEmpty()) return null
+        return when (providerId) {
+            GoogleMapsNavigationProvider.ID -> GoogleMapsUris.search(query)
+            RouteNavigatorUris.MAPS -> RouteNavigatorUris.mapsSearch(query)
+            else -> RouteNavigatorUris.search(providerId, query)
+        }
+    }
+
+    private fun launchGoogleUri(uri: String): RouteLaunchOutcome.Failure? {
+        val candidates = googlePackages.installedPackages()
+        if (candidates.isEmpty()) return RouteLaunchOutcome.Failure(RouteLaunchFailure.NAVIGATOR_NOT_INSTALLED)
+        if (candidates.any { packageName -> launcher.launch(uri, packageName) }) return null
+        return RouteLaunchOutcome.Failure(RouteLaunchFailure.LAUNCH_FAILED)
+    }
+
+    private fun launchLegacyUri(uri: String): RouteLaunchOutcome.Failure? =
+        if (launcher.launch(uri, null)) null else RouteLaunchOutcome.Failure(RouteLaunchFailure.NAVIGATOR_NOT_INSTALLED)
+
+    /** The provider for this launch: the configured one, or the installed app the driver named. */
+    private suspend fun resolveProvider(app: String?): NavigationProvider? {
+        val named = app?.trim()?.takeIf { it.isNotEmpty() } ?: return resolver.resolve()
+        val packageName = matchInstalledApp(named) ?: return null
+        return providerForPackage(packageName)
+    }
+
+    private suspend fun matchInstalledApp(name: String): String? {
+        val apps = navigatorApps.installedApps()
+        if (apps.isEmpty()) return null
+        val needle = name.lowercase(Locale.ROOT)
+        apps.firstOrNull { it.packageName.equals(name, ignoreCase = true) }?.let { return it.packageName }
+        val aliases = APP_ALIASES[needle] ?: APP_ALIASES[needle.replace('_', ' ')]
+        if (aliases != null) apps.firstOrNull { it.packageName in aliases }?.let { return it.packageName }
+        return apps.firstOrNull { it.label.trim().lowercase(Locale.ROOT) == needle }?.packageName
+            ?: apps.firstOrNull { it.label.lowercase(Locale.ROOT).contains(needle) }?.packageName
+    }
+
+    private fun providerForPackage(packageName: String): NavigationProvider? = when {
+        packageName in NavPackages.GOOGLE_MAPS -> googleMaps
+        packageName in NavPackages.YANDEX_NAVI -> providerFor(RouteNavigatorUris.YANDEX)
+        packageName in NavPackages.YANDEX_MAPS -> providerFor(RouteNavigatorUris.MAPS)
+        packageName == RouteNavigatorUris.DGIS_PACKAGE -> providerFor(RouteNavigatorUris.DGIS)
+        packageName == RouteNavigatorUris.WAZE_PACKAGE -> providerFor(RouteNavigatorUris.WAZE)
+        else -> null
+    }
+
+    private fun providerFor(providerId: String): NavigationProvider =
+        if (providerId == GoogleMapsNavigationProvider.ID) {
+            googleMaps
+        } else {
+            LegacyNavigationProvider(launcher, providerId, state)
+        }
+
+    /**
+     * Model-facing navigator id: the ids `NavigationProvider.id` documents (`google_maps`,
+     * `yandex_navi`, `yandex_maps`, `2gis`, `waze`), as the Appendix A `navigate` result shows.
+     */
+    private fun providerName(providerId: String): String = when (providerId) {
+        GoogleMapsNavigationProvider.ID -> NAVIGATOR_GOOGLE_MAPS
+        RouteNavigatorUris.YANDEX -> NAVIGATOR_YANDEX_NAVI
+        RouteNavigatorUris.MAPS -> NAVIGATOR_YANDEX_MAPS
+        RouteNavigatorUris.DGIS -> NAVIGATOR_2GIS
+        RouteNavigatorUris.WAZE -> RouteNavigatorUris.WAZE
+        else -> providerId
+    }
+
+    /** What the provider receives as its destination or waypoint text. */
+    private fun routingText(destination: RouteDestination): String = when (destination) {
+        is RouteDestination.Coordinates -> formatCoordinates(destination.lat, destination.lon)
+        is RouteDestination.Text -> destination.query.trim()
+    }
+
+    /**
+     * A point as the `lat,lon` text the providers parse back with `parseRouteCoordinates`: six
+     * decimals at most, trailing zeros stripped, plain notation.
+     */
+    private fun formatCoordinates(lat: Double, lon: Double): String =
+        "${plainCoordinate(lat)},${plainCoordinate(lon)}"
+
+    private fun plainCoordinate(value: Double): String =
+        BigDecimal.valueOf(value)
+            .setScale(COORDINATE_SCALE, RoundingMode.HALF_UP)
+            .stripTrailingZeros()
+            .toPlainString()
+
+    @Suppress("TooGenericExceptionCaught") // a failing estimate leaves the assessment empty; the launch result stands
+    private suspend fun assess(destination: RouteDestination): RouteAssessment {
+        // A text-only destination has no located target, so no estimate can be computed for it.
+        if (destination !is RouteDestination.Coordinates) return RouteAssessment()
+        val outcome = try {
+            travelTime.estimate(TravelTimeRequest(destination))
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (error: Exception) {
+            Log.w(TAG, "route assessment failed: ${error.javaClass.simpleName}")
+            return RouteAssessment()
+        }
+        return when (outcome) {
+            is TravelTimeOutcome.Estimate -> RouteAssessment(
+                etaMin = outcome.estimate.minutes,
+                arrivalBatteryPct = outcome.estimate.arrivalBatteryPct,
+                rangeOk = outcome.estimate.rangeOk,
+            )
+            is TravelTimeOutcome.Failure -> RouteAssessment()
+        }
+    }
+
+    private fun launchFailure(reason: String): RouteLaunchOutcome = when (reason) {
+        FAILED_NOT_INSTALLED_GOOGLE, FAILED_NOT_INSTALLED_LEGACY ->
+            RouteLaunchOutcome.Failure(RouteLaunchFailure.NAVIGATOR_NOT_INSTALLED)
+        FAILED_LAUNCH_REFUSED_GOOGLE -> RouteLaunchOutcome.Failure(RouteLaunchFailure.LAUNCH_FAILED)
+        else -> RouteLaunchOutcome.Failure(RouteLaunchFailure.FAILED)
+    }
+
+    /** Schedules the non-blocking foreground check for the navigator behind [providerId]. */
+    private fun checkForeground(providerId: String) {
+        val packages = foregroundPackages(providerId)
+        if (packages.isEmpty()) return
+        val sinceMs = nowMs() - FOREGROUND_SLACK_MS
+        scope.launch { awaitForeground(packages, sinceMs) }
+    }
+
+    private suspend fun awaitForeground(packages: Set<String>, sinceMs: Long) {
+        var remainingMs = FOREGROUND_WAIT_MS
+        while (true) {
+            if (isInForeground(packages, sinceMs)) return
+            if (remainingMs <= 0L) break
+            delay(FOREGROUND_POLL_MS)
+            remainingMs -= FOREGROUND_POLL_MS
+        }
+        events.emitSafely(ConversationEvent.of(ConversationEvents.navigatorNotForeground, atMs = nowMs()))
+    }
+
+    @Suppress("TooGenericExceptionCaught") // a failing probe proves nothing: keep polling, then emit the event
+    private fun isInForeground(packages: Set<String>, sinceMs: Long): Boolean = try {
+        foregroundPackagesSince(sinceMs).any { it in packages }
+    } catch (cancel: CancellationException) {
+        throw cancel
+    } catch (error: Exception) {
+        Log.w(TAG, "foreground probe failed: ${error.javaClass.simpleName}")
+        false
+    }
+
+    private fun foregroundPackages(providerId: String): Set<String> = when (providerId) {
+        GoogleMapsNavigationProvider.ID -> NavPackages.GOOGLE_MAPS
+        RouteNavigatorUris.YANDEX -> NavPackages.YANDEX_NAVI
+        RouteNavigatorUris.MAPS -> NavPackages.YANDEX_MAPS
+        RouteNavigatorUris.DGIS -> setOf(RouteNavigatorUris.DGIS_PACKAGE)
+        RouteNavigatorUris.WAZE -> setOf(RouteNavigatorUris.WAZE_PACKAGE)
+        else -> emptySet()
+    }
+
+    /**
+     * Port of the v1 foreground proof: the package resumed in the usage events since [sinceMs]
+     * plus the package of the live accessibility window. Android 12 blocks background activity
+     * starts silently, so a non-throwing `startActivity` alone is not proof that the app surfaced.
+     */
+    @Suppress("TooGenericExceptionCaught") // a missing service or window proves no package surfaced
+    private fun probeForeground(sinceMs: Long): List<String> {
+        val viaEvents = try {
+            val usageStats = context.getSystemService(Context.USAGE_STATS_SERVICE) as? UsageStatsManager
+            if (usageStats == null) null else CameraStateMonitor.latestResumed(usageStats, sinceMs, nowMs() + 1)?.first
+        } catch (error: Exception) {
+            Log.w(TAG, "usage stats probe failed: ${error.javaClass.simpleName}")
+            null
+        }
+        val viaWindow = try {
+            SteeringWheelKeyService.instance?.rootInActiveWindow?.packageName?.toString()
+        } catch (error: Exception) {
+            Log.w(TAG, "accessibility window probe failed: ${error.javaClass.simpleName}")
+            null
+        }
+        return listOfNotNull(viaEvents, viaWindow)
+    }
+
+    @Suppress("TooGenericExceptionCaught") // a refused activity start reports the shortcut as not launched
+    private fun startShortcutIntent(action: String, packageName: String): Boolean = try {
+        val intent = Intent(action).setPackage(packageName).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        context.startActivity(intent)
+        true
+    } catch (error: Exception) {
+        Log.w(TAG, "shortcut intent failed: ${error.javaClass.simpleName}")
+        false
+    }
+
+    /** Runs [block] on the present Navigator accessibility root and recycles it. */
+    private fun withNavigatorRoot(
+        block: (android.view.accessibility.AccessibilityNodeInfo?) -> Boolean,
+    ): Boolean {
+        val root = SteeringWheelKeyService.instance?.findNavigatorRoot() ?: return false
+        return try {
+            block(root)
+        } finally {
+            @Suppress("DEPRECATION")
+            runCatching { root.recycle() }
+        }
+    }
+
+    private companion object {
+        const val TAG = "RouteStarter"
+        const val COORDINATE_SCALE = 6
+
+        /** Stops after which `add_stop` is refused; matches the `via` limit of the tool schema. */
+        const val MAX_STOPS = 5
+
+        /** How long after a launch the navigator has to reach the foreground before the event fires. */
+        const val FOREGROUND_WAIT_MS = 6_000L
+        const val FOREGROUND_POLL_MS = 150L
+
+        /** Launch timestamps may lag the foreground proof slightly; the v1 window started 1 s back. */
+        const val FOREGROUND_SLACK_MS = 1_000L
+
+        // Provider detail tags mapped to typed launch failures; kept equal to the providers' own tags.
+        const val FAILED_NOT_INSTALLED_GOOGLE = "google_maps_not_installed"
+        const val FAILED_NOT_INSTALLED_LEGACY = "navigator_not_installed"
+        const val FAILED_LAUNCH_REFUSED_GOOGLE = "google_maps_launch_failed"
+
+        /** Prefix of the Google Maps `Degraded` reason carrying the number of dropped waypoints. */
+        const val DROPPED_WAYPOINTS_PREFIX = "waypoints_dropped_"
+
+        // Model-facing navigator ids (NavigationProvider.id documentation; Appendix A `provider`).
+        const val NAVIGATOR_GOOGLE_MAPS = "google_maps"
+        const val NAVIGATOR_YANDEX_NAVI = "yandex_navi"
+        const val NAVIGATOR_YANDEX_MAPS = "yandex_maps"
+        const val NAVIGATOR_2GIS = "2gis"
+
+        // Spoken names of the navigation apps, mapped to candidate packages in preference order.
+        // The Russian names are written as unicode escapes for the no-Cyrillic source rule; they
+        // are input keywords, never UI copy.
+        val APP_ALIASES: Map<String, List<String>> = mapOf(
+            "google" to NavPackages.GOOGLE_MAPS_ORDERED,
+            "google maps" to NavPackages.GOOGLE_MAPS_ORDERED,
+            "gmaps" to NavPackages.GOOGLE_MAPS_ORDERED,
+            "waze" to listOf(RouteNavigatorUris.WAZE_PACKAGE),
+            "yandex" to listOf(RouteNavigatorUris.YANDEX_PACKAGE),
+            "yandex navigator" to listOf(RouteNavigatorUris.YANDEX_PACKAGE),
+            "yandex navi" to listOf(RouteNavigatorUris.YANDEX_PACKAGE),
+            "yandex maps" to NavPackages.YANDEX_MAPS.toList(),
+            "2gis" to listOf(RouteNavigatorUris.DGIS_PACKAGE),
+            "2 gis" to listOf(RouteNavigatorUris.DGIS_PACKAGE),
+            "dgis" to listOf(RouteNavigatorUris.DGIS_PACKAGE),
+            // ru: "yandex navigator"
+            "\u044f\u043d\u0434\u0435\u043a\u0441 \u043d\u0430\u0432\u0438\u0433\u0430\u0442\u043e\u0440" to
+                listOf(RouteNavigatorUris.YANDEX_PACKAGE),
+            // ru: "navigator"
+            "\u043d\u0430\u0432\u0438\u0433\u0430\u0442\u043e\u0440" to listOf(RouteNavigatorUris.YANDEX_PACKAGE),
+            // ru: "yandex maps"
+            "\u044f\u043d\u0434\u0435\u043a\u0441 \u043a\u0430\u0440\u0442\u044b" to NavPackages.YANDEX_MAPS.toList(),
+            // ru: "2gis"
+            "2\u0433\u0438\u0441" to listOf(RouteNavigatorUris.DGIS_PACKAGE),
+        )
+    }
+}
+
+/**
+ * The tracked route when it is live for [hubFamily]: young enough (within
+ * [NavigationStateStore.MAX_ROUTE_AGE_MS]), with a non-blank destination and compatible with the
+ * guidance family the hub holds whenever it holds one. Shared by the route launcher (`add_stop`)
+ * and the route status service so both read the route store the same way.
+ */
+internal fun NavigationStateStore.Route?.liveForGuidance(
+    nowMs: Long,
+    hubFamily: NavGuidanceHub.GuidanceFamily?,
+): NavigationStateStore.Route? {
+    val route = this ?: return null
+    if (nowMs - route.startedAtMs > NavigationStateStore.MAX_ROUTE_AGE_MS) return null
+    if (route.destination.isBlank()) return null
+    if (hubFamily != null && route.guidanceFamily() != hubFamily) return null
+    return route
+}
+
+/**
+ * Sink for navigation events the assistant queues for the next turn (Section 4.13, Appendix B):
+ * `navigator did not come to the foreground` and `route to <destination> ended: …`.
+ *
+ * The P3 integration round points it at the engine's event queue (`recordSurfaceEvent`);
+ * [None] is for tests and standalone construction only, because a production sink that drops
+ * events would hide the foreground and route-end events from the model.
+ */
+fun interface NavigationEventSink {
+    fun emit(event: ConversationEvent)
+
+    companion object {
+        /** Sink that drops every event; for tests only - never the production wiring. */
+        val None: NavigationEventSink = NavigationEventSink { }
+    }
+}
+
+/** The Home/Work places used by the offline "navigate home/work" path (Section 4.17). */
+enum class HomeWorkSlot(
+    /** Slot label in [MemoryPort] and the Waze favorite shortcut name. */
+    val key: String,
+    /** Model-facing title of the slot. */
+    val display: String,
+) {
+    HOME("home", "Home"),
+    WORK("work", "Work"),
+}
+
+/** Emits [event] to this sink; a failing sink is logged and never breaks the navigation flow. */
+@Suppress("TooGenericExceptionCaught") // an event sink failure must not break navigation
+internal fun NavigationEventSink.emitSafely(event: ConversationEvent) {
+    try {
+        emit(event)
+    } catch (cancel: CancellationException) {
+        throw cancel
+    } catch (error: Exception) {
+        Log.w(EVENT_TAG, "navigation event emit failed: ${error.javaClass.simpleName}")
+    }
+}
+
+private const val EVENT_TAG = "NavigationEventSink"

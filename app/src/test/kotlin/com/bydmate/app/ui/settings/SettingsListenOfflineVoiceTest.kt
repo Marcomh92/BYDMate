@@ -2,7 +2,7 @@ package com.bydmate.app.ui.settings
 
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
-import com.bydmate.app.agent.AgentOrchestrator
+import com.bydmate.app.assistant.AssistantEngine
 import com.bydmate.app.agent.LlmConnectionCheck
 import com.bydmate.app.agent.LlmConnectionResolver
 import com.bydmate.app.camera.BlindSpotController
@@ -109,7 +109,7 @@ class SettingsListenOfflineVoiceTest {
     private val windowChannelStore: WindowChannelStore = mockk(relaxed = true)
     private val helperClient: HelperClient = mockk(relaxed = true)
     private val helperBootstrap: HelperBootstrap = mockk(relaxed = true)
-    private val agentOrchestrator: AgentOrchestrator = mockk(relaxed = true)
+    private val assistantEngine: AssistantEngine = mockk(relaxed = true)
     private val energyDataDeadDetector: EnergyDataDeadDetector = mockk(relaxed = true)
 
     private val ruleDao: RuleDao by lazy { mockk<RuleDao>(relaxed = true) }
@@ -351,6 +351,13 @@ class SettingsListenOfflineVoiceTest {
             vehicleWriteLogDao = vehicleWriteLogDao,
             vehicleKindMonitor = vehicleKindMonitor,
         )
+        val memoryPrefs = ctx.getSharedPreferences("voice", Context.MODE_PRIVATE)
+        val assistantSettings = com.bydmate.app.assistant.core.AssistantSettings(memoryPrefs)
+        val memoryStore = com.bydmate.app.assistant.memory.MemoryStore(memoryPrefs, assistantSettings)
+        val memoryService = com.bydmate.app.assistant.services.MemoryService(memoryStore)
+        val savedPlacesService = com.bydmate.app.assistant.services.SavedPlacesService(
+            mockk<com.bydmate.app.data.repository.PlaceRepository>(relaxed = true),
+        )
         return SettingsViewModel(
             appContext = ctx,
             settingsRepository = settingsRepo,
@@ -366,19 +373,17 @@ class SettingsListenOfflineVoiceTest {
             seatChannelStore = seatChannelStore,
             helperClient = helperClient,
             helperBootstrap = helperBootstrap,
-            agentOrchestrator = agentOrchestrator,
+            assistantEngine = assistantEngine,
             llmConnectionResolver = resolvedLlmConnectionResolver,
             openRouterClient = openRouterClient,
             energyDataDeadDetector = energyDataDeadDetector,
             logRecorder = logRecorder,
             dumpWriter = dumpWriter,
             splitPreferences = splitPreferences,
-            driverMemory = com.bydmate.app.agent.DriverMemory(
-                ctx.getSharedPreferences("voice", Context.MODE_PRIVATE)
-            ),
-            dayMemory = com.bydmate.app.agent.DayMemory(
-                ctx.getSharedPreferences("voice", Context.MODE_PRIVATE)
-            ),
+            memoryStore = memoryStore,
+            memoryService = memoryService,
+            savedPlacesService = savedPlacesService,
+            assistantSettings = assistantSettings,
             ruleDao = ruleDao,
             tariffPeriodDao = tariffPeriodDaoOverride ?: mockk(relaxed = true),
             costCalculator = costCalculator,

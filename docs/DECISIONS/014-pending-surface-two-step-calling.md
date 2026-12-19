@@ -1,12 +1,12 @@
 ---
 description: Why pending assistant surfaces hold a session lease, why place/contact calls are two-step turn-stamped flows, and why tool results are no longer capped on append.
 keywords: [session-lease, two-step-calling, candidate-reuse, brave]
-status: Accepted
-related: [011-assistant-session-continuity.md, ../features/ASSISTANT.md, ../ARCHITECTURE.md]
+status: Superseded
+related: [011-assistant-session-continuity.md, ../features/ASSISTANT.md, ../ARCHITECTURE.md, 016-assistant-v2-harness.md]
 ---
 # ADR-014 Pending-surface session lease and two-step calling
 
-Status: Accepted
+Status: Superseded by ADR-016 (assistant v2: Stage + `SensitiveActionGate` replace session leases, the surface broker and turn-stamped pending calls; the uncapped-append rule survives as AV-07/AV-08)
 
 ## Context
 

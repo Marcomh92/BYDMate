@@ -1,7 +1,6 @@
 package com.bydmate.app.voice
 
-import com.bydmate.app.agent.AgentOrchestrator
-import com.bydmate.app.agent.LlmAgentBackend
+import com.bydmate.app.assistant.core.AssistantFailure
 
 /**
  * Localized overlay banners and built-in refusal/error messages for the voice assistant,
@@ -80,48 +79,99 @@ object VoiceOverlayText {
 
     fun agentNotConfigured(language: VoiceLanguage): String = strings(language).agentNotConfigured
 
-    fun filler(language: VoiceLanguage, toolName: String): String {
-        val s = strings(language)
-        return when (toolName) {
-            "web_search", "find_chargers", "where_am_i" -> s.fillerSearch
-            else -> s.fillerCheck
-        }
+    /** The short wait cue the Stage plays when nothing is audible after 2.5 s (Section 4.10). */
+    fun stageWaitCue(language: VoiceLanguage): String = stagePack(language).waitCue
+
+    /**
+     * The call announcement the app speaks before dialing (Section 4.9): `Calling {name}`, or
+     * `Calling {name}, {label}` when [numberLabel] names one of several numbers.
+     */
+    fun stageCallAnnouncement(language: VoiceLanguage, name: String, numberLabel: String? = null): String {
+        val pack = stagePack(language)
+        val trimmedName = name.trim()
+        val trimmedLabel = numberLabel?.trim().orEmpty()
+        if (trimmedLabel.isEmpty()) return pack.calling.replace(NAME_PLACEHOLDER, trimmedName)
+        return pack.callingWithLabel
+            .replace(NAME_PLACEHOLDER, trimmedName)
+            .replace(LABEL_PLACEHOLDER, trimmedLabel)
     }
 
-    fun forgotAllDone(language: VoiceLanguage): String = agent(language).forgotAllDone
+    /** The canned confirmation of an entity-card Navigate button: `Route started, {minutes} min.` when the estimate is known. */
+    fun stageRouteStarted(language: VoiceLanguage, minutes: Int?): String {
+        val pack = stagePack(language)
+        if (minutes == null || minutes < 0) return pack.routeStarted
+        return pack.routeStartedMinutes.replace(MINUTES_PLACEHOLDER, minutes.toString())
+    }
 
-    fun confirmTitle(language: VoiceLanguage): String = agent(language).confirmTitle
+    /** The canned confirmation of an entity-card Add stop button. */
+    fun stageStopAdded(language: VoiceLanguage): String = stagePack(language).stopAdded
 
-    fun dangerousActionSummary(language: VoiceLanguage, key: String): String? =
-        agent(language).dangerousActions[key]
+    /**
+     * The spoken form of a list card: the question [title] followed by at most three [options]
+     * joined with the language's "or". Used when cards are off to speak a list card's question and
+     * options; no list card speaks itself.
+     */
+    fun stageListOptions(language: VoiceLanguage, title: String, options: List<String>): String {
+        val pack = stagePack(language)
+        val labels = options.map { it.trim() }.filter { it.isNotEmpty() }.take(STAGE_MAX_OPTIONS)
+        if (labels.isEmpty()) return title.trim()
+        val joined = joinOptions(labels, pack.optionOr)
+        val heading = title.trim()
+        if (heading.isEmpty()) return "$joined."
+        return pack.listOptions
+            .replace(TITLE_PLACEHOLDER, heading)
+            .replace(OPTIONS_PLACEHOLDER, joined)
+    }
 
-    fun actionConfirmedStatus(language: VoiceLanguage): String = agent(language).confirmedStatus
+    /**
+     * The localized failure phrase for a typed [AssistantFailure] (Section 4.10). The message-side
+     * failures reuse the existing wording, [AssistantFailure.DISABLED] has its own phrase (the
+     * smart-assistant switch), and TIMEOUT and HARD_DEADLINE use the Stage catalog.
+     */
+    fun failurePhrase(language: VoiceLanguage, failure: AssistantFailure): String {
+        STAGE_FAILURE_TEXT[failure]?.let { return it(strings(language)) }
+        val pack = stagePack(language)
+        return if (failure == AssistantFailure.HARD_DEADLINE) pack.hardDeadline else pack.timeout
+    }
 
-    fun actionDeniedError(language: VoiceLanguage): String = agent(language).deniedError
+    private fun joinOptions(labels: List<String>, optionOr: String): String = when (labels.size) {
+        1 -> labels[0]
+        2 -> "${labels[0]} $optionOr ${labels[1]}"
+        else -> "${labels.dropLast(1).joinToString(", ")} $optionOr ${labels.last()}"
+    }
 
-    fun actionFailedFallback(language: VoiceLanguage): String = agent(language).failedFallback
+    private const val STAGE_MAX_OPTIONS = 3
+    private const val NAME_PLACEHOLDER = "{name}"
+    private const val LABEL_PLACEHOLDER = "{label}"
+    private const val MINUTES_PLACEHOLDER = "{minutes}"
+    private const val TITLE_PLACEHOLDER = "{title}"
+    private const val OPTIONS_PLACEHOLDER = "{options}"
 
-    fun screenOffSpeedUnknown(language: VoiceLanguage): String = agent(language).screenOffSpeedUnknown
-
-    fun screenOffMovingBlocked(language: VoiceLanguage): String = agent(language).screenOffMovingBlocked
-
-    private val KNOWN_ERRORS: Map<String, (Strings) -> String> = mapOf(
-        AgentOrchestrator.NOT_CONFIGURED_TEXT to { it.agentNotConfigured },
-        AgentOrchestrator.NO_CONNECTION_TEXT to { it.noConnection },
-        AgentOrchestrator.EMPTY_REPLY_TEXT to { it.emptyReply },
-        AgentOrchestrator.LOOP_TEXT to { it.loopDetected },
-        AgentOrchestrator.TOO_MANY_TOOL_ROUNDS_TEXT to { it.tooManyToolRounds },
-        LlmAgentBackend.ERR_BAD_KEY to { it.badKey },
-        LlmAgentBackend.ERR_RATE_LIMIT to { it.rateLimit },
-        LlmAgentBackend.ERR_SERVER_UNAVAILABLE to { it.serverUnavailable },
-        LlmAgentBackend.ERR_NO_FUNDS to { it.noFunds },
-        LlmAgentBackend.ERR_MODEL_NOT_FOUND to { it.modelNotFound },
-        LlmAgentBackend.ERR_BAD_REQUEST to { it.badRequest },
-        LlmAgentBackend.ERR_INTERRUPTED to { it.interrupted },
+    private val STAGE_FAILURE_TEXT: Map<AssistantFailure, (Strings) -> String> = mapOf(
+        AssistantFailure.NOT_CONFIGURED to { it.agentNotConfigured },
+        AssistantFailure.NO_CONNECTION to { it.noConnection },
+        AssistantFailure.EMPTY_REPLY to { it.emptyReply },
+        AssistantFailure.LOOP_DETECTED to { it.loopDetected },
+        AssistantFailure.TOO_MANY_TOOL_ROUNDS to { it.tooManyToolRounds },
+        AssistantFailure.BAD_KEY to { it.badKey },
+        AssistantFailure.RATE_LIMIT to { it.rateLimit },
+        AssistantFailure.SERVER_UNAVAILABLE to { it.serverUnavailable },
+        AssistantFailure.NO_FUNDS to { it.noFunds },
+        AssistantFailure.MODEL_NOT_FOUND to { it.modelNotFound },
+        AssistantFailure.BAD_REQUEST to { it.badRequest },
+        AssistantFailure.INTERRUPTED to { it.interrupted },
+        AssistantFailure.DISABLED to { it.agentDisabled },
+        AssistantFailure.INTERNAL_ERROR to { it.internalError },
     )
 
-    fun localizeKnownError(language: VoiceLanguage, raw: String): String =
-        KNOWN_ERRORS[raw]?.invoke(strings(language)) ?: raw
+    /**
+     * Localizes a known failure to [language]: a typed [AssistantFailure] wire key maps to its
+     * phrase; any other text is returned unchanged.
+     */
+    fun localizeKnownError(language: VoiceLanguage, raw: String): String {
+        val failure = AssistantFailure.fromKey(raw) ?: return raw
+        return failurePhrase(language, failure)
+    }
 
     private fun strings(language: VoiceLanguage): Strings = when (language) {
         VoiceLanguage.RU -> RU
@@ -154,6 +204,7 @@ object VoiceOverlayText {
         val homePlace: String,
         val workPlace: String,
         val agentNotConfigured: String,
+        val agentDisabled: String,
         val noConnection: String,
         val emptyReply: String,
         val loopDetected: String,
@@ -165,8 +216,6 @@ object VoiceOverlayText {
         val modelNotFound: String,
         val badRequest: String,
         val interrupted: String,
-        val fillerSearch: String,
-        val fillerCheck: String,
     ) {
         fun quote(text: String): String = "$openQuote$text$closeQuote"
     }
@@ -185,20 +234,19 @@ object VoiceOverlayText {
         },
         homePlace = "Дом",
         workPlace = "Работа",
-        agentNotConfigured = AgentOrchestrator.NOT_CONFIGURED_TEXT,
-        noConnection = AgentOrchestrator.NO_CONNECTION_TEXT,
-        emptyReply = AgentOrchestrator.EMPTY_REPLY_TEXT,
-        loopDetected = AgentOrchestrator.LOOP_TEXT,
-        tooManyToolRounds = AgentOrchestrator.TOO_MANY_TOOL_ROUNDS_TEXT,
-        badKey = LlmAgentBackend.ERR_BAD_KEY,
-        rateLimit = LlmAgentBackend.ERR_RATE_LIMIT,
-        serverUnavailable = LlmAgentBackend.ERR_SERVER_UNAVAILABLE,
-        noFunds = LlmAgentBackend.ERR_NO_FUNDS,
-        modelNotFound = LlmAgentBackend.ERR_MODEL_NOT_FOUND,
-        badRequest = LlmAgentBackend.ERR_BAD_REQUEST,
-        interrupted = LlmAgentBackend.ERR_INTERRUPTED,
-        fillerSearch = "Сейчас посмотрю.",
-        fillerCheck = "Секунду, проверяю.",
+        agentNotConfigured = "Помощник не настроен: введите ключ в Настройки → Помощник → Подключение",
+        agentDisabled = "Помощник выключен: включите умного помощника в Настройки → Помощник → Подключение",
+        noConnection = "Нет связи с сервером, скажи простую команду",
+        emptyReply = "Пустой ответ модели",
+        loopDetected = "Модель зациклилась, попробуй переформулировать",
+        tooManyToolRounds = "Слишком длинная цепочка инструментов",
+        badKey = "Ключ подключения не подходит, проверь настройки",
+        rateLimit = "Лимит запросов исчерпан, попробуй позже",
+        serverUnavailable = "Сервер модели недоступен, попробуй позже",
+        noFunds = "У провайдера модели закончились средства: пополни баланс или лимит ключа",
+        modelNotFound = "Провайдер не нашёл модель или она не работает с инструментами, выбери другую в настройках",
+        badRequest = "Провайдер отклонил запрос: проверь название модели в настройках или выбери другую",
+        interrupted = "Ответ оборвался, попробуй ещё раз",
     )
 
     private val EN = Strings(
@@ -216,6 +264,7 @@ object VoiceOverlayText {
         homePlace = "Home",
         workPlace = "Work",
         agentNotConfigured = "Assistant is not configured: enter a key in Settings → Assistant → Connection",
+        agentDisabled = "The assistant is off: turn on the smart assistant in Settings → Assistant → Connection",
         noConnection = "No server connection, try a simple command",
         emptyReply = "Empty model reply",
         loopDetected = "The model got stuck in a loop, try rephrasing",
@@ -227,8 +276,6 @@ object VoiceOverlayText {
         modelNotFound = "Provider did not find the model or it does not support tools, pick another in Settings",
         badRequest = "Provider rejected the request: check the model name in Settings or pick another",
         interrupted = "Reply was interrupted, try again",
-        fillerSearch = "Let me look that up.",
-        fillerCheck = "One moment, checking.",
     )
 
     private val ES = Strings(
@@ -244,6 +291,7 @@ object VoiceOverlayText {
         homePlace = "Casa",
         workPlace = "Trabajo",
         agentNotConfigured = "El asistente no está configurado: introduce la clave en Ajustes → Asistente → Conexión",
+        agentDisabled = "El asistente está desactivado: activa el asistente inteligente en Ajustes → Asistente → Conexión",
         noConnection = "Sin conexión con el servidor, di un comando sencillo",
         emptyReply = "Respuesta vacía del modelo",
         loopDetected = "El modelo entró en bucle, intenta reformular",
@@ -255,8 +303,6 @@ object VoiceOverlayText {
         modelNotFound = "El proveedor no encontró el modelo o no admite herramientas, elige otro en ajustes",
         badRequest = "El proveedor rechazó la solicitud: revisa el nombre del modelo en ajustes o elige otro",
         interrupted = "La respuesta se interrumpió, inténtalo de nuevo",
-        fillerSearch = "Un momento, lo busco.",
-        fillerCheck = "Un segundo, compruebo.",
     )
 
     private val PL = Strings(
@@ -274,6 +320,7 @@ object VoiceOverlayText {
         homePlace = "Dom",
         workPlace = "Praca",
         agentNotConfigured = "Asystent nie jest skonfigurowany: wprowadź klucz w Ustawienia → Asystent → Połączenie",
+        agentDisabled = "Asystent jest wyłączony: włącz inteligentnego asystenta w Ustawienia → Asystent → Połączenie",
         noConnection = "Brak połączenia z serwerem, powiedz prostą komendę",
         emptyReply = "Pusta odpowiedź modelu",
         loopDetected = "Model zapętlił się, spróbuj powiedzieć inaczej",
@@ -285,8 +332,6 @@ object VoiceOverlayText {
         modelNotFound = "Dostawca nie znalazł modelu lub nie obsługuje on narzędzi, wybierz inny w ustawieniach",
         badRequest = "Dostawca odrzucił żądanie: sprawdź nazwę modelu w ustawieniach lub wybierz inny",
         interrupted = "Odpowiedź została przerwana, spróbuj jeszcze raz",
-        fillerSearch = "Chwileczkę, sprawdzam.",
-        fillerCheck = "Sekundę, już patrzę.",
     )
 
     private val RO = Strings(
@@ -304,6 +349,7 @@ object VoiceOverlayText {
         homePlace = "Acasă",
         workPlace = "Serviciu",
         agentNotConfigured = "Asistentul nu este configurat: introdu cheia în Setări → Asistent → Conexiune",
+        agentDisabled = "Asistentul este oprit: activează asistentul inteligent în Setări → Asistent → Conexiune",
         noConnection = "Fără conexiune la server, spune o comandă simplă",
         emptyReply = "Răspuns gol de la model",
         loopDetected = "Modelul a intrat în buclă, încearcă să reformulezi",
@@ -315,8 +361,6 @@ object VoiceOverlayText {
         modelNotFound = "Furnizorul nu a găsit modelul sau acesta nu suportă instrumente, alege altul în setări",
         badRequest = "Furnizorul a respins cererea: verifică numele modelului în setări sau alege altul",
         interrupted = "Răspunsul s-a întrerupt, încearcă din nou",
-        fillerSearch = "Un moment, caut acum.",
-        fillerCheck = "O secundă, verific.",
     )
 
     private val UK = Strings(
@@ -332,6 +376,7 @@ object VoiceOverlayText {
         homePlace = "Дім",
         workPlace = "Робота",
         agentNotConfigured = "Помічник не налаштований: введіть ключ у Налаштування → Помічник → Підключення",
+        agentDisabled = "Помічник вимкнено: увімкніть розумного помічника в Налаштування → Помічник → Підключення",
         noConnection = "Немає зв'язку з сервером, скажи просту команду",
         emptyReply = "Порожня відповідь моделі",
         loopDetected = "Модель зациклилась, спробуй переформулювати",
@@ -343,8 +388,6 @@ object VoiceOverlayText {
         modelNotFound = "Провайдер не знайшов модель або вона не працює з інструментами, вибери іншу в налаштуваннях",
         badRequest = "Провайдер відхилив запит: перевір назву моделі в налаштуваннях або вибери іншу",
         interrupted = "Відповідь обірвалася, спробуй ще раз",
-        fillerSearch = "Зараз подивлюсь.",
-        fillerCheck = "Секунду, перевіряю.",
     )
 
     private val KK = Strings(
@@ -360,6 +403,7 @@ object VoiceOverlayText {
         homePlace = "Үй",
         workPlace = "Жұмыс",
         agentNotConfigured = "Көмекші бапталмаған: кілтті Баптаулар → Көмекші → Қосылу бөлімінде енгізіңіз",
+        agentDisabled = "Көмекші өшірілген: ақылды көмекшіні Баптаулар → Көмекші → Қосылу бөлімінде қосыңыз",
         noConnection = "Сервермен байланыс жоқ, қарапайым пәрмен айтыңыз",
         emptyReply = "Модель жауабы бос",
         loopDetected = "Модель қайталанып қалды, басқаша айтып көріңіз",
@@ -371,8 +415,6 @@ object VoiceOverlayText {
         modelNotFound = "Провайдер модельді таппады немесе ол құралдармен жұмыс істемейді, баптауларда басқасын таңдаңыз",
         badRequest = "Провайдер сұрауды қабылдамады: баптаулардағы модель атауын тексеріңіз немесе басқасын таңдаңыз",
         interrupted = "Жауап үзіліп қалды, тағы бір рет көріңіз",
-        fillerSearch = "Қазір қараймын.",
-        fillerCheck = "Бір секунд, тексеремін.",
     )
 
     private val UZ = Strings(
@@ -390,6 +432,7 @@ object VoiceOverlayText {
         homePlace = "Uy",
         workPlace = "Ish",
         agentNotConfigured = "Yordamchi sozlanmagan: kalitni Sozlamalar → Yordamchi → Ulanish boʻlimida kiriting",
+        agentDisabled = "Yordamchi oʻchirilgan: aqlli yordamchini Sozlamalar → Yordamchi → Ulanish boʻlimida yoqing",
         noConnection = "Server bilan aloqa yoʻq, oddiy buyruq ayting",
         emptyReply = "Modeldan boʻsh javob",
         loopDetected = "Model takrorlanib qoldi, boshqacha ayting",
@@ -401,8 +444,6 @@ object VoiceOverlayText {
         modelNotFound = "Provayder modelni topmadi yoki u asboblarni qoʻllab-quvvatlamaydi, sozlamalarda boshqasini tanlang",
         badRequest = "Provayder soʻrovni rad etdi: sozlamalarda model nomini tekshiring yoki boshqasini tanlang",
         interrupted = "Javob uzilib qoldi, yana urinib koʻring",
-        fillerSearch = "Hozir qarab chiqaman.",
-        fillerCheck = "Bir soniya, tekshiraman.",
     )
 
     private val AR = Strings(
@@ -418,6 +459,7 @@ object VoiceOverlayText {
         homePlace = "البيت",
         workPlace = "العمل",
         agentNotConfigured = "المساعد غير مُعد: أدخل المفتاح في الإعدادات ← المساعد ← الاتصال",
+        agentDisabled = "المساعد متوقف: شغّل المساعد الذكي من الإعدادات ← المساعد ← الاتصال",
         noConnection = "لا يوجد اتصال بالخادم، قل أمراً بسيطاً",
         emptyReply = "رد فارغ من النموذج",
         loopDetected = "دخل النموذج في حلقة متكررة، حاول إعادة الصياغة",
@@ -429,8 +471,6 @@ object VoiceOverlayText {
         modelNotFound = "لم يعثر المزود على النموذج أو أنه لا يدعم الأدوات، اختر نموذجاً آخر من الإعدادات",
         badRequest = "رفض المزود الطلب: تحقق من اسم النموذج في الإعدادات أو اختر نموذجاً آخر",
         interrupted = "انقطع الرد، حاول مرة أخرى",
-        fillerSearch = "لحظة واحدة، أبحث الآن.",
-        fillerCheck = "ثانية، أتحقق الآن.",
     )
 
     private val DE = Strings(
@@ -448,6 +488,7 @@ object VoiceOverlayText {
         homePlace = "Zuhause",
         workPlace = "Arbeit",
         agentNotConfigured = "Assistent nicht eingerichtet: Schlüssel unter Einstellungen → Assistent → Verbindung eingeben",
+        agentDisabled = "Assistent ist aus: Aktiviere den smarten Assistenten unter Einstellungen → Assistent → Verbindung",
         noConnection = "Keine Serververbindung, sag einen einfachen Befehl",
         emptyReply = "Leere Antwort vom Modell",
         loopDetected = "Das Modell hängt in einer Schleife, bitte anders formulieren",
@@ -459,8 +500,6 @@ object VoiceOverlayText {
         modelNotFound = "Anbieter findet das Modell nicht oder es unterstützt keine Werkzeuge, wähle ein anderes in den Einstellungen",
         badRequest = "Anbieter hat die Anfrage abgelehnt: prüfe den Modellnamen in den Einstellungen oder wähle ein anderes",
         interrupted = "Antwort wurde unterbrochen, versuch es nochmal",
-        fillerSearch = "Einen Moment, ich schaue nach.",
-        fillerCheck = "Sekunde, ich prüfe das.",
     )
 
     private val TR = Strings(
@@ -478,6 +517,7 @@ object VoiceOverlayText {
         homePlace = "Ev",
         workPlace = "İş",
         agentNotConfigured = "Asistan yapılandırılmadı: anahtarı Ayarlar → Asistan → Bağlantı bölümüne girin",
+        agentDisabled = "Asistan kapalı: akıllı asistanı Ayarlar → Asistan → Bağlantı bölümünden açın",
         noConnection = "Sunucu bağlantısı yok, basit bir komut söyleyin",
         emptyReply = "Modelden boş yanıt",
         loopDetected = "Model döngüye girdi, farklı ifade etmeyi deneyin",
@@ -489,8 +529,6 @@ object VoiceOverlayText {
         modelNotFound = "Sağlayıcı modeli bulamadı veya araçları desteklemiyor, ayarlardan başka bir model seçin",
         badRequest = "Sağlayıcı isteği reddetti: ayarlardan model adını kontrol edin veya başka bir model seçin",
         interrupted = "Yanıt kesildi, tekrar deneyin",
-        fillerSearch = "Bir saniye, bakıyorum.",
-        fillerCheck = "Hemen kontrol ediyorum.",
     )
 
     private val NL = Strings(
@@ -508,6 +546,7 @@ object VoiceOverlayText {
         homePlace = "Thuis",
         workPlace = "Werk",
         agentNotConfigured = "Assistent is niet ingesteld: voer de sleutel in bij Instellingen → Assistent → Verbinding",
+        agentDisabled = "Assistent staat uit: schakel de slimme assistent in via Instellingen → Assistent → Verbinding",
         noConnection = "Geen verbinding met de server, zeg een eenvoudig commando",
         emptyReply = "Leeg antwoord van het model",
         loopDetected = "Model raakte in een lus, probeer het anders te zeggen",
@@ -519,9 +558,7 @@ object VoiceOverlayText {
         modelNotFound = "Provider kon het model niet vinden of ondersteunt geen tools, kies een ander model in de instellingen",
         badRequest = "Provider weigerde het verzoek: controleer de modelnaam in de instellingen of kies een ander model",
         interrupted = "Antwoord onderbroken, probeer opnieuw",
-        fillerSearch = "Een moment, ik kijk even.",
-        fillerCheck = "Ik controleer het direct.",
     )
 
-    private fun agent(language: VoiceLanguage): AgentPack = AgentOverlayText.pack(language)
+    private fun stagePack(language: VoiceLanguage): StagePack = AgentOverlayText.stage(language)
 }

@@ -4,6 +4,10 @@ import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -18,7 +22,9 @@ import okio.BufferedSource
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
+import java.net.SocketTimeoutException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.coroutines.resume
@@ -29,7 +35,7 @@ class LlmHttpException(val code: Int) : IOException("LLM HTTP $code")
 
 @Singleton
 class OpenRouterClient @Inject constructor(
-    private val httpClient: OkHttpClient
+    internal val httpClient: OkHttpClient
 ) {
     companion object {
         private const val TAG = "OpenRouterClient"
@@ -110,10 +116,11 @@ class OpenRouterClient @Inject constructor(
     /** Test seam: overrides the OpenRouter base URL. Production leaves it null. */
     internal var baseUrlForTest: String? = null
 
-    /** Shared request body for [chatRaw] and [chatStream]. [extras] carries provider-specific
-     *  fields (reasoning/thinking switches, stream_options) and is applied last, so a provider
-     *  can override a base field too. */
-    private fun buildPayload(
+    /** Shared request body for [chatRaw], [chatStream] and [chatStreamRaw] (the raw path passes
+     *  its [extras] itself through [buildRawPayload]). [extras] carries provider-specific fields
+     *  (reasoning/thinking switches, stream_options) and is applied last, so a provider can
+     *  override a base field too. */
+    internal fun buildPayload(
         modelId: String,
         messages: JSONArray,
         tools: JSONArray?,
@@ -130,8 +137,8 @@ class OpenRouterClient @Inject constructor(
     }
 
     /** POST [payload] to [baseUrl]/chat/completions with the OpenRouter headers; shared by
-     *  [chatRaw] and [chatStream]. */
-    private fun buildRequest(baseUrl: String, apiKey: String, payload: JSONObject): Request {
+     *  [chatRaw], [chatStream] and [chatStreamRaw]. */
+    internal fun buildRequest(baseUrl: String, apiKey: String, payload: JSONObject): Request {
         val base = baseUrlForTest ?: baseUrl
         return Request.Builder()
             .url("$base/chat/completions")
@@ -336,5 +343,427 @@ class OpenRouterClient @Inject constructor(
     /** Copies the choice's finish_reason onto the message, which is all the agent sees. */
     private fun JSONObject.withFinishReason(choice: JSONObject): JSONObject = apply {
         choice.optString("finish_reason").takeIf { it.isNotBlank() }?.let { put(FINISH_REASON, it) }
+    }
+}
+
+/** Stream budget that expired inside [chatStreamRaw]; see [LlmStreamTimeoutException]. */
+internal enum class LlmStreamTimeoutStage { FIRST_BYTE, IDLE, TOTAL }
+
+/** Thrown when one of the [chatStreamRaw] budgets expires; [stage] names the expired budget. */
+internal class LlmStreamTimeoutException(val stage: LlmStreamTimeoutStage) : IOException("LLM stream timeout: $stage")
+
+/**
+ * Request of [chatStreamRaw]. [toolChoice] and [sessionId] are added to the body only when
+ * non-null; [extras] is merged last, like in [OpenRouterClient.chatRaw]. The timeouts are
+ * the Section 4.4 stream budgets in milliseconds, always supplied by the caller so the
+ * transport carries no second set of defaults.
+ */
+internal data class RawChatRequest(
+    val modelId: String,
+    val messages: JSONArray,
+    val tools: JSONArray? = null,
+    val extras: JSONObject? = null,
+    val toolChoice: String? = null,
+    val sessionId: String? = null,
+    val firstByteTimeoutMs: Long,
+    val idleTimeoutMs: Long,
+    val totalTimeoutMs: Long,
+)
+
+/**
+ * Outcome of [chatStreamRaw]: [message] is the assistant message in wire shape with the
+ * provider's unknown fields kept (`role`, `content`, optional `tool_calls`, plus fields
+ * such as OpenRouter `reasoning_details`), without the internal finish marker.
+ * [finishReason] and [usage] are returned separately so [message] can be echoed back
+ * verbatim.
+ */
+internal data class RawChatStreamResult(
+    val message: JSONObject,
+    val finishReason: String?,
+    val usage: JSONObject?,
+)
+
+private const val SSE_DONE = "[DONE]"
+private const val REASONING_DETAILS = "reasoning_details"
+private val DELTA_HANDLED_KEYS = setOf("role", "content", "tool_calls", REASONING_DETAILS)
+private val MESSAGE_STANDARD_KEYS = setOf("role", "content", "tool_calls")
+private val CALL_STANDARD_KEYS = setOf("id", "type", "function", "index")
+private val REASONING_TEXT_FIELDS = setOf("text", "summary", "data")
+
+/**
+ * Streaming chat-completions call for the v2 assistant that keeps the provider's raw shape,
+ * unlike [OpenRouterClient.chatStream]:
+ * - every content delta reaches [onContentDelta], also after tool-call fragments;
+ * - unknown provider fields are kept per message and per tool call: string-typed delta
+ *   fields (`reasoning`, `reasoning_content`, `refusal`, ...) are concatenated in arrival
+ *   order, `reasoning_details` stream blocks are merged in order, tool-call fields (Google
+ *   `extra_content.google.thought_signature`) keep the first value per call and are never
+ *   concatenated;
+ * - `finish_reason` and `usage` (including `prompt_tokens_details.cached_tokens`) are
+ *   returned outside the message, so the message echoes back verbatim;
+ * - [RawChatRequest.toolChoice] and [RawChatRequest.sessionId] are added to the body.
+ *
+ * Budgets: [RawChatRequest.firstByteTimeoutMs] until the first SSE data chunk,
+ * [RawChatRequest.idleTimeoutMs] between reads (OkHttp read timeout), and
+ * [RawChatRequest.totalTimeoutMs] for the whole call. Throws [LlmHttpException] on a
+ * non-2xx response, [LlmStreamTimeoutException] when a budget expires, and `IOException`
+ * on a network failure or an SSE error chunk. Malformed or wrong-shape provider JSON never
+ * escapes as `JSONException`: unparseable chunks are skipped and wrong-shape containers are
+ * ignored. Cancelling the caller cancels the call.
+ */
+internal suspend fun OpenRouterClient.chatStreamRaw(
+    baseUrl: String,
+    apiKey: String,
+    request: RawChatRequest,
+    onContentDelta: suspend (String) -> Unit = {},
+): RawChatStreamResult = withContext(Dispatchers.IO) {
+    coroutineScope {
+        val payload = buildRawPayload(request)
+        val http = httpClient.newBuilder()
+            .connectTimeout(request.firstByteTimeoutMs, TimeUnit.MILLISECONDS)
+            .writeTimeout(request.firstByteTimeoutMs, TimeUnit.MILLISECONDS)
+            .readTimeout(request.idleTimeoutMs, TimeUnit.MILLISECONDS)
+            .callTimeout(request.totalTimeoutMs, TimeUnit.MILLISECONDS)
+            .build()
+        val call = http.newCall(buildRequest(baseUrl, apiKey, payload))
+        val sawFirstChunk = AtomicBoolean(false)
+        val firstByteExpired = AtomicBoolean(false)
+        val stopWatcher = launch {
+            try {
+                awaitCancellation()
+            } finally {
+                call.cancel()
+            }
+        }
+        val firstByteTimer = launch {
+            delay(request.firstByteTimeoutMs)
+            if (!sawFirstChunk.get()) {
+                firstByteExpired.set(true)
+                call.cancel()
+            }
+        }
+        val startedAtNs = System.nanoTime()
+        try {
+            executeRawCall(call, sawFirstChunk, onContentDelta)
+        } catch (e: IOException) {
+            currentCoroutineContext().ensureActive()
+            val elapsedMs = (System.nanoTime() - startedAtNs) / 1_000_000
+            throw streamFailure(e, firstByteExpired.get(), sawFirstChunk.get(), elapsedMs, request)
+        } finally {
+            firstByteTimer.cancel()
+            stopWatcher.cancel()
+        }
+    }
+}
+
+private fun OpenRouterClient.buildRawPayload(request: RawChatRequest): JSONObject =
+    buildPayload(request.modelId, request.messages, request.tools, stream = true, extras = null).apply {
+        request.toolChoice?.let { put("tool_choice", it) }
+        request.sessionId?.let { put("session_id", it) }
+        val extras = request.extras
+        if (extras != null) {
+            extras.keys().forEach { key -> put(key, extras.get(key)) }
+        }
+    }
+
+private suspend fun executeRawCall(
+    call: Call,
+    sawFirstChunk: AtomicBoolean,
+    onContentDelta: suspend (String) -> Unit,
+): RawChatStreamResult = call.execute().use { response ->
+    if (!response.isSuccessful) throw LlmHttpException(response.code)
+    val body = response.body ?: throw IOException("LLM: empty body")
+    val isSse = body.contentType()?.subtype.orEmpty().contains("event-stream")
+    if (isSse) {
+        readSseRaw(body.source(), sawFirstChunk, onContentDelta)
+    } else {
+        sawFirstChunk.set(true)
+        readCompletionRaw(body.string(), onContentDelta)
+    }
+}
+
+private suspend fun readSseRaw(
+    source: BufferedSource,
+    sawFirstChunk: AtomicBoolean,
+    onContentDelta: suspend (String) -> Unit,
+): RawChatStreamResult {
+    val assembler = RawChatMessageAssembler()
+    var payload = readNextSseData(source)
+    while (payload != null && payload != SSE_DONE) {
+        sawFirstChunk.set(true)
+        assembler.consumeChunk(payload, onContentDelta)
+        payload = readNextSseData(source)
+    }
+    return assembler.toResult()
+}
+
+private suspend fun readCompletionRaw(body: String, onContentDelta: suspend (String) -> Unit): RawChatStreamResult {
+    val assembler = RawChatMessageAssembler()
+    if (!assembler.consumeCompletion(body, onContentDelta)) throw IOException("LLM: malformed body")
+    return assembler.toResult()
+}
+
+/** Reads SSE lines until the next `data:` payload arrives; null at end of stream. */
+private fun readNextSseData(source: BufferedSource): String? {
+    var payload: String? = null
+    var done = false
+    while (!done) {
+        val line = source.readUtf8Line()
+        if (line == null) {
+            done = true
+        } else {
+            val isData = line.isNotBlank() && !line.startsWith(":") && line.startsWith("data:")
+            if (isData) payload = line.removePrefix("data:").trim()
+            done = payload != null
+        }
+    }
+    return payload
+}
+
+private fun streamFailure(
+    error: IOException,
+    firstByteExpired: Boolean,
+    sawFirstChunk: Boolean,
+    elapsedMs: Long,
+    request: RawChatRequest,
+): IOException {
+    if (error is LlmHttpException) return error
+    val stage = when {
+        firstByteExpired -> LlmStreamTimeoutStage.FIRST_BYTE
+        error is SocketTimeoutException -> if (sawFirstChunk) LlmStreamTimeoutStage.IDLE else LlmStreamTimeoutStage.FIRST_BYTE
+        elapsedMs >= request.totalTimeoutMs -> LlmStreamTimeoutStage.TOTAL
+        else -> null
+    }
+    return if (stage != null) LlmStreamTimeoutException(stage) else error
+}
+
+private fun deepCopyJson(value: Any?): Any? = when (value) {
+    is JSONObject -> JSONObject().also { copy ->
+        value.keys().forEach { key -> copy.put(key, deepCopyJson(value.get(key))) }
+    }
+    is JSONArray -> JSONArray().also { copy ->
+        for (i in 0 until value.length()) copy.put(deepCopyJson(value.get(i)))
+    }
+    else -> value
+}
+
+/**
+ * Resolves the tool-call slot key of one streamed or complete fragment. A non-blank [id]
+ * wins over `index` (parallel batches may stream without `index`), then the fragment's own
+ * `index`, then its [position] in the chunk array. A fragment with a new id never merges
+ * into a slot that already belongs to a different id; an id-less fragment without `index`
+ * merges by array position, which matches continuation pieces of the same chunk layout.
+ */
+private fun toolCallSlotKey(
+    toolCalls: Map<Int, JSONObject>,
+    fragment: JSONObject,
+    id: String,
+    position: Int,
+): Int {
+    if (id.isNotBlank()) {
+        toolCalls.entries.firstOrNull { entry -> entry.value.optString("id") == id }?.let { return it.key }
+    }
+    val candidate = if (fragment.isNull("index")) position else fragment.optInt("index")
+    val occupant = toolCalls[candidate]
+    if (occupant == null) return candidate
+    val occupantId = occupant.optString("id")
+    if (id.isBlank() || occupantId.isBlank() || occupantId == id) return candidate
+    return (toolCalls.keys.maxOrNull() ?: -1) + 1
+}
+
+/**
+ * Merges one non-null unknown message field [value] into its stored [current] value: a
+ * string is a stream increment and is appended after [current] when that is a string;
+ * any other value replaces it with a deep copy ([deepCopyJson] returns the value itself
+ * for non-container types, so the result is never null in practice).
+ */
+private fun mergeMessageField(current: Any?, value: Any): Any? {
+    if (value !is String) return deepCopyJson(value)
+    val prefix = current as? String ?: ""
+    return prefix + value
+}
+
+/**
+ * Accumulates one streamed or non-streamed assistant response into the wire shape:
+ * content, tool calls and unknown provider fields kept verbatim. String-typed unknown
+ * fields and `reasoning_details` deltas are concatenated in order; tool-call fields are
+ * never concatenated.
+ */
+private class RawChatMessageAssembler {
+    private val content = StringBuilder()
+    private val toolCalls = LinkedHashMap<Int, JSONObject>()
+    private val messageFields = JSONObject()
+    private val reasoningDetails = JSONArray()
+    private var finishReason: String? = null
+    private var usage: JSONObject? = null
+
+    /** Consumes one SSE `data:` payload; malformed lines are ignored like in [OpenRouterClient.chatStream]. */
+    suspend fun consumeChunk(data: String, onContentDelta: suspend (String) -> Unit) {
+        val chunk = runCatching { JSONObject(data) }.getOrNull() ?: return
+        chunk.optJSONObject("error")?.let { error ->
+            throw IOException("LLM stream error: ${error.optString("message", "unknown")}")
+        }
+        chunk.optJSONObject("usage")?.let { usage = it }
+        val choices = chunk.optJSONArray("choices") ?: return
+        if (choices.length() == 0) return
+        val choice = choices.optJSONObject(0) ?: return
+        if (!choice.isNull("finish_reason")) {
+            val reason = choice.optString("finish_reason")
+            if (reason.isNotBlank()) finishReason = reason
+        }
+        val delta = choice.optJSONObject("delta") ?: return
+        delta.optJSONArray("tool_calls")?.let { mergeToolCallFragments(it) }
+        if (!delta.isNull("content")) {
+            val piece = delta.optString("content")
+            if (piece.isNotEmpty()) {
+                content.append(piece)
+                onContentDelta(piece)
+            }
+        }
+        delta.optJSONArray(REASONING_DETAILS)?.let { mergeReasoningDetails(it) }
+        captureExtraMessageFields(delta, DELTA_HANDLED_KEYS)
+    }
+
+    /** Consumes a whole completion body when the provider ignored `stream=true`. */
+    suspend fun consumeCompletion(body: String, onContentDelta: suspend (String) -> Unit): Boolean {
+        val root = runCatching { JSONObject(body) }.getOrNull() ?: return false
+        root.optJSONObject("usage")?.let { usage = it }
+        val choice = root.optJSONArray("choices")?.optJSONObject(0) ?: return true
+        if (!choice.isNull("finish_reason")) {
+            val reason = choice.optString("finish_reason")
+            if (reason.isNotBlank()) finishReason = reason
+        }
+        val message = choice.optJSONObject("message") ?: return true
+        if (!message.isNull("content")) {
+            val text = message.optString("content")
+            if (text.isNotEmpty()) {
+                content.append(text)
+                onContentDelta(text)
+            }
+        }
+        message.optJSONArray("tool_calls")?.let { mergeToolCallFragments(it) }
+        captureExtraMessageFields(message, MESSAGE_STANDARD_KEYS)
+        return true
+    }
+
+    fun toResult(): RawChatStreamResult {
+        val message = JSONObject()
+        message.put("role", "assistant")
+        message.put("content", if (content.isNotEmpty()) content.toString() else JSONObject.NULL)
+        if (toolCalls.isNotEmpty()) {
+            val calls = JSONArray()
+            toolCalls.values.forEach { call -> calls.put(call) }
+            message.put("tool_calls", calls)
+        }
+        if (reasoningDetails.length() > 0) message.put(REASONING_DETAILS, reasoningDetails)
+        messageFields.keys().forEach { key -> message.put(key, messageFields.get(key)) }
+        return RawChatStreamResult(message, finishReason, usage)
+    }
+
+    private fun mergeToolCallFragments(fragments: JSONArray) {
+        for (i in 0 until fragments.length()) {
+            val fragment = fragments.optJSONObject(i) ?: continue
+            val id = if (fragment.isNull("id")) "" else fragment.optString("id")
+            val key = toolCallSlotKey(toolCalls, fragment, id, i)
+            val slot = toolCalls.getOrPut(key) {
+                JSONObject()
+                    .put("type", "function")
+                    .put("function", JSONObject().put("name", "").put("arguments", ""))
+            }
+            if (id.isNotBlank()) slot.put("id", id)
+            val fn = fragment.optJSONObject("function")
+            if (fn != null) mergeFunctionFragment(fn, slot.getJSONObject("function"))
+            for (extraKey in fragment.keys()) {
+                if (extraKey !in CALL_STANDARD_KEYS && !slot.has(extraKey)) {
+                    slot.put(extraKey, deepCopyJson(fragment.get(extraKey)))
+                }
+            }
+        }
+    }
+
+    private fun mergeFunctionFragment(fragment: JSONObject, slot: JSONObject) {
+        if (!fragment.isNull("name")) {
+            val name = fragment.optString("name")
+            if (name.isNotBlank()) slot.put("name", name)
+        }
+        if (!fragment.isNull("arguments")) {
+            slot.put("arguments", slot.getString("arguments") + fragment.optString("arguments"))
+        }
+        for (key in fragment.keys()) {
+            if (key == "name" || key == "arguments" || slot.has(key)) continue
+            slot.put(key, deepCopyJson(fragment.get(key)))
+        }
+    }
+
+    private fun mergeReasoningDetails(fragments: JSONArray) {
+        for (i in 0 until fragments.length()) {
+            val fragment = fragments.optJSONObject(i) ?: continue
+            val existing = findReasoningBlock(fragment)
+            if (existing == null) reasoningDetails.put(deepCopyJson(fragment)) else mergeReasoningBlock(existing, fragment)
+        }
+    }
+
+    /**
+     * Finds the block a delta merges into: by `index` or `id` (+ `type`) first, then by a
+     * unique block of the same `type` when the delta carries neither `index` nor `id`.
+     */
+    private fun findReasoningBlock(fragment: JSONObject): JSONObject? {
+        val index = if (fragment.isNull("index")) null else fragment.optInt("index")
+        val id = if (fragment.isNull("id")) null else fragment.optString("id").takeIf { it.isNotBlank() }
+        val type = if (fragment.isNull("type")) "" else fragment.optString("type")
+        var typedMatch: JSONObject? = null
+        var typedMatches = 0
+        for (i in 0 until reasoningDetails.length()) {
+            val block = reasoningDetails.optJSONObject(i) ?: continue
+            if (matchesReasoningBlock(block, index, id, type)) return block
+            val blockType = if (block.isNull("type")) "" else block.optString("type")
+            if (type.isNotEmpty() && blockType == type) {
+                typedMatch = block
+                typedMatches++
+            }
+        }
+        return if (index == null && id == null && typedMatches == 1) typedMatch else null
+    }
+
+    private fun matchesReasoningBlock(block: JSONObject, index: Int?, id: String?, type: String): Boolean {
+        val blockType = if (block.isNull("type")) "" else block.optString("type")
+        if (type.isNotEmpty() && blockType.isNotEmpty() && type != blockType) return false
+        if (index != null && !block.isNull("index") && block.optInt("index") == index) return true
+        val blockId = if (block.isNull("id")) null else block.optString("id").takeIf { it.isNotBlank() }
+        return id != null && blockId == id
+    }
+
+    private fun mergeReasoningBlock(target: JSONObject, fragment: JSONObject) {
+        for (key in fragment.keys()) {
+            val value = fragment.get(key)
+            if (value == JSONObject.NULL) continue
+            when {
+                key == "signature" || key == "id" || key == "format" -> target.put(key, value)
+                key == "type" || key == "index" -> {
+                    if (target.isNull(key)) target.put(key, value)
+                }
+                key in REASONING_TEXT_FIELDS && value is String -> {
+                    val prefix = if (target.isNull(key)) "" else target.optString(key)
+                    target.put(key, prefix + value)
+                }
+                target.isNull(key) -> target.put(key, deepCopyJson(value))
+            }
+        }
+    }
+
+    /**
+     * Captures unknown message or delta fields. String values are stream increments
+     * (`reasoning`, `reasoning_content`, `refusal`, ...) and are concatenated in arrival
+     * order; other values keep the latest non-null value. A whole completion message is a
+     * single source, so the same rule stores its fields as received.
+     */
+    private fun captureExtraMessageFields(source: JSONObject, skipKeys: Set<String>) {
+        for (key in source.keys()) {
+            if (key in skipKeys) continue
+            val value = source.get(key)
+            if (value != JSONObject.NULL) {
+                messageFields.put(key, mergeMessageField(messageFields.opt(key), value))
+            }
+        }
     }
 }

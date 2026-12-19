@@ -1,17 +1,30 @@
 package com.bydmate.app.agent
 
 import android.util.Log
+import com.bydmate.app.assistant.core.AssistantFailure
 import com.bydmate.app.data.remote.LlmHttpException
 import com.bydmate.app.data.remote.OpenRouterClient
 import com.bydmate.app.diagnostics.Trace
+import com.bydmate.app.voice.VoiceLanguage
+import com.bydmate.app.voice.VoiceOverlayText
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import javax.inject.Inject
 import javax.inject.Singleton
 
-/** Backend failure with a short Russian message ready to be voiced to the driver. */
-class LlmError(val userMessage: String, cause: Throwable? = null) : Exception(userMessage, cause)
+/**
+ * Backend failure carrying its typed [failure]. The v1 orchestrator only reads [userMessage],
+ * which renders the Russian catalog phrase and is localized again downstream; new code reads
+ * [failure].
+ */
+class LlmError(
+    val failure: AssistantFailure,
+    cause: Throwable? = null,
+) : Exception(failure.key, cause) {
+    /** Russian phrase of [failure]. */
+    val userMessage: String get() = VoiceOverlayText.failurePhrase(VoiceLanguage.RU, failure)
+}
 
 /**
  * OpenAI-compatible [AgentBackend] over configurable connections (OpenRouter / Google /
@@ -42,7 +55,7 @@ class LlmAgentBackend @Inject constructor(
         onDelta: ((String) -> Unit)?,
     ): Result<AgentReply> {
         val primary = connections.primary()
-            ?: return Result.failure(LlmError(AgentOrchestrator.NOT_CONFIGURED_TEXT))
+            ?: return Result.failure(LlmError(AssistantFailure.NOT_CONFIGURED))
         var forwarded = false
         val guarded: ((String) -> Unit)? = onDelta?.let { cb -> { d -> forwarded = true; cb(d) } }
 
@@ -94,16 +107,15 @@ class LlmAgentBackend @Inject constructor(
             if (result.isSuccess && !isEmptyErrorReply(result)) return result
             if (forwarded) return interrupted(result)
         }
-        // Still an empty/error reply after every attempt: hand it back as-is, success and all —
-        // AgentOrchestrator turns a blank answer into "Пустой ответ модели" itself, same as
-        // before this retry existed, instead of a new LlmError text here.
+        // Still an empty/error reply after every attempt: hand it back as-is, success and all.
+        // A blank answer becomes AssistantFailure.EMPTY_REPLY in the caller.
         if (result.isSuccess) return result
         val cause = result.exceptionOrNull()
-        return Result.failure(LlmError(userMessage(cause), cause))
+        return Result.failure(LlmError(failureFor(cause), cause))
     }
 
     private fun interrupted(result: Result<AgentReply>): Result<AgentReply> =
-        Result.failure(LlmError(ERR_INTERRUPTED, result.exceptionOrNull()))
+        Result.failure(LlmError(AssistantFailure.INTERRUPTED, result.exceptionOrNull()))
 
     private suspend fun call(
         conn: LlmConnection,
@@ -141,30 +153,20 @@ class LlmAgentBackend @Inject constructor(
         else -> false
     }
 
-    // Not an HTTP error (network, malformed body) maps to code 0 and lands in the generic text.
-    private fun userMessage(e: Throwable?): String = when ((e as? LlmHttpException)?.code ?: 0) {
-        401, 403 -> ERR_BAD_KEY
-        429 -> ERR_RATE_LIMIT
-        in 500..Int.MAX_VALUE -> ERR_SERVER_UNAVAILABLE
-        402 -> ERR_NO_FUNDS
-        404 -> ERR_MODEL_NOT_FOUND
-        400 -> ERR_BAD_REQUEST
-        else -> ERR_NO_CONNECTION
+    // Not an HTTP error (network, malformed body) maps to code 0 and lands on NO_CONNECTION.
+    private fun failureFor(e: Throwable?): AssistantFailure = when ((e as? LlmHttpException)?.code ?: 0) {
+        401, 403 -> AssistantFailure.BAD_KEY
+        429 -> AssistantFailure.RATE_LIMIT
+        in 500..Int.MAX_VALUE -> AssistantFailure.SERVER_UNAVAILABLE
+        402 -> AssistantFailure.NO_FUNDS
+        404 -> AssistantFailure.MODEL_NOT_FOUND
+        400 -> AssistantFailure.BAD_REQUEST
+        else -> AssistantFailure.NO_CONNECTION
     }
 
     companion object {
         private const val TAG = "LlmAgentBackend"
 
-        internal const val ERR_BAD_KEY = "Ключ подключения не подходит, проверь настройки"
-        internal const val ERR_RATE_LIMIT = "Лимит запросов исчерпан, попробуй позже"
-        internal const val ERR_SERVER_UNAVAILABLE = "Сервер модели недоступен, попробуй позже"
-        internal const val ERR_NO_FUNDS = "У провайдера модели закончились средства: пополни баланс или лимит ключа"
-        internal const val ERR_MODEL_NOT_FOUND =
-            "Провайдер не нашёл модель или она не работает с инструментами, выбери другую в настройках"
-        internal const val ERR_BAD_REQUEST =
-            "Провайдер отклонил запрос: проверь название модели в настройках или выбери другую"
-        internal const val ERR_NO_CONNECTION = AgentOrchestrator.NO_CONNECTION_TEXT
-        internal const val ERR_INTERRUPTED = "Ответ оборвался, попробуй ещё раз"
         /** A retry only pays off while the turn is still young; past this the network is the
          *  problem, not the request. */
         internal const val RETRY_BUDGET_MS = 10_000L

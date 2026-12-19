@@ -1,8 +1,7 @@
 package com.bydmate.app.voice
 
 import android.content.Context
-import com.bydmate.app.agent.AgentOrchestrator
-import com.bydmate.app.agent.AgentResult
+import com.bydmate.app.assistant.AssistantEngine
 import com.bydmate.app.data.automation.ActionDispatcher
 import com.bydmate.app.data.automation.AutomationEngine
 import com.bydmate.app.data.automation.DispatchResult
@@ -11,11 +10,9 @@ import com.bydmate.app.R
 import com.bydmate.app.data.local.entity.ActionDef
 import com.bydmate.app.data.remote.DiParsData
 import com.bydmate.app.util.appStringsOver
-import io.mockk.Runs
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
-import io.mockk.just
 import io.mockk.mockk
 import io.mockk.verify
 import kotlinx.coroutines.flow.Flow
@@ -168,17 +165,8 @@ class VoiceControllerSafetyTest {
         val automationResolver = mockk<VoiceAutomationResolver>()
         coEvery { automationResolver.match(any()) } returns null
 
-        val agentOrchestrator = mockk<AgentOrchestrator>()
-        coEvery { agentOrchestrator.ask(any(), any(), any(), any()) } returns AgentResult.Disabled
-        // Default: no pending agent question (individual tests override AFTER construction).
-        coEvery { agentOrchestrator.expectsFollowUp() } returns false
-        // Mic-session seam: startContinuousSession() stamps the trigger, the session
-        // teardown / hard stop clears it. Both are direct calls, so a strict mock must answer.
-        every { agentOrchestrator.markTriggered() } just Runs
-        every { agentOrchestrator.clearTrigger() } just Runs
-
         return VoiceController(audioCapture, dispatcher, earcon, gate,
-            automationEngine, automationResolver, agentOrchestrator, blockReasonContext(),
+            automationEngine, automationResolver, blockReasonContext(),
             ttsEngine, journal, continuousAsr, agentIdentity = agentIdentity,
             ttsModelManager = mockk(relaxed = true),
             ruStressMarker = RuStressMarker { null },
@@ -208,17 +196,8 @@ class VoiceControllerSafetyTest {
         val automationResolver = mockk<VoiceAutomationResolver>()
         coEvery { automationResolver.match(any()) } returns VoiceAutomationMatch(matchedRuleId, "rule$matchedRuleId")
 
-        val agentOrchestrator = mockk<AgentOrchestrator>()
-        coEvery { agentOrchestrator.ask(any(), any(), any(), any()) } returns AgentResult.Disabled
-        // Default: no pending agent question (individual tests override AFTER construction).
-        coEvery { agentOrchestrator.expectsFollowUp() } returns false
-        // Mic-session seam: startContinuousSession() stamps the trigger, the session
-        // teardown / hard stop clears it. Both are direct calls, so a strict mock must answer.
-        every { agentOrchestrator.markTriggered() } just Runs
-        every { agentOrchestrator.clearTrigger() } just Runs
-
         return VoiceController(audioCapture, dispatcher, earcon, gate,
-            automationEngine, automationResolver, agentOrchestrator, blockReasonContext(),
+            automationEngine, automationResolver, blockReasonContext(),
             quietTtsEngine(), journal, continuousAsr,
             agentIdentity = { AgentIdentity("", AgentPersona.NAVIGATOR) },
             ttsModelManager = mockk(relaxed = true),
@@ -516,9 +495,6 @@ class VoiceControllerSafetyTest {
         val earcon = mockk<VoiceEarcon>(relaxed = true)
         val automationEngine = mockk<AutomationEngine>(relaxed = true)
         val automationResolver = mockk<VoiceAutomationResolver>()
-        val agentOrchestrator = mockk<AgentOrchestrator>()
-        every { agentOrchestrator.markTriggered() } just Runs
-        every { agentOrchestrator.clearTrigger() } just Runs
         val dispatcher = mockk<ActionDispatcher>(relaxed = true)
         val ttsEngine = quietTtsEngine()
 
@@ -527,7 +503,7 @@ class VoiceControllerSafetyTest {
         val context = mockk<Context>(relaxed = true)
         every { context.getString(R.string.voice_error_model_missing) } returns modelMissingMsg
         val controller = VoiceController(audioCapture, dispatcher, earcon, gate,
-            automationEngine, automationResolver, agentOrchestrator, context,
+            automationEngine, automationResolver, context,
             ttsEngine, VoiceJournal(), FakeContinuousAsr(ready = false),
             agentIdentity = { AgentIdentity("", AgentPersona.ENGINEER) },
             ttsModelManager = mockk(relaxed = true),
@@ -588,20 +564,12 @@ class VoiceControllerSafetyTest {
 
     /**
      * A fast-path NLU dispatch is invisible to the agent unless VoiceController tells it. On
-     * every success terminal, VoiceController must call agentOrchestrator.noteAction(transcript)
-     * so a later follow-up ("а теперь закрой") has the "закрой окна" it refers to in context.
-     *
-     * Fix (Finding 3) coverage: noteAction is stubbed to hang for 60s (simulating a busy
-     * AgentOrchestrator mutex) to prove the call is fire-and-forget (`scope.launch { ... }`), not
-     * awaited. The real differentiator on the continuous path is that a SECOND utterance is still
-     * processed (dispatched) well within this test's normal wait -- only possible if routeUtterance()
-     * returned (and processingUtterance flipped back to false) without ever awaiting the hung
-     * noteAction call. Under the old (reverted) synchronous
-     * `runCatching { agentOrchestrator.noteAction(transcript) }`, the enclosing coroutine would be
-     * suspended inside execute() for the full 60s, so the second utterance would still be dropped
-     * ("busy") at the point this test checks.
+     * every success terminal, VoiceController must report it via
+     * [AssistantEngine.recordLocalCommand] so a later follow-up turn ("а теперь закрой") has
+     * the "закрой окна" it refers to in context (v2 successor of v1's noteAction; the report is
+     * a plain non-suspending synchronized append in the engine, so nothing can stall routing).
      */
-    @Test fun `NLU success calls agent noteAction with the transcript`() {
+    @Test fun `NLU success reports a local command to the engine with the transcript`() {
         val dispatcher = mockk<ActionDispatcher>(relaxed = true)
         coEvery { dispatcher.dispatch(any<ActionDef>(), any()) } returns DispatchResult(true)
 
@@ -618,57 +586,39 @@ class VoiceControllerSafetyTest {
         val automationResolver = mockk<VoiceAutomationResolver>()
         coEvery { automationResolver.match(any()) } returns null
 
-        val agentOrchestrator = mockk<AgentOrchestrator>()
-        coEvery { agentOrchestrator.ask(any(), any(), any(), any()) } returns AgentResult.Disabled
-        coEvery { agentOrchestrator.expectsFollowUp() } returns false
-        // Simulates a busy AgentOrchestrator mutex (e.g. a concurrent ask() holding the lock) —
-        // if VoiceController awaited this call, the whole voice session would stall behind it.
-        coEvery { agentOrchestrator.noteAction(any()) } coAnswers { kotlinx.coroutines.delay(60_000) }
-        // Mic-session seam: this test starts a real session, and the direct
-        // markTriggered()/clearTrigger() calls need answers on this strict mock.
-        every { agentOrchestrator.markTriggered() } just Runs
-        every { agentOrchestrator.clearTrigger() } just Runs
+        val engine = mockk<AssistantEngine>(relaxed = true)
 
         val fakeAsr = FakeContinuousAsr(ready = true)
         val controller = VoiceController(audioCapture, dispatcher, earcon, gate,
-            automationEngine, automationResolver, agentOrchestrator, blockReasonContext(),
+            automationEngine, automationResolver, blockReasonContext(),
             quietTtsEngine(), journal, fakeAsr,
             agentIdentity = { AgentIdentity("", AgentPersona.NAVIGATOR) },
             ttsModelManager = mockk(relaxed = true),
             ruStressMarker = RuStressMarker { null },
             selectedTtsVoice = { TtsVoiceCatalog.byId("dmitri") },
             appStrings = appStringsOver(blockReasonContext())).withTestDispatcher(testScheduler)
+        controller.injectAssistantEngine(engine)
         val presented = AtomicReference<String?>(null)
         controller.showAnswerHook = { text -> presented.set(text) }
-        // The routing job flips the pill to "thinking" when it starts and back to "listening" as
-        // the last step of its finally, after processingUtterance is cleared: two calls per turn.
-        val overlayUpdates = AtomicInteger(0)
-        controller.updateListeningOverlay = { overlayUpdates.incrementAndGet() }
 
         controller.onPttPressed()
         awaitTrue { controller.listening.value }
         awaitSubscribed(fakeAsr.events)
         fakeAsr.events.tryEmit(ContinuousAsrEvent.Utterance(windowClosePhrase))
         awaitRouted(controller, journal)
-        awaitVerify { coVerify(exactly = 1) { agentOrchestrator.noteAction(windowClosePhrase) } }
+        awaitVerify { verify(exactly = 1) { engine.recordLocalCommand(windowClosePhrase, any(), any()) } }
 
-        coVerify(exactly = 1) { agentOrchestrator.noteAction(windowClosePhrase) }
+        verify(exactly = 1) { engine.recordLocalCommand(windowClosePhrase, any(), any()) }
         assertEquals("Услышал: «$windowClosePhrase». Выполнено", presented.get())
-
-        // Fire-and-forget proof: a second utterance is still accepted and dispatched, which
-        // requires processingUtterance to have already flipped back to false.
-        awaitTrue { overlayUpdates.get() == 2 }
-        fakeAsr.events.tryEmit(ContinuousAsrEvent.Utterance(windowClosePhrase))
-        awaitRouted(controller, journal, entries = 2)
-        coVerify(exactly = 2) { dispatcher.dispatch(any(), any()) }
+        coVerify(exactly = 1) { dispatcher.dispatch(any(), any()) }
     }
 
     /**
-     * Mirror of the NLU-dispatch noteAction test above, for the automation-fire success terminal
-     * (fireAutomation's VoiceFireResult.Fired branch) — a different noteAction call site than
-     * the param-dispatch one, so it needs its own coverage.
+     * Mirror of the NLU-dispatch local-command report test above, for the automation-fire
+     * success terminal (fireAutomation's VoiceFireResult.Fired branch) — a different
+     * reportLocalCommand call site than the param-dispatch one, so it needs its own coverage.
      */
-    @Test fun `automation success calls agent noteAction with the transcript`() {
+    @Test fun `automation success reports a local command to the engine with the transcript`() {
         val dispatcher = mockk<ActionDispatcher>(relaxed = true)
         val automationEngine = mockk<AutomationEngine>(relaxed = true)
         coEvery { automationEngine.fireVoiceRule(any(), any()) } returns VoiceFireResult.Fired
@@ -687,32 +637,27 @@ class VoiceControllerSafetyTest {
         val automationResolver = mockk<VoiceAutomationResolver>()
         coEvery { automationResolver.match(any()) } returns VoiceAutomationMatch(42L, "rule42")
 
-        val agentOrchestrator = mockk<AgentOrchestrator>()
-        coEvery { agentOrchestrator.ask(any(), any(), any(), any()) } returns AgentResult.Disabled
-        coEvery { agentOrchestrator.expectsFollowUp() } returns false
-        coEvery { agentOrchestrator.noteAction(any()) } returns Unit
-        // Mic-session seam: direct markTriggered()/clearTrigger() calls need answers.
-        every { agentOrchestrator.markTriggered() } just Runs
-        every { agentOrchestrator.clearTrigger() } just Runs
+        val engine = mockk<AssistantEngine>(relaxed = true)
 
         val fakeAsr = FakeContinuousAsr(ready = true)
         val controller = VoiceController(audioCapture, dispatcher, earcon, gate,
-            automationEngine, automationResolver, agentOrchestrator, blockReasonContext(),
+            automationEngine, automationResolver, blockReasonContext(),
             quietTtsEngine(), journal, fakeAsr,
             agentIdentity = { AgentIdentity("", AgentPersona.NAVIGATOR) },
             ttsModelManager = mockk(relaxed = true),
             ruStressMarker = RuStressMarker { null },
             selectedTtsVoice = { TtsVoiceCatalog.byId("dmitri") },
             appStrings = appStringsOver(blockReasonContext())).withTestDispatcher(testScheduler)
+        controller.injectAssistantEngine(engine)
 
         controller.onPttPressed()
         awaitTrue { controller.listening.value }
         awaitSubscribed(fakeAsr.events)
         fakeAsr.events.tryEmit(ContinuousAsrEvent.Utterance(recognizedPhrase))
         awaitRouted(controller, journal)
-        awaitVerify { coVerify(exactly = 1) { agentOrchestrator.noteAction(recognizedPhrase) } }
+        awaitVerify { verify(exactly = 1) { engine.recordLocalCommand(recognizedPhrase, any(), any()) } }
 
-        coVerify(exactly = 1) { agentOrchestrator.noteAction(recognizedPhrase) }
+        verify(exactly = 1) { engine.recordLocalCommand(recognizedPhrase, any(), any()) }
     }
 
     @Test fun `blocked command records an NLU-BLOCKED journal entry with reason and shows the block orb dialog`() {
@@ -762,16 +707,9 @@ class VoiceControllerSafetyTest {
         val automationResolver = mockk<VoiceAutomationResolver>()
         coEvery { automationResolver.match(any()) } returns VoiceAutomationMatch(7L, "rule7")
 
-        val agentOrchestrator = mockk<AgentOrchestrator>()
-        coEvery { agentOrchestrator.ask(any(), any(), any(), any()) } returns AgentResult.Disabled
-        coEvery { agentOrchestrator.expectsFollowUp() } returns false
-        // Mic-session seam: direct markTriggered()/clearTrigger() calls need answers.
-        every { agentOrchestrator.markTriggered() } just Runs
-        every { agentOrchestrator.clearTrigger() } just Runs
-
         val fakeAsr = FakeContinuousAsr(ready = true)
         val controller = VoiceController(audioCapture, dispatcher, earcon, gate,
-            automationEngine, automationResolver, agentOrchestrator, blockReasonContext(),
+            automationEngine, automationResolver, blockReasonContext(),
             quietTtsEngine(), journal, fakeAsr,
             agentIdentity = { AgentIdentity("", AgentPersona.NAVIGATOR) },
             ttsModelManager = mockk(relaxed = true),
@@ -820,15 +758,12 @@ class VoiceControllerSafetyTest {
         val earcon = mockk<VoiceEarcon>(relaxed = true)
         val automationEngine = mockk<AutomationEngine>(relaxed = true)
         val automationResolver = mockk<VoiceAutomationResolver>()
-        val agentOrchestrator = mockk<AgentOrchestrator>()
-        every { agentOrchestrator.markTriggered() } just Runs
-        every { agentOrchestrator.clearTrigger() } just Runs
         val dispatcher = mockk<ActionDispatcher>(relaxed = true)
 
         val context = mockk<Context>(relaxed = true)
         every { context.getString(R.string.voice_error_model_missing) } returns modelMissingMsg
         val controller = VoiceController(audioCapture, dispatcher, earcon, gate,
-            automationEngine, automationResolver, agentOrchestrator, context,
+            automationEngine, automationResolver, context,
             quietTtsEngine(), VoiceJournal(), FakeContinuousAsr(ready = false),
             agentIdentity = { AgentIdentity("", AgentPersona.NAVIGATOR) },
             ttsModelManager = mockk(relaxed = true),

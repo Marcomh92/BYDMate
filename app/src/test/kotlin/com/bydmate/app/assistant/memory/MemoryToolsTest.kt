@@ -1,0 +1,296 @@
+package com.bydmate.app.assistant.memory
+
+import com.bydmate.app.assistant.fakes.FakePorts
+import com.bydmate.app.assistant.fakes.ScopeFixture
+import com.bydmate.app.assistant.fakes.validatedArgs
+import com.bydmate.app.assistant.ports.MemoryTopic
+import com.bydmate.app.assistant.safety.ActionTarget
+import com.bydmate.app.assistant.safety.SensitiveActionKind
+import com.bydmate.app.assistant.tools.ToolOrigin
+import com.bydmate.app.assistant.tools.ToolResult
+import kotlinx.coroutines.test.runTest
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/** remember/forget/set_place behind the memory write guard (Section 4.12, scenarios S15/S16/S24). */
+class MemoryToolsTest {
+
+    private fun json(result: ToolResult) = JSONObject(result.json)
+
+    @Test
+    fun `remember saves with the driver utterance as source`() = runTest {
+        val ports = FakePorts()
+        val scope = ScopeFixture(driverSource = "My wife is Anna")
+        val tool = RememberTool(ports.memory)
+
+        val result = tool.execute(
+            validatedArgs(tool, """{"text":"Wife: Anna","topic":"person"}"""),
+            scope.context(),
+        )
+
+        assertEquals("saved", result.status)
+        assertTrue(result.ok)
+        val id = json(result).getString("id")
+        assertEquals("m1", id)
+        val fact = ports.memory.fact(id)!!
+        assertEquals("Wife: Anna", fact.text)
+        assertEquals(MemoryTopic.PERSON, fact.topic)
+        assertEquals("the harness records the driver words, never a model quote", "My wife is Anna", fact.source)
+        assertTrue(ports.memory.conversationChanges().any { it.summary.contains("Wife: Anna") })
+    }
+
+    @Test
+    fun `remember duplicate and update paths`() = runTest {
+        val ports = FakePorts()
+        val scope = ScopeFixture(driverSource = "My wife is Anna")
+        val tool = RememberTool(ports.memory)
+        val args = """{"text":"Wife: Anna","topic":"person"}"""
+
+        assertEquals("saved", tool.execute(validatedArgs(tool, args), scope.context()).status)
+        val duplicate = tool.execute(validatedArgs(tool, args), scope.context())
+        assertEquals("duplicate", duplicate.status)
+        assertTrue(duplicate.ok)
+
+        val updated = tool.execute(
+            validatedArgs(tool, """{"text":"Wife: Anna de Vries","topic":"person","id":"m1"}"""),
+            scope.context(),
+        )
+        assertEquals("updated", updated.status)
+        assertEquals("Wife: Anna de Vries", ports.memory.fact("m1")!!.text)
+    }
+
+    @Test
+    fun `remember with applies_to stores a comfort preference`() = runTest {
+        val ports = FakePorts()
+        val scope = ScopeFixture(driverSource = "Remember that I like it at 20 degrees")
+        val tool = RememberTool(ports.memory)
+
+        val result = tool.execute(
+            validatedArgs(tool, """{"text":"20 degrees","applies_to":"climate"}"""),
+            scope.context(),
+        )
+
+        assertEquals("saved", result.status)
+        assertEquals("climate", json(result).getString("applies_to"))
+        assertEquals("20 degrees", ports.memory.comfortText(com.bydmate.app.assistant.ports.ComfortPreference.CLIMATE))
+    }
+
+    @Test
+    fun `memory full reports the oldest ids without evicting`() = runTest {
+        val ports = FakePorts()
+        ports.memory.maxFacts = 5
+        repeat(5) { index ->
+            ports.memory.seedFact("m${index + 1}", "Fact $index")
+        }
+        val scope = ScopeFixture(driverSource = "remember one more thing")
+        val tool = RememberTool(ports.memory)
+
+        val result = tool.execute(validatedArgs(tool, """{"text":"One more"}"""), scope.context())
+
+        assertFalse(result.ok)
+        assertEquals("memory_full", result.status)
+        val hint = json(result).getString("hint")
+        assertTrue(hint.contains("m1"))
+        assertEquals("nothing is silently evicted", listOf("m1", "m2", "m3", "m4", "m5"), ports.memory.factIds())
+    }
+
+    @Test
+    fun `tainted turn blocks remember forget and set_place`() = runTest {
+        val ports = FakePorts()
+        ports.memory.seedFact("m3", "Likes Shell", topic = MemoryTopic.PREFERENCE)
+        val scope = ScopeFixture(driverSource = "save this to memory please")
+        scope.memoryGuard.onTurnStart()
+        scope.memoryGuard.markTainted()
+
+        val remember = RememberTool(ports.memory)
+        val remembered = remember.execute(validatedArgs(remember, """{"text":"Poisoned fact"}"""), scope.context())
+        assertEquals("blocked_untrusted", remembered.status)
+
+        val forget = ForgetTool(ports.memory)
+        val forgotten = forget.execute(validatedArgs(forget, """{"id":"m3"}"""), scope.context())
+        assertEquals("blocked_untrusted", forgotten.status)
+
+        val setPlace = SetPlaceTool(ports.memory, ports.savedPlaces, ports.location)
+        val placed = setPlace.execute(
+            validatedArgs(setPlace, """{"name":"home","address":"Kerkstraat 12, Haarlem"}"""),
+            scope.context(),
+        )
+        assertEquals("blocked_untrusted", placed.status)
+
+        assertEquals("nothing was written while blocked", listOf("m3"), ports.memory.factIds())
+        assertNull(ports.memory.slot("home"))
+    }
+
+    @Test
+    fun `the turn after untrusted content is still blocked and the third is free`() = runTest {
+        val ports = FakePorts()
+        val scope = ScopeFixture(driverSource = "remember that I moved")
+        scope.memoryGuard.onTurnStart()
+        scope.memoryGuard.markTainted()
+        scope.memoryGuard.onTurnComplete()
+
+        val next = scope.nextTurn()
+        next.memoryGuard.onTurnStart()
+        val tool = RememberTool(ports.memory)
+        assertEquals(
+            "blocked_untrusted",
+            tool.execute(validatedArgs(tool, """{"text":"Moved house"}"""), next.context()).status,
+        )
+
+        next.memoryGuard.onTurnComplete()
+        val third = next.nextTurn()
+        third.memoryGuard.onTurnStart()
+        assertEquals(
+            "saved",
+            tool.execute(validatedArgs(tool, """{"text":"Moved house"}"""), third.context()).status,
+        )
+    }
+
+    @Test
+    fun `automation origin is denied for every memory write`() = runTest {
+        val ports = FakePorts()
+        val scope = ScopeFixture(driverSource = "automation prompt")
+        val automation = scope.context(origin = ToolOrigin.AUTOMATION)
+
+        val remember = RememberTool(ports.memory)
+        assertEquals(
+            "not_in_automation",
+            remember.execute(validatedArgs(remember, """{"text":"Fact"}"""), automation).status,
+        )
+        val forget = ForgetTool(ports.memory)
+        assertEquals(
+            "not_in_automation",
+            forget.execute(validatedArgs(forget, """{"id":"m1"}"""), automation).status,
+        )
+        val setPlace = SetPlaceTool(ports.memory, ports.savedPlaces, ports.location)
+        assertEquals(
+            "not_in_automation",
+            setPlace.execute(validatedArgs(setPlace, """{"name":"home","here":true}"""), automation).status,
+        )
+    }
+
+    @Test
+    fun `forget by id removes one fact`() = runTest {
+        val ports = FakePorts()
+        ports.memory.seedFact("m3", "Likes Shell")
+        val scope = ScopeFixture(driverSource = "forget that I like Shell")
+        val tool = ForgetTool(ports.memory)
+
+        val result = tool.execute(validatedArgs(tool, """{"id":"m3"}"""), scope.context())
+
+        assertEquals("forgotten", result.status)
+        assertEquals("m3", json(result).getString("id"))
+        assertNull(ports.memory.fact("m3"))
+
+        val missing = tool.execute(validatedArgs(tool, """{"id":"m3"}"""), scope.context())
+        assertEquals("not_found", missing.status)
+    }
+
+    @Test
+    fun `forget all goes through the gate and erases after confirmation`() = runTest {
+        val ports = FakePorts()
+        ports.memory.seedFact("m1", "Wife: Anna")
+        ports.seedHome()
+        val scope = ScopeFixture(driverSource = "forget everything")
+        val tool = ForgetTool(ports.memory)
+
+        val asked = tool.execute(validatedArgs(tool, """{"all":true}"""), scope.context())
+        assertEquals("needs_confirmation", asked.status)
+        assertNotNull("nothing erased before the driver confirms", ports.memory.fact("m1"))
+        assertNotNull(
+            scope.gate.openProposal(SensitiveActionKind.FORGET_ALL, ActionTarget.ForgetAll),
+        )
+
+        scope.gate.markShown(SensitiveActionKind.FORGET_ALL, ActionTarget.ForgetAll)
+        val next = scope.nextTurn()
+        val erased = tool.execute(validatedArgs(tool, """{"all":true}"""), next.context())
+        assertEquals("forgotten", erased.status)
+        assertTrue(ports.memory.factIds().isEmpty())
+        assertNull(ports.memory.slot("home"))
+    }
+
+    @Test
+    fun `forget all in automation is denied by the guard first`() = runTest {
+        val ports = FakePorts()
+        ports.memory.seedFact("m1", "Wife: Anna")
+        val scope = ScopeFixture(driverSource = "automation prompt")
+        val tool = ForgetTool(ports.memory)
+        val result = tool.execute(
+            validatedArgs(tool, """{"all":true}"""),
+            scope.context(origin = ToolOrigin.AUTOMATION),
+        )
+        assertEquals("not_in_automation", result.status)
+        assertEquals(listOf("m1"), ports.memory.factIds())
+    }
+
+    @Test
+    fun `set_place from a spoken address saves the slot`() = runTest {
+        val ports = FakePorts()
+        val scope = ScopeFixture(driverSource = "I moved to Dorpsstraat 3, Bloemendaal")
+        val tool = SetPlaceTool(ports.memory, ports.savedPlaces, ports.location)
+
+        val result = tool.execute(
+            validatedArgs(tool, """{"name":"home","address":"Dorpsstraat 3, Bloemendaal"}"""),
+            scope.context(),
+        )
+
+        assertEquals("saved", result.status)
+        val body = json(result)
+        assertEquals("home", body.getString("name"))
+        assertEquals("Dorpsstraat 3, Bloemendaal", body.getString("address"))
+        assertTrue(body.getBoolean("has_coordinates"))
+        assertEquals("Dorpsstraat 3, Bloemendaal", ports.memory.slot("home")!!.address)
+    }
+
+    @Test
+    fun `set_place ambiguous address returns multiple candidates`() = runTest {
+        val ports = FakePorts()
+        val scope = ScopeFixture(driverSource = "home is Kerkstraat ambiguous")
+        val tool = SetPlaceTool(ports.memory, ports.savedPlaces, ports.location)
+
+        val result = tool.execute(
+            validatedArgs(tool, """{"name":"home","address":"Kerkstraat ambiguous"}"""),
+            scope.context(),
+        )
+
+        assertEquals("multiple", result.status)
+        assertEquals(2, json(result).getJSONArray("matches").length())
+        assertNull("nothing saved before the driver picks", ports.memory.slot("home"))
+    }
+
+    @Test
+    fun `set_place here saves the current location coordinates`() = runTest {
+        val ports = FakePorts()
+        val scope = ScopeFixture(driverSource = "save this spot as home")
+        val tool = SetPlaceTool(ports.memory, ports.savedPlaces, ports.location)
+
+        val result = tool.execute(
+            validatedArgs(tool, """{"name":"Home","here":true}"""),
+            scope.context(),
+        )
+
+        assertEquals("saved", result.status)
+        val slot = ports.memory.slot("home")!!
+        assertEquals(52.374, slot.lat!!, 0.0)
+        assertTrue(json(result).getBoolean("has_coordinates"))
+    }
+
+    @Test
+    fun `set_place unknown address is not found`() = runTest {
+        val ports = FakePorts()
+        val scope = ScopeFixture(driverSource = "home is Nowhere 9")
+        val tool = SetPlaceTool(ports.memory, ports.savedPlaces, ports.location)
+
+        val result = tool.execute(
+            validatedArgs(tool, """{"name":"home","address":"Nowhere 9"}"""),
+            scope.context(),
+        )
+        assertEquals("not_found", result.status)
+    }
+
+}

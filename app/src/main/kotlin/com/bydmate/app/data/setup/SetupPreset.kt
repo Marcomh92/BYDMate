@@ -99,7 +99,7 @@ enum class SetupField(
     ASSISTANT_VOICE_LANGUAGE(SetupSection.ASSISTANT, "voice_language"),
     ASSISTANT_AGENT_GENDER(SetupSection.ASSISTANT, "agent_gender"),
     ASSISTANT_AGENT_PERSONA(SetupSection.ASSISTANT, "agent_persona"),
-    ASSISTANT_CLOSE_AFTER_COMMAND(SetupSection.ASSISTANT, "close_after_command"),
+    ASSISTANT_FOLLOW_UP_SEC(SetupSection.ASSISTANT, "follow_up_sec"),
     ASSISTANT_TTS_ENABLED(SetupSection.ASSISTANT, "tts_enabled"),
     ASSISTANT_TTS_RATE(SetupSection.ASSISTANT, "tts_rate"),
     ASSISTANT_TTS_LIVELINESS(SetupSection.ASSISTANT, "tts_liveliness"),

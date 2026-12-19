@@ -11,14 +11,16 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.bydmate.app.R
 import com.bydmate.app.ui.components.BydBackButton
 import com.bydmate.app.ui.theme.BydTheme
 
-/** Debug-only screen (RU hardcoded). */
+/** Debug-only screen: typed chat with the assistant, notices come from string resources. */
 @Composable
 fun AgentChatScreen(
     onBack: () -> Unit,
@@ -44,7 +46,7 @@ fun AgentChatScreen(
             BydBackButton(onClick = onBack)
             Spacer(Modifier.width(12.dp))
             Text(
-                "Чат с агентом (debug)",
+                text = stringResource(R.string.agent_chat_open),
                 color = colors.textPrimary,
                 style = MaterialTheme.typography.headlineLarge,
             )
@@ -67,7 +69,7 @@ fun AgentChatScreen(
                         shape = RoundedCornerShape(10.dp),
                     ) {
                         Text(
-                            line.text,
+                            lineText(line),
                             color = colors.textPrimary,
                             fontSize = 13.sp,
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
@@ -84,7 +86,7 @@ fun AgentChatScreen(
                 value = input,
                 onValueChange = { input = it },
                 modifier = Modifier.weight(1f),
-                placeholder = { Text("Вопрос или команда…", color = colors.textMuted) },
+                placeholder = { Text(stringResource(R.string.agent_chat_hint), color = colors.textMuted) },
                 singleLine = true,
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedTextColor = colors.textPrimary,
@@ -103,7 +105,17 @@ fun AgentChatScreen(
                     contentColor = colors.onAccent,
                 ),
                 modifier = Modifier.heightIn(min = 48.dp),
-            ) { Text("Отправить") }
+            ) { Text(stringResource(R.string.agent_chat_send)) }
         }
     }
+}
+
+/** [line]'s text in the UI language: notice lines come from resources, reply and user lines verbatim. */
+@Composable
+private fun lineText(line: AgentChatViewModel.ChatLine): String = when (line.notice) {
+    null -> line.text
+    AgentChatViewModel.Notice.CANCELLED -> stringResource(R.string.agent_chat_cancelled)
+    AgentChatViewModel.Notice.NO_REPLY -> stringResource(R.string.agent_chat_no_reply)
+    AgentChatViewModel.Notice.DISABLED -> stringResource(R.string.agent_chat_disabled)
+    AgentChatViewModel.Notice.ERROR -> stringResource(R.string.agent_chat_error, line.text)
 }

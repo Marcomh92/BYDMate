@@ -292,7 +292,7 @@ class ActionDispatcherNavigateTest {
         assertFalse("route: no auto go", dispatcher.autoGoSupported(org.json.JSONObject("""{"lat":57.0,"lon":36.0}""")))
     }
 
-    /** #305: AgentTools waits for the package the intent was pinned to, so this must agree with
+    /** #305: the navigation tooling waits for the package the intent was pinned to, so this must agree with
      *  sendNavigateIntent: pinned only for an installed 2GIS/Waze (Waze Home/Work included, #334) and never for Maps. */
     @Test fun willOpenPinned_follows_the_routing() {
         selectNavigator("waze")
@@ -338,8 +338,8 @@ class ActionDispatcherNavigateTest {
         }
     }
 
-    /** U1: willOpenPinned reports the installed Google variant so AgentTools verifies the
-     *  right app; null for shortcuts, Maps requests and while nothing is installed. */
+    /** U1: willOpenPinned reports the installed Google variant so the navigation
+     *  verification checks the right app; null for shortcuts, Maps requests and while nothing is installed. */
     @Test fun willOpenPinned_returns_the_installed_google_variant_in_preference_order() {
         selectNavigator(RouteNavigatorUris.GOOGLE)
         val route = org.json.JSONObject("""{"lat":57.0,"lon":36.0}""")
@@ -368,7 +368,7 @@ class ActionDispatcherNavigateTest {
         assertEquals("yandex choice stays unpinned with microG installed", null, dispatcher.willOpenPinned(route))
     }
 
-    // --- willOpenMaps: what AgentTools asks to pick the right foreground-verification app ---
+    // --- willOpenMaps: what the navigation verification asks to pick the right foreground app ---
 
     @Test fun `willOpenMaps follows an explicit app and the installed Maps setting`() {
         assertTrue("explicit app maps", dispatcher.willOpenMaps(org.json.JSONObject("""{"app":"maps"}""")))

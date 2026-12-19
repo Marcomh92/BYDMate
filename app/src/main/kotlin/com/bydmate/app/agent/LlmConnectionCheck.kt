@@ -106,7 +106,8 @@ class LlmConnectionCheck internal constructor(
     }
 
     companion object {
-        private const val PROBE_PROMPT = "Ответь одним словом: готов"
+        // Model-facing probe prompt: English per AV-11.
+        private const val PROBE_PROMPT = "Reply with one word: ready"
         private const val FIELD_FP = "fp"
         private const val FIELD_OK = "ok"
         private const val FIELD_AT = "at"

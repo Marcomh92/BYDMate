@@ -17,6 +17,8 @@ import androidx.work.WorkManager
 import androidx.appcompat.app.AppCompatDelegate
 import androidx.core.os.LocaleListCompat
 import com.bydmate.app.agent.LlmConnectionMigration
+import com.bydmate.app.assistant.core.AssistantSettings
+import com.bydmate.app.assistant.memory.MemoryMigration
 import com.bydmate.app.data.local.DataThinningWorker
 import com.bydmate.app.data.local.HistoryImporter
 import com.bydmate.app.data.local.LocalePreferences
@@ -35,6 +37,7 @@ import com.bydmate.app.ui.widget.WidgetController
 import com.bydmate.app.ui.widget.WidgetPreferences
 import com.bydmate.app.util.CrashLog
 import dagger.hilt.android.HiltAndroidApp
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -61,6 +64,8 @@ class BYDMateApp : Application(), Configuration.Provider {
     @Inject lateinit var trunkRuleMigration: TrunkRuleMigration
     @Inject lateinit var powerStateRuleMigration: PowerStateRuleMigration
     @Inject lateinit var llmConnectionMigration: LlmConnectionMigration
+    @Inject lateinit var memoryMigration: MemoryMigration
+    @Inject lateinit var assistantSettings: AssistantSettings
     @Inject lateinit var traceJournal: TraceJournal
     @Inject lateinit var themeModeController: ThemeModeController
 
@@ -98,6 +103,12 @@ class BYDMateApp : Application(), Configuration.Provider {
         themeModeController.start(appScope)
         initOsmdroid()
         appScope.launch {
+            // Assistant v2 startup migrations (Section 4.12, 4.20): legacy driver memory into
+            // MemoryStore v3 and the new settings keys. Idempotent; runs before any live turn and
+            // before Settings -> Memory is opened. A backup restore replaces the `voice` prefs and
+            // restarts the process (SettingsViewModel.restoreConfig -> restartApp), so the first
+            // start after a restore runs these too.
+            runAssistantStartupMigrations()
             // Migrate legacy z.ai key into the custom slot (also runs after restoring an older backup).
             llmConnectionMigration.run()
             // v2.8.1: clear stale "DIPLUS" data_source value from pre-native-stack
@@ -146,6 +157,25 @@ class BYDMateApp : Application(), Configuration.Provider {
         super.onConfigurationChanged(newConfig)
         if (::themeModeController.isInitialized) {
             themeModeController.onAndroidUiModeChanged(newConfig.uiMode)
+        }
+    }
+
+    /** Runs the idempotent assistant v2 startup migrations; a failure is logged, never fatal. */
+    @Suppress("TooGenericExceptionCaught") // a failing migration must not cancel the app-start block
+    private suspend fun runAssistantStartupMigrations() {
+        try {
+            memoryMigration.migrateIfNeeded()
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (error: Exception) {
+            android.util.Log.w("BYDMateApp", "assistant memory migration failed: ${error.javaClass.simpleName}")
+        }
+        try {
+            assistantSettings.migrateIfNeeded()
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (error: Exception) {
+            android.util.Log.w("BYDMateApp", "assistant settings migration failed: ${error.javaClass.simpleName}")
         }
     }
 

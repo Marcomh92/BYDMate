@@ -1,6 +1,6 @@
 package com.bydmate.app.voice
 
-import com.bydmate.app.agent.AgentTrace
+import com.bydmate.app.assistant.core.TurnTrace
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -28,7 +28,7 @@ object VoiceJournalDump {
             if (e.tools.isNotEmpty()) {
                 out += "  tools: " + e.tools.joinToString(", ") { "${it.name}:${if (it.ok) "ok" else "err"}" }
             }
-            e.answer?.let { out += "  answer: " + AgentTrace.clip(oneLine(it), answerChars) }
+            e.answer?.let { out += "  answer: " + TurnTrace.sanitize(oneLine(it), answerChars) }
         }
         return out
     }

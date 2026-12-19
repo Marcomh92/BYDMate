@@ -163,7 +163,7 @@ object CarPassportBuilder {
 
 /**
  * Non-blocking cache of slow-changing passport inputs observed from Room/Settings,
- * so [AgentOrchestrator] reads a fresh deterministic Car Passport synchronously with zero I/O.
+ * so the assistant reads a fresh deterministic Car Passport synchronously with zero I/O.
  */
 @Singleton
 class CarPassportStore @Inject constructor(

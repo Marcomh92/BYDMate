@@ -2,7 +2,8 @@ package com.bydmate.app.voice
 
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
-import com.bydmate.app.agent.AgentOrchestrator
+import com.bydmate.app.assistant.AssistantEngine
+import com.bydmate.app.assistant.core.AssistantSettings
 import com.bydmate.app.data.local.LocalePreferences
 import com.bydmate.app.data.vehicle.AutoVoiceReply
 import com.bydmate.app.helper.HelperBinderProtocol
@@ -66,8 +67,9 @@ class VoiceAutomationActionsFirmwareDuckTest {
             ttsEngine = tts,
             audioCapture = capture,
             gate = gate,
-            agentOrchestrator = dagger.Lazy { mockk<AgentOrchestrator>(relaxed = true) },
+            assistantEngine = dagger.Lazy { mockk<AssistantEngine>(relaxed = true) },
             voiceController = dagger.Lazy { controller },
+            settings = mockk<AssistantSettings>(relaxed = true),
             context = mockk<Context>(relaxed = true),
             strings = strings,
             autoVoiceDuck = duck,

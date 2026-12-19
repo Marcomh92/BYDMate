@@ -28,7 +28,7 @@ class LegacyNavigationProvider(
         canObserveGuidance = navigator == RouteNavigatorUris.YANDEX || navigator == RouteNavigatorUris.MAPS,
     )
 
-    // Deterministic tests, same precedent as AgentOrchestrator.nowMs.
+    // Seam for deterministic tests.
     internal var nowMs: () -> Long = { System.currentTimeMillis() }
 
     override suspend fun execute(command: NavigationCommand): NavigationResult = when (command) {

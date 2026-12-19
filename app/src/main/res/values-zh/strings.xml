@@ -1359,8 +1359,6 @@
 
     <!-- Voice control (Phase 0) -->
     <string name="settings_section_voice_agent">助手</string>
-    <string name="settings_voice_close_after_command_label">命令执行后关闭助手</string>
-    <string name="settings_voice_close_after_command_description">命令执行完或回答后，助手会自动关闭。如果助手提出了问题，会等待你的回答。</string>
     <string name="settings_voice_model_downloading">下载中… %1$d%%</string>
     <string name="settings_voice_model_unpacking">解压中… %1$d%%</string>
     <string name="voice_listening">聆听中</string>
@@ -1451,12 +1449,8 @@
     <string name="settings_agent_memory_add_title">添加到记忆</string>
     <string name="settings_agent_memory_edit_title">编辑记忆</string>
     <string name="settings_agent_memory_field_label">信息或偏好</string>
-    <string name="settings_agent_memory_slot_free">自定义</string>
-    <string name="settings_agent_memory_slot_name">姓名</string>
     <string name="settings_agent_memory_slot_climate">空调</string>
     <string name="settings_agent_memory_slot_seat">座椅</string>
-    <string name="settings_agent_memory_slot_charge">充电</string>
-    <string name="settings_agent_memory_slot_nav">导航</string>
 
     <!-- Voice agent (Phase 1) -->
     <string name="agent_enable_desc">联网后可用自然语言回答任意问题；关闭时仅支持离线控车指令。</string>

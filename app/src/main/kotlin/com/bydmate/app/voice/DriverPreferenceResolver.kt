@@ -1,11 +1,12 @@
 package com.bydmate.app.voice
 
-import com.bydmate.app.agent.DriverMemory
+import com.bydmate.app.assistant.memory.MemoryStore
+import com.bydmate.app.assistant.ports.ComfortPreference
 import java.util.Locale
 
 /**
- * Applies saved driver comfort preferences ([DriverMemory.Slot.CLIMATE_PREF] and
- * [DriverMemory.Slot.SEAT_PREF]) to generic offline NLU commands before dispatch.
+ * Applies saved driver comfort preferences ([ComfortPreference.CLIMATE] and
+ * [ComfortPreference.SEAT]) from [MemoryStore] to generic offline NLU commands before dispatch.
  */
 object DriverPreferenceResolver {
 
@@ -28,16 +29,17 @@ object DriverPreferenceResolver {
             """prim\p{L}*|unu|bir|birinci|бір|бірінші|واحد|الأول|أول|اول)(?![\p{L}\d])""",
     )
 
+    /** Applies the stored climate or seat comfort preference from [memory] to [command]; other commands pass through unchanged. */
     fun applyToOfflineCommand(
         command: String,
-        memory: DriverMemory,
+        memory: MemoryStore,
         transcript: String = "",
     ): String = when (command) {
-        CMD_AUTO_AC -> applyClimatePref(command, memory.slot(DriverMemory.Slot.CLIMATE_PREF))
+        CMD_AUTO_AC -> applyClimatePref(command, memory.comfortText(ComfortPreference.CLIMATE))
         CMD_DRIVER_SEAT_HEAT_1 -> if (hasExplicitSeatLevel(transcript)) {
             command
         } else {
-            applySeatPref(command, memory.slot(DriverMemory.Slot.SEAT_PREF))
+            applySeatPref(command, memory.comfortText(ComfortPreference.SEAT))
         }
         else -> command
     }

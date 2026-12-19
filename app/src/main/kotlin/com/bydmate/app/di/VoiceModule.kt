@@ -8,6 +8,7 @@ import android.util.Log
 import android.widget.Toast
 import com.bydmate.app.R
 import com.bydmate.app.agent.LlmConnectionResolver
+import com.bydmate.app.assistant.core.AssistantSettings
 import com.bydmate.app.data.remote.DiParsData
 import com.bydmate.app.data.repository.SettingsRepository
 import com.bydmate.app.platform.LegacyHeadUnit
@@ -366,9 +367,8 @@ object VoiceModule {
         override fun ttsEnabled(): Boolean =
             ctx.getSharedPreferences("voice", Context.MODE_PRIVATE)
                 .getBoolean("tts_enabled", false)
-        override fun closeAfterCommand(): Boolean =
-            ctx.getSharedPreferences("voice", Context.MODE_PRIVATE)
-                .getBoolean("close_after_command", false)
+        override fun followUpSeconds(): Int =
+            AssistantSettings.followUpSecondsFromPrefs(ctx.getSharedPreferences("voice", Context.MODE_PRIVATE))
     }
 
     @Provides @Singleton

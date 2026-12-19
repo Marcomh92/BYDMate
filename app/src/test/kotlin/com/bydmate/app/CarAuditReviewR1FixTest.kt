@@ -10,21 +10,8 @@ import android.database.MatrixCursor
 import android.database.sqlite.SQLiteException
 import android.net.Uri
 import androidx.test.core.app.ApplicationProvider
-import com.bydmate.app.agent.AgentBackend
-import com.bydmate.app.agent.AgentMessage
-import com.bydmate.app.agent.AgentOrchestrator
-import com.bydmate.app.agent.AgentReply
-import com.bydmate.app.agent.AgentToolCall
-import com.bydmate.app.agent.AgentTools
-import com.bydmate.app.agent.agentTools
 import com.bydmate.app.data.autoservice.AdbVerdictMonitor
 import com.bydmate.app.data.car.DashboardBackgroundStore
-import com.bydmate.app.data.docs.ChangelogDoc
-import com.bydmate.app.data.docs.ChangelogGroup
-import com.bydmate.app.data.docs.ChangelogGroupKind
-import com.bydmate.app.data.docs.ChangelogRelease
-import com.bydmate.app.data.docs.DocLanguage
-import com.bydmate.app.data.docs.InAppDocsRepository
 import com.bydmate.app.data.headunit.HeadUnitMonitorRepository
 import com.bydmate.app.data.headunit.HuMetricsParser
 import com.bydmate.app.data.headunit.HuProcessInfo
@@ -41,9 +28,6 @@ import com.bydmate.app.ui.settings.StatusMonitorViewModel
 import com.bydmate.app.ui.theme.DayNightSource
 import com.bydmate.app.ui.theme.ThemeMode
 import com.bydmate.app.ui.theme.ThemeModeController
-import com.bydmate.app.voice.AgentIdentity
-import com.bydmate.app.voice.AgentPersona
-import com.bydmate.app.voice.VoiceLanguage
 import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
@@ -137,188 +121,6 @@ class CarAuditReviewR1FixTest {
     }
 
     // ── C1..C6: get_app_changelog edge cases & budget guards ────────────────
-
-    @Test
-    fun `C1 get_app_changelog skips Unreleased by default and for current while allowing explicit Unreleased`() =
-        runTest {
-            val doc = changelogDocWithVersions(
-                "Unreleased", "4.7.1", "4.7.0", "4.6.0", "4.5.0",
-            )
-            val tools = agentToolsWithChangelog(doc)
-
-            val defaultOut = JSONObject(tools.execute(AgentToolCall("1", "get_app_changelog", "{}")))
-            val defaultReleases = defaultOut.getJSONArray("releases")
-            assertEquals(1, defaultReleases.length())
-            assertEquals("4.7.1", defaultReleases.getJSONObject(0).getString("version"))
-
-            val currentOut = JSONObject(
-                tools.execute(AgentToolCall("2", "get_app_changelog", """{"version":"current"}""")),
-            )
-            val currentReleases = currentOut.getJSONArray("releases")
-            assertEquals(1, currentReleases.length())
-            assertEquals("4.7.1", currentReleases.getJSONObject(0).getString("version"))
-
-            val threeOut = JSONObject(tools.execute(AgentToolCall("3", "get_app_changelog", """{"count":3}""")))
-            val threeVersions = jsonVersions(threeOut.getJSONArray("releases"))
-            assertEquals(listOf("4.7.1", "4.7.0", "4.6.0"), threeVersions)
-
-            val explicitOut = JSONObject(
-                tools.execute(AgentToolCall("4", "get_app_changelog", """{"version":"Unreleased"}""")),
-            )
-            val explicitReleases = explicitOut.getJSONArray("releases")
-            assertEquals(1, explicitReleases.length())
-            assertEquals("Unreleased", explicitReleases.getJSONObject(0).getString("version"))
-        }
-
-    @Test
-    fun `C2 get_app_changelog empty doc returns explicit error instead of empty releases or not_found`() =
-        runTest {
-            val emptyDoc = ChangelogDoc(DocLanguage.RU, emptyList())
-            val tools = agentToolsWithChangelog(emptyDoc)
-
-            for (argsJson in listOf("{}", """{"version":"4.7.1"}""")) {
-                val out = JSONObject(tools.execute(AgentToolCall("1", "get_app_changelog", argsJson)))
-                assertTrue(
-                    "Empty changelog for $argsJson must return non-blank error: $out",
-                    out.optString("error").isNotBlank(),
-                )
-                assertFalse(
-                    "Empty changelog for $argsJson must not set not_found=true: $out",
-                    out.optBoolean("not_found", false),
-                )
-                assertFalse(
-                    "Empty changelog for $argsJson must not return empty releases[]: $out",
-                    out.has("releases"),
-                )
-            }
-        }
-
-    @Test
-    fun `C3 get_app_changelog ambiguous prefix returns ambiguous true and matching_versions`() =
-        runTest {
-            val doc = changelogDocWithVersions(
-                "4.7.1", "4.7.0", "4.6.0", "4.5.1", "4.5.0", "4.4.2", "4.4.1", "4.4.0",
-            )
-            val tools = agentToolsWithChangelog(doc)
-
-            val out = JSONObject(tools.execute(AgentToolCall("1", "get_app_changelog", """{"version":"v4.4"}""")))
-            assertTrue("Expected ambiguous=true in $out", out.optBoolean("ambiguous", false))
-            assertFalse("Ambiguous match must not set not_found=true: $out", out.optBoolean("not_found", false))
-            assertTrue("Expected matching_versions in $out", out.has("matching_versions"))
-            val arr = out.getJSONArray("matching_versions")
-            val matches = (0 until arr.length()).map { arr.getString(it) }
-            assertEquals(listOf("4.4.2", "4.4.1", "4.4.0"), matches)
-        }
-
-    @Test
-    fun `C4 get_app_changelog clamps 64-bit count overflow 4294967296 to 3 instead of wrapping to 0`() =
-        runTest {
-            val doc = changelogDocWithVersions("4.7.1", "4.7.0", "4.6.0", "4.5.0")
-            val tools = agentToolsWithChangelog(doc)
-
-            val out = JSONObject(
-                tools.execute(AgentToolCall("1", "get_app_changelog", """{"count": 4294967296}""")),
-            )
-            val releases = out.getJSONArray("releases")
-            assertEquals("count=4294967296 must clamp to 3 releases, got $out", 3, releases.length())
-        }
-
-    @Test
-    fun `C5 get_app_changelog applies single-release budget when only 1 release matches count=3`() =
-        runTest {
-            val longQuoted = List(6) { idx ->
-                """Пункт #$idx с \"кавычками\" и длинным описанием изменений для проверки бюджета одного релиза """ +
-                    "x".repeat(80)
-            }
-            val singleReleaseDoc = ChangelogDoc(
-                lang = DocLanguage.RU,
-                releases = listOf(
-                    ChangelogRelease(
-                        version = "4.7.1-hotfix-release-candidate",
-                        date = "2026-12-09",
-                        groups = listOf(
-                            ChangelogGroup(ChangelogGroupKind.ADDED, "Новое", longQuoted),
-                            ChangelogGroup(ChangelogGroupKind.FIXED, "Исправления", longQuoted),
-                            ChangelogGroup(ChangelogGroupKind.CHANGED, "Изменено", longQuoted),
-                        ),
-                    ),
-                ),
-            )
-            val tools = agentToolsWithChangelog(singleReleaseDoc)
-
-            val raw = tools.execute(AgentToolCall("1", "get_app_changelog", """{"count":3}"""))
-            assertTrue(
-                "Single-release response with count=3 must fit within 1600 chars, was ${raw.length}",
-                raw.length <= 1_600,
-            )
-        }
-
-    @Test
-    fun `C6 get_app_changelog truncates without leaving an unpaired high surrogate`() =
-        runTest {
-            val emojiBoundaryItem = "a".repeat(138) + "\uD83D\uDE00" + " tail"
-            val doc = ChangelogDoc(
-                lang = DocLanguage.RU,
-                releases = listOf(
-                    ChangelogRelease(
-                        version = "4.7.1",
-                        date = "2026-12-09",
-                        groups = listOf(
-                            ChangelogGroup(ChangelogGroupKind.ADDED, "Новое", listOf(emojiBoundaryItem)),
-                        ),
-                    ),
-                ),
-            )
-            val tools = agentToolsWithChangelog(doc)
-
-            val out = JSONObject(tools.execute(AgentToolCall("1", "get_app_changelog", "{}")))
-            val truncated = out.getJSONArray("releases")
-                .getJSONObject(0)
-                .getJSONArray("added")
-                .getString(0)
-
-            assertFalse(
-                "Truncated item must not contain an unpaired surrogate: '$truncated'",
-                hasLoneSurrogate(truncated),
-            )
-            val bodyBeforeEllipsis = truncated.removeSuffix("…")
-            assertFalse(
-                "Truncated prefix must not end with high surrogate: '$truncated'",
-                bodyBeforeEllipsis.isNotEmpty() && Character.isHighSurrogate(bodyBeforeEllipsis.last()),
-            )
-        }
-
-    // ── C7: AgentOrchestrator.expectsFollowUp ───────────────────────────────
-
-    @Test
-    fun `C7 AgentOrchestrator expectsFollowUp stays enabled after get_app_changelog`() = runTest {
-        val mockTools = mockk<AgentTools>()
-        val repo = mockk<SettingsRepository>()
-        coEvery { repo.isAgentEnabled() } returns true
-        coEvery { mockTools.schemas() } returns JSONArray()
-        coEvery { mockTools.execute(any(), any()) } returns """{"current_version":"4.7.1","releases":[]}"""
-
-        val backend = FakeBackend(
-            ArrayDeque(
-                listOf(
-                    Result.success(AgentReply(null, listOf(AgentToolCall("c1", "get_app_changelog", "{}")))),
-                    Result.success(AgentReply("Показать более раннюю версию?", emptyList())),
-                ),
-            ),
-        )
-        val orchestrator = AgentOrchestrator(
-            backend = backend,
-            tools = mockTools,
-            settingsRepository = repo,
-            identity = { AgentIdentity("", AgentPersona.NAVIGATOR, language = VoiceLanguage.RU) },
-        )
-
-        orchestrator.ask("что нового в обновлении")
-        assertTrue(
-            "expectsFollowUp() must be true after read-only get_app_changelog tool",
-            orchestrator.expectsFollowUp(),
-        )
-    }
 
     // ── C8..C11: ThemeModeController lifecycle, fallback, warmup, coalescing ─
 
@@ -865,50 +667,6 @@ class CarAuditReviewR1FixTest {
             coEvery { it.readBatch(any()) } returns null
         }
 
-    private fun agentToolsWithChangelog(doc: ChangelogDoc): AgentTools {
-        val docs = mockk<InAppDocsRepository>(relaxed = true)
-        coEvery { docs.loadChangelog(any()) } returns doc
-        return agentTools(context = app).also {
-            it.injectV5Features(
-                themeController = mockk(relaxed = true),
-                headUnitMonitor = mockk(relaxed = true),
-                inAppDocs = docs,
-            )
-        }
-    }
-
-    private fun changelogDocWithVersions(vararg versions: String): ChangelogDoc = ChangelogDoc(
-        lang = DocLanguage.RU,
-        releases = versions.mapIndexed { idx, ver ->
-            ChangelogRelease(
-                version = ver,
-                date = if (ver.equals("Unreleased", ignoreCase = true)) "" else "2026-12-0${(9 - idx).coerceAtLeast(1)}",
-                groups = listOf(
-                    ChangelogGroup(ChangelogGroupKind.ADDED, "Новое", listOf("Изменение $ver")),
-                ),
-            )
-        },
-    )
-
-    private fun jsonVersions(releases: JSONArray): List<String> =
-        (0 until releases.length()).map { releases.getJSONObject(it).getString("version") }
-
-    private fun hasLoneSurrogate(text: String): Boolean {
-        var i = 0
-        while (i < text.length) {
-            val c = text[i]
-            if (Character.isHighSurrogate(c)) {
-                if (i + 1 >= text.length || !Character.isLowSurrogate(text[i + 1])) return true
-                i += 2
-            } else if (Character.isLowSurrogate(c)) {
-                return true
-            } else {
-                i++
-            }
-        }
-        return false
-    }
-
     private fun createStatusMonitorVm(): StatusMonitorViewModel = StatusMonitorViewModel(
         appContext = app,
         huMonitorRepository = mockk<HeadUnitMonitorRepository>(relaxed = true),
@@ -1035,18 +793,6 @@ class CarAuditReviewR1FixTest {
             }
         }
         return i
-    }
-
-    private class FakeBackend(
-        val replies: ArrayDeque<Result<AgentReply>> = ArrayDeque(),
-    ) : AgentBackend {
-        override suspend fun isConfigured() = true
-        override suspend fun chat(
-            messages: List<AgentMessage>,
-            tools: JSONArray?,
-            onDelta: ((String) -> Unit)?,
-        ): Result<AgentReply> = replies.removeFirstOrNull()
-            ?: Result.failure(IllegalStateException("no scripted reply"))
     }
 
     private class FakeCarSettingsProvider(

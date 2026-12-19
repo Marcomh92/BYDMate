@@ -47,7 +47,7 @@ Expect that SHA to be the tag named in the newest merge commit subject
 base newer than the subject means a sync landed without a matching message; older
 means the message is stale.
 
-What the fork owns (functional scope, not a file list): freeform split-screen sessions — pill and restore overlay with three fork-only glyphs, pane-scoped picker, per-pane switch-app buttons, the switcher-app editor (ordered multi-select), the split settings subpage (`SCREENS_WIDGET` → `SUBPAGE_SPLIT`) with its search-index entry, the extra nav route `split_switcher`, `agent/AgentTools.kt` split verbs, and the automation split-toggle side action. Plus the fork-only docs tree, ADRs and `known_issues/`, and the fork update-check endpoint (see §7).
+What the fork owns (functional scope, not a file list): freeform split-screen sessions — pill and restore overlay with three fork-only glyphs, pane-scoped picker, per-pane switch-app buttons, the switcher-app editor (ordered multi-select), the split settings subpage (`SCREENS_WIDGET` → `SUBPAGE_SPLIT`) with its search-index entry, the extra nav route `split_switcher`, the `system_control` split_screen action (`assistant/capabilities/system/SystemControlTool.kt`), and the automation split-toggle side action. Plus the fork-only docs tree, ADRs and `known_issues/`, and the fork update-check endpoint (see §7).
 
 Split documentation: root `README.md` carries the full fork picture; `README.en.md`
 carries the split feature and the window-switching modes, but not the per-pane switch
@@ -226,6 +226,7 @@ showing one of them is the fork working as intended, not a conflict to
 | D5 | Version identity `5.0.0-fork.N`, `versionCode 538+` | `app/build.gradle.kts` (`versionName`, `versionCode`) |
 | D6 | Fork-only docs tree, ADRs, `known_issues/` | `docs/`, `known_issues/` |
 | D7 | Update checker targets fork releases; model-asset URLs stay upstream | `service/UpdateChecker.kt` queries `Marcomh92/BYDMate` releases (upstream APKs are signed with a different key and cannot update this fork). `AsrModelSpec.kt`, `TtsModelManager.kt`, `TtsVoiceCatalog.kt` deliberately still point at `AndyShaman/BYDMate/releases/download/...` — hosted model payloads, not APKs. That distinction must not be "fixed" later |
+| D8 | Assistant v2 is fork-owned: the `assistant/**` harness directly replaced the upstream `agent/` design | `assistant/`, `ui/assistant/`, `di/Assistant*Module.kt`, `docs/features/ASSISTANT.md`, ADR-016. Upstream `agent/` changes are ported by hand into the v2 tool/Stage shape; a sync diff showing the fork's `assistant/` where upstream has `agent/` orchestration is the fork working as intended, not a conflict to resolve toward upstream |
 
 ## 8. Invariants that hold and stay held
 

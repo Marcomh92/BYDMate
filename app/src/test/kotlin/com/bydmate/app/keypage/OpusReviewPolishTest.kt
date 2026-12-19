@@ -3,7 +3,8 @@ package com.bydmate.app.keypage
 import android.content.Context
 import android.os.Debug
 import androidx.test.core.app.ApplicationProvider
-import com.bydmate.app.agent.DriverMemory
+import com.bydmate.app.assistant.memory.MemoryStore
+import com.bydmate.app.assistant.ports.ComfortPreference
 import com.bydmate.app.cluster.SteeringWheelKeyService
 import com.bydmate.app.data.autoservice.AdbVerdict
 import com.bydmate.app.data.autoservice.AdbVerdictMonitor
@@ -247,8 +248,8 @@ class OpusReviewPolishTest {
 
     @Test
     fun `OP-07 DriverPreferenceResolver ignores раз and 5 min while preserving explicit minimum`() {
-        val memory = DriverMemory(prefs = null).apply {
-            remember("подогрев 3", slot = DriverMemory.Slot.SEAT_PREF)
+        val memory = MemoryStore(prefs = null).apply {
+            setComfort(ComfortPreference.SEAT, "подогрев 3", source = "")
         }
         assertEquals(
             "Word 'раз' in 'ещё раз' must not block seat_pref",

@@ -1,9 +1,9 @@
 package com.bydmate.app.voice
 
 import android.content.Context
-import com.bydmate.app.agent.AgentOrchestrator
-import com.bydmate.app.agent.DriverMemory
 import com.bydmate.app.agent.SentenceChunker
+import com.bydmate.app.assistant.memory.MemoryStore
+import com.bydmate.app.assistant.ports.ComfortPreference
 import com.bydmate.app.data.local.entity.ActionDef
 import com.bydmate.app.data.automation.ActionDispatcher
 import com.bydmate.app.data.automation.AutomationEngine
@@ -99,12 +99,9 @@ class Wave5CSpeechAndBargeInTest {
         val automationResolver = mockk<VoiceAutomationResolver>(relaxed = true)
         coEvery { automationResolver.match(any()) } returns null
 
-        val agentOrchestrator = mockk<AgentOrchestrator>(relaxed = true)
-        coEvery { agentOrchestrator.expectsFollowUp() } returns false
-
         val controller = VoiceController(
             audioCapture, dispatcher, earcon, gate,
-            mockk<AutomationEngine>(relaxed = true), automationResolver, agentOrchestrator,
+            mockk<AutomationEngine>(relaxed = true), automationResolver,
             mockk<Context>(relaxed = true), ttsEngine, journal,
             continuousAsr,
             agentIdentity = { AgentIdentity("Джез", AgentPersona.NAVIGATOR) },
@@ -180,26 +177,26 @@ class Wave5CSpeechAndBargeInTest {
     }
 
     @Test fun `DriverPreferenceResolver applies climate_pref and seat_pref to offline commands`() {
-        val mem = DriverMemory(prefs = null)
-        mem.remember("21°C", slot = DriverMemory.Slot.CLIMATE_PREF)
+        val mem = MemoryStore(prefs = null)
+        mem.setComfort(ComfortPreference.CLIMATE, "21°C", source = "")
         assertEquals("自动空调+设置温度21", DriverPreferenceResolver.applyToOfflineCommand("自动空调", mem))
 
-        mem.remember("21 градус", slot = DriverMemory.Slot.CLIMATE_PREF)
+        mem.setComfort(ComfortPreference.CLIMATE, "21 градус", source = "")
         assertEquals("自动空调+设置温度21", DriverPreferenceResolver.applyToOfflineCommand("自动空调", mem))
 
-        mem.remember("подогрев 3", slot = DriverMemory.Slot.SEAT_PREF)
+        mem.setComfort(ComfortPreference.SEAT, "подогрев 3", source = "")
         assertEquals("主驾座椅加热3档", DriverPreferenceResolver.applyToOfflineCommand("主驾座椅加热1档", mem))
 
-        mem.remember("3", slot = DriverMemory.Slot.SEAT_PREF)
+        mem.setComfort(ComfortPreference.SEAT, "3", source = "")
         assertEquals("主驾座椅加热3档", DriverPreferenceResolver.applyToOfflineCommand("主驾座椅加热1档", mem))
     }
 
     @Test fun `DriverPreferenceResolver leaves commands unchanged when slot missing or out of range`() {
-        val empty = DriverMemory(prefs = null)
+        val empty = MemoryStore(prefs = null)
         assertEquals("自动空调", DriverPreferenceResolver.applyToOfflineCommand("自动空调", empty))
         assertEquals("主驾座椅加热1档", DriverPreferenceResolver.applyToOfflineCommand("主驾座椅加热1档", empty))
 
-        empty.remember("99°C", slot = DriverMemory.Slot.CLIMATE_PREF)
+        empty.setComfort(ComfortPreference.CLIMATE, "99°C", source = "")
         assertEquals("自动空调", DriverPreferenceResolver.applyToOfflineCommand("自动空调", empty))
     }
 
@@ -246,7 +243,7 @@ class Wave5CSpeechAndBargeInTest {
         awaitVerify { verify(exactly = 1) { earcon.off() } }
     }
 
-    @Test fun `VoiceController calls earcon busy when utterance is dropped while busy`() {
+    @Test fun `VoiceController routes an utterance while a previous one is still routing, no busy earcon`() {
         val fakeAsr = FakeContinuousAsr()
         val dispatcher = mockk<ActionDispatcher>()
         val dispatchStarted = CompletableDeferred<Unit>()
@@ -267,11 +264,10 @@ class Wave5CSpeechAndBargeInTest {
         fakeAsr.events.tryEmit(ContinuousAsrEvent.Utterance("закрой окна"))
         awaitTrue { dispatchStarted.isCompleted }
         fakeAsr.events.tryEmit(ContinuousAsrEvent.Utterance("открой люк"))
-        awaitTrue { controller.droppedWhileBusyForTest() == 1 }
-        awaitVerify { verify(exactly = 1) { earcon.busy() } }
 
         releaseDispatch.complete(Unit)
-        awaitTrue { journal.entries.value.size == 1 }
+        awaitTrue { journal.entries.value.size == 2 }
+        verify(exactly = 0) { earcon.busy() }
         controller.onPttPressed()
         awaitTrue { !controller.listening.value }
     }

@@ -1401,14 +1401,14 @@
 
     <!-- Voice control (Phase 0) -->
     <string name="settings_section_voice_agent">Помощник</string>
-    <string name="settings_voice_close_after_command_label">Закрывать агента после выполненной команды</string>
-    <string name="settings_voice_close_after_command_description">После выполненной команды или ответа агент закроется сам. Если агент задал вопрос, он дождётся ответа.</string>
     <string name="settings_voice_model_downloading">Загрузка… %1$d%%</string>
     <string name="settings_voice_model_unpacking">Распаковка… %1$d%%</string>
     <string name="voice_listening">Слушаю</string>
     <string name="voice_thinking">Думаю</string>
     <string name="voice_choice_cancelled" tools:ignore="MissingTranslation">Отменено</string>
     <string name="voice_choice_cancel" tools:ignore="MissingTranslation">Отмена</string>
+    <string name="voice_local_command_music" tools:ignore="MissingTranslation">Музыка</string>
+    <string name="voice_local_command_open_navigator" tools:ignore="MissingTranslation">Запуск навигатора</string>
 
     <!-- Assistant info cards: tool-emitted ephemeral cards under the assistant dialog -->
     <string name="card_close" tools:ignore="MissingTranslation">Закрыть карточку</string>
@@ -1510,6 +1510,10 @@
     <string name="voice_journal_route_agent">Агент</string>
     <string name="voice_journal_route_refused">Отказ</string>
     <string name="voice_journal_timing">Распознано за %1$d мс, выполнено за %2$d мс</string>
+    <string name="voice_journal_title" tools:ignore="MissingTranslation">Журнал голоса</string>
+    <string name="voice_journal_clear" tools:ignore="MissingTranslation">Очистить</string>
+    <string name="voice_journal_reason_no_speech" tools:ignore="MissingTranslation">речь не выделена из шума</string>
+    <string name="voice_journal_reason_echo" tools:ignore="MissingTranslation">Эхо своей речи</string>
 
     <!-- TTS: offline synthesis of agent replies (Phase 2) -->
     <string name="settings_tts_toggle">Озвучивать ответы агента</string>
@@ -1596,8 +1600,8 @@
     <string name="settings_route_navigator_waze">Waze</string>
     <string name="settings_route_navigator_hint">Какое приложение открывать для маршрутов и поиска на карте</string>
     <string name="settings_session_window_label" tools:ignore="MissingTranslation">Продолжать разговор</string>
-    <string name="settings_session_window_hint" tools:ignore="MissingTranslation">Сколько секунд после ответа ассистент продолжает тот же разговор, если вы снова нажмёте кнопку. Проверяется в момент нажатия.</string>
-    <string name="settings_session_window_value" tools:ignore="MissingTranslation">%1$d с</string>
+    <string name="settings_session_window_hint" tools:ignore="MissingTranslation">Сколько минут после ответа ассистент продолжает тот же разговор, если вы снова нажмёте кнопку или заговорите. Проверяется в момент начала. По умолчанию 10 минут.</string>
+    <string name="settings_session_window_value" tools:ignore="MissingTranslation">%1$d мин</string>
     <string name="settings_poi_source_label" tools:ignore="MissingTranslation">Поиск мест</string>
     <string name="settings_poi_source_hint" tools:ignore="MissingTranslation">Единый источник для подробностей о конкретном месте, звонков в места и поиска мест по пути. Авто — Google при наличии ключа Maps, иначе OpenStreetMap. Google учитывает пробки в оценке объезда, OSM оценивает по расстоянию. Brave включается только явно и требует ключ Brave Search в «Подключении»; часы работы показываются, если источник их вернул.</string>
     <string name="settings_poi_source_auto" tools:ignore="MissingTranslation">Авто</string>
@@ -1607,7 +1611,7 @@
     <string name="settings_maps_key_label" tools:ignore="MissingTranslation">Ключ Google Maps</string>
     <string name="settings_maps_key_hint" tools:ignore="MissingTranslation">Отдельный ключ Maps Platform для Places и Routes: ключ AI Studio его не заменяет. Нужен включённый биллинг и лимиты; у REST-ключа ограничение только по IP. Пустое поле — поиск через OpenStreetMap.</string>
     <string name="settings_agent_memory_title">Память о водителе</string>
-    <string name="settings_agent_memory_hint">Агент запоминает имя и устойчивые предпочтения, когда вы ему об этом говорите. Скажите «забудь …», чтобы убрать один факт</string>
+    <string name="settings_agent_memory_hint">Что ассистент помнит о вас: места, предпочтения комфорта и факты. Сказанное здесь применяется сразу и учитывается в следующем разговоре.</string>
     <string name="settings_agent_memory_empty">Пока ничего не запомнено</string>
     <string name="settings_agent_memory_forget_all">Забыть всё</string>
     <string name="settings_agent_memory_forget_one">Забыть</string>
@@ -1617,23 +1621,107 @@
     <string name="settings_agent_memory_add_title">Добавить в память</string>
     <string name="settings_agent_memory_edit_title">Изменить запись</string>
     <string name="settings_agent_memory_field_label">Факт или привычка</string>
-    <string name="settings_agent_memory_slot_free">Факт</string>
-    <string name="settings_agent_memory_slot_name">Имя</string>
     <string name="settings_agent_memory_slot_climate">Климат</string>
     <string name="settings_agent_memory_slot_seat">Сиденья</string>
-    <string name="settings_agent_memory_slot_charge">Зарядка</string>
-    <string name="settings_agent_memory_slot_nav">Навигация</string>
     <string name="settings_agent_memory_limit_title" tools:ignore="MissingTranslation">Лимит фактов</string>
-    <string name="settings_agent_memory_limit_hint" tools:ignore="MissingTranslation">Сколько отдельных фактов ассистент хранит в памяти. Постоянные слоты (имя, привычки) в лимит не входят. Новый лимит действует для новых фактов сразу; память ассистента обновится в следующем разговоре.</string>
+    <string name="settings_agent_memory_limit_hint" tools:ignore="MissingTranslation">Сколько отдельных фактов ассистент хранит в памяти. По умолчанию 30, допустимо от 5 до 50. Уже сохранённые факты не удаляются; при достижении лимита новые факты не добавляются.</string>
     <string name="settings_agent_memory_limit_field_label" tools:ignore="MissingTranslation">Максимум фактов</string>
     <string name="settings_agent_memory_limit_range" tools:ignore="MissingTranslation">От %1$d до %2$d</string>
     <string name="settings_agent_memory_limit_error_range" tools:ignore="MissingTranslation">Введите число от %1$d до %2$d</string>
-    <string name="settings_agent_memory_limit_error_too_low" tools:ignore="MissingTranslation">Лимит %1$d: уже сохранено фактов — %2$d. Удалите лишние факты.</string>
+    <string name="settings_agent_memory_limit_error_too_low" tools:ignore="MissingTranslation">Лимит %1$d: уже сохранено фактов — %2$d. Они останутся; новые факты не добавятся, пока не удалите лишние.</string>
+
+    <!-- Assistant memory v3 page (P3-U7) -->
+    <string name="settings_assistant_memory_proactive_title" tools:ignore="MissingTranslation">Сохранять сказанное</string>
+    <string name="settings_assistant_memory_proactive_hint" tools:ignore="MissingTranslation">Агент сразу записывает в память долговременные вещи: предпочтения, людей, привычки. Выключено — записывает только по прямой просьбе. Изменение действует со следующего разговора.</string>
+    <string name="settings_assistant_memory_places_title" tools:ignore="MissingTranslation">Места</string>
+    <string name="settings_assistant_memory_place_home" tools:ignore="MissingTranslation">Дом</string>
+    <string name="settings_assistant_memory_place_work" tools:ignore="MissingTranslation">Работа</string>
+    <string name="settings_assistant_memory_other_places" tools:ignore="MissingTranslation">Другие места</string>
+    <string name="settings_assistant_memory_other_places_hint" tools:ignore="MissingTranslation">Места, которые вы называете по имени, например «спортзал» или «дача».</string>
+    <string name="settings_assistant_memory_not_set" tools:ignore="MissingTranslation">Не задано</string>
+    <string name="settings_assistant_memory_set" tools:ignore="MissingTranslation">Задать</string>
+    <string name="settings_assistant_memory_clear" tools:ignore="MissingTranslation">Очистить</string>
+    <string name="settings_assistant_memory_coordinates" tools:ignore="MissingTranslation">%1$.5f, %2$.5f</string>
+    <string name="settings_assistant_memory_place_add_title" tools:ignore="MissingTranslation">Добавить место</string>
+    <string name="settings_assistant_memory_place_edit_title" tools:ignore="MissingTranslation">Изменить место</string>
+    <string name="settings_assistant_memory_place_label_field" tools:ignore="MissingTranslation">Название места</string>
+    <string name="settings_assistant_memory_place_address_field" tools:ignore="MissingTranslation">Адрес</string>
+    <string name="settings_assistant_memory_place_search" tools:ignore="MissingTranslation">Найти</string>
+    <string name="settings_assistant_memory_place_searching" tools:ignore="MissingTranslation">Ищу адрес…</string>
+    <string name="settings_assistant_memory_place_no_results" tools:ignore="MissingTranslation">Подходящих адресов не найдено</string>
+    <string name="settings_assistant_memory_place_search_failed" tools:ignore="MissingTranslation">Не удалось найти адрес. Проверьте подключение или введите адрес вручную.</string>
+    <string name="settings_assistant_memory_place_use_current" tools:ignore="MissingTranslation">Текущее местоположение</string>
+    <string name="settings_assistant_memory_place_no_location" tools:ignore="MissingTranslation">Текущее местоположение недоступно</string>
+    <string name="settings_assistant_memory_place_save_failed" tools:ignore="MissingTranslation">Не удалось сохранить место</string>
+    <string name="settings_assistant_memory_place_name_reserved" tools:ignore="MissingTranslation">Для дома и работы есть отдельные строки</string>
+    <string name="settings_assistant_memory_place_name_exists" tools:ignore="MissingTranslation">Место с таким названием уже есть — оно будет заменено</string>
+    <string name="settings_assistant_memory_comfort_title" tools:ignore="MissingTranslation">Комфорт</string>
+    <string name="settings_assistant_memory_comfort_hint" tools:ignore="MissingTranslation">Значения для голосовых команд «включи климат» и «подогрев сиденья», когда вы не называете число.</string>
+    <string name="settings_assistant_memory_comfort_field" tools:ignore="MissingTranslation">Значение</string>
+    <string name="settings_assistant_memory_facts_title" tools:ignore="MissingTranslation">Факты</string>
+    <string name="settings_assistant_memory_fact_count" tools:ignore="MissingTranslation">Сохранено фактов: %1$d из %2$d</string>
+    <string name="settings_assistant_memory_you_said" tools:ignore="MissingTranslation">Вы сказали: %1$s</string>
+    <string name="settings_assistant_memory_source_settings" tools:ignore="MissingTranslation">Добавлено в настройках</string>
+    <string name="settings_assistant_memory_source_migrated" tools:ignore="MissingTranslation">Перенесено из старой памяти</string>
+    <string name="settings_assistant_memory_topic_label" tools:ignore="MissingTranslation">Тема</string>
+    <string name="settings_assistant_memory_topic_preference" tools:ignore="MissingTranslation">Предпочтение</string>
+    <string name="settings_assistant_memory_topic_person" tools:ignore="MissingTranslation">Человек</string>
+    <string name="settings_assistant_memory_topic_routine" tools:ignore="MissingTranslation">Распорядок</string>
+    <string name="settings_assistant_memory_topic_vehicle" tools:ignore="MissingTranslation">Машина</string>
+    <string name="settings_assistant_memory_topic_other" tools:ignore="MissingTranslation">Другое</string>
+    <string name="settings_assistant_memory_fact_duplicate" tools:ignore="MissingTranslation">Такой факт уже сохранён</string>
+    <string name="settings_assistant_memory_fact_full" tools:ignore="MissingTranslation">Память заполнена: фактов %1$d. Удалите факт или увеличьте лимит.</string>
+    <string name="settings_assistant_memory_fact_failed" tools:ignore="MissingTranslation">Не удалось сохранить факт</string>
+    <string name="settings_assistant_memory_forget_all_confirm" tools:ignore="MissingTranslation">Удалить все места, предпочтения комфорта, факты и записи «сегодня ранее»? Отменить это нельзя.</string>
+    <string name="settings_assistant_memory_forget_all_hint" tools:ignore="MissingTranslation">Очищает все места, предпочтения комфорта, факты и записи «сегодня ранее»</string>
+
+    <!-- Assistant settings (Section 4.20, P5-U1) -->
+    <string name="settings_assistant_conversation_section" tools:ignore="MissingTranslation">Разговор</string>
+    <string name="settings_assistant_cards_section" tools:ignore="MissingTranslation">Карточки</string>
+    <string name="settings_assistant_calls_section" tools:ignore="MissingTranslation">Звонки</string>
+    <string name="settings_assistant_follow_up_label" tools:ignore="MissingTranslation">Слушать после ответа</string>
+    <string name="settings_assistant_follow_up_hint" tools:ignore="MissingTranslation">Сколько секунд микрофон остаётся открыт после вашей фразы, чтобы можно было продолжить без кнопки. «Выкл.» — закрывать сразу.</string>
+    <string name="settings_assistant_follow_up_off" tools:ignore="MissingTranslation">Выкл.</string>
+    <string name="settings_assistant_follow_up_value" tools:ignore="MissingTranslation">%1$d с</string>
+    <string name="settings_assistant_wait_cue_label" tools:ignore="MissingTranslation">Фраза ожидания</string>
+    <string name="settings_assistant_wait_cue_hint" tools:ignore="MissingTranslation">Если ответ готовится дольше пары секунд, ассистент говорит короткую фразу вроде «Одну секунду».</string>
+    <string name="settings_assistant_reply_style_label" tools:ignore="MissingTranslation">Стиль ответа</string>
+    <string name="settings_assistant_reply_style_hint" tools:ignore="MissingTranslation">«Кратко» — короче ответы, «Обычный» — подробнее. Применяется со следующего разговора.</string>
+    <string name="settings_assistant_reply_style_brief" tools:ignore="MissingTranslation">Кратко</string>
+    <string name="settings_assistant_reply_style_normal" tools:ignore="MissingTranslation">Обычный</string>
+    <string name="settings_assistant_earlier_today_label" tools:ignore="MissingTranslation">Помнить, что было сегодня</string>
+    <string name="settings_assistant_earlier_today_hint" tools:ignore="MissingTranslation">Ассистент учитывает короткие заметки о том, что произошло сегодня: поездки, запросы, события.</string>
+    <string name="settings_assistant_cards_label" tools:ignore="MissingTranslation">Показывать карточки</string>
+    <string name="settings_assistant_cards_hint" tools:ignore="MissingTranslation">Карточки мест, контактов, погоды, списков и подтверждений на экране. Применяется со следующего разговора.</string>
+    <string name="settings_assistant_card_seconds_label" tools:ignore="MissingTranslation">Время показа карточки</string>
+    <string name="settings_assistant_card_seconds_hint" tools:ignore="MissingTranslation">Сколько секунд видна карточка. Списки и подтверждения показываются на 10 секунд дольше. Используется, когда карточки включены.</string>
+    <string name="settings_assistant_card_seconds_value" tools:ignore="MissingTranslation">%1$d с</string>
+    <string name="settings_assistant_card_text_size_label" tools:ignore="MissingTranslation">Размер текста карточки</string>
+    <string name="settings_assistant_card_text_size_hint" tools:ignore="MissingTranslation">Крупный текст легче читать на ходу. Используется, когда карточки включены.</string>
+    <string name="settings_assistant_card_text_size_standard" tools:ignore="MissingTranslation">Обычный</string>
+    <string name="settings_assistant_card_text_size_large" tools:ignore="MissingTranslation">Крупный</string>
+    <string name="settings_assistant_confirm_all_calls_label" tools:ignore="MissingTranslation">Всегда подтверждать звонки</string>
+    <string name="settings_assistant_confirm_all_calls_hint" tools:ignore="MissingTranslation">Ассистент спрашивает перед каждым звонком, даже если номер уже известен.</string>
+    <string name="settings_assistant_announce_calls_label" tools:ignore="MissingTranslation">Озвучивать звонок</string>
+    <string name="settings_assistant_announce_calls_hint" tools:ignore="MissingTranslation">Перед набором номера ассистент говорит «Звоню …».</string>
+    <string name="settings_assistant_reasoning_effort_label" tools:ignore="MissingTranslation">Глубина размышления</string>
+    <string name="settings_assistant_reasoning_effort_hint" tools:ignore="MissingTranslation">Сколько модель размышляет перед ответом: «Минимальная» — быстрее, «Средняя» — вдумчивее. Работает для OpenRouter и Google.</string>
+    <string name="settings_assistant_reasoning_minimal" tools:ignore="MissingTranslation">Минимальная</string>
+    <string name="settings_assistant_reasoning_low" tools:ignore="MissingTranslation">Низкая</string>
+    <string name="settings_assistant_reasoning_medium" tools:ignore="MissingTranslation">Средняя</string>
+    <string name="settings_google_model_label" tools:ignore="MissingTranslation">Модель Google (id)</string>
+    <string name="settings_google_model_hint" tools:ignore="MissingTranslation">ID модели Google AI Studio. Пусто — по умолчанию %1$s.</string>
 
     <!-- Voice agent (Phase 1) -->
     <string name="agent_enable_desc">С интернетом отвечает на любые вопросы своими словами. Без него работают только команды машине.</string>
     <string name="agent_model_shared_caption">Ключ и модель настраиваются на странице «Подключение» раздела «Помощник».</string>
     <string name="agent_chat_open">Чат с агентом (отладка)</string>
+    <string name="agent_chat_hint" tools:ignore="MissingTranslation">Вопрос или команда…</string>
+    <string name="agent_chat_send" tools:ignore="MissingTranslation">Отправить</string>
+    <string name="agent_chat_cancelled" tools:ignore="MissingTranslation">Запрос отменён</string>
+    <string name="agent_chat_no_reply" tools:ignore="MissingTranslation">(нет ответа)</string>
+    <string name="agent_chat_disabled" tools:ignore="MissingTranslation">Умный помощник выключен (Настройки → Помощник → Подключение)</string>
+    <string name="agent_chat_error" tools:ignore="MissingTranslation">Ошибка: %1$s</string>
     <string name="agent_test_model_button">Тест модели</string>
     <string name="agent_test_model_running">Проверка модели...</string>
     <string name="agent_test_model_result">%1$s: ответ за %2$.1f с - \"%3$s\"</string>
@@ -3192,4 +3280,47 @@
     <string name="yir_unlock_footer_picked">✓ Роль «%1$s» включена! Можно сменить в Настройках → Помощник</string>
     <string name="yir_unlock_later">Позже</string>
     <string name="yir_unlock_done">Готово</string>
+
+    <!-- Assistant v3 cards (P2-U3): template labels, RU + EN only. Never prefix these with card_: that namespace is guarded. -->
+    <string name="assistant_card_close" tools:ignore="MissingTranslation">Закрыть карточку</string>
+    <string name="assistant_card_list_which_one" tools:ignore="MissingTranslation">Какой вариант?</string>
+    <string name="assistant_card_action_navigate" tools:ignore="MissingTranslation">Маршрут</string>
+    <string name="assistant_card_action_add_stop" tools:ignore="MissingTranslation">Добавить стоп</string>
+    <string name="assistant_card_action_call" tools:ignore="MissingTranslation">Позвонить</string>
+    <string name="assistant_card_action_call_number" tools:ignore="MissingTranslation">Вызов: %1$s</string>
+    <string name="assistant_card_open_until" tools:ignore="MissingTranslation">Открыто до %1$s</string>
+    <string name="assistant_card_opens_at" tools:ignore="MissingTranslation">Откроется в %1$s</string>
+    <string name="assistant_card_open_now" tools:ignore="MissingTranslation">Открыто</string>
+    <string name="assistant_card_closed" tools:ignore="MissingTranslation">Закрыто</string>
+    <string name="assistant_card_distance_km" tools:ignore="MissingTranslation">%1$s км</string>
+    <string name="assistant_card_travel_min" tools:ignore="MissingTranslation">%1$s мин</string>
+    <string name="assistant_card_weather_title" tools:ignore="MissingTranslation">Погода</string>
+    <string name="assistant_card_weather_title_at" tools:ignore="MissingTranslation">Погода · %1$s</string>
+    <string name="assistant_card_weather_temp" tools:ignore="MissingTranslation">%1$s°</string>
+    <string name="assistant_card_weather_temp_condition" tools:ignore="MissingTranslation">%1$s° · %2$s</string>
+    <string name="assistant_card_weather_feels" tools:ignore="MissingTranslation">Ощущается как %1$s°</string>
+    <string name="assistant_card_weather_wind" tools:ignore="MissingTranslation">Ветер %1$s м/с</string>
+    <string name="assistant_card_weather_rain" tools:ignore="MissingTranslation">Дождь %1$s%%</string>
+    <string name="assistant_card_weather_humidity" tools:ignore="MissingTranslation">Влажность %1$s%%</string>
+    <string name="assistant_card_charger_power" tools:ignore="MissingTranslation">%1$s кВт</string>
+    <string name="assistant_card_charger_free" tools:ignore="MissingTranslation">Свободно %1$s</string>
+    <string name="assistant_card_eta" tools:ignore="MissingTranslation">Прибытие в %1$s</string>
+    <string name="assistant_card_next_maneuver" tools:ignore="MissingTranslation">Далее: %1$s</string>
+    <string name="assistant_card_stops" tools:ignore="MissingTranslation">Остановки: %1$s</string>
+    <string name="assistant_card_arrival_battery" tools:ignore="MissingTranslation">Батарея %1$s%% по прибытии</string>
+    <string name="assistant_card_confirm_call_title" tools:ignore="MissingTranslation">Позвонить: %1$s?</string>
+    <string name="assistant_card_confirm_generic_title" tools:ignore="MissingTranslation">Подтвердить: %1$s?</string>
+    <string name="assistant_card_confirm_target" tools:ignore="MissingTranslation">%1$s · %2$s</string>
+    <string name="assistant_card_confirm_target_labeled" tools:ignore="MissingTranslation">%1$s · %2$s · %3$s</string>
+    <string name="assistant_card_confirm_cancel" tools:ignore="MissingTranslation">Отмена</string>
+    <string name="assistant_card_confirm_button" tools:ignore="MissingTranslation">Подтвердить</string>
+    <string name="assistant_card_confirm_vehicle_title" tools:ignore="MissingTranslation">Подтвердить: %1$s?</string>
+    <string name="assistant_card_confirm_vehicle_button" tools:ignore="MissingTranslation">Выполнить</string>
+    <string name="assistant_card_confirm_forget_title" tools:ignore="MissingTranslation">Стереть всю память?</string>
+    <string name="assistant_card_confirm_forget_button" tools:ignore="MissingTranslation">Стереть</string>
+    <string name="assistant_card_confirm_cmd_doors_unlock" tools:ignore="MissingTranslation">отпереть двери</string>
+    <string name="assistant_card_confirm_cmd_trunk_open" tools:ignore="MissingTranslation">открыть багажник</string>
+    <string name="assistant_card_confirm_cmd_front_trunk_open" tools:ignore="MissingTranslation">открыть передний багажник</string>
+    <string name="assistant_card_confirm_cmd_sentry_off" tools:ignore="MissingTranslation">отключить охрану</string>
+    <string name="assistant_connection_custom_default" tools:ignore="MissingTranslation">Своё</string>
 </resources>

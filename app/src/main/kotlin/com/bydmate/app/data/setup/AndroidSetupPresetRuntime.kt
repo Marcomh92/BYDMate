@@ -6,6 +6,7 @@ import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.provider.Settings
 import androidx.core.content.ContextCompat
+import com.bydmate.app.assistant.core.AssistantSettings
 import com.bydmate.app.camera.BlindSpotPreferences
 import com.bydmate.app.cluster.CENTER_OFFSET_PCT
 import com.bydmate.app.cluster.ClusterProjectionManager
@@ -459,9 +460,7 @@ class AndroidSetupPresetRuntime(
         out[SetupField.ASSISTANT_AGENT_PERSONA] = SetupValue.Str(
             AgentPersona.fromId(voice.getString(SetupPresetApplier.KEY_AGENT_PERSONA, null)).id,
         )
-        out[SetupField.ASSISTANT_CLOSE_AFTER_COMMAND] = SetupValue.Bool(
-            voice.getBoolean(SetupPresetApplier.KEY_CLOSE_AFTER_COMMAND, false),
-        )
+        out[SetupField.ASSISTANT_FOLLOW_UP_SEC] = SetupValue.IntVal(AssistantSettings.followUpSecondsFromPrefs(voice))
         out[SetupField.ASSISTANT_TTS_ENABLED] = SetupValue.Bool(settingsRepository.isTtsEnabled())
         out[SetupField.ASSISTANT_TTS_RATE] = SetupValue.FloatVal(
             voice.getFloat(SetupPresetApplier.KEY_TTS_RATE, DEFAULT_TTS_RATE),

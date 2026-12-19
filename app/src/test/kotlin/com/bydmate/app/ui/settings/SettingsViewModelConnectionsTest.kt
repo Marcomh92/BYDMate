@@ -2,8 +2,13 @@ package com.bydmate.app.ui.settings
 
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
-import com.bydmate.app.agent.AgentOrchestrator
-import com.bydmate.app.agent.AgentResult
+import com.bydmate.app.assistant.AssistantEngine
+import com.bydmate.app.assistant.core.AssistantSettings
+import com.bydmate.app.assistant.core.CardTextSize
+import com.bydmate.app.assistant.core.ReasoningEffort
+import com.bydmate.app.assistant.core.ReplyStyle
+import com.bydmate.app.assistant.core.TurnOutcome
+import com.bydmate.app.assistant.core.TurnOutput
 import com.bydmate.app.agent.CheckStatus
 import com.bydmate.app.agent.LlmConnection
 import com.bydmate.app.agent.LlmConnectionCheck
@@ -80,7 +85,7 @@ class SettingsViewModelConnectionsTest {
     private val windowChannelStore: com.bydmate.app.data.vehicle.WindowChannelStore = mockk(relaxed = true)
     private val helperClient: HelperClient = mockk(relaxed = true)
     private val helperBootstrap: HelperBootstrap = mockk(relaxed = true)
-    private val agentOrchestrator: AgentOrchestrator = mockk(relaxed = true)
+    private val assistantEngine: AssistantEngine = mockk(relaxed = true)
     private val llmConnectionResolver: LlmConnectionResolver = mockk(relaxed = true)
     private val openRouterClient: OpenRouterClient = mockk(relaxed = true)
 
@@ -179,54 +184,18 @@ class SettingsViewModelConnectionsTest {
     private lateinit var settingsDao: FakeSettingsDao
     private lateinit var settingsRepo: SettingsRepository
 
-    private fun buildViewModel(
-        useRealResolver: Boolean = false,
-        ttsModelManager: TtsModelManager = mockk(relaxed = true),
-    ): SettingsViewModel {
-        val ctx: Context = ApplicationProvider.getApplicationContext()
+    /** Stateless DAO stubs shared by the history-importer and insights wiring. */
+    private class DaoStubs(
+        val tripDao: StubTripDao = StubTripDao(),
+        val tripPointDao: StubTripPointDao = StubTripPointDao(),
+        val chargeDao: StubChargeDao = StubChargeDao(),
+        val idleDrainDao: StubIdleDrainDao = StubIdleDrainDao(),
+    )
 
-        settingsDao = FakeSettingsDao()
-        settingsRepo = SettingsRepository(settingsDao, mockk<LocalePreferences>(relaxed = true))
-        val activeResolver = if (useRealResolver) LlmConnectionResolver(settingsRepo) else llmConnectionResolver
-
-        val tripDao = StubTripDao()
-        val tripPointDao = StubTripPointDao()
-        val tripRepo = TripRepository(tripDao, tripPointDao, mockk<TripTombstoneDao>(relaxed = true), mockk<AppDatabase>(relaxed = true))
-
-        val chargeDao = StubChargeDao()
-        val idleDrainDao = StubIdleDrainDao()
-
-        val httpClient = OkHttpClient()
-        val energyReader = EnergyDataReader(ctx)
-        val historyImporter = HistoryImporter(
-            ctx, energyReader, tripRepo, tripDao, tripPointDao, idleDrainDao,
-            settingsRepo, com.bydmate.app.data.repository.LastSessionRepository(ctx),
-            mockk<TripTombstoneDao>(relaxed = true), mockk(relaxed = true),
-            com.bydmate.app.data.repository.OdometerMarks(ctx),
-            com.bydmate.app.data.nativestack.kindMonitor(), mockk(relaxed = true),
-            mockk(relaxed = true), mockk(relaxed = true),
-        )
-
-        val insightsClient = OpenRouterClient(httpClient)
-        val insightsManager = InsightsManager(ctx, insightsClient, tripDao, idleDrainDao, chargeDao, settingsRepo)
-
-        val backupManager = mockk<BackupManager>(relaxed = true)
-        val ttsEngine = mockk<com.bydmate.app.voice.TtsEngine>(relaxed = true)
-        val gigaAmModelManager = mockk<com.bydmate.app.voice.GigaAmModelManager>(relaxed = true)
-        val continuousAsr = mockk<com.bydmate.app.voice.ContinuousAsr>(relaxed = true)
-        val voiceModelDownloads = com.bydmate.app.voice.VoiceModelDownloads(
-            tts = ttsModelManager,
-            gigaAm = gigaAmModelManager,
-            ruStressMarker = com.bydmate.app.voice.RuStressMarker { null },
-            continuousAsr = continuousAsr,
-            scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + testDispatcher),
-        )
-
-        // Real recorder with an exec seam that would blow up: these tests never record.
-        val logRecorder = com.bydmate.app.diagnostics.LogRecorder(ctx) {
-            throw UnsupportedOperationException("no logcat in tests")
-        }
-        val localePreferences = LocalePreferences(ctx)
+    /** Relaxed collaborators shared between the dump writer and the view model under test. */
+    private class SharedMocks(ctx: Context) {
+        val localePreferences: LocalePreferences = LocalePreferences(ctx)
+        val ttsEngine: com.bydmate.app.voice.TtsEngine = mockk(relaxed = true)
         val energyDataDeadDetector: com.bydmate.app.data.local.EnergyDataDeadDetector = mockk(relaxed = true)
         val splitPreferences: com.bydmate.app.split.SplitPreferences = mockk(relaxed = true)
         val ruleDao: com.bydmate.app.data.local.dao.RuleDao = mockk(relaxed = true)
@@ -236,81 +205,162 @@ class SettingsViewModelConnectionsTest {
             io.mockk.every { checking } returns kotlinx.coroutines.flow.MutableStateFlow(false)
         }
         val vehicleKindMonitor: com.bydmate.app.data.nativestack.VehicleKindMonitor = mockk(relaxed = true)
-        val dumpWriter = DiagnosticDumpWriter(
-            appContext = ctx,
-            settingsRepository = settingsRepo,
-            historyImporter = historyImporter,
-            localePreferences = localePreferences,
-            chargingStateStore = com.bydmate.app.data.charging.ChargingStateStore(settingsRepo),
-            catchUpJournal = com.bydmate.app.data.charging.CatchUpJournal(settingsRepo),
-            windowChannelStore = windowChannelStore,
-            helperClient = helperClient,
-            helperBootstrap = helperBootstrap,
-            llmConnectionResolver = activeResolver,
-            energyDataDeadDetector = energyDataDeadDetector,
-            hudController = mockk(relaxed = true),
-            fidPushChannel = mockk(relaxed = true),
-            splitPreferences = splitPreferences,
-            splitSessionManager = mockk(relaxed = true),
-            splitJournal = com.bydmate.app.split.NoSplitJournal,
-            adbRestoreManager = com.bydmate.app.data.autoservice.AdbRestoreManager(
-                com.bydmate.app.data.autoservice.AdbRestorePreferencesImpl(ctx),
-                mockk(relaxed = true),
-                kotlinx.coroutines.test.TestScope(),
-            ),
-            cloudOverWifiManager = mockk(relaxed = true),
-            fidCatalogManager = mockk(relaxed = true),
-            writeAllowlist = com.bydmate.app.data.vehicle.WriteAllowlist.EMPTY,
-            ruleDao = ruleDao,
-            automationEngine = mockk(relaxed = true),
-            voiceJournal = com.bydmate.app.voice.VoiceJournal(),
-            costCalculator = costCalculator,
-            blindSpotController = mockk(relaxed = true),
-            adbVerdictMonitor = adbVerdictMonitor,
-            telegramReporter = mockk(relaxed = true),
-            clusterMusicBridge = mockk(relaxed = true),
-            vehicleWriteLogDao = mockk(relaxed = true),
-            vehicleKindMonitor = vehicleKindMonitor,
+    }
+
+    /** Memory wiring handed to the view model: store, service, saved places, and settings. */
+    private class MemoryParts(
+        val memoryStore: com.bydmate.app.assistant.memory.MemoryStore,
+        val memoryService: com.bydmate.app.assistant.services.MemoryService,
+        val savedPlacesService: com.bydmate.app.assistant.services.SavedPlacesService,
+        val assistantSettings: AssistantSettings,
+    )
+
+    private fun buildMemoryParts(ctx: Context, withRepository: Boolean): MemoryParts {
+        val memoryPrefs = ctx.getSharedPreferences("voice", Context.MODE_PRIVATE)
+        val assistantSettings = if (withRepository) {
+            AssistantSettings(memoryPrefs, settingsRepo)
+        } else {
+            AssistantSettings(memoryPrefs)
+        }
+        val memoryStore = com.bydmate.app.assistant.memory.MemoryStore(memoryPrefs, assistantSettings)
+        val savedPlacesService = com.bydmate.app.assistant.services.SavedPlacesService(
+            mockk<com.bydmate.app.data.repository.PlaceRepository>(relaxed = true),
         )
+        return MemoryParts(
+            memoryStore = memoryStore,
+            memoryService = com.bydmate.app.assistant.services.MemoryService(memoryStore),
+            savedPlacesService = savedPlacesService,
+            assistantSettings = assistantSettings,
+        )
+    }
+
+    private fun buildHistoryImporter(ctx: Context, daos: DaoStubs, tripRepo: TripRepository): HistoryImporter =
+        HistoryImporter(
+            ctx, EnergyDataReader(ctx), tripRepo, daos.tripDao, daos.tripPointDao, daos.idleDrainDao,
+            settingsRepo, com.bydmate.app.data.repository.LastSessionRepository(ctx),
+            mockk<TripTombstoneDao>(relaxed = true), mockk(relaxed = true),
+            com.bydmate.app.data.repository.OdometerMarks(ctx),
+            com.bydmate.app.data.nativestack.kindMonitor(), mockk(relaxed = true),
+            mockk(relaxed = true), mockk(relaxed = true),
+        )
+
+    private fun buildVoiceModelDownloads(
+        ttsModelManager: TtsModelManager,
+        continuousAsr: com.bydmate.app.voice.ContinuousAsr,
+    ): com.bydmate.app.voice.VoiceModelDownloads = com.bydmate.app.voice.VoiceModelDownloads(
+        tts = ttsModelManager,
+        gigaAm = mockk<com.bydmate.app.voice.GigaAmModelManager>(relaxed = true),
+        ruStressMarker = com.bydmate.app.voice.RuStressMarker { null },
+        continuousAsr = continuousAsr,
+        scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + testDispatcher),
+    )
+
+    private fun buildLogRecorder(ctx: Context) = com.bydmate.app.diagnostics.LogRecorder(ctx) {
+        throw UnsupportedOperationException("no logcat in tests")
+    }
+
+    private fun buildDumpWriter(
+        ctx: Context,
+        historyImporter: HistoryImporter,
+        activeResolver: LlmConnectionResolver,
+        mocks: SharedMocks,
+    ): DiagnosticDumpWriter = DiagnosticDumpWriter(
+        appContext = ctx,
+        settingsRepository = settingsRepo,
+        historyImporter = historyImporter,
+        localePreferences = mocks.localePreferences,
+        chargingStateStore = com.bydmate.app.data.charging.ChargingStateStore(settingsRepo),
+        catchUpJournal = com.bydmate.app.data.charging.CatchUpJournal(settingsRepo),
+        windowChannelStore = windowChannelStore,
+        helperClient = helperClient,
+        helperBootstrap = helperBootstrap,
+        llmConnectionResolver = activeResolver,
+        energyDataDeadDetector = mocks.energyDataDeadDetector,
+        hudController = mockk(relaxed = true),
+        fidPushChannel = mockk(relaxed = true),
+        splitPreferences = mocks.splitPreferences,
+        splitSessionManager = mockk(relaxed = true),
+        splitJournal = com.bydmate.app.split.NoSplitJournal,
+        adbRestoreManager = com.bydmate.app.data.autoservice.AdbRestoreManager(
+            com.bydmate.app.data.autoservice.AdbRestorePreferencesImpl(ctx),
+            mockk(relaxed = true),
+            kotlinx.coroutines.test.TestScope(),
+        ),
+        cloudOverWifiManager = mockk(relaxed = true),
+        fidCatalogManager = mockk(relaxed = true),
+        writeAllowlist = com.bydmate.app.data.vehicle.WriteAllowlist.EMPTY,
+        ruleDao = mocks.ruleDao,
+        automationEngine = mockk(relaxed = true),
+        voiceJournal = com.bydmate.app.voice.VoiceJournal(),
+        costCalculator = mocks.costCalculator,
+        blindSpotController = mockk(relaxed = true),
+        adbVerdictMonitor = mocks.adbVerdictMonitor,
+        telegramReporter = mockk(relaxed = true),
+        clusterMusicBridge = mockk(relaxed = true),
+        vehicleWriteLogDao = mockk(relaxed = true),
+        vehicleKindMonitor = mocks.vehicleKindMonitor,
+    )
+
+    private fun buildViewModel(
+        useRealResolver: Boolean = false,
+        ttsModelManager: TtsModelManager = mockk(relaxed = true),
+        assistantSettingsWithRepository: Boolean = false,
+    ): SettingsViewModel {
+        val ctx: Context = ApplicationProvider.getApplicationContext()
+
+        settingsDao = FakeSettingsDao()
+        settingsRepo = SettingsRepository(settingsDao, mockk<LocalePreferences>(relaxed = true))
+        val activeResolver = if (useRealResolver) LlmConnectionResolver(settingsRepo) else llmConnectionResolver
+
+        val daos = DaoStubs()
+        val tripRepo = TripRepository(daos.tripDao, daos.tripPointDao, mockk<TripTombstoneDao>(relaxed = true), mockk<AppDatabase>(relaxed = true))
+        val historyImporter = buildHistoryImporter(ctx, daos, tripRepo)
+        val httpClient = OkHttpClient()
+        val insightsManager = InsightsManager(ctx, OpenRouterClient(httpClient), daos.tripDao, daos.idleDrainDao, daos.chargeDao, settingsRepo)
+        val mocks = SharedMocks(ctx)
+        val continuousAsr: com.bydmate.app.voice.ContinuousAsr = mockk(relaxed = true)
+        val voiceModelDownloads = buildVoiceModelDownloads(ttsModelManager, continuousAsr)
+        // Real recorder with an exec seam that would blow up: these tests never record.
+        val logRecorder = buildLogRecorder(ctx)
+        val dumpWriter = buildDumpWriter(ctx, historyImporter, activeResolver, mocks)
+        val memoryParts = buildMemoryParts(ctx, assistantSettingsWithRepository)
         return SettingsViewModel(
             appContext = ctx,
             settingsRepository = settingsRepo,
             updateChecker = UpdateChecker(httpClient, com.bydmate.app.util.AppStrings(ctx)),
             historyImporter = historyImporter,
             insightsManager = insightsManager,
-            localePreferences = localePreferences,
-            backupManager = backupManager,
+            localePreferences = mocks.localePreferences,
+            backupManager = mockk<BackupManager>(relaxed = true),
             voiceModelDownloads = voiceModelDownloads,
             continuousAsr = continuousAsr,
-            ttsEngine = ttsEngine,
+            ttsEngine = mocks.ttsEngine,
             voiceSamples = mockk(relaxed = true),
             seatChannelStore = seatChannelStore,
             helperClient = helperClient,
             helperBootstrap = helperBootstrap,
-            agentOrchestrator = agentOrchestrator,
+            assistantEngine = assistantEngine,
             llmConnectionResolver = activeResolver,
             openRouterClient = openRouterClient,
-            energyDataDeadDetector = energyDataDeadDetector,
+            energyDataDeadDetector = mocks.energyDataDeadDetector,
             logRecorder = logRecorder,
             dumpWriter = dumpWriter,
-            splitPreferences = splitPreferences,
-            driverMemory = com.bydmate.app.agent.DriverMemory(
-                ctx.getSharedPreferences("voice", Context.MODE_PRIVATE)
-            ),
-            dayMemory = com.bydmate.app.agent.DayMemory(
-                ctx.getSharedPreferences("voice", Context.MODE_PRIVATE)
-            ),
-            ruleDao = ruleDao,
+            splitPreferences = mocks.splitPreferences,
+            memoryStore = memoryParts.memoryStore,
+            memoryService = memoryParts.memoryService,
+            savedPlacesService = memoryParts.savedPlacesService,
+            assistantSettings = memoryParts.assistantSettings,
+            ruleDao = mocks.ruleDao,
             tariffPeriodDao = mockk(relaxed = true),
-            costCalculator = costCalculator,
-            adbVerdictMonitor = adbVerdictMonitor,
+            costCalculator = mocks.costCalculator,
+            adbVerdictMonitor = mocks.adbVerdictMonitor,
             telegramBackupSink = mockk(relaxed = true),
             autoBackupScheduler = mockk(relaxed = true),
             appStrings = com.bydmate.app.util.AppStrings(ctx),
             logTelegramSender = com.bydmate.app.diagnostics.LogTelegramSender(
                 logRecorder, settingsRepo, mockk(relaxed = true), com.bydmate.app.util.AppStrings(ctx),
             ),
-            vehicleKindMonitor = vehicleKindMonitor,
+            vehicleKindMonitor = mocks.vehicleKindMonitor,
             llmConnectionCheck = LlmConnectionCheck(activeResolver, openRouterClient, settingsRepo),
         )
     }
@@ -920,7 +970,12 @@ class SettingsViewModelConnectionsTest {
         settingsDao.map[SettingsRepository.KEY_OPENROUTER_MODEL] = "or-model"
         testDispatcher.scheduler.advanceUntilIdle()
 
-        coEvery { agentOrchestrator.ask(any()) } returns AgentResult.Answer("Заряд 80%")
+        val output = mockk<TurnOutput> {
+            every { outcome } returns TurnOutcome.COMPLETED
+            every { finalReply } returns "Заряд 80%"
+            every { failure } returns null
+        }
+        coEvery { assistantEngine.startTurn(any()) } returns output
         vm.testAgentModel()
         testDispatcher.scheduler.advanceUntilIdle()
 
@@ -1002,5 +1057,204 @@ class SettingsViewModelConnectionsTest {
         assertEquals("ruslan", voicePrefs.getString("tts_voice", null))
         assertEquals(TtsRouter.OFFLINE, voicePrefs.getString("tts_source", null))
         coVerify(exactly = 0) { tts.download(any(), any()) }
+    }
+
+    // --- P5 (Section 4.20): assistant behaviour setters, migrations, Google model ---
+
+    /** Clears the shared `voice` prefs so migration markers/defaults start from a clean slate. */
+    private fun clearedVoicePrefs(): android.content.SharedPreferences {
+        val ctx: Context = ApplicationProvider.getApplicationContext()
+        val prefs = ctx.getSharedPreferences("voice", Context.MODE_PRIVATE)
+        prefs.edit().clear().commit()
+        return prefs
+    }
+
+    @Test fun `loadSettings migrates legacy idle window and close flag into the new fields`() = runTest {
+        val voicePrefs = clearedVoicePrefs()
+        voicePrefs.edit()
+            .putBoolean(AssistantSettings.KEY_LEGACY_CLOSE_AFTER_COMMAND, true)
+            .putString(AssistantSettings.KEY_REASONING_EFFORT, "low")
+            .putInt(AssistantSettings.KEY_MEMORY_MAX_FACTS, 12)
+            .commit()
+
+        val vm = buildViewModel(assistantSettingsWithRepository = true)
+        // Seeded after construction but before the queued load runs, like the real upgrade path
+        // where the legacy Room value already exists when Settings first opens.
+        settingsDao.map[SettingsRepository.KEY_SESSION_RESUME_WINDOW_SEC] = "2700"
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        val state = vm.uiState.value
+        assertEquals(45, state.assistantIdleMinutes)
+        assertEquals(0, state.assistantFollowUpSec)
+        assertEquals(ReasoningEffort.LOW, state.assistantReasoningEffort)
+        assertEquals(12, state.memory.maxFacts)
+        assertEquals(AssistantSettings.DEFAULT_CARD_SECONDS, state.assistantCardSeconds)
+        assertEquals(ReplyStyle.BRIEF, state.assistantReplyStyle)
+        assertEquals(CardTextSize.STANDARD, state.assistantCardTextSize)
+        assertTrue(state.assistantWaitCue)
+        assertTrue(state.assistantEarlierToday)
+        assertTrue(state.assistantCards)
+        assertFalse(state.assistantConfirmAllCalls)
+        assertTrue(state.assistantAnnounceCalls)
+        assertEquals(45, voicePrefs.getInt(AssistantSettings.KEY_IDLE_MINUTES, -1))
+        assertEquals(0, voicePrefs.getInt(AssistantSettings.KEY_FOLLOW_UP_SEC, -1))
+    }
+
+    @Test fun `loadSettings keeps an existing follow-up value over the legacy close flag`() = runTest {
+        val voicePrefs = clearedVoicePrefs()
+        voicePrefs.edit()
+            .putBoolean(AssistantSettings.KEY_LEGACY_CLOSE_AFTER_COMMAND, true)
+            .putInt(AssistantSettings.KEY_FOLLOW_UP_SEC, 15)
+            .commit()
+
+        val vm = buildViewModel(assistantSettingsWithRepository = true)
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        assertEquals(15, vm.uiState.value.assistantFollowUpSec)
+    }
+
+    @Test fun `assistant enum setters persist through AssistantSettings and update state`() = runTest {
+        val voicePrefs = clearedVoicePrefs()
+        val vm = buildViewModel()
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        vm.setAssistantReasoningEffort(ReasoningEffort.MEDIUM)
+        vm.setAssistantReplyStyle(ReplyStyle.NORMAL)
+        vm.setAssistantCardTextSize(CardTextSize.LARGE)
+
+        val state = vm.uiState.value
+        assertEquals(ReasoningEffort.MEDIUM, state.assistantReasoningEffort)
+        assertEquals(ReplyStyle.NORMAL, state.assistantReplyStyle)
+        assertEquals(CardTextSize.LARGE, state.assistantCardTextSize)
+        assertEquals("medium", voicePrefs.getString(AssistantSettings.KEY_REASONING_EFFORT, null))
+        assertEquals("normal", voicePrefs.getString(AssistantSettings.KEY_REPLY_STYLE, null))
+        assertEquals("large", voicePrefs.getString(AssistantSettings.KEY_CARD_TEXT_SIZE, null))
+
+        val reread = AssistantSettings(voicePrefs)
+        assertEquals(ReasoningEffort.MEDIUM, reread.reasoningEffortSetting())
+        assertEquals(ReplyStyle.NORMAL, reread.replyStyle())
+        assertEquals(CardTextSize.LARGE, reread.cardTextSize())
+    }
+
+    @Test fun `assistant numeric setters clamp and normalize through AssistantSettings`() = runTest {
+        val voicePrefs = clearedVoicePrefs()
+        val vm = buildViewModel()
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        vm.setAssistantIdleMinutes(600)
+        assertEquals(60, vm.uiState.value.assistantIdleMinutes)
+        assertEquals(60, voicePrefs.getInt(AssistantSettings.KEY_IDLE_MINUTES, -1))
+        vm.setAssistantIdleMinutes(0)
+        assertEquals(2, vm.uiState.value.assistantIdleMinutes)
+        assertEquals(2, voicePrefs.getInt(AssistantSettings.KEY_IDLE_MINUTES, -1))
+        vm.setAssistantIdleMinutes(30)
+        assertEquals(30, vm.uiState.value.assistantIdleMinutes)
+
+        vm.setAssistantFollowUpSec(3)
+        assertEquals(8, vm.uiState.value.assistantFollowUpSec)
+        assertEquals(8, voicePrefs.getInt(AssistantSettings.KEY_FOLLOW_UP_SEC, -1))
+        vm.setAssistantFollowUpSec(0)
+        assertEquals(0, vm.uiState.value.assistantFollowUpSec)
+        vm.setAssistantFollowUpSec(15)
+        assertEquals(15, vm.uiState.value.assistantFollowUpSec)
+
+        vm.setAssistantCardSeconds(99)
+        assertEquals(15, vm.uiState.value.assistantCardSeconds)
+        assertEquals(15, voicePrefs.getInt(AssistantSettings.KEY_CARD_SECONDS, -1))
+        vm.setAssistantCardSeconds(30)
+        assertEquals(30, vm.uiState.value.assistantCardSeconds)
+        assertEquals(30, voicePrefs.getInt(AssistantSettings.KEY_CARD_SECONDS, -1))
+    }
+
+    @Test fun `assistant boolean setters persist through AssistantSettings and update state`() = runTest {
+        val voicePrefs = clearedVoicePrefs()
+        val vm = buildViewModel()
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        vm.setAssistantWaitCue(false)
+        vm.setAssistantEarlierToday(false)
+        vm.setAssistantCards(false)
+        vm.setAssistantConfirmAllCalls(true)
+        vm.setAssistantAnnounceCalls(false)
+
+        val state = vm.uiState.value
+        assertFalse(state.assistantWaitCue)
+        assertFalse(state.assistantEarlierToday)
+        assertFalse(state.assistantCards)
+        assertTrue(state.assistantConfirmAllCalls)
+        assertFalse(state.assistantAnnounceCalls)
+        assertFalse(voicePrefs.getBoolean(AssistantSettings.KEY_WAIT_CUE, true))
+        assertFalse(voicePrefs.getBoolean(AssistantSettings.KEY_EARLIER_TODAY, true))
+        assertFalse(voicePrefs.getBoolean(AssistantSettings.KEY_CARDS, true))
+        assertTrue(voicePrefs.getBoolean(AssistantSettings.KEY_CONFIRM_ALL_CALLS, false))
+        assertFalse(voicePrefs.getBoolean(AssistantSettings.KEY_ANNOUNCE_CALLS, true))
+
+        val reread = AssistantSettings(voicePrefs)
+        assertFalse(reread.waitCueEnabled())
+        assertFalse(reread.earlierTodayEnabled())
+        assertFalse(reread.cardsEnabled())
+        assertTrue(reread.confirmAllCalls())
+        assertFalse(reread.announceCalls())
+    }
+
+    @Test fun `setMemoryMaxFacts accepts in-range limits and rejects out-of-range ones unchanged`() = runTest {
+        val voicePrefs = clearedVoicePrefs()
+        val vm = buildViewModel()
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertEquals(AssistantSettings.DEFAULT_MEMORY_MAX_FACTS, vm.uiState.value.memory.maxFacts)
+
+        assertTrue(vm.setMemoryMaxFacts(7))
+        assertEquals(7, vm.uiState.value.memory.maxFacts)
+        assertEquals(7, voicePrefs.getInt(AssistantSettings.KEY_MEMORY_MAX_FACTS, -1))
+
+        assertFalse(vm.setMemoryMaxFacts(AssistantSettings.MIN_MEMORY_MAX_FACTS - 1))
+        assertFalse(vm.setMemoryMaxFacts(AssistantSettings.MAX_MEMORY_MAX_FACTS + 1))
+        assertEquals(7, vm.uiState.value.memory.maxFacts)
+        assertEquals(7, voicePrefs.getInt(AssistantSettings.KEY_MEMORY_MAX_FACTS, -1))
+    }
+
+    @Test fun `saveGoogleModel persists the model and invalidates the google connection check`() = runTest {
+        val vm = buildViewModel(useRealResolver = true)
+        settingsDao.map[SettingsRepository.KEY_GOOGLE_API_KEY] = "g-1"
+        settingsDao.map[SettingsRepository.KEY_GOOGLE_MODEL] = "gemini-x"
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        val message = JSONObject().put("role", "assistant").put("content", "готов")
+        coEvery {
+            openRouterClient.chatRaw(LlmConnectionResolver.GOOGLE_BASE_URL, "g-1", "gemini-x", any<JSONArray>(), null)
+        } returns Result.success(message)
+        vm.testConnection(LlmConnectionResolver.ID_GOOGLE)
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertTrue(vm.uiState.value.connChecks[LlmConnectionResolver.ID_GOOGLE] is CheckStatus.Ok)
+        assertTrue(vm.uiState.value.connTestResults.containsKey(LlmConnectionResolver.ID_GOOGLE))
+
+        vm.saveGoogleModel("gemini-y")
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        assertEquals("gemini-y", vm.uiState.value.googleModel)
+        assertEquals("gemini-y", settingsDao.map[SettingsRepository.KEY_GOOGLE_MODEL])
+        assertEquals(CheckStatus.Unchecked, vm.uiState.value.connChecks[LlmConnectionResolver.ID_GOOGLE])
+        assertFalse(vm.uiState.value.connTestResults.containsKey(LlmConnectionResolver.ID_GOOGLE))
+    }
+
+    @Test fun `saveGoogleModel blank stores empty so the resolver falls back to the default model`() = runTest {
+        val voicePrefs = clearedVoicePrefs()
+        val vm = buildViewModel(useRealResolver = true)
+        settingsDao.map[SettingsRepository.KEY_GOOGLE_API_KEY] = "g-1"
+        settingsDao.map[SettingsRepository.KEY_GOOGLE_MODEL] = "gemini-x"
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        vm.saveGoogleModel("")
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        assertEquals("", vm.uiState.value.googleModel)
+        assertEquals("", settingsDao.map[SettingsRepository.KEY_GOOGLE_MODEL])
+        val resolved = LlmConnectionResolver(settingsRepo).get(LlmConnectionResolver.ID_GOOGLE)
+        assertEquals(LlmConnectionResolver.DEFAULT_GOOGLE_MODEL, resolved?.model)
+        assertEquals("gemini-3.5-flash-lite", resolved?.model)
+        assertEquals(
+            LlmConnectionResolver.DEFAULT_GOOGLE_MODEL,
+            AssistantSettings(voicePrefs, settingsRepo).googleModel(),
+        )
     }
 }

@@ -1,11 +1,11 @@
 package com.bydmate.app.voice
 
 import android.content.Context
-import com.bydmate.app.agent.AgentOrchestrator
-import com.bydmate.app.agent.AgentResult
+import com.bydmate.app.R
 import com.bydmate.app.data.automation.ActionDispatcher
 import com.bydmate.app.data.automation.AutomationEngine
 import com.bydmate.app.data.automation.DispatchResult
+import com.bydmate.app.util.AppStrings
 import io.mockk.clearMocks
 import io.mockk.coEvery
 import io.mockk.every
@@ -28,6 +28,13 @@ import org.junit.Test
  * is filtered and journaled as an echo, never reaching NLU/agent routing.
  */
 class VoiceControllerEchoFilterTest {
+
+    private companion object {
+        const val ECHO_REASON_STUB = "echo-reason-from-resource-stub"
+        const val NO_SPEECH_REASON_STUB = "no-speech-reason-from-resource-stub"
+        const val MUSIC_NAME_STUB = "music-name-from-resource-stub"
+        const val NAVIGATOR_NAME_STUB = "navigator-name-from-resource-stub"
+    }
 
     private class FakeContinuousAsr : ContinuousAsr {
         val events = MutableSharedFlow<ContinuousAsrEvent>(extraBufferCapacity = 16)
@@ -52,6 +59,19 @@ class VoiceControllerEchoFilterTest {
         every { audible() } returns false
     }
 
+    /**
+     * P7-U3: VoiceController resolves the echo/no-speech journal reasons and the music/navigator
+     * display names through [AppStrings.get] (`voice_journal_reason_*`, `voice_local_command_*`).
+     * Stub each id with a sentinel distinct from both the old RU literals and the real EN values,
+     * so a regression to a hardcoded literal fails instead of passing on a relaxed-mock "".
+     */
+    private fun stubbedAppStrings(): AppStrings = mockk<AppStrings>(relaxed = true) {
+        every { get(R.string.voice_journal_reason_echo) } returns ECHO_REASON_STUB
+        every { get(R.string.voice_journal_reason_no_speech) } returns NO_SPEECH_REASON_STUB
+        every { get(R.string.voice_local_command_music) } returns MUSIC_NAME_STUB
+        every { get(R.string.voice_local_command_open_navigator) } returns NAVIGATOR_NAME_STUB
+    }
+
     private fun makeController(
         continuousAsr: ContinuousAsr,
         dispatcher: ActionDispatcher,
@@ -74,24 +94,21 @@ class VoiceControllerEchoFilterTest {
         val automationResolver = mockk<VoiceAutomationResolver>(relaxed = true)
         coEvery { automationResolver.match(any()) } returns null
 
-        val agentOrchestrator = mockk<AgentOrchestrator>(relaxed = true)
-        coEvery { agentOrchestrator.expectsFollowUp() } returns false
-
         return VoiceController(
             audioCapture, dispatcher, earcon, gate,
-            automationEngine, automationResolver, agentOrchestrator,
+            automationEngine, automationResolver,
             mockk<Context>(relaxed = true), ttsEngine, journal,
             continuousAsr,
             agentIdentity = agentIdentity,
             ttsModelManager = mockk(relaxed = true),
             ruStressMarker = RuStressMarker { null },
             selectedTtsVoice = { TtsVoiceCatalog.byId("dmitri") },
-            appStrings = mockk(relaxed = true),
+            appStrings = stubbedAppStrings(),
             echoFilter = echoFilter
         )
     }
 
-    @Test fun `echo transcript is filtered, journaled as 'Эхо своей речи', not routed to NLU`() {
+    @Test fun `echo transcript is filtered, journaled with the echo resource reason, not routed to NLU`() {
         val echoFilter = SelfEchoFilter()
         val journal = VoiceJournal()
         val fakeContinuousAsr = FakeContinuousAsr()
@@ -132,7 +149,9 @@ class VoiceControllerEchoFilterTest {
         assertEquals("Route should be REFUSED", VoiceJournalEntry.Route.REFUSED, entry.route)
         assertEquals(VoiceRefusal.ECHO, entry.refusal)
         assertEquals("Outcome should be NOT_UNDERSTOOD", VoiceJournalEntry.Outcome.NOT_UNDERSTOOD, entry.outcome)
-        assertEquals("Reason should be 'Эхо своей речи'", "Эхо своей речи", entry.reason)
+        // P7-U3: the reason is appStrings.get(R.string.voice_journal_reason_echo), stubbed above
+        // with a sentinel — the old hardcoded RU literal would not match this value.
+        assertEquals("Reason should come from voice_journal_reason_echo", ECHO_REASON_STUB, entry.reason)
         assertEquals("Transcript should be preserved", "открой окно", entry.transcript)
 
         // Silent drop: no earcon, no spoken "Не понял", no state flip to NotUnderstood.
@@ -194,6 +213,13 @@ class VoiceControllerEchoFilterTest {
         fakeContinuousAsr.events.tryEmit(ContinuousAsrEvent.Utterance("закрой окно"))
 
         awaitTrue { journal.entries.value.isNotEmpty() }
+
+        // The journal entry is recorded BEFORE announce() runs (VoiceController records, then
+        // announces), so journal-non-empty alone races the speak: wait for the noteSpoken stamp
+        // itself (the last observable effect -- speak() returning true precedes it in announce()).
+        awaitTrue {
+            runCatching { verify(exactly = 1) { echoFilter.noteSpoken(any()) } }.isSuccess
+        }
 
         // announce() speaks the terse outcome phrase via ttsEngine.speak() and must stamp it in the
         // echo filter -- otherwise the agent's own spoken reply would leak back in as a fresh command.

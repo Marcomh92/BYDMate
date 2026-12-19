@@ -1,8 +1,6 @@
 package com.bydmate.app.voice
 
 import android.content.Context
-import com.bydmate.app.agent.AgentOrchestrator
-import com.bydmate.app.agent.AgentResult
 import com.bydmate.app.data.automation.ActionDispatcher
 import com.bydmate.app.data.automation.AutomationEngine
 import com.bydmate.app.testutil.awaitTrue
@@ -51,11 +49,6 @@ class VoiceControllerMediaCoordinatorTest {
     private fun makeController(
         continuousAsr: ContinuousAsr,
         dispatcher: ActionDispatcher,
-        agentOrchestrator: AgentOrchestrator = mockk<AgentOrchestrator>().also {
-            coEvery { it.ask(any(), any(), any(), any()) } returns AgentResult.Disabled
-            coEvery { it.noteAction(any()) } returns Unit
-            coEvery { it.expectsFollowUp() } returns false
-        },
         ttsEngine: TtsEngine = quietTtsEngine(),
         audioCapture: AudioCapture = mockk<AudioCapture>(relaxed = true).also {
             every { it.captureSession(any(), any<(ShortArray) -> Any?>()) } returns flow { }
@@ -77,12 +70,9 @@ class VoiceControllerMediaCoordinatorTest {
         val automationResolver = mockk<VoiceAutomationResolver>()
         coEvery { automationResolver.match(any()) } returns null
 
-        every { agentOrchestrator.markTriggered() } just Runs
-        every { agentOrchestrator.clearTrigger() } just Runs
-
         return VoiceController(
             audioCapture, dispatcher, earcon, gate,
-            automationEngine, automationResolver, agentOrchestrator, context,
+            automationEngine, automationResolver, context,
             ttsEngine, journal, continuousAsr, agentIdentity = agentIdentity,
             ttsModelManager = mockk(relaxed = true),
             ruStressMarker = RuStressMarker { null },

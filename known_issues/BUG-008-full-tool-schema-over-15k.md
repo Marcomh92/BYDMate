@@ -52,3 +52,7 @@ Per architecture follow-up (`08-architect`, 2026-12-15):
 ## Update 2026-12-18 (single place tool task)
 
 The table and counts above are historical. `brave_place_search` was removed (ADR-015) and the `place_details_enabled` toggle was retired, so the place-on/place-off distinction no longer exists: current exposure is 52 keyed / 48 keyless / 35 automation-origin, pinned by `BraveSchemaBudgetTest`, with no build advertising `brave_place_search`. The full keyed set remains under the enforced ≤30,000 UTF-8-byte ratchet in `BraveSchemaBudgetTest` (byte-stable over two calls) and the legacy fixture remains under the ≤15,000-char gate in `AgentSchemaPrefixTest`; status stays FIXED.
+
+## Update 2026-12-19 (assistant v2, ADR-016)
+
+Superseded by the v2 budget: the old agent, its contributor packs and both ratchet tests (`BraveSchemaBudgetTest`, `AgentSchemaPrefixTest`) are deleted with the cutover. The direct replacement is the 26-tool `assistant/**` harness, and `AssistantSchemaBudgetTest` now pins the full schema set at ≤20,000 UTF-8 bytes (with per-description length limits). The 15,000-char legacy-fixture gate and the 30,000-byte ratchet no longer exist; the revisit trigger above is closed for the v1 set and re-arms only if the 20,000-byte v2 budget is breached or a provider reports cache/cost problems attributable to the schema prefix. Status stays FIXED.

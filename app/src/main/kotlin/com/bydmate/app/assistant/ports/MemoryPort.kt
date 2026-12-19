@@ -1,0 +1,204 @@
+package com.bydmate.app.assistant.ports
+
+import java.util.Locale
+
+/**
+ * Normalizes a place-slot label: trimmed and lowercased with [Locale.ROOT] (`" Home "` → `"home"`).
+ *
+ * The write and read sides of [MemoryPort] both use this form, so `set_place{name:"Home"}` is
+ * stored and found as `home`.
+ */
+fun normalizePlaceSlotLabel(raw: String): String = raw.trim().lowercase(Locale.ROOT)
+
+/** Fact topic as the `remember.topic` schema enum (Section 4.7). */
+enum class MemoryTopic(val wire: String) {
+    PREFERENCE("preference"),
+    PERSON("person"),
+    ROUTINE("routine"),
+    VEHICLE("vehicle"),
+    OTHER("other");
+
+    companion object {
+        /** Maps a wire value to a topic; null or unknown values fall back to [OTHER]. */
+        fun fromWire(value: String?): MemoryTopic =
+            entries.firstOrNull { it.wire == value?.trim()?.lowercase() } ?: OTHER
+    }
+}
+
+/** Comfort preferences offline voice commands read (Section 4.12). */
+enum class ComfortPreference(val wire: String) {
+    CLIMATE("climate"),
+    SEAT("seat");
+
+    companion object {
+        /** Maps a wire value to a comfort preference, or null when it is absent or unknown. */
+        fun fromWire(value: String?): ComfortPreference? =
+            entries.firstOrNull { it.wire == value?.trim()?.lowercase() }
+    }
+}
+
+/** A place slot: `home`, `work` or a labelled extra (Section 4.12); [label] is always normalized with [normalizePlaceSlotLabel]. */
+data class PlaceSlot(
+    val label: String,
+    val address: String? = null,
+    val lat: Double? = null,
+    val lon: Double? = null,
+    /** Linked saved Place id when the slot has coordinates; null for a text-only slot. */
+    val placeId: Long? = null,
+    val updatedAtMs: Long = 0L,
+    /** Where the slot came from: the driver's utterance, or `(migrated)` for migrated data. */
+    val source: String? = null,
+) {
+    /** True when the slot carries coordinates that can be geofenced and routed by coordinate. */
+    val hasCoordinates: Boolean get() = lat != null && lon != null
+}
+
+/** Outcome of reading one place slot. */
+sealed interface PlaceSlotOutcome {
+    data class Found(val slot: PlaceSlot) : PlaceSlotOutcome
+
+    /** No slot with this label exists. */
+    data object NotSet : PlaceSlotOutcome
+
+    data class Failure(val reason: PortFailure) : PlaceSlotOutcome
+}
+
+/** A write of one place slot; [address] is null when only coordinates are known. */
+data class PlaceSlotWrite(
+    /** Slot label as given; [MemoryPort.savePlaceSlot] normalizes it with [normalizePlaceSlotLabel] before storing. */
+    val label: String,
+    val address: String? = null,
+    val lat: Double? = null,
+    val lon: Double? = null,
+    val source: String,
+)
+
+/** Outcome of saving a place slot. */
+sealed interface PlaceSlotSaveOutcome {
+    data class Saved(val slot: PlaceSlot) : PlaceSlotSaveOutcome
+
+    data class Failure(val reason: PortFailure) : PlaceSlotSaveOutcome
+}
+
+/** One stored fact; [source] is the driver's utterance recorded by the harness (AV-09). */
+data class MemoryFact(
+    val id: String,
+    val topic: MemoryTopic,
+    val text: String,
+    val source: String,
+    val createdAtMs: Long,
+    val updatedAtMs: Long,
+)
+
+/** Kind of a memory change, for compaction digests and `memory_changed` events (Section 4.12). */
+enum class MemoryChangeKind {
+    FACT_SAVED,
+    FACT_UPDATED,
+    FACT_FORGOTTEN,
+    ALL_FORGOTTEN,
+    PLACE_SAVED,
+    COMFORT_SAVED,
+}
+
+/** One memory change made during the current conversation, oldest first. */
+data class MemoryChange(
+    val kind: MemoryChangeKind,
+    val summary: String,
+    val atMs: Long = 0L,
+)
+
+/** Outcome of a `remember` write. */
+sealed interface RememberOutcome {
+    /** A fact was stored; [id] is its `m<n>` id (null for a comfort preference). */
+    data class Saved(val id: String? = null) : RememberOutcome
+
+    /** An existing fact or comfort preference was updated; [id] is null for a comfort preference. */
+    data class Updated(val id: String? = null) : RememberOutcome
+
+    /** An identical fact is already stored. */
+    data object Duplicate : RememberOutcome
+
+    /** The fact limit is reached; [oldestIds] lists the five oldest fact ids. */
+    data class MemoryFull(val oldestIds: List<String>) : RememberOutcome
+
+    data class Failure(val reason: PortFailure) : RememberOutcome
+}
+
+/** Outcome of a `forget` write. */
+sealed interface ForgetOutcome {
+    data object Forgotten : ForgetOutcome
+
+    /** No fact has the requested id. */
+    data object NotFound : ForgetOutcome
+
+    data class Failure(val reason: PortFailure) : ForgetOutcome
+}
+
+/** Outcome of reading a comfort preference. */
+sealed interface ComfortOutcome {
+    /** [text] is the stored preference, or null when it was never set. */
+    data class Value(val text: String?) : ComfortOutcome
+
+    data class Failure(val reason: PortFailure) : ComfortOutcome
+}
+
+/**
+ * Driver memory v2: place slots, facts, comfort preferences and conversation change deltas
+ * (Section 4.12).
+ *
+ * The tools apply the write guard (`MemoryWriteGuard`) and the sensitive-action gate; this port
+ * enforces the fact limit with no silent eviction and records each fact's [MemoryFact.source].
+ * Implemented by `MemoryService` over `MemoryStore` and bound to it in `di/AssistantPortsModule`.
+ */
+@Suppress("TooManyFunctions") // one method per memory operation of the port contract
+interface MemoryPort {
+    /**
+     * Reads a place slot by its label; implementations normalize [label] with [normalizePlaceSlotLabel]
+     * before the lookup (`home`, `work`, or a short custom label).
+     */
+    suspend fun placeSlot(label: String): PlaceSlotOutcome
+
+    /**
+     * Saves or replaces a place slot. Implementations normalize [PlaceSlotWrite.label] with
+     * [normalizePlaceSlotLabel] before storing and return the slot with its normalized label.
+     * A slot with coordinates is linked to a saved Place (updated in place so automations stay
+     * valid); a missing address may be filled from the location.
+     */
+    suspend fun savePlaceSlot(write: PlaceSlotWrite): PlaceSlotSaveOutcome
+
+    /** Stores a new fact; returns [RememberOutcome.MemoryFull] with the five oldest ids over the limit. */
+    suspend fun rememberFact(text: String, topic: MemoryTopic, source: String): RememberOutcome
+
+    /** Updates the fact [id]; a null [topic] keeps the stored topic. */
+    suspend fun updateFact(id: String, text: String, topic: MemoryTopic?, source: String): RememberOutcome
+
+    /** Stores the preferred cabin temperature or seat setting that offline voice commands read. */
+    suspend fun setComfort(preference: ComfortPreference, text: String, source: String): RememberOutcome
+
+    /** Reads one comfort preference; [ComfortOutcome.Value] with a null text means it was never set. */
+    suspend fun comfort(preference: ComfortPreference): ComfortOutcome
+
+    /** Removes one fact by id. */
+    suspend fun forgetFact(id: String): ForgetOutcome
+
+    /** Removes every fact, place slot and comfort preference. */
+    suspend fun forgetAll(): ForgetOutcome
+
+    /** Memory changes made during the current conversation, oldest first (compaction deltas). */
+    suspend fun conversationChanges(): List<MemoryChange>
+
+    /** Drops the conversation change list; called when the conversation ends. */
+    suspend fun clearConversationChanges()
+
+    /**
+     * Returns the conversation change list and clears it in one step, oldest first. The default
+     * implementation is the two calls `conversationChanges()` then `clearConversationChanges()`,
+     * so implementations that keep the list in one store override it with an atomic take; then
+     * a change recorded concurrently is never lost between a read and a clear.
+     */
+    suspend fun takeConversationChanges(): List<MemoryChange> {
+        val changes = conversationChanges()
+        clearConversationChanges()
+        return changes
+    }
+}

@@ -2,26 +2,26 @@ package com.bydmate.app.voice
 
 import android.content.Context
 import com.bydmate.app.R
-import com.bydmate.app.agent.AgentOrchestrator
-import com.bydmate.app.agent.AgentResult
-import com.bydmate.app.agent.AgentToolOutcome
 import com.bydmate.app.data.automation.ActionDispatcher
 import com.bydmate.app.data.automation.AutomationEngine
 import com.bydmate.app.data.local.entity.ActionDef
 import com.bydmate.app.diagnostics.TraceRecorder
 import com.bydmate.app.util.appStringsOver
-import io.mockk.Runs
 import io.mockk.clearMocks
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
-import io.mockk.just
 import io.mockk.mockk
 import io.mockk.verify
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.consumeAsFlow
 import kotlinx.coroutines.flow.first
@@ -91,10 +91,30 @@ class VoiceControllerPlaybackGateTest {
         val earcon: VoiceEarcon,
         val dispatcher: ActionDispatcher,
         val journal: VoiceJournal,
-        val orchestrator: AgentOrchestrator,
+        val echoFilter: SelfEchoFilter,
         private val mic: Channel<MicFrame<Any?>>,
         private val mark: (ShortArray) -> Any?,
     ) {
+        /** Utterances handed to the v2 assistant through the controller's VoiceSessionPort. */
+        val handedOff = mutableListOf<String>()
+
+        // Cancellation-owned collector (L2): close() cancels this scope instead of leaking
+        // one suspended collector per rig for the lifetime of the test JVM.
+        private val collectorScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+        init {
+            collectorScope.launch {
+                controller.utterances.collect { synchronized(handedOff) { handedOff += it } }
+            }
+        }
+
+        fun handedOffSnapshot(): List<String> = synchronized(handedOff) { handedOff.toList() }
+
+        /** Deterministic positive wait: polls until the collector observed [expected] (L3). */
+        fun awaitHandedOff(expected: List<String>) {
+            runBlocking { withTimeout(WAIT_MS) { while (handedOffSnapshot() != expected) delay(10) } }
+            assertEquals(expected, handedOffSnapshot())
+        }
         // Frames the controller forwards to the recognizer: FrameMark.gated is true for a frame
         // the playback gate drops.
         private var forwarded = 0
@@ -124,6 +144,7 @@ class VoiceControllerPlaybackGateTest {
         fun sync() = await(vad.framesDone) { it >= forwarded }
 
         fun close() {
+            collectorScope.cancel()
             if (controller.listening.value) controller.onPttPressed()
             await(controller.listening) { !it }
             mic.close()
@@ -137,8 +158,6 @@ class VoiceControllerPlaybackGateTest {
     @Volatile private var now = 1_000_000L
     @Volatile private var audible = false
     private val speaking = MutableStateFlow(false)
-    // Answers shown in the orb: the agent's answer is shown after it went to TTS.
-    private val answersShown = MutableStateFlow(0)
 
     @After fun tearDown() {
         rigs.forEach { it.close() }
@@ -147,18 +166,7 @@ class VoiceControllerPlaybackGateTest {
     private fun <T> await(flow: Flow<T>, condition: (T) -> Boolean): T =
         runBlocking { withTimeout(WAIT_MS) { flow.first(condition) } }
 
-    private fun orchestrator(answer: AgentResult = AgentResult.Disabled) = mockk<AgentOrchestrator>().also {
-        coEvery { it.ask(any(), any(), any(), any()) } returns answer
-        coEvery { it.noteAction(any()) } returns Unit
-        coEvery { it.expectsFollowUp() } returns false
-        coEvery { it.prewarm() } returns Unit
-        // Mic-session seam: the rig starts (and stops) real sessions, so the direct
-        // markTriggered()/clearTrigger() calls must have answers on this strict mock.
-        every { it.markTriggered() } just Runs
-        every { it.clearTrigger() } just Runs
-    }
-
-    private fun rig(orchestrator: AgentOrchestrator = orchestrator(), ttsEnabled: Boolean = false): Rig {
+    private fun rig(ttsEnabled: Boolean = false): Rig {
         val vad = FakeVad()
         val recognizer = FakeRecognizer(phrases)
         val asr = GigaAmAsrEngine(
@@ -192,34 +200,45 @@ class VoiceControllerPlaybackGateTest {
         val earcon = mockk<VoiceEarcon>(relaxed = true)
         val dispatcher = mockk<ActionDispatcher>(relaxed = true)
         val journal = VoiceJournal()
+        val echoFilter = SelfEchoFilter(now = { now })
         val controller = VoiceController(audioCapture, dispatcher, earcon, gate,
-            mockk<AutomationEngine>(relaxed = true), resolver, orchestrator, context,
+            mockk<AutomationEngine>(relaxed = true), resolver, context,
             tts, journal, asr,
             agentIdentity = { AgentIdentity("Лео", AgentPersona.NAVIGATOR) },
             ttsModelManager = mockk(relaxed = true),
             ruStressMarker = RuStressMarker { null },
             selectedTtsVoice = { TtsVoiceCatalog.byId("dmitri") },
             appStrings = appStringsOver(context),
-            echoFilter = SelfEchoFilter(now = { now }))
+            echoFilter = echoFilter)
         controller.clock = { now }
         controller.updateListeningOverlay = {}
         controller.showListeningOverlay = {}
         controller.hideListeningOverlay = {}
         controller.showHeardHook = {}
-        controller.showAnswerHook = { answersShown.value++ }
         controller.clearDialogHook = {}
         controller.onPttPressed()
         val markFn = runBlocking { withTimeout(WAIT_MS) { mark.await() } }
         clearMocks(tts, earcon, answers = false)
-        return Rig(controller, vad, recognizer, tts, earcon, dispatcher, journal, orchestrator, mic, markFn)
+        return Rig(controller, vad, recognizer, tts, earcon, dispatcher, journal, echoFilter, mic, markFn)
             .also { rigs += it }
     }
 
-    /** Routes [question] outside playback and waits until the agent's answer went to TTS. */
-    private fun Rig.askAgent(question: String) {
+    /**
+     * Routes [question] outside playback (it goes to the v2 assistant) and waits until the
+     * hand-off landed. The echo filter is then primed with [spokenReply] by hand: in
+     * production the Stage speech path primes it when a message's audio starts
+     * (SpeechSink.onSpoken -> echoFilter::noteSpoken, AssistantModule.provideStageSpeech;
+     * controller announce()/noteOwnSpeech covers offline announcements). That production
+     * priming is pinned in SpeechSinkTest and end-to-end in VoiceControllerBridgePortTest;
+     * the C-tests below are SelfEchoFilter/routing unit tests that isolate the capture-age
+     * echo decision in routeUtterance, regardless of the priming source.
+     */
+    private fun Rig.askAgent(question: String, spokenReply: String? = null) {
         utter(question)
         sync()
-        await(answersShown) { it >= 1 }
+        runBlocking { withTimeout(WAIT_MS) { while (handedOffSnapshot().isEmpty()) delay(10) } }
+        runBlocking { withTimeout(WAIT_MS) { controller.routingJobForTest()?.join() } }
+        if (spokenReply != null) echoFilter.noteSpoken(spokenReply)
     }
 
     // --- Field log 28.09: the driver answers the instant the reply ends, no pause after its echo ---
@@ -239,7 +258,8 @@ class VoiceControllerPlaybackGateTest {
         assertEquals(listOf("закрой окна"), entries.map { it.transcript })
         assertEquals(VoiceJournalEntry.Route.NLU, entries.single().route)
         coVerify(exactly = 1) { r.dispatcher.dispatch(match { it.command == "车窗关闭" }, any()) }
-        coVerify(exactly = 0) { r.orchestrator.ask(any(), any(), any(), any()) }
+        // No handedOffSnapshot() negative here (L3): the synchronous NLU journal record
+        // above is the deterministic route proof; a snapshot read could lag the collector.
     }
 
     // --- 28.09: the echo grace is 200 ms after the last audible frame ---
@@ -280,7 +300,7 @@ class VoiceControllerPlaybackGateTest {
         assertEquals(null, r.controller.routingJobForTest())
         assertTrue(r.journal.entries.value.isEmpty())
         coVerify(exactly = 0) { r.dispatcher.dispatch(any<ActionDef>(), any()) }
-        coVerify(exactly = 0) { r.orchestrator.ask(any(), any(), any(), any()) }
+        // Journal-empty + no routing job deterministically proves no hand-off (L3).
     }
 
     @Test fun `speech captured inside the echo grace is never heard however late it is processed`() {
@@ -317,7 +337,7 @@ class VoiceControllerPlaybackGateTest {
         verify(exactly = 0) { r.tts.stop() }
         assertTrue(r.journal.entries.value.isEmpty())
         coVerify(exactly = 0) { r.dispatcher.dispatch(any<ActionDef>(), any()) }
-        coVerify(exactly = 0) { r.orchestrator.ask(any(), any(), any(), any()) }
+        // Journal-empty deterministically proves no hand-off (L3).
         assertTrue(r.controller.listening.value)
     }
 
@@ -328,36 +348,6 @@ class VoiceControllerPlaybackGateTest {
 
         audible = true
         r.silence(400) // 40 s of the agent talking quietly: the VAD hears silence
-        audible = false
-        r.silence(1) // inside the 200 ms echo grace
-        r.silence(299) // 29.9 s of real silence after the answer
-        r.sync()
-        assertTrue(r.controller.listening.value)
-
-        r.silence()
-        await(r.controller.listening) { !it }
-    }
-
-    @Test fun `neither a long thinking phase nor a long answer eats the driver's wait after the turn`() {
-        val askStarted = CompletableDeferred<Unit>()
-        val answer = CompletableDeferred<AgentResult>()
-        val orchestrator = orchestrator()
-        coEvery { orchestrator.ask(any(), any(), any(), any()) } coAnswers {
-            askStarted.complete(Unit)
-            answer.await()
-        }
-        val r = rig(orchestrator)
-
-        r.utter("расскажи про заряд")
-        runBlocking { withTimeout(WAIT_MS) { askStarted.await() } }
-        val turn = r.controller.routingJobForTest()!!
-        r.silence(250) // 25 s of the agent thinking
-        r.sync()
-        answer.complete(AgentResult.Answer("Заряд восемьдесят процентов."))
-        runBlocking { withTimeout(WAIT_MS) { turn.join() } }
-
-        audible = true
-        r.silence(310) // 31 s of the agent talking quietly: the VAD hears silence
         audible = false
         r.silence(1) // inside the 200 ms echo grace
         r.silence(299) // 29.9 s of real silence after the answer
@@ -404,51 +394,14 @@ class VoiceControllerPlaybackGateTest {
         assertTrue(events.none { it.contains("закрой") })
     }
 
-    // --- Name phrases while busy do not cancel a pending play_music auto-close ---
-
-    @Test fun `name phrase while agent is busy does not cancel pending play_music auto-close`() {
-        val nextAsk = CompletableDeferred<Unit>()
-        val orchestrator = orchestrator()
-        var asks = 0
-        coEvery { orchestrator.ask(any(), any(), any(), any()) } coAnswers {
-            if (++asks == 1) {
-                AgentResult.Answer("Включаю.", listOf(AgentToolOutcome("play_music", true)))
-            } else {
-                nextAsk.complete(Unit)
-                CompletableDeferred<Unit>().await() // a slow tool round
-                AgentResult.Disabled
-            }
-        }
-        val r = rig(orchestrator, ttsEnabled = true)
-        every { r.tts.speak(any()) } answers { speaking.value = true; true }
-
-        r.askAgent("поставь что-нибудь")
-        // Both the dialog clear and the play_music auto-close now wait for the reply to end.
-        await(speaking.subscriptionCount) { it >= 2 }
-        r.silence(5) // the reply is still being synthesized: nothing audible past the echo grace
-        r.utter("расскажи про заряд")
-        runBlocking { withTimeout(WAIT_MS) { nextAsk.await() } }
-        r.utter("Лео")
-        r.sync()
-
-        assertEquals(1, r.controller.droppedWhileBusyForTest())
-        assertTrue(r.journal.entries.value.none { it.refusal == "barge_in" })
-        verify(exactly = 0) { r.tts.stop() }
-        assertTrue(r.controller.listening.value)
-
-        speaking.value = false
-        await(r.controller.listening) { !it }
-    }
-
     // --- Capture-time echo check across slow recognition ---
+    // C1-C3 prime SelfEchoFilter manually via Rig.askAgent; production priming at audio
+    // start is pinned in SpeechSinkTest and VoiceControllerBridgePortTest (H1).
 
     @Test fun `C1 one-word echo captured right after gate opens stays filtered after 3s decode`() {
-        val orchestrator = orchestrator(AgentResult.Answer("Окна закрыты"))
-        val r = rig(orchestrator, ttsEnabled = true)
+        val r = rig(ttsEnabled = true)
 
-        r.askAgent("что с окнами")
-        runBlocking { withTimeout(WAIT_MS) { r.controller.routingJobForTest()?.join() } }
-        clearMocks(r.orchestrator, answers = false)
+        r.askAgent("что с окнами", spokenReply = "Окна закрыты")
 
         audible = true
         r.silence() // audible frame: sets wasAudible and lastSpeakingSeenMs
@@ -469,16 +422,13 @@ class VoiceControllerPlaybackGateTest {
         assertEquals(VoiceJournalEntry.Route.REFUSED, entry.route)
         assertEquals(VoiceRefusal.ECHO, entry.refusal)
         assertEquals("закрыты", entry.transcript)
-        coVerify(exactly = 0) { r.orchestrator.ask(any(), any(), any(), any()) }
+        r.awaitHandedOff(listOf("что с окнами"))
     }
 
     @Test fun `C2 one-word command captured 2s after playback end is routed after 3s decode`() {
-        val orchestrator = orchestrator(AgentResult.Answer("Окна закрыты"))
-        val r = rig(orchestrator, ttsEnabled = true)
+        val r = rig(ttsEnabled = true)
 
-        r.askAgent("что с окнами")
-        runBlocking { withTimeout(WAIT_MS) { r.controller.routingJobForTest()?.join() } }
-        clearMocks(r.orchestrator, answers = false)
+        r.askAgent("что с окнами", spokenReply = "Окна закрыты")
 
         audible = true
         r.silence()
@@ -498,18 +448,15 @@ class VoiceControllerPlaybackGateTest {
         val entry = r.journal.entries.value.first() // the journal keeps the newest entry first
         assertEquals(VoiceJournalEntry.Route.AGENT, entry.route)
         assertTrue(entry.refusal != VoiceRefusal.ECHO)
-        coVerify(exactly = 1) { r.orchestrator.ask("закрыты", any(), any(), any()) }
+        r.awaitHandedOff(listOf("что с окнами", "закрыты"))
     }
 
     // The capture age is taken when the echo check runs, so a slow start of the routing turn
     // (dispatch, overlay update) does not push the phrase past the single-word window.
     @Test fun `C3 one-word echo stays filtered when the routing turn starts late`() {
-        val orchestrator = orchestrator(AgentResult.Answer("Окна закрыты"))
-        val r = rig(orchestrator, ttsEnabled = true)
+        val r = rig(ttsEnabled = true)
 
-        r.askAgent("что с окнами")
-        runBlocking { withTimeout(WAIT_MS) { r.controller.routingJobForTest()?.join() } }
-        clearMocks(r.orchestrator, answers = false)
+        r.askAgent("что с окнами", spokenReply = "Окна закрыты")
 
         audible = true
         r.silence()
@@ -524,11 +471,11 @@ class VoiceControllerPlaybackGateTest {
 
         val entry = r.journal.entries.value.first() // the journal keeps the newest entry first
         assertEquals(VoiceRefusal.ECHO, entry.refusal)
-        coVerify(exactly = 0) { r.orchestrator.ask(any(), any(), any(), any()) }
+        r.awaitHandedOff(listOf("что с окнами"))
     }
 
     private companion object {
-        const val WAIT_MS = 5_000L
+        const val WAIT_MS = 10_000L
         const val FRAME_SAMPLES = 1600 // 100 ms at 16 kHz, like AudioCapture's reads
         const val FRAME_MS = 100L
     }

@@ -18,6 +18,9 @@ package com.bydmate.app.voice
  * - Empty transcripts (after normalization) are always treated as garbage echo.
  * - Both the 20s TTL and the 1.5s single-word window are evaluated at capture time
  *   (`now() - captureAgeMs`) so slow cloud recognition does not shift a phrase past its window.
+ *
+ * Thread-safe: the TTS queue/playback thread reports phrases and the capture thread reports
+ * playback ends while routing threads check transcripts.
  */
 class SelfEchoFilter(private val now: () -> Long = System::currentTimeMillis) {
     companion object {
@@ -44,6 +47,7 @@ class SelfEchoFilter(private val now: () -> Long = System::currentTimeMillis) {
      * Records a spoken TTS phrase at current time.
      * If buffer is full, oldest phrase is discarded.
      */
+    @Synchronized
     fun noteSpoken(text: String) {
         if (phraseBuffer.size >= MAX_PHRASES) {
             phraseBuffer.removeAt(0)
@@ -56,6 +60,7 @@ class SelfEchoFilter(private val now: () -> Long = System::currentTimeMillis) {
      * Marks the end of TTS playback at current time.
      * Used to enforce SHORT_ECHO_WINDOW_MS for single-word transcripts.
      */
+    @Synchronized
     fun onPlaybackEnd() {
         playbackEnds = (playbackEnds + now()).takeLast(MAX_PLAYBACK_ENDS)
     }
@@ -72,6 +77,7 @@ class SelfEchoFilter(private val now: () -> Long = System::currentTimeMillis) {
      *
      * Returns false otherwise (treat as legitimate user command).
      */
+    @Synchronized
     fun isEcho(transcript: String, captureAgeMs: Long = 0L): Boolean {
         val transcriptWords = normalize(transcript)
 

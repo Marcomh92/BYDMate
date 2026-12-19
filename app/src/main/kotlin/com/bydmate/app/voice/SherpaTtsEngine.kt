@@ -38,6 +38,235 @@ internal class TtsSamplesCallback(
     override fun invoke(samples: FloatArray): Int = onSamples(samples)
 }
 
+/**
+ * Playback-timeline message events for the offline queue.
+ *
+ * The queue writes sentences ahead of playback into the track's look-ahead buffer, so write time
+ * is not audible time. The worker records each message's [Window] as track frame positions plus
+ * the wall-clock floor predicted for those frames; a daemon watcher peeks at the track head and
+ * reports start once playback reaches the message's first frame and end once it reaches the last
+ * frame recorded before the boundary's pause silence. When the head stalls, the predicted floor
+ * is the fallback. [finish] closes the timeline after the queue drained and, when a watcher thread
+ * exists, waits (bounded) for the watcher to flush remaining events and drained; without one it
+ * flushes synchronously. A superseded queue ([isCurrent] false) delivers nothing further.
+ * Listeners run under [pumpLock], never under [lock].
+ *
+ * The constructor defaults keep production behaviour unchanged (Android elapsed clock, Android
+ * track head, background watcher). Deterministic tests inject a virtual clock and a fake track's
+ * head reader with [backgroundWatcher] false, drive [onAudioWritten]/[onMessageBoundary], advance
+ * their clock and head, call [pumpOnce] to deliver due events, and [finish] flushes the rest
+ * synchronously on the caller thread. [trackHead] must accept every handle type stored in
+ * [AudioWrite.track] (production stores the `AudioTrack`, tests a fake track object); a cast
+ * failure or thrown read degrades to the stalled-head wall-clock floor instead of failing the poll.
+ */
+internal class MessageAudioTimeline(
+    private val events: SpeechMessageEvents,
+    private val isCurrent: () -> Boolean,
+    private val clockMs: () -> Long = { SystemClock.elapsedRealtime() },
+    private val trackHead: (Any) -> Long = {
+        (it as AudioTrack).playbackHeadPosition.toLong() and 0xFFFFFFFFL
+    },
+    private val backgroundWatcher: Boolean = true,
+) {
+    private class Window(val id: Int, val track: Any, val startFrame: Long, val startAtMs: Long) {
+        var endFrame: Long = startFrame
+        var endAtMs: Long = startAtMs
+        var finalized: Boolean = false
+        var startEmitted: Boolean = false
+        var endEmitted: Boolean = false
+    }
+
+    private class Emission(val id: Int, val start: Boolean)
+
+    private class Batch(val emissions: List<Emission>, val closing: Boolean)
+
+    /** Track head + timing inputs shared by one due-window scan pass. */
+    private class Scan(
+        val activeTrack: Any?,
+        val head: Long,
+        val stalled: Boolean,
+        val flushAll: Boolean,
+        val now: Long,
+    )
+
+    /** One audible write's track positions and predicted audible floors. [track] is an identity
+     *  handle; its current head is read through the timeline's head reader. */
+    class AudioWrite(
+        val track: Any,
+        val framesBefore: Long,
+        val startFloorMs: Long,
+        val written: Int,
+        val floorAfterMs: Long,
+    )
+
+    private val lock = Any()
+    // Serializes [pumpOnce]: acquired before [lock] (never the reverse) and held while listeners
+    // run, so concurrent pumpers cannot collect batches out of delivery order.
+    private val pumpLock = Any()
+    private val windows = mutableListOf<Window>()
+    private var active: Window? = null
+    private var closed = false
+    private var watcher: Thread? = null
+    // Poller-only head tracking, guarded by [lock]; updated by pumpOnce from the watcher or a
+    // synchronous finish/test caller.
+    private var lastTrack: Any? = null
+    private var lastHead = -1L
+    private var lastHeadAdvanceMs = 0L
+
+    /** Records [write]'s audible frames for message [messageId]; [AudioWrite.startFloorMs] is
+     *  the audible floor its first frame starts at and [AudioWrite.floorAfterMs] the floor at
+     *  which its last frame ends. Production: worker thread only; deterministic tests with
+     *  [backgroundWatcher] false call it from the single test thread. */
+    fun onAudioWritten(messageId: Int, write: AudioWrite) {
+        synchronized(lock) {
+            val current = active
+            val endFrame = write.framesBefore + write.written
+            if (current != null && current.id == messageId) {
+                current.endFrame = endFrame
+                current.endAtMs = write.floorAfterMs
+                return
+            }
+            current?.finalized = true
+            val window = Window(messageId, write.track, write.framesBefore, write.startFloorMs)
+            window.endFrame = endFrame
+            window.endAtMs = write.floorAfterMs
+            windows += window
+            active = window
+            startWatcherLocked()
+        }
+    }
+
+    /** Finalizes the preceding message before the inter-message pause is written. Production:
+     *  worker only; deterministic tests may call it from their test thread. */
+    fun onMessageBoundary() {
+        synchronized(lock) {
+            active?.finalized = true
+            active = null
+        }
+    }
+
+    /** Called after the queue drained: flushes the remaining events and drained, then stops the
+     *  watcher. Without a watcher thread (nothing written, or a synchronous test timeline) the
+     *  remaining windows are flushed and drained emitted on the caller thread. */
+    fun finish() {
+        val thread = synchronized(lock) {
+            active?.finalized = true
+            active = null
+            closed = true
+            watcher
+        }
+        if (thread == null) {
+            pumpOnce()
+            return
+        }
+        runCatching { thread.join(WATCHER_JOIN_MS) }
+    }
+
+    // Caller holds [lock].
+    private fun startWatcherLocked() {
+        if (!backgroundWatcher || watcher != null) return
+        val thread = Thread(Runnable { runWatcher() }, WATCHER_THREAD_NAME)
+        thread.isDaemon = true
+        watcher = thread
+        thread.start()
+    }
+
+    private fun runWatcher() {
+        try {
+            while (isCurrent()) {
+                if (pumpOnce()) break
+                Thread.sleep(POLL_MS)
+            }
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+    }
+
+    /** Delivers the events due at the current [clockMs] and track head, serialized by [pumpLock]
+     *  across callers; listeners run under [pumpLock], never under [lock], and must not call back
+     *  into this timeline synchronously. The background watcher calls this every [POLL_MS];
+     *  deterministic tests with [backgroundWatcher] false call it from their single test thread
+     *  after advancing the fake clock or head. Returns true once the timeline is closed and the
+     *  final drained callback was attempted (even if the tracker suppressed delivery because
+     *  [isCurrent] is false or no listener is installed). */
+    internal fun pumpOnce(): Boolean = synchronized(pumpLock) {
+        val batch = synchronized(lock) { collectDueLocked(clockMs()) }
+        deliver(batch.emissions)
+        if (batch.closing) {
+            events.drained(isCurrent)
+            true
+        } else {
+            false
+        }
+    }
+
+    // Caller holds [lock].
+    @Suppress("CyclomaticComplexMethod") // ordered window scan: start then end, stopping at the first pending event
+    private fun collectDueLocked(now: Long): Batch {
+        val activeTrack = windows.lastOrNull()?.track
+        val head = activeTrack?.let {
+            runCatching { trackHead(it) }.getOrDefault(-1L)
+        } ?: -1L
+        if (activeTrack !== lastTrack) {
+            lastTrack = activeTrack
+            lastHead = head
+            lastHeadAdvanceMs = now
+        } else if (head > lastHead) {
+            lastHead = head
+            lastHeadAdvanceMs = now
+        }
+        val stalled = now - lastHeadAdvanceMs >= HEAD_STALL_MS
+        val scan = Scan(activeTrack, head, stalled, closed, now)
+        val due = mutableListOf<Emission>()
+        for (window in windows) {
+            if (!collectWindowDue(window, scan, due)) break
+        }
+        return Batch(due, scan.flushAll)
+    }
+
+    /** Appends the events [window] is due for in order, returning false when the scan must stop
+     *  at this window (its start/end is not due yet, or the next message may not be reached).
+     *  Caller holds the lock. */
+    @Suppress("ReturnCount") // two pending-event exits are the scan contract, not error paths
+    private fun collectWindowDue(window: Window, scan: Scan, due: MutableList<Emission>): Boolean {
+        val windowHead = if (window.track === scan.activeTrack) scan.head else -1L
+        val windowStalled = scan.stalled || window.track !== scan.activeTrack
+        if (!window.startEmitted) {
+            val startDue = scan.flushAll ||
+                dueFor(window.startFrame, window.startAtMs, scan.now, windowStalled, windowHead)
+            if (!startDue) return false
+            window.startEmitted = true
+            due += Emission(window.id, start = true)
+        }
+        if (!window.finalized && !scan.flushAll) return false
+        if (!window.endEmitted) {
+            val endDue = scan.flushAll ||
+                dueFor(window.endFrame, window.endAtMs, scan.now, windowStalled, windowHead)
+            if (!endDue) return false
+            window.endEmitted = true
+            due += Emission(window.id, start = false)
+        }
+        return true
+    }
+
+    private fun deliver(emissions: List<Emission>) {
+        for (emission in emissions) {
+            if (emission.start) events.messageStarted(emission.id, isCurrent)
+            else events.messageEnded(emission.id, isCurrent)
+        }
+    }
+
+    private fun dueFor(frame: Long, atMs: Long, now: Long, stalled: Boolean, head: Long): Boolean =
+        head >= frame || (stalled && now >= atMs)
+
+    private companion object {
+        const val WATCHER_THREAD_NAME = "tts-message-events"
+        const val POLL_MS = 20L
+        const val HEAD_STALL_MS = 250L
+        const val WATCHER_JOIN_MS = 1_000L
+    }
+}
+
 /** sherpa-onnx piper VITS TTS. All JNI access is confined to this class and
  *  runs on a single worker thread; construction touches no native code.
  *  Streaming: generateWithCallback feeds float PCM chunks into an
@@ -398,6 +627,22 @@ class SherpaTtsEngine(
         return awaitWriteOutcome(writeOutcome, STREAM_WAIT_BOUND_MS)
     }
 
+    /** Blocks until the single worker finished the in-flight drain wait: playPcm()'s drain runs
+     *  on the worker after the calling thread already got its write outcome, so a barrier task
+     *  queued behind it completes only once the written audio actually played out. Bounded by
+     *  [DRAIN_TIMEOUT_MS]; a superseded drain bails immediately on the generation check. */
+    override fun awaitPlaybackDrained() {
+        if (worker.isShutdown) return
+        val barrier = CompletableFuture<Unit>()
+        val queued = runCatching { worker.execute { barrier.complete(Unit) } }.isSuccess
+        if (!queued) return
+        runCatching { barrier.get(DRAIN_TIMEOUT_MS, TimeUnit.MILLISECONDS) }
+            .onFailure { e ->
+                if (e is InterruptedException) Thread.currentThread().interrupt()
+                else if (e !is TimeoutException) Log.w(TAG, "awaitPlaybackDrained failed", e)
+            }
+    }
+
     /** Worker-thread body of [playPcmStream]: plays one stream, settles exactly once (with
      *  stream-relative frames), then publishes the outcome. Also settles on supersession/failure. */
     private fun runStreamPlayback(
@@ -662,6 +907,15 @@ class SherpaTtsEngine(
         private val pausePending = AtomicBoolean(false)
         private val hasEnqueuedText = AtomicBoolean(false)
         @Volatile private var speechStartListener: (() -> Unit)? = null
+        // Message-level timeline: the id advances at every endMessage() boundary (matching the
+        // online segmenter's messageIndex); the tracker emits ordered, once-only, failure-safe
+        // callbacks and the timeline defers start/end to the track's playback timeline.
+        private val messageEvents = SpeechMessageEvents()
+        private val timeline = MessageAudioTimeline(
+            events = messageEvents,
+            isCurrent = { generation.get() == myGen },
+        )
+        private val currentMessageId = AtomicInteger(0)
 
         override suspend fun awaitPlayed() = played.await()
 
@@ -669,22 +923,33 @@ class SherpaTtsEngine(
             speechStartListener = listener
         }
 
+        override fun setMessageListener(listener: TtsEngine.SpeechQueue.MessageListener?) {
+            messageEvents.setListener(listener)
+        }
+
         override fun endMessage() {
-            if (hasEnqueuedText.get()) pausePending.set(true)
+            if (hasEnqueuedText.get()) {
+                pausePending.set(true)
+                // Finalize the message's playback window in queue order, so its end event is
+                // not held back while the queue waits open for the next message or finish().
+                worker.execute { if (generation.get() == myGen) timeline.onMessageBoundary() }
+            }
+            currentMessageId.incrementAndGet()
         }
 
         override fun enqueue(text: String): Boolean {
             if (text.isBlank() || generation.get() != myGen) return false
+            val messageId = currentMessageId.get()
             if (pausePending.getAndSet(false)) {
                 worker.execute { writeInterMessagePause() }
             }
             hasEnqueuedText.set(true)
-            worker.execute { synthesizeAndWrite(text) }
+            worker.execute { synthesizeAndWrite(text, messageId) }
             return true
         }
 
         /** Synthesizes [text] and appends it to the shared track on the worker thread. */
-        private fun synthesizeAndWrite(text: String) {
+        private fun synthesizeAndWrite(text: String, messageId: Int) {
             if (generation.get() != myGen) return
             runCatching {
                 val engine = tts ?: createTts()?.also {
@@ -711,39 +976,59 @@ class SherpaTtsEngine(
                 )
                 Log.i(TAG, "synth done (queued): samples=${samples?.size} generation ok=${generation.get() == myGen}")
                 if (samples != null && samples.isNotEmpty() && generation.get() == myGen) {
-                    // Same underrun-disable guard as speak(): start the track only with the
-                    // sentence in hand. The first sentence of a queue synthesizes for seconds
-                    // while an already-started track would starve ACTIVE and get disabled;
-                    // for later sentences the track is still playing and play() is skipped.
-                    if (out.playState != AudioTrack.PLAYSTATE_PLAYING) out.play()
-                    // See the speak() comment: publish before the blocking write, same
-                    // ordering fix for queued sentences.
-                    val written = writeSentence(
-                        samples = samples,
-                        write = { out.write(it, 0, it.size, AudioTrack.WRITE_BLOCKING) },
-                        publish = {
-                            pendingTarget =
-                                PendingTarget(myGen, trackFramesWritten + samples.size)
-                            stampAudibleClock(samples.size, engine.sampleRate())
-                        },
-                        stillCurrent = { generation.get() == myGen },
-                        retract = { pendingTarget = null; audibleUntilMs = 0L },
-                    )
-                    if (written > 0) {
-                        totalFramesWritten += written
-                        trackFramesWritten += written
-                        if (generation.get() == myGen) notifySpeechStart()
-                    }
+                    writeQueuedSentence(engine, out, samples, messageId)
                 }
                 // No drain and no speaking=false here: the queue stays hot for the next sentence.
             }.onFailure { Log.w(TAG, "tts enqueue failed", it) }
         }
 
+        /** Writes one synthesized sentence to the shared track and records its playback
+         *  timeline window for message [messageId]. Worker thread only. */
+        private fun writeQueuedSentence(engine: OfflineTts, out: AudioTrack, samples: FloatArray, messageId: Int) {
+            // Same underrun-disable guard as speak(): start the track only with the
+            // sentence in hand. The first sentence of a queue synthesizes for seconds
+            // while an already-started track would starve ACTIVE and get disabled;
+            // for later sentences the track is still playing and play() is skipped.
+            if (out.playState != AudioTrack.PLAYSTATE_PLAYING) out.play()
+            // See the speak() comment: publish before the blocking write, same
+            // ordering fix for queued sentences.
+            val framesBefore = trackFramesWritten
+            val startFloorMs = maxOf(audibleUntilMs, SystemClock.elapsedRealtime())
+            val written = writeSentence(
+                samples = samples,
+                write = { out.write(it, 0, it.size, AudioTrack.WRITE_BLOCKING) },
+                publish = {
+                    pendingTarget = PendingTarget(myGen, framesBefore + samples.size)
+                    stampAudibleClock(samples.size, engine.sampleRate())
+                },
+                stillCurrent = { generation.get() == myGen },
+                retract = { pendingTarget = null; audibleUntilMs = 0L },
+            )
+            if (written <= 0) return
+            totalFramesWritten += written
+            trackFramesWritten = framesBefore + written
+            if (generation.get() != myGen) return
+            notifySpeechStart()
+            if (generation.get() == myGen) {
+                timeline.onAudioWritten(
+                    messageId = messageId,
+                    write = MessageAudioTimeline.AudioWrite(
+                        track = out,
+                        framesBefore = framesBefore,
+                        startFloorMs = startFloorMs,
+                        written = written,
+                        floorAfterMs = audibleUntilMs,
+                    ),
+                )
+            }
+        }
+
         private fun notifySpeechStart() {
             if (generation.get() != myGen) return
-            val listener = speechStartListener ?: return
-            runCatching { listener() }
-                .onFailure { Log.w(TAG, "speech start listener failed: ${it.javaClass.simpleName}") }
+            speechStartListener?.let { listener ->
+                runCatching { listener() }
+                    .onFailure { Log.w(TAG, "speech start listener failed: ${it.javaClass.simpleName}") }
+            }
         }
 
         /** Writes the inter-message pause as silence into the shared track. Runs on the worker
@@ -751,9 +1036,10 @@ class SherpaTtsEngine(
          *  previous message's audio and the next message still synthesizes while it plays out. */
         private fun writeInterMessagePause() {
             if (generation.get() != myGen) return
+            timeline.onMessageBoundary()
             runCatching {
                 val engine = tts ?: return
-                val frames = (engine.sampleRate().toLong() * TtsEngine.INTER_MESSAGE_PAUSE_MS / 1000L).toInt()
+                val frames = interMessagePauseFrames(engine.sampleRate())
                 if (frames <= 0) return
                 val samples = FloatArray(frames)
                 val out = ensureTrackForRate(engine.sampleRate(), tailOwnerGen = myGen)
@@ -806,6 +1092,7 @@ class SherpaTtsEngine(
                     if (generation.get() == myGen) {
                         pendingTarget = null
                         _speaking.value = false
+                        timeline.finish()
                     }
                     played.complete(Unit)
                 }
@@ -1076,6 +1363,11 @@ class SherpaTtsEngine(
         /** The usage of the fallback track when the firmware rejects [primaryStreamType]. */
         internal fun fallbackUsage(legacyHeadUnit: Boolean): Int =
             if (legacyHeadUnit) AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE else TTS_USAGE
+
+        /** Frames of rendered inter-message silence at [sampleRate] Hz (INV-409); the pause writer
+         *  and the local timeline seam tests share this arithmetic. */
+        internal fun interMessagePauseFrames(sampleRate: Int): Int =
+            (sampleRate.toLong() * TtsEngine.INTER_MESSAGE_PAUSE_MS / 1000L).toInt()
 
         // The track buffer holds this many seconds of audio so a whole sentence's blocking write
         // returns while the sentence is still playing -- the worker then synthesizes the NEXT

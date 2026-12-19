@@ -35,7 +35,7 @@ class GoogleMapsNavigationProvider @Inject constructor(
         canObserveGuidance = true,
     )
 
-    // Seam for deterministic tests, same precedent as AgentOrchestrator.nowMs.
+    // Seam for deterministic tests.
     internal var nowMs: () -> Long = { System.currentTimeMillis() }
 
     override suspend fun execute(command: NavigationCommand): NavigationResult = when (command) {

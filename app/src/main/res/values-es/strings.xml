@@ -1246,8 +1246,6 @@
 
     <!-- Voice control -->
     <string name="settings_section_voice_agent">Asistente</string>
-    <string name="settings_voice_close_after_command_label">Cerrar asistente tras completar comando</string>
-    <string name="settings_voice_close_after_command_description">Tras completar un comando o respuesta, el asistente se cierra solo. Si hizo una pregunta, espera tu respuesta.</string>
     <string name="settings_voice_model_downloading">Descargando… %1$d%%</string>
     <string name="settings_voice_model_unpacking">Descomprimiendo… %1$d%%</string>
     <string name="voice_listening">Escuchando</string>
@@ -1335,12 +1333,8 @@
     <string name="settings_agent_memory_add_title">Añadir a la memoria</string>
     <string name="settings_agent_memory_edit_title">Editar dato</string>
     <string name="settings_agent_memory_field_label">Dato o preferencia</string>
-    <string name="settings_agent_memory_slot_free">Dato</string>
-    <string name="settings_agent_memory_slot_name">Nombre</string>
     <string name="settings_agent_memory_slot_climate">Clima</string>
     <string name="settings_agent_memory_slot_seat">Asientos</string>
-    <string name="settings_agent_memory_slot_charge">Carga</string>
-    <string name="settings_agent_memory_slot_nav">Navegación</string>
 
     <!-- Voice agent -->
     <string name="agent_enable_desc">Con internet, responde cualquier pregunta con sus propias palabras. Desactivado: solo comandos del coche sin internet.</string>

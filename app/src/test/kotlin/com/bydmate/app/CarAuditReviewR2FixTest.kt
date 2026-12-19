@@ -9,15 +9,6 @@ import android.database.Cursor
 import android.database.MatrixCursor
 import android.net.Uri
 import androidx.test.core.app.ApplicationProvider
-import com.bydmate.app.agent.AgentToolCall
-import com.bydmate.app.agent.AgentTools
-import com.bydmate.app.agent.agentTools
-import com.bydmate.app.data.docs.ChangelogDoc
-import com.bydmate.app.data.docs.ChangelogGroup
-import com.bydmate.app.data.docs.ChangelogGroupKind
-import com.bydmate.app.data.docs.ChangelogRelease
-import com.bydmate.app.data.docs.DocLanguage
-import com.bydmate.app.data.docs.InAppDocsRepository
 import com.bydmate.app.data.headunit.HuMetricsParser
 import com.bydmate.app.data.headunit.HuProcessInfo
 import com.bydmate.app.data.headunit.HuProcessSort
@@ -38,7 +29,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
-import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -102,60 +92,6 @@ class CarAuditReviewR2FixTest {
         setAppNightMode(savedUiMode)
         clearLocalePrefs()
     }
-
-    // ── R2-01 (C1): Unreleased-only changelog ───────────────────────────────
-
-    @Test
-    fun `R2-01 C1 get_app_changelog returns error when only Unreleased exists unless explicitly requested`() =
-        runTest {
-            val doc = changelogDocWithVersions("Unreleased")
-            val tools = agentToolsWithChangelog(doc)
-
-            for (argsJson in listOf("{}", """{"version":"latest"}""", """{"version":"current"}""")) {
-                val out = JSONObject(tools.execute(AgentToolCall("1", "get_app_changelog", argsJson)))
-                assertTrue(
-                    "Expected non-blank error for $argsJson when only Unreleased exists: $out",
-                    out.optString("error").isNotBlank(),
-                )
-                val hasUnreleased = out.has("releases") && (0 until out.getJSONArray("releases").length()).any { idx ->
-                    out.getJSONArray("releases").getJSONObject(idx).optString("version")
-                        .equals("Unreleased", ignoreCase = true)
-                }
-                assertFalse(
-                    "Must not return Unreleased in releases for $argsJson: $out",
-                    hasUnreleased,
-                )
-            }
-
-            val explicit = JSONObject(
-                tools.execute(AgentToolCall("4", "get_app_changelog", """{"version":"Unreleased"}""")),
-            )
-            val explicitReleases = explicit.getJSONArray("releases")
-            assertEquals(1, explicitReleases.length())
-            assertEquals("Unreleased", explicitReleases.getJSONObject(0).getString("version"))
-        }
-
-    // ── R2-02 (C4): Non-integer count rejection ─────────────────────────────
-
-    @Test
-    fun `R2-02 C4 get_app_changelog rejects non-integer counts and defaults to 1 while integer 2 works`() =
-        runTest {
-            val doc = changelogDocWithVersions("4.7.1", "4.7.0", "4.6.0")
-            val tools = agentToolsWithChangelog(doc)
-
-            for (argsJson in listOf("""{"count": 2.7}""", """{"count": "2.7"}""")) {
-                val out = JSONObject(tools.execute(AgentToolCall("1", "get_app_changelog", argsJson)))
-                val releases = out.getJSONArray("releases")
-                assertEquals(
-                    "Non-integer $argsJson must default to 1 release instead of truncating: $out",
-                    1,
-                    releases.length(),
-                )
-            }
-
-            val validOut = JSONObject(tools.execute(AgentToolCall("2", "get_app_changelog", """{"count": 2}""")))
-            assertEquals(2, validOut.getJSONArray("releases").length())
-        }
 
     // ── R2-03 (C10): Cold-start flicker & out-of-order carsettings reads ────
 
@@ -606,31 +542,6 @@ class CarAuditReviewR2FixTest {
         mockk<HelperClient>(relaxed = true).also {
             coEvery { it.readBatch(any()) } returns null
         }
-
-    private fun agentToolsWithChangelog(doc: ChangelogDoc): AgentTools {
-        val docs = mockk<InAppDocsRepository>(relaxed = true)
-        coEvery { docs.loadChangelog(any()) } returns doc
-        return agentTools(context = app).also {
-            it.injectV5Features(
-                themeController = mockk(relaxed = true),
-                headUnitMonitor = mockk(relaxed = true),
-                inAppDocs = docs,
-            )
-        }
-    }
-
-    private fun changelogDocWithVersions(vararg versions: String): ChangelogDoc = ChangelogDoc(
-        lang = DocLanguage.RU,
-        releases = versions.mapIndexed { idx, ver ->
-            ChangelogRelease(
-                version = ver,
-                date = if (ver.equals("Unreleased", ignoreCase = true)) "" else "2026-12-0${(9 - idx).coerceAtLeast(1)}",
-                groups = listOf(
-                    ChangelogGroup(ChangelogGroupKind.ADDED, "Новое", listOf("Изменение $ver")),
-                ),
-            )
-        },
-    )
 
     private fun parseDpOrIntConstants(source: String): Map<String, Int> {
         val map = mutableMapOf<String, Int>()

@@ -1,6 +1,5 @@
 package com.bydmate.app.agent.place
 
-import com.bydmate.app.agent.cards.TravelBasis
 import com.bydmate.app.agent.poi.GoogleRoutesDetourClient
 import com.bydmate.app.agent.poi.RouteAnchor
 import com.bydmate.app.data.automation.PlaceGeometry

@@ -2,7 +2,7 @@
 description: Why the assistant keeps one append-only session per conversation and renews it with a handover note.
 keywords: [agent, session, prefix-cache]
 status: Accepted
-related: [../features/ASSISTANT.md, ../ARCHITECTURE.md, 014-pending-surface-two-step-calling.md]
+related: [../features/ASSISTANT.md, ../ARCHITECTURE.md, 014-pending-surface-two-step-calling.md, 016-assistant-v2-harness.md]
 ---
 # ADR-011 Append-only assistant session for prefix-cache validity
 
@@ -20,6 +20,7 @@ The owner asked for one conversation per session whose history never changes, so
 - Past `SESSION_MAX_BODY_BYTES = 60_000` or `SESSION_MAX_MESSAGES = 60` the session is renewed with a ≤400-char handover note instead of truncating. Renewal is deferred while a pending-surface lease is active (ADR-014).
 - The whole dynamic system block is frozen at session start (`frozenSystem`), so both system messages are byte-stable for the session's life.
 - The inactivity window (`session_resume_window_sec`, default 45 s, clamp 10–300) is judged at trigger time against the previous answer's completion.
+- Amended by ADR-016 (AV-08/AV-15): the 60 KB / 60-message renewal becomes compaction at 40,000 bytes / 50 messages seeded with a digest, the frozen dynamic block becomes per-session System[0]+System[1] variants, and the 45 s resume window becomes the idle-minutes setting (default 10 min). Append-only history within a session is unchanged.
 
 ## Consequences
 

@@ -34,12 +34,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.bydmate.app.R
 import com.bydmate.app.agent.LlmConnectionResolver
+import com.bydmate.app.assistant.core.ReasoningEffort
 import com.bydmate.app.data.remote.OpenRouterModel
 import com.bydmate.app.diagnostics.Trace
 import com.bydmate.app.diagnostics.TraceArea
@@ -109,12 +111,11 @@ internal fun ModelSelectionCard(state: SettingsUiState, viewModel: SettingsViewM
                         Text(it, color = colors.socRed, fontSize = 12.sp, lineHeight = 16.sp)
                     }
                 }
-                else -> {
-                    SettingInfoRow(
-                        title = stringResource(R.string.settings_model_primary),
-                        description = state.googleModel.ifBlank { LlmConnectionResolver.DEFAULT_GOOGLE_MODEL },
-                    )
-                }
+                else -> GoogleModelField(
+                    state = state,
+                    viewModel = viewModel,
+                    label = stringResource(R.string.settings_conn_model_label),
+                )
             }
             if (primaryId != LlmConnectionResolver.ID_OPENROUTER && state.openRouterApiKey.isNotBlank()) {
                 SettingDivider()
@@ -128,6 +129,29 @@ internal fun ModelSelectionCard(state: SettingsUiState, viewModel: SettingsViewM
                     enabled = true,
                 )
             }
+            if (primaryId != LlmConnectionResolver.ID_GOOGLE && state.googleApiKey.isNotBlank()) {
+                SettingDivider()
+                GoogleModelField(
+                    state = state,
+                    viewModel = viewModel,
+                    label = stringResource(R.string.settings_google_model_label),
+                )
+            }
+            SettingDivider()
+            // Options follow [ReasoningEffort] entry order: minimal / low / medium.
+            SettingChipRow(
+                title = stringResource(R.string.settings_assistant_reasoning_effort_label),
+                description = stringResource(R.string.settings_assistant_reasoning_effort_hint),
+                options = listOf(
+                    stringResource(R.string.settings_assistant_reasoning_minimal),
+                    stringResource(R.string.settings_assistant_reasoning_low),
+                    stringResource(R.string.settings_assistant_reasoning_medium),
+                ),
+                selectedIndex = ReasoningEffort.entries.indexOf(state.assistantReasoningEffort).coerceAtLeast(0),
+                onSelect = { index ->
+                    ReasoningEffort.entries.getOrNull(index)?.let(viewModel::setAssistantReasoningEffort)
+                },
+            )
             SettingDivider()
             ConnDropdown(
                 label = stringResource(R.string.settings_model_fallback),
@@ -142,6 +166,22 @@ internal fun ModelSelectionCard(state: SettingsUiState, viewModel: SettingsViewM
             SettingHint(stringResource(R.string.settings_models_hint))
         }
     }
+}
+
+/** Editable Google direct model id under [label]; an empty value means [LlmConnectionResolver.DEFAULT_GOOGLE_MODEL]. */
+@Composable
+private fun GoogleModelField(state: SettingsUiState, viewModel: SettingsViewModel, label: String) {
+    SettingsTextField(
+        label = label,
+        value = state.googleModel,
+        onValueChange = { viewModel.saveGoogleModel(it) },
+        keyboardType = KeyboardType.Text,
+    )
+    // textSecondary, not SettingHint's textMuted default: muted is below 4.5:1 on cardSurfaceElevated.
+    SettingHint(
+        text = stringResource(R.string.settings_google_model_hint, LlmConnectionResolver.DEFAULT_GOOGLE_MODEL),
+        color = BydTheme.colors.textSecondary,
+    )
 }
 
 @Composable

@@ -2,7 +2,8 @@ package com.bydmate.app.voice
 
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
-import com.bydmate.app.agent.AgentOrchestrator
+import com.bydmate.app.assistant.AssistantEngine
+import com.bydmate.app.assistant.core.AssistantSettings
 import com.bydmate.app.data.automation.DispatchResult
 import com.bydmate.app.data.local.LocalePreferences
 import com.bydmate.app.util.AppStrings
@@ -37,6 +38,7 @@ class VoiceAutomationActionsSpeakTest {
 
     @After fun restoreLanguage() = lang("ru")
 
+    @Suppress("LongParameterList") // test factory: one knob per collaborator the cases tweak
     private fun makeActions(
         ttsEnabled: Boolean = true,
         voiceEnabled: Boolean = true,
@@ -47,7 +49,7 @@ class VoiceAutomationActionsSpeakTest {
             every { speak(any()) } returns speakOk
         },
         audioCapture: AudioCapture = mockk(relaxed = true),
-        orchestrator: AgentOrchestrator = mockk(relaxed = true),
+        engine: AssistantEngine = mockk(relaxed = true),
     ): Pair<VoiceAutomationActions, TtsEngine> {
         val gate = mockk<VoiceGate>()
         every { gate.isEnabled() } returns voiceEnabled
@@ -59,8 +61,9 @@ class VoiceAutomationActionsSpeakTest {
             ttsEngine = ttsEngine,
             audioCapture = audioCapture,
             gate = gate,
-            agentOrchestrator = dagger.Lazy { orchestrator },
+            assistantEngine = dagger.Lazy { engine },
             voiceController = dagger.Lazy { controller },
+            settings = mockk<AssistantSettings>(relaxed = true),
             context = mockk<Context>(relaxed = true),
             strings = strings,
         )
@@ -128,8 +131,9 @@ class VoiceAutomationActionsSpeakTest {
             ttsEngine = tts,
             audioCapture = mockk(relaxed = true),
             gate = gate,
-            agentOrchestrator = dagger.Lazy { mockk(relaxed = true) },
+            assistantEngine = dagger.Lazy { mockk<AssistantEngine>(relaxed = true) },
             voiceController = dagger.Lazy { controller },
+            settings = mockk<AssistantSettings>(relaxed = true),
             context = mockk(relaxed = true),
             strings = strings,
         )

@@ -2,8 +2,12 @@ package com.bydmate.app.voice
 
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
-import com.bydmate.app.agent.AgentOrchestrator
-import com.bydmate.app.agent.AgentResult
+import com.bydmate.app.assistant.AssistantEngine
+import com.bydmate.app.assistant.DetachedTurnResult
+import com.bydmate.app.assistant.core.AssistantFailure
+import com.bydmate.app.assistant.core.AssistantSettings
+import com.bydmate.app.assistant.core.TurnOutcome
+import com.bydmate.app.assistant.core.TurnOutput
 import com.bydmate.app.data.local.LocalePreferences
 import com.bydmate.app.util.AppStrings
 import io.mockk.coEvery
@@ -39,6 +43,7 @@ class VoiceAutomationActionsAgentQueryTest {
     @After fun restoreLanguage() = lang("ru")
 
     // Factory duplicated from VoiceAutomationActionsSpeakTest — duplication in tests is fine.
+    @Suppress("LongParameterList") // test factory: one knob per collaborator the cases tweak
     private fun makeActions(
         ttsEnabled: Boolean = true,
         voiceEnabled: Boolean = true,
@@ -49,7 +54,7 @@ class VoiceAutomationActionsAgentQueryTest {
             every { speak(any()) } returns speakOk
         },
         audioCapture: AudioCapture = mockk(relaxed = true),
-        orchestrator: AgentOrchestrator = mockk(relaxed = true),
+        engine: AssistantEngine = mockk(relaxed = true),
     ): Pair<VoiceAutomationActions, TtsEngine> {
         val gate = mockk<VoiceGate>()
         every { gate.isEnabled() } returns voiceEnabled
@@ -61,8 +66,9 @@ class VoiceAutomationActionsAgentQueryTest {
             ttsEngine = ttsEngine,
             audioCapture = audioCapture,
             gate = gate,
-            agentOrchestrator = dagger.Lazy { orchestrator },
+            assistantEngine = dagger.Lazy { engine },
             voiceController = dagger.Lazy { controller },
+            settings = mockk<AssistantSettings> { every { voiceLanguage() } returns VoiceLanguage.RU },
             context = mockk<Context>(relaxed = true),
             strings = strings,
         )
@@ -72,66 +78,120 @@ class VoiceAutomationActionsAgentQueryTest {
         return actions to ttsEngine
     }
 
+    /** A detached turn that completed with [reply] (null = no reply text). */
+    private fun completed(reply: String?): DetachedTurnResult = DetachedTurnResult.Completed(
+        mockk<TurnOutput> {
+            every { outcome } returns TurnOutcome.COMPLETED
+            every { finalReply } returns reply
+            every { failure } returns null
+        },
+    )
+
+    /** A detached turn that failed with the typed [key]. */
+    private fun failed(key: AssistantFailure): DetachedTurnResult = DetachedTurnResult.Completed(
+        mockk<TurnOutput> {
+            every { outcome } returns TurnOutcome.FAILED
+            every { failure } returns key
+            every { finalReply } returns null
+        },
+    )
+
     @Test fun `answer is spoken and reported as success`() = runTest {
-        val orch = mockk<AgentOrchestrator>()
-        coEvery { orch.askDetached("сводка погоды") } returns AgentResult.Answer("Солнечно", emptyList())
-        val (actions, tts) = makeActions(orchestrator = orch)
+        val engine = mockk<AssistantEngine>()
+        coEvery { engine.runDetached("сводка погоды") } returns completed("Солнечно")
+        val (actions, tts) = makeActions(engine = engine)
         val r = actions.agentQuery("сводка погоды")
         assertTrue(r.success)
         verify(exactly = 1) { tts.speak("Солнечно") }
     }
 
+    // L4: COMPLETED with no reply text (null finalReply) is the blank-reply branch of
+    // speakAgentOutput: failure with the speak-failed reason, and nothing is spoken.
+    @Test fun `completed turn with null reply fails with speak failed reason and never speaks`() = runTest {
+        val engine = mockk<AssistantEngine>()
+        coEvery { engine.runDetached(any()) } returns completed(null)
+        val (actions, tts) = makeActions(engine = engine)
+        val r = actions.agentQuery("тест")
+        assertFalse(r.success)
+        assertEquals("озвучка не запустилась", r.reason)
+        verify(exactly = 0) { tts.speak(any()) }
+    }
+
     @Test fun `agent disabled maps to failure with reason`() = runTest {
-        val orch = mockk<AgentOrchestrator>()
-        coEvery { orch.askDetached(any()) } returns AgentResult.Disabled
-        val (actions, _) = makeActions(orchestrator = orch)
+        val engine = mockk<AssistantEngine>()
+        coEvery { engine.runDetached(any()) } returns failed(AssistantFailure.DISABLED)
+        val (actions, _) = makeActions(engine = engine)
         val r = actions.agentQuery("тест")
         assertFalse(r.success)
         assertEquals("агент выключен в настройках", r.reason)
     }
 
     @Test fun `blank prompt - refused without calling the agent`() = runTest {
-        val orch = mockk<AgentOrchestrator>(relaxed = true)
-        val (actions, _) = makeActions(orchestrator = orch)
+        val engine = mockk<AssistantEngine>(relaxed = true)
+        val (actions, _) = makeActions(engine = engine)
         val r = actions.agentQuery("   ")
         assertFalse(r.success)
         assertEquals("не задан запрос", r.reason)
-        coVerify(exactly = 0) { orch.askDetached(any()) }
+        coVerify(exactly = 0) { engine.runDetached(any()) }
+    }
+
+    @Test fun `busy engine maps to the voice busy reason`() = runTest {
+        val engine = mockk<AssistantEngine>()
+        coEvery { engine.runDetached(any()) } returns DetachedTurnResult.Busy
+        val (actions, _) = makeActions(engine = engine)
+        val r = actions.agentQuery("тест")
+        assertFalse(r.success)
+        assertEquals("другое голосовое действие ещё выполняется", r.reason)
+    }
+
+    @Test fun `cancelled turn maps to the session active reason`() = runTest {
+        val engine = mockk<AssistantEngine>()
+        coEvery { engine.runDetached(any()) } returns DetachedTurnResult.Completed(
+            mockk<TurnOutput> {
+                every { outcome } returns TurnOutcome.CANCELLED
+                every { finalReply } returns null
+                every { failure } returns null
+            },
+        )
+        val (actions, _) = makeActions(engine = engine)
+        val r = actions.agentQuery("тест")
+        assertFalse(r.success)
+        assertEquals("идёт голосовая сессия, действие пропущено", r.reason)
     }
 
     @Test fun `agent error message is surfaced as the failure reason`() = runTest {
-        val orch = mockk<AgentOrchestrator>()
-        coEvery { orch.askDetached(any()) } returns AgentResult.Error("Нет связи с сервером, скажи простую команду")
-        val (actions, _) = makeActions(orchestrator = orch)
+        val engine = mockk<AssistantEngine>()
+        coEvery { engine.runDetached(any()) } returns failed(AssistantFailure.NO_CONNECTION)
+        val (actions, _) = makeActions(engine = engine)
         assertEquals("Нет связи с сервером, скажи простую команду", actions.agentQuery("тест").reason)
     }
 
     @Test fun `cooldown blocks a second query and lets it pass after the window`() = runTest {
-        val orch = mockk<AgentOrchestrator>()
-        coEvery { orch.askDetached(any()) } returns AgentResult.Answer("ок", emptyList())
-        val (actions, _) = makeActions(orchestrator = orch)
+        val engine = mockk<AssistantEngine>()
+        coEvery { engine.runDetached(any()) } returns completed("ок")
+        val (actions, _) = makeActions(engine = engine)
         var clock = 1_000_000L
         actions.nowMs = { clock }
         assertTrue(actions.agentQuery("раз").success)
         assertFalse(actions.agentQuery("два").success)          // inside cooldown
         clock += VoiceAutomationActions.AGENT_QUERY_COOLDOWN_MS + 1
         assertTrue(actions.agentQuery("три").success)           // window passed
-        coVerify(exactly = 2) { orch.askDetached(any()) }
+        coVerify(exactly = 2) { engine.runDetached(any()) }
     }
 
     @Test fun `prompt is trimmed to the length cap`() = runTest {
-        val orch = mockk<AgentOrchestrator>()
-        coEvery { orch.askDetached(any()) } returns AgentResult.Answer("ок", emptyList())
-        val (actions, _) = makeActions(orchestrator = orch)
+        val engine = mockk<AssistantEngine>()
+        coEvery { engine.runDetached(any()) } returns completed("ок")
+        val (actions, _) = makeActions(engine = engine)
         actions.agentQuery("а".repeat(2_000))
-        coVerify { orch.askDetached(match { it.length == VoiceAutomationActions.MAX_PROMPT_CHARS }) }
+        coVerify { engine.runDetached(match { it.length == VoiceAutomationActions.MAX_PROMPT_CHARS }) }
     }
 
     @Test fun `live voice session drops the query without calling the agent`() = runTest {
-        val orch = mockk<AgentOrchestrator>(relaxed = true)
-        val (actions, _) = makeActions(orchestrator = orch, listening = true)
+        val engine = mockk<AssistantEngine>(relaxed = true)
+        val (actions, _) = makeActions(engine = engine, listening = true)
         assertFalse(actions.agentQuery("тест").success)
-        coVerify(exactly = 0) { orch.askDetached(any()) }
+        coVerify(exactly = 0) { engine.runDetached(any()) }
     }
 
     // Race condition: session becomes active WHILE the agent query is in flight.
@@ -144,12 +204,12 @@ class VoiceAutomationActionsAgentQueryTest {
             every { speak(any()) } returns true
         }
         val capture = mockk<AudioCapture>(relaxed = true)
-        val orch = mockk<AgentOrchestrator>()
+        val engine = mockk<AssistantEngine>()
         // Flip listening=true before returning the answer, simulating a session that started
         // while the LLM call was in flight.
-        coEvery { orch.askDetached(any()) } coAnswers {
+        coEvery { engine.runDetached(any()) } coAnswers {
             listeningFlow.value = true
-            AgentResult.Answer("Ответ агента", emptyList())
+            completed("Ответ агента")
         }
         val gate = mockk<VoiceGate>()
         every { gate.isEnabled() } returns true
@@ -162,8 +222,9 @@ class VoiceAutomationActionsAgentQueryTest {
             ttsEngine = tts,
             audioCapture = capture,
             gate = gate,
-            agentOrchestrator = dagger.Lazy { orch },
+            assistantEngine = dagger.Lazy { engine },
             voiceController = dagger.Lazy { controller },
+            settings = mockk<AssistantSettings> { every { voiceLanguage() } returns VoiceLanguage.RU },
             context = mockk(relaxed = true),
             strings = strings,
         )
@@ -177,16 +238,16 @@ class VoiceAutomationActionsAgentQueryTest {
         verify(exactly = 0) { capture.duckMusic() }
     }
 
-    // Timeout: askDetached suspends longer than AGENT_QUERY_TIMEOUT_MS.
+    // Timeout: runDetached suspends longer than AGENT_QUERY_TIMEOUT_MS.
     // The returned reason must be the exact timeout string, AND the cooldown must be stamped
     // before the call so a second immediate call is blocked (stamp-before-call invariant).
     @Test fun `timeout returns correct reason and stamps cooldown`() = runTest {
-        val orch = mockk<AgentOrchestrator>()
-        coEvery { orch.askDetached(any()) } coAnswers {
+        val engine = mockk<AssistantEngine>()
+        coEvery { engine.runDetached(any()) } coAnswers {
             delay(120_000L) // exceeds AGENT_QUERY_TIMEOUT_MS (60 s) under virtual time
-            AgentResult.Answer("никогда", emptyList())
+            completed("никогда")
         }
-        val (actions, _) = makeActions(orchestrator = orch)
+        val (actions, _) = makeActions(engine = engine)
         var clock = 1_000_000L
         actions.nowMs = { clock }
 
@@ -205,19 +266,19 @@ class VoiceAutomationActionsAgentQueryTest {
 
     @Test fun `refusals follow the app language`() = runTest {
         lang("en")
-        val disabled = mockk<AgentOrchestrator>()
-        coEvery { disabled.askDetached(any()) } returns AgentResult.Disabled
-        val slow = mockk<AgentOrchestrator>()
-        coEvery { slow.askDetached(any()) } coAnswers {
+        val disabled = mockk<AssistantEngine>()
+        coEvery { disabled.runDetached(any()) } returns failed(AssistantFailure.DISABLED)
+        val slow = mockk<AssistantEngine>()
+        coEvery { slow.runDetached(any()) } coAnswers {
             delay(120_000L)
-            AgentResult.Answer("never", emptyList())
+            completed("never")
         }
-        val (timed, _) = makeActions(orchestrator = slow)
+        val (timed, _) = makeActions(engine = slow)
         timed.nowMs = { 1_000_000L }
 
         val reasons = listOf(
             makeActions().first.agentQuery(" ").reason!!,
-            makeActions(orchestrator = disabled).first.agentQuery("x").reason!!,
+            makeActions(engine = disabled).first.agentQuery("x").reason!!,
             timed.agentQuery("x").reason!!,
             timed.agentQuery("x").reason!!,    // inside the cooldown
         )

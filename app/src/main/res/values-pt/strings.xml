@@ -1336,12 +1336,8 @@
     <string name="settings_agent_memory_add_title">Adicionar à memória</string>
     <string name="settings_agent_memory_edit_title">Editar registro</string>
     <string name="settings_agent_memory_field_label">Fato ou preferência</string>
-    <string name="settings_agent_memory_slot_free">Fato</string>
-    <string name="settings_agent_memory_slot_name">Nome</string>
     <string name="settings_agent_memory_slot_climate">Clima</string>
     <string name="settings_agent_memory_slot_seat">Bancos</string>
-    <string name="settings_agent_memory_slot_charge">Recarga</string>
-    <string name="settings_agent_memory_slot_nav">Navegação</string>
     <string name="settings_section_service_title">Serviço e dados</string>
     <string name="settings_battery_capacity_desc">Usado para estimar autonomia e custo</string>
     <string name="settings_tariff_trip_desc">Qual tarifa usar para o custo das viagens</string>
@@ -1395,8 +1391,6 @@
     <string name="automation_voice_phrase_taken">Esta frase já está em uso: %1$s</string>
 
     <!-- Voice agent settings -->
-    <string name="settings_voice_close_after_command_label">Fechar o agente após um comando concluído</string>
-    <string name="settings_voice_close_after_command_description">Depois de um comando concluído ou de uma resposta, o agente fecha sozinho. Se o agente fez uma pergunta, ele espera a resposta.</string>
     <string name="settings_voice_model_downloading">Baixando… %1$d%%</string>
     <string name="settings_voice_model_unpacking">Descompactando… %1$d%%</string>
     <string name="voice_listening">Ouvindo</string>

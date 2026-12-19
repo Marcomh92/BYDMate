@@ -1,0 +1,142 @@
+package com.bydmate.app.assistant.voice
+
+import android.util.Log
+import com.bydmate.app.assistant.stage.SpeechEventListener
+import com.bydmate.app.assistant.stage.SpeechQueueHandle
+import com.bydmate.app.assistant.stage.StageSpeech
+import com.bydmate.app.voice.TtsEngine
+
+/**
+ * Production [StageSpeech] over the voice stack's [TtsEngine] (Section 4.10, AV-14).
+ *
+ * [start] begins a fresh [TtsEngine.SpeechQueue], installs its message listener before the
+ * first message is enqueued and forwards `onMessageAudioStart`, `onMessageAudioEnd` and
+ * `onDrained` to the Stage's listener in order. [stop] detaches the listener first and then
+ * stops TTS, so no event reaches the Stage after it; a callback already in flight on the
+ * queue's thread is ignored by the detached handle. When the queue cannot start (TTS off,
+ * engine not ready) [start] returns null and the Stage displays without speech.
+ *
+ * [onSpoken] receives the text of every message whose audio actually started, once per message
+ * and before the Stage's listener sees the start (AV-14: only a started message is what the
+ * driver heard). The production binding is the voice stack's self-echo filter, so a reply or app
+ * phrase the microphone picks up is recognized as our own speech. Text of a message that never
+ * started audio — blank, refused by the queue or superseded before its first frame — is never
+ * reported; a throwing callback is logged and never breaks playback.
+ */
+class SpeechSink(
+    private val tts: TtsEngine,
+    private val onSpoken: (String) -> Unit = {},
+) : StageSpeech {
+
+    private val lock = Any()
+    private var handle: SinkHandle? = null
+
+    override fun start(listener: SpeechEventListener): SpeechQueueHandle? {
+        val queue = runCatching { tts.startQueue() }.getOrElse { error ->
+            Log.w(TAG, "speech queue unavailable", error)
+            null
+        } ?: return null
+        val reportSpoken: (String) -> Unit = { text ->
+            runCatching { onSpoken(text) }.onFailure { error -> Log.w(TAG, "spoken-text report failed", error) }
+        }
+        val fresh = SinkHandle(queue, listener, reportSpoken)
+        val previous = synchronized(lock) { handle.also { handle = fresh } }
+        previous?.detach()
+        queue.setMessageListener(fresh.messageListener)
+        if (fresh.isDetached()) {
+            // stop() ran between startQueue() and the listener install: finish the teardown.
+            queue.setMessageListener(null)
+            return null
+        }
+        return fresh
+    }
+
+    override fun stop() {
+        val current = synchronized(lock) { handle.also { handle = null } }
+        current?.detach()
+        runCatching { tts.stop() }.onFailure { error -> Log.w(TAG, "tts stop failed", error) }
+    }
+
+    /**
+     * One started queue: forwards its listener callbacks until [detach] (a superseding [start]
+     * or [stop]) marks it inactive, then drops every further callback. It also remembers the
+     * text enqueued for each queue message and reports it once, when the queue reports that
+     * message's audio start.
+     */
+    private class SinkHandle(
+        private val queue: TtsEngine.SpeechQueue,
+        private val listener: SpeechEventListener,
+        private val onSpoken: (String) -> Unit,
+    ) : SpeechQueueHandle {
+
+        @Volatile
+        private var active = true
+
+        // Text enqueued per queue message id: ids start at 0 and advance by one at every
+        // endMessage() boundary (see TtsEngine.SpeechQueue.setMessageListener). textLock guards
+        // these two fields only and is never held while the queue or a listener runs.
+        private val textLock = Any()
+        private var currentId = 0
+        private val pendingText = HashMap<Int, StringBuilder>()
+
+        val messageListener: TtsEngine.SpeechQueue.MessageListener =
+            object : TtsEngine.SpeechQueue.MessageListener {
+                override fun onMessageAudioStart(id: Int) {
+                    if (!active) return
+                    val text = synchronized(textLock) { pendingText.remove(id)?.toString() }
+                    if (!text.isNullOrBlank()) onSpoken(text)
+                    listener.onMessageAudioStart(id)
+                }
+
+                override fun onMessageAudioEnd(id: Int) {
+                    if (active) listener.onMessageAudioEnd(id)
+                }
+
+                override fun onDrained() {
+                    if (active) listener.onDrained()
+                }
+            }
+
+        fun isDetached(): Boolean = !active
+
+        fun detach() {
+            active = false
+            runCatching { queue.setMessageListener(null) }
+        }
+
+        override fun enqueue(text: String): Boolean {
+            if (!active) return false
+            val recorded = text.isNotBlank()
+            if (recorded) {
+                synchronized(textLock) {
+                    // Recorded before the queue call: a queue may report the message's audio
+                    // start synchronously from inside enqueue.
+                    val message = pendingText.getOrPut(currentId) { StringBuilder() }
+                    if (message.isNotEmpty()) message.append(' ')
+                    message.append(text)
+                }
+            }
+            val accepted = queue.enqueue(text)
+            if (!accepted && recorded) {
+                // The queue refused non-blank text (a superseded queue): the message will not
+                // start audio, so nothing is primed for it.
+                synchronized(textLock) { pendingText.remove(currentId) }
+            }
+            return accepted
+        }
+
+        override fun endMessage() {
+            if (!active) return
+            synchronized(textLock) { currentId++ }
+            queue.endMessage()
+        }
+
+        override fun finish() {
+            if (active) queue.finish()
+        }
+    }
+
+    private companion object {
+        const val TAG = "AssistantSpeech"
+    }
+}

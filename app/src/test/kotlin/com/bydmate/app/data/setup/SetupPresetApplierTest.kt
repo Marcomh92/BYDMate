@@ -1,5 +1,7 @@
 package com.bydmate.app.data.setup
 
+import com.bydmate.app.assistant.core.AssistantSettings
+import com.bydmate.app.assistant.fakes.FakeSharedPreferences
 import com.bydmate.app.cluster.ClusterProjectionManager
 import com.bydmate.app.data.repository.SettingsRepository
 import com.bydmate.app.split.SplitPair
@@ -479,5 +481,62 @@ class SetupPresetApplierTest {
         assertFalse(SetupField.CLUSTER_TARGET_PACKAGE in preview.skippedFields)
         applier.apply(preview)
         assertTrue("reprojectCluster" in runtime.events)
+    }
+
+    // --- P5: follow-up listening replaces close_after_command in onboarding presets ---
+
+    @Test fun `follow_up_sec applies as int under the new voice key only`() = runTest {
+        val runtime = FakeSetupPresetRuntime(
+            snapshot = mapOf(SetupField.ASSISTANT_FOLLOW_UP_SEC to SetupValue.IntVal(8)),
+        )
+        val applier = SetupPresetApplier(runtime)
+        val preset = SetupPreset(
+            name = "NoFollowUp",
+            values = mapOf(SetupField.ASSISTANT_FOLLOW_UP_SEC to SetupValue.IntVal(0)),
+        )
+
+        val applied = applier.apply(applier.preview(preset))
+
+        assertEquals(1, applied)
+        val voice = runtime.voicePrefsCalls.fold(emptyMap<String, Any>()) { acc, m -> acc + m }
+        assertEquals(0, voice[AssistantSettings.KEY_FOLLOW_UP_SEC])
+        assertTrue(voice[AssistantSettings.KEY_FOLLOW_UP_SEC] is Int)
+        assertFalse(
+            "the legacy boolean key must never be written by a preset",
+            AssistantSettings.KEY_LEGACY_CLOSE_AFTER_COMMAND in voice,
+        )
+    }
+
+    @Test fun `applied follow_up value wins over the legacy close_after_command migration`() = runTest {
+        val runtime = FakeSetupPresetRuntime(
+            snapshot = mapOf(SetupField.ASSISTANT_FOLLOW_UP_SEC to SetupValue.IntVal(8)),
+        )
+        val applier = SetupPresetApplier(runtime)
+        val preset = SetupPreset(
+            name = "LongFollowUp",
+            values = mapOf(SetupField.ASSISTANT_FOLLOW_UP_SEC to SetupValue.IntVal(15)),
+        )
+        applier.apply(applier.preview(preset))
+        val voice = runtime.voicePrefsCalls.fold(emptyMap<String, Any>()) { acc, m -> acc + m }
+
+        // Persist exactly what the applier would write into the voice prefs, next to a legacy
+        // close_after_command=true that the one-shot migration would otherwise map to 0.
+        val prefs = FakeSharedPreferences()
+            .seed(AssistantSettings.KEY_LEGACY_CLOSE_AFTER_COMMAND, true)
+        prefs.edit()
+            .putInt(
+                AssistantSettings.KEY_FOLLOW_UP_SEC,
+                voice.getValue(AssistantSettings.KEY_FOLLOW_UP_SEC) as Int,
+            )
+            .apply()
+
+        val settings = AssistantSettings(prefs)
+        settings.migrateIfNeeded()
+
+        assertEquals(
+            "the preset's new value must survive the legacy migration (has-new-value guard)",
+            15,
+            settings.followUpSeconds(),
+        )
     }
 }

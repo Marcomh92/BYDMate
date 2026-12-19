@@ -14,7 +14,7 @@ Kotlin, Jetpack Compose (Material3), Android 10+. Gradle build. Vehicle data is 
 
 ## Structure
 
-- `app/src/main/kotlin/com/bydmate/app/` — source: `split/` (split screen), `cluster/` (instrument cluster), `agent/` (voice assistant), `data/` (vehicle, trips, charging), `ui/` (screens and settings)
+- `app/src/main/kotlin/com/bydmate/app/` — source: `split/` (split screen), `cluster/` (instrument cluster), `assistant/` (assistant v2 harness; `agent/` retains survivor helpers only), `data/` (vehicle, trips, charging), `ui/` (screens and settings, assistant cards in `ui/assistant/`)
 - `app/src/main/res/values*/` — strings; Russian and English are complete, other languages are partial (untranslated text falls back to Russian)
 - `docs/` — project docs (`ARCHITECTURE.md`, `DESIGN_PRINCIPLES.md`, `PATTERNS.md`, `TESTING.md`, `PERFORMANCE.md`), `DECISIONS/` (ADRs), `features/` (subsystem contracts), plus `FORK_SYNC.md` and `VOICE_COMMANDS.md`
 - Root `README.md` (English, primary), `README.en.md`, `README.zh.md`; `CHANGELOG.md` — version history
@@ -30,11 +30,12 @@ Kotlin, Jetpack Compose (Material3), Android 10+. Gradle build. Vehicle data is 
 - **Switcher** — the per-pane switch-app buttons plus the pane-scoped picker; a mid-session replacement is a process-lifetime override, never persisted
 - **Allow-list** — the closed set of vehicle commands the app may send; anything else is refused (DPP-002)
 - **Snapshot** — the latest vehicle-data sample held by the service; a missing or stale snapshot blocks gated actions (DPP-003)
-- **Output message** — one shown-and-spoken unit of an assistant turn (`agent/AssistantOutput.kt`); a turn can yield several, separated by a 300 ms rendered pause (INV-318/319, INV-409)
-- **Info card** — an ephemeral on-screen card under the assistant dialog for a weather, place, or contact tool result (`agent/cards/`); presentation-only, never history, 15 s TTL; during a TTS-enabled voice turn the card is held (`surface=deferred`) until the reply starts speaking (INV-320/321)
-- **Session-surface lease** — a pending assistant surface (card, confirmation, choice, or two-step call) pinning the live session past its normal expiry/renewal until released (`agent/SessionSurfaceLease.kt`, ADR-014)
+- **Turn** — one assistant exchange (up to 8 model rounds) ending in the single spoken final reply (`assistant/core/TurnRunner.kt`); only the final reply and app catalog phrases are spoken (AV-14)
+- **Stage** — the speech/screen timeline (`assistant/stage/`): a card becomes visible at the first audio of its anchor message, or at display when TTS is off (AV-01)
+- **Entity ref** — a per-conversation handle (`p`/`c`/`a`/`w` + counter, `assistant/entities/EntityRef.kt`) returned instead of raw data; tools take refs, contact numbers stay masked model-side (AV-05)
+- **Info card** — a native-template card in the single `ui/assistant` card window (entity/list/confirmation/info), shown by card tools, the default-card policy, or the sensitive-action gate; visible time is the "Card time" setting (default 15 s, +10 s for lists/confirmations); cards never scroll and never take focus (AV-02, AV-12)
 - **Route facts** — live Google Maps destination/remaining time/remaining distance/arrival reported to the assistant (`navdata/NavRouteFacts.kt`); facts expire after 90 s (`ROUTE_FACTS_TIMEOUT_MS`), distinct from the tracked route's 4 h freshness (`NavigationStateStore.MAX_ROUTE_AGE_MS`); unknown fields are omitted, never fabricated (INV-308)
-- **Multiple matches** — model-first place ambiguity result (`status:"multiple_matches"` with option labels, no overlay/dial) resolved later via `selection` or an explicit `show_choices=true` overlay request (ADR-015)
+- **Multiple matches** — a lookup result carrying refs plus labels (`multiple`, no screen, no dial) resolved later by ref/selection or an explicit `show_list` card (ADR-015 kept, ADR-016)
 
 ## Where to start
 

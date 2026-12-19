@@ -1,6 +1,8 @@
 package com.bydmate.app.agent
 
+import com.bydmate.app.R
 import com.bydmate.app.data.repository.SettingsRepository
+import com.bydmate.app.util.AppStrings
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -24,6 +26,14 @@ data class LlmConnection(
 class LlmConnectionResolver @Inject constructor(
     private val settingsRepository: SettingsRepository,
 ) {
+    /** App-language strings for the default custom label; null in direct-constructor callers. */
+    @Volatile private var strings: AppStrings? = null
+
+    @Inject
+    internal fun injectStrings(strings: AppStrings) {
+        this.strings = strings
+    }
+
     /** Returns the connection if fully configured, else null. */
     suspend fun get(id: String): LlmConnection? = when (id) {
         ID_OPENROUTER -> {
@@ -50,7 +60,7 @@ class LlmConnectionResolver @Inject constructor(
             if (url.isBlank() || key.isBlank() || model.isBlank()) null
             else LlmConnection(
                 ID_CUSTOM,
-                str(SettingsRepository.KEY_CUSTOM_NAME).ifBlank { DEFAULT_CUSTOM_LABEL },
+                str(SettingsRepository.KEY_CUSTOM_NAME).ifBlank { defaultCustomLabel() },
                 url, key, model,
                 str(SettingsRepository.KEY_CUSTOM_EXTRA_JSON),
             )
@@ -81,6 +91,14 @@ class LlmConnectionResolver @Inject constructor(
 
     private suspend fun str(key: String): String = settingsRepository.getString(key, "")
 
+    /**
+     * The default selector label for an unnamed custom connection: the app-language string
+     * resource when [strings] is injected, else the legacy Russian fallback for non-Context
+     * callers (direct constructors in tests; `KeyIntake` probes do not use the label).
+     */
+    private fun defaultCustomLabel(): String =
+        strings?.get(R.string.assistant_connection_custom_default) ?: DEFAULT_CUSTOM_LABEL
+
     companion object {
         const val ID_OPENROUTER = "openrouter"
         const val ID_GOOGLE = "google"
@@ -91,7 +109,8 @@ class LlmConnectionResolver @Inject constructor(
          *  which is what the voice path is tuned for. */
         const val DEFAULT_OPENROUTER_MODEL = "google/gemini-3.5-flash-lite"
         const val DEFAULT_GOOGLE_MODEL = "gemini-3.5-flash-lite"
-        // Selector label when the user left the custom connection unnamed (agent UI is Russian-first).
+        /** Resource [R.string.assistant_connection_custom_default] in Russian; fallback for
+         *  non-Context callers only. The Hilt-injected resolver reads the localized resource. */
         internal const val DEFAULT_CUSTOM_LABEL = "Своё"
     }
 }

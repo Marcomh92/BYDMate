@@ -23,11 +23,8 @@ class VoiceControllerLogLineTest {
         assertTrue(line.length.toString(), line.length < 600)
     }
 
-    @Test fun `the busy drop line is flattened and capped`() {
-        assertEquals("Utterance dropped while busy: открой 'окно'", VoiceController.busyDropLine("открой\n\"окно\""))
-        val line = VoiceController.busyDropLine("а".repeat(1_000))
-        assertTrue(line.length.toString(), line.length < 600)
-    }
+    // The v1 busy-drop log line is gone with the busy drop itself: an utterance heard while a
+    // turn runs is routed (it preempts through the bridge), never dropped.
 
     @Test fun `long values are capped`() {
         val long = "а".repeat(1_000)

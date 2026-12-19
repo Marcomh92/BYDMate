@@ -30,6 +30,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.draw.clip
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
@@ -46,7 +47,9 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.setViewTreeLifecycleOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import com.bydmate.app.R
-import com.bydmate.app.agent.SessionSurfaceLease
+import com.bydmate.app.assistant.core.ConfirmationSurfacePin
+import com.bydmate.app.assistant.core.ConfirmationSurfacePinToken
+import com.bydmate.app.assistant.core.SystemConfirmationSurfaces
 import com.bydmate.app.ui.overlay.OverlayLifecycleOwner
 import com.bydmate.app.ui.theme.BYDMateOverlayTheme
 import com.bydmate.app.ui.theme.BydTheme
@@ -98,20 +101,28 @@ class CancelOrTimeout(private val onCancel: () -> Unit, val onTimeout: () -> Uni
  * request gets its own full answer window and its own terminal callback (confirm, cancel or
  * timeout), and the next queued request is shown after the current one is torn down. The surface
  * broker is notified when a confirmation takes the foreground (so a visible card is requeued)
- * and when the last confirmation finishes. An assistant
- * confirmation shown through [showLeased] also holds a [SessionSurfaceLease] from acceptance while
- * it waits in the queue and while it is visible; it is released when the request leaves the queue
- * or on confirm, cancel or timeout. [show] (automation rules) carries no lease, and automation-origin
- * assistant calls (non-null lease under [SessionSurfaceLease.asAutomationOrigin]) are refused
- * without showing, so they never acquire a lease or leave an orphan overlay.
+ * and when the last confirmation finishes. Every accepted confirmation registers as a visible
+ * system surface in [SystemConfirmationSurfaces] from acceptance until its terminal outcome, so
+ * the assistant's [ScreenState] reports it and the sensitive-action gate refuses sensitive
+ * actions while it is visible.
+ *
+ * A confirmation shown through [showLeased] may also carry a [ConfirmationSurfacePin], held
+ * from acceptance while it waits in the queue and while it is visible and released when the
+ * request leaves the queue or on confirm, cancel or timeout. [show] (automation rules) carries no
+ * pin, and an automation-origin call (non-null pin whose `allowsAcquire` is false) is refused
+ * without showing, so it never acquires a pin or leaves an orphan overlay. No production caller
+ * passes a pin today: the assistant's own confirmation cards are Stage cards resolved by the
+ * sensitive-action gate, which denies automation-origin calls before any surface; the pin
+ * contract remains for callers that track a session of their own.
  */
 @Suppress("TooManyFunctions") // one confirmation surface manager: queue, lease hooks, rendering
 object ConfirmOverlayManager {
 
-    private const val DEFAULT_TIMEOUT_MS = 15_000L
+    /** Default answer window of one confirmation surface; the legacy bridge defaults to it too. */
+    internal const val DEFAULT_TIMEOUT_MS = 15_000L
     private const val SURFACE_ID = "confirm-overlay"
     private val TEXT_MAX_HEIGHT = 300.dp
-    private val nextLeaseRequestId = AtomicLong(0)
+    private val nextRequestId = AtomicLong(0)
     private val outstanding = AtomicInteger(0)
 
     @Volatile
@@ -129,17 +140,19 @@ object ConfirmOverlayManager {
         val onConfirm: () -> Unit,
         val onCancel: () -> Unit,
         val timeoutMs: Long,
-        val surfaceLease: SessionSurfaceLease?,
-        val leaseId: String?,
+        val confirmationPin: ConfirmationSurfacePin?,
+        val pinId: String?,
+        val surfaceRegistration: SystemConfirmationSurfaces.Registration,
     ) {
         @Volatile
-        var leaseToken: SessionSurfaceLease.Token? = null
+        var pinToken: ConfirmationSurfacePinToken? = null
         private val completed = AtomicBoolean(false)
 
-        /** Releases whichever queue-time or visible token this request currently holds. */
-        fun releaseLease() {
-            leaseToken?.release()
-            leaseToken = null
+        /** Releases whichever queue-time or visible pin this request holds and its surface registration. */
+        fun releaseSurface() {
+            pinToken?.release()
+            pinToken = null
+            surfaceRegistration.release()
         }
 
         /** Marks this request finished once; true only for the first completion. */
@@ -193,8 +206,9 @@ object ConfirmOverlayManager {
     }
 
     /**
-     * Shows an automation-rule confirmation. Carries no [SessionSurfaceLease], so automation
-     * prompts never acquire a lease; queueing is described on the object KDoc.
+     * Shows an automation-rule confirmation. Carries no [ConfirmationSurfacePin], so automation
+     * prompts never acquire a session pin; the confirmation still registers as a visible system
+     * surface while it is accepted or visible. Queueing is described on the object KDoc.
      */
     fun show(
         context: Context,
@@ -206,27 +220,29 @@ object ConfirmOverlayManager {
     ): Boolean = showLeased(context, ruleName, actionsSummary, onConfirm, onCancel, null, timeoutMs)
 
     /**
-     * Shows a confirmation, queued behind any overlay still visible. When [surfaceLease] is
-     * non-null it holds a surface lease for the request from acceptance through the queue wait and
-     * while the overlay is visible, so the assistant session that requested confirmation survives
-     * a delayed answer. The lease is released when a queued request is cancelled or fails to show,
-     * and on confirm, cancel or timeout; a request that cannot be shown calls its own [onCancel].
-     * An automation-origin call is refused (`false`) without showing or acquiring a lease.
+     * Shows a confirmation, queued behind any overlay still visible, and registers it as a
+     * visible system surface in [SystemConfirmationSurfaces] until its terminal outcome. When
+     * [confirmationPin] is non-null it holds a surface pin for the request from acceptance through
+     * the queue wait and while the overlay is visible, so the assistant session that requested
+     * confirmation survives a delayed answer; the pin is released when a queued request is
+     * cancelled or fails to show, and on confirm, cancel or timeout. A request that cannot be
+     * shown calls its own [onCancel]. An automation-origin call (pin with `allowsAcquire` false)
+     * is refused (`false`) without showing, registering or acquiring a pin.
      */
-    @Suppress("LongParameterList") // mirrors the baseline-exempt show() signature plus the lease
+    @Suppress("LongParameterList") // mirrors the baseline-exempt show() signature plus the v2 pin
     fun showLeased(
         context: Context,
         ruleName: String,
         actionsSummary: String,
         onConfirm: () -> Unit,
         onCancel: () -> Unit,
-        surfaceLease: SessionSurfaceLease?,
+        confirmationPin: ConfirmationSurfacePin?,
         timeoutMs: Long = DEFAULT_TIMEOUT_MS,
     ): Boolean {
-        // An automation-origin assistant confirmation carries a lease but must not leave an
-        // orphan confirmation or session pin on screen. Automation-rule confirmations use show()
-        // (null lease) and stay allowed.
-        if (surfaceLease != null && !surfaceLease.allowsAcquire()) {
+        // An automation-origin assistant confirmation carries a pin but must not leave an orphan
+        // confirmation or session pin on screen. Automation-rule confirmations use show()
+        // (null pin) and stay allowed.
+        if (confirmationPin != null && !confirmationPin.allowsAcquire()) {
             Log.w(TAG, "automation-origin confirmation refused")
             return false
         }
@@ -234,18 +250,18 @@ object ConfirmOverlayManager {
             Log.w(TAG, "SYSTEM_ALERT_WINDOW not granted — caller must fall back")
             return false
         }
-        // Decided on the caller's thread: an automation-origin tool call gets no lease even
+        // Decided on the caller's thread: an automation-origin tool call gets no pin even
         // though the overlay itself is rendered later on the main thread.
-        val acceptedLease = surfaceLease
-        val leaseId = acceptedLease?.let { "$SURFACE_ID#${nextLeaseRequestId.incrementAndGet()}" }
+        val surfaceId = "$SURFACE_ID#${nextRequestId.incrementAndGet()}"
+        val registration = SystemConfirmationSurfaces.register(surfaceId = surfaceId, title = ruleName)
         val request = PendingConfirm(
             context, ruleName, actionsSummary, onConfirm, onCancel, timeoutMs,
-            acceptedLease, leaseId,
+            confirmationPin, confirmationPin?.let { surfaceId }, registration,
         )
-        if (acceptedLease != null && leaseId != null) {
-            // Queue-time lease: unbounded because the queue wait can exceed one answer window;
-            // render replaces it with the visible overlay's unbounded lease on the same id.
-            request.leaseToken = acceptedLease.acquire(leaseId)
+        if (confirmationPin != null) {
+            // Queue-time pin: unbounded because the queue wait can exceed one answer window;
+            // render replaces it with the visible overlay's pin on the same id.
+            request.pinToken = confirmationPin.acquire(surfaceId)
         }
         // Accepted requests count as foreground until their single terminal transition, even
         // while their main-looper post is still waiting behind the current request. Notify before
@@ -261,7 +277,7 @@ object ConfirmOverlayManager {
         }
         if (!posted) {
             completePending(request.markCompleted(), outstanding)
-            request.releaseLease()
+            request.releaseSurface()
             Log.w(TAG, "post failed — confirmation not shown")
             if (outstanding.get() == 0) notifySurfaceListener(releaseListener, "release")
             return false
@@ -273,20 +289,33 @@ object ConfirmOverlayManager {
     private fun showNow(request: PendingConfirm) {
         try {
             render(request)
-        } catch (e: Exception) {
-            Log.e(TAG, "show failed: ${e.message}")
-            request.releaseLease()
-            completePending(request.markCompleted(), outstanding)
-            val active = activeDismiss
-            if (active != null) {
-                runCatching { active("cancel") }
-                // dismiss() drains the queue in its finally; re-run showNext only if that dismiss
-                // did not leave a next overlay active (e.g. it threw before reaching the finally).
-                if (activeDismiss == null) showNext()
-            } else {
-                runCatching { request.onCancel() }
-                showNext()
-            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Error) {
+            // Release the surface registration and pin even for Errors, so the gate's
+            // confirmation_visible probe is never left stuck until process restart.
+            Log.e(TAG, "show failed: ${e.javaClass.simpleName}")
+            cleanupFailedShow(request)
+            throw e
+        } catch (e: Throwable) {
+            Log.e(TAG, "show failed: ${e.javaClass.simpleName}")
+            cleanupFailedShow(request)
+        }
+    }
+
+    /** Releases the surface registration/pin and moves a failed render on to the next request. */
+    private fun cleanupFailedShow(request: PendingConfirm) {
+        request.releaseSurface()
+        completePending(request.markCompleted(), outstanding)
+        val active = activeDismiss
+        if (active != null) {
+            runCatching { active("cancel") }
+            // dismiss() drains the queue in its finally; re-run showNext only if that dismiss
+            // did not leave a next overlay active (e.g. it threw before reaching the finally).
+            if (activeDismiss == null) showNext()
+        } else {
+            runCatching { request.onCancel() }
+            showNext()
         }
     }
 
@@ -296,7 +325,7 @@ object ConfirmOverlayManager {
                 val next = queue.removeFirstOrNull() ?: return
                 if (!canShow(next.context)) {
                     Log.w(TAG, "SYSTEM_ALERT_WINDOW not granted — queued confirmation cancelled")
-                    next.releaseLease()
+                    next.releaseSurface()
                     completePending(next.markCompleted(), outstanding)
                     runCatching { next.onCancel() }
                     continue
@@ -344,7 +373,7 @@ object ConfirmOverlayManager {
             if (!handled) {
                 handled = true
                 activeDismiss = null
-                request.releaseLease()
+                request.releaseSurface()
                 completePending(request.markCompleted(), outstanding)
                 try {
                     // removeView must precede onDestroy: detach triggers composition dispose,
@@ -469,11 +498,11 @@ object ConfirmOverlayManager {
         wm.addView(composeView, params)
         activeDismiss = dismiss
         playConfirmSound(context)
-        // Keep the lease unbounded while the overlay is visible: it is released exactly in dismiss
+        // Keep the pin unbounded while the overlay is visible: it is released exactly in dismiss
         // (confirm, cancel or the timeout handler), so a delayed main-looper timer can never let a
-        // shorter TTL expire the session lease before the overlay itself times out.
-        if (!handled && request.surfaceLease != null && request.leaseId != null) {
-            request.leaseToken = request.surfaceLease.acquire(request.leaseId)
+        // shorter TTL expire the session pin before the overlay itself times out.
+        if (!handled && request.confirmationPin != null && request.pinId != null) {
+            request.pinToken = request.confirmationPin.acquire(request.pinId)
         }
         if (!handled) {
             handler.postDelayed({ dismiss("timeout") }, timeoutMs)

@@ -37,7 +37,7 @@ class PlaceTravelTimeTest {
     fun `no origin is distance unknown with no numbers and no routes call`() = runTest {
         val estimate = travel.estimate(null, destination, "key")
 
-        assertEquals(com.bydmate.app.agent.cards.TravelBasis.DISTANCE_UNKNOWN, estimate.basis)
+        assertEquals(com.bydmate.app.agent.place.TravelBasis.DISTANCE_UNKNOWN, estimate.basis)
         assertNull(estimate.seconds)
         assertNull(estimate.meters)
         coVerify(exactly = 0) { routes.measure(any(), any(), any(), any()) }
@@ -47,7 +47,7 @@ class PlaceTravelTimeTest {
     fun `blank key reports straight-line meters with no seconds`() = runTest {
         val estimate = travel.estimate(origin, destination, "  ")
 
-        assertEquals(com.bydmate.app.agent.cards.TravelBasis.ESTIMATE, estimate.basis)
+        assertEquals(com.bydmate.app.agent.place.TravelBasis.ESTIMATE, estimate.basis)
         assertNull(estimate.seconds)
         assertTrue((estimate.meters ?: 0) > 0)
         coVerify(exactly = 0) { routes.measure(any(), any(), any(), any()) }
@@ -68,7 +68,7 @@ class PlaceTravelTimeTest {
 
         val estimate = travel.estimate(origin, destination, "key")
 
-        assertEquals(com.bydmate.app.agent.cards.TravelBasis.TRAFFIC_AWARE, estimate.basis)
+        assertEquals(com.bydmate.app.agent.place.TravelBasis.TRAFFIC_AWARE, estimate.basis)
         assertEquals(300, estimate.seconds)
         assertEquals(1500, estimate.meters)
     }
@@ -90,7 +90,7 @@ class PlaceTravelTimeTest {
 
         val estimate = travel.estimate(origin, destination, "key")
 
-        assertEquals(com.bydmate.app.agent.cards.TravelBasis.ESTIMATE, estimate.basis)
+        assertEquals(com.bydmate.app.agent.place.TravelBasis.ESTIMATE, estimate.basis)
         assertNull(estimate.seconds)
         assertTrue((estimate.meters ?: 0) > 0)
     }
@@ -101,7 +101,7 @@ class PlaceTravelTimeTest {
 
         val estimate = travel.estimate(origin, destination, "key")
 
-        assertEquals(com.bydmate.app.agent.cards.TravelBasis.ESTIMATE, estimate.basis)
+        assertEquals(com.bydmate.app.agent.place.TravelBasis.ESTIMATE, estimate.basis)
         assertNull(estimate.seconds)
         assertTrue((estimate.meters ?: 0) > 0)
     }
@@ -140,8 +140,8 @@ class PlaceTravelTimeTest {
         val plain = travel.estimate(origin, destination, "")
         val keyedAgain = travel.estimate(origin, destination, "key")
 
-        assertEquals(com.bydmate.app.agent.cards.TravelBasis.TRAFFIC_AWARE, keyed.basis)
-        assertEquals(com.bydmate.app.agent.cards.TravelBasis.ESTIMATE, plain.basis)
+        assertEquals(com.bydmate.app.agent.place.TravelBasis.TRAFFIC_AWARE, keyed.basis)
+        assertEquals(com.bydmate.app.agent.place.TravelBasis.ESTIMATE, plain.basis)
         assertEquals(300, keyedAgain.seconds)
         coVerify(exactly = 1) { routes.measure(any(), any(), any(), any()) }
     }

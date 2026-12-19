@@ -1,5 +1,6 @@
 package com.bydmate.app.data.setup
 
+import com.bydmate.app.assistant.core.AssistantSettings
 import com.bydmate.app.data.backup.BackupParts
 import com.bydmate.app.split.SplitPair
 import com.bydmate.app.split.SplitSide
@@ -79,7 +80,7 @@ class SetupPresetCodecTest {
         SetupField.ASSISTANT_VOICE_LANGUAGE to SetupValue.Str("ru"),
         SetupField.ASSISTANT_AGENT_GENDER to SetupValue.Str("m"),
         SetupField.ASSISTANT_AGENT_PERSONA to SetupValue.Str("navigator"),
-        SetupField.ASSISTANT_CLOSE_AFTER_COMMAND to SetupValue.Bool(true),
+        SetupField.ASSISTANT_FOLLOW_UP_SEC to SetupValue.IntVal(0),
         SetupField.ASSISTANT_TTS_ENABLED to SetupValue.Bool(true),
         SetupField.ASSISTANT_TTS_RATE to SetupValue.FloatVal(1.1f),
         SetupField.ASSISTANT_TTS_LIVELINESS to SetupValue.IntVal(40),
@@ -732,5 +733,90 @@ class SetupPresetCodecTest {
         assertTrue(
             SetupWarning.IgnoredUnknownKeys(listOf("app.openrouter_api_key")) in preview.warnings,
         )
+    }
+
+    // --- P5: follow-up listening (assistant_follow_up_sec replaces close_after_command) ---
+
+    @Test fun `legacy close_after_command true parses as follow_up_sec zero and is not ignored`() {
+        val parsed = SetupPresetCodec.parse(
+            singleSectionJson(SetupSection.ASSISTANT) { put("close_after_command", true) },
+        ) as SetupPresetParseResult.Ok
+        assertEquals(SetupValue.IntVal(0), parsed.preset.values[SetupField.ASSISTANT_FOLLOW_UP_SEC])
+        assertTrue(
+            "legacy key must be aliased, not recorded as ignored: ${parsed.preset.ignoredKeys}",
+            parsed.preset.ignoredKeys.none { it.contains("close_after_command") },
+        )
+    }
+
+    @Test fun `legacy close_after_command false parses as the settings default follow-up`() {
+        val parsed = SetupPresetCodec.parse(
+            singleSectionJson(SetupSection.ASSISTANT) { put("close_after_command", false) },
+        ) as SetupPresetParseResult.Ok
+        assertEquals(
+            SetupValue.IntVal(AssistantSettings.DEFAULT_FOLLOW_UP_SEC),
+            parsed.preset.values[SetupField.ASSISTANT_FOLLOW_UP_SEC],
+        )
+    }
+
+    @Test fun `follow_up_sec accepts every offered value`() {
+        // Driven by AssistantSettings (the Section 4.20 source of truth) so the codec's
+        // private mirror of the offered set cannot drift from the UI/settings silently.
+        for (seconds in AssistantSettings.FOLLOW_UP_SECONDS) {
+            val parsed = SetupPresetCodec.parse(
+                singleSectionJson(SetupSection.ASSISTANT) { put("follow_up_sec", seconds) },
+            ) as SetupPresetParseResult.Ok
+            assertEquals(
+                "follow_up_sec=$seconds",
+                SetupValue.IntVal(seconds),
+                parsed.preset.values[SetupField.ASSISTANT_FOLLOW_UP_SEC],
+            )
+        }
+    }
+
+    @Test fun `follow_up_sec rejects values outside the offered set and string numbers`() {
+        val unoffered = (0..20).filter { it !in AssistantSettings.FOLLOW_UP_SECONDS }
+        for (seconds in unoffered) {
+            assertInvalid(singleSectionJson(SetupSection.ASSISTANT) { put("follow_up_sec", seconds) })
+        }
+        assertInvalid(singleSectionJson(SetupSection.ASSISTANT) { put("follow_up_sec", -5) })
+        assertInvalid(singleSectionJson(SetupSection.ASSISTANT) { put("follow_up_sec", "8") })
+    }
+
+    @Test fun `follow_up_sec accepts a boolean through the shared legacy parser`() {
+        // Pinned intent: followUpSecParser is shared between the legacy alias and the new
+        // key, so a boolean under follow_up_sec maps exactly like close_after_command.
+        val closed = SetupPresetCodec.parse(
+            singleSectionJson(SetupSection.ASSISTANT) { put("follow_up_sec", true) },
+        ) as SetupPresetParseResult.Ok
+        assertEquals(SetupValue.IntVal(0), closed.preset.values[SetupField.ASSISTANT_FOLLOW_UP_SEC])
+        val defaulted = SetupPresetCodec.parse(
+            singleSectionJson(SetupSection.ASSISTANT) { put("follow_up_sec", false) },
+        ) as SetupPresetParseResult.Ok
+        assertEquals(
+            SetupValue.IntVal(AssistantSettings.DEFAULT_FOLLOW_UP_SEC),
+            defaulted.preset.values[SetupField.ASSISTANT_FOLLOW_UP_SEC],
+        )
+    }
+
+    @Test fun `export writes follow_up_sec as int and never the legacy close_after_command key`() {
+        val json = SetupPresetCodec.exportJson(
+            SetupPreset(
+                name = "FollowUp",
+                values = mapOf(
+                    SetupField.ASSISTANT_FOLLOW_UP_SEC to SetupValue.IntVal(15),
+                    SetupField.ASSISTANT_TTS_ENABLED to SetupValue.Bool(true),
+                ),
+            ),
+            "4.6.0",
+        )
+        val assistant = JSONObject(json).getJSONObject("settings").getJSONObject("assistant")
+        val exported = assistant.get("follow_up_sec")
+        assertTrue(
+            "export must emit a JSON number (Int), not a coercible string: $exported",
+            exported is Int,
+        )
+        assertEquals(15, exported)
+        assertEquals(15, assistant.getInt("follow_up_sec"))
+        assertFalse("export must not emit the legacy key", assistant.has("close_after_command"))
     }
 }

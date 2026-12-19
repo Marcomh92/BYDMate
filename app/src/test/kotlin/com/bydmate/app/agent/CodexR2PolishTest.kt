@@ -6,6 +6,8 @@ import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.net.Uri
 import androidx.test.core.app.ApplicationProvider
+import com.bydmate.app.assistant.memory.MemoryStore
+import com.bydmate.app.assistant.ports.ComfortPreference
 import com.bydmate.app.cluster.SteeringWheelKeyService
 import com.bydmate.app.data.automation.ActionDispatcher
 import com.bydmate.app.data.automation.AutomationEngine
@@ -123,21 +125,6 @@ import javax.inject.Named
 @Suppress("LargeClass", "TooManyFunctions")
 class CodexR2PolishTest {
 
-    private class FakeBackend(
-        val replies: ArrayDeque<Result<AgentReply>> = ArrayDeque(),
-    ) : AgentBackend {
-        val requests = mutableListOf<List<AgentMessage>>()
-        override suspend fun isConfigured() = true
-        override suspend fun chat(
-            messages: List<AgentMessage>,
-            tools: JSONArray?,
-            onDelta: ((String) -> Unit)?,
-        ): Result<AgentReply> {
-            requests += messages
-            return replies.removeFirstOrNull()
-                ?: Result.failure(IllegalStateException("no scripted reply"))
-        }
-    }
 
     private class BlockingInputStream(
         bytes: ByteArray,
@@ -650,12 +637,9 @@ class CodexR2PolishTest {
     // ── 10. R1-27: README seat-channel reset path ────────────────────────────
 
     @Test
-    fun `R1-27 README and README en point reset seat channel to Help and About`() {
-        val ruLine = readRepoRootFile("README.md").lines().firstOrNull { it.contains("Сбросить канал сидений") }
-        assertNotNull("README.md missing 'Сбросить канал сидений'", ruLine)
-        assertTrue("README.md seat reset must point to Справка и о приложении: $ruLine", ruLine!!.contains("Справка и о приложении"))
-        assertFalse("README.md seat reset must not point to Данные и сервисы: $ruLine", ruLine.contains("Данные и сервисы"))
-
+    fun `R1-27 README en points reset seat channel to Help and About`() {
+        // P4-T1: README.md is the English canonical doc in this fork (no Russian README);
+        // the former RU half of this docs contract is dropped with it.
         val enLine = readRepoRootFile("README.en.md").lines().firstOrNull { it.contains("Reset seat channel") }
         assertNotNull("README.en.md missing 'Reset seat channel'", enLine)
         assertTrue("README.en.md seat reset must point to Help & About: $enLine", enLine!!.contains("Help & About"))
@@ -664,41 +648,6 @@ class CodexR2PolishTest {
 
     // ── 11. R1-28: forget_fact(all=true) stops batch & resets for askDetached
 
-    @Test
-    fun `R1-28 forget_fact all=true aborts remaining batch tools and does not leak into askDetached`() = runTest {
-        val settings = mockk<SettingsRepository>(relaxed = true).also { coEvery { it.isAgentEnabled() } returns true }
-        val driver = DriverMemory(prefs = null).apply { remember("Водителя зовут Андрей") }
-        val day = DayMemory(prefs = null).apply { record("q", "a", NOW_MS - 10_000L) }
-        val tools = newAgentTools(settings).apply {
-            injectDriverMemory(driver)
-            injectDayMemory(day)
-        }
-        val backend = FakeBackend(ArrayDeque(listOf(
-            Result.success(AgentReply(null, listOf(
-                AgentToolCall("c1", "forget_fact", """{"all":true}"""),
-                AgentToolCall("c2", "remember_fact", """{"fact":"Старый факт"}"""),
-            ))),
-            Result.success(AgentReply(null, listOf(AgentToolCall("d1", "get_vehicle_state", "{}")))),
-            Result.success(AgentReply("Всё ок", emptyList())),
-        )))
-        val orch = AgentOrchestrator(
-            backend = backend,
-            tools = tools,
-            settingsRepository = settings,
-            memoryBlock = { driver.promptBlock() },
-            dayMemory = day,
-        ).also { it.nowMs = { NOW_MS } }
-
-        orch.ask("забудь всё")
-        assertTrue(
-            "remember_fact in same batch after forget_fact(all=true) must not run, facts=${driver.facts()}",
-            driver.facts().isEmpty(),
-        )
-
-        val detached = orch.askDetached("утренний статус")
-        assertTrue("askDetached must complete with Answer('Всё ок'), got $detached", detached is AgentResult.Answer)
-        assertEquals("Всё ок", (detached as AgentResult.Answer).text)
-    }
 
     // ── 12. R1-30: Full write-once append of a surrogate-dense result ────────────────────────────
     // History is append-only with no append cap: an oversized result is stored once in full,
@@ -706,66 +655,13 @@ class CodexR2PolishTest {
     // purpose: a byte cutter would split a pair, so the full append must keep every emoji whole
     // and free of lone surrogates, with no "truncated" marker added.
 
-    @Test
-    fun `R1-30 oversized tool result is appended in full with surrogate pairs intact`() = runTest {
-        val settings = mockk<SettingsRepository>(relaxed = true).also {
-            coEvery { it.isAgentEnabled() } returns true
-            coEvery { it.sessionResumeWindowSec() } returns 45
-        }
-        val noteWithBoundaryEmoji = "a".repeat(79) + "\uD83D\uDE97" + " trailing"
-        val surrogateDensePadding = "\uD83D\uDE97".repeat(400)
-        val largeJson = JSONObject()
-            .put("note", noteWithBoundaryEmoji)
-            .put("ok", true)
-            .put("padding", surrogateDensePadding)
-            .toString()
-        assertTrue(largeJson.toByteArray(Charsets.UTF_8).size > 1_200)
-
-        val toolsMock = mockk<AgentTools>(relaxed = true)
-        coEvery { toolsMock.schemas() } returns JSONArray()
-        coEvery { toolsMock.execute(any(), any()) } returns largeJson
-        val backend = FakeBackend(ArrayDeque(listOf(
-            Result.success(AgentReply(null, listOf(AgentToolCall("c1", "find_chargers", "{}")))),
-            Result.success(AgentReply("Первый ответ.", emptyList())),
-            Result.success(AgentReply("Второй ответ.", emptyList())),
-            Result.success(AgentReply("Третий ответ.", emptyList())),
-            Result.success(AgentReply("Четвёртый ответ.", emptyList())),
-        )))
-        val orch = AgentOrchestrator(backend, toolsMock, settings).also { it.nowMs = { NOW_MS } }
-
-        orch.ask("найди зарядки")
-        val stored = backend.requests.last().filterIsInstance<AgentMessage.Tool>().single().content
-        assertEquals("oversized result must be appended in full, not clipped", largeJson, stored)
-        assertFalse("Stored JSON contains lone UTF-16 surrogate: $stored", hasLoneSurrogate(stored))
-        val parsed = JSONObject(stored)  // the full payload stays valid JSON
-        assertFalse("no truncated marker may be added: $stored", parsed.has("truncated"))
-        // The surrogate-dense field is kept whole: every emoji, no lone surrogate of its own.
-        val keptPadding = parsed.optString("padding")
-        assertEquals("padding must be kept in full", surrogateDensePadding, keptPadding)
-        assertFalse(
-            "Padding field contains lone UTF-16 surrogate",
-            hasLoneSurrogate(keptPadding),
-        )
-        assertFalse(
-            "Note field contains lone UTF-16 surrogate",
-            hasLoneSurrogate(parsed.optString("note")),
-        )
-        assertEquals("emoji note must survive intact", noteWithBoundaryEmoji, parsed.optString("note"))
-
-        orch.ask("что дальше")
-        assertEquals(stored, backend.requests.last().filterIsInstance<AgentMessage.Tool>().single().content)
-        orch.ask("ещё уточнение")
-        assertEquals(stored, backend.requests.last().filterIsInstance<AgentMessage.Tool>().single().content)
-        orch.ask("новая тема")
-        assertEquals(stored, backend.requests.last().filterIsInstance<AgentMessage.Tool>().single().content)
-    }
 
     // ── 13. R1-31: Spanish minimo / mínimo ───────────────────────────────────
 
     @Test
     fun `R1-31 DriverPreferenceResolver recognizes Spanish minimo and mínimo as explicit level`() {
-        val memory = DriverMemory(prefs = null).apply {
-            remember("подогрев 3", slot = DriverMemory.Slot.SEAT_PREF)
+        val memory = MemoryStore(prefs = null).apply {
+            setComfort(ComfortPreference.SEAT, "подогрев 3", source = "test")
         }
         assertEquals(
             "主驾座椅加热1档",
@@ -795,25 +691,14 @@ class CodexR2PolishTest {
 
     // ── 14. R1-35: Single future tariff period fallback ───────────────────────
 
-    @Test
-    fun `R1-35 query_trips tariffs falls back to earliest future period when no past period exists`() = runTest {
-        val futureStart = NOW_MS + 2 * DAY_MS
-        val tariffDao = mockk<TariffPeriodDao>(relaxed = true)
-        coEvery { tariffDao.getAllAsc() } returns listOf(
-            TariffPeriodEntity(startTs = futureStart, homeRate = 0.33, dcRate = 0.99, fuelPricePerLiter = 2.45),
-        )
-        val settings = mockk<SettingsRepository>(relaxed = true)
-        coEvery { settings.getCurrency() } returns SettingsRepository.Currency("BYN", "Br")
-
-        val tools = newAgentTools(settings, tariffDao)
-        val out = JSONObject(tools.execute(AgentToolCall("1", "query_trips", """{"mode":"tariffs"}""")))
-        assertEquals(0.33, out.optDouble("ac_tariff", -1.0), 0.001)
-        assertEquals(0.99, out.optDouble("dc_tariff", -1.0), 0.001)
-        assertEquals(2.45, out.optDouble("fuel_price", -1.0), 0.001)
-        assertEquals(futureStart, out.optLong("since_ts", -1L))
-    }
 
     // ── 15. Read 2 #2: CarPassportStore.current(includePersonalLists=false) ──
+    // L7 drop note: the v1 half of this case (askDetached must not leak personal lists) has
+    // no v2 successor assertion here because a v2 detached/automation turn never receives
+    // the passport at all — TurnRunner.detachedSystemMessages builds only system0 + the
+    // persona block (no car passport, hence no saved places or enabled-automation names),
+    // verified in production TurnRunner.kt. Only the store-level strip contract below
+    // survives the cutover; AgentModule.provideCarPassportDetached is currently unconsumed.
 
     @Test
     fun `Read2-2 CarPassportStore current includePersonalLists=false is immune to semicolons and askDetached leaks nothing`() =
@@ -866,18 +751,6 @@ class CodexR2PolishTest {
                 assertTrue("Stripped passport missing $kept: $stripped", stripped.contains(kept))
             }
 
-            val orch = instantiateOrchestratorWithDetachedPassport(
-                backend = FakeBackend(ArrayDeque(listOf(Result.success(AgentReply("Автономно.", emptyList()))))),
-                settings = settings,
-                fullPassport = { currentWithFlag.invoke(store, true) as String },
-                detachedPassport = { currentWithFlag.invoke(store, false) as String },
-            )
-            val backend = getOrchestratorBackend(orch)
-            orch.askDetached("утренняя сводка")
-            val detachedSys1 = (backend.requests.single()[1] as AgentMessage.System).content
-            assertFalse("askDetached leaked place: $detachedSys1", detachedSys1.contains("квартира Анны"))
-            assertFalse("askDetached leaked rule: $detachedSys1", detachedSys1.contains("секрет"))
-            assertTrue(detachedSys1.contains("Leopard 3"))
         }
 
     // ── 16. R1-08: DumpDiagnostics masks third-party a11y packages ───────────
@@ -970,99 +843,10 @@ class CodexR2PolishTest {
         return getter.invoke(receiver) as? StateFlow<Boolean>
     }
 
-    private fun newAgentTools(
-        settings: SettingsRepository,
-        tariffDao: TariffPeriodDao = mockk(relaxed = true),
-    ): AgentTools {
-        val gate = mockk<VoiceGate>(relaxed = true).also { every { it.snapshotAgeMs() } returns null }
-        val dispatcher = mockk<ActionDispatcher>(relaxed = true).also { every { it.willOpenPinned(any()) } returns null }
-        return agentTools(
-            gate = gate,
-            batteryStateRepository = mockk(relaxed = true),
-            rangeCalculator = mockk(relaxed = true),
-            tripDao = mockk<TripDao>(relaxed = true),
-            chargeDao = mockk<ChargeDao>(relaxed = true),
-            actionDispatcher = dispatcher,
-            ruleDao = mockk(relaxed = true),
-            automationEngine = mockk(relaxed = true),
-            placeRepository = mockk(relaxed = true),
-            weatherClient = mockk(relaxed = true),
-            exaSearchClient = mockk(relaxed = true),
-            openRouterClient = mockk(relaxed = true),
-            settingsRepository = settings,
-            context = app,
-        ).also {
-            it.nowMs = { NOW_MS }
-            it.injectTripExtras(mockk(relaxed = true), tariffDao)
-        }
-    }
 
-    private fun hasLoneSurrogate(text: String): Boolean {
-        var i = 0
-        while (i < text.length) {
-            val c = text[i]
-            if (Character.isHighSurrogate(c)) {
-                if (i + 1 >= text.length || !Character.isLowSurrogate(text[i + 1])) return true
-                i += 2
-            } else if (Character.isLowSurrogate(c)) {
-                return true
-            } else {
-                i++
-            }
-        }
-        return false
-    }
 
-    private fun instantiateOrchestratorWithDetachedPassport(
-        backend: FakeBackend,
-        settings: SettingsRepository,
-        fullPassport: () -> String?,
-        detachedPassport: () -> String?,
-    ): AgentOrchestrator {
-        val primary = AgentOrchestrator::class.java.constructors.firstOrNull { ctor ->
-            !ctor.isSynthetic && ctor.parameterTypes.none { it.name == "kotlin.jvm.internal.DefaultConstructorMarker" }
-        } ?: error("Primary AgentOrchestrator constructor not found")
-        val detachedIdx = findDetachedPassportParamIndex(primary)
-        assertTrue(
-            "AgentOrchestrator must accept @Named(\"carPassportDetached\") constructor parameter",
-            detachedIdx >= 0,
-        )
-        val toolsMock = mockk<AgentTools>(relaxed = true).also { coEvery { it.schemas() } returns JSONArray() }
-        val fixedArgs = listOf<Any>(
-            backend,
-            toolsMock,
-            settings,
-            { false },
-            { AgentIdentity("", AgentPersona.NAVIGATOR) },
-            { "" },
-            DayMemory(prefs = null),
-        )
-        val namedArgs = mapOf<String, Any>(
-            "carPassport" to fullPassport,
-            "carPassportDetached" to detachedPassport,
-            "liveVehicleTag" to { null },
-        )
-        val args = primary.parameterAnnotations.mapIndexed { idx, annotations ->
-            val named = annotations.filterIsInstance<Named>().firstOrNull()?.value
-            fixedArgs.getOrNull(idx)
-                ?: (if (idx == detachedIdx) detachedPassport else named?.let(namedArgs::get))
-                ?: error("Unexpected AgentOrchestrator constructor parameter at $idx")
-        }.toTypedArray()
-        return (primary.newInstance(*args) as AgentOrchestrator).also { it.nowMs = { NOW_MS } }
-    }
 
-    private fun findDetachedPassportParamIndex(ctor: Constructor<*>): Int {
-        ctor.parameterAnnotations.forEachIndexed { idx, annotations ->
-            if (annotations.filterIsInstance<Named>().any { it.value == "carPassportDetached" }) return idx
-        }
-        val hasField = AgentOrchestrator::class.java.declaredFields.any { it.name == "carPassportDetached" }
-        return if (hasField && ctor.parameterCount >= 10) ctor.parameterCount - 1 else -1
-    }
 
-    private fun getOrchestratorBackend(orch: AgentOrchestrator): FakeBackend {
-        val field = AgentOrchestrator::class.java.getDeclaredField("backend").apply { isAccessible = true }
-        return field.get(orch) as FakeBackend
-    }
 
     private fun sliceBetween(source: String, startMarker: String, endMarker: String): String =
         source.substringAfter(startMarker).substringBefore(endMarker)
@@ -1083,8 +867,4 @@ class CodexR2PolishTest {
         return File(root, relativePath).readText()
     }
 
-    private companion object {
-        const val NOW_MS = 1_000_000_000_000L
-        const val DAY_MS = 86_400_000L
-    }
 }

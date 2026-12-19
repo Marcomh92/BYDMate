@@ -1,12 +1,12 @@
 ---
 description: Why place_details is the single place tool behind poi_source, why multi-match selection is model-first, and why the place_details_enabled toggle was retired.
 keywords: [place-details, poi-source, model-first, multiple-matches]
-status: Accepted
-related: [014-pending-surface-two-step-calling.md, ../features/ASSISTANT.md, ../ARCHITECTURE.md]
+status: Superseded
+related: [014-pending-surface-two-step-calling.md, ../features/ASSISTANT.md, ../ARCHITECTURE.md, 016-assistant-v2-harness.md]
 ---
 # ADR-015 Single place tool and model-first selection
 
-Status: Accepted
+Status: Superseded by ADR-016 (the single `place_details` tool behind `poi_source` is kept; the candidate-store/`show_choices` selection mechanism is replaced by entity refs and `show_list`)
 
 ## Context
 

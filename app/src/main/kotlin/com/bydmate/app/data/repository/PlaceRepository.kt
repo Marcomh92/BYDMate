@@ -20,6 +20,20 @@ class PlaceRepository @Inject constructor(
     suspend fun update(place: PlaceEntity) = placeDao.update(place)
     suspend fun delete(place: PlaceEntity) = placeDao.delete(place)
 
+    /**
+     * Inserts [place] when its id is 0 or no row with that id exists, otherwise updates the
+     * existing row in place so the id stays valid (automations reference it); returns the
+     * stored row's id. When the row is deleted between the check and the update, the place is
+     * re-inserted with the same id instead of returning a dead one.
+     */
+    suspend fun upsertById(place: PlaceEntity): Long {
+        if (place.id != 0L && placeDao.getById(place.id) != null) {
+            placeDao.update(place)
+            if (placeDao.getById(place.id) != null) return place.id
+        }
+        return placeDao.insert(place)
+    }
+
     /** Emits on every change of the rules table: place usage counts follow it. */
     fun ruleChanges(): Flow<List<RuleEntity>> = ruleDao.getAll()
 

@@ -878,14 +878,6 @@ internal fun AssistantMorePage(
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(modifier = Modifier.padding(horizontal = 12.dp)) {
-            SettingToggleRow(
-                title = stringResource(R.string.settings_voice_close_after_command_label),
-                traceId = "close_after_command",
-                description = stringResource(R.string.settings_voice_close_after_command_description),
-                checked = state.closeAfterCommand,
-                onCheckedChange = { viewModel.setCloseAfterCommand(it) },
-            )
-            SettingDivider()
             SettingActionRow(
                 title = stringResource(R.string.settings_voice_journal_entry_title),
                 description = stringResource(R.string.settings_voice_journal_entry_description),

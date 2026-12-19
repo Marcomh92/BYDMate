@@ -26,7 +26,7 @@ Dormant is entered when a pane leaves the screen but its tasks survive: the firm
 
 ## The single user gesture
 
-Widget taps and the automation toggle action both funnel through `toggleByUser(alwaysStart)` (`SplitSessionManager.kt`); the two callers are `ui/widget/WidgetController.kt` and `data/automation/ActionDispatcher.kt`. The voice agent's `split_screen` tool does not use it — it calls explicit start/exit/mirror/swap verbs (`agent/AgentTools.kt`).
+Widget taps and the automation toggle action both funnel through `toggleByUser(alwaysStart)` (`SplitSessionManager.kt`); the two callers are `ui/widget/WidgetController.kt` and `data/automation/ActionDispatcher.kt`. The voice agent's `system_control` split_screen action does not use it — it calls explicit start/exit/mirror/swap verbs (`assistant/capabilities/system/SystemControlTool.kt`).
 
 | From | Press does |
 |---|---|

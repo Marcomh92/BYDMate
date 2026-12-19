@@ -1,0 +1,87 @@
+package com.bydmate.app.assistant.core
+
+import com.bydmate.app.assistant.llm.LlmBudgets
+
+/**
+ * Fixed engine and Stage budgets in one place (Sections 4.3, 4.10, 4.14; AV-15).
+ *
+ * User-adjustable values live in [AssistantSettings]; anything that is a product budget
+ * rather than a preference lives here so the TurnRunner, the Stage and the tests read the
+ * same number.
+ */
+object AssistantBudgets {
+    /** Maximum streamed model rounds in one turn (Section 4.3). */
+    const val MAX_ROUNDS = 8
+
+    /** Soft deadline after turn start: the next round runs with `toolChoice = none` and the time-up note. */
+    const val SOFT_DEADLINE_MS = 10_000L
+
+    /** Hard deadline after turn start: the turn ends with a failure phrase and truthful history. */
+    const val HARD_DEADLINE_MS = 20_000L
+
+    /** Per-tool timeout cap, including detail-upgrade enrichment inside a tool (Section 4.3). */
+    const val TOOL_TIMEOUT_MS = 10_000L
+
+    /** A READ tool is retried once on a transient failure only when at least this much budget remains. */
+    const val TOOL_RETRY_MIN_REMAINING_MS = 3_000L
+
+    /** Detail-upgrade budget for `show_card` / `call` on a summary entity (Section 4.8). */
+    const val DETAIL_UPGRADE_TIMEOUT_MS = 2_000L
+
+    /** Wait cue: silence in a turn that triggers the app's single short wait phrase (Section 4.10). */
+    const val WAIT_CUE_MS = 2_500L
+
+    /** Stall fallback: show the anchored surface when the anchor's audio never starts (Section 4.10). */
+    const val STALL_FALLBACK_MS = 4_000L
+
+    /** Compaction triggers once the session history is longer than this many UTF-8 bytes (Section 4.14). */
+    const val COMPACTION_MAX_HISTORY_BYTES = 40_000
+
+    /** Compaction triggers once the session history has more messages than this (Section 4.14). */
+    const val COMPACTION_MAX_MESSAGES = 50
+
+    /** Extra visible time of list and confirmation cards over the "Card time" setting (Section 4.10). */
+    const val LIST_CONFIRMATION_EXTRA_CARD_MS = 10_000L
+
+    /** Listening after a question stays open until its card closes or this long without a card. */
+    const val QUESTION_LISTEN_MS = 15_000L
+
+    /** Upper bound of one listening window (the ASR auto-stop). */
+    const val MAX_LISTEN_MS = 30_000L
+
+    /** Call announcement: the dialer opens at most this long after the announcement starts. */
+    const val CALL_DIAL_DEADLINE_MS = 3_000L
+
+    /** A navigator that has not come to the foreground by now adds the "did not come to the foreground" event. */
+    const val NAVIGATOR_FOREGROUND_TIMEOUT_MS = 6_000L
+
+    /** Reply style Brief while moving: the spoken reply stops after this many sentences (backstop). */
+    const val BRIEF_MOVING_MAX_SENTENCES = 3
+
+    /** Reply style Brief while moving: the spoken reply stops after this many words (backstop). */
+    const val BRIEF_MOVING_MAX_WORDS = 60
+
+    /** LLM first-byte budget; mirrors [LlmBudgets.firstByteTimeoutMs]. */
+    const val LLM_FIRST_BYTE_TIMEOUT_MS = 8_000L
+
+    /** LLM idle-between-chunks budget; mirrors [LlmBudgets.idleTimeoutMs]. */
+    const val LLM_IDLE_TIMEOUT_MS = 10_000L
+
+    /** LLM total budget of one attempt; mirrors [LlmBudgets.totalTimeoutMs]. */
+    const val LLM_TOTAL_TIMEOUT_MS = 20_000L
+
+    /** Retry the primary once while less than this elapsed and no delta reached the caller. */
+    const val LLM_RETRY_WINDOW_MS = 6_000L
+
+    /** Use the configured fallback connection while less than this elapsed since the round started. */
+    const val LLM_FALLBACK_WINDOW_MS = 12_000L
+
+    /** The transport budgets built from these constants. */
+    fun llmBudgets(): LlmBudgets = LlmBudgets(
+        firstByteTimeoutMs = LLM_FIRST_BYTE_TIMEOUT_MS,
+        idleTimeoutMs = LLM_IDLE_TIMEOUT_MS,
+        totalTimeoutMs = LLM_TOTAL_TIMEOUT_MS,
+        retryWindowMs = LLM_RETRY_WINDOW_MS,
+        fallbackWindowMs = LLM_FALLBACK_WINDOW_MS,
+    )
+}

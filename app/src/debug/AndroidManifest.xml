@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <!-- Debug-only QA harness for the P2-U3 card templates; never merged into release builds. -->
+        <activity
+            android:name=".ui.assistant.CardFixtureActivity"
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:theme="@style/Theme.BYDMate" />
+    </application>
+</manifest>

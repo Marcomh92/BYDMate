@@ -2,8 +2,12 @@ package com.bydmate.app.voice
 
 import android.content.Context
 import com.bydmate.app.R
-import com.bydmate.app.agent.AgentOrchestrator
-import com.bydmate.app.agent.AgentResult
+import com.bydmate.app.assistant.AssistantEngine
+import com.bydmate.app.assistant.DetachedTurnResult
+import com.bydmate.app.assistant.core.AssistantFailure
+import com.bydmate.app.assistant.core.AssistantSettings
+import com.bydmate.app.assistant.core.TurnOutcome
+import com.bydmate.app.assistant.core.TurnOutput
 import com.bydmate.app.data.automation.DispatchResult
 import com.bydmate.app.ui.overlay.ListeningOverlay
 import com.bydmate.app.util.AppStrings
@@ -18,22 +22,25 @@ import javax.inject.Singleton
 /**
  * Voice actions fired by automations ("speak" / "agent_query" kinds). Lives ABOVE both the
  * voice stack and the dispatcher: ActionDispatcher reaches it via dagger.Lazy, because a plain
- * edge would close the DI cycle ActionDispatcher -> here -> AgentOrchestrator -> AgentTools ->
- * ActionDispatcher. Owns what the voice session normally owns: orb lifecycle (announce() alone
- * never shows the orb), music ducking (TtsEngine plays raw, no audio focus), and busy
- * arbitration (a live voice session always wins; automation requests are dropped with a
- * journaled reason, never queued — a stale morning summary must not play after a real dialog).
+ * edge would close the DI cycle ActionDispatcher -> here -> AssistantEngine -> TurnRunner tools
+ * -> automation port -> ActionDispatcher. Owns what the voice session normally owns: orb
+ * lifecycle (announce() alone never shows the orb), music ducking (TtsEngine plays raw, no
+ * audio focus), and busy arbitration (a live voice session always wins; automation requests
+ * are dropped with a journaled reason, never queued — a stale morning summary must not play
+ * after a real dialog).
  */
 @Singleton
 class VoiceAutomationActions @Inject @Suppress("LongParameterList") constructor( // Hilt-injected dependencies
     private val ttsEngine: TtsEngine,
     private val audioCapture: AudioCapture,
     private val gate: VoiceGate,
-    private val agentOrchestrator: dagger.Lazy<AgentOrchestrator>,
+    private val assistantEngine: dagger.Lazy<AssistantEngine>,
     private val voiceController: dagger.Lazy<VoiceController>,
+    private val settings: AssistantSettings,
     @ApplicationContext private val context: Context,
     private val strings: AppStrings,
     private val autoVoiceDuck: AutoVoiceDuck = AutoVoiceDuck.OFF,
+    private val echoFilter: SelfEchoFilter = SelfEchoFilter(),
 ) {
     private val ownBusy = AtomicBoolean(false)
     @Volatile private var lastAgentQueryAt = 0L
@@ -63,6 +70,11 @@ class VoiceAutomationActions @Inject @Suppress("LongParameterList") constructor(
         else -> null
     }
 
+    /**
+     * Speaks [text] as raw TTS outside a voice session and waits for it to drain. A `speak` that
+     * took the text primes the shared [SelfEchoFilter] with it, so a voice session the driver
+     * starts while it plays recognizes an echo of it as our own speech.
+     */
     private suspend fun speakGuarded(text: String): DispatchResult {
         // Re-check before acquiring anything: a live voice session may have started while
         // the agent query was in flight (up to AGENT_QUERY_TIMEOUT_MS). Nothing was acquired
@@ -95,6 +107,7 @@ class VoiceAutomationActions @Inject @Suppress("LongParameterList") constructor(
                 duckLease = autoVoiceDuck.activate(audioCapture::duckMusic, audioCapture::restoreMusic)
                 ok = runCatching { ttsEngine.speak(text) }.getOrDefault(false)
                 if (ok) {
+                    echoFilter.noteSpoken(text)
                     val completed = withTimeoutOrNull(SPEAK_TIMEOUT_MS) {
                         // speak() only enqueues; wait for playback to start, then to drain.
                         withTimeoutOrNull(SPEAK_START_TIMEOUT_MS) { ttsEngine.speaking.first { it } }
@@ -120,9 +133,11 @@ class VoiceAutomationActions @Inject @Suppress("LongParameterList") constructor(
         }
     }
 
-    /** Automation action "agent_query": run [prompt] through an isolated agent turn and speak
-     *  the answer. Cooldown is a runaway brake on top of the per-rule cooldown: fireVoiceRule
-     *  bypasses rule cooldowns, so a misconfigured rule chain must hit a wall here. */
+    /** Automation action "agent_query": run [prompt] as an isolated detached turn of the assistant
+     *  engine and speak the answer (Section 4.17). A live or detached turn already running reports
+     *  busy; the engine's switched-off gate ([AssistantFailure.DISABLED]) reports the agent-off
+     *  reason without a request. Cooldown is a runaway brake on top of the per-rule cooldown:
+     *  fireVoiceRule bypasses rule cooldowns, so a misconfigured rule chain must hit a wall here. */
     suspend fun agentQuery(prompt: String): DispatchResult {
         val p = prompt.trim().take(MAX_PROMPT_CHARS)
         if (p.isEmpty()) return DispatchResult(false, strings.get(R.string.dispatch_agent_query_prompt_missing))
@@ -132,13 +147,35 @@ class VoiceAutomationActions @Inject @Suppress("LongParameterList") constructor(
             return DispatchResult(false, strings.get(R.string.dispatch_agent_query_cooldown, AGENT_QUERY_COOLDOWN_MS / 1000))
         }
         lastAgentQueryAt = now
-        val result = withTimeoutOrNull(AGENT_QUERY_TIMEOUT_MS) { agentOrchestrator.get().askDetached(p) }
+        val result = withTimeoutOrNull(AGENT_QUERY_TIMEOUT_MS) { assistantEngine.get().runDetached(p) }
             ?: return DispatchResult(false, strings.get(R.string.dispatch_agent_timeout))
         return when (result) {
-            is AgentResult.Answer -> speakGuarded(result.text)
-            AgentResult.Disabled -> DispatchResult(false, strings.get(R.string.dispatch_agent_off))
-            is AgentResult.Error -> DispatchResult(false, result.message)
+            DetachedTurnResult.Busy -> DispatchResult(false, strings.get(R.string.dispatch_voice_busy))
+            is DetachedTurnResult.Completed -> speakAgentOutput(result.output)
         }
+    }
+
+    /** Speaks a completed detached turn's reply. A failed turn reports its localized failure
+     *  phrase, except the switched-off assistant ([AssistantFailure.DISABLED]) which reports the
+     *  agent-off reason; a turn preempted by a live voice session reports that session as active. */
+    private suspend fun speakAgentOutput(output: TurnOutput): DispatchResult = when (output.outcome) {
+        TurnOutcome.COMPLETED -> {
+            val reply = output.finalReply?.trim().orEmpty()
+            if (reply.isEmpty()) {
+                DispatchResult(false, strings.get(R.string.dispatch_voice_speak_failed))
+            } else {
+                speakGuarded(reply)
+            }
+        }
+        TurnOutcome.FAILED -> {
+            val failure = output.failure ?: AssistantFailure.INTERNAL_ERROR
+            if (failure == AssistantFailure.DISABLED) {
+                DispatchResult(false, strings.get(R.string.dispatch_agent_off))
+            } else {
+                DispatchResult(false, VoiceOverlayText.failurePhrase(settings.voiceLanguage(), failure))
+            }
+        }
+        TurnOutcome.CANCELLED -> DispatchResult(false, strings.get(R.string.dispatch_voice_session_active))
     }
 
     companion object {

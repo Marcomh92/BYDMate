@@ -33,8 +33,8 @@ class PoiBackendResolver @Inject constructor(
     private val places: GooglePlacesPoiClient,
     private val routes: GoogleRoutesDetourClient,
 ) {
-    // Same method-injection reason as AgentTools: keeps existing constructor call sites in tests
-    // intact. Null until Hilt injects it; the explicit brave source then fails with BRAVE_HINT.
+    // Method injection keeps existing constructor call sites in tests intact. Null until Hilt
+    // injects it; the explicit brave source then fails with BRAVE_HINT.
     private var bravePlaces: BravePlacePoiClient? = null
 
     /** Called by Hilt after construction; call manually in unit tests of the explicit brave source. */

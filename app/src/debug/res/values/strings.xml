@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <!-- Debug-only QA data for the P2-U3 card fixture (never merged into release builds).
+         Every value is at or near the CardValidator limits so screenshots stress wrapping and ellipsis. -->
+    <string name="assistant_fixture_confirm_label" tools:ignore="MissingTranslation">Позвонить сейчас</string>
+    <string name="assistant_fixture_cancel" tools:ignore="MissingTranslation">Отмена</string>
+    <string name="assistant_fixture_number_mobile" tools:ignore="MissingTranslation">мобильный</string>
+    <string name="assistant_fixture_number_home" tools:ignore="MissingTranslation">домашний</string>
+    <string name="assistant_fixture_number_work" tools:ignore="MissingTranslation">рабочий</string>
+
+    <string name="assistant_fixture_place_title" tools:ignore="MissingTranslation">Альберт Хейн Централ Стейшн</string>
+    <string name="assistant_fixture_place_primary" tools:ignore="MissingTranslation">Станционсплейн 11, Амстердам</string>
+    <string name="assistant_fixture_place_sec1" tools:ignore="MissingTranslation">12.4 км · Открыто до 23:30</string>
+    <string name="assistant_fixture_place_sec2" tools:ignore="MissingTranslation">0.4 км · Открыто сейчас</string>
+
+    <string name="assistant_fixture_contact_title" tools:ignore="MissingTranslation">Анна де Врис-ван дер Бергман</string>
+    <string name="assistant_fixture_contact_sec1" tools:ignore="MissingTranslation">3 мин · по пути · 0.4 км</string>
+    <string name="assistant_fixture_contact_sec2" tools:ignore="MissingTranslation">Открыто до 23:30 · 12.4 км</string>
+
+    <string name="assistant_fixture_weather_location" tools:ignore="MissingTranslation">Амстердам</string>
+    <string name="assistant_fixture_weather_temp" tools:ignore="MissingTranslation">-12</string>
+    <string name="assistant_fixture_weather_condition" tools:ignore="MissingTranslation">небольшой снег</string>
+    <string name="assistant_fixture_weather_feels" tools:ignore="MissingTranslation">-18</string>
+    <string name="assistant_fixture_weather_wind" tools:ignore="MissingTranslation">8.4</string>
+
+    <string name="assistant_fixture_list_refs_title" tools:ignore="MissingTranslation">Какой магазин выбрать?</string>
+    <string name="assistant_fixture_list_name1" tools:ignore="MissingTranslation">Альберт Хейн Централ Стейшн</string>
+    <string name="assistant_fixture_list_name2" tools:ignore="MissingTranslation">Альберт Хейн Дамрак</string>
+    <string name="assistant_fixture_list_name3" tools:ignore="MissingTranslation">Альберт Хейн Рокин</string>
+    <string name="assistant_fixture_list_name4" tools:ignore="MissingTranslation">Альберт Хейн Ньивендейк</string>
+    <string name="assistant_fixture_list_sec1" tools:ignore="MissingTranslation">0.4 км · Открыто до 23:30</string>
+    <string name="assistant_fixture_list_sec2" tools:ignore="MissingTranslation">0.6 км · Открыто до 22:00</string>
+    <string name="assistant_fixture_list_sec3" tools:ignore="MissingTranslation">0.9 км · Открыто до 23:00</string>
+    <string name="assistant_fixture_list_sec4" tools:ignore="MissingTranslation">1.1 км · Открыто до 23:00</string>
+
+    <string name="assistant_fixture_list_opts_title" tools:ignore="MissingTranslation">Какой вариант вам подходит?</string>
+    <string name="assistant_fixture_list_opt1" tools:ignore="MissingTranslation">Альберт Хейн Централ Стейшн</string>
+    <string name="assistant_fixture_list_opt2" tools:ignore="MissingTranslation">Альберт Хейн Дамрак Сентер</string>
+    <string name="assistant_fixture_list_opt3" tools:ignore="MissingTranslation">Альберт Хейн Рокин Сентер</string>
+    <string name="assistant_fixture_list_opt4" tools:ignore="MissingTranslation">Альберт Хейн Ньивендейк 2</string>
+
+    <string name="assistant_fixture_metrics_title" tools:ignore="MissingTranslation">Зарядка прямо сейчас</string>
+    <string name="assistant_fixture_metric_label1" tools:ignore="MissingTranslation">Заряд батареи</string>
+    <string name="assistant_fixture_metric_label2" tools:ignore="MissingTranslation">До полного</string>
+    <string name="assistant_fixture_metric_label3" tools:ignore="MissingTranslation">Запас хода</string>
+    <string name="assistant_fixture_metric_value1" tools:ignore="MissingTranslation">78.45678</string>
+    <string name="assistant_fixture_metric_value2" tools:ignore="MissingTranslation">118.4567</string>
+    <string name="assistant_fixture_metric_value3" tools:ignore="MissingTranslation">312.4567</string>
+    <string name="assistant_fixture_metric_unit1" tools:ignore="MissingTranslation">%</string>
+    <string name="assistant_fixture_metric_unit2" tools:ignore="MissingTranslation">мин</string>
+    <string name="assistant_fixture_metric_unit3" tools:ignore="MissingTranslation">кВт·ч</string>
+    <string name="assistant_fixture_button_show_chargers" tools:ignore="MissingTranslation">Показать зарядки</string>
+    <string name="assistant_fixture_button_climate" tools:ignore="MissingTranslation">Включить климат</string>
+    <string name="assistant_fixture_button_find_charger" tools:ignore="MissingTranslation">Найти зарядку</string>
+
+    <string name="assistant_fixture_rows_title" tools:ignore="MissingTranslation">Поездка на работу</string>
+    <string name="assistant_fixture_row_label1" tools:ignore="MissingTranslation">Время в пути</string>
+    <string name="assistant_fixture_row_label2" tools:ignore="MissingTranslation">Батарея в пути</string>
+    <string name="assistant_fixture_row_value1" tools:ignore="MissingTranslation">24 мин · 6,1 км · 14:15</string>
+    <string name="assistant_fixture_row_value2" tools:ignore="MissingTranslation">58% · хватает с запасом</string>
+
+    <string name="assistant_fixture_confirm_call_title" tools:ignore="MissingTranslation">Позвонить Анне де Врис?</string>
+    <string name="assistant_fixture_confirm_call_target" tools:ignore="MissingTranslation">Анна де Врис-ван дер Бергман · +31 6 1234 48214 · мобильный · доб. 204, офис 4 этаж</string>
+    <string name="assistant_fixture_confirm_numbers_title" tools:ignore="MissingTranslation">Какой номер набрать?</string>
+    <string name="assistant_fixture_confirm_numbers_target" tools:ignore="MissingTranslation">Анна де Врис-ван дер Бергман, Амстердам</string>
+</resources>

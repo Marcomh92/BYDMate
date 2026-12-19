@@ -47,7 +47,7 @@ class VoiceJournalDumpTest {
         )
         val lines = VoiceJournalDump.lines(listOf(e), 20, 10)
         assertEquals("  tools: vehicle_control:ok, read_state:err", lines[2])
-        assertTrue(lines[3], lines[3].startsWith("  answer: Окна закр"))
+        assertTrue(lines[3], lines[3].startsWith("  answer: Окна за..."))
         assertTrue(lines[3], lines[3].length < "  answer: Окна закрыты, всё хорошо".length)
     }
 

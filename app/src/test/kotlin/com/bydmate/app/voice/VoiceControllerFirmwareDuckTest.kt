@@ -1,8 +1,6 @@
 package com.bydmate.app.voice
 
 import android.content.Context
-import com.bydmate.app.agent.AgentOrchestrator
-import com.bydmate.app.agent.AgentResult
 import com.bydmate.app.data.automation.ActionDispatcher
 import com.bydmate.app.data.automation.AutomationEngine
 import com.bydmate.app.data.vehicle.AutoVoiceReply
@@ -89,18 +87,10 @@ class VoiceControllerFirmwareDuckTest {
         every { gate.closeAfterCommand() } returns false
         val resolver = mockk<VoiceAutomationResolver>()
         coEvery { resolver.match(any()) } returns null
-        val orchestrator = mockk<AgentOrchestrator>()
-        coEvery { orchestrator.ask(any(), any(), any(), any()) } returns AgentResult.Disabled
-        coEvery { orchestrator.noteAction(any()) } returns Unit
-        coEvery { orchestrator.expectsFollowUp() } returns false
-        // Mic-session seam: pressAndStop() starts and stops a real session, and both are
-        // direct (non-runCatching) calls, so this strict mock must answer them.
-        every { orchestrator.markTriggered() } just Runs
-        every { orchestrator.clearTrigger() } just Runs
         val context = mockk<Context>(relaxed = true)
         return VoiceController(
             capture, mockk<ActionDispatcher>(relaxed = true), mockk(relaxed = true), gate,
-            mockk<AutomationEngine>(relaxed = true), resolver, orchestrator, context,
+            mockk<AutomationEngine>(relaxed = true), resolver, context,
             mockk<TtsEngine>(relaxed = true) { every { speaking } returns MutableStateFlow(false) },
             VoiceJournal(), asr,
             agentIdentity = { AgentIdentity("", AgentPersona.NAVIGATOR) },

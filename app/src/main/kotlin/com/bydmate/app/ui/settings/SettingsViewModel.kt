@@ -3,7 +3,9 @@ package com.bydmate.app.ui.settings
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
+import android.location.LocationManager
 import android.os.Build
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import android.os.Environment
 import androidx.lifecycle.ViewModel
@@ -11,12 +13,30 @@ import androidx.lifecycle.viewModelScope
 import android.content.Intent
 import android.util.Log
 import android.os.SystemClock
-import com.bydmate.app.agent.AgentOrchestrator
-import com.bydmate.app.agent.AgentResult
 import com.bydmate.app.agent.CheckStatus
 import com.bydmate.app.agent.LlmConnectionCheck
 import com.bydmate.app.agent.LlmConnectionResolver
-import com.bydmate.app.agent.MaxFactsResult
+import com.bydmate.app.assistant.AssistantEngine
+import com.bydmate.app.assistant.core.AssistantFailure
+import com.bydmate.app.assistant.core.AssistantSettings
+import com.bydmate.app.assistant.core.CardTextSize
+import com.bydmate.app.assistant.core.ReasoningEffort
+import com.bydmate.app.assistant.core.ReplyStyle
+import com.bydmate.app.assistant.core.TurnInput
+import com.bydmate.app.assistant.core.TurnOutcome
+import com.bydmate.app.assistant.memory.MemoryStore
+import com.bydmate.app.assistant.ports.AddressCandidate
+import com.bydmate.app.assistant.ports.AddressLookupOutcome
+import com.bydmate.app.assistant.ports.ComfortPreference
+import com.bydmate.app.assistant.ports.GeoFix
+import com.bydmate.app.assistant.ports.MemoryFact
+import com.bydmate.app.assistant.ports.MemoryTopic
+import com.bydmate.app.assistant.ports.PlaceSlot
+import com.bydmate.app.assistant.ports.PlaceSlotSaveOutcome
+import com.bydmate.app.assistant.ports.PlaceSlotWrite
+import com.bydmate.app.assistant.ports.RememberOutcome
+import com.bydmate.app.assistant.services.MemoryService
+import com.bydmate.app.assistant.services.SavedPlacesService
 import com.bydmate.app.cluster.ClusterEntryPoint
 import com.bydmate.app.data.backup.AutoBackupPeriod
 import com.bydmate.app.data.backup.AutoBackupRunner
@@ -85,6 +105,7 @@ import com.bydmate.app.data.vehicle.NativeAssistant
 import com.bydmate.app.data.vehicle.SeatChannel
 import com.bydmate.app.data.vehicle.SeatChannelStore
 import com.bydmate.app.service.BootReceiver
+import com.bydmate.app.service.TrackingService
 import com.bydmate.app.cluster.DEFAULT_VOICE_KEYCODE
 import com.bydmate.app.cluster.voiceCompanionsToCsv
 import com.bydmate.app.voice.AgentPersona
@@ -100,6 +121,7 @@ import com.bydmate.app.voice.GigaAmModelManager
 import com.bydmate.app.voice.ContinuousAsr
 import com.bydmate.app.voice.VoiceLanguage
 import com.bydmate.app.voice.VoiceModelDownloads
+import com.bydmate.app.voice.VoiceOverlayText
 import com.bydmate.app.voice.VoiceSamples
 import com.bydmate.app.voice.online.OnlineProviderCatalog
 import com.bydmate.app.voice.online.OnlineVoiceCatalog
@@ -136,6 +158,63 @@ data class SpaceShortfall(val requiredMb: Long, val availableMb: Long) {
                 SpaceShortfall(it.requiredBytes / BYTES_PER_MB, it.availableBytes / BYTES_PER_MB)
             }
     }
+}
+
+/** Progress of the place dialog's save through [SettingsViewModel.saveMemoryPlace]. */
+enum class MemoryPlaceSaveState {
+    /** No save in flight and no outcome to show. */
+    IDLE,
+
+    /** A save of the session in [MemoryUiState.placeSaveSession] is in flight; the dialog disables Save. */
+    SAVING,
+
+    /** The save of the session in [MemoryUiState.placeSaveSession] succeeded; that dialog closes. */
+    SAVED,
+
+    /** The save of the session in [MemoryUiState.placeSaveSession] failed; the dialog shows the error and allows a retry. */
+    FAILED,
+}
+
+/**
+ * State of the Settings → Assistant → Memory page (MemoryStore v3, Section 4.12).
+ *
+ * The stored fields mirror [MemoryStore] and [AssistantSettings]; the address-lookup and
+ * place-save fields hold transient progress while the place dialog is open.
+ */
+data class MemoryUiState(
+    /** `assistant_proactive_memory`: the agent saves lasting things without being asked. */
+    val proactive: Boolean = true,
+    /** Place slots in canonical order: `home`, `work`, then labelled extras by label. */
+    val places: List<PlaceSlot> = emptyList(),
+    /** Comfort preference text by preference; an absent key means never set. */
+    val comfort: Map<ComfortPreference, String> = emptyMap(),
+    /** Stored facts, oldest first. */
+    val facts: List<MemoryFact> = emptyList(),
+    /** `agent_memory_max_facts`: fact limit, default 30, range 5–50. */
+    val maxFacts: Int = AssistantSettings.DEFAULT_MEMORY_MAX_FACTS,
+    /** The query whose address lookup is in flight or finished; null when no lookup was made. */
+    val addressQuery: String? = null,
+    /** True while the address lookup for [addressQuery] runs. */
+    val addressSearching: Boolean = false,
+    /** Candidates of the last address lookup; empty before a lookup or when nothing matched. */
+    val addressCandidates: List<AddressCandidate> = emptyList(),
+    /** True when the last address lookup failed. */
+    val addressFailed: Boolean = false,
+    /** Outcome of the place save of [placeSaveSession], observed only by the dialog that owns that session. */
+    val placeSaveState: MemoryPlaceSaveState = MemoryPlaceSaveState.IDLE,
+    /**
+     * Dialog session the current [placeSaveState] belongs to, as returned by
+     * [SettingsViewModel.beginMemoryPlaceSession]; 0 when no dialog session was started. A dialog
+     * ignores a save outcome whose session differs from its own, so a save from a closed dialog
+     * can never close or mark the next one.
+     */
+    val placeSaveSession: Long = 0L,
+) {
+    /** True when at least one place slot, comfort preference or fact is stored. */
+    val hasContent: Boolean get() = places.isNotEmpty() || comfort.isNotEmpty() || facts.isNotEmpty()
+
+    /** The slot stored under the normalized [label], or null when not set. */
+    fun placeSlot(label: String): PlaceSlot? = places.firstOrNull { it.label == label }
 }
 
 data class SettingsUiState(
@@ -254,7 +333,6 @@ data class SettingsUiState(
     // Voice settings
     val voiceEnabled: Boolean = false,
     val voiceKeycode: Int = 0,
-    val closeAfterCommand: Boolean = false,
     // TTS settings (offline synthesis of agent replies)
     val ttsEnabled: Boolean = false,
     val ttsVoice: String = TtsModelManager.DEFAULT_VOICE_ID,
@@ -312,20 +390,32 @@ data class SettingsUiState(
      *  installed navigators stay selectable. `normalize()` in RouteNavigatorUris maps unknown
      *  values to Google, so this default and the resolver agree. */
     val routeNavigator: String = com.bydmate.app.data.automation.RouteNavigatorUris.GOOGLE,
-    /** Seconds a re-trigger still continues the same conversation (A11); evaluated at trigger time. */
-    val sessionResumeWindowSec: Int = SettingsRepository.DEFAULT_SESSION_RESUME_WINDOW_SEC,
+    // Assistant behaviour (Section 4.20), stored in the "voice" prefs through AssistantSettings
+    /** Reasoning effort for the LLM transport: minimal, low or medium. */
+    val assistantReasoningEffort: ReasoningEffort = ReasoningEffort.MINIMAL,
+    /** Minutes an idle conversation stays alive (2..60); checked when the driver speaks or presses again. */
+    val assistantIdleMinutes: Int = AssistantSettings.DEFAULT_IDLE_MINUTES,
+    /** Seconds the mic stays open after a statement (0/5/8/15); 0 closes right away. */
+    val assistantFollowUpSec: Int = AssistantSettings.DEFAULT_FOLLOW_UP_SEC,
+    val assistantWaitCue: Boolean = true,
+    /** Brief or normal replies; model-facing, applies from the next conversation. */
+    val assistantReplyStyle: ReplyStyle = ReplyStyle.BRIEF,
+    val assistantEarlierToday: Boolean = true,
+    /** Cards on screen; model-facing, applies from the next conversation. */
+    val assistantCards: Boolean = true,
+    /** Base card time in seconds (10/15/20/30); lists and confirmations stay 10 s longer. */
+    val assistantCardSeconds: Int = AssistantSettings.DEFAULT_CARD_SECONDS,
+    val assistantCardTextSize: CardTextSize = CardTextSize.STANDARD,
+    val assistantConfirmAllCalls: Boolean = false,
+    val assistantAnnounceCalls: Boolean = true,
     /** Place backend for `place_details`, `call_place` and `find_on_route`: blank = auto (Google
      *  with a Maps key, else OSM), or `osm` / `google` / `brave` (explicit Brave requires a Brave
      *  Search key). */
     val poiSource: String = "",
     /** Maps Platform key — separate from the AI Studio key on purpose; enables Places/Routes detours. */
     val googleMapsApiKey: String = "",
-    /** Long-term facts the agent remembered about the driver (DriverMemory). */
-    val agentMemoryFacts: List<String> = emptyList(),
-    val agentMemorySlots: Map<com.bydmate.app.agent.DriverMemory.Slot, String> = emptyMap(),
-    val agentMemoryEntries: List<com.bydmate.app.agent.DriverMemory.FactEntry> = emptyList(),
-    /** Maximum number of free facts the agent may keep (configurable in the memory card). */
-    val agentMemoryMaxFacts: Int = com.bydmate.app.agent.DriverMemory.MAX_FACTS,
+    /** Settings → Assistant → Memory page state (MemoryStore v3). */
+    val memory: MemoryUiState = MemoryUiState(),
     // Multi-provider LLM connections (OpenRouter / Google / custom)
     val googleApiKey: String = "",
     val googleModel: String = "",
@@ -384,15 +474,17 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
     private val seatChannelStore: SeatChannelStore,
     private val helperClient: com.bydmate.app.data.vehicle.HelperClient,
     private val helperBootstrap: com.bydmate.app.data.vehicle.HelperBootstrap,
-    private val agentOrchestrator: AgentOrchestrator,
+    private val assistantEngine: AssistantEngine,
     private val llmConnectionResolver: LlmConnectionResolver,
     private val openRouterClient: OpenRouterClient,
     private val energyDataDeadDetector: com.bydmate.app.data.local.EnergyDataDeadDetector,
     private val logRecorder: LogRecorder,
     private val dumpWriter: DiagnosticDumpWriter,
     private val splitPreferences: com.bydmate.app.split.SplitPreferences,
-    private val driverMemory: com.bydmate.app.agent.DriverMemory,
-    private val dayMemory: com.bydmate.app.agent.DayMemory,
+    private val memoryStore: MemoryStore,
+    private val memoryService: MemoryService,
+    private val savedPlacesService: SavedPlacesService,
+    private val assistantSettings: AssistantSettings,
     private val ruleDao: com.bydmate.app.data.local.dao.RuleDao,
     private val tariffPeriodDao: TariffPeriodDao,
     private val costCalculator: CostCalculator,
@@ -553,6 +645,8 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
     private fun loadSettings() {
         loadSettingsJob = viewModelScope.launch {
             try {
+                // One-shot migrations of the legacy idle window and close-after-command flag, before reading.
+                assistantSettings.migrateIfNeeded()
                 val capacity = settingsRepository.getString(
                 SettingsRepository.KEY_BATTERY_CAPACITY,
                 SettingsRepository.DEFAULT_BATTERY_CAPACITY
@@ -617,8 +711,6 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
             val voiceKeycode = settingsRepository.getVoiceKeycode().let {
                 if (it == 0) DEFAULT_VOICE_KEYCODE else it
             }
-            val closeAfterCommand = appContext.getSharedPreferences("voice", Context.MODE_PRIVATE)
-                .getBoolean("close_after_command", false)
 
             val ttsEnabled = settingsRepository.isTtsEnabled()
             // Resolve through the catalog so a legacy id (retired "denis"/"dmitri") shows its
@@ -680,9 +772,19 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
                 appContext.getSharedPreferences(
                     com.bydmate.app.data.automation.RouteNavigatorUris.PREFS_NAME, Context.MODE_PRIVATE
                 ).getString(com.bydmate.app.data.automation.RouteNavigatorUris.KEY_ROUTE_NAVIGATOR, null))
+            val assistantReasoningEffort = assistantSettings.reasoningEffortSetting()
+            val assistantIdleMinutes = assistantSettings.idleMinutes()
+            val assistantFollowUpSec = assistantSettings.followUpSeconds()
+            val assistantWaitCue = assistantSettings.waitCueEnabled()
+            val assistantReplyStyle = assistantSettings.replyStyle()
+            val assistantEarlierToday = assistantSettings.earlierTodayEnabled()
+            val assistantCards = assistantSettings.cardsEnabled()
+            val assistantCardSeconds = assistantSettings.cardSeconds()
+            val assistantCardTextSize = assistantSettings.cardTextSize()
+            val assistantConfirmAllCalls = assistantSettings.confirmAllCalls()
+            val assistantAnnounceCalls = assistantSettings.announceCalls()
 
             val connections = readConnectionSettings()
-            val sessionResumeWindowSec = settingsRepository.sessionResumeWindowSec()
             settingsRepository.migrateLegacyPlaceDetailsToggle()
             val poiSource = normalizePoiSource(
                 settingsRepository.getString(SettingsRepository.KEY_POI_SOURCE, ""),
@@ -718,7 +820,6 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
                     disableNativeAssistant = disableNativeAssistant,
                     voiceEnabled = voiceEnabled,
                     voiceKeycode = voiceKeycode,
-                    closeAfterCommand = closeAfterCommand,
                     ttsEnabled = ttsEnabled,
                     ttsVoice = ttsVoice,
                     ttsRate = ttsRate,
@@ -738,13 +839,20 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
                     agentGender = agentGender,
                     voiceLanguage = voiceLanguage,
                     routeNavigator = routeNavigator,
-                    sessionResumeWindowSec = sessionResumeWindowSec,
+                    assistantReasoningEffort = assistantReasoningEffort,
+                    assistantIdleMinutes = assistantIdleMinutes,
+                    assistantFollowUpSec = assistantFollowUpSec,
+                    assistantWaitCue = assistantWaitCue,
+                    assistantReplyStyle = assistantReplyStyle,
+                    assistantEarlierToday = assistantEarlierToday,
+                    assistantCards = assistantCards,
+                    assistantCardSeconds = assistantCardSeconds,
+                    assistantCardTextSize = assistantCardTextSize,
+                    assistantConfirmAllCalls = assistantConfirmAllCalls,
+                    assistantAnnounceCalls = assistantAnnounceCalls,
                     poiSource = poiSource,
                     googleMapsApiKey = googleMapsApiKey,
-                    agentMemoryFacts = driverMemory.facts(),
-                    agentMemorySlots = driverMemory.slots(),
-                    agentMemoryEntries = driverMemory.entries(),
-                    agentMemoryMaxFacts = driverMemory.maxFacts,
+                    memory = storedMemoryState(MemoryUiState()),
                     loaded = true,
                 ).withConnections(connections)
             }
@@ -1130,6 +1238,10 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
     fun saveCustomApiKey(value: String) = saveConnField(value, SettingsRepository.KEY_CUSTOM_API_KEY, LlmConnectionResolver.ID_CUSTOM) { s, v -> s.copy(customApiKey = v) }
     fun saveCustomModel(value: String) = saveConnField(value, SettingsRepository.KEY_CUSTOM_MODEL, LlmConnectionResolver.ID_CUSTOM) { s, v -> s.copy(customModel = v) }
     fun saveCustomExtraJson(value: String) = saveConnField(value, SettingsRepository.KEY_CUSTOM_EXTRA_JSON) { s, v -> s.copy(customExtraJson = v) }
+
+    /** Google direct model id; blank is persisted as "" so the resolver falls back to its default. */
+    fun saveGoogleModel(value: String) =
+        saveConnField(value, SettingsRepository.KEY_GOOGLE_MODEL, LlmConnectionResolver.ID_GOOGLE) { s, v -> s.copy(googleModel = v) }
 
     private fun saveConnField(
         value: String,
@@ -1525,11 +1637,72 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
         }
     }
 
-    /** Close-after-command toggle, read by VoiceGate.closeAfterCommand() straight from the prefs. */
-    fun setCloseAfterCommand(enabled: Boolean) {
-        _uiState.update { it.copy(closeAfterCommand = enabled) }
-        appContext.getSharedPreferences("voice", Context.MODE_PRIVATE)
-            .edit().putBoolean("close_after_command", enabled).apply()
+    // --- Assistant behaviour (Section 4.20) ---
+
+    /** Stores `assistant_reasoning_effort`, read by the LLM transport for OpenRouter and Google. */
+    fun setAssistantReasoningEffort(effort: ReasoningEffort) {
+        assistantSettings.setReasoningEffort(effort)
+        _uiState.update { it.copy(assistantReasoningEffort = effort) }
+    }
+
+    /** Stores `assistant_idle_minutes`; the stored value is clamped to 2–60 and shown back. */
+    fun setAssistantIdleMinutes(minutes: Int) {
+        val stored = assistantSettings.setIdleMinutes(minutes)
+        _uiState.update { it.copy(assistantIdleMinutes = stored) }
+    }
+
+    /** Stores `assistant_follow_up_sec`; values outside 0/5/8/15 fall back to the default 8 s. */
+    fun setAssistantFollowUpSec(seconds: Int) {
+        val stored = assistantSettings.setFollowUpSeconds(seconds)
+        _uiState.update { it.copy(assistantFollowUpSec = stored) }
+    }
+
+    /** Stores `assistant_wait_cue`. */
+    fun setAssistantWaitCue(enabled: Boolean) {
+        assistantSettings.setWaitCueEnabled(enabled)
+        _uiState.update { it.copy(assistantWaitCue = enabled) }
+    }
+
+    /** Stores `assistant_reply_style` (model-facing: applies from the next conversation). */
+    fun setAssistantReplyStyle(style: ReplyStyle) {
+        assistantSettings.setReplyStyle(style)
+        _uiState.update { it.copy(assistantReplyStyle = style) }
+    }
+
+    /** Stores `assistant_earlier_today`. */
+    fun setAssistantEarlierToday(enabled: Boolean) {
+        assistantSettings.setEarlierTodayEnabled(enabled)
+        _uiState.update { it.copy(assistantEarlierToday = enabled) }
+    }
+
+    /** Stores `assistant_cards` (model-facing: applies from the next conversation). */
+    fun setAssistantCards(enabled: Boolean) {
+        assistantSettings.setCardsEnabled(enabled)
+        _uiState.update { it.copy(assistantCards = enabled) }
+    }
+
+    /** Stores `assistant_card_seconds`; only 10/15/20/30 s are accepted, anything else becomes 15 s. */
+    fun setAssistantCardSeconds(seconds: Int) {
+        val stored = assistantSettings.setCardSeconds(seconds)
+        _uiState.update { it.copy(assistantCardSeconds = stored) }
+    }
+
+    /** Stores `assistant_card_text_size`. */
+    fun setAssistantCardTextSize(size: CardTextSize) {
+        assistantSettings.setCardTextSize(size)
+        _uiState.update { it.copy(assistantCardTextSize = size) }
+    }
+
+    /** Stores `assistant_confirm_all_calls`. */
+    fun setAssistantConfirmAllCalls(enabled: Boolean) {
+        assistantSettings.setConfirmAllCalls(enabled)
+        _uiState.update { it.copy(assistantConfirmAllCalls = enabled) }
+    }
+
+    /** Stores `assistant_announce_calls`. */
+    fun setAssistantAnnounceCalls(enabled: Boolean) {
+        assistantSettings.setAnnounceCalls(enabled)
+        _uiState.update { it.copy(assistantAnnounceCalls = enabled) }
     }
 
     // --- Split screen: steering key ---
@@ -1902,9 +2075,11 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
     }
 
     /**
-     * Picks the map app the navigate action opens (#190, #200): "yandex" (default), "dgis" or "maps".
-     * Persisted in the same SharedPreferences("voice") file as the other agent settings, which
-     * is where [com.bydmate.app.data.automation.ActionDispatcher] reads it on every route.
+     * Picks the map app the navigate action opens (#190, #200): Google Maps is the default and
+     * other installed navigators (Yandex, DGIS, Maps, Waze) stay selectable; unknown values
+     * normalize to Google. Persisted in the same SharedPreferences("voice") file as the other
+     * agent settings, which is where [com.bydmate.app.data.automation.ActionDispatcher] reads it
+     * on every route.
      */
     fun setRouteNavigator(value: String) {
         val normalized = com.bydmate.app.data.automation.RouteNavigatorUris.normalize(value)
@@ -1914,21 +2089,6 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
         ).edit()
             .putString(com.bydmate.app.data.automation.RouteNavigatorUris.KEY_ROUTE_NAVIGATOR, normalized)
             .apply()
-    }
-
-    /**
-     * Persists how long a re-trigger keeps the same conversation (A11). The repository clamps on
-     * read, and the value is clamped here too so the shown state matches what will be stored.
-     */
-    fun setSessionResumeWindowSec(seconds: Int) {
-        val clamped = seconds.coerceIn(
-            SettingsRepository.MIN_SESSION_RESUME_WINDOW_SEC,
-            SettingsRepository.MAX_SESSION_RESUME_WINDOW_SEC,
-        )
-        _uiState.update { it.copy(sessionResumeWindowSec = clamped) }
-        viewModelScope.launch {
-            settingsRepository.setString(SettingsRepository.KEY_SESSION_RESUME_WINDOW_SEC, clamped.toString())
-        }
     }
 
     /** `auto` | `osm` | `google` | `brave`; "auto" is stored blank, matching the resolver's contract. */
@@ -2043,82 +2203,268 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
         }
     }
 
+    // --- Settings → Assistant → Memory (MemoryStore v3, Section 4.12) ---
+
+    private var memoryAddressSearchJob: Job? = null
+    private var memoryPlaceSaveJob: Job? = null
+    private var memoryPlaceSaveSession = 0L
+
     /**
-     * Re-reads the driver facts the agent keeps in DriverMemory. The agent can remember or
-     * forget things while Settings is closed, so the card asks for a fresh list on entry
-     * instead of trusting what was loaded with the rest of the state.
+     * Re-reads the MemoryStore v3 snapshot and the memory settings. The agent can change memory
+     * while Settings is closed, so the Memory page calls this on entry; an in-flight address
+     * lookup and an in-flight place save are cancelled, and the last place-save outcome is
+     * dropped with it.
      */
-    fun refreshAgentMemory() {
-        updateAgentMemoryState()
+    fun refreshMemory() {
+        memoryAddressSearchJob?.cancel()
+        memoryAddressSearchJob = null
+        memoryPlaceSaveJob?.cancel()
+        memoryPlaceSaveJob = null
+        _uiState.update { it.copy(memory = storedMemoryState(MemoryUiState())) }
+    }
+
+    /** Stores `assistant_proactive_memory`; the change applies from the next conversation (AV-15). */
+    fun setMemoryProactive(enabled: Boolean) {
+        assistantSettings.setProactiveMemory(enabled)
+        updateMemoryState()
     }
 
     /**
-     * Persists the maximum number of free facts. Validation lives in [DriverMemory]: a limit below
-     * the stored fact count is rejected so existing facts are never dropped; the caller shows why.
+     * Stores the fact limit `agent_memory_max_facts`. Returns false and stores nothing when
+     * [limit] is outside [AssistantSettings.MIN_MEMORY_MAX_FACTS]..[AssistantSettings.MAX_MEMORY_MAX_FACTS].
+     * A lower limit is accepted: existing facts above it stay and only new facts are blocked.
      */
-    fun setAgentMemoryMaxFacts(limit: Int): MaxFactsResult {
-        val result = driverMemory.setMaxFacts(limit)
-        if (result is MaxFactsResult.Updated) {
-            updateAgentMemoryState()
+    fun setMemoryMaxFacts(limit: Int): Boolean {
+        if (limit !in AssistantSettings.MIN_MEMORY_MAX_FACTS..AssistantSettings.MAX_MEMORY_MAX_FACTS) {
+            return false
         }
-        return result
+        assistantSettings.setMemoryMaxFacts(limit)
+        updateMemoryState()
+        return true
     }
 
-    /** Drops everything the agent remembers: the long-term facts and today's exchanges alike.
-     *  No confirmation: the driver can tell them to the agent again. */
-    fun forgetAgentMemory() {
-        driverMemory.forgetAll()
-        dayMemory.forgetAll()
-        _uiState.update {
-            it.copy(
-                agentMemoryFacts = emptyList(),
-                agentMemorySlots = emptyMap(),
-                agentMemoryEntries = emptyList(),
+    /**
+     * Adds a fact from the Memory page and returns the store outcome. [MemoryService] emits the
+     * `memory_changed` event so the next live turn sees the change.
+     */
+    fun addMemoryFact(text: String, topic: MemoryTopic): RememberOutcome {
+        val outcome = memoryService.settingsAddFact(text, topic)
+        updateMemoryState()
+        return outcome
+    }
+
+    /**
+     * Updates the fact [id] from the Memory page, keeping its recorded source; a null [topic]
+     * keeps the stored topic. Returns the store outcome.
+     */
+    fun updateMemoryFact(id: String, text: String, topic: MemoryTopic?): RememberOutcome {
+        val outcome = memoryService.settingsUpdateFact(id, text, topic)
+        updateMemoryState()
+        return outcome
+    }
+
+    /** Deletes the fact [id] from the Memory page. */
+    fun deleteMemoryFact(id: String) {
+        memoryService.settingsDeleteFact(id)
+        updateMemoryState()
+    }
+
+    /** Stores the comfort preference [preference] from the Memory page; returns the store outcome. */
+    fun setMemoryComfort(preference: ComfortPreference, text: String): RememberOutcome {
+        val outcome = memoryService.settingsSetComfort(preference, text)
+        updateMemoryState()
+        return outcome
+    }
+
+    /** Clears the comfort preference [preference]. */
+    fun clearMemoryComfort(preference: ComfortPreference) {
+        memoryService.settingsClearComfort(preference)
+        updateMemoryState()
+    }
+
+    /** Clears the place slot [label]; a linked saved Place stays untouched for automations. */
+    fun clearMemoryPlace(label: String) {
+        memoryService.settingsClearPlaceSlot(label)
+        updateMemoryState()
+    }
+
+    /**
+     * Looks up address candidates for [query] through [SavedPlacesService] for the place dialog.
+     * The outcome lands in [MemoryUiState.addressCandidates] or [MemoryUiState.addressFailed];
+     * a blank query only clears the previous result.
+     */
+    fun searchMemoryAddress(query: String) {
+        val trimmed = query.trim()
+        memoryAddressSearchJob?.cancel()
+        memoryAddressSearchJob = null
+        if (trimmed.isEmpty()) {
+            clearMemoryAddressSearch()
+            return
+        }
+        _uiState.update { state ->
+            state.copy(
+                memory = state.memory.copy(
+                    addressQuery = trimmed,
+                    addressSearching = true,
+                    addressCandidates = emptyList(),
+                    addressFailed = false,
+                ),
+            )
+        }
+        memoryAddressSearchJob = viewModelScope.launch {
+            val outcome = savedPlacesService.lookupAddress(trimmed)
+            _uiState.update { state ->
+                // A stale answer from an older query must not replace the current dialog's result.
+                if (state.memory.addressQuery != trimmed) return@update state
+                state.copy(
+                    memory = state.memory.copy(
+                        addressCandidates = (outcome as? AddressLookupOutcome.Candidates)?.candidates.orEmpty(),
+                        addressSearching = false,
+                        addressFailed = outcome is AddressLookupOutcome.Failure,
+                    ),
+                )
+            }
+        }
+    }
+
+    /** Drops the address lookup result and cancels an in-flight lookup. */
+    fun clearMemoryAddressSearch() {
+        memoryAddressSearchJob?.cancel()
+        memoryAddressSearchJob = null
+        _uiState.update { state ->
+            state.copy(
+                memory = state.memory.copy(
+                    addressQuery = null,
+                    addressSearching = false,
+                    addressCandidates = emptyList(),
+                    addressFailed = false,
+                ),
             )
         }
     }
 
-    /** Drops one remembered fact: a single wrong fact should not cost the driver the whole list. */
-    fun forgetAgentFact(fact: String) {
-        driverMemory.forget(fact)
-        updateAgentMemoryState()
-    }
-
-    fun addAgentFact(fact: String, slot: com.bydmate.app.agent.DriverMemory.Slot? = null) {
-        driverMemory.remember(fact, slot = slot)
-        updateAgentMemoryState()
-    }
-
-    fun updateAgentFact(id: String, text: String) {
-        driverMemory.remember(text, replaceId = id)
-        updateAgentMemoryState()
-    }
-
-    fun forgetAgentFactById(id: String) {
-        driverMemory.forgetById(id)
-        updateAgentMemoryState()
-    }
-
-    fun clearAgentSlot(slot: com.bydmate.app.agent.DriverMemory.Slot) {
-        driverMemory.clearSlot(slot)
-        updateAgentMemoryState()
-    }
-
-    private fun updateAgentMemoryState() {
+    /**
+     * Opens a place-dialog session: cancels a save left in flight by a previous dialog, resets
+     * [MemoryUiState.placeSaveState] to IDLE and returns the new session token.
+     *
+     * The dialog stores the token for its lifetime and passes it to [saveMemoryPlace]; it only
+     * reacts to a [MemoryUiState.placeSaveState] carrying the same token, so a late outcome from
+     * an earlier dialog cannot close or mark this one.
+     */
+    fun beginMemoryPlaceSession(): Long {
+        memoryPlaceSaveJob?.cancel()
+        memoryPlaceSaveJob = null
+        memoryPlaceSaveSession += 1
+        val session = memoryPlaceSaveSession
         _uiState.update {
             it.copy(
-                agentMemoryFacts = driverMemory.facts(),
-                agentMemorySlots = driverMemory.slots(),
-                agentMemoryEntries = driverMemory.entries(),
-                agentMemoryMaxFacts = driverMemory.maxFacts,
+                memory = it.memory.copy(
+                    placeSaveState = MemoryPlaceSaveState.IDLE,
+                    placeSaveSession = session,
+                ),
             )
+        }
+        return session
+    }
+
+    /**
+     * Saves a place slot from the place dialog through [MemoryService]: coordinates are linked
+     * to a saved Place and the `memory_changed` event is emitted. Progress lands in
+     * [MemoryUiState.placeSaveState] under [session] (see [beginMemoryPlaceSession]).
+     *
+     * One save runs at a time within a session: a call while another save is in flight, or with
+     * a [session] that is not the open dialog's, is ignored.
+     */
+    fun saveMemoryPlace(label: String, address: String?, lat: Double?, lon: Double?, session: Long) {
+        val memory = _uiState.value.memory
+        if (session == 0L || memory.placeSaveSession != session) return
+        if (memory.placeSaveState == MemoryPlaceSaveState.SAVING) return
+        _uiState.update { it.copy(memory = it.memory.copy(placeSaveState = MemoryPlaceSaveState.SAVING)) }
+        memoryPlaceSaveJob = viewModelScope.launch {
+            val outcome = memoryService.settingsSavePlaceSlot(
+                PlaceSlotWrite(
+                    label = label,
+                    address = address,
+                    lat = lat,
+                    lon = lon,
+                    source = MemoryService.SOURCE_FROM_SETTINGS,
+                ),
+            )
+            val placeState = if (outcome is PlaceSlotSaveOutcome.Saved) {
+                MemoryPlaceSaveState.SAVED
+            } else {
+                MemoryPlaceSaveState.FAILED
+            }
+            _uiState.update { state ->
+                // The dialog closed or a newer session opened while the save ran: drop the outcome.
+                if (state.memory.placeSaveSession != session) return@update state
+                state.copy(memory = storedMemoryState(state.memory).copy(placeSaveState = placeState))
+            }
         }
     }
 
     /**
-     * Runs a canned prompt through the REAL agent pipeline (AgentOrchestrator, tools
-     * included) so the timing matches actual voice usage, and reports wall time + answer.
-     * One in-flight guard: a tap while already running is ignored.
+     * Resets [MemoryUiState.placeSaveState] to IDLE when the place dialog closes and cancels the
+     * dialog session's in-flight save, so its outcome can never reach a state the next dialog sees.
+     */
+    fun resetMemoryPlaceSaveState() {
+        memoryPlaceSaveJob?.cancel()
+        memoryPlaceSaveJob = null
+        _uiState.update { it.copy(memory = it.memory.copy(placeSaveState = MemoryPlaceSaveState.IDLE)) }
+    }
+
+    /** "Forget everything": clears places, comfort preferences, facts and the "earlier today" digests. */
+    fun forgetAllMemory() {
+        memoryService.settingsForgetAll()
+        updateMemoryState()
+    }
+
+    /**
+     * The car's last known position for "use current location": the tracking service's most
+     * recent fix when it has one, otherwise the system's last-known GPS or network fix when
+     * location permission is granted. Both sources are last-known positions that can be stale
+     * (neither is cleared when the signal is lost), so the saved slot is where the car was last
+     * seen, not necessarily where it is now. Null when no fix is available.
+     */
+    fun currentMemoryLocation(): GeoFix? {
+        TrackingService.lastLocation.value?.let { return GeoFix(it.latitude, it.longitude) }
+        if (!hasLocationPermission()) return null
+        val locationManager = appContext.getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return null
+        for (provider in LAST_LOCATION_PROVIDERS) {
+            @Suppress("MissingPermission") // guarded by hasLocationPermission() above; lint cannot see through it
+            val location = runCatching { locationManager.getLastKnownLocation(provider) }.getOrNull() ?: continue
+            return GeoFix(location.latitude, location.longitude)
+        }
+        return null
+    }
+
+    private fun hasLocationPermission(): Boolean =
+        ContextCompat.checkSelfPermission(appContext, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
+            ContextCompat.checkSelfPermission(appContext, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+
+    private fun updateMemoryState() {
+        _uiState.update { it.copy(memory = storedMemoryState(it.memory)) }
+    }
+
+    /**
+     * Copies the stored MemoryStore v3 values and memory settings into [current], so transient
+     * address-lookup and place-save progress survives a refresh of the stored fields.
+     */
+    private fun storedMemoryState(current: MemoryUiState): MemoryUiState {
+        val snapshot = memoryStore.snapshot()
+        return current.copy(
+            proactive = assistantSettings.proactiveMemory(),
+            places = snapshot.places,
+            comfort = snapshot.comfort,
+            facts = snapshot.facts,
+            maxFacts = assistantSettings.memoryMaxFacts(),
+        )
+    }
+
+    /**
+     * Runs a canned prompt through the REAL assistant engine (tools included) so the timing
+     * matches actual voice usage, and reports wall time + reply. One in-flight guard: a tap while
+     * already running is ignored.
      */
     fun testAgentModel() {
         if (_uiState.value.modelTestRunning) return
@@ -2126,18 +2472,36 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
         viewModelScope.launch {
             val modelLabel = llmConnectionResolver.primary()?.model?.ifBlank { "?" } ?: "?"
             val start = SystemClock.elapsedRealtime()
-            val result = agentOrchestrator.ask(AGENT_TEST_PROMPT)
+            val output = assistantEngine.startTurn(TurnInput.typed(AGENT_TEST_PROMPT))
             val elapsedSec = (SystemClock.elapsedRealtime() - start) / 1000.0
-            val text = when (result) {
-                is AgentResult.Answer -> appStrings.get(
-                    R.string.agent_test_model_result, modelLabel, elapsedSec, result.text.take(80)
-                )
-                AgentResult.Disabled -> appStrings.get(R.string.agent_test_model_disabled)
-                is AgentResult.Error -> appStrings.get(R.string.settings_error_with_message, result.message)
+            val text = when (output.outcome) {
+                TurnOutcome.COMPLETED -> {
+                    val reply = output.finalReply?.trim().orEmpty()
+                    if (reply.isEmpty()) {
+                        failureText(output.failure ?: AssistantFailure.EMPTY_REPLY)
+                    } else {
+                        appStrings.get(R.string.agent_test_model_result, modelLabel, elapsedSec, reply.take(80))
+                    }
+                }
+                TurnOutcome.CANCELLED -> failureText(AssistantFailure.INTERRUPTED)
+                TurnOutcome.FAILED -> {
+                    val failure = output.failure ?: AssistantFailure.INTERNAL_ERROR
+                    if (failure == AssistantFailure.NOT_CONFIGURED || failure == AssistantFailure.DISABLED) {
+                        appStrings.get(R.string.agent_test_model_disabled)
+                    } else {
+                        failureText(failure)
+                    }
+                }
             }
             _uiState.update { it.copy(modelTestRunning = false, modelTestResult = text) }
         }
     }
+
+    /** The settings error row of a failed model test, phrased in the assistant's voice language. */
+    private fun failureText(failure: AssistantFailure): String = appStrings.get(
+        R.string.settings_error_with_message,
+        VoiceOverlayText.failurePhrase(assistantSettings.voiceLanguage(), failure),
+    )
 
     companion object {
         private const val TAG = "SettingsViewModel"
@@ -2147,7 +2511,7 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
         private const val PREVIEW_VOICE_TEXT =
             "Маршрут построен. Через двести метров поверните направо."
         private const val AGENT_TEST_PROMPT =
-            "Проверка связи. Вызови инструмент get_vehicle_state и ответь одним коротким " +
+            "Проверка связи. Вызови инструмент vehicle_status и ответь одним коротким " +
                 "предложением: какой заряд батареи."
         /** `poi_source` values the settings picker can persist; blank means auto. */
         private const val POI_SOURCE_OSM = "osm"
@@ -2156,6 +2520,8 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
         /** Tool-name spelling accepted from restored or hand-edited prefs; normalized to `brave`. */
         private const val POI_SOURCE_BRAVE_ALIAS = "brave_place_search"
         private const val PREF_AGENT_ON_FOR_LANGUAGE = "agent_on_for_language"
+        /** Providers tried for "use current location" when the tracking service has no live fix. */
+        private val LAST_LOCATION_PROVIDERS = listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER)
         /** Telegram bind code: six digits. */
         private const val BIND_CODE_MIN = 100_000
         private const val BIND_CODE_SPAN = 900_000
@@ -2417,6 +2783,9 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
             _uiState.update { it.copy(configStatus = appStrings.get(R.string.settings_export_in_progress)) }
             try {
                 backupManager.restore(file, parts)
+                // The restore replaced the persisted state and closed the database; restartApp
+                // starts a fresh process whose BYDMateApp.onCreate runs the startup migrations
+                // (memory v3 and the assistant settings keys), so nothing is migrated here.
                 restartApp()
             } catch (e: Exception) {
                 _uiState.update {

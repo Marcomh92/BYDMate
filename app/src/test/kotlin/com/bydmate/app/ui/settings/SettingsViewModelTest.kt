@@ -67,11 +67,11 @@ import io.mockk.every
 import io.mockk.mockk
 import io.mockk.slot
 import io.mockk.verify
-import com.bydmate.app.agent.AgentOrchestrator
-import com.bydmate.app.agent.AgentResult
-import com.bydmate.app.agent.DriverMemory
+import com.bydmate.app.assistant.AssistantEngine
+import com.bydmate.app.assistant.core.AssistantFailure
+import com.bydmate.app.assistant.core.TurnOutcome
+import com.bydmate.app.assistant.core.TurnOutput
 import com.bydmate.app.agent.LlmConnectionCheck
-import com.bydmate.app.agent.MaxFactsResult
 import com.bydmate.app.agent.LlmConnectionResolver
 import com.bydmate.app.data.vehicle.HelperBootstrap
 import com.bydmate.app.data.vehicle.HelperClient
@@ -99,7 +99,7 @@ class SettingsViewModelTest {
     private val helperClient: HelperClient = mockk(relaxed = true)
     // relaxed → ensureRunning() defaults to false; tests that need the daemon "up" stub it true.
     private val helperBootstrap: HelperBootstrap = mockk(relaxed = true)
-    private val agentOrchestrator: AgentOrchestrator = mockk(relaxed = true)
+    private val assistantEngine: AssistantEngine = mockk(relaxed = true)
     private val energyDataDeadDetector: EnergyDataDeadDetector = mockk(relaxed = true)
 
     // Collaborators the diagnostic header reads; lazy, so a test that never touches them pays as before.
@@ -387,6 +387,13 @@ class SettingsViewModelTest {
             vehicleWriteLogDao = vehicleWriteLogDao,
             vehicleKindMonitor = vehicleKindMonitor,
         )
+        val memoryPrefs = ctx.getSharedPreferences("voice", Context.MODE_PRIVATE)
+        val assistantSettings = com.bydmate.app.assistant.core.AssistantSettings(memoryPrefs)
+        val memoryStore = com.bydmate.app.assistant.memory.MemoryStore(memoryPrefs, assistantSettings)
+        val memoryService = com.bydmate.app.assistant.services.MemoryService(memoryStore)
+        val savedPlacesService = com.bydmate.app.assistant.services.SavedPlacesService(
+            mockk<com.bydmate.app.data.repository.PlaceRepository>(relaxed = true),
+        )
         return SettingsViewModel(
             appContext = ctx,
             settingsRepository = settingsRepo,
@@ -402,19 +409,17 @@ class SettingsViewModelTest {
             seatChannelStore = seatChannelStore,
             helperClient = helperClient,
             helperBootstrap = helperBootstrap,
-            agentOrchestrator = agentOrchestrator,
+            assistantEngine = assistantEngine,
             llmConnectionResolver = resolvedLlmConnectionResolver,
             openRouterClient = openRouterClient,
             energyDataDeadDetector = energyDataDeadDetector,
             logRecorder = logRecorder,
             dumpWriter = dumpWriter,
             splitPreferences = splitPreferences,
-            driverMemory = com.bydmate.app.agent.DriverMemory(
-                ctx.getSharedPreferences("voice", Context.MODE_PRIVATE)
-            ),
-            dayMemory = com.bydmate.app.agent.DayMemory(
-                ctx.getSharedPreferences("voice", Context.MODE_PRIVATE)
-            ),
+            memoryStore = memoryStore,
+            memoryService = memoryService,
+            savedPlacesService = savedPlacesService,
+            assistantSettings = assistantSettings,
             ruleDao = ruleDao,
             tariffPeriodDao = tariffPeriodDaoOverride ?: mockk(relaxed = true),
             costCalculator = costCalculator,
@@ -818,116 +823,128 @@ class SettingsViewModelTest {
         coVerify(exactly = 0) { helperClient.enableAccessibilityService() }
     }
 
-    @Test fun `driver memory facts land in state and forgetAgentMemory clears storage`() = runTest {
+    // P3-T1 minimal rewiring to MemoryStore v3 (Section 4.12); full survivor rewiring is P4-T1.
+    @Test fun `memory facts land in state and forgetAllMemory clears storage`() = runTest {
         val ctx: Context = ApplicationProvider.getApplicationContext()
         val prefs = ctx.getSharedPreferences("voice", Context.MODE_PRIVATE)
-        val memory = com.bydmate.app.agent.DriverMemory(prefs)
-        memory.remember("зовут Андрей")
-        memory.remember("любит 22 градуса в салоне")
+        prefs.edit().clear().commit()
+        val settings = com.bydmate.app.assistant.core.AssistantSettings(prefs)
+        val store = com.bydmate.app.assistant.memory.MemoryStore(prefs, settings)
+        store.rememberFact("name is Andrey", com.bydmate.app.assistant.ports.MemoryTopic.OTHER, "test")
+        store.rememberFact("likes 22 degrees in the cabin", com.bydmate.app.assistant.ports.MemoryTopic.OTHER, "test")
 
         val vm = buildViewModel()
         testDispatcher.scheduler.advanceUntilIdle()
 
-        assertEquals(2, vm.uiState.value.agentMemoryFacts.size)
+        assertEquals(2, vm.uiState.value.memory.facts.size)
 
-        vm.forgetAgentMemory()
+        vm.forgetAllMemory()
         testDispatcher.scheduler.advanceUntilIdle()
 
-        assertEquals(emptyList<String>(), vm.uiState.value.agentMemoryFacts)
-        assertEquals(emptyList<String>(), com.bydmate.app.agent.DriverMemory(prefs).facts())
+        assertEquals(emptyList<Any>(), vm.uiState.value.memory.facts)
+        assertEquals(
+            emptyList<Any>(),
+            com.bydmate.app.assistant.memory.MemoryStore(prefs, settings).facts(),
+        )
     }
 
-    // --- U1: configurable driver-memory fact limit ---
+    // --- Memory v3: configurable fact limit (default 30, range 5-50) ---
 
-    @Test fun `agent memory limit defaults to 12 and loads the stored value`() = runTest {
-        // The constructor default is what a pre-load row or dialog sees before loadSettings lands.
-        assertEquals(DriverMemory.MAX_FACTS, SettingsUiState().agentMemoryMaxFacts)
-        assertEquals(12, SettingsUiState().agentMemoryMaxFacts)
+    @Test fun `memory fact limit defaults to 30 and loads the stored value`() = runTest {
+        assertEquals(
+            com.bydmate.app.assistant.core.AssistantSettings.DEFAULT_MEMORY_MAX_FACTS,
+            SettingsUiState().memory.maxFacts,
+        )
+        assertEquals(30, SettingsUiState().memory.maxFacts)
         val prefs = voicePrefs()
         prefs.edit().clear().commit()
 
         val fresh = buildViewModel()
         testDispatcher.scheduler.advanceUntilIdle()
-        assertEquals(DriverMemory.MAX_FACTS, fresh.uiState.value.agentMemoryMaxFacts)
+        assertEquals(30, fresh.uiState.value.memory.maxFacts)
 
-        prefs.edit().putInt(DriverMemory.KEY_MAX_FACTS, 5).commit()
+        prefs.edit().putInt(com.bydmate.app.assistant.core.AssistantSettings.KEY_MEMORY_MAX_FACTS, 5).commit()
         val reread = buildViewModel()
         testDispatcher.scheduler.advanceUntilIdle()
-        assertEquals(5, reread.uiState.value.agentMemoryMaxFacts)
+        assertEquals(5, reread.uiState.value.memory.maxFacts)
     }
 
-    @Test fun `refreshAgentMemory picks up a limit changed outside the viewmodel`() = runTest {
+    @Test fun `refreshMemory picks up a limit changed outside the viewmodel`() = runTest {
         voicePrefs().edit().clear().commit()
         val vm = buildViewModel()
         testDispatcher.scheduler.advanceUntilIdle()
-        assertEquals(DriverMemory.MAX_FACTS, vm.uiState.value.agentMemoryMaxFacts)
+        assertEquals(30, vm.uiState.value.memory.maxFacts)
 
-        voicePrefs().edit().putInt(DriverMemory.KEY_MAX_FACTS, 4).commit()
-        vm.refreshAgentMemory()
-        assertEquals(4, vm.uiState.value.agentMemoryMaxFacts)
+        voicePrefs().edit()
+            .putInt(com.bydmate.app.assistant.core.AssistantSettings.KEY_MEMORY_MAX_FACTS, 7)
+            .commit()
+        vm.refreshMemory()
+        assertEquals(7, vm.uiState.value.memory.maxFacts)
     }
 
-    @Test fun `setAgentMemoryMaxFacts persists an accepted limit and updates state`() = runTest {
-        voicePrefs().edit().clear().commit()
-        val vm = buildViewModel()
-        testDispatcher.scheduler.advanceUntilIdle()
-
-        val result = vm.setAgentMemoryMaxFacts(3)
-
-        assertEquals(MaxFactsResult.Updated(3), result)
-        assertEquals(3, vm.uiState.value.agentMemoryMaxFacts)
-        assertEquals(3, voicePrefs().getInt(DriverMemory.KEY_MAX_FACTS, -1))
-    }
-
-    @Test fun `setAgentMemoryMaxFacts accepts the 1 and 50 boundaries`() = runTest {
+    @Test fun `setMemoryMaxFacts persists an accepted limit and updates state`() = runTest {
         voicePrefs().edit().clear().commit()
         val vm = buildViewModel()
         testDispatcher.scheduler.advanceUntilIdle()
 
-        assertEquals(MaxFactsResult.Updated(1), vm.setAgentMemoryMaxFacts(1))
-        assertEquals(1, vm.uiState.value.agentMemoryMaxFacts)
-        assertEquals(MaxFactsResult.Updated(50), vm.setAgentMemoryMaxFacts(50))
-        assertEquals(50, vm.uiState.value.agentMemoryMaxFacts)
-        assertEquals(50, voicePrefs().getInt(DriverMemory.KEY_MAX_FACTS, -1))
+        assertTrue(vm.setMemoryMaxFacts(8))
+
+        assertEquals(8, vm.uiState.value.memory.maxFacts)
+        assertEquals(
+            8,
+            voicePrefs().getInt(com.bydmate.app.assistant.core.AssistantSettings.KEY_MEMORY_MAX_FACTS, -1),
+        )
     }
 
-    @Test fun `setAgentMemoryMaxFacts below the stored fact count is rejected and changes nothing`() = runTest {
+    @Test fun `setMemoryMaxFacts accepts the 5 and 50 boundaries`() = runTest {
+        voicePrefs().edit().clear().commit()
+        val vm = buildViewModel()
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        assertTrue(vm.setMemoryMaxFacts(5))
+        assertEquals(5, vm.uiState.value.memory.maxFacts)
+        assertTrue(vm.setMemoryMaxFacts(50))
+        assertEquals(50, vm.uiState.value.memory.maxFacts)
+        assertEquals(
+            50,
+            voicePrefs().getInt(com.bydmate.app.assistant.core.AssistantSettings.KEY_MEMORY_MAX_FACTS, -1),
+        )
+    }
+
+    @Test fun `setMemoryMaxFacts below the stored fact count is accepted and keeps the facts`() = runTest {
         val prefs = voicePrefs()
         prefs.edit().clear().commit()
-        val seed = DriverMemory(prefs)
-        seed.remember("fact one")
-        seed.remember("fact two")
-        seed.remember("fact three")
+        val settings = com.bydmate.app.assistant.core.AssistantSettings(prefs)
+        val seed = com.bydmate.app.assistant.memory.MemoryStore(prefs, settings)
+        seed.rememberFact("fact one", com.bydmate.app.assistant.ports.MemoryTopic.OTHER, "test")
+        seed.rememberFact("fact two", com.bydmate.app.assistant.ports.MemoryTopic.OTHER, "test")
+        seed.rememberFact("fact three", com.bydmate.app.assistant.ports.MemoryTopic.OTHER, "test")
         val vm = buildViewModel()
         testDispatcher.scheduler.advanceUntilIdle()
-        assertEquals(3, vm.uiState.value.agentMemoryFacts.size)
+        assertEquals(3, vm.uiState.value.memory.facts.size)
 
-        val result = vm.setAgentMemoryMaxFacts(2)
+        assertTrue(vm.setMemoryMaxFacts(5))
 
-        assertTrue(result is MaxFactsResult.BelowCurrentFacts)
-        assertEquals(3, (result as MaxFactsResult.BelowCurrentFacts).currentFacts)
-        assertEquals(DriverMemory.MAX_FACTS, vm.uiState.value.agentMemoryMaxFacts)
-        assertEquals(3, vm.uiState.value.agentMemoryFacts.size)
-        assertFalse(prefs.contains(DriverMemory.KEY_MAX_FACTS))
+        assertEquals(5, vm.uiState.value.memory.maxFacts)
+        assertEquals(3, vm.uiState.value.memory.facts.size)
+        assertEquals(
+            5,
+            prefs.getInt(com.bydmate.app.assistant.core.AssistantSettings.KEY_MEMORY_MAX_FACTS, -1),
+        )
     }
 
-    @Test fun `setAgentMemoryMaxFacts outside 1 to 50 is rejected and changes nothing`() = runTest {
+    @Test fun `setMemoryMaxFacts outside 5 to 50 is rejected and changes nothing`() = runTest {
         val prefs = voicePrefs()
         prefs.edit().clear().commit()
         val vm = buildViewModel()
         testDispatcher.scheduler.advanceUntilIdle()
 
-        val low = vm.setAgentMemoryMaxFacts(0)
-        val high = vm.setAgentMemoryMaxFacts(51)
+        assertFalse(vm.setMemoryMaxFacts(4))
+        assertFalse(vm.setMemoryMaxFacts(51))
 
-        assertTrue(low is MaxFactsResult.InvalidRange)
-        assertEquals(1, (low as MaxFactsResult.InvalidRange).min)
-        assertEquals(50, low.max)
-        assertTrue(high is MaxFactsResult.InvalidRange)
-        assertEquals(DriverMemory.MAX_FACTS, vm.uiState.value.agentMemoryMaxFacts)
-        assertFalse(prefs.contains(DriverMemory.KEY_MAX_FACTS))
+        assertEquals(30, vm.uiState.value.memory.maxFacts)
+        assertFalse(prefs.contains(com.bydmate.app.assistant.core.AssistantSettings.KEY_MEMORY_MAX_FACTS))
     }
-
     // Final review fix, finding 3: a legacy "denis"/"dmitri" id read verbatim into state left no
     // radio row selected in Settings, even though playback already resolves it via byId(). State
     // must resolve through the same catalog lookup so the migrated voice shows selected.
@@ -1548,7 +1565,12 @@ class SettingsViewModelTest {
     }
 
     @Test fun `testAgentModel on Answer sets result with seconds and answer prefix`() = runTest {
-        coEvery { agentOrchestrator.ask(any()) } returns AgentResult.Answer("Заряд батареи 62 процента.")
+        val output = mockk<TurnOutput> {
+            every { outcome } returns TurnOutcome.COMPLETED
+            every { finalReply } returns "Заряд батареи 62 процента."
+            every { failure } returns null
+        }
+        coEvery { assistantEngine.startTurn(any()) } returns output
         val vm = buildViewModel()
         testDispatcher.scheduler.advanceUntilIdle()
 
@@ -1563,7 +1585,12 @@ class SettingsViewModelTest {
     }
 
     @Test fun `testAgentModel on Error sets result with error prefix`() = runTest {
-        coEvery { agentOrchestrator.ask(any()) } returns AgentResult.Error("Не получилось связаться с сервером")
+        val output = mockk<TurnOutput> {
+            every { outcome } returns TurnOutcome.FAILED
+            every { failure } returns AssistantFailure.NO_CONNECTION
+            every { finalReply } returns null
+        }
+        coEvery { assistantEngine.startTurn(any()) } returns output
         val vm = buildViewModel()
         testDispatcher.scheduler.advanceUntilIdle()
 
@@ -1572,17 +1599,59 @@ class SettingsViewModelTest {
 
         val ctx: Context = ApplicationProvider.getApplicationContext()
         val expected = ctx.getString(
-            com.bydmate.app.R.string.settings_error_with_message, "Не получилось связаться с сервером"
+            com.bydmate.app.R.string.settings_error_with_message,
+            com.bydmate.app.voice.VoiceOverlayText.failurePhrase(
+                com.bydmate.app.voice.VoiceLanguage.fromCode(
+                    ctx.getSharedPreferences("voice", Context.MODE_PRIVATE)
+                        .getString(com.bydmate.app.voice.VoiceLanguage.PREF_KEY, null),
+                ),
+                AssistantFailure.NO_CONNECTION,
+            ),
         )
         assertEquals(expected, vm.uiState.value.modelTestResult)
         assertTrue(!vm.uiState.value.modelTestRunning)
     }
 
+    @Test fun `testAgentModel on Disabled sets the disabled string`() = runTest {
+        assertTestAgentModelDisabled(AssistantFailure.DISABLED)
+    }
+
+    @Test fun `testAgentModel on NotConfigured sets the disabled string`() = runTest {
+        assertTestAgentModelDisabled(AssistantFailure.NOT_CONFIGURED)
+    }
+
+    /** FAILED + DISABLED/NOT_CONFIGURED maps to R.string.agent_test_model_disabled (L5). */
+    private suspend fun assertTestAgentModelDisabled(failure: AssistantFailure) {
+        val output = mockk<TurnOutput> {
+            every { outcome } returns TurnOutcome.FAILED
+            every { this@mockk.failure } returns failure
+            every { finalReply } returns null
+        }
+        coEvery { assistantEngine.startTurn(any()) } returns output
+        val vm = buildViewModel()
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        vm.testAgentModel()
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        val ctx: Context = ApplicationProvider.getApplicationContext()
+        assertEquals(
+            ctx.getString(com.bydmate.app.R.string.agent_test_model_disabled),
+            vm.uiState.value.modelTestResult,
+        )
+        assertTrue(!vm.uiState.value.modelTestRunning)
+    }
+
     @Test fun `testAgentModel second tap while running is ignored`() = runTest {
         val gate = CompletableDeferred<Unit>()
-        coEvery { agentOrchestrator.ask(any()) } coAnswers {
+        val output = mockk<TurnOutput> {
+            every { outcome } returns TurnOutcome.COMPLETED
+            every { finalReply } returns "ok"
+            every { failure } returns null
+        }
+        coEvery { assistantEngine.startTurn(any()) } coAnswers {
             gate.await()
-            AgentResult.Answer("ok")
+            output
         }
         val vm = buildViewModel()
         testDispatcher.scheduler.advanceUntilIdle()
@@ -1597,7 +1666,7 @@ class SettingsViewModelTest {
         gate.complete(Unit)
         testDispatcher.scheduler.advanceUntilIdle()
 
-        coVerify(exactly = 1) { agentOrchestrator.ask(any()) }
+        coVerify(exactly = 1) { assistantEngine.startTurn(any()) }
     }
 
     // Wave O T3: stored "openai" tts_source must be migrated to "offline" on first load,

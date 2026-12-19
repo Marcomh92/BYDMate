@@ -1,0 +1,128 @@
+package com.bydmate.app.assistant.cards
+
+/**
+ * Driver-facing template text of the harness cards (Section 4.11; AV-11).
+ *
+ * Every card label that is not entity or agent text comes from here. P2-U3 implements this
+ * interface with string resources read through a locale-correct context (RU + EN); the default
+ * methods are English so the P1 card layer stays self-contained and testable. Nothing here is
+ * model-facing text.
+ */
+@Suppress("TooManyFunctions") // one template string per card text element
+interface CardTextProvider {
+    /** The default list title used by the default-card policy (`Which one?`). */
+    fun whichOneTitle(): String = "Which one?"
+
+    /** Label of the primary Navigate button on place and contact cards. */
+    fun navigateButton(): String = "Navigate"
+
+    /** Label of the Add stop button on place and charger cards while a route is active. */
+    fun addStopButton(): String = "Add stop"
+
+    /** Label of a Call button; [numberLabel] is the contact number's label, null for a place. */
+    fun callButton(numberLabel: String?): String =
+        if (numberLabel.isNullOrBlank()) "Call" else "Call ${numberLabel.trim()}"
+
+    /** Opening-status line while the place is open and closes at [time]. */
+    fun openUntil(time: String): String = "Open until $time"
+
+    /** Opening-status line while the place is closed and opens at [time]. */
+    fun opensAt(time: String): String = "Opens at $time"
+
+    /** Opening-status line while the place is open and the closing time is unknown. */
+    fun openNow(): String = "Open now"
+
+    /** Opening-status line while the place is closed and the opening time is unknown. */
+    fun closed(): String = "Closed"
+
+    /** Distance text for [kilometers], e.g. `0.4 km`. */
+    fun distance(kilometers: String): String = "$kilometers km"
+
+    /** Travel-time text for [minutes], e.g. `3 min`. */
+    fun travelTime(minutes: String): String = "$minutes min"
+
+    /** Weather card title for [location], e.g. `Weather · here`. */
+    fun weatherTitle(location: String): String = if (location.isBlank()) "Weather" else "Weather · $location"
+
+    /** Weather primary line: temperature in degrees and the condition text. */
+    fun weatherPrimary(temperature: String, condition: String): String =
+        if (condition.isBlank()) "$temperature°" else "$temperature° · $condition"
+
+    /** Weather secondary line: apparent temperature in degrees. */
+    fun feelsLike(temperature: String): String = "Feels like $temperature°"
+
+    /** Weather secondary line: wind speed in m/s. */
+    fun wind(speed: String): String = "Wind $speed m/s"
+
+    /** Weather secondary line: precipitation chance in percent. */
+    fun rainChance(percent: String): String = "Rain $percent%"
+
+    /** Weather secondary line: relative humidity in percent. */
+    fun humidity(percent: String): String = "Humidity $percent%"
+
+    /** Charger fact: charging power in kW. */
+    fun chargerPower(kilowatts: String): String = "$kilowatts kW"
+
+    /** Charger fact: number of free connectors. */
+    fun freeConnectors(count: String): String = "$count free"
+
+    /** Route card fact: expected arrival clock time, e.g. `ETA 14:15`. */
+    fun eta(time: String): String = "ETA $time"
+
+    /** Route card fact: the next maneuver instruction. */
+    fun nextManeuver(maneuver: String): String = "Next: $maneuver"
+
+    /** Route card fact: the stops on the route, comma-separated. */
+    fun stops(names: String): String = "Stops: $names"
+
+    /** Route card fact: expected battery charge on arrival in percent. */
+    fun arrivalBattery(percent: String): String = "Battery $percent% at arrival"
+
+    /** Title of a call confirmation card: `Call Anna de Vries?` (Section 4.9). */
+    fun confirmationCallTitle(name: String): String = "Call ${name.trim()}?"
+
+    /** Title of a confirmation card for a non-call sensitive action: `Confirm forget all?`. */
+    fun confirmationGenericTitle(name: String): String = "Confirm ${name.trim()}?"
+
+    /** Target line of a single-number call confirmation: `name · label · formatted number`. */
+    fun confirmationTarget(name: String, numberLabel: String?, number: String): String {
+        val label = numberLabel?.trim().orEmpty()
+        return if (label.isEmpty()) "$name · $number" else "$name · $label · $number"
+    }
+
+    /** Label of the Cancel button of a confirmation card. */
+    fun confirmationCancel(): String = "Cancel"
+
+    /** Label of the confirm button of a generic non-call confirmation card. */
+    fun confirmationConfirm(): String = "Confirm"
+
+    /**
+     * Title of a confirmation card for a dangerous vehicle command, where [subject] is the
+     * localized subject from [confirmationVehicleSubject], e.g. `unlock the doors`.
+     */
+    fun confirmationVehicleTitle(subject: String): String = "Confirm ${subject.trim()}?"
+
+    /**
+     * Localized subject of a dangerous vehicle command confirmation card: the command words
+     * and its value when one is set. The default returns the English tool words
+     * (`doors unlock`, `sentry off`); the resource-backed provider maps the gated commands to
+     * localized labels and falls back to this form for an unknown id.
+     */
+    fun confirmationVehicleSubject(command: String, value: String?): String {
+        val words = command.replace('_', ' ').trim()
+        val raw = value?.trim().orEmpty()
+        return listOf(words, raw).filter { it.isNotEmpty() }.joinToString(" ")
+    }
+
+    /** Label of the confirm button that runs a dangerous vehicle command. */
+    fun confirmationVehicleButton(): String = "Run"
+
+    /** Title of the confirmation card that erases all stored memory (`forget{all}`). */
+    fun confirmationForgetTitle(): String = "Erase all memory?"
+
+    /** Label of the confirm button that erases all stored memory. */
+    fun confirmationForgetButton(): String = "Erase"
+}
+
+/** The English template text used until P2-U3 binds a resource-backed [CardTextProvider]. */
+object EnglishCardText : CardTextProvider

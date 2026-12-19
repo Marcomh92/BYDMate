@@ -17,7 +17,7 @@ import javax.xml.parsers.DocumentBuilderFactory
  *
  * Follows the [AssistantAudioStringsTest] precedent of parsing the module `res/`
  * tree with [DocumentBuilderFactory] instead of scraping source, plus the
- * placeholder-parity check from CardOverlayFlagsTest. Rendering is verified off
+ * placeholder-parity check across locales. Rendering is verified off
  * the raw XML templates (not a runtime locale context) so the test cannot pass
  * through resource fallback: deleting an EN key fails here even though the app
  * would silently fall back to RU at runtime.

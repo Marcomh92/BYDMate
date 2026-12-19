@@ -183,4 +183,122 @@ class SettingsSearchIndexTest {
             )
         }
     }
+
+    // --- P5 (Section 4.20): new assistant rows and memory deep links ---
+
+    private fun entryById(id: String): SettingsSearchEntry =
+        SettingsSearchIndex.entries.single { it.id == id }
+
+    private fun assertSearchFinds(query: String, expectedId: String) {
+        val results = SettingsSearchIndex.search(query)
+        assertTrue(
+            "Expected entry $expectedId for query '$query', got ${results.map { it.id }}",
+            results.any { it.id == expectedId },
+        )
+    }
+
+    @Test
+    fun `p5 connection rows deep-link to the assistant connection subpage`() {
+        val connection = SettingsDestination(
+            SettingsSection.ASSISTANT,
+            SettingsSearchIndex.SUBPAGE_ASSISTANT_CONNECTION,
+        )
+        assertEquals(connection, entryById("assistant_google_model").destination)
+        assertEquals(connection, entryById("assistant_reasoning_effort").destination)
+        assertEquals(connection, entryById("assistant_search").destination)
+    }
+
+    @Test
+    fun `p5 voice rows deep-link to the assistant voice subpage`() {
+        val voice = SettingsDestination(SettingsSection.ASSISTANT, SettingsSearchIndex.SUBPAGE_ASSISTANT_VOICE)
+        assertEquals(voice, entryById("assistant_elevenlabs").destination)
+        assertEquals(voice, entryById("assistant_tts_model").destination)
+    }
+
+    @Test
+    fun `p5 memory rows deep-link to the assistant memory subpage`() {
+        val memory = SettingsDestination(SettingsSection.ASSISTANT, SettingsSearchIndex.SUBPAGE_ASSISTANT_MEMORY)
+        listOf(
+            "assistant_memory",
+            "assistant_memory_places",
+            "assistant_memory_facts",
+            "assistant_memory_proactive",
+            "assistant_memory_forget",
+        ).forEach { id ->
+            assertEquals("destination of $id", memory, entryById(id).destination)
+        }
+        assertSearchFinds("forget everything", "assistant_memory_forget")
+        assertSearchFinds("Memory: Home and Work", "assistant_memory_places")
+    }
+
+    @Test
+    fun `p5 conversation cards and calls rows land on the assistant root page`() {
+        val root = SettingsDestination(SettingsSection.ASSISTANT)
+        listOf(
+            "assistant_idle_minutes",
+            "assistant_follow_up",
+            "assistant_wait_cue",
+            "assistant_reply_style",
+            "assistant_earlier_today",
+            "assistant_cards",
+            "assistant_card_seconds",
+            "assistant_card_text_size",
+            "assistant_confirm_all_calls",
+            "assistant_announce_calls",
+        ).forEach { id ->
+            val entry = entryById(id)
+            assertEquals("destination of $id", root, entry.destination)
+            assertNull("subpage of $id", entry.destination.subpage)
+        }
+    }
+
+    @Test
+    fun `p5 rows are findable by their english and russian titles and keywords`() {
+        assertSearchFinds("gemini-3.5-flash-lite", "assistant_google_model")
+        assertSearchFinds("reasoning", "assistant_reasoning_effort")
+        assertSearchFinds("Глубина размышления", "assistant_reasoning_effort")
+        assertSearchFinds("follow-up", "assistant_follow_up")
+        assertSearchFinds("Слушать после ответа", "assistant_follow_up")
+        assertSearchFinds("wait cue", "assistant_wait_cue")
+        assertSearchFinds("Always confirm calls", "assistant_confirm_all_calls")
+        assertSearchFinds("Earlier today", "assistant_earlier_today")
+        assertSearchFinds("Card text size", "assistant_card_text_size")
+        assertSearchFinds("announce calls", "assistant_announce_calls")
+    }
+
+    @Test
+    fun `every assistant entry names a real assistant subpage or the root`() {
+        val validSubpages = setOf(
+            null,
+            SettingsSearchIndex.SUBPAGE_ASSISTANT_LANGUAGE,
+            SettingsSearchIndex.SUBPAGE_ASSISTANT_CONNECTION,
+            SettingsSearchIndex.SUBPAGE_ASSISTANT_VOICE,
+            SettingsSearchIndex.SUBPAGE_ASSISTANT_BUTTON,
+            SettingsSearchIndex.SUBPAGE_ASSISTANT_MEMORY,
+            SettingsSearchIndex.SUBPAGE_ASSISTANT_MORE,
+        )
+        val assistantEntries = SettingsSearchIndex.entries.filter {
+            it.destination.section == SettingsSection.ASSISTANT
+        }
+        assertTrue(assistantEntries.isNotEmpty())
+        assistantEntries.forEach { entry ->
+            assertTrue(
+                "${entry.id} points at unknown subpage ${entry.destination.subpage}",
+                entry.destination.subpage in validSubpages,
+            )
+            assertTrue("${entry.id} has blank titles", entry.titleRu.isNotBlank() && entry.titleEn.isNotBlank())
+            assertTrue("${entry.id} has no keywords", entry.keywords.isNotEmpty())
+        }
+        // The deep-linked subpages must actually be reachable from the index (no dead constants).
+        listOf(
+            SettingsSearchIndex.SUBPAGE_ASSISTANT_CONNECTION,
+            SettingsSearchIndex.SUBPAGE_ASSISTANT_VOICE,
+            SettingsSearchIndex.SUBPAGE_ASSISTANT_MEMORY,
+        ).forEach { subpage ->
+            assertTrue(
+                "no entry reaches subpage $subpage",
+                assistantEntries.any { it.destination.subpage == subpage },
+            )
+        }
+    }
 }

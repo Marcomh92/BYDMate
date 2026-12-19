@@ -1,8 +1,8 @@
 package com.bydmate.app.voice
 
 import android.content.Context
-import com.bydmate.app.agent.AgentOrchestrator
-import com.bydmate.app.agent.AgentResult
+import com.bydmate.app.assistant.stage.ListeningMode
+import com.bydmate.app.assistant.stage.ListeningOutput
 import com.bydmate.app.data.automation.ActionDispatcher
 import com.bydmate.app.data.automation.AutomationEngine
 import com.bydmate.app.data.automation.DispatchResult
@@ -15,10 +15,16 @@ import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flow
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
@@ -47,6 +53,26 @@ class VoiceControllerPrecedenceTest {
         val journal: VoiceJournal,
     ) {
         val dispatched: MutableList<String> = Collections.synchronizedList(mutableListOf())
+
+        /** Utterances handed to the v2 assistant through the controller's VoiceSessionPort. */
+        val handedOff: MutableList<String> = Collections.synchronizedList(mutableListOf())
+
+        // Cancellation-owned collector scope (L2): close() cancels it at tearDown.
+        val collectorScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+        fun collectHandedOff() {
+            collectorScope.launch {
+                controller.utterances.collect { handedOff += it }
+            }
+        }
+
+        fun close() = collectorScope.cancel()
+    }
+
+    private val rigs = mutableListOf<Rig>()
+
+    @After fun tearDown() {
+        rigs.forEach { it.close() }
     }
 
     private fun awaitTrue(timeoutMs: Long = 10_000L, condition: () -> Boolean) {
@@ -71,9 +97,6 @@ class VoiceControllerPrecedenceTest {
         val resolver = VoiceAutomationResolver(mockk<RuleDao> { coEvery { getEnabled() } returns rules })
         val engine = mockk<AutomationEngine>(relaxed = true)
         coEvery { engine.fireVoiceRule(any(), any()) } returns VoiceFireResult.Fired
-        val agent = mockk<AgentOrchestrator>(relaxed = true)
-        coEvery { agent.ask(any(), any(), any(), any()) } returns AgentResult.Disabled
-        coEvery { agent.expectsFollowUp() } returns false
         val ctx = mockk<Context>(relaxed = true)
         every { ctx.createConfigurationContext(any()) } returns ctx
         val tts = mockk<TtsEngine>(relaxed = true) { every { speaking } returns MutableStateFlow(false) }
@@ -82,7 +105,7 @@ class VoiceControllerPrecedenceTest {
         val journal = VoiceJournal()
         val controller = VoiceController(
             audioCapture, dispatcher, mockk(relaxed = true), gate,
-            engine, resolver, agent, ctx, tts, journal, asr,
+            engine, resolver, ctx, tts, journal, asr,
             agentIdentity = { AgentIdentity("", AgentPersona.NAVIGATOR) },
             ttsModelManager = mockk(relaxed = true),
             ruStressMarker = RuStressMarker { null },
@@ -90,6 +113,8 @@ class VoiceControllerPrecedenceTest {
             appStrings = appStringsOver(ctx),
         )
         return Rig(controller, asr, dispatcher, engine, journal).also { r ->
+            r.collectHandedOff()
+            rigs += r
             coEvery { dispatcher.dispatch(any<ActionDef>(), any()) } answers {
                 r.dispatched += firstArg<ActionDef>().command
                 DispatchResult(true)
@@ -167,27 +192,33 @@ class VoiceControllerPrecedenceTest {
 
     // --- anything else goes to the agent and no phrase inside it acts ---
 
-    /** [text] went to the agent with [reason] and nothing acted on it. */
-    private fun Rig.assertRefused(text: String, reason: String) {
+    /**
+     * [text] was handed to the v2 assistant with [reason] and nothing acted on it locally.
+     * (v1 journaled REFUSED when its orchestrator was disabled; v2 always hands off and the
+     * engine's own gates decide downstream.)
+     */
+    private fun Rig.assertHandedToAgent(text: String, reason: String) {
         val entry = say(text)
-        assertEquals(text, VoiceJournalEntry.Route.REFUSED, entry.route)
+        awaitTrue { handedOff.toList() == listOf(text) }
+        assertEquals(text, VoiceJournalEntry.Route.AGENT, entry.route)
+        assertEquals(text, VoiceJournalEntry.Outcome.OK, entry.outcome)
         assertEquals(text, reason, entry.refusal)
         assertEquals(text, emptyList<String>(), dispatched.toList())
         coVerify(exactly = 0) { engine.fireVoiceRule(any(), any()) }
     }
 
     @Test fun `an automation phrase inside an utterance the parser does not read goes to the agent`() {
-        rig("задраить трюм").assertRefused("ну задраить трюм быстро", VoiceRefusal.UNRECOGNIZED)
-        rig("открой окно").assertRefused("открой окно в салоне на палец", VoiceRefusal.UNRECOGNIZED)
-        rig("открой люк").assertRefused("открой люк позже", VoiceRefusal.UNRECOGNIZED)
+        rig("задраить трюм").assertHandedToAgent("ну задраить трюм быстро", VoiceRefusal.UNRECOGNIZED)
+        rig("открой окно").assertHandedToAgent("открой окно в салоне на палец", VoiceRefusal.UNRECOGNIZED)
+        rig("открой люк").assertHandedToAgent("открой люк позже", VoiceRefusal.UNRECOGNIZED)
     }
 
     @Test fun `negation around an automation phrase goes to the agent`() {
-        rig("задраить трюм").assertRefused("нельзя задраить трюм", VoiceRefusal.UNRECOGNIZED)
+        rig("задраить трюм").assertHandedToAgent("нельзя задраить трюм", VoiceRefusal.UNRECOGNIZED)
     }
 
     @Test fun `phrases the dictionary does not hold go to the agent`() {
-        rig("открой окно").assertRefused("открой окно полностью наполовину", VoiceRefusal.UNRECOGNIZED)
+        rig("открой окно").assertHandedToAgent("открой окно полностью наполовину", VoiceRefusal.UNRECOGNIZED)
     }
 
     // --- no automation phrase ---
@@ -204,8 +235,81 @@ class VoiceControllerPrecedenceTest {
         val r = rig(null)
         val entry = r.say("расскажи анекдот")
 
-        assertEquals(VoiceJournalEntry.Route.REFUSED, entry.route)
+        awaitTrue { r.handedOff.toList() == listOf("расскажи анекдот") }
+        assertEquals(VoiceJournalEntry.Route.AGENT, entry.route)
         assertEquals(VoiceRefusal.UNRECOGNIZED, entry.refusal)
         assertEquals(emptyList<String>(), r.dispatched.toList())
+    }
+
+    // --- the Stage listening window outranks local resolution only while a question is open ---
+
+    /** Starts a session, runs [before] (e.g. a Stage listening output), then says [text]. */
+    private fun Rig.sayWith(text: String, before: () -> Unit): VoiceJournalEntry {
+        controller.onPttPressed()
+        awaitTrue { controller.listening.value }
+        awaitTrue { asr.events.subscriptionCount.value >= 1 }
+        before()
+        asr.events.tryEmit(ContinuousAsrEvent.Utterance(text))
+        awaitTrue { journal.entries.value.isNotEmpty() }
+        return journal.entries.value.first()
+    }
+
+    @Test fun `a QUESTION listening window sends even a local command phrase to the agent verbatim`() {
+        val r = rig(null)
+        val entry = r.sayWith("закрой окна") {
+            r.controller.applyListening(ListeningOutput.Listen(ListeningMode.QUESTION, 60_000L))
+        }
+
+        awaitTrue { r.handedOff.toList() == listOf("закрой окна") }
+        assertEquals(VoiceJournalEntry.Route.AGENT, entry.route)
+        assertEquals(VoiceRefusal.AGENT_FOLLOWUP_WINDOW, entry.refusal)
+        assertEquals(emptyList<String>(), r.dispatched.toList())
+        coVerify(exactly = 0) { r.engine.fireVoiceRule(any(), any()) }
+    }
+
+    @Test fun `a CARD listening window sends even a local command phrase to the agent verbatim`() {
+        val r = rig(null)
+        val entry = r.sayWith("закрой окна") {
+            r.controller.applyListening(ListeningOutput.Listen(ListeningMode.CARD, 60_000L))
+        }
+
+        awaitTrue { r.handedOff.toList() == listOf("закрой окна") }
+        assertEquals(VoiceJournalEntry.Route.AGENT, entry.route)
+        assertEquals(VoiceRefusal.AGENT_FOLLOWUP_WINDOW, entry.refusal)
+        assertEquals(emptyList<String>(), r.dispatched.toList())
+    }
+
+    @Test fun `a FOLLOW_UP listening window keeps the local fast path`() {
+        val r = rig(null)
+        val entry = r.sayWith("закрой окна") {
+            r.controller.applyListening(ListeningOutput.Listen(ListeningMode.FOLLOW_UP, 60_000L))
+        }
+
+        assertEquals(VoiceJournalEntry.Route.NLU, entry.route)
+        assertEquals(listOf("车窗关闭"), r.dispatched.toList())
+        assertTrue("handed off: ${r.handedOff}", r.handedOff.isEmpty())
+    }
+
+    @Test fun `closing the listening window restores local resolution in the next session`() {
+        val r = rig(null)
+        r.sayWith("закрой окна") {
+            r.controller.applyListening(ListeningOutput.Listen(ListeningMode.QUESTION, 60_000L))
+        }
+        awaitTrue { r.handedOff.toList() == listOf("закрой окна") }
+
+        r.controller.applyListening(ListeningOutput.Close)
+        awaitTrue { !r.controller.sessionActive() }
+
+        // A fresh session has no open question: the same phrase parses locally again.
+        r.controller.onPttPressed()
+        awaitTrue { r.controller.listening.value }
+        awaitTrue { r.asr.events.subscriptionCount.value >= 1 }
+        r.asr.events.tryEmit(ContinuousAsrEvent.Utterance("закрой окна"))
+        awaitTrue { r.journal.entries.value.size >= 2 }
+
+        val entry = r.journal.entries.value.first()
+        assertEquals(VoiceJournalEntry.Route.NLU, entry.route)
+        assertEquals(listOf("车窗关闭"), r.dispatched.toList())
+        assertEquals(listOf("закрой окна"), r.handedOff.toList())
     }
 }

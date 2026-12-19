@@ -3,9 +3,11 @@ package com.bydmate.app.voice
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import com.bydmate.app.agent.AgentOrchestrator
-import com.bydmate.app.agent.AgentResult
-import com.bydmate.app.agent.AgentTools
+import com.bydmate.app.assistant.fakes.FakeNavigatorAppsPort
+import com.bydmate.app.assistant.ports.RouteLaunchFailure
+import com.bydmate.app.assistant.ports.RouteLaunchOutcome
+import com.bydmate.app.assistant.services.HomeWorkSlot
+import com.bydmate.app.assistant.services.RouteStarter
 import com.bydmate.app.data.automation.ActionDispatcher
 import com.bydmate.app.data.automation.AutomationEngine
 import com.bydmate.app.data.automation.DispatchResult
@@ -18,10 +20,16 @@ import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flow
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.fail
@@ -44,13 +52,28 @@ class VoiceControllerLanguageTest {
     private class Rig(
         val controller: VoiceController,
         val asr: FakeContinuousAsr,
-        val agent: AgentOrchestrator,
         val dispatcher: ActionDispatcher,
         val tts: TtsEngine,
         val journal: VoiceJournal,
         val context: Context,
     ) {
         val shown = AtomicReference<String?>(null)
+
+        /** Utterances handed to the v2 assistant through the controller's VoiceSessionPort. */
+        val handedOff = mutableListOf<String>()
+
+        // Cancellation-owned collector scope (L2): close() cancels it at tearDown.
+        val collectorScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+        fun collectHandedOff() {
+            collectorScope.launch {
+                controller.utterances.collect { synchronized(handedOff) { handedOff += it } }
+            }
+        }
+
+        fun close() = collectorScope.cancel()
+
+        fun handedOffSnapshot(): List<String> = synchronized(handedOff) { handedOff.toList() }
     }
 
     private fun awaitTrue(timeoutMs: Long = 10_000L, condition: () -> Boolean) {
@@ -66,7 +89,6 @@ class VoiceControllerLanguageTest {
         snapshot: DiParsData?,
         language: VoiceLanguage = VoiceLanguage.RU,
         rangeKm: Double? = null,
-        agentResult: AgentResult = AgentResult.Disabled,
     ): Rig {
         val gate = mockk<VoiceGate> {
             every { isEnabled() } returns true
@@ -79,9 +101,6 @@ class VoiceControllerLanguageTest {
         every { audioCapture.captureSession(any(), any<(ShortArray) -> Any?>()) } returns flow { }
         val resolver = mockk<VoiceAutomationResolver>()
         coEvery { resolver.match(any()) } returns null
-        val agent = mockk<AgentOrchestrator>(relaxed = true)
-        coEvery { agent.ask(any(), any(), any(), any()) } returns agentResult
-        coEvery { agent.expectsFollowUp() } returns false
         val ctx = mockk<Context>(relaxed = true)
         val tts = mockk<TtsEngine>(relaxed = true) {
             every { speaking } returns MutableStateFlow(false)
@@ -93,16 +112,24 @@ class VoiceControllerLanguageTest {
         val journal = VoiceJournal()
         val controller = VoiceController(
             audioCapture, dispatcher, mockk(relaxed = true), gate,
-            mockk<AutomationEngine>(relaxed = true), resolver, agent, ctx, tts, journal, asr,
+            mockk<AutomationEngine>(relaxed = true), resolver, ctx, tts, journal, asr,
             agentIdentity = { AgentIdentity("", AgentPersona.NAVIGATOR, language = language) },
             ttsModelManager = mockk(relaxed = true),
             ruStressMarker = RuStressMarker { null },
             selectedTtsVoice = { TtsVoiceCatalog.byId("dmitri") },
             appStrings = appStringsOver(ctx),
         )
-        return Rig(controller, asr, agent, dispatcher, tts, journal, ctx).also { r ->
+        return Rig(controller, asr, dispatcher, tts, journal, ctx).also { r ->
             controller.showAnswerHook = { r.shown.set(it) }
+            r.collectHandedOff()
+            rigs += r
         }
+    }
+
+    private val rigs = mutableListOf<Rig>()
+
+    @After fun tearDown() {
+        rigs.forEach { it.close() }
     }
 
     private fun Rig.say(text: String): VoiceJournalEntry {
@@ -121,7 +148,8 @@ class VoiceControllerLanguageTest {
         assertEquals(VoiceJournalEntry.Route.NLU, entry.route)
         assertEquals(VoiceJournalEntry.Outcome.OK, entry.outcome)
         coVerify(exactly = 1) { r.dispatcher.dispatch(match { it.command == "天窗打开0" }, any()) }
-        coVerify(exactly = 0) { r.agent.ask(any(), any(), any(), any()) }
+        // No handedOffSnapshot() negative (L3): the synchronous NLU journal record above
+        // is the deterministic route proof; a snapshot read could lag the collector.
     }
 
     @Test fun `english identity answers read question in english without agent`() {
@@ -134,30 +162,33 @@ class VoiceControllerLanguageTest {
         assertEquals("The battery is at 72 percent.", entry.answer)
         awaitTrue { r.shown.get() == "The battery is at 72 percent." }
         verify { r.tts.speak("The battery is at 72 percent.") }
-        coVerify(exactly = 0) { r.agent.ask(any(), any(), any(), any()) }
+        // No handedOffSnapshot() negative (L3): NLU journal + command asserts above are
+        // the synchronous route proof; a snapshot read could lag the collector.
         coVerify(exactly = 0) { r.dispatcher.dispatch(any<ActionDef>(), any()) }
     }
 
     @Test fun `online only language sends russian phrase to agent without dispatching`() {
-        val r = rig(diParsData(soc = 72), language = VoiceLanguage.DE, agentResult = AgentResult.Answer("Verstanden."))
+        val r = rig(diParsData(soc = 72), language = VoiceLanguage.DE)
         val entry = r.say("закрой люк")
 
         assertEquals(VoiceJournalEntry.Route.AGENT, entry.route)
         assertEquals(VoiceRefusal.UNRECOGNIZED, entry.refusal)
         coVerify(exactly = 0) { r.dispatcher.dispatch(any<ActionDef>(), any()) }
-        coVerify(exactly = 1) { r.agent.ask("закрой люк", any(), any(), any()) }
+        awaitTrue { r.handedOffSnapshot() == listOf("закрой люк") }
     }
 
-    private fun navRig(language: VoiceLanguage, navigatorInstalled: Boolean): Pair<Rig, AgentTools> {
+    private fun navRig(language: VoiceLanguage, navigatorInstalled: Boolean): Pair<Rig, RouteStarter> {
         val r = rig(diParsData(soc = 72), language = language)
         val pm = mockk<PackageManager>(relaxed = true)
         every { r.context.packageManager } returns pm
         every { pm.getLaunchIntentForPackage("ru.yandex.yandexnavi") } returns
             if (navigatorInstalled) mockk<Intent>() else null
-        val agentTools = mockk<AgentTools>(relaxed = true)
-        every { agentTools.chosenNavigatorPackages() } returns listOf("ru.yandex.yandexnavi")
-        r.controller.injectAgentTools(agentTools)
-        return r to agentTools
+        r.controller.injectNavigatorApps(
+            FakeNavigatorAppsPort(configured = listOf("ru.yandex.yandexnavi")),
+        )
+        val routeStarter = mockk<RouteStarter>()
+        r.controller.injectRouteStarter(routeStarter)
+        return r to routeStarter
     }
 
     @Test fun `english open the navigator with no navigator installed speaks EN failed`() {
@@ -175,28 +206,18 @@ class VoiceControllerLanguageTest {
     }
 
     @Test fun `english route home with address missing speaks EN failed`() {
-        val (r, agentTools) = navRig(VoiceLanguage.EN, navigatorInstalled = true)
-        coEvery { agentTools.routeHomeWork("home", false) } returns AgentTools.HomeWorkRoute(
-            error = "адрес не найден",
-            viaPlace = false,
-            placeName = "Дом",
-            json = """{"error":"адрес не найден"}""",
-            addressMissing = true,
-        )
+        val (r, routeStarter) = navRig(VoiceLanguage.EN, navigatorInstalled = true)
+        coEvery { routeStarter.launchHomeWork(HomeWorkSlot.HOME, false) } returns
+            RouteLaunchOutcome.Failure(RouteLaunchFailure.NOT_FOUND)
         r.say("route home")
         awaitTrue { r.shown.get() != null }
         verify(exactly = 1) { r.tts.speak(VoiceLanguage.EN.failed) }
     }
 
     @Test fun `russian route home with address missing speaks Russian message`() {
-        val (r, agentTools) = navRig(VoiceLanguage.RU, navigatorInstalled = true)
-        coEvery { agentTools.routeHomeWork("home", false) } returns AgentTools.HomeWorkRoute(
-            error = "адрес не найден",
-            viaPlace = false,
-            placeName = "Дом",
-            json = """{"error":"адрес не найден"}""",
-            addressMissing = true,
-        )
+        val (r, routeStarter) = navRig(VoiceLanguage.RU, navigatorInstalled = true)
+        coEvery { routeStarter.launchHomeWork(HomeWorkSlot.HOME, false) } returns
+            RouteLaunchOutcome.Failure(RouteLaunchFailure.NOT_FOUND)
         r.say("маршрут домой")
         awaitTrue { r.shown.get() != null }
         verify(exactly = 1) {
@@ -232,31 +253,10 @@ class VoiceControllerLanguageTest {
         }
     }
 
-    @Test fun `german agent not configured error shows German overlay without Russian text`() {
-        val r = rig(
-            diParsData(soc = 72),
-            language = VoiceLanguage.DE,
-            agentResult = AgentResult.Error(AgentOrchestrator.NOT_CONFIGURED_TEXT),
-        )
-        r.say("hallo")
-        awaitTrue {
-            r.shown.get() == VoiceOverlayText.refused(
-                VoiceLanguage.DE,
-                "hallo",
-                VoiceOverlayText.agentNotConfigured(VoiceLanguage.DE),
-            )
-        }
-    }
-
     @Test fun `spanish route home address missing uses localized Casa name without Cyrillic`() {
-        val (r, agentTools) = navRig(VoiceLanguage.ES, navigatorInstalled = true)
-        coEvery { agentTools.routeHomeWork("home", false) } returns AgentTools.HomeWorkRoute(
-            error = "адрес не найден",
-            viaPlace = false,
-            placeName = "Дом",
-            json = """{"error":"адрес не найден"}""",
-            addressMissing = true,
-        )
+        val (r, routeStarter) = navRig(VoiceLanguage.ES, navigatorInstalled = true)
+        coEvery { routeStarter.launchHomeWork(HomeWorkSlot.HOME, false) } returns
+            RouteLaunchOutcome.Failure(RouteLaunchFailure.NOT_FOUND)
         val phrase = "ruta a casa"
         r.say(phrase)
         awaitTrue {
@@ -269,17 +269,12 @@ class VoiceControllerLanguageTest {
         assertFalse(Regex("[\\u0400-\\u04FF]").containsMatchIn(r.shown.get().orEmpty()))
     }
 
-    // U1 §3: a viaPlace failure shows the localized routeFailed text; the raw English
-    // model-facing route.error ("failed to open Navigator") never reaches overlay or journal.
-    @Test fun `russian route home viaPlace failure shows localized text never raw english error`() {
-        val (r, agentTools) = navRig(VoiceLanguage.RU, navigatorInstalled = true)
-        coEvery { agentTools.routeHomeWork("home", false) } returns AgentTools.HomeWorkRoute(
-            error = "failed to open Navigator",
-            viaPlace = true,
-            placeName = "Дом",
-            json = """{"error":"failed to open Navigator"}""",
-            addressMissing = false,
-        )
+    // U1 §3: a RouteStarter failure shows the localized routeFailed text; the raw English
+    // model-facing failure reason ("failed to open Navigator") never reaches overlay or journal.
+    @Test fun `russian route home failure shows localized text never raw english error`() {
+        val (r, routeStarter) = navRig(VoiceLanguage.RU, navigatorInstalled = true)
+        coEvery { routeStarter.launchHomeWork(HomeWorkSlot.HOME, false) } returns
+            RouteLaunchOutcome.Failure(RouteLaunchFailure.FAILED)
         val entry = r.say("маршрут домой")
 
         assertEquals(VoiceOverlayText.routeFailed(VoiceLanguage.RU), entry.reason)
@@ -291,29 +286,6 @@ class VoiceControllerLanguageTest {
             )
         }
         assertFalse(r.shown.get().orEmpty().contains("failed to open Navigator"))
-    }
-
-    // U1 §3: a non-addressMissing shortcut failure likewise resolves to localized routeFailed.
-    @Test fun `russian route home shortcut failure shows localized text never raw english error`() {
-        val (r, agentTools) = navRig(VoiceLanguage.RU, navigatorInstalled = true)
-        coEvery { agentTools.routeHomeWork("home", false) } returns AgentTools.HomeWorkRoute(
-            error = "failed to open Navigator",
-            viaPlace = false,
-            placeName = "Дом",
-            json = """{"error":"failed to open Navigator"}""",
-            addressMissing = false,
-        )
-        val entry = r.say("маршрут домой")
-
-        assertEquals(VoiceOverlayText.routeFailed(VoiceLanguage.RU), entry.reason)
-        awaitTrue {
-            r.shown.get() == VoiceOverlayText.refused(
-                VoiceLanguage.RU,
-                "маршрут домой",
-                VoiceOverlayText.routeFailed(VoiceLanguage.RU),
-            )
-        }
-        assertFalse(r.shown.get().orEmpty().contains("Navigator"))
     }
 
     @Test fun `english relative temp with unknown acTemp keeps Russian journal reason and shows English overlay`() {

@@ -36,6 +36,9 @@ object SetupPresetCodec {
     const val MAX_NAME_CHARS = 80
     const val MAX_HIDE_IN_APPS = 64
 
+    /** Pre-4.20 presets carry `assistant.close_after_command` (boolean); parsed as [SetupField.ASSISTANT_FOLLOW_UP_SEC]. */
+    const val LEGACY_CLOSE_AFTER_COMMAND_KEY = "close_after_command"
+
     internal const val FLOAT_EPS = 1e-3f
 
     internal val WIDGET_APP_LIST_FIELDS: Set<SetupField> = setOf(
@@ -175,7 +178,7 @@ object SetupPresetCodec {
         val keys = sectionObj.keys()
         while (keys.hasNext()) {
             val fieldKey = keys.next()
-            val field = knownFields[fieldKey]
+            val field = knownFields[fieldKey] ?: legacyFieldAlias(section, fieldKey)
             if (field == null) {
                 ignoredKeys.add("${section.jsonKey}.$fieldKey")
                 continue
@@ -185,6 +188,14 @@ object SetupPresetCodec {
         }
         return true
     }
+
+    /** Old presets wrote `assistant.close_after_command` as a boolean; read it as the follow-up window. */
+    private fun legacyFieldAlias(section: SetupSection, fieldKey: String): SetupField? =
+        if (section == SetupSection.ASSISTANT && fieldKey == LEGACY_CLOSE_AFTER_COMMAND_KEY) {
+            SetupField.ASSISTANT_FOLLOW_UP_SEC
+        } else {
+            null
+        }
 
     private fun crossFieldValid(values: Map<SetupField, SetupValue>): Boolean {
         val currency = (values[SetupField.APP_CURRENCY] as? SetupValue.Str)?.value
@@ -551,9 +562,23 @@ private object SetupFieldValidators {
     private const val TTS_LIVELINESS_MIN = 0
     private const val TTS_LIVELINESS_MAX = 100
 
+    // Mirrors AssistantSettings.FOLLOW_UP_SECONDS / DEFAULT_FOLLOW_UP_SEC without loading Android types.
+    private val FOLLOW_UP_SECONDS = setOf(0, 5, 8, 15)
+    private const val DEFAULT_FOLLOW_UP_SEC = 8
+
     val PACKAGE_REGEX = Regex("^[a-zA-Z][a-zA-Z0-9_]*(\\.[a-zA-Z0-9_]+)+$")
 
     private val boolParser: (Any?) -> SetupValue? = { (it as? Boolean)?.let(SetupValue::Bool) }
+
+    /** Accepts the new seconds value or a legacy boolean: true became 0 s (close), false became the default 8 s. */
+    private val followUpSecParser: (Any?) -> SetupValue? = { raw ->
+        when (raw) {
+            is Boolean -> SetupValue.IntVal(if (raw) 0 else DEFAULT_FOLLOW_UP_SEC)
+            else -> asStrictInt(raw)
+                ?.takeIf { it in FOLLOW_UP_SECONDS }
+                ?.let(SetupValue::IntVal)
+        }
+    }
     private val pkgParser: (Any?) -> SetupValue? = { raw ->
         (raw as? String)?.takeIf { PACKAGE_REGEX.matches(it) }?.let(SetupValue::Str)
     }
@@ -702,7 +727,7 @@ private object SetupFieldValidators {
             SetupField.ASSISTANT_VOICE_LANGUAGE to strIn(voiceLanguages),
             SetupField.ASSISTANT_AGENT_GENDER to strIn(setOf("m", "f")),
             SetupField.ASSISTANT_AGENT_PERSONA to strIn(personas),
-            SetupField.ASSISTANT_CLOSE_AFTER_COMMAND to boolParser,
+            SetupField.ASSISTANT_FOLLOW_UP_SEC to followUpSecParser,
             SetupField.ASSISTANT_TTS_ENABLED to boolParser,
             SetupField.ASSISTANT_TTS_RATE to floatIn(TTS_RATE_MIN, TTS_RATE_MAX),
             SetupField.ASSISTANT_TTS_LIVELINESS to intIn(TTS_LIVELINESS_MIN..TTS_LIVELINESS_MAX),

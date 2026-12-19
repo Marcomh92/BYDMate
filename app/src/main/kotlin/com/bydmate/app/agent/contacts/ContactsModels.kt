@@ -7,8 +7,9 @@ package com.bydmate.app.agent.contacts
  * digit-canonical form from [ContactNormalizer.normalizeNumber] used for every comparison, so a
  * model-invented formatting can never pass as a different number. [type] is the
  * `ContactsContract` phone type (mobile, home, work, …); standard types leave [typeLabel] null, so
- * consumers derive their display label from [type] (as `ContactResults.phoneTypeLabel` does for
- * pick lists). [typeLabel] holds the stored custom label only: [ContactsProvider.details] trims
+ * consumers derive their display label from [type] (as
+ * [com.bydmate.app.assistant.services.ContactsService] does for its contact numbers).
+ * [typeLabel] holds the stored custom label only: [ContactsProvider.details] trims
  * it to null when blank, while [ContactsProvider.search] passes the provider's stored label as-is.
  */
 data class ContactPhone(

@@ -2,7 +2,7 @@
 description: Layer responsibilities, entry points, and data flow of the BYDMate Android app.
 keywords: [dilink, foreground-service]
 status: Current
-related: [DESIGN_PRINCIPLES.md, TESTING.md, MASTER.md, features/SPLIT_SCREEN.md, features/ASSISTANT.md, features/TTS.md, 011-assistant-session-continuity.md, 014-pending-surface-two-step-calling.md]
+related: [DESIGN_PRINCIPLES.md, TESTING.md, MASTER.md, features/SPLIT_SCREEN.md, features/ASSISTANT.md, features/TTS.md, 011-assistant-session-continuity.md, 014-pending-surface-two-step-calling.md, 016-assistant-v2-harness.md]
 ---
 # Architecture
 
@@ -25,7 +25,7 @@ Single-module Android app (`:app`) plus `:bydauto-stubs` (BYD framework stubs, c
 
 | Package | Responsibility |
 |---|---|
-| `agent/` | LLM voice-agent loop: one session per conversation with append-only history, tool set, charger/weather/search clients. Feature tools plug in through `Set<AgentToolContributor>` (`choice/`, `nav/`, `poi/`, `place/`, `contacts/`, `call/`, `context/`); card-emitting tools publish through the `cards/` side-channel; Google Maps is the default navigator; choice lists and info cards render through the non-focus-stealing overlay (`ui/overlay/`); one foreground surface at a time is arbitrated by priority `CONFIRM > CHOICE > CARD_ACTIONABLE > CARD_INFO` (`agent/cards/CardSurfaceArbiter.kt` implements the `agent/choice/ChoiceSurfaceArbiter` port, bound in `di/CardPresenterModule.kt`); pending surfaces (cards, confirmations, choices, two-step calls) hold a `SessionSurfaceLease` that defers stale-clear/renewal (`agent/SessionSurfaceLease.kt`, ADR-014). Full contract in `docs/features/ASSISTANT.md` |
+| `assistant/` | Assistant v2 harness (ADR-016): `AssistantEngine`/`TurnRunner` over a typed 26-tool framework (`tools/`, DI multibinding in `di/AssistantToolsModule.kt`), capabilities over ports (`ports/`, implemented in `services/`), entities/refs (`entities/`), sensitive-action gate + memory guard (`safety/`), memory v3 (`memory/`), and the Stage speech/screen timeline (`stage/`) rendering native cards in the single non-focus-stealing `ui/assistant` card window. Google Maps is the default navigator, honored through `services/RouteStarter.kt` for every route start. The v1 `agent/` package retains only survivor helpers (e.g. `SentenceChunker`, `nav/NavigationStateStore.kt`); the old orchestration, cards, choice and contributor code is deleted. Full contract in `docs/features/ASSISTANT.md` |
 | `camera/` | Head-unit camera probes (reflective `PathClassLoader`) and blind-spot overlay |
 | `cluster/` | Instrument-cluster projection and steering-key capture |
 | `data/` | Persistence + vehicle access: `local/` (Room), `repository/`, `vehicle/`, `nativestack/`, `automation/` |

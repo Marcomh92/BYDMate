@@ -1,8 +1,6 @@
 package com.bydmate.app.voice
 
 import android.content.Context
-import com.bydmate.app.agent.AgentOrchestrator
-import com.bydmate.app.agent.AgentResult
 import com.bydmate.app.data.automation.ActionDispatcher
 import com.bydmate.app.data.automation.AutomationEngine
 import com.bydmate.app.data.local.entity.ActionDef
@@ -14,10 +12,16 @@ import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flow
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
@@ -40,11 +44,26 @@ class VoiceControllerAskTest {
     private class Rig(
         val controller: VoiceController,
         val asr: FakeContinuousAsr,
-        val agent: AgentOrchestrator,
         val dispatcher: ActionDispatcher,
         val tts: TtsEngine,
         val journal: VoiceJournal,
     ) {
+        /** Utterances the controller handed to the v2 assistant through its VoiceSessionPort. */
+        val handedOff = mutableListOf<String>()
+
+        // Cancellation-owned collector scope (L2): close() cancels it at tearDown.
+        val collectorScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+        fun collectHandedOff() {
+            collectorScope.launch {
+                controller.utterances.collect { synchronized(handedOff) { handedOff += it } }
+            }
+        }
+
+        fun close() = collectorScope.cancel()
+
+        fun handedOffSnapshot(): List<String> = synchronized(handedOff) { handedOff.toList() }
+
         /** What the orb's answer row shows. */
         val shown = AtomicReference<String?>(null)
     }
@@ -61,7 +80,6 @@ class VoiceControllerAskTest {
     private fun rig(
         snapshot: DiParsData?,
         rangeKm: Double? = null,
-        agentResult: AgentResult = AgentResult.Disabled,
         ageMs: Long? = FRESH_MS,
     ): Rig {
         val gate = mockk<VoiceGate> {
@@ -75,9 +93,6 @@ class VoiceControllerAskTest {
         every { audioCapture.captureSession(any(), any<(ShortArray) -> Any?>()) } returns flow { }
         val resolver = mockk<VoiceAutomationResolver>()
         coEvery { resolver.match(any()) } returns null
-        val agent = mockk<AgentOrchestrator>(relaxed = true)
-        coEvery { agent.ask(any(), any(), any(), any()) } returns agentResult
-        coEvery { agent.expectsFollowUp() } returns false
         val ctx = mockk<Context>(relaxed = true)
         val tts = mockk<TtsEngine>(relaxed = true) { every { speaking } returns MutableStateFlow(false) }
         val dispatcher = mockk<ActionDispatcher>(relaxed = true)
@@ -85,16 +100,24 @@ class VoiceControllerAskTest {
         val journal = VoiceJournal()
         val controller = VoiceController(
             audioCapture, dispatcher, mockk(relaxed = true), gate,
-            mockk<AutomationEngine>(relaxed = true), resolver, agent, ctx, tts, journal, asr,
+            mockk<AutomationEngine>(relaxed = true), resolver, ctx, tts, journal, asr,
             agentIdentity = { AgentIdentity("", AgentPersona.NAVIGATOR) },
             ttsModelManager = mockk(relaxed = true),
             ruStressMarker = RuStressMarker { null },
             selectedTtsVoice = { TtsVoiceCatalog.byId("dmitri") },
             appStrings = appStringsOver(ctx),
         )
-        return Rig(controller, asr, agent, dispatcher, tts, journal).also { r ->
+        return Rig(controller, asr, dispatcher, tts, journal).also { r ->
             controller.showAnswerHook = { r.shown.set(it) }
+            r.collectHandedOff()
+            rigs += r
         }
+    }
+
+    private val rigs = mutableListOf<Rig>()
+
+    @After fun tearDown() {
+        rigs.forEach { it.close() }
     }
 
     private fun Rig.say(text: String): VoiceJournalEntry {
@@ -117,7 +140,8 @@ class VoiceControllerAskTest {
         awaitTrue { r.shown.get() == "Заряд 65 процентов." }
         verify { r.tts.speak("Заряд 65 процентов.") }
         assertEquals(VoiceUiState.Done("какой заряд"), r.controller.state.value)
-        coVerify(exactly = 0) { r.agent.ask(any(), any(), any(), any()) }
+        // No handedOffSnapshot() negative (L3): the synchronous NLU journal record above
+        // deterministically proves the local route; a snapshot read could lag the collector.
         coVerify(exactly = 0) { r.dispatcher.dispatch(any<ActionDef>(), any()) }
     }
 
@@ -140,19 +164,19 @@ class VoiceControllerAskTest {
     }
 
     @Test fun `an unknown value goes to the agent with the phrase as said`() {
-        val r = rig(diParsData(soc = 65), agentResult = AgentResult.Answer("В салоне около двадцати."))
+        val r = rig(diParsData(soc = 65))
         val entry = r.say("температура в салоне")
 
-        coVerify(exactly = 1) { r.agent.ask("температура в салоне", any(), any(), any()) }
+        awaitTrue { r.handedOffSnapshot() == listOf("температура в салоне") }
         assertEquals(VoiceJournalEntry.Route.AGENT, entry.route)
         assertEquals(VoiceRefusal.VALUE_UNKNOWN, entry.refusal)
     }
 
     @Test fun `no snapshot at all goes to the agent`() {
-        val r = rig(null, agentResult = AgentResult.Answer("Нет связи с машиной."))
+        val r = rig(null)
         r.say("какой заряд")
 
-        coVerify(exactly = 1) { r.agent.ask("какой заряд", any(), any(), any()) }
+        awaitTrue { r.handedOffSnapshot() == listOf("какой заряд") }
     }
 
     @Test fun `a fresh snapshot answers`() {
@@ -160,18 +184,18 @@ class VoiceControllerAskTest {
     }
 
     @Test fun `a snapshot of unknown age goes to the agent`() {
-        val r = rig(diParsData(soc = 65), rangeKm = 214.4, agentResult = AgentResult.Answer("Около двухсот."), ageMs = null)
+        val r = rig(diParsData(soc = 65), rangeKm = 214.4, ageMs = null)
         val entry = r.say("какой запас хода")
 
-        coVerify(exactly = 1) { r.agent.ask("какой запас хода", any(), any(), any()) }
+        awaitTrue { r.handedOffSnapshot() == listOf("какой запас хода") }
         assertEquals(VoiceRefusal.VALUE_UNKNOWN, entry.refusal)
     }
 
     @Test fun `a snapshot older than 30 s goes to the agent`() {
-        val r = rig(diParsData(soc = 65), agentResult = AgentResult.Answer("Около шестидесяти."), ageMs = 30_001L)
+        val r = rig(diParsData(soc = 65), ageMs = 30_001L)
         val entry = r.say("какой заряд")
 
-        coVerify(exactly = 1) { r.agent.ask("какой заряд", any(), any(), any()) }
+        awaitTrue { r.handedOffSnapshot() == listOf("какой заряд") }
         assertEquals(VoiceJournalEntry.Route.AGENT, entry.route)
         assertEquals(VoiceRefusal.VALUE_UNKNOWN, entry.refusal)
     }
@@ -181,17 +205,19 @@ class VoiceControllerAskTest {
         val entry = r.say("какой заряд")
 
         assertEquals("Заряд 65 процентов.", entry.answer)
-        coVerify(exactly = 0) { r.agent.ask(any(), any(), any(), any()) }
+        // Local answer recorded synchronously above; no racy handed-off snapshot (L3).
     }
 
-    @Test fun `an unknown value with the agent off is не понял`() {
-        val r = rig(diParsData(), agentResult = AgentResult.Disabled)
+    // v1 refused locally when the orchestrator reported Disabled; v2 always hands the phrase
+    // to the engine, whose agent_enabled gate (AssistantFailure.DISABLED) decides downstream.
+    @Test fun `an unknown value is handed to the engine even though the local layer cannot answer`() {
+        val r = rig(diParsData())
         val entry = r.say("какой запас хода")
 
-        assertEquals(VoiceJournalEntry.Route.REFUSED, entry.route)
-        assertEquals(VoiceJournalEntry.Outcome.NOT_UNDERSTOOD, entry.outcome)
+        awaitTrue { r.handedOffSnapshot() == listOf("какой запас хода") }
+        assertEquals(VoiceJournalEntry.Route.AGENT, entry.route)
+        assertEquals(VoiceJournalEntry.Outcome.OK, entry.outcome)
         assertEquals(VoiceRefusal.VALUE_UNKNOWN, entry.refusal)
-        assertEquals(VoiceUiState.NotUnderstood("какой запас хода"), r.controller.state.value)
     }
 
     private companion object {

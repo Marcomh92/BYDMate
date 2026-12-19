@@ -547,8 +547,10 @@ class LogRecorder internal constructor(
             "NluParser:*",
             // Firmware fid catalog: where it came from and every address it moved.
             "FidCatalog:*",
-            // Agent wave: one line per model round, tool call and finished turn.
-            "AgentLoop:*",
+            // Assistant v2: engine, bridge, Stage, speech sink, turn runner, card taps and the
+            // LLM/tool warnings (the per-turn detail lives in TurnTrace under the Trace tag).
+            "AssistantEngine:*", "AssistantVoiceBridge:*", "AssistantStage:*", "AssistantSpeech:*",
+            "TurnRunner:*", "CardActionRunner:*", "LlmClient:*", "ToolExecutor:*",
             // Auto-«Поехали»: the click on the Navigator's route preview (ActionDispatcher
             // carries the split exit/restore and the wait lines around it).
             "NaviGoButton:*",
@@ -577,10 +579,9 @@ class LogRecorder internal constructor(
             "TgReport:*",
             // Power-off report in the helper daemon: arm, power off/on, send attempts, outcome.
             "OffReport:*",
-            // Agent tools (where_am_i steps, failed weather requests) and the two Overpass
-            // clients behind where_am_i and find_chargers (per-server failures and answers),
-            // plus the two Belarus charger sources ahead of Overpass.
-            "AgentTools:*", "SettlementSearch:*", "ChargerSearchClient:*", "BetaMapClient:*", "MalankaGateway:*",
+            // The two Overpass clients behind place search and find_chargers (per-server failures
+            // and answers), plus the two Belarus charger sources ahead of Overpass.
+            "SettlementSearch:*", "ChargerSearchClient:*", "BetaMapClient:*", "MalankaGateway:*",
             // Log audit 2026-10-06: tags that wrote only to logcat - the second guidance layout,
             // Amap broadcast failures, the cluster frame and probe, the split engines, the
             // HUD text transliterator, the knob, steering heat, the network edge monitor, the

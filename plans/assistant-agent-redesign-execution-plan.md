@@ -1392,7 +1392,7 @@ Result shapes (examples):
 {"ok":true,"status":"started","destination":"Home · Kerkstraat 12, Haarlem","provider":"google_maps","eta_min":24,"arrival_battery_pct":58,"range_ok":true}
 {"ok":false,"status":"home_not_set","hint":"Ask for the home address, then call set_place and navigate together."}
 {"ok":true,"status":"saved","id":"m5"}
-{"ok":false,"status":"blocked_untrusted","hint":"Memory can't be changed right after web results; it works again on the driver's next request."}
+{"ok":false,"status":"blocked_untrusted","hint":"Nothing was saved: memory can't be changed in this turn or the next after web results."}
 {"ok":false,"status":"skipped","hint":"Not run because an earlier call in this response failed."}
 {"ok":true,"status":"staged","card":"k4","warnings":["title shortened"]}
 {"ok":true,"untrusted":true,"status":"results","results":[{"title":"…","source":"rijkswaterstaat.nl","age":"2 days","snippet":"…"}]}

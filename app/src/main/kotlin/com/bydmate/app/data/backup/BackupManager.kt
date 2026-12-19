@@ -6,7 +6,7 @@ import android.database.sqlite.SQLiteDatabase
 import android.os.Environment
 import android.util.Log
 import com.bydmate.app.R
-import com.bydmate.app.agent.DayMemory
+import com.bydmate.app.assistant.core.AssistantSettings
 import com.bydmate.app.camera.BlindSpotPreferences
 import com.bydmate.app.cluster.ClusterFrameUi7
 import com.bydmate.app.cluster.ClusterJournal
@@ -146,13 +146,17 @@ class BackupManager(
             ),
             // Media volume saved while the voice agent speaks: another car would get it raised
             // back to the source device's level.
-            // Same for the firmware voice duck marker, its last status (#353), and today's
-            // ephemeral day-memory exchanges.
+            // Same for the firmware voice duck marker, its last status (#353), today's ephemeral
+            // day-memory exchanges (kept until that data is gone) and the earlier-today
+            // conversation digests (Section 4.12). The v3 memory store in this file IS backed up.
             "voice" to setOf(
                 AudioCapture.KEY_PRE_DUCK_VOLUME,
                 AutoVoiceDuck.KEY_MARKER,
                 AutoVoiceDuck.KEY_LAST,
-                DayMemory.KEY_EXCHANGES,
+                // Legacy day-memory exchanges (the pre-v2 digest store): kept excluded until
+                // that data is gone from the device.
+                "agent_day_memory",
+                AssistantSettings.KEY_EARLIER_TODAY_DIGESTS,
             ),
         )
 

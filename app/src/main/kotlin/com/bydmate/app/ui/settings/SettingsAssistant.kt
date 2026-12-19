@@ -4,7 +4,6 @@ package com.bydmate.app.ui.settings
 
 import android.Manifest
 import android.content.pm.PackageManager
-import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -31,6 +30,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
+import androidx.compose.material.icons.outlined.Bookmarks
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.CloudOff
 import androidx.compose.material.icons.outlined.ErrorOutline
@@ -43,13 +43,11 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -67,19 +65,14 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.bydmate.app.R
 import com.bydmate.app.agent.CheckStatus
-import com.bydmate.app.agent.DriverMemory
 import com.bydmate.app.agent.LlmConnectionResolver
-import com.bydmate.app.agent.MaxFactsResult
+import com.bydmate.app.assistant.core.AssistantSettings
+import com.bydmate.app.assistant.core.CardTextSize
+import com.bydmate.app.assistant.core.ReplyStyle
 import com.bydmate.app.cluster.DEFAULT_VOICE_KEYCODE
 import com.bydmate.app.data.automation.RouteNavigatorUris
-import com.bydmate.app.data.repository.SettingsRepository
 import com.bydmate.app.diagnostics.Trace
 import com.bydmate.app.diagnostics.TraceArea
-import com.bydmate.app.ui.components.AppAlertDialog
-import com.bydmate.app.ui.components.BydModalHeader
-import com.bydmate.app.ui.components.BydPrimaryButton
-import com.bydmate.app.ui.components.BydSecondaryButton
-import com.bydmate.app.ui.components.BydSegmentedChip
 import com.bydmate.app.ui.components.bydSwitchColors
 import com.bydmate.app.ui.setup.SetupSecondaryButton
 import com.bydmate.app.ui.theme.BydTheme
@@ -89,8 +82,24 @@ import com.bydmate.app.voice.TtsVoiceCatalog
 import com.bydmate.app.voice.VoiceLanguage
 import com.bydmate.app.voice.online.OnlineProviderCatalog
 import com.bydmate.app.voice.online.OnlineVoiceCatalog
+import kotlin.math.roundToInt
 
-private enum class AssistantPage { MAIN, LANGUAGE, CONNECTION, VOICE, BUTTON, MORE }
+private enum class AssistantPage(val subpage: String?) {
+    MAIN(null),
+    LANGUAGE(SettingsSearchIndex.SUBPAGE_ASSISTANT_LANGUAGE),
+    CONNECTION(SettingsSearchIndex.SUBPAGE_ASSISTANT_CONNECTION),
+    VOICE(SettingsSearchIndex.SUBPAGE_ASSISTANT_VOICE),
+    BUTTON(SettingsSearchIndex.SUBPAGE_ASSISTANT_BUTTON),
+    MEMORY(SettingsSearchIndex.SUBPAGE_ASSISTANT_MEMORY),
+    MORE(SettingsSearchIndex.SUBPAGE_ASSISTANT_MORE),
+    ;
+
+    companion object {
+        /** The subpage matching [subpage], or null for the root and unknown ids. */
+        fun forSubpage(subpage: String?): AssistantPage? =
+            entries.firstOrNull { it.subpage != null && it.subpage == subpage }
+    }
+}
 
 private data class KeyPillSpec(
     val icon: ImageVector,
@@ -105,22 +114,37 @@ private fun primaryKeyBlank(state: SettingsUiState, primaryId: String): Boolean 
     else -> state.openRouterApiKey.isBlank()
 }
 
+/**
+ * Assistant settings content: the main page and its subpages. The open subpage is controlled by
+ * [activeSubpage] (a `SettingsSearchIndex.SUBPAGE_ASSISTANT_*` id, or null for the main page) so
+ * search results and deep links land on the right page; navigation reports the new id through
+ * [onSelectSubpage].
+ */
 @Composable
 internal fun VoiceSettingsContent(
     state: SettingsUiState,
     viewModel: SettingsViewModel,
     onNavigateToVoiceJournal: () -> Unit,
     onNavigateToAgentChat: () -> Unit,
+    activeSubpage: String?,
+    onSelectSubpage: (String?) -> Unit,
     onOpenAssistantSetup: () -> Unit = {},
     paneScrollState: ScrollState? = null,
 ) {
     val context = LocalContext.current
-    var page by rememberSaveable { mutableStateOf(AssistantPage.MAIN) }
+    val page = AssistantPage.forSubpage(activeSubpage) ?: AssistantPage.MAIN
+
+    // A subpage id from another section (or a stale link) must not trap the single-pane back button.
+    LaunchedEffect(activeSubpage) {
+        if (activeSubpage != null && AssistantPage.forSubpage(activeSubpage) == null) {
+            onSelectSubpage(null)
+        }
+    }
 
     val openPage: (AssistantPage) -> Unit = { target ->
         if (page != target) {
             Trace.event(TraceArea.USER, "assistant_page", "page" to target.name)
-            page = target
+            onSelectSubpage(target.subpage)
         }
     }
 
@@ -168,9 +192,26 @@ internal fun VoiceSettingsContent(
                 },
                 onOpenPage = openPage,
             )
+            SectionHeader(text = stringResource(R.string.settings_assistant_conversation_section))
+            AssistantConversationCard(state = state, viewModel = viewModel)
+            SectionHeader(text = stringResource(R.string.settings_assistant_cards_section))
+            AssistantCardsCard(state = state, viewModel = viewModel)
+            SectionHeader(text = stringResource(R.string.settings_assistant_calls_section))
+            AssistantCallsCard(state = state, viewModel = viewModel)
             SectionHeader(text = stringResource(R.string.settings_assistant_persona_header))
-            AssistantPersonaAndMemory(state = state, viewModel = viewModel)
-            AssistantMoreRow(onClick = { openPage(AssistantPage.MORE) })
+            AssistantPersonaAndRoutingCard(state = state, viewModel = viewModel)
+            AssistantNavRow(
+                title = stringResource(R.string.settings_agent_memory_title),
+                hint = stringResource(R.string.settings_agent_memory_hint),
+                icon = Icons.Outlined.Bookmarks,
+                onClick = { openPage(AssistantPage.MEMORY) },
+            )
+            AssistantNavRow(
+                title = stringResource(R.string.settings_assistant_more_title),
+                hint = stringResource(R.string.settings_assistant_more_hint),
+                icon = Icons.Outlined.Tune,
+                onClick = { openPage(AssistantPage.MORE) },
+            )
         }
         AssistantPage.LANGUAGE -> AssistantLanguagePage(
             state = state,
@@ -190,6 +231,11 @@ internal fun VoiceSettingsContent(
             onOpenConnection = { openPage(AssistantPage.CONNECTION) },
         )
         AssistantPage.BUTTON -> AssistantButtonPage(
+            state = state,
+            viewModel = viewModel,
+            onBack = { openPage(AssistantPage.MAIN) },
+        )
+        AssistantPage.MEMORY -> AssistantMemoryPage(
             state = state,
             viewModel = viewModel,
             onBack = { openPage(AssistantPage.MAIN) },
@@ -594,15 +640,169 @@ private fun AssistantTile(
     }
 }
 
+/** Conversation rows: idle minutes, follow-up listening, wait cue, reply style, earlier today. */
+@Composable
+private fun AssistantConversationCard(state: SettingsUiState, viewModel: SettingsViewModel) {
+    val colors = BydTheme.colors
+    Card(
+        shape = RoundedCornerShape(12.dp),
+        colors = CardDefaults.cardColors(containerColor = colors.cardSurfaceElevated),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 12.dp)) {
+            var idleMinutes by remember(state.assistantIdleMinutes) { mutableStateOf(state.assistantIdleMinutes) }
+            SettingSliderRow(
+                title = stringResource(R.string.settings_session_window_label),
+                description = stringResource(R.string.settings_session_window_hint),
+                value = idleMinutes.toFloat(),
+                onValueChange = { idleMinutes = it.roundToInt() },
+                valueRange = AssistantSettings.MIN_IDLE_MINUTES.toFloat()..AssistantSettings.MAX_IDLE_MINUTES.toFloat(),
+                valueLabel = stringResource(R.string.settings_session_window_value, idleMinutes),
+                steps = AssistantSettings.MAX_IDLE_MINUTES - AssistantSettings.MIN_IDLE_MINUTES - 1,
+                onValueChangeFinished = { viewModel.setAssistantIdleMinutes(idleMinutes) },
+            )
+            SettingDivider()
+            // Options follow [AssistantSettings.FOLLOW_UP_SECONDS] order: 0 / 5 / 8 / 15 s.
+            val followUpOptions = listOf(
+                stringResource(R.string.settings_assistant_follow_up_off),
+                stringResource(R.string.settings_assistant_follow_up_value, 5),
+                stringResource(R.string.settings_assistant_follow_up_value, 8),
+                stringResource(R.string.settings_assistant_follow_up_value, 15),
+            )
+            SettingChipRow(
+                title = stringResource(R.string.settings_assistant_follow_up_label),
+                description = stringResource(R.string.settings_assistant_follow_up_hint),
+                options = followUpOptions,
+                selectedIndex = AssistantSettings.FOLLOW_UP_SECONDS
+                    .indexOf(state.assistantFollowUpSec)
+                    .takeIf { it >= 0 }
+                    ?: AssistantSettings.FOLLOW_UP_SECONDS.indexOf(AssistantSettings.DEFAULT_FOLLOW_UP_SEC),
+                onSelect = { index ->
+                    AssistantSettings.FOLLOW_UP_SECONDS.getOrNull(index)
+                        ?.let(viewModel::setAssistantFollowUpSec)
+                },
+            )
+            SettingDivider()
+            SettingToggleRow(
+                title = stringResource(R.string.settings_assistant_wait_cue_label),
+                description = stringResource(R.string.settings_assistant_wait_cue_hint),
+                checked = state.assistantWaitCue,
+                onCheckedChange = { viewModel.setAssistantWaitCue(it) },
+                traceId = "assistant_wait_cue",
+            )
+            SettingDivider()
+            SettingChipRow(
+                title = stringResource(R.string.settings_assistant_reply_style_label),
+                description = stringResource(R.string.settings_assistant_reply_style_hint),
+                options = listOf(
+                    stringResource(R.string.settings_assistant_reply_style_brief),
+                    stringResource(R.string.settings_assistant_reply_style_normal),
+                ),
+                selectedIndex = ReplyStyle.entries.indexOf(state.assistantReplyStyle).coerceAtLeast(0),
+                onSelect = { index ->
+                    ReplyStyle.entries.getOrNull(index)?.let(viewModel::setAssistantReplyStyle)
+                },
+            )
+            SettingDivider()
+            SettingToggleRow(
+                title = stringResource(R.string.settings_assistant_earlier_today_label),
+                description = stringResource(R.string.settings_assistant_earlier_today_hint),
+                checked = state.assistantEarlierToday,
+                onCheckedChange = { viewModel.setAssistantEarlierToday(it) },
+                traceId = "assistant_earlier_today",
+            )
+        }
+    }
+}
+
+/** Card rows: the show-cards switch, card time on screen and card text size. */
+@Composable
+private fun AssistantCardsCard(state: SettingsUiState, viewModel: SettingsViewModel) {
+    val colors = BydTheme.colors
+    Card(
+        shape = RoundedCornerShape(12.dp),
+        colors = CardDefaults.cardColors(containerColor = colors.cardSurfaceElevated),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 12.dp)) {
+            SettingToggleRow(
+                title = stringResource(R.string.settings_assistant_cards_label),
+                description = stringResource(R.string.settings_assistant_cards_hint),
+                checked = state.assistantCards,
+                onCheckedChange = { viewModel.setAssistantCards(it) },
+                traceId = "assistant_cards",
+            )
+            SettingDivider()
+            // Options follow [AssistantSettings.CARD_SECONDS] order: 10 / 15 / 20 / 30 s.
+            val cardSecondsOptions = listOf(
+                stringResource(R.string.settings_assistant_card_seconds_value, 10),
+                stringResource(R.string.settings_assistant_card_seconds_value, 15),
+                stringResource(R.string.settings_assistant_card_seconds_value, 20),
+                stringResource(R.string.settings_assistant_card_seconds_value, 30),
+            )
+            SettingChipRow(
+                title = stringResource(R.string.settings_assistant_card_seconds_label),
+                description = stringResource(R.string.settings_assistant_card_seconds_hint),
+                options = cardSecondsOptions,
+                selectedIndex = AssistantSettings.CARD_SECONDS
+                    .indexOf(state.assistantCardSeconds)
+                    .takeIf { it >= 0 }
+                    ?: AssistantSettings.CARD_SECONDS.indexOf(AssistantSettings.DEFAULT_CARD_SECONDS),
+                onSelect = { index ->
+                    AssistantSettings.CARD_SECONDS.getOrNull(index)?.let(viewModel::setAssistantCardSeconds)
+                },
+            )
+            SettingDivider()
+            SettingChipRow(
+                title = stringResource(R.string.settings_assistant_card_text_size_label),
+                description = stringResource(R.string.settings_assistant_card_text_size_hint),
+                options = listOf(
+                    stringResource(R.string.settings_assistant_card_text_size_standard),
+                    stringResource(R.string.settings_assistant_card_text_size_large),
+                ),
+                selectedIndex = CardTextSize.entries.indexOf(state.assistantCardTextSize).coerceAtLeast(0),
+                onSelect = { index ->
+                    CardTextSize.entries.getOrNull(index)?.let(viewModel::setAssistantCardTextSize)
+                },
+            )
+        }
+    }
+}
+
+/** Call rows: always ask before dialing and speak the announcement before dialing. */
+@Composable
+private fun AssistantCallsCard(state: SettingsUiState, viewModel: SettingsViewModel) {
+    val colors = BydTheme.colors
+    Card(
+        shape = RoundedCornerShape(12.dp),
+        colors = CardDefaults.cardColors(containerColor = colors.cardSurfaceElevated),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 12.dp)) {
+            SettingToggleRow(
+                title = stringResource(R.string.settings_assistant_confirm_all_calls_label),
+                description = stringResource(R.string.settings_assistant_confirm_all_calls_hint),
+                checked = state.assistantConfirmAllCalls,
+                onCheckedChange = { viewModel.setAssistantConfirmAllCalls(it) },
+                traceId = "assistant_confirm_all_calls",
+            )
+            SettingDivider()
+            SettingToggleRow(
+                title = stringResource(R.string.settings_assistant_announce_calls_label),
+                description = stringResource(R.string.settings_assistant_announce_calls_hint),
+                checked = state.assistantAnnounceCalls,
+                onCheckedChange = { viewModel.setAssistantAnnounceCalls(it) },
+                traceId = "assistant_announce_calls",
+            )
+        }
+    }
+}
+
+/** Persona, route navigator and place-search card on the assistant main page. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun AssistantPersonaAndMemory(state: SettingsUiState, viewModel: SettingsViewModel) {
+private fun AssistantPersonaAndRoutingCard(state: SettingsUiState, viewModel: SettingsViewModel) {
     val colors = BydTheme.colors
-    var memoryDialog by remember { mutableStateOf<DriverMemoryDialogState?>(null) }
-    var limitDialogVisible by remember { mutableStateOf(false) }
-    val hasMemory = state.agentMemorySlots.isNotEmpty() ||
-        state.agentMemoryEntries.isNotEmpty() ||
-        state.agentMemoryFacts.isNotEmpty()
     Card(
         shape = RoundedCornerShape(12.dp),
         colors = CardDefaults.cardColors(containerColor = colors.cardSurfaceElevated),
@@ -674,20 +874,6 @@ private fun AssistantPersonaAndMemory(state: SettingsUiState, viewModel: Setting
                 onSelect = { viewModel.setRouteNavigator(routeNavigatorIds[it]) },
             )
             SettingDivider()
-            val resumeWindowOptions = (listOf(10, 30, 45, 60, 90, 120, 300) + state.sessionResumeWindowSec)
-                .distinct()
-                .sorted()
-            SettingChipRow(
-                title = stringResource(R.string.settings_session_window_label),
-                description = stringResource(R.string.settings_session_window_hint),
-                options = resumeWindowOptions.map {
-                    stringResource(R.string.settings_session_window_value, it)
-                },
-                selectedIndex = resumeWindowOptions.indexOf(state.sessionResumeWindowSec)
-                    .takeIf { it >= 0 }
-                    ?: resumeWindowOptions.indexOf(SettingsRepository.DEFAULT_SESSION_RESUME_WINDOW_SEC),
-                onSelect = { viewModel.setSessionResumeWindowSec(resumeWindowOptions[it]) },
-            )
             val poiSourceIds = listOf(POI_SOURCE_AUTO, POI_SOURCE_OSM, POI_SOURCE_GOOGLE, POI_SOURCE_BRAVE)
             SettingChipRow(
                 title = stringResource(R.string.settings_poi_source_label),
@@ -712,320 +898,11 @@ private fun AssistantPersonaAndMemory(state: SettingsUiState, viewModel: Setting
             SettingHint(stringResource(R.string.settings_maps_key_hint))
         }
     }
-
-    Card(
-        shape = RoundedCornerShape(12.dp),
-        colors = CardDefaults.cardColors(containerColor = colors.cardSurfaceElevated),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            // Facts can appear or vanish while Settings is closed -- reload them on entry.
-            LaunchedEffect(Unit) { viewModel.refreshAgentMemory() }
-            SettingActionRow(
-                title = stringResource(R.string.settings_agent_memory_title),
-                description = stringResource(R.string.settings_agent_memory_hint),
-                buttonLabel = stringResource(R.string.settings_agent_memory_add),
-                onClick = { memoryDialog = DriverMemoryDialogState.Add() },
-                enabled = true,
-                secondButtonLabel = stringResource(R.string.settings_agent_memory_forget_all),
-                onSecondClick = { viewModel.forgetAgentMemory() },
-                secondButtonEnabled = hasMemory,
-            )
-            SettingValueRow(
-                title = stringResource(R.string.settings_agent_memory_limit_title),
-                description = stringResource(R.string.settings_agent_memory_limit_hint),
-                value = state.agentMemoryMaxFacts.toString(),
-                onClick = { limitDialogVisible = true },
-            )
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                DriverMemory.Slot.entries.forEach { slot ->
-                    val value = state.agentMemorySlots[slot]
-                    val label = stringResource(DRIVER_MEMORY_SLOT_LABELS.getValue(slot))
-                    val filled = !value.isNullOrBlank()
-                    val chipShape = RoundedCornerShape(10.dp)
-                    Surface(
-                        shape = chipShape,
-                        color = if (filled) colors.accentGreenBg else colors.navyMid,
-                        border = BorderStroke(1.dp, if (filled) colors.accentGreenBorder else colors.cardBorder),
-                        modifier = Modifier
-                            .heightIn(min = 48.dp)
-                            .clip(chipShape)
-                            .clickable { memoryDialog = DriverMemoryDialogState.EditSlot(slot, value.orEmpty()) },
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                text = if (filled) "$label: $value" else label,
-                                color = if (filled) colors.textPrimary else colors.textSecondary,
-                                fontSize = 13.sp,
-                                fontWeight = if (filled) FontWeight.Medium else FontWeight.Normal,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
-                }
-            }
-            if (!hasMemory) {
-                Text(
-                    stringResource(R.string.settings_agent_memory_empty),
-                    color = colors.textSecondary,
-                    fontSize = 12.sp,
-                )
-            } else {
-                state.agentMemoryEntries.forEach { entry ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 48.dp)
-                                .clip(RoundedCornerShape(8.dp))
-                                .clickable { memoryDialog = DriverMemoryDialogState.EditFact(entry) }
-                                .padding(horizontal = 4.dp, vertical = 8.dp),
-                            contentAlignment = Alignment.CenterStart,
-                        ) {
-                            Text(
-                                "\u2022 ${entry.text}",
-                                color = colors.textSecondary,
-                                fontSize = 13.sp,
-                                lineHeight = 18.sp,
-                            )
-                        }
-                        TextButton(
-                            onClick = { memoryDialog = DriverMemoryDialogState.EditFact(entry) },
-                            modifier = Modifier.heightIn(min = 48.dp),
-                        ) {
-                            Text(
-                                stringResource(R.string.settings_agent_memory_edit),
-                                color = colors.accentGreen,
-                                fontSize = 12.sp,
-                            )
-                        }
-                        TextButton(
-                            onClick = { viewModel.forgetAgentFactById(entry.id) },
-                            modifier = Modifier.heightIn(min = 48.dp),
-                        ) {
-                            Text(
-                                stringResource(R.string.settings_agent_memory_forget_one),
-                                color = colors.textSecondary,
-                                fontSize = 12.sp,
-                            )
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    memoryDialog?.let { active ->
-        DriverMemoryEditDialog(
-            state = active,
-            onDismiss = { memoryDialog = null },
-            viewModel = viewModel,
-        )
-    }
-    if (limitDialogVisible) {
-        DriverMemoryLimitDialog(
-            currentLimit = state.agentMemoryMaxFacts,
-            onDismiss = { limitDialogVisible = false },
-            viewModel = viewModel,
-        )
-    }
 }
 
+/** Navigation row to an assistant subpage: leading [icon], title, one-line hint and a chevron. */
 @Composable
-private fun DriverMemoryLimitDialog(
-    currentLimit: Int,
-    onDismiss: () -> Unit,
-    viewModel: SettingsViewModel,
-) {
-    val context = LocalContext.current
-    var value by remember { mutableStateOf(currentLimit.toString()) }
-    val rangeMessage = stringResource(
-        R.string.settings_agent_memory_limit_error_range,
-        DriverMemory.MIN_FACT_LIMIT,
-        DriverMemory.MAX_FACT_LIMIT,
-    )
-    val rangeHint = stringResource(
-        R.string.settings_agent_memory_limit_range,
-        DriverMemory.MIN_FACT_LIMIT,
-        DriverMemory.MAX_FACT_LIMIT,
-    )
-    AppAlertDialog(
-        onDismissRequest = onDismiss,
-        title = {
-            BydModalHeader(
-                title = stringResource(R.string.settings_agent_memory_limit_title),
-                onClose = onDismiss,
-            )
-        },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                SettingsTextField(
-                    label = stringResource(R.string.settings_agent_memory_limit_field_label),
-                    value = value,
-                    onValueChange = { value = it },
-                    keyboardType = KeyboardType.Number,
-                )
-                SettingHint(rangeHint)
-            }
-        },
-        confirmButton = {
-            BydPrimaryButton(
-                text = stringResource(R.string.settings_agent_memory_save),
-                enabled = value.trim().isNotEmpty(),
-                onClick = {
-                    val parsed = value.trim().toIntOrNull()
-                    if (parsed == null) {
-                        Toast.makeText(context, rangeMessage, Toast.LENGTH_SHORT).show()
-                    } else {
-                        when (val result = viewModel.setAgentMemoryMaxFacts(parsed)) {
-                            is MaxFactsResult.Updated -> onDismiss()
-                            is MaxFactsResult.BelowCurrentFacts -> Toast.makeText(
-                                context,
-                                context.getString(
-                                    R.string.settings_agent_memory_limit_error_too_low,
-                                    parsed,
-                                    result.currentFacts,
-                                ),
-                                Toast.LENGTH_LONG,
-                            ).show()
-                            is MaxFactsResult.InvalidRange -> Toast.makeText(
-                                context,
-                                rangeMessage,
-                                Toast.LENGTH_SHORT,
-                            ).show()
-                        }
-                    }
-                },
-            )
-        },
-    )
-}
-
-private sealed interface DriverMemoryDialogState {
-    data class Add(val initialSlot: DriverMemory.Slot? = null) : DriverMemoryDialogState
-    data class EditSlot(val slot: DriverMemory.Slot, val currentValue: String) : DriverMemoryDialogState
-    data class EditFact(val entry: DriverMemory.FactEntry) : DriverMemoryDialogState
-}
-
-private val DRIVER_MEMORY_SLOT_LABELS = mapOf(
-    DriverMemory.Slot.NAME to R.string.settings_agent_memory_slot_name,
-    DriverMemory.Slot.CLIMATE_PREF to R.string.settings_agent_memory_slot_climate,
-    DriverMemory.Slot.SEAT_PREF to R.string.settings_agent_memory_slot_seat,
-    DriverMemory.Slot.CHARGE_PREF to R.string.settings_agent_memory_slot_charge,
-    DriverMemory.Slot.NAV_PREF to R.string.settings_agent_memory_slot_nav,
-)
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun DriverMemoryEditDialog(
-    state: DriverMemoryDialogState,
-    onDismiss: () -> Unit,
-    viewModel: SettingsViewModel,
-) {
-    var selectedSlot by remember(state) {
-        mutableStateOf(
-            when (state) {
-                is DriverMemoryDialogState.Add -> state.initialSlot
-                is DriverMemoryDialogState.EditSlot -> state.slot
-                is DriverMemoryDialogState.EditFact -> null
-            },
-        )
-    }
-    var value by remember(state) {
-        mutableStateOf(
-            when (state) {
-                is DriverMemoryDialogState.Add -> ""
-                is DriverMemoryDialogState.EditSlot -> state.currentValue
-                is DriverMemoryDialogState.EditFact -> state.entry.text
-            },
-        )
-    }
-    val title = when (state) {
-        is DriverMemoryDialogState.Add -> stringResource(R.string.settings_agent_memory_add_title)
-        is DriverMemoryDialogState.EditSlot -> stringResource(DRIVER_MEMORY_SLOT_LABELS.getValue(state.slot))
-        is DriverMemoryDialogState.EditFact -> stringResource(R.string.settings_agent_memory_edit_title)
-    }
-    val showClearAction = (state is DriverMemoryDialogState.EditSlot && state.currentValue.isNotBlank()) ||
-        state is DriverMemoryDialogState.EditFact
-
-    AppAlertDialog(
-        onDismissRequest = onDismiss,
-        title = { BydModalHeader(title = title, onClose = onDismiss) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                if (state is DriverMemoryDialogState.Add) {
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        BydSegmentedChip(
-                            label = stringResource(R.string.settings_agent_memory_slot_free),
-                            selected = selectedSlot == null,
-                            onClick = { selectedSlot = null },
-                        )
-                        DriverMemory.Slot.entries.forEach { slot ->
-                            BydSegmentedChip(
-                                label = stringResource(DRIVER_MEMORY_SLOT_LABELS.getValue(slot)),
-                                selected = selectedSlot == slot,
-                                onClick = { selectedSlot = slot },
-                            )
-                        }
-                    }
-                }
-                SettingsTextField(
-                    label = stringResource(R.string.settings_agent_memory_field_label),
-                    value = value,
-                    onValueChange = { value = it },
-                    keyboardType = KeyboardType.Text,
-                    singleLine = false,
-                )
-            }
-        },
-        confirmButton = {
-            BydPrimaryButton(
-                text = stringResource(R.string.settings_agent_memory_save),
-                enabled = value.trim().isNotEmpty(),
-                onClick = {
-                    val trimmed = value.trim()
-                    when (state) {
-                        is DriverMemoryDialogState.Add -> viewModel.addAgentFact(trimmed, selectedSlot)
-                        is DriverMemoryDialogState.EditSlot -> viewModel.addAgentFact(trimmed, state.slot)
-                        is DriverMemoryDialogState.EditFact -> viewModel.updateAgentFact(state.entry.id, trimmed)
-                    }
-                    onDismiss()
-                },
-            )
-        },
-        dismissButton = if (showClearAction) {
-            {
-                BydSecondaryButton(
-                    text = stringResource(R.string.settings_agent_memory_forget_one),
-                    onClick = {
-                        when (state) {
-                            is DriverMemoryDialogState.EditSlot -> viewModel.clearAgentSlot(state.slot)
-                            is DriverMemoryDialogState.EditFact -> viewModel.forgetAgentFactById(state.entry.id)
-                            is DriverMemoryDialogState.Add -> Unit
-                        }
-                        onDismiss()
-                    },
-                )
-            }
-        } else null,
-    )
-}
-
-@Composable
-private fun AssistantMoreRow(onClick: () -> Unit) {
+private fun AssistantNavRow(title: String, hint: String, icon: ImageVector, onClick: () -> Unit) {
     val colors = BydTheme.colors
     Surface(
         shape = RoundedCornerShape(12.dp),
@@ -1043,7 +920,7 @@ private fun AssistantMoreRow(onClick: () -> Unit) {
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Icon(
-                imageVector = Icons.Outlined.Tune,
+                imageVector = icon,
                 contentDescription = null,
                 tint = colors.textSecondary,
                 modifier = Modifier.size(24.dp),
@@ -1053,13 +930,13 @@ private fun AssistantMoreRow(onClick: () -> Unit) {
                 verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 Text(
-                    text = stringResource(R.string.settings_assistant_more_title),
+                    text = title,
                     color = colors.textPrimary,
                     fontSize = 16.sp,
                     fontWeight = FontWeight.SemiBold,
                 )
                 Text(
-                    text = stringResource(R.string.settings_assistant_more_hint),
+                    text = hint,
                     color = colors.textMuted,
                     fontSize = 13.sp,
                     lineHeight = 18.sp,

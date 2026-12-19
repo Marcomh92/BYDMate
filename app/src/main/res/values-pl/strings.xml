@@ -1393,8 +1393,6 @@
 
     <!-- Voice control (Phase 0) -->
     <string name="settings_section_voice_agent">Asystent</string>
-    <string name="settings_voice_close_after_command_label">Zamykaj agenta po wykonanym poleceniu</string>
-    <string name="settings_voice_close_after_command_description">Po wykonanym poleceniu lub odpowiedzi agent sam się zamknie. Jeśli agent zadał pytanie, poczeka na odpowiedź.</string>
     <string name="settings_voice_model_downloading">Pobieranie… %1$d%%</string>
     <string name="settings_voice_model_unpacking">Rozpakowywanie… %1$d%%</string>
     <string name="voice_listening">Słucham</string>
@@ -1485,12 +1483,8 @@
     <string name="settings_agent_memory_add_title">Dodaj do pamięci</string>
     <string name="settings_agent_memory_edit_title">Edytuj wpis</string>
     <string name="settings_agent_memory_field_label">Fakt lub preferencja</string>
-    <string name="settings_agent_memory_slot_free">Fakt</string>
-    <string name="settings_agent_memory_slot_name">Imię</string>
     <string name="settings_agent_memory_slot_climate">Klimatyzacja</string>
     <string name="settings_agent_memory_slot_seat">Fotele</string>
-    <string name="settings_agent_memory_slot_charge">Ładowanie</string>
-    <string name="settings_agent_memory_slot_nav">Nawigacja</string>
 
     <!-- Voice agent (Phase 1) -->
     <string name="agent_enable_desc">Z internetem odpowiada na dowolne pytania własnymi słowami. Wyłączony: tylko komendy dla auta bez internetu.</string>

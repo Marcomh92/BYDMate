@@ -149,24 +149,35 @@ class SettingsViewModelPresetTest {
         override fun reloadTtsEngine() { events.add("reloadTtsEngine") }
     }
 
+    private fun fakeAdbVerdictMonitor(): AdbVerdictMonitor = mockk(relaxed = true) {
+        every { verdict } returns MutableStateFlow(null)
+        every { checking } returns MutableStateFlow(false)
+    }
+
+    private fun fakeVoiceModelDownloads() = VoiceModelDownloads(
+        tts = mockk(relaxed = true),
+        gigaAm = mockk(relaxed = true),
+        ruStressMarker = RuStressMarker { null },
+        continuousAsr = mockk(relaxed = true),
+        scope = CoroutineScope(SupervisorJob() + testDispatcher),
+    )
+
     private fun buildViewModel(backupManager: BackupManager = mockk(relaxed = true)): SettingsViewModel {
         val ctx: Context = ApplicationProvider.getApplicationContext()
         val settingsRepo = SettingsRepository(FakeSettingsDao(), mockk<LocalePreferences>(relaxed = true))
         val openRouterClient: OpenRouterClient = mockk(relaxed = true)
         val llmConnectionResolver: LlmConnectionResolver = mockk(relaxed = true)
         val logRecorder = LogRecorder(ctx) { throw UnsupportedOperationException("no logcat in tests") }
-        val adbVerdictMonitor: AdbVerdictMonitor = mockk(relaxed = true) {
-            every { verdict } returns MutableStateFlow(null)
-            every { checking } returns MutableStateFlow(false)
-        }
-        val voiceModelDownloads = VoiceModelDownloads(
-            tts = mockk(relaxed = true),
-            gigaAm = mockk(relaxed = true),
-            ruStressMarker = RuStressMarker { null },
-            continuousAsr = mockk(relaxed = true),
-            scope = CoroutineScope(SupervisorJob() + testDispatcher),
-        )
+        val adbVerdictMonitor = fakeAdbVerdictMonitor()
+        val voiceModelDownloads = fakeVoiceModelDownloads()
         val appStrings = AppStrings(ctx)
+        val memoryPrefs = ctx.getSharedPreferences("voice", Context.MODE_PRIVATE)
+        val assistantSettings = com.bydmate.app.assistant.core.AssistantSettings(memoryPrefs)
+        val memoryStore = com.bydmate.app.assistant.memory.MemoryStore(memoryPrefs, assistantSettings)
+        val memoryService = com.bydmate.app.assistant.services.MemoryService(memoryStore)
+        val savedPlacesService = com.bydmate.app.assistant.services.SavedPlacesService(
+            mockk<com.bydmate.app.data.repository.PlaceRepository>(relaxed = true),
+        )
         return SettingsViewModel(
             appContext = ctx,
             settingsRepository = settingsRepo,
@@ -182,15 +193,17 @@ class SettingsViewModelPresetTest {
             seatChannelStore = mockk(relaxed = true),
             helperClient = mockk(relaxed = true),
             helperBootstrap = mockk(relaxed = true),
-            agentOrchestrator = mockk(relaxed = true),
+            assistantEngine = mockk(relaxed = true),
             llmConnectionResolver = llmConnectionResolver,
             openRouterClient = openRouterClient,
             energyDataDeadDetector = mockk(relaxed = true),
             logRecorder = logRecorder,
             dumpWriter = mockk(relaxed = true),
             splitPreferences = mockk(relaxed = true),
-            driverMemory = com.bydmate.app.agent.DriverMemory(ctx.getSharedPreferences("voice", Context.MODE_PRIVATE)),
-            dayMemory = com.bydmate.app.agent.DayMemory(ctx.getSharedPreferences("voice", Context.MODE_PRIVATE)),
+            memoryStore = memoryStore,
+            memoryService = memoryService,
+            savedPlacesService = savedPlacesService,
+            assistantSettings = assistantSettings,
             ruleDao = mockk(relaxed = true),
             tariffPeriodDao = mockk(relaxed = true),
             costCalculator = mockk(relaxed = true),

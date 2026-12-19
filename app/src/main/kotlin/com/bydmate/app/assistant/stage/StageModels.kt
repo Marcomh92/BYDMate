@@ -1,0 +1,105 @@
+package com.bydmate.app.assistant.stage
+
+import com.bydmate.app.assistant.cards.CardSpec
+import com.bydmate.app.assistant.capabilities.DialRequest
+import com.bydmate.app.assistant.core.CallAnnouncement
+import com.bydmate.app.assistant.core.ListeningHint
+import com.bydmate.app.assistant.core.SurfaceAnchor
+import com.bydmate.app.assistant.core.TurnTrace
+import com.bydmate.app.assistant.core.VisibleCard
+
+/** Role of one spoken message the Stage queues (Section 4.10, AV-14). */
+internal enum class SpeechRole { REPLY, FAILURE, CALL_ANNOUNCEMENT, WAIT_CUE, SPOKEN_LIST, BUTTON_CONFIRMATION }
+
+/** One message queued to speech: [spoken] goes to TTS, [displayed] appears in the transcript at audio start. */
+internal data class SpokenMessage(val role: SpeechRole, val spoken: String, val displayed: String)
+
+/** What one speech queue belongs to. */
+internal enum class BatchRole {
+    /** The wait cue of a turn still waiting for its output. */
+    WAIT_CUE,
+
+    /** A turn output's speech. */
+    TURN,
+
+    /** An app phrase outside a turn: a button confirmation or a call announcement. */
+    APP_PHRASE,
+}
+
+/** One speech queue the Stage started; its message ids index [messages]. */
+internal class SpeechBatch(
+    val role: BatchRole,
+    val turn: TurnTimeline?,
+    val messages: List<SpokenMessage>,
+) {
+    val started = BooleanArray(messages.size)
+    val ended = BooleanArray(messages.size)
+    var drained: Boolean = false
+}
+
+/** One surface request of a turn, staged until its anchor fires. */
+internal sealed interface StagedSurface {
+    val anchor: SurfaceAnchor
+
+    /** Request order within the turn. */
+    val order: Int
+
+    data class Show(
+        val card: CardSpec,
+        override val anchor: SurfaceAnchor,
+        val isDefault: Boolean,
+        override val order: Int,
+    ) : StagedSurface
+
+    data class Close(override val anchor: SurfaceAnchor, override val order: Int) : StagedSurface
+}
+
+/**
+ * The timeline state of one turn between `Stage.onTurnStarted` and its speech drain (or
+ * cancellation); [token] is the value `onTurnStarted` returns and `onTurnOutput` accepts to bind
+ * an output to this turn.
+ */
+internal class TurnTimeline(val token: Long) {
+    var awaitingOutput: Boolean = true
+    var waitCuePlayed: Boolean = false
+    var waitCueTimer: StageTimer? = null
+    var stallTimer: StageTimer? = null
+    var turnId: Long? = null
+    var trace: TurnTrace? = null
+    var replyMessageIndex: Int? = null
+    var listeningHint: ListeningHint? = null
+    var closeAfterSpeech: Boolean = false
+    var done: Boolean = false
+    val staged = mutableListOf<StagedSurface>()
+}
+
+/** The visible card plus its countdown ring (Section 4.10). */
+internal class VisibleEntry(
+    val card: CardSpec,
+    val visible: VisibleCard,
+    val trace: TurnTrace?,
+    val ttl: CardTtl,
+)
+
+/** A call the Stage has to announce and dial (Section 4.9). */
+internal class PendingCall(val request: DialRequest, val announcement: CallAnnouncement?) {
+    var batch: SpeechBatch? = null
+    var announcementIndex: Int? = null
+    var announcementStarted: Boolean = false
+    var dialed: Boolean = false
+    var enqueueDeadline: StageTimer? = null
+    var audioDeadline: StageTimer? = null
+
+    /** Cancels both announcement deadlines; the dial is placed or abandoned. */
+    fun cancelTimers() {
+        enqueueDeadline?.cancel()
+        enqueueDeadline = null
+        audioDeadline?.cancel()
+        audioDeadline = null
+    }
+}
+
+/** The listening window that is currently open (Section 4.10). */
+internal class ListeningWindow(val mode: ListeningMode) {
+    var timer: StageTimer? = null
+}
