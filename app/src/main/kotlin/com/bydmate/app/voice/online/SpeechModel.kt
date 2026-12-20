@@ -102,4 +102,7 @@ data class SpeechRequest(
 data class StreamCapabilities(
     val sampleRate: Int,
     val wordAlignment: Boolean,
+    /** True when each chunk is a whole clause from one request/response call, not an audio
+     *  stream: the router then allows [TtsTimeouts.WHOLE_CLAUSE_FIRST_CHUNK_MS] for the first chunk. */
+    val wholeClausePerChunk: Boolean = false,
 )

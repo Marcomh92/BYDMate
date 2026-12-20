@@ -15,6 +15,10 @@ object TtsTimeouts {
     /** How long the router waits for the first audio chunk of a clause before retrying it. */
     const val FIRST_CHUNK_MS = 3_500L
 
+    /** First-chunk wait for backends whose chunk is a whole synthesized clause
+     *  ([StreamCapabilities.wholeClausePerChunk]); must stay below [UNARY_MS]. */
+    const val WHOLE_CLAUSE_FIRST_CHUNK_MS = 10_000L
+
     /** Maximum silence between two chunks of one stream (OkHttp `readTimeout`). */
     const val PER_CHUNK_IDLE_MS = 6_000L
 

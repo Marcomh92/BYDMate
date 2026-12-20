@@ -267,19 +267,14 @@ class SettingsSearchIndexTest {
     }
 
     @Test
-    fun `chirp and opencode go entries are findable and deep link to their subpages`() {
-        assertSearchFinds("chirp", "assistant_chirp")
-        assertSearchFinds("chirp 3: hd", "assistant_chirp")
-        assertSearchFinds("cloud tts", "assistant_chirp")
+    fun `opencode go is findable and hidden chirp is not offered by search`() {
         assertSearchFinds("opencode", "assistant_opencode_go")
         assertSearchFinds("opencode go", "assistant_opencode_go")
-        assertEquals(
-            SettingsDestination(
-                SettingsSection.ASSISTANT,
-                SettingsSearchIndex.SUBPAGE_ASSISTANT_VOICE,
-            ),
-            entryById("assistant_chirp").destination,
-        )
+        // Chirp 3: HD is hidden (Cloud TTS refuses API keys): no entry may lead to it.
+        assertTrue(SettingsSearchIndex.entries.none { it.id == "assistant_chirp" })
+        for (query in listOf("chirp", "chirp 3: hd", "cloud tts")) {
+            assertTrue("'$query' must not find a chirp entry", SettingsSearchIndex.search(query).none { it.id.contains("chirp") })
+        }
         assertEquals(
             SettingsDestination(
                 SettingsSection.ASSISTANT,

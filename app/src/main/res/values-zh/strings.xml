@@ -2524,6 +2524,14 @@
     <string name="setup_voice_gender_word_female">女声</string>
     <string name="setup_voice_local_meta">%1$s · %2$d MB</string>
     <string name="setup_voice_gemini_meta">OpenRouter 密钥</string>
+    <string name="setup_voice_seed_meta">OpenRouter 密钥</string>
+    <string name="setup_voice_gemini_meta_google">Google 密钥</string>
+    <string name="setup_voice_gemini_meta_either">Google 或 OpenRouter 密钥</string>
+    <string name="setup_voice_choose_model_voice">点按以选择模型和语音</string>
+    <string name="tts_online_failed_google_api_disabled">Google 语音不可用：请在该密钥所属的 Google Cloud 项目中启用 Cloud Text-to-Speech API 和结算。</string>
+    <string name="tts_online_failed_google_billing_disabled">Google 语音不可用：该密钥所属的 Google Cloud 项目未启用结算。</string>
+    <string name="tts_online_failed_google_key_restricted">Google 语音不可用：请将 Cloud Text-to-Speech 添加到该密钥的 API 限制中。</string>
+    <string name="tts_online_failed_google_key_type">Google 语音不可用：Cloud Text-to-Speech 不接受此类型的密钥。</string>
     <string name="setup_voice_minimax_meta">自有 MiniMax 密钥</string>
     <string name="setup_voice_listen_cd">试听</string>
     <string name="setup_voice_delete_cd">删除语音</string>

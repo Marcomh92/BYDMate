@@ -8,6 +8,7 @@ import com.bydmate.app.voice.TtsVoiceCatalog
 import com.bydmate.app.voice.VoiceLanguage
 import com.bydmate.app.voice.online.OnlineProviderCatalog
 import com.bydmate.app.voice.online.TtsRouter
+import com.bydmate.app.voice.online.isVisibleOnlineSource
 
 /** What is still missing on disk or in settings for the selected assistant language to work. */
 enum class LanguageNeed {
@@ -44,7 +45,7 @@ fun languageNeeds(
             else -> false
         }
     }
-    val needsCloudKeyForTts = OnlineProviderCatalog.isOnline(ttsSource)
+    val needsCloudKeyForTts = isVisibleOnlineSource(ttsSource)
     if ((!language.offline || needsCloudKeyForTts) && !cloudKeyReady(ttsSource, openRouterKeySet, googleKeySet, keySet)) {
         add(LanguageNeed.CLOUD_KEY)
     }
@@ -71,7 +72,7 @@ private fun cloudKeyReady(
     googleKeySet: Boolean,
     keySet: (String) -> Boolean,
 ): Boolean =
-    if (OnlineProviderCatalog.isOnline(ttsSource)) {
+    if (isVisibleOnlineSource(ttsSource)) {
         OnlineProviderCatalog.keysSatisfied(ttsSource, keySet)
     } else {
         openRouterKeySet || googleKeySet

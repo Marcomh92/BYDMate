@@ -22,7 +22,9 @@ data class SpeechModelOption(
  * provider. Adding a provider means adding a descriptor here, not editing ten `when` branches.
  *
  * [keyPrefs] lists the settings keys that satisfy the provider (any one non-blank is enough);
- * [languages] null means every assistant language is supported.
+ * [languages] null means every assistant language is supported. [enabled] false hides the provider
+ * from every user-facing surface and keeps it from being resolved as the active source; its
+ * backend and data stay in place so a single flag flip re-enables it.
  */
 data class OnlineProvider(
     val id: String,
@@ -33,6 +35,7 @@ data class OnlineProvider(
     val selectableVoices: Boolean,
     val languages: Set<String>?,
     val streaming: Boolean,
+    val enabled: Boolean = true,
 )
 
 /**
@@ -114,6 +117,9 @@ object OnlineProviderCatalog {
             selectableVoices = true,
             languages = CHIRP_LANGUAGES,
             streaming = false,
+            // Cloud Text-to-Speech answers 401 CREDENTIALS_MISSING to API keys (OAuth only);
+            // Gemini serves the same voices. Set true once the app has OAuth/service-account auth.
+            enabled = false,
         ),
         OnlineProvider(
             id = SEED,
@@ -149,7 +155,10 @@ object OnlineProviderCatalog {
 
     fun byId(id: String): OnlineProvider? = ALL.firstOrNull { it.id == id }
 
-    /** True when [id] names a known online provider. */
+    /** Providers the user can see and select; excludes those with [OnlineProvider.enabled] false. */
+    val VISIBLE: List<OnlineProvider> = ALL.filter { it.enabled }
+
+    /** True when [id] names a known online provider, hidden or not (backend wiring, key gates). */
     fun isOnline(id: String): Boolean = byId(id) != null
 
     /** Providers that expose a per-gender voice picker. */

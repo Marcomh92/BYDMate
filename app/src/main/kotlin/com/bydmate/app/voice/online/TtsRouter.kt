@@ -65,6 +65,8 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
     // automation's consecutive "speak" actions), so one slot is not enough. Guarded by [inFlightLock];
     // cancel handles run outside the lock (a job's completion handler removes itself under it).
     private class InFlight(val isQueue: Boolean, val cancel: () -> Unit)
+    // Cancel handle of a preview's clause queue, set once the preview job created the queue.
+    private class PreviewQueueHolder { @Volatile var queue: OnlineSpeechQueue? = null }
     private val inFlightLock = Any()
     private val inFlight = mutableListOf<InFlight>()
 
@@ -103,18 +105,63 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
         val backend = onlineBackend()
         Log.i(TAG, "route: source=${backend?.id ?: OFFLINE}")
         if (backend == null) return delegate.speak(text, onAudioStarted)
-        // A new reply supersedes an agent reply queue still awaiting synthesis: its sentences must
-        // not play after (or between) the new audio. A previous single speak() is left alone, so
-        // an automation's consecutive "speak" actions all still play.
-        // Lazy: registered before it can run, so a stop() racing this call cancels it too.
-        val job = scope.launch(start = CoroutineStart.LAZY) {
-            speakOnline(backend, text, onAudioStarted)
+        launchSingleSpeech { speakOnline(backend, text, onAudioStarted) }
+        return true
+    }
+
+    /** Previews go through the clause-streamed pipeline (prefetch, first-chunk retry, local
+     *  fallback) when the online backend can stream, so the first clause plays while the rest
+     *  renders; other backends keep the unary [speak] path. A preview supersedes every earlier
+     *  preview, single [speak] and reply queue synchronously, and [stop] cancels it the same way. */
+    override fun speakPreview(text: String): Boolean {
+        if (text.isBlank()) return false
+        val backend = onlineBackend()
+        Log.i(TAG, "route: preview source=${backend?.id ?: OFFLINE}")
+        if (backend == null) return delegate.speak(text)
+        val holder = PreviewQueueHolder()
+        launchSingleSpeech(supersedes = { true }, onCancel = { holder.queue?.cancel() }) {
+            if (runCatching { backend.streamCapabilities() }.getOrNull() != null) {
+                speakStreamed(backend, text, holder)
+            } else {
+                speakOnline(backend, text, null)
+            }
         }
-        val entry = InFlight(isQueue = false) { job.cancel() }
-        replaceInFlight(entry) { it.isQueue }
+        return true
+    }
+
+    private suspend fun speakStreamed(backend: OnlineTtsBackend, text: String, holder: PreviewQueueHolder) {
+        val queue = OnlineSpeechQueue(backend, isPreview = true)
+        holder.queue = queue
+        try {
+            // A cancel that ran before the queue was published could not reach it.
+            currentCoroutineContext().ensureActive()
+            queue.enqueue(text)
+            queue.finish()
+            queue.awaitPlayed()
+        } catch (e: CancellationException) {
+            queue.cancel()
+            throw e
+        }
+    }
+
+    // A new reply supersedes an agent reply queue still awaiting synthesis: its sentences must
+    // not play after (or between) the new audio. [supersedes] also decides which other entries
+    // go: by default a previous single speak() is left alone, so an automation's consecutive
+    // "speak" actions all still play. [onCancel] runs before the job is cancelled.
+    // Lazy: registered before it can run, so a stop() racing this call cancels it too.
+    private fun launchSingleSpeech(
+        supersedes: (InFlight) -> Boolean = { it.isQueue },
+        onCancel: () -> Unit = {},
+        block: suspend () -> Unit,
+    ) {
+        val job = scope.launch(start = CoroutineStart.LAZY) { block() }
+        val entry = InFlight(isQueue = false) {
+            onCancel()
+            job.cancel()
+        }
+        replaceInFlight(entry, supersedes)
         job.invokeOnCompletion { synchronized(inFlightLock) { inFlight.remove(entry) } }
         job.start()
-        return true
     }
 
     /** Preview of a LOCAL voice row must bypass the online source and always speak through
@@ -194,6 +241,11 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
 
     override fun prewarmNetwork() {
         val backend = onlineBackend() ?: return
+        scope.launch { runCatching { backend.prewarm() } }
+    }
+
+    override fun prewarmNetwork(sourceId: String) {
+        val backend = backends.find { it.id == sourceId } ?: return
         scope.launch { runCatching { backend.prewarm() } }
     }
 
@@ -437,7 +489,10 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
      *  or the word when the provider supplies timings). Only when the provider is unusable or the
      *  retry bounds are exhausted does the exact remainder go to the warm local queue. */
     @Suppress("TooManyFunctions") // one clause state machine: segment/retry/stream/play/hand-off + message boundary
-    private inner class OnlineSpeechQueue(private val backend: OnlineTtsBackend) : TtsEngine.SpeechQueue {
+    private inner class OnlineSpeechQueue(
+        private val backend: OnlineTtsBackend,
+        private val isPreview: Boolean = false,
+    ) : TtsEngine.SpeechQueue {
         private val queueJob = SupervisorJob(scope.coroutineContext[Job])
         private val queueScope = CoroutineScope(scope.coroutineContext + queueJob)
         private val lock = Any()
@@ -465,6 +520,8 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
         @Volatile private var activeClauseId = -1
         private val ttfaRecorded = AtomicBoolean(false)
         @Volatile private var replyIdentity: String? = null
+        // Whole-clause backends (one REST call per clause) get the longer first-chunk budget.
+        @Volatile private var firstChunkDeadlineMs = TtsTimeouts.FIRST_CHUNK_MS
         private val retry = RetryPolicy()
         private val streams = ClauseStreams()
         private val messageEvents = SpeechMessageEvents()
@@ -535,6 +592,7 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
             replyIdentity = runCatching { backend.voiceIdentity(selectedGender()) }.getOrNull()
             val capabilities = runCatching { backend.streamCapabilities() }.getOrNull()
             val rate = capabilities?.sampleRate ?: DEFAULT_STREAM_RATE
+            if (capabilities?.wholeClausePerChunk == true) firstChunkDeadlineMs = TtsTimeouts.WHOLE_CLAUSE_FIRST_CHUNK_MS
             var current = clauses.receiveCatching().getOrNull() ?: return
             var currentMessageIndex = current.messageIndex
             playingMessageIndex = currentMessageIndex
@@ -595,7 +653,12 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
         ): SpeechClause? {
             if (silenced) return null
             val failure = outcome.failure ?: return clause
-            val decision = synchronized(retry) { retry.onFailure(clause.id) }
+            // A Google project/key setup problem cannot succeed on retry: report it right away.
+            val decision = if (hasGoogleSetupCause(failure.cause)) {
+                RetryDecision.LOCAL
+            } else {
+                synchronized(retry) { retry.onFailure(clause.id) }
+            }
             val reconnects = synchronized(retry) { retry.totalReconnects() }
             Log.w(
                 TAG,
@@ -771,6 +834,10 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
             val replyTtfaMs = (audioNs - start) / 1_000_000
             // Backends with no identity still keep a source-scoped key so their samples never merge.
             val identity = replyIdentity?.takeIf { it.isNotBlank() } ?: "${backend.id}|-"
+            if (isPreview) {
+                Log.i(TAG, "preview_ttfa source=${backend.id} first_chunk_ms=$firstChunkMs ttfa_ms=$replyTtfaMs")
+                return
+            }
             Log.i(
                 TAG,
                 "ttfa source=${backend.id} identity=$identity first_chunk_ms=$firstChunkMs reply_ttfa_ms=$replyTtfaMs",
@@ -869,8 +936,9 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
                 }
                 // First audio is what the driver waits for: a request that never produces a chunk
                 // is abandoned after the deadline and retried, instead of holding the reply hostage.
+                // The deadline applies per attempt, so retries multiply the worst-case wait.
                 val deadline = queueScope.launch {
-                    delay(TtsTimeouts.FIRST_CHUNK_MS)
+                    delay(firstChunkDeadlineMs)
                     synchronized(state.chunkLock) {
                         if (!state.firstChunkSeen) job.cancel(CancellationException("first chunk deadline"))
                     }

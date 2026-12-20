@@ -10,11 +10,10 @@ import org.junit.Test
 class VoiceSourcesTest {
 
     @Test
-    fun `RU offers offline gemini chirp seed minimax elevenlabs in VoiceChooser tile order`() {
+    fun `RU offers offline gemini seed minimax elevenlabs in VoiceChooser tile order, never hidden chirp`() {
         val expected = listOf(
             TtsRouter.OFFLINE,
             OnlineVoiceCatalog.GEMINI,
-            OnlineVoiceCatalog.CHIRP,
             OnlineVoiceCatalog.SEED,
             "minimax",
             OnlineVoiceCatalog.ELEVENLABS,
@@ -28,7 +27,6 @@ class VoiceSourcesTest {
         val offlineAndOnlineNoMinimax = listOf(
             TtsRouter.OFFLINE,
             OnlineVoiceCatalog.GEMINI,
-            OnlineVoiceCatalog.CHIRP,
             OnlineVoiceCatalog.SEED,
             OnlineVoiceCatalog.ELEVENLABS,
         )

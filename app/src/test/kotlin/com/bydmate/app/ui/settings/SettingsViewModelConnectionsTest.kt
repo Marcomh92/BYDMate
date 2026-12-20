@@ -117,11 +117,17 @@ class SettingsViewModelConnectionsTest {
         override suspend fun get(key: String): String? = map[key]
         override suspend fun getMany(keys: List<String>): List<SettingEntity> =
             keys.mapNotNull { k -> map[k]?.let { SettingEntity(k, it) } }
-        override fun observe(key: String): Flow<String?> = flowOf(map[key])
+        /** When true, [observe] re-emits on every later write (a Room-like live query). */
+        var liveObserve = false
+        private val liveFlows = mutableMapOf<String, kotlinx.coroutines.flow.MutableStateFlow<String?>>()
+
+        override fun observe(key: String): Flow<String?> =
+            if (liveObserve) liveFlows.getOrPut(key) { kotlinx.coroutines.flow.MutableStateFlow(map[key]) } else flowOf(map[key])
         override suspend fun set(entity: SettingEntity) {
             setGates.removeFirstOrNull()?.await()
             val value = entity.value ?: ""
             map[entity.key] = value
+            liveFlows[entity.key]?.value = value
             writtenValues += entity.key to value
         }
         override suspend fun setAll(settings: List<SettingEntity>) { settings.forEach { set(it) } }
@@ -315,15 +321,18 @@ class SettingsViewModelConnectionsTest {
         vehicleKindMonitor = mocks.vehicleKindMonitor,
     )
 
+    @Suppress("LongParameterList") // test factory with one opt-in knob per scenario
     private fun buildViewModel(
         useRealResolver: Boolean = false,
         ttsModelManager: TtsModelManager = mockk(relaxed = true),
         assistantSettingsWithRepository: Boolean = false,
         openCodeGoModels: OpenCodeGoModels = mockk(relaxed = true),
+        liveSettings: Boolean = false,
+        ttsEngine: com.bydmate.app.voice.TtsEngine? = null,
     ): SettingsViewModel {
         val ctx: Context = ApplicationProvider.getApplicationContext()
 
-        settingsDao = FakeSettingsDao()
+        settingsDao = FakeSettingsDao().also { it.liveObserve = liveSettings }
         settingsRepo = SettingsRepository(settingsDao, mockk<LocalePreferences>(relaxed = true))
         val activeResolver = if (useRealResolver) LlmConnectionResolver(settingsRepo) else llmConnectionResolver
 
@@ -349,7 +358,7 @@ class SettingsViewModelConnectionsTest {
             backupManager = mockk<BackupManager>(relaxed = true),
             voiceModelDownloads = voiceModelDownloads,
             continuousAsr = continuousAsr,
-            ttsEngine = mocks.ttsEngine,
+            ttsEngine = ttsEngine ?: mocks.ttsEngine,
             voiceSamples = mockk(relaxed = true),
             seatChannelStore = seatChannelStore,
             helperClient = helperClient,
@@ -382,6 +391,78 @@ class SettingsViewModelConnectionsTest {
     }
 
     // --- Tests ---
+
+    // QR / phone key intake writes the repository behind the ViewModel's back: the key flags must
+    // follow without re-creating it, or the Chirp tile stays disabled and setTtsSource is a no-op.
+    @Test fun `tts key flags follow a repository write without recreating the view model`() = runTest {
+        val vm = buildViewModel(liveSettings = true)
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertEquals("", vm.uiState.value.googleApiKey)
+        assertFalse(vm.uiState.value.minimaxKeySet)
+
+        settingsRepo.setString(SettingsRepository.KEY_GOOGLE_API_KEY, "g-key")
+        settingsRepo.setString(SettingsRepository.KEY_OPENROUTER_API_KEY, "or-key")
+        settingsRepo.setString(SettingsRepository.KEY_MINIMAX_TTS_KEY, "mm-key")
+        settingsRepo.setString(SettingsRepository.KEY_ELEVENLABS_API_KEY, "el-key")
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        val state = vm.uiState.value
+        assertEquals("g-key", state.googleApiKey)
+        assertEquals("or-key", state.openRouterApiKey)
+        assertTrue(state.minimaxKeySet)
+        assertTrue(state.elevenLabsKeySet)
+
+        settingsRepo.setString(SettingsRepository.KEY_GOOGLE_API_KEY, "")
+        settingsRepo.setString(SettingsRepository.KEY_MINIMAX_TTS_KEY, "")
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertEquals("", vm.uiState.value.googleApiKey)
+        assertFalse(vm.uiState.value.minimaxKeySet)
+        assertTrue("an untouched key is not cleared", vm.uiState.value.elevenLabsKeySet)
+    }
+
+    @Test fun `selecting a key-gated source becomes possible once an intake stores its key`() = runTest {
+        val engine: com.bydmate.app.voice.TtsEngine = mockk(relaxed = true)
+        val vm = buildViewModel(liveSettings = true, ttsEngine = engine)
+        testDispatcher.scheduler.advanceUntilIdle()
+        vm.setTtsSource("elevenlabs")
+        assertFalse("rejected without a key", vm.uiState.value.ttsSource == "elevenlabs")
+        io.mockk.verify(exactly = 0) { engine.prewarmNetwork("elevenlabs") }
+
+        settingsRepo.setString(SettingsRepository.KEY_ELEVENLABS_API_KEY, "el-key")
+        testDispatcher.scheduler.advanceUntilIdle()
+        vm.setTtsSource("elevenlabs")
+
+        assertEquals("elevenlabs", vm.uiState.value.ttsSource)
+        io.mockk.verify(exactly = 1) { engine.prewarmNetwork("elevenlabs") }
+    }
+
+    @Test fun `listenOnlineVoice previews through speakPreview, never plain speak`() = runTest {
+        val engine: com.bydmate.app.voice.TtsEngine = mockk(relaxed = true)
+        val vm = buildViewModel(liveSettings = true, ttsEngine = engine)
+        testDispatcher.scheduler.advanceUntilIdle()
+        settingsRepo.setString(SettingsRepository.KEY_GOOGLE_API_KEY, "g-key")
+        testDispatcher.scheduler.advanceUntilIdle()
+        vm.setVoiceLanguage("en")
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        vm.listenOnlineVoice(OnlineVoiceCatalog.GEMINI)
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        io.mockk.verify(exactly = 1) { engine.speakPreview(com.bydmate.app.voice.VoiceLanguage.EN.previewPhrase) }
+        io.mockk.verify(exactly = 0) { engine.speak(any()) }
+        io.mockk.verify(atLeast = 1) { engine.prewarmNetwork("gemini") }
+    }
+
+    @Test fun `prewarmSelectedOnlineSource is a no-op while the offline voice is selected`() = runTest {
+        val engine: com.bydmate.app.voice.TtsEngine = mockk(relaxed = true)
+        val vm = buildViewModel(ttsEngine = engine)
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        vm.setTtsSource("offline")
+        vm.prewarmSelectedOnlineSource()
+
+        io.mockk.verify(exactly = 0) { engine.prewarmNetwork(any<String>()) }
+    }
 
     @Test fun `applyCustomPreset fills name url and model but not the key`() = runTest {
         val vm = buildViewModel()
@@ -1508,31 +1589,24 @@ class SettingsViewModelConnectionsTest {
         assertFalse(vm.uiState.value.openCodeGoConfigured)
     }
 
-    @Test fun `clearing the google key while chirp is the tts source falls back to offline`() = runTest {
-        val vm = buildViewModel(useRealResolver = true)
-        settingsDao.map[SettingsRepository.KEY_GOOGLE_API_KEY] = "g-key"
+    // Chirp 3: HD is hidden (Cloud TTS rejects API keys): never selectable, a stored choice migrates.
+    @Test fun `hidden chirp cannot be selected even with a google key`() = runTest {
+        val vm = buildViewModel(useRealResolver = true, liveSettings = true)
         testDispatcher.scheduler.advanceUntilIdle()
-        vm.reloadConnections()
+        settingsRepo.setString(SettingsRepository.KEY_GOOGLE_API_KEY, "g-key")
         testDispatcher.scheduler.advanceUntilIdle()
 
         vm.setTtsSource(OnlineVoiceCatalog.CHIRP)
-        assertEquals(
-            OnlineVoiceCatalog.CHIRP,
-            vm.uiState.value.ttsSource,
-        )
-
-        vm.deleteConnKey(LlmConnectionResolver.ID_GOOGLE)
-        testDispatcher.scheduler.advanceUntilIdle()
 
         assertEquals(TtsRouter.OFFLINE, vm.uiState.value.ttsSource)
     }
 
-    @Test fun `chirp cannot be selected as tts source without a google key`() = runTest {
+    @Test fun `a stored chirp source loads as gemini`() = runTest {
+        val ctx: Context = ApplicationProvider.getApplicationContext()
+        ctx.getSharedPreferences("voice", Context.MODE_PRIVATE).edit().putString("tts_source", "chirp").commit()
         val vm = buildViewModel(useRealResolver = true)
         testDispatcher.scheduler.advanceUntilIdle()
 
-        vm.setTtsSource(OnlineVoiceCatalog.CHIRP)
-
-        assertEquals(TtsRouter.OFFLINE, vm.uiState.value.ttsSource)
+        assertEquals(OnlineVoiceCatalog.GEMINI, vm.uiState.value.ttsSource)
     }
 }

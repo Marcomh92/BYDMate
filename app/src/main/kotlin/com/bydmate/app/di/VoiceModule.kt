@@ -56,6 +56,16 @@ internal fun migrateLegacyTtsSource(stored: String, persist: (String) -> Unit): 
     return stored
 }
 
+/** The toast sentence that names why the online voice failed, and the fix when the user has one. */
+internal fun failureReasonRes(kind: OnlineTtsFailureKind): Int = when (kind) {
+    OnlineTtsFailureKind.DATA_POLICY -> R.string.tts_online_failed_policy
+    OnlineTtsFailureKind.GOOGLE_API_DISABLED -> R.string.tts_online_failed_google_api_disabled
+    OnlineTtsFailureKind.GOOGLE_BILLING_DISABLED -> R.string.tts_online_failed_google_billing_disabled
+    OnlineTtsFailureKind.GOOGLE_KEY_RESTRICTED -> R.string.tts_online_failed_google_key_restricted
+    OnlineTtsFailureKind.GOOGLE_KEY_TYPE_UNSUPPORTED -> R.string.tts_online_failed_google_key_type
+    OnlineTtsFailureKind.OTHER -> R.string.tts_online_failed_other
+}
+
 @Module
 @InstallIn(SingletonComponent::class)
 object VoiceModule {
@@ -206,10 +216,7 @@ object VoiceModule {
             Handler(Looper.getMainLooper()).post {
                 runCatching {
                     val localized = ctx.appLocalizedContext()
-                    val reason = localized.getString(
-                        if (kind == OnlineTtsFailureKind.DATA_POLICY) R.string.tts_online_failed_policy
-                        else R.string.tts_online_failed_other,
-                    )
+                    val reason = localized.getString(failureReasonRes(kind))
                     val outcome = localized.getString(
                         if (spokenOffline) R.string.tts_online_failed_spoken_local else R.string.tts_online_failed_silent,
                     )

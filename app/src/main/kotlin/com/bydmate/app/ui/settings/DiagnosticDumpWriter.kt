@@ -31,6 +31,7 @@ import com.bydmate.app.voice.VoiceJournal
 import com.bydmate.app.voice.VoiceJournalDump
 import com.bydmate.app.voice.TtsGender
 import com.bydmate.app.voice.TtsModelManager
+import com.bydmate.app.voice.online.LastOnlineTtsFailure
 import com.bydmate.app.voice.online.OnlineProviderCatalog
 import com.bydmate.app.voice.online.OnlineVoiceCatalog
 import com.bydmate.app.voice.online.OpenRouterTtsBackend
@@ -532,7 +533,7 @@ class DiagnosticDumpWriter @Inject @Suppress("LongParameterList") constructor( /
                 } else {
                     OpenRouterTtsBackend.openRouterModelId(geminiCatalogModel)
                 }
-                val modelsPart = OnlineProviderCatalog.ALL.joinToString(" ") { provider ->
+                val modelsPart = OnlineProviderCatalog.VISIBLE.joinToString(" ") { provider ->
                     val id = if (provider.id == OnlineProviderCatalog.GEMINI) {
                         geminiEffective
                     } else {
@@ -545,6 +546,10 @@ class DiagnosticDumpWriter @Inject @Suppress("LongParameterList") constructor( /
                 }
                 val geminiTransport = if (geminiViaGoogle) "google" else "openrouter"
                 appendLine("tts: source=$source minimax_provider=$minimaxProvider offline_voice=$voice gender=$gender$onlineVoicePart models=[$modelsPart] gemini_transport=$geminiTransport")
+                val lastFailureAt = LastOnlineTtsFailure.recordedAtMillis()
+                    ?.let { SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date(it)) }
+                val lastFailure = LastOnlineTtsFailure.describe()?.let { "$it at=$lastFailureAt" } ?: "(none)"
+                appendLine("tts last failure: $lastFailure")
                 // Per-identity TTFA (last 50 replies each): count and p50/p90 of both values.
                 // Only numbers and the voice identity; never key material. An empty ring still
                 // prints a marker so a field dump shows the stats are wired.

@@ -68,7 +68,8 @@ journal line 2
 params: fixed
 --- agent ---
 connection:  model=
-tts: source=minimax minimax_provider=official offline_voice=anna gender=f models=[gemini_model=gemini-3.8-flash-lite-tts chirp_model=chirp3-hd seed_model=bytedance-seed/seed-tts-3-0 minimax_model=speech-2.8-turbo elevenlabs_model=eleven_flash_v2_5] gemini_transport=google
+tts: source=minimax minimax_provider=official offline_voice=anna gender=f models=[gemini_model=gemini-3.8-flash-lite-tts seed_model=bytedance-seed/seed-tts-3-0 minimax_model=speech-2.8-turbo elevenlabs_model=eleven_flash_v2_5] gemini_transport=google
+tts last failure: (none)
 --- voice ---
 sessions=1 nlu_ok=0 automation_ok=0 agent=1 refused=0
 11-14 22:13:20 route=agent heard="закрой окна" cmd=- reason=- result=ok asr=- dispatch=-

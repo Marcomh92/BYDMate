@@ -1481,7 +1481,11 @@
     <string name="settings_tts_model_gemini_flash_lite" tools:ignore="MissingTranslation">Gemini 3.8 Flash-Lite TTS · быстрая</string>
     <string name="settings_tts_model_gemini_flash" tools:ignore="MissingTranslation">Gemini 3.8 Flash TTS · качественная</string>
     <string name="setup_voice_chirp_meta" tools:ignore="MissingTranslation">ключ Google</string>
-    <string name="settings_tts_chirp_google_key_hint" tools:ignore="MissingTranslation">Chirp 3: HD использует ваш ключ Google; включите API Cloud Text-to-Speech в проекте Google Cloud этого ключа.</string>
+    <string name="tts_online_failed_google_api_disabled" tools:ignore="MissingTranslation">Озвучка Google недоступна: включите API Cloud Text-to-Speech и оплату в проекте Google Cloud этого ключа.</string>
+    <string name="tts_online_failed_google_billing_disabled" tools:ignore="MissingTranslation">Озвучка Google недоступна: в проекте Google Cloud этого ключа не включена оплата (billing).</string>
+    <string name="tts_online_failed_google_key_restricted" tools:ignore="MissingTranslation">Озвучка Google недоступна: добавьте Cloud Text-to-Speech в ограничения API этого ключа.</string>
+    <string name="tts_online_failed_google_key_type" tools:ignore="MissingTranslation">Озвучка Google недоступна: Cloud Text-to-Speech не принимает ключ этого типа.</string>
+    <string name="settings_tts_chirp_google_key_hint" tools:ignore="MissingTranslation,UnusedResources">Chirp 3: HD использует ваш ключ Google; включите API Cloud Text-to-Speech в проекте Google Cloud этого ключа.</string>
     <string name="settings_tts_google_free_tier_hint" tools:ignore="MissingTranslation">Бесплатные ключи Google разрешают Google использовать озвученный текст для улучшения своих продуктов; используйте ключ с включённой оплатой.</string>
     <string name="settings_voice_language_row" tools:ignore="MissingTranslation">Язык: %1$s</string>
     <string name="settings_voice_language_change" tools:ignore="MissingTranslation">Изменить</string>
@@ -2788,6 +2792,10 @@
     <string name="setup_voice_gender_word_female">женский</string>
     <string name="setup_voice_local_meta">%1$s · %2$d МБ</string>
     <string name="setup_voice_gemini_meta">ключ OpenRouter</string>
+    <string name="setup_voice_gemini_meta_google" tools:ignore="MissingTranslation">ключ Google</string>
+    <string name="setup_voice_gemini_meta_either" tools:ignore="MissingTranslation">ключ Google или OpenRouter</string>
+    <string name="setup_voice_seed_meta" tools:ignore="MissingTranslation">ключ OpenRouter</string>
+    <string name="setup_voice_choose_model_voice" tools:ignore="MissingTranslation">Нажмите, чтобы выбрать модель и голос</string>
     <string name="setup_voice_minimax_meta">свой ключ MiniMax</string>
     <string name="setup_voice_listen_cd">Прослушать</string>
     <string name="setup_voice_delete_cd">Удалить голос</string>

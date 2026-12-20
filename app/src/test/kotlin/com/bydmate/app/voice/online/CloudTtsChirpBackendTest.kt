@@ -155,7 +155,7 @@ class CloudTtsChirpBackendTest {
     }
 
     @Test
-    fun `403 SERVICE_DISABLED becomes a clear redacted message`() = runTest {
+    fun `403 SERVICE_DISABLED becomes a typed setup exception without the key`() = runTest {
         server.enqueue(
             MockResponse().setResponseCode(403).setBody(
                 """{"error":{"code":403,"message":"API $fakeKey not enabled","status":"PERMISSION_DENIED",""" +
@@ -170,11 +170,59 @@ class CloudTtsChirpBackendTest {
             e
         }
 
-        assertEquals(
-            "Chirp TTS: Cloud Text-to-Speech API is not enabled for this Google key's project",
-            error.message,
-        )
+        assertTrue("was $error", error is GoogleSetupException)
+        assertEquals(GoogleSetupReason.SERVICE_DISABLED, (error as GoogleSetupException).reason)
         assertFalse(error.message!!.contains(fakeKey))
+    }
+
+    @Test
+    fun `every Google setup reason at 401 and 403 reaches the caller as a typed exception`() = runTest {
+        for (reason in GoogleSetupReason.entries) {
+            for (code in listOf(401, 403)) {
+                server.enqueue(
+                    MockResponse().setResponseCode(code).setBody(
+                        """{"error":{"code":$code,"message":"echo $fakeKey","details":[{"reason":"${reason.code}"}]}}""",
+                    ),
+                )
+                val error = try {
+                    backend().synthesize("hello", TtsGender.MALE)
+                    error("expected failure")
+                } catch (e: GoogleSetupException) {
+                    e
+                }
+                assertEquals("$reason@$code", reason, error.reason)
+                assertFalse(error.message!!.contains(fakeKey))
+            }
+        }
+    }
+
+    @Test
+    fun `plain-text 403 naming a reason still maps, a 500 with the same text stays generic`() = runTest {
+        server.enqueue(MockResponse().setResponseCode(403).setBody("Forbidden: API_KEY_SERVICE_BLOCKED"))
+        val setup = try {
+            backend().synthesize("hello", TtsGender.MALE)
+            error("expected failure")
+        } catch (e: GoogleSetupException) {
+            e
+        }
+        assertEquals(GoogleSetupReason.API_KEY_SERVICE_BLOCKED, setup.reason)
+
+        server.enqueue(MockResponse().setResponseCode(500).setBody("API_KEY_SERVICE_BLOCKED"))
+        val generic = try {
+            backend().synthesize("hello", TtsGender.MALE)
+            error("expected failure")
+        } catch (e: IOException) {
+            e
+        }
+        assertFalse(generic is GoogleSetupException)
+        assertTrue(generic.message!!.startsWith("Chirp TTS HTTP 500"))
+    }
+
+    @Test
+    fun `chirp reports whole-clause chunks so the router grants the longer first-chunk budget`() = runTest {
+        val caps = backend().streamCapabilities()!!
+        assertTrue(caps.wholeClausePerChunk)
+        assertEquals(24_000, caps.sampleRate)
     }
 
     @Test
@@ -242,7 +290,7 @@ class CloudTtsChirpBackendTest {
     fun `streaming capability advertises 24k without word alignment for prefetch`() = runTest {
         val caps = backend().streamCapabilities()
 
-        assertEquals(StreamCapabilities(24_000, wordAlignment = false), caps)
+        assertEquals(StreamCapabilities(24_000, wordAlignment = false, wholeClausePerChunk = true), caps)
     }
 
     @Test

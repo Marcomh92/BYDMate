@@ -485,10 +485,6 @@ private fun AssistantSummaryTiles(
                 onlineVoiceTileValue(OnlineVoiceCatalog.GEMINI, currentGender, voiceLanguage, state) to
                     stringResource(R.string.settings_assistant_voice_online_sub)
             }
-            OnlineVoiceCatalog.CHIRP -> {
-                onlineVoiceTileValue(OnlineVoiceCatalog.CHIRP, currentGender, voiceLanguage, state) to
-                    stringResource(R.string.settings_assistant_voice_online_sub)
-            }
             OnlineVoiceCatalog.SEED -> {
                 onlineVoiceTileValue(OnlineVoiceCatalog.SEED, currentGender, voiceLanguage, state) to
                     stringResource(R.string.settings_assistant_voice_online_sub)

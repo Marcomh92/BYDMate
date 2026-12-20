@@ -21,7 +21,11 @@ import com.bydmate.app.split.SplitSessionState
 import com.bydmate.app.split.SplitSide
 import com.bydmate.app.voice.TtsGender
 import com.bydmate.app.voice.VoiceJournal
+import com.bydmate.app.voice.online.GoogleSetupException
+import com.bydmate.app.voice.online.GoogleSetupReason
 import com.bydmate.app.voice.online.OnlineProviderCatalog
+import com.bydmate.app.voice.online.OnlineTtsFailure
+import com.bydmate.app.voice.online.OnlineTtsFailureNotifier
 import com.bydmate.app.voice.online.OnlineVoiceCatalog
 import com.bydmate.app.voice.online.TtsLatencyStats
 import io.mockk.coEvery
@@ -55,6 +59,9 @@ import org.robolectric.annotation.Config
 class DiagnosticDumpWriterTtsSectionTest {
 
     @get:Rule val tmp = TemporaryFolder()
+
+    // LastOnlineTtsFailure is process-wide: clear it so no other dump test sees this one's failure.
+    @org.junit.After fun clearLastFailure() = com.bydmate.app.voice.online.LastOnlineTtsFailure.resetForTest()
 
     private val googleSecret = "sk-test-google-SECRET"
     private val openRouterSecret = "sk-test-or-SECRET"
@@ -164,8 +171,8 @@ class DiagnosticDumpWriterTtsSectionTest {
             "line was: $line",
             line.contains("gemini_model=google/gemini-3.8-flash-lite-tts"),
         )
-        // Every catalogued provider contributes its model to the dump line.
-        OnlineProviderCatalog.ALL.forEach { provider ->
+        // Every visible provider contributes its model to the dump line; hidden Chirp does not.
+        OnlineProviderCatalog.VISIBLE.forEach { provider ->
             assertTrue("line was: $line", line.contains("${provider.id}_model="))
         }
     }
@@ -222,7 +229,7 @@ class DiagnosticDumpWriterTtsSectionTest {
         stats.record("chirp|texttospeech|en-US-Chirp3-HD-Charon|linear16|24000", 200, 420)
         val withStats = dumpText(
             googleKeyPresent = true,
-            ttsSource = "chirp",
+            ttsSource = "gemini",
             latencyStats = stats,
         )
 
@@ -233,17 +240,29 @@ class DiagnosticDumpWriterTtsSectionTest {
                     "first_chunk_ms_p50=120 first_chunk_ms_p90=200 reply_ttfa_ms_p50=300 reply_ttfa_ms_p90=420",
             ),
         )
-        assertTrue("dump was: $withStats", withStats.contains("chirp_model=chirp3-hd"))
+        assertFalse("hidden Chirp stays out of the models list", withStats.contains("chirp_model="))
         listOf(googleSecret, openRouterSecret, elevenLabsSecret, minimaxSecret).forEach { secret ->
             assertFalse("ttfa dump leaked a secret", withStats.contains(secret))
         }
 
         val empty = dumpText(
             googleKeyPresent = true,
-            ttsSource = "chirp",
+            ttsSource = "gemini",
             latencyStats = TtsLatencyStats(),
         )
         assertTrue("dump was: $empty", empty.contains("ttfa identity=(none) count=0"))
+    }
+
+    @Test fun `the dump prints the last online voice failure reason and no key`() {
+        OnlineTtsFailureNotifier { _, _ -> }.onFailure(
+            OnlineTtsFailure("chirp", GoogleSetupException(GoogleSetupReason.API_KEY_SERVICE_BLOCKED, 403), spokenOffline = true),
+        )
+        val dump = dumpText(googleKeyPresent = true, ttsSource = "gemini")
+        val line = dump.lineSequence().first { it.startsWith("tts last failure:") }
+        assertTrue(line, line.contains("backend=chirp"))
+        assertTrue(line, line.contains("reason=API_KEY_SERVICE_BLOCKED"))
+        assertTrue(line, Regex("""at=\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$""").containsMatchIn(line))
+        assertFalse(dump.contains(googleSecret))
     }
 
     @Test fun `no key material ever reaches the dump`() {

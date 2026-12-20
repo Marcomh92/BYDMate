@@ -2574,6 +2574,14 @@
     <string name="setup_voice_gender_word_female">жаночы</string>
     <string name="setup_voice_local_meta">%1$s · %2$d МБ</string>
     <string name="setup_voice_gemini_meta">ключ OpenRouter</string>
+    <string name="setup_voice_seed_meta">ключ OpenRouter</string>
+    <string name="setup_voice_gemini_meta_google">ключ Google</string>
+    <string name="setup_voice_gemini_meta_either">ключ Google або OpenRouter</string>
+    <string name="setup_voice_choose_model_voice">Націсніце, каб выбраць мадэль і голас</string>
+    <string name="tts_online_failed_google_api_disabled">Агучка Google недаступная: уключыце API Cloud Text-to-Speech і аплату ў праекце Google Cloud гэтага ключа.</string>
+    <string name="tts_online_failed_google_billing_disabled">Агучка Google недаступная: у праекце Google Cloud гэтага ключа не ўключана аплата (billing).</string>
+    <string name="tts_online_failed_google_key_restricted">Агучка Google недаступная: дадайце Cloud Text-to-Speech у абмежаванні API гэтага ключа.</string>
+    <string name="tts_online_failed_google_key_type">Агучка Google недаступная: Cloud Text-to-Speech не прымае ключ гэтага тыпу.</string>
     <string name="setup_voice_minimax_meta">свой ключ MiniMax</string>
     <string name="setup_voice_listen_cd">Праслухаць</string>
     <string name="setup_voice_delete_cd">Выдаліць голас</string>

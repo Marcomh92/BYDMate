@@ -1334,7 +1334,11 @@
     <string name="settings_tts_model_gemini_flash_lite" tools:ignore="MissingTranslation">Gemini 3.8 Flash-Lite TTS · fast</string>
     <string name="settings_tts_model_gemini_flash" tools:ignore="MissingTranslation">Gemini 3.8 Flash TTS · quality</string>
     <string name="setup_voice_chirp_meta" tools:ignore="MissingTranslation">Google key</string>
-    <string name="settings_tts_chirp_google_key_hint" tools:ignore="MissingTranslation">Chirp 3: HD uses your Google key; enable the Cloud Text-to-Speech API for that key\'s Google Cloud project.</string>
+    <string name="tts_online_failed_google_api_disabled" tools:ignore="MissingTranslation">Google text-to-speech is unavailable: enable the Cloud Text-to-Speech API and billing on that key\'s Google Cloud project.</string>
+    <string name="tts_online_failed_google_billing_disabled" tools:ignore="MissingTranslation">Google text-to-speech is unavailable: billing is not enabled on that key\'s Google Cloud project.</string>
+    <string name="tts_online_failed_google_key_restricted" tools:ignore="MissingTranslation">Google text-to-speech is unavailable: add Cloud Text-to-Speech to that key\'s API restrictions.</string>
+    <string name="tts_online_failed_google_key_type" tools:ignore="MissingTranslation">Google text-to-speech is unavailable: Cloud Text-to-Speech does not accept this type of key.</string>
+    <string name="settings_tts_chirp_google_key_hint" tools:ignore="MissingTranslation,UnusedResources">Chirp 3: HD uses your Google key; enable the Cloud Text-to-Speech API for that key\'s Google Cloud project.</string>
     <string name="settings_tts_google_free_tier_hint" tools:ignore="MissingTranslation">Free-tier Google keys let Google use spoken text to improve its products; use a key with billing enabled.</string>
     <string name="settings_voice_language_row" tools:ignore="MissingTranslation">Language: %1$s</string>
     <string name="settings_voice_language_change" tools:ignore="MissingTranslation">Change</string>
@@ -2617,6 +2621,10 @@
     <string name="setup_voice_gender_word_female">female</string>
     <string name="setup_voice_local_meta">%1$s · %2$d MB</string>
     <string name="setup_voice_gemini_meta">OpenRouter key</string>
+    <string name="setup_voice_gemini_meta_google" tools:ignore="MissingTranslation">Google key</string>
+    <string name="setup_voice_gemini_meta_either" tools:ignore="MissingTranslation">Google or OpenRouter key</string>
+    <string name="setup_voice_seed_meta" tools:ignore="MissingTranslation">OpenRouter key</string>
+    <string name="setup_voice_choose_model_voice" tools:ignore="MissingTranslation">Tap to choose model and voice</string>
     <string name="setup_voice_minimax_meta">own MiniMax key</string>
     <string name="setup_voice_listen_cd">Listen</string>
     <string name="setup_voice_delete_cd">Delete voice</string>

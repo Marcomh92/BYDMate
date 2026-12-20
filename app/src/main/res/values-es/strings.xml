@@ -2407,6 +2407,14 @@
     <string name="setup_voice_gender_word_female">femenina</string>
     <string name="setup_voice_local_meta">%1$s · %2$d MB</string>
     <string name="setup_voice_gemini_meta">Clave OpenRouter</string>
+    <string name="setup_voice_seed_meta">Clave OpenRouter</string>
+    <string name="setup_voice_gemini_meta_google">Clave de Google</string>
+    <string name="setup_voice_gemini_meta_either">Clave de Google u OpenRouter</string>
+    <string name="setup_voice_choose_model_voice">Toca para elegir modelo y voz</string>
+    <string name="tts_online_failed_google_api_disabled">La voz de Google no está disponible: activa la API Cloud Text-to-Speech y la facturación en el proyecto de Google Cloud de esa clave.</string>
+    <string name="tts_online_failed_google_billing_disabled">La voz de Google no está disponible: la facturación no está activada en el proyecto de Google Cloud de esa clave.</string>
+    <string name="tts_online_failed_google_key_restricted">La voz de Google no está disponible: añade Cloud Text-to-Speech a las restricciones de API de esa clave.</string>
+    <string name="tts_online_failed_google_key_type">La voz de Google no está disponible: Cloud Text-to-Speech no acepta este tipo de clave.</string>
     <string name="setup_voice_minimax_meta">clave propia MiniMax</string>
     <string name="setup_voice_listen_cd">Escuchar</string>
     <string name="setup_voice_delete_cd">Eliminar voz</string>

@@ -63,21 +63,12 @@ class LanguageNeedsOnlineKeysTest {
         assertTrue(LanguageNeed.CLOUD_KEY in needs("elevenlabs", googleKeySet = true))
     }
 
+    // Chirp is hidden: it is not a visible online source, so an offline-capable language never
+    // asks for a cloud key on its account.
     @Test
-    fun `chirp is satisfied only by the google key`() {
-        assertTrue(LanguageNeed.CLOUD_KEY in needs(OnlineVoiceCatalog.CHIRP))
-        assertFalse(LanguageNeed.CLOUD_KEY in needs(OnlineVoiceCatalog.CHIRP, googleKeySet = true))
-        assertTrue(
-            "an OpenRouter key alone must not satisfy chirp",
-            LanguageNeed.CLOUD_KEY in needs(OnlineVoiceCatalog.CHIRP, openRouterKeySet = true),
-        )
-        assertTrue(
-            LanguageNeed.CLOUD_KEY in needs(
-                OnlineVoiceCatalog.CHIRP, openRouterKeySet = true, elevenLabsKeySet = true, minimaxKeySet = true,
-            ),
-        )
+    fun `a stored hidden chirp source never demands a cloud key`() {
+        assertFalse(LanguageNeed.CLOUD_KEY in needs(OnlineVoiceCatalog.CHIRP))
     }
-
     @Test
     fun `an offline source with an online-only language still needs a cloud agent key`() {
         assertTrue(LanguageNeed.CLOUD_KEY in needs(TtsRouter.OFFLINE, language = VoiceLanguage.KK))

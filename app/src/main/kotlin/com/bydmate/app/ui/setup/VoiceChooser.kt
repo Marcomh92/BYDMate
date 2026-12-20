@@ -50,13 +50,13 @@ import com.bydmate.app.voice.online.TtsRouter
 private const val MINIMAX_SOURCE = OnlineProviderCatalog.MINIMAX
 
 /** TTS source tiles available for [language] and [gender], in catalog order. Offline voices
- *  come first; every online provider follows when it can speak the language (selectable
+ *  come first; every visible online provider follows when it can speak the language (selectable
  *  voices need a voice for this gender, others declare their languages in the catalog). */
 fun ttsSourcesFor(language: VoiceLanguage, gender: TtsGender): List<String> = buildList {
     if (TtsVoiceCatalog.byGender(gender, language).isNotEmpty()) {
         add(TtsRouter.OFFLINE)
     }
-    for (provider in OnlineProviderCatalog.ALL) {
+    for (provider in OnlineProviderCatalog.VISIBLE) {
         val id = provider.id
         val available = if (id in OnlineVoiceCatalog.SELECTABLE_SOURCES) {
             OnlineVoiceCatalog.voices(id, gender, language).isNotEmpty()
@@ -126,6 +126,9 @@ fun VoiceChooser(
     onlineVoiceSelection: Map<String, String> = emptyMap(),
     onSelectOnlineVoice: (source: String, voiceId: String) -> Unit = { _, _ -> },
     onListenOnlineVoice: (source: String, voiceId: String) -> Unit = { _, _ -> },
+    // Selected model per multi-model provider; rendered above the voice list of the selected tile.
+    onlineTtsModels: Map<String, String> = emptyMap(),
+    onSelectOnlineModel: (source: String, modelId: String) -> Unit = { _, _ -> },
 ) {
     val colors = BydTheme.colors
     val isFemale = agentGender == "f"
@@ -236,9 +239,13 @@ fun VoiceChooser(
                 )
                 SetupOptionCard(
                     title = "Gemini",
-                    description = stringResource(R.string.setup_voice_gemini_meta),
+                    description = geminiTileDescription(googleKeySet, openRouterKeySet),
                     selected = selectedSource == OnlineVoiceCatalog.GEMINI,
                     centerVertically = true,
+                    extraContent = onlineChoiceHint(
+                        OnlineVoiceCatalog.GEMINI, currentGender, voiceLanguage,
+                        showOnlineVoicePicker, selectedSource == OnlineVoiceCatalog.GEMINI,
+                    ),
                     onClick = {
                         Trace.event(TraceArea.USER, "setup_voice_select", "id" to OnlineVoiceCatalog.GEMINI)
                         onSelectOnline(OnlineVoiceCatalog.GEMINI)
@@ -254,14 +261,16 @@ fun VoiceChooser(
                     },
                 )
                 if (showOnlineVoicePicker && selectedSource == OnlineVoiceCatalog.GEMINI) {
-                    OnlineVoiceList(
+                    OnlineSourceExpansion(
                         source = OnlineVoiceCatalog.GEMINI,
                         gender = currentGender,
                         language = voiceLanguage,
                         onlineVoiceSelection = onlineVoiceSelection,
+                        onlineTtsModels = onlineTtsModels,
                         previewEnabled = geminiPreview,
-                        onSelect = onSelectOnlineVoice,
-                        onListen = onListenOnlineVoice,
+                        onSelectModel = onSelectOnlineModel,
+                        onSelectVoice = onSelectOnlineVoice,
+                        onListenVoice = onListenOnlineVoice,
                     )
                 }
             }
@@ -280,6 +289,10 @@ fun VoiceChooser(
                     selected = selectedSource == OnlineVoiceCatalog.CHIRP,
                     enabled = googleKeySet,
                     centerVertically = true,
+                    extraContent = onlineChoiceHint(
+                        OnlineVoiceCatalog.CHIRP, currentGender, voiceLanguage,
+                        showOnlineVoicePicker && googleKeySet, selectedSource == OnlineVoiceCatalog.CHIRP,
+                    ),
                     onClick = {
                         Trace.event(TraceArea.USER, "setup_voice_select", "id" to OnlineVoiceCatalog.CHIRP)
                         onSelectOnline(OnlineVoiceCatalog.CHIRP)
@@ -295,14 +308,16 @@ fun VoiceChooser(
                     },
                 )
                 if (showOnlineVoicePicker && selectedSource == OnlineVoiceCatalog.CHIRP) {
-                    OnlineVoiceList(
+                    OnlineSourceExpansion(
                         source = OnlineVoiceCatalog.CHIRP,
                         gender = currentGender,
                         language = voiceLanguage,
                         onlineVoiceSelection = onlineVoiceSelection,
+                        onlineTtsModels = onlineTtsModels,
                         previewEnabled = chirpPreview,
-                        onSelect = onSelectOnlineVoice,
-                        onListen = onListenOnlineVoice,
+                        onSelectModel = onSelectOnlineModel,
+                        onSelectVoice = onSelectOnlineVoice,
+                        onListenVoice = onListenOnlineVoice,
                     )
                 }
             }
@@ -315,9 +330,13 @@ fun VoiceChooser(
                 )
                 SetupOptionCard(
                     title = "Seed",
-                    description = stringResource(R.string.setup_voice_gemini_meta),
+                    description = stringResource(R.string.setup_voice_seed_meta),
                     selected = selectedSource == OnlineVoiceCatalog.SEED,
                     centerVertically = true,
+                    extraContent = onlineChoiceHint(
+                        OnlineVoiceCatalog.SEED, currentGender, voiceLanguage,
+                        showOnlineVoicePicker, selectedSource == OnlineVoiceCatalog.SEED,
+                    ),
                     onClick = {
                         Trace.event(TraceArea.USER, "setup_voice_select", "id" to OnlineVoiceCatalog.SEED)
                         onSelectOnline(OnlineVoiceCatalog.SEED)
@@ -333,14 +352,16 @@ fun VoiceChooser(
                     },
                 )
                 if (showOnlineVoicePicker && selectedSource == OnlineVoiceCatalog.SEED) {
-                    OnlineVoiceList(
+                    OnlineSourceExpansion(
                         source = OnlineVoiceCatalog.SEED,
                         gender = currentGender,
                         language = voiceLanguage,
                         onlineVoiceSelection = onlineVoiceSelection,
+                        onlineTtsModels = onlineTtsModels,
                         previewEnabled = seedPreview,
-                        onSelect = onSelectOnlineVoice,
-                        onListen = onListenOnlineVoice,
+                        onSelectModel = onSelectOnlineModel,
+                        onSelectVoice = onSelectOnlineVoice,
+                        onListenVoice = onListenOnlineVoice,
                     )
                 }
             }
@@ -387,6 +408,10 @@ fun VoiceChooser(
                     selected = selectedSource == OnlineVoiceCatalog.ELEVENLABS,
                     enabled = elevenLabsKeySet,
                     centerVertically = true,
+                    extraContent = onlineChoiceHint(
+                        OnlineVoiceCatalog.ELEVENLABS, currentGender, voiceLanguage,
+                        showOnlineVoicePicker && elevenLabsKeySet, selectedSource == OnlineVoiceCatalog.ELEVENLABS,
+                    ),
                     onClick = {
                         Trace.event(TraceArea.USER, "setup_voice_select", "id" to OnlineVoiceCatalog.ELEVENLABS)
                         onSelectOnline(OnlineVoiceCatalog.ELEVENLABS)
@@ -402,14 +427,16 @@ fun VoiceChooser(
                     },
                 )
                 if (showOnlineVoicePicker && selectedSource == OnlineVoiceCatalog.ELEVENLABS) {
-                    OnlineVoiceList(
+                    OnlineSourceExpansion(
                         source = OnlineVoiceCatalog.ELEVENLABS,
                         gender = currentGender,
                         language = voiceLanguage,
                         onlineVoiceSelection = onlineVoiceSelection,
+                        onlineTtsModels = onlineTtsModels,
                         previewEnabled = elevenLabsPreview,
-                        onSelect = onSelectOnlineVoice,
-                        onListen = onListenOnlineVoice,
+                        onSelectModel = onSelectOnlineModel,
+                        onSelectVoice = onSelectOnlineVoice,
+                        onListenVoice = onListenOnlineVoice,
                     )
                 }
             }
@@ -464,53 +491,6 @@ fun VoiceChooser(
                     }
                 }
             }
-        }
-    }
-}
-
-@Composable
-private fun OnlineVoiceList(
-    source: String,
-    gender: TtsGender,
-    language: VoiceLanguage,
-    onlineVoiceSelection: Map<String, String>,
-    previewEnabled: Boolean,
-    onSelect: (source: String, voiceId: String) -> Unit,
-    onListen: (source: String, voiceId: String) -> Unit,
-) {
-    val voices = OnlineVoiceCatalog.voices(source, gender, language)
-    val selectedId = OnlineVoiceCatalog.resolve(
-        source,
-        gender,
-        onlineVoiceSelection[OnlineVoiceCatalog.prefKey(source, gender)],
-        language,
-    )?.id
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(start = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        voices.forEach { voice ->
-            val label = voice.labelRes?.let { stringResource(it) } ?: voice.id
-            SetupOptionCard(
-                title = label,
-                selected = voice.id == selectedId,
-                centerVertically = true,
-                onClick = {
-                    Trace.event(TraceArea.USER, "settings_online_voice_select", "src" to source, "id" to voice.id)
-                    onSelect(source, voice.id)
-                },
-                trailing = {
-                    VoicePlayButton(
-                        enabled = previewEnabled,
-                        onClick = {
-                            Trace.event(TraceArea.USER, "settings_online_voice_listen", "src" to source, "id" to voice.id)
-                            onListen(source, voice.id)
-                        },
-                    )
-                },
-            )
         }
     }
 }
@@ -590,7 +570,7 @@ private fun VoiceDeleteButton(onClick: () -> Unit) {
 }
 
 @Composable
-private fun VoicePlayButton(
+internal fun VoicePlayButton(
     enabled: Boolean,
     onClick: () -> Unit,
 ) {

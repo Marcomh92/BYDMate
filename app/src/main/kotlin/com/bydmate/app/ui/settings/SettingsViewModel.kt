@@ -132,6 +132,7 @@ import com.bydmate.app.voice.VoiceSamples
 import com.bydmate.app.voice.online.OnlineProviderCatalog
 import com.bydmate.app.voice.online.OnlineVoiceCatalog
 import com.bydmate.app.voice.online.TtsRouter
+import com.bydmate.app.voice.online.visibleTtsSource
 import java.io.File
 import java.security.SecureRandom
 import java.text.SimpleDateFormat
@@ -584,11 +585,39 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
     init {
         loadSettings()
         observeVoiceModelDownloads()
+        observeTtsKeys()
         observeAutoBackup()
         loadTariffPeriods()
         observeLogRecorder()
         observeLogSender()
         refreshFidRecorder()
+    }
+
+    /**
+     * Keeps the key-set state in step with the stored settings, so a key written outside this
+     * ViewModel (QR/phone [com.bydmate.app.keypage.KeyIntake], another screen) enables the
+     * matching tiles without re-creating it. Raw MiniMax/ElevenLabs values never enter the state.
+     */
+    private fun observeTtsKeys() {
+        val keys = listOf(
+            SettingsRepository.KEY_OPENROUTER_API_KEY,
+            SettingsRepository.KEY_GOOGLE_API_KEY,
+            SettingsRepository.KEY_MINIMAX_TTS_KEY,
+            SettingsRepository.KEY_ELEVENLABS_API_KEY,
+        )
+        viewModelScope.launch {
+            combine(keys.map { settingsRepository.observeString(it) }) { values -> values.toList() }
+                .collect { values ->
+                    _uiState.update {
+                        it.copy(
+                            openRouterApiKey = values[0].orEmpty(),
+                            googleApiKey = values[1].orEmpty(),
+                            minimaxKeySet = !values[2].isNullOrBlank(),
+                            elevenLabsKeySet = !values[3].isNullOrBlank(),
+                        )
+                    }
+                }
+        }
     }
 
     /** Mirrors the app-wide model download state so progress survives closing Settings. */
@@ -759,7 +788,7 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
                 Log.i("SettingsViewModel", "tts_source was 'openai' (backend removed) -- migrating to offline")
                 voicePrefsForTts.edit().putString("tts_source", TtsRouter.OFFLINE).apply()
                 TtsRouter.OFFLINE
-            } else rawTtsSource
+            } else visibleTtsSource(rawTtsSource)
             val onlineVoiceSelection = buildMap {
                 for (source in OnlineVoiceCatalog.SELECTABLE_SOURCES) {
                     for (gender in TtsGender.entries) {
@@ -2050,7 +2079,8 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
             setTtsSource(source)
         }
         if (_uiState.value.ttsSource != source) return
-        ttsEngine.speak(language.previewPhrase)
+        // Streaming-capable backends play the preview clause by clause, like agent replies.
+        ttsEngine.speakPreview(language.previewPhrase)
     }
 
     // Gemini speaks through either cloud key (OpenRouter, or Google AI Studio direct);
@@ -2087,7 +2117,7 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
             }
             voiceSamples.play(source, targetVoiceId, VoiceLanguage.RU)
         } else {
-            ttsEngine.speak(VoiceOverlayText.voicePreviewSample(VoiceLanguage.RU))
+            ttsEngine.speakPreview(VoiceOverlayText.voicePreviewSample(VoiceLanguage.RU))
         }
     }
 
@@ -2098,14 +2128,29 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
      * online backend id ("gemini"/"seed"/"chirp"/"minimax"/"elevenlabs"). Persists into SharedPreferences("voice")
      * under "tts_source", the same access pattern as setTtsVoice/setTtsRate -- TtsRouter
      * (VoiceModule.provideTtsEngine) reads it directly with no Room round-trip and no reload,
-     * since it re-checks the source on every speak() call. Selecting "minimax", "elevenlabs" or
-     * "chirp" while its key is unset is rejected here too, mirroring the disabled row in the UI.
+     * since it re-checks the source on every speak() call. Selecting "minimax" or "elevenlabs"
+     * while its key is unset is rejected here too, mirroring the disabled row in the UI, and a
+     * hidden provider (currently "chirp") is always rejected.
      */
     fun setTtsSource(source: String) {
+        if (visibleTtsSource(source) != source) return
         if (!onlineVoiceKeyReady(source)) return
         _uiState.update { it.copy(ttsSource = source) }
         appContext.getSharedPreferences("voice", Context.MODE_PRIVATE)
             .edit().putString("tts_source", source).apply()
+        prewarmSelectedOnlineSource()
+    }
+
+    /**
+     * Warms the connection of the persisted online TTS source so the first preview skips DNS+TLS.
+     * No-op while the offline voice is selected. Reads the persisted source rather than the UI
+     * state, which still holds the default until the settings load finished.
+     */
+    fun prewarmSelectedOnlineSource() {
+        val source = appContext.getSharedPreferences("voice", Context.MODE_PRIVATE)
+            .getString("tts_source", null) ?: return
+        if (!OnlineProviderCatalog.isOnline(source)) return
+        ttsEngine.prewarmNetwork(source)
     }
 
     /** True when [source]'s own key (or Google key for Chirp) is set; other sources have no key gate. */

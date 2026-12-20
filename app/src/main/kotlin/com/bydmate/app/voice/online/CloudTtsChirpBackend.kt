@@ -23,7 +23,8 @@ import java.util.concurrent.atomic.AtomicBoolean
  *
  * One request per clause returns a base64 LINEAR16 24 kHz WAV. The router treats this backend
  * as streaming-capable only in the sense that it delivers one whole-clause chunk from
- * [synthesizeStream]: clause N+1 is synthesized while clause N plays, so only the first
+ * [synthesizeStream] ([StreamCapabilities.wholeClausePerChunk], so the router allows the longer
+ * first-chunk budget): clause N+1 is synthesized while clause N plays, so only the first
  * clause's synthesis is exposed. Plain `input.text` only — no SSML or markup.
  */
 class CloudTtsChirpBackend(
@@ -55,7 +56,7 @@ class CloudTtsChirpBackend(
 
     /** Reports streaming capability so the router prefetches clause N+1 while clause N plays. */
     override suspend fun streamCapabilities(): StreamCapabilities =
-        StreamCapabilities(PCM_RATE, wordAlignment = false)
+        StreamCapabilities(PCM_RATE, wordAlignment = false, wholeClausePerChunk = true)
 
     override suspend fun synthesize(text: String, gender: TtsGender): TtsPcm =
         withContext(Dispatchers.IO) {
@@ -141,10 +142,10 @@ class CloudTtsChirpBackend(
         return TtsPcm(out, PCM_RATE)
     }
 
+    /** A Google project-setup rejection becomes a [GoogleSetupException] so the router can tell the
+     *  driver the fix; any other status keeps a bounded, key-redacted message. */
     private fun httpError(code: Int, raw: String, apiKey: String): IOException {
-        if (code == 403 && raw.contains("SERVICE_DISABLED")) {
-            return IOException("Chirp TTS: Cloud Text-to-Speech API is not enabled for this Google key's project")
-        }
+        GoogleSetupReason.fromErrorBody(code, raw)?.let { return GoogleSetupException(it, code) }
         // Bounded and redacted like GoogleAiStudioTtsBackend.httpError; the key travels in a
         // header and is masked here in case a gateway ever echoes it in the error body.
         val redacted = if (apiKey.isBlank()) raw else raw.replace(apiKey, "[redacted]")

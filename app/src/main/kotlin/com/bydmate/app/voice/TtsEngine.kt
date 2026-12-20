@@ -35,6 +35,11 @@ interface TtsEngine {
      *  Default delegates to [speak] so plain engines are unaffected. */
     fun speakOffline(text: String): Boolean = speak(text)
 
+    /** Speaks a settings preview of the currently selected voice. An online engine streams it
+     *  clause by clause like an agent reply when its backend can; the default is plain [speak].
+     *  A preview supersedes any earlier preview, so only the latest one is heard. */
+    fun speakPreview(text: String): Boolean = speak(text)
+
     /** Stop current playback immediately (barge-in). */
     fun stop()
 
@@ -49,6 +54,10 @@ interface TtsEngine {
     /** Opens the network connection to an online voice ahead of the reply (push-to-talk);
      *  no-op for engines that synthesize locally. */
     fun prewarmNetwork() {}
+
+    /** [prewarmNetwork] for the online source [sourceId] (an online provider id), regardless of
+     *  which source is currently selected; no-op for an unknown or offline id. */
+    fun prewarmNetwork(sourceId: String) {}
 
     /** True from the moment an utterance actually starts playing until its audio has fully
      *  drained from the output device (or stop() cuts it short). The continuous voice
@@ -262,7 +271,7 @@ internal class SpeechMessageEvents {
  * [replyActive] becomes true when [startQueue] opens a reply queue and turns false when the
  * queue reports [TtsEngine.SpeechQueue.MessageListener.onDrained] to an installed message
  * listener, or when a call that supersedes or stops that speech ([stop], [speak],
- * [speakOffline], [playPcm], [playPcmStream], [reload]) arrives. The raw [TtsEngine.speaking]
+ * [speakOffline], [speakPreview], [playPcm], [playPcmStream], [reload]) arrives. The raw [TtsEngine.speaking]
  * flag dips false between streamed clauses of one reply (online playback sets it per clause);
  * this flow stays true across those gaps so media handling can treat one reply as one phase.
  *
@@ -305,6 +314,11 @@ class ReplyTrackedTtsEngine(private val delegate: TtsEngine) : TtsEngine by dele
     override fun speakOffline(text: String): Boolean {
         endReply()
         return delegate.speakOffline(text)
+    }
+
+    override fun speakPreview(text: String): Boolean {
+        endReply()
+        return delegate.speakPreview(text)
     }
 
     override fun playPcm(samples: FloatArray, sampleRate: Int): Boolean {

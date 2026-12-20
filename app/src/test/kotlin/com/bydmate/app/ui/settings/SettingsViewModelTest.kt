@@ -777,7 +777,7 @@ class SettingsViewModelTest {
 
         assertEquals(OnlineVoiceCatalog.GEMINI, vm.uiState.value.ttsSource)
         assertEquals(OnlineVoiceCatalog.GEMINI, prefs.getString("tts_source", null))
-        verify(exactly = 0) { ttsEngine.speak(any()) }
+        verify(exactly = 0) { ttsEngine.speakPreview(any()) }
         verify(exactly = 0) { voiceSamples.play(any(), any(), any()) }
     }
 
@@ -2664,7 +2664,7 @@ class SettingsViewModelTest {
             vm.uiState.value.onlineVoiceSelection[OnlineVoiceCatalog.prefKey(OnlineVoiceCatalog.GEMINI, TtsGender.MALE)],
         )
         verify(exactly = 1) { voiceSamples.play(OnlineVoiceCatalog.GEMINI, "Puck", VoiceLanguage.RU) }
-        verify(exactly = 0) { ttsEngine.speak(any()) }
+        verify(exactly = 0) { ttsEngine.speakPreview(any()) }
     }
 
     // Tapping «Прослушать» on a downloaded offline voice must select it and play the recorded sample instead of live TTS.
@@ -2779,7 +2779,7 @@ class SettingsViewModelTest {
         testDispatcher.scheduler.advanceUntilIdle()
 
         assertEquals("minimax", vm.uiState.value.ttsSource)
-        verify(exactly = 1) { ttsEngine.speak(any()) }
+        verify(exactly = 1) { ttsEngine.speakPreview(any()) }
         verify(exactly = 0) { voiceSamples.play(any(), any(), any()) }
     }
 
@@ -3118,7 +3118,7 @@ class SettingsViewModelTest {
         )
         assertEquals(OnlineVoiceCatalog.GEMINI, vm.uiState.value.ttsSource)
         assertEquals(OnlineVoiceCatalog.GEMINI, prefs.getString("tts_source", null))
-        verify(exactly = 1) { ttsEngine.speak(VoiceLanguage.DE.previewPhrase) }
+        verify(exactly = 1) { ttsEngine.speakPreview(VoiceLanguage.DE.previewPhrase) }
         verify(exactly = 0) { voiceSamples.play(any(), any(), any()) }
     }
 
@@ -3141,7 +3141,7 @@ class SettingsViewModelTest {
         assertEquals(TtsRouter.OFFLINE, vm.uiState.value.ttsSource)
         assertEquals(TtsRouter.OFFLINE, prefs.getString("tts_source", null))
         assertNull(prefs.getString(OnlineVoiceCatalog.prefKey(OnlineVoiceCatalog.GEMINI, TtsGender.FEMALE), null))
-        verify(exactly = 0) { ttsEngine.speak(any()) }
+        verify(exactly = 0) { ttsEngine.speakPreview(any()) }
         verify(exactly = 0) { voiceSamples.play(any(), any(), any()) }
     }
 
@@ -3165,7 +3165,7 @@ class SettingsViewModelTest {
 
         assertEquals(OnlineVoiceCatalog.GEMINI, kkVm.uiState.value.ttsSource)
         assertEquals(OnlineVoiceCatalog.GEMINI, prefs.getString("tts_source", null))
-        verify(exactly = 0) { kkEngine.speak(any()) }
+        verify(exactly = 0) { kkEngine.speakPreview(any()) }
         verify(exactly = 0) { kkSamples.play(any(), any(), any()) }
 
         prefs.edit().clear()
@@ -3184,7 +3184,7 @@ class SettingsViewModelTest {
 
         assertEquals(OnlineVoiceCatalog.GEMINI, deVm.uiState.value.ttsSource)
         assertEquals(OnlineVoiceCatalog.GEMINI, prefs.getString("tts_source", null))
-        verify(exactly = 0) { deEngine.speak(any()) }
+        verify(exactly = 0) { deEngine.speakPreview(any()) }
         verify(exactly = 0) { deSamples.play(any(), any(), any()) }
     }
 
