@@ -7,6 +7,7 @@ import com.bydmate.app.data.repository.SettingsRepository
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.mockk
+import io.mockk.slot
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
@@ -30,7 +31,7 @@ class LlmConnectionCheckTest {
     fun `configured openrouter succeeds and stores Ok timestamp`() = runTest {
         dao.map[SettingsRepository.KEY_OPENROUTER_API_KEY] = "sk-or-test-key"
         dao.map[SettingsRepository.KEY_OPENROUTER_MODEL] = "openai/gpt-4o-mini"
-        coEvery { client.chatRaw(any(), any(), any(), any(), any(), any()) } returns
+        coEvery { client.chatRaw(any(), any(), any(), any(), any(), any(), any()) } returns
             Result.success(JSONObject("""{"content":"ok"}"""))
         now = 1000L
 
@@ -44,7 +45,7 @@ class LlmConnectionCheckTest {
     fun `changing openrouter key invalidates status back to Unchecked`() = runTest {
         dao.map[SettingsRepository.KEY_OPENROUTER_API_KEY] = "sk-or-test-key"
         dao.map[SettingsRepository.KEY_OPENROUTER_MODEL] = "openai/gpt-4o-mini"
-        coEvery { client.chatRaw(any(), any(), any(), any(), any(), any()) } returns
+        coEvery { client.chatRaw(any(), any(), any(), any(), any(), any(), any()) } returns
             Result.success(JSONObject("""{"content":"ok"}"""))
         now = 1000L
         checker.check(LlmConnectionResolver.ID_OPENROUTER)
@@ -58,7 +59,7 @@ class LlmConnectionCheckTest {
     fun `changing openrouter model invalidates status back to Unchecked`() = runTest {
         dao.map[SettingsRepository.KEY_OPENROUTER_API_KEY] = "sk-or-test-key"
         dao.map[SettingsRepository.KEY_OPENROUTER_MODEL] = "openai/gpt-4o-mini"
-        coEvery { client.chatRaw(any(), any(), any(), any(), any(), any()) } returns
+        coEvery { client.chatRaw(any(), any(), any(), any(), any(), any(), any()) } returns
             Result.success(JSONObject("""{"content":"ok"}"""))
         now = 1000L
         checker.check(LlmConnectionResolver.ID_OPENROUTER)
@@ -72,7 +73,7 @@ class LlmConnectionCheckTest {
     fun `failure stores Failed timestamp and later success updates to Ok`() = runTest {
         dao.map[SettingsRepository.KEY_OPENROUTER_API_KEY] = "sk-or-test-key"
         dao.map[SettingsRepository.KEY_OPENROUTER_MODEL] = "openai/gpt-4o-mini"
-        coEvery { client.chatRaw(any(), any(), any(), any(), any(), any()) } returns
+        coEvery { client.chatRaw(any(), any(), any(), any(), any(), any(), any()) } returns
             Result.failure(RuntimeException("HTTP 401"))
         now = 2000L
 
@@ -81,7 +82,7 @@ class LlmConnectionCheckTest {
         assertTrue(failed.isFailure)
         assertEquals(CheckStatus.Failed(2000L), checker.status(LlmConnectionResolver.ID_OPENROUTER))
 
-        coEvery { client.chatRaw(any(), any(), any(), any(), any(), any()) } returns
+        coEvery { client.chatRaw(any(), any(), any(), any(), any(), any(), any()) } returns
             Result.success(JSONObject("""{"content":"ok"}"""))
         now = 3000L
 
@@ -118,14 +119,14 @@ class LlmConnectionCheckTest {
 
         assertTrue(result.isFailure)
         assertEquals(CheckStatus.Unchecked, checker.status(LlmConnectionResolver.ID_GOOGLE))
-        coVerify(exactly = 0) { client.chatRaw(any(), any(), any(), any(), any(), any()) }
+        coVerify(exactly = 0) { client.chatRaw(any(), any(), any(), any(), any(), any(), any()) }
     }
 
     @Test
     fun `stored status setting never contains raw api key`() = runTest {
         dao.map[SettingsRepository.KEY_OPENROUTER_API_KEY] = "sk-or-test-key"
         dao.map[SettingsRepository.KEY_OPENROUTER_MODEL] = "openai/gpt-4o-mini"
-        coEvery { client.chatRaw(any(), any(), any(), any(), any(), any()) } returns
+        coEvery { client.chatRaw(any(), any(), any(), any(), any(), any(), any()) } returns
             Result.success(JSONObject("""{"content":"ok"}"""))
         now = 1000L
 
@@ -144,7 +145,7 @@ class LlmConnectionCheckTest {
             apiKey = "sk-or-candidate",
             model = "openai/gpt-4o-mini",
         )
-        coEvery { client.chatRaw(any(), any(), any(), any(), any(), any()) } returns
+        coEvery { client.chatRaw(any(), any(), any(), any(), any(), any(), any()) } returns
             Result.success(JSONObject("""{"content":"ok"}"""))
 
         val result = checker.probe(conn)
@@ -167,13 +168,70 @@ class LlmConnectionCheckTest {
         assertEquals(CheckStatus.Failed(6000L), checker.status(LlmConnectionResolver.ID_OPENROUTER))
     }
 
+    @Test
+    fun `configured opencode go check probes the opencode endpoint with session headers`() = runTest {
+        dao.map[SettingsRepository.KEY_OPENCODE_GO_API_KEY] = "oc-test-key"
+        val headersSlot = slot<Map<String, String>>()
+        coEvery {
+            client.chatRaw(
+                LlmConnectionResolver.OPENCODE_GO_BASE_URL,
+                "oc-test-key",
+                LlmConnectionResolver.DEFAULT_OPENCODE_GO_MODEL,
+                any(),
+                any(),
+                any(),
+                capture(headersSlot),
+            )
+        } returns Result.success(JSONObject("""{"content":"ok"}"""))
+        now = 4000L
+
+        val result = checker.check(LlmConnectionResolver.ID_OPENCODE_GO)
+
+        assertTrue(result.isSuccess)
+        assertEquals(CheckStatus.Ok(4000L), checker.status(LlmConnectionResolver.ID_OPENCODE_GO))
+        val session = headersSlot.captured[LlmRequestHeaders.OPENCODE_GO_SESSION]
+        assertTrue("probe must carry a fresh ses_ header, got $session", session!!.matches(Regex("ses_[0-9a-f]{32}")))
+        assertTrue(headersSlot.captured[LlmRequestHeaders.USER_AGENT]!!.startsWith("BYDMate/"))
+    }
+
+    @Test
+    fun `changing the opencode go key invalidates its check status`() = runTest {
+        dao.map[SettingsRepository.KEY_OPENCODE_GO_API_KEY] = "oc-old"
+        coEvery { client.chatRaw(any(), any(), any(), any(), any(), any(), any()) } returns
+            Result.success(JSONObject("""{"content":"ok"}"""))
+        now = 1000L
+        checker.check(LlmConnectionResolver.ID_OPENCODE_GO)
+        assertEquals(CheckStatus.Ok(1000L), checker.status(LlmConnectionResolver.ID_OPENCODE_GO))
+
+        settings.setString(SettingsRepository.KEY_OPENCODE_GO_API_KEY, "oc-new")
+
+        assertEquals(CheckStatus.Unchecked, checker.status(LlmConnectionResolver.ID_OPENCODE_GO))
+    }
+
+    @Test
+    fun `probe for a non-opencode connection sends no extra headers`() = runTest {
+        val conn = LlmConnection(
+            id = LlmConnectionResolver.ID_GOOGLE,
+            label = "Google",
+            baseUrl = LlmConnectionResolver.GOOGLE_BASE_URL,
+            apiKey = "g-candidate",
+            model = "gemini-x",
+        )
+        val headersSlot = slot<Map<String, String>>()
+        coEvery { client.chatRaw(any(), any(), any(), any(), any(), any(), capture(headersSlot)) } returns
+            Result.success(JSONObject("""{"content":"ok"}"""))
+
+        assertTrue(checker.probe(conn).isSuccess)
+        assertTrue(headersSlot.captured.isEmpty())
+    }
+
     @OptIn(ExperimentalCoroutinesApi::class)
     @Test
     fun `check does not mark new key Ok when key changed while probe was in flight`() = runTest {
         dao.map[SettingsRepository.KEY_OPENROUTER_API_KEY] = "sk-or-old"
         dao.map[SettingsRepository.KEY_OPENROUTER_MODEL] = "openai/gpt-4o-mini"
         val gate = CompletableDeferred<Unit>()
-        coEvery { client.chatRaw(any(), any(), any(), any(), any(), any()) } coAnswers {
+        coEvery { client.chatRaw(any(), any(), any(), any(), any(), any(), any()) } coAnswers {
             gate.await()
             Result.success(JSONObject("""{"content":"ok"}"""))
         }

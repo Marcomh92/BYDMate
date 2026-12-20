@@ -109,19 +109,29 @@ class GoogleAiStudioTtsBackendTest {
 
     @Test
     fun `generateContentUrl strips the openai suffix and appends the model path`() {
+        // The unset-model default is now Flash-Lite (the catalog default).
         assertEquals(
-            "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash-tts:generateContent",
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash-lite-tts:generateContent",
             GoogleAiStudioTtsBackend.generateContentUrl("https://generativelanguage.googleapis.com/v1beta/openai"),
         )
         assertEquals(
-            "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash-tts:generateContent",
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash-lite-tts:generateContent",
             GoogleAiStudioTtsBackend.generateContentUrl("https://generativelanguage.googleapis.com/v1beta/openai/"),
         )
         assertEquals(
-            "https://example.test/base/models/gemini-3.8-flash-tts:generateContent",
+            "https://example.test/base/models/gemini-3.8-flash-lite-tts:generateContent",
             GoogleAiStudioTtsBackend.generateContentUrl("https://example.test/base/"),
         )
-        assertEquals("gemini-3.8-flash-tts", GoogleAiStudioTtsBackend.MODEL)
+        assertEquals("gemini-3.8-flash-lite-tts", GoogleAiStudioTtsBackend.MODEL)
+        assertEquals(OnlineProviderCatalog.GEMINI_FAST_MODEL, GoogleAiStudioTtsBackend.MODEL)
+        // An explicit model (a stored Flash choice) is honored verbatim.
+        assertEquals(
+            "https://example.test/base/models/gemini-3.8-flash-tts:generateContent",
+            GoogleAiStudioTtsBackend.generateContentUrl(
+                "https://example.test/base/",
+                OnlineProviderCatalog.GEMINI_QUALITY_MODEL,
+            ),
+        )
     }
 
     @Test
@@ -148,7 +158,7 @@ class GoogleAiStudioTtsBackendTest {
         val pcm = backend.synthesize("hallo", TtsGender.MALE)
 
         val req = server.takeRequest()
-        assertEquals("/v1beta/models/gemini-3.8-flash-tts:generateContent", req.path)
+        assertEquals("/v1beta/models/gemini-3.8-flash-lite-tts:generateContent", req.path)
         assertEquals("g-key", req.getHeader("x-goog-api-key"))
         val sent = JSONObject(req.body.readUtf8())
         assertEquals("hallo", sent.getJSONArray("contents").getJSONObject(0).getJSONArray("parts").getJSONObject(0).getString("text"))
@@ -187,8 +197,32 @@ class GoogleAiStudioTtsBackendTest {
     // off it, so a format change retires stale entries through PHRASE_FORMAT.
     @Test
     fun `voiceIdentity carries transport, model, voice, and locale`() = runTest {
-        assertEquals("google|gemini-3.8-flash-tts|Charon|nl-NL|pcm24000", backend.voiceIdentity(TtsGender.MALE))
-        assertEquals("google|gemini-3.8-flash-tts|Kore|nl-NL|pcm24000", backend.voiceIdentity(TtsGender.FEMALE))
+        assertEquals("google|gemini-3.8-flash-lite-tts|Charon|nl-NL|pcm24000", backend.voiceIdentity(TtsGender.MALE))
+        assertEquals("google|gemini-3.8-flash-lite-tts|Kore|nl-NL|pcm24000", backend.voiceIdentity(TtsGender.FEMALE))
+    }
+
+    @Test
+    fun `a stored quality model overrides the flash-lite default in url and identity`() = runTest {
+        stubConnection()
+        val qualityBackend = GoogleAiStudioTtsBackend(
+            voiceFor = { "Charon" },
+            languageFor = { VoiceLanguage.NL },
+            http = OkHttpClient(),
+            connections = connections,
+            modelFor = { OnlineProviderCatalog.GEMINI_QUALITY_MODEL },
+        )
+        server.enqueue(ttsResponse(rawPcm16()))
+
+        qualityBackend.synthesize("hallo", TtsGender.MALE)
+
+        assertEquals(
+            "/v1beta/models/gemini-3.8-flash-tts:generateContent",
+            server.takeRequest().path,
+        )
+        assertEquals(
+            "google|gemini-3.8-flash-tts|Charon|nl-NL|pcm24000",
+            qualityBackend.voiceIdentity(TtsGender.MALE),
+        )
     }
 
     @Test

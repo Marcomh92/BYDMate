@@ -61,10 +61,13 @@ import com.bydmate.app.voice.AsrModelSpec
 import com.bydmate.app.voice.AssistantOutputRoute
 import com.bydmate.app.voice.GigaAmModelManager
 import com.bydmate.app.voice.MediaAction
+import com.bydmate.app.voice.TtsGender
 import com.bydmate.app.voice.VoiceLanguage
 import com.bydmate.app.voice.online.OnlineProviderCatalog
 import com.bydmate.app.voice.online.OnlineVoiceCatalog
+import com.bydmate.app.voice.online.SpeechModelOption
 import com.bydmate.app.voice.online.SpeechModelTier
+import com.bydmate.app.voice.online.effectiveTtsSource
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -76,13 +79,14 @@ internal fun AssistantLanguagePage(
     onOpenConnection: () -> Unit,
 ) {
     val selectedLang = VoiceLanguage.fromCode(state.voiceLanguage)
+    val effectiveGender = if (state.agentGender == "f") TtsGender.FEMALE else TtsGender.MALE
     val needs = languageNeeds(
         language = selectedLang,
         openRouterKeySet = state.openRouterApiKey.isNotBlank(),
         googleKeySet = state.googleApiKey.isNotBlank(),
         asrReady = state.asrReady,
         vadReady = state.vadReady,
-        ttsSource = state.ttsSource,
+        ttsSource = effectiveTtsSource(state.ttsSource, effectiveGender, selectedLang),
         ttsVoice = state.ttsVoice,
         ttsReady = state.ttsReadyVoices,
         elevenLabsKeySet = state.elevenLabsKeySet,
@@ -284,6 +288,7 @@ internal fun AssistantVoicePage(
     viewModel: SettingsViewModel,
     onBack: () -> Unit,
     onOpenConnection: () -> Unit,
+    onOpenLanguage: () -> Unit,
     keyEntryVm: KeyEntryViewModel = hiltViewModel(),
 ) {
     val colors = BydTheme.colors
@@ -336,6 +341,34 @@ internal fun AssistantVoicePage(
         onSelectOnlineVoice = viewModel::selectOnlineVoice,
         onListenOnlineVoice = viewModel::listenOnlineVoice,
     )
+
+    if (OnlineProviderCatalog.isOnline(state.ttsSource)) {
+        Card(
+            shape = RoundedCornerShape(12.dp),
+            colors = CardDefaults.cardColors(containerColor = colors.cardSurfaceElevated),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(modifier = Modifier.padding(horizontal = 12.dp)) {
+                SettingActionRow(
+                    title = stringResource(R.string.settings_voice_language_row, voiceLanguage.nativeName),
+                    buttonLabel = stringResource(R.string.settings_voice_language_change),
+                    onClick = onOpenLanguage,
+                )
+            }
+        }
+    }
+    if (state.ttsSource == OnlineVoiceCatalog.GEMINI || state.ttsSource == OnlineVoiceCatalog.CHIRP) {
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            SettingHint(
+                stringResource(R.string.settings_tts_chirp_google_key_hint),
+                color = colors.textSecondary,
+            )
+            SettingHint(
+                stringResource(R.string.settings_tts_google_free_tier_hint),
+                color = colors.textSecondary,
+            )
+        }
+    }
 
     if (state.openRouterApiKey.isBlank()) {
         SetupStatusBanner(
@@ -392,7 +425,7 @@ internal fun AssistantVoicePage(
         onStored = { viewModel.reloadConnections() },
         onCloseKeyPanel = { openKeyPanel = null },
     )
-    // One FAST/QUALITY card per multi-model provider, in catalog order; single-model providers
+    // One model card per multi-model provider, in catalog order; single-model providers
     // self-skip inside the card, so a future multi-model provider needs no edit here.
     OnlineProviderCatalog.ALL.forEach { provider ->
         OnlineTtsModelCard(
@@ -602,9 +635,9 @@ private fun ElevenLabsSettingsCard(
 }
 
 /**
- * FAST/QUALITY model picker for a streaming online TTS provider with more than one model
- * (Gemini, ElevenLabs). Single-model providers render nothing. Tapping a tier selects the first
- * catalog model of that tier; tapping the already-active tier keeps the current model.
+ * Multi-model online TTS provider picker (Gemini, ElevenLabs). Single-model providers render
+ * nothing. Options are listed default first; Gemini labels name the model and its tier, other
+ * providers show the tier. Tapping the already-active model keeps the current one.
  */
 @Composable
 private fun OnlineTtsModelCard(
@@ -616,11 +649,7 @@ private fun OnlineTtsModelCard(
     if (models.size < 2) return
     val selected = state.onlineTtsModels[providerId]
         ?: OnlineProviderCatalog.defaultModel(providerId)
-    val tiers = listOf(SpeechModelTier.FAST, SpeechModelTier.QUALITY)
-        .filter { tier -> models.any { it.tier == tier } }
-    if (tiers.isEmpty()) return
-    val selectedTier = OnlineProviderCatalog.modelOption(providerId, selected)?.tier
-        ?: SpeechModelTier.QUALITY
+    val selectedIndex = models.indexOfFirst { it.id == selected }.coerceAtLeast(0)
     val colors = BydTheme.colors
     Card(
         shape = RoundedCornerShape(12.dp),
@@ -631,26 +660,26 @@ private fun OnlineTtsModelCard(
             SettingChipRow(
                 title = OnlineProviderCatalog.byId(providerId)?.label ?: providerId,
                 description = stringResource(R.string.settings_tts_model_label),
-                options = tiers.map { tier ->
-                    stringResource(
-                        if (tier == SpeechModelTier.FAST) R.string.settings_tts_model_fast
-                        else R.string.settings_tts_model_quality,
-                    )
-                },
-                selectedIndex = tiers.indexOf(selectedTier).coerceAtLeast(0),
+                options = models.map { model -> ttsModelOptionLabel(providerId, model) },
+                selectedIndex = selectedIndex,
                 onSelect = { index ->
-                    val tier = tiers[index]
-                    // Tapping the already-active tier keeps the current model.
-                    val model = if (selectedTier == tier) {
-                        selected
-                    } else {
-                        models.firstOrNull { it.tier == tier }?.id ?: return@SettingChipRow
-                    }
-                    viewModel.setOnlineTtsModel(providerId, model)
+                    val model = models.getOrNull(index) ?: return@SettingChipRow
+                    if (model.id != selected) viewModel.setOnlineTtsModel(providerId, model.id)
                 },
             )
         }
     }
+}
+
+/** Label of one model option: the model's name plus its tier for Gemini, the tier otherwise. */
+@Composable
+private fun ttsModelOptionLabel(providerId: String, model: SpeechModelOption): String = when {
+    providerId == OnlineProviderCatalog.GEMINI && model.id == OnlineProviderCatalog.GEMINI_FAST_MODEL ->
+        stringResource(R.string.settings_tts_model_gemini_flash_lite)
+    providerId == OnlineProviderCatalog.GEMINI && model.id == OnlineProviderCatalog.GEMINI_QUALITY_MODEL ->
+        stringResource(R.string.settings_tts_model_gemini_flash)
+    model.tier == SpeechModelTier.FAST -> stringResource(R.string.settings_tts_model_fast)
+    else -> stringResource(R.string.settings_tts_model_quality)
 }
 
 @OptIn(ExperimentalLayoutApi::class)

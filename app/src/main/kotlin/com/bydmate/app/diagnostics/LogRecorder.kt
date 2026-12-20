@@ -624,7 +624,10 @@ class LogRecorder internal constructor(
             "BydBtCallStarter:*", "AndroidCallStarter:*",
             "TtsModelManager:*", "ElevenLabsTts:*", "GoogleAiStudioTts:*", "MiniMaxTts:*",
             "OpenRouterTtsBackend:*", "OnlineVoiceCatalog:*", "RuStressMarker:*", "VoiceSamples:*",
+            "CloudTtsChirp:*",
             "VoiceJournal:*",
+            // OpenCode Go model list: fetch failures only (never the key).
+            "OpenCodeGoModels:*",
             // Wave 1B diagnostics: notification-listener revocation/rebinding warnings and live
             // Day/Night theme transitions.
             "NotificationManagerService:W", "ManagedServices:W", "ThemeMode:*"

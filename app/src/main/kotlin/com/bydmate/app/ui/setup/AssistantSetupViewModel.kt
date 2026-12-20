@@ -237,6 +237,7 @@ class AssistantSetupViewModel internal constructor(
         private val VALID_CONNECTIONS = setOf(
             LlmConnectionResolver.ID_OPENROUTER,
             LlmConnectionResolver.ID_GOOGLE,
+            LlmConnectionResolver.ID_OPENCODE_GO,
             LlmConnectionResolver.ID_CUSTOM,
         )
     }

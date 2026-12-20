@@ -71,6 +71,7 @@ object BackupParts {
         SettingsRepository.KEY_BRAVE_API_KEY,
         SettingsRepository.KEY_ZAI_API_KEY,
         SettingsRepository.KEY_GOOGLE_API_KEY,
+        SettingsRepository.KEY_OPENCODE_GO_API_KEY,
         SettingsRepository.KEY_GOOGLE_MAPS_API_KEY,
         SettingsRepository.KEY_POI_SOURCE,
         SettingsRepository.KEY_SESSION_RESUME_WINDOW_SEC,

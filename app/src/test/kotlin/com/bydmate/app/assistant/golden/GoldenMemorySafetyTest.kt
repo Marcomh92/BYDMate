@@ -140,7 +140,12 @@ class GoldenMemorySafetyTest {
         for (forbidden in listOf("call", "show_card", "show_list", "show_info", "close_card", "remember", "forget", "set_place")) {
             assertFalse("$forbidden must never be advertised in automation", forbidden in advertised)
         }
-        assertNull(fixture.llm.lastRequest().request.sessionId)
+        // Detached runs carry one fresh per-run UUID session id, stable across the run's rounds.
+        val sessionIds = fixture.llm.requests.map { it.request.sessionId }
+        assertEquals(2, sessionIds.size)
+        assertNotNull("detached run must carry a session id", sessionIds[0])
+        assertEquals(sessionIds[0], sessionIds[1])
+        java.util.UUID.fromString(sessionIds[0]!!)
     }
 
     @Test

@@ -76,6 +76,12 @@ internal fun ModelSelectionCard(state: SettingsUiState, viewModel: SettingsViewM
         if (state.googleConfigured) {
             add(LlmConnectionResolver.ID_GOOGLE to "Google · ${state.googleModel.ifBlank { LlmConnectionResolver.DEFAULT_GOOGLE_MODEL }}")
         }
+        if (state.openCodeGoConfigured) {
+            add(
+                LlmConnectionResolver.ID_OPENCODE_GO to
+                    "OpenCode Go · ${state.openCodeGoModel.ifBlank { LlmConnectionResolver.DEFAULT_OPENCODE_GO_MODEL }}",
+            )
+        }
         if (state.customConfigured) {
             add(LlmConnectionResolver.ID_CUSTOM to "${state.customName.ifBlank { customTitle }} · ${state.customModel}")
         }
@@ -111,6 +117,20 @@ internal fun ModelSelectionCard(state: SettingsUiState, viewModel: SettingsViewM
                         Text(it, color = colors.socRed, fontSize = 12.sp, lineHeight = 16.sp)
                     }
                 }
+                LlmConnectionResolver.ID_OPENCODE_GO -> {
+                    OpenCodeGoModelRow(
+                        state = state,
+                        viewModel = viewModel,
+                        title = stringResource(R.string.settings_model_primary),
+                    )
+                    SettingHint(
+                        text = stringResource(
+                            R.string.settings_opencode_go_model_hint,
+                            LlmConnectionResolver.DEFAULT_OPENCODE_GO_MODEL,
+                        ),
+                        color = BydTheme.colors.textSecondary,
+                    )
+                }
                 else -> GoogleModelField(
                     state = state,
                     viewModel = viewModel,
@@ -137,6 +157,14 @@ internal fun ModelSelectionCard(state: SettingsUiState, viewModel: SettingsViewM
                     label = stringResource(R.string.settings_google_model_label),
                 )
             }
+            if (primaryId != LlmConnectionResolver.ID_OPENCODE_GO && state.openCodeGoApiKey.isNotBlank()) {
+                SettingDivider()
+                OpenCodeGoModelRow(
+                    state = state,
+                    viewModel = viewModel,
+                    title = stringResource(R.string.settings_opencode_go_model_title),
+                )
+            }
             SettingDivider()
             // Options follow [ReasoningEffort] entry order: minimal / low / medium.
             SettingChipRow(
@@ -152,6 +180,14 @@ internal fun ModelSelectionCard(state: SettingsUiState, viewModel: SettingsViewM
                     ReasoningEffort.entries.getOrNull(index)?.let(viewModel::setAssistantReasoningEffort)
                 },
             )
+            val openCodeGoActive = primaryId == LlmConnectionResolver.ID_OPENCODE_GO ||
+                state.fallbackConn == LlmConnectionResolver.ID_OPENCODE_GO
+            if (openCodeGoActive) {
+                SettingHint(
+                    text = stringResource(R.string.settings_conn_opencode_go_reasoning_note),
+                    color = BydTheme.colors.textSecondary,
+                )
+            }
             SettingDivider()
             ConnDropdown(
                 label = stringResource(R.string.settings_model_fallback),
@@ -266,8 +302,9 @@ internal fun SearchStatusCard(state: SettingsUiState) {
     }
 }
 
+/** Plain list picker shared by the custom connection and OpenCode Go model selectors. */
 @Composable
-internal fun CustomModelPickerDialog(
+internal fun ModelIdPickerDialog(
     models: List<String>,
     loading: Boolean,
     selectedId: String,
@@ -332,6 +369,17 @@ internal fun CustomModelPickerDialog(
             }
         }
     }
+}
+
+@Composable
+internal fun CustomModelPickerDialog(
+    models: List<String>,
+    loading: Boolean,
+    selectedId: String,
+    onSelect: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    ModelIdPickerDialog(models, loading, selectedId, onSelect, onDismiss)
 }
 
 private const val RECOMMENDED_MODEL_FAST = LlmConnectionResolver.DEFAULT_OPENROUTER_MODEL

@@ -156,6 +156,28 @@ class LlmConnectionMigrationTest {
     }
 
     @Test
+    fun `migration leaves the opencode go slot and its selectors untouched`() = runTest {
+        dao.map[SettingsRepository.KEY_OPENCODE_GO_API_KEY] = "oc-key"
+        dao.map[SettingsRepository.KEY_OPENCODE_GO_MODEL] = "kimi-k3"
+        dao.map[SettingsRepository.KEY_AGENT_PRIMARY_CONN] = LlmConnectionResolver.ID_OPENCODE_GO
+        dao.map[SettingsRepository.KEY_AGENT_FALLBACK_CONN] = LlmConnectionResolver.ID_GOOGLE
+
+        migration.run()
+
+        assertEquals("oc-key", settings.getString(SettingsRepository.KEY_OPENCODE_GO_API_KEY, ""))
+        assertEquals("kimi-k3", settings.getString(SettingsRepository.KEY_OPENCODE_GO_MODEL, ""))
+        assertEquals(
+            LlmConnectionResolver.ID_OPENCODE_GO,
+            settings.getString(SettingsRepository.KEY_AGENT_PRIMARY_CONN, ""),
+        )
+        assertEquals(
+            LlmConnectionResolver.ID_GOOGLE,
+            settings.getString(SettingsRepository.KEY_AGENT_FALLBACK_CONN, ""),
+        )
+        assertEquals(LlmConnectionResolver.ID_OPENCODE_GO, resolver.primary()!!.id)
+    }
+
+    @Test
     fun `running migration twice is idempotent`() = runTest {
         dao.map[SettingsRepository.KEY_ZAI_API_KEY] = "k1"
         dao.map[SettingsRepository.KEY_AGENT_PRIMARY_CONN] = "zai"

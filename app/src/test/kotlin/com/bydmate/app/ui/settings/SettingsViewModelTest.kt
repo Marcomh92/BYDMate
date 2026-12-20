@@ -430,6 +430,7 @@ class SettingsViewModelTest {
             logTelegramSender = logTelegramSender,
             vehicleKindMonitor = vehicleKindMonitor,
             llmConnectionCheck = LlmConnectionCheck(resolvedLlmConnectionResolver, openRouterClient, settingsRepo),
+            openCodeGoModels = mockk(relaxed = true),
         )
     }
 

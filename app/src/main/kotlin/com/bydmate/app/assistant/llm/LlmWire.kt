@@ -96,11 +96,13 @@ internal object LlmWire {
     }
 
     /**
-     * Provider extras for [conn]: the reasoning effort plus streaming usage. Custom
-     * connections send their own extra JSON. On OpenRouter [withTools] omits
-     * `reasoning.exclude` so `reasoning_details` stays in the response and can be echoed
-     * back with the tool call (Section 4.4). `provider.sort` is not sent: sticky routing
-     * relies on `session_id` instead of alternating upstreams.
+     * Provider extras for [conn]: reasoning effort plus streaming usage where the slot supports
+     * them; custom connections send their own extra JSON. OpenCode Go sends only
+     * `stream_options.include_usage` — no `reasoning_effort` (acceptance on the chat route is
+     * undocumented) and no `cache_control` (the cache is keyed by the session header). On
+     * OpenRouter [withTools] omits `reasoning.exclude` so `reasoning_details` stays in the
+     * response and can be echoed back with the tool call (Section 4.4). `provider.sort` is not
+     * sent: sticky routing relies on `session_id` instead of alternating upstreams.
      */
     fun providerExtras(conn: LlmConnection, effort: String, withTools: Boolean): JSONObject? = when (conn.id) {
         LlmConnectionResolver.ID_OPENROUTER -> JSONObject()
@@ -115,6 +117,10 @@ internal object LlmWire {
             .put("reasoning_effort", effort)
             .put("stream_options", JSONObject().put("include_usage", true))
         LlmConnectionResolver.ID_CUSTOM -> parseExtraJson(conn.extraJson)
+        // OpenCode Go: usage in the stream only; no reasoning_effort (acceptance is undocumented)
+        // and no cache_control (the cache is keyed by the session header).
+        LlmConnectionResolver.ID_OPENCODE_GO -> JSONObject()
+            .put("stream_options", JSONObject().put("include_usage", true))
         else -> null
     }
 

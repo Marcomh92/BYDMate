@@ -267,6 +267,29 @@ class SettingsSearchIndexTest {
     }
 
     @Test
+    fun `chirp and opencode go entries are findable and deep link to their subpages`() {
+        assertSearchFinds("chirp", "assistant_chirp")
+        assertSearchFinds("chirp 3: hd", "assistant_chirp")
+        assertSearchFinds("cloud tts", "assistant_chirp")
+        assertSearchFinds("opencode", "assistant_opencode_go")
+        assertSearchFinds("opencode go", "assistant_opencode_go")
+        assertEquals(
+            SettingsDestination(
+                SettingsSection.ASSISTANT,
+                SettingsSearchIndex.SUBPAGE_ASSISTANT_VOICE,
+            ),
+            entryById("assistant_chirp").destination,
+        )
+        assertEquals(
+            SettingsDestination(
+                SettingsSection.ASSISTANT,
+                SettingsSearchIndex.SUBPAGE_ASSISTANT_CONNECTION,
+            ),
+            entryById("assistant_opencode_go").destination,
+        )
+    }
+
+    @Test
     fun `every assistant entry names a real assistant subpage or the root`() {
         val validSubpages = setOf(
             null,

@@ -44,6 +44,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import org.json.JSONTokener
+import java.util.UUID
 
 /**
  * Pull seam for the live car context of a turn (`<context>`; Section 4.5). Implemented by the
@@ -243,7 +244,10 @@ class TurnRunner(
                 nowMs = wallClock(),
             ),
         )
-        runRounds(state, detachedSystemMessages(profile), emptyList(), sessionId = null)
+        // One fresh session id per detached run, stable across its rounds: OpenRouter sticky
+        // routing and the OpenCode Go session header follow the run without touching the live
+        // conversation's id (the live session is isolated and its prefix cache stays intact).
+        runRounds(state, detachedSystemMessages(profile), emptyList(), sessionId = UUID.randomUUID().toString())
         return withContext(NonCancellable) {
             trace.turnEnded(outcomeLabel(state.outcome), clock())
             buildOutput(state, emptyList())

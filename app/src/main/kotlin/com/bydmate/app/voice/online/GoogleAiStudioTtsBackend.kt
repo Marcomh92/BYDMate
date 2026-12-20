@@ -175,8 +175,8 @@ class GoogleAiStudioTtsBackend(
         private const val TAG = "GoogleAiStudioTts"
         private val JSON_MEDIA = "application/json".toMediaType()
 
-        /** Default Gemini TTS model; Settings may pick the fast variant instead. */
-        const val MODEL = OnlineProviderCatalog.GEMINI_QUALITY_MODEL
+        /** Default Gemini TTS model (the fast tier, catalog default); Settings may pick quality instead. */
+        const val MODEL = OnlineProviderCatalog.GEMINI_FAST_MODEL
 
         private const val PCM_RATE = OnlineProviderCatalog.SAMPLE_RATE
         private const val MIN_AUDIO_BYTES = 256

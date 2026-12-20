@@ -110,6 +110,7 @@ private data class KeyPillSpec(
 
 private fun primaryKeyBlank(state: SettingsUiState, primaryId: String): Boolean = when (primaryId) {
     LlmConnectionResolver.ID_GOOGLE -> state.googleApiKey.isBlank()
+    LlmConnectionResolver.ID_OPENCODE_GO -> state.openCodeGoApiKey.isBlank()
     LlmConnectionResolver.ID_CUSTOM -> state.customApiKey.isBlank()
     else -> state.openRouterApiKey.isBlank()
 }
@@ -229,6 +230,7 @@ internal fun VoiceSettingsContent(
             viewModel = viewModel,
             onBack = { openPage(AssistantPage.MAIN) },
             onOpenConnection = { openPage(AssistantPage.CONNECTION) },
+            onOpenLanguage = { openPage(AssistantPage.LANGUAGE) },
         )
         AssistantPage.BUTTON -> AssistantButtonPage(
             state = state,
@@ -448,6 +450,7 @@ private fun AssistantSummaryTiles(
     val connValue = if (state.agentEnabled) {
         when (primaryId) {
             LlmConnectionResolver.ID_GOOGLE -> stringResource(R.string.setup_conn_google_title)
+            LlmConnectionResolver.ID_OPENCODE_GO -> stringResource(R.string.setup_conn_opencode_go_title)
             LlmConnectionResolver.ID_CUSTOM -> state.customName.ifBlank {
                 stringResource(R.string.settings_conn_custom_title)
             }
@@ -459,6 +462,7 @@ private fun AssistantSummaryTiles(
     val connSecondLine = if (state.agentEnabled) {
         when (primaryId) {
             LlmConnectionResolver.ID_GOOGLE -> state.googleModel.ifBlank { LlmConnectionResolver.DEFAULT_GOOGLE_MODEL }
+            LlmConnectionResolver.ID_OPENCODE_GO -> state.openCodeGoModel.ifBlank { LlmConnectionResolver.DEFAULT_OPENCODE_GO_MODEL }
             LlmConnectionResolver.ID_CUSTOM -> state.customModel.ifBlank { null }
             else -> state.openRouterModelName.ifBlank { state.openRouterModel }.ifBlank { null }
         }
@@ -479,6 +483,10 @@ private fun AssistantSummaryTiles(
         when (state.ttsSource) {
             OnlineVoiceCatalog.GEMINI -> {
                 onlineVoiceTileValue(OnlineVoiceCatalog.GEMINI, currentGender, voiceLanguage, state) to
+                    stringResource(R.string.settings_assistant_voice_online_sub)
+            }
+            OnlineVoiceCatalog.CHIRP -> {
+                onlineVoiceTileValue(OnlineVoiceCatalog.CHIRP, currentGender, voiceLanguage, state) to
                     stringResource(R.string.settings_assistant_voice_online_sub)
             }
             OnlineVoiceCatalog.SEED -> {

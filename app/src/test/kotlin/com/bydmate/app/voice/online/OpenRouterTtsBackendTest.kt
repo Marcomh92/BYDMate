@@ -100,6 +100,20 @@ class OpenRouterTtsBackendTest {
     }
 
     @Test
+    fun `gemini model constant follows the flash-lite catalog default`() {
+        assertEquals("google/gemini-3.8-flash-lite-tts", OpenRouterTtsBackend.GEMINI_MODEL)
+        assertEquals(
+            "google/" + OnlineProviderCatalog.GEMINI_FAST_MODEL,
+            OpenRouterTtsBackend.GEMINI_MODEL,
+        )
+        // A stored bare Flash choice still maps to its OpenRouter id.
+        assertEquals(
+            "google/gemini-3.8-flash-tts",
+            OpenRouterTtsBackend.openRouterModelId(OnlineProviderCatalog.GEMINI_QUALITY_MODEL),
+        )
+    }
+
+    @Test
     fun `configured is false when OpenRouter is not set up`() = runTest {
         coEvery { connections.get(LlmConnectionResolver.ID_OPENROUTER) } returns null
         assertFalse(backend.configured())

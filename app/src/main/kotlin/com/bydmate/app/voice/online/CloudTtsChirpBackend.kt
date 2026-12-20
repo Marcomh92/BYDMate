@@ -1,0 +1,190 @@
+package com.bydmate.app.voice.online
+
+import android.util.Log
+import com.bydmate.app.agent.LlmConnectionResolver
+import com.bydmate.app.data.remote.HttpPrewarm
+import com.bydmate.app.voice.TtsGender
+import com.bydmate.app.voice.VoiceLanguage
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONException
+import org.json.JSONObject
+import java.io.IOException
+import java.util.Base64
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * Chirp 3: HD speech through the Cloud Text-to-Speech REST `v1/text:synthesize` endpoint,
+ * authenticated with the user's existing Google (Gemini) API key (`x-goog-api-key`).
+ *
+ * One request per clause returns a base64 LINEAR16 24 kHz WAV. The router treats this backend
+ * as streaming-capable only in the sense that it delivers one whole-clause chunk from
+ * [synthesizeStream]: clause N+1 is synthesized while clause N plays, so only the first
+ * clause's synthesis is exposed. Plain `input.text` only — no SSML or markup.
+ */
+class CloudTtsChirpBackend(
+    private val voiceFor: (TtsGender) -> String,
+    private val languageFor: () -> VoiceLanguage,
+    http: OkHttpClient,
+    private val connections: LlmConnectionResolver,
+) : OnlineTtsBackend {
+
+    // Unary request shape: one bounded whole-call budget.
+    private val ttsHttp = http.forUnary()
+    private val resampledLogged = AtomicBoolean(false)
+
+    override val id: String = OnlineProviderCatalog.CHIRP
+
+    override suspend fun configured(): Boolean =
+        connections.get(LlmConnectionResolver.ID_GOOGLE) != null
+
+    override suspend fun prewarm() {
+        connections.get(LlmConnectionResolver.ID_GOOGLE)?.let { HttpPrewarm.fire(ttsHttp, HOST) }
+    }
+
+    /**
+     * The full Chirp voice name carries the locale, so a phrase must never replay across
+     * languages or voices: `chirp|texttospeech|<locale>-Chirp3-HD-<Star>|linear16|24000`.
+     */
+    override suspend fun voiceIdentity(gender: TtsGender): String =
+        "chirp|texttospeech|${fullVoiceName(voiceFor(gender), languageFor())}|linear16|$PCM_RATE"
+
+    /** Reports streaming capability so the router prefetches clause N+1 while clause N plays. */
+    override suspend fun streamCapabilities(): StreamCapabilities =
+        StreamCapabilities(PCM_RATE, wordAlignment = false)
+
+    override suspend fun synthesize(text: String, gender: TtsGender): TtsPcm =
+        withContext(Dispatchers.IO) {
+            synthesizeClause(text, voiceFor(gender), languageFor())
+        }
+
+    /** Delivers the whole clause as one chunk; prefetch runs this one clause ahead. */
+    override suspend fun synthesizeStream(request: SpeechRequest, sink: SpeechChunkSink) {
+        withContext(Dispatchers.IO) {
+            val star = request.voice.ifBlank { voiceFor(request.gender) }
+            val pcm = synthesizeClause(request.text, star, languageFor())
+            sink.onChunk(SpeechChunk(request.clauseId, 0, pcm.samples, pcm.sampleRate))
+        }
+    }
+
+    private suspend fun synthesizeClause(text: String, star: String, language: VoiceLanguage): TtsPcm {
+        val connection = connections.get(LlmConnectionResolver.ID_GOOGLE)
+            ?: throw IOException("Chirp TTS: Google API key not configured")
+        val fullName = fullVoiceName(star, language)
+        Log.d(TAG, "synthesize voice=$fullName lang=${language.code} chars=${text.length}")
+        val payload = JSONObject().apply {
+            put("input", JSONObject().put("text", text))
+            put(
+                "voice",
+                JSONObject()
+                    .put("languageCode", chirpLocale(language))
+                    .put("name", fullName),
+            )
+            put(
+                "audioConfig",
+                JSONObject()
+                    .put("audioEncoding", "LINEAR16")
+                    .put("sampleRateHertz", PCM_RATE),
+            )
+        }
+        val request = Request.Builder()
+            .url(SYNTHESIZE_URL)
+            .addHeader("x-goog-api-key", connection.apiKey)
+            .post(payload.toString().toRequestBody(JSON_MEDIA))
+            .build()
+        val call = ttsHttp.newCall(request)
+        val body = callWithCancelWatcher(call) {
+            call.execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) throw httpError(resp.code, raw, connection.apiKey)
+                raw
+            }
+        }
+        return normalizeRate(decodeResponse(body))
+    }
+
+    /** Decodes the base64 RIFF/WAVE payload; the WAV header's rate is authoritative. */
+    private fun decodeResponse(body: String): TtsPcm {
+        val json = try {
+            JSONObject(body)
+        } catch (e: JSONException) {
+            chirpFailure("Chirp TTS: malformed response", e)
+        }
+        val encoded = json.optString("audioContent")
+        if (encoded.isEmpty()) chirpFailure("Chirp TTS: response carried no audio")
+        val bytes = runCatching { Base64.getDecoder().decode(encoded) }
+            .getOrElse { chirpFailure("Chirp TTS: undecodable audio payload", it) }
+        if (bytes.size < MIN_AUDIO_BYTES) chirpFailure("Chirp TTS: empty audio (${bytes.size} bytes)")
+        val pcm = runCatching { WavCodec.decodeWav(bytes) }
+            .getOrElse { chirpFailure("Chirp TTS: undecodable WAV audio", it) }
+        if (pcm.samples.isEmpty()) chirpFailure("Chirp TTS: empty audio")
+        return pcm
+    }
+
+    /** The reply must play at one rate: resample any WAV whose header disagrees with 24 kHz. */
+    private fun normalizeRate(pcm: TtsPcm): TtsPcm {
+        if (pcm.sampleRate <= 0) throw IOException("Chirp TTS: invalid WAV sample rate ${pcm.sampleRate}")
+        if (pcm.sampleRate == PCM_RATE) return pcm
+        if (resampledLogged.compareAndSet(false, true)) {
+            Log.i(TAG, "Chirp TTS: resampling ${pcm.sampleRate} Hz WAV to $PCM_RATE Hz")
+        }
+        val resampler = PcmResampler(pcm.sampleRate, PCM_RATE)
+        val head = resampler.process(pcm.samples)
+        val tail = resampler.flush()
+        val out = FloatArray(head.size + tail.size)
+        head.copyInto(out, 0)
+        tail.copyInto(out, head.size)
+        return TtsPcm(out, PCM_RATE)
+    }
+
+    private fun httpError(code: Int, raw: String, apiKey: String): IOException {
+        if (code == 403 && raw.contains("SERVICE_DISABLED")) {
+            return IOException("Chirp TTS: Cloud Text-to-Speech API is not enabled for this Google key's project")
+        }
+        // Bounded and redacted like GoogleAiStudioTtsBackend.httpError; the key travels in a
+        // header and is masked here in case a gateway ever echoes it in the error body.
+        val redacted = if (apiKey.isBlank()) raw else raw.replace(apiKey, "[redacted]")
+        val detail = redacted.take(MAX_ERROR_CHARS).trim()
+        return IOException(if (detail.isEmpty()) "Chirp TTS HTTP $code" else "Chirp TTS HTTP $code: $detail")
+    }
+
+    companion object {
+        private const val TAG = "CloudTtsChirp"
+        private const val HOST = "https://texttospeech.googleapis.com/v1"
+        internal const val SYNTHESIZE_URL = "$HOST/text:synthesize"
+        internal const val PCM_RATE = OnlineProviderCatalog.SAMPLE_RATE
+        private const val MIN_AUDIO_BYTES = 256
+        private const val MAX_ERROR_CHARS = 2_000
+        private val JSON_MEDIA = "application/json".toMediaType()
+
+        /**
+         * Cloud Text-to-Speech locale for [language]. Arabic is the regional `ar-XA`, unlike
+         * Gemini's region-free `ar`. KK and UZ have no Chirp 3: HD voices and the catalog policy
+         * keeps them off this backend; `en-US` is only a safe last resort.
+         */
+        internal fun chirpLocale(language: VoiceLanguage): String = when (language) {
+            VoiceLanguage.RU -> "ru-RU"
+            VoiceLanguage.EN -> "en-US"
+            VoiceLanguage.ES -> "es-ES"
+            VoiceLanguage.PL -> "pl-PL"
+            VoiceLanguage.RO -> "ro-RO"
+            VoiceLanguage.UK -> "uk-UA"
+            VoiceLanguage.AR -> "ar-XA"
+            VoiceLanguage.DE -> "de-DE"
+            VoiceLanguage.TR -> "tr-TR"
+            VoiceLanguage.NL -> "nl-NL"
+            VoiceLanguage.KK, VoiceLanguage.UZ -> "en-US"
+        }
+
+        /** Full Cloud TTS voice name: `<locale>-Chirp3-HD-<Star>`. */
+        internal fun fullVoiceName(star: String, language: VoiceLanguage): String =
+            "${chirpLocale(language)}-Chirp3-HD-$star"
+    }
+}
+
+private fun chirpFailure(message: String, cause: Throwable? = null): Nothing =
+    throw IOException(message, cause)

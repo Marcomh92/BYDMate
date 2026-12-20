@@ -34,6 +34,7 @@ import com.bydmate.app.voice.TtsModelManager
 import com.bydmate.app.voice.online.OnlineProviderCatalog
 import com.bydmate.app.voice.online.OnlineVoiceCatalog
 import com.bydmate.app.voice.online.OpenRouterTtsBackend
+import com.bydmate.app.voice.online.TtsLatencyStats
 import com.bydmate.app.voice.online.TtsRouter
 import java.io.File
 import java.io.FileWriter
@@ -79,6 +80,8 @@ class DiagnosticDumpWriter @Inject @Suppress("LongParameterList") constructor( /
     private val asrLoadGuard: com.bydmate.app.voice.AsrLoadGuard? = null,
     private val gigaAmModelManager: com.bydmate.app.voice.GigaAmModelManager? = null,
     private val asrModels: com.bydmate.app.voice.AsrModels? = null,
+    // Null in direct-constructor tests: the TTFA section is then skipped.
+    private val ttsLatencyStats: TtsLatencyStats? = null,
 ) {
 
     companion object {
@@ -542,6 +545,14 @@ class DiagnosticDumpWriter @Inject @Suppress("LongParameterList") constructor( /
                 }
                 val geminiTransport = if (geminiViaGoogle) "google" else "openrouter"
                 appendLine("tts: source=$source minimax_provider=$minimaxProvider offline_voice=$voice gender=$gender$onlineVoicePart models=[$modelsPart] gemini_transport=$geminiTransport")
+                // Per-identity TTFA (last 50 replies each): count and p50/p90 of both values.
+                // Only numbers and the voice identity; never key material. An empty ring still
+                // prints a marker so a field dump shows the stats are wired.
+                ttsLatencyStats?.let { stats ->
+                    val lines = stats.dumpLines()
+                    if (lines.isEmpty()) appendLine("ttfa identity=(none) count=0")
+                    else lines.forEach { appendLine(it) }
+                }
             } catch (e: Exception) {
                 appendLine("(failed to gather tts source: ${e.message})")
             }

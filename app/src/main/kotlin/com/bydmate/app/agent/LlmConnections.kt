@@ -22,9 +22,10 @@ data class LlmConnection(
 )
 
 /**
- * Resolves the three connection slots (OpenRouter / Google / custom) from the settings
- * table. A connection is "configured" when every field it needs is non-blank; Google
- * defaults to [DEFAULT_GOOGLE_MODEL] when its model is blank so only the key is required.
+ * Resolves the four connection slots (OpenRouter / Google / OpenCode Go / custom) from the
+ * settings table. A connection is "configured" when every field it needs is non-blank; Google
+ * and OpenCode Go default their model ([DEFAULT_GOOGLE_MODEL],
+ * [DEFAULT_OPENCODE_GO_MODEL]) when blank, so only the key is required.
  */
 @Singleton
 class LlmConnectionResolver @Inject constructor(
@@ -57,6 +58,17 @@ class LlmConnectionResolver @Inject constructor(
                 str(SettingsRepository.KEY_GOOGLE_MODEL).ifBlank { DEFAULT_GOOGLE_MODEL },
             )
         }
+        ID_OPENCODE_GO -> {
+            val key = str(SettingsRepository.KEY_OPENCODE_GO_API_KEY)
+            if (key.isBlank()) null
+            else LlmConnection(
+                ID_OPENCODE_GO,
+                "OpenCode Go",
+                OPENCODE_GO_BASE_URL,
+                key,
+                str(SettingsRepository.KEY_OPENCODE_GO_MODEL).ifBlank { DEFAULT_OPENCODE_GO_MODEL },
+            )
+        }
         ID_CUSTOM -> {
             val url = str(SettingsRepository.KEY_CUSTOM_BASE_URL).trim().trimEnd('/')
             val key = str(SettingsRepository.KEY_CUSTOM_API_KEY)
@@ -73,7 +85,7 @@ class LlmConnectionResolver @Inject constructor(
     }
 
     suspend fun configured(): List<LlmConnection> =
-        listOf(ID_OPENROUTER, ID_GOOGLE, ID_CUSTOM).mapNotNull { get(it) }
+        listOf(ID_OPENROUTER, ID_GOOGLE, ID_OPENCODE_GO, ID_CUSTOM).mapNotNull { get(it) }
 
     /**
      * The chosen primary slot, or — when it is unset or not fully configured — the first
@@ -106,13 +118,21 @@ class LlmConnectionResolver @Inject constructor(
     companion object {
         const val ID_OPENROUTER = "openrouter"
         const val ID_GOOGLE = "google"
+        const val ID_OPENCODE_GO = "opencode_go"
         const val ID_CUSTOM = "custom"
         const val OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
         const val GOOGLE_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
+
+        /** OpenCode Go chat-completions base; its model list lives at `/inference/go/v1/models`. */
+        const val OPENCODE_GO_BASE_URL = "https://opencode.ai/inference/go/openai/v1"
+
         /** Default for new users only: the Lite tier, cheapest and fastest of the current line,
          *  which is what the voice path is tuned for. */
         const val DEFAULT_OPENROUTER_MODEL = "google/gemini-3.5-flash-lite"
         const val DEFAULT_GOOGLE_MODEL = "gemini-3.5-flash-lite"
+
+        /** OpenCode Go default: a chat-completions-native fast-tier model with tools. */
+        const val DEFAULT_OPENCODE_GO_MODEL = "glm-5.3-flash"
         /** English fallback of resource [R.string.assistant_connection_custom_default] for
          *  non-Context callers only. The Hilt-injected resolver reads the localized resource. */
         internal const val FALLBACK_CUSTOM_LABEL = "Custom"

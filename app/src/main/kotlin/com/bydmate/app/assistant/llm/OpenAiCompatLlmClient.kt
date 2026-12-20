@@ -3,6 +3,7 @@ package com.bydmate.app.assistant.llm
 import android.util.Log
 import com.bydmate.app.agent.LlmConnection
 import com.bydmate.app.agent.LlmConnectionResolver
+import com.bydmate.app.agent.LlmRequestHeaders
 import com.bydmate.app.data.remote.LlmHttpException
 import com.bydmate.app.data.remote.LlmStreamTimeoutException
 import com.bydmate.app.data.remote.LlmStreamTimeoutStage
@@ -18,8 +19,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * [LlmClient] over the OpenAI-compatible connections configured in settings, reusing
- * [OpenRouterClient] for the raw SSE transport and [LlmConnectionResolver] for the three
- * slots (primary, fallback, custom extras).
+ * [OpenRouterClient] for the raw SSE transport and [LlmConnectionResolver] for the four
+ * slots (OpenRouter, Google, OpenCode Go, custom).
  *
  * Recovery (Section 4.4): a retryable failure on the starting connection is retried once
  * while no non-blank text delta reached the caller and less than [LlmBudgets.retryWindowMs]
@@ -35,8 +36,8 @@ import java.util.concurrent.atomic.AtomicBoolean
  * Construct through [create] (production wiring) or the internal constructor with an
  * explicit [LlmSettingsProvider] and [LlmStripPolicy]; there is deliberately no `@Inject`
  * constructor, so DI cannot bind the placeholder [LlmSettingsProvider.Default] by accident.
- * The strip policy defaults to [LlmStripPolicy.Default]: OpenRouter routes strip committed
- * metadata, Google direct keeps it.
+ * The strip policy defaults to [LlmStripPolicy.Default]: OpenRouter and OpenCode Go routes
+ * strip committed metadata, Google direct and custom keep it.
  */
 class OpenAiCompatLlmClient internal constructor(
     private val client: OpenRouterClient,
@@ -229,6 +230,7 @@ class OpenAiCompatLlmClient internal constructor(
             firstByteTimeoutMs = budgets.firstByteTimeoutMs,
             idleTimeoutMs = budgets.idleTimeoutMs,
             totalTimeoutMs = budgets.totalTimeoutMs,
+            headers = LlmRequestHeaders.forConnection(conn, request.sessionId),
         )
         val raw = try {
             client.chatStreamRaw(conn.baseUrl, conn.apiKey, rawRequest) { piece ->
@@ -277,7 +279,8 @@ class OpenAiCompatLlmClient internal constructor(
 
         /**
          * Creates the adapter for production wiring. [settings] is required; [stripPolicy]
-         * defaults to [LlmStripPolicy.Default] (OpenRouter strips, Google direct keeps).
+         * defaults to [LlmStripPolicy.Default] (OpenRouter and OpenCode Go strip, Google direct
+         * and custom keep).
          */
         fun create(
             client: OpenRouterClient,

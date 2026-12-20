@@ -69,6 +69,14 @@ class LlmProviderExtrasTest {
         assertFalse(or.has("stream_options"))
     }
 
+    // The one-shot helper has no OpenCode Go dialect: no reasoning knob is documented for
+    // the slot, so it sends nothing rather than borrowing another slot's fields.
+    @Test
+    fun `providerExtras sends nothing extra to the opencode go slot`() {
+        assertNull(LlmProviderExtras.providerExtras(conn(LlmConnectionResolver.ID_OPENCODE_GO), streaming = true))
+        assertNull(LlmProviderExtras.providerExtras(conn(LlmConnectionResolver.ID_OPENCODE_GO), streaming = false))
+    }
+
     @Test
     fun `providerExtras sends nothing extra to a custom endpoint`() {
         assertNull(LlmProviderExtras.providerExtras(conn(LlmConnectionResolver.ID_CUSTOM), streaming = true))

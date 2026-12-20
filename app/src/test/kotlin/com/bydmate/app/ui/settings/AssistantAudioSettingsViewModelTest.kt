@@ -136,6 +136,7 @@ class AssistantAudioSettingsViewModelTest {
             logTelegramSender = LogTelegramSender(logRecorder, settingsRepo, mockk(relaxed = true), appStrings),
             vehicleKindMonitor = mockk<VehicleKindMonitor>(relaxed = true),
             llmConnectionCheck = LlmConnectionCheck(llmConnectionResolver, openRouterClient, settingsRepo),
+            openCodeGoModels = mockk(relaxed = true),
         )
     }
 

@@ -360,7 +360,31 @@ class TurnRunnerTest {
         assertFalse("call must never be advertised in automation", "call" in advertised)
         assertFalse("card tools must never be advertised in automation", "show_card" in advertised)
         assertFalse("memory tools must never be advertised in automation", "remember" in advertised)
-        assertNull(fixture.llm.lastRequest().request.sessionId)
+        // One fresh session id per detached run, stable across its rounds: the OpenCode Go
+        // session header and OpenRouter sticky routing follow the run, never the live
+        // conversation id.
+        val detachedSessionIds = fixture.llm.requests.map { it.request.sessionId }
+        assertTrue("expected 2 rounds, got $detachedSessionIds", detachedSessionIds.size == 2)
+        assertTrue(
+            "session id must be a fresh UUID, got $detachedSessionIds",
+            detachedSessionIds.all { !it.isNullOrBlank() && runCatching { java.util.UUID.fromString(it) }.isSuccess },
+        )
+        assertEquals("one session id across the run's rounds", 1, detachedSessionIds.toSet().size)
+    }
+
+    @Test
+    fun `two detached runs get different session ids`() = runTest {
+        val fixture = fixture()
+        fixture.llm.enqueueText("One.")
+        fixture.llm.enqueueText("Two.")
+
+        fixture.engine.runDetached("First?")
+        fixture.engine.runDetached("Second?")
+
+        val sessionIds = fixture.llm.requests.map { it.request.sessionId }
+        assertEquals(2, sessionIds.size)
+        assertTrue(sessionIds.all { !it.isNullOrBlank() })
+        assertEquals("each run mints its own id", 2, sessionIds.toSet().size)
     }
 
     @Test

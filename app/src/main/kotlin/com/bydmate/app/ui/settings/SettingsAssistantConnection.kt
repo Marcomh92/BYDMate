@@ -67,7 +67,7 @@ import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.withFrameNanos
 
-private enum class ConnectionPanel { NONE, OPENROUTER_KEY, GOOGLE_KEY, CUSTOM_FORM, EXA_KEY, BRAVE_KEY }
+private enum class ConnectionPanel { NONE, OPENROUTER_KEY, GOOGLE_KEY, OPENCODE_GO_KEY, CUSTOM_FORM, EXA_KEY, BRAVE_KEY }
 
 @Composable
 internal fun AssistantConnectionPage(
@@ -143,6 +143,7 @@ internal fun AssistantConnectionPage(
             val panelForSlot = when (id) {
                 LlmConnectionResolver.ID_OPENROUTER -> ConnectionPanel.OPENROUTER_KEY
                 LlmConnectionResolver.ID_GOOGLE -> ConnectionPanel.GOOGLE_KEY
+                LlmConnectionResolver.ID_OPENCODE_GO -> ConnectionPanel.OPENCODE_GO_KEY
                 else -> null
             }
             if (openPanel == panelForSlot) {
@@ -197,6 +198,32 @@ internal fun AssistantConnectionPage(
                 if (promoteOnStore == LlmConnectionResolver.ID_GOOGLE || !state.googleConfigured) {
                     promoteOnStore = null
                     viewModel.reloadConnectionsAndSelectPrimary(LlmConnectionResolver.ID_GOOGLE)
+                } else {
+                    viewModel.reloadConnections()
+                }
+            },
+            onClose = {
+                openPanel = ConnectionPanel.NONE
+                promoteOnStore = null
+            },
+        )
+        ConnectionPanel.OPENCODE_GO_KEY -> ExpandableKeyPanelCard(
+            title = stringResource(R.string.setup_key_q_opencode_go),
+            slot = KeySlot.OPENCODE_GO,
+            keyEntryVm = keyEntryVm,
+            savedKey = state.openCodeGoApiKey,
+            isConfigured = state.openCodeGoConfigured,
+            savedModelLabel = state.openCodeGoModel.ifBlank { LlmConnectionResolver.DEFAULT_OPENCODE_GO_MODEL },
+            connTestRunning = state.connTestRunning == LlmConnectionResolver.ID_OPENCODE_GO,
+            connTestResult = state.connTestResults[LlmConnectionResolver.ID_OPENCODE_GO],
+            onTestSaved = {
+                Trace.event(TraceArea.USER, "settings_conn_test", "id" to LlmConnectionResolver.ID_OPENCODE_GO)
+                viewModel.testConnection(LlmConnectionResolver.ID_OPENCODE_GO)
+            },
+            onStored = {
+                if (promoteOnStore == LlmConnectionResolver.ID_OPENCODE_GO || !state.openCodeGoConfigured) {
+                    promoteOnStore = null
+                    viewModel.reloadConnectionsAndSelectPrimary(LlmConnectionResolver.ID_OPENCODE_GO)
                 } else {
                     viewModel.reloadConnections()
                 }
@@ -264,6 +291,16 @@ internal fun AssistantConnectionPage(
             selectedId = state.openRouterModel,
             onSelect = { viewModel.selectModel(it) },
             onDismiss = { viewModel.hideModelPicker() },
+        )
+    }
+
+    if (state.showOpenCodeGoModelPicker) {
+        OpenCodeGoModelPickerDialog(
+            models = state.openCodeGoModels,
+            loading = state.openCodeGoModelsLoading,
+            selectedId = state.openCodeGoModel.ifBlank { LlmConnectionResolver.DEFAULT_OPENCODE_GO_MODEL },
+            onSelect = { model -> viewModel.selectOpenCodeGoModel(model) },
+            onDismiss = { viewModel.hideOpenCodeGoModelPicker() },
         )
     }
 
@@ -404,26 +441,49 @@ private fun ConnectionSlotCards(
         )
     }
 
-    if (!wrap) {
-        Row(
-            modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            openRouterCard(Modifier.weight(1f).fillMaxHeight())
-            googleCard(Modifier.weight(1f).fillMaxHeight())
-            customCard(Modifier.weight(1f).fillMaxHeight())
-        }
-    } else {
-        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            openRouterCard(Modifier.fillMaxWidth())
-            googleCard(Modifier.fillMaxWidth())
-            customCard(Modifier.fillMaxWidth())
+    val openCodeGoCard: @Composable (Modifier) -> Unit = { mod ->
+        OpenCodeGoConnectionCard(
+            state = state,
+            onSelect = {
+                if (state.openCodeGoConfigured) {
+                    onSelectPrimary(LlmConnectionResolver.ID_OPENCODE_GO)
+                } else {
+                    onTapUnconfiguredCard(LlmConnectionResolver.ID_OPENCODE_GO, ConnectionPanel.OPENCODE_GO_KEY)
+                }
+            },
+            onOpenPanel = { onOpenPanel(ConnectionPanel.OPENCODE_GO_KEY) },
+            onTest = { onTest(LlmConnectionResolver.ID_OPENCODE_GO) },
+            onDeleteKey = { onDeleteKey(LlmConnectionResolver.ID_OPENCODE_GO) },
+            modifier = mod,
+        )
+    }
+
+    // Four cards in one row squeeze the OpenCode Go title and notes below ~600 dp, so they stack
+    // full-width there (like SettingRows at 480 dp) instead of wrapping one character per line.
+    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+        if (wrap || maxWidth < 600.dp) {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                openRouterCard(Modifier.fillMaxWidth())
+                googleCard(Modifier.fillMaxWidth())
+                openCodeGoCard(Modifier.fillMaxWidth())
+                customCard(Modifier.fillMaxWidth())
+            }
+        } else {
+            Row(
+                modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                openRouterCard(Modifier.weight(1f).fillMaxHeight())
+                googleCard(Modifier.weight(1f).fillMaxHeight())
+                openCodeGoCard(Modifier.weight(1f).fillMaxHeight())
+                customCard(Modifier.weight(1f).fillMaxHeight())
+            }
         }
     }
 }
 
 @Composable
-private fun connCheckSummary(status: CheckStatus?): Pair<String, Color> {
+internal fun connCheckSummary(status: CheckStatus?): Pair<String, Color> {
     val colors = BydTheme.colors
     val locale = activeLocale()
     return when (val line = KeyCheckLine.of(status ?: CheckStatus.Unchecked, locale = locale)) {
@@ -436,11 +496,12 @@ private fun connCheckSummary(status: CheckStatus?): Pair<String, Color> {
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun ConnectionSlotCard(
+internal fun ConnectionSlotCard(
     title: String,
     statusText: String,
     statusColor: Color,
     warningText: String?,
+    noteText: String? = null,
     testResult: String?,
     selected: Boolean,
     onSelect: () -> Unit,
@@ -500,6 +561,14 @@ private fun ConnectionSlotCard(
                 Text(
                     text = warningText,
                     color = colors.socYellow,
+                    fontSize = 13.sp,
+                    lineHeight = 18.sp,
+                )
+            }
+            if (!noteText.isNullOrBlank()) {
+                Text(
+                    text = noteText,
+                    color = colors.textSecondary,
                     fontSize = 13.sp,
                     lineHeight = 18.sp,
                 )

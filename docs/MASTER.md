@@ -36,6 +36,9 @@ Kotlin, Jetpack Compose (Material3), Android 10+. Gradle build. Vehicle data is 
 - **Info card** — a native-template card in the single `ui/assistant` card window (entity/list/confirmation/info), shown by card tools, the default-card policy, or the sensitive-action gate; visible time is the "Card time" setting (default 15 s, +10 s for lists/confirmations); cards never scroll and never take focus (AV-02, AV-12)
 - **Route facts** — live Google Maps destination/remaining time/remaining distance/arrival reported to the assistant (`navdata/NavRouteFacts.kt`); facts expire after 90 s (`ROUTE_FACTS_TIMEOUT_MS`), distinct from the tracked route's 4 h freshness (`NavigationStateStore.MAX_ROUTE_AGE_MS`); unknown fields are omitted, never fabricated (INV-308)
 - **Multiple matches** — a lookup result carrying refs plus labels (`multiple`, no screen, no dial) resolved later by ref/selection or an explicit `show_list` card (ADR-015 kept, ADR-016); with cards off, options named in the spoken reply are recorded as list items so a voice pick satisfies the two-step gate (AV-04)
+- **OpenCode Go slot** — the fourth fixed LLM connection (`opencode_go`, ADR-017): chat-completions wire only, session carried in the `x-opencode-session` header, never the default primary; no STT/TTS/search
+- **Chirp 3: HD** — a `chirp` online TTS source over Cloud Text-to-Speech REST (`text:synthesize`) on the existing Google key, one request per clause with prefetch (ADR-017); no Chirp voices for KK/UZ
+- **TTFA** — time-to-first-audio per reply (`TtsLatencyStats`, ADR-017): first-chunk and first-audio-written offsets from first clause enqueued, logged per reply and summarized (count/p50/p90) in diagnostics
 
 ## Where to start
 

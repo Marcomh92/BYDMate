@@ -243,7 +243,7 @@ fun KeyEntryPanel(
                         },
                     )
                 }
-                val isCheckableSlot = slot == KeySlot.OPENROUTER || slot == KeySlot.GOOGLE || slot == KeySlot.CUSTOM
+                val isCheckableSlot = slot in CHECKABLE_KEY_SLOTS
                 val saveButton: @Composable () -> Unit = {
                     SetupGhostButton(
                         text = stringResource(
@@ -605,3 +605,10 @@ private fun keyFieldColors() = BydTheme.colors.let { colors ->
         unfocusedContainerColor = colors.navyMid,
     )
 }
+
+private val CHECKABLE_KEY_SLOTS = setOf(
+    KeySlot.OPENROUTER,
+    KeySlot.GOOGLE,
+    KeySlot.OPENCODE_GO,
+    KeySlot.CUSTOM,
+)

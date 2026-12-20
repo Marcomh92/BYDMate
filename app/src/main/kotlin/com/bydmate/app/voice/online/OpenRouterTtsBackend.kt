@@ -103,7 +103,8 @@ class OpenRouterTtsBackend(
 
         // Successor of gemini-3.1-flash-tts-preview, which Google retires on 2026-11-17 (#423).
         // Same endpoint and voices; listed at openrouter.ai/api/v1/models?output_modalities=speech.
-        const val GEMINI_MODEL = "google/gemini-3.8-flash-tts"
+        // The catalog default (fast tier) is what an unset preference resolves to.
+        const val GEMINI_MODEL = "google/" + OnlineProviderCatalog.GEMINI_FAST_MODEL
 
         /**
          * Maps an [OnlineProviderCatalog] Gemini model id (a bare Google id) to the OpenRouter id

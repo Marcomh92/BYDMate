@@ -74,6 +74,51 @@ class LlmConnectionResolverTest {
     }
 
     @Test
+    fun `opencode go needs only a key and defaults to the flash model`() = runTest {
+        stub(SettingsRepository.KEY_OPENCODE_GO_API_KEY to "oc-key")
+        val c = resolver.get(LlmConnectionResolver.ID_OPENCODE_GO)
+        assertEquals(
+            LlmConnection(
+                id = "opencode_go",
+                label = "OpenCode Go",
+                baseUrl = LlmConnectionResolver.OPENCODE_GO_BASE_URL,
+                apiKey = "oc-key",
+                model = LlmConnectionResolver.DEFAULT_OPENCODE_GO_MODEL,
+            ),
+            c,
+        )
+        assertEquals("https://opencode.ai/inference/go/openai/v1", c!!.baseUrl)
+        assertEquals("glm-5.3-flash", c.model)
+    }
+
+    @Test
+    fun `opencode go uses the stored model when one is set`() = runTest {
+        stub(
+            SettingsRepository.KEY_OPENCODE_GO_API_KEY to "oc-key",
+            SettingsRepository.KEY_OPENCODE_GO_MODEL to "kimi-k3",
+        )
+        assertEquals("kimi-k3", resolver.get(LlmConnectionResolver.ID_OPENCODE_GO)!!.model)
+    }
+
+    @Test
+    fun `opencode go without a key is not configured even with a model`() = runTest {
+        stub(SettingsRepository.KEY_OPENCODE_GO_MODEL to "kimi-k3")
+        assertNull(resolver.get(LlmConnectionResolver.ID_OPENCODE_GO))
+    }
+
+    @Test
+    fun `opencode go resolves as primary and fallback when selected`() = runTest {
+        stub(
+            SettingsRepository.KEY_AGENT_PRIMARY_CONN to LlmConnectionResolver.ID_OPENCODE_GO,
+            SettingsRepository.KEY_AGENT_FALLBACK_CONN to LlmConnectionResolver.ID_GOOGLE,
+            SettingsRepository.KEY_OPENCODE_GO_API_KEY to "oc-key",
+            SettingsRepository.KEY_GOOGLE_API_KEY to "g",
+        )
+        assertEquals(LlmConnectionResolver.ID_OPENCODE_GO, resolver.primary()!!.id)
+        assertEquals(LlmConnectionResolver.ID_GOOGLE, resolver.fallback()!!.id)
+    }
+
+    @Test
     fun `custom needs url key and model, trailing slash trimmed, blank name defaults`() = runTest {
         stub(
             SettingsRepository.KEY_CUSTOM_BASE_URL to "https://api.deepseek.com/v1/",
@@ -187,6 +232,7 @@ class LlmConnectionResolverTest {
             SettingsRepository.KEY_OPENROUTER_API_KEY to "sk",
             SettingsRepository.KEY_OPENROUTER_MODEL to "or-m",
             SettingsRepository.KEY_GOOGLE_API_KEY to "g",
+            SettingsRepository.KEY_OPENCODE_GO_API_KEY to "oc",
             SettingsRepository.KEY_CUSTOM_BASE_URL to "https://x/v1",
             SettingsRepository.KEY_CUSTOM_API_KEY to "ck",
             SettingsRepository.KEY_CUSTOM_MODEL to "cm",
@@ -195,6 +241,7 @@ class LlmConnectionResolverTest {
             listOf(
                 LlmConnectionResolver.ID_OPENROUTER,
                 LlmConnectionResolver.ID_GOOGLE,
+                LlmConnectionResolver.ID_OPENCODE_GO,
                 LlmConnectionResolver.ID_CUSTOM,
             ),
             resolver.configured().map { it.id },

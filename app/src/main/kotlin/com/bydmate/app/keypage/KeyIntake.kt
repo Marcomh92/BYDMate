@@ -51,7 +51,7 @@ class KeyIntake @Inject constructor(
         KeySlot.TELEGRAM_BOT -> submitTelegramBot(submission)
         KeySlot.ABRP_TOKEN -> saveDirect(slot, SettingsRepository.KEY_ABRP_USER_TOKEN, submission.key)
         KeySlot.WEBHOOK_URL -> saveDirect(slot, SettingsRepository.KEY_WEBHOOK_URL, submission.key)
-        KeySlot.OPENROUTER, KeySlot.GOOGLE, KeySlot.CUSTOM -> submitLlm(slot, submission)
+        KeySlot.OPENROUTER, KeySlot.GOOGLE, KeySlot.OPENCODE_GO, KeySlot.CUSTOM -> submitLlm(slot, submission)
     }
 
     /** Default label for an unnamed custom connection: the app-language resource when injected, else the English fallback. */
@@ -134,26 +134,11 @@ class KeyIntake @Inject constructor(
         slot: KeySlot,
         submission: KeySubmission,
     ): Pair<LlmConnection, Map<String, String>> = when (slot) {
-        KeySlot.OPENROUTER -> {
-            val savedModel = settings.getString(SettingsRepository.KEY_OPENROUTER_MODEL, "")
-            val model = savedModel.ifBlank { LlmConnectionResolver.DEFAULT_OPENROUTER_MODEL }
-            val conn = LlmConnection(
-                id = LlmConnectionResolver.ID_OPENROUTER,
-                label = "OpenRouter",
-                baseUrl = LlmConnectionResolver.OPENROUTER_BASE_URL,
-                apiKey = submission.key,
-                model = model,
-            )
-            val values = buildMap {
-                put(SettingsRepository.KEY_OPENROUTER_API_KEY, submission.key)
-                if (savedModel.isBlank()) put(SettingsRepository.KEY_OPENROUTER_MODEL, model)
-            }
-            conn to values
-        }
+        KeySlot.OPENROUTER -> prepareOpenRouterCandidate(settings, submission)
         KeySlot.GOOGLE -> {
             val model = settings.getString(SettingsRepository.KEY_GOOGLE_MODEL, "")
                 .ifBlank { LlmConnectionResolver.DEFAULT_GOOGLE_MODEL }
-            val conn = LlmConnection(
+            val conn = llmConnection(
                 id = LlmConnectionResolver.ID_GOOGLE,
                 label = "Google",
                 baseUrl = LlmConnectionResolver.GOOGLE_BASE_URL,
@@ -162,26 +147,19 @@ class KeyIntake @Inject constructor(
             )
             conn to mapOf(SettingsRepository.KEY_GOOGLE_API_KEY to submission.key)
         }
-        KeySlot.CUSTOM -> {
-            val url = submission.baseUrl.trim().trimEnd('/')
-            val name = settings.getString(SettingsRepository.KEY_CUSTOM_NAME, "")
-                .ifBlank { defaultCustomLabel() }
-            val extraJson = settings.getString(SettingsRepository.KEY_CUSTOM_EXTRA_JSON, "")
-            val conn = LlmConnection(
-                id = LlmConnectionResolver.ID_CUSTOM,
-                label = name,
-                baseUrl = url,
+        KeySlot.OPENCODE_GO -> {
+            val model = settings.getString(SettingsRepository.KEY_OPENCODE_GO_MODEL, "")
+                .ifBlank { LlmConnectionResolver.DEFAULT_OPENCODE_GO_MODEL }
+            val conn = llmConnection(
+                id = LlmConnectionResolver.ID_OPENCODE_GO,
+                label = "OpenCode Go",
+                baseUrl = LlmConnectionResolver.OPENCODE_GO_BASE_URL,
                 apiKey = submission.key,
-                model = submission.model,
-                extraJson = extraJson,
+                model = model,
             )
-            val values = mapOf(
-                SettingsRepository.KEY_CUSTOM_BASE_URL to url,
-                SettingsRepository.KEY_CUSTOM_API_KEY to submission.key,
-                SettingsRepository.KEY_CUSTOM_MODEL to submission.model,
-            )
-            conn to values
+            conn to mapOf(SettingsRepository.KEY_OPENCODE_GO_API_KEY to submission.key)
         }
+        KeySlot.CUSTOM -> prepareCustomCandidate(settings, submission, defaultCustomLabel())
         KeySlot.MINIMAX,
         KeySlot.ELEVENLABS,
         KeySlot.EXA,
@@ -191,6 +169,14 @@ class KeyIntake @Inject constructor(
         KeySlot.WEBHOOK_URL,
         -> error("Non-LLM slot $slot")
     }
+
+    private fun llmConnection(
+        id: String,
+        label: String,
+        baseUrl: String,
+        apiKey: String,
+        model: String,
+    ) = LlmConnection(id = id, label = label, baseUrl = baseUrl, apiKey = apiKey, model = model)
 
     private suspend fun storeValues(values: Map<String, String>) {
         if (values.size == 1) {
@@ -220,6 +206,7 @@ private object KeyIntakeFailureClassifier {
     private const val HTTP_FORBIDDEN = 403
     private const val HTTP_NOT_FOUND = 404
     private const val HTTP_TIMEOUT = 408
+    private const val HTTP_GONE = 410
     private const val HTTP_TOO_MANY_REQUESTS = 429
 
     fun classifyLlm(slot: KeySlot, cause: Throwable): FailureClassification {
@@ -231,6 +218,7 @@ private object KeyIntakeFailureClassifier {
             code !in HTTP_CLIENT_ERROR_RANGE -> FailureClassification(store = true, reason = KeyFailReason.SERVER_ERROR, httpCode = code)
             slot == KeySlot.OPENROUTER -> classifyOpenRouter4xx(code)
             slot == KeySlot.GOOGLE -> classifyGoogle4xx(code)
+            slot == KeySlot.OPENCODE_GO -> classifyOpenCodeGo4xx(code)
             else -> classifyCustom4xx(code)
         }
     }
@@ -277,6 +265,17 @@ private object KeyIntakeFailureClassifier {
             FailureClassification(store = false, reason = KeyFailReason.HTTP_OTHER, httpCode = code)
     }
 
+    private fun classifyOpenCodeGo4xx(code: Int): FailureClassification = when (code) {
+        HTTP_UNAUTHORIZED ->
+            FailureClassification(store = false, reason = KeyFailReason.KEY_INVALID, httpCode = code)
+        HTTP_PAYMENT_REQUIRED, HTTP_FORBIDDEN ->
+            FailureClassification(store = false, reason = KeyFailReason.PLAN_OR_ALLOWANCE, httpCode = code)
+        HTTP_NOT_FOUND, HTTP_GONE ->
+            FailureClassification(store = false, reason = KeyFailReason.MODEL_OR_ADDRESS, httpCode = code)
+        else ->
+            FailureClassification(store = false, reason = KeyFailReason.HTTP_OTHER, httpCode = code)
+    }
+
     private fun classifyCustom4xx(code: Int): FailureClassification = when (code) {
         HTTP_UNAUTHORIZED, HTTP_FORBIDDEN ->
             FailureClassification(store = false, reason = KeyFailReason.KEY_INVALID, httpCode = code)
@@ -305,4 +304,48 @@ private suspend fun saveTelegramToken(settings: SettingsRepository, value: Strin
     } else {
         settings.setString(SettingsRepository.KEY_TG_BACKUP_TOKEN, value)
     }
+}
+
+private suspend fun prepareOpenRouterCandidate(
+    settings: SettingsRepository,
+    submission: KeySubmission,
+): Pair<LlmConnection, Map<String, String>> {
+    val savedModel = settings.getString(SettingsRepository.KEY_OPENROUTER_MODEL, "")
+    val model = savedModel.ifBlank { LlmConnectionResolver.DEFAULT_OPENROUTER_MODEL }
+    val conn = LlmConnection(
+        id = LlmConnectionResolver.ID_OPENROUTER,
+        label = "OpenRouter",
+        baseUrl = LlmConnectionResolver.OPENROUTER_BASE_URL,
+        apiKey = submission.key,
+        model = model,
+    )
+    val values = buildMap {
+        put(SettingsRepository.KEY_OPENROUTER_API_KEY, submission.key)
+        if (savedModel.isBlank()) put(SettingsRepository.KEY_OPENROUTER_MODEL, model)
+    }
+    return conn to values
+}
+
+private suspend fun prepareCustomCandidate(
+    settings: SettingsRepository,
+    submission: KeySubmission,
+    fallbackLabel: String,
+): Pair<LlmConnection, Map<String, String>> {
+    val url = submission.baseUrl.trim().trimEnd('/')
+    val name = settings.getString(SettingsRepository.KEY_CUSTOM_NAME, "").ifBlank { fallbackLabel }
+    val extraJson = settings.getString(SettingsRepository.KEY_CUSTOM_EXTRA_JSON, "")
+    val conn = LlmConnection(
+        id = LlmConnectionResolver.ID_CUSTOM,
+        label = name,
+        baseUrl = url,
+        apiKey = submission.key,
+        model = submission.model,
+        extraJson = extraJson,
+    )
+    val values = mapOf(
+        SettingsRepository.KEY_CUSTOM_BASE_URL to url,
+        SettingsRepository.KEY_CUSTOM_API_KEY to submission.key,
+        SettingsRepository.KEY_CUSTOM_MODEL to submission.model,
+    )
+    return conn to values
 }

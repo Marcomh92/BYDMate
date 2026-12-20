@@ -52,6 +52,9 @@ class TtsRouterTest {
         @Volatile var lastQueue: FakeQueue? = null
         /** Released once playPcmStream has taken its first chunk: the player is really playing. */
         val streamChunkTaken = CountDownLatch(1)
+        /** When set, the first playPcmStream call parks on it after the first chunk (bounded),
+         *  so a test can prove work happening while clause playback is still unfinished. */
+        @Volatile var streamPlaybackGate: CountDownLatch? = null
 
         override fun isReady() = ready
         override fun speak(text: String): Boolean {
@@ -78,10 +81,15 @@ class TtsRouterTest {
         ): Boolean {
             val got = mutableListOf<Float>()
             var chunk = chunks.poll(5, TimeUnit.SECONDS)
+            var gateWaited = false
             while (chunk != null && chunk.isNotEmpty()) {
                 got += chunk.toList()
                 streamChunkTaken.countDown()
                 if (reportStreamProgress) progress?.onFramesWritten(got.size.toLong())
+                if (!gateWaited) {
+                    gateWaited = true
+                    streamPlaybackGate?.await(10, TimeUnit.SECONDS)
+                }
                 chunk = chunks.poll(5, TimeUnit.SECONDS)
             }
             playStreamCalls += got to sampleRate
@@ -121,7 +129,10 @@ class TtsRouterTest {
     }
 
     /** Counts synth and prewarm calls; synthesis always succeeds. */
-    private class CountingBackend(override val id: String = "minimax") : OnlineTtsBackend {
+    private class CountingBackend(
+        override val id: String = "minimax",
+        private val identity: String? = null,
+    ) : OnlineTtsBackend {
         val synthesized = java.util.Collections.synchronizedList(mutableListOf<Pair<String, TtsGender>>())
         @Volatile var prewarmCalls = 0
         override suspend fun synthesize(text: String, gender: TtsGender): TtsPcm {
@@ -130,6 +141,7 @@ class TtsRouterTest {
         }
         override suspend fun configured(): Boolean = true
         override suspend fun prewarm() { prewarmCalls++ }
+        override suspend fun voiceIdentity(gender: TtsGender): String? = identity
     }
 
     /** Polls [condition] on a real clock -- the router dispatches online work onto a real
@@ -395,6 +407,172 @@ class TtsRouterTest {
         assertEquals(2.0f, delegate.playPcmCalls[1].first[0])
     }
 
+    // Chirp-shaped backend: streaming-capable but delivers exactly one chunk per clause.
+    // Clause N+1 must be synthesized while clause N is still playing (playback gate shut).
+    @Test
+    fun `single-chunk streaming backend prefetches clause N+1 before clause N playback finishes`() {
+        val first = "The first test sentence plays now."
+        val second = "The second test sentence plays next."
+        val backend = StreamingBackend(mapOf(first to listOf(f(1f)), second to listOf(f(2f))))
+        val gate = CountDownLatch(1)
+        val delegate = FakeTtsEngine().apply { streamPlaybackGate = gate }
+        val router = TtsRouter(delegate = delegate, backends = listOf(backend), selectedSource = { "minimax" })
+        val queue = router.startQueue()!!
+        queue.enqueue("$first $second")
+        queue.finish()
+        try {
+            awaitTrue(deadlineMs = 8_000) { backend.streamed.size == 2 }
+            assertEquals(listOf(first, second), backend.streamed.toList())
+            assertTrue(
+                "clause N playback must have started while N+1 synthesizes",
+                delegate.streamChunkTaken.await(5, TimeUnit.SECONDS),
+            )
+            assertTrue(
+                "clause N playback must still be unfinished while N+1 synthesizes",
+                delegate.playStreamCalls.isEmpty(),
+            )
+        } finally {
+            gate.countDown()
+        }
+        awaitTrue { delegate.playStreamCalls.size == 2 }
+        assertEquals(
+            listOf(listOf(1f) to 24_000, listOf(2f) to 24_000),
+            delegate.playStreamCalls.toList(),
+        )
+    }
+
+    // --- TTFA: exactly one latency sample per reply, on both paths ---
+
+    @Test
+    fun `streamed reply records exactly one ttfa sample for its identity`() {
+        val first = "The first test sentence plays now."
+        val second = "The second test sentence plays next."
+        val identity = "test-stream|voice-a"
+        val stats = TtsLatencyStats()
+        val backend = StreamingBackend(
+            mapOf(first to listOf(f(1f), f(2f)), second to listOf(f(3f))),
+            identity = identity,
+        )
+        val delegate = FakeTtsEngine().apply { reportStreamProgress = true }
+        val router = TtsRouter(
+            delegate = delegate,
+            backends = listOf(backend),
+            selectedSource = { "minimax" },
+            latencyStats = stats,
+        )
+        val queue = router.startQueue()!!
+        queue.enqueue("$first $second")
+        queue.finish()
+
+        awaitTrue { delegate.playStreamCalls.size == 2 }
+        awaitTrue { stats.count(identity) == 1 }
+        // Both clauses fired speech-start progress; the per-reply CAS must keep one sample.
+        assertEquals(1, stats.count(identity))
+        val sample = stats.samples(identity).single()
+        assertTrue(sample.replyTtfaMs >= sample.firstChunkMs)
+        assertTrue(sample.firstChunkMs >= 0)
+    }
+
+    @Test
+    fun `unary whole-clause reply records exactly one ttfa sample for its identity`() {
+        val identity = "test-unary|voice-a"
+        val stats = TtsLatencyStats()
+        val backend = CountingBackend(identity = identity)
+        val delegate = FakeTtsEngine()
+        val router = TtsRouter(
+            delegate = delegate,
+            backends = listOf(backend),
+            selectedSource = { "minimax" },
+            latencyStats = stats,
+        )
+        val queue = router.startQueue()!!
+        queue.enqueue("Первое предложение здесь. Второе предложение здесь.")
+        queue.finish()
+
+        awaitTrue { delegate.playPcmCalls.size == 2 }
+        awaitTrue { stats.count(identity) == 1 }
+        assertEquals(1, stats.count(identity))
+        val sample = stats.samples(identity).single()
+        assertTrue(sample.replyTtfaMs >= sample.firstChunkMs)
+    }
+
+    @Test
+    fun `cached first clause plays but records no new ttfa sample`() {
+        val phrase = "Готово."
+        val identity = "test-cached|voice-a"
+        val stats = TtsLatencyStats()
+        val backend = StreamingBackend(mapOf(phrase to listOf(f(1f))), identity = identity)
+        val delegate = FakeTtsEngine().apply { reportStreamProgress = true }
+        val router = TtsRouter(
+            delegate = delegate,
+            backends = listOf(backend),
+            selectedSource = { "minimax" },
+            latencyStats = stats,
+        )
+        router.speak(phrase) // seed the phrase cache through the live unary path
+        awaitTrue { delegate.playPcmCalls.size == 1 }
+        Thread.sleep(150) // bounded settle so the seed reply's own sample (if any) has landed
+        val seedCount = stats.count(identity)
+
+        val queue = router.startQueue()!!
+        queue.enqueue(phrase)
+        queue.finish()
+        awaitTrue { delegate.playStreamCalls.size == 1 }
+
+        // The replay came from the phrase cache, so the backend was never streamed and the
+        // reply must not add a sample to the live-provider percentiles.
+        assertTrue(backend.streamed.isEmpty())
+        assertEquals(listOf(listOf(9f) to 24_000), delegate.playStreamCalls.toList())
+        assertEquals(seedCount, stats.count(identity))
+    }
+
+    @Test
+    fun `prefetched cached clause does not stamp ttfa ahead of the gated live first clause`() {
+        val first = "The first test sentence plays now."
+        val second = "Готово."
+        val identity = "test-prefetch-cache|voice-a"
+        val stats = TtsLatencyStats()
+        val gate = CountDownLatch(1)
+        val backend = StreamingBackend(
+            mapOf(first to listOf(f(1f)), second to listOf(f(2f))),
+            identity = identity,
+        ).apply {
+            holdText = first
+            holdLatch = gate
+        }
+        val delegate = FakeTtsEngine().apply { reportStreamProgress = true }
+        val router = TtsRouter(
+            delegate = delegate,
+            backends = listOf(backend),
+            selectedSource = { "minimax" },
+            latencyStats = stats,
+        )
+        router.speak(second) // seed the phrase cache for clause 2
+        awaitTrue { delegate.playPcmCalls.size == 1 }
+        Thread.sleep(150) // bounded settle, as above
+        val seedCount = stats.count(identity)
+
+        val queue = router.startQueue()!!
+        queue.enqueue("$first $second")
+        queue.finish()
+        try {
+            awaitTrue { backend.streamed.contains(first) }
+            // Window for the prefetch coroutine to emit clause 2's cached chunk while the
+            // live clause 1 is still held inside the backend.
+            Thread.sleep(250)
+        } finally {
+            gate.countDown()
+        }
+
+        awaitTrue { delegate.playStreamCalls.size == 2 }
+        // Exactly one new sample: the live first clause stamps T3. If the prefetched cache
+        // chunk stamped it instead, the sample would be excluded and the count would not move.
+        awaitTrue { stats.count(identity) == seedCount + 1 }
+        assertEquals(seedCount + 1, stats.count(identity))
+        val sample = stats.samples(identity).last()
+        assertTrue(sample.replyTtfaMs >= sample.firstChunkMs)
+    }
+
     // --- isReady(): online ready requires only backend.configured(), no delegate dependency ---
 
     @Test
@@ -640,8 +818,13 @@ class TtsRouterTest {
         private val failBefore: Set<String> = emptySet(),
         private val failAfterFirst: Set<String> = emptySet(),
         private val hang: Set<String> = emptySet(),
+        private val identity: String? = null,
     ) : OnlineTtsBackend {
+        /** When set, [synthesizeStream] parks before the first chunk of [holdText] (bounded). */
+        @Volatile var holdText: String? = null
+        @Volatile var holdLatch: CountDownLatch? = null
         override val id = "minimax"
+        override suspend fun voiceIdentity(gender: TtsGender): String? = identity
         val streamed: MutableList<String> = Collections.synchronizedList(mutableListOf())
         val synthesized: MutableList<String> = Collections.synchronizedList(mutableListOf())
         @Volatile var cancelled = false
@@ -654,6 +837,7 @@ class TtsRouterTest {
         override suspend fun streamCapabilities() = StreamCapabilities(24_000, wordAlignment = false)
         override suspend fun synthesizeStream(request: SpeechRequest, sink: SpeechChunkSink) {
             streamed += request.text
+            if (request.text == holdText) holdLatch?.await(10, TimeUnit.SECONDS)
             if (request.text in failBefore) throw IOException("stream refused")
             val list = chunks[request.text].orEmpty()
             list.firstOrNull()?.let { sink.onChunk(SpeechChunk(request.clauseId, 0, it, 24_000)) }

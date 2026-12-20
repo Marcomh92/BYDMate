@@ -15,6 +15,7 @@ import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.slot
 import kotlinx.coroutines.test.runTest
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -86,7 +87,7 @@ class KeyIntakeTest {
     @Test
     fun `openrouter rejected on 401 keeps previously saved key`() = runTest {
         dao.map[SettingsRepository.KEY_OPENROUTER_API_KEY] = "old"
-        coEvery { client.chatRaw(any(), any(), any(), any(), any(), any()) } returns
+        coEvery { client.chatRaw(any(), any(), any(), any(), any(), any(), any()) } returns
             Result.failure(LlmHttpException(401))
 
         val outcome = intake.submit(KeySlot.OPENROUTER, KeySubmission(key = "bad-key"))
@@ -116,10 +117,89 @@ class KeyIntakeTest {
     }
 
     @Test
+    fun `opencode go probes the default model with session headers, then stores the key`() = runTest {
+        val headersSlot = slot<Map<String, String>>()
+        coEvery {
+            client.chatRaw(
+                LlmConnectionResolver.OPENCODE_GO_BASE_URL,
+                "oc-new-key",
+                LlmConnectionResolver.DEFAULT_OPENCODE_GO_MODEL,
+                any(),
+                any(),
+                any(),
+                capture(headersSlot),
+            )
+        } returns Result.success(JSONObject("""{"content":"ok"}"""))
+
+        val outcome = intake.submit(KeySlot.OPENCODE_GO, KeySubmission(key = "oc-new-key"))
+
+        assertEquals(KeyOutcome.Working, outcome)
+        assertEquals("oc-new-key", dao.map[SettingsRepository.KEY_OPENCODE_GO_API_KEY])
+        assertEquals(CheckStatus.Ok(5000L), check.status(LlmConnectionResolver.ID_OPENCODE_GO))
+        val session = headersSlot.captured["x-opencode-session"]
+        assertTrue("intake probe must carry a fresh ses_ header, got $session", session!!.startsWith("ses_"))
+        assertTrue(headersSlot.captured["User-Agent"]!!.startsWith("BYDMate/"))
+    }
+
+    @Test
+    fun `opencode go with a saved model probes that model and keeps it`() = runTest {
+        dao.map[SettingsRepository.KEY_OPENCODE_GO_MODEL] = "kimi-k3"
+        coEvery {
+            client.chatRaw(
+                LlmConnectionResolver.OPENCODE_GO_BASE_URL,
+                "oc-key",
+                "kimi-k3",
+                any(),
+                any(),
+                any(),
+                any(),
+            )
+        } returns Result.success(JSONObject("""{"content":"ok"}"""))
+
+        val outcome = intake.submit(KeySlot.OPENCODE_GO, KeySubmission(key = "oc-key"))
+
+        assertEquals(KeyOutcome.Working, outcome)
+        assertEquals("kimi-k3", dao.map[SettingsRepository.KEY_OPENCODE_GO_MODEL])
+        coVerify(exactly = 1) {
+            client.chatRaw(
+                LlmConnectionResolver.OPENCODE_GO_BASE_URL, "oc-key", "kimi-k3", any(), any(), any(), any(),
+            )
+        }
+    }
+
+    @Test
+    fun `opencode go HTTP codes map to expected reason and storage`() = runTest {
+        val cases = listOf(
+            401 to KeyFailReason.KEY_INVALID,
+            402 to KeyFailReason.PLAN_OR_ALLOWANCE,
+            403 to KeyFailReason.PLAN_OR_ALLOWANCE,
+            404 to KeyFailReason.MODEL_OR_ADDRESS,
+            410 to KeyFailReason.MODEL_OR_ADDRESS,
+            418 to KeyFailReason.HTTP_OTHER,
+        )
+        for ((code, reason) in cases) {
+            val localDao = FakeSettingsDao()
+            val localSettings = SettingsRepository(localDao, mockk<LocalePreferences>(relaxed = true))
+            val localCheck = LlmConnectionCheck(LlmConnectionResolver(localSettings), client, localSettings) { now }
+            val localIntake = KeyIntake(localSettings, localCheck)
+            coEvery { client.chatRaw(any(), any(), any(), any(), any(), any(), any()) } returns
+                Result.failure(LlmHttpException(code))
+
+            val outcome = localIntake.submit(KeySlot.OPENCODE_GO, KeySubmission(key = "oc-$code"))
+
+            val rejected = outcome as? KeyOutcome.Rejected
+                ?: error("OpenCode HTTP $code: expected Rejected, got $outcome")
+            assertEquals("HTTP $code", reason, rejected.reason)
+            assertEquals("HTTP $code", code, rejected.httpCode)
+            assertNull("HTTP $code must store nothing", localDao.map[SettingsRepository.KEY_OPENCODE_GO_API_KEY])
+        }
+    }
+
+    @Test
     fun `google rejected on 400 and 403 stores nothing`() = runTest {
         for (code in listOf(400, 403)) {
             dao.map.clear()
-            coEvery { client.chatRaw(any(), any(), any(), any(), any(), any()) } returns
+            coEvery { client.chatRaw(any(), any(), any(), any(), any(), any(), any()) } returns
                 Result.failure(LlmHttpException(code))
 
             val outcome = intake.submit(KeySlot.GOOGLE, KeySubmission(key = "bad-google-$code"))
@@ -145,7 +225,7 @@ class KeyIntakeTest {
             val localCheck = LlmConnectionCheck(localResolver, client, localSettings) { now }
             val localIntake = KeyIntake(localSettings, localCheck)
             val key = "sk-transient-$idx"
-            coEvery { client.chatRaw(any(), any(), any(), any(), any(), any()) } returns Result.failure(cause)
+            coEvery { client.chatRaw(any(), any(), any(), any(), any(), any(), any()) } returns Result.failure(cause)
 
             val outcome = localIntake.submit(KeySlot.OPENROUTER, KeySubmission(key = key))
 
@@ -223,7 +303,7 @@ class KeyIntakeTest {
         dao.map[SettingsRepository.KEY_CUSTOM_BASE_URL] = "https://old/v1"
         dao.map[SettingsRepository.KEY_CUSTOM_API_KEY] = "old-k"
         dao.map[SettingsRepository.KEY_CUSTOM_MODEL] = "old-m"
-        coEvery { client.chatRaw(any(), any(), any(), any(), any(), any()) } returns
+        coEvery { client.chatRaw(any(), any(), any(), any(), any(), any(), any()) } returns
             Result.failure(LlmHttpException(404))
 
         val outcome = intake.submit(
@@ -251,7 +331,7 @@ class KeyIntakeTest {
             assertEquals(value, dao.map[pref])
         }
 
-        coVerify(exactly = 0) { client.chatRaw(any(), any(), any(), any(), any(), any()) }
+        coVerify(exactly = 0) { client.chatRaw(any(), any(), any(), any(), any(), any(), any()) }
     }
 
     @Test
@@ -275,7 +355,7 @@ class KeyIntakeTest {
             val localSettings = SettingsRepository(localDao, mockk<LocalePreferences>(relaxed = true))
             val localCheck = LlmConnectionCheck(LlmConnectionResolver(localSettings), client, localSettings) { now }
             val localIntake = KeyIntake(localSettings, localCheck)
-            coEvery { client.chatRaw(any(), any(), any(), any(), any(), any()) } returns
+            coEvery { client.chatRaw(any(), any(), any(), any(), any(), any(), any()) } returns
                 Result.failure(LlmHttpException(c.code))
 
             val outcome = localIntake.submit(KeySlot.OPENROUTER, KeySubmission(key = "sk-${c.code}"))
@@ -309,7 +389,7 @@ class KeyIntakeTest {
         )
         for ((code, reason) in cases) {
             dao.map.clear()
-            coEvery { client.chatRaw(any(), any(), any(), any(), any(), any()) } returns
+            coEvery { client.chatRaw(any(), any(), any(), any(), any(), any(), any()) } returns
                 Result.failure(LlmHttpException(code))
 
             val outcome = intake.submit(KeySlot.GOOGLE, KeySubmission(key = "AIza-$code"))
@@ -331,7 +411,7 @@ class KeyIntakeTest {
         )
         for ((code, reason) in cases) {
             dao.map.clear()
-            coEvery { client.chatRaw(any(), any(), any(), any(), any(), any()) } returns
+            coEvery { client.chatRaw(any(), any(), any(), any(), any(), any(), any()) } returns
                 Result.failure(LlmHttpException(code))
 
             val outcome = intake.submit(
@@ -356,13 +436,13 @@ class KeyIntakeTest {
             Triple(LlmHttpException(429), KeyFailReason.SERVER_BUSY, 429),
             Triple(LlmHttpException(503), KeyFailReason.SERVER_ERROR, 503),
         )
-        for (slot in listOf(KeySlot.OPENROUTER, KeySlot.GOOGLE, KeySlot.CUSTOM)) {
+        for (slot in listOf(KeySlot.OPENROUTER, KeySlot.GOOGLE, KeySlot.OPENCODE_GO, KeySlot.CUSTOM)) {
             for ((cause, expectedReason, expectedHttpCode) in causes) {
                 val localDao = FakeSettingsDao()
                 val localSettings = SettingsRepository(localDao, mockk<LocalePreferences>(relaxed = true))
                 val localCheck = LlmConnectionCheck(LlmConnectionResolver(localSettings), client, localSettings) { now }
                 val localIntake = KeyIntake(localSettings, localCheck)
-                coEvery { client.chatRaw(any(), any(), any(), any(), any(), any()) } returns
+                coEvery { client.chatRaw(any(), any(), any(), any(), any(), any(), any()) } returns
                     Result.failure(cause)
 
                 val submission = if (slot == KeySlot.CUSTOM) {
@@ -379,6 +459,8 @@ class KeyIntakeTest {
                 when (slot) {
                     KeySlot.OPENROUTER -> assertEquals("k-1", localDao.map[SettingsRepository.KEY_OPENROUTER_API_KEY])
                     KeySlot.GOOGLE -> assertEquals("k-1", localDao.map[SettingsRepository.KEY_GOOGLE_API_KEY])
+                    KeySlot.OPENCODE_GO ->
+                        assertEquals("k-1", localDao.map[SettingsRepository.KEY_OPENCODE_GO_API_KEY])
                     KeySlot.CUSTOM -> {
                         assertEquals("k-1", localDao.map[SettingsRepository.KEY_CUSTOM_API_KEY])
                         assertEquals("https://x/v1", localDao.map[SettingsRepository.KEY_CUSTOM_BASE_URL])

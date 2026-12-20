@@ -19,6 +19,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
+import java.util.concurrent.TimeUnit
 
 /** OpenAiCompatLlmClient over MockWebServer: events, metadata scope, budgets, typed errors (Section 4.4). */
 @Suppress("LargeClass") // one suite per wire contract, sharing the MockWebServer/resolver wiring
@@ -192,7 +193,7 @@ class OpenAiCompatLlmClientTest {
                 val events = client.stream(request).toList()
 
                 assertTrue(events.filterIsInstance<LlmEvent.TextDelta>().any { it.text == "Fallback answer" })
-                val fallbackBody = fallbackServer.takeRequest().body.readUtf8()
+                val fallbackBody = fallbackServer.takeRequest(5, TimeUnit.SECONDS)!!.body.readUtf8()
                 assertFalse("fallback must not replay foreign thought signatures", fallbackBody.contains("thought_signature"))
                 assertFalse("fallback must not replay foreign reasoning details", fallbackBody.contains("reasoning_details"))
                 assertTrue(fallbackBody.contains("fallback-model"))
@@ -235,7 +236,7 @@ class OpenAiCompatLlmClientTest {
 
             client.stream(request).toList()
 
-            val body = JSONObject(server.takeRequest().body.readUtf8())
+            val body = JSONObject(server.takeRequest(5, TimeUnit.SECONDS)!!.body.readUtf8())
             val messages = body.getJSONArray("messages")
             val assistant = messages.getJSONObject(0)
             assertEquals("assistant", assistant.getString("role"))
@@ -284,7 +285,7 @@ class OpenAiCompatLlmClientTest {
 
             client.stream(request).toList()
 
-            val body = server.takeRequest().body.readUtf8()
+            val body = server.takeRequest(5, TimeUnit.SECONDS)!!.body.readUtf8()
             assertFalse("signature is scoped to connection and model", body.contains("thought_signature"))
             assertFalse("reasoning details are scoped to connection and model", body.contains("reasoning_details"))
         }
@@ -300,7 +301,7 @@ class OpenAiCompatLlmClientTest {
 
             client.stream(request).toList()
 
-            val body = server.takeRequest().body.readUtf8()
+            val body = server.takeRequest(5, TimeUnit.SECONDS)!!.body.readUtf8()
             assertTrue("google reasoning_effort from settings", body.contains("\"reasoning_effort\":\"low\""))
             assertFalse("session_id is openrouter-only sticky routing", body.contains("session_id"))
             assertFalse("google has no reasoning object", body.contains("\"reasoning\":{"))
@@ -320,13 +321,13 @@ class OpenAiCompatLlmClientTest {
             client.stream(
                 baseRequest(tools = tools, toolChoice = LlmToolChoice.None, sessionId = "conv-1"),
             ).toList()
-            val firstBody = server.takeRequest().body.readUtf8()
+            val firstBody = server.takeRequest(5, TimeUnit.SECONDS)!!.body.readUtf8()
             assertTrue(firstBody.contains("\"tool_choice\":\"none\""))
             assertTrue("openrouter session_id is the conversation id", firstBody.contains("\"session_id\":\"conv-1\""))
             assertTrue("tools array survives tool_choice none", firstBody.contains("get_weather"))
 
             client.stream(baseRequest(tools = tools, sessionId = "conv-1")).toList()
-            val secondBody = server.takeRequest().body.readUtf8()
+            val secondBody = server.takeRequest(5, TimeUnit.SECONDS)!!.body.readUtf8()
             assertTrue(secondBody.contains("\"tool_choice\":\"auto\""))
         }
     }
@@ -339,7 +340,7 @@ class OpenAiCompatLlmClientTest {
 
             client.stream(baseRequest()).toList()
 
-            val body = server.takeRequest().body.readUtf8()
+            val body = server.takeRequest(5, TimeUnit.SECONDS)!!.body.readUtf8()
             assertTrue(body.contains("\"reasoning\""))
             assertTrue(body.contains("\"effort\":\"low\""))
         }
@@ -451,7 +452,7 @@ class OpenAiCompatLlmClientTest {
 
             client.stream(baseRequest(sessionId = "conv-1")).toList()
 
-            val body = server.takeRequest().body.readUtf8()
+            val body = server.takeRequest(5, TimeUnit.SECONDS)!!.body.readUtf8()
             assertFalse("provider.sort must not be sent", body.contains("\"sort\""))
             assertFalse(body.contains("latency"))
             assertTrue("session_id stays the sticky-routing signal", body.contains("\"session_id\":\"conv-1\""))
@@ -498,18 +499,18 @@ class OpenAiCompatLlmClientTest {
             client.stream(request(metadataUpstream = "anthropic", preferredUpstream = null)).toList()
             assertTrue(
                 "null preferred upstream replays same-route metadata",
-                server.takeRequest().body.readUtf8().contains("reasoning_details"),
+                server.takeRequest(5, TimeUnit.SECONDS)!!.body.readUtf8().contains("reasoning_details"),
             )
             // A different upstream never receives foreign metadata.
             client.stream(request(metadataUpstream = "openai", preferredUpstream = "anthropic")).toList()
-            val foreignBody = server.takeRequest().body.readUtf8()
+            val foreignBody = server.takeRequest(5, TimeUnit.SECONDS)!!.body.readUtf8()
             assertFalse("foreign reasoning details are dropped", foreignBody.contains("reasoning_details"))
             assertFalse("foreign thought signatures are dropped", foreignBody.contains("thought_signature"))
             // The same upstream replays verbatim again.
             client.stream(request(metadataUpstream = "anthropic", preferredUpstream = "anthropic")).toList()
             assertTrue(
                 "same-upstream metadata replays",
-                server.takeRequest().body.readUtf8().contains("reasoning_details"),
+                server.takeRequest(5, TimeUnit.SECONDS)!!.body.readUtf8().contains("reasoning_details"),
             )
         }
     }
@@ -562,15 +563,15 @@ class OpenAiCompatLlmClientTest {
 
             assertTrue(events.filterIsInstance<LlmEvent.TextDelta>().any { it.text == "Recovered" })
             assertEquals("initial attempt plus two recovery rungs", 3, server.requestCount)
-            val firstBody = server.takeRequest().body.readUtf8()
+            val firstBody = server.takeRequest(5, TimeUnit.SECONDS)!!.body.readUtf8()
             assertTrue(firstBody.contains("\"effort\":\"low\""))
             assertTrue(firstBody.contains("reasoning_details"))
             assertTrue(firstBody.contains("\"tool_choice\":\"auto\""))
-            val secondBody = server.takeRequest().body.readUtf8()
+            val secondBody = server.takeRequest(5, TimeUnit.SECONDS)!!.body.readUtf8()
             assertFalse("rung 1 drops provider extras", secondBody.contains("\"effort\":\"low\""))
             assertTrue("rung 1 still replays metadata", secondBody.contains("reasoning_details"))
             assertTrue("rung 1 still sends tool_choice", secondBody.contains("\"tool_choice\":\"auto\""))
-            val thirdBody = server.takeRequest().body.readUtf8()
+            val thirdBody = server.takeRequest(5, TimeUnit.SECONDS)!!.body.readUtf8()
             assertFalse("rung 2 drops provider extras", thirdBody.contains("\"effort\":\"low\""))
             assertFalse("rung 2 drops replayed reasoning details", thirdBody.contains("reasoning_details"))
             assertFalse("rung 2 drops thought signatures", thirdBody.contains("thought_signature"))
@@ -599,8 +600,8 @@ class OpenAiCompatLlmClientTest {
 
             assertTrue(events.filterIsInstance<LlmEvent.TextDelta>().any { it.text == "Recovered" })
             assertEquals(2, server.requestCount)
-            server.takeRequest()
-            val retryBody = server.takeRequest().body.readUtf8()
+            server.takeRequest(5, TimeUnit.SECONDS)!!
+            val retryBody = server.takeRequest(5, TimeUnit.SECONDS)!!.body.readUtf8()
             assertFalse("the plain retry carries no provider extras", retryBody.contains("\"effort\":\"low\""))
             assertTrue("the plain retry still replays metadata", retryBody.contains("reasoning_details"))
             assertTrue(retryBody.contains("\"tool_choice\":\"auto\""))
@@ -627,8 +628,8 @@ class OpenAiCompatLlmClientTest {
 
             assertTrue(events.filterIsInstance<LlmEvent.TextDelta>().any { it.text == "Recovered" })
             assertEquals("no extras rung exists to try first", 2, server.requestCount)
-            server.takeRequest()
-            val retryBody = server.takeRequest().body.readUtf8()
+            server.takeRequest(5, TimeUnit.SECONDS)!!
+            val retryBody = server.takeRequest(5, TimeUnit.SECONDS)!!.body.readUtf8()
             assertFalse("replayed metadata is dropped", retryBody.contains("reasoning_details"))
             assertFalse("tool_choice is dropped with it", retryBody.contains("tool_choice"))
         }
@@ -828,9 +829,136 @@ class OpenAiCompatLlmClientTest {
             "custom route metadata survives commit by default",
             defaultClient.stripOnCommit(assistant(LlmRoute("custom", "model-a"))).metadata,
         )
+        assertNull(
+            "opencode go is a gateway like openrouter: it strips on commit by default",
+            defaultClient.stripOnCommit(assistant(LlmRoute("opencode_go", "glm-5.3-flash"))).metadata,
+        )
         // The companion values name the same policy explicitly.
         assertTrue(LlmStripPolicy.Default.stripsOnCommit(LlmRoute("openrouter", "model-a")))
+        assertTrue(LlmStripPolicy.Default.stripsOnCommit(LlmRoute("opencode_go", "glm-5.3-flash")))
         assertFalse(LlmStripPolicy.Default.stripsOnCommit(LlmRoute("google", "gemini-model")))
+        assertFalse(LlmStripPolicy.Default.stripsOnCommit(LlmRoute("custom", "model-a")))
         assertFalse(LlmStripPolicy.Never.stripsOnCommit(LlmRoute("openrouter", "model-a")))
+        assertFalse(LlmStripPolicy.Never.stripsOnCommit(LlmRoute("opencode_go", "glm-5.3-flash")))
+    }
+
+    // --- OpenCode Go session header (plan A-T) ---------------------------------------
+
+    @Test
+    fun `opencode header derives from the conversation id and stays stable across rounds`() = runBlocking {
+        MockWebServer().use { server ->
+            repeat(2) { server.enqueue(sse(textChunk("Ok"), finishChunk())) }
+            val client = client(resolver(connection(LlmConnectionResolver.ID_OPENCODE_GO, server), null))
+
+            client.stream(baseRequest(sessionId = "conv-abc-123")).toList()
+            client.stream(baseRequest(sessionId = "conv-abc-123")).toList()
+
+            val first = server.takeRequest(5, TimeUnit.SECONDS)!!
+            val second = server.takeRequest(5, TimeUnit.SECONDS)!!
+            assertEquals("ses_convabc123", first.getHeader("x-opencode-session"))
+            assertEquals(
+                "same conversation, same header across rounds",
+                first.getHeader("x-opencode-session"),
+                second.getHeader("x-opencode-session"),
+            )
+            assertTrue(first.getHeader("User-Agent")!!.startsWith("BYDMate/"))
+        }
+    }
+
+    @Test
+    fun `opencode header changes across conversations and body never carries session id`() = runBlocking {
+        MockWebServer().use { server ->
+            repeat(2) { server.enqueue(sse(textChunk("Ok"), finishChunk())) }
+            val client = client(resolver(connection(LlmConnectionResolver.ID_OPENCODE_GO, server), null))
+
+            client.stream(baseRequest(sessionId = "conv-one")).toList()
+            client.stream(baseRequest(sessionId = "conv-two")).toList()
+
+            val first = server.takeRequest(5, TimeUnit.SECONDS)!!
+            val second = server.takeRequest(5, TimeUnit.SECONDS)!!
+            assertEquals("ses_convone", first.getHeader("x-opencode-session"))
+            assertEquals("ses_convtwo", second.getHeader("x-opencode-session"))
+            assertFalse(
+                "body session_id is OpenRouter-only",
+                JSONObject(first.body.readUtf8()).has("session_id"),
+            )
+            assertFalse(JSONObject(second.body.readUtf8()).has("session_id"))
+        }
+    }
+
+    @Test
+    fun `opencode header stays stable across a retry inside one attempt`() = runBlocking {
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setResponseCode(500))
+            server.enqueue(sse(textChunk("Recovered"), finishChunk()))
+            val client = client(resolver(connection(LlmConnectionResolver.ID_OPENCODE_GO, server), null))
+
+            val events = client.stream(baseRequest(sessionId = "conv-retry")).toList()
+
+            assertTrue(events.filterIsInstance<LlmEvent.TextDelta>().any { it.text == "Recovered" })
+            assertEquals(2, server.requestCount)
+            assertEquals(
+                server.takeRequest(5, TimeUnit.SECONDS)!!.getHeader("x-opencode-session"),
+                server.takeRequest(5, TimeUnit.SECONDS)!!.getHeader("x-opencode-session"),
+            )
+        }
+    }
+
+    @Test
+    fun `fallback from opencode to openrouter sends the body session id`() = runBlocking {
+        MockWebServer().use { primaryServer ->
+            MockWebServer().use { fallbackServer ->
+                primaryServer.enqueue(MockResponse().setResponseCode(500))
+                primaryServer.enqueue(MockResponse().setResponseCode(500))
+                fallbackServer.enqueue(sse(textChunk("Fallback answer"), finishChunk()))
+                val primary = connection(LlmConnectionResolver.ID_OPENCODE_GO, primaryServer, model = "glm-5.3-flash")
+                val fallback = connection(LlmConnectionResolver.ID_OPENROUTER, fallbackServer, model = "or-model")
+                val client = client(resolver(primary, fallback))
+
+                val events = client.stream(baseRequest(sessionId = "conv-fallback")).toList()
+
+                assertTrue(events.filterIsInstance<LlmEvent.TextDelta>().any { it.text == "Fallback answer" })
+                val primaryReq = primaryServer.takeRequest(5, TimeUnit.SECONDS)!!
+                assertEquals("ses_convfallback", primaryReq.getHeader("x-opencode-session"))
+                assertFalse(JSONObject(primaryReq.body.readUtf8()).has("session_id"))
+                val fallbackReq = fallbackServer.takeRequest(5, TimeUnit.SECONDS)!!
+                assertEquals(null, fallbackReq.getHeader("x-opencode-session"))
+                assertEquals(
+                    "conv-fallback",
+                    JSONObject(fallbackReq.body.readUtf8()).getString("session_id"),
+                )
+            }
+        }
+    }
+
+    @Test
+    fun `opencode requests send usage stream options without reasoning effort`() = runBlocking {
+        MockWebServer().use { server ->
+            server.enqueue(sse(textChunk("Done"), finishChunk()))
+            val client = client(resolver(connection(LlmConnectionResolver.ID_OPENCODE_GO, server), null))
+
+            client.stream(baseRequest()).toList()
+
+            val body = JSONObject(server.takeRequest(5, TimeUnit.SECONDS)!!.body.readUtf8())
+            assertTrue(body.getJSONObject("stream_options").getBoolean("include_usage"))
+            assertFalse("no reasoning_effort on the opencode wire", body.has("reasoning_effort"))
+            assertFalse("no openrouter reasoning object on the opencode wire", body.has("reasoning"))
+            assertFalse("no cache_control on the opencode wire", body.has("cache_control"))
+        }
+    }
+
+    @Test
+    fun `wire provider extras for opencode are stream usage only`() {
+        fun conn(id: String) = LlmConnection(id, id, "https://$id/v1", "k", "m")
+
+        val extras = LlmWire.providerExtras(conn(LlmConnectionResolver.ID_OPENCODE_GO), "high", withTools = true)!!
+
+        assertEquals(1, extras.length())
+        assertTrue(extras.getJSONObject("stream_options").getBoolean("include_usage"))
+        assertFalse(extras.has("reasoning_effort"))
+        assertFalse(extras.has("reasoning"))
+        // Google keeps its reasoning knob; the boundary is the slot, not the effort setting.
+        val google = LlmWire.providerExtras(conn(LlmConnectionResolver.ID_GOOGLE), "high", withTools = true)!!
+        assertEquals("high", google.getString("reasoning_effort"))
     }
 }

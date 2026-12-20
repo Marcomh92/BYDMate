@@ -335,6 +335,26 @@ class AssistantSetupViewModelTest {
     }
 
     @Test
+    fun `KEY step gates canAdvance for opencode go on the key alone`() = runTest(testDispatcher) {
+        // OpenCode Go: requires only the key (the model defaults resolver-side)
+        val ocPort = FakeSettingsPort()
+        val vmOc = buildViewModel()
+        vmOc.attach(ocPort)
+        advanceUntilIdle()
+        advanceSteps(vmOc, 2) // LANGUAGE -> MODE -> CONNECTION
+        vmOc.chooseConnection(LlmConnectionResolver.ID_OPENCODE_GO)
+        vmOc.next() // -> KEY
+        advanceUntilIdle()
+        assertEquals(SetupStep.KEY, vmOc.state.value.step)
+        assertEquals(LlmConnectionResolver.ID_OPENCODE_GO, vmOc.state.value.connection)
+        assertFalse(vmOc.state.value.canAdvance)
+
+        ocPort.settings.value = ocPort.settings.value.copy(openCodeGoApiKey = "oc-key")
+        advanceUntilIdle()
+        assertTrue(vmOc.state.value.canAdvance)
+    }
+
+    @Test
     fun `next from KEY selects primary connection while skipKey skips without selecting`() = runTest(testDispatcher) {
         val port = FakeSettingsPort(
             SettingsUiState(
@@ -1036,6 +1056,27 @@ class AssistantSetupViewModelTest {
             advanceUntilIdle()
 
             assertEquals(LlmConnectionResolver.ID_OPENROUTER, vmBoth.state.value.connection)
+        }
+
+    @Test
+    fun `attach with online-only voiceLanguage picks opencode go when only its key is filled`() =
+        runTest(testDispatcher) {
+            // Only the OpenCode Go key filled: it is the picked cloud connection.
+            val ocPort = FakeSettingsPort(
+                SettingsUiState(
+                    loaded = true,
+                    voiceLanguage = "de",
+                    agentEnabled = false,
+                    voiceEnabled = true,
+                    primaryConn = LlmConnectionResolver.ID_OPENROUTER,
+                    openCodeGoApiKey = "oc-key",
+                ),
+            )
+            val vmOc = buildViewModel()
+            vmOc.attach(ocPort)
+            advanceUntilIdle()
+
+            assertEquals(LlmConnectionResolver.ID_OPENCODE_GO, vmOc.state.value.connection)
         }
 
     @Test

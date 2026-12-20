@@ -58,8 +58,8 @@ class OpenRouterTtsTransportTest {
 
     @Test
     fun `voice identity names transport, model, voice and locale`() = runTest {
-        assertEquals("openrouter|google/gemini-3.8-flash-tts|Charon|pcm|nl", backend.voiceIdentity(TtsGender.MALE))
-        assertEquals("openrouter|google/gemini-3.8-flash-tts|Kore|pcm|nl", backend.voiceIdentity(TtsGender.FEMALE))
+        assertEquals("openrouter|google/gemini-3.8-flash-lite-tts|Charon|pcm|nl", backend.voiceIdentity(TtsGender.MALE))
+        assertEquals("openrouter|google/gemini-3.8-flash-lite-tts|Kore|pcm|nl", backend.voiceIdentity(TtsGender.FEMALE))
     }
 
     @Test

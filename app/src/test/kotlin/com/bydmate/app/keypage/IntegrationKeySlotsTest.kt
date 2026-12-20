@@ -28,6 +28,7 @@ class IntegrationKeySlotsTest {
         val expected = setOf(
             KeySlot.OPENROUTER,
             KeySlot.GOOGLE,
+            KeySlot.OPENCODE_GO,
             KeySlot.CUSTOM,
             KeySlot.MINIMAX,
             KeySlot.ELEVENLABS,
@@ -38,6 +39,16 @@ class IntegrationKeySlotsTest {
             KeySlot.WEBHOOK_URL,
         )
         assertEquals(expected, KeySlot.entries.toSet())
+    }
+
+    @Test
+    fun `OPENCODE_GO accepts a trimmed key like the other LLM slots`() {
+        assertEquals(
+            Result.success(KeySubmission(key = "oc-key-12345")),
+            KeyFormValidator.validate(KeySlot.OPENCODE_GO, mapOf("key" to "  oc-key-12345  ")),
+        )
+        assertFormError(KeyFormError.EMPTY, KeySlot.OPENCODE_GO, mapOf("key" to ""))
+        assertFormError(KeyFormError.EMPTY, KeySlot.OPENCODE_GO, mapOf("key" to "   "))
     }
 
     @Test

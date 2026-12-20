@@ -46,7 +46,14 @@ class LlmConnectionCheck internal constructor(
         val messages = JSONArray().put(
             JSONObject().put("role", "user").put("content", PROBE_PROMPT)
         )
-        return client.chatRaw(conn.baseUrl, conn.apiKey, conn.model, messages, null).map { Unit }
+        return client.chatRaw(
+            conn.baseUrl,
+            conn.apiKey,
+            conn.model,
+            messages,
+            null,
+            headers = LlmRequestHeaders.forConnection(conn, null),
+        ).map { Unit }
     }
 
     /** Records [ok] against the exact [conn] that was probed. */

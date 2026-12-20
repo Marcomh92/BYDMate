@@ -4,6 +4,7 @@ package com.bydmate.app.keypage
 enum class KeySlot {
     OPENROUTER,
     GOOGLE,
+    OPENCODE_GO,
     CUSTOM,
     MINIMAX,
     ELEVENLABS,
@@ -40,6 +41,7 @@ class KeyFormException(val error: KeyFormError) : IllegalArgumentException(error
 enum class KeyFailReason {
     KEY_INVALID,
     NO_CREDIT,
+    PLAN_OR_ALLOWANCE,
     MODEL_OR_ADDRESS,
     HTTP_OTHER,
     NO_CONNECTION,

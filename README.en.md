@@ -401,7 +401,7 @@ The assistant language is picked in the first wizard step or with the "Language"
 | How you want to use it | What you need |
 |------------------------|---------------|
 | Russian or English, car commands only: windows, climate, heating, music | Nothing but the recognition model (153 MB, downloaded once). No key, no internet |
-| Russian or English, smart assistant: any questions, routes, chargers, weather | Internet and one key: OpenRouter (recommended), Google direct or a custom connection |
+| Russian or English, smart assistant: any questions, routes, chargers, weather | Internet and one key: OpenRouter (recommended), Google direct, OpenCode Go or a custom connection |
 | Any of the other nine languages | Internet and a cloud key: OpenRouter, or Google direct with the Gemini voice. Without a matching key the assistant does not work in that language: cloud speech is recognized only through a configured key |
 
 ### Getting an OpenRouter Key
@@ -422,7 +422,7 @@ The wizard walks you step by step to a working assistant. The list of steps is o
    <img src="docs/screenshots/assistant-setup-language-en.jpg" alt="Assistant setup wizard, Language step: ten languages marked offline and online" width="800">
 
 3. **Mode.** "Car commands only" works offline and for free. "Smart assistant" understands any phrase and answers questions, it needs a key and internet. For an online language the wizard picks the smart assistant right away: such languages have no other option.
-4. **Connection.** Choose what the agent runs through. We recommend OpenRouter. Google direct has a free daily limit but does not work in every country: where Google closed access, the key will not connect. "Custom connection" is for experienced users: the address of an OpenAI-compatible server, a key and a model. For an online language the wizard preselects whichever cloud key is already filled (OpenRouter or Google direct) and the key step accepts either.
+4. **Connection.** Choose what the agent runs through. We recommend OpenRouter. Google direct has a free daily limit but does not work in every country: where Google closed access, the key will not connect. "Custom connection" is for experienced users: the address of an OpenAI-compatible server, a key and a model. OpenCode Go is a fourth connection, designed for coding agents with 5-hour and weekly usage windows; it is never the default. For an online language the wizard preselects whichever cloud key is already filled (OpenRouter or Google direct) and the key step accepts either.
 
    <img src="docs/screenshots/assistant-setup-connection-en.jpg" alt="Connection step: OpenRouter, Google direct, custom connection and the No key yet hint" width="800">
 
@@ -582,7 +582,8 @@ The list follows the assistant's language, not the interface language. The Engli
 | Key | Required | Why |
 |------|------------|-------|
 | OpenRouter | Any one LLM key is enough; OpenRouter is recommended for speed | The agent's brain. Fast models (Gemini Flash, for example) answer almost instantly, price: fractions of a cent per request. Also covers cloud speech recognition and the Gemini and Seed online voices in the online-only languages |
-| Google | Alternative | The agent's brain directly through Google, with a free daily limit. Does not work in every country: where Google closed access, the key will not connect. Also covers cloud speech recognition and Gemini speech synthesis in every language, so Dutch works on a Google key alone |
+| Google | Alternative | The agent's brain directly through Google, with a free daily limit. Does not work in every country: where Google closed access, the key will not connect. Also covers cloud speech recognition and Gemini speech synthesis in every language, so Dutch works on a Google key alone. The same key also powers the Chirp 3: HD online voices — enable the Cloud Text-to-Speech API for that key's project |
+| OpenCode Go | Alternative | The agent's brain through OpenCode Go (`opencode.ai`). Go is designed for coding agents, has 5-hour and weekly usage windows, and OpenCode may limit other use; it is never the default connection. Agent only: no speech recognition, no voices, no built-in web search |
 | Your own server | Alternative | Any OpenAI-compatible endpoint: URL, key, model |
 | Brave Search | No | First-choice web search: with the key, "search the web" goes through Brave, and the agent gains five extra search tools (nearby, news, video, images, places) |
 | Exa | No | Web-search fallback when no Brave key is set. Without it, "search the web" runs through OpenRouter's built-in search; Google direct and your own connection have no built-in search, they need Exa (or Brave) |
@@ -612,9 +613,9 @@ Offline voices (work without internet, downloaded one at a time):
 
 Mark and Sofia (the Supertonic engine) sound noticeably more natural than the standard voices, but weigh more and share one download: once you get either one, the other needs no extra download. Speed and intonation liveliness are set with sliders, with a "Play a sample" button next to them.
 
-Online voices (optional, sound more natural): Gemini and Seed through a cloud key — OpenRouter for both, Google direct for Gemini — (on the "Voice" page you can pick a specific voice and listen to a sample), MiniMax through its own key (three connection methods: the official API, fal.run, replicate), ElevenLabs through its own key. Gemini (Google-direct), MiniMax and ElevenLabs stream audio clause by clause, so speech starts on the first received chunk while the rest still renders; Seed renders the whole sentence before speaking. If the connection drops mid-answer, the app retries and reconnects on the same provider and only falls back to the local voice for the unheard remainder once the retry bounds are exhausted; the reason is shown on the screen. Kazakh and Uzbek have no local voice of their own, so there the fallback sounds unclear or stays silent.
+Online voices (optional, sound more natural): Gemini and Seed through a cloud key — OpenRouter for both, Google direct for Gemini — (on the "Voice" page you can pick a specific voice and listen to a sample), MiniMax through its own key (three connection methods: the official API, fal.run, replicate), ElevenLabs through its own key, Chirp 3: HD through the Google key (one request per clause, the next clause prefetched while the current one plays). Gemini (Google-direct), MiniMax and ElevenLabs stream audio clause by clause, so speech starts on the first received chunk while the rest still renders; Seed renders the whole sentence before speaking. If the connection drops mid-answer, the app retries and reconnects on the same provider and only falls back to the local voice for the unheard remainder once the retry bounds are exhausted; the reason is shown on the screen. Kazakh and Uzbek have no local voice of their own, so there the fallback sounds unclear or stays silent.
 
-Gemini voices speak all twelve languages, preferably directly through the Google key (streaming; over OpenRouter they render unary). ElevenLabs voices speak all twelve languages too. Of the Seed voices, Pavel and Olena speak the other languages besides Russian (all but Kazakh, Uzbek and Dutch); MiniMax speaks only Russian. Kazakh and Uzbek rely on Gemini or ElevenLabs for online speech. When the language changes, the assistant picks a voice that speaks it, and "Play a sample" plays a sample in that language.
+Gemini voices speak all twelve languages, preferably directly through the Google key (streaming; over OpenRouter they render unary). ElevenLabs voices speak all twelve languages too. Chirp 3: HD voices speak ten languages (all but Kazakh and Uzbek); in Kazakh and Uzbek the app falls back to another voice. Of the Seed voices, Pavel and Olena speak the other languages besides Russian (all but Kazakh, Uzbek and Dutch); MiniMax speaks only Russian. Kazakh and Uzbek rely on Gemini or ElevenLabs for online speech. When the language changes, the assistant picks a voice that speaks it, and "Play a sample" plays a sample in that language.
 
 About volume: agent replies go through BYD's own voice channel (the same one native prompts use), its volume is set by the car's system voice setting. The "turn it up" command changes the music volume, not the agent's voice. If the agent sounds too quiet or too loud, adjust the system voice volume.
 
@@ -1184,7 +1185,7 @@ autoservice (command writes) ←  AutomationEngine   ←  Rules (Room DB)
 
 | Feature | Destination | What is sent | When active |
 |---|---|---|---|
-| Voice agent (LLM) | OpenRouter / Google / your own server | command text, vehicle state (SOC, climate, etc.), GPS coordinates for navigation requests | only after setting up a provider |
+| Voice agent (LLM) | OpenRouter / Google / OpenCode Go (`opencode.ai`) / your own server | command text, vehicle state (SOC, climate, etc.), GPS coordinates for navigation requests | only after setting up a provider |
 | Agent web search | Brave / Exa / OpenRouter | search query text | a key is entered and the agent called the tool |
 | Weather (agent) | Open-Meteo | GPS coordinates or a place name (geocoding) | the agent called the tool |
 | Charging stations (agent) | Overpass (overpass-api.de, overpass.openstreetmap.fr); for Belarus also beta.by and Malanka | GPS coordinates go to Overpass; from beta.by and Malanka the common station list is downloaded, coordinates do not go there | the agent called the tool |
@@ -1195,7 +1196,7 @@ autoservice (command writes) ←  AutomationEngine   ←  Rules (Room DB)
 | Place details with Google (agent) | Google Places (New) + Routes | place query, GPS coordinates, travel leg | only with a Google Maps key entered and the agent called the tool |
 | Place details without a key (agent) | Overpass (overpass-api.de, overpass.openstreetmap.fr) | place query, GPS coordinates | the agent called the tool |
 | Place details via Brave (agent) | Brave Search | place query, GPS coordinates when available | only with a Brave key entered and the `brave` POI source selected |
-| Online TTS voices | MiniMax / fal.ai / Replicate / OpenRouter / Google AI Studio / ElevenLabs | text of the spoken reply | only if an online voice is chosen |
+| Online TTS voices | MiniMax / fal.ai / Replicate / OpenRouter / Google AI Studio / Google Cloud Text-to-Speech (`texttospeech.googleapis.com`) / ElevenLabs | text of the spoken reply | only if an online voice is chosen |
 | Map in trip details | OpenStreetMap tile servers (or Amap, if chosen in Settings) | coordinates of the visible map area | when the trip map or the places editor is opened |
 | Update check | GitHub API | nothing about you or the car: a request for the release list, versions are compared on the device. The update file is downloaded from GitHub only with the "Download and install" button | when the app is opened, at most once every 10 minutes; turned off with the "Check for updates" toggle in Settings → Help & About |
 | Internet check | Yandex and Quad9 DNS servers (77.88.8.8, 77.88.8.1, 9.9.9.9, port 53) | nothing, only a connection attempt | when the car gets a network; needed for the "internet available" automation trigger and for Telegram reports that waited for the network |
@@ -1203,7 +1204,7 @@ autoservice (command writes) ←  AutomationEngine   ←  Rules (Room DB)
 | Telegram bot | api.telegram.org, your bot | configuration copies with the chosen parts; the report when the car is turned off and reports from automations (with a map link, if "Location on the map" is checked); fault codes with the "Send to Telegram" button; the recorded log, if "Send the recorded log to Telegram" is on | only after connecting a bot |
 | Telemetry webhook | Settings → Data & Services → Webhook | the same JSON as ABRP, POST to your URL every 1/8/30 s (driving/charging/parked); coordinates only with a separate toggle | off by default |
 
-Without any keys entered and without a connected bot, these leave the device: the update check (GitHub), map tiles when viewing a trip route, the internet check, and voice model downloads on your button press (github.com). API keys are stored locally in the app's database and are never sent anywhere except the provider itself. The configuration backup archive contains the keys in plaintext — including the ElevenLabs key — so anyone with the file can read them; this is a deliberate owner decision, keep the archive to yourself.
+Without any keys entered and without a connected bot, these leave the device: the update check (GitHub), map tiles when viewing a trip route, the internet check, and voice model downloads on your button press (github.com). API keys are stored locally in the app's database and are never sent anywhere except the provider itself. The configuration backup archive contains the keys in plaintext — including the ElevenLabs and OpenCode Go keys — so anyone with the file can read them; this is a deliberate owner decision, keep the archive to yourself. Free-tier Google keys let Google use the spoken text (including human review) to improve its products; keys with billing enabled do not — use a billing-enabled Google key if that matters to you. The same applies to Chirp 3: HD, which uses your Google key.
 
 ---
 

@@ -1331,6 +1331,13 @@
     <string name="settings_tts_model_label" tools:ignore="MissingTranslation">Model</string>
     <string name="settings_tts_model_fast" tools:ignore="MissingTranslation">Fast</string>
     <string name="settings_tts_model_quality" tools:ignore="MissingTranslation">High quality</string>
+    <string name="settings_tts_model_gemini_flash_lite" tools:ignore="MissingTranslation">Gemini 3.8 Flash-Lite TTS · fast</string>
+    <string name="settings_tts_model_gemini_flash" tools:ignore="MissingTranslation">Gemini 3.8 Flash TTS · quality</string>
+    <string name="setup_voice_chirp_meta" tools:ignore="MissingTranslation">Google key</string>
+    <string name="settings_tts_chirp_google_key_hint" tools:ignore="MissingTranslation">Chirp 3: HD uses your Google key; enable the Cloud Text-to-Speech API for that key\'s Google Cloud project.</string>
+    <string name="settings_tts_google_free_tier_hint" tools:ignore="MissingTranslation">Free-tier Google keys let Google use spoken text to improve its products; use a key with billing enabled.</string>
+    <string name="settings_voice_language_row" tools:ignore="MissingTranslation">Language: %1$s</string>
+    <string name="settings_voice_language_change" tools:ignore="MissingTranslation">Change</string>
 
     <!-- Voice tuning: speed/liveliness sliders + preview (local voices only) -->
     <string name="settings_tts_rate_label">Speech rate</string>
@@ -1514,6 +1521,12 @@
     <string name="settings_conn_name_label">Name</string>
     <string name="settings_conn_base_url_label">Base URL</string>
     <string name="settings_conn_model_label">Model (id)</string>
+    <string name="settings_conn_opencode_go_note" tools:ignore="MissingTranslation">OpenCode Go is intended for coding agents; it has 5-hour and weekly usage windows, and OpenCode may limit other use.</string>
+    <string name="settings_conn_opencode_go_reasoning_note" tools:ignore="MissingTranslation">The reasoning effort setting does not apply to OpenCode Go.</string>
+    <string name="settings_opencode_go_model_title" tools:ignore="MissingTranslation">OpenCode Go model</string>
+    <string name="settings_opencode_go_model_pick" tools:ignore="MissingTranslation">Pick a model</string>
+    <string name="settings_opencode_go_model_selected" tools:ignore="MissingTranslation">Model: %1$s</string>
+    <string name="settings_opencode_go_model_hint" tools:ignore="MissingTranslation">Default is %1$s.</string>
     <string name="settings_conn_check">Check</string>
     <string name="settings_conn_checking">Checking…</string>
     <string name="settings_custom_hint">Any OpenAI-compatible API. A preset fills in the URL and model, bring your own key.</string>
@@ -2525,6 +2538,7 @@
     <string name="keypage_reason_model_or_address">the server could not find the model or URL</string>
     <string name="keypage_reason_model_unavailable">model unavailable, pick another one</string>
     <string name="keypage_reason_http">server returned error %1$d</string>
+    <string name="keypage_reason_plan_or_allowance" tools:ignore="MissingTranslation">plan, model or allowance problem</string>
     <string name="keypage_reason_no_connection">no connection to the server</string>
     <string name="keypage_reason_server_busy">the server is busy</string>
 
@@ -2549,6 +2563,7 @@
     <string name="setup_conn_hint">You only enter a key once. You pay only for your requests.</string>
     <string name="setup_key_q_openrouter">OpenRouter key</string>
     <string name="setup_key_q_google">Google key</string>
+    <string name="setup_key_q_opencode_go" tools:ignore="MissingTranslation">OpenCode Go key</string>
     <string name="setup_key_q_custom">Custom connection</string>
     <string name="setup_key_hint">Scan the code with your phone or enter the key manually.</string>
     <string name="setup_voice_q">Which voice should reply?</string>
@@ -2569,6 +2584,10 @@
     <string name="setup_conn_google_title">Google direct</string>
     <string name="setup_conn_google_desc">Free daily quota from Google.</string>
     <string name="setup_conn_google_warn">Not available in all countries: where Google blocks access, the key will not connect.</string>
+    <string name="setup_conn_opencode_go_title" tools:ignore="MissingTranslation">OpenCode Go</string>
+    <string name="setup_conn_opencode_go_desc" tools:ignore="MissingTranslation">GLM, Kimi, MiniMax, HY and Step models through an OpenCode Go subscription.</string>
+    <string name="setup_conn_opencode_go_no_key_prompt" tools:ignore="MissingTranslation">No key yet? Tap to show a code that opens the OpenCode site; sign in there to create a Go key.</string>
+    <string name="setup_conn_opencode_go_no_key_qr_hint" tools:ignore="MissingTranslation">Point your phone camera: the OpenCode site opens for signing in and creating a Go key</string>
     <string name="setup_conn_custom_title">Custom connection</string>
     <string name="setup_conn_custom_desc">For advanced users: server URL, key, and model.</string>
     <string name="setup_conn_no_key_prompt">No key yet? Tap to show a code: your phone opens the page where you can get one.</string>

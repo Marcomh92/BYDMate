@@ -86,6 +86,7 @@ internal fun isConnectionFilled(connection: String, settings: SettingsUiState?):
     if (settings == null) return false
     return when (connection) {
         LlmConnectionResolver.ID_GOOGLE -> settings.googleApiKey.isNotBlank()
+        LlmConnectionResolver.ID_OPENCODE_GO -> settings.openCodeGoApiKey.isNotBlank()
         LlmConnectionResolver.ID_CUSTOM ->
             settings.customBaseUrl.isNotBlank() &&
                 settings.customApiKey.isNotBlank() &&
@@ -120,8 +121,11 @@ internal fun initialSetupState(
     val connection = if (!lang.offline) {
         // An online-only language runs on any cloud connection: keep the one the driver already
         // filled (OpenRouter first, matching the voice transport), else default to OpenRouter.
-        listOf(LlmConnectionResolver.ID_OPENROUTER, LlmConnectionResolver.ID_GOOGLE)
-            .firstOrNull { isConnectionFilled(it, settings) }
+        listOf(
+            LlmConnectionResolver.ID_OPENROUTER,
+            LlmConnectionResolver.ID_GOOGLE,
+            LlmConnectionResolver.ID_OPENCODE_GO,
+        ).firstOrNull { isConnectionFilled(it, settings) }
             ?: LlmConnectionResolver.ID_OPENROUTER
     } else {
         settings.primaryConn.takeIf { it in validConnections }

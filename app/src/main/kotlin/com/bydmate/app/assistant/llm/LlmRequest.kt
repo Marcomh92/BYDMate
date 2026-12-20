@@ -26,7 +26,9 @@ data class LlmTool(
  * @property messages Sent in the given order: system blocks first, then history, with the
  *   per-turn dynamic message last, so the provider cache prefix stays byte-stable.
  * @property tools Tool schemas in byte-stable order; empty when no tools are offered.
- * @property sessionId Conversation id; sent as OpenRouter `session_id` for sticky routing.
+ * @property sessionId Conversation id: sent as OpenRouter `session_id` for sticky routing and
+ *   as the OpenCode Go `x-opencode-session` header (a fresh id when the caller has none, e.g.
+ *   one-shot probes). Never sent as body `session_id` to any other slot.
  * @property preferredRoute Route that answered the previous round of this turn, so the next
  *   round starts on the same connection/model instead of falling back to the primary again.
  * @property preferredUpstream Upstream provider that answered the previous round; replayed

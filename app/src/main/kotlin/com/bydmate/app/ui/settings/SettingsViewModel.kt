@@ -16,6 +16,7 @@ import android.os.SystemClock
 import com.bydmate.app.agent.CheckStatus
 import com.bydmate.app.agent.LlmConnectionCheck
 import com.bydmate.app.agent.LlmConnectionResolver
+import com.bydmate.app.agent.OpenCodeGoModels
 import com.bydmate.app.assistant.AssistantEngine
 import com.bydmate.app.assistant.core.AssistantFailure
 import com.bydmate.app.assistant.core.AssistantSettings
@@ -427,6 +428,11 @@ data class SettingsUiState(
     // Multi-provider LLM connections (OpenRouter / Google / custom)
     val googleApiKey: String = "",
     val googleModel: String = "",
+    val openCodeGoApiKey: String = "",
+    val openCodeGoModel: String = "",
+    val openCodeGoModels: List<String> = emptyList(),
+    val openCodeGoModelsLoading: Boolean = false,
+    val showOpenCodeGoModelPicker: Boolean = false,
     val customName: String = "",
     val customBaseUrl: String = "",
     val customApiKey: String = "",
@@ -449,10 +455,12 @@ data class SettingsUiState(
 ) {
     val openRouterConfigured: Boolean get() = openRouterApiKey.isNotBlank() && openRouterModel.isNotBlank()
     val googleConfigured: Boolean get() = googleApiKey.isNotBlank()
+    val openCodeGoConfigured: Boolean get() = openCodeGoApiKey.isNotBlank()
     val customConfigured: Boolean get() =
         customBaseUrl.isNotBlank() && customApiKey.isNotBlank() && customModel.isNotBlank()
     val agentConnConfigured: Boolean get() = when (primaryConn.ifBlank { LlmConnectionResolver.ID_OPENROUTER }) {
         LlmConnectionResolver.ID_GOOGLE -> googleConfigured
+        LlmConnectionResolver.ID_OPENCODE_GO -> openCodeGoConfigured
         LlmConnectionResolver.ID_CUSTOM -> customConfigured
         else -> openRouterConfigured
     }
@@ -503,6 +511,7 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
     private val logTelegramSender: com.bydmate.app.diagnostics.LogTelegramSender,
     private val vehicleKindMonitor: com.bydmate.app.data.nativestack.VehicleKindMonitor,
     private val llmConnectionCheck: LlmConnectionCheck,
+    private val openCodeGoModels: OpenCodeGoModels,
 ) : ViewModel(), AssistantSettingsPort {
 
     /** ADB control-channel verdict for the line under the ADB-restore toggle. */
@@ -887,6 +896,8 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
         val elevenLabsKeySet: Boolean,
         val googleApiKey: String,
         val googleModel: String,
+        val openCodeGoApiKey: String,
+        val openCodeGoModel: String,
         val customName: String,
         val customBaseUrl: String,
         val customApiKey: String,
@@ -900,6 +911,7 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
     private suspend fun readConnectionChecks(): Map<String, CheckStatus> = mapOf(
         LlmConnectionResolver.ID_OPENROUTER to llmConnectionCheck.status(LlmConnectionResolver.ID_OPENROUTER),
         LlmConnectionResolver.ID_GOOGLE to llmConnectionCheck.status(LlmConnectionResolver.ID_GOOGLE),
+        LlmConnectionResolver.ID_OPENCODE_GO to llmConnectionCheck.status(LlmConnectionResolver.ID_OPENCODE_GO),
         LlmConnectionResolver.ID_CUSTOM to llmConnectionCheck.status(LlmConnectionResolver.ID_CUSTOM),
     )
 
@@ -912,6 +924,8 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
         val elevenLabsKeySet = settingsRepository.getString(SettingsRepository.KEY_ELEVENLABS_API_KEY, "").isNotBlank()
         val googleApiKey = settingsRepository.getString(SettingsRepository.KEY_GOOGLE_API_KEY, "")
         val googleModel = settingsRepository.getString(SettingsRepository.KEY_GOOGLE_MODEL, "")
+        val openCodeGoApiKey = settingsRepository.getString(SettingsRepository.KEY_OPENCODE_GO_API_KEY, "")
+        val openCodeGoModel = settingsRepository.getString(SettingsRepository.KEY_OPENCODE_GO_MODEL, "")
         val customName = settingsRepository.getString(SettingsRepository.KEY_CUSTOM_NAME, "")
         val customBaseUrl = settingsRepository.getString(SettingsRepository.KEY_CUSTOM_BASE_URL, "")
         val customApiKey = settingsRepository.getString(SettingsRepository.KEY_CUSTOM_API_KEY, "")
@@ -930,6 +944,8 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
             elevenLabsKeySet = elevenLabsKeySet,
             googleApiKey = googleApiKey,
             googleModel = googleModel,
+            openCodeGoApiKey = openCodeGoApiKey,
+            openCodeGoModel = openCodeGoModel,
             customName = customName,
             customBaseUrl = customBaseUrl,
             customApiKey = customApiKey,
@@ -951,6 +967,8 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
         elevenLabsKeySet = c.elevenLabsKeySet,
         googleApiKey = c.googleApiKey,
         googleModel = c.googleModel,
+        openCodeGoApiKey = c.openCodeGoApiKey,
+        openCodeGoModel = c.openCodeGoModel,
         customName = c.customName,
         customBaseUrl = c.customBaseUrl,
         customApiKey = c.customApiKey,
@@ -1307,6 +1325,40 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
         persistGoogleModel(value)
     }
 
+    /** Fetches the OpenCode Go model list and opens the picker dialog over it. */
+    fun showOpenCodeGoModelPicker() {
+        val apiKey = _uiState.value.openCodeGoApiKey
+        if (apiKey.isBlank()) return
+        _uiState.update {
+            it.copy(showOpenCodeGoModelPicker = true, openCodeGoModelsLoading = true)
+        }
+        viewModelScope.launch {
+            val models = openCodeGoModels.fetch(apiKey)
+            _uiState.update { it.copy(openCodeGoModels = models, openCodeGoModelsLoading = false) }
+        }
+    }
+
+    fun hideOpenCodeGoModelPicker() {
+        _uiState.update { it.copy(showOpenCodeGoModelPicker = false) }
+    }
+
+    /** Persists the picked OpenCode Go model; the connection check is invalidated until the next test. */
+    fun selectOpenCodeGoModel(model: String) {
+        val connId = LlmConnectionResolver.ID_OPENCODE_GO
+        _uiState.update {
+            it.copy(
+                openCodeGoModel = model,
+                showOpenCodeGoModelPicker = false,
+                connTestResults = it.connTestResults - connId,
+            )
+        }
+        viewModelScope.launch {
+            settingsRepository.setString(SettingsRepository.KEY_OPENCODE_GO_MODEL, model)
+            val status = llmConnectionCheck.status(connId)
+            _uiState.update { it.copy(connChecks = it.connChecks + (connId to status)) }
+        }
+    }
+
     override fun onCleared() {
         // viewModelScope is already cancelled here, so hand a waiting Google model write to a
         // detached IO coroutine that outlives the ViewModel; leaving Settings within the debounce
@@ -1339,7 +1391,10 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
         }
     }
 
-    /** Clears the stored API key for OpenRouter or Google while preserving its chosen model. */
+    /**
+     * Clears the stored API key for OpenRouter, Google or OpenCode Go while preserving its chosen
+     * model. Clearing the Google key while Chirp 3: HD is the active TTS source falls back to offline.
+     */
     fun deleteConnKey(id: String) {
         when (id) {
             LlmConnectionResolver.ID_OPENROUTER -> {
@@ -1356,8 +1411,19 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
                 _uiState.update {
                     it.copy(googleApiKey = "", connTestResults = it.connTestResults - id)
                 }
+                if (_uiState.value.ttsSource == OnlineVoiceCatalog.CHIRP) setTtsSource(TtsRouter.OFFLINE)
                 viewModelScope.launch {
                     settingsRepository.setString(SettingsRepository.KEY_GOOGLE_API_KEY, "")
+                    val status = llmConnectionCheck.status(id)
+                    _uiState.update { it.copy(connChecks = it.connChecks + (id to status)) }
+                }
+            }
+            LlmConnectionResolver.ID_OPENCODE_GO -> {
+                _uiState.update {
+                    it.copy(openCodeGoApiKey = "", connTestResults = it.connTestResults - id)
+                }
+                viewModelScope.launch {
+                    settingsRepository.setString(SettingsRepository.KEY_OPENCODE_GO_API_KEY, "")
                     val status = llmConnectionCheck.status(id)
                     _uiState.update { it.copy(connChecks = it.connChecks + (id to status)) }
                 }
@@ -1938,8 +2004,9 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
     }
 
     /**
-     * Selects a specific online voice ([voiceId]) for [source] (Gemini, Seed or ElevenLabs), persists it under
-     * the voice's own gender key in SharedPreferences("voice"), and activates [source] as tts_source.
+     * Selects a specific online voice ([voiceId]) for [source] (Gemini, Seed, Chirp 3: HD or
+     * ElevenLabs), persists it under the voice's own gender key in SharedPreferences("voice"), and
+     * activates [source] as tts_source.
      */
     fun selectOnlineVoice(source: String, voiceId: String) {
         val voice = OnlineVoiceCatalog.findById(source, voiceId)
@@ -1957,9 +2024,9 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
 
     /**
      * Selects an online TTS source (and optional [voiceId]) and plays its preview if accepted:
-     * for Russian, Gemini and Seed play packaged samples while MiniMax and ElevenLabs synthesize
-     * live; for other languages, supported sources synthesize [VoiceLanguage.previewPhrase] live
-     * when their key is configured.
+     * for Russian, Gemini and Seed play packaged samples while MiniMax, Chirp 3: HD and ElevenLabs
+     * synthesize live; for other languages, supported sources synthesize
+     * [VoiceLanguage.previewPhrase] live when their key is configured.
      */
     fun listenOnlineVoice(source: String, voiceId: String? = null) {
         val state = _uiState.value
@@ -1987,16 +2054,16 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
     }
 
     // Gemini speaks through either cloud key (OpenRouter, or Google AI Studio direct);
-    // Seed rides OpenRouter only; ElevenLabs needs its own key.
+    // Seed rides OpenRouter only; Chirp 3: HD needs the Google key; ElevenLabs needs its own key.
     private fun previewCloudKeySet(source: String, state: SettingsUiState): Boolean = when (source) {
         OnlineVoiceCatalog.ELEVENLABS -> state.elevenLabsKeySet
         OnlineVoiceCatalog.GEMINI -> state.openRouterApiKey.isNotBlank() || state.googleApiKey.isNotBlank()
+        OnlineVoiceCatalog.CHIRP -> state.googleApiKey.isNotBlank()
         else -> state.openRouterApiKey.isNotBlank()
     }
 
     private fun listenOnlineVoiceRu(source: String, voiceId: String?) {
-        if (source == OnlineProviderCatalog.MINIMAX && !_uiState.value.minimaxKeySet) return
-        if (source == OnlineVoiceCatalog.ELEVENLABS && !_uiState.value.elevenLabsKeySet) return
+        if (!onlineVoiceKeyReady(source)) return
         if (voiceId != null) {
             if (OnlineVoiceCatalog.findById(source, voiceId) == null) {
                 Log.w(TAG, "listenOnlineVoice: unknown voice id=$voiceId for source=$source")
@@ -2007,8 +2074,12 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
             setTtsSource(source)
         }
         if (_uiState.value.ttsSource != source) return
-        // ElevenLabs ships no packaged samples, so it synthesizes live like MiniMax.
-        if (source in OnlineVoiceCatalog.SELECTABLE_SOURCES && source != OnlineVoiceCatalog.ELEVENLABS) {
+        // ElevenLabs ships no packaged samples, so it synthesizes live like MiniMax; Chirp 3: HD
+        // has no packaged samples either and always synthesizes from the Google key.
+        if (source in OnlineVoiceCatalog.SELECTABLE_SOURCES &&
+            source != OnlineVoiceCatalog.ELEVENLABS &&
+            source != OnlineVoiceCatalog.CHIRP
+        ) {
             val targetVoiceId = voiceId ?: run {
                 val gender = if (_uiState.value.agentGender == "f") TtsGender.FEMALE else TtsGender.MALE
                 val stored = _uiState.value.onlineVoiceSelection[OnlineVoiceCatalog.prefKey(source, gender)]
@@ -2024,18 +2095,25 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
 
     /**
      * Switches which voice renders agent replies: "offline" (the local voice list) or an
-     * online backend id ("gemini"/"seed"/"minimax"/"elevenlabs"). Persists into SharedPreferences("voice")
+     * online backend id ("gemini"/"seed"/"chirp"/"minimax"/"elevenlabs"). Persists into SharedPreferences("voice")
      * under "tts_source", the same access pattern as setTtsVoice/setTtsRate -- TtsRouter
      * (VoiceModule.provideTtsEngine) reads it directly with no Room round-trip and no reload,
-     * since it re-checks the source on every speak() call. Selecting "minimax" or "elevenlabs"
-     * while its key is unset is rejected here too, mirroring the disabled row in the UI.
+     * since it re-checks the source on every speak() call. Selecting "minimax", "elevenlabs" or
+     * "chirp" while its key is unset is rejected here too, mirroring the disabled row in the UI.
      */
     fun setTtsSource(source: String) {
-        if (source == OnlineProviderCatalog.MINIMAX && !_uiState.value.minimaxKeySet) return
-        if (source == OnlineVoiceCatalog.ELEVENLABS && !_uiState.value.elevenLabsKeySet) return
+        if (!onlineVoiceKeyReady(source)) return
         _uiState.update { it.copy(ttsSource = source) }
         appContext.getSharedPreferences("voice", Context.MODE_PRIVATE)
             .edit().putString("tts_source", source).apply()
+    }
+
+    /** True when [source]'s own key (or Google key for Chirp) is set; other sources have no key gate. */
+    private fun onlineVoiceKeyReady(source: String): Boolean = when (source) {
+        OnlineProviderCatalog.MINIMAX -> _uiState.value.minimaxKeySet
+        OnlineVoiceCatalog.ELEVENLABS -> _uiState.value.elevenLabsKeySet
+        OnlineVoiceCatalog.CHIRP -> _uiState.value.googleApiKey.isNotBlank()
+        else -> true
     }
 
     /** Persists the MiniMax transport ("official"/"fal"/"replicate") read by MiniMaxTtsBackend. */

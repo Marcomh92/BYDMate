@@ -65,6 +65,7 @@ import com.bydmate.app.voice.online.TtsRouter
 private const val LOG_TAG = "AssistantSetupVM"
 private const val OPENROUTER_KEYS_URL = "https://openrouter.ai/keys"
 private const val GOOGLE_KEYS_URL = "https://aistudio.google.com/apikey"
+private const val OPENCODE_GO_KEYS_URL = "https://opencode.ai/"
 
 /**
  * Full-screen assistant setup wizard opened on top of the Settings tab (or offered after Welcome).
@@ -467,6 +468,7 @@ private fun ConnectionStepContent(
     val getKeyUrl = when (selected) {
         LlmConnectionResolver.ID_OPENROUTER -> OPENROUTER_KEYS_URL
         LlmConnectionResolver.ID_GOOGLE -> GOOGLE_KEYS_URL
+        LlmConnectionResolver.ID_OPENCODE_GO -> OPENCODE_GO_KEYS_URL
         else -> null
     }
     LaunchedEffect(selected) {
@@ -498,6 +500,13 @@ private fun ConnectionStepContent(
             onClick = { onChoose(LlmConnectionResolver.ID_GOOGLE) },
         )
         SetupOptionCard(
+            title = stringResource(R.string.setup_conn_opencode_go_title),
+            description = stringResource(R.string.setup_conn_opencode_go_desc),
+            warning = stringResource(R.string.settings_conn_opencode_go_note),
+            selected = selected == LlmConnectionResolver.ID_OPENCODE_GO,
+            onClick = { onChoose(LlmConnectionResolver.ID_OPENCODE_GO) },
+        )
+        SetupOptionCard(
             title = stringResource(R.string.setup_conn_custom_title),
             description = stringResource(R.string.setup_conn_custom_desc),
             selected = selected == LlmConnectionResolver.ID_CUSTOM,
@@ -527,7 +536,13 @@ private fun ConnectionStepContent(
                     modifier = Modifier.size(24.dp),
                 )
                 Text(
-                    text = stringResource(R.string.setup_conn_no_key_prompt),
+                    text = stringResource(
+                        if (selected == LlmConnectionResolver.ID_OPENCODE_GO) {
+                            R.string.setup_conn_opencode_go_no_key_prompt
+                        } else {
+                            R.string.setup_conn_no_key_prompt
+                        },
+                    ),
                     color = colors.textSecondary,
                     fontSize = 14.sp,
                     lineHeight = 20.sp,
@@ -555,7 +570,13 @@ private fun ConnectionStepContent(
                             verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             Text(
-                                text = stringResource(R.string.setup_conn_no_key_qr_hint),
+                                text = stringResource(
+                                    if (selected == LlmConnectionResolver.ID_OPENCODE_GO) {
+                                        R.string.setup_conn_opencode_go_no_key_qr_hint
+                                    } else {
+                                        R.string.setup_conn_no_key_qr_hint
+                                    },
+                                ),
                                 color = colors.textPrimary,
                                 fontSize = 16.sp,
                                 lineHeight = 22.sp,
@@ -583,16 +604,19 @@ private fun KeyStepContent(
 ) {
     val slot = when (connection) {
         LlmConnectionResolver.ID_GOOGLE -> KeySlot.GOOGLE
+        LlmConnectionResolver.ID_OPENCODE_GO -> KeySlot.OPENCODE_GO
         LlmConnectionResolver.ID_CUSTOM -> KeySlot.CUSTOM
         else -> KeySlot.OPENROUTER
     }
     val savedKey = when (connection) {
         LlmConnectionResolver.ID_GOOGLE -> settings.googleApiKey
+        LlmConnectionResolver.ID_OPENCODE_GO -> settings.openCodeGoApiKey
         LlmConnectionResolver.ID_CUSTOM -> settings.customApiKey
         else -> settings.openRouterApiKey
     }
     val savedModelLabel = when (connection) {
         LlmConnectionResolver.ID_GOOGLE -> settings.googleModel.ifBlank { LlmConnectionResolver.DEFAULT_GOOGLE_MODEL }
+        LlmConnectionResolver.ID_OPENCODE_GO -> settings.openCodeGoModel.ifBlank { LlmConnectionResolver.DEFAULT_OPENCODE_GO_MODEL }
         LlmConnectionResolver.ID_CUSTOM -> settings.customModel
         else -> settings.openRouterModelName.ifBlank { settings.openRouterModel }
     }
@@ -634,6 +658,7 @@ private fun stepQuestionAndHint(
     SetupStep.KEY -> {
         val titleRes = when (connection) {
             LlmConnectionResolver.ID_GOOGLE -> R.string.setup_key_q_google
+            LlmConnectionResolver.ID_OPENCODE_GO -> R.string.setup_key_q_opencode_go
             LlmConnectionResolver.ID_CUSTOM -> R.string.setup_key_q_custom
             else -> R.string.setup_key_q_openrouter
         }

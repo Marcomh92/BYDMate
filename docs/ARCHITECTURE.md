@@ -2,7 +2,7 @@
 description: Layer responsibilities, entry points, and data flow of the BYDMate Android app.
 keywords: [dilink, foreground-service]
 status: Current
-related: [DESIGN_PRINCIPLES.md, TESTING.md, MASTER.md, features/SPLIT_SCREEN.md, features/ASSISTANT.md, features/TTS.md, 011-assistant-session-continuity.md, 014-pending-surface-two-step-calling.md, 016-assistant-v2-harness.md]
+related: [DESIGN_PRINCIPLES.md, TESTING.md, MASTER.md, features/SPLIT_SCREEN.md, features/ASSISTANT.md, features/TTS.md, 011-assistant-session-continuity.md, 014-pending-surface-two-step-calling.md, 016-assistant-v2-harness.md, 017-opencode-go-and-chirp-tts.md]
 ---
 # Architecture
 
@@ -25,7 +25,7 @@ Single-module Android app (`:app`) plus `:bydauto-stubs` (BYD framework stubs, c
 
 | Package | Responsibility |
 |---|---|
-| `assistant/` | Assistant v2 harness (ADR-016): `AssistantEngine`/`TurnRunner` over a typed 26-tool framework (`tools/`, DI multibinding in `di/AssistantToolsModule.kt`), capabilities over ports (`ports/`, implemented in `services/`), entities/refs (`entities/`), sensitive-action gate + memory guard (`safety/`), memory v3 (`memory/`), and the Stage speech/screen timeline (`stage/`) rendering native cards in the single non-focus-stealing `ui/assistant` card window. Google Maps is the default navigator, honored through `services/RouteStarter.kt` for every route start. The v1 `agent/` package retains only survivor helpers (`LlmProviderExtras.kt`, `contacts/`, `place/`, `poi/`, `nav/NavigationStateStore.kt`); the old LLM orchestration, cards, choice and contributor code — including the unused v1 agent backend and `di/AgentModule.kt` — is deleted (Phase C direct-replacement cleanup). Full contract in `docs/features/ASSISTANT.md` |
+| `assistant/` | Assistant v2 harness (ADR-016): `AssistantEngine`/`TurnRunner` over a typed 26-tool framework (`tools/`, DI multibinding in `di/AssistantToolsModule.kt`), capabilities over ports (`ports/`, implemented in `services/`), entities/refs (`entities/`), sensitive-action gate + memory guard (`safety/`), memory v3 (`memory/`), the Stage speech/screen timeline (`stage/`) rendering native cards in the single non-focus-stealing `ui/assistant` card window, and the LLM wire policy (`llm/`: provider extras, strip-on-commit) for the four connection slots including OpenCode Go (ADR-017). Google Maps is the default navigator, honored through `services/RouteStarter.kt` for every route start. The v1 `agent/` package retains only survivor helpers (`LlmProviderExtras.kt`, `contacts/`, `place/`, `poi/`, `nav/NavigationStateStore.kt`); the old LLM orchestration, cards, choice and contributor code — including the unused v1 agent backend and `di/AgentModule.kt` — is deleted (Phase C direct-replacement cleanup). Full contract in `docs/features/ASSISTANT.md` |
 | `camera/` | Head-unit camera probes (reflective `PathClassLoader`) and blind-spot overlay |
 | `cluster/` | Instrument-cluster projection and steering-key capture |
 | `data/` | Persistence + vehicle access: `local/` (Room), `repository/`, `vehicle/`, `nativestack/`, `automation/` |
@@ -42,7 +42,7 @@ Single-module Android app (`:app`) plus `:bydauto-stubs` (BYD framework stubs, c
 | `split/` | Split-screen sessions: `SplitSessionManager` state machine (`Idle`/`Active`/`Dormant`, single user gesture `toggleByUser`), overlay controller (pill + restore affordance), stage activity, popup-menu builders in `split/SplitPillMenu.kt` (extracted from `SplitPillView.kt` so the file stays under the detekt file-level `TooManyFunctions` signature). Full contract in `docs/features/SPLIT_SCREEN.md` |
 | `ui/` | Compose screens per feature (`dashboard/`, `trips/`, `charges/`, `settings/`, `setup/` …), `navigation/` (adaptive rail at `VERTICAL_RAIL_MIN_WIDTH_DP = 720`, Settings graph over `SettingsSection`/`SettingsDestination`), `widget/`, `theme/` (`BydColors`/`BydTheme.colors`, `BYDMateTheme`, `BYDMateOverlayTheme`, Day/Night switching via `ThemeModeController`) |
 | `util/` | Small helpers: locale, strings, GCJ-02 coords, crash log, autostart screen |
-| `voice/` | Offline speech stack (controller, continuous ASR, NLU, Sherpa/GigaAM TTS/ASR) plus `voice/online/` cloud streaming: clause-level router with bounded same-provider resume (`TtsRouter`, `SpeechSegmenter`, `RecoveryLedger`, `RetryPolicy`), catalog-driven providers (Gemini Google-direct/OpenRouter, Seed, MiniMax, ElevenLabs in `OnlineProviderCatalog`); assistant output/media policy: `VoiceAudioPrefs`, `AssistantMediaCoordinator`, `MediaSessionPauser` (contracts in `docs/features/TTS.md`, `docs/features/ASSISTANT.md`) |
+| `voice/` | Offline speech stack (controller, continuous ASR, NLU, Sherpa/GigaAM TTS/ASR) plus `voice/online/` cloud streaming: clause-level router with bounded same-provider resume (`TtsRouter`, `SpeechSegmenter`, `RecoveryLedger`, `RetryPolicy`), catalog-driven providers (Gemini Google-direct/OpenRouter, Chirp 3: HD over Cloud Text-to-Speech REST, Seed, MiniMax, ElevenLabs in `OnlineProviderCatalog`) plus on-device TTFA stats (`TtsLatencyStats`, ADR-017); assistant output/media policy: `VoiceAudioPrefs`, `AssistantMediaCoordinator`, `MediaSessionPauser` (contracts in `docs/features/TTS.md`, `docs/features/ASSISTANT.md`) |
 
 ## Data layer
 

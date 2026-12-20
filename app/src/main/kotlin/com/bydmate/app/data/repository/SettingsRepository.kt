@@ -118,6 +118,10 @@ open class SettingsRepository @Inject constructor(
         /** Legacy key from the v1 idle window: kept so the migration and backup parts can read it. */
         const val KEY_SESSION_RESUME_WINDOW_SEC = "session_resume_window_sec"
         const val KEY_GOOGLE_MODEL = "google_model"
+        /** OpenCode Go inference key; blank = the slot is unconfigured. */
+        const val KEY_OPENCODE_GO_API_KEY = "opencode_go_api_key"
+        /** Chosen OpenCode Go model id; blank = `LlmConnectionResolver.DEFAULT_OPENCODE_GO_MODEL`. */
+        const val KEY_OPENCODE_GO_MODEL = "opencode_go_model"
         const val KEY_CUSTOM_NAME = "custom_llm_name"
         const val KEY_CUSTOM_BASE_URL = "custom_llm_base_url"
         const val KEY_CUSTOM_API_KEY = "custom_llm_api_key"
@@ -125,7 +129,7 @@ open class SettingsRepository @Inject constructor(
         /** Optional JSON object merged into every chat-completions body of the custom connection
          *  (e.g. {"thinking": false} to switch off reasoning). Blank = nothing extra. */
         const val KEY_CUSTOM_EXTRA_JSON = "custom_llm_extra_json"
-        /** "openrouter" | "google" | "custom"; blank = openrouter (pre-wave-J default). */
+        /** "openrouter" | "google" | "opencode_go" | "custom"; blank = openrouter (pre-wave-J default). */
         const val KEY_AGENT_PRIMARY_CONN = "agent_primary_conn"
         /** Same values; blank = no fallback. */
         const val KEY_AGENT_FALLBACK_CONN = "agent_fallback_conn"

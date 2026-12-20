@@ -53,6 +53,8 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
     phraseDir: File? = null,
     /** Called once per reply the online voice failed (never for the background precache). */
     private val onOnlineFailure: (OnlineTtsFailure) -> Unit = {},
+    /** Per-reply TTFA ring; null keeps measurement in the log only (direct test constructors). */
+    private val latencyStats: TtsLatencyStats? = null,
 ) : TtsEngine {
 
     override val speaking: StateFlow<Boolean> = delegate.speaking
@@ -234,10 +236,15 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
     }
 
     // One line per sentence: the network+synthesis leg of the reply latency, per backend.
-    private suspend fun synthesizeOnline(backend: OnlineTtsBackend, text: String): Result<TtsPcm> {
+    private suspend fun synthesizeOnline(
+        backend: OnlineTtsBackend,
+        text: String,
+        onCacheHit: (() -> Unit)? = null,
+    ): Result<TtsPcm> {
         val gender = selectedGender()
         val key = phraseKey(backend, gender, text)
         cachedPcm(key)?.let {
+            onCacheHit?.invoke()
             Log.i(TAG, "online synth: backend=${backend.id} chars=${text.length} cached=${it.tier}")
             return Result.success(it.pcm)
         }
@@ -333,6 +340,15 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
     ) {
         val framesWritten = AtomicLong()
         @Volatile var wordTimings: List<WordTiming>? = null
+        @Volatile var firstChunkAtNs: Long = 0L
+        @Volatile var firstChunkFromCache: Boolean = false
+
+        /** Records this clause's first chunk once; later chunks are ignored. */
+        fun recordFirstChunk(atNs: Long, fromCache: Boolean) {
+            if (firstChunkAtNs != 0L) return
+            firstChunkFromCache = fromCache
+            firstChunkAtNs = atNs
+        }
     }
 
     /** Mutable state of one streamed clause job, kept out of the coroutine body for readability. */
@@ -441,6 +457,14 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
         private val prefetchReady = Channel<Unit>(Channel.CONFLATED)
         private val sessionJobs = mutableSetOf<Job>()
         @Volatile private var speechStartListener: (() -> Unit)? = null
+        // Reply TTFA: T0 first clause enqueued, T3 first chunk of the clause currently playing,
+        // T4 first audio written (the first notifySpeechStart). Recorded once per reply.
+        private val replyStartNs = AtomicLong(0L)
+        private val firstChunkNs = AtomicLong(0L)
+        private val firstChunkFromCache = AtomicBoolean(false)
+        @Volatile private var activeClauseId = -1
+        private val ttfaRecorded = AtomicBoolean(false)
+        @Volatile private var replyIdentity: String? = null
         private val retry = RetryPolicy()
         private val streams = ClauseStreams()
         private val messageEvents = SpeechMessageEvents()
@@ -508,6 +532,7 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
 
         @Suppress("CyclomaticComplexMethod") // linear clause/retry state machine; helpers below split its stages
         private suspend fun playReply() {
+            replyIdentity = runCatching { backend.voiceIdentity(selectedGender()) }.getOrNull()
             val capabilities = runCatching { backend.streamCapabilities() }.getOrNull()
             val rate = capabilities?.sampleRate ?: DEFAULT_STREAM_RATE
             var current = clauses.receiveCatching().getOrNull() ?: return
@@ -518,9 +543,11 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
                 if (capabilities != null) streams.startSession(current, rate, previousClauseText) else null
             while (true) {
                 if (silenced) return
+                activeClauseId = current.id
                 if (capabilities != null && session == null) {
                     session = streams.startSession(current, rate, previousClauseText)
                 }
+                session?.let(::adoptFirstChunk)
                 if (capabilities != null) streams.startPrefetch(rate, current)
                 val activeSession = session
                 val outcome = activeSession?.let { playStreamed(it) } ?: streams.playWholeClause(current)
@@ -637,7 +664,7 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
                     delegate.startQueue().also { offline = it }
                 }
             }
-            queue?.setSpeechStartListener { notifySpeechStart() }
+            queue?.setSpeechStartListener { notifySpeechStart(recordTtfa = false) }
             queue?.setMessageListener(offlineMessageListener)
             reportOnlineFailure(backend, cause, spokenOffline = queue != null)
             val (claimed, claimedSession, lost) = streams.takePrefetchHandoff()
@@ -684,7 +711,10 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
 
         override fun enqueue(text: String): Boolean {
             if (text.isBlank() || synchronized(lock) { superseded }) return false
-            return pending.trySend(QueueInput.Text(text)).isSuccess
+            val startNs = System.nanoTime()
+            val accepted = pending.trySend(QueueInput.Text(text)).isSuccess
+            if (accepted) replyStartNs.compareAndSet(0L, startNs)
+            return accepted
         }
 
         override fun endMessage() {
@@ -700,11 +730,52 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
             messageEvents.setListener(listener)
         }
 
-        private fun notifySpeechStart() {
+        private fun notifySpeechStart(recordTtfa: Boolean = true) {
             if (synchronized(lock) { superseded }) return
+            if (recordTtfa) recordReplyTtfa()
             val listener = speechStartListener ?: return
             runCatching { listener() }
                 .onFailure { Log.w(TAG, "speech start listener failed: ${it.javaClass.simpleName}") }
+        }
+
+        /**
+         * T3: the first chunk of the clause currently playing arrived, from the backend or the
+         * phrase cache. Chunks of a prefetched next clause are ignored until that clause is
+         * active, so a cached or live next-clause chunk cannot stamp the reply's T3 early.
+         */
+        private fun markFirstChunk(atNs: Long, fromCache: Boolean) {
+            if (firstChunkNs.compareAndSet(0L, atNs)) firstChunkFromCache.set(fromCache)
+        }
+
+        /** Adopts a prefetched session's first chunk when it becomes the active clause. */
+        private fun adoptFirstChunk(session: ClauseSession) {
+            if (firstChunkNs.get() != 0L) return
+            val atNs = session.firstChunkAtNs
+            if (atNs != 0L) markFirstChunk(atNs, session.firstChunkFromCache)
+        }
+
+        /**
+         * Records the reply's TTFA once, when its first online audio was written (T4, called
+         * from the first [notifySpeechStart]). A reply that never received a chunk or whose
+         * first audio came from the local fallback after an unheard online chunk records
+         * nothing. A phrase-cache-hit first chunk is logged but kept out of [latencyStats],
+         * whose percentiles compare live provider latency across sources and models.
+         */
+        private fun recordReplyTtfa() {
+            val start = replyStartNs.get()
+            val chunk = firstChunkNs.get()
+            if (start <= 0L || chunk <= 0L) return
+            if (!ttfaRecorded.compareAndSet(false, true)) return
+            val audioNs = System.nanoTime()
+            val firstChunkMs = (chunk - start) / 1_000_000
+            val replyTtfaMs = (audioNs - start) / 1_000_000
+            // Backends with no identity still keep a source-scoped key so their samples never merge.
+            val identity = replyIdentity?.takeIf { it.isNotBlank() } ?: "${backend.id}|-"
+            Log.i(
+                TAG,
+                "ttfa source=${backend.id} identity=$identity first_chunk_ms=$firstChunkMs reply_ttfa_ms=$replyTtfaMs",
+            )
+            if (!firstChunkFromCache.get()) latencyStats?.record(identity, firstChunkMs, replyTtfaMs)
         }
 
         private fun notifyMessageStart(messageIndex: Int) {
@@ -815,8 +886,8 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
                 state.kept = if (state.clause.text.length <= PHRASE_CACHE_MAX_CHARS) mutableListOf() else null
                 var ok = false
                 try {
-                    val cached = streamClause(state.clause, state.keyBefore, previousText) { samples, timings ->
-                        onStreamChunk(state, samples, timings)
+                    val cached = streamClause(state.clause, state.keyBefore, previousText) { samples, timings, fromCache ->
+                        onStreamChunk(state, samples, timings, fromCache)
                     }
                     finishStream(state, cached, sampleRate)
                     ok = true
@@ -837,7 +908,12 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
                 }
             }
 
-            private fun onStreamChunk(state: SessionStream, samples: FloatArray, timings: List<WordTiming>?) {
+            private fun onStreamChunk(
+                state: SessionStream,
+                samples: FloatArray,
+                timings: List<WordTiming>?,
+                fromCache: Boolean,
+            ) {
                 if (samples.isEmpty()) return
                 if (timings != null) state.session?.wordTimings = timings
                 val frames = samples.size.toLong()
@@ -850,7 +926,10 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
                 }
                 state.delivered.incrementAndGet()
                 if (first) {
-                    state.firstChunkMs = elapsedMs(state.startedNs)
+                    val atNs = System.nanoTime()
+                    state.firstChunkMs = (atNs - state.startedNs) / 1_000_000
+                    state.session?.recordFirstChunk(atNs, fromCache)
+                    if (state.clause.id == activeClauseId) markFirstChunk(atNs, fromCache)
                     synchronized(retry) { retry.onFirstChunk(state.clause.id) }
                 } else {
                     synchronized(retry) { retry.onChunk(state.clause.id) }
@@ -944,12 +1023,12 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
                 clause: SpeechClause,
                 key: PhraseKey?,
                 previousText: String?,
-                emit: (FloatArray, List<WordTiming>?) -> Unit,
+                emit: (FloatArray, List<WordTiming>?, Boolean) -> Unit,
             ): Boolean {
                 if (key != null) {
                     cachedPcm(key)?.let {
                         Log.i(TAG, "online clause cached: tier=${it.tier} chars=${clause.text.length}")
-                        emit(it.pcm.samples, null)
+                        emit(it.pcm.samples, null, true)
                         return true
                     }
                 }
@@ -964,7 +1043,7 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
                         voice = "",
                         previousText = previousText,
                     ),
-                    SpeechChunkSink { chunk -> if (chunk.samples.isNotEmpty()) emit(chunk.samples, chunk.wordTimings) },
+                    SpeechChunkSink { chunk -> if (chunk.samples.isNotEmpty()) emit(chunk.samples, chunk.wordTimings, false) },
                 )
                 return false
             }
@@ -992,7 +1071,9 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
             }
 
             suspend fun playWholeClause(clause: SpeechClause): ClauseOutcome {
-                val result = synthesizeOnline(backend, clause.text)
+                var fromCache = false
+                val result = synthesizeOnline(backend, clause.text) { fromCache = true }
+                result.onSuccess { markFirstChunk(System.nanoTime(), fromCache) }
                 val pcm = result.getOrElse { return ClauseOutcome(ClauseFailure(it, heard = false), 0, 0) }
                 currentCoroutineContext().ensureActive() // see speakOnline
                 val played = delegate.playPcm(pcm.samples, pcm.sampleRate, {

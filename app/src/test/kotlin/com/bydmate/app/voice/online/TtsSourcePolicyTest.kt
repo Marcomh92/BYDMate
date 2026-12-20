@@ -64,6 +64,29 @@ class TtsSourcePolicyTest {
         }
     }
 
+    // Chirp 3: HD has no KK/UZ voices, so those languages fall back to Gemini like any
+    // other unsupported provider; every Chirp language keeps the stored source.
+    @Test
+    fun `chirp falls back to gemini for kk and uz and stays chirp elsewhere`() {
+        assertEquals(OnlineVoiceCatalog.GEMINI, effectiveTtsSource(OnlineVoiceCatalog.CHIRP, TtsGender.MALE, VoiceLanguage.KK))
+        assertEquals(OnlineVoiceCatalog.GEMINI, effectiveTtsSource(OnlineVoiceCatalog.CHIRP, TtsGender.FEMALE, VoiceLanguage.UZ))
+        for (lang in listOf(
+            VoiceLanguage.RU, VoiceLanguage.EN, VoiceLanguage.ES, VoiceLanguage.PL, VoiceLanguage.RO,
+            VoiceLanguage.UK, VoiceLanguage.AR, VoiceLanguage.DE, VoiceLanguage.TR, VoiceLanguage.NL,
+        )) {
+            assertEquals(
+                lang.name,
+                OnlineVoiceCatalog.CHIRP,
+                effectiveTtsSource(OnlineVoiceCatalog.CHIRP, TtsGender.MALE, lang),
+            )
+            assertEquals(
+                lang.name,
+                OnlineVoiceCatalog.CHIRP,
+                effectiveTtsSource(OnlineVoiceCatalog.CHIRP, TtsGender.FEMALE, lang),
+            )
+        }
+    }
+
     @Test
     fun `unknown and empty sources pass through untouched`() {
         assertEquals("retired-provider", effectiveTtsSource("retired-provider", TtsGender.MALE, VoiceLanguage.RU))

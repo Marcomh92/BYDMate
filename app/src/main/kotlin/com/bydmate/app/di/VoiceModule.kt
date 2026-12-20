@@ -15,6 +15,7 @@ import com.bydmate.app.platform.LegacyHeadUnit
 import com.bydmate.app.service.TrackingService
 import com.bydmate.app.voice.*
 import com.bydmate.app.util.appLocalizedContext
+import com.bydmate.app.voice.online.CloudTtsChirpBackend
 import com.bydmate.app.voice.online.ElevenLabsTtsBackend
 import com.bydmate.app.voice.online.GeminiTtsBackend
 import com.bydmate.app.voice.online.GoogleAiStudioSttClient
@@ -26,6 +27,7 @@ import com.bydmate.app.voice.online.OnlineTtsFailureNotifier
 import com.bydmate.app.voice.online.OnlineVoiceCatalog
 import com.bydmate.app.voice.online.OpenRouterSttClient
 import com.bydmate.app.voice.online.OpenRouterTtsBackend
+import com.bydmate.app.voice.online.TtsLatencyStats
 import com.bydmate.app.voice.online.TtsRouter
 import com.bydmate.app.voice.online.effectiveTtsSource
 import dagger.Module
@@ -173,6 +175,7 @@ object VoiceModule {
     }
 
     @Provides @Singleton
+    @Suppress("LongParameterList")
     fun provideTtsEngine(
         speechStream: SpeechStreamRecord,
         mm: TtsModelManager,
@@ -183,6 +186,7 @@ object VoiceModule {
         settings: SettingsRepository,
         selectedTtsVoice: () -> TtsVoice,
         @Named("ttsLoadGuard") ttsGuard: AsrLoadGuard,
+        latencyStats: TtsLatencyStats,
     ): TtsEngine {
         val prefs = { ctx.getSharedPreferences("voice", Context.MODE_PRIVATE) }
         val offline = SherpaTtsEngine(
@@ -238,6 +242,7 @@ object VoiceModule {
                 },
                 phraseDir = File(ctx.filesDir, "tts_phrases"),
                 onOnlineFailure = failureNotifier::onFailure,
+                latencyStats = latencyStats,
             ),
         )
     }
@@ -297,6 +302,13 @@ object VoiceModule {
                     connections = connections,
                     modelFor = modelFor(prefs, OnlineVoiceCatalog.GEMINI),
                 ),
+            ),
+            // Chirp 3: HD speaks Cloud Text-to-Speech REST per clause using the same Google key.
+            CloudTtsChirpBackend(
+                voiceFor = onlineVoiceFor(prefs, OnlineVoiceCatalog.CHIRP),
+                languageFor = languageFor(prefs),
+                http = http,
+                connections = connections,
             ),
             OpenRouterTtsBackend(
                 id = OnlineVoiceCatalog.SEED,

@@ -40,6 +40,28 @@ class OnlinePreviewAvailableTest {
         assertTrue(onlinePreviewAvailable("minimax", VoiceLanguage.EN, openRouterKeySet = false, minimaxKeySet = true))
     }
 
+    // Chirp synthesizes live through the Google key only: neither the packaged-Russian
+    // shortcut nor an OpenRouter key unlocks its preview.
+    @Test
+    fun `Chirp preview requires the Google key in every language`() {
+        for (lang in listOf(VoiceLanguage.RU, VoiceLanguage.EN, VoiceLanguage.AR)) {
+            assertFalse(
+                "chirp/${lang.code} without Google key",
+                onlinePreviewAvailable(
+                    OnlineVoiceCatalog.CHIRP, lang,
+                    openRouterKeySet = true, minimaxKeySet = true,
+                ),
+            )
+            assertTrue(
+                "chirp/${lang.code} with Google key",
+                onlinePreviewAvailable(
+                    OnlineVoiceCatalog.CHIRP, lang,
+                    openRouterKeySet = false, minimaxKeySet = false, googleKeySet = true,
+                ),
+            )
+        }
+    }
+
     @Test
     fun `unknown source never allows preview`() {
         for (source in listOf("", "unknown", "offline")) {

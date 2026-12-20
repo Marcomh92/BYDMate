@@ -22,6 +22,7 @@ import com.bydmate.app.voice.SpeechStreamRecord
 import com.bydmate.app.voice.TtsEngine
 import com.bydmate.app.voice.TtsModelManager
 import com.bydmate.app.voice.TtsVoiceCatalog
+import com.bydmate.app.voice.online.TtsLatencyStats
 import com.bydmate.app.voice.online.TtsRouter
 import io.mockk.every
 import io.mockk.mockk
@@ -383,6 +384,7 @@ class VoiceModuleAudioWiringTest {
             mockk<SettingsRepository>(relaxed = true),
             { TtsVoiceCatalog.byId("dmitri") },
             mockk<AsrLoadGuard>(relaxed = true),
+            TtsLatencyStats(),
         )
 
         // The provider returns the reply-tracking wrapper around the router (A8): the
@@ -405,6 +407,7 @@ class VoiceModuleAudioWiringTest {
             mockk<SettingsRepository>(relaxed = true),
             { TtsVoiceCatalog.byId("dmitri") },
             mockk<AsrLoadGuard>(relaxed = true),
+            TtsLatencyStats(),
         )
         assertEquals(1f, providedGain(defaults))
         assertEquals(AssistantOutputRoute.AUTO, providedRoute(defaults))

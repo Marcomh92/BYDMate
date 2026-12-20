@@ -54,7 +54,7 @@ class AndroidPostRestoreProbesTtsTest {
         // Anti-vacuity guard: the loop below derives from the catalog, so a provider
         // silently dropped from the catalog must fail here instead of passing quietly.
         assertEquals(
-            listOf("gemini", "seed", "minimax", "elevenlabs"),
+            listOf("gemini", "chirp", "seed", "minimax", "elevenlabs"),
             OnlineProviderCatalog.ALL.map { it.id },
         )
         OnlineProviderCatalog.ALL.map { it.id }.forEach { source ->

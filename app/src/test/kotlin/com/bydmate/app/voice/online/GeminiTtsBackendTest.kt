@@ -236,6 +236,15 @@ class GeminiTtsBackendTest {
         assertTrue(openRouterIdentity.contains("pcm"))
         assertTrue(googleIdentity.startsWith("google|"))
         assertTrue(googleIdentity.contains("nl-NL"))
+        // With no stored preference both transports default to Flash-Lite now.
+        assertTrue(
+            "google default identity was $googleIdentity",
+            googleIdentity.contains(OnlineProviderCatalog.GEMINI_FAST_MODEL),
+        )
+        assertTrue(
+            "openrouter default identity was $openRouterIdentity",
+            openRouterIdentity.contains("google/" + OnlineProviderCatalog.GEMINI_FAST_MODEL),
+        )
     }
 
     private fun rawPcm16(numSamples: Int = 200): ByteArray {

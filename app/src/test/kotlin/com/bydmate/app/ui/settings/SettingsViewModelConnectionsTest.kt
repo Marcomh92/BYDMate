@@ -13,6 +13,7 @@ import com.bydmate.app.agent.CheckStatus
 import com.bydmate.app.agent.LlmConnection
 import com.bydmate.app.agent.LlmConnectionCheck
 import com.bydmate.app.agent.LlmConnectionResolver
+import com.bydmate.app.agent.OpenCodeGoModels
 import com.bydmate.app.data.backup.BackupManager
 import com.bydmate.app.data.local.EnergyDataReader
 import com.bydmate.app.data.local.HistoryImporter
@@ -44,6 +45,7 @@ import com.bydmate.app.service.UpdateChecker
 import com.bydmate.app.ui.setup.AssistantSettingsPort
 import com.bydmate.app.voice.TtsModelManager
 import com.bydmate.app.voice.TtsVoiceCatalog
+import com.bydmate.app.voice.online.OnlineVoiceCatalog
 import com.bydmate.app.voice.online.TtsRouter
 import io.mockk.coEvery
 import io.mockk.coVerify
@@ -317,6 +319,7 @@ class SettingsViewModelConnectionsTest {
         useRealResolver: Boolean = false,
         ttsModelManager: TtsModelManager = mockk(relaxed = true),
         assistantSettingsWithRepository: Boolean = false,
+        openCodeGoModels: OpenCodeGoModels = mockk(relaxed = true),
     ): SettingsViewModel {
         val ctx: Context = ApplicationProvider.getApplicationContext()
 
@@ -374,6 +377,7 @@ class SettingsViewModelConnectionsTest {
             ),
             vehicleKindMonitor = mocks.vehicleKindMonitor,
             llmConnectionCheck = LlmConnectionCheck(activeResolver, openRouterClient, settingsRepo),
+            openCodeGoModels = openCodeGoModels,
         )
     }
 
@@ -1380,5 +1384,155 @@ class SettingsViewModelConnectionsTest {
             "gemini-cleared",
             settingsDao.map[SettingsRepository.KEY_GOOGLE_MODEL],
         )
+    }
+
+    // --- OpenCode Go slot (plan A-T) ---
+
+    @Test fun `reloadConnections loads the opencode go key and model into state`() = runTest {
+        val vm = buildViewModel(useRealResolver = true)
+        settingsDao.map[SettingsRepository.KEY_OPENCODE_GO_API_KEY] = "oc-key"
+        settingsDao.map[SettingsRepository.KEY_OPENCODE_GO_MODEL] = "kimi-k3"
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        vm.reloadConnections()
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        val state = vm.uiState.value
+        assertEquals("oc-key", state.openCodeGoApiKey)
+        assertEquals("kimi-k3", state.openCodeGoModel)
+        assertTrue(state.openCodeGoConfigured)
+    }
+
+    @Test fun `selectPrimaryConn persists opencode go as primary`() = runTest {
+        val vm = buildViewModel(useRealResolver = true)
+        settingsDao.map[SettingsRepository.KEY_OPENCODE_GO_API_KEY] = "oc-key"
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        vm.selectPrimaryConn(LlmConnectionResolver.ID_OPENCODE_GO)
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        assertEquals(LlmConnectionResolver.ID_OPENCODE_GO, vm.uiState.value.primaryConn)
+        assertEquals(
+            LlmConnectionResolver.ID_OPENCODE_GO,
+            settingsDao.map[SettingsRepository.KEY_AGENT_PRIMARY_CONN],
+        )
+        assertTrue("key alone configures the slot (default model)", vm.uiState.value.agentConnConfigured)
+    }
+
+    @Test fun `selectOpenCodeGoModel persists the model and clears the slot test result`() = runTest {
+        val vm = buildViewModel(useRealResolver = true)
+        settingsDao.map[SettingsRepository.KEY_OPENCODE_GO_API_KEY] = "oc-key"
+        testDispatcher.scheduler.advanceUntilIdle()
+        vm.reloadConnections()
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        // Seed a slot test result so the clearing below is actually exercised.
+        val message = JSONObject().put("role", "assistant").put("content", "ready")
+        coEvery {
+            openRouterClient.chatRaw(
+                LlmConnectionResolver.OPENCODE_GO_BASE_URL,
+                "oc-key",
+                LlmConnectionResolver.DEFAULT_OPENCODE_GO_MODEL,
+                any<JSONArray>(),
+                null,
+                any(),
+                any(),
+            )
+        } returns Result.success(message)
+        vm.testConnection(LlmConnectionResolver.ID_OPENCODE_GO)
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertTrue(
+            vm.uiState.value.connChecks[LlmConnectionResolver.ID_OPENCODE_GO] is CheckStatus.Ok,
+        )
+        assertTrue(vm.uiState.value.connTestResults.containsKey(LlmConnectionResolver.ID_OPENCODE_GO))
+
+        vm.selectOpenCodeGoModel("mimo-v2.6-pro")
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        assertEquals("mimo-v2.6-pro", vm.uiState.value.openCodeGoModel)
+        assertEquals("mimo-v2.6-pro", settingsDao.map[SettingsRepository.KEY_OPENCODE_GO_MODEL])
+        assertFalse(vm.uiState.value.showOpenCodeGoModelPicker)
+        assertFalse(
+            vm.uiState.value.connTestResults.containsKey(LlmConnectionResolver.ID_OPENCODE_GO),
+        )
+        // The new model changes the check fingerprint, so the stored Ok no longer applies.
+        assertEquals(
+            CheckStatus.Unchecked,
+            vm.uiState.value.connChecks[LlmConnectionResolver.ID_OPENCODE_GO],
+        )
+    }
+
+    @Test fun `showOpenCodeGoModelPicker fetches models with the stored key`() = runTest {
+        val models = mockk<OpenCodeGoModels>(relaxed = true)
+        coEvery { models.fetch("oc-key") } returns listOf("glm-5.3-flash", "kimi-k3")
+        val vm = buildViewModel(useRealResolver = true, openCodeGoModels = models)
+        settingsDao.map[SettingsRepository.KEY_OPENCODE_GO_API_KEY] = "oc-key"
+        testDispatcher.scheduler.advanceUntilIdle()
+        vm.reloadConnections()
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        vm.showOpenCodeGoModelPicker()
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        assertEquals(listOf("glm-5.3-flash", "kimi-k3"), vm.uiState.value.openCodeGoModels)
+        assertFalse(vm.uiState.value.openCodeGoModelsLoading)
+        coVerify(exactly = 1) { models.fetch("oc-key") }
+    }
+
+    @Test fun `showOpenCodeGoModelPicker without a key never fetches`() = runTest {
+        val models = mockk<OpenCodeGoModels>(relaxed = true)
+        val vm = buildViewModel(openCodeGoModels = models)
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        vm.showOpenCodeGoModelPicker()
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        assertFalse(vm.uiState.value.showOpenCodeGoModelPicker)
+        coVerify(exactly = 0) { models.fetch(any()) }
+    }
+
+    @Test fun `deleteConnKey clears the opencode go key but preserves its model`() = runTest {
+        val vm = buildViewModel(useRealResolver = true)
+        settingsDao.map[SettingsRepository.KEY_OPENCODE_GO_API_KEY] = "oc-key"
+        settingsDao.map[SettingsRepository.KEY_OPENCODE_GO_MODEL] = "kimi-k3"
+        testDispatcher.scheduler.advanceUntilIdle()
+        vm.reloadConnections()
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        vm.deleteConnKey(LlmConnectionResolver.ID_OPENCODE_GO)
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        assertEquals("", vm.uiState.value.openCodeGoApiKey)
+        assertEquals("", settingsDao.map[SettingsRepository.KEY_OPENCODE_GO_API_KEY])
+        assertEquals("kimi-k3", settingsDao.map[SettingsRepository.KEY_OPENCODE_GO_MODEL])
+        assertFalse(vm.uiState.value.openCodeGoConfigured)
+    }
+
+    @Test fun `clearing the google key while chirp is the tts source falls back to offline`() = runTest {
+        val vm = buildViewModel(useRealResolver = true)
+        settingsDao.map[SettingsRepository.KEY_GOOGLE_API_KEY] = "g-key"
+        testDispatcher.scheduler.advanceUntilIdle()
+        vm.reloadConnections()
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        vm.setTtsSource(OnlineVoiceCatalog.CHIRP)
+        assertEquals(
+            OnlineVoiceCatalog.CHIRP,
+            vm.uiState.value.ttsSource,
+        )
+
+        vm.deleteConnKey(LlmConnectionResolver.ID_GOOGLE)
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        assertEquals(TtsRouter.OFFLINE, vm.uiState.value.ttsSource)
+    }
+
+    @Test fun `chirp cannot be selected as tts source without a google key`() = runTest {
+        val vm = buildViewModel(useRealResolver = true)
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        vm.setTtsSource(OnlineVoiceCatalog.CHIRP)
+
+        assertEquals(TtsRouter.OFFLINE, vm.uiState.value.ttsSource)
     }
 }

@@ -12,34 +12,69 @@ import org.junit.Test
 class OnlineProviderCatalogTest {
 
     @Test
-    fun `all four providers are registered with distinct ids`() {
+    fun `all five providers are registered with distinct ids`() {
         val ids = OnlineProviderCatalog.ALL.map { it.id }
         assertEquals(
             listOf(
                 OnlineProviderCatalog.GEMINI,
+                OnlineProviderCatalog.CHIRP,
                 OnlineProviderCatalog.SEED,
                 OnlineProviderCatalog.MINIMAX,
                 OnlineProviderCatalog.ELEVENLABS,
             ),
             ids,
         )
-        assertEquals(4, ids.toSet().size)
+        assertEquals(5, ids.toSet().size)
     }
 
     @Test
-    fun `gemini carries quality and fast models with the quality default`() {
+    fun `gemini carries fast and quality models with the flash-lite default first`() {
         val models = OnlineProviderCatalog.models(OnlineProviderCatalog.GEMINI)
         assertEquals(
             listOf(
-                OnlineProviderCatalog.GEMINI_QUALITY_MODEL,
                 OnlineProviderCatalog.GEMINI_FAST_MODEL,
+                OnlineProviderCatalog.GEMINI_QUALITY_MODEL,
             ),
             models.map { it.id },
         )
-        assertEquals(OnlineProviderCatalog.GEMINI_QUALITY_MODEL, OnlineProviderCatalog.defaultModel(OnlineProviderCatalog.GEMINI))
+        assertEquals(OnlineProviderCatalog.GEMINI_FAST_MODEL, OnlineProviderCatalog.defaultModel(OnlineProviderCatalog.GEMINI))
+        assertEquals("gemini-3.8-flash-lite-tts", OnlineProviderCatalog.defaultModel(OnlineProviderCatalog.GEMINI))
         assertTrue(models.all { it.streaming })
-        assertEquals(SpeechModelTier.QUALITY, models[0].tier)
-        assertEquals(SpeechModelTier.FAST, models[1].tier)
+        assertEquals(SpeechModelTier.FAST, models[0].tier)
+        assertEquals(SpeechModelTier.QUALITY, models[1].tier)
+    }
+
+    @Test
+    fun `a stored gemini quality choice is kept after the default switch`() {
+        assertEquals(
+            OnlineProviderCatalog.GEMINI_QUALITY_MODEL,
+            OnlineProviderCatalog.resolveModel(OnlineProviderCatalog.GEMINI, OnlineProviderCatalog.GEMINI_QUALITY_MODEL),
+        )
+        assertEquals(
+            OnlineProviderCatalog.GEMINI_QUALITY_MODEL,
+            OnlineProviderCatalog.modelOption(
+                OnlineProviderCatalog.GEMINI,
+                OnlineProviderCatalog.GEMINI_QUALITY_MODEL,
+            )?.id,
+        )
+    }
+
+    @Test
+    fun `chirp is one non-streaming quality model on the google key for ten languages`() {
+        val provider = OnlineProviderCatalog.byId(OnlineProviderCatalog.CHIRP)!!
+
+        assertEquals("Chirp 3: HD", provider.label)
+        assertEquals(listOf(SettingsRepository.KEY_GOOGLE_API_KEY), provider.keyPrefs)
+        assertEquals(OnlineProviderCatalog.CHIRP_MODEL, provider.defaultModel)
+        assertEquals(listOf("chirp3-hd"), provider.models.map { it.id })
+        assertEquals(SpeechModelTier.QUALITY, provider.models[0].tier)
+        assertFalse("REST text synthesize is unary on the wire", provider.streaming)
+        assertEquals(
+            setOf("ru", "en", "es", "pl", "ro", "uk", "ar", "de", "tr", "nl"),
+            provider.languages,
+        )
+        assertEquals(OnlineProviderCatalog.CHIRP_LANGUAGES, provider.languages)
+        assertTrue(provider.selectableVoices)
     }
 
     @Test
@@ -119,8 +154,32 @@ class OnlineProviderCatalogTest {
     @Test
     fun `voice-selectable sources match the voice catalog`() {
         assertEquals(
-            setOf(OnlineProviderCatalog.GEMINI, OnlineProviderCatalog.SEED, OnlineProviderCatalog.ELEVENLABS),
+            setOf(
+                OnlineProviderCatalog.GEMINI,
+                OnlineProviderCatalog.CHIRP,
+                OnlineProviderCatalog.SEED,
+                OnlineProviderCatalog.ELEVENLABS,
+            ),
             OnlineProviderCatalog.voiceSelectableSources.toSet(),
+        )
+    }
+
+    @Test
+    fun `chirp language support excludes kk and uz and keys are google only`() {
+        assertTrue(OnlineProviderCatalog.supportsLanguage(OnlineProviderCatalog.CHIRP, VoiceLanguage.RU))
+        assertTrue(OnlineProviderCatalog.supportsLanguage(OnlineProviderCatalog.CHIRP, VoiceLanguage.AR))
+        assertTrue(OnlineProviderCatalog.supportsLanguage(OnlineProviderCatalog.CHIRP, VoiceLanguage.NL))
+        assertFalse(OnlineProviderCatalog.supportsLanguage(OnlineProviderCatalog.CHIRP, VoiceLanguage.KK))
+        assertFalse(OnlineProviderCatalog.supportsLanguage(OnlineProviderCatalog.CHIRP, VoiceLanguage.UZ))
+        assertTrue(
+            OnlineProviderCatalog.keysSatisfied(OnlineProviderCatalog.CHIRP) {
+                it == SettingsRepository.KEY_GOOGLE_API_KEY
+            },
+        )
+        assertFalse(
+            OnlineProviderCatalog.keysSatisfied(OnlineProviderCatalog.CHIRP) {
+                it == SettingsRepository.KEY_OPENROUTER_API_KEY
+            },
         )
     }
 

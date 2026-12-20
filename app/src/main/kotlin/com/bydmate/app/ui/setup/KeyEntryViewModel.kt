@@ -323,6 +323,7 @@ private fun formatFailReason(
 ): String = when (reason) {
     KeyFailReason.KEY_INVALID -> appStrings.get(R.string.keypage_reason_key_invalid)
     KeyFailReason.NO_CREDIT -> appStrings.get(R.string.keypage_reason_no_credit)
+    KeyFailReason.PLAN_OR_ALLOWANCE -> appStrings.get(R.string.keypage_reason_plan_or_allowance)
     KeyFailReason.MODEL_OR_ADDRESS -> if (slot == KeySlot.OPENROUTER && stored) {
         appStrings.get(R.string.keypage_reason_model_unavailable)
     } else {

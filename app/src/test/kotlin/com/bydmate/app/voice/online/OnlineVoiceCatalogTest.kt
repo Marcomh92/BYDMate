@@ -236,6 +236,37 @@ class OnlineVoiceCatalogTest {
         }
     }
 
+    // Chirp reuses the Gemini star names over Cloud TTS languages: the same stored star
+    // must resolve under both sources, and KK/UZ (no Chirp voices) must come up empty.
+    @Test
+    fun `chirp exposes the shared gemini star names over the chirp languages`() {
+        val geminiMale = OnlineVoiceCatalog.voices(OnlineVoiceCatalog.GEMINI, TtsGender.MALE).map { it.id }
+        val geminiFemale = OnlineVoiceCatalog.voices(OnlineVoiceCatalog.GEMINI, TtsGender.FEMALE).map { it.id }
+        val chirpMale = OnlineVoiceCatalog.voices(OnlineVoiceCatalog.CHIRP, TtsGender.MALE)
+        val chirpFemale = OnlineVoiceCatalog.voices(OnlineVoiceCatalog.CHIRP, TtsGender.FEMALE)
+
+        assertEquals(30, OnlineVoiceCatalog.voices(OnlineVoiceCatalog.CHIRP).size)
+        assertEquals(geminiMale, chirpMale.map { it.id })
+        assertEquals(geminiFemale, chirpFemale.map { it.id })
+        assertTrue((chirpMale + chirpFemale).all { it.labelRes == null })
+        assertTrue((chirpMale + chirpFemale).all { it.languages == OnlineProviderCatalog.CHIRP_LANGUAGES })
+        assertEquals("Charon", OnlineVoiceCatalog.defaultVoice(OnlineVoiceCatalog.CHIRP, TtsGender.MALE).id)
+        assertEquals("Kore", OnlineVoiceCatalog.defaultVoice(OnlineVoiceCatalog.CHIRP, TtsGender.FEMALE).id)
+        assertEquals(
+            "tts_online_voice_chirp_m",
+            OnlineVoiceCatalog.prefKey(OnlineVoiceCatalog.CHIRP, TtsGender.MALE),
+        )
+        assertEquals(
+            chirpMale,
+            OnlineVoiceCatalog.voices(OnlineVoiceCatalog.CHIRP, TtsGender.MALE, VoiceLanguage.AR),
+        )
+        assertTrue(OnlineVoiceCatalog.voices(OnlineVoiceCatalog.CHIRP, TtsGender.MALE, VoiceLanguage.KK).isEmpty())
+        assertTrue(OnlineVoiceCatalog.voices(OnlineVoiceCatalog.CHIRP, TtsGender.FEMALE, VoiceLanguage.UZ).isEmpty())
+        assertTrue(OnlineVoiceCatalog.supports(OnlineVoiceCatalog.CHIRP, VoiceLanguage.AR))
+        assertFalse(OnlineVoiceCatalog.supports(OnlineVoiceCatalog.CHIRP, VoiceLanguage.KK))
+        assertFalse(OnlineVoiceCatalog.supports(OnlineVoiceCatalog.CHIRP, VoiceLanguage.UZ))
+    }
+
     @Test
     fun `elevenlabs preference keys and resolve follow the catalog`() {
         assertEquals(

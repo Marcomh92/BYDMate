@@ -336,6 +336,12 @@ class AssistantSettings(
     /** `google_api_key`. */
     suspend fun googleApiKey(): String = roomString(SettingsRepository.KEY_GOOGLE_API_KEY)
 
+    /** `opencode_go_api_key`. */
+    suspend fun openCodeGoApiKey(): String = roomString(SettingsRepository.KEY_OPENCODE_GO_API_KEY)
+
+    /** `opencode_go_model`. */
+    suspend fun openCodeGoModel(): String = roomString(SettingsRepository.KEY_OPENCODE_GO_MODEL)
+
     /** `custom_llm_name`. */
     suspend fun customLlmName(): String = roomString(SettingsRepository.KEY_CUSTOM_NAME)
 

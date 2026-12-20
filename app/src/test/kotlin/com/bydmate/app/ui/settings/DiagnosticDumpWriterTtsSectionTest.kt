@@ -23,6 +23,7 @@ import com.bydmate.app.voice.TtsGender
 import com.bydmate.app.voice.VoiceJournal
 import com.bydmate.app.voice.online.OnlineProviderCatalog
 import com.bydmate.app.voice.online.OnlineVoiceCatalog
+import com.bydmate.app.voice.online.TtsLatencyStats
 import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
@@ -65,6 +66,7 @@ class DiagnosticDumpWriterTtsSectionTest {
         ttsSource: String,
         secretsInStore: Boolean = true,
         extraVoicePrefs: Map<String, String> = emptyMap(),
+        latencyStats: TtsLatencyStats? = null,
     ): String {
         lateinit var text: String
         runTest {
@@ -85,7 +87,7 @@ class DiagnosticDumpWriterTtsSectionTest {
         coEvery { llmConnectionResolver.primary() } returns null
         coEvery { llmConnectionResolver.get(LlmConnectionResolver.ID_GOOGLE) } returns
             if (googleKeyPresent) mockk<LlmConnection>() else null
-        val writer = diagnosticWriter(ctx, settingsRepo, llmConnectionResolver)
+        val writer = diagnosticWriter(ctx, settingsRepo, llmConnectionResolver, latencyStats)
         // Random name: one test calls this helper twice in the same TemporaryFolder.
         val file = tmp.newFile()
         writer.write(file, backgroundScope)
@@ -99,13 +101,15 @@ class DiagnosticDumpWriterTtsSectionTest {
         ttsSource: String,
         secretsInStore: Boolean = true,
         extraVoicePrefs: Map<String, String> = emptyMap(),
-    ): String = dumpText(googleKeyPresent, ttsSource, secretsInStore, extraVoicePrefs)
+        latencyStats: TtsLatencyStats? = null,
+    ): String = dumpText(googleKeyPresent, ttsSource, secretsInStore, extraVoicePrefs, latencyStats)
         .lineSequence().first { it.startsWith("tts:") }
 
     private fun diagnosticWriter(
         ctx: Context,
         settingsRepo: SettingsRepository,
         llmConnectionResolver: LlmConnectionResolver,
+        latencyStats: TtsLatencyStats? = null,
     ): DiagnosticDumpWriter = DiagnosticDumpWriter(
         appContext = ctx,
         settingsRepository = settingsRepo,
@@ -149,6 +153,7 @@ class DiagnosticDumpWriterTtsSectionTest {
         clusterMusicBridge = mockk(relaxed = true),
         vehicleWriteLogDao = mockk(relaxed = true),
         vehicleKindMonitor = mockk(relaxed = true),
+        ttsLatencyStats = latencyStats,
     )
 
     @Test fun `without a Google key the dump reports the OpenRouter Gemini model`() {
@@ -157,7 +162,7 @@ class DiagnosticDumpWriterTtsSectionTest {
         assertTrue("line was: $line", line.contains("gemini_transport=openrouter"))
         assertTrue(
             "line was: $line",
-            line.contains("gemini_model=google/gemini-3.8-flash-tts"),
+            line.contains("gemini_model=google/gemini-3.8-flash-lite-tts"),
         )
         // Every catalogued provider contributes its model to the dump line.
         OnlineProviderCatalog.ALL.forEach { provider ->
@@ -169,8 +174,8 @@ class DiagnosticDumpWriterTtsSectionTest {
         val line = ttsLine(googleKeyPresent = true, ttsSource = "gemini")
 
         assertTrue("line was: $line", line.contains("gemini_transport=google"))
-        assertTrue("line was: $line", line.contains("gemini_model=gemini-3.8-flash-tts"))
-        assertFalse("line was: $line", line.contains("google/gemini-3.8-flash-tts"))
+        assertTrue("line was: $line", line.contains("gemini_model=gemini-3.8-flash-lite-tts"))
+        assertFalse("line was: $line", line.contains("google/gemini-3.8-flash-lite-tts"))
     }
 
     @Test fun `a stored Gemini fast model is reported per transport`() {
@@ -209,6 +214,36 @@ class DiagnosticDumpWriterTtsSectionTest {
         )
 
         assertTrue("line was: $line", line.contains("online_voice=$joshVoiceId"))
+    }
+
+    @Test fun `ttfa lines print recorded stats and an empty marker without key material`() {
+        val stats = TtsLatencyStats()
+        stats.record("chirp|texttospeech|en-US-Chirp3-HD-Charon|linear16|24000", 120, 300)
+        stats.record("chirp|texttospeech|en-US-Chirp3-HD-Charon|linear16|24000", 200, 420)
+        val withStats = dumpText(
+            googleKeyPresent = true,
+            ttsSource = "chirp",
+            latencyStats = stats,
+        )
+
+        assertTrue(
+            "dump was: $withStats",
+            withStats.contains(
+                "ttfa identity=chirp|texttospeech|en-US-Chirp3-HD-Charon|linear16|24000 count=2 " +
+                    "first_chunk_ms_p50=120 first_chunk_ms_p90=200 reply_ttfa_ms_p50=300 reply_ttfa_ms_p90=420",
+            ),
+        )
+        assertTrue("dump was: $withStats", withStats.contains("chirp_model=chirp3-hd"))
+        listOf(googleSecret, openRouterSecret, elevenLabsSecret, minimaxSecret).forEach { secret ->
+            assertFalse("ttfa dump leaked a secret", withStats.contains(secret))
+        }
+
+        val empty = dumpText(
+            googleKeyPresent = true,
+            ttsSource = "chirp",
+            latencyStats = TtsLatencyStats(),
+        )
+        assertTrue("dump was: $empty", empty.contains("ttfa identity=(none) count=0"))
     }
 
     @Test fun `no key material ever reaches the dump`() {

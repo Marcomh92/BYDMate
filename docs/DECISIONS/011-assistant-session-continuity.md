@@ -2,7 +2,7 @@
 description: Why the assistant keeps one append-only session per conversation and renews it with a handover note.
 keywords: [agent, session, prefix-cache]
 status: Accepted
-related: [../features/ASSISTANT.md, ../ARCHITECTURE.md, 014-pending-surface-two-step-calling.md, 016-assistant-v2-harness.md]
+related: [../features/ASSISTANT.md, ../ARCHITECTURE.md, 014-pending-surface-two-step-calling.md, 016-assistant-v2-harness.md, 017-opencode-go-and-chirp-tts.md]
 ---
 # ADR-011 Append-only assistant session for prefix-cache validity
 
@@ -14,7 +14,7 @@ The owner asked for one conversation per session whose history never changes, so
 
 ## Decision
 
-`agent/AgentOrchestrator.kt` keeps one session per conversation with append-only history:
+`assistant/core/ConversationStore.kt` keeps one session per conversation with append-only history (path amended: the v1 `agent/AgentOrchestrator.kt` was deleted by ADR-016; the v2 session lives in `assistant/core/ConversationStore.kt`):
 
 - A per-message tool result is appended complete and never rewritten. (Amended by ADR-014: the former once-on-append 1,200-byte cap with `"truncated":true` is removed; the cap removal does not weaken append-only history.)
 - Past `SESSION_MAX_BODY_BYTES = 60_000` or `SESSION_MAX_MESSAGES = 60` the session is renewed with a ≤400-char handover note instead of truncating. Renewal is deferred while a pending-surface lease is active (ADR-014).

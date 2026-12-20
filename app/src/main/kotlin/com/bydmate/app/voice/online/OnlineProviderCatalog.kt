@@ -41,6 +41,7 @@ data class OnlineProvider(
  */
 object OnlineProviderCatalog {
     const val GEMINI = "gemini"
+    const val CHIRP = "chirp"
     const val SEED = "seed"
     const val MINIMAX = "minimax"
     const val ELEVENLABS = "elevenlabs"
@@ -50,6 +51,12 @@ object OnlineProviderCatalog {
     // (see OpenRouterTtsBackend.openRouterModelId).
     const val GEMINI_QUALITY_MODEL = "gemini-3.8-flash-tts"
     const val GEMINI_FAST_MODEL = "gemini-3.8-flash-lite-tts"
+
+    /** Chirp 3: HD is one model on the Cloud Text-to-Speech REST wire. */
+    const val CHIRP_MODEL = "chirp3-hd"
+
+    /** Languages Cloud Text-to-Speech exposes Chirp 3: HD voices for (KK and UZ absent). */
+    val CHIRP_LANGUAGES: Set<String> = setOf("ru", "en", "es", "pl", "ro", "uk", "ar", "de", "tr", "nl")
 
     const val SEED_MODEL = "bytedance-seed/seed-tts-3-0"
     const val MINIMAX_MODEL = "speech-2.8-turbo"
@@ -63,9 +70,15 @@ object OnlineProviderCatalog {
     /** Sample rate shared by every selectable streaming/unary model in this catalog. */
     const val SAMPLE_RATE = 24_000
 
+    // Default first, matching the model card's ordering.
     private val GEMINI_MODELS = listOf(
-        SpeechModelOption(GEMINI_QUALITY_MODEL, SpeechModelTier.QUALITY, streaming = true, SAMPLE_RATE),
         SpeechModelOption(GEMINI_FAST_MODEL, SpeechModelTier.FAST, streaming = true, SAMPLE_RATE),
+        SpeechModelOption(GEMINI_QUALITY_MODEL, SpeechModelTier.QUALITY, streaming = true, SAMPLE_RATE),
+    )
+
+    private val CHIRP_MODELS = listOf(
+        // Presentational flag: the flag marks the transport; REST text:synthesize is unary.
+        SpeechModelOption(CHIRP_MODEL, SpeechModelTier.QUALITY, streaming = false, SAMPLE_RATE),
     )
 
     private val SEED_MODELS = listOf(
@@ -87,10 +100,20 @@ object OnlineProviderCatalog {
             label = "Gemini",
             keyPrefs = listOf(SettingsRepository.KEY_OPENROUTER_API_KEY, SettingsRepository.KEY_GOOGLE_API_KEY),
             models = GEMINI_MODELS,
-            defaultModel = GEMINI_QUALITY_MODEL,
+            defaultModel = GEMINI_FAST_MODEL,
             selectableVoices = true,
             languages = null,
             streaming = true,
+        ),
+        OnlineProvider(
+            id = CHIRP,
+            label = "Chirp 3: HD",
+            keyPrefs = listOf(SettingsRepository.KEY_GOOGLE_API_KEY),
+            models = CHIRP_MODELS,
+            defaultModel = CHIRP_MODEL,
+            selectableVoices = true,
+            languages = CHIRP_LANGUAGES,
+            streaming = false,
         ),
         OnlineProvider(
             id = SEED,

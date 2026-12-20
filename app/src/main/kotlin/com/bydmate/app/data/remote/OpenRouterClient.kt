@@ -140,25 +140,34 @@ class OpenRouterClient @Inject constructor(
     }
 
     /** POST [payload] to [baseUrl]/chat/completions with the OpenRouter headers; shared by
-     *  [chatRaw] and [chatStreamRaw]. */
-    internal fun buildRequest(baseUrl: String, apiKey: String, payload: JSONObject): Request {
+     *  [chatRaw] and [chatStreamRaw]. [headers] is applied last with [Request.Builder.header],
+     *  replacing any existing header of that name (e.g. the OkHttp default User-Agent). */
+    internal fun buildRequest(
+        baseUrl: String,
+        apiKey: String,
+        payload: JSONObject,
+        headers: Map<String, String> = emptyMap(),
+    ): Request {
         val base = baseUrlForTest ?: baseUrl
-        return Request.Builder()
+        val builder = Request.Builder()
             .url("$base/chat/completions")
             .addHeader("Authorization", "Bearer $apiKey")
             .addHeader("HTTP-Referer", "https://github.com/AndyShaman/BYDMate")
             .addHeader("X-Title", "BYDMate")
+        headers.forEach { (name, value) -> builder.header(name, value) }
+        return builder
             .post(payload.toString().toRequestBody(JSON_MEDIA))
             .build()
     }
 
     /**
      * Raw chat-completions call for the voice agent: full message history plus optional
-     * tool schemas, against any OpenAI-compatible [baseUrl] (OpenRouter, Google, or a custom
-     * endpoint). Returns choices[0].message (content and/or tool_calls). Failures surface
-     * as Result.failure — unlike [chat], the agent needs to voice the error.
+     * tool schemas, against any OpenAI-compatible [baseUrl] (OpenRouter, Google, OpenCode Go,
+     * or a custom endpoint). Returns choices[0].message (content and/or tool_calls). Failures surface
+     * as Result.failure — unlike [chat], the agent needs to voice the error. [headers] carries
+     * per-slot extra headers (see [com.bydmate.app.agent.LlmRequestHeaders]).
      */
-    @Suppress("TooGenericExceptionCaught")
+    @Suppress("TooGenericExceptionCaught", "LongParameterList")
     suspend fun chatRaw(
         baseUrl: String,
         apiKey: String,
@@ -166,10 +175,11 @@ class OpenRouterClient @Inject constructor(
         messages: JSONArray,
         tools: JSONArray?,
         extras: JSONObject? = null,
+        headers: Map<String, String> = emptyMap(),
     ): Result<JSONObject> = withContext(Dispatchers.IO) {
         val request = try {
             val payload = buildPayload(modelId, messages, tools, stream = false, extras = extras)
-            buildRequest(baseUrl, apiKey, payload)
+            buildRequest(baseUrl, apiKey, payload, headers)
         } catch (e: Exception) {
             return@withContext Result.failure(e)
         }
@@ -221,8 +231,9 @@ internal class LlmStreamTimeoutException(val stage: LlmStreamTimeoutStage) : IOE
 
 /**
  * Request of [chatStreamRaw]. [toolChoice] and [sessionId] are added to the body only when
- * non-null; [extras] is merged last, like in [OpenRouterClient.chatRaw]. The timeouts are
- * the Section 4.4 stream budgets in milliseconds, always supplied by the caller so the
+ * non-null; [extras] is merged last, like in [OpenRouterClient.chatRaw]. [headers] are the
+ * per-slot HTTP headers applied to the request (empty for the existing slots). The timeouts
+ * are the Section 4.4 stream budgets in milliseconds, always supplied by the caller so the
  * transport carries no second set of defaults.
  */
 internal data class RawChatRequest(
@@ -235,6 +246,7 @@ internal data class RawChatRequest(
     val firstByteTimeoutMs: Long,
     val idleTimeoutMs: Long,
     val totalTimeoutMs: Long,
+    val headers: Map<String, String> = emptyMap(),
 )
 
 /**
@@ -292,7 +304,7 @@ internal suspend fun OpenRouterClient.chatStreamRaw(
             .readTimeout(request.idleTimeoutMs, TimeUnit.MILLISECONDS)
             .callTimeout(request.totalTimeoutMs, TimeUnit.MILLISECONDS)
             .build()
-        val call = http.newCall(buildRequest(baseUrl, apiKey, payload))
+        val call = http.newCall(buildRequest(baseUrl, apiKey, payload, request.headers))
         val sawFirstChunk = AtomicBoolean(false)
         val firstByteExpired = AtomicBoolean(false)
         val stopWatcher = launch {

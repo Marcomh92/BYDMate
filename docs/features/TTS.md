@@ -2,7 +2,7 @@
 description: Speech-synthesis subsystem contract — local Sherpa voices, online streaming router, resume bounds, tuning.
 keywords: [tts, voice, synthesis, streaming]
 status: Current
-related: [ASSISTANT.md, ../ARCHITECTURE.md, ../DECISIONS/012-online-tts-live-streaming.md, ../DECISIONS/010-dutch-assistant-language.md, ../DECISIONS/013-assistant-audio-output-media-policy.md]
+related: [ASSISTANT.md, ../ARCHITECTURE.md, ../DECISIONS/012-online-tts-live-streaming.md, ../DECISIONS/010-dutch-assistant-language.md, ../DECISIONS/013-assistant-audio-output-media-policy.md, ../DECISIONS/017-opencode-go-and-chirp-tts.md]
 ---
 # TTS (speech synthesis)
 
@@ -43,12 +43,20 @@ Messages enqueued on one `SpeechQueue` in a turn (see `features/ASSISTANT.md`, A
 
 | Source | Transport | Models |
 |---|---|---|
-| `gemini` | Google-direct `:streamGenerateContent` (L16 24 kHz mono) when the Google key exists, else OpenRouter unary | `gemini-3.8-flash-tts` (quality, default), `gemini-3.8-flash-lite-tts` (fast) |
+| `gemini` | Google-direct `:streamGenerateContent` (L16 24 kHz mono) when the Google key exists, else OpenRouter unary | `gemini-3.8-flash-lite-tts` (fast, default), `gemini-3.8-flash-tts` (quality) |
+| `chirp` | Cloud Text-to-Speech REST `text:synthesize`, one unary request per clause delivered as a single stream chunk (prefetch) | `chirp3-hd` (quality, unary on the wire, 24 kHz) |
 | `seed` | OpenRouter unary | `bytedance-seed/seed-tts-3-0` |
 | `minimax` | SSE streaming | `speech-2.8-turbo` |
 | `elevenlabs` | `/stream` PCM 24000 | `eleven_flash_v2_5` (fast, default), `eleven_multilingual_v2` (quality) |
 
 Provider/model/voice selection, the `elevenlabs` source + API-key pref/backup (`KeySlot.ELEVENLABS`), and `PHRASE_FORMAT` live under `voice/online/` and `voice/TtsVoiceCatalog.kt`.
+
+- **Chirp 3: HD (`chirp`, ADR-017).** `voice/online/CloudTtsChirpBackend.kt` calls Cloud Text-to-Speech REST `POST https://texttospeech.googleapis.com/v1/text:synthesize` once per clause (plain `input.text`; `voice.languageCode`/`name`; `audioConfig.audioEncoding="LINEAR16"`, `sampleRateHertz=24000`) and decodes the base64 WAV via `WavCodec` — the WAV header rate is authoritative (24000 expected), a mismatch is resampled. The backend reports streaming capability and delivers each clause as one chunk, so the router prefetches clause N+1 while clause N plays; the 3.5 s first-chunk deadline and the retry/reconnect/local-fallback bounds (INV-401..403) apply unchanged. Authentication reuses the existing Google (Gemini) API key (`x-goog-api-key`, `KEY_GOOGLE_API_KEY`): no new key slot and no new backup entry. Assumption: the key works when the Cloud Text-to-Speech API is enabled for that key's project — the Settings hint says so, a rejected key fails its clauses into the usual fallback, and a 403 `SERVICE_DISABLED` maps to a clear message. Errors are bounded and redacted. `voiceIdentity = "chirp|texttospeech|<fullVoiceName>|linear16|24000"` (locale map includes `ar-XA` for Arabic); `PHRASE_FORMAT` is unchanged (INV-404). `OnlineProviderCatalog.CHIRP_LANGUAGES = ru, en, es, pl, ro, uk, ar, de, tr, nl`; KK and UZ have no Chirp 3: HD voices, so `TtsSourcePolicy` falls back there like any unsupported provider. Voices reuse the shared Gemini star names. Log tags `CloudTtsChirp:*`.
+- **Gemini 3.8 facts.** Models need `v1beta`; streamed audio is headerless `audio/l16` (24 kHz, 16-bit, mono), unary audio is WAV; the models are not on Cloud Text-to-Speech — the Gemini API is the only API-key route (Vertex/Agent Platform are OAuth-only). The default model is Flash-Lite (`gemini-3.8-flash-lite-tts`); a stored user choice is kept, and model labels name each model and tier. Free-tier Google keys let Google use spoken input and allow human review; billing-enabled keys do not (the Settings hint states this).
+
+## TTFA measurement (ADR-017)
+
+- **INV-413/TTFA log.** `TtsRouter` logs one Info line per reply under the `TtsRouter` tag: `ttfa source=<id> identity=<voiceIdentity> first_chunk_ms=<T3-T0> reply_ttfa_ms=<T4-T0>` — T0 is the first clause enqueued, T3 is the first chunk of the currently active clause (a prefetched next-clause chunk counts only once its clause becomes active, adopted with its real arrival time), T4 is the first audio written. `voice/online/TtsLatencyStats.kt` is an app-scoped ring (last 50 replies per identity, max 64 identities); `DiagnosticDumpWriter` prints count/p50/p90 per identity (and an empty marker when none). A phrase-cache-hit first active chunk is logged but excluded from the percentiles, so percentiles compare live provider latency; offline fallback is not counted. The identity carries no key material.
 
 ## Assistant output route and gain
 
@@ -60,7 +68,7 @@ Assistant speech leaves the shared media channel: `voice/VoiceAudioPrefs.kt` own
 
 ## Settings, backup, diagnostics
 
-New prefs (source, per-provider model, ElevenLabs key, plus `assistant_volume`, `assistant_output_route`, `media_on_listen`, `media_on_speak`) stay in the `voice` prefs file and restore from backup with no schema or backup-code change; post-restore probes and key intake cover the ElevenLabs key. `DiagnosticDumpWriter` prints source, minimax provider, offline voice, gender, online voice and the effective model per provider — never key material. New strings exist in RU+EN (`app/src/main/res/values/strings.xml`, `app/src/main/res/values-en/strings.xml`).
+New prefs (source, per-provider model, ElevenLabs key, plus `assistant_volume`, `assistant_output_route`, `media_on_listen`, `media_on_speak`) stay in the `voice` prefs file and restore from backup with no schema or backup-code change; post-restore probes and key intake cover the ElevenLabs key. Chirp adds no pref beyond the shared source/model choice: it reuses the Google key (no new key slot, no new backup entry). The online TTS card shows the current assistant language as a read-only row linking to the existing language subpage (no new language pref), plus two hints: Chirp uses the Google key and needs the Cloud Text-to-Speech API enabled for that key's project, and free-tier Google keys let Google use spoken text while billing-enabled keys do not. `DiagnosticDumpWriter` prints source, minimax provider, offline voice, gender, online voice and the effective model per provider, plus the TTFA percentiles (see TTFA measurement) — never key material. New strings exist in RU+EN (`app/src/main/res/values/strings.xml`, `app/src/main/res/values-en/strings.xml`).
 
 ## Dependencies
 
