@@ -1,6 +1,7 @@
 package com.bydmate.app.keypage
 
 import android.util.Log
+import com.bydmate.app.R
 import com.bydmate.app.agent.LlmConnection
 import com.bydmate.app.agent.LlmConnectionCheck
 import com.bydmate.app.agent.LlmConnectionResolver
@@ -9,6 +10,7 @@ import com.bydmate.app.data.backup.TelegramError
 import com.bydmate.app.data.backup.TelegramSinkException
 import com.bydmate.app.data.remote.LlmHttpException
 import com.bydmate.app.data.repository.SettingsRepository
+import com.bydmate.app.util.AppStrings
 import kotlinx.coroutines.CancellationException
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -25,10 +27,19 @@ class KeyIntake @Inject constructor(
 ) {
     private var telegramBackupSink: TelegramBackupSink? = null
 
+    /** App-language strings for the default custom label; null in direct-constructor callers. */
+    @Volatile private var strings: AppStrings? = null
+
     /** Called by Hilt after construction; call manually in unit tests to enable Telegram getMe probing. */
     @Inject
     fun injectTelegramBackupSink(sink: TelegramBackupSink) {
         telegramBackupSink = sink
+    }
+
+    /** Called by Hilt after construction; without it the label falls back to [LlmConnectionResolver.FALLBACK_CUSTOM_LABEL]. */
+    @Inject
+    internal fun injectStrings(strings: AppStrings) {
+        this.strings = strings
     }
 
     /** Probes (for LLM and Telegram slots) and stores [submission] into [slot] according to the shared intake rule. */
@@ -42,6 +53,11 @@ class KeyIntake @Inject constructor(
         KeySlot.WEBHOOK_URL -> saveDirect(slot, SettingsRepository.KEY_WEBHOOK_URL, submission.key)
         KeySlot.OPENROUTER, KeySlot.GOOGLE, KeySlot.CUSTOM -> submitLlm(slot, submission)
     }
+
+    /** Default label for an unnamed custom connection: the app-language resource when injected, else the English fallback. */
+    private fun defaultCustomLabel(): String =
+        strings?.get(R.string.assistant_connection_custom_default)
+            ?: LlmConnectionResolver.FALLBACK_CUSTOM_LABEL
 
     private suspend fun submitTelegramBot(submission: KeySubmission): KeyOutcome {
         val sink = telegramBackupSink ?: return saveDirect(
@@ -149,7 +165,7 @@ class KeyIntake @Inject constructor(
         KeySlot.CUSTOM -> {
             val url = submission.baseUrl.trim().trimEnd('/')
             val name = settings.getString(SettingsRepository.KEY_CUSTOM_NAME, "")
-                .ifBlank { LlmConnectionResolver.DEFAULT_CUSTOM_LABEL }
+                .ifBlank { defaultCustomLabel() }
             val extraJson = settings.getString(SettingsRepository.KEY_CUSTOM_EXTRA_JSON, "")
             val conn = LlmConnection(
                 id = LlmConnectionResolver.ID_CUSTOM,

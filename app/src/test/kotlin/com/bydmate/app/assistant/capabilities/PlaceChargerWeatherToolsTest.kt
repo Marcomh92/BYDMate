@@ -41,6 +41,7 @@ class PlaceChargerWeatherToolsTest {
         assertEquals("p3", matches.getJSONObject(2).getString("ref"))
         assertFalse("closed Rokin reports open_now false", matches.getJSONObject(2).getBoolean("open_now"))
         assertEquals(3, body.getInt("total_found"))
+        assertEquals("Ask which one and name the differences in one question.", body.getString("hint"))
         assertEquals(EntityLevel.SUMMARY, scope.entities.place(matches.getJSONObject(0).getString("ref").let { com.bydmate.app.assistant.entities.EntityRef.parseOrNull(it)!! })!!.level)
     }
 
@@ -120,6 +121,41 @@ class PlaceChargerWeatherToolsTest {
         val powerful = tool.execute(validatedArgs(tool, """{"min_kw":300}"""), scope.context())
         assertEquals("multiple", json(powerful).getString("status"))
         assertEquals(2, json(powerful).getJSONArray("matches").length())
+    }
+
+    @Test
+    fun `find_chargers forwards the fallback hint on found and multiple results`() = runTest {
+        // A9: when the service fell back from the route corridor to the destination or
+        // the car, its honest hint must reach the model on both success shapes.
+        val ports = FakePorts()
+        val scope = ScopeFixture()
+        val tool = FindChargersTool(ports.chargers)
+        ports.chargers.hint = "No route corridor was available; these stations are near the car."
+
+        val found = tool.execute(validatedArgs(tool, """{"network":"Fastned"}"""), scope.context())
+        assertEquals("found", json(found).getString("status"))
+        assertEquals(
+            "No route corridor was available; these stations are near the car.",
+            json(found).getString("hint"),
+        )
+
+        val multiple = tool.execute(validatedArgs(tool, """{}"""), scope.context())
+        assertEquals("multiple", json(multiple).getString("status"))
+        assertEquals(
+            "No route corridor was available; these stations are near the car.",
+            json(multiple).getString("hint"),
+        )
+    }
+
+    @Test
+    fun `find_chargers without a fallback hint stays hint-free`() = runTest {
+        val ports = FakePorts()
+        val scope = ScopeFixture()
+        val tool = FindChargersTool(ports.chargers)
+
+        val result = tool.execute(validatedArgs(tool, """{"network":"Fastned"}"""), scope.context())
+
+        assertFalse("an honored search must not invent a hint", json(result).has("hint"))
     }
 
     @Test

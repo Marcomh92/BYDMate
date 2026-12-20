@@ -15,6 +15,7 @@ internal data class ParsedResponse(
     val content: String?,
     val toolCalls: List<LlmToolCall>,
     val metadata: LlmProviderMetadata?,
+    val upstream: String? = null,
 )
 
 /** Request and response codec of [OpenAiCompatLlmClient] in OpenAI wire vocabulary. */
@@ -44,12 +45,23 @@ internal object LlmWire {
 
     /**
      * Encodes [messages] for [route]. Provider metadata is echoed only when it was produced
-     * for the same route, so a fallback connection never receives foreign metadata. With
-     * [cacheStaticPrefix] the first system message carries the ephemeral cache breakpoint.
-     * After an assistant message with tool calls, the contiguous tool results are emitted in
-     * call order, one per `tool_call_id` (all calls first, then all results).
+     * for the same route, and once [upstream] names the upstream that answered the previous
+     * round, only for that same upstream too. A null [upstream] (the first round of a turn or
+     * a route that reports none) does not prove a different upstream, so metadata stored for
+     * the same route is replayed; a fallback route or a later round on another upstream never
+     * receives foreign metadata. With [replayMetadata] false (the second HTTP 400 recovery
+     * rung) no replayed metadata is sent at all. With [cacheStaticPrefix] the first system
+     * message carries the ephemeral cache breakpoint. After an assistant message with tool
+     * calls, the contiguous tool results are emitted in call order, one per `tool_call_id`
+     * (all calls first, then all results).
      */
-    fun wireMessages(messages: List<LlmMessage>, route: LlmRoute, cacheStaticPrefix: Boolean): JSONArray {
+    fun wireMessages(
+        messages: List<LlmMessage>,
+        route: LlmRoute,
+        cacheStaticPrefix: Boolean,
+        upstream: String? = null,
+        replayMetadata: Boolean = true,
+    ): JSONArray {
         val wire = JSONArray()
         var breakpointLeft = cacheStaticPrefix
         var index = 0
@@ -68,7 +80,7 @@ internal object LlmWire {
                     wire.put(wireTool(message))
                 }
                 is LlmMessage.Assistant -> {
-                    wire.put(wireAssistant(message, route))
+                    wire.put(wireAssistant(message, route, upstream, replayMetadata))
                     val batch = mutableListOf<LlmMessage.Tool>()
                     var next = messages.getOrNull(index)
                     while (next is LlmMessage.Tool) {
@@ -87,7 +99,8 @@ internal object LlmWire {
      * Provider extras for [conn]: the reasoning effort plus streaming usage. Custom
      * connections send their own extra JSON. On OpenRouter [withTools] omits
      * `reasoning.exclude` so `reasoning_details` stays in the response and can be echoed
-     * back with the tool call (Section 4.4).
+     * back with the tool call (Section 4.4). `provider.sort` is not sent: sticky routing
+     * relies on `session_id` instead of alternating upstreams.
      */
     fun providerExtras(conn: LlmConnection, effort: String, withTools: Boolean): JSONObject? = when (conn.id) {
         LlmConnectionResolver.ID_OPENROUTER -> JSONObject()
@@ -97,7 +110,6 @@ internal object LlmWire {
                     if (!withTools) reasoning.put("exclude", true)
                 },
             )
-            .put("provider", JSONObject().put("sort", "latency"))
             .put("stream_options", JSONObject().put("include_usage", true))
         LlmConnectionResolver.ID_GOOGLE -> JSONObject()
             .put("reasoning_effort", effort)
@@ -118,7 +130,8 @@ internal object LlmWire {
      * route-tagged metadata. Unknown provider fields are kept verbatim; the standard fields
      * (`role`, `content`, `tool_calls`; per call `id`, `type`, `function`) are excluded.
      */
-    fun parseRawResponse(message: JSONObject, route: LlmRoute): ParsedResponse {
+    fun parseRawResponse(message: JSONObject, route: LlmRoute, upstream: String? = null): ParsedResponse {
+        val normalizedUpstream = upstream?.trim()?.takeIf { it.isNotEmpty() }
         val toolCalls = mutableListOf<LlmToolCall>()
         val toolCallFields = LinkedHashMap<String, JSONObject>()
         val wireCalls = message.optJSONArray("tool_calls")
@@ -141,12 +154,17 @@ internal object LlmWire {
         }
         val messageFields = extraFields(message, MESSAGE_STANDARD_KEYS)
         val metadata = if (messageFields.length() > 0 || toolCallFields.isNotEmpty()) {
-            LlmProviderMetadata(route, messageFields.takeIf { it.length() > 0 }, toolCallFields)
+            LlmProviderMetadata(
+                route = route,
+                messageFields = messageFields.takeIf { it.length() > 0 },
+                toolCallFields = toolCallFields,
+                upstream = normalizedUpstream,
+            )
         } else {
             null
         }
         val content = if (message.isNull("content")) null else message.optString("content")
-        return ParsedResponse(content, toolCalls, metadata)
+        return ParsedResponse(content, toolCalls, metadata, normalizedUpstream)
     }
 
     /**
@@ -194,9 +212,23 @@ private fun wireTool(message: LlmMessage.Tool): JSONObject = JSONObject()
     .put("tool_call_id", message.toolCallId)
     .put("content", message.content)
 
-/** Assistant message in wire shape; provider fields are echoed only for [route]. */
-private fun wireAssistant(message: LlmMessage.Assistant, route: LlmRoute): JSONObject {
-    val metadata = message.metadata?.takeIf { it.route == route }
+/**
+ * Assistant message in wire shape; provider fields are echoed only when the metadata belongs
+ * to the same [route] and, for a request with a known [upstream], the same upstream, and
+ * [replayMetadata] is true. A null [upstream] (first round of a turn) keeps same-route
+ * metadata rather than dropping it as foreign.
+ */
+private fun wireAssistant(
+    message: LlmMessage.Assistant,
+    route: LlmRoute,
+    upstream: String?,
+    replayMetadata: Boolean,
+): JSONObject {
+    val metadata = if (replayMetadata) {
+        message.metadata?.takeIf { it.route == route && (upstream == null || it.upstream == upstream) }
+    } else {
+        null
+    }
     val callFields = metadata?.toolCallFields.orEmpty()
     val wire = JSONObject()
     wire.put("role", "assistant")

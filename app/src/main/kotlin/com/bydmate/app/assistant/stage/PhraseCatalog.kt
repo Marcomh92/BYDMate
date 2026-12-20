@@ -28,6 +28,12 @@ class PhraseCatalog {
     /** Canned confirmation of an Add stop button: `Stop added`. */
     fun stopAdded(language: VoiceLanguage): String = VoiceOverlayText.stageStopAdded(language)
 
+    /** Canned feedback of a Navigate button that matched several destinations instead of one. */
+    fun multipleMatches(language: VoiceLanguage): String = VoiceOverlayText.stageMultipleMatches(language)
+
+    /** Canned feedback of a Navigate button that only previewed the route on the map. */
+    fun previewShown(language: VoiceLanguage): String = VoiceOverlayText.stagePreviewShown(language)
+
     /** Localized spoken failure phrase of a failed turn (Sections 4.10, 4.16). */
     fun failure(language: VoiceLanguage, failure: AssistantFailure): String =
         VoiceOverlayText.failurePhrase(language, failure)

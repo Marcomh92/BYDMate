@@ -6,8 +6,9 @@ import kotlin.math.abs
 import kotlin.math.floor
 import org.json.JSONArray
 import org.json.JSONObject
+import org.json.JSONTokener
 
-private const val MALFORMED_ARGUMENTS_MESSAGE = "Arguments must be a JSON object."
+private const val MALFORMED_ARGUMENTS_MESSAGE = "Tool call arguments were not valid JSON; arguments must be a JSON object."
 // 2^53: the largest whole-magnitude Double that still has unit precision.
 private const val MAX_WHOLE_DOUBLE = 9.007199254740992E15
 
@@ -34,9 +35,15 @@ private fun invalid(message: String): Nothing = throw ValidationError(message)
  */
 object ToolValidator {
 
-    /** Validates [argumentsJson] (blank means no arguments) against [schema]. */
+    /**
+     * Validates [argumentsJson] against [schema]; non-object or malformed JSON is invalid.
+     * Blank arguments count as `{}` when the schema has no required parameters (some upstreams
+     * send an empty string for a no-argument call) and are invalid otherwise.
+     */
     fun validate(schema: ToolSchema, argumentsJson: String): ValidationResult {
-        val raw = parseObject(argumentsJson) ?: return ValidationResult.Invalid(MALFORMED_ARGUMENTS_MESSAGE)
+        val isBlankAllowed = argumentsJson.isBlank() && schema.root.required.isEmpty()
+        val raw = if (isBlankAllowed) JSONObject() else parseObject(argumentsJson)
+            ?: return ValidationResult.Invalid(MALFORMED_ARGUMENTS_MESSAGE)
         return try {
             val args = validateObject(schema.root, raw, path = null)
             RuleValidator.validate(schema.rules, raw)
@@ -228,8 +235,12 @@ internal object RuleValidator {
 
 private fun parseObject(argumentsJson: String): JSONObject? {
     val text = argumentsJson.trim()
-    if (text.isEmpty()) return JSONObject()
-    return runCatching { JSONObject(text) }.getOrNull()
+    if (text.isEmpty()) return null
+    val tokener = JSONTokener(text)
+    val value = runCatching { tokener.nextValue() }.getOrNull()
+    if (value !is JSONObject) return null
+    val trailing = runCatching { tokener.nextClean() }.getOrNull() ?: return null
+    return if (trailing == '\u0000') value else null
 }
 
 private fun wholeLongOfDouble(value: Double): Long? {

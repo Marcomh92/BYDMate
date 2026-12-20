@@ -229,4 +229,20 @@ class VoiceOverlayTextTest {
             }
         }
     }
+
+    @Test
+    fun `stage multiple and preview phrases are present in every language and differ from route started`() {
+        assertEquals("Several places match. Say which one.", VoiceOverlayText.stageMultipleMatches(VoiceLanguage.EN))
+        assertEquals("Route shown on the map.", VoiceOverlayText.stagePreviewShown(VoiceLanguage.EN))
+        for (lang in VoiceLanguage.entries) {
+            val multiple = VoiceOverlayText.stageMultipleMatches(lang)
+            val preview = VoiceOverlayText.stagePreviewShown(lang)
+            val started = VoiceOverlayText.stageRouteStarted(lang, null)
+            assertTrue("$lang multipleMatches blank", multiple.isNotBlank())
+            assertTrue("$lang previewShown blank", preview.isNotBlank())
+            assertNotEquals("$lang multiple must not read as started", started, multiple)
+            assertNotEquals("$lang preview must not read as started", started, preview)
+            assertNotEquals("$lang multiple and preview must differ", multiple, preview)
+        }
+    }
 }

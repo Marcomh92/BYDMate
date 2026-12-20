@@ -11,6 +11,7 @@ import com.bydmate.app.agent.nav.GoogleMapsPackageResolver
 import com.bydmate.app.agent.nav.NavigationProviderResolver
 import com.bydmate.app.agent.nav.NavigationStateStore
 import com.bydmate.app.agent.nav.NavigationUriLauncher
+import com.bydmate.app.agent.place.CurrentLocationSource
 import com.bydmate.app.assistant.AssistantEngine
 import com.bydmate.app.assistant.core.AssistantSettings
 import com.bydmate.app.assistant.core.EarlierTodayStore
@@ -316,11 +317,13 @@ abstract class AssistantPortsModule {
             rangeAssessor: RangeAssessor,
             events: NavigationEventSink,
             @AssistantApplicationScope scope: CoroutineScope,
+            location: CurrentLocationSource,
         ): RouteStatusService = RouteStatusService(
             state = state,
             rangeAssessor = rangeAssessor,
             events = events,
             scope = scope,
+            location = location,
         )
     }
 }

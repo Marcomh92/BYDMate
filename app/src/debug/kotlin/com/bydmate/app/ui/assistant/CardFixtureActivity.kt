@@ -133,7 +133,7 @@ class CardFixtureActivity : ComponentActivity() {
             ),
         )
         val countdown = fixtureCountdown(ring)
-        cardWindow.showCard(card, countdown)
+        cardWindow.showCard(card, countdown) {}
         if (ring == RING_PAUSED) {
             cardWindow.updateCountdown(card.id, countdown)
         }

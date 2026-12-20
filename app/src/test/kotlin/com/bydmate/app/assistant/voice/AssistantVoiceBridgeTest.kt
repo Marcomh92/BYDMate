@@ -15,7 +15,6 @@ import com.bydmate.app.assistant.cards.EntityCard
 import com.bydmate.app.assistant.cards.EntityCardSubject
 import com.bydmate.app.assistant.cards.InfoCard
 import com.bydmate.app.assistant.cards.InfoCardButton
-import com.bydmate.app.assistant.cards.ListCard
 import com.bydmate.app.assistant.testkit.FakeVoiceSessionPort
 import com.bydmate.app.assistant.testkit.P2Harness
 import com.bydmate.app.assistant.testkit.ScriptedResponse
@@ -23,6 +22,7 @@ import kotlinx.coroutines.CompletableDeferred
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -35,6 +35,7 @@ import org.junit.Test
  * to the wrong turn, a barge-in leaving the cancelled turn to answer anyway, a tap that does
  * not stop the current speech, and a surface observer deadlocking against the store lock.
  */
+@Suppress("LargeClass") // one bridge mapping scenario per input over the shared P2Harness
 class AssistantVoiceBridgeTest {
 
     private lateinit var harness: P2Harness
@@ -143,34 +144,6 @@ class AssistantVoiceBridgeTest {
         // emit, so the counts below are already final — no settling sleep needed.
         assertEquals(0, harness.llm.requestCount)
         assertTrue(harness.speech.handles.isEmpty())
-    }
-
-    @Test
-    fun `voice pick closes the list as picked and sends a CARD_TAP turn`() {
-        harness.llm.enqueue {
-            text("Pick one.")
-            toolCall("show_list", """{"title":"Pick one","options":["Alpha","Beta"]}""")
-        }
-        harness.port.say("Choose something.")
-        P2Harness.awaitTrue { harness.speech.handles.isNotEmpty() }
-        harness.speech.lastHandle().fireStart(0)
-        P2Harness.awaitTrue { harness.surface.shownCards.any { it is ListCard } }
-        val list = harness.surface.shownCards.filterIsInstance<ListCard>().single()
-        harness.llm.enqueueText("You picked Alpha.")
-        val requestsBefore = harness.llm.requestCount
-
-        harness.port.pick(VoicePick(cardId = list.id, option = 1, label = "Alpha"))
-
-        P2Harness.awaitTrue { harness.llm.requestCount > requestsBefore }
-        val text = harness.lastRequestText()
-        assertTrue(text.contains("driver_pick"))
-        assertTrue(text.contains("Alpha"))
-        assertTrue(
-            harness.surface.hidden.any { (id, reason) -> id == list.id && reason == CardHideReason.PICKED },
-        )
-        // Absence must be checked on the current user message only: earlier turns' event
-        // lines stay in the committed history of every later request.
-        assertFalse(harness.llm.lastRequest().messages.last().toString().contains("closed by the driver"))
     }
 
     @Test
@@ -302,15 +275,6 @@ class AssistantVoiceBridgeTest {
             text.contains("confirmation for call Anna de Vries cancelled") ||
                 text.contains("confirmation for call Anna de Vries expired"),
         )
-    }
-
-    @Test
-    fun `anchor state flows reach the anchor sink`() {
-        val anchor = CardAnchor(x = 120, pillBottomY = 800, dialogBottomY = 900, screenHeightPx = 1_200)
-
-        harness.port.cardAnchor.value = anchor
-
-        P2Harness.awaitTrue { harness.anchors.contains(anchor) }
     }
 
     @Test
@@ -492,6 +456,39 @@ class AssistantVoiceBridgeTest {
     }
 
     @Test
+    fun `surface dismissal silently cancels the shown confirmation so a later yes cannot dial`() {
+        val card = cardsOnCallQuestion()
+        assertEquals(
+            ProposalState.SHOWN,
+            harness.conversation().gate.proposals().single().state,
+        )
+
+        harness.surface.fireDismissed(card.id)
+
+        P2Harness.awaitTrue {
+            harness.conversation().gate.proposals().single().state == ProposalState.CANCELLED
+        }
+        assertEquals(
+            listOf(card.id to CardHideReason.SURFACE_DISMISSED),
+            harness.surface.hidden.filter { it.first == card.id },
+        )
+        assertNull(harness.stage.visibleCard())
+
+        // A later spoken "yes" is ordinary conversation now: it must not dial, and no
+        // confirmation-cancelled event line may have been queued for the model.
+        harness.llm.enqueueText("OK.")
+        val requestsBefore = harness.llm.requestCount
+        harness.port.say("yes")
+        P2Harness.awaitTrue { harness.llm.requestCount > requestsBefore }
+        P2Harness.awaitTrue { harness.speech.allTexts().contains("OK.") }
+
+        assertTrue("the silently cancelled confirmation allows no call", harness.dialerRequests.isEmpty())
+        val lastRequest = harness.lastRequestText()
+        assertFalse(lastRequest.contains("confirmation for call Anna de Vries cancelled"))
+        assertFalse(lastRequest.contains("confirmation for call Anna de Vries expired"))
+    }
+
+    @Test
     fun `a late tap after a voice confirmation does not dial a second time`() {
         val card = cardsOnCallQuestion()
         voiceConfirmCardsOn()
@@ -549,24 +546,6 @@ class AssistantVoiceBridgeTest {
     }
 
     @Test
-    fun `collectAnchor false opts out and a later attach collects the current anchor`() {
-        val anchor = CardAnchor(x = 120, pillBottomY = 800, dialogBottomY = 900, screenHeightPx = 1_200)
-        val port2 = FakeVoiceSessionPort()
-
-        val anchorsBefore = harness.anchors.size
-        harness.bridge.attachSession(port2, collectAnchor = false)
-        port2.cardAnchor.value = anchor
-        assertEquals(
-            "no anchor collection while opted out",
-            anchorsBefore,
-            harness.anchors.size,
-        )
-
-        harness.bridge.attachSession(port2)
-        P2Harness.awaitTrue { harness.anchors.contains(anchor) }
-    }
-
-    @Test
     fun `startTapTurn starts a pick turn with no user line`() {
         harness.llm.enqueueText("Chosen.")
 
@@ -575,6 +554,202 @@ class AssistantVoiceBridgeTest {
         P2Harness.awaitTrue { harness.speech.allTexts().contains("Chosen.") }
         assertTrue(harness.lastRequestText().contains("driver_pick"))
         assertTrue("a tap turn adds no user transcript line", harness.transcript.userLines.isEmpty())
+    }
+
+    // --- A5/A6 follow-up pins ---
+
+    @Test
+    fun `barge-in reports Cancel for the open CARD window through the port and never Close`() {
+        cardsOnCallQuestion()
+        val snapshot = harness.port.listeningOutputs.size
+
+        harness.port.bargeIn()
+
+        P2Harness.awaitTrue {
+            harness.port.listeningOutputs.drop(snapshot).any { it is ListeningOutput.Cancel }
+        }
+        val since = harness.port.listeningOutputs.drop(snapshot)
+        assertFalse("a barge-in cancels the window, it does not close the session: $since", since.any { it is ListeningOutput.Close })
+        assertFalse(harness.stage.isListeningWindowOpen())
+    }
+
+    @Test
+    fun `a new turn reports Cancel for the previous window through the port`() {
+        sayAndAwaitReply("How is the battery?", "The battery is fine.")
+        harness.speech.lastHandle().fireEnd(0)
+        harness.speech.lastHandle().fireDrained()
+        P2Harness.awaitTrue {
+            harness.port.listeningOutputs.any {
+                it is ListeningOutput.Listen && it.mode == ListeningMode.FOLLOW_UP
+            }
+        }
+        val snapshot = harness.port.listeningOutputs.size
+        harness.llm.enqueueText("Second answer.")
+        harness.port.say("And the range?")
+
+        P2Harness.awaitTrue { harness.speech.allTexts().contains("Second answer.") }
+        val since = harness.port.listeningOutputs.drop(snapshot)
+        assertTrue("turn start must forward Cancel to the voice port: $since", since.any { it is ListeningOutput.Cancel })
+        assertFalse(since.any { it is ListeningOutput.Close })
+    }
+
+    @Test
+    fun `tap interrupt retains the window and the close tap then closes it through the card-hide rule`() {
+        val card = cardsOnCallQuestion()
+        val snapshot = harness.port.listeningOutputs.size
+
+        harness.bridge.interruptForTap()
+
+        assertTrue("a tap interrupt keeps the card-linked window open", harness.stage.isListeningWindowOpen())
+        assertEquals("no Cancel or Close from the tap interrupt itself", snapshot, harness.port.listeningOutputs.size)
+
+        harness.runner.onCloseTapped(card)
+
+        P2Harness.awaitTrue {
+            harness.conversation().gate.proposals().single().state == ProposalState.CANCELLED
+        }
+        val since = harness.port.listeningOutputs.drop(snapshot)
+        assertEquals("the card-hide rule closes the retained window exactly once: $since", 1, since.count { it is ListeningOutput.Close })
+        assertTrue(since.none { it is ListeningOutput.Cancel })
+    }
+
+    @Test
+    fun `session end resets the listening bookkeeping so the next session close is not skipped`() {
+        sayAndAwaitReply("How is the battery?", "The battery is fine.")
+        harness.speech.lastHandle().fireEnd(0)
+        harness.speech.lastHandle().fireDrained()
+        P2Harness.awaitTrue {
+            harness.port.listeningOutputs.any { it is ListeningOutput.Listen }
+        }
+
+        harness.bridge.closeVoiceSession()
+        harness.bridge.closeVoiceSession()
+        assertEquals(
+            "closeVoiceSession dedupes within one session",
+            1,
+            harness.port.listeningOutputs.count { it is ListeningOutput.Close },
+        )
+
+        harness.port.endSession()
+        // The session-end handler reaching the Stage cancels its still-open window: proof
+        // the bridge processed the end before we close again.
+        P2Harness.awaitTrue {
+            harness.port.listeningOutputs.any { it is ListeningOutput.Cancel }
+        }
+        assertFalse(harness.stage.isListeningWindowOpen())
+
+        harness.bridge.closeVoiceSession()
+        assertEquals(
+            "after session end the reset flag lets the next close through exactly once",
+            2,
+            harness.port.listeningOutputs.count { it is ListeningOutput.Close },
+        )
+        harness.bridge.closeVoiceSession()
+        assertEquals(2, harness.port.listeningOutputs.count { it is ListeningOutput.Close })
+    }
+
+    @Test
+    fun `a forwarded Cancel leaves the session close available exactly once`() {
+        sayAndAwaitReply("How is the battery?", "The battery is fine.")
+        harness.speech.lastHandle().fireEnd(0)
+        harness.speech.lastHandle().fireDrained()
+        P2Harness.awaitTrue {
+            harness.port.listeningOutputs.any { it is ListeningOutput.Listen }
+        }
+        val closesBefore = harness.port.listeningOutputs.count { it is ListeningOutput.Close }
+
+        harness.bridge.applyListening(ListeningOutput.Cancel)
+        assertTrue(harness.port.listeningOutputs.any { it is ListeningOutput.Cancel })
+
+        harness.bridge.closeVoiceSession()
+        harness.bridge.closeVoiceSession()
+        assertEquals(
+            "Cancel drops the window without consuming the one session close",
+            closesBefore + 1,
+            harness.port.listeningOutputs.count { it is ListeningOutput.Close },
+        )
+    }
+
+    @Test
+    fun `a dropped confirmation card stays staged and the spoken yes still confirms and dials`() {
+        harness.surface.showResult = false
+        harness.seedContact(
+            "Anna de Vries",
+            listOf(
+                Entity.ContactNumber("mobile", "+31 6 1234 4821"),
+                Entity.ContactNumber("work", "+31 20 555 1170"),
+            ),
+        )
+        harness.llm.enqueue {
+            toolCall("call", """{"name":"Anna de Vries"}""")
+        }
+        harness.llm.enqueueText("Shall I call Anna de Vries?")
+        harness.port.say("Call Anna de Vries.")
+        P2Harness.awaitTrue { harness.speech.allTexts().contains("Shall I call Anna de Vries?") }
+        harness.speech.lastHandle().fireStart(0)
+
+        P2Harness.awaitTrue { harness.surface.showAttempts.any { it is ConfirmationCard } }
+        assertTrue("the refused card never became visible", harness.surface.shownCards.isEmpty())
+        assertEquals(null, harness.stage.visibleCard())
+        assertEquals(
+            "a dropped confirmation must not satisfy the gate as shown",
+            ProposalState.STAGED,
+            harness.conversation().gate.proposals().single().state,
+        )
+
+        harness.speech.lastHandle().fireEnd(0)
+        harness.speech.lastHandle().fireDrained()
+        P2Harness.awaitTrue {
+            harness.port.listeningOutputs.any {
+                it is ListeningOutput.Listen && it.mode == ListeningMode.QUESTION
+            }
+        }
+
+        val ref = questionRef()
+        harness.llm.enqueue {
+            toolCall("call", """{"ref":"${ref.value}","number":"mobile"}""")
+        }
+        harness.port.say("yes, mobile")
+
+        P2Harness.awaitTrue {
+            harness.speech.allTexts().any { it.contains("Calling Anna de Vries") }
+        }
+        harness.speech.lastHandle().fireEnd(0)
+        assertEquals(1, harness.dialerRequests.size)
+        assertEquals(
+            ProposalState.CONFIRMED,
+            harness.conversation().gate.proposals().single().state,
+        )
+    }
+
+    @Test
+    fun `a dropped entity card is not presented and never enters the context screen`() {
+        harness.surface.showResult = false
+        val ref = harness.seedPlace("Albert Heijn Damrak", phone = null)
+        harness.llm.enqueue {
+            text("Here is Albert Heijn Damrak.")
+            toolCall("show_card", """{"ref":"${ref.value}"}""")
+        }
+        harness.port.say("Show Albert Heijn.")
+        P2Harness.awaitTrue { harness.speech.handles.isNotEmpty() }
+        harness.speech.lastHandle().fireStart(0)
+        P2Harness.awaitTrue { harness.surface.showAttempts.any { it is EntityCard } }
+
+        assertTrue(harness.surface.shownCards.isEmpty())
+        assertEquals(null, harness.stage.visibleCard())
+        assertTrue(
+            "a card that never rendered records no presentation",
+            harness.conversation().presentationLog.presentations(ref).isEmpty(),
+        )
+
+        val requestsBefore = harness.llm.requestCount
+        harness.llm.enqueueText("Anything else?")
+        harness.port.say("thanks")
+        P2Harness.awaitTrue { harness.llm.requestCount > requestsBefore }
+        assertFalse(
+            "no screen attribute may name the dropped card",
+            harness.lastRequestText().contains("screen=\""),
+        )
     }
 
     @Test(timeout = 60_000)

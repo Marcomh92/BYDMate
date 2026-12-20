@@ -1,6 +1,7 @@
 package com.bydmate.app.assistant.services
 
 import com.bydmate.app.agent.nav.NavigationStateStore
+import com.bydmate.app.agent.nav.guidanceFamily
 import com.bydmate.app.agent.nav.routeDestinationLabel
 import com.bydmate.app.assistant.core.LiveContext
 import com.bydmate.app.assistant.core.LiveContextProvider
@@ -33,7 +34,11 @@ import kotlin.math.roundToInt
  *   app (reverse geocoding is a suspend lookup); the field stays omitted until a cached
  *   geocoder exists.
  * - `route`: present while guidance is active, route facts carry data, or the assistant-started
- *   route is live for the hub's guidance family ([liveForGuidance], four-hour ceiling). The
+ *   route is live ([liveForRouteRead]); a route only the hub reported stays
+ *   present with its last known facts for [NavGuidanceHub.STALE_ROUTE_MS] after the hub went
+ *   silent. A route the app started shows even
+ *   when the hub's guidance family names another navigator; the hub's guidance, facts, ETA and
+ *   distance are then ignored instead of being mixed with the tracked route's destination. The
  *   destination prefers the tracked route's label and falls back to the route-facts destination
  *   (coordinate-only labels yield to the facts label; `unknown destination` when neither names
  *   one); `eta` comes from the route facts' arrival clock, else is computed from the remaining
@@ -44,7 +49,7 @@ class DeviceLiveContextProvider @Inject constructor(
     private val navigation: NavigationStateStore,
 ) : LiveContextProvider {
 
-    /** Test seam: wall clock for route age, ETA computation and the hub snapshot TTL. */
+    /** Test seam: wall clock for ETA computation and the hub snapshot TTL. */
     internal var nowMs: () -> Long = { System.currentTimeMillis() }
 
     override fun current(): LiveContext {
@@ -66,24 +71,60 @@ class DeviceLiveContextProvider @Inject constructor(
 
     private fun activeRoute(now: Long): RouteSummary? {
         val hub = NavGuidanceHub.snapshot(now)
-        val facts = hub.routeFacts
-        val tracked = navigation.current().liveForGuidance(now, NavGuidanceHub.activeFamily())
-        if (!hub.active && !facts.hasData && tracked == null) return null
-        val label = routeDestinationLabel(tracked?.destination, facts.destination)
-            ?.trim()
-            ?.takeIf { it.isNotEmpty() && !COORDINATES.matches(it) }
-            ?: UNKNOWN_DESTINATION
+        val hubFamily = NavGuidanceHub.activeFamily()
+        val tracked = navigation.current().liveForRouteRead(hubFamily)
+        val foreignHub = tracked != null && hubFamily != null && tracked.guidanceFamily() != hubFamily
+        val liveFacts = if (foreignHub) NavRouteFacts() else hub.routeFacts
+        val hubActive = !foreignHub && hub.active
+        val hasLiveRoute = hubActive || liveFacts.hasData
+        val stale = if (!hasLiveRoute && !foreignHub) staleHubRoute(now, tracked) else null
+        if (!hasLiveRoute && tracked == null && stale == null) return null
+        val facts = stale?.facts ?: liveFacts
+        val label = destinationLabel(tracked, facts)
+        if (stale != null) {
+            // Same as route_status: an old sample's distance and remaining time would read as current.
+            return RouteSummary(
+                destination = label,
+                eta = facts.arrivalTime.trim().takeIf { it.isNotEmpty() },
+                distanceKm = null,
+                stale = true,
+            )
+        }
         return RouteSummary(
             destination = label,
-            eta = arrivalEta(now, facts, remainingTimeSec(hub, facts)),
-            distanceKm = remainingDistanceKm(hub, facts),
+            eta = arrivalEta(now, facts, remainingTimeSec(hubActive, hub, facts)),
+            distanceKm = remainingDistanceKm(hubActive, hub, facts),
         )
     }
 
+    /** The route's destination for the summary: a readable name, never bare coordinates. */
+    private fun destinationLabel(tracked: NavigationStateStore.Route?, facts: NavRouteFacts): String =
+        routeDestinationLabel(tracked?.destination, facts.destination)
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() && !COORDINATES.matches(it) }
+            ?: UNKNOWN_DESTINATION
+
+    /**
+     * The hub's last known route after its live data expired (see [NavGuidanceHub.reportedRoute]),
+     * or null; with a [tracked] route only a report of the tracked route's own navigator, seen at
+     * or after the tracked route started, counts.
+     */
+    private fun staleHubRoute(now: Long, tracked: NavigationStateStore.Route?): NavGuidanceHub.ReportedRoute? {
+        val reported = NavGuidanceHub.reportedRoute(now)?.takeIf { it.isStale } ?: return null
+        if (tracked == null) return reported
+        if (reported.family != tracked.guidanceFamily()) return null
+        if (NavGuidanceHub.routeLastSeenMs(reported.family) < tracked.startedAtMs) return null
+        return reported
+    }
+
     /** Remaining distance reported by navdata: live guidance first, route facts second; null when unknown. */
-    private fun remainingDistanceKm(hub: NavGuidanceHub.Snapshot, facts: NavRouteFacts): Double? {
+    private fun remainingDistanceKm(
+        hubActive: Boolean,
+        hub: NavGuidanceHub.Snapshot,
+        facts: NavRouteFacts,
+    ): Double? {
         val meters = when {
-            hub.active && hub.totalDistMeters > 0 -> hub.totalDistMeters
+            hubActive && hub.totalDistMeters > 0 -> hub.totalDistMeters
             facts.remainingDistanceMeters > 0 -> facts.remainingDistanceMeters
             else -> return null
         }
@@ -91,9 +132,9 @@ class DeviceLiveContextProvider @Inject constructor(
     }
 
     /** Remaining driving time in seconds: route facts first, the live guidance ETA second; null when unknown. */
-    private fun remainingTimeSec(hub: NavGuidanceHub.Snapshot, facts: NavRouteFacts): Int? {
+    private fun remainingTimeSec(hubActive: Boolean, hub: NavGuidanceHub.Snapshot, facts: NavRouteFacts): Int? {
         if (facts.remainingTimeSec > 0) return facts.remainingTimeSec
-        if (!hub.active) return null
+        if (!hubActive) return null
         return hub.etaSeconds.takeIf { it > 0 }
     }
 

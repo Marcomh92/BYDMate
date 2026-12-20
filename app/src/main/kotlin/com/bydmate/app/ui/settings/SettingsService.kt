@@ -746,7 +746,7 @@ internal fun DiagnosticsRows(
     }
 }
 
-/** «Проверка HUD»: about 90 s of test hints on the glass; the recorded log and a video of the
+/** HUD check ([R.string.settings_hud_check_title]): about 90 s of test hints on the glass; the recorded log and a video of the
  *  glass tell which channel draws on this car. The row only starts the check and shows where it is. */
 @Composable
 internal fun HudCheckRow(onWayChosen: (Int) -> Unit) {
@@ -800,7 +800,7 @@ internal fun HudCheckRow(onWayChosen: (Int) -> Unit) {
     hint?.let { SettingHint(text = it) }
 }
 
-/** A hint line with a small orange tag after it (way 3 «пробный»). */
+/** A hint line with a small orange tag after it (way 3 "trial"). */
 @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
 internal fun HudTrialHint(text: String, tag: String) {
@@ -1038,7 +1038,7 @@ internal fun TelegramSettingsBlocks(
 }
 
 /**
- * «Отчёт при выключении машины»: needs the bot above, so without it the switch is grey and a link
+ * Power-off report ([R.string.settings_tg_report_off_title]): needs the bot above, so without it the switch is grey and a link
  * takes the driver to the token field. The items show only while the report is on.
  */
 @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class, androidx.compose.foundation.ExperimentalFoundationApi::class)
@@ -1244,7 +1244,7 @@ private fun TelegramCheckButton(state: SettingsUiState, viewModel: SettingsViewM
     ) { Text(stringResource(R.string.settings_tg_backup_check), fontSize = 13.sp, fontWeight = FontWeight.Medium) }
 }
 
-/** «1 Токен — 2 Код — 3 Готово»; steps before [current] show a check mark. */
+/** "1 Token — 2 Code — 3 Done" stepper; steps before [current] show a check mark. */
 @Composable
 private fun TelegramStepper(current: Int) {
     val colors = BydTheme.colors
@@ -1291,7 +1291,7 @@ private fun TelegramStepper(current: Int) {
 }
 
 /**
- * «Что сохранить» / «Что восстановить» (#238): a checkbox per part, [available] parts only; at least
+ * "What to save" / "What to restore" (#238): a checkbox per part, [available] parts only; at least
  * one must stay checked. Scrolls, so the buttons stay reachable at the largest text size.
  * [busy] = a restore runs, the confirm button stays disabled.
  */
@@ -1388,7 +1388,7 @@ private fun BackupPartsDialog(
     )
 }
 
-/** «Сохранено»: file name and size, the Telegram outcome, «Поделиться» and «Закрыть». */
+/** "Saved" ([R.string.settings_config_saved_title]): file name and size, the Telegram outcome, Share and Close. */
 @Composable
 private fun SavedBackupDialog(saved: SavedBackup, withKeys: Boolean, onShare: () -> Unit, onDismiss: () -> Unit) {
     val colors = BydTheme.colors

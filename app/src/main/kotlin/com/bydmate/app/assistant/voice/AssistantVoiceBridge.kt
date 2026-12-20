@@ -23,8 +23,11 @@ import com.bydmate.app.assistant.safety.Proposal
 import com.bydmate.app.assistant.safety.ProposalState
 import com.bydmate.app.assistant.safety.SensitiveActionGate
 import com.bydmate.app.assistant.stage.CardHideReason
+import com.bydmate.app.assistant.stage.ListeningMode
 import com.bydmate.app.assistant.stage.ListeningOutput
+import com.bydmate.app.assistant.stage.ReplyPresentation
 import com.bydmate.app.assistant.stage.Stage
+import com.bydmate.app.assistant.stage.SurfaceDropReason
 import com.bydmate.app.assistant.stage.SurfaceEvent
 import com.bydmate.app.di.AssistantApplicationScope
 import kotlinx.coroutines.CancellationException
@@ -33,6 +36,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -40,13 +44,18 @@ import javax.inject.Singleton
  * Maps the voice session ([VoiceSessionPort]) and the card surface onto the assistant engine
  * and the [Stage] (Sections 4.3, 4.9, 4.10, 4.11).
  *
- * One turn runs at a time on the injected application scope. A new input (utterance, voice
- * pick, tapped card button) cancels the running turn, interrupts the Stage — which stops
+ * One turn runs at a time on the injected application scope. A new input (utterance, tapped
+ * card button) cancels the running turn, interrupts the Stage — which stops
  * speech and drops staged surfaces, recording `your reply was interrupted after: "<heard>"`
  * when the driver cut a reply — and starts the next turn with its own Stage token. Turn outputs
  * are forwarded to the Stage together with the confirmation cards built for the turn's
  * [TurnOutput.confirmationProposals] (none when cards are off); the bridge keeps each card's
  * gate/entity binding and settles it as the Stage reports card transitions to [onSurfaceEvent].
+ *
+ * Presentations (Section 4.8, AV-04): when the Stage reports that a turn's model reply reached
+ * the driver ([onReplyPresented]), the turn's `found` lookups named in that reply are recorded as
+ * `SPOKEN_SINGLE` and, with cards off, the `multiple` options it names as `LIST_ITEM`. A tapped
+ * list row records `PICKED` for its `CARD_TAP` turn.
  *
  * Voice confirmation (Section 4.9): a VOICE utterance that arrives while the post-reply
  * listening window is open ([Stage.isListeningWindowOpen]) for the turn that forwarded the last
@@ -71,7 +80,6 @@ class AssistantVoiceBridge @Inject constructor(
     private val store: ConversationStore,
     private val confirmationCards: ConfirmationCardFactory,
     private val settings: AssistantSettings,
-    private val anchorSink: CardAnchorSink,
     @AssistantApplicationScope private val scope: CoroutineScope,
 ) {
 
@@ -94,6 +102,18 @@ class AssistantVoiceBridge @Inject constructor(
     private var presentationLog: PresentationLog? = null
 
     /**
+     * Reply-presentation context of the turn whose output the bridge last forwarded to the Stage:
+     * the lookup results of that turn, the presentation log of its conversation and the Stage
+     * turn token they are recorded under. Captured outside the Stage lock so the Stage's reply
+     * observer ([onReplyPresented]) never touches [ConversationStore] while the Stage lock is
+     * held (the store calls back into the Stage's `ScreenState`, so the observer must not invert
+     * that lock order). Cleared when an interruption or the session end stops the turn's speech,
+     * so a late reply event can never match a stopped turn.
+     */
+    @Volatile
+    private var replyLookups: TurnReplyLookups? = null
+
+    /**
      * Conversation turn id of the last output forwarded to the Stage (that is, the turn whose
      * listening window is the one currently open): a voice confirmation arms only when an
      * open proposal belongs to this turn (Section 4.9), so a stale proposal left staged while
@@ -103,12 +123,21 @@ class AssistantVoiceBridge @Inject constructor(
     private var lastForwardedTurnId: Long? = null
 
     /**
-     * Last listening state reported to the voice session: null before the first output, true
-     * while the last output was [ListeningOutput.Listen], false once [ListeningOutput.Close] was
-     * sent. De-duplicates [closeVoiceSession] so one call never receives two closes.
+     * Last listening state reported to the voice session for this session: null before the
+     * first output and after the session ended, true while the last report was
+     * [ListeningOutput.Listen], false once [ListeningOutput.Close] was sent.
+     * [ListeningOutput.Cancel] only drops a window and leaves this flag unchanged, because the
+     * session stays open. De-duplicates [closeVoiceSession] so one call never receives two
+     * closes; reset at attach and session end so a later session starts clean.
      */
     @Volatile
     private var listeningOpen: Boolean? = null
+
+    /**
+     * Counts the listening outputs the Stage reported; an answer-session open that failed drops
+     * the Stage window only while no newer output replaced the window it was opened for.
+     */
+    private val listeningOutputCount = AtomicLong()
 
     /** Gate, entity store, subject names and confirmed flag of one confirmation card on screen. */
     class ConfirmationBinding internal constructor(
@@ -139,17 +168,12 @@ class AssistantVoiceBridge @Inject constructor(
 
     /**
      * Attaches the voice session [port] and starts collecting its streams on the bridge scope:
-     * utterances, voice picks, barge-ins, session end, driver-speaking state and — unless
-     * [collectAnchor] is false — card-anchor geometry. Attaching again cancels the previous
-     * collectors first. The callbacks are dispatched from the port's flows, so the ring's
-     * current [VoiceSessionPort.driverSpeaking] and [VoiceSessionPort.cardAnchor] values are
-     * applied as soon as collection starts.
-     *
-     * Production's card window already follows the voice overlay's geometry (P2-U4 wiring);
-     * P4-U2 passes `collectAnchor = false` so the port's [VoiceSessionPort.cardAnchor] is not a
-     * second, competing anchor feed.
+     * utterances, barge-ins, session end and driver-speaking state. Attaching again cancels the
+     * previous collectors first. The callbacks are dispatched from the port's flows, so the
+     * ring's current [VoiceSessionPort.driverSpeaking] value is applied as soon as collection
+     * starts.
      */
-    fun attachSession(port: VoiceSessionPort, collectAnchor: Boolean = true) {
+    fun attachSession(port: VoiceSessionPort) {
         val previous: List<Job>
         synchronized(portLock) {
             previous = portJobs
@@ -157,14 +181,11 @@ class AssistantVoiceBridge @Inject constructor(
             listeningOpen = null
             val jobs = mutableListOf(
                 collectFrom(port, "utterances", { it.utterances }, ::onUtterance),
-                collectFrom(port, "picks", { it.picks }, ::onVoicePick),
                 collectFrom(port, "sessionEnded", { it.sessionEnded }, { onSessionEnded() }),
                 collectFrom(port, "bargeIns", { it.bargeIns }, { onBargeIn() }),
+                collectFrom(port, "localUtterances", { it.localUtterances }, { stage.dropListeningWindow() }),
                 collectFrom(port, "driverSpeaking", { it.driverSpeaking }, ::onDriverSpeaking),
             )
-            if (collectAnchor) {
-                jobs += collectFrom(port, "cardAnchor", { it.cardAnchor }, anchorSink::onAnchor)
-            }
             portJobs = jobs
         }
         previous.forEach { it.cancel() }
@@ -197,8 +218,9 @@ class AssistantVoiceBridge @Inject constructor(
 
     /**
      * Closes the voice session after a started call was announced and dialed (Section 4.9).
-     * Skips the close when the last listening output was already [ListeningOutput.Close], so
-     * one call never closes the port twice.
+     * Skips the close when the session's last listening report was already [ListeningOutput.Close],
+     * so one call never closes the port twice; the flag is reset when a session is attached and
+     * when one ends ([onSessionEnded]), so the next session's close is never skipped.
      */
     fun closeVoiceSession() {
         val session = synchronized(portLock) { port } ?: return
@@ -213,14 +235,59 @@ class AssistantVoiceBridge @Inject constructor(
     /**
      * Applies the Stage's microphone guidance (Section 4.10) to the attached voice session;
      * ignored while no session is attached. Called on the Stage's thread under its lock, so
-     * the port must not block.
+     * the port must not block. [ListeningOutput.Cancel] is forwarded like the others but leaves
+     * [listeningOpen] as it is: it resets the controller's window timer without closing the
+     * session. A [ListeningOutput.Close] while no session is open does not mark the flag, so it
+     * cannot make the next session's [closeVoiceSession] skip.
+     *
+     * A [ListeningOutput.Listen] while no voice session is open (a card tap after the session
+     * closed) goes through [openAnswerSession] instead; [listeningOpen] then stays null unless a
+     * session was opened.
      */
     fun applyListening(output: ListeningOutput) {
-        val session = synchronized(portLock) {
-            port?.also { listeningOpen = output is ListeningOutput.Listen }
-        } ?: return
+        val session = synchronized(portLock) { port } ?: return
+        val outputNumber = listeningOutputCount.incrementAndGet()
+        if (output is ListeningOutput.Listen && !session.isSessionOpen) {
+            openAnswerSession(session, output, outputNumber)
+            return
+        }
+        synchronized(portLock) {
+            when (output) {
+                is ListeningOutput.Listen -> listeningOpen = true
+                ListeningOutput.Close -> if (session.isSessionOpen) listeningOpen = false
+                ListeningOutput.Cancel -> Unit
+            }
+        }
         runCatching { session.applyListening(output) }
             .onFailure { error -> Log.w(TAG, "apply listening failed", error) }
+    }
+
+    /**
+     * Opens a session for the answer to a question a card tap raised after the voice session
+     * closed. Only a question ([ListeningMode.QUESTION] or [ListeningMode.CARD]) of a turn that
+     * [ListeningOutput.Listen.canOpenSession] opens the microphone, for the Stage window
+     * [ListeningOutput.Listen.windowMs] so the session lasts as long as the card it serves (the
+     * controller caps it); a follow-up setting of 0 seconds keeps the microphone closed. A
+     * statement or a typed turn never opens it. The port opens the session on the bridge scope so
+     * the Stage thread never blocks; when no session ends up open, the Stage's window is dropped
+     * (unless a newer listening output, [outputNumber], replaced it) so it does not stay "open"
+     * without a microphone.
+     */
+    private fun openAnswerSession(session: VoiceSessionPort, listen: ListeningOutput.Listen, outputNumber: Long) {
+        synchronized(portLock) { listeningOpen = null }
+        val isQuestion = listen.mode == ListeningMode.QUESTION || listen.mode == ListeningMode.CARD
+        val followUpMs = settings.followUpSeconds() * MILLIS_PER_SECOND
+        val mayOpen = listen.canOpenSession && isQuestion && followUpMs > 0L
+        scope.launch {
+            val opened = mayOpen && runCatching { session.openSession(listen.mode, listen.windowMs) }
+                .onFailure { error -> Log.w(TAG, "open answer session failed", error) }
+                .getOrDefault(false)
+            if (opened) {
+                synchronized(portLock) { if (port === session) listeningOpen = true }
+            } else if (!session.isSessionOpen && listeningOutputCount.get() == outputNumber) {
+                stage.dropListeningWindow()
+            }
+        }
     }
 
     /**
@@ -228,7 +295,10 @@ class AssistantVoiceBridge @Inject constructor(
      * presentations in the presentation log captured for the turn, marks a confirmation
      * proposal shown when its card appears, and settles the gate when a confirmation card
      * expires, is replaced, is dropped, is dismissed by the driver or closes with the session
-     * end.
+     * end. Only [SurfaceEvent.Shown] marks a proposal shown or records a presentation: a card
+     * the surface refused arrives as [SurfaceEvent.Dropped] with
+     * [SurfaceDropReason.NOT_SHOWN] and leaves a confirmation proposal staged for the
+     * spoken-question voice fallback (Section 4.9).
      *
      * Called on the Stage thread while the Stage lock is held: never blocks, never calls back
      * into the Stage and never touches [ConversationStore] (lock-order contract: the store
@@ -240,6 +310,24 @@ class AssistantVoiceBridge @Inject constructor(
             is SurfaceEvent.Hidden -> onHidden(event)
             is SurfaceEvent.Dropped -> onDropped(event)
         }
+    }
+
+    /**
+     * The Stage's turn reply reached the driver: its audio started, or the turn was displayed
+     * only (TTS off or a typed turn; Section 4.8, AV-04). Records each `found` lookup of that turn
+     * whose name [ReplyPresentation.text] mentions as `SPOKEN_SINGLE`, and — with cards off — each
+     * `multiple` option it names as `LIST_ITEM`, so a follow-up `call` or other sensitive action
+     * is allowed by voice presentation. A presentation of another turn (a token or turn id that
+     * does not match the last forwarded output) is ignored.
+     *
+     * Called on the Stage thread while the Stage lock is held: never blocks, never touches
+     * [ConversationStore] and never calls back into the Stage.
+     */
+    fun onReplyPresented(event: ReplyPresentation) {
+        val lookups = replyLookups ?: return
+        if (lookups.turnToken != event.turnToken || lookups.turnId != event.turnId) return
+        lookups.found.forEach { found -> lookups.log.recordReply(found, event.text, lookups.turnId) }
+        if (lookups.cardsOff) lookups.log.recordReplyListItems(lookups.matches, event.text, lookups.turnId)
     }
 
     /**
@@ -273,38 +361,52 @@ class AssistantVoiceBridge @Inject constructor(
 
     /**
      * A card tap interrupted speech or a running turn (Section 4.10: a tap stops TTS, cancels
-     * the turn and drops staged surfaces). Cancels the bridge's active turn — discarding its
-     * output, cancelling its job and the engine turn and disarming its voice confirmation —
-     * then the Stage timeline. Idempotent with [submitTurn] (both are no-ops with no active
-     * turn or speech) and starts no turn itself.
+     * the turn and drops staged surfaces). Keeps an open listening window
+     * (`retainListening = true`) so the tapped card's own close-on-card-hide rule runs while the
+     * window it protects is still open: closing or cancelling the card closes a card-linked
+     * microphone, while a pick or a confirm cancels the window before starting the turn that
+     * replaces it. Idempotent and starts no turn itself.
      */
     fun interruptForTap() {
+        interruptStage(retainListening = true)
+    }
+
+    /**
+     * Cancels the bridge's active turn — discarding its output, cancelling its job and the
+     * engine turn and disarming its voice confirmation — then interrupts the Stage timeline.
+     * [retainListening] keeps an open Stage listening window (a card tap; see [interruptForTap]);
+     * false cancels it and reports [ListeningOutput.Cancel] (a barge-in or a new turn).
+     */
+    private fun interruptStage(retainListening: Boolean = false) {
         synchronized(turnLock) {
             cancelActiveTurn()
-            stage.interrupt()
+            stage.interrupt(retainListening = retainListening)
+            replyLookups = null
         }
     }
 
     /**
-     * A list-card choice resolved by the voice layer: hides the picked list card with no card
-     * event line and starts a CARD_TAP turn for the row ([VoicePick.ref] for a ref row).
+     * Push-to-talk while the assistant speaks or thinks: interrupts the Stage and cancels the
+     * turn. Unlike a card tap this cancels an open listening window (reported as
+     * [ListeningOutput.Cancel]); the voice controller also resets its own window on the
+     * barge-in, and the utterance's new turn opens the next window.
      */
-    private fun onVoicePick(pick: VoicePick) {
-        stage.closeForPick(pick.cardId)
-        submitTurn(TurnInput.pick(pick.cardId, pick.option, pick.label, pick.ref), userLine = null)
-    }
-
-    /** Push-to-talk while the assistant speaks or thinks: interrupts the Stage and cancels the turn. */
     private fun onBargeIn() {
-        interruptForTap()
+        interruptStage()
     }
 
-    /** The voice session ended: cancels the running turn and lets the Stage close its cards. */
+    /**
+     * The voice session ended: cancels the running turn, clears the window bookkeeping (turn id
+     * and [listeningOpen], so a later session's close is not deduplicated against this one) and
+     * lets the Stage close its cards and cancel its listening window.
+     */
     private fun onSessionEnded() {
         synchronized(turnLock) {
             cancelActiveTurn()
             lastForwardedTurnId = null
+            synchronized(portLock) { listeningOpen = null }
             stage.onSessionEnded()
+            replyLookups = null
         }
     }
 
@@ -325,9 +427,8 @@ class AssistantVoiceBridge @Inject constructor(
         voiceConfirmationGate: SensitiveActionGate? = null,
     ) {
         synchronized(turnLock) {
-            cancelActiveTurn()
+            interruptStage()
             voiceConfirmationGate?.armVoiceConfirmation(true)
-            stage.interrupt()
             if (userLine != null) stage.onUserUtterance(userLine)
             val token = stage.onTurnStarted(input.origin)
             val turn = ActiveTurn(token, voiceConfirmationGate)
@@ -356,8 +457,13 @@ class AssistantVoiceBridge @Inject constructor(
             Log.w(TAG, "turn failed unexpectedly", error)
             TurnOutput.failed(input.origin, AssistantFailure.INTERNAL_ERROR)
         }
-        // No Stage lock is held here; the observer reads this reference instead of the store.
-        store.current()?.presentationLog?.let { presentationLog = it }
+        // No Stage lock is held here; the observers read these references instead of the store.
+        val conversation = store.current()
+        conversation?.presentationLog?.let { presentationLog = it }
+        recordPick(conversation?.presentationLog, input, output.turnId)
+        val lookups = conversation?.let {
+            turnReplyLookupsFor(it.presentationLog, output, turn.token, cardsOff = !settings.cardsEnabled())
+        }
         synchronized(turnLock) {
             if (turn.discardOutput) {
                 turn.voiceGate?.armVoiceConfirmation(false)
@@ -367,14 +473,25 @@ class AssistantVoiceBridge @Inject constructor(
             val registered = synchronized(surfaceLock) { registerConfirmationCards(output) }
             val previousWindowTurnId = lastForwardedTurnId
             lastForwardedTurnId = output.turnId
+            // In place before the Stage starts speech: a synchronous speech double can report the
+            // reply from inside onTurnOutput.
+            replyLookups = lookups
             val accepted = stage.onTurnOutput(output, registered.surfaces, turn.token)
             if (!accepted) {
                 lastForwardedTurnId = previousWindowTurnId
+                replyLookups = null
                 rollbackBindings(registered.bindings)
             }
             turn.voiceGate?.armVoiceConfirmation(false)
             if (activeTurn === turn) activeTurn = null
         }
+    }
+
+    /** Records the ref of a tapped list row in the pick's own `CARD_TAP` turn. */
+    private fun recordPick(log: PresentationLog?, input: TurnInput, turnId: Long?) {
+        val ref = (input as? TurnInput.Pick)?.ref ?: return
+        if (log == null || turnId == null) return
+        log.recordPick(ref, turnId)
     }
 
     /**
@@ -454,6 +571,12 @@ class AssistantVoiceBridge @Inject constructor(
         }
     }
 
+    /**
+     * A card became visible on the surface (the Stage emits [SurfaceEvent.Shown] only after the
+     * card surface accepted it): a confirmation card's proposal is marked shown in the gate, and
+     * an entity or list card's presentation is recorded in the captured presentation log. A card
+     * that never rendered arrives through [onDropped] instead and is never recorded here.
+     */
     private fun onShown(event: SurfaceEvent.Shown) {
         val card = event.card
         if (card is ConfirmationCard) {
@@ -479,18 +602,28 @@ class AssistantVoiceBridge @Inject constructor(
         settleHidden(binding, event.reason)
     }
 
+    /**
+     * A staged card was dropped or the surface refused it. A confirmation proposal whose card
+     * never rendered ([SurfaceDropReason.NOT_SHOWN]) stays staged: the driver heard the spoken
+     * question, so the spoken-question fallback (a "yes" inside the listening window, Section 4.9)
+     * can still confirm it. Any other drop happens before the card became visible with nothing to
+     * confirm, so the proposal is cancelled.
+     */
     private fun onDropped(event: SurfaceEvent.Dropped) {
         val card = event.card as? ConfirmationCard ?: return
         val binding = synchronized(surfaceLock) { confirmations.remove(card.id) } ?: return
+        if (event.reason == SurfaceDropReason.NOT_SHOWN) return
         if (!binding.confirmed) binding.gate.cancel(card.action, card.target)
     }
 
     /**
      * Settles the gate proposal when its card disappears. A confirmed card is already
-     * CONFIRMED (the tap handler or the voice-confirmation close set [ConfirmationBinding.confirmed]);
-     * a replaced, dropped, picked or session-ended card cancels silently — only an expired card
-     * emits `confirmation for <action> <name> expired` and only a driver dismissal emits
-     * `confirmation for <action> <name> cancelled`.
+     * CONFIRMED (the tap handler or the voice-confirmation close set [ConfirmationBinding.confirmed])
+     * and settles nothing further; a replaced, picked, session-ended or surface-dismissed card
+     * cancels silently — only an expired card emits `confirmation for <action> <name> expired`
+     * and only a driver dismissal emits `confirmation for <action> <name> cancelled` (a card the
+     * surface dismissed because no room was left is not a driver action). A dropped card is
+     * settled by [onDropped].
      */
     private fun settleHidden(binding: ConfirmationBinding, reason: CardHideReason) {
         val action = binding.card.action
@@ -503,7 +636,8 @@ class AssistantVoiceBridge @Inject constructor(
                 gate.cancel(action, target)
                 emitConfirmation(binding, expired = false)
             }
-            CardHideReason.CLOSED, CardHideReason.PICKED, CardHideReason.REPLACED, CardHideReason.SESSION_ENDED ->
+            CardHideReason.CLOSED, CardHideReason.PICKED, CardHideReason.REPLACED,
+            CardHideReason.SESSION_ENDED, CardHideReason.SURFACE_DISMISSED ->
                 gate.cancel(action, target)
         }
     }
@@ -530,6 +664,7 @@ class AssistantVoiceBridge @Inject constructor(
 
     private companion object {
         const val TAG = "AssistantVoiceBridge"
+        const val MILLIS_PER_SECOND = 1_000L
         val EMPTY_BINDINGS = RegisteredBindings(emptyList(), emptyList())
     }
 }

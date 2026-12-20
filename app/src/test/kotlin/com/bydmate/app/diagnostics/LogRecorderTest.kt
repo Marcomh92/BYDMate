@@ -114,9 +114,8 @@ class LogRecorderTest {
         assertTrue(spawned[0].contains("BootReceiver:*"))
         // #180: the "decode rejected" line lives on this tag.
         assertTrue(spawned[0].contains("NativeParsReader:*"))
-        // Voice speed wave: TTS source + synth time, LLM retries, token usage lines.
+        // Voice speed wave: TTS source + synth time, token usage lines, prewarm.
         assertTrue(spawned[0].contains("TtsRouter:*"))
-        assertTrue(spawned[0].contains("LlmAgentBackend:*"))
         assertTrue(spawned[0].contains("OpenRouterClient:*"))
         assertTrue(spawned[0].contains("HttpPrewarm:*"))
         // Log audit 2026-10-06: a sample of the tags that wrote only to logcat.
@@ -128,6 +127,36 @@ class LogRecorderTest {
         assertTrue(spawned[0].contains("AbsBYDAutoSettingListener:*"))
         assertTrue(spawned[0].contains("BYDAutoAcDevice:*"))
         assertFalse(spawned[0].contains("AbsBYDAutoDevice:*"))
+        // C4.1: every v2 service tag (plus the C-DEAD LlmProviderExtras and the round-2
+        // MemoryMigration / InstalledAppResolver additions) rides the same allowlist.
+        for (tag in listOf(
+            "RouteStarter:*", "NavigatorApps:*", "DialerService:*", "ContactsService:*",
+            "PlaceSearchService:*", "ChargerService:*", "GeocodeChain:*", "WebSearchService:*",
+            "LocationService:*", "TravelTimeService:*", "RouteStatusService:*", "RangeAssessor:*",
+            "AutomationService:*", "SystemService:*", "MediaService:*", "AppHelpService:*",
+            "ToolAttemptRunner:*", "LlmWire:*", "ShowCardTool:*", "CreateAutomationTool:*",
+            "AppHelpTool:*", "LlmProviderExtras:*", "MemoryMigration:*", "InstalledAppResolver:*",
+        )) {
+            assertTrue("logcat allowlist missing v2 tag $tag", spawned[0].contains(tag))
+        }
+        // M3 (round 3): the 32 assistant audio/card/place and supporting tags added
+        // with the v2 audio, memory, POI, contacts and online-TTS waves.
+        val round3Tags = listOf(
+            "CardWindow:*", "AssistantMedia:*", "SpeechMessageEvents:*", "SensitiveActionGate:*",
+            "NavigationEventSink:*", "ContactsProvider:*", "PlaceDetailsResolver:*",
+            "GooglePlaceDetails:*", "OverpassPlaceDetails:*", "GoogleRoutesDetour:*",
+            "MemoryStore:*", "AutoVoiceDuck:*", "MediaSessionPauser:*", "GoogleMapsA11y:*",
+            "BravePlacePoi:*", "GooglePlacesPoi:*", "OverpassPoiClient:*", "PoiBackendResolver:*",
+            "CompositeContacts:*", "PbapContacts:*", "VendorContacts:*",
+            "BydBtCallStarter:*", "AndroidCallStarter:*",
+            "TtsModelManager:*", "ElevenLabsTts:*", "GoogleAiStudioTts:*", "MiniMaxTts:*",
+            "OpenRouterTtsBackend:*", "OnlineVoiceCatalog:*", "RuStressMarker:*", "VoiceSamples:*",
+            "VoiceJournal:*",
+        )
+        assertEquals("the round-3 wave adds exactly 32 tags", 32, round3Tags.size)
+        for (tag in round3Tags) {
+            assertTrue("logcat allowlist missing round-3 tag $tag", spawned[0].contains(tag))
+        }
 
         val state = recorder.state.value
         assertTrue(state.isRecording)

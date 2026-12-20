@@ -33,6 +33,7 @@ enum class SetPlaceStatus {
     SAVED,
     MULTIPLE,
     BLOCKED_UNTRUSTED,
+    MEMORY_FULL,
     NOT_FOUND,
     NO_LOCATION,
     KEY_MISSING,
@@ -47,9 +48,12 @@ enum class SetPlaceStatus {
  *
  * Exactly one source is accepted: a place or address `ref`, an `address` resolved through
  * [SavedPlacesPort] (several candidates return `multiple` with `a<n>` refs), or `here:true` for
- * the car's current location from [LocationPort]. The `MemoryWriteGuard` runs before any write;
- * a slot with coordinates is linked to a saved Place by the port. `name` is normalized with
- * [normalizePlaceSlotLabel], so `Home` and `home` address the same slot.
+ * the car's current location from [LocationPort]. `here:true` accepts only a live GPS fix
+ * (`GeoFix.isLive`); a seeded last-known fix is refused with `no_location` so no stale
+ * coordinates are saved. The `MemoryWriteGuard` runs before any write; a slot with coordinates
+ * is linked to a saved Place by the port. `name` is normalized with [normalizePlaceSlotLabel],
+ * so `Home` and `home` address the same slot. A save that would push the DRIVER MEMORY block
+ * past its budget returns `memory_full` with the oldest fact ids as the hint, like `remember`.
  */
 class SetPlaceTool @Inject constructor(
     private val memory: MemoryPort,
@@ -60,8 +64,9 @@ class SetPlaceTool @Inject constructor(
 
     override val description: String =
         "Save or change home, work or another named place. Give one of: ref (a place or address " +
-            "ref), address (as the driver said it), here:true (the car's location). May return " +
-            "multiple address candidates: ask which, then call again with its ref."
+            "ref), address (as the driver said it), here:true (the car's live GPS location; not " +
+            "available from a stale fix). May return multiple address candidates: ask which, " +
+            "then call again with its ref."
 
     override val schema: ToolSchema = ToolSchema {
         string("name", "home, work, or a short label such as gym", maxLength = 40)
@@ -182,13 +187,28 @@ class SetPlaceTool @Inject constructor(
     private suspend fun saveHere(label: String, source: String): ToolResult =
         when (val outcome = location.currentFix()) {
             is LocationOutcome.Failure -> failure(outcome.reason)
-            is LocationOutcome.Fix ->
-                save(PlaceSlotWrite(label, address = null, lat = outcome.fix.lat, lon = outcome.fix.lon, source = source))
+            is LocationOutcome.Fix -> if (outcome.fix.isLive) {
+                save(
+                    PlaceSlotWrite(
+                        label = label,
+                        address = null,
+                        lat = outcome.fix.lat,
+                        lon = outcome.fix.lon,
+                        source = source,
+                    ),
+                )
+            } else {
+                ToolResult.fail(SetPlaceStatus.NO_LOCATION, hint = NO_LIVE_LOCATION_HINT)
+            }
         }
 
     private suspend fun save(write: PlaceSlotWrite): ToolResult =
         when (val outcome = memory.savePlaceSlot(write)) {
             is PlaceSlotSaveOutcome.Failure -> failure(outcome.reason)
+            is PlaceSlotSaveOutcome.MemoryFull -> ToolResult.fail(
+                SetPlaceStatus.MEMORY_FULL,
+                hint = memoryFullHint(outcome.oldestIds),
+            )
             is PlaceSlotSaveOutcome.Saved -> ToolResult.ok(
                 SetPlaceStatus.SAVED,
                 "name" to outcome.slot.label,
@@ -215,5 +235,7 @@ class SetPlaceTool @Inject constructor(
         const val ADDRESS_NOT_FOUND_HINT =
             "No address matched. Ask the driver to repeat the address, or save the current location with here:true."
         const val NO_LOCATION_HINT = "The car's location is unknown. Ask for the address instead."
+        const val NO_LIVE_LOCATION_HINT =
+            "The car's position is not a live GPS fix, so nothing was saved. Ask for the address instead."
     }
 }

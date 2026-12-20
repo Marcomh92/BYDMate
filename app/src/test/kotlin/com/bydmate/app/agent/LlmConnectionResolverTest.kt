@@ -1,7 +1,10 @@
 package com.bydmate.app.agent
 
+import com.bydmate.app.R
 import com.bydmate.app.data.repository.SettingsRepository
+import com.bydmate.app.util.AppStrings
 import io.mockk.coEvery
+import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -79,7 +82,35 @@ class LlmConnectionResolverTest {
         )
         val c = resolver.get(LlmConnectionResolver.ID_CUSTOM)!!
         assertEquals("https://api.deepseek.com/v1", c.baseUrl)
-        assertEquals("Своё", c.label)
+        // C3: without injected AppStrings the English fallback is used, never a hardcoded locale word.
+        assertEquals(LlmConnectionResolver.FALLBACK_CUSTOM_LABEL, c.label)
+        assertEquals("Custom", c.label)
+    }
+
+    @Test
+    fun `custom blank name reads the localized resource when strings are injected`() = runTest {
+        stub(
+            SettingsRepository.KEY_CUSTOM_BASE_URL to "https://api.deepseek.com/v1",
+            SettingsRepository.KEY_CUSTOM_API_KEY to "dk",
+            SettingsRepository.KEY_CUSTOM_MODEL to "deepseek-chat",
+        )
+        val strings = mockk<AppStrings> {
+            every { get(R.string.assistant_connection_custom_default) } returns "LOCALISED_LABEL"
+        }
+        resolver.injectStrings(strings)
+
+        assertEquals("LOCALISED_LABEL", resolver.get(LlmConnectionResolver.ID_CUSTOM)!!.label)
+    }
+
+    @Test
+    fun `custom configured name wins over the default label`() = runTest {
+        stub(
+            SettingsRepository.KEY_CUSTOM_BASE_URL to "https://api.deepseek.com/v1",
+            SettingsRepository.KEY_CUSTOM_API_KEY to "dk",
+            SettingsRepository.KEY_CUSTOM_MODEL to "deepseek-chat",
+            SettingsRepository.KEY_CUSTOM_NAME to "My router",
+        )
+        assertEquals("My router", resolver.get(LlmConnectionResolver.ID_CUSTOM)!!.label)
     }
 
     @Test

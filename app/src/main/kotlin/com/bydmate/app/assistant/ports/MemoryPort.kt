@@ -1,14 +1,43 @@
 package com.bydmate.app.assistant.ports
 
+import com.bydmate.app.voice.HomeWorkPlaceKeywords
 import java.util.Locale
 
+/** Canonical normalized label of the Home place slot. */
+const val PLACE_SLOT_HOME = HomeWorkPlaceKeywords.HOME_KEYWORD
+
+/** Canonical normalized label of the Work place slot. */
+const val PLACE_SLOT_WORK = HomeWorkPlaceKeywords.WORK_KEYWORD
+
 /**
- * Normalizes a place-slot label: trimmed and lowercased with [Locale.ROOT] (`" Home "` → `"home"`).
+ * The canonical slot label named by [raw] when [raw] is a Home or Work slot label: the canonical
+ * `home`/`work` label or a localized Home/Work place name in any supported driver language
+ * ([HomeWorkPlaceKeywords.slotLabel]); null otherwise.
+ *
+ * [normalizePlaceSlotLabel] and the startup Home/Work saved-Place link (`MemoryMigration`) use
+ * this label tier, so `" Home "` and the localized Home names ("Casa", "Zuhause", the Russian
+ * word for home) all name the `home` slot.
+ */
+fun homeWorkSlotLabel(raw: String): String? = HomeWorkPlaceKeywords.slotLabel(raw)
+
+/**
+ * The canonical slot label named by [raw] only when [raw] is literally `home` or `work`
+ * (trimmed, case-insensitive); null for localized keywords and other text. Navigation gives
+ * these canonical keywords precedence over saved places.
+ */
+fun canonicalSlotLabel(raw: String): String? = HomeWorkPlaceKeywords.canonicalSlot(raw)
+
+/**
+ * Normalizes a place-slot label: trimmed and lowercased with [Locale.ROOT], with every Home or
+ * Work slot label of any supported driver language mapped onto [PLACE_SLOT_HOME]/[PLACE_SLOT_WORK]
+ * ([homeWorkSlotLabel]), so `" Home "` and localized Home names such as "Casa" become `home`. A
+ * custom label such as "Office" stays a labelled extra slot.
  *
  * The write and read sides of [MemoryPort] both use this form, so `set_place{name:"Home"}` is
  * stored and found as `home`.
  */
-fun normalizePlaceSlotLabel(raw: String): String = raw.trim().lowercase(Locale.ROOT)
+fun normalizePlaceSlotLabel(raw: String): String =
+    homeWorkSlotLabel(raw) ?: raw.trim().lowercase(Locale.ROOT)
 
 /** Fact topic as the `remember.topic` schema enum (Section 4.7). */
 enum class MemoryTopic(val wire: String) {
@@ -77,6 +106,12 @@ data class PlaceSlotWrite(
 sealed interface PlaceSlotSaveOutcome {
     data class Saved(val slot: PlaceSlot) : PlaceSlotSaveOutcome
 
+    /**
+     * The slot would not stay rendered in the DRIVER MEMORY block within its budget; nothing was
+     * stored and [oldestIds] lists the five oldest fact ids to forget first.
+     */
+    data class MemoryFull(val oldestIds: List<String>) : PlaceSlotSaveOutcome
+
     data class Failure(val reason: PortFailure) : PlaceSlotSaveOutcome
 }
 
@@ -118,7 +153,7 @@ sealed interface RememberOutcome {
     /** An identical fact is already stored. */
     data object Duplicate : RememberOutcome
 
-    /** The fact limit is reached; [oldestIds] lists the five oldest fact ids. */
+    /** The fact limit or the memory block budget is reached; [oldestIds] lists the five oldest fact ids. */
     data class MemoryFull(val oldestIds: List<String>) : RememberOutcome
 
     data class Failure(val reason: PortFailure) : RememberOutcome
@@ -147,8 +182,10 @@ sealed interface ComfortOutcome {
  * (Section 4.12).
  *
  * The tools apply the write guard (`MemoryWriteGuard`) and the sensitive-action gate; this port
- * enforces the fact limit with no silent eviction and records each fact's [MemoryFact.source].
- * Implemented by `MemoryService` over `MemoryStore` and bound to it in `di/AssistantPortsModule`.
+ * enforces the fact limit and the rendered DRIVER MEMORY block budget with no silent eviction
+ * ([RememberOutcome.MemoryFull], [PlaceSlotSaveOutcome.MemoryFull]), and records each fact's
+ * [MemoryFact.source]. Implemented by `MemoryService` over `MemoryStore` and bound to it in
+ * `di/AssistantPortsModule`.
  */
 @Suppress("TooManyFunctions") // one method per memory operation of the port contract
 interface MemoryPort {
@@ -162,17 +199,30 @@ interface MemoryPort {
      * Saves or replaces a place slot. Implementations normalize [PlaceSlotWrite.label] with
      * [normalizePlaceSlotLabel] before storing and return the slot with its normalized label.
      * A slot with coordinates is linked to a saved Place (updated in place so automations stay
-     * valid); a missing address may be filled from the location.
+     * valid); a missing address may be filled from the location. Returns
+     * [PlaceSlotSaveOutcome.MemoryFull] with the five oldest fact ids when the slot would not
+     * stay rendered in the memory block within its budget (the written slot is never the one
+     * trimmed to fit), storing nothing.
      */
     suspend fun savePlaceSlot(write: PlaceSlotWrite): PlaceSlotSaveOutcome
 
-    /** Stores a new fact; returns [RememberOutcome.MemoryFull] with the five oldest ids over the limit. */
+    /**
+     * Stores a new fact; returns [RememberOutcome.MemoryFull] with the five oldest ids over the
+     * fact limit or the rendered memory block budget.
+     */
     suspend fun rememberFact(text: String, topic: MemoryTopic, source: String): RememberOutcome
 
-    /** Updates the fact [id]; a null [topic] keeps the stored topic. */
+    /**
+     * Updates the fact [id]; a null [topic] keeps the stored topic. Returns
+     * [RememberOutcome.MemoryFull] when the update would exceed the rendered memory block budget.
+     */
     suspend fun updateFact(id: String, text: String, topic: MemoryTopic?, source: String): RememberOutcome
 
-    /** Stores the preferred cabin temperature or seat setting that offline voice commands read. */
+    /**
+     * Stores the preferred cabin temperature or seat setting that offline voice commands read.
+     * Returns [RememberOutcome.MemoryFull] with the five oldest fact ids when the comfort line
+     * would no longer fit the rendered memory block.
+     */
     suspend fun setComfort(preference: ComfortPreference, text: String, source: String): RememberOutcome
 
     /** Reads one comfort preference; [ComfortOutcome.Value] with a null text means it was never set. */

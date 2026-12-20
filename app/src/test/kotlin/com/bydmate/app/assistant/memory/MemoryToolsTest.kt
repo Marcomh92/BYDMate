@@ -3,6 +3,7 @@ package com.bydmate.app.assistant.memory
 import com.bydmate.app.assistant.fakes.FakePorts
 import com.bydmate.app.assistant.fakes.ScopeFixture
 import com.bydmate.app.assistant.fakes.validatedArgs
+import com.bydmate.app.assistant.ports.GeoFix
 import com.bydmate.app.assistant.ports.MemoryTopic
 import com.bydmate.app.assistant.safety.ActionTarget
 import com.bydmate.app.assistant.safety.SensitiveActionKind
@@ -175,6 +176,12 @@ class MemoryToolsTest {
     }
 
     @Test
+    fun `forget description tells the model to call without a spoken sentence then ask`() {
+        // A2 wording alignment: the description and System[0] say the same thing.
+        assertTrue(ForgetTool(FakePorts().memory).description.contains("call it without a spoken sentence, then ask"))
+    }
+
+    @Test
     fun `forget by id removes one fact`() = runTest {
         val ports = FakePorts()
         ports.memory.seedFact("m3", "Likes Shell")
@@ -266,6 +273,8 @@ class MemoryToolsTest {
     @Test
     fun `set_place here saves the current location coordinates`() = runTest {
         val ports = FakePorts()
+        // B2: only a live GPS fix may be saved from `here`; the fake default is not live.
+        ports.location.fix = GeoFix(lat = 52.374, lon = 4.899, isLive = true)
         val scope = ScopeFixture(driverSource = "save this spot as home")
         val tool = SetPlaceTool(ports.memory, ports.savedPlaces, ports.location)
 
@@ -281,6 +290,26 @@ class MemoryToolsTest {
     }
 
     @Test
+    fun `set_place here refuses a non-live fix and saves nothing`() = runTest {
+        val ports = FakePorts()
+        // A seeded last-known fix (isLive=false) must never be persisted as "here" (B2),
+        // even though the same fix is usable as the car's approximate position elsewhere.
+        ports.location.fix = GeoFix(lat = 52.374, lon = 4.899, isLive = false)
+        val scope = ScopeFixture(driverSource = "save this spot as home")
+        val tool = SetPlaceTool(ports.memory, ports.savedPlaces, ports.location)
+
+        val result = tool.execute(
+            validatedArgs(tool, """{"name":"Home","here":true}"""),
+            scope.context(),
+        )
+
+        assertFalse(result.ok)
+        assertEquals("no_location", result.status)
+        assertTrue(json(result).getString("hint").contains("live GPS"))
+        assertNull("no stale coordinates are saved", ports.memory.slot("home"))
+    }
+
+    @Test
     fun `set_place unknown address is not found`() = runTest {
         val ports = FakePorts()
         val scope = ScopeFixture(driverSource = "home is Nowhere 9")
@@ -291,6 +320,81 @@ class MemoryToolsTest {
             scope.context(),
         )
         assertEquals("not_found", result.status)
+    }
+
+    @Test
+    fun `set_place budget refusal surfaces memory_full with the oldest ids and stores nothing`() = runTest {
+        val ports = FakePorts()
+        ports.memory.forcedPlaceSaveOutcome =
+            com.bydmate.app.assistant.ports.PlaceSlotSaveOutcome.MemoryFull(listOf("m1", "m2"))
+        val scope = ScopeFixture(driverSource = "home is Dorpsstraat 3, Bloemendaal")
+        val tool = SetPlaceTool(ports.memory, ports.savedPlaces, ports.location)
+
+        val result = tool.execute(
+            validatedArgs(tool, """{"name":"home","address":"Dorpsstraat 3, Bloemendaal"}"""),
+            scope.context(),
+        )
+
+        assertFalse(result.ok)
+        assertEquals("memory_full", result.status)
+        val hint = json(result).getString("hint")
+        assertTrue(hint.contains("Memory is full"))
+        assertTrue(hint.contains("m1") && hint.contains("m2"))
+        assertNull("a refused slot must not be stored", ports.memory.slot("home"))
+    }
+
+    @Test
+    fun `set_place localized Home label lands in the canonical home slot`() = runTest {
+        val ports = FakePorts()
+        val scope = ScopeFixture(driverSource = "save casa as Dorpsstraat 3")
+        val tool = SetPlaceTool(ports.memory, ports.savedPlaces, ports.location)
+
+        val result = tool.execute(
+            validatedArgs(tool, """{"name":"Casa","address":"Dorpsstraat 3, Bloemendaal"}"""),
+            scope.context(),
+        )
+
+        assertEquals("saved", result.status)
+        assertEquals("home", json(result).getString("name"))
+        assertEquals("Dorpsstraat 3, Bloemendaal", ports.memory.slot("home")!!.address)
+    }
+
+    @Test
+    fun `set_place spoken Work form stays an extra slot instead of the work slot`() = runTest {
+        val ports = FakePorts()
+        val scope = ScopeFixture(driverSource = "save office as Dorpsstraat 3")
+        val tool = SetPlaceTool(ports.memory, ports.savedPlaces, ports.location)
+
+        val result = tool.execute(
+            validatedArgs(tool, """{"name":"Office","address":"Dorpsstraat 3, Bloemendaal"}"""),
+            scope.context(),
+        )
+
+        assertEquals("saved", result.status)
+        assertEquals("office", json(result).getString("name"))
+        assertNull("the spoken form Office is not a slot label", ports.memory.slot("work"))
+        assertEquals("Dorpsstraat 3, Bloemendaal", ports.memory.slot("office")!!.address)
+    }
+
+    @Test
+    fun `remember comfort budget refusal surfaces memory_full without storing`() = runTest {
+        val ports = FakePorts()
+        ports.memory.forcedComfortOutcome =
+            com.bydmate.app.assistant.ports.RememberOutcome.MemoryFull(emptyList())
+        val scope = ScopeFixture(driverSource = "remember I like it at 20 degrees")
+        val tool = RememberTool(ports.memory)
+
+        val result = tool.execute(
+            validatedArgs(tool, """{"text":"20 degrees","applies_to":"climate"}"""),
+            scope.context(),
+        )
+
+        assertFalse(result.ok)
+        assertEquals("memory_full", result.status)
+        assertTrue(
+            json(result).getString("hint").contains("Forget an old fact first"),
+        )
+        assertNull(ports.memory.comfortText(com.bydmate.app.assistant.ports.ComfortPreference.CLIMATE))
     }
 
 }

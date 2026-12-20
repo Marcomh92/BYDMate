@@ -13,8 +13,9 @@ import com.bydmate.app.voice.TtsEngine
  * first message is enqueued and forwards `onMessageAudioStart`, `onMessageAudioEnd` and
  * `onDrained` to the Stage's listener in order. [stop] detaches the listener first and then
  * stops TTS, so no event reaches the Stage after it; a callback already in flight on the
- * queue's thread is ignored by the detached handle. When the queue cannot start (TTS off,
- * engine not ready) [start] returns null and the Stage displays without speech.
+ * queue's thread is ignored by the detached handle. When the queue cannot start or the
+ * "Speak agent replies aloud" toggle is off ([ttsEnabled]) [start] returns null and the Stage
+ * displays the turn's messages without speech (Sections 4.10, 4.20).
  *
  * [onSpoken] receives the text of every message whose audio actually started, once per message
  * and before the Stage's listener sees the start (AV-14: only a started message is what the
@@ -22,9 +23,15 @@ import com.bydmate.app.voice.TtsEngine
  * phrase the microphone picks up is recognized as our own speech. Text of a message that never
  * started audio — blank, refused by the queue or superseded before its first frame — is never
  * reported; a throwing callback is logged and never breaks playback.
+ *
+ * [ttsEnabled] is required and read on every [start]: when it is false no audio queue is started
+ * and any speech already playing is stopped. The production binding (`provideStageSpeech`)
+ * supplies the "Speak agent replies aloud" toggle through `VoiceGate::ttsEnabled`; there is no
+ * enabled default so production cannot leave the toggle unwired.
  */
 class SpeechSink(
     private val tts: TtsEngine,
+    private val ttsEnabled: () -> Boolean,
     private val onSpoken: (String) -> Unit = {},
 ) : StageSpeech {
 
@@ -32,6 +39,11 @@ class SpeechSink(
     private var handle: SinkHandle? = null
 
     override fun start(listener: SpeechEventListener): SpeechQueueHandle? {
+        if (!ttsEnabled()) {
+            // The toggle is off: no queue starts, so the Stage treats the output as displayed.
+            stop()
+            return null
+        }
         val queue = runCatching { tts.startQueue() }.getOrElse { error ->
             Log.w(TAG, "speech queue unavailable", error)
             null

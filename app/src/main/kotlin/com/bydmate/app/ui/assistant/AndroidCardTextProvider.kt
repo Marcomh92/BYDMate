@@ -129,6 +129,20 @@ class AndroidCardTextProvider(private val context: Context) : CardTextProvider {
 
     override fun confirmationForgetButton(): String = text(R.string.assistant_card_confirm_forget_button)
 
+    override fun batteryCardTitle(): String = text(R.string.assistant_card_battery_title)
+
+    override fun batteryChargeLabel(): String = text(R.string.assistant_card_battery_charge)
+
+    override fun batteryChargeUnit(): String = text(R.string.assistant_card_battery_charge_unit)
+
+    override fun batteryRangeLabel(): String = text(R.string.assistant_card_battery_range)
+
+    override fun batteryRangeUnit(): String = text(R.string.assistant_card_battery_range_unit)
+
+    override fun batteryFindChargerButton(): String = text(R.string.assistant_card_battery_find_charger)
+
+    override fun batteryFindChargerSay(): String = text(R.string.assistant_card_battery_find_charger_say)
+
     /** Language tag and its localized resources, kept together so a reader never sees them torn. */
     private class Localized(val tag: String, val resources: Resources)
 

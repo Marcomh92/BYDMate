@@ -36,6 +36,9 @@ class FakePlaceSearchPort(
     var searchDelayMs: Long = 0L
     var detailsDelayMs: Long = 0L
 
+    /** Model-facing fallback hint carried on matches, mirroring the port default (null). */
+    var hint: String? = null
+
     val searchRequests: MutableList<PlaceSearchRequest> = mutableListOf()
     val detailsRequests: MutableList<PlaceDetailsRequest> = mutableListOf()
 
@@ -55,6 +58,7 @@ class FakePlaceSearchPort(
             places = ordered.take(request.limit.coerceAtLeast(0)),
             totalFound = ordered.size,
             backend = BACKEND,
+            hint = hint,
         )
     }
 
@@ -83,6 +87,9 @@ class FakeChargerPort(
     var failure: PortFailure? = null
     var delayMs: Long = 0L
 
+    /** Model-facing fallback hint carried on matches, mirroring the port default (null). */
+    var hint: String? = null
+
     val queries: MutableList<ChargerQuery> = mutableListOf()
 
     override suspend fun search(query: ChargerQuery): ChargerSearchOutcome {
@@ -101,6 +108,7 @@ class FakeChargerPort(
             stations = filtered.take(query.limit.coerceAtLeast(0)),
             totalFound = filtered.size,
             backend = BACKEND,
+            hint = hint,
         )
     }
 

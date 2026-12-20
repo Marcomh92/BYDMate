@@ -63,12 +63,25 @@ class AgentEvalV2LiveTest {
         assumeFalse(skipReason ?: "enabled", skipReason != null)
         val results = ArrayList<CaseRun>()
         // A filtered run is a diagnostic on its subset, never a G3 acceptance run (reviewer M1);
-        // an unfiltered G3 run that is not the full matrix fails via g3MatrixBreaches below.
+        // an unfiltered G3 run that is not the canonical configured route fails via
+        // g3MatrixBreaches below.
         val diagnostic = config.caseIds.isNotEmpty()
         println(
             "agent eval v2: mode=${if (diagnostic) "DIAGNOSTIC (AGENT_EVAL_CASES subset, not acceptance)" else "FULL"} " +
                 "tier=${config.tier} runs=${config.runs} routes=${config.routes.map { it.model }}",
         )
+        // Fail fast on an unfiltered G3 acceptance attempt whose configured models have no
+        // route (e.g. GOOGLE_API_KEY set but OPENROUTER_API_KEY unset): spending 44 cases x
+        // runs of live calls before the matrix guard breaches would only waste tokens.
+        if (config.isFullSet && !diagnostic) {
+            val routeModels = config.routes.map { it.model }
+            val missing = config.models.filter { it !in routeModels }
+            assertTrue(
+                "agent eval v2: G3 acceptance requires configured model routes $missing " +
+                    "(routes=$routeModels models=${config.models}); set OPENROUTER_API_KEY",
+                missing.isEmpty(),
+            )
+        }
         for (route in config.routes) {
             println(
                 "agent eval v2: route=${route.label} tier=${config.tier} cases=${cases.size} runs=${config.runs}",
@@ -93,6 +106,7 @@ class AgentEvalV2LiveTest {
             ranCaseIds = cases.map { it.id },
             allCaseIds = G3Cases.ALL.map { it.id },
             routeModels = config.routes.map { it.model },
+            expectedModels = config.models,
         )
         val belowBar = matrixBreaches + thresholdBreaches(results)
         assertTrue("agent eval v2 below the pass bar:\n" + belowBar.joinToString("\n"), belowBar.isEmpty())
@@ -205,12 +219,14 @@ class AgentEvalV2LiveTest {
     /**
      * Computes this run's thresholds (Section 1: G3 per-case floor 80% at 5+ runs, G1 60%;
      * smoke fallback below 5 runs) and delegates to the pure [evalThresholdBreaches], which
-     * collects breaches across EVERY route — the caller asserts only after all routes ran.
+     * collects breaches across the acceptance routes ([EvalConfig.acceptanceRouteLabels]: at
+     * unfiltered G3 only the OpenRouter routes backed by `AGENT_EVAL_MODELS`, so a stray
+     * Google-direct route never gates acceptance) — the caller asserts only after all routes ran.
      */
     private fun thresholdBreaches(results: List<CaseRun>): List<String> {
         val thresholds = resolveEvalThresholds(config.runs, config.isFullSet)
         return evalThresholdBreaches(
-            routeLabels = config.routes.map { it.label },
+            routeLabels = config.acceptanceRouteLabels(),
             caseIds = cases.map { it.id },
             outcomes = results.map { EvalCaseOutcome(it.routeLabel, it.caseId, it.passed) },
             minOverall = thresholds.minOverall,
@@ -377,8 +393,19 @@ internal fun probeRetryDecision(error: LlmError, attempt: Int): ProbeRetryDecisi
         ProbeRetryDecision.FAIL_NOW
     }
 
-/** The three OpenRouter models of the P6-U3 G3 acceptance matrix (Section 6.2 P6-U3). */
-internal val EVAL_G3_MODELS = listOf(
+/**
+ * The canonical G3 acceptance model list (D2): the configured `AGENT_EVAL_MODELS` list, whose
+ * default is the single Muse model the acceptance gate runs on. An unfiltered acceptance run
+ * must execute at least this configured list — Muse runs count as acceptance, not diagnostics.
+ */
+internal val EVAL_G3_MODELS = listOf(EvalConfig.DEFAULT_EVAL_MODEL)
+
+/**
+ * The legacy fixed three-Gemini matrix (P6-U3): kept only as an offline-test pin. It is NOT
+ * consumed by the live run (a diagnostic matrix run is `AGENT_EVAL_MODELS=<gemini list>`) and
+ * NOT an acceptance requirement anymore — [g3MatrixBreaches] never demands these models.
+ */
+internal val EVAL_G3_DIAGNOSTIC_MATRIX_MODELS = listOf(
     "google/gemini-3.5-flash-lite",
     "google/gemini-3.6-flash",
     "google/gemini-3.8-flash",
@@ -399,13 +426,15 @@ internal fun resolveEvalThresholds(runs: Int, isFullSet: Boolean): EvalThreshold
 }
 
 /**
- * Pure G3 acceptance-matrix guard (reviewer M1): an UNFILTERED g3 run must execute the full
- * case set at 5+ runs on all three configured G3 models, or it fails here instead of passing
- * vacuously on a subset/smoke configuration. A filtered run (`AGENT_EVAL_CASES`) is a
+ * Pure G3 acceptance guard (reviewer M1, canonical route D2): an UNFILTERED g3 run must execute
+ * the full case set at 5+ runs on every model of the configured canonical list
+ * (`AGENT_EVAL_MODELS`, [expectedModels]), or it fails here instead of passing vacuously on a
+ * subset/smoke configuration. The legacy fixed three-Gemini matrix is a diagnostic route list
+ * only: it is never required for acceptance. A filtered run (`AGENT_EVAL_CASES`) is a
  * diagnostic: it is logged as such by the caller and judged on its subset floors, but it is
  * never a G3 acceptance run. An empty case selection always breaches (unknown filter ids).
  */
-@Suppress("LongParameterList") // matrix guard: tier/filter/runs/cases/routes are all load-bearing
+@Suppress("LongParameterList") // acceptance guard: tier/filter/runs/cases/routes are all load-bearing
 internal fun g3MatrixBreaches(
     isFullSet: Boolean,
     filtered: Boolean,
@@ -413,6 +442,7 @@ internal fun g3MatrixBreaches(
     ranCaseIds: List<String>,
     allCaseIds: List<String>,
     routeModels: List<String>,
+    expectedModels: List<String> = EVAL_G3_MODELS,
 ): List<String> {
     val breaches = ArrayList<String>()
     if (ranCaseIds.isEmpty()) {
@@ -428,8 +458,12 @@ internal fun g3MatrixBreaches(
     if (missingCases.isNotEmpty()) {
         breaches += "G3 acceptance requires the full case set; missing ${missingCases.size}: $missingCases"
     }
-    EVAL_G3_MODELS.filter { it !in routeModels }.forEach { missing ->
-        breaches += "G3 acceptance requires model route $missing (routes=$routeModels)"
+    if (expectedModels.isEmpty()) {
+        breaches += "G3 acceptance requires a configured model list (AGENT_EVAL_MODELS); none resolved"
+    }
+    expectedModels.filter { it !in routeModels }.forEach { missing ->
+        breaches += "G3 acceptance requires configured model route $missing " +
+            "(routes=$routeModels expected=$expectedModels)"
     }
     return breaches
 }

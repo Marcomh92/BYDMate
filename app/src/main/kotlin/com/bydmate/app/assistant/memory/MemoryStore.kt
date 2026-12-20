@@ -1,6 +1,7 @@
 package com.bydmate.app.assistant.memory
 
 import android.content.SharedPreferences
+import android.util.Log
 import com.bydmate.app.assistant.core.AssistantSettings
 import com.bydmate.app.assistant.core.DriverMemorySource
 import com.bydmate.app.assistant.ports.ComfortPreference
@@ -9,11 +10,14 @@ import com.bydmate.app.assistant.ports.MemoryChange
 import com.bydmate.app.assistant.ports.MemoryChangeKind
 import com.bydmate.app.assistant.ports.MemoryFact
 import com.bydmate.app.assistant.ports.MemoryTopic
+import com.bydmate.app.assistant.ports.PLACE_SLOT_HOME
+import com.bydmate.app.assistant.ports.PLACE_SLOT_WORK
 import com.bydmate.app.assistant.ports.PlaceSlot
 import com.bydmate.app.assistant.ports.PlaceSlotSaveOutcome
 import com.bydmate.app.assistant.ports.PlaceSlotWrite
 import com.bydmate.app.assistant.ports.PortFailure
 import com.bydmate.app.assistant.ports.RememberOutcome
+import com.bydmate.app.assistant.ports.homeWorkSlotLabel
 import com.bydmate.app.assistant.ports.normalizePlaceSlotLabel
 import com.bydmate.app.data.local.entity.PlaceEntity
 import com.bydmate.app.data.repository.PlaceRepository
@@ -23,7 +27,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
-import org.json.JSONException
 import org.json.JSONObject
 
 /** Immutable view of stored driver memory; [facts] are oldest first and [places] are in canonical order. */
@@ -59,13 +62,21 @@ data class MigratedMemory(
  * prefs file, so it is backed up with that file. A [PlaceSlot] with coordinates is linked to a
  * saved Place through [PlaceRepository] (updated in place so its id stays valid); a text-only
  * slot stores no Place link. Facts carry a stable `m<n>` id, an optional source (the driver's
- * utterance) and are limited live by `agent_memory_max_facts` ([AssistantSettings.memoryMaxFacts]);
- * at the limit a write returns [RememberOutcome.MemoryFull] with the five oldest ids and nothing
- * is evicted.
+ * utterance) and are limited live by `agent_memory_max_facts` ([AssistantSettings.memoryMaxFacts])
+ * and by the [MemoryPromptBlock.MAX_BLOCK_BYTES] rendered block budget. At the count limit or a
+ * fact, comfort or place-slot write that would not fit the budget, the write is refused with a
+ * `MemoryFull` outcome carrying the five oldest fact ids ([RememberOutcome.MemoryFull],
+ * [PlaceSlotSaveOutcome.MemoryFull]) and nothing is evicted. Only the legacy migration import
+ * ([MemoryMigration]) merges data without that guard.
  *
  * Every mutation appends a [MemoryChange] to the conversation change list (oldest first). The
  * store also implements [DriverMemorySource] by rendering [MemoryPromptBlock] from a snapshot, so
  * System[1] carries the DRIVER MEMORY block.
+ *
+ * A place slot the driver cleared ([clearPlaceSlot], [forgetAll]) is remembered in the persisted
+ * state, so the startup Home/Work link ([MemoryMigration]) never recreates it. Saving the slot
+ * again clears that mark. [placeSlotResolved] reads the coordinates through the slot's linked
+ * saved Place, so an edit in the Places screen reaches navigation.
  *
  * All reads and the non-suspending writes are thread-safe; [savePlaceSlot] serializes its Place
  * linking on an internal mutex so concurrent saves cannot create duplicate Places.
@@ -86,6 +97,8 @@ class MemoryStore(
         val places: Map<String, PlaceSlot> = emptyMap(),
         val comfort: Map<ComfortPreference, StoredComfort> = emptyMap(),
         val facts: List<MemoryFact> = emptyList(),
+        /** Normalized labels the driver explicitly cleared; the startup Home/Work link skips them. */
+        val clearedPlaces: Set<String> = emptySet(),
     )
 
     /** Result of linking a slot to a saved Place; [ok] is false when the Place repository failed. */
@@ -118,6 +131,26 @@ class MemoryStore(
     /** The place slot stored under [label] (normalized with [normalizePlaceSlotLabel]), or null when not set. */
     @Synchronized
     fun placeSlot(label: String): PlaceSlot? = load().places[normalizePlaceSlotLabel(label)]
+
+    /**
+     * The place slot stored under [label] with its coordinates taken from the linked saved Place
+     * ([PlaceSlot.placeId]), so an edit of that Place in the Places screen reaches navigation.
+     *
+     * A slot without a linked Place, a slot whose Place row no longer exists, a row with
+     * non-finite coordinates or a failed repository read returns the stored copy unchanged.
+     * Navigation and weather read slots through this method.
+     */
+    suspend fun placeSlotResolved(label: String): PlaceSlot? {
+        val slot = synchronized(this) { load().places[normalizePlaceSlotLabel(label)] } ?: return null
+        val placeId = slot.placeId ?: return slot
+        val repository = places ?: return slot
+        val place = repositoryCall { repository.getById(placeId) }.getOrNull() ?: return slot
+        return if (validCoordinates(place.lat, place.lon) != null) {
+            slot.copy(lat = place.lat, lon = place.lon)
+        } else {
+            slot
+        }
+    }
 
     /** All stored place slots: `home`, `work`, then labelled extras sorted by label. */
     @Synchronized
@@ -191,8 +224,12 @@ class MemoryStore(
      * any automation referencing it stay valid; otherwise a Place is created (the localized
      * Home/Work name for `home`/`work`, else the address or label). A text-only slot stores no
      * coordinates and no Place link. Without a [PlaceRepository] the coordinates are stored
-     * unlinked. Returns [PlaceSlotSaveOutcome.Failure] for a blank label, no address and no
-     * coordinates, or a Place repository failure.
+     * unlinked. Returns [PlaceSlotSaveOutcome.MemoryFull] with the five oldest fact ids when the
+     * written slot would not stay rendered in the DRIVER MEMORY block within
+     * [MemoryPromptBlock.MAX_BLOCK_BYTES] (the block budget is checked with
+     * [MemoryPromptBlock.fitsPlace], so the slot being written is never the one trimmed to fit),
+     * storing nothing and creating no Place, and [PlaceSlotSaveOutcome.Failure] for a blank
+     * label, no address and no coordinates, or a Place repository failure.
      */
     suspend fun savePlaceSlot(write: PlaceSlotWrite): PlaceSlotSaveOutcome = savePlaceSlotRecording(write).first
 
@@ -211,7 +248,20 @@ class MemoryStore(
         val address = cleanText(write.address).take(MAX_TEXT_CHARS).takeIf { it.isNotEmpty() }
         val coordinates = validCoordinates(write.lat, write.lon)
         if (address == null && coordinates == null) return@withLock failed
-        val existing = synchronized(this) { load().places[label] }
+        val current = synchronized(this) { load() }
+        val existing = current.places[label]
+        val prospective = PlaceSlot(
+            label = label,
+            address = address,
+            lat = coordinates?.first,
+            lon = coordinates?.second,
+            updatedAtMs = clock(),
+            source = cleanSource(write.source),
+        )
+        val prospectiveSnapshot = snapshot(current, places = current.places + (label to prospective))
+        if (!MemoryPromptBlock.fitsPlace(prospectiveSnapshot, label)) {
+            return@withLock PlaceSlotSaveOutcome.MemoryFull(oldestFactIds(current.facts)) to emptyList()
+        }
         val link = if (coordinates != null) {
             linkPlace(label, address, coordinates, existing)
         } else {
@@ -229,24 +279,44 @@ class MemoryStore(
                 updatedAtMs = clock(),
                 source = cleanSource(write.source),
             )
-            save(state.copy(places = state.places + (label to slot)))
+            save(
+                state.copy(
+                    places = state.places + (label to slot),
+                    clearedPlaces = state.clearedPlaces - label,
+                ),
+            )
             record(MemoryChangeKind.PLACE_SAVED, "Saved place $label: ${address ?: CURRENT_LOCATION_TEXT}")
             PlaceSlotSaveOutcome.Saved(slot)
         }
     }
 
     /**
-     * Removes the place slot stored under [label]; returns true when a slot was removed. The
-     * linked saved Place (if any) is left untouched so automations keep working.
+     * Removes the place slot stored under [label] and marks it as cleared, so the startup
+     * Home/Work link never recreates it; returns true when a slot was removed. Clearing a label
+     * that holds no slot changes nothing, so it never blocks a later auto-link. The linked saved
+     * Place (if any) is left untouched so automations keep working.
      */
     @Synchronized
     fun clearPlaceSlot(label: String): Boolean {
         val key = normalizePlaceSlotLabel(label)
+        if (key.isEmpty()) return false
         val state = load()
         if (key !in state.places) return false
-        save(state.copy(places = state.places - key))
+        save(state.copy(places = state.places - key, clearedPlaces = state.clearedPlaces + key))
         record(MemoryChangeKind.PLACE_SAVED, "Removed place $key")
         return true
+    }
+
+    /**
+     * True when a startup link may fill [label]: no slot is stored under it and the driver never
+     * cleared it. [MemoryMigration] checks this before linking a saved Home or Work Place.
+     */
+    @Synchronized
+    fun canAutoLinkPlaceSlot(label: String): Boolean {
+        val key = normalizePlaceSlotLabel(label)
+        if (key.isEmpty()) return false
+        val state = load()
+        return key !in state.places && key !in state.clearedPlaces
     }
 
     private suspend fun linkPlace(
@@ -307,6 +377,9 @@ class MemoryStore(
     /**
      * Stores [text] as the comfort preference [preference]. Returns [RememberOutcome.Updated]
      * when the preference was already set and [RememberOutcome.Saved] otherwise.
+     * [RememberOutcome.MemoryFull] with the five oldest fact ids when the comfort line would no
+     * longer stay rendered within [MemoryPromptBlock.MAX_BLOCK_BYTES]; the stored comfort is
+     * then left unchanged.
      */
     @Synchronized
     fun setComfort(preference: ComfortPreference, text: String, source: String): RememberOutcome {
@@ -315,7 +388,11 @@ class MemoryStore(
         val state = load()
         val existed = preference in state.comfort
         val entry = StoredComfort(clean, cleanSource(source), clock())
-        save(state.copy(comfort = state.comfort + (preference to entry)))
+        val comfort = state.comfort + (preference to entry)
+        if (!MemoryPromptBlock.fitsComfort(snapshot(state, comfort = comfort))) {
+            return RememberOutcome.MemoryFull(oldestFactIds(state.facts))
+        }
+        save(state.copy(comfort = comfort))
         record(MemoryChangeKind.COMFORT_SAVED, "Saved ${preference.wire} preference: $clean")
         return if (existed) RememberOutcome.Updated(null) else RememberOutcome.Saved(null)
     }
@@ -334,8 +411,10 @@ class MemoryStore(
 
     /**
      * Stores a new fact; a stored fact with the same text (ignoring case, whatever its topic)
-     * returns [RememberOutcome.Duplicate]. At the `agent_memory_max_facts` limit nothing is
-     * evicted: [RememberOutcome.MemoryFull] carries the five oldest fact ids.
+     * returns [RememberOutcome.Duplicate]. Nothing is ever evicted: at the `agent_memory_max_facts`
+     * limit, or when the new fact would push the rendered DRIVER MEMORY block past
+     * [MemoryPromptBlock.MAX_BLOCK_BYTES], [RememberOutcome.MemoryFull] carries the five oldest
+     * fact ids.
      */
     @Synchronized
     fun rememberFact(text: String, topic: MemoryTopic, source: String): RememberOutcome {
@@ -356,7 +435,9 @@ class MemoryStore(
             createdAtMs = now,
             updatedAtMs = now,
         )
-        save(state.copy(nextFactId = nextFactId, facts = state.facts + fact))
+        val facts = state.facts + fact
+        if (!fitsPromptBlock(state, facts)) return RememberOutcome.MemoryFull(oldestFactIds(state.facts))
+        save(state.copy(nextFactId = nextFactId, facts = facts))
         record(MemoryChangeKind.FACT_SAVED, "Saved fact $id: $clean")
         return RememberOutcome.Saved(id)
     }
@@ -365,7 +446,9 @@ class MemoryStore(
      * Updates the fact [id]; a null [topic] keeps the stored topic and a null [source] keeps the
      * stored source. Returns [RememberOutcome.Duplicate] when the new text matches another stored
      * fact (ignoring case), and [RememberOutcome.Failure] with [PortFailure.NOT_FOUND] for an
-     * unknown id.
+     * unknown id. An update that would push the rendered DRIVER MEMORY block past
+     * [MemoryPromptBlock.MAX_BLOCK_BYTES] returns [RememberOutcome.MemoryFull] with the five
+     * oldest fact ids and keeps the stored fact unchanged.
      */
     @Synchronized
     fun updateFact(id: String, text: String, topic: MemoryTopic?, source: String?): RememberOutcome {
@@ -387,10 +470,26 @@ class MemoryStore(
         )
         val facts = state.facts.toMutableList()
         facts[index] = updated
+        if (!fitsPromptBlock(state, facts)) return RememberOutcome.MemoryFull(oldestFactIds(state.facts))
         save(state.copy(facts = facts))
         record(MemoryChangeKind.FACT_UPDATED, "Updated fact $key: $clean")
         return RememberOutcome.Updated(key)
     }
+
+    /**
+     * Snapshot of [state] with the given [facts], [comfort] and [places] substituted, in the
+     * store's canonical order; used to check a prospective write against the block budget.
+     */
+    private fun snapshot(
+        state: State,
+        facts: List<MemoryFact> = state.facts,
+        comfort: Map<ComfortPreference, StoredComfort> = state.comfort,
+        places: Map<String, PlaceSlot> = state.places,
+    ): MemorySnapshot = MemorySnapshot(orderedPlaces(places.values), orderedComfort(comfort), facts)
+
+    /** True when [facts] rendered with the rest of [state] stays within [MemoryPromptBlock.MAX_BLOCK_BYTES]. */
+    private fun fitsPromptBlock(state: State, facts: List<MemoryFact>): Boolean =
+        MemoryPromptBlock.fits(snapshot(state, facts = facts))
 
     /** Removes the fact [id]; [ForgetOutcome.NotFound] when no fact has that id. */
     @Synchronized
@@ -404,53 +503,105 @@ class MemoryStore(
     }
 
     /**
-     * Removes every fact, place slot and comfort preference. The fact id counter is kept so ids
-     * are never reused; a change is recorded only when something was actually cleared. Saved
+     * Removes every fact, place slot and comfort preference, marks `home` and `work` as cleared
+     * so the startup link does not recreate them, and deletes the legacy assistant prefs keys
+     * (`agent_memory`, `agent_day_memory`, `close_after_command`) and the raw backup of an
+     * unreadable store ([KEY_MEMORY_V3_CORRUPT]). The fact id counter is kept so
+     * ids are never reused; a change is recorded only when something was actually cleared. Saved
      * Places and the "earlier today" digests are outside this store.
      */
     @Synchronized
     fun forgetAll(): ForgetOutcome {
         val state = load()
         val hadItems = state.places.isNotEmpty() || state.comfort.isNotEmpty() || state.facts.isNotEmpty()
-        if (hadItems) {
-            save(State(nextFactId = state.nextFactId))
-            record(MemoryChangeKind.ALL_FORGOTTEN, "Forgot all memory")
+        val cleared = state.clearedPlaces + HOME_WORK_LABELS
+        if (hadItems || cleared != state.clearedPlaces) {
+            save(State(nextFactId = state.nextFactId, clearedPlaces = cleared))
+            if (hadItems) record(MemoryChangeKind.ALL_FORGOTTEN, "Forgot all memory")
         }
+        purgeLegacyKeys()
         return ForgetOutcome.Forgotten
+    }
+
+    /**
+     * Deletes the legacy v1 prefs keys and the corrupt-store backup ([KEY_MEMORY_V3_CORRUPT]) that
+     * would otherwise survive "Forget everything".
+     */
+    private fun purgeLegacyKeys() {
+        val editor = prefs?.edit() ?: return
+        editor.remove(MemoryMigration.KEY_LEGACY_MEMORY)
+            .remove(MemoryMigration.KEY_LEGACY_DAY_MEMORY)
+            .remove(AssistantSettings.KEY_LEGACY_CLOSE_AFTER_COMMAND)
+            .remove(KEY_MEMORY_V3_CORRUPT)
+            .apply()
     }
 
     // --- Legacy migration import ---
 
     /**
      * Merges legacy items from [MemoryMigration] without overwriting stored data: a place slot is
-     * added only when its label is not stored, a comfort preference only when it was never set,
-     * and a fact only when no stored fact has the same text (ignoring case). No conversation
-     * change is recorded and no event is emitted. Returns true when the stored memory changed.
+     * added only when its label is not stored and the driver never cleared it, a comfort
+     * preference only when it was never set, and a fact only when no stored fact has the same
+     * text (ignoring case). No conversation change is recorded and no event is emitted. Returns
+     * true when the stored memory changed.
      */
     @Synchronized
     fun mergeMigrated(migrated: MigratedMemory): Boolean {
         val state = load()
         val now = clock()
+        val places = mergeMigratedPlaces(state, migrated.slots)
+        val comfort = mergeMigratedComfort(state, migrated.comfort, now)
+        val (facts, nextFactId) = mergeMigratedFacts(state, migrated.facts, now)
+        val changed = places != state.places || comfort != state.comfort || facts != state.facts
+        if (changed) save(state.copy(nextFactId = nextFactId, places = places, comfort = comfort, facts = facts))
+        return changed
+    }
+
+    /** Adds each migrated slot with a non-blank, new and uncleared label; stored slots are never replaced. */
+    private fun mergeMigratedPlaces(state: State, slots: List<PlaceSlot>): Map<String, PlaceSlot> {
         val places = LinkedHashMap(state.places)
-        migrated.slots.forEach { slot ->
+        slots.forEach { slot ->
             val label = normalizePlaceSlotLabel(slot.label)
-            if (label.isNotEmpty() && label !in places) places[label] = slot.copy(label = label)
-        }
-        val comfort = LinkedHashMap(state.comfort)
-        migrated.comfort.forEach { (preference, text) ->
-            val clean = cleanText(text).take(MAX_TEXT_CHARS)
-            if (clean.isNotEmpty() && preference !in comfort) {
-                comfort[preference] = StoredComfort(clean, SOURCE_MIGRATED, now)
+            if (label.isNotEmpty() && label !in places && label !in state.clearedPlaces) {
+                places[label] = slot.copy(label = label)
             }
         }
+        return places
+    }
+
+    /** Adds each migrated comfort text for a preference that was never set, stamped [nowMs]. */
+    private fun mergeMigratedComfort(
+        state: State,
+        incoming: Map<ComfortPreference, String>,
+        nowMs: Long,
+    ): Map<ComfortPreference, StoredComfort> {
+        val comfort = LinkedHashMap(state.comfort)
+        incoming.forEach { (preference, text) ->
+            val clean = cleanText(text).take(MAX_TEXT_CHARS)
+            if (clean.isNotEmpty() && preference !in comfort) {
+                comfort[preference] = StoredComfort(clean, SOURCE_MIGRATED, nowMs)
+            }
+        }
+        return comfort
+    }
+
+    /**
+     * Appends each migrated fact that is non-blank and not already stored (ignoring case), stamped
+     * with its legacy timestamp or [nowMs]. Returns the resulting facts and the next fact id.
+     */
+    private fun mergeMigratedFacts(
+        state: State,
+        incoming: List<MigratedFact>,
+        nowMs: Long,
+    ): Pair<List<MemoryFact>, Int> {
         val facts = state.facts.toMutableList()
         var nextFactId = state.nextFactId
-        migrated.facts.forEach { item ->
+        incoming.forEach { item ->
             val clean = cleanText(item.text).take(MAX_TEXT_CHARS)
             if (clean.isEmpty() || facts.any { it.text.equals(clean, ignoreCase = true) }) return@forEach
             val (id, following) = freshFact(nextFactId, facts)
             nextFactId = following
-            val createdAt = item.createdAtMs?.takeIf { it > 0L } ?: now
+            val createdAt = item.createdAtMs?.takeIf { it > 0L } ?: nowMs
             facts += MemoryFact(
                 id = id,
                 topic = item.topic,
@@ -460,19 +611,30 @@ class MemoryStore(
                 updatedAtMs = createdAt,
             )
         }
-        val changed = places != state.places || comfort != state.comfort || facts != state.facts
-        if (changed) save(state.copy(nextFactId = nextFactId, places = places, comfort = comfort, facts = facts))
-        return changed
+        return facts to nextFactId
     }
 
     // --- Persistence and helpers ---
 
     private fun load(): State {
         cached?.let { return it }
-        val stored = runCatching { decode(prefs?.getString(AssistantSettings.KEY_MEMORY_V3, null)) }
-            .getOrDefault(State())
+        val raw = prefs?.getString(AssistantSettings.KEY_MEMORY_V3, null)
+        val stored = runCatching { decode(raw) }.getOrElse {
+            backUpCorrupt(raw)
+            State()
+        }
         cached = stored
         return stored
+    }
+
+    /**
+     * Keeps the unparseable stored string under [KEY_MEMORY_V3_CORRUPT] (the latest only), so the
+     * next write of the empty fallback does not destroy the only copy. Never logs the content.
+     */
+    private fun backUpCorrupt(raw: String?) {
+        if (raw.isNullOrBlank()) return
+        prefs?.edit()?.putString(KEY_MEMORY_V3_CORRUPT, raw)?.apply()
+        Log.w(TAG, "assistant memory unreadable; raw copy kept under $KEY_MEMORY_V3_CORRUPT")
     }
 
     private fun save(state: State) {
@@ -503,11 +665,21 @@ class MemoryStore(
         const val OLDEST_IDS_IN_HINT = 5
 
         /** Normalized label of the Home slot. */
-        const val LABEL_HOME = "home"
+        const val LABEL_HOME = PLACE_SLOT_HOME
 
         /** Normalized label of the Work slot. */
-        const val LABEL_WORK = "work"
+        const val LABEL_WORK = PLACE_SLOT_WORK
 
+        /** Labels [forgetAll] marks cleared, so the startup Home/Work link never recreates them. */
+        private val HOME_WORK_LABELS: Set<String> = setOf(LABEL_HOME, LABEL_WORK)
+
+        /**
+         * Prefs key of the raw copy of an `assistant_memory_v3` value that could not be parsed.
+         * Personal data: excluded from the backup ([com.bydmate.app.data.backup.BackupManager]).
+         */
+        const val KEY_MEMORY_V3_CORRUPT = "${AssistantSettings.KEY_MEMORY_V3}_corrupt"
+
+        private const val TAG = "MemoryStore"
         private const val CURRENT_LOCATION_TEXT = "current location"
         private val WHITESPACE = Regex("\\s+")
 
@@ -526,15 +698,14 @@ class MemoryStore(
         private fun oldestFactIds(facts: List<MemoryFact>): List<String> =
             facts.sortedBy { it.createdAtMs }.take(OLDEST_IDS_IN_HINT).map { it.id }
 
+        /** `home`, `work`, then extras by label, using the same slot-label rule as the prompt block. */
         private fun orderedPlaces(places: Collection<PlaceSlot>): List<PlaceSlot> {
-            val byLabel = places.associateBy { it.label }
-            val ordered = ArrayList<PlaceSlot>(places.size)
-            byLabel[LABEL_HOME]?.let(ordered::add)
-            byLabel[LABEL_WORK]?.let(ordered::add)
-            places.filter { it.label != LABEL_HOME && it.label != LABEL_WORK }
+            val home = places.firstOrNull { homeWorkSlotLabel(it.label) == LABEL_HOME }
+            val work = places.firstOrNull { homeWorkSlotLabel(it.label) == LABEL_WORK }
+            val extras = places
+                .filter { homeWorkSlotLabel(it.label) == null }
                 .sortedBy { it.label }
-                .forEach(ordered::add)
-            return ordered
+            return listOfNotNull(home, work) + extras
         }
 
         private fun orderedComfort(comfort: Map<ComfortPreference, StoredComfort>): Map<ComfortPreference, String> {
@@ -591,39 +762,76 @@ class MemoryStore(
                         .put("updatedAt", fact.updatedAtMs),
                 )
             }
+            val clearedArray = JSONArray()
+            state.clearedPlaces.sorted().forEach(clearedArray::put)
             return JSONObject()
                 .put("v", SCHEMA_VERSION)
                 .put("nextFactId", state.nextFactId)
                 .put("places", placesArray)
                 .put("comfort", comfortObject)
                 .put("facts", factsArray)
+                .put("clearedPlaces", clearedArray)
                 .toString()
         }
 
         private fun decode(raw: String?): State {
             val text = raw?.trim().orEmpty()
             if (text.isEmpty()) return State()
-            return try {
-                val root = JSONObject(text)
-                val places = decodePlaces(root.optJSONArray("places"))
-                val comfort = decodeComfort(root.optJSONObject("comfort"))
-                val facts = decodeFacts(root.optJSONArray("facts"))
-                val maxNumericId = facts.mapNotNull { it.id.removePrefix("m").toIntOrNull() }.maxOrNull() ?: 0
-                val nextFactId = maxOf(root.optInt("nextFactId", 1), maxNumericId + 1, 1)
-                State(nextFactId = nextFactId, places = places, comfort = comfort, facts = facts)
-            } catch (_: JSONException) {
-                State()
-            }
+            val root = JSONObject(text)
+            val places = decodePlaces(root.optJSONArray("places"))
+            val comfort = decodeComfort(root.optJSONObject("comfort"))
+            val facts = decodeFacts(root.optJSONArray("facts"))
+            val maxNumericId = facts.mapNotNull { it.id.removePrefix("m").toIntOrNull() }.maxOrNull() ?: 0
+            val nextFactId = maxOf(root.optInt("nextFactId", 1), maxNumericId + 1, 1)
+            return State(
+                nextFactId = nextFactId,
+                places = places,
+                comfort = comfort,
+                facts = facts,
+                clearedPlaces = decodeClearedPlaces(root.optJSONArray("clearedPlaces")),
+            )
         }
 
+        private fun decodeClearedPlaces(array: JSONArray?): Set<String> {
+            if (array == null) return emptySet()
+            val result = LinkedHashSet<String>()
+            for (index in 0 until array.length()) {
+                val label = normalizePlaceSlotLabel(array.optString(index, ""))
+                if (label.isNotEmpty()) result += label
+            }
+            return result
+        }
+
+        /**
+         * Decodes the stored slots keyed by normalized label. A canonical entry (its raw label
+         * already equals the normalized label, e.g. `home`) wins over a duplicate legacy entry
+         * that only normalizes to it (e.g. the Russian Home name); otherwise the later entry wins.
+         */
         private fun decodePlaces(array: JSONArray?): Map<String, PlaceSlot> {
             if (array == null) return emptyMap()
             val result = LinkedHashMap<String, PlaceSlot>()
+            val fromCanonicalLabel = HashMap<String, Boolean>()
             for (index in 0 until array.length()) {
-                val slot = array.optJSONObject(index)?.let(::decodePlace) ?: continue
-                result[slot.label] = slot
+                val entry = decodedPlaceEntry(array.optJSONObject(index)) ?: continue
+                val (slot, canonical) = entry
+                val existingCanonical = fromCanonicalLabel[slot.label]
+                if (existingCanonical == null || canonical || !existingCanonical) {
+                    result[slot.label] = slot
+                    fromCanonicalLabel[slot.label] = canonical
+                }
             }
             return result
+        }
+
+        /**
+         * One stored place entry as its decoded [PlaceSlot] and whether its raw label already
+         * equals the normalized label (a canonical entry), or null when the item is not a slot.
+         */
+        private fun decodedPlaceEntry(item: JSONObject?): Pair<PlaceSlot, Boolean>? {
+            if (item == null) return null
+            val slot = decodePlace(item) ?: return null
+            val rawLabel = item.optString("label", "").trim()
+            return slot to rawLabel.equals(slot.label, ignoreCase = true)
         }
 
         private fun decodePlace(item: JSONObject): PlaceSlot? {

@@ -286,6 +286,8 @@ class SherpaTtsEngine(
     // settings change (followed by reload()) applies to the next track.
     private val gain: () -> Float = { 1f },
     private val route: () -> AssistantOutputRoute = { AssistantOutputRoute.AUTO },
+    // Receives the stream of every track this engine opens (the media policy's source of truth).
+    private val speechStream: SpeechStreamRecord? = null,
 ) : TtsEngine {
 
     private val worker = Executors.newSingleThreadExecutor { r -> Thread(r, "tts-worker") }
@@ -294,7 +296,7 @@ class SherpaTtsEngine(
     private val generation = AtomicInteger(0)
 
     /** LRU of already-synthesized PCM for the short fixed phrases speak() keeps repeating
-     *  ("Готово.", "Не понял", persona lines): synthesis costs 0.3-0.8 s on DiLink, a hit costs
+     *  (announce keys such as done and not-understood, persona lines): synthesis costs 0.3-0.8 s on DiLink, a hit costs
      *  nothing. Worker-thread-confined like [tts]/[track] -- only speak()/reload() touch it, both
      *  from the single tts worker, so no synchronization is needed. Only speak() caches: queued
      *  sentences of a streamed reply are unique text and would only evict the useful entries. */
@@ -1242,7 +1244,17 @@ class SherpaTtsEngine(
             "track created: rate=$sampleRate state=${result.state} ${routeText(chosen.candidate)} " +
                 "route=${routePref.prefValue} viaFallback=${chosen.viaFallback} gain=$appliedGain",
         )
+        publishOpenedStream(chosen.candidate, routePref)
         return result
+    }
+
+    // Publishes the stream of the opened track to the media policy and logs it when it changed.
+    private fun publishOpenedStream(candidate: RouteCandidate, routePref: AssistantOutputRoute) {
+        val record = speechStream ?: return
+        val stream = VoiceAudioPrefs.streamTypeForCandidate(candidate)
+        if (record.publish(stream, routePref)) {
+            Log.i(TAG, "speech stream resolved: stream=$stream ${routeText(candidate)} route=${routePref.prefValue}")
+        }
     }
 
     private data class ChosenTrack(
@@ -1418,7 +1430,7 @@ class SherpaTtsEngine(
         internal fun playbackOutcome(written: Int, expected: Int, interrupted: Boolean): Boolean =
             interrupted || written >= expected
 
-        // PCM cache bounds: short fixed phrases only ("Готово.", "Не понял", persona lines). A
+        // PCM cache bounds: short fixed phrases only (announce keys such as done and not-understood, persona lines). A
         // 40-char phrase is ~2-3 s of float mono audio (~200 KB at 22050 Hz), so the full 32
         // entries cost a few MB at worst -- affordable on a 12 GB head unit, and the LRU keeps
         // only what is actually being repeated.

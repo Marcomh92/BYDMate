@@ -11,6 +11,21 @@ class EntityStoreModelViewsTest {
 
     private fun provenance(tool: String = "place_details") = Provenance(tool, "fake", turnId = 1L)
 
+    private fun contact(
+        ref: EntityRef,
+        level: EntityLevel = EntityLevel.SUMMARY,
+        name: String = "Jan Bakker",
+        lookupKey: String? = "jan-bakker",
+        numbers: List<Entity.ContactNumber> = emptyList(),
+    ) = Entity.Contact(
+        ref = ref,
+        level = level,
+        provenance = provenance("contact_details"),
+        name = name,
+        lookupKey = lookupKey,
+        numbers = numbers,
+    )
+
     @Suppress("LongParameterList") // test builder: every field is varied by some test
     private fun place(
         ref: EntityRef,
@@ -20,6 +35,7 @@ class EntityStoreModelViewsTest {
         phone: String? = null,
         lat: Double? = 52.374,
         lon: Double? = 4.899,
+        providerId: String? = "ah-damrak",
     ) = Entity.Place(
         ref = ref,
         level = level,
@@ -34,7 +50,7 @@ class EntityStoreModelViewsTest {
         closesAt = "22:00",
         distanceKm = 0.6,
         travelMin = 6,
-        providerId = "ah-damrak",
+        providerId = providerId,
     )
 
     @Test
@@ -88,6 +104,101 @@ class EntityStoreModelViewsTest {
         assertEquals("summary address survives a null detail address", "Damrak 70, Amsterdam", merged.address)
         assertEquals(0.6, merged.distanceKm!!, 0.0)
         assertEquals(2L, merged.provenance.turnId)
+    }
+
+    @Test
+    fun `contact lookup by key finds the contact and ignores blanks unknowns and places`() {
+        val store = EntityStore()
+        val placeRef = store.allocate(EntityKind.PLACE)
+        store.put(place(placeRef, providerId = "place-only-key"))
+        val contactRef = store.allocate(EntityKind.CONTACT)
+        store.put(contact(contactRef))
+
+        assertEquals(contactRef, store.contactByLookupKey("jan-bakker")?.ref)
+        assertEquals(placeRef, store.placeByProviderId("place-only-key")?.ref)
+        // Kind isolation: a key carried only by the wrong kind must not resolve.
+        assertNull(store.contactByLookupKey("place-only-key"))
+        assertNull(store.placeByProviderId("jan-bakker"))
+        assertNull(store.contactByLookupKey(""))
+        assertNull(store.contactByLookupKey("   "))
+        assertNull(store.contactByLookupKey("nobody"))
+        assertNull(store.placeByProviderId(""))
+        assertNull(store.placeByProviderId("  "))
+        assertNull(store.placeByProviderId("nobody"))
+    }
+
+    @Test
+    fun `place lookup by provider id stays inside its backend namespace`() {
+        val store = EntityStore()
+        val osmRef = store.allocate(EntityKind.PLACE)
+        store.put(place(osmRef, providerId = "osm:ah-1"))
+        val googleRef = store.allocate(EntityKind.PLACE)
+        store.put(place(googleRef, providerId = "google:ah-1"))
+
+        assertEquals(osmRef, store.placeByProviderId("osm:ah-1")?.ref)
+        assertEquals(googleRef, store.placeByProviderId("google:ah-1")?.ref)
+        assertNull(store.placeByProviderId("brave:ah-1"))
+        assertNull(store.placeByProviderId("ah-1"))
+    }
+
+    @Test
+    fun `contact lookup returns the first stored contact for a duplicate key`() {
+        // Contract pinned here: earliest-registered wins, so a ref already shown or picked
+        // stays the resolution target when a duplicate registration lands later.
+        val store = EntityStore()
+        val firstRef = store.allocate(EntityKind.CONTACT)
+        store.put(contact(firstRef))
+        val secondRef = store.allocate(EntityKind.CONTACT)
+        store.put(contact(secondRef, name = "Jan Bakker (duplicate registration)"))
+
+        assertEquals(firstRef, store.contactByLookupKey("jan-bakker")?.ref)
+        assertEquals("Jan Bakker", store.contactByLookupKey("jan-bakker")?.name)
+    }
+
+    @Test
+    fun `contact lookup key survives a summary to detail upgrade at the same ref`() {
+        val store = EntityStore()
+        val ref = store.allocate(EntityKind.CONTACT)
+        store.put(contact(ref))
+
+        // The detail leaves lookupKey unknown (null), so the summary key must survive the merge.
+        val merged = store.upgrade(
+            contact(
+                ref = ref,
+                level = EntityLevel.DETAIL,
+                lookupKey = null,
+                numbers = listOf(Entity.ContactNumber("mobile", "+31 6 5555 3302")),
+            ),
+        ) as Entity.Contact
+
+        assertEquals(ref, merged.ref)
+        assertEquals(EntityLevel.DETAIL, merged.level)
+        assertEquals("jan-bakker", merged.lookupKey)
+        assertEquals(1, merged.numbers.size)
+        assertEquals(ref, store.contactByLookupKey("jan-bakker")?.ref)
+    }
+
+    @Test
+    fun `model views never emit lookup keys provider ids or raw numbers`() {
+        val contactView = ModelViews.contactDetail(
+            contact(
+                EntityRef.of(EntityKind.CONTACT, 1),
+                level = EntityLevel.DETAIL,
+                numbers = listOf(Entity.ContactNumber("mobile", "+31 6 5555 3302")),
+            ),
+        )
+        assertFalse(contactView.has("lookup_key"))
+        assertFalse(contactView.has("lookupKey"))
+        assertFalse("contact view must not leak its lookup key", contactView.toString().contains("jan-bakker"))
+        assertFalse("contact view must not leak the raw number", contactView.toString().contains("5555 3302"))
+
+        val placeView = ModelViews.placeDetail(
+            place(EntityRef.of(EntityKind.PLACE, 1), level = EntityLevel.DETAIL, phone = "+31 20 555 0102"),
+        )
+        assertFalse(placeView.has("provider_id"))
+        assertFalse(placeView.has("providerId"))
+        assertFalse("place view must not leak its provider id", placeView.toString().contains("ah-damrak"))
+        assertFalse("place view must not leak the raw phone", placeView.toString().contains("555 0102"))
     }
 
     @Test

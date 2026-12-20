@@ -105,6 +105,86 @@ class ToolFrameworkTest {
     }
 
     @Test
+    fun `validator rejects blank malformed and trailing garbage arguments as not valid JSON`() {
+        // A1 strict parse: blank is no longer an empty object, and anything after the
+        // closing brace (or a truncated object) is rejected, never silently accepted.
+        val rejected = listOf(
+            "",
+            "   ",
+            """{"code":"ab"} xyz""",
+            """{"code":"ab"}{}""",
+            """{"code":"ab"""",
+            "\"text\"",
+        )
+        for (args in rejected) {
+            val result = validate(args) as? ValidationResult.Invalid
+            assertTrue("expected Invalid for arguments: $args", result != null)
+            assertEquals(
+                "Tool call arguments were not valid JSON; arguments must be a JSON object.",
+                result!!.hint,
+            )
+        }
+        // Surrounding whitespace alone stays valid: the object itself parses strictly.
+        assertTrue(validate("""  {"code":"ab"}  """) is ValidationResult.Valid)
+        // org.json 20231013 is lenient: a trailing comma before '}' is accepted and
+        // re-serialized canonically, so rejection is not asserted for that shape.
+        val lenient = validate("""{"code":"ab",}""") as ValidationResult.Valid
+        assertEquals("ab", lenient.args.string("code"))
+    }
+
+    @Test
+    fun `validator accepts blank arguments when the schema has no required parameters`() {
+        // Round-3: some upstreams send an empty string for a no-argument call. Blank
+        // (empty or whitespace-only) counts as {} only when nothing is required.
+        val parameterless = ToolSchema {}
+        for (blank in listOf("", "   ", "\n\t ")) {
+            val result = ToolValidator.validate(parameterless, blank)
+            assertTrue("blank <$blank> on a parameterless schema must be Valid", result is ValidationResult.Valid)
+        }
+        // Optional-only schema: blank is valid and every field stays absent.
+        val optional = ToolSchema {
+            string("query")
+            integer("count")
+        }
+        val valid = ToolValidator.validate(optional, "  ") as ValidationResult.Valid
+        assertEquals(null, valid.args.string("query"))
+        assertEquals(null, valid.args.int("count"))
+    }
+
+    @Test
+    fun `validator rejects blank arguments when a parameter is required`() {
+        // Contrast pin for the sampleSchema above (required "code"): the blank-allowed
+        // branch must not swallow a call that is missing its required parameter.
+        for (blank in listOf("", "   ")) {
+            val result = validate(blank)
+            assertTrue("blank <$blank> with a required parameter must be Invalid", result is ValidationResult.Invalid)
+        }
+    }
+
+    @Test
+    fun `executor runs a blank-argument call on a tool without required parameters`() = runTest {
+        // End-to-end angle of the validator rule: blank arguments reach the handler
+        // (normalized to no arguments) instead of surfacing as invalid_args.
+        val tool = TestToolRegistry.readTool("echo_read")
+        val executor = TestToolRegistry.executor(TestToolRegistry.build(tool))
+        val outcomes = executor.execute(listOf(ToolCall("1", "echo_read", "")), ctx())
+        assertTrue("blank arguments execute on a no-required tool", outcomes.single().ok)
+        assertEquals(1, tool.executionCount)
+    }
+
+    @Test
+    fun `executor rejects blank arguments on a tool with required parameters without executing`() = runTest {
+        val tool = fakeTool("needs_query", schema = ToolSchema {
+            string("query")
+            required("query")
+        }) { handler = { _, _ -> ToolResult.ok(SampleStatus.FOUND_IT) } }
+        val executor = TestToolRegistry.executor(TestToolRegistry.build(tool))
+        val outcomes = executor.execute(listOf(ToolCall("1", "needs_query", "   ")), ctx())
+        assertEquals("invalid_args", outcomes.single().result.status)
+        assertEquals(0, tool.executionCount)
+    }
+
+    @Test
     fun `validator rejects enum and range violations`() {
         assertTrue(validate("""{"code":"ab","tone":"meh"}""") is ValidationResult.Invalid)
         assertTrue(validate("""{"code":"ab","count":0}""") is ValidationResult.Invalid)

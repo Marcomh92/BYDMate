@@ -41,12 +41,16 @@ data class ChargerRecord(
 sealed interface ChargerSearchOutcome {
     /**
      * Stations ordered nearest first (detour for route searches); [totalFound] is the count
-     * before [ChargerQuery.limit] capped the list and [backend] names the source that answered.
+     * before [ChargerQuery.limit] capped the list, [backend] names the source that answered and
+     * [hint] is optional model-facing guidance when the stations were not searched exactly where
+     * the request asked (for example a route search without a corridor that fell back to the
+     * destination or to the car).
      */
     data class Matches(
         val stations: List<ChargerRecord>,
         val totalFound: Int,
         val backend: String,
+        val hint: String? = null,
     ) : ChargerSearchOutcome
 
     data class Failure(val reason: PortFailure) : ChargerSearchOutcome

@@ -1,6 +1,14 @@
 package com.bydmate.app.agent
 
+import com.bydmate.app.data.charging.AheadOutcome
 import com.bydmate.app.data.charging.ChargeConnector
+import com.bydmate.app.data.charging.ChargerSelection
+import com.bydmate.app.data.charging.ChargerStation
+import com.bydmate.app.data.charging.ChargerWhere
+import com.bydmate.app.data.charging.LatLon
+import com.bydmate.app.data.charging.RelPosition
+import com.bydmate.app.data.charging.StationConnector
+import com.bydmate.app.data.charging.StationStatus
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull

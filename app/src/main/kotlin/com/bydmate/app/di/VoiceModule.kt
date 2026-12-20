@@ -33,8 +33,10 @@ import dagger.Provides
 import dagger.hilt.InstallIn
 import dagger.hilt.android.qualifiers.ApplicationContext
 import dagger.hilt.components.SingletonComponent
+import kotlinx.coroutines.flow.StateFlow
 import okhttp3.OkHttpClient
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Named
 import javax.inject.Singleton
 
@@ -55,6 +57,18 @@ internal fun migrateLegacyTtsSource(stored: String, persist: (String) -> Unit): 
 @Module
 @InstallIn(SingletonComponent::class)
 object VoiceModule {
+    // Logged once if the TtsEngine binding stops being reply-tracked, so the silent fallback to
+    // the raw speaking flag plus clause grace cannot happen unnoticed.
+    private val replyActiveFallbackLogged = AtomicBoolean(false)
+
+    private fun replyActiveOf(ttsEngine: TtsEngine): StateFlow<Boolean>? {
+        if (ttsEngine is ReplyTrackedTtsEngine) return ttsEngine.replyActive
+        if (replyActiveFallbackLogged.compareAndSet(false, true)) {
+            Log.w("VoiceModule", "TtsEngine is not reply-tracked; speaking hold falls back to clause grace")
+        }
+        return null
+    }
+
     @Provides @Singleton
     fun provideTtsModelManager(@ApplicationContext ctx: Context, http: OkHttpClient) =
         TtsModelManager(ctx, http)
@@ -150,7 +164,17 @@ object VoiceModule {
     }
 
     @Provides @Singleton
+    fun provideSpeechStreamRecord(@ApplicationContext ctx: Context): SpeechStreamRecord {
+        val prefs = { ctx.getSharedPreferences(VoiceAudioPrefs.PREFS_NAME, Context.MODE_PRIVATE) }
+        return SpeechStreamRecord(
+            currentRoute = { VoiceAudioPrefs.outputRoute(prefs()) },
+            predict = { route -> VoiceAudioPrefs.speechOutputStreamType(route, LegacyHeadUnit.isAndroid10) },
+        )
+    }
+
+    @Provides @Singleton
     fun provideTtsEngine(
+        speechStream: SpeechStreamRecord,
         mm: TtsModelManager,
         marker: RuStressMarker,
         @ApplicationContext ctx: Context,
@@ -171,6 +195,7 @@ object VoiceModule {
             voiceLanguage = { VoiceLanguage.fromCode(prefs().getString(VoiceLanguage.PREF_KEY, null)) },
             gain = { VoiceAudioPrefs.gainFraction(VoiceAudioPrefs.volumePercent(prefs())) },
             route = { VoiceAudioPrefs.outputRoute(prefs()) },
+            speechStream = speechStream,
         )
         // Tells the driver why the online voice went quiet, once per voice and reason.
         val failureNotifier = OnlineTtsFailureNotifier { kind, spokenOffline ->
@@ -188,30 +213,32 @@ object VoiceModule {
                 }.onFailure { Log.w("VoiceModule", "online tts failure toast failed", it) }
             }
         }
-        return TtsRouter(
-            delegate = offline,
-            backends = buildOnlineBackends(prefs, http, connections, settings),
-            selectedSource = {
-                val p = prefs()
-                val stored = p.getString("tts_source", TtsRouter.OFFLINE) ?: TtsRouter.OFFLINE
-                val migrated = migrateLegacyTtsSource(stored) { newVal ->
-                    Log.i("VoiceModule", "legacy tts_source 'openai' migrated to offline")
-                    p.edit().putString("tts_source", newVal).apply()
-                }
-                val gender = if (p.getString("agent_gender", "m") == "f") TtsGender.FEMALE else TtsGender.MALE
-                val lang = VoiceLanguage.fromCode(p.getString(VoiceLanguage.PREF_KEY, null))
-                effectiveTtsSource(migrated, gender, lang)
-            },
-            selectedGender = { if (prefs().getString("agent_gender", "m") == "f") TtsGender.FEMALE else TtsGender.MALE },
-            precachePhrases = {
-                val p = prefs()
-                val lang = VoiceLanguage.fromCode(p.getString(VoiceLanguage.PREF_KEY, null))
-                val persona = AgentPersona.fromId(p.getString("agent_persona", null))
-                val gender = if (p.getString("agent_gender", "m") == "f") TtsGender.FEMALE else TtsGender.MALE
-                lang.outcomePhrases(persona, gender)
-            },
-            phraseDir = File(ctx.filesDir, "tts_phrases"),
-            onOnlineFailure = failureNotifier::onFailure,
+        return ReplyTrackedTtsEngine(
+            TtsRouter(
+                delegate = offline,
+                backends = buildOnlineBackends(prefs, http, connections, settings),
+                selectedSource = {
+                    val p = prefs()
+                    val stored = p.getString("tts_source", TtsRouter.OFFLINE) ?: TtsRouter.OFFLINE
+                    val migrated = migrateLegacyTtsSource(stored) { newVal ->
+                        Log.i("VoiceModule", "legacy tts_source 'openai' migrated to offline")
+                        p.edit().putString("tts_source", newVal).apply()
+                    }
+                    val gender = if (p.getString("agent_gender", "m") == "f") TtsGender.FEMALE else TtsGender.MALE
+                    val lang = VoiceLanguage.fromCode(p.getString(VoiceLanguage.PREF_KEY, null))
+                    effectiveTtsSource(migrated, gender, lang)
+                },
+                selectedGender = { if (prefs().getString("agent_gender", "m") == "f") TtsGender.FEMALE else TtsGender.MALE },
+                precachePhrases = {
+                    val p = prefs()
+                    val lang = VoiceLanguage.fromCode(p.getString(VoiceLanguage.PREF_KEY, null))
+                    val persona = AgentPersona.fromId(p.getString("agent_persona", null))
+                    val gender = if (p.getString("agent_gender", "m") == "f") TtsGender.FEMALE else TtsGender.MALE
+                    lang.outcomePhrases(persona, gender)
+                },
+                phraseDir = File(ctx.filesDir, "tts_phrases"),
+                onOnlineFailure = failureNotifier::onFailure,
+            ),
         )
     }
 
@@ -336,15 +363,17 @@ object VoiceModule {
     }
 
     @Provides @Singleton
+    @Suppress("LongParameterList") // Hilt-injected dependencies
     fun provideAssistantMediaCoordinator(
         @ApplicationContext ctx: Context,
         audioCapture: AudioCapture,
         autoVoiceDuck: AutoVoiceDuck,
         ttsEngine: TtsEngine,
         pauser: MediaSessionPauser,
+        speechStream: SpeechStreamRecord,
     ): AssistantMediaCoordinator {
         val prefs = ctx.getSharedPreferences(VoiceAudioPrefs.PREFS_NAME, Context.MODE_PRIVATE)
-        return AssistantMediaCoordinator(
+        val coordinator = AssistantMediaCoordinator(
             listenAction = { VoiceAudioPrefs.mediaOnListen(prefs) },
             speakAction = { VoiceAudioPrefs.mediaOnSpeak(prefs) },
             audioCapture = audioCapture,
@@ -352,7 +381,12 @@ object VoiceModule {
             pauser = pauser,
             speaking = ttsEngine.speaking,
             prefs = prefs,
+            ttsStreamType = speechStream::streamType,
+            replyActive = replyActiveOf(ttsEngine),
         )
+        // A track that opens after the speaking edge may change the stream the policy decided on.
+        speechStream.onChanged = coordinator::onPrefsChanged
+        return coordinator
     }
 
     @Provides @Singleton

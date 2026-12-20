@@ -25,7 +25,13 @@ import com.bydmate.app.diagnostics.TraceArea
  *  - route facts live in their own optional record with a 90 s TTL and never activate guidance;
  *    facts-only updates never switch/reset another family's active route;
  *  - switching the guidance family (Yandex <-> Google) drops the previous route's guidance,
- *    route facts and route stats together so fields from two apps are never mixed.
+ *    route facts and route stats together so fields from two apps are never mixed;
+ *  - route memory outlives those expiries: the newest route evidence and its facts are kept so
+ *    silence alone never ends a route. [reportedRoute] serves the live data, or the remembered
+ *    route marked stale for [STALE_ROUTE_MS]; [forgetRoute] drops it once an end was decided and
+ *    ignores evidence stamped at or before that moment; the removal stamp
+ *    ([noteNotificationRemoved]) records that a family's guidance notification is gone, the
+ *    end signal for the route watcher.
  *
  *  A route's start and end are one HUD trace line each, the end followed by one route-summary
  *  line of [NavRouteStats] counters: reads and frames are counted, never traced one by one. */
@@ -54,6 +60,8 @@ object NavGuidanceHub {
     const val A11Y_PRIORITY_MS = 10_000L
     /** Route facts stay usable for 90 s after their last update, independent of guidance. */
     const val ROUTE_FACTS_TIMEOUT_MS = 90_000L
+    /** How long [reportedRoute] keeps the last known route after the live data expired: ten minutes. */
+    const val STALE_ROUTE_MS = 10 * 60 * 1000L
 
     enum class Source { A11Y, NOTIFICATION }
 
@@ -102,6 +110,14 @@ object NavGuidanceHub {
 
     @Volatile private var current = Snapshot()
     @Volatile private var family: GuidanceFamily? = null
+    // Route memory, read and written under the hub lock: the newest route evidence and its facts
+    // outlive the 90 s expiries so silence alone never decides that a route ended.
+    private var lastRouteSeenMs = 0L
+    private var lastRouteFacts = NavRouteFacts()
+    private var lastRouteFamily: GuidanceFamily? = null
+    private var routeForgottenMs = 0L
+    private var notificationRemovedMs = 0L
+    private var notificationRemovedFamily: GuidanceFamily? = null
     @Volatile private var lastA11yMs = 0L
     private var lastNotifMs = 0L
     private val stats = NavRouteStats()
@@ -165,6 +181,7 @@ object NavGuidanceHub {
     @Synchronized
     fun snapshot(nowMs: Long = System.currentTimeMillis()): Snapshot {
         var s = current
+        rememberRoute(s)
         if (s.active && nowMs - s.lastUpdateMs > ACTIVE_TIMEOUT_MS) {
             val ended = s
             s = deactivated(s)
@@ -204,6 +221,66 @@ object NavGuidanceHub {
     /** Which navigator family currently owns the hub snapshot, or null when none is active. */
     @Synchronized
     fun activeFamily(): GuidanceFamily? = family
+
+    /**
+     * A route the hub reports: [facts] are the live route facts (possibly empty while guidance
+     * alone is active) or, when [isStale], the last known ones; [family] is the navigator that
+     * reported it; [isStale] is true when the live hub data expired.
+     */
+    data class ReportedRoute(val facts: NavRouteFacts, val family: GuidanceFamily?, val isStale: Boolean)
+
+    /**
+     * The route the hub reports now, or one it reported within [STALE_ROUTE_MS] while the live
+     * guidance and facts have expired (silence never ends a route); null when neither holds or
+     * the route was forgotten with [forgetRoute].
+     */
+    @Synchronized
+    fun reportedRoute(nowMs: Long = System.currentTimeMillis()): ReportedRoute? {
+        val s = snapshot(nowMs)
+        if (s.active || s.routeFacts.hasData) {
+            return ReportedRoute(s.routeFacts, family ?: lastRouteFamily, isStale = false)
+        }
+        if (lastRouteSeenMs <= 0L || nowMs - lastRouteSeenMs > STALE_ROUTE_MS) return null
+        return ReportedRoute(lastRouteFacts, lastRouteFamily, isStale = true)
+    }
+
+    /** When [forFamily]'s route was last seen (active guidance or facts), 0 when it never was or was forgotten. */
+    @Synchronized
+    fun routeLastSeenMs(forFamily: GuidanceFamily): Long =
+        if (lastRouteFamily == forFamily) lastRouteSeenMs else 0L
+
+    /** When [forFamily]'s guidance notification was last seen removed, 0 when it never was. */
+    @Synchronized
+    fun notificationRemovedAtMs(forFamily: GuidanceFamily): Long =
+        if (notificationRemovedFamily == forFamily) notificationRemovedMs else 0L
+
+    /**
+     * Stamps that [forFamily]'s guidance notification is gone. Independent of which lane merged
+     * the route facts, so the end signal does not depend on [clearRouteFacts] provenance.
+     */
+    @Synchronized
+    fun noteNotificationRemoved(forFamily: GuidanceFamily, nowMs: Long = System.currentTimeMillis()) {
+        notificationRemovedFamily = forFamily
+        notificationRemovedMs = nowMs
+    }
+
+    /** Drops the remembered route after its end was decided, so the same route is not reported or ended twice. */
+    @Synchronized
+    fun forgetRoute(nowMs: Long = System.currentTimeMillis()) {
+        routeForgottenMs = nowMs
+        lastRouteSeenMs = 0L
+        lastRouteFacts = NavRouteFacts()
+    }
+
+    /** Remembers the newest route evidence of [s] (not older than the last [forgetRoute]). */
+    private fun rememberRoute(s: Snapshot) {
+        val activeMs = if (s.active) s.lastUpdateMs else 0L
+        val seenMs = maxOf(activeMs, s.routeFacts.updatedAtMs)
+        if (seenMs <= 0L || seenMs < lastRouteSeenMs || seenMs <= routeForgottenMs) return
+        lastRouteSeenMs = seenMs
+        lastRouteFamily = family ?: lastRouteFamily
+        if (s.routeFacts.hasData) lastRouteFacts = s.routeFacts
+    }
 
     /** The held maneuver is past [MANEUVER_TIMEOUT_MS] and a source spoke without one since it
      *  was read (#301); a route that ended takes its maneuver with it either way. */
@@ -352,6 +429,8 @@ object NavGuidanceHub {
                 traceOff(OFF_FAMILY_SWITCH, prev, nowMs)
             }
             current = Snapshot()
+            lastRouteSeenMs = 0L
+            lastRouteFacts = NavRouteFacts()
             stats.reset(0L)
             lastA11yMs = 0L
             lastNotifMs = 0L
@@ -558,6 +637,7 @@ object NavGuidanceHub {
         val s = current
         if (!s.active) return
         if (nowMs - s.lastUpdateMs < ACTIVE_TIMEOUT_MS) return
+        noteNotificationRemoved(family ?: GuidanceFamily.YANDEX, nowMs)
         current = deactivated(s)
         family = null
         Log.i(TAG, "guidance inactive: notification removed, grace expired")
@@ -637,6 +717,12 @@ object NavGuidanceHub {
     @Synchronized
     fun reset() {
         current = Snapshot()
+        lastRouteSeenMs = 0L
+        lastRouteFacts = NavRouteFacts()
+        lastRouteFamily = null
+        routeForgottenMs = 0L
+        notificationRemovedMs = 0L
+        notificationRemovedFamily = null
         lastA11yMs = 0L
         lastNotifMs = 0L
         lastOffTraceId = 0L

@@ -58,13 +58,16 @@ data class PlaceDetailsRequest(
 sealed interface PlaceSearchOutcome {
     /**
      * Matches ordered nearest first (detour for route searches) with closed places last;
-     * [totalFound] is the count before [PlaceSearchRequest.limit] capped the list and [backend]
-     * names the provider that answered.
+     * [totalFound] is the count before [PlaceSearchRequest.limit] capped the list, [backend]
+     * names the provider that answered and [hint] is optional model-facing guidance when the
+     * results were not searched exactly where the request asked (for example a route search
+     * without a corridor that fell back to the destination or to the car).
      */
     data class Matches(
         val places: List<PlaceRecord>,
         val totalFound: Int,
         val backend: String,
+        val hint: String? = null,
     ) : PlaceSearchOutcome
 
     data class Failure(val reason: PortFailure) : PlaceSearchOutcome

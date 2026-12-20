@@ -247,6 +247,49 @@ class VoiceAudioPrefsTest {
         assertEquals(MediaAction.DUCK, VoiceAudioPrefs.mediaOnSpeak(throwingPrefs()))
     }
 
+    // --- speechOutputStreamType (A8) ---
+
+    @Test fun `speech output stream resolves the notification primary to the notification stream`() {
+        // Primary-first resolution: the appended AUTO fallback (BYD stream 14/17) must not
+        // poison an explicit stock-usage route into STREAM_MUSIC.
+        assertEquals(5, VoiceAudioPrefs.speechOutputStreamType(AssistantOutputRoute.NOTIFICATION, legacyHeadUnit = true))
+        assertEquals(
+            AudioManager.STREAM_NOTIFICATION,
+            VoiceAudioPrefs.speechOutputStreamType(AssistantOutputRoute.NOTIFICATION, legacyHeadUnit = false),
+        )
+    }
+
+    @Test fun `speech output stream conservatively resolves unmapped byd primaries to music`() {
+        // On this plain JVM the AudioAttributes device lookup cannot run, so the BYD custom
+        // primaries (14/17) are unmapped and must conservatively report STREAM_MUSIC: the
+        // speak-phase guard stays active whenever the framework cannot prove a separate stream.
+        for (route in listOf(AssistantOutputRoute.AUTO, AssistantOutputRoute.VOICE, AssistantOutputRoute.NAVIGATION)) {
+            for (legacy in listOf(true, false)) {
+                assertEquals(
+                    "route $route legacy $legacy",
+                    AudioManager.STREAM_MUSIC,
+                    VoiceAudioPrefs.speechOutputStreamType(route, legacyHeadUnit = legacy),
+                )
+            }
+        }
+    }
+
+    @Test fun `accessibility usage falls back to stream ten and stream eleven is not a known legacy stream`() {
+        // The pure fallback has no public route with an accessibility primary, so pin its
+        // constants directly: USAGE_ASSISTANCE_ACCESSIBILITY (11) maps to STREAM_ACCESSIBILITY
+        // (10), and legacy candidate 11 is NOT treated as a stock stream id.
+        assertEquals(10, invokePureResolver("usageStreamType", AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY))
+        assertEquals(10, invokePureResolver("legacyStreamForCandidate", 10))
+        assertEquals(AudioManager.STREAM_MUSIC, invokePureResolver("legacyStreamForCandidate", 11))
+    }
+
+    private fun invokePureResolver(name: String, arg: Int): Int {
+        val method = VoiceAudioPrefs::class.java.getDeclaredMethod(name, Int::class.javaPrimitiveType).apply {
+            isAccessible = true
+        }
+        return method.invoke(VoiceAudioPrefs, arg) as Int
+    }
+
     @Test fun `isMediaActionKey matches exactly the two media keys`() {
         assertTrue(VoiceAudioPrefs.isMediaActionKey(VoiceAudioPrefs.KEY_MEDIA_ON_LISTEN))
         assertTrue(VoiceAudioPrefs.isMediaActionKey(VoiceAudioPrefs.KEY_MEDIA_ON_SPEAK))

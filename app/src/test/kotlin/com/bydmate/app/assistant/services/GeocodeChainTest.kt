@@ -5,6 +5,7 @@ import android.location.Address
 import android.location.Geocoder
 import com.bydmate.app.agent.place.GooglePlaceDetailsClient
 import com.bydmate.app.agent.place.PlaceDetails
+import com.bydmate.app.agent.poi.RouteAnchor
 import com.bydmate.app.assistant.core.AssistantSettings
 import com.bydmate.app.assistant.fakes.FakeLocationPort
 import com.bydmate.app.assistant.ports.AddressLookupOutcome
@@ -13,15 +14,20 @@ import com.bydmate.app.assistant.ports.RouteDestination
 import com.bydmate.app.voice.VoiceLanguage
 import io.mockk.coEvery
 import io.mockk.coVerify
+import io.mockk.EqMatcher
+import io.mockk.OfTypeMatcher
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.mockkConstructor
+import io.mockk.verify
 import io.mockk.mockkStatic
 import io.mockk.unmockkAll
 import java.io.IOException
 import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -112,6 +118,44 @@ class GeocodeChainTest {
     }
 
     @Test
+    fun `platform geocoder is constructed with the voice language locale`() = runTest {
+        val f = Fixture()
+        every { f.settings.voiceLanguage() } returns VoiceLanguage.DE
+        val localeMatcher = EqMatcher(java.util.Locale.GERMAN)
+        every {
+            constructedWith<Geocoder>(OfTypeMatcher<Context>(Context::class), localeMatcher)
+                .getFromLocationName(any<String>(), any<Int>())
+        } returns listOf(platformAddress(listOf("Hauptstrasse 1", "Berlin")))
+
+        val outcome = f.service.resolve("Hauptstrasse 1 Berlin") as AddressResolveOutcome.Resolved
+
+        assertEquals(GeocodeChain.BACKEND_GEOCODER, outcome.backend)
+        verify(exactly = 1) {
+            constructedWith<Geocoder>(OfTypeMatcher<Context>(Context::class), localeMatcher)
+                .getFromLocationName(any<String>(), any<Int>())
+        }
+    }
+
+    @Test
+    fun `platform geocoder locale follows a different voice language`() = runTest {
+        val f = Fixture()
+        every { f.settings.voiceLanguage() } returns VoiceLanguage.TR
+        val localeMatcher = EqMatcher(java.util.Locale.forLanguageTag("tr"))
+        every {
+            constructedWith<Geocoder>(OfTypeMatcher<Context>(Context::class), localeMatcher)
+                .getFromLocationName(any<String>(), any<Int>())
+        } returns listOf(platformAddress(listOf("Ataturk Caddesi 1", "Ankara")))
+
+        val outcome = f.service.resolve("Ataturk Caddesi 1 Ankara") as AddressResolveOutcome.Resolved
+
+        assertEquals(GeocodeChain.BACKEND_GEOCODER, outcome.backend)
+        verify(exactly = 1) {
+            constructedWith<Geocoder>(OfTypeMatcher<Context>(Context::class), localeMatcher)
+                .getFromLocationName(any<String>(), any<Int>())
+        }
+    }
+
+    @Test
     fun `google single match with coordinates becomes a resolved coordinate destination`() = runTest {
         val f = Fixture()
         f.apiKey = "key"
@@ -196,6 +240,485 @@ class GeocodeChainTest {
 
         assertEquals(AddressResolveOutcome.Unresolved, f.service.resolve("Nowhere lane"))
         coVerify(exactly = 0) { f.googlePlaces.search(any(), any(), any(), any(), any()) }
+    }
+
+    // --- B1 ambiguity (B-NAV): no-house-number text must surface several matches, while
+    // unambiguous text still resolves to one. Coordinates below use ~111.19 m per 0.001 degree
+    // of latitude, so the offsets name the merge radius (200 m) from both sides.
+
+    private fun latNorth(baseLat: Double, meters: Double): Double = baseLat + meters / 111_194.93
+
+    @Test
+    fun `no house number google hit plus a distinct geocoder street becomes candidates with combined backend`() =
+        runTest {
+            val f = Fixture()
+            f.apiKey = "key"
+            f.googleReturns(listOf(f.place("Kerkstraat, Haarlem", lat = 52.38, lon = 4.65)))
+            androidReturns(
+                listOf(
+                    platformAddress(
+                        listOf("Kerkstraat, Amsterdam"),
+                        lat = latNorth(52.38, 5_000.0),
+                        lon = 4.65,
+                    ),
+                ),
+            )
+
+            val outcome = f.service.resolve("Kerkstraat") as AddressResolveOutcome.Candidates
+
+            assertEquals(GeocodeChain.BACKEND_GOOGLE_GEOCODER, outcome.backend)
+            assertEquals(
+                listOf("Kerkstraat, Haarlem", "Kerkstraat, Amsterdam"),
+                outcome.candidates.map { it.formatted },
+            )
+        }
+
+    @Test
+    fun `same formatted text 300 metres apart merges into one resolved google hit`() = runTest {
+        val f = Fixture()
+        f.apiKey = "key"
+        f.googleReturns(listOf(f.place("Kerkstraat, Haarlem", lat = 52.38, lon = 4.65)))
+        androidReturns(
+            listOf(
+                platformAddress(
+                    listOf("Kerkstraat, Haarlem"),
+                    lat = latNorth(52.38, 300.0),
+                    lon = 4.65,
+                ),
+            ),
+        )
+
+        val outcome = f.service.resolve("Kerkstraat Haarlem") as AddressResolveOutcome.Resolved
+
+        assertEquals(GeocodeChain.BACKEND_GOOGLE, outcome.backend)
+        assertTrue("no house number in the query stays approximate", outcome.approximate)
+        val destination = outcome.destination as RouteDestination.Coordinates
+        assertEquals(52.38, destination.lat, 1e-9)
+        assertEquals("Kerkstraat, Haarlem", destination.label)
+    }
+
+    @Test
+    fun `differently worded subset hits 150 metres apart merge into one resolved`() = runTest {
+        val f = Fixture()
+        f.apiKey = "key"
+        f.googleReturns(listOf(f.place("Kerkstraat, Amsterdam", lat = 52.37, lon = 4.89)))
+        androidReturns(
+            listOf(
+                platformAddress(
+                    listOf("Kerkstraat, 1012 AB Amsterdam, Nederland"),
+                    lat = latNorth(52.37, 150.0),
+                    lon = 4.89,
+                ),
+            ),
+        )
+
+        val outcome = f.service.resolve("Kerkstraat Amsterdam") as AddressResolveOutcome.Resolved
+
+        assertEquals(GeocodeChain.BACKEND_GOOGLE, outcome.backend)
+        val destination = outcome.destination as RouteDestination.Coordinates
+        assertEquals("Kerkstraat, Amsterdam", destination.label)
+    }
+
+    @Test
+    fun `differently worded subset hits 300 metres apart stay candidates`() = runTest {
+        val f = Fixture()
+        f.apiKey = "key"
+        f.googleReturns(listOf(f.place("Kerkstraat, Amsterdam", lat = 52.37, lon = 4.89)))
+        androidReturns(
+            listOf(
+                platformAddress(
+                    listOf("Kerkstraat, 1012 AB Amsterdam, Nederland"),
+                    lat = latNorth(52.37, 300.0),
+                    lon = 4.89,
+                ),
+            ),
+        )
+
+        val outcome = f.service.resolve("Kerkstraat Amsterdam") as AddressResolveOutcome.Candidates
+
+        assertEquals(GeocodeChain.BACKEND_GOOGLE_GEOCODER, outcome.backend)
+        assertEquals(2, outcome.candidates.size)
+    }
+
+    @Test
+    fun `equal text without coordinates on one side still merges into the google hit`() = runTest {
+        val f = Fixture()
+        f.apiKey = "key"
+        // Invalid coordinates: the google candidate carries no point, so no distance exists.
+        f.googleReturns(listOf(f.place("Kerkstraat, Haarlem", lat = 999.0, lon = 4.65)))
+        androidReturns(
+            listOf(
+                platformAddress(
+                    listOf("Kerkstraat, Haarlem"),
+                    lat = 52.38,
+                    lon = 4.65,
+                ),
+            ),
+        )
+
+        val outcome = f.service.resolve("Kerkstraat Haarlem") as AddressResolveOutcome.Resolved
+
+        // Equal normalized text merges before any distance is consulted; without that order
+        // the missing coordinates would keep two candidates instead of resolving.
+        assertEquals(GeocodeChain.BACKEND_GOOGLE, outcome.backend)
+        assertEquals("Kerkstraat, Haarlem", outcome.destination.label)
+    }
+
+    @Test
+    fun `differently worded hits without a distance do not merge`() = runTest {
+        val f = Fixture()
+        f.apiKey = "key"
+        f.googleReturns(listOf(f.place("Kerkstraat, Haarlem", lat = 999.0, lon = 4.65)))
+        androidReturns(
+            listOf(
+                platformAddress(
+                    listOf("Kerkstraat, Haarlem Centrum"),
+                    lat = 52.38,
+                    lon = 4.65,
+                ),
+            ),
+        )
+
+        val outcome = f.service.resolve("Kerkstraat Haarlem") as AddressResolveOutcome.Candidates
+
+        // Different text plus no distance between the points: not the same place, even though
+        // the word sets are subsets of each other and the primary names agree.
+        assertEquals(GeocodeChain.BACKEND_GOOGLE_GEOCODER, outcome.backend)
+        assertEquals(
+            listOf("Kerkstraat, Haarlem", "Kerkstraat, Haarlem Centrum"),
+            outcome.candidates.map { it.formatted },
+        )
+    }
+
+    @Test
+    fun `Nieuwe Kerkstraat 150 metres from Kerkstraat stays candidates instead of a silent pick`() = runTest {
+        val f = Fixture()
+        f.apiKey = "key"
+        f.googleReturns(listOf(f.place("Kerkstraat, Haarlem", lat = 52.38, lon = 4.65)))
+        androidReturns(
+            listOf(
+                platformAddress(
+                    listOf("Nieuwe Kerkstraat, Haarlem"),
+                    lat = latNorth(52.38, 150.0),
+                    lon = 4.65,
+                ),
+            ),
+        )
+
+        val outcome = f.service.resolve("Kerkstraat") as AddressResolveOutcome.Candidates
+
+        assertEquals(GeocodeChain.BACKEND_GOOGLE_GEOCODER, outcome.backend)
+        assertEquals(
+            listOf("Kerkstraat, Haarlem", "Nieuwe Kerkstraat, Haarlem"),
+            outcome.candidates.map { it.formatted },
+        )
+    }
+
+    @Test
+    fun `same street name in different cities does not merge from a shared locality token`() = runTest {
+        val f = Fixture()
+        f.apiKey = "key"
+        f.googleReturns(listOf(f.place("Kerkstraat, Amsterdam", lat = 52.37, lon = 4.89)))
+        androidReturns(
+            listOf(
+                platformAddress(
+                    listOf("Kerkstraat, Haarlem"),
+                    lat = latNorth(52.37, 150.0),
+                    lon = 4.89,
+                ),
+            ),
+        )
+
+        val outcome = f.service.resolve("Kerkstraat") as AddressResolveOutcome.Candidates
+
+        assertEquals(2, outcome.candidates.size)
+    }
+
+    @Test
+    fun `geocoder hit sharing no significant query word is dropped even when nearby`() = runTest {
+        val f = Fixture()
+        f.apiKey = "key"
+        f.googleReturns(listOf(f.place("Kerkstraat, Amsterdam", lat = 52.37, lon = 4.89)))
+        androidReturns(
+            listOf(
+                platformAddress(
+                    listOf("Damrak, Amsterdam"),
+                    lat = latNorth(52.37, 150.0),
+                    lon = 4.89,
+                ),
+            ),
+        )
+
+        // The geocoder hit shares no significant word with the query, so matchesQuery drops
+        // it before sameCandidate is consulted; proximity to the google hit is irrelevant
+        // and the google hit resolves alone.
+        val outcome = f.service.resolve("Kerkstraat") as AddressResolveOutcome.Resolved
+
+        assertEquals(GeocodeChain.BACKEND_GOOGLE, outcome.backend)
+        assertEquals("Kerkstraat, Amsterdam", outcome.destination.label)
+    }
+
+    @Test
+    fun `generic article in the geocoder primary name does not stop a merge`() = runTest {
+        val f = Fixture()
+        f.apiKey = "key"
+        f.googleReturns(listOf(f.place("Kerkstraat, Amsterdam", lat = 52.37, lon = 4.89)))
+        androidReturns(
+            listOf(
+                platformAddress(
+                    listOf("The Kerkstraat, Amsterdam"),
+                    lat = latNorth(52.37, 150.0),
+                    lon = 4.89,
+                ),
+            ),
+        )
+
+        val outcome = f.service.resolve("Kerkstraat") as AddressResolveOutcome.Resolved
+
+        // The primary names are equal only because "the" is a generic token: with
+        // GENERIC_NAME_TOKENS empty the primaries would differ and this would be Candidates.
+        assertEquals(GeocodeChain.BACKEND_GOOGLE, outcome.backend)
+        assertEquals("Kerkstraat, Amsterdam", outcome.destination.label)
+    }
+
+    @Test
+    fun `country word alone does not make a geocoder hit a query match`() = runTest {
+        val f = Fixture()
+        f.apiKey = "key"
+        f.googleReturns(listOf(f.place("Kerkstraat, Haarlem", lat = 52.38, lon = 4.65)))
+        androidReturns(
+            listOf(
+                platformAddress(
+                    listOf("Damrak, Nederland"),
+                    lat = latNorth(52.38, 5_000.0),
+                    lon = 4.65,
+                ),
+            ),
+        )
+
+        val outcome = f.service.resolve("Kerkstraat, Nederland") as AddressResolveOutcome.Resolved
+
+        // "nederland" is generic on both sides, so the geocoder hit shares no significant
+        // query word and is dropped. With GENERIC_NAME_TOKENS empty it would intersect on
+        // "nederland" and surface as a second candidate 5 km away.
+        assertEquals(GeocodeChain.BACKEND_GOOGLE, outcome.backend)
+        assertEquals("Kerkstraat, Haarlem", outcome.destination.label)
+    }
+
+    @Test
+    fun `geocoder hit sharing no significant query word is dropped as a fuzzy prefix match`() = runTest {
+        val f = Fixture()
+        f.apiKey = "key"
+        f.googleReturns(listOf(f.place("Kerkstraat, Haarlem", lat = 52.38, lon = 4.65)))
+        androidReturns(
+            listOf(
+                platformAddress(
+                    listOf("Damrak, Amsterdam"),
+                    lat = latNorth(52.38, 5_000.0),
+                    lon = 4.65,
+                ),
+            ),
+        )
+
+        val outcome = f.service.resolve("Kerkstraat") as AddressResolveOutcome.Resolved
+
+        assertEquals(GeocodeChain.BACKEND_GOOGLE, outcome.backend)
+        assertTrue(outcome.approximate)
+    }
+
+    @Test
+    fun `geocoder hit with only generic words has no significant token to match the query`() = runTest {
+        val f = Fixture()
+        f.apiKey = "key"
+        f.googleReturns(listOf(f.place("Kerkstraat, Haarlem", lat = 52.38, lon = 4.65)))
+        androidReturns(
+            listOf(
+                platformAddress(
+                    listOf("Straat, Nederland"),
+                    lat = latNorth(52.38, 5_000.0),
+                    lon = 4.65,
+                ),
+            ),
+        )
+
+        val outcome = f.service.resolve("Kerkstraat") as AddressResolveOutcome.Resolved
+
+        assertEquals(GeocodeChain.BACKEND_GOOGLE, outcome.backend)
+        assertEquals("Kerkstraat, Haarlem", outcome.destination.label)
+    }
+
+    @Test
+    fun `house number forms are exact and never become candidates from the geocoder cross check`() = runTest {
+        val houseQueries = listOf(
+            "Kerkstraat 12",
+            "Kerkstraat 12a",
+            "Kerkstraat 12A",
+            "12 Kerkstraat",
+            "Kerkstraat 10-12",
+            "Kerkstraat 10-12a",
+        )
+        houseQueries.forEach { query ->
+            val f = Fixture()
+            f.apiKey = "key"
+            f.googleReturns(listOf(f.place("Kerkstraat, Haarlem", lat = 52.38, lon = 4.65)))
+            // A distinct matching-token hit: consulted, it would surface as a second candidate.
+            androidReturns(
+                listOf(
+                    platformAddress(
+                        listOf("Nieuwe Kerkstraat, Haarlem"),
+                        lat = latNorth(52.38, 5_000.0),
+                        lon = 4.65,
+                    ),
+                ),
+            )
+
+            val outcome = f.service.resolve(query)
+
+            val resolved = outcome as? AddressResolveOutcome.Resolved
+            assertNotNull("house query=$query outcome=$outcome", resolved)
+            assertEquals("house query=$query", false, resolved!!.approximate)
+            assertEquals("house query=$query", GeocodeChain.BACKEND_GOOGLE, resolved.backend)
+        }
+    }
+
+    @Test
+    fun `ordinals and postcodes are not house numbers so the cross check surfaces candidates`() = runTest {
+        val noHouseQueries = listOf(
+            "Kerkstraat 2e",
+            "Kerkstraat 2E",
+            "5th Avenue",
+            "Kerkstraat 1st",
+            "Kerkstraat 1012 AB",
+            "1012 AB Kerkstraat",
+            "Kerkstraat",
+        )
+        noHouseQueries.forEach { query ->
+            val f = Fixture()
+            f.apiKey = "key"
+            f.googleReturns(listOf(f.place("Kerkstraat, Haarlem", lat = 52.38, lon = 4.65)))
+            androidReturns(
+                listOf(
+                    platformAddress(
+                        listOf("Nieuwe Kerkstraat, Haarlem"),
+                        lat = latNorth(52.38, 5_000.0),
+                        lon = 4.65,
+                    ),
+                ),
+            )
+
+            val outcome = f.service.resolve(query)
+
+            assertTrue(
+                "no-house query=$query outcome=$outcome",
+                outcome is AddressResolveOutcome.Candidates,
+            )
+            val candidates = outcome as AddressResolveOutcome.Candidates
+            assertEquals("no-house query=$query", GeocodeChain.BACKEND_GOOGLE_GEOCODER, candidates.backend)
+            assertEquals("no-house query=$query", 2, candidates.candidates.size)
+        }
+    }
+
+    @Test
+    fun `several google hits stay candidates and the geocoder adds none`() = runTest {
+        val f = Fixture()
+        f.apiKey = "key"
+        f.googleReturns(
+            listOf(
+                f.place("Kerkstraat, Haarlem", lat = 52.38, lon = 4.65),
+                f.place("Kerkstraat, Amsterdam", lat = 52.37, lon = 4.89),
+            ),
+        )
+        androidReturns(
+            listOf(
+                platformAddress(
+                    listOf("Kerkstraat, Utrecht"),
+                    lat = 52.09,
+                    lon = 5.12,
+                ),
+            ),
+        )
+
+        val outcome = f.service.resolve("Kerkstraat") as AddressResolveOutcome.Candidates
+
+        assertEquals(GeocodeChain.BACKEND_GOOGLE, outcome.backend)
+        assertEquals(
+            listOf("Kerkstraat, Haarlem", "Kerkstraat, Amsterdam"),
+            outcome.candidates.map { it.formatted },
+        )
+    }
+
+    @Test
+    fun `android-only multiple hits become candidates with the geocoder backend`() = runTest {
+        val f = Fixture()
+        androidReturns(
+            listOf(
+                platformAddress(listOf("Kerkstraat, Haarlem"), lat = 52.38, lon = 4.65),
+                platformAddress(listOf("Kerkstraat, Amsterdam"), lat = 52.37, lon = 4.89),
+            ),
+        )
+
+        val outcome = f.service.resolve("Kerkstraat") as AddressResolveOutcome.Candidates
+
+        assertEquals(GeocodeChain.BACKEND_GEOCODER, outcome.backend)
+        assertEquals(2, outcome.candidates.size)
+    }
+
+    @Test
+    fun `google search receives no location bias when the location port has no fix`() = runTest {
+        val f = Fixture()
+        f.apiKey = "key"
+        f.location.fix = null
+        var capturedLocation: RouteAnchor? = RouteAnchor(0.0, 0.0)
+        coEvery { f.googlePlaces.search(any(), any(), any(), any(), any()) } coAnswers {
+            capturedLocation = thirdArg()
+            Result.success(listOf(f.place("Central Station", address = "Stationsplein 1")))
+        }
+
+        f.service.resolve("Central Station")
+
+        assertNull(capturedLocation)
+    }
+
+    @Test
+    fun `anchor returns the coordinates of a resolved destination`() = runTest {
+        val f = Fixture()
+        f.apiKey = "key"
+        f.googleReturns(listOf(f.place("Central Station", address = "Stationsplein 1")))
+
+        assertEquals(RouteAnchor(52.37, 4.89), f.service.anchor("Central Station"))
+    }
+
+    @Test
+    fun `anchor returns the first candidate that carries coordinates`() = runTest {
+        val f = Fixture()
+        f.apiKey = "key"
+        f.googleReturns(
+            listOf(
+                f.place("No coords", address = "Far away 9", lat = 999.0, lon = 5.0),
+                f.place("With coords", address = "Near street 2", lat = 52.1, lon = 5.1),
+            ),
+        )
+
+        assertEquals(RouteAnchor(52.1, 5.1), f.service.anchor("ambiguous street"))
+    }
+
+    @Test
+    fun `anchor is null for a text-only resolved destination`() = runTest {
+        val f = Fixture()
+        f.apiKey = "key"
+        f.googleReturns(listOf(f.place("Somewhere", address = "Far away 9", lat = 999.0, lon = 5.0)))
+
+        assertNull(f.service.anchor("Somewhere"))
+    }
+
+    @Test
+    fun `anchor is null when the chain finds nothing and for blank queries`() = runTest {
+        val f = Fixture()
+        f.apiKey = "key"
+        f.googleReturns(emptyList())
+
+        assertNull(f.service.anchor("Nowhere lane"))
+        assertNull(f.service.anchor("   "))
     }
 
     @Test

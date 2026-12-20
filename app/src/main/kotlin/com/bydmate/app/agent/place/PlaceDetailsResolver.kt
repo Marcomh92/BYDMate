@@ -37,7 +37,8 @@ internal fun BravePlace.toPlaceDetails(): PlaceDetails? {
 }
 
 /**
- * Picks the backend for `place_details` and `call_place` and owns the honest-key rule.
+ * Picks the place backend behind `place_details` and the place fallback of `call`, and owns the
+ * honest-key rule.
  *
  * `poi_source` is the single backend choice shared with the on-route POI search: `auto` uses
  * Google when a Maps Platform key is set and falls back to OSM when Google fails, otherwise OSM;

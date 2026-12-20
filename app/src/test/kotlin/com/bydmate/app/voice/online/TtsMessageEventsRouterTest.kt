@@ -437,39 +437,75 @@ class TtsMessageEventsRouterTest {
         val releasePcm = java.util.concurrent.CountDownLatch(1)
         val pcmEntered = java.util.concurrent.CountDownLatch(1)
         val delegate = object : FakeTtsEngine() {
-            override fun playPcm(samples: FloatArray, sampleRate: Int): Boolean {
+            override fun playPcm(samples: FloatArray, sampleRate: Int): Boolean =
+                playPcm(samples, sampleRate, null)
+
+            // Mirror SherpaTtsEngine's 3-arg override: report audio-start after
+            // the first write while playPcm is still in flight (before returning).
+            // The interface default fires the callback only after the 2-arg body
+            // returns, which would never happen while blocked below.
+            override fun playPcm(samples: FloatArray, sampleRate: Int, onAudioStarted: (() -> Unit)?): Boolean {
                 pcmEntered.countDown()
+                runCatching { onAudioStarted?.invoke() }
                 // Hold message 0's playback open: its online end cannot be reported
                 // while the first write is still blocked here.
-                releasePcm.await(10, TimeUnit.SECONDS)
+                val released = releasePcm.await(10, TimeUnit.SECONDS)
                 log += "pcm"
-                return true
+                // A latch timeout is a failed write, not a silent success: if the
+                // test thread was starved past 10 s, surface it instead of passing.
+                return released
             }
 
             override fun startQueue(): TtsEngine.SpeechQueue = offline
         }
-        val r = router(delegate, SelectiveBackend("Second"), ioScope())
+        val r = router(delegate, SelectiveBackend("fails"), ioScope())
         val queue = r.startQueue()!!
         queue.setMessageListener(RecordingListener(log))
 
-        assertTrue(queue.enqueue("First message plays now. "))
+        // Message 0 spans two clauses: the first plays online, the second (still
+        // message 0, so no online boundary end is emitted) fails synthesis and,
+        // after the retry budget, switches the remainder to the local queue.
+        // Message 1 sits behind it in the clause channel and is handed off too.
+        assertTrue(queue.enqueue("First message plays now. Second clause fails here. "))
         queue.endMessage()
-        assertTrue(queue.enqueue("Second message falls back. "))
+        assertTrue(queue.enqueue("Third message falls back. "))
         queue.finish()
 
         awaitTrue { pcmEntered.count == 0L && log.contains("start0") }
-        awaitTrue { offline.enqueued.any { it.contains("Second") } && offline.listener != null }
         assertEquals("online message 0 still open", 1L, releasePcm.count)
+        assertTrue("no end0 while the first clause is still blocked, was: $log", !log.contains("end0"))
 
-        // Local id 0 maps to online message 1: the bridge must first close the
-        // still-open online message 0 (closeOnlineMessageBefore), then start1.
-        offline.fireStart(0)
-        assertTrue("end0 precedes start1, was: $log", log.indexOf("end0") in 0 until log.indexOf("start1"))
-        assertEquals("guard fired while online playback was still blocked", 1L, releasePcm.count)
-
-        offline.fireEnd(0)
-        offline.fireDrained()
+        // Unary playback is strictly sequential: the failing second clause of
+        // message 0 (and with it the switch to the local queue) can only run
+        // after this blocked write returns. Release it now — holding it would
+        // make the awaitTrue below for the local hand-off time out at 10 s.
         releasePcm.countDown()
+
+        awaitTrue { offline.enqueued.any { it.contains("Third") } && offline.listener != null }
+        assertTrue(
+            "the failed message-0 remainder was handed off first, was: ${offline.enqueued}",
+            offline.enqueued.firstOrNull()?.contains("Second clause fails") == true,
+        )
+        assertTrue("end0 still not reported after the local switch, was: $log", !log.contains("end0"))
+
+        // The local queue produced no audio for its first handed-off group
+        // (online message 0's remainder): it reports no start/end for local
+        // id 0 and starts local id 1 — online message 1 — directly. The bridge
+        // must first close the still-open online message 0
+        // (closeOnlineMessageBefore), then emit start1.
+        offline.fireStart(1)
+        assertEquals(
+            "end0 immediately precedes start1, was: $log",
+            log.indexOf("start1") - 1,
+            log.indexOf("end0"),
+        )
+        assertTrue(
+            "guard fired after online playback was released, was: $log",
+            log.indexOf("pcm") in 0 until log.indexOf("end0"),
+        )
+
+        offline.fireEnd(1)
+        offline.fireDrained()
 
         runBlocking { withTimeout(10_000) { queue.awaitPlayed() } }
         awaitTrue { log.contains("drained") }

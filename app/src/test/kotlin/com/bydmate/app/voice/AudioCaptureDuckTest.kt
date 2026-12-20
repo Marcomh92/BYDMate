@@ -2,12 +2,15 @@ package com.bydmate.app.voice
 
 import android.content.SharedPreferences
 import android.media.AudioManager
+import com.bydmate.app.split.fakeSplitSharedPrefs
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.slot
 import io.mockk.verify
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -183,9 +186,13 @@ class AudioCaptureDuckTest {
     }
 
     @Test fun `explicit volume set during duck survives session restore`() {
+        // Stateful vol: the mock stream level must follow setStreamVolume, otherwise the
+        // manual-adoption check would mistake the static mock level for a driver hand-set one.
         val audioManager = mockk<AudioManager>(relaxed = true)
+        var vol = 10
         every { audioManager.isMusicActive } returns true
-        every { audioManager.getStreamVolume(AudioManager.STREAM_MUSIC) } returns 10
+        every { audioManager.getStreamVolume(AudioManager.STREAM_MUSIC) } answers { vol }
+        every { audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, any(), 0) } answers { vol = secondArg<Int>() }
         val capture = AudioCapture(audioManager, prefsMock().first)
         val saved = capture.duckMusic()          // 10 -> 1
         capture.applyExplicitVolume(5)           // agent executed an explicit "volume 5"
@@ -208,9 +215,12 @@ class AudioCaptureDuckTest {
     }
 
     @Test fun `pendingRestoreVolume visible only while a duck is active`() {
+        // Stateful vol for the same manual-adoption reason as the explicit-volume case above.
         val audioManager = mockk<AudioManager>(relaxed = true)
+        var vol = 10
         every { audioManager.isMusicActive } returns true
-        every { audioManager.getStreamVolume(AudioManager.STREAM_MUSIC) } returns 10
+        every { audioManager.getStreamVolume(AudioManager.STREAM_MUSIC) } answers { vol }
+        every { audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, any(), 0) } answers { vol = secondArg<Int>() }
         val capture = AudioCapture(audioManager, prefsMock().first)
         assertNull(capture.pendingRestoreVolume())
         val saved = capture.duckMusic()
@@ -308,5 +318,134 @@ class AudioCaptureDuckTest {
         capture.restoreMusic(saved)
         assertFalse(capture.isDuckActive())
         verify { audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, 1, 0) }
+    }
+
+    // --- A8: manual volume adoption during a hold + transient focus substitute ---
+
+    /** Stateful STREAM_MUSIC: [vol] follows every set; [driverSet] moves it without
+     *  going through AudioCapture, simulating the driver's hand on the knob. */
+    private class StatefulAudio(initialVol: Int, backing: MutableMap<String, Any?> = mutableMapOf()) {
+        var vol: Int = initialVol
+        val audioManager: AudioManager = mockk<AudioManager>(relaxed = true).also { am ->
+            every { am.isMusicActive } returns true
+            every { am.getStreamVolume(AudioManager.STREAM_MUSIC) } answers { vol }
+            every { am.setStreamVolume(AudioManager.STREAM_MUSIC, any(), 0) } answers { vol = secondArg<Int>() }
+        }
+        val capture: AudioCapture = AudioCapture(audioManager, fakeSplitSharedPrefs(backing))
+
+        fun driverSet(level: Int) {
+            vol = level
+        }
+    }
+
+    @Test fun `manual raise during duck is adopted as restore level and crash marker`() {
+        val backing = mutableMapOf<String, Any?>()
+        val rig = StatefulAudio(20, backing)
+        val saved = rig.capture.duckForLevel(1)
+        assertEquals(20, saved)
+
+        rig.driverSet(9) // driver turned the knob during the hold
+
+        assertEquals(9, rig.capture.detectManualVolumeChange())
+        assertEquals(9, rig.capture.pendingRestoreVolume())
+        assertEquals(9, backing[AudioCapture.KEY_PRE_DUCK_VOLUME])
+
+        rig.capture.restoreMusic(saved) // any owner's restore must return the driver's 9, not 20
+        assertEquals(9, rig.vol)
+        assertFalse(rig.capture.isDuckActive())
+        assertNull(rig.capture.detectManualVolumeChange()) // no live hold any more
+        assertFalse(backing.containsKey(AudioCapture.KEY_PRE_DUCK_VOLUME))
+    }
+
+    @Test fun `no manual change is detected at the applied level or after an explicit set`() {
+        val rig = StatefulAudio(20)
+        rig.capture.duckForLevel(1)
+
+        assertNull(rig.capture.detectManualVolumeChange()) // stream still equals the applied duck level
+
+        rig.capture.applyExplicitVolume(7)
+        assertNull(rig.capture.detectManualVolumeChange()) // our own write is not a manual change
+        assertEquals(7, rig.capture.pendingRestoreVolume())
+    }
+
+    @Test fun `setDuckLevel after a manual raise clamps against the raised ceiling`() {
+        val rig = StatefulAudio(20)
+        val saved = rig.capture.duckForLevel(1)
+
+        rig.driverSet(12)
+        // A duck switch asking for 20 must not raise above the driver's adopted ceiling of 12.
+        assertTrue(rig.capture.setDuckLevel(20))
+        assertEquals(12, rig.vol)
+        assertEquals(12, rig.capture.pendingRestoreVolume())
+
+        assertTrue(rig.capture.setDuckLevel(1))
+        assertEquals(1, rig.vol)
+        assertEquals(12, rig.capture.pendingRestoreVolume())
+        rig.capture.restoreMusic(saved)
+        assertEquals(12, rig.vol)
+        assertNull(rig.capture.pendingRestoreVolume())
+    }
+
+    @Test fun `unreadable stream volume skips manual adoption and keeps the stale restore target`() {
+        val rig = StatefulAudio(20)
+        val saved = rig.capture.duckForLevel(1)
+
+        every { rig.audioManager.getStreamVolume(AudioManager.STREAM_MUSIC) } throws SecurityException("no read")
+
+        assertNull(rig.capture.detectManualVolumeChange())
+        assertEquals(20, rig.capture.pendingRestoreVolume())
+        rig.capture.restoreMusic(saved)
+        assertEquals(20, rig.vol)
+        assertFalse(rig.capture.isDuckActive())
+    }
+
+    @Test fun `transient media focus is held once with a dedicated listener and never touches volume`() {
+        val audioManager = mockk<AudioManager>()
+        val listenerSlot = slot<AudioManager.OnAudioFocusChangeListener>()
+        every {
+            audioManager.requestAudioFocus(
+                capture(listenerSlot),
+                AudioManager.STREAM_MUSIC,
+                AudioManager.AUDIOFOCUS_GAIN_TRANSIENT,
+            )
+        } returns AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        val abandonSlot = slot<AudioManager.OnAudioFocusChangeListener>()
+        every { audioManager.abandonAudioFocus(capture(abandonSlot)) } returns AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        val captureObj = AudioCapture(audioManager, prefsMock().first)
+
+        assertTrue(captureObj.requestTransientMediaFocus())
+        assertTrue(captureObj.requestTransientMediaFocus()) // second request is a no-op while held
+        verify(exactly = 1) {
+            audioManager.requestAudioFocus(
+                any<AudioManager.OnAudioFocusChangeListener>(),
+                AudioManager.STREAM_MUSIC,
+                AudioManager.AUDIOFOCUS_GAIN_TRANSIENT,
+            )
+        }
+
+        captureObj.abandonTransientMediaFocus()
+        captureObj.abandonTransientMediaFocus() // no-op once released
+        verify(exactly = 1) { audioManager.abandonAudioFocus(any<AudioManager.OnAudioFocusChangeListener>()) }
+        // Abandon uses the same dedicated listener identity as the request, never the
+        // capture session's null listener.
+        assertSame(listenerSlot.captured, abandonSlot.captured)
+        verify(exactly = 0) { audioManager.setStreamVolume(any(), any(), any()) }
+    }
+
+    @Test fun `transient media focus failure reports false and abandons nothing`() {
+        val audioManager = mockk<AudioManager>()
+        every {
+            audioManager.requestAudioFocus(
+                any<AudioManager.OnAudioFocusChangeListener>(),
+                AudioManager.STREAM_MUSIC,
+                AudioManager.AUDIOFOCUS_GAIN_TRANSIENT,
+            )
+        } returns AudioManager.AUDIOFOCUS_REQUEST_FAILED
+        val captureObj = AudioCapture(audioManager, prefsMock().first)
+
+        assertFalse(captureObj.requestTransientMediaFocus())
+        captureObj.abandonTransientMediaFocus()
+
+        verify(exactly = 0) { audioManager.abandonAudioFocus(any<AudioManager.OnAudioFocusChangeListener>()) }
     }
 }

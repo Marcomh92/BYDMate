@@ -29,10 +29,10 @@ import org.json.JSONObject
  * Places API (New) text search for one place's details, including opening hours and phone.
  *
  * This client exists separately from `GooglePlacesPoiClient` exactly because its field mask asks
- * for opening hours: that moves a call to the Places Enterprise SKU. The on-route POI search stays
- * on its deliberately narrow Pro-tier mask; widening this client's [FIELD_MASK] never raises the
- * cost of `find_on_route`. Phone fields are Enterprise-tier too, so requesting them here does not
- * raise this client's SKU.
+ * for opening hours: that moves a call to the Places Enterprise SKU. The on-route POI search
+ * (`find_chargers` and the place search behind `place_details`) stays on its deliberately narrow
+ * Pro-tier mask; widening this client's [FIELD_MASK] never raises the cost of that search. Phone
+ * fields are Enterprise-tier too, so requesting them here does not raise this client's SKU.
  *
  * The key is header-only and never logged. A blank key is a failure, not an empty result.
  */

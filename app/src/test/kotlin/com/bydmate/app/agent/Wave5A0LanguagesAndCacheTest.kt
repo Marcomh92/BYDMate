@@ -10,8 +10,6 @@ import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
-import okhttp3.mockwebserver.MockResponse
-import okhttp3.mockwebserver.MockWebServer
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -21,7 +19,7 @@ import org.junit.Test
 
 /**
  * Wave 5A-0 survivors (P4-T1): failure-phrase localization for all AssistantFailure keys,
- * weather geocode language param, settlement accept-language, and the BackupManager
+ * weather geocode language param, and the BackupManager
  * exclusion of the legacy agent_day_memory prefs key.
  */
 class Wave5A0LanguagesAndCacheTest {
@@ -103,32 +101,6 @@ class Wave5A0LanguagesAndCacheTest {
         val ruForecast = JSONObject(client.forecast(52.52, 13.405, VoiceLanguage.RU).getOrThrow())
         assertEquals("пасмурно", ruForecast.getJSONObject("now").getString("text"))
     }
-
-    @Test
-    fun `settlement search lookup sends accept language for current voice language`() = runTest {
-        val overpass = MockWebServer().apply { start() }
-        val nominatim = MockWebServer().apply { start() }
-        val minsk = requireNotNull(javaClass.classLoader?.getResource("nominatim/reverse-minsk.json")).readText()
-        try {
-            overpass.enqueue(MockResponse().setResponseCode(504))
-            nominatim.enqueue(MockResponse().setBody(minsk))
-            val client = SettlementSearchClient(OkHttpClient()).apply {
-                endpoints = listOf(overpass.url("/api/interpreter").toString())
-                nominatimUrl = nominatim.url("/reverse").toString()
-            }
-            val result = client.search(53.8946, 27.5474, 15_000, 50_000, VoiceLanguage.DE)
-            assertTrue(result.isSuccess)
-            val req = nominatim.takeRequest()
-            assertEquals("de", req.requestUrl?.queryParameter("accept-language"))
-        } finally {
-            overpass.shutdown()
-            nominatim.shutdown()
-        }
-    }
-
-
-
-
 
     @Test
     fun `backup manager excludes agent day memory from voice prefs`() {

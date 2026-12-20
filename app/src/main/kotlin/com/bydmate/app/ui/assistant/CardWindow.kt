@@ -49,6 +49,7 @@ import com.bydmate.app.assistant.core.VisibleCardKind
 import com.bydmate.app.assistant.stage.CardCountdown
 import com.bydmate.app.assistant.stage.CardHideReason
 import com.bydmate.app.assistant.stage.CardSurface
+import com.bydmate.app.assistant.stage.CardSurfaceEvent
 import com.bydmate.app.assistant.stage.CardTapListener
 import com.bydmate.app.ui.overlay.OverlayGeometry
 import com.bydmate.app.ui.overlay.OverlayLifecycleOwner
@@ -70,18 +71,25 @@ import javax.inject.Singleton
  * (150 ms) before the window is removed. [updateCountdown] drives the close ring from the
  * Stage's remaining time; a paused countdown holds the ring where it is.
  *
- * [onAnchor] is fed the current overlay geometry by the voice overlay; geometry loss or less than
- * 120 dp of room below the anchor dismisses the card, and an updated anchor moves/resizes the
- * existing window without restarting the ring. It is called with the current geometry before the
- * first [showCard] and again on every anchor change. A card shown before any anchor is held
- * pending and presented once [onAnchor] delivers a non-null geometry (until then, or when it has
- * no room below the anchor, or without the overlay permission (`Settings.canDrawOverlays`), it
- * is logged and stays hidden — [CardSurface.showCard] returns Unit, so the Stage cannot observe
- * the drop). A card hidden while pending is not presented later.
- * Taps are reported to [listener] on the main thread and only while the card is visible; the
- * window never calls the Stage.
+ * [onAnchor] is fed the current overlay geometry by the voice overlay. [showCard] checks the
+ * card surface's preconditions synchronously on the calling thread — a known anchor, the
+ * overlay permission (`Settings.canDrawOverlays`) and enough room below the anchor — and
+ * returns false when one is missing or when an inline main-thread attach fails, so the Stage
+ * reports the card dropped instead of shown. Otherwise it returns true and reports the outcome
+ * through the `onEvent` callback: [CardSurfaceEvent.Attached] once the window holds the card
+ * (before the call returns on the main thread, later on the main thread when the show was
+ * posted), [CardSurfaceEvent.AttachFailed] when that posted attach fails, and
+ * [CardSurfaceEvent.Dismissed] before an anchor geometry update destroys the still-visible card.
+ * [lastAnchor] keeps the last non-null geometry: a null geometry (the overlay hid when the
+ * voice session ended) is ignored and does not dismiss a visible card, so cards live for their
+ * Card time after the session ends (Section 4.10). A non-null update moves/resizes the window
+ * without restarting the ring; only a non-null anchor with no room below it dismisses the card
+ * (see [applyGeometry]). Taps are reported to [listener] on the main thread and only while the
+ * card is visible; the window never calls the Stage directly. The surface callback runs on the
+ * main thread and must not block.
  *
- * All entry points may be called from any thread; the work is posted to the main looper.
+ * All entry points may be called from any thread: the [showCard] precondition check runs on the
+ * caller's thread against [lastAnchor], and window work is posted to the main looper.
  */
 @Singleton
 class CardWindow @Inject constructor(
@@ -93,34 +101,60 @@ class CardWindow @Inject constructor(
 
     private val main = Handler(Looper.getMainLooper())
     private val state = MutableStateFlow<CardPresentation?>(null)
-    private var geometry: OverlayGeometry? = null
+
+    /**
+     * Last non-null overlay geometry. Kept when the overlay hides ([onAnchor] with null), so a
+     * card shown while the voice overlay was up outlives the voice session for its Card time
+     * (Section 4.10); written on the main thread and read from any thread by [showCard].
+     */
+    @Volatile
+    private var lastAnchor: OverlayGeometry? = null
     private var window: WindowHandle? = null
     private var windowLayout: CardWindowLayout? = null
-    /** A card shown before any anchor arrived; presented as soon as [applyGeometry] gets one. */
-    private var pendingShow: Pair<CardSpec, CardCountdown>? = null
+
+    /** Callback of the card attached (or being shown) in the window; main thread only. */
+    private var surfaceCallback: SurfaceCallback? = null
 
     @Volatile
     private var measured: CardContentMeasure? = null
 
-    override fun showCard(card: CardSpec, countdown: CardCountdown) = onMain(main) { showLocked(card, countdown) }
+    override fun showCard(
+        card: CardSpec,
+        countdown: CardCountdown,
+        onEvent: (CardSurfaceEvent) -> Unit,
+    ): Boolean {
+        val anchor = lastAnchor ?: run {
+            Log.w(TAG, "showCard(${card.id}): no anchor known; card not shown")
+            return false
+        }
+        if (!Settings.canDrawOverlays(context)) {
+            Log.w(TAG, "showCard(${card.id}): SYSTEM_ALERT_WINDOW is not granted; card not shown")
+            return false
+        }
+        val profile = displayProfileOf(context)
+        if (computeAssistantCardLayout(anchor, profile, card.kind) == null) {
+            Log.w(TAG, "showCard(${card.id}): no room below the anchor; card not shown")
+            return false
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) return showLocked(card, countdown, profile, onEvent)
+        main.post {
+            if (!showLocked(card, countdown, profile, onEvent)) onEvent(CardSurfaceEvent.AttachFailed(card.id))
+        }
+        return true
+    }
 
     override fun updateCountdown(cardId: String, countdown: CardCountdown) = onMain(main) {
         val current = state.value
         if (current != null && current.card.id == cardId) {
             state.value = current.copy(countdown = countdown)
-        } else {
-            pendingShow?.takeIf { it.first.id == cardId }?.let { pending ->
-                pendingShow = pending.first to countdown
-            }
         }
     }
 
     override fun hideCard(cardId: String, reason: CardHideReason) = onMain(main) {
-        val current = state.value
-        if (current == null) {
-            if (pendingShow?.first?.id == cardId) pendingShow = null
-            return@onMain
-        }
+        // Only the callback of the hidden card is released: hiding the card this one replaced
+        // must not drop the live callback of its replacement.
+        if (surfaceCallback?.cardId == cardId) surfaceCallback = null
+        val current = state.value ?: return@onMain
         if (current.card.id != cardId || current.hidden) return@onMain
         Log.d(TAG, "hideCard($cardId, ${reason.wire})")
         state.value = current.copy(hidden = true)
@@ -128,12 +162,15 @@ class CardWindow @Inject constructor(
 
     /**
      * Places the card below the overlay anchor: `x` from [geometry], bottom below the lower of
-     * the pill and dialog plus 8 dp, clamped to the screen. `null` means the voice overlay lost
-     * its anchor: the visible card is dismissed at once (no fade) and a pending show is cleared.
+     * the pill and dialog plus 8 dp, clamped to the screen. [geometry] is remembered as the
+     * last-known anchor: a `null` (the voice overlay hid when the voice session ended) is
+     * ignored and never dismisses a visible card, so the card lives out its Card time
+     * (Section 4.10). A non-null geometry moves/resizes a visible window, dismissing it only
+     * when there is no room below the new anchor.
      *
-     * Preferred before the first [showCard] (P2-U4 feeds it the voice overlay's current
-     * geometry at startup and on every change). A show that arrives before any anchor is held
-     * pending and presented once the first non-null geometry arrives ([hideCard] clears it).
+     * Preferred before the first [showCard] (P2-U4 feeds it the voice overlay's current geometry
+     * at startup and on every change). A [showCard] arriving before any anchor is refused
+     * (`false`) so the Stage reports the card dropped.
      */
     internal fun onAnchor(geometry: OverlayGeometry?) = onMain(main) { applyGeometry(geometry) }
 
@@ -162,24 +199,31 @@ class CardWindow @Inject constructor(
         )
     }
 
-    private fun showLocked(card: CardSpec, countdown: CardCountdown) {
-        val anchor = geometry
-        val profile = displayProfileOf(context)
-        val targetLayout = anchor?.let { computeAssistantCardLayout(it, profile, card.kind) } ?: run {
-            if (anchor == null) {
-                // Retry once the anchor arrives (applyGeometry presents the pending card).
-                pendingShow = card to countdown
-                Log.w(TAG, "showCard(${card.id}): no anchor yet (onAnchor was not called); waiting for the anchor")
-            } else {
-                Log.w(TAG, "showCard(${card.id}): no room below the anchor; card stays hidden")
-            }
-            return
+    /**
+     * Shows [card] in the attached (or newly attached) window. Main thread only; returns false
+     * when the anchor no longer leaves room or the window could not be attached (logged), leaving
+     * any previously visible card and its callback untouched. On success the callback is stored
+     * and [CardSurfaceEvent.Attached] is reported after the window state holds the card.
+     */
+    private fun showLocked(
+        card: CardSpec,
+        countdown: CardCountdown,
+        profile: CardDisplayProfile,
+        onEvent: (CardSurfaceEvent) -> Unit,
+    ): Boolean {
+        val anchor = lastAnchor ?: run {
+            Log.w(TAG, "showLocked(${card.id}): no anchor known; card stays hidden")
+            return false
         }
-        pendingShow = null
-        if (window == null && !attachWindow(targetLayout)) return
+        val targetLayout = computeAssistantCardLayout(anchor, profile, card.kind) ?: run {
+            Log.w(TAG, "showCard(${card.id}): no room below the anchor; card stays hidden")
+            return false
+        }
+        if (window == null && !attachWindow(targetLayout)) return false
         windowLayout = targetLayout
         window?.let { updateWindowLayout(it, targetLayout) }
         measured = null
+        surfaceCallback = SurfaceCallback(card.id, onEvent)
         state.value = CardPresentation(
             card = card,
             countdown = countdown,
@@ -189,24 +233,32 @@ class CardWindow @Inject constructor(
             maxHeightPx = targetLayout.maxHeightPx,
             hidden = false,
         )
+        // Emitted after the state holds the card: the callback may synchronously hide the
+        // replaced card, which must already see the new presentation in place.
+        onEvent(CardSurfaceEvent.Attached(card.id))
+        return true
     }
 
     private fun applyGeometry(newGeometry: OverlayGeometry?) {
-        geometry = newGeometry
-        val current = state.value
         if (newGeometry == null) {
-            pendingShow = null
-            dismiss()
+            // The voice overlay hid (its geometry is null while hidden): keep the last-known
+            // anchor so a visible card is not dismissed and lives out its Card time (Section 4.10).
             return
         }
-        if (current == null) {
-            val pending = pendingShow ?: return
-            pendingShow = null
-            showLocked(pending.first, pending.second)
-            return
-        }
+        lastAnchor = newGeometry
+        val current = state.value ?: return
         val profile = displayProfileOf(context)
         val nextLayout = computeAssistantCardLayout(newGeometry, profile, current.card.kind) ?: run {
+            // No room below the new anchor: the window is destroyed. A visible card (not fading
+            // out) is reported Dismissed first, with its callback released so a re-entrant hide
+            // cannot report twice, so the Stage hides a card the driver can no longer see;
+            // lastAnchor stays at the no-room anchor, so a later showCard refuses until a roomier
+            // anchor arrives.
+            if (!current.hidden) {
+                val callback = surfaceCallback?.takeIf { it.cardId == current.card.id }
+                surfaceCallback = null
+                callback?.onEvent(CardSurfaceEvent.Dismissed(current.card.id))
+            }
             dismiss()
             return
         }
@@ -222,6 +274,7 @@ class CardWindow @Inject constructor(
         window?.destroy()
         window = null
         windowLayout = null
+        surfaceCallback = null
         measured = null
         state.value = null
     }
@@ -374,6 +427,9 @@ private data class CardPresentation(
 )
 
 private data class CardContentMeasure(val cardId: String, val widthPx: Int, val heightPx: Int)
+
+/** The show callback of one card, kept while that card is attached (main thread only). */
+private class SurfaceCallback(val cardId: String, val onEvent: (CardSurfaceEvent) -> Unit)
 
 /** Tap relays forwarded to [CardWindow.listener]; functions, so the holder needs no stability. */
 private class CardTapCallbacks(

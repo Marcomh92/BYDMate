@@ -1,7 +1,6 @@
 package com.bydmate.app.voice
 
 import android.content.Context
-import com.bydmate.app.agent.SentenceChunker
 import com.bydmate.app.assistant.memory.MemoryStore
 import com.bydmate.app.assistant.ports.ComfortPreference
 import com.bydmate.app.data.local.entity.ActionDef
@@ -150,30 +149,6 @@ class Wave5CSpeechAndBargeInTest {
         assertTrue(preserved, preserved.contains("кПа"))
         assertTrue(preserved, preserved.contains("мВ"))
         assertTrue(preserved, preserved.contains("HUD"))
-    }
-
-    @Test fun `SentenceChunker splits first long sentence on comma after position 35`() {
-        val c = SentenceChunker()
-        val longSentence = "До ближайшей быстрой зарядки примерно двадцать пять километров, а до дома хватит с запасом."
-        val out = c.feed(longSentence)
-
-        assertEquals(1, out.size)
-        assertTrue(out[0], out[0].contains("До ближайшей") && out[0].contains("километров"))
-        assertFalse(out[0], out[0].contains("хватит"))
-        assertEquals("а до дома хватит с запасом.", c.flush())
-    }
-
-    @Test fun `SentenceChunker ignores decimal comma and does not split second sentence on comma`() {
-        val c1 = SentenceChunker()
-        val decimalText = "Температура в салоне сейчас ровно 22,5 и ехать ещё примерно пятьдесят минут"
-        assertTrue(c1.feed(decimalText).isEmpty())
-        assertEquals(decimalText, c1.flush())
-
-        val c2 = SentenceChunker()
-        assertEquals(listOf("Короткое первое предложение."), c2.feed("Короткое первое предложение. "))
-        val second = "Во втором длинном предложении тоже есть длинная часть до запятой, но она не режется по запятой"
-        assertTrue(c2.feed(second).isEmpty())
-        assertEquals(second, c2.flush())
     }
 
     @Test fun `DriverPreferenceResolver applies climate_pref and seat_pref to offline commands`() {

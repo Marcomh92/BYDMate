@@ -4,8 +4,8 @@ import com.bydmate.app.data.remote.DiParsData
 
 /** Runtime gate for voice sessions: whether voice is enabled (master switch)
  *  and the current vehicle snapshot used to enforce dispatcher safety blocks
- *  (e.g. the >80 km/h window-open block). Injected so the orchestrator stays
- *  free of Context/service statics and is unit-testable. */
+ *  (e.g. the >80 km/h window-open block). Injected so the voice controller, the Stage
+ *  and the assistant services stay free of Context/service statics and are unit-testable. */
 interface VoiceGate {
     fun isEnabled(): Boolean
     fun vehicleSnapshot(): DiParsData?
@@ -22,7 +22,9 @@ interface VoiceGate {
 
     /**
      * Seconds the mic stays open after a statement (`assistant_follow_up_sec`); 0 closes right
-     * away. Defaults to 8 s, matching `AssistantSettings.DEFAULT_FOLLOW_UP_SEC`.
+     * away. The Stage opens a window of this length after an agent reply and the voice
+     * controller after a done offline command. Defaults to 8 s, matching
+     * `AssistantSettings.DEFAULT_FOLLOW_UP_SEC`.
      */
     fun followUpSeconds(): Int = 8
 

@@ -42,7 +42,7 @@ class ConversationStore(
 ) {
     private var live: Conversation? = null
 
-    /** The live conversation, or null before the first turn and after [invalidate]. */
+    /** The live conversation, or null before the first turn. */
     @Synchronized
     fun current(): Conversation? = live
 
@@ -89,17 +89,6 @@ class ConversationStore(
         if (!compactor.shouldCompact(conversation)) return false
         compactLocked(conversation, now)
         return true
-    }
-
-    /** Ends the live conversation without an "earlier today" digest; the next acquire starts fresh. */
-    @Synchronized
-    fun invalidate() {
-        live = null
-    }
-
-    /** Clears the "earlier today" digests; the forget-everything seam (Section 4.12). */
-    fun clearEarlierToday() {
-        earlierToday?.clear()
     }
 
     private fun compactLocked(conversation: Conversation, now: Long): Conversation {

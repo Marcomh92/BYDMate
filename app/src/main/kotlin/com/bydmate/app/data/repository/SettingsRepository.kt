@@ -37,9 +37,8 @@ open class SettingsRepository @Inject constructor(
 
     /**
      * Registers [listener] to run after a setting that changes the frozen session schema is
-     * written through [setString] or [setStrings]: [KEY_BRAVE_API_KEY]. The agent orchestrator
-     * uses it to drop its frozen session system/schema cache, whose `web_search` variant depends
-     * on that key.
+     * written through [setString] or [setStrings]: [KEY_BRAVE_API_KEY]. A listener can drop a
+     * cached session system/schema whose `web_search` variant depends on that key.
      *
      * Listeners run synchronously on the writer's coroutine thread right after the write and
      * must not block or throw; a throwing listener is isolated and does not affect other
@@ -112,14 +111,12 @@ open class SettingsRepository @Inject constructor(
         const val KEY_GOOGLE_MAPS_API_KEY = "google_maps_api_key"
         /** "auto" | "osm" | "google" | "brave"; blank = auto = Google when
          *  [KEY_GOOGLE_MAPS_API_KEY] is set, else OSM. "brave" is explicit only. This is the
-         *  single backend choice for `place_details`, `call_place` and on-route POI search. */
+         *  single backend choice for `place_details` (on-route searches included) and the place
+         *  fallback of `call`. */
         const val KEY_POI_SOURCE = "poi_source"
 
-        /** Seconds a re-trigger still continues the conversation; blank = [DEFAULT_SESSION_RESUME_WINDOW_SEC]. */
+        /** Legacy key from the v1 idle window: kept so the migration and backup parts can read it. */
         const val KEY_SESSION_RESUME_WINDOW_SEC = "session_resume_window_sec"
-        const val DEFAULT_SESSION_RESUME_WINDOW_SEC = 45
-        const val MIN_SESSION_RESUME_WINDOW_SEC = 10
-        const val MAX_SESSION_RESUME_WINDOW_SEC = 300
         const val KEY_GOOGLE_MODEL = "google_model"
         const val KEY_CUSTOM_NAME = "custom_llm_name"
         const val KEY_CUSTOM_BASE_URL = "custom_llm_base_url"
@@ -320,10 +317,10 @@ open class SettingsRepository @Inject constructor(
     /**
      * One-time migration of the retired `place_details_enabled` toggle: a stored "false" moves
      * the user's intent to `poi_source=brave` when no explicit backend was chosen, and marks the
-     * legacy key "true" so the migration is not repeated. Existing `place_details`, `call_place`
-     * and on-route searches all follow `poi_source`; the legacy key stays readable for backups.
-     * Called at every backend read path: `PlaceDetailsResolver.lookup` and
-     * `PoiBackendResolver.search`.
+     * legacy key "true" so the migration is not repeated. Existing `place_details` searches
+     * (on-route ones included) and the place fallback of `call` all follow `poi_source`; the
+     * legacy key stays readable for backups. Called at every backend read path:
+     * `PlaceDetailsResolver.lookup` and `PoiBackendResolver.search`.
      */
     suspend fun migrateLegacyPlaceDetailsToggle() {
         val legacy = getString(KEY_PLACE_DETAILS_ENABLED, "")
@@ -776,15 +773,6 @@ open class SettingsRepository @Inject constructor(
 
     suspend fun isAgentEnabled(): Boolean = getString(KEY_AGENT_ENABLED, "false") == "true"
     suspend fun setAgentEnabled(enabled: Boolean) = setString(KEY_AGENT_ENABLED, enabled.toString())
-
-    /**
-     * How long after one answer a re-trigger still continues the same conversation.
-     * Clamped to [MIN_SESSION_RESUME_WINDOW_SEC]–[MAX_SESSION_RESUME_WINDOW_SEC] so a bad stored
-     * value can neither end every conversation nor keep one alive all day.
-     */
-    suspend fun sessionResumeWindowSec(): Int =
-        (getString(KEY_SESSION_RESUME_WINDOW_SEC, "").toIntOrNull() ?: DEFAULT_SESSION_RESUME_WINDOW_SEC)
-            .coerceIn(MIN_SESSION_RESUME_WINDOW_SEC, MAX_SESSION_RESUME_WINDOW_SEC)
 
     /**
      * One-shot: if KEY_DATA_SOURCE is still "DIPLUS" (persisted by a pre-native-stack

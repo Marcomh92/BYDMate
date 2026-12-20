@@ -25,8 +25,10 @@ import com.bydmate.app.assistant.stage.CallDialer
 import com.bydmate.app.assistant.stage.CardCountdown
 import com.bydmate.app.assistant.stage.CardHideReason
 import com.bydmate.app.assistant.stage.CardSurface
+import com.bydmate.app.assistant.stage.CardSurfaceEvent
 import com.bydmate.app.assistant.stage.ListeningOutput
 import com.bydmate.app.assistant.stage.ListeningOutputSink
+import com.bydmate.app.assistant.stage.ReplyPresentation
 import com.bydmate.app.assistant.stage.SpeechEventListener
 import com.bydmate.app.assistant.stage.SpeechQueueHandle
 import com.bydmate.app.assistant.stage.Stage
@@ -36,10 +38,7 @@ import com.bydmate.app.assistant.stage.StageTimer
 import com.bydmate.app.assistant.stage.TranscriptSink
 import com.bydmate.app.assistant.tools.Tool
 import com.bydmate.app.assistant.voice.AssistantVoiceBridge
-import com.bydmate.app.assistant.voice.CardAnchor
-import com.bydmate.app.assistant.voice.CardAnchorSink
 import com.bydmate.app.assistant.voice.VoiceSessionPort
-import com.bydmate.app.assistant.voice.VoicePick
 import com.bydmate.app.voice.VoiceLanguage
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -145,16 +144,111 @@ class FakeStageSpeech : StageSpeech {
     fun allTexts(): List<String> = handles.flatMap { it.spokenTexts() }
 }
 
-/** Fake [CardSurface] recording every show, countdown update and hide in order. */
+/**
+ * Fake [CardSurface] recording every show, countdown update and hide in order.
+ *
+ * [showResult] models the A6 surface contract: when false, [showCard] refuses on the calling
+ * thread (no anchor, no room, or no overlay permission in production) and the attempt is
+ * recorded only in [showAttempts] — nothing joins [shownCards]/[shown], so the Stage must
+ * report the card dropped (`NOT_SHOWN`), never shown. When true the default is the
+ * production main-thread path: the card is recorded shown and `Attached` fires synchronously
+ * inside [showCard], preserving every pre-callback test.
+ *
+ * [deferAttach] models a posted (off-main) show instead: [showCard] accepts and returns true
+ * but nothing is shown and no event fires until the test drives [fireAttached] or
+ * [fireAttachFailed] for that card id. [fireDismissed] is valid only while a card is attached
+ * and not yet hidden. A show callback stays live until [hideCard] for its card id or an
+ * attach failure/dismissal releases it (mirroring `CardWindow`); firing an event for a card
+ * with no live callback is a no-op. Every delivered event is recorded in [firedEvents].
+ *
+ * The `redeliver*` hooks deliberately diverge from that tidy model: production `hideCard`
+ * cannot cancel a show already posted to the main thread, so a late `Attached`/`AttachFailed`
+ * can reach the Stage after its candidate was superseded, expired or closed, and a repeated
+ * `Dismissed` can reach it after the card hid. The redelivery hooks invoke the callback
+ * captured at `showCard` time without touching pending/shown state, so Stage tests exercise
+ * the Stage's own stale-token guards instead of this fake's bookkeeping.
+ */
 class FakeCardSurface : CardSurface {
+    var showResult: Boolean = true
+
+    /** Accepted shows wait for [fireAttached]/[fireAttachFailed] instead of attaching inline. */
+    var deferAttach: Boolean = false
+
+    val showAttempts: MutableList<CardSpec> = ArrayList()
     val shownCards: MutableList<CardSpec> = ArrayList()
     val shown: MutableList<Pair<String, CardCountdown>> = ArrayList()
     val hidden: MutableList<Pair<String, CardHideReason>> = ArrayList()
     val countdowns: MutableList<Pair<String, CardCountdown>> = ArrayList()
 
-    override fun showCard(card: CardSpec, countdown: CardCountdown) {
-        shownCards += card
-        shown += card.id to countdown
+    /** Every surface event this fake delivered to a show callback, in order. */
+    val firedEvents: MutableList<CardSurfaceEvent> = ArrayList()
+
+    private val pendingShows: MutableMap<String, Pair<CardSpec, CardCountdown>> = HashMap()
+    private val liveCallbacks: MutableMap<String, (CardSurfaceEvent) -> Unit> = HashMap()
+
+    /** Every accepted show's callback, never cleared; the target of the `redeliver*` hooks. */
+    private val capturedCallbacks: MutableMap<String, (CardSurfaceEvent) -> Unit> = HashMap()
+
+    override fun showCard(card: CardSpec, countdown: CardCountdown, onEvent: (CardSurfaceEvent) -> Unit): Boolean {
+        showAttempts += card
+        if (!showResult) return false
+        liveCallbacks[card.id] = onEvent
+        capturedCallbacks[card.id] = onEvent
+        if (deferAttach) {
+            pendingShows[card.id] = card to countdown
+        } else {
+            markAttached(card, countdown)
+            fire(CardSurfaceEvent.Attached(card.id))
+        }
+        return true
+    }
+
+    /** Completes a deferred show: the card joins the shown recordings and `Attached` fires. */
+    fun fireAttached(cardId: String) {
+        val (card, countdown) = pendingShows.remove(cardId) ?: return
+        markAttached(card, countdown)
+        fire(CardSurfaceEvent.Attached(cardId))
+    }
+
+    /** Fails a deferred show: the card never becomes visible and `AttachFailed` fires. */
+    fun fireAttachFailed(cardId: String) {
+        if (pendingShows.remove(cardId) == null) return
+        val callback = liveCallbacks.remove(cardId) ?: return
+        val event = CardSurfaceEvent.AttachFailed(cardId)
+        firedEvents += event
+        callback(event)
+    }
+
+    /**
+     * Delivers a late `Attached` to the callback captured at show time, as a posted
+     * production show can after the Stage already dropped the candidate. Shown/pending
+     * recordings are untouched: only the Stage's stale-token guard can keep it inert.
+     */
+    fun redeliverAttached(cardId: String) = redeliver(CardSurfaceEvent.Attached(cardId))
+
+    /** Delivers a late `AttachFailed`; see [redeliverAttached]. */
+    fun redeliverAttachFailed(cardId: String) = redeliver(CardSurfaceEvent.AttachFailed(cardId))
+
+    /** Delivers a repeated `Dismissed`; see [redeliverAttached]. */
+    fun redeliverDismissed(cardId: String) = redeliver(CardSurfaceEvent.Dismissed(cardId))
+
+    private fun redeliver(event: CardSurfaceEvent) {
+        val callback = capturedCallbacks[event.cardId] ?: return
+        firedEvents += event
+        callback(event)
+    }
+
+    /**
+     * Destroys a still-visible attached card (anchor geometry with no room): the callback is
+     * released before `Dismissed` fires, mirroring `CardWindow.applyGeometry`. No-op for a
+     * card that never attached or was already hidden.
+     */
+    fun fireDismissed(cardId: String) {
+        if (pendingShows.containsKey(cardId)) return
+        val callback = liveCallbacks.remove(cardId) ?: return
+        val event = CardSurfaceEvent.Dismissed(cardId)
+        firedEvents += event
+        callback(event)
     }
 
     override fun updateCountdown(cardId: String, countdown: CardCountdown) {
@@ -163,6 +257,20 @@ class FakeCardSurface : CardSurface {
 
     override fun hideCard(cardId: String, reason: CardHideReason) {
         hidden += cardId to reason
+        // Hiding a card releases its show callback and drops any unattached pending show of
+        // it, so a late fire* for that id stays inert; other cards are untouched.
+        liveCallbacks.remove(cardId)
+        pendingShows.remove(cardId)
+    }
+
+    private fun markAttached(card: CardSpec, countdown: CardCountdown) {
+        shownCards += card
+        shown += card.id to countdown
+    }
+
+    private fun fire(event: CardSurfaceEvent) {
+        firedEvents += event
+        liveCallbacks[event.cardId]?.invoke(event)
     }
 }
 
@@ -201,14 +309,38 @@ class RecordingDialer : CallDialer {
 /** Fake [VoiceSessionPort]: flows the test emits into, outputs recorded. */
 class FakeVoiceSessionPort : VoiceSessionPort {
     override val utterances = MutableSharedFlow<String>(extraBufferCapacity = 64)
-    override val picks = MutableSharedFlow<VoicePick>(extraBufferCapacity = 64)
     override val sessionEnded = MutableSharedFlow<Unit>(extraBufferCapacity = 64)
     override val bargeIns = MutableSharedFlow<Unit>(extraBufferCapacity = 64)
+    override val localUtterances = MutableSharedFlow<Unit>(extraBufferCapacity = 64)
     override val driverSpeaking = MutableStateFlow(false)
-    override val cardAnchor = MutableStateFlow<CardAnchor?>(null)
 
     val listeningOutputs: MutableList<ListeningOutput> = ArrayList()
     var tapIgnoredCount: Int = 0
+
+    /** Tests flip this to model a closed voice session; [openSession] success reopens it. */
+    var sessionOpen: Boolean = true
+
+    override val isSessionOpen: Boolean
+        get() = sessionOpen
+
+    /** Result [openSession] reports when no [openSessionHook] is set. */
+    var openSessionResult: Boolean = true
+
+    /** Every [openSession] attempt as (mode, windowMs), in order. */
+    val openSessionCalls: MutableList<Pair<com.bydmate.app.assistant.stage.ListeningMode, Long>> = ArrayList()
+
+    /**
+     * Optional reentrant hook replacing the default [openSession] outcome: lets a test deliver a
+     * newer listening output from inside the open attempt (the bridge's async-open race).
+     */
+    var openSessionHook: ((com.bydmate.app.assistant.stage.ListeningMode, Long) -> Boolean)? = null
+
+    override fun openSession(mode: com.bydmate.app.assistant.stage.ListeningMode, windowMs: Long): Boolean {
+        openSessionCalls += mode to windowMs
+        openSessionHook?.let { return it(mode, windowMs) }
+        if (openSessionResult) sessionOpen = true
+        return openSessionResult
+    }
 
     override fun applyListening(output: ListeningOutput) {
         listeningOutputs += output
@@ -222,16 +354,16 @@ class FakeVoiceSessionPort : VoiceSessionPort {
         check(utterances.tryEmit(text)) { "utterance buffer full" }
     }
 
-    fun pick(pick: VoicePick) {
-        check(picks.tryEmit(pick)) { "pick buffer full" }
-    }
-
     fun bargeIn() {
         check(bargeIns.tryEmit(Unit)) { "barge-in buffer full" }
     }
 
     fun endSession() {
         check(sessionEnded.tryEmit(Unit)) { "session-end buffer full" }
+    }
+
+    fun emitLocalUtterance() {
+        check(localUtterances.tryEmit(Unit)) { "local-utterance buffer full" }
     }
 }
 
@@ -254,7 +386,7 @@ class P2Harness(
     val surface = FakeCardSurface()
     val transcript = RecordingTranscript()
     val dialerRequests: MutableList<com.bydmate.app.assistant.capabilities.DialRequest> = ArrayList()
-    val anchors: MutableList<CardAnchor?> = ArrayList()
+    val replyPresentations: MutableList<ReplyPresentation> = ArrayList()
     val port = FakeVoiceSessionPort()
     val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
 
@@ -273,6 +405,10 @@ class P2Harness(
         },
         callDialer = CallDialer { request -> dialerRequests += request },
         onSurfaceEvent = { event -> bridgeRef?.onSurfaceEvent(event) },
+        onReplyPresented = { event ->
+            replyPresentations += event
+            bridgeRef?.onReplyPresented(event)
+        },
         liveContext = LiveContextProvider.Empty,
         clock = mono::nowMs,
         wallClock = wall::nowMs,
@@ -324,7 +460,6 @@ class P2Harness(
         store = store,
         confirmationCards = ConfirmationCardFactory(),
         settings = settings,
-        anchorSink = CardAnchorSink { anchor -> anchors += anchor },
         scope = scope,
     )
 

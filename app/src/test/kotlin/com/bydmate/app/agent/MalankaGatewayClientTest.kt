@@ -1,5 +1,7 @@
 package com.bydmate.app.agent
 
+import com.bydmate.app.data.charging.MalankaGatewayClient
+import com.bydmate.app.data.charging.StationStatus
 import kotlinx.coroutines.test.runTest
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.Dispatcher

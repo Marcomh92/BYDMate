@@ -1,13 +1,15 @@
 package com.bydmate.app.assistant.entities
 
 /**
- * Per-conversation entity registry: allocates refs and holds entities by ref (Section 4.8).
+ * Per-conversation entity registry: allocates refs, holds entities by ref and finds a stored
+ * entity by its device lookup key so repeated lookups reuse one ref (Section 4.8).
  *
  * Counters only advance, so a ref is never reused within a conversation. The store survives
  * history compaction (the conversation keeps it) and dies with its conversation. All members are
  * thread-safe and non-suspending: callers that need richer detail fetch it themselves within a
  * 2 s budget and hand the result to [upgrade].
  */
+@Suppress("TooManyFunctions") // ref allocation, kind-scoped accessors and lookup-key reuse share one locked store
 class EntityStore {
     private val counters = mutableMapOf<EntityKind, Int>()
     private val entities = LinkedHashMap<EntityRef, Entity>()
@@ -46,6 +48,34 @@ class EntityStore {
 
     /** Returns the contact stored at [ref], or null when it is absent or another kind. */
     fun contact(ref: EntityRef): Entity.Contact? = get(ref) as? Entity.Contact
+
+    /**
+     * Returns the contact stored for [lookupKey], or null when no stored contact carries it.
+     *
+     * Reuse the returned entity instead of allocating a fresh ref when a by-name lookup resolves
+     * the same provider key again, so a confirmation retry targets the same ref.
+     */
+    @Synchronized
+    fun contactByLookupKey(lookupKey: String): Entity.Contact? {
+        if (lookupKey.isBlank()) return null
+        return entities.values.firstNotNullOfOrNull { entity ->
+            (entity as? Entity.Contact)?.takeIf { it.lookupKey == lookupKey }
+        }
+    }
+
+    /**
+     * Returns the place stored for [providerId], or null when no stored place carries it.
+     *
+     * Reuse the returned entity instead of allocating a fresh ref when a by-name lookup resolves
+     * the same provider id again, so a confirmation retry targets the same ref.
+     */
+    @Synchronized
+    fun placeByProviderId(providerId: String): Entity.Place? {
+        if (providerId.isBlank()) return null
+        return entities.values.firstNotNullOfOrNull { entity ->
+            (entity as? Entity.Place)?.takeIf { it.providerId == providerId }
+        }
+    }
 
     /** Returns the address stored at [ref], or null when it is absent or another kind. */
     fun address(ref: EntityRef): Entity.Address? = get(ref) as? Entity.Address

@@ -354,7 +354,7 @@ internal fun SmartHomeSection(state: SettingsUiState, viewModel: SettingsViewMod
             state.aliceSaveStatus?.let {
                 Text(it, color = colors.accentGreen, fontSize = 12.sp)
             }
-            SettingHint("Polling опрашивает сервер и выполняет команды через BYDMate")
+            SettingHint(stringResource(R.string.settings_help_polling_hint))
         }
     }
 }

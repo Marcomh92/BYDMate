@@ -22,6 +22,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /** Card tools, validator, entity factories and the default-card policy (Section 4.11, P1-U7). */
+@Suppress("LargeClass") // one suite per card surface, sharing the ScopeFixture/putPlace wiring
 class CardToolsTest {
 
     private fun json(result: com.bydmate.app.assistant.tools.ToolResult) = JSONObject(result.json)
@@ -87,6 +88,32 @@ class CardToolsTest {
         val card = factory.card("k1", place)!!
 
         assertEquals(listOf("Navigate"), card.buttons.map { it.label })
+    }
+
+    @Test
+    fun `place card with a non-dialable phone text has no call button`() = runTest {
+        val factory = EntityCardFactory(routes = FakePorts().routeStatus)
+        val scope = ScopeFixture()
+        val place = putPlace(scope, Section5Fixtures.ahDamrak).copy(phone = "call the shop")
+
+        val card = factory.card("k1", place)!!
+
+        assertEquals(
+            "a phone string without digits must not offer a Call button",
+            listOf("Navigate"),
+            card.buttons.map { it.label },
+        )
+    }
+
+    @Test
+    fun `place card with a formatted phone keeps the call button after navigate`() = runTest {
+        val factory = EntityCardFactory(routes = FakePorts().routeStatus)
+        val scope = ScopeFixture()
+        val place = putPlace(scope, Section5Fixtures.ahDamrak).copy(phone = "+31 20 555 0102")
+
+        val card = factory.card("k1", place)!!
+
+        assertEquals(listOf("Navigate", "Call"), card.buttons.map { it.label })
     }
 
     @Test
@@ -500,6 +527,210 @@ class CardToolsTest {
         assertEquals("Which one?", card.title)
         assertEquals(3, card.rows.size)
         assertEquals("Albert Heijn Centraal Station", (card.rows.first() as ListCardRow.Ref).name)
+    }
+
+    // --- A3: multiple from call/navigate/set_place, and the harness battery card ----
+
+    private fun multipleEvent(toolName: String, refs: List<String>, ok: Boolean = true): TurnToolEvent {
+        val matches = refs.joinToString(",") { ref -> "{\"ref\":\"$ref\"}" }
+        return TurnToolEvent(
+            toolName,
+            ok = ok,
+            status = "multiple",
+            resultJson = """{"ok":$ok,"status":"multiple","matches":[$matches]}""",
+        )
+    }
+
+    private fun batteryEvent(
+        topics: String,
+        status: String = "snapshot",
+        ok: Boolean = true,
+    ) = TurnToolEvent(
+        "vehicle_status",
+        ok = ok,
+        status = status,
+        resultJson = """{"ok":$ok,"status":"$status","topics":{$topics}}""",
+    )
+
+    @Test
+    fun `default policy lists multiple matches from call navigate and set_place`() = runTest {
+        val scope = ScopeFixture()
+        val first = putPlace(scope, Section5Fixtures.ahCentraal)
+        val second = putPlace(scope, Section5Fixtures.ahDamrak)
+        val refs = listOf(first.ref.value, second.ref.value)
+        val policy = DefaultCardPolicy()
+
+        for (toolName in listOf("call", "navigate", "set_place")) {
+            val stager = CardStager().apply { startTurn() }
+            val card = policy.cardFor(
+                defaultInput(events = listOf(multipleEvent(toolName, refs))),
+                scope.entities,
+                stager,
+            ) as ListCard
+
+            assertEquals("$toolName multiple title", "Which one?", card.title)
+            assertEquals("$toolName multiple rows", refs, card.rows.mapNotNull { (it as? ListCardRow.Ref)?.ref?.value })
+        }
+    }
+
+    @Test
+    fun `default policy ignores travel_time multiple and failed multiple results`() = runTest {
+        val scope = ScopeFixture()
+        val first = putPlace(scope, Section5Fixtures.ahCentraal)
+        val policy = DefaultCardPolicy()
+        val stager = CardStager().apply { startTurn() }
+
+        assertNull(
+            "travel_time multiple is not a deciding lookup",
+            policy.cardFor(
+                defaultInput(events = listOf(multipleEvent("travel_time", listOf(first.ref.value)))),
+                scope.entities,
+                stager,
+            ),
+        )
+        assertNull(
+            "a failed call multiple is not a deciding lookup",
+            policy.cardFor(
+                defaultInput(events = listOf(multipleEvent("call", listOf(first.ref.value), ok = false))),
+                scope.entities,
+                stager,
+            ),
+        )
+    }
+
+    @Test
+    fun `default policy stands down when an action succeeds after a call multiple`() = runTest {
+        val scope = ScopeFixture()
+        val first = putPlace(scope, Section5Fixtures.ahCentraal)
+        val policy = DefaultCardPolicy()
+        val stager = CardStager().apply { startTurn() }
+        val events = listOf(
+            multipleEvent("call", listOf(first.ref.value)),
+            TurnToolEvent("set_place", ok = true, status = "saved"),
+        )
+
+        assertNull(
+            "a later successful action suppresses the default list",
+            policy.cardFor(defaultInput(events = events), scope.entities, stager),
+        )
+    }
+
+    @Test
+    fun `default policy shows the harness battery card from live values for a battery snapshot`() = runTest {
+        val scope = ScopeFixture()
+        val stager = CardStager().apply { startTurn() }
+        // The tool readings (11 / 22) must be ignored: charge and range come from live only.
+        val battery = batteryEvent(
+            """"battery":[{"label":"Charge","value":"11","unit":"%"},{"label":"Range","value":"22","unit":"km"}]""",
+        )
+
+        val card = DefaultCardPolicy().cardFor(
+            DefaultCardInput(
+                origin = ToolOrigin.VOICE,
+                cardsEnabled = true,
+                events = listOf(battery),
+                liveBatteryPercent = 78,
+                liveRangeKm = 312,
+            ),
+            scope.entities,
+            stager,
+        ) as InfoCard
+
+        assertEquals("Battery", card.title)
+        assertEquals(listOf("Charge" to "78", "Range" to "312"), card.metrics.map { it.label to it.value })
+        assertEquals(listOf("%", "km"), card.metrics.map { it.unit })
+        assertEquals("Find charger", card.buttons.single().label)
+        assertEquals("Find a charger", card.buttons.single().say)
+    }
+
+    @Test
+    fun `battery card uses live charge and range when topics carry no readings`() = runTest {
+        val scope = ScopeFixture()
+        val stager = CardStager().apply { startTurn() }
+        val charging = batteryEvent(""""charging":[{"label":"Charging","value":"No"}]""")
+
+        val card = DefaultCardPolicy().cardFor(
+            DefaultCardInput(
+                origin = ToolOrigin.VOICE,
+                cardsEnabled = true,
+                events = listOf(charging),
+                liveBatteryPercent = 64,
+                liveRangeKm = 280,
+            ),
+            scope.entities,
+            stager,
+        ) as InfoCard
+
+        assertEquals(listOf("64", "280"), card.metrics.map { it.value })
+    }
+
+    @Test
+    fun `battery card stands down for agent cards other topics and later actions`() = runTest {
+        val scope = ScopeFixture()
+        val policy = DefaultCardPolicy()
+        val battery = batteryEvent(
+            """"battery":[{"label":"Charge","value":"78","unit":"%"}]""",
+        )
+        val stager = CardStager().apply { startTurn() }
+
+        // Live values are present throughout, so each null is caused by the stand-down
+        // reason named in its message, not by a missing live reading.
+        fun liveInput(events: List<TurnToolEvent>) = DefaultCardInput(
+            origin = ToolOrigin.VOICE,
+            cardsEnabled = true,
+            events = events,
+            liveBatteryPercent = 78,
+            liveRangeKm = 312,
+        )
+        assertNull(
+            "an agent card tool wins over the harness battery card",
+            policy.cardFor(
+                liveInput(
+                    listOf(
+                        battery,
+                        TurnToolEvent("show_info", ok = true, status = "staged"),
+                    ),
+                ),
+                scope.entities,
+                stager,
+            ),
+        )
+        assertNull(
+            "a climate-only snapshot gets no battery card",
+            policy.cardFor(
+                liveInput(
+                    listOf(
+                        batteryEvent(""""climate":[{"label":"Cabin temperature","value":"21","unit":"degC"}]"""),
+                    ),
+                ),
+                scope.entities,
+                stager,
+            ),
+        )
+        assertNull(
+            "a later successful action suppresses the battery card",
+            policy.cardFor(
+                liveInput(
+                    listOf(
+                        battery,
+                        TurnToolEvent("media", ok = true, status = "done"),
+                    ),
+                ),
+                scope.entities,
+                stager,
+            ),
+        )
+        assertNull(
+            "a failed vehicle_status snapshot gets no battery card",
+            policy.cardFor(
+                liveInput(listOf(batteryEvent(
+                    """"battery":[{"label":"Charge","value":"78"}]""",
+                    ok = false,
+                ))),
+                scope.entities,
+                stager,
+            ),
+        )
     }
 
     private fun foundEvent(placeRef: String) = TurnToolEvent(

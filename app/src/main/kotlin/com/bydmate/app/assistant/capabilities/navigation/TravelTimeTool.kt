@@ -3,6 +3,7 @@ package com.bydmate.app.assistant.capabilities.navigation
 import com.bydmate.app.assistant.capabilities.CapabilityScope
 import com.bydmate.app.assistant.capabilities.capabilityScope
 import com.bydmate.app.assistant.capabilities.toPayload
+import com.bydmate.app.assistant.core.AssistantSettings
 import com.bydmate.app.assistant.entities.ModelViews
 import com.bydmate.app.assistant.ports.ContactsPort
 import com.bydmate.app.assistant.ports.MemoryPort
@@ -51,6 +52,7 @@ class TravelTimeTool @Inject constructor(
     private val memory: MemoryPort,
     private val savedPlaces: SavedPlacesPort,
     private val contacts: ContactsPort,
+    private val settings: AssistantSettings,
 ) : Tool {
     override val name: String = "travel_time"
 
@@ -80,7 +82,9 @@ class TravelTimeTool @Inject constructor(
         if (rawDepart != null && departAt == null) {
             return ToolResult.invalidArgs("Parameter \"depart_at\" must be HH:MM today.")
         }
-        val resolver = DestinationResolver(scope, routeLauncher, memory, savedPlaces, contacts)
+        val resolver = DestinationResolver(
+            scope, routeLauncher, memory, savedPlaces, contacts, language = settings::voiceLanguage,
+        )
         val destination = when (val resolved = resolver.resolve(rawTo)) {
             is DestinationResolution.Resolved -> resolved.destination
             is DestinationResolution.Candidates -> return multipleResult(resolved, scope)

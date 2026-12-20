@@ -41,6 +41,8 @@ import com.bydmate.app.assistant.testkit.RecordingTranscript
 import com.bydmate.app.assistant.testkit.VirtualStageScheduler
 import com.bydmate.app.voice.VoiceLanguage
 import com.bydmate.app.voice.VoiceOverlayText
+import io.mockk.every
+import io.mockk.mockk
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -72,7 +74,9 @@ class StageTest {
     // the testkit as-is. See the typealiases at the top of this file.
     // --- Fixture ---
 
-    private inner class Fixture {
+    private inner class Fixture(
+        phrases: PhraseCatalog = PhraseCatalog(),
+    ) {
         val mono = FakeClock(startMs = 0L)
         val wall = FakeClock(startMs = WALL_EPOCH_MS)
         val scheduler = VirtualScheduler(mono)
@@ -82,6 +86,7 @@ class StageTest {
         val listening = RecordingListening()
         val dialer = RecordingDialer()
         val surfaceEvents: MutableList<SurfaceEvent> = ArrayList()
+        val replyPresentations: MutableList<ReplyPresentation> = ArrayList()
         var movingKmh: Int = 0
         val settings: AssistantSettings = AssistantSettings(FakeSharedPreferences()).also {
             it.setVoiceLanguage(VoiceLanguage.EN)
@@ -94,7 +99,9 @@ class StageTest {
             transcript = transcript,
             listeningOutput = listening,
             callDialer = dialer,
+            phrases = phrases,
             onSurfaceEvent = { event -> surfaceEvents += event },
+            onReplyPresented = { event -> replyPresentations += event },
             liveContext = LiveContextProvider { LiveContext(movingKmh = movingKmh.takeIf { it > 0 }) },
             clock = mono::nowMs,
             wallClock = wall::nowMs,
@@ -805,6 +812,22 @@ class StageTest {
     }
 
     @Test
+    fun `statement with follow-up 5s and 15s opens a window of the configured length`() {
+        // B5: the configured seconds must reach the Stage window as-is on the agent-reply
+        // path too (Stage passes settings.followUpSeconds() into ListeningPolicy), not
+        // collapse to the 8 s default.
+        for (seconds in listOf(5, 15)) {
+            val f = Fixture()
+            f.settings.setFollowUpSeconds(seconds)
+            f.runToDrain(f.output(listening = ListeningHint.STATEMENT))
+            assertEquals(
+                listOf(ListeningOutput.Listen(ListeningMode.FOLLOW_UP, seconds * 1_000L)),
+                f.listening.outputs,
+            )
+        }
+    }
+
+    @Test
     fun `a started call closes listening after speech even with a question hint`() {
         val f = Fixture()
         val token = f.stage.onTurnStarted(TurnOrigin.VOICE)
@@ -1013,6 +1036,1224 @@ class StageTest {
         assertEquals(1, f.speech.handles.size)
         assertTrue(f.speech.lastHandle().spokenTexts().single().isNotBlank())
         assertTrue(f.surface.shown.isEmpty())
+    }
+
+    // --- A4: TTS off is displayed text, never a false announcement failure ---
+
+    @Test
+    fun `tts off started call dials at once with the phrase displayed and no announcement-failed event`() {
+        val f = Fixture()
+        f.speech.enabled = false
+        val token = f.stage.onTurnStarted(TurnOrigin.VOICE)
+        assertTrue(
+            f.stage.onTurnOutput(
+                f.output(
+                    finalReply = null,
+                    startedCall = true,
+                    callAnnouncement = CallAnnouncement("Anna de Vries", "mobile"),
+                    pendingDial = dialRequest(),
+                ),
+                turnToken = token,
+            ),
+        )
+
+        assertEquals(listOf(dialRequest()), f.dialer.requests.toList())
+        assertTrue("TTS off starts no speech queue at all", f.speech.handles.isEmpty())
+        assertTrue(
+            "the announcement phrase is displayed, was: ${f.transcript.replyLines}",
+            f.transcript.replyLines.single().contains("Calling Anna de Vries"),
+        )
+        val events = f.stage.drainEvents().map { it.text }
+        assertTrue(
+            "speech unavailable must not queue a failure event, was: $events",
+            events.none { it.contains("call announcement") },
+        )
+    }
+
+    @Test
+    fun `announceCall with speech off displays the phrase and dials at once with no failure event`() {
+        val f = Fixture()
+        f.speech.enabled = false
+
+        f.stage.announceCall(CallAnnouncement("Anna de Vries", "mobile"), dialRequest())
+
+        assertEquals(listOf(dialRequest()), f.dialer.requests.toList())
+        assertTrue("TTS off starts no speech queue at all", f.speech.handles.isEmpty())
+        assertTrue(f.transcript.replyLines.single().contains("Calling Anna de Vries"))
+        assertTrue(f.stage.drainEvents().map { it.text }.none { it.contains("call announcement") })
+    }
+
+    @Test
+    fun `announceCall whose audio never starts dials at the deadline and reports the real stall`() {
+        val f = Fixture()
+        f.stage.announceCall(CallAnnouncement("Anna de Vries", "mobile"), dialRequest())
+
+        f.advance(2_999)
+        assertTrue(f.dialer.requests.isEmpty())
+        f.advance(1)
+
+        assertEquals(listOf(dialRequest()), f.dialer.requests.toList())
+        assertEquals(
+            listOf("call announcement for Anna de Vries failed: audio did not start"),
+            f.stage.drainEvents().map { it.text },
+        )
+    }
+
+    // --- A5: listening window lifecycle (Cancel reaches the sink, never a silent drop) ---
+
+    @Test
+    fun `turn start cancels the open listening window and its timer never closes the session`() {
+        val f = Fixture()
+        f.runToDrain(f.output(listening = ListeningHint.STATEMENT))
+        assertTrue(f.stage.isListeningWindowOpen())
+
+        f.stage.onTurnStarted(TurnOrigin.VOICE)
+
+        assertEquals(
+            listOf(
+                ListeningOutput.Listen(ListeningMode.FOLLOW_UP, 8_000L),
+                ListeningOutput.Cancel,
+            ),
+            f.listening.outputs,
+        )
+        assertFalse(f.stage.isListeningWindowOpen())
+        f.advance(60_000)
+        assertEquals("the cancelled window timer must not close later", 2, f.listening.outputs.size)
+        assertFalse(f.listening.outputs.any { it is ListeningOutput.Close })
+    }
+
+    @Test
+    fun `interrupt by default cancels the open window with Cancel and no Close`() {
+        val f = Fixture()
+        f.runToDrain(f.output(listening = ListeningHint.QUESTION))
+
+        f.stage.interrupt()
+
+        assertEquals(ListeningOutput.Cancel, f.listening.outputs.last())
+        assertFalse(f.listening.outputs.any { it is ListeningOutput.Close })
+        assertFalse(f.stage.isListeningWindowOpen())
+    }
+
+    @Test
+    fun `interrupt retaining listening keeps the window so the driver close emits Close through the card-hide rule`() {
+        val f = Fixture()
+        f.speech.enabled = false
+        val token = f.stage.onTurnStarted(TurnOrigin.VOICE)
+        f.stage.onTurnOutput(
+            f.output(
+                listening = ListeningHint.QUESTION,
+                surfaces = listOf(SurfaceRequest.Show(listCard(), SurfaceAnchor.FINAL_REPLY)),
+            ),
+            turnToken = token,
+        )
+        assertEquals(listOf(ListeningOutput.Listen(ListeningMode.CARD, 30_000L)), f.listening.outputs)
+
+        // The card-tap interrupt (retainListening = true): no output, window still open.
+        f.stage.interrupt(retainListening = true)
+        assertEquals("a tap interrupt must not cancel a card-linked window", 1, f.listening.outputs.size)
+        assertTrue(f.stage.isListeningWindowOpen())
+
+        f.stage.closeByDriver()
+        assertEquals(ListeningOutput.Close, f.listening.outputs.last())
+        assertEquals(1, f.listening.outputs.count { it is ListeningOutput.Close })
+        assertFalse(f.listening.outputs.any { it is ListeningOutput.Cancel })
+    }
+
+    @Test
+    fun `speech start cancels the previous listening window`() {
+        val f = Fixture()
+        f.runToDrain(f.output(listening = ListeningHint.STATEMENT))
+
+        f.stage.announceButtonConfirmation(ButtonConfirmation.StopAdded)
+
+        assertEquals(
+            listOf(
+                ListeningOutput.Listen(ListeningMode.FOLLOW_UP, 8_000L),
+                ListeningOutput.Cancel,
+            ),
+            f.listening.outputs,
+        )
+        assertFalse(f.stage.isListeningWindowOpen())
+    }
+
+    @Test
+    fun `session end cancels the open window with Cancel and keeps the entity card counting`() {
+        val f = Fixture()
+        f.runToDrain(
+            f.output(
+                surfaces = listOf(SurfaceRequest.Show(entityCard(), SurfaceAnchor.FINAL_REPLY)),
+            ),
+        )
+        assertEquals("k1", f.stage.visibleCard()?.id)
+
+        f.stage.onSessionEnded()
+
+        assertEquals(ListeningOutput.Cancel, f.listening.outputs.last())
+        assertFalse(f.listening.outputs.any { it is ListeningOutput.Close })
+        assertEquals("entity card outlives the session", "k1", f.stage.visibleCard()?.id)
+        f.advance(15_000)
+        assertEquals(listOf("k1"), hiddenIds(f))
+    }
+
+    @Test
+    fun `driver speaking pauses the window without a card and restarts it in full when he stops`() {
+        val f = Fixture()
+        f.runToDrain(f.output(listening = ListeningHint.STATEMENT))
+        f.advance(5_000)
+
+        f.stage.onDriverSpeaking(true)
+        f.advance(60_000)
+        assertTrue("the window must not run out while the driver speaks", f.stage.isListeningWindowOpen())
+        assertEquals(listOf(ListeningOutput.Listen(ListeningMode.FOLLOW_UP, 8_000L)), f.listening.outputs)
+
+        f.stage.onDriverSpeaking(false)
+        f.advance(7_999)
+        assertTrue(f.stage.isListeningWindowOpen())
+        f.advance(1)
+        assertFalse(f.stage.isListeningWindowOpen())
+        assertEquals(ListeningOutput.Close, f.listening.outputs.last())
+    }
+
+    @Test
+    fun `closeConfirmed cancels the CARD window and hides without a tap-time Close`() {
+        val f = Fixture()
+        f.runToDrain(
+            f.output(
+                listening = ListeningHint.QUESTION,
+                surfaces = listOf(SurfaceRequest.Show(directConfirmationCard("k9"), SurfaceAnchor.FINAL_REPLY)),
+            ),
+        )
+        assertEquals(listOf(ListeningOutput.Listen(ListeningMode.CARD, 30_000L)), f.listening.outputs)
+
+        assertTrue(f.stage.closeConfirmed("k9"))
+
+        assertEquals(
+            listOf(
+                ListeningOutput.Listen(ListeningMode.CARD, 30_000L),
+                ListeningOutput.Cancel,
+            ),
+            f.listening.outputs,
+        )
+        assertEquals(listOf("k9" to CardHideReason.CLOSED), f.surface.hidden)
+        f.advance(60_000)
+        assertFalse("no tap-time or timer Close may follow a confirmed hide", f.listening.outputs.any { it is ListeningOutput.Close })
+    }
+
+    @Test
+    fun `closeForPick cancels the CARD window before hiding so the session stays open`() {
+        val f = Fixture()
+        f.runToDrain(
+            f.output(
+                listening = ListeningHint.QUESTION,
+                surfaces = listOf(SurfaceRequest.Show(listCard(), SurfaceAnchor.FINAL_REPLY)),
+            ),
+        )
+
+        assertTrue(f.stage.closeForPick("k1"))
+
+        assertEquals(
+            listOf(
+                ListeningOutput.Listen(ListeningMode.CARD, 30_000L),
+                ListeningOutput.Cancel,
+            ),
+            f.listening.outputs,
+        )
+        assertEquals(listOf("k1" to CardHideReason.PICKED), f.surface.hidden)
+        f.advance(60_000)
+        assertFalse(f.listening.outputs.any { it is ListeningOutput.Close })
+    }
+
+    @Test
+    fun `closeByDriver on a CARD-window card emits Close exactly once and never Cancel`() {
+        val f = Fixture()
+        f.runToDrain(
+            f.output(
+                listening = ListeningHint.QUESTION,
+                surfaces = listOf(SurfaceRequest.Show(directConfirmationCard("k9"), SurfaceAnchor.FINAL_REPLY)),
+            ),
+        )
+
+        val closed = f.stage.closeByDriver(emitEvent = false)
+
+        assertEquals("k9", closed?.id)
+        assertEquals(
+            listOf(
+                ListeningOutput.Listen(ListeningMode.CARD, 30_000L),
+                ListeningOutput.Close,
+            ),
+            f.listening.outputs,
+        )
+    }
+
+    // --- A6: a refused card is dropped, never shown ---
+
+    @Test
+    fun `a card the surface refuses is dropped not_shown traced and never visible`() {
+        val f = Fixture()
+        f.speech.enabled = false
+        f.surface.showResult = false
+        val out = f.output(surfaces = listOf(SurfaceRequest.Show(entityCard(), SurfaceAnchor.FINAL_REPLY)))
+        val token = f.stage.onTurnStarted(TurnOrigin.VOICE)
+
+        assertTrue(f.stage.onTurnOutput(out, turnToken = token))
+
+        assertEquals(listOf("k1"), f.surface.showAttempts.map { it.id })
+        assertTrue("a refused card must not be recorded as shown", f.surface.shown.isEmpty())
+        assertTrue(f.surfaceEvents.filterIsInstance<SurfaceEvent.Shown>().isEmpty())
+        val dropped = f.surfaceEvents.filterIsInstance<SurfaceEvent.Dropped>()
+        assertEquals(listOf(SurfaceDropReason.NOT_SHOWN), dropped.map { it.reason })
+        assertNull(f.stage.visibleCard())
+        assertTrue(
+            "the drop is traced as hidden not_shown, was: ${out.trace.dump()}",
+            out.trace.dump().contains("stage card k1 hidden: not_shown"),
+        )
+        assertTrue(out.trace.dump().lines().none { it.startsWith("stage card k1 ") && it.contains(" shown") })
+    }
+
+    @Test
+    fun `a refused card leaves the previously visible card in place and counting`() {
+        val f = Fixture()
+        f.speech.enabled = false
+        val first = f.stage.onTurnStarted(TurnOrigin.VOICE)
+        f.stage.onTurnOutput(
+            f.output(surfaces = listOf(SurfaceRequest.Show(entityCard("k1"), SurfaceAnchor.FINAL_REPLY))),
+            turnToken = first,
+        )
+        assertEquals("k1", f.stage.visibleCard()?.id)
+
+        f.surface.showResult = false
+        val second = f.stage.onTurnStarted(TurnOrigin.VOICE)
+        f.stage.onTurnOutput(
+            f.output(turnId = 2L, surfaces = listOf(SurfaceRequest.Show(entityCard("k2"), SurfaceAnchor.FINAL_REPLY))),
+            turnToken = second,
+        )
+
+        assertEquals("the previous card survives a refused replacement", "k1", f.stage.visibleCard()?.id)
+        assertTrue("a refused card hides nothing, not even as replaced", f.surface.hidden.isEmpty())
+        assertEquals(
+            listOf(SurfaceDropReason.NOT_SHOWN),
+            f.surfaceEvents.filterIsInstance<SurfaceEvent.Dropped>().map { it.reason },
+        )
+        f.advance(15_000)
+        assertEquals(listOf("k1"), hiddenIds(f))
+    }
+
+    // --- Attach-confirmed shows: a pending candidate is invisible until Attached ---
+
+    @Test
+    fun `deferred attach keeps the card neither shown nor visible until Attached fires`() {
+        val f = Fixture()
+        f.speech.enabled = false
+        f.surface.deferAttach = true
+        val token = f.stage.onTurnStarted(TurnOrigin.VOICE)
+
+        assertTrue(
+            f.stage.onTurnOutput(
+                f.output(surfaces = listOf(SurfaceRequest.Show(entityCard("k1"), SurfaceAnchor.FINAL_REPLY))),
+                turnToken = token,
+            ),
+        )
+
+        assertEquals(listOf("k1"), f.surface.showAttempts.map { it.id })
+        assertTrue("nothing is recorded shown before Attached", f.surface.shownCards.isEmpty())
+        assertTrue(f.surfaceEvents.filterIsInstance<SurfaceEvent.Shown>().isEmpty())
+        assertNull(f.stage.visibleCard())
+
+        f.surface.fireAttached("k1")
+
+        assertEquals(listOf("k1"), f.surface.shownCards.map { it.id })
+        assertEquals(listOf("k1"), f.surfaceEvents.filterIsInstance<SurfaceEvent.Shown>().map { it.cardId })
+        assertEquals("k1", f.stage.visibleCard()?.id)
+        assertTrue(
+            "the attach commit pushes the countdown snapshot",
+            f.surface.countdowns.any { it.first == "k1" },
+        )
+    }
+
+    @Test
+    fun `attach failure drops the candidate not_shown and the previous card keeps counting`() {
+        val f = Fixture()
+        f.speech.enabled = false
+        val first = f.stage.onTurnStarted(TurnOrigin.VOICE)
+        f.stage.onTurnOutput(
+            f.output(surfaces = listOf(SurfaceRequest.Show(entityCard("k1"), SurfaceAnchor.FINAL_REPLY))),
+            turnToken = first,
+        )
+        assertEquals("k1", f.stage.visibleCard()?.id)
+
+        f.surface.deferAttach = true
+        val second = f.stage.onTurnStarted(TurnOrigin.VOICE)
+        val out2 = f.output(
+            turnId = 2L,
+            surfaces = listOf(SurfaceRequest.Show(entityCard("k2"), SurfaceAnchor.FINAL_REPLY)),
+        )
+        f.stage.onTurnOutput(out2, turnToken = second)
+        assertEquals("the previous card stays while the candidate attaches", "k1", f.stage.visibleCard()?.id)
+
+        f.surface.fireAttachFailed("k2")
+
+        assertEquals(
+            listOf(SurfaceDropReason.NOT_SHOWN),
+            f.surfaceEvents.filterIsInstance<SurfaceEvent.Dropped>().map { it.reason },
+        )
+        assertTrue(f.surfaceEvents.filterIsInstance<SurfaceEvent.Shown>().none { it.cardId == "k2" })
+        assertTrue(
+            "the failure is traced as hidden not_shown, was: ${out2.trace.dump()}",
+            out2.trace.dump().contains("stage card k2 hidden: not_shown"),
+        )
+        assertEquals("k1", f.stage.visibleCard()?.id)
+        assertTrue("a failed candidate hides nothing", f.surface.hidden.isEmpty())
+
+        f.advance(15_000)
+        assertEquals("the previous card's own TTL still expires it", listOf("k1"), hiddenIds(f))
+    }
+
+    @Test
+    fun `pending card expires unshown and a late attach stays inert`() {
+        val f = Fixture()
+        f.speech.enabled = false
+        f.surface.deferAttach = true
+        val token = f.stage.onTurnStarted(TurnOrigin.VOICE)
+        f.stage.onTurnOutput(
+            f.output(surfaces = listOf(SurfaceRequest.Show(entityCard("k1"), SurfaceAnchor.FINAL_REPLY))),
+            turnToken = token,
+        )
+
+        f.advance(15_000)
+
+        assertEquals(
+            listOf(SurfaceDropReason.NOT_SHOWN),
+            f.surfaceEvents.filterIsInstance<SurfaceEvent.Dropped>().map { it.reason },
+        )
+        assertEquals(listOf("k1" to CardHideReason.EXPIRED), f.surface.hidden.toList())
+        assertNull(f.stage.visibleCard())
+
+        // A posted production attach can still arrive now: redeliver it past the fake's
+        // bookkeeping so only the Stage's stale-token guard can keep it inert.
+        f.surface.redeliverAttached("k1")
+
+        assertTrue("the late Attached really was delivered to the Stage",
+            f.surface.firedEvents.contains(CardSurfaceEvent.Attached("k1")))
+        assertTrue("a dropped candidate can never become shown afterwards",
+            f.surfaceEvents.filterIsInstance<SurfaceEvent.Shown>().isEmpty())
+        assertTrue(f.surface.shownCards.isEmpty())
+        assertNull(f.stage.visibleCard())
+    }
+
+    @Test
+    fun `a newer show supersedes the pending candidate which is dropped replaced`() {
+        val f = Fixture()
+        f.speech.enabled = false
+        f.surface.deferAttach = true
+        val first = f.stage.onTurnStarted(TurnOrigin.VOICE)
+        f.stage.onTurnOutput(
+            f.output(surfaces = listOf(SurfaceRequest.Show(entityCard("k1"), SurfaceAnchor.FINAL_REPLY))),
+            turnToken = first,
+        )
+        val second = f.stage.onTurnStarted(TurnOrigin.VOICE)
+        f.stage.onTurnOutput(
+            f.output(turnId = 2L, surfaces = listOf(SurfaceRequest.Show(entityCard("k2"), SurfaceAnchor.FINAL_REPLY))),
+            turnToken = second,
+        )
+
+        assertEquals(listOf("k1" to CardHideReason.REPLACED), f.surface.hidden.toList())
+        assertEquals(
+            listOf("k1"),
+            f.surfaceEvents.filterIsInstance<SurfaceEvent.Dropped>().map { it.cardId },
+        )
+
+        f.surface.redeliverAttached("k1")
+        assertTrue("the superseded candidate's late attach reached the Stage",
+            f.surface.firedEvents.contains(CardSurfaceEvent.Attached("k1")))
+        assertTrue("the superseded candidate's late attach is inert",
+            f.surfaceEvents.filterIsInstance<SurfaceEvent.Shown>().isEmpty())
+
+        f.surface.fireAttached("k2")
+        assertEquals(listOf("k2"), f.surfaceEvents.filterIsInstance<SurfaceEvent.Shown>().map { it.cardId })
+        assertEquals("k2", f.stage.visibleCard()?.id)
+    }
+
+    @Test
+    fun `previous card expiring while a replacement is pending leaves the new Shown without replaces`() {
+        val f = Fixture()
+        f.speech.enabled = false
+        val first = f.stage.onTurnStarted(TurnOrigin.VOICE)
+        f.stage.onTurnOutput(
+            f.output(surfaces = listOf(SurfaceRequest.Show(entityCard("k1"), SurfaceAnchor.FINAL_REPLY))),
+            turnToken = first,
+        )
+        f.advance(10_000)
+
+        f.surface.deferAttach = true
+        val second = f.stage.onTurnStarted(TurnOrigin.VOICE)
+        f.stage.onTurnOutput(
+            f.output(turnId = 2L, surfaces = listOf(SurfaceRequest.Show(entityCard("k2"), SurfaceAnchor.FINAL_REPLY))),
+            turnToken = second,
+        )
+        f.advance(5_000)
+
+        assertEquals(listOf("k1"), hiddenIds(f))
+        assertEquals(CardHideReason.EXPIRED, f.surface.hidden.single().second)
+        assertNull("neither card is visible between the expiry and the attach", f.stage.visibleCard())
+        assertTrue(f.surfaceEvents.filterIsInstance<SurfaceEvent.Shown>().none { it.cardId == "k2" })
+
+        f.surface.fireAttached("k2")
+
+        val shown = f.surfaceEvents.filterIsInstance<SurfaceEvent.Shown>().single { it.cardId == "k2" }
+        assertEquals("the previous card was already gone, so nothing is replaced", null, shown.replaces)
+        assertEquals("k2", f.stage.visibleCard()?.id)
+    }
+
+    @Test
+    fun `driver close drops a pending candidate and hides the visible card`() {
+        val f = Fixture()
+        f.speech.enabled = false
+        val first = f.stage.onTurnStarted(TurnOrigin.VOICE)
+        f.stage.onTurnOutput(
+            f.output(surfaces = listOf(SurfaceRequest.Show(entityCard("k1"), SurfaceAnchor.FINAL_REPLY))),
+            turnToken = first,
+        )
+        f.surface.deferAttach = true
+        val second = f.stage.onTurnStarted(TurnOrigin.VOICE)
+        f.stage.onTurnOutput(
+            f.output(turnId = 2L, surfaces = listOf(SurfaceRequest.Show(entityCard("k2"), SurfaceAnchor.FINAL_REPLY))),
+            turnToken = second,
+        )
+
+        val closed = f.stage.closeByDriver(emitEvent = false)
+
+        assertEquals("k1", closed?.id)
+        assertEquals(
+            listOf("k2" to CardHideReason.CLOSED_BY_DRIVER, "k1" to CardHideReason.CLOSED_BY_DRIVER),
+            f.surface.hidden.toList(),
+        )
+        assertEquals(
+            listOf(SurfaceDropReason.NOT_SHOWN),
+            f.surfaceEvents.filterIsInstance<SurfaceEvent.Dropped>().map { it.reason },
+        )
+        assertTrue(f.surfaceEvents.filterIsInstance<SurfaceEvent.Shown>().none { it.cardId == "k2" })
+        assertNull(f.stage.visibleCard())
+    }
+
+    @Test
+    fun `picking a pending candidate drops it unshown as picked`() {
+        val f = Fixture()
+        f.speech.enabled = false
+        f.surface.deferAttach = true
+        val token = f.stage.onTurnStarted(TurnOrigin.VOICE)
+        f.stage.onTurnOutput(
+            f.output(surfaces = listOf(SurfaceRequest.Show(entityCard("k1"), SurfaceAnchor.FINAL_REPLY))),
+            turnToken = token,
+        )
+
+        assertTrue(f.stage.closeForPick("k1"))
+
+        assertEquals(listOf("k1" to CardHideReason.PICKED), f.surface.hidden.toList())
+        assertEquals(
+            listOf(SurfaceDropReason.NOT_SHOWN),
+            f.surfaceEvents.filterIsInstance<SurfaceEvent.Dropped>().map { it.reason },
+        )
+        assertTrue(f.surfaceEvents.filterIsInstance<SurfaceEvent.Shown>().isEmpty())
+    }
+
+    @Test
+    fun `confirming a pending candidate drops it unshown as closed`() {
+        val f = Fixture()
+        f.speech.enabled = false
+        f.surface.deferAttach = true
+        val token = f.stage.onTurnStarted(TurnOrigin.VOICE)
+        f.stage.onTurnOutput(
+            f.output(surfaces = listOf(SurfaceRequest.Show(entityCard("k1"), SurfaceAnchor.FINAL_REPLY))),
+            turnToken = token,
+        )
+
+        assertTrue(f.stage.closeConfirmed("k1"))
+
+        assertEquals(listOf("k1" to CardHideReason.CLOSED), f.surface.hidden.toList())
+        assertEquals(
+            listOf(SurfaceDropReason.NOT_SHOWN),
+            f.surfaceEvents.filterIsInstance<SurfaceEvent.Dropped>().map { it.reason },
+        )
+        assertTrue(f.surfaceEvents.filterIsInstance<SurfaceEvent.Shown>().isEmpty())
+        assertEquals(
+            "confirming the pending candidate cancels the window its turn opened",
+            listOf(
+                ListeningOutput.Listen(ListeningMode.FOLLOW_UP, 8_000L),
+                ListeningOutput.Cancel,
+            ),
+            f.listening.outputs.toList(),
+        )
+
+        f.advance(8_000)
+        assertEquals(
+            "the cancelled window never closes the session afterwards",
+            listOf(
+                ListeningOutput.Listen(ListeningMode.FOLLOW_UP, 8_000L),
+                ListeningOutput.Cancel,
+            ),
+            f.listening.outputs.toList(),
+        )
+    }
+
+    @Test
+    fun `session end drops a pending list candidate unshown`() {
+        val f = Fixture()
+        f.speech.enabled = false
+        f.surface.deferAttach = true
+        val token = f.stage.onTurnStarted(TurnOrigin.VOICE)
+        f.stage.onTurnOutput(
+            f.output(surfaces = listOf(SurfaceRequest.Show(listCard("k1"), SurfaceAnchor.FINAL_REPLY))),
+            turnToken = token,
+        )
+
+        f.stage.onSessionEnded()
+
+        assertEquals(listOf("k1" to CardHideReason.SESSION_ENDED), f.surface.hidden.toList())
+        assertEquals(
+            listOf(SurfaceDropReason.NOT_SHOWN),
+            f.surfaceEvents.filterIsInstance<SurfaceEvent.Dropped>().map { it.reason },
+        )
+
+        f.surface.redeliverAttached("k1")
+        assertTrue("the late attach after session end really was delivered",
+            f.surface.firedEvents.contains(CardSurfaceEvent.Attached("k1")))
+        assertTrue(f.surfaceEvents.filterIsInstance<SurfaceEvent.Shown>().isEmpty())
+        assertNull(f.stage.visibleCard())
+    }
+
+    @Test
+    fun `session end keeps a pending entity candidate which can still attach and show`() {
+        val f = Fixture()
+        f.speech.enabled = false
+        f.surface.deferAttach = true
+        val token = f.stage.onTurnStarted(TurnOrigin.VOICE)
+        f.stage.onTurnOutput(
+            f.output(surfaces = listOf(SurfaceRequest.Show(entityCard("k1"), SurfaceAnchor.FINAL_REPLY))),
+            turnToken = token,
+        )
+
+        f.stage.onSessionEnded()
+
+        assertTrue("an entity candidate survives the session end unshown",
+            f.surfaceEvents.filterIsInstance<SurfaceEvent.Dropped>().isEmpty())
+        assertTrue(f.surface.hidden.isEmpty())
+
+        f.surface.fireAttached("k1")
+
+        assertEquals(listOf("k1"), f.surfaceEvents.filterIsInstance<SurfaceEvent.Shown>().map { it.cardId })
+        assertEquals("k1", f.stage.visibleCard()?.id)
+    }
+
+    @Test
+    fun `surface dismissal hides the visible card as surface dismissed with no failure event`() {
+        val f = Fixture()
+        f.speech.enabled = false
+        val token = f.stage.onTurnStarted(TurnOrigin.VOICE)
+        val out = f.output(surfaces = listOf(SurfaceRequest.Show(entityCard("k1"), SurfaceAnchor.FINAL_REPLY)))
+        f.stage.onTurnOutput(out, turnToken = token)
+        assertEquals("k1", f.stage.visibleCard()?.id)
+
+        f.surface.fireDismissed("k1")
+
+        val hidden = f.surfaceEvents.filterIsInstance<SurfaceEvent.Hidden>()
+        assertEquals(listOf(CardHideReason.SURFACE_DISMISSED), hidden.map { it.reason })
+        assertEquals(listOf("k1" to CardHideReason.SURFACE_DISMISSED), f.surface.hidden.toList())
+        assertNull(f.stage.visibleCard())
+        assertTrue(
+            "the dismissal is traced, was: ${out.trace.dump()}",
+            out.trace.dump().contains("stage card k1 hidden: surface_dismissed"),
+        )
+        assertTrue(
+            "no user-facing failure line for a surface dismissal: ${f.stage.drainEvents().map { it.text }}",
+            f.stage.drainEvents().map { it.text }.none { it.contains("failed") },
+        )
+
+        f.surface.redeliverDismissed("k1")
+        assertEquals("the repeated dismissal really was delivered to the Stage",
+            2, f.surface.firedEvents.count { it is CardSurfaceEvent.Dismissed })
+        assertEquals("a second dismissal is inert", 1, f.surfaceEvents.filterIsInstance<SurfaceEvent.Hidden>().size)
+        assertNull(f.stage.visibleCard())
+    }
+
+    @Test
+    fun `pending countdown pauses while the driver speaks and expires after the remaining time`() {
+        val f = Fixture()
+        f.speech.enabled = false
+        f.surface.deferAttach = true
+        val token = f.stage.onTurnStarted(TurnOrigin.VOICE)
+        f.stage.onTurnOutput(
+            f.output(surfaces = listOf(SurfaceRequest.Show(entityCard("k1"), SurfaceAnchor.FINAL_REPLY))),
+            turnToken = token,
+        )
+
+        // Run 5 s of the countdown first, so the paused remainder (10 s) is meaningfully
+        // less than the full 15 s total — resume must keep the partial remainder.
+        f.advance(5_000)
+        f.stage.onDriverSpeaking(true)
+        f.advance(20_000)
+        assertTrue("the paused pending countdown cannot expire",
+            f.surfaceEvents.filterIsInstance<SurfaceEvent.Dropped>().isEmpty())
+
+        f.stage.onDriverSpeaking(false)
+        f.advance(9_999)
+        assertTrue(f.surfaceEvents.filterIsInstance<SurfaceEvent.Dropped>().isEmpty())
+        f.advance(1)
+        assertEquals(
+            listOf(SurfaceDropReason.NOT_SHOWN),
+            f.surfaceEvents.filterIsInstance<SurfaceEvent.Dropped>().map { it.reason },
+        )
+        assertEquals(listOf("k1" to CardHideReason.EXPIRED), f.surface.hidden.toList())
+    }
+
+    // --- Deferred attach: the listening window plans from the pending card (review round 2) ---
+
+    @Test
+    fun `tts off turn with a deferred list card plans the CARD window from the pending kind`() {
+        val f = Fixture()
+        f.speech.enabled = false
+        f.surface.deferAttach = true
+        val token = f.stage.onTurnStarted(TurnOrigin.VOICE)
+
+        assertTrue(
+            f.stage.onTurnOutput(
+                f.output(surfaces = listOf(SurfaceRequest.Show(listCard("k1"), SurfaceAnchor.FINAL_REPLY))),
+                turnToken = token,
+            ),
+        )
+
+        assertEquals(
+            listOf(ListeningOutput.Listen(ListeningMode.CARD, 30_000L)),
+            f.listening.outputs.toList(),
+        )
+        assertNull("visibleCard stays confirmed-only until Attached", f.stage.visibleCard())
+
+        f.surface.fireAttached("k1")
+
+        assertEquals("k1", f.stage.visibleCard()?.id)
+        assertEquals(
+            "attaching the list card does not demote or re-plan the CARD window",
+            listOf(ListeningOutput.Listen(ListeningMode.CARD, 30_000L)),
+            f.listening.outputs.toList(),
+        )
+    }
+
+    @Test
+    fun `tts off turn with a deferred confirmation card plans the CARD window from the pending kind`() {
+        val f = Fixture()
+        f.speech.enabled = false
+        f.surface.deferAttach = true
+        val token = f.stage.onTurnStarted(TurnOrigin.VOICE)
+
+        assertTrue(
+            f.stage.onTurnOutput(
+                f.output(surfaces = listOf(SurfaceRequest.Show(confirmationCard("k1"), SurfaceAnchor.FINAL_REPLY))),
+                turnToken = token,
+            ),
+        )
+
+        assertEquals(
+            listOf(ListeningOutput.Listen(ListeningMode.CARD, 30_000L)),
+            f.listening.outputs.toList(),
+        )
+        assertNull(f.stage.visibleCard())
+    }
+
+    @Test
+    fun `silent reply-less turn with a deferred TURN_END list card plans the CARD window`() {
+        val f = Fixture()
+        f.surface.deferAttach = true
+        val token = f.stage.onTurnStarted(TurnOrigin.VOICE)
+
+        assertTrue(
+            f.stage.onTurnOutput(
+                f.output(
+                    finalReply = null,
+                    surfaces = listOf(SurfaceRequest.Show(listCard("k1"), SurfaceAnchor.TURN_END)),
+                ),
+                turnToken = token,
+            ),
+        )
+
+        assertEquals(
+            listOf(ListeningOutput.Listen(ListeningMode.CARD, 30_000L)),
+            f.listening.outputs.toList(),
+        )
+        assertNull(f.stage.visibleCard())
+    }
+
+    @Test
+    fun `drained TURN_END with a deferred list card plans the CARD window at drain`() {
+        val f = Fixture()
+        f.surface.deferAttach = true
+        val token = f.stage.onTurnStarted(TurnOrigin.VOICE)
+        f.stage.onTurnOutput(
+            f.output(surfaces = listOf(SurfaceRequest.Show(listCard("k1"), SurfaceAnchor.TURN_END))),
+            turnToken = token,
+        )
+        val handle = f.speech.handles.last()
+        handle.fireStart(0)
+        handle.fireEnd(0)
+        assertTrue("no listening window opens before the drain presents the card",
+            f.listening.outputs.isEmpty())
+
+        handle.fireDrained()
+
+        assertEquals(
+            listOf(ListeningOutput.Listen(ListeningMode.CARD, 30_000L)),
+            f.listening.outputs.toList(),
+        )
+        assertNull(f.stage.visibleCard())
+    }
+
+    @Test
+    fun `pending entity after a visible list plans from the pending kind not the stale list`() {
+        val f = Fixture()
+        f.speech.enabled = false
+        val first = f.stage.onTurnStarted(TurnOrigin.VOICE)
+        f.stage.onTurnOutput(
+            f.output(surfaces = listOf(SurfaceRequest.Show(listCard("k1"), SurfaceAnchor.FINAL_REPLY))),
+            turnToken = first,
+        )
+        assertEquals("k1", f.stage.visibleCard()?.id)
+
+        f.surface.deferAttach = true
+        val second = f.stage.onTurnStarted(TurnOrigin.VOICE)
+        f.stage.onTurnOutput(
+            f.output(turnId = 2L, surfaces = listOf(SurfaceRequest.Show(entityCard("k2"), SurfaceAnchor.FINAL_REPLY))),
+            turnToken = second,
+        )
+
+        assertEquals("the previous list stays the confirmed visible card until Attached",
+            "k1", f.stage.visibleCard()?.id)
+        assertEquals(
+            listOf(
+                ListeningOutput.Listen(ListeningMode.CARD, 30_000L),
+                ListeningOutput.Cancel,
+                ListeningOutput.Listen(ListeningMode.FOLLOW_UP, 8_000L),
+            ),
+            f.listening.outputs.toList(),
+        )
+
+        f.surface.fireAttached("k2")
+
+        assertEquals("k2", f.stage.visibleCard()?.id)
+        assertEquals(
+            "attaching the entity must not close the follow-up window the pending kind planned",
+            listOf(
+                ListeningOutput.Listen(ListeningMode.CARD, 30_000L),
+                ListeningOutput.Cancel,
+                ListeningOutput.Listen(ListeningMode.FOLLOW_UP, 8_000L),
+            ),
+            f.listening.outputs.toList(),
+        )
+    }
+
+    // --- B4: reply-presentation observer (Sections 4.8/4.10, AV-04) ---
+    // Only the turn's REPLY message at audio start (or at display for typed/TTS-off turns)
+    // may publish; unplayed, cancelled, stale and non-REPLY speech never does.
+
+    @Test
+    fun `reply presentation publishes once at audio start with token turn id and full text`() {
+        val f = Fixture()
+        val token = f.stage.onTurnStarted(TurnOrigin.VOICE)
+        assertTrue(f.stage.onTurnOutput(f.output(turnId = 7L, finalReply = "Albert Heijn Damrak is open."), turnToken = token))
+        assertTrue("enqueued speech is not yet heard", f.replyPresentations.isEmpty())
+
+        f.speech.lastHandle().fireStart(0)
+        f.speech.lastHandle().fireStart(0)
+
+        assertEquals(
+            listOf(ReplyPresentation(token, 7L, "Albert Heijn Damrak is open.")),
+            f.replyPresentations.toList(),
+        )
+    }
+
+    @Test
+    fun `wait cue audio start never publishes a reply presentation`() {
+        val f = Fixture()
+        val token = f.stage.onTurnStarted(TurnOrigin.VOICE)
+        f.advance(2_500)
+        f.speech.lastHandle().fireStart(0)
+        assertTrue(f.replyPresentations.isEmpty())
+
+        assertTrue(f.stage.onTurnOutput(f.output(finalReply = "Done now."), turnToken = token))
+        f.speech.lastHandle().fireStart(0)
+        assertEquals(listOf("Done now."), f.replyPresentations.map { it.text })
+    }
+
+    @Test
+    fun `typed turn publishes the reply presentation at display with no speech queue`() {
+        val f = Fixture()
+        val token = f.stage.onTurnStarted(TurnOrigin.TYPED)
+        assertTrue(
+            f.stage.onTurnOutput(
+                f.output(origin = TurnOrigin.TYPED, turnId = 3L, finalReply = "Shown, not spoken."),
+                turnToken = token,
+            ),
+        )
+
+        assertTrue(f.speech.handles.isEmpty())
+        assertEquals(listOf(ReplyPresentation(token, 3L, "Shown, not spoken.")), f.replyPresentations.toList())
+    }
+
+    @Test
+    fun `tts off voice turn publishes the reply presentation at display`() {
+        val f = Fixture()
+        f.speech.enabled = false
+        val token = f.stage.onTurnStarted(TurnOrigin.VOICE)
+        assertTrue(f.stage.onTurnOutput(f.output(turnId = 4L, finalReply = "Displayed only."), turnToken = token))
+
+        assertEquals(listOf(ReplyPresentation(token, 4L, "Displayed only.")), f.replyPresentations.toList())
+    }
+
+    @Test
+    fun `interrupt before audio start and a late start publish no reply presentation`() {
+        val f = Fixture()
+        val token = f.stage.onTurnStarted(TurnOrigin.VOICE)
+        assertTrue(f.stage.onTurnOutput(f.output(finalReply = "Never heard."), turnToken = token))
+        val handle = f.speech.lastHandle()
+
+        f.stage.interrupt()
+        handle.fireStart(0)
+
+        assertTrue("a cancelled reply was never presented", f.replyPresentations.isEmpty())
+    }
+
+    @Test
+    fun `session end before audio start and a late start publish no reply presentation`() {
+        val f = Fixture()
+        val token = f.stage.onTurnStarted(TurnOrigin.VOICE)
+        assertTrue(f.stage.onTurnOutput(f.output(finalReply = "Never heard."), turnToken = token))
+        val handle = f.speech.lastHandle()
+
+        f.stage.onSessionEnded()
+        handle.fireStart(0)
+
+        assertTrue("a session-ended reply was never presented", f.replyPresentations.isEmpty())
+    }
+
+    @Test
+    fun `stale token output publishes no reply presentation`() {
+        val f = Fixture()
+        val stale = f.stage.onTurnStarted(TurnOrigin.VOICE)
+        f.stage.onTurnStarted(TurnOrigin.VOICE)
+
+        assertFalse(f.stage.onTurnOutput(f.output(finalReply = "Stale reply."), turnToken = stale))
+        assertTrue(f.replyPresentations.isEmpty())
+    }
+
+    @Test
+    fun `stall fallback shows the anchored card without publishing a reply presentation`() {
+        val f = Fixture()
+        val token = f.stage.onTurnStarted(TurnOrigin.VOICE)
+        // The reply is queued but its audio never starts: at 4 s the stall fallback fires the
+        // FINAL_REPLY anchored card. That fallback presents the card only — the reply itself
+        // was never heard, so it must publish no reply presentation.
+        assertTrue(
+            f.stage.onTurnOutput(
+                f.output(
+                    finalReply = "Never heard.",
+                    surfaces = listOf(SurfaceRequest.Show(entityCard(), SurfaceAnchor.FINAL_REPLY)),
+                ),
+                turnToken = token,
+            ),
+        )
+
+        f.advance(3_999)
+        assertTrue(f.surface.shown.isEmpty())
+        f.advance(1)
+
+        assertEquals(listOf("k1"), shownIds(f))
+        assertTrue("the stall fallback never presents the unheard reply", f.replyPresentations.isEmpty())
+    }
+
+    @Test
+    fun `cards-off spoken list message does not publish a second reply presentation`() {
+        val f = Fixture()
+        f.settings.setCardsEnabled(false)
+        val token = f.stage.onTurnStarted(TurnOrigin.VOICE)
+        assertTrue(
+            f.stage.onTurnOutput(
+                f.output(
+                    finalReply = "Which place?",
+                    surfaces = listOf(SurfaceRequest.Show(listCard(rows = 2), SurfaceAnchor.FINAL_REPLY)),
+                ),
+                turnToken = token,
+            ),
+        )
+        val handle = f.speech.lastHandle()
+        assertEquals(2, handle.spokenTexts().size)
+
+        handle.fireStart(0)
+        handle.fireStart(1)
+
+        assertEquals(
+            listOf(ReplyPresentation(token, 1L, "Which place?")),
+            f.replyPresentations.toList(),
+        )
+    }
+
+    @Test
+    fun `call announcement audio start publishes no reply presentation`() {
+        val f = Fixture()
+        val token = f.stage.onTurnStarted(TurnOrigin.VOICE)
+        assertTrue(
+            f.stage.onTurnOutput(
+                f.output(
+                    finalReply = null,
+                    startedCall = true,
+                    callAnnouncement = CallAnnouncement("Anna de Vries", "mobile"),
+                    pendingDial = dialRequest(),
+                ),
+                turnToken = token,
+            ),
+        )
+
+        f.speech.lastHandle().fireStart(0)
+
+        assertTrue("an announcement is not the model reply", f.replyPresentations.isEmpty())
+    }
+
+    // --- Round 3: reading dwell (CloseAfter), terminal taps, trimmed spoken text ---
+
+    @Test
+    fun `reading dwell clamps at 4s in the middle and at 12s`() {
+        val policy = ListeningPolicy()
+        // 1 char: 2 s + 50 ms is below the floor, so the 4 s clamp wins.
+        assertEquals(
+            ListeningPlan.CloseAfter(4_000L),
+            policy.plan(ListeningHint.STATEMENT, null, 0, displayedChars = 1),
+        )
+        // 40 chars: exactly at the floor (2 s + 40 * 50 ms).
+        assertEquals(
+            ListeningPlan.CloseAfter(4_000L),
+            policy.plan(ListeningHint.CLOSE_AFTER_SPEECH, null, 8, displayedChars = 40),
+        )
+        // 100 chars: the mid-range formula, 2 s + 5 s.
+        assertEquals(
+            ListeningPlan.CloseAfter(7_000L),
+            policy.plan(ListeningHint.STATEMENT, null, 0, displayedChars = 100),
+        )
+        // 1000 chars: far past the ceiling, so the 12 s clamp wins.
+        assertEquals(
+            ListeningPlan.CloseAfter(12_000L),
+            policy.plan(ListeningHint.STATEMENT, null, 0, displayedChars = 1_000),
+        )
+        // No displayed text: no dwell, the old immediate-close plans.
+        assertEquals(ListeningPlan.Close, policy.plan(ListeningHint.STATEMENT, null, 0, displayedChars = 0))
+        assertEquals(ListeningPlan.Close, policy.plan(ListeningHint.CLOSE_AFTER_SPEECH, null, 8, displayedChars = 0))
+    }
+
+    @Test
+    fun `follow-up wins over the dwell when longer and the dwell wins when the follow-up is shorter`() {
+        val policy = ListeningPolicy()
+        // Dwell for 10 chars is the 4 s clamp; the 8 s follow-up is longer and opens a window.
+        assertEquals(
+            ListeningPlan.Listen(ListeningMode.FOLLOW_UP, 8_000L),
+            policy.plan(ListeningHint.STATEMENT, null, 8, displayedChars = 10),
+        )
+        // Dwell for 100 chars is 7 s; the 5 s follow-up is shorter, so the window is the dwell.
+        assertEquals(
+            ListeningPlan.Listen(ListeningMode.FOLLOW_UP, 7_000L),
+            policy.plan(ListeningHint.STATEMENT, null, 5, displayedChars = 100),
+        )
+        // A question keeps its 15 s window: the 12 s dwell ceiling never beats it.
+        assertEquals(
+            ListeningPlan.Listen(ListeningMode.QUESTION, 15_000L),
+            policy.plan(ListeningHint.QUESTION, null, 8, displayedChars = 1_000),
+        )
+        // The close-after-speech hint ignores the follow-up setting entirely.
+        assertEquals(
+            ListeningPlan.CloseAfter(7_000L),
+            policy.plan(ListeningHint.CLOSE_AFTER_SPEECH, null, 8, displayedChars = 100),
+        )
+    }
+
+    /** A TTS-off voice turn whose displayed reply arms a reading dwell (follow-up 0). */
+    private fun dwellFixture(reply: String = "x".repeat(100)): Fixture {
+        val f = Fixture()
+        f.speech.enabled = false
+        f.settings.setFollowUpSeconds(0)
+        val token = f.stage.onTurnStarted(TurnOrigin.VOICE)
+        assertTrue(f.stage.onTurnOutput(f.output(finalReply = reply), turnToken = token))
+        assertTrue("the dwell hold reports nothing yet, was: ${f.listening.outputs}", f.listening.outputs.isEmpty())
+        assertFalse("a close-only dwell hold is not an open listening window", f.stage.isListeningWindowOpen())
+        return f
+    }
+
+    @Test
+    fun `tts off displayed reply with follow-up 0 closes after the dwell instead of at once`() {
+        for ((chars, dwellMs) in listOf(1 to 4_000L, 100 to 7_000L, 1_000 to 12_000L)) {
+            val f = dwellFixture("x".repeat(chars))
+            f.advance(dwellMs - 1)
+            assertTrue("no close before the ${dwellMs}ms dwell for $chars chars", f.listening.outputs.isEmpty())
+            f.advance(1)
+            assertEquals(
+                "the dwell for $chars chars ends in exactly one Close",
+                listOf(ListeningOutput.Close),
+                f.listening.outputs.toList(),
+            )
+        }
+    }
+
+    @Test
+    fun `tts off displayed reply with a longer follow-up opens the follow-up window at once`() {
+        val f = Fixture()
+        f.speech.enabled = false
+        f.settings.setFollowUpSeconds(8)
+        val token = f.stage.onTurnStarted(TurnOrigin.VOICE)
+        assertTrue(f.stage.onTurnOutput(f.output(finalReply = "x".repeat(100)), turnToken = token))
+
+        assertEquals(
+            listOf(ListeningOutput.Listen(ListeningMode.FOLLOW_UP, 8_000L)),
+            f.listening.outputs.toList(),
+        )
+        assertTrue(f.stage.isListeningWindowOpen())
+    }
+
+    @Test
+    fun `a new turn cancels the reading dwell silently with no Cancel and no later Close`() {
+        val f = dwellFixture()
+
+        f.stage.onTurnStarted(TurnOrigin.VOICE)
+        f.advance(20_000)
+
+        assertTrue("a close-only hold is dropped silently, was: ${f.listening.outputs}", f.listening.outputs.isEmpty())
+    }
+
+    @Test
+    fun `new speech cancels the reading dwell silently with no Cancel and no later Close`() {
+        val f = dwellFixture()
+        f.speech.enabled = true
+
+        // Non-terminal app speech (multiple matches): starting the batch cancels the dwell
+        // hold silently, and its drain plans no listening output of its own. (StopAdded would
+        // be wrong here: it is terminal and legitimately closes at the drain.)
+        f.stage.announceButtonConfirmation(ButtonConfirmation.MultipleMatches)
+        val handle = f.speech.lastHandle()
+        handle.fireStart(0)
+        handle.fireEnd(0)
+        handle.fireDrained()
+        f.advance(20_000)
+
+        assertTrue("speech replaces the hold silently, was: ${f.listening.outputs}", f.listening.outputs.isEmpty())
+    }
+
+    @Test
+    fun `a local utterance cancels the reading dwell silently with no Cancel and no later Close`() {
+        val f = dwellFixture()
+
+        f.stage.dropListeningWindow()
+        f.advance(20_000)
+
+        assertTrue("a local utterance drops the hold silently, was: ${f.listening.outputs}", f.listening.outputs.isEmpty())
+    }
+
+    @Test
+    fun `session end cancels the reading dwell silently with no Cancel and no later Close`() {
+        val f = dwellFixture()
+
+        f.stage.onSessionEnded()
+        f.advance(20_000)
+
+        assertTrue("session end drops the hold silently, was: ${f.listening.outputs}", f.listening.outputs.isEmpty())
+    }
+
+    @Test
+    fun `a spoken terminal tap closes the session at drain after cancelling the retained window`() {
+        val f = Fixture()
+        f.runToDrain(f.output(listening = ListeningHint.STATEMENT))
+        assertEquals(listOf(ListeningOutput.Listen(ListeningMode.FOLLOW_UP, 8_000L)), f.listening.outputs.toList())
+
+        f.stage.announceButtonConfirmation(ButtonConfirmation.RouteStarted(6))
+        val handle = f.speech.lastHandle()
+        handle.fireStart(0)
+        assertEquals(
+            "the tap phrase cancels the retained window but does not close before it drains",
+            listOf(
+                ListeningOutput.Listen(ListeningMode.FOLLOW_UP, 8_000L),
+                ListeningOutput.Cancel,
+            ),
+            f.listening.outputs.toList(),
+        )
+        handle.fireEnd(0)
+        handle.fireDrained()
+
+        assertEquals(
+            listOf(
+                ListeningOutput.Listen(ListeningMode.FOLLOW_UP, 8_000L),
+                ListeningOutput.Cancel,
+                ListeningOutput.Close,
+            ),
+            f.listening.outputs.toList(),
+        )
+        assertFalse(f.stage.isListeningWindowOpen())
+    }
+
+    @Test
+    fun `a terminal tap with speech off plans CloseAfter for the reading dwell`() {
+        val f = Fixture()
+        f.speech.enabled = false
+
+        f.stage.announceButtonConfirmation(ButtonConfirmation.StopAdded)
+
+        assertTrue("nothing closes while the phrase is still readable", f.listening.outputs.isEmpty())
+        assertFalse(f.stage.isListeningWindowOpen())
+        f.advance(3_999)
+        assertTrue(f.listening.outputs.isEmpty())
+        f.advance(1)
+        assertEquals(listOf(ListeningOutput.Close), f.listening.outputs.toList())
+    }
+
+    @Test
+    fun `a terminal tap with a blank phrase still plans the close at once`() {
+        val phrases = mockk<PhraseCatalog> {
+            every { routeStarted(any(), any()) } returns ""
+        }
+        val f = Fixture(phrases)
+
+        f.stage.announceButtonConfirmation(ButtonConfirmation.RouteStarted(6))
+
+        assertEquals("a blank terminal phrase must not keep the retained window", listOf(ListeningOutput.Close), f.listening.outputs.toList())
+        assertTrue("no speech batch for a blank phrase", f.speech.handles.isEmpty())
+        assertFalse(f.stage.isListeningWindowOpen())
+    }
+
+    @Test
+    fun `reply presentation carries the trimmed spoken text`() {
+        val f = Fixture()
+        val token = f.stage.onTurnStarted(TurnOrigin.VOICE)
+        assertTrue(
+            f.stage.onTurnOutput(
+                f.output(finalReply = "  Albert Heijn Damrak is open.  "),
+                turnToken = token,
+            ),
+        )
+
+        f.speech.lastHandle().fireStart(0)
+
+        assertEquals(listOf("Albert Heijn Damrak is open."), f.replyPresentations.map { it.text })
+        assertEquals(listOf("Albert Heijn Damrak is open."), f.transcript.replyLines.toList())
+    }
+
+    @Test
+    fun `reply presentation uses the backstop-trimmed spoken text not the displayed text`() {
+        val f = Fixture()
+        f.movingKmh = 50
+        f.settings.setReplyStyle(ReplyStyle.BRIEF)
+        val reply = "One sentence here. Two sentence here. Three sentence here. Albert Heijn Damrak is open."
+        val token = f.stage.onTurnStarted(TurnOrigin.VOICE)
+        assertTrue(f.stage.onTurnOutput(f.output(finalReply = reply), turnToken = token))
+
+        f.speech.lastHandle().fireStart(0)
+
+        val kept = "One sentence here. Two sentence here. Three sentence here."
+        assertEquals(listOf(kept), f.replyPresentations.map { it.text })
+        assertFalse(
+            "a name only in the trimmed-away sentence is not in the spoken text",
+            f.replyPresentations.single().text.contains("Albert Heijn Damrak"),
+        )
+        assertEquals("the transcript still shows the full reply", listOf(reply), f.transcript.replyLines.toList())
     }
 
     companion object {

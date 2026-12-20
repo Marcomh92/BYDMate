@@ -195,8 +195,7 @@ class ChargerSearchClient @Inject constructor(private val http: OkHttpClient) {
         private val BELARUS_LAT = 51.2..56.2
         private val BELARUS_LON = 23.1..32.8
 
-        /** Factory on companion so callers importing via [com.bydmate.app.agent.ChargerSearchClient]
-         *  typealias can still invoke `ChargerSearchClient.Found(source, stations)`. */
+        /** Companion factory mirroring the nested [Found] constructor. */
         @Suppress("FunctionNaming")
         fun Found(source: ChargerSource, stations: List<ChargerStation>): Found =
             com.bydmate.app.data.charging.ChargerSearchClient.Found(source, stations)

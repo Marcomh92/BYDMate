@@ -1473,7 +1473,7 @@
     <string name="settings_route_navigator_waze">Waze</string>
     <string name="settings_route_navigator_hint">Która aplikacja otwiera się dla tras i wyszukiwania na mapie</string>
     <string name="settings_agent_memory_title">Pamięć o kierowcy</string>
-    <string name="settings_agent_memory_hint">Agent zapamiętuje imię i stałe preferencje, gdy mu o tym powiesz. Powiedz „zapomnij …”, aby usunąć jeden fakt</string>
+    <string name="settings_agent_memory_hint">Co asystent pamięta o Tobie: miejsca, preferencje komfortu i fakty. Zmiany tutaj działają od razu i są uwzględniane w następnej rozmowie.</string>
     <string name="settings_agent_memory_empty">Na razie nic nie zapamiętano</string>
     <string name="settings_agent_memory_forget_all">Zapomnij wszystko</string>
     <string name="settings_agent_memory_forget_one">Zapomnij</string>

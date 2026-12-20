@@ -34,7 +34,7 @@ data class MeasuredLeg(val seconds: Int, val meters: Int, val encodedPolyline: S
  * route" guess) would be a number this app cannot defend, so the ranking has no other source.
  *
  * `TRAFFIC_AWARE` requires `travelMode: DRIVE` and takes the current time when `departureTime` is
- * omitted, which is what a "стоп на маршруте" question asks. The field mask is the one the docs
+ * omitted, which is what a "stop on the route" question asks. The field mask is the one the docs
  * publish for this use; the SKU is set by the traffic preference, not by the mask, so narrowing it
  * does not make the call cheaper.
  */

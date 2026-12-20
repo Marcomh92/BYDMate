@@ -9,24 +9,29 @@
 #   OPENROUTER_API_KEY=sk-or-... ./scripts/agent-eval.sh
 #   OPENROUTER_API_KEY=sk-or-... GOOGLE_API_KEY=... ./scripts/agent-eval.sh   (adds Google-direct route)
 #
-# G3 acceptance matrix (P6-U3: full S1-S30 set, 5 runs, the three OpenRouter models below,
-# overall >= 90% and no case < 80% per route; an unfiltered tier=g3 run that is not this
-# matrix FAILS in the harness instead of passing on a subset/smoke configuration):
+# G3 acceptance runs (canonical route, D2: full S1-S30 set, 5 runs, the configured
+# AGENT_EVAL_MODELS list — default meta/muse-ember-1.1 through OpenRouter — overall >= 90%
+# and no case < 80% per route; an unfiltered tier=g3 run that is not this configured list
+# FAILS in the harness instead of passing on a subset/smoke configuration):
 #   OPENROUTER_API_KEY=sk-or-... AGENT_EVAL_TIER=g3 ./scripts/agent-eval.sh v2 g3
-# The g3 argument (or AGENT_EVAL_TIER=g3) sets AGENT_EVAL_TIER=g3 and, when AGENT_EVAL_MODEL
-# is unset, the three-model list. AGENT_EVAL_MODEL overrides the model list (comma-separated).
+# The g3 argument (or AGENT_EVAL_TIER=g3) sets AGENT_EVAL_TIER=g3 and, when neither
+# AGENT_EVAL_MODELS nor the legacy AGENT_EVAL_MODEL is set, the default Muse model.
+# AGENT_EVAL_MODELS overrides the model list (comma-separated); AGENT_EVAL_MODEL still works.
+# A stray GOOGLE_API_KEY adds a Google-direct route that runs and prints, but at unfiltered
+# g3 it does NOT gate acceptance (only the AGENT_EVAL_MODELS OpenRouter routes do).
 #
 # Diagnostics on a subset (never an acceptance run; the harness logs mode=DIAGNOSTIC):
 #   AGENT_EVAL_CASES=S17f,S28 ./scripts/agent-eval.sh v2
 #
 # Other knobs:
-#   AGENT_EVAL_STRIP_ROUTES=openrouter,google ./scripts/agent-eval.sh v2   (strip-on-commit flag)
+#   AGENT_EVAL_STRIP_ROUTES=openrouter,google ./scripts/agent-eval.sh v2   (strip-on-commit flag;
+#     unset defaults to strip-on for OpenRouter routes and off for Google direct, per A1)
 #
 # Each case is sent the way the app sends it (streaming, the app's OpenRouter extras), and the
 # printout gives the wait: for a tool call the whole round, for a spoken reply the first word.
 #
 # The tests run only when this script starts them (AGENT_EVAL=1 below): a normal ./gradlew test
-# run skips them even with the key exported. AGENT_EVAL_MODEL defaults to the model new installs get.
+# run skips them even with the key exported. AGENT_EVAL_MODELS defaults to meta/muse-ember-1.1.
 # The offline half (set validity, schema and catalog coverage) runs in the normal suite as
 # EvalOfflineTest and EvalReviewFixOfflineTest and needs no key.
 set -euo pipefail
@@ -37,7 +42,7 @@ case "$MODE" in
   v2) ;;
   v1)
     echo "the v1 eval was removed with the v1 engine (AgentEvalLiveTest no longer exists);" >&2
-    echo "run the v2 harness instead: $0 v2   (G1)   or   $0 v2 g3   (G3 acceptance matrix)" >&2
+    echo "run the v2 harness instead: $0 v2   (G1)   or   $0 v2 g3   (G3 acceptance on the configured model list)" >&2
     exit 1
     ;;
   *)
@@ -71,9 +76,11 @@ export AGENT_EVAL_RUNS="${AGENT_EVAL_RUNS:-5}"
 if [ -n "$TIER_ARG" ]; then
   export AGENT_EVAL_TIER="$TIER_ARG"
 fi
-# G3 acceptance: the three-model matrix unless the caller overrides AGENT_EVAL_MODEL.
-if [ "${AGENT_EVAL_TIER:-}" = "g3" ] && [ -z "${AGENT_EVAL_MODEL:-}" ]; then
-  export AGENT_EVAL_MODEL="google/gemini-3.5-flash-lite,google/gemini-3.6-flash,google/gemini-3.8-flash"
+# G3 acceptance: the canonical configured model list (AGENT_EVAL_MODELS, default
+# meta/muse-ember-1.1 through OpenRouter) unless the caller overrides it (or the legacy
+# AGENT_EVAL_MODEL list). The harness applies the same default when neither knob is set.
+if [ "${AGENT_EVAL_TIER:-}" = "g3" ] && [ -z "${AGENT_EVAL_MODELS:-}" ] && [ -z "${AGENT_EVAL_MODEL:-}" ]; then
+  export AGENT_EVAL_MODELS="meta/muse-ember-1.1"
 fi
 status=0
 ./gradlew :app:testDebugUnitTest --tests '*AgentEvalV2LiveTest*' --rerun -i \

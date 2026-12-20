@@ -43,11 +43,25 @@ sealed interface ListeningOutput {
     /**
      * Keep listening for the driver; [windowMs] is the Stage's window from now, capped at the
      * 30 s mic auto-stop. The Stage closes early when the card holding it open closes.
+     * [canOpenSession] is false for a typed turn: it never opens a voice session, so the voice
+     * layer applies the window only to a session that is already open.
      */
-    data class Listen(val mode: ListeningMode, val windowMs: Long) : ListeningOutput
+    data class Listen(
+        val mode: ListeningMode,
+        val windowMs: Long,
+        val canOpenSession: Boolean = true,
+    ) : ListeningOutput
 
     /** Close the microphone and the voice session now. */
     data object Close : ListeningOutput
+
+    /**
+     * Drop the current listening window without closing the microphone or the voice session:
+     * a new turn, a pick, a confirmation, a speech start or a barge-in replaced the window
+     * before its time ran out. The next [Listen] opens a fresh window; the session stays as it
+     * is. Sent only when a window was open.
+     */
+    data object Cancel : ListeningOutput
 }
 
 /**
@@ -69,11 +83,26 @@ interface ListeningOutputSink {
 
 /** Canned confirmation of a harness entity-card button that succeeded (Section 4.11). */
 sealed interface ButtonConfirmation {
+    /**
+     * True when the button's result ends the interaction (a route started or a stop was added):
+     * the Stage then closes the session once the phrase drained (after the reading dwell when
+     * nothing was spoken), whatever the follow-up setting, instead of leaving the tap's
+     * retained window open.
+     */
+    val isTerminal: Boolean
+        get() = this is RouteStarted || this === StopAdded
+
     /** A Navigate button started a route; [minutes] is the computed ETA when the result carried `eta_min`. */
     data class RouteStarted(val minutes: Int? = null) : ButtonConfirmation
 
     /** An Add stop button added a stop to the active route. */
     data object StopAdded : ButtonConfirmation
+
+    /** A Navigate button result was `multiple`: several destinations matched, so no route started. */
+    data object MultipleMatches : ButtonConfirmation
+
+    /** A Navigate button result was `preview_shown`: the route is shown on the map without guidance. */
+    data object PreviewShown : ButtonConfirmation
 }
 
 /**

@@ -1,8 +1,11 @@
 package com.bydmate.app.keypage
 
+import com.bydmate.app.R
 import com.bydmate.app.agent.CheckStatus
+import com.bydmate.app.agent.LlmConnection
 import com.bydmate.app.agent.LlmConnectionCheck
 import com.bydmate.app.agent.LlmConnectionResolver
+import com.bydmate.app.util.AppStrings
 import com.bydmate.app.data.local.LocalePreferences
 import com.bydmate.app.data.local.dao.FakeSettingsDao
 import com.bydmate.app.data.remote.LlmHttpException
@@ -10,6 +13,7 @@ import com.bydmate.app.data.remote.OpenRouterClient
 import com.bydmate.app.data.repository.SettingsRepository
 import io.mockk.coEvery
 import io.mockk.coVerify
+import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.test.runTest
 import org.json.JSONObject
@@ -181,6 +185,37 @@ class KeyIntakeTest {
         assertEquals("k", dao.map[SettingsRepository.KEY_CUSTOM_API_KEY])
         assertEquals("m", dao.map[SettingsRepository.KEY_CUSTOM_MODEL])
         assertEquals(CheckStatus.Ok(5000L), check.status(LlmConnectionResolver.ID_CUSTOM))
+    }
+
+    @Test
+    fun `custom candidate label falls back to Custom without injected strings and reads the resource with them`() = runTest {
+        val probedLabels = mutableListOf<String>()
+        val capturingCheck = mockk<LlmConnectionCheck>(relaxed = true)
+        coEvery { capturingCheck.probe(any()) } coAnswers {
+            probedLabels += firstArg<LlmConnection>().label
+            Result.success(Unit)
+        }
+        val localIntake = KeyIntake(settings, capturingCheck)
+
+        val fallbackOutcome = localIntake.submit(
+            KeySlot.CUSTOM,
+            KeySubmission(key = "k", baseUrl = "https://x/v1", model = "m"),
+        )
+        assertEquals(KeyOutcome.Working, fallbackOutcome)
+        assertEquals(listOf(LlmConnectionResolver.FALLBACK_CUSTOM_LABEL), probedLabels)
+        assertEquals("Custom", probedLabels.single())
+
+        dao.map.clear()
+        val strings = mockk<AppStrings> {
+            every { get(R.string.assistant_connection_custom_default) } returns "LOCALISED_LABEL"
+        }
+        localIntake.injectStrings(strings)
+        val localizedOutcome = localIntake.submit(
+            KeySlot.CUSTOM,
+            KeySubmission(key = "k", baseUrl = "https://x/v1", model = "m"),
+        )
+        assertEquals(KeyOutcome.Working, localizedOutcome)
+        assertEquals(listOf("Custom", "LOCALISED_LABEL"), probedLabels)
     }
 
     @Test

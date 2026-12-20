@@ -17,7 +17,7 @@ class VoiceDictionary internal constructor(
 
     /**
      * What [words] (already normalized by [words]) runs, or null when no phrase equals them or two
-     * phrases disagree. [inCompound]: the words are one part of "A и B", where a `solo` template
+     * phrases disagree. [inCompound]: the words are one part of an "A and B" utterance, where a `solo` template
      * (a phrase without its own verb) never matches.
      */
     fun match(words: List<String>, inCompound: Boolean = false): ParseResult? {
@@ -118,7 +118,7 @@ internal sealed interface CommandExpr {
         override fun resolve(values: Map<String, String>) = ParseResult.Music
     }
 
-    /** [go]: «поехали» starts the route; «маршрут» only builds it and leaves the start to the driver. */
+    /** [go]: the "let's go" wording starts the route; the "route" wording only builds it and leaves the start to the driver. */
     class Navigate(private val shortcut: String, private val go: Boolean) : CommandExpr {
         override fun resolve(values: Map<String, String>) = ParseResult.Navigate(fill(shortcut, values).single(), go)
     }

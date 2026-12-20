@@ -155,4 +155,176 @@ class CompactorTest {
         assertTrue(digest.length < 1_200)
         assertTrue(digest.contains("tell me everything"))
     }
+
+    // --- B6: tainted and unspoken text never reaches a digest -----------------------
+
+    @Test
+    fun `exchanges skip a turn tainted by a web_search call`() {
+        val history = listOf(
+            user("search the roadworks"),
+            LlmMessage.Assistant(
+                content = "Checking the web.",
+                toolCalls = listOf(LlmToolCall("c1", "web_search", """{"query":"roadworks"}""")),
+            ),
+            LlmMessage.Tool("c1", """{"ok":true,"status":"results","untrusted":true}"""),
+            LlmMessage.Assistant(content = "Roadworks everywhere."),
+            user("hello"),
+            LlmMessage.Assistant(content = "Hi there."),
+        )
+
+        assertEquals(listOf(Exchange("hello", "Hi there.")), Compactor().exchanges(history))
+    }
+
+    @Test
+    fun `exchanges skip a turn whose tool result is untrusted`() {
+        val history = listOf(
+            user("check that place"),
+            LlmMessage.Assistant(
+                content = null,
+                toolCalls = listOf(LlmToolCall("c1", "place_details", """{"query":"Jumbo"}""")),
+            ),
+            LlmMessage.Tool("c1", """{"ok":true,"status":"found","untrusted":true}"""),
+            LlmMessage.Assistant(content = "Poisoned answer."),
+        )
+
+        assertTrue("the tainted exchange is dropped entirely", Compactor().exchanges(history).isEmpty())
+        assertEquals(null, Compactor().lastExchange(history))
+    }
+
+    @Test
+    fun `unspoken partial text is never the answer but a later spoken reply is`() {
+        val withLaterReply = listOf(
+            user("anything?"),
+            LlmMessage.Assistant(content = "Draft partial", spoken = false),
+            LlmMessage.Assistant(content = "Real answer."),
+        )
+        assertEquals(
+            listOf(Exchange("anything?", "Real answer.")),
+            Compactor().exchanges(withLaterReply),
+        )
+
+        val onlyPartial = listOf(
+            user("anything?"),
+            LlmMessage.Assistant(content = "Draft partial", spoken = false),
+        )
+        assertEquals(null, Compactor().lastExchange(onlyPartial))
+        val fixture = fixtureWithConversation()
+        fixture.store.current()!!.append(onlyPartial)
+        assertFalse(Compactor().digest(fixture.store.current()!!).contains("Draft partial"))
+    }
+
+    @Test
+    fun `lead-in text beside a non-final tool call is not the answer`() {
+        val history = listOf(
+            user("is the Jumbo open?"),
+            LlmMessage.Assistant(
+                content = "Let me check.",
+                toolCalls = listOf(LlmToolCall("c1", "place_details", """{"query":"Jumbo"}""")),
+            ),
+            LlmMessage.Tool("c1", """{"ok":true,"status":"found"}"""),
+            LlmMessage.Assistant(content = "Yes, until ten."),
+        )
+
+        assertEquals(
+            listOf(Exchange("is the Jumbo open?", "Yes, until ten.")),
+            Compactor().exchanges(history),
+        )
+    }
+
+    @Test
+    fun `final tool text with a non-terminal result is not treated as spoken`() {
+        // Parity with TurnRunner: needs_confirmation, choose_number, multiple and any
+        // blocked_* result mean the model got another round, so the text beside the
+        // call was never spoken even when the tool result itself is ok.
+        for (status in listOf("needs_confirmation", "choose_number", "multiple", "blocked_untrusted", "blocked_anything")) {
+            val history = listOf(
+                user("call them"),
+                LlmMessage.Assistant(
+                    content = "Shown text.",
+                    toolCalls = listOf(LlmToolCall("c1", "show_card", """{"ref":"p1"}""")),
+                ),
+                LlmMessage.Tool("c1", """{"ok":true,"status":"$status"}"""),
+            )
+            assertEquals(
+                "$status must not count as a spoken final reply",
+                listOf(Exchange("call them", "")),
+                Compactor().exchanges(history),
+            )
+        }
+    }
+
+    @Test
+    fun `unspoken final tool text stays unspoken even on a terminal result`() {
+        val history = listOf(
+            user("show the place"),
+            LlmMessage.Assistant(
+                content = "Shown text.",
+                toolCalls = listOf(LlmToolCall("c1", "show_card", """{"ref":"p1"}""")),
+                spoken = false,
+            ),
+            LlmMessage.Tool("c1", """{"ok":true,"status":"staged"}"""),
+        )
+
+        assertEquals(listOf(Exchange("show the place", "")), Compactor().exchanges(history))
+        assertEquals(null, Compactor().lastExchange(history))
+    }
+
+    @Test
+    fun `driver action turn is kept as its own exchange`() {
+        val history = listOf(
+            user("first question"),
+            LlmMessage.Assistant(content = "First answer."),
+            LlmMessage.User("""<driver_action card="k3" button="Navigate" result="failed: navigator_not_installed"/>"""),
+            LlmMessage.Assistant(content = "Navigation is unavailable."),
+        )
+
+        assertEquals(
+            listOf(
+                Exchange("first question", "First answer."),
+                Exchange("card button Navigate: failed: navigator_not_installed", "Navigation is unavailable."),
+            ),
+            Compactor().exchanges(history),
+        )
+    }
+
+    // --- Parity: Compactor policy facts versus the real tool registry ---------------
+
+    @Test
+    fun `compactor policy facts match the real tool registry`() {
+        val tools = realTools(FakePorts())
+        val finalWhenOk = tools.filter { it.policy.finalWhenOk }.map { it.name }.toSet()
+        val untrusted = tools.filter { it.policy.untrustedOutput }.map { it.name }.toSet()
+
+        // The exact sets Compactor hard-codes (it has no registry): if a tool policy
+        // changes, this test forces the compactor list to change with it.
+        assertEquals(
+            setOf("show_card", "show_list", "show_info", "close_card", "remember", "forget", "end_conversation"),
+            finalWhenOk,
+        )
+        assertEquals(setOf("web_search"), untrusted)
+
+        // Behavioural side: every final-when-ok tool counts as a spoken final reply on a
+        // terminal ok result, and no other tool does.
+        for (name in finalWhenOk) {
+            val history = spokenFinalHistory(name)
+            assertEquals("$name is a spoken final tool", "Shown.", Compactor().exchanges(history).single().answer)
+        }
+        for (tool in tools.filter { !it.policy.finalWhenOk }) {
+            val exchanges = Compactor().exchanges(spokenFinalHistory(tool.name))
+            if (tool.name == "web_search") {
+                assertTrue("web_search taints its whole exchange", exchanges.isEmpty())
+            } else {
+                assertEquals("${tool.name} is not a spoken final tool", "", exchanges.single().answer)
+            }
+        }
+    }
+
+    private fun spokenFinalHistory(toolName: String): List<LlmMessage> = listOf(
+        user("do it"),
+        LlmMessage.Assistant(
+            content = "Shown.",
+            toolCalls = listOf(LlmToolCall("c1", toolName, """{}""")),
+        ),
+        LlmMessage.Tool("c1", """{"ok":true,"status":"staged"}"""),
+    )
 }

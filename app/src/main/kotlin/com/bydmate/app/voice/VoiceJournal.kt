@@ -2,7 +2,6 @@ package com.bydmate.app.voice
 
 import android.content.Context
 import android.util.Log
-import com.bydmate.app.agent.AgentToolOutcome
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -16,7 +15,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
 import javax.inject.Singleton
 
-/** One completed voice session, recorded for the «Журнал голоса» debug screen and the dump:
+/** One completed voice session, recorded for the voice journal debug screen and the dump:
  *  what ASR heard, what it became and, if nothing, why. */
 data class VoiceJournalEntry(
     val timestampMs: Long = System.currentTimeMillis(),
@@ -29,7 +28,7 @@ data class VoiceJournalEntry(
     // spoken answer. Structured rather than baked into [detail] so the diagnostic dump can
     // print them apart — a "the agent said done but nothing happened" report is judged by
     // exactly this pair.
-    val tools: List<AgentToolOutcome> = emptyList(),
+    val tools: List<VoiceJournalToolOutcome> = emptyList(),
     val answer: String? = null,
     val command: String? = null,   // readable command id(s) or the automation's name
     val refusal: String? = null,   // stable code, see VoiceRefusal
@@ -203,7 +202,7 @@ class VoiceJournal(private val file: File? = null, executor: Executor? = null) {
                 reason = o.stringOrNull("reason"),
                 tools = if (tools == null) emptyList() else (0 until tools.length()).map {
                     val t = tools.getJSONObject(it)
-                    AgentToolOutcome(t.optString("name"), t.optBoolean("ok"))
+                    VoiceJournalToolOutcome(t.optString("name"), t.optBoolean("ok"))
                 },
                 answer = o.stringOrNull("answer"),
                 command = o.stringOrNull("cmd"),

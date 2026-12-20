@@ -75,7 +75,7 @@ sealed interface Entity {
         override val level: EntityLevel,
         override val provenance: Provenance,
         val name: String,
-        /** The lookup key this contact was found by (the driver's query or a provider id). */
+        /** Device provider lookup key used to fetch details and reuse the contact; never model-facing. */
         val lookupKey: String? = null,
         val numbers: List<ContactNumber> = emptyList(),
         val addresses: List<String> = emptyList(),

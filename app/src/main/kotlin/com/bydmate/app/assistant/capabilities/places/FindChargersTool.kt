@@ -85,15 +85,21 @@ class FindChargersTool @Inject constructor(
     private fun foundOrMultiple(outcome: ChargerSearchOutcome.Matches, scope: CapabilityScope): ToolResult {
         val records = outcome.stations.take(MAX_MATCHES)
         if (records.isEmpty()) return ToolResult.fail(FindChargersStatus.NOT_FOUND, hint = NOT_FOUND_HINT)
+        val hint = outcome.hint?.takeIf { it.isNotBlank() }
         if (records.size == 1) {
             val entity = register(records.single(), EntityLevel.DETAIL, outcome.backend, scope)
-            return ToolResult.ok(FindChargersStatus.FOUND, "place" to ModelViews.placeDetail(entity).toPayload())
+            return ToolResult.ok(
+                FindChargersStatus.FOUND,
+                "place" to ModelViews.placeDetail(entity).toPayload(),
+                hint = hint,
+            )
         }
         val entities = records.map { record -> register(record, EntityLevel.SUMMARY, outcome.backend, scope) }
         return ToolResult.ok(
             FindChargersStatus.MULTIPLE,
             "matches" to entities.map { ModelViews.placeSummary(it).toPayload() },
             "total_found" to maxOf(outcome.totalFound, entities.size),
+            hint = hint,
         )
     }
 

@@ -6,6 +6,7 @@ import com.bydmate.app.assistant.ports.PortFailure
 import com.bydmate.app.assistant.ports.RouteLaunchFailure
 import com.bydmate.app.assistant.safety.ProposalState
 import com.bydmate.app.assistant.stage.CardHideReason
+import com.bydmate.app.assistant.stage.ListeningOutput
 import com.bydmate.app.assistant.testkit.P2Harness
 import com.bydmate.app.assistant.testkit.fakeTool
 import com.bydmate.app.assistant.tools.ToolResult
@@ -25,9 +26,10 @@ import org.junit.Test
  * dressed up as success, a second tap racing the first, a late tap double-dialing, a stale
  * confirmation executing after expiry, and a vehicle command running without the gate.
  */
+@Suppress("LargeClass") // one tap scenario per card kind over the shared P2Harness
 class CardActionRunnerTest {
 
-    private enum class NavStatus { STARTED, STOP_ADDED }
+    private enum class NavStatus { STARTED, STOP_ADDED, MULTIPLE, PREVIEW_SHOWN }
 
     private lateinit var harness: P2Harness
 
@@ -70,6 +72,19 @@ class CardActionRunnerTest {
         val proposal = harness.conversation().gate.proposals().single()
         assertEquals(ProposalState.SHOWN, proposal.state)
         harness.speech.lastHandle().fireEnd(0)
+        return card
+    }
+
+    /** Like [showAnnaConfirmation] but drained, so the CARD listening window (30 s) is open. */
+    private fun showAnnaConfirmationDrained(): ConfirmationCard {
+        val card = showAnnaConfirmation()
+        harness.speech.lastHandle().fireDrained()
+        assertTrue(
+            "the CARD window is open before the tap",
+            harness.port.listeningOutputs.any {
+                it is ListeningOutput.Listen && it.mode == com.bydmate.app.assistant.stage.ListeningMode.CARD
+            },
+        )
         return card
     }
 
@@ -163,6 +178,64 @@ class CardActionRunnerTest {
             )
         } finally {
             warnHarness.close()
+        }
+    }
+
+    @Test
+    fun `navigate tap returning multiple speaks the multiple-matches feedback and starts no model turn`() {
+        val multipleTool = fakeTool("navigate", schema = ToolSchema {}) {
+            handler = { _, _ -> ToolResult.ok(NavStatus.MULTIPLE) }
+        }
+        val multipleHarness = P2Harness(navigateTool = multipleTool)
+        try {
+            multipleHarness.bridge.attachSession(multipleHarness.port)
+            val ref = multipleHarness.seedPlace("Albert Heijn Damrak", phone = null)
+            val button = EntityCardButton("Navigate", CardAction.Navigate(ref), primary = true)
+
+            multipleHarness.runner.onEntityButtonTapped(
+                EntityCard("k1", EntityCardSubject.PLACE, ref, "Albert Heijn Damrak", buttons = listOf(button)),
+                button,
+            )
+
+            P2Harness.awaitTrue {
+                multipleHarness.speech.allTexts().any { it.contains("Several places match") }
+            }
+            assertEquals("canned feedback must not start a model turn", 0, multipleHarness.llm.requestCount)
+            assertFalse(
+                "multiple is not a started route",
+                multipleHarness.speech.allTexts().any { it.contains("Route started") },
+            )
+        } finally {
+            multipleHarness.close()
+        }
+    }
+
+    @Test
+    fun `navigate tap returning preview_shown speaks the preview feedback and starts no model turn`() {
+        val previewTool = fakeTool("navigate", schema = ToolSchema {}) {
+            handler = { _, _ -> ToolResult.ok(NavStatus.PREVIEW_SHOWN) }
+        }
+        val previewHarness = P2Harness(navigateTool = previewTool)
+        try {
+            previewHarness.bridge.attachSession(previewHarness.port)
+            val ref = previewHarness.seedPlace("Albert Heijn Damrak", phone = null)
+            val button = EntityCardButton("Navigate", CardAction.Navigate(ref), primary = true)
+
+            previewHarness.runner.onEntityButtonTapped(
+                EntityCard("k1", EntityCardSubject.PLACE, ref, "Albert Heijn Damrak", buttons = listOf(button)),
+                button,
+            )
+
+            P2Harness.awaitTrue {
+                previewHarness.speech.allTexts().any { it.contains("Route shown on the map") }
+            }
+            assertEquals("canned feedback must not start a model turn", 0, previewHarness.llm.requestCount)
+            assertFalse(
+                "preview is not a started route",
+                previewHarness.speech.allTexts().any { it.contains("Route started") },
+            )
+        } finally {
+            previewHarness.close()
         }
     }
 
@@ -425,6 +498,10 @@ class CardActionRunnerTest {
             ProposalState.EXPIRED,
             harness.conversation().gate.proposals().single().state,
         )
+        assertTrue(
+            "expiry of the confirmation closes the CARD-window session",
+            harness.port.listeningOutputs.any { it is ListeningOutput.Close },
+        )
 
         val work = card.buttons.single { it.label == "Call work" }
         harness.runner.onConfirmationButtonTapped(card, work)
@@ -615,6 +692,124 @@ class CardActionRunnerTest {
             ProposalState.CONFIRMED,
             harness.conversation().gate.proposals().single().state,
         )
+    }
+
+    @Test
+    fun `confirm tap in the CARD window cancels without a tap-time Close, announces intact and closes once after the dial`() {
+        val card = showAnnaConfirmationDrained()
+        val mobile = card.buttons.single { it.label == "Call mobile" }
+        val snapshot = harness.port.listeningOutputs.size
+
+        harness.runner.onConfirmationButtonTapped(card, mobile)
+
+        P2Harness.awaitTrue {
+            harness.speech.allTexts().any { it.contains("Calling Anna de Vries") }
+        }
+        val sinceTap = harness.port.listeningOutputs.drop(snapshot)
+        assertEquals("the tap cancels the window and nothing else: $sinceTap", listOf(ListeningOutput.Cancel), sinceTap)
+        assertTrue("no dial before the announcement ends", harness.dialerRequests.isEmpty())
+        // The announcement must reach audio start intact: a tap-time Close would tear the
+        // session (and its TTS) down before the phrase could start.
+        harness.speech.lastHandle().fireStart(0)
+        assertTrue(
+            "the announcement reached audio start and its transcript row",
+            harness.transcript.replyLines.any { it.contains("Calling Anna de Vries") },
+        )
+        assertTrue(
+            "no false announcement-failed event may be queued",
+            harness.stage.drainEvents().map { it.text }.none { it.contains("call announcement") },
+        )
+
+        harness.speech.lastHandle().fireEnd(0)
+
+        assertEquals("the dial follows the announcement end at once", 1, harness.dialerRequests.size)
+        // Production's call dialer closes the session through the bridge after dialing
+        // (AssistantModule.provideCallDialer); the harness dialer only records the dial.
+        // The Cancel must not have consumed that one close.
+        harness.bridge.closeVoiceSession()
+        harness.bridge.closeVoiceSession()
+        val afterDial = harness.port.listeningOutputs.drop(snapshot)
+        assertEquals(1, afterDial.count { it is ListeningOutput.Close })
+        assertTrue(afterDial.indexOfFirst { it is ListeningOutput.Cancel } < afterDial.indexOfFirst { it is ListeningOutput.Close })
+    }
+
+    @Test
+    fun `failed confirmed vehicle action in the CARD window keeps the session and opens a live Listen window`() {
+        harness.llm.enqueue {
+            toolCall("vehicle_control", """{"command":"doors_unlock"}""")
+        }
+        harness.llm.enqueueText("Unlock the doors?")
+        harness.port.say("Unlock the doors.")
+        P2Harness.awaitTrue { harness.speech.handles.isNotEmpty() }
+        harness.speech.lastHandle().fireStart(0)
+        P2Harness.awaitTrue { harness.surface.shownCards.any { it is ConfirmationCard } }
+        val card = harness.surface.shownCards.filterIsInstance<ConfirmationCard>().single()
+        harness.speech.lastHandle().fireEnd(0)
+        harness.speech.lastHandle().fireDrained()
+        val snapshot = harness.port.listeningOutputs.size
+        val run = card.buttons.single { it.label == "Run" }
+        val requestsBefore = harness.llm.requestCount
+
+        harness.ports.vehicle.executeFailure = PortFailure.TIMEOUT
+        harness.llm.enqueueText("The doors did not unlock.")
+        harness.runner.onConfirmationButtonTapped(card, run)
+
+        P2Harness.awaitTrue { harness.llm.requestCount > requestsBefore }
+        val sinceTap = harness.port.listeningOutputs.drop(snapshot)
+        assertTrue("the tap cancels the CARD window: $sinceTap", sinceTap.any { it is ListeningOutput.Cancel })
+        assertFalse("no Close may end the session before the explanation turn: $sinceTap", sinceTap.any { it is ListeningOutput.Close })
+
+        P2Harness.awaitTrue { harness.speech.allTexts().contains("The doors did not unlock.") }
+        harness.speech.lastHandle().fireStart(0)
+        harness.speech.lastHandle().fireEnd(0)
+        harness.speech.lastHandle().fireDrained()
+
+        P2Harness.awaitTrue {
+            harness.port.listeningOutputs.drop(snapshot).any { it is ListeningOutput.Listen }
+        }
+        assertFalse(
+            "the reply opened a live window on the still-open session",
+            harness.port.listeningOutputs.drop(snapshot).any { it is ListeningOutput.Close },
+        )
+        assertEquals(
+            ProposalState.CONFIRMED,
+            harness.conversation().gate.proposals().single().state,
+        )
+    }
+
+    @Test
+    fun `confirmation Cancel tap in the CARD window emits Close through the card-hide rule`() {
+        val card = showAnnaConfirmationDrained()
+        val snapshot = harness.port.listeningOutputs.size
+
+        harness.runner.onConfirmationButtonTapped(card, card.buttons.single { it.label == "Cancel" })
+
+        P2Harness.awaitTrue {
+            harness.conversation().gate.proposals().single().state == ProposalState.CANCELLED
+        }
+        assertEquals(
+            listOf(ListeningOutput.Close),
+            harness.port.listeningOutputs.drop(snapshot),
+        )
+        assertTrue(harness.dialerRequests.isEmpty())
+    }
+
+    @Test
+    fun `confirmation close X in the CARD window emits Close and cancels the gate`() {
+        val card = showAnnaConfirmationDrained()
+        val snapshot = harness.port.listeningOutputs.size
+
+        harness.runner.onCloseTapped(card)
+
+        P2Harness.awaitTrue {
+            harness.conversation().gate.proposals().single().state == ProposalState.CANCELLED
+        }
+        assertEquals(
+            listOf(ListeningOutput.Close),
+            harness.port.listeningOutputs.drop(snapshot),
+        )
+        assertTrue(harness.ports.dialer.preflightedNumbers.isEmpty())
+        assertTrue(harness.dialerRequests.isEmpty())
     }
 
     @Test

@@ -14,7 +14,7 @@ package com.bydmate.app.voice
  * - For multi-word transcripts (2+ words): checks word containment ratio.
  *   If transcript words are 75%+ contained in any recent phrase → echo.
  * - For single-word transcripts: checks only if word length >= 4 chars and within 1.5s
- *   after playback ends (avoids filtering short driver commands like "да" / "стоп").
+ *   after playback ends (avoids filtering short driver commands like "yes" / "stop").
  * - Empty transcripts (after normalization) are always treated as garbage echo.
  * - Both the 20s TTL and the 1.5s single-word window are evaluated at capture time
  *   (`now() - captureAgeMs`) so slow cloud recognition does not shift a phrase past its window.

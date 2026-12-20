@@ -16,6 +16,17 @@ data class RouteLaunchRequest(
      * link itself ignore it. Default false keeps existing callers unchanged.
      */
     val autoGo: Boolean = false,
+    /**
+     * True when the destination or a stop is not an exact point (text the navigator must
+     * resolve, or a street-level match); echoed on [RouteLaunchOutcome.Started.approximate].
+     */
+    val approximate: Boolean = false,
+    /**
+     * Optional wall-clock deadline (epoch milliseconds) by which post-launch enrichment must
+     * finish: destination re-geocoding and range assessment share the remaining time and are
+     * skipped once it has passed. Null uses the service's own 2 s budgets.
+     */
+    val postLaunchDeadlineMs: Long? = null,
 )
 
 /** Why a route action failed. */
@@ -66,6 +77,13 @@ sealed interface RouteLaunchOutcome {
          * not fit into its route link; empty when the route is exactly what was asked for.
          */
         val warnings: List<String> = emptyList(),
+        /**
+         * True when the start is not an exact point: the navigator was given text to resolve or
+         * a street-level/approximate match. False for exact coordinates and for resolved named
+         * places, saved places or slots that carry coordinates; a ref or saved place whose
+         * address is only text stays true.
+         */
+        val approximate: Boolean = false,
     ) : RouteLaunchOutcome
 
     /** A stop was added to the active route; [destination] is the stop label. */
@@ -85,8 +103,16 @@ sealed interface RouteLaunchOutcome {
 
 /** Outcome of resolving a spoken address through the geocode chain (Section 4.13). */
 sealed interface AddressResolveOutcome {
-    /** Exactly one destination was resolved. */
-    data class Resolved(val destination: RouteDestination, val backend: String) : AddressResolveOutcome
+    /**
+     * Exactly one destination was resolved; [approximate] is true when it came from text without
+     * a house number (a street-level match the driver may not have meant exactly) or from a
+     * text-only destination.
+     */
+    data class Resolved(
+        val destination: RouteDestination,
+        val backend: String,
+        val approximate: Boolean = false,
+    ) : AddressResolveOutcome
 
     /** Several candidates; the caller asks which and navigates to the picked address ref. */
     data class Candidates(val candidates: List<AddressCandidate>, val backend: String) : AddressResolveOutcome

@@ -1326,7 +1326,7 @@
     <string name="settings_route_navigator_waze">Waze</string>
     <string name="settings_route_navigator_hint">Qual aplicativo abre para rotas e busca no mapa</string>
     <string name="settings_agent_memory_title">Memória sobre o motorista</string>
-    <string name="settings_agent_memory_hint">O agente memoriza o nome e as preferências constantes quando você lhe diz isso. Diga “esqueça …” para remover um fato</string>
+    <string name="settings_agent_memory_hint">O que o assistente lembra sobre você: lugares, preferências de conforto e fatos. As alterações aqui valem na hora e são consideradas na próxima conversa.</string>
     <string name="settings_agent_memory_empty">Nada memorizado ainda</string>
     <string name="settings_agent_memory_forget_all">Esquecer tudo</string>
     <string name="settings_agent_memory_forget_one">Esquecer</string>

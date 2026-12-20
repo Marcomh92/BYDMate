@@ -62,7 +62,8 @@ internal fun activeLocale(): Locale {
 }
 
 /**
- * Shared scrolling currency dropdown with «Своя валюта…» at the end, used in Settings and Welcome.
+ * Shared scrolling currency dropdown with the custom-currency row ([R.string.settings_currency_custom_item])
+ * at the end, used in Settings and Welcome.
  */
 @Composable
 fun CurrencyPicker(

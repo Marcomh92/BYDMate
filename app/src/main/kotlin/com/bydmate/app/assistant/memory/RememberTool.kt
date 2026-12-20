@@ -117,18 +117,22 @@ class RememberTool @Inject constructor(
         else -> ToolResult.fail(RememberStatus.FAILED)
     }
 
-    private fun memoryFullHint(oldestIds: List<String>): String {
-        val listed = oldestIds.take(OLDEST_IDS_IN_HINT)
-        if (listed.isEmpty()) return "Memory is full. Forget an old fact first."
-        return "Memory is full. Forget one of the oldest facts first: ${listed.joinToString(", ")}."
-    }
-
     private companion object {
         const val MAX_SOURCE_LENGTH = 160
-        const val OLDEST_IDS_IN_HINT = 5
         const val BLOCKED_UNTRUSTED_HINT =
             "Nothing was saved: memory can't be changed in this turn or the next after web results."
         const val NOT_IN_AUTOMATION_HINT = "Memory tools are not available in automation turns."
         const val FACT_NOT_FOUND_HINT = "No fact has this id. Use an id from the memory block or save it as a new fact."
     }
+}
+
+/**
+ * Model-facing hint for a `memory_full` refusal shared by the memory tools: names the oldest
+ * fact ids to forget first (at most [MemoryStore.OLDEST_IDS_IN_HINT]), or asks for any old fact
+ * to be forgotten when memory holds no facts.
+ */
+internal fun memoryFullHint(oldestIds: List<String>): String {
+    val listed = oldestIds.take(MemoryStore.OLDEST_IDS_IN_HINT)
+    if (listed.isEmpty()) return "Memory is full. Forget an old fact first."
+    return "Memory is full. Forget one of the oldest facts first: ${listed.joinToString(", ")}."
 }

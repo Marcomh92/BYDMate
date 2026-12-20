@@ -9,12 +9,10 @@ data class ToolSelection(
     val cardsEnabled: Boolean = true,
 )
 
-/** The tools offered for one [ToolSelection], with their serialized provider-facing definitions. */
+/** The tools offered for one [ToolSelection]. */
 class ToolOffer internal constructor(
     val selection: ToolSelection,
     val tools: List<Tool>,
-    /** The `"tools"` JSON array sent to the LLM, serialized once per selection (Section 4.6). */
-    val schemaJson: String,
 ) {
     private val offeredNames: Set<String> = tools.map { it.name }.toSet()
 

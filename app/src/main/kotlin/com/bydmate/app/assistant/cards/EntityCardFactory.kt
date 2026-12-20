@@ -56,6 +56,32 @@ class EntityCardFactory(
     }
 
     /**
+     * Builds the harness battery info card: charge percent and range tiles when known, plus a
+     * "Find charger" button whose say text starts a charger search. Text comes from [text].
+     */
+    fun batteryCard(id: String, chargePercent: String?, rangeKm: String?): InfoCard {
+        val metrics = buildList {
+            chargePercent?.trim()?.takeIf { it.isNotEmpty() }?.let { charge ->
+                add(InfoMetric(label = text.batteryChargeLabel(), value = charge, unit = text.batteryChargeUnit()))
+            }
+            rangeKm?.trim()?.takeIf { it.isNotEmpty() }?.let { range ->
+                add(InfoMetric(label = text.batteryRangeLabel(), value = range, unit = text.batteryRangeUnit()))
+            }
+        }
+        return InfoCard(
+            id = id,
+            title = text.batteryCardTitle(),
+            metrics = metrics,
+            buttons = listOf(
+                InfoCardButton(
+                    label = text.batteryFindChargerButton(),
+                    say = text.batteryFindChargerSay(),
+                ),
+            ),
+        )
+    }
+
+    /**
      * Builds the list-card row for [entity] at 1-based [ordinal]: a place or charger row carries
      * `distance · open status`, a contact row its number labels, an address row its formatted
      * address and a weather row its title and primary line.
@@ -75,7 +101,7 @@ class EntityCardFactory(
     private suspend fun placeCard(id: String, place: Entity.Place, routeActive: Boolean): EntityCard {
         val buttons = buildList {
             add(EntityCardButton(text.navigateButton(), CardAction.Navigate(place.ref), primary = true))
-            if (!place.phone.isNullOrBlank()) {
+            if (dialableNumber(place.phone) != null) {
                 add(EntityCardButton(text.callButton(null), CardAction.Call(place.ref)))
             }
             if (routeActive) {

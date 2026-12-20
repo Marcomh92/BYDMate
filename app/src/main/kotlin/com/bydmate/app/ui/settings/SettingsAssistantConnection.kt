@@ -50,8 +50,8 @@ import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
 import com.bydmate.app.R
 import com.bydmate.app.agent.CheckStatus
-import com.bydmate.app.agent.LlmAgentBackend
 import com.bydmate.app.agent.LlmConnectionResolver
+import com.bydmate.app.agent.LlmProviderExtras
 import com.bydmate.app.diagnostics.Trace
 import com.bydmate.app.diagnostics.TraceArea
 import com.bydmate.app.keypage.KeySlot
@@ -720,7 +720,7 @@ private fun CustomConnectionFormCard(
             )
             SettingHint(stringResource(R.string.settings_custom_extra_json_hint))
             if (state.customExtraJson.isNotBlank() &&
-                LlmAgentBackend.parseExtraJson(state.customExtraJson) == null
+                LlmProviderExtras.parseExtraJson(state.customExtraJson) == null
             ) {
                 Text(
                     stringResource(R.string.settings_custom_extra_json_invalid),

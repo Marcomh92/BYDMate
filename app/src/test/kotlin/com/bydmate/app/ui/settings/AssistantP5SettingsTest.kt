@@ -1,6 +1,7 @@
 package com.bydmate.app.ui.settings
 
 import android.content.Context
+import android.content.res.Configuration
 import androidx.test.core.app.ApplicationProvider
 import com.bydmate.app.R
 import com.bydmate.app.data.setup.SetupField
@@ -13,6 +14,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.io.File
+import java.util.Locale
 import javax.xml.parsers.DocumentBuilderFactory
 
 /**
@@ -87,6 +89,38 @@ class AssistantP5SettingsTest {
                 assertTrue("missing/blank/unignored $key in $dir/strings.xml", pattern.containsMatchIn(text))
             }
         }
+    }
+
+    @Test
+    fun `follow up hint describes the listening window and the off behaviour in RU and EN`() {
+        // B5: the hint must stay accurate now that the follow-up window also applies after
+        // offline commands — the mic stays open after the driver speaks, Off closes at once.
+        val en = localeFile("values-en").readText()
+        assertTrue(en.contains("How many seconds the microphone stays open after you speak"))
+        assertTrue(en.contains("Off closes it right away"))
+        val ru = localeFile("values").readText()
+        assertTrue(ru.contains("микрофон остаётся открыт после вашей фразы"))
+        assertTrue(ru.contains("закрывать сразу"))
+
+        // And the resolved resource itself (not just raw XML) carries the full sentences
+        // in EN and RU, under explicit configurations so the check is locale-independent.
+        val ctx: Context = ApplicationProvider.getApplicationContext()
+        fun localized(locale: Locale): String {
+            val config = Configuration(ctx.resources.configuration)
+            config.setLocale(locale)
+            return ctx.createConfigurationContext(config)
+                .getString(R.string.settings_assistant_follow_up_hint)
+        }
+        assertEquals(
+            "How many seconds the microphone stays open after you speak so you can continue " +
+                "without pressing the button. Off closes it right away.",
+            localized(Locale.ENGLISH),
+        )
+        assertEquals(
+            "Сколько секунд микрофон остаётся открыт после вашей фразы, чтобы можно было " +
+                "продолжить без кнопки. «Выкл.» — закрывать сразу.",
+            localized(Locale.forLanguageTag("ru")),
+        )
     }
 
     @Test

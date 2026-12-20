@@ -38,7 +38,8 @@ class RouteStatusTool @Inject constructor(
     override val description: String =
         "The active route: destination, arrival time, remaining time and distance, next maneuver, " +
             "stops, battery at arrival and whether it is enough. Use when the driver asks about " +
-            "the current trip; returns active:false when there is no route."
+            "the current trip; returns active:false when there is no route. stale:true means last " +
+            "known, not current: do not quote its figures as live."
 
     override val schema: ToolSchema = ToolSchema { }
 
@@ -66,6 +67,7 @@ class RouteStatusTool @Inject constructor(
         "stops" to route.stops.takeIf { it.isNotEmpty() },
         "arrival_battery_pct" to route.arrivalBatteryPct,
         "range_ok" to route.rangeOk,
+        "stale" to route.isStale.takeIf { it },
     )
 
     private fun failure(reason: PortFailure): ToolResult = when (reason) {

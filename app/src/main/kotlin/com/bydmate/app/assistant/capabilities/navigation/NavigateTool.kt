@@ -3,6 +3,7 @@ package com.bydmate.app.assistant.capabilities.navigation
 import com.bydmate.app.assistant.capabilities.CapabilityScope
 import com.bydmate.app.assistant.capabilities.capabilityScope
 import com.bydmate.app.assistant.capabilities.toPayload
+import com.bydmate.app.assistant.core.AssistantSettings
 import com.bydmate.app.assistant.entities.ModelViews
 import com.bydmate.app.assistant.ports.ContactsPort
 import com.bydmate.app.assistant.ports.MemoryPort
@@ -51,32 +52,36 @@ enum class NavigateStatus {
  *
  * `to` is resolved by [DestinationResolver] (ref, `home`/`work`, `lat,lon`, saved place, spoken
  * address); several address candidates become `a<n>` summary entities and a `multiple` result.
- * The launch itself goes through [RouteLauncherPort], so the configured navigator is honored
- * (AV-10) and `eta_min` appears only when the service computed an estimate.
+ * `via` stops use the same resolution chain, so an ambiguous stop also returns `multiple` with
+ * candidates instead of being passed to the navigator. The launch itself goes through
+ * [RouteLauncherPort], so the configured navigator is honored (AV-10) and `eta_min` appears only
+ * when the service computed an estimate. A text-only or approximate start reports
+ * `approximate:true` with a hint naming what was used.
  */
 class NavigateTool @Inject constructor(
     private val routeLauncher: RouteLauncherPort,
     private val memory: MemoryPort,
     private val savedPlaces: SavedPlacesPort,
     private val contacts: ContactsPort,
+    private val settings: AssistantSettings,
 ) : Tool {
     override val name: String = "navigate"
 
     override val description: String =
         "Start route guidance in the driver's navigation app, add a stop to the active route, or " +
             "show a place on the map. to: a place, address or contact ref, \"home\", \"work\", a " +
-            "saved place name, an address as the driver said it, or \"lat,lon\". To drive to a " +
-            "person, call contact_details first and use that contact's ref; never pass a person's " +
-            "name as to. app: only when the driver names a navigation app. Returns started, " +
-            "stop_added, preview_shown, multiple (address candidates with refs: ask which) or a " +
-            "failure such as home_not_set (ask for the address, then call set_place and navigate " +
-            "together)."
+            "saved place name, an address as said, or \"lat,lon\"; for a person call " +
+            "contact_details, for a business place_details, never pass their name as to. app: " +
+            "only when the driver names a navigation app. Returns started (approximate:true + " +
+            "hint when text or an approximate match was used), stop_added, preview_shown, " +
+            "multiple (ask which candidate) or a failure such as home_not_set."
 
     override val schema: ToolSchema = ToolSchema {
         string(
             "to",
             "A place, address or contact ref, \"home\", \"work\", a saved place name, a spoken " +
-                "address, or \"lat,lon\"; for a person, the ref from contact_details, never their name",
+                "address, or \"lat,lon\"; for a person, the ref from contact_details, never their " +
+                "name; for a business, the ref from place_details",
             maxLength = 160,
         )
         enumString(
@@ -92,31 +97,45 @@ class NavigateTool @Inject constructor(
     override val policy: ToolPolicy = ToolPolicy(
         risk = ToolRisk.ACT,
         concurrency = ToolConcurrency.EXCLUSIVE,
-        timeoutMs = 10_000L,
+        timeoutMs = TOOL_TIMEOUT_MS,
         automation = ToolAutomation.ALLOWED,
     )
 
     override suspend fun execute(args: ValidatedArgs, ctx: ToolContext): ToolResult {
+        val startedAtMs = System.currentTimeMillis()
         val scope = ctx.capabilityScope() ?: return ToolResult.internalError()
         val rawTo = args.string("to")?.trim().orEmpty()
         if (rawTo.isEmpty()) return ToolResult.invalidArgs("Parameter \"to\" must not be blank.")
-        val resolver = DestinationResolver(scope, routeLauncher, memory, savedPlaces, contacts)
+        val resolver = DestinationResolver(
+            scope, routeLauncher, memory, savedPlaces, contacts, language = settings::voiceLanguage,
+        )
         val mode = parseMode(args.enumValue("mode"))
+        var destinationApproximate = false
         val destination = when (val resolved = resolver.resolve(rawTo)) {
-            is DestinationResolution.Resolved -> resolved.destination
+            is DestinationResolution.Resolved -> {
+                destinationApproximate = resolved.approximate
+                resolved.destination
+            }
             is DestinationResolution.Candidates -> return multipleResult(resolved, scope)
             is DestinationResolution.Failure -> return failure(resolved.reason)
         }
-        val via = if (mode == RouteMode.START) resolveVia(args.strings("via").orEmpty(), resolver) else ViaResult(emptyList(), null)
+        val via = if (mode == RouteMode.START) {
+            resolveVia(args.strings("via").orEmpty(), resolver)
+        } else {
+            ViaResult()
+        }
+        via.candidates?.let { return multipleResult(it, scope) }
         via.failure?.let { return failure(it) }
         val request = RouteLaunchRequest(
             destination = destination,
             mode = mode,
             via = via.destinations,
             app = args.string("app")?.trim()?.takeIf { it.isNotEmpty() },
+            approximate = destinationApproximate || via.approximate,
+            postLaunchDeadlineMs = startedAtMs + TOOL_TIMEOUT_MS - POST_LAUNCH_SAFETY_MS,
         )
         return when (val outcome = routeLauncher.launch(request)) {
-            is RouteLaunchOutcome.Started -> startedResult(outcome)
+            is RouteLaunchOutcome.Started -> startedResult(outcome, destination, destinationApproximate, via)
             is RouteLaunchOutcome.StopAdded -> stopAddedResult(outcome)
             is RouteLaunchOutcome.PreviewShown -> previewResult(outcome)
             is RouteLaunchOutcome.Failure -> launchFailure(outcome.reason)
@@ -125,14 +144,25 @@ class NavigateTool @Inject constructor(
 
     private suspend fun resolveVia(rawVia: List<String>, resolver: DestinationResolver): ViaResult {
         val destinations = mutableListOf<RouteDestination>()
+        var approximate = false
+        var approximateStopIndex: Int? = null
         for (raw in rawVia) {
             when (val resolved = resolver.resolveWaypoint(raw)) {
-                is DestinationResolution.Resolved -> destinations += resolved.destination
-                is DestinationResolution.Candidates -> return ViaResult(destinations, DestinationFailure.WAYPOINT_AMBIGUOUS)
-                is DestinationResolution.Failure -> return ViaResult(destinations, resolved.reason)
+                is DestinationResolution.Resolved -> {
+                    destinations += resolved.destination
+                    val stopApproximate = resolved.approximate || resolved.destination is RouteDestination.Text
+                    if (stopApproximate && approximateStopIndex == null) approximateStopIndex = destinations.lastIndex
+                    approximate = approximate || stopApproximate
+                }
+                is DestinationResolution.Candidates -> return ViaResult(candidates = resolved)
+                is DestinationResolution.Failure -> return ViaResult(failure = resolved.reason)
             }
         }
-        return ViaResult(destinations, null)
+        return ViaResult(
+            destinations = destinations,
+            approximate = approximate,
+            approximateStopIndex = approximateStopIndex,
+        )
     }
 
     private fun multipleResult(resolved: DestinationResolution.Candidates, scope: CapabilityScope): ToolResult {
@@ -144,17 +174,62 @@ class NavigateTool @Inject constructor(
         )
     }
 
-    private fun startedResult(outcome: RouteLaunchOutcome.Started): ToolResult = ToolResult.ok(
-        NavigateStatus.STARTED,
-        "destination" to outcome.destination,
-        "provider" to outcome.provider,
-        "eta_min" to outcome.assessment.etaMin,
-        "eta_min_low" to outcome.assessment.etaMinLow,
-        "eta_min_high" to outcome.assessment.etaMinHigh,
-        "arrival_battery_pct" to outcome.assessment.arrivalBatteryPct,
-        "range_ok" to outcome.assessment.rangeOk,
-        "warnings" to outcome.warnings.takeIf { it.isNotEmpty() },
-    )
+    private fun startedResult(
+        outcome: RouteLaunchOutcome.Started,
+        destination: RouteDestination,
+        destinationApproximate: Boolean,
+        via: ViaResult,
+    ): ToolResult {
+        val approximate = outcome.approximate || destinationApproximate || via.approximate ||
+            destination is RouteDestination.Text || via.destinations.any { it is RouteDestination.Text }
+        return ToolResult.ok(
+            NavigateStatus.STARTED,
+            "destination" to outcome.destination,
+            "provider" to outcome.provider,
+            "eta_min" to outcome.assessment.etaMin,
+            "eta_min_low" to outcome.assessment.etaMinLow,
+            "eta_min_high" to outcome.assessment.etaMinHigh,
+            "arrival_battery_pct" to outcome.assessment.arrivalBatteryPct,
+            "range_ok" to outcome.assessment.rangeOk,
+            "warnings" to outcome.warnings.takeIf { it.isNotEmpty() },
+            "approximate" to true.takeIf { approximate },
+            hint = approximateHint(outcome.destination, destination, destinationApproximate, via, approximate),
+        )
+    }
+
+    /** Explains what approximate destination or stop was handed to the navigator; null when exact. */
+    private fun approximateHint(
+        outcomeDestination: String,
+        destination: RouteDestination,
+        destinationApproximate: Boolean,
+        via: ViaResult,
+        approximate: Boolean,
+    ): String? {
+        if (!approximate) return null
+        val destinationIsApproximate = destinationApproximate || destination is RouteDestination.Text
+        val used = mutableListOf<String>()
+        if (destinationIsApproximate) {
+            used += when {
+                destination is RouteDestination.Text -> "the address \"${destination.query}\""
+                destinationApproximate -> "the match \"${destination.label}\""
+                else -> "the destination \"$outcomeDestination\""
+            }
+        }
+        val stopIndex = via.approximateStopIndex
+            ?: via.destinations.indexOfFirst { it is RouteDestination.Text }.takeIf { it >= 0 }
+        if (stopIndex != null) {
+            val stop = via.destinations.getOrNull(stopIndex)
+            used += "the stop \"${stop?.label.orEmpty()}\""
+        }
+        if (used.isEmpty()) used += "the destination \"$outcomeDestination\""
+        val kind = when {
+            destinationIsApproximate && stopIndex != null -> "destination and stop"
+            stopIndex != null -> "stop"
+            else -> "destination"
+        }
+        return "Navigation started with an approximate $kind (${used.joinToString("; ")}). " +
+            "Tell the driver what was used."
+    }
 
     private fun stopAddedResult(outcome: RouteLaunchOutcome.StopAdded): ToolResult = ToolResult.ok(
         NavigateStatus.STOP_ADDED,
@@ -227,5 +302,19 @@ class NavigateTool @Inject constructor(
         else -> RouteMode.START
     }
 
-    private data class ViaResult(val destinations: List<RouteDestination>, val failure: DestinationFailure?)
+    private data class ViaResult(
+        val destinations: List<RouteDestination> = emptyList(),
+        val approximate: Boolean = false,
+        val approximateStopIndex: Int? = null,
+        val failure: DestinationFailure? = null,
+        val candidates: DestinationResolution.Candidates? = null,
+    )
+
+    private companion object {
+        /** The tool timeout enforced by the executor; also bounds post-launch enrichment. */
+        const val TOOL_TIMEOUT_MS = 10_000L
+
+        /** Margin kept before [TOOL_TIMEOUT_MS] so the tool returns its result instead of timing out. */
+        const val POST_LAUNCH_SAFETY_MS = 500L
+    }
 }

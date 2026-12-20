@@ -80,6 +80,48 @@ class ContextAssemblerTest {
     }
 
     @Test
+    fun `system1 carries the persona name gender and character from settings`() {
+        val prefs = FakeSharedPreferences()
+            .seed(AssistantSettings.KEY_AGENT_NAME, "Mira")
+            .seed(AssistantSettings.KEY_AGENT_GENDER, "f")
+            .seed(AssistantSettings.KEY_AGENT_PERSONA, "engineer")
+        val system1 = assembler(AssistantSettings(prefs)).sessionSystem(nowMs = fixedDayMs).system1
+        assertTrue(system1.contains("Your name is Mira"))
+        assertTrue(system1.contains("unflappable onboard engineer"))
+        assertTrue("feminine gender instruction present in RU: $system1", system1.contains("feminine gender"))
+    }
+
+    @Test
+    fun `system1 includes earlier today digests only while the setting is on`() {
+        val prefs = FakeSharedPreferences()
+        val earlier = EarlierTodayStore(prefs, clock = { fixedDayMs }, timeZone = utc)
+        earlier.remember(
+            EarlierTodayEntry(atMs = fixedDayMs, driver = "Is the shop open?", answer = "Yes, until ten."),
+        )
+        val settings = AssistantSettings(prefs)
+        val assembler = ContextAssembler(
+            settings = settings,
+            earlierToday = earlier,
+            powertrainProvider = { Powertrain.ELECTRIC },
+            carPassportProvider = { "" },
+            wallClock = { fixedDayMs },
+            timeZone = utc,
+        )
+
+        assertTrue(
+            "digest block present while earlier today is on",
+            assembler.sessionSystem(nowMs = fixedDayMs).system1.contains("EARLIER TODAY"),
+        )
+
+        settings.setEarlierTodayEnabled(false)
+
+        assertFalse(
+            "digest block gone once earlier today is off",
+            assembler.sessionSystem(nowMs = fixedDayMs).system1.contains("EARLIER TODAY"),
+        )
+    }
+
+    @Test
     fun `system1 carries the compaction digest last`() {
         val assembler = assembler()
         val session = assembler.sessionSystem(nowMs = fixedDayMs, digest = "CONVERSATION SO FAR marker")
@@ -109,6 +151,59 @@ class ContextAssemblerTest {
         assertTrue(message.contains("route=\"to Albert Heijn Damrak \u00b7 ETA 14:15 \u00b7 6.1 km\""))
         assertTrue(message.contains("<driver>is the Albert Heijn open?</driver>"))
         assertFalse(message.contains("<events>"))
+    }
+
+    @Test
+    fun `stale route renders as last known with its arrival clock and no distance`() {
+        // N7 (R1): a stale route summary renders `to X · last known · ETA hh:mm`;
+        // the provider supplies no distance for a stale sample, so none is shown.
+        val assembler = assembler()
+        val message = assembler.turnMessage(
+            input = TurnDriverInput.Utterance("how long to go?"),
+            live = LiveContext(
+                route = RouteSummary(destination = "Albert Heijn Damrak", eta = "14:15", stale = true),
+            ),
+            events = emptyList(),
+            nowMs = fixedDayMs,
+        )
+        assertTrue(
+            message.contains("route=\"to Albert Heijn Damrak \u00b7 last known \u00b7 ETA 14:15\""),
+        )
+        assertFalse("a stale route shows no distance", message.contains(" km\""))
+    }
+
+    @Test
+    fun `live route renders without the last known marker`() {
+        val assembler = assembler()
+        val message = assembler.turnMessage(
+            input = TurnDriverInput.Utterance("how long to go?"),
+            live = LiveContext(
+                route = RouteSummary(destination = "Albert Heijn Damrak", eta = "14:15", distanceKm = 6.1),
+            ),
+            events = emptyList(),
+            nowMs = fixedDayMs,
+        )
+        assertTrue(message.contains("route=\"to Albert Heijn Damrak \u00b7 ETA 14:15 \u00b7 6.1 km\""))
+        assertFalse("a live route has no stale marker", message.contains("last known"))
+    }
+
+    @Test
+    fun `system0 clock rule is stated once as native-speech wording with no invented times`() {
+        // T2: one clock-time rule. The Reply section says to speak clock times as a
+        // native speaker of the reply language would, keeping the value and never
+        // inventing or rounding; no second time-spelling rule may creep back in.
+        val system0 = ContextAssembler.system0(SessionProfile())
+        assertTrue(system0.contains("Reply\n"))
+        assertTrue(
+            system0.contains("Final reply only; text with a lookup/action call is unspoken (app covers wait)."),
+        )
+        assertEquals(
+            "the clock sentence appears exactly once",
+            1,
+            system0.split("Say clock times as a native speaker of the reply language would aloud; keep the value; never invent/round.").size - 1,
+        )
+        assertFalse("no worded-clock-times guidance", system0.contains("fourteen"))
+        assertFalse(system0.contains("word the time"))
     }
 
     @Test
@@ -224,5 +319,50 @@ class ContextAssemblerTest {
     @Test
     fun `time up note is the soft deadline user note`() {
         assertEquals("<note>Time is up: answer now with what you have.</note>", ContextAssembler.TIME_UP_NOTE)
+    }
+
+    @Test
+    fun `system0 stays within 4608 utf-8 bytes across every variant and language`() {
+        // B6 budget: static System[0] is at most 4.5 KB (4,608 bytes) for every
+        // reply-style, memory, powertrain and cards variant in all 12 languages.
+        // The full cross-product, built by widening one dimension at a time so the
+        // enumeration stays flat instead of five loops deep.
+        var profiles = com.bydmate.app.voice.VoiceLanguage.entries.map { SessionProfile(language = it) }
+        profiles = profiles.flatMap { base -> ReplyStyle.entries.map { base.copy(replyStyle = it) } }
+        profiles = profiles.flatMap { base -> listOf(true, false).map { base.copy(proactiveMemory = it) } }
+        profiles = profiles.flatMap { base -> Powertrain.entries.map { base.copy(powertrain = it) } }
+        profiles = profiles.flatMap { base -> listOf(true, false).map { base.copy(cardsEnabled = it) } }
+        assertEquals(192, profiles.size)
+        var widest: Pair<Int, SessionProfile>? = null
+        for (profile in profiles) {
+            val bytes = ContextAssembler.system0(profile).toByteArray(Charsets.UTF_8).size
+            assertTrue(
+                "System0 is ${bytes} bytes for $profile",
+                bytes <= 4_608,
+            )
+            if (widest == null || bytes > widest!!.first) widest = bytes to profile
+        }
+        assertTrue("the variant sweep actually measured prompts: $widest", widest != null && widest!!.first > 4_000)
+    }
+
+    @Test
+    fun `system0 states the parallel read-only rule and the forget wording`() {
+        val system0 = ContextAssembler.system0(SessionProfile())
+        assertTrue(
+            "read-only batches run in parallel; the old blanket skip line is gone",
+            system0.contains("Read-only calls in a response run in parallel; others in order, stop at first failure (later skipped) or started call."),
+        )
+        assertFalse(system0.contains("Calls in one response run in order; if one fails, the rest are skipped."))
+        assertTrue(
+            "the forget rule says call without a spoken sentence, then ask (Act line)",
+            system0.contains("call it without a spoken sentence, then ask and wait"),
+        )
+        assertTrue(
+            "the forget rule says call without a spoken sentence, then ask (Memory line)",
+            system0.contains("call forget with all:true — call it without a spoken sentence, then ask"),
+        )
+        // The permissive battery clause survives compression.
+        assertTrue(system0.contains("other topics: buttons optional"))
+        assertTrue(system0.contains("\"Find charger\" saying \"Find a charger\""))
     }
 }

@@ -31,7 +31,7 @@ import org.json.JSONObject
  * OSM place details via Overpass — the no-key backend for `place_details`.
  *
  * Overpass has no geocoder: a lookup is a search around the current position for either a name
- * regex or a small bilingual category keyword map (pharmacy/аптека, …). Opening hours come from
+ * regex or a small bilingual category keyword map (pharmacy and its Russian counterpart, …). Opening hours come from
  * the `opening_hours` tag and are reduced to today's line by [OpeningHoursParser]; an unparseable
  * tag yields no hours rather than a guess. Phone is the first non-blank number from the `phone` or
  * `contact:phone` tag (OSM separates multiple numbers with `;`), trimmed, and stays null when

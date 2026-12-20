@@ -7,9 +7,9 @@ import com.bydmate.app.agent.BraveSearchClient
 import com.bydmate.app.agent.BraveSearchOptions
 import com.bydmate.app.agent.ExaSearchClient
 import com.bydmate.app.agent.braveSearchLang
-import com.bydmate.app.agent.LlmAgentBackend
 import com.bydmate.app.agent.LlmConnection
 import com.bydmate.app.agent.LlmConnectionResolver
+import com.bydmate.app.agent.LlmProviderExtras
 import com.bydmate.app.assistant.ports.PortFailure
 import com.bydmate.app.assistant.ports.WebSearchFreshness
 import com.bydmate.app.assistant.ports.WebSearchItem
@@ -125,7 +125,7 @@ class WebSearchService @Inject constructor(
             .put(JSONObject().put("role", "user").put("content", query))
         val tools = JSONArray().put(JSONObject().put("type", TOOL_OPENROUTER_WEB_SEARCH))
         val extras = try {
-            LlmAgentBackend.providerExtras(connection, streaming = false)
+            LlmProviderExtras.providerExtras(connection, streaming = false)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {

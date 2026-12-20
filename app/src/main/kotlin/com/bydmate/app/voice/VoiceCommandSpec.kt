@@ -99,12 +99,13 @@ object VoiceCatalog {
         // HUD master switch
         VoiceCommandSpec(ON, HUD) { "打开抬头显示" },
         VoiceCommandSpec(OFF, HUD) { "关闭抬头显示" },
-        // Locks — "запри"/"отопри" via the door/lock synonyms ("замок", "двери").
+        // Locks — the Russian lock/unlock keywords route here via the door/lock
+        // synonyms (the Russian lock and doors words).
         VoiceCommandSpec(ON, LOCK) { "车门上锁" },
         VoiceCommandSpec(OFF, LOCK) { "车门解锁" },
         // Car — open/close verbs are deliberately NOT wired to the door/lock
-        // synonyms: "закрой дверь" from cabin chatter must fall through to the
-        // agent. Only the explicit "машина" surface locks/unlocks via fast-path.
+        // synonyms: "close the door" from cabin chatter must fall through to the
+        // agent. Only the explicit car keyword surface locks/unlocks via fast-path.
         VoiceCommandSpec(ON, CAR) { "车门上锁" },
         VoiceCommandSpec(OFF, CAR) { "车门解锁" },
         VoiceCommandSpec(CLOSE, CAR) { "车门上锁" },

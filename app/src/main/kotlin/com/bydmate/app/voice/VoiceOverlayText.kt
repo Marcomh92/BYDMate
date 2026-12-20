@@ -9,6 +9,16 @@ import com.bydmate.app.assistant.core.AssistantFailure
 @Suppress("TooManyFunctions") // one small formatter per overlay banner and built-in reason
 object VoiceOverlayText {
 
+    /**
+     * Canonical spoken-outcome keys of the voice controller's announcements: [VoiceLanguage.outcome]
+     * and [AgentPersona.spokenPhrase] map these exact Russian keys to each language's terse phrase.
+     */
+    const val OUTCOME_DONE = "Готово"
+    const val OUTCOME_RUNNING = "Выполняю"
+    const val OUTCOME_FAILED = "Не получилось"
+    const val OUTCOME_NOT_UNDERSTOOD = "Не понял"
+    const val OUTCOME_ERROR = "Ошибка"
+
     fun done(language: VoiceLanguage, transcript: String): String {
         val s = strings(language)
         val label = s.doneLabel ?: language.done
@@ -105,6 +115,24 @@ object VoiceOverlayText {
 
     /** The canned confirmation of an entity-card Add stop button. */
     fun stageStopAdded(language: VoiceLanguage): String = stagePack(language).stopAdded
+
+    /** The canned feedback of an entity-card Navigate button whose result was `multiple`: several destinations matched. */
+    fun stageMultipleMatches(language: VoiceLanguage): String = stagePack(language).multipleMatches
+
+    /** The canned feedback of an entity-card Navigate button whose result was `preview_shown`: the route is on the map only. */
+    fun stagePreviewShown(language: VoiceLanguage): String = stagePack(language).previewShown
+
+    /**
+     * The sample line the TTS voice preview speaks in [language]: [VoiceLanguage.previewPhrase],
+     * except Russian, which previews with a short route-guidance sentence.
+     */
+    fun voicePreviewSample(language: VoiceLanguage): String = when (language) {
+        VoiceLanguage.RU -> RU_VOICE_PREVIEW_SAMPLE
+        else -> language.previewPhrase
+    }
+
+    private const val RU_VOICE_PREVIEW_SAMPLE =
+        "Маршрут построен. Через двести метров поверните направо."
 
     /**
      * The spoken form of a list card: the question [title] followed by at most three [options]

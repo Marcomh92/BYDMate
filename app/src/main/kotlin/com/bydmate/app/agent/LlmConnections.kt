@@ -1,8 +1,12 @@
 package com.bydmate.app.agent
 
 import com.bydmate.app.R
+import com.bydmate.app.data.remote.OpenRouterClient
 import com.bydmate.app.data.repository.SettingsRepository
 import com.bydmate.app.util.AppStrings
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -93,11 +97,11 @@ class LlmConnectionResolver @Inject constructor(
 
     /**
      * The default selector label for an unnamed custom connection: the app-language string
-     * resource when [strings] is injected, else the legacy Russian fallback for non-Context
-     * callers (direct constructors in tests; `KeyIntake` probes do not use the label).
+     * resource when [strings] is injected, else [FALLBACK_CUSTOM_LABEL] for non-Context callers
+     * (direct constructors in tests; `KeyIntake` probes do not use the label).
      */
     private fun defaultCustomLabel(): String =
-        strings?.get(R.string.assistant_connection_custom_default) ?: DEFAULT_CUSTOM_LABEL
+        strings?.get(R.string.assistant_connection_custom_default) ?: FALLBACK_CUSTOM_LABEL
 
     companion object {
         const val ID_OPENROUTER = "openrouter"
@@ -109,8 +113,39 @@ class LlmConnectionResolver @Inject constructor(
          *  which is what the voice path is tuned for. */
         const val DEFAULT_OPENROUTER_MODEL = "google/gemini-3.5-flash-lite"
         const val DEFAULT_GOOGLE_MODEL = "gemini-3.5-flash-lite"
-        /** Resource [R.string.assistant_connection_custom_default] in Russian; fallback for
+        /** English fallback of resource [R.string.assistant_connection_custom_default] for
          *  non-Context callers only. The Hilt-injected resolver reads the localized resource. */
-        internal const val DEFAULT_CUSTOM_LABEL = "Своё"
+        internal const val FALLBACK_CUSTOM_LABEL = "Custom"
+    }
+}
+
+/**
+ * Warms the pooled HTTP connection to the primary LLM endpoint when push-to-talk starts a voice
+ * session, so the turn's first request does not pay DNS + TCP + TLS inside the reply latency.
+ * Reuses [OpenRouterClient.prewarm] (`HttpPrewarm`) on the shared connection pool; a no-op when
+ * no connection is fully configured, so an install without a key or model makes no network call.
+ */
+@Singleton
+class LlmConnectionPrewarmer @Inject constructor(
+    private val connections: LlmConnectionResolver,
+    private val client: OpenRouterClient,
+) {
+    /**
+     * Warms the primary connection's host, or does nothing when none is configured. Suspends
+     * only for the settings lookup; the request itself runs on OkHttp's dispatcher and is never
+     * awaited. A failed lookup or enqueue skips the warmup; cancellation propagates without
+     * firing the request.
+     */
+    @Suppress("TooGenericExceptionCaught") // best-effort: a failed settings lookup must not reach the voice path
+    suspend fun prewarm() {
+        val primary = try {
+            connections.primary()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (ignored: Exception) {
+            return
+        } ?: return
+        currentCoroutineContext().ensureActive()
+        runCatching { client.prewarm(primary.baseUrl) }
     }
 }

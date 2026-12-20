@@ -26,6 +26,7 @@ import com.bydmate.app.assistant.cards.EntityDetailUpgrader
 import com.bydmate.app.assistant.cards.ShowCardTool
 import com.bydmate.app.assistant.cards.ShowInfoTool
 import com.bydmate.app.assistant.cards.ShowListTool
+import com.bydmate.app.assistant.core.AssistantSettings
 import com.bydmate.app.assistant.memory.ForgetTool
 import com.bydmate.app.assistant.memory.RememberTool
 import com.bydmate.app.assistant.memory.SetPlaceTool
@@ -78,9 +79,15 @@ fun realTools(
     FindChargersTool(ports.chargers),
     ContactDetailsTool(ports.contacts),
     CallTool(ports.contacts, ports.places, ports.dialer),
-    NavigateTool(ports.routeLauncher, ports.memory, ports.savedPlaces, ports.contacts),
+    NavigateTool(
+        ports.routeLauncher, ports.memory, ports.savedPlaces, ports.contacts,
+        AssistantSettings(FakeSharedPreferences()),
+    ),
     RouteStatusTool(ports.routeStatus),
-    TravelTimeTool(ports.travelTime, ports.routeLauncher, ports.memory, ports.savedPlaces, ports.contacts),
+    TravelTimeTool(
+        ports.travelTime, ports.routeLauncher, ports.memory, ports.savedPlaces, ports.contacts,
+        AssistantSettings(FakeSharedPreferences()),
+    ),
     GetWeatherTool(ports.weather),
     VehicleStatusTool(ports.vehicle, isHybrid),
     VehicleControlTool(ports.vehicle),

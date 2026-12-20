@@ -133,21 +133,55 @@ class DeviceLiveContextProviderTest {
         assertEquals("Albert Heijn Damrak", route?.destination)
         assertEquals("14:15", route?.eta)
         assertEquals(2.2, route?.distanceKm)
+        assertEquals("a live route carries no stale marker", false, route?.stale)
     }
 
     @Test
-    fun `stale route facts past the 90s window leave no route`() {
+    fun `stale route facts past the 90s window serve the last known route marked stale`() {
+        // T2/N7: silence does not drop the route; the provider's stale branch keeps only
+        // the destination and the arrival clock (none here), never the old remaining
+        // time or distance, and marks the summary stale.
         NavGuidanceHub.updateRouteFacts(
             NavRouteFacts(
                 destination = "Albert Heijn Damrak",
                 remainingTimeSec = 360,
+                remainingDistanceMeters = 2_150,
                 updatedAtMs = NOW_MS,
             ),
             nowMs = NOW_MS,
         )
         provider.nowMs = { NOW_MS + 91_000L }
 
-        assertNull(provider.current().route)
+        val route = provider.current().route
+        assertEquals("Albert Heijn Damrak", route?.destination)
+        assertEquals(true, route?.stale)
+        assertNull("no arrival clock was reported, none is computed from the old sample", route?.eta)
+        assertNull("an old remaining distance would read as current", route?.distanceKm)
+    }
+
+    @Test
+    fun `stale branch keeps the arrival clock and drops the distance`() {
+        // N7: the stale branch sets stale = true and serves destination + arrival
+        // clock only, agreeing with route_status.
+        NavGuidanceHub.updateRouteFacts(
+            NavRouteFacts(
+                destination = "Albert Heijn Damrak",
+                remainingTimeSec = 360,
+                remainingDistanceMeters = 2_150,
+                arrivalTime = "14:15",
+                source = "google_notification",
+                updatedAtMs = NOW_MS,
+            ),
+            family = NavGuidanceHub.GuidanceFamily.GOOGLE,
+            nowMs = NOW_MS,
+        )
+        provider.nowMs = { NOW_MS + 180_000L }
+
+        val route = provider.current().route
+        assertEquals("Albert Heijn Damrak", route?.destination)
+        assertEquals("14:15", route?.eta)
+        assertEquals(true, route?.stale)
+        assertNull(route?.distanceKm)
     }
 
     @Test
@@ -211,11 +245,18 @@ class DeviceLiveContextProviderTest {
     }
 
     @Test
-    fun `a tracked route of the other family is not presented`() {
-        // Hub family is GOOGLE (facts), tracked route is Yandex: incompatible, so no route
-        // from the tracked store; facts alone still carry the destination.
+    fun `an app-started route shows despite the other family's hub guidance`() {
+        // A9: the hub family is GOOGLE (facts), the tracked route is Yandex. The tracked
+        // route must not be hidden behind the guidance-family filter, and the foreign
+        // facts must not be mixed into it.
         NavGuidanceHub.updateRouteFacts(
-            NavRouteFacts(destination = "Facts Place", updatedAtMs = NOW_MS),
+            NavRouteFacts(
+                destination = "Facts Place",
+                remainingTimeSec = 360,
+                remainingDistanceMeters = 2_150,
+                arrivalTime = "14:15",
+                updatedAtMs = NOW_MS,
+            ),
             family = NavGuidanceHub.GuidanceFamily.GOOGLE,
             nowMs = NOW_MS,
         )
@@ -228,7 +269,38 @@ class DeviceLiveContextProviderTest {
             ),
         )
 
-        assertEquals("Facts Place", provider.current().route?.destination)
+        val route = provider.current().route
+        assertEquals("Yandex Place", route?.destination)
+        assertNull("foreign ETA must never be borrowed", route?.eta)
+        assertNull("foreign distance must never be borrowed", route?.distanceKm)
+    }
+
+    @Test
+    fun `a tracked Google route shows while the hub guides Yandex without mixing numbers`() {
+        NavGuidanceHub.updateRouteFacts(
+            NavRouteFacts(
+                destination = "Foreign Place",
+                remainingTimeSec = 360,
+                remainingDistanceMeters = 2_150,
+                arrivalTime = "14:15",
+                updatedAtMs = NOW_MS,
+            ),
+            family = NavGuidanceHub.GuidanceFamily.YANDEX,
+            nowMs = NOW_MS,
+        )
+        navigation.set(
+            NavigationStateStore.Route(
+                providerId = "google",
+                destination = "Kerkstraat 12, Haarlem",
+                waypoints = emptyList(),
+                startedAtMs = NOW_MS,
+            ),
+        )
+
+        val route = provider.current().route
+        assertEquals("Kerkstraat 12, Haarlem", route?.destination)
+        assertNull(route?.eta)
+        assertNull(route?.distanceKm)
     }
 
     @Test
@@ -251,7 +323,9 @@ class DeviceLiveContextProviderTest {
     }
 
     @Test
-    fun `tracked route is live at exactly four hours and gone one millisecond later`() {
+    fun `tracked route is still presented past the four hour ceiling`() {
+        // T2: the readers dropped their four-hour cut; the end watcher owns the ceiling
+        // (and keeps a moving car's route), so the context must not hide it either.
         navigation.set(
             NavigationStateStore.Route(
                 providerId = "google",
@@ -266,21 +340,95 @@ class DeviceLiveContextProviderTest {
         assertEquals("Kerkstraat 12, Haarlem", provider.current().route?.destination)
 
         provider.nowMs = { NOW_MS + fourHoursMs + 1 }
-        assertNull("past the four-hour ceiling the tracked route is not presented", provider.current().route)
+        assertEquals(
+            "past the four-hour ceiling the reader still presents the tracked route",
+            "Kerkstraat 12, Haarlem",
+            provider.current().route?.destination,
+        )
     }
 
     @Test
-    fun `route facts are present at exactly 90 seconds and gone one millisecond later`() {
+    fun `route facts are live at exactly 90 seconds and stale one millisecond later`() {
         NavGuidanceHub.updateRouteFacts(
             NavRouteFacts(destination = "Facts Place", updatedAtMs = NOW_MS),
             nowMs = NOW_MS,
         )
 
         provider.nowMs = { NOW_MS + 90_000L }
-        assertEquals("Facts Place", provider.current().route?.destination)
+        val live = provider.current().route
+        assertEquals("Facts Place", live?.destination)
+        assertEquals(false, live?.stale)
 
         provider.nowMs = { NOW_MS + 90_001L }
-        assertNull("past the 90 s hub TTL the facts leave no route", provider.current().route)
+        val stale = provider.current().route
+        assertEquals("the ten-minute stale window keeps the last known route", "Facts Place", stale?.destination)
+        assertEquals(true, stale?.stale)
+    }
+
+    @Test
+    fun `previous route's stale hub arrival is not shown for a replacement tracked route`() {
+        // N6: hub evidence seen before the tracked route started belongs to the previous
+        // route; its arrival clock must not be presented as the new route's ETA.
+        NavGuidanceHub.updateRouteFacts(
+            NavRouteFacts(
+                destination = "Previous place",
+                remainingTimeSec = 900,
+                remainingDistanceMeters = 9_000,
+                arrivalTime = "14:15",
+                source = "google_notification",
+                updatedAtMs = NOW_MS,
+            ),
+            family = NavGuidanceHub.GuidanceFamily.GOOGLE,
+            nowMs = NOW_MS,
+        )
+        navigation.set(
+            NavigationStateStore.Route(
+                providerId = "google",
+                destination = "New place",
+                waypoints = emptyList(),
+                startedAtMs = NOW_MS + 120_000L,
+            ),
+        )
+        provider.nowMs = { NOW_MS + 180_000L }
+
+        val route = provider.current().route
+        assertEquals("New place", route?.destination)
+        assertNull("the previous route's arrival clock must not be borrowed", route?.eta)
+        assertEquals(false, route?.stale)
+        assertNull(route?.distanceKm)
+    }
+
+    @Test
+    fun `stale hub arrival seen after the tracked route started is shown marked stale`() {
+        // Positive control for N6: evidence at or after the tracked start may fill the
+        // stale branch, with the tracked label winning over the facts destination.
+        NavGuidanceHub.updateRouteFacts(
+            NavRouteFacts(
+                destination = "Facts place",
+                remainingTimeSec = 900,
+                remainingDistanceMeters = 9_000,
+                arrivalTime = "14:15",
+                source = "google_notification",
+                updatedAtMs = NOW_MS + 60_000L,
+            ),
+            family = NavGuidanceHub.GuidanceFamily.GOOGLE,
+            nowMs = NOW_MS + 60_000L,
+        )
+        navigation.set(
+            NavigationStateStore.Route(
+                providerId = "google",
+                destination = "Kerkstraat 12, Haarlem",
+                waypoints = emptyList(),
+                startedAtMs = NOW_MS,
+            ),
+        )
+        provider.nowMs = { NOW_MS + 180_000L }
+
+        val route = provider.current().route
+        assertEquals("Kerkstraat 12, Haarlem", route?.destination)
+        assertEquals("14:15", route?.eta)
+        assertEquals(true, route?.stale)
+        assertNull(route?.distanceKm)
     }
 
     @Test

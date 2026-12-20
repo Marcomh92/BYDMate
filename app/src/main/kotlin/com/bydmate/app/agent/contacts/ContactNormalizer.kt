@@ -6,9 +6,9 @@ import java.util.Locale
  * Pure string helpers for contact lookup: query cleanup, digit-canonical numbers, and ranking.
  *
  * Everything here is a pure function so the matching rules stay unit-testable without Android.
- * "ё" folds to "е" before anything compares (drivers type and say either, and a contact stored with
- * one must be found by the other; the SQL prefilter folds the column the same way). Russian case
- * forms ("Маша", "Маше", "Машу", "Маши") resolve to the same contact through
+ * the Russian yo letter folds to its ye counterpart before anything compares (drivers type and say
+ * either, and a contact stored with one must be found by the other; the SQL prefilter folds the
+ * column the same way). Russian case forms of a given name resolve to the same contact through
  * [stemCandidates]. The real invariant is stem *equality*: a candidate is kept only when at least
  * [MIN_STEM] letters remain after the ending is stripped, and two words match only when one of
  * their candidates is identical — so names that share no letters can never match.
@@ -29,8 +29,9 @@ object ContactNormalizer {
     private const val MIN_PHONE_DIGITS = 4
 
     /**
-     * Lowercases [query], folds "ё" to "е" (drivers say and type either, and a contact stored with
-     * one must be found by the other), turns punctuation into spaces, and collapses whitespace.
+     * Lowercases [query], folds the Russian yo letter to its ye counterpart (drivers say and type
+     * either, and a contact stored with one must be found by the other), turns punctuation into
+     * spaces, and collapses whitespace.
      * Digits survive untouched so a number fragment still matches.
      */
     fun normalizeQuery(query: String): String =

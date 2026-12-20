@@ -1,10 +1,12 @@
 package com.bydmate.app.assistant.cards
 
+import android.telephony.PhoneNumberUtils
 import com.bydmate.app.assistant.entities.Entity
 import com.bydmate.app.assistant.entities.EntityStore
 import com.bydmate.app.assistant.safety.ActionTarget
 import com.bydmate.app.assistant.safety.Proposal
 import com.bydmate.app.assistant.safety.SensitiveActionKind
+import java.util.Locale
 
 /**
  * Builds the system confirmation card of a gate [Proposal] (Section 4.9).
@@ -205,16 +207,32 @@ class ConfirmationCardFactory(private val text: CardTextProvider = EnglishCardTe
 }
 
 /**
- * Formats a raw phone number for the confirmation card: a leading `+` is kept and digits are
- * grouped in threes (`+31612345678` -> `+316 123 456 78`). Text without digits is returned
+ * Formats a raw phone number for the confirmation card with the platform formatter
+ * ([PhoneNumberUtils.formatNumber]) using the default country of [locale], so the number is
+ * grouped the way the driver's language reads it (`+31612345678` -> `+31 6 12345678`). The
+ * default [locale] is `Locale.getDefault()`, which the app sets to its active language, so
+ * national numbers format with the app language's country.
+ *
+ * On Android the platform formatter returns unparseable input unchanged; it throws or returns
+ * blank only outside a real device (JVM unit-test stubs). In that case the digits are grouped in
+ * threes keeping a leading `+`, so a number is never lost. Text without digits is returned
  * trimmed as-is.
  */
-internal fun formatNumber(raw: String): String {
+internal fun formatNumber(raw: String, locale: Locale = Locale.getDefault()): String {
     val trimmed = raw.trim()
     val digits = trimmed.filter { it.isDigit() }
     if (digits.isEmpty()) return trimmed
+    val platform = runCatching { PhoneNumberUtils.formatNumber(trimmed, locale.country) }.getOrNull()
+    if (!platform.isNullOrBlank()) return platform
     val prefix = if (trimmed.startsWith("+")) "+" else ""
     return prefix + digits.chunked(NUMBER_GROUP_DIGITS).joinToString(" ")
 }
+
+/**
+ * Card-package entry point for the dialable form of [raw]; delegates to the single shared rule
+ * [com.bydmate.app.assistant.core.dialableNumber] so the `call` tool and the card builders cannot
+ * drift apart.
+ */
+internal fun dialableNumber(raw: String?): String? = com.bydmate.app.assistant.core.dialableNumber(raw)
 
 private const val NUMBER_GROUP_DIGITS = 3

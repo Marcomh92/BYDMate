@@ -9,6 +9,7 @@ import com.bydmate.app.assistant.fakes.RunnerFixture
 import com.bydmate.app.assistant.fakes.realTools
 import com.bydmate.app.assistant.llm.LlmMessage
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -131,6 +132,111 @@ class ConversationStoreTest {
         val fresh = fixture.store.acquire(fixture.mono.nowMs())
 
         assertNotEquals(first.id, fresh.id)
+    }
+
+    @Test
+    fun `unchanged settings keep the live conversation and its frozen system messages`() {
+        val fixture = fixture()
+        val first = fixture.store.acquire(fixture.mono.nowMs())
+        val systemsBefore = first.systemMessages.map { it.content }
+        // Immediate settings must not churn the conversation (AV-08 byte stability).
+        fixture.settings.setIdleMinutes(20)
+        fixture.settings.setFollowUpSeconds(15)
+
+        val again = fixture.store.acquire(fixture.mono.nowMs())
+
+        assertEquals(first.id, again.id)
+        assertEquals(systemsBefore, again.systemMessages.map { it.content })
+    }
+
+    @Test
+    fun `agent name change starts a new conversation carrying the new name`() {
+        val fixture = fixture()
+        val first = fixture.store.acquire(fixture.mono.nowMs())
+        val firstSystems = first.systemMessages.map { it.content }
+        fixture.prefs.seed(AssistantSettings.KEY_AGENT_NAME, "Mira")
+
+        val fresh = fixture.store.acquire(fixture.mono.nowMs())
+
+        assertNotEquals(first.id, fresh.id)
+        assertTrue(
+            "new System[1] carries the new name: ${fresh.systemMessages[1].content}",
+            fresh.systemMessages[1].content.contains("Your name is Mira"),
+        )
+        assertEquals(
+            "the replaced conversation keeps its own frozen system messages",
+            firstSystems,
+            first.systemMessages.map { it.content },
+        )
+    }
+
+    @Test
+    fun `persona change starts a new conversation carrying the new character`() {
+        val fixture = fixture()
+        val first = fixture.store.acquire(fixture.mono.nowMs())
+        fixture.prefs.seed(
+            AssistantSettings.KEY_AGENT_PERSONA,
+            com.bydmate.app.voice.AgentPersona.ENGINEER.id,
+        )
+
+        val fresh = fixture.store.acquire(fixture.mono.nowMs())
+
+        assertNotEquals(first.id, fresh.id)
+        assertTrue(
+            "new System[1] carries the engineer character",
+            fresh.systemMessages[1].content.contains("unflappable onboard engineer"),
+        )
+        assertTrue(
+            "the replaced conversation keeps the navigator character",
+            first.systemMessages[1].content.contains("calm, polite navigator-partner"),
+        )
+    }
+
+    @Test
+    fun `gender change starts a new conversation with the new gender instruction`() {
+        val fixture = fixture()
+        val first = fixture.store.acquire(fixture.mono.nowMs())
+        fixture.prefs.seed(AssistantSettings.KEY_AGENT_GENDER, "f")
+
+        val fresh = fixture.store.acquire(fixture.mono.nowMs())
+
+        assertNotEquals(first.id, fresh.id)
+        assertTrue(
+            "new System[1] carries the feminine instruction (RU default language)",
+            fresh.systemMessages[1].content.contains("feminine gender"),
+        )
+        assertTrue(
+            "the replaced conversation keeps the masculine instruction",
+            first.systemMessages[1].content.contains("masculine gender"),
+        )
+    }
+
+    @Test
+    fun `earlier today toggle starts a new conversation without the digest block`() {
+        val fixture = fixture()
+        val earlier = EarlierTodayStore(fixture.prefs, clock = { fixture.wall.nowMs() }, timeZone = RunnerFixture.UTC)
+        earlier.remember(
+            EarlierTodayEntry(
+                atMs = fixture.wall.nowMs(),
+                driver = "Is the shop open?",
+                answer = "Yes, until ten.",
+            ),
+        )
+        val first = fixture.store.acquire(fixture.mono.nowMs())
+        assertTrue(
+            "first System[1] carries the digest while earlier today is on",
+            first.systemMessages[1].content.contains("EARLIER TODAY"),
+        )
+
+        fixture.settings.setEarlierTodayEnabled(false)
+
+        val fresh = fixture.store.acquire(fixture.mono.nowMs())
+
+        assertNotEquals(first.id, fresh.id)
+        assertFalse(
+            "new System[1] drops the digest block once earlier today is off",
+            fresh.systemMessages[1].content.contains("EARLIER TODAY"),
+        )
     }
 
     @Test

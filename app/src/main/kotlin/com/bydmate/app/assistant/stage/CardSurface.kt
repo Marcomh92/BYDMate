@@ -41,6 +41,31 @@ enum class CardHideReason(val wire: String) {
 
     /** The voice session ended (lists and confirmations only). */
     SESSION_ENDED("session_ended"),
+
+    /** The card surface destroyed the visible card because the anchor geometry left no room. */
+    SURFACE_DISMISSED("surface_dismissed"),
+}
+
+/**
+ * Lifecycle events a [CardSurface] reports for a card it accepted in [CardSurface.showCard]. Every
+ * event is delivered through the `onEvent` callback passed to that call, on the main thread; the
+ * callback may fire synchronously before `showCard` returns.
+ */
+sealed interface CardSurfaceEvent {
+    /** Card id `k<n>` the event concerns. */
+    val cardId: String
+
+    /** The card is attached to its window and visible on screen. */
+    data class Attached(override val cardId: String) : CardSurfaceEvent
+
+    /** A posted show failed to attach its window; the card never became visible. */
+    data class AttachFailed(override val cardId: String) : CardSurfaceEvent
+
+    /**
+     * The surface destroyed the still-visible card because anchor geometry left no room for it;
+     * sent after [Attached] only, and only while that card has not been hidden.
+     */
+    data class Dismissed(override val cardId: String) : CardSurfaceEvent
 }
 
 /**
@@ -51,17 +76,38 @@ enum class CardHideReason(val wire: String) {
  *
  * The Stage owns the timeline: it decides when a card shows, updates the countdown ring and
  * hides the card, and it has already traced and queued the matching event when it calls
- * [hideCard].
+ * [hideCard]. A card counts as visible in the Stage only once the surface reports it attached
+ * through the [showCard] callback.
  */
 interface CardSurface {
-    /** Shows [card], replacing the visible card; [countdown] is the ring state now. */
-    fun showCard(card: CardSpec, countdown: CardCountdown)
+    /**
+     * Shows [card], replacing the visible card; [countdown] is the ring state now. Returns false
+     * when a precondition fails synchronously on the calling thread — a known anchor, the overlay
+     * permission (`Settings.canDrawOverlays`) and room below the anchor for this card kind — or
+     * when a show performed inline on the main thread fails to attach its window; the card then
+     * never becomes visible and no callback fires.
+     *
+     * Returns true when the surface accepted the show and reports the outcome through [onEvent]:
+     * [CardSurfaceEvent.Attached] fires before this call returns when the show ran inline on the
+     * main thread, or later on the main thread when the show was posted; [CardSurfaceEvent.AttachFailed]
+     * fires later on the main thread when a posted show fails to attach; [CardSurfaceEvent.Dismissed]
+     * follows [CardSurfaceEvent.Attached] only when anchor geometry destroys the still-visible
+     * card. The callback may fire synchronously, inside this call. Until [onEvent] reports
+     * [CardSurfaceEvent.Attached] the card is not visible: the Stage keeps the previously visible
+     * card on screen and drops the candidate when it is refused or fails to attach.
+     *
+     * The callback stays live while the card is visible — until [hideCard] for that card or a
+     * newer card replaces it. It must not block; implementations invoke it on the main thread.
+     */
+    fun showCard(card: CardSpec, countdown: CardCountdown, onEvent: (CardSurfaceEvent) -> Unit): Boolean
 
     /** Updates the ring of the visible [cardId]: countdown start, pause or resume. */
     fun updateCountdown(cardId: String, countdown: CardCountdown)
 
     /**
-     * Hides the visible [cardId] for [reason]. A replacement is delivered as [hideCard] with
+     * Hides [cardId] for [reason], whether it is visible or a [showCard] candidate that has not
+     * attached yet (the Stage also drops pending candidates this way); a card the surface does
+     * not know is ignored. A replacement is delivered as [hideCard] with
      * [CardHideReason.REPLACED] followed by [showCard] of the new card.
      */
     fun hideCard(cardId: String, reason: CardHideReason)

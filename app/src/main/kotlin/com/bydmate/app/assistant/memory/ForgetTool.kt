@@ -39,8 +39,9 @@ enum class ForgetStatus {
  *
  * The `MemoryWriteGuard` runs before any write (`blocked_untrusted`, automation deny); erasing
  * everything additionally passes the `SensitiveActionGate` (FORGET_ALL), so a first call stages
- * a confirmation card and returns `needs_confirmation` until the driver confirms. The tool is
- * final when ok.
+ * a confirmation card and returns `needs_confirmation` until the driver confirms. A successful
+ * `forgotten` result is terminal for the final-when-ok rule; `needs_confirmation` and
+ * `blocked_untrusted` keep the turn going so the model can ask or explain.
  */
 class ForgetTool @Inject constructor(
     private val memory: MemoryPort,
@@ -49,9 +50,9 @@ class ForgetTool @Inject constructor(
 
     override val description: String =
         "Remove a fact from driver memory by id, when the driver asks or it is wrong or outdated. " +
-            "To erase all driver memory, call forget with all:true right away; do not ask first. It " +
-            "returns needs_confirmation and the app shows a confirmation card: then ask the driver " +
-            "and wait; after a yes, call forget with all:true again."
+            "To erase all driver memory, call forget with all:true — call it without a spoken sentence, " +
+            "then ask. It returns needs_confirmation and the app shows a confirmation card: ask the " +
+            "driver and wait; after a yes, call forget with all:true again."
 
     override val schema: ToolSchema = ToolSchema {
         string("id")

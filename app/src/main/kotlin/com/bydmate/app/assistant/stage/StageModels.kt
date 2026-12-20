@@ -35,6 +35,9 @@ internal class SpeechBatch(
     val started = BooleanArray(messages.size)
     val ended = BooleanArray(messages.size)
     var drained: Boolean = false
+
+    /** True for the phrase of a terminal button result: the normal close rules apply once it drained. */
+    var endsInteraction: Boolean = false
 }
 
 /** One surface request of a turn, staged until its anchor fires. */
@@ -69,16 +72,36 @@ internal class TurnTimeline(val token: Long) {
     var replyMessageIndex: Int? = null
     var listeningHint: ListeningHint? = null
     var closeAfterSpeech: Boolean = false
+
+    /** True for a typed turn (debug chat, Settings agent test): its window never opens a microphone session. */
+    var isTyped: Boolean = false
     var done: Boolean = false
     val staged = mutableListOf<StagedSurface>()
 }
 
-/** The visible card plus its countdown ring (Section 4.10). */
+/**
+ * The confirmed visible card plus its countdown ring (Section 4.10); [token] is the show attempt
+ * that attached it.
+ */
 internal class VisibleEntry(
     val card: CardSpec,
     val visible: VisibleCard,
     val trace: TurnTrace?,
     val ttl: CardTtl,
+    val token: Long,
+)
+
+/**
+ * A card the Stage asked the surface to show and has not seen attached yet (Section 4.10).
+ * [token] identifies the show attempt so surface callbacks of a superseded attempt are ignored.
+ */
+internal class PendingShow(
+    val token: Long,
+    val card: CardSpec,
+    val trace: TurnTrace?,
+    val turnId: Long?,
+    val ttl: CardTtl,
+    val isDefault: Boolean,
 )
 
 /** A call the Stage has to announce and dial (Section 4.9). */
@@ -99,7 +122,12 @@ internal class PendingCall(val request: DialRequest, val announcement: CallAnnou
     }
 }
 
-/** The listening window that is currently open (Section 4.10). */
-internal class ListeningWindow(val mode: ListeningMode) {
+/**
+ * The listening window that is currently open (Section 4.10). [windowMs] is its full length;
+ * [timer] is cleared while the driver speaks and re-armed for the full window afterwards.
+ * A [closeOnly] window never opened the microphone: it only delays the session close of a
+ * displayed reply, so the voice layer is not told when it is cancelled.
+ */
+internal class ListeningWindow(val mode: ListeningMode, val windowMs: Long, val closeOnly: Boolean = false) {
     var timer: StageTimer? = null
 }

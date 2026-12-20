@@ -7,6 +7,7 @@ import android.os.Environment
 import android.util.Log
 import com.bydmate.app.R
 import com.bydmate.app.assistant.core.AssistantSettings
+import com.bydmate.app.assistant.memory.MemoryStore
 import com.bydmate.app.camera.BlindSpotPreferences
 import com.bydmate.app.cluster.ClusterFrameUi7
 import com.bydmate.app.cluster.ClusterJournal
@@ -157,6 +158,9 @@ class BackupManager(
                 // that data is gone from the device.
                 "agent_day_memory",
                 AssistantSettings.KEY_EARLIER_TODAY_DIGESTS,
+                // Raw copy of an unreadable memory store: personal data that "Forget everything"
+                // removes, so it must not travel in an export.
+                MemoryStore.KEY_MEMORY_V3_CORRUPT,
             ),
         )
 

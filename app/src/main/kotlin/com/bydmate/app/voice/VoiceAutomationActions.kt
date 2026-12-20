@@ -1,6 +1,7 @@
 package com.bydmate.app.voice
 
 import android.content.Context
+import android.media.AudioManager
 import com.bydmate.app.R
 import com.bydmate.app.assistant.AssistantEngine
 import com.bydmate.app.assistant.DetachedTurnResult
@@ -41,6 +42,7 @@ class VoiceAutomationActions @Inject @Suppress("LongParameterList") constructor(
     private val strings: AppStrings,
     private val autoVoiceDuck: AutoVoiceDuck = AutoVoiceDuck.OFF,
     private val echoFilter: SelfEchoFilter = SelfEchoFilter(),
+    private val speechStream: SpeechStreamRecord = SpeechStreamRecord(),
 ) {
     private val ownBusy = AtomicBoolean(false)
     @Volatile private var lastAgentQueryAt = 0L
@@ -86,40 +88,26 @@ class VoiceAutomationActions @Inject @Suppress("LongParameterList") constructor(
             return DispatchResult(false, strings.get(R.string.dispatch_voice_busy))
         }
         try {
-            // Show the orb only if nobody else owns it; then never hide someone else's orb.
-            // Rethrow CancellationException so it is never silently swallowed by runCatching
-            // around a suspend call: the caller's scope cancellation must still propagate.
-            val showedOrb = if (!isOrbShowing() && canShowOrb()) {
-                runCatching { showOrb(text) }
-                    .onFailure { if (it is CancellationException) throw it }
-                    .isSuccess
-            } else false
-            if (showedOrb) runCatching { showOrbAnswer(text) }
+            val showedOrb = showOrbIfFree(text)
             // TtsEngine plays raw AudioTrack audio: no audio focus, no ducking -- duck here.
             // restoreMusic and hideOrb are in a finally so cancellation mid-drain never leaks
             // the duck (music stuck silent) or the orb (stranded on screen). #353: the firmware
             // ducks instead when it takes the stock assistant's call; otherwise the duck runs the
             // media duck and gives it back on deactivate.
             var duckLease: AutoVoiceDuck.Lease? = null
+            var focusTaken = false
             var ok = false
             var timedOut = false
             try {
                 duckLease = autoVoiceDuck.activate(audioCapture::duckMusic, audioCapture::restoreMusic)
+                focusTaken = prepareSharedMediaSpeech()
                 ok = runCatching { ttsEngine.speak(text) }.getOrDefault(false)
                 if (ok) {
                     echoFilter.noteSpoken(text)
-                    val completed = withTimeoutOrNull(SPEAK_TIMEOUT_MS) {
-                        // speak() only enqueues; wait for playback to start, then to drain.
-                        withTimeoutOrNull(SPEAK_START_TIMEOUT_MS) { ttsEngine.speaking.first { it } }
-                        ttsEngine.speaking.first { !it }
-                    }
-                    if (completed == null) {
-                        // Timeout: stop TTS so it does not keep playing after the action returns.
-                        runCatching { ttsEngine.stop() }
-                        timedOut = true
-                    }
+                    timedOut = !awaitSpeechDrained()
                 }
             } finally {
+                if (focusTaken) runCatching { audioCapture.abandonTransientMediaFocus() }
                 duckLease?.let { autoVoiceDuck.deactivate(it) }
                 if (showedOrb) runCatching { hideOrb() }
             }
@@ -131,6 +119,50 @@ class VoiceAutomationActions @Inject @Suppress("LongParameterList") constructor(
         } finally {
             ownBusy.set(false)
         }
+    }
+
+    /**
+     * Shows the orb with [text] only if nobody else owns it, so someone else's orb is never hidden
+     * later. Returns true when this call showed it. A [CancellationException] is rethrown so the
+     * caller's scope cancellation still propagates through the `runCatching`.
+     */
+    private suspend fun showOrbIfFree(text: String): Boolean {
+        if (isOrbShowing() || !canShowOrb()) return false
+        val showed = runCatching { showOrb(text) }
+            .onFailure { if (it is CancellationException) throw it }
+            .isSuccess
+        if (showed) runCatching { showOrbAnswer(text) }
+        return showed
+    }
+
+    /**
+     * Waits for enqueued speech to start playing and then drain. Returns false after stopping TTS
+     * when it did not finish within [SPEAK_TIMEOUT_MS], so it does not keep playing after the action returns.
+     */
+    private suspend fun awaitSpeechDrained(): Boolean {
+        val completed = withTimeoutOrNull(SPEAK_TIMEOUT_MS) {
+            // speak() only enqueues; wait for playback to start, then to drain.
+            withTimeoutOrNull(SPEAK_START_TIMEOUT_MS) { ttsEngine.speaking.first { it } }
+            ttsEngine.speaking.first { !it }
+        }
+        if (completed != null) return true
+        runCatching { ttsEngine.stop() }
+        return false
+    }
+
+    /**
+     * When speech plays on the media stream the lease's media duck would keep the speech itself
+     * at the duck index, so the stream goes back to the driver's level and other players are
+     * paused with transient focus instead; the lease's restore on deactivate is unchanged (the
+     * duck depth is not touched). Does nothing while the firmware owns the duck or a voice session
+     * is open (its media coordinator owns the policy then). Returns true when focus was taken and
+     * must be abandoned by the caller.
+     */
+    private fun prepareSharedMediaSpeech(): Boolean {
+        val sharesMedia = runCatching { speechStream.streamType() == AudioManager.STREAM_MUSIC }.getOrDefault(false)
+        if (!sharesMedia || autoVoiceDuck.isActive() || voiceController.get().sessionActive()) return false
+        runCatching { audioCapture.setDuckLevel(Int.MAX_VALUE) }
+        return runCatching { audioCapture.requestTransientMediaFocus() }.getOrDefault(false)
     }
 
     /** Automation action "agent_query": run [prompt] as an isolated detached turn of the assistant

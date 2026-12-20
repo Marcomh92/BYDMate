@@ -1,6 +1,5 @@
 package com.bydmate.app.agent
 
-import com.bydmate.app.data.remote.diParsData
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -8,8 +7,7 @@ import org.junit.Test
 
 /**
  * Wave 5B survivors after the v2 cutover (P4-T1): AgentCommandCatalog.resolveStructured
- * (all devices incl. rear seat heat), CarPassportBuilder build + liveMicroTag, and
- * stripPersonalLists dropping the places/rules segments in lockstep.
+ * (all devices incl. rear seat heat) and CarPassportBuilder build.
  */
 class Wave5BSchemaAndPassportTest {
 
@@ -109,46 +107,4 @@ class Wave5BSchemaAndPassportTest {
 
 
 
-    @Test
-    fun `liveMicroTag uses English kmh and charging units`() {
-        val moving = CarPassportBuilder.liveMicroTag(
-            diParsData(speed = 45, soc = 68, chargeGunState = 0),
-        )
-        assertTrue(moving, moving?.contains("km/h") == true)
-        assertFalse(moving, moving?.contains("км/ч") == true)
-        val charging = CarPassportBuilder.liveMicroTag(
-            diParsData(speed = 0, soc = 68, chargeGunState = 2),
-        )
-        assertTrue(charging, charging?.contains("charging") == true)
-        assertFalse(charging, charging?.contains("зарядка") == true)
-    }
-
-    @Test
-    fun `stripPersonalLists drops English places and rules segments in lockstep`() {
-        val passport = CarPassportBuilder.build(CarPassportInput(
-            modelName = "Leopard 3",
-            isHybrid = false,
-            motorCount = 1,
-            missingOptions = listOf("HUD"),
-            distanceUnit = "miles",
-            pressureUnit = "psi",
-            currency = "USD",
-            placeNames = listOf("Дом", "Работа"),
-            enabledAutomationNames = listOf("Утро"),
-        ))
-        assertTrue(passport, passport.contains("CAR:"))
-        assertTrue(passport, passport.contains("1 motor"))
-        assertTrue(passport, passport.contains("missing: HUD"))
-        assertTrue(passport, passport.contains("units: miles, psi, USD"))
-        assertTrue(passport, passport.contains("places:"))
-        assertTrue(passport, passport.contains("rules:"))
-        val stripped = CarPassportBuilder.stripPersonalLists(passport)
-        assertTrue(stripped, stripped.contains("CAR:"))
-        assertTrue(stripped, stripped.contains("missing:"))
-        assertTrue(stripped, stripped.contains("units:"))
-        assertFalse(stripped, stripped.contains("places:"))
-        assertFalse(stripped, stripped.contains("rules:"))
-        assertFalse(stripped, stripped.contains("Дом"))
-        assertFalse(stripped, stripped.contains("Утро"))
-    }
 }

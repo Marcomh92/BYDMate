@@ -11,9 +11,9 @@ import kotlinx.coroutines.sync.withLock
  * Collects the Hilt `Set<Tool>` multibinding, sorts tools by name and asserts unique snake_case
  * names with valid descriptions. Offering filters by origin (automation keeps only
  * [ToolAutomation.ALLOWED] tools), [Tool.available] and the cards setting ([ToolRisk.UI] tools
- * are hidden when cards are off). The offered list and its serialized definitions are built once
- * per [ToolSelection] and cached so schema bytes stay identical within a session; call
- * [clearCache] when a new session starts so availability is evaluated again.
+ * are hidden when cards are off). The offered list is built once per [ToolSelection] and cached
+ * so the offered set stays identical within a session; call [clearCache] when a new session
+ * starts so availability is evaluated again.
  */
 @Singleton
 class ToolRegistry @Inject constructor(tools: Set<@JvmSuppressWildcards Tool>) {
@@ -70,14 +70,7 @@ class ToolRegistry @Inject constructor(tools: Set<@JvmSuppressWildcards Tool>) {
     private suspend fun buildOffer(selection: ToolSelection): ToolOffer {
         val availability = AvailabilityContext(selection.origin)
         val offered = ordered.filter { tool -> isOfferedByPolicy(tool, selection) && tool.available(availability) }
-        val definitions = offered.map { tool ->
-            ToolJson.obj(
-                "name" to tool.name,
-                "description" to tool.description,
-                "parameters" to tool.schema.jsonMap,
-            )
-        }
-        return ToolOffer(selection, offered, ToolJson.encode(definitions))
+        return ToolOffer(selection, offered)
     }
 
     private fun isOfferedByPolicy(tool: Tool, selection: ToolSelection): Boolean {

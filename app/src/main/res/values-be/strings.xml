@@ -1473,7 +1473,7 @@
     <string name="settings_route_navigator_waze">Waze</string>
     <string name="settings_route_navigator_hint">Якую праграму адкрываць для маршрутаў і пошуку на карце</string>
     <string name="settings_agent_memory_title">Памяць пра кіроўцу</string>
-    <string name="settings_agent_memory_hint">Агент запамінае імя і ўстойлівыя перавагі, калі вы яму пра гэта кажаце. Скажыце «забудзь …», каб прыбраць адзін факт</string>
+    <string name="settings_agent_memory_hint">Што памочнік памятае пра вас: месцы, перавагі камфорту і факты. Змены тут дзейнічаюць адразу і ўлічваюцца ў наступнай размове.</string>
     <string name="settings_agent_memory_empty">Пакуль нічога не запомнена</string>
     <string name="settings_agent_memory_forget_all">Забыць усё</string>
     <string name="settings_agent_memory_forget_one">Забыць</string>

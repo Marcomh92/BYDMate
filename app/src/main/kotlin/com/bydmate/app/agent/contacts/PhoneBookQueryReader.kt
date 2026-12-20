@@ -248,10 +248,10 @@ internal class PhoneBookQueryReader(
      * canonical digit form, separator-proof — with `NUMBER` as the fallback for rows where that
      * column is empty.
      *
-     * `LIKE` has no locale-aware fold, so "ё" is folded on the column itself: the prefilter and
-     * [ContactNormalizer.rank] must agree, or a contact stored as "Артём" never reaches the ranker
-     * for a query typed without "ё" (BUG-003). The expression only disables the index, which a
-     * leading `%` already did.
+     * `LIKE` has no locale-aware fold, so the Russian yo letter is folded to its ye counterpart on
+     * the column itself: the prefilter and [ContactNormalizer.rank] must agree, or a contact stored
+     * with the yo letter never reaches the ranker for a query typed with the ye letter (BUG-003).
+     * The expression only disables the index, which a leading `%` already did.
      */
     private fun buildSelection(needle: String): Pair<String, Array<String>> {
         val nameExpr = "REPLACE(REPLACE(" +

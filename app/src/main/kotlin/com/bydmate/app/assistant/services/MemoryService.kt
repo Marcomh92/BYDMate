@@ -36,9 +36,11 @@ fun interface MemoryEventSink {
  *
  * The port methods serve the memory tools (`remember`, `forget`, `set_place`); the tools apply
  * the write guard and gate, while this service enforces the fact limit with no eviction and
- * records each fact's source. The `settings*` methods are the Settings edits: they write through
- * the same store and emit one `memory changed in Settings` event per recorded change through
- * [events], so the session-frozen System[1] block is corrected on the next turn. [forgetAll] and
+ * records each fact's source. [placeSlot] reads the slot with its coordinates resolved through
+ * its linked saved Place, so an edit in the Places screen reaches navigation. The `settings*`
+ * methods are the Settings edits: they write through the same store and emit one
+ * `memory changed in Settings` event per recorded change through [events], so the
+ * session-frozen System[1] block is corrected on the next turn. [forgetAll] and
  * [settingsForgetAll] also clear the "earlier today" digests when [earlierToday] is supplied.
  */
 @Suppress("TooManyFunctions") // MemoryPort plus the Settings edit API
@@ -52,7 +54,7 @@ class MemoryService(
     // --- MemoryPort (memory tools) ---
 
     override suspend fun placeSlot(label: String): PlaceSlotOutcome {
-        val slot = store.placeSlot(label) ?: return PlaceSlotOutcome.NotSet
+        val slot = store.placeSlotResolved(label) ?: return PlaceSlotOutcome.NotSet
         return PlaceSlotOutcome.Found(slot)
     }
 

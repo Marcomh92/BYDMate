@@ -81,8 +81,6 @@ import com.bydmate.app.assistant.tools.Tool
 import com.bydmate.app.assistant.tools.ToolExecutor
 import com.bydmate.app.assistant.tools.ToolRegistry
 import com.bydmate.app.assistant.voice.AssistantVoiceBridge
-import com.bydmate.app.assistant.voice.CardAnchor
-import com.bydmate.app.assistant.voice.CardAnchorSink
 import com.bydmate.app.assistant.voice.SpeechSink
 import com.bydmate.app.data.nativestack.VehicleKind
 import com.bydmate.app.data.nativestack.VehicleKindMonitor
@@ -91,9 +89,9 @@ import com.bydmate.app.data.repository.SettingsRepository
 import com.bydmate.app.ui.assistant.AndroidCardTextProvider
 import com.bydmate.app.ui.assistant.CardWindow
 import com.bydmate.app.ui.overlay.ListeningOverlay
-import com.bydmate.app.ui.overlay.OverlayGeometry
 import com.bydmate.app.voice.SelfEchoFilter
 import com.bydmate.app.voice.TtsEngine
+import com.bydmate.app.voice.VoiceGate
 import dagger.Module
 import dagger.Provides
 import dagger.hilt.InstallIn
@@ -116,9 +114,9 @@ import javax.inject.Singleton
  *
  * The voice session itself is attached to [AssistantVoiceBridge] at runtime (P4-U2 calls
  * `attachSession` with `VoiceController`), so the graph does not depend on the voice
- * controller. [LlmStripPolicy.Never] remains until G1 verifies stripping per route. The
- * driver memory block of System[1] is the real [MemoryStore] singleton bound in
- * [AssistantPortsModule].
+ * controller. The LLM client strips OpenRouter-route metadata on commit via
+ * [LlmStripPolicy.Default] while Google-direct routes keep it. The driver memory block of
+ * System[1] is the real [MemoryStore] singleton bound in [AssistantPortsModule].
  */
 @Module
 @InstallIn(SingletonComponent::class)
@@ -199,7 +197,8 @@ object AssistantModule {
     /**
      * The OpenAI-compatible LLM client over the existing transport (Sections 4.4): reasoning
      * effort comes from [AssistantSettings], budgets from `AssistantBudgets.llmBudgets()`.
-     * Strip-on-commit stays [LlmStripPolicy.Never] until G1 verifies it per route.
+     * [LlmStripPolicy.Default] strips OpenRouter-route metadata on commit and keeps the
+     * metadata of Google-direct and custom routes.
      */
     @Provides
     @Singleton
@@ -211,7 +210,7 @@ object AssistantModule {
         client = openRouterClient,
         connections = connections,
         settings = settings,
-        stripPolicy = LlmStripPolicy.Never,
+        stripPolicy = LlmStripPolicy.Default,
         budgets = AssistantBudgets.llmBudgets(),
     )
 
@@ -388,9 +387,10 @@ object AssistantModule {
     /**
      * The Stage over the voice TTS queue ([SpeechSink]), the card window, the coroutine timer
      * scheduler on the assistant application scope, the overlay transcript sink, the voice
-     * session's listening sink, the app dialer and the live car context. Surface events are
-     * forwarded to the bridge through a [Provider] because the bridge itself depends on the
-     * Stage.
+     * session's listening sink, the app dialer and the live car context. Surface events and
+     * reply presentations are forwarded to the bridge through a [Provider] because the bridge
+     * itself depends on the Stage; the reply observer lets the bridge record the turn's spoken
+     * presentations (`SPOKEN_SINGLE`, and `LIST_ITEM` with cards off).
      */
     @Provides
     @Singleton
@@ -414,6 +414,7 @@ object AssistantModule {
         listeningOutput = listeningOutput,
         callDialer = callDialer,
         onSurfaceEvent = { event -> bridge.get().onSurfaceEvent(event) },
+        onReplyPresented = { event -> bridge.get().onReplyPresented(event) },
         liveContext = liveContext,
     )
 
@@ -421,12 +422,20 @@ object AssistantModule {
      * Speech of the Stage over the voice stack's [TtsEngine] queue (Section 4.10). Each message
      * whose audio starts primes the shared [SelfEchoFilter] with its text, so the continuous
      * voice session recognizes a captured echo of an assistant reply or app phrase as our own
-     * speech. The filter is the same singleton `VoiceController` injects.
+     * speech. The filter is the same singleton `VoiceController` injects. [VoiceGate] supplies
+     * the "Speak agent replies aloud" toggle, read on every [SpeechSink.start] call.
      */
     @Provides
     @Singleton
-    fun provideStageSpeech(tts: TtsEngine, echoFilter: SelfEchoFilter): StageSpeech =
-        SpeechSink(tts, onSpoken = echoFilter::noteSpoken)
+    fun provideStageSpeech(
+        tts: TtsEngine,
+        echoFilter: SelfEchoFilter,
+        gate: VoiceGate,
+    ): StageSpeech = SpeechSink(
+        tts,
+        onSpoken = echoFilter::noteSpoken,
+        ttsEnabled = gate::ttsEnabled,
+    )
 
     /** Forwards the Stage's dialog lines to the voice overlay's transcript until P4-U2 owns it. */
     @Provides
@@ -471,9 +480,9 @@ object AssistantModule {
      * The card window as the Stage's [CardSurface]. It installs the lazy tap dispatcher (the
      * runner is resolved on the first tap, after the graph is built), seeds the current overlay
      * anchor before any card can be shown and follows the voice overlay's geometry afterwards;
-     * a card shown before the first anchor is held by the window until the anchor arrives.
-     * This is the single production anchor feed: P4-U2 attaches the voice port with
-     * `collectAnchor = false` so its `cardAnchor` flow does not compete with the overlay flow.
+     * a card shown before the first anchor is refused and reported as dropped (`not_shown`).
+     * This is the single production anchor feed: the card window follows
+     * [ListeningOverlay.overlayGeometry] directly.
      */
     @Provides
     @Singleton
@@ -487,20 +496,6 @@ object AssistantModule {
         scope.launch { ListeningOverlay.overlayGeometry.collect { window.onAnchor(it) } }
         return window
     }
-
-    /** Bridges the voice port's card-anchor geometry onto the card window's anchor seam. */
-    @Provides
-    @Singleton
-    fun provideCardAnchorSink(window: CardWindow): CardAnchorSink = CardAnchorSink { anchor ->
-        window.onAnchor(anchor?.let(::toOverlayGeometry))
-    }
-
-    private fun toOverlayGeometry(anchor: CardAnchor): OverlayGeometry = OverlayGeometry(
-        x = anchor.x,
-        pillBottomY = anchor.pillBottomY,
-        dialogBottomY = anchor.dialogBottomY,
-        screenHeightPx = anchor.screenHeightPx,
-    )
 
     /**
      * Dialog transcript over the existing voice overlay hooks, which the Stage calls without

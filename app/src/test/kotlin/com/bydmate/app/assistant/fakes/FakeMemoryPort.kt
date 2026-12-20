@@ -38,6 +38,12 @@ class FakeMemoryPort(
     private var nextFactNumber = 1
     private var nextPlaceId = FIRST_SYNTHETIC_PLACE_ID
 
+    /** Test-only knob: when set, [savePlaceSlot] returns it without storing (budget refusal). */
+    var forcedPlaceSaveOutcome: PlaceSlotSaveOutcome? = null
+
+    /** Test-only knob: when set, [setComfort] returns it without storing (budget refusal). */
+    var forcedComfortOutcome: RememberOutcome? = null
+
     /** Seeds a place slot (label normalized) without recording a change. */
     fun seedSlot(slot: PlaceSlot) {
         slots[normalizePlaceSlotLabel(slot.label)] = slot.copy(label = normalizePlaceSlotLabel(slot.label))
@@ -79,6 +85,7 @@ class FakeMemoryPort(
     }
 
     override suspend fun savePlaceSlot(write: PlaceSlotWrite): PlaceSlotSaveOutcome {
+        forcedPlaceSaveOutcome?.let { return it }
         val label = normalizePlaceSlotLabel(write.label)
         val existing = slots[label]
         val placeId = existing?.placeId
@@ -129,6 +136,7 @@ class FakeMemoryPort(
     }
 
     override suspend fun setComfort(preference: ComfortPreference, text: String, source: String): RememberOutcome {
+        forcedComfortOutcome?.let { return it }
         val existed = preference in comfort
         comfort[preference] = text.trim()
         record(MemoryChangeKind.COMFORT_SAVED, "Saved ${preference.wire} preference: ${text.trim()}")

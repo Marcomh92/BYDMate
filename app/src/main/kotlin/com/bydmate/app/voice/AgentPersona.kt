@@ -12,15 +12,15 @@ enum class AgentPersona(val id: String) {
     KIND_REINDEER("kind_reindeer"),
     ;
 
-    /** Maps a canonical terse spoken outcome ("Готово"/"Не получилось"/"Не понял"/"Ошибка")
-     *  to a random persona phrase; any other string passes through unchanged. */
+    /** Maps a canonical terse spoken outcome key ([VoiceOverlayText.OUTCOME_DONE] and the other
+     *  outcome keys) to a random persona phrase; any other string passes through unchanged. */
     fun spokenPhrase(
         spoken: String,
         random: Random = Random.Default,
         gender: TtsGender = TtsGender.MALE,
     ): String = pools(this)[spoken]?.random(random)?.forGender(gender) ?: spoken
 
-    /** A random short filler ("Сейчас посмотрю.") spoken while a slow tool call is in flight,
+    /** A random short filler (e.g. "one moment") spoken while a slow tool call is in flight,
      *  so the driver hears something before the real answer. */
     fun fillerPhrase(random: Random = Random.Default): String = FILLER_POOLS.getValue(this).random(random)
 

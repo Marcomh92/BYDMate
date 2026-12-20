@@ -26,6 +26,8 @@ data class RoundTrace(
     val toolCalls: Int = 0,
     /** Typed failure when the round ended in an error or interruption. */
     val failure: AssistantFailure? = null,
+    /** Redacted, truncated provider response body of an HTTP failure, or null. */
+    val httpBody: String? = null,
 )
 
 /** One tool call executed in a turn; [args] is already redacted per INV-311. */
@@ -218,7 +220,12 @@ class TurnTrace(
      * [textBytes] is the UTF-8 size of the partial text the round had streamed.
      */
     @Synchronized
-    fun roundFailed(failure: AssistantFailure, textBytes: Int = 0, atMs: Long = clock()) {
+    fun roundFailed(
+        failure: AssistantFailure,
+        textBytes: Int = 0,
+        atMs: Long = clock(),
+        httpBody: String? = null,
+    ) {
         val start = roundStartMs ?: return
         roundList += RoundTrace(
             index = roundIndex,
@@ -226,6 +233,7 @@ class TurnTrace(
             durationMs = (atMs - start).coerceAtLeast(0L),
             textBytes = textBytes,
             failure = failure,
+            httpBody = httpBody,
         )
         roundStartMs = null
         roundTextStartMs = null
@@ -363,6 +371,7 @@ class TurnTrace(
         append(" tools=").append(round.toolCalls)
         round.finishReason?.let { append(" finish=").append(it) }
         round.failure?.let { append(" failure=").append(it.key) }
+        round.httpBody?.let { append(" httpBody=").append(it) }
     }
 
     private fun toolLine(call: ToolCallTrace): String {

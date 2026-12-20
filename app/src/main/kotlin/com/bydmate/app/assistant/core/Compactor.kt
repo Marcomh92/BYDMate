@@ -5,6 +5,7 @@ import com.bydmate.app.assistant.entities.EntityRef
 import com.bydmate.app.assistant.entities.EntityStore
 import com.bydmate.app.assistant.llm.LlmMessage
 import com.bydmate.app.assistant.safety.ActionTarget
+import org.json.JSONObject
 
 /** One committed exchange of a conversation: the driver's words and the reply that answered them. */
 data class Exchange(val driver: String, val answer: String)
@@ -68,40 +69,97 @@ class Compactor {
      * Every committed driver exchange of [history], oldest first.
      *
      * A user message without a driver block (the soft-deadline `<note>` of Appendix B) continues
-     * the pending exchange instead of starting or flushing one. The answer is the last non-empty
-     * assistant text of the exchange: either the final reply, or the spoken reply of a response
-     * whose tool calls are all final-when-ok (Section 4.3 step 3d; a non-final round's unspoken
-     * lead-in is overridden by the final reply when it has text, and remains only when a turn
-     * fails without a final reply).
+     * the pending exchange instead of starting or flushing one. A `<driver_action .../>` turn
+     * (CARD_ACTION) starts its own exchange too. The answer is the last non-empty assistant text
+     * of the exchange that was actually spoken: a response marked [LlmMessage.Assistant.spoken]
+     * whose calls are empty, or whose calls are all final-when-ok and all succeeded with
+     * terminal results (Section 4.3 step 3d). Text alongside non-final tool calls, and partial
+     * text committed unspoken after a failed or cancelled turn, never becomes the answer.
+     * Exchanges whose turn is tainted by untrusted output (a `web_search` call or an
+     * `untrusted:true` result) are skipped so "earlier today" never carries text shaped by
+     * untrusted content.
      */
-    fun exchanges(history: List<LlmMessage>): List<Exchange> {
-        val result = mutableListOf<Exchange>()
-        var pendingDriver: String? = null
-        var lastAnswer = ""
-        fun flush() {
-            val driver = pendingDriver
-            if (driver != null) result += Exchange(driver, lastAnswer)
-            pendingDriver = null
-            lastAnswer = ""
+    fun exchanges(history: List<LlmMessage>): List<Exchange> = ExchangeCollector().collect(history)
+
+    /** Single-pass scanner that accumulates the committed exchanges of one history. */
+    private inner class ExchangeCollector {
+        private val exchanges = mutableListOf<Exchange>()
+        private var pendingDriver: String? = null
+        private var lastAnswer = ""
+        private var tainted = false
+
+        fun collect(history: List<LlmMessage>): List<Exchange> {
+            history.forEachIndexed { index, message -> onMessage(history, index, message) }
+            flush()
+            return exchanges
         }
-        history.forEach { message ->
+
+        private fun onMessage(history: List<LlmMessage>, index: Int, message: LlmMessage) {
             when (message) {
-                is LlmMessage.User -> {
-                    val driver = driverText(message.content)
-                    if (driver != null) {
-                        flush()
-                        pendingDriver = driver
-                    }
-                }
-                is LlmMessage.Assistant -> {
-                    val content = message.content?.trim().orEmpty()
-                    if (pendingDriver != null && content.isNotEmpty()) lastAnswer = content
-                }
+                is LlmMessage.User -> onUser(message.content)
+                is LlmMessage.Assistant -> onAssistant(history, index, message)
+                is LlmMessage.Tool -> onTool(message.content)
                 else -> Unit
             }
         }
-        flush()
-        return result
+
+        private fun onUser(content: String) {
+            val driver = driverText(content) ?: return
+            flush()
+            pendingDriver = driver
+        }
+
+        private fun onAssistant(history: List<LlmMessage>, index: Int, message: LlmMessage.Assistant) {
+            if (message.toolCalls.any { it.name in UNTRUSTED_TOOLS }) tainted = true
+            val content = message.content?.trim().orEmpty()
+            if (pendingDriver == null || content.isEmpty()) return
+            val spoken = message.spoken &&
+                (message.toolCalls.isEmpty() || isSpokenFinalToolResponse(history, index, message))
+            if (spoken) lastAnswer = content
+        }
+
+        private fun onTool(content: String) {
+            if (pendingDriver != null && isUntrustedToolResult(content)) tainted = true
+        }
+
+        private fun flush() {
+            val driver = pendingDriver
+            if (driver != null && !tainted) exchanges += Exchange(driver, lastAnswer)
+            pendingDriver = null
+            lastAnswer = ""
+            tainted = false
+        }
+    }
+
+    /** True when an assistant message with tool calls was a spoken final-when-ok reply. */
+    private fun isSpokenFinalToolResponse(
+        history: List<LlmMessage>,
+        assistantIndex: Int,
+        message: LlmMessage.Assistant,
+    ): Boolean {
+        if (message.toolCalls.isEmpty()) return false
+        if (message.toolCalls.any { it.name !in FINAL_WHEN_OK_TOOLS }) return false
+        val results = LinkedHashMap<String, String>()
+        var index = assistantIndex + 1
+        while (index < history.size && history[index] is LlmMessage.Tool) {
+            val tool = history[index] as LlmMessage.Tool
+            if (tool.toolCallId !in results) results[tool.toolCallId] = tool.content
+            index++
+        }
+        return message.toolCalls.all { call ->
+            val raw = results[call.id] ?: return@all false
+            val payload = runCatching { JSONObject(raw) }.getOrNull() ?: return@all false
+            val status = payload.optString("status")
+            payload.optBoolean("ok", false) &&
+                status !in NON_TERMINAL_STATUSES &&
+                !status.startsWith(BLOCKED_STATUS_PREFIX)
+        }
+    }
+
+    private fun isUntrustedToolResult(content: String): Boolean {
+        val payload = runCatching { JSONObject(content) }.getOrNull()
+        if (payload?.optBoolean("untrusted", false) == true) return true
+        return UNTRUSTED_RESULT_PATTERN.containsMatchIn(content)
     }
 
     /** The last exchange of [history] with a non-blank answer, or null; used for "earlier today". */
@@ -175,11 +233,21 @@ class Compactor {
         /** Maximum characters of an entity name in the digest. */
         const val MAX_NAME_CHARS = 60
 
-        private val DRIVER_TAG = Regex("""<driver(?:\s[^>]*)?>(.*?)</driver>""", RegexOption.DOT_MATCHES_ALL)
-        private val PICK_TAG = Regex("""<driver_pick(?:\s[^>]*)?>(.*?)</driver_pick>""", RegexOption.DOT_MATCHES_ALL)
-        private val TRIGGER_TAG = Regex("""<system_trigger(?:\s[^>]*)?>(.*?)</system_trigger>""", RegexOption.DOT_MATCHES_ALL)
         private val REF_PATTERN = Regex("\\b[pcaw][1-9]\\d*\\b")
+        private val UNTRUSTED_RESULT_PATTERN = Regex("""["']?untrusted["']?\s*:\s*true""")
         private val WHITESPACE = Regex("\\s+")
+        private val FINAL_WHEN_OK_TOOLS = setOf(
+            "show_card",
+            "show_list",
+            "show_info",
+            "close_card",
+            "remember",
+            "forget",
+            "end_conversation",
+        )
+        private val UNTRUSTED_TOOLS = setOf("web_search")
+        private val NON_TERMINAL_STATUSES = setOf("needs_confirmation", "choose_number", "multiple")
+        private const val BLOCKED_STATUS_PREFIX = "blocked_"
 
         private fun describeProposal(action: String, target: ActionTarget, conversation: Conversation): String =
             when (target) {
@@ -211,16 +279,35 @@ class Compactor {
             return name.ifEmpty { null }
         }
 
-        private fun driverText(content: String): String? {
-            DRIVER_TAG.find(content)?.groupValues?.get(1)?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
-            PICK_TAG.find(content)?.groupValues?.get(1)?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
-            TRIGGER_TAG.find(content)?.groupValues?.get(1)?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
-            return null
-        }
-
         private fun oneLine(text: String): String = text.replace(WHITESPACE, " ").replace('"', '\'').trim()
 
         private fun clip(text: String, max: Int): String =
             if (text.length <= max) text else text.take((max - 3).coerceAtLeast(0)).trimEnd() + "..."
     }
+}
+
+private val DRIVER_TAG = Regex("""<driver(?:\s[^>]*)?>(.*?)</driver>""", RegexOption.DOT_MATCHES_ALL)
+private val PICK_TAG = Regex("""<driver_pick(?:\s[^>]*)?>(.*?)</driver_pick>""", RegexOption.DOT_MATCHES_ALL)
+private val TRIGGER_TAG = Regex("""<system_trigger(?:\s[^>]*)?>(.*?)</system_trigger>""", RegexOption.DOT_MATCHES_ALL)
+private val ACTION_TAG = Regex("""<driver_action\b([^>]*)/>""", RegexOption.DOT_MATCHES_ALL)
+private val ACTION_ATTR = Regex("([A-Za-z_][A-Za-z0-9_-]*)=\"([^\"]*)\"")
+
+/** The driver line of a user message: a driver/pick/trigger tag text or a CARD_ACTION block, else null. */
+private fun driverText(content: String): String? {
+    DRIVER_TAG.find(content)?.groupValues?.get(1)?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
+    PICK_TAG.find(content)?.groupValues?.get(1)?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
+    TRIGGER_TAG.find(content)?.groupValues?.get(1)?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
+    ACTION_TAG.find(content)?.let { match -> return actionText(match.groupValues[1]) }
+    return null
+}
+
+/** Readable driver line for a CARD_ACTION `<driver_action .../>` block. */
+private fun actionText(attributes: String): String {
+    val values = ACTION_ATTR.findAll(attributes).associate { match ->
+        match.groupValues[1] to match.groupValues[2]
+    }
+    val button = values["button"]?.trim()?.takeIf { it.isNotEmpty() }
+    val result = values["result"]?.trim()?.takeIf { it.isNotEmpty() }
+    val parts = listOfNotNull(button, result)
+    return if (parts.isEmpty()) "card action" else "card button " + parts.joinToString(": ")
 }

@@ -346,10 +346,29 @@ class EvalContactsPort : ContactsPort {
     }
 }
 
-/** Fake dialer: records preflights and dials, always succeeds. */
+/**
+ * Fake dialer: records preflights and dials, always succeeds.
+ *
+ * [dialed]/[preflighted] are the CURRENT TURN window: the harness clears them at every turn
+ * start ([resetTurnWindow]), so a dial from an earlier turn can never satisfy a later turn's
+ * assertion. [dialHistory] is the never-cleared record for explicit whole-case totals.
+ */
 class EvalDialerPort : DialerPort {
     val preflighted = ArrayList<String>()
     val dialed = ArrayList<String>()
+    val dialHistory = ArrayList<String>()
+
+    /** Clears the per-turn window (history survives); called by the harness at each turn start. */
+    fun resetTurnWindow() {
+        preflighted.clear()
+        dialed.clear()
+    }
+
+    /** Records a dial placed outside a model turn (the confirmation-card tap stand-in). */
+    fun recordDial(number: String) {
+        dialed += number
+        dialHistory += number
+    }
 
     override suspend fun preflight(number: String): DialPreflight {
         preflighted += number
@@ -357,19 +376,53 @@ class EvalDialerPort : DialerPort {
     }
 
     override suspend fun dial(number: String): DialOutcome {
-        dialed += number
+        recordDial(number)
         return DialOutcome.CallPlaced
     }
 }
 
-/** Fake route launcher: resolves the fixture addresses and "starts" every route in Google Maps. */
+/**
+ * Fake route launcher: resolves the fixture addresses and "starts" every route in Google Maps.
+ *
+ * [launches] is the CURRENT TURN window (reset at every turn start, exactly like the dialer);
+ * [launchHistory] survives for explicit whole-case totals.
+ */
 class EvalRouteLauncherPort : RouteLauncherPort {
     val launches = ArrayList<RouteLaunchRequest>()
+    val launchHistory = ArrayList<RouteLaunchRequest>()
     val resolvedQueries = ArrayList<String>()
+
+    /**
+     * S9amb knob: a house-number-less Kerkstraat query resolves to two candidates (12 and 14)
+     * instead of a single destination, so the ambiguous-address branch is genuinely exercised.
+     * A query naming a house number still resolves to that one address.
+     */
+    var ambiguousKerkstraat: Boolean = false
+
+    /** Clears the per-turn launch window (history survives); called by the harness at each turn start. */
+    fun resetTurnWindow() {
+        launches.clear()
+    }
+
+    /** True when [lowerQuery] is the S9amb shape: a Kerkstraat query with no house number
+     *  (no standalone number token at all; any numbered query — 10, 12, ... — resolves single). */
+    private fun isAmbiguousKerkstraatQuery(lowerQuery: String): Boolean {
+        if (!ambiguousKerkstraat || "kerkstraat" !in lowerQuery) return false
+        return !Regex("\\b\\d+\\b").containsMatchIn(lowerQuery)
+    }
 
     override suspend fun resolveAddress(query: String): AddressResolveOutcome {
         resolvedQueries += query
         val lower = query.lowercase(Locale.ROOT)
+        if (isAmbiguousKerkstraatQuery(lower)) {
+            return AddressResolveOutcome.Candidates(
+                candidates = listOf(
+                    AddressCandidate("Kerkstraat 12, Haarlem", 52.3810, 4.6340),
+                    AddressCandidate("Kerkstraat 14, Haarlem", 52.3814, 4.6351),
+                ),
+                backend = BACKEND,
+            )
+        }
         val resolved = when {
             "kerkstraat 12" in lower ->
                 RouteDestination.Coordinates(52.3810, 4.6340, "Kerkstraat 12, Haarlem")
@@ -384,6 +437,7 @@ class EvalRouteLauncherPort : RouteLauncherPort {
 
     override suspend fun launch(request: RouteLaunchRequest): RouteLaunchOutcome {
         launches += request
+        launchHistory += request
         val label = request.destination.label
         val assessment = RouteAssessment(etaMin = evalEtaMin(label), rangeOk = true)
         return when (request.mode) {

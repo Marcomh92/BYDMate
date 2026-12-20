@@ -10,9 +10,14 @@ import com.bydmate.app.assistant.llm.LlmRoute
 import com.bydmate.app.assistant.llm.LlmStripPolicy
 import com.bydmate.app.assistant.llm.LlmToolChoice
 import com.bydmate.app.assistant.DetachedTurnResult
+import com.bydmate.app.assistant.cards.InfoCard
 import com.bydmate.app.assistant.testkit.ScriptedLlm
 import com.bydmate.app.assistant.testkit.ScriptedResponse
+import com.bydmate.app.assistant.testkit.fakeTool
 import com.bydmate.app.assistant.testkit.geminiProviderMetadata
+import com.bydmate.app.assistant.tools.ToolPolicy
+import com.bydmate.app.assistant.tools.ToolResult
+import com.bydmate.app.assistant.tools.ToolRisk
 import kotlinx.coroutines.async
 import kotlinx.coroutines.test.runTest
 import org.json.JSONObject
@@ -24,6 +29,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /** TurnRunner lifecycle against ScriptedLlm and the shared fakes (Section 4.3, P1-U5). */
+@Suppress("LargeClass") // one suite per turn-lifecycle rule, sharing the RunnerFixture wiring
 class TurnRunnerTest {
 
     private fun fixture(ports: FakePorts = FakePorts(), llm: ScriptedLlm = ScriptedLlm()): RunnerFixture =
@@ -436,5 +442,499 @@ class TurnRunnerTest {
             output.toolOutcomes.first { it.name == "remember" }.status,
         )
         assertEquals("the poisoned fact was never written", listOf("m1"), ports.memory.factIds())
+    }
+
+    // --- A1: provider arguments, truncation and HTTP diagnostics (follow-up) -------
+
+    @Test
+    fun `truncated provider arguments execute as invalid_args and history resends an empty object`() = runTest {
+        val ports = FakePorts()
+        val fixture = fixture(ports)
+        // Truncated JSON: the object never closes.
+        fixture.llm.enqueue {
+            toolCall("place_details", """{"query":"Jumbo"""")
+        }
+        fixture.llm.enqueueText("I could not check that.")
+
+        val output = fixture.runner.run(TurnInput.voice("Is the Jumbo open?"))
+
+        assertEquals(TurnOutcome.COMPLETED, output.outcome)
+        assertEquals("invalid_args", output.toolOutcomes.single().status)
+        assertFalse("malformed arguments never reach the tool", output.toolOutcomes.single().ok)
+        assertTrue("the place port was never called", ports.places.searchRequests.isEmpty())
+        // The next round re-sends the assistant call with normalized arguments and the
+        // paired invalid_args result carrying the not-valid-JSON hint.
+        val resent = fixture.llm.requestAt(1).messages
+        val resentCall = resent.filterIsInstance<LlmMessage.Assistant>()
+            .first { it.toolCalls.isNotEmpty() }.toolCalls.single()
+        assertEquals("history carries {} instead of the raw malformed arguments", "{}", resentCall.arguments)
+        val toolResult = resent.filterIsInstance<LlmMessage.Tool>().single()
+        assertTrue(toolResult.content.contains("\"status\":\"invalid_args\""))
+        assertTrue(
+            "the hint says the arguments were not valid JSON: ${toolResult.content}",
+            toolResult.content.contains("arguments were not valid JSON"),
+        )
+        // The raw provider arguments survive only in the trace.
+        assertTrue(
+            "trace keeps the raw arguments: ${output.trace.toolCalls}",
+            output.trace.toolCalls.any { it.args.contains("Jumbo") },
+        )
+        val committed = fixture.store.current()!!.history.filterIsInstance<LlmMessage.Assistant>()
+            .first { it.toolCalls.isNotEmpty() }
+        assertEquals("committed history is normalized too", "{}", committed.toolCalls.single().arguments)
+    }
+
+    @Test
+    fun `blank and trailing-garbage provider arguments normalize to an empty object`() = runTest {
+        // Blank arguments used to mean {}; trailing garbage used to parse leniently.
+        // Both are invalid now and must resend as {} with an invalid_args result.
+        for (rawArgs in listOf("", "   ", """{"query":"Jumbo"} xyz""", """{"query":"Jumbo"}{}""")) {
+            val ports = FakePorts()
+            val fixture = fixture(ports)
+            fixture.llm.enqueue {
+                toolCall("place_details", rawArgs)
+            }
+            fixture.llm.enqueueText("I could not check that.")
+
+            val output = fixture.runner.run(TurnInput.voice("Is the Jumbo open?"))
+
+            assertEquals("args <$rawArgs> status", "invalid_args", output.toolOutcomes.single().status)
+            assertTrue("args <$rawArgs> never reach the tool", ports.places.searchRequests.isEmpty())
+            val resentCall = fixture.llm.requestAt(1).messages.filterIsInstance<LlmMessage.Assistant>()
+                .first { it.toolCalls.isNotEmpty() }.toolCalls.single()
+            assertEquals("args <$rawArgs> history", "{}", resentCall.arguments)
+        }
+    }
+
+    @Test
+    fun `valid provider arguments canonicalize in history and execute normally`() = runTest {
+        val ports = FakePorts()
+        val fixture = fixture(ports)
+        fixture.llm.enqueue {
+            toolCall("place_details", """{ "query" : "Jumbo" }""")
+        }
+        fixture.llm.enqueueText("Jumbo Centrum is open until 21:00.")
+
+        val output = fixture.runner.run(TurnInput.voice("Is the Jumbo open?"))
+
+        assertEquals("found", output.toolOutcomes.single().status)
+        assertEquals(1, ports.places.searchRequests.size)
+        val resentCall = fixture.llm.requestAt(1).messages.filterIsInstance<LlmMessage.Assistant>()
+            .first { it.toolCalls.isNotEmpty() }.toolCalls.single()
+        assertEquals(
+            "history carries the canonical compact serialization, not the raw spaced text",
+            """{"query":"Jumbo"}""",
+            resentCall.arguments,
+        )
+        val committed = fixture.store.current()!!.history.filterIsInstance<LlmMessage.Assistant>()
+            .first { it.toolCalls.isNotEmpty() }
+        assertEquals("""{"query":"Jumbo"}""", committed.toolCalls.single().arguments)
+    }
+
+    @Test
+    fun `blank provider arguments on a tool without required parameters execute as empty object`() = runTest {
+        // Round-3 contrast to the place_details blank case above (required query):
+        // blank arguments count as {} when nothing is required, so the call runs.
+        val tool = fakeTool("ping_read")
+        val fixture = RunnerFixture(listOf(tool))
+        fixture.llm.enqueue {
+            toolCall("ping_read", "")
+        }
+        fixture.llm.enqueueText("Pong.")
+
+        val output = fixture.runner.run(TurnInput.voice("Ping?"))
+
+        assertEquals(TurnOutcome.COMPLETED, output.outcome)
+        assertEquals("found", output.toolOutcomes.single().status)
+        assertEquals("blank arguments reach the handler", 1, tool.executionCount)
+        val committed = fixture.store.current()!!.history.filterIsInstance<LlmMessage.Assistant>()
+            .first { it.toolCalls.isNotEmpty() }
+        assertEquals("history carries the normalized empty object", "{}", committed.toolCalls.single().arguments)
+    }
+
+    // --- C1: forced-final round (soft deadline, tool_choice none) ------------------
+
+    @Test
+    fun `forced final round executes no call pairs cancelled results and speaks the text`() = runTest {
+        val ports = FakePorts()
+        val mono = com.bydmate.app.assistant.testkit.FakeClock()
+        val burning = com.bydmate.app.assistant.testkit.fakeTool("place_details") {
+            handler = { _, _ ->
+                mono.advance(11_000L)
+                com.bydmate.app.assistant.tools.ToolResult.ok(
+                    BurnStatus.FOUND,
+                    "place" to mapOf("ref" to "p1", "name" to "Albert Heijn Centraal Station"),
+                )
+            }
+        }
+        val tools = realTools(ports).filter { it.name != "place_details" } + burning
+        val fixture = RunnerFixture(tools, mono = mono)
+        fixture.llm.enqueue {
+            toolCall("place_details", """{"query":"Albert Heijn"}""")
+        }
+        // Forced-final round: the model still emits a call despite tool_choice none.
+        fixture.llm.enqueue {
+            text("Centraal is nearest and open until 23:00.")
+            toolCall("place_details", """{"query":"Second"}""")
+        }
+
+        val output = fixture.runner.run(TurnInput.voice("Find an Albert Heijn."))
+
+        assertEquals(TurnOutcome.COMPLETED, output.outcome)
+        assertEquals("Centraal is nearest and open until 23:00.", output.finalReply)
+        assertEquals(LlmToolChoice.None, fixture.llm.requestAt(1).toolChoice)
+        assertEquals(listOf("found", "cancelled"), output.toolOutcomes.map { it.status })
+        assertEquals("the forced-final call is never executed", 1, burning.executionCount)
+        val toolResults = fixture.store.current()!!.history.filterIsInstance<LlmMessage.Tool>()
+        assertEquals("paired results for both calls", 2, toolResults.size)
+        assertTrue(toolResults[1].content.contains("\"status\":\"cancelled\""))
+        assertEquals("the cancelled call keeps its id pairing", "call_1", toolResults[1].toolCallId)
+    }
+
+    @Test
+    fun `forced final round with blank text fails as timeout and executes no call`() = runTest {
+        val mono = com.bydmate.app.assistant.testkit.FakeClock()
+        val burning = com.bydmate.app.assistant.testkit.fakeTool("place_details") {
+            handler = { _, _ ->
+                mono.advance(11_000L)
+                com.bydmate.app.assistant.tools.ToolResult.ok(
+                    BurnStatus.FOUND,
+                    "place" to mapOf("ref" to "p1", "name" to "Albert Heijn Centraal Station"),
+                )
+            }
+        }
+        val fixture = RunnerFixture(listOf(burning), mono = mono)
+        fixture.llm.enqueue {
+            toolCall("place_details", """{"query":"Albert Heijn"}""")
+        }
+        fixture.llm.enqueue {
+            text("   ")
+            toolCall("place_details", """{"query":"Second"}""")
+        }
+
+        val output = fixture.runner.run(TurnInput.voice("Find an Albert Heijn."))
+
+        assertEquals(TurnOutcome.FAILED, output.outcome)
+        assertEquals(AssistantFailure.TIMEOUT, output.failure)
+        assertNull(output.finalReply)
+        assertEquals(listOf("found", "cancelled"), output.toolOutcomes.map { it.status })
+        assertEquals("the forced-final call is never executed", 1, burning.executionCount)
+        val toolResults = fixture.store.current()!!.history.filterIsInstance<LlmMessage.Tool>()
+        assertEquals(2, toolResults.size)
+        assertTrue(toolResults[1].content.contains("\"status\":\"cancelled\""))
+    }
+
+    // --- C2: blank-name tool call is dropped ---------------------------------------
+
+    @Test
+    fun `blank-name tool call is dropped and the round is treated as text-only`() = runTest {
+        val fixture = fixture()
+        fixture.llm.enqueue {
+            text("Just an answer.")
+            toolCall("call_1", "", """{}""")
+        }
+
+        val output = fixture.runner.run(TurnInput.voice("Anything?"))
+
+        assertEquals(TurnOutcome.COMPLETED, output.outcome)
+        assertEquals("Just an answer.", output.finalReply)
+        assertTrue("no tool outcome for a dropped call", output.toolOutcomes.isEmpty())
+        assertEquals("a text-only round takes no extra round", 1, fixture.llm.requestCount)
+        val history = fixture.store.current()!!.history
+        assertTrue(
+            "history carries no tool calls for the blank name",
+            history.filterIsInstance<LlmMessage.Assistant>().none { it.toolCalls.isNotEmpty() },
+        )
+        assertTrue("no paired tool result is committed", history.filterIsInstance<LlmMessage.Tool>().isEmpty())
+    }
+
+    @Test
+    fun `whitespace-name tool call with no text is an empty reply`() = runTest {
+        val fixture = fixture()
+        fixture.llm.enqueue {
+            toolCall("call_1", "   ", """{}""")
+        }
+
+        val output = fixture.runner.run(TurnInput.voice("Anything?"))
+
+        assertEquals(TurnOutcome.FAILED, output.outcome)
+        assertEquals(AssistantFailure.EMPTY_REPLY, output.failure)
+        assertTrue(output.toolOutcomes.isEmpty())
+        assertTrue(
+            fixture.store.current()!!.history.filterIsInstance<LlmMessage.Tool>().isEmpty(),
+        )
+    }
+
+    @Test
+    fun `length finish with tool calls executes none and retries with the cut-off note`() = runTest {
+        val ports = FakePorts()
+        val fixture = fixture(ports)
+        fixture.llm.enqueue {
+            text("Let me look that up for you.")
+            toolCall("place_details", """{"query":"Jumbo"}""")
+            finishReason("length")
+        }
+        fixture.llm.enqueueText("Jumbo Centrum is open until 21:00.")
+
+        val output = fixture.runner.run(TurnInput.voice("Is the Jumbo open?"))
+
+        assertEquals(TurnOutcome.COMPLETED, output.outcome)
+        assertEquals("Jumbo Centrum is open until 21:00.", output.finalReply)
+        assertEquals(listOf("truncated"), output.toolOutcomes.map { it.status })
+        assertTrue("a cut-off call is never executed", ports.places.searchRequests.isEmpty())
+        assertTrue(
+            "the lead-in text of the cut-off round is unspoken",
+            output.trace.unspokenTexts.any { it.text == "Let me look that up for you." },
+        )
+        // The next round carries the paired truncated result and the cut-off note.
+        val resent = fixture.llm.requestAt(1).messages
+        val toolResult = resent.filterIsInstance<LlmMessage.Tool>().single()
+        assertTrue(toolResult.content.contains("\"status\":\"truncated\""))
+        assertTrue(toolResult.content.contains("cut off"))
+        assertTrue(
+            "the cut-off note rides as its own user message",
+            resent.filterIsInstance<LlmMessage.User>().any { it.content == ContextAssembler.TRUNCATED_OUTPUT_NOTE },
+        )
+        assertEquals(
+            "<note>your output was cut off; be brief.</note>",
+            ContextAssembler.TRUNCATED_OUTPUT_NOTE,
+        )
+    }
+
+    @Test
+    fun `length finish with malformed arguments pairs an invalid_args result`() = runTest {
+        val ports = FakePorts()
+        val fixture = fixture(ports)
+        fixture.llm.enqueue {
+            toolCall("place_details", """{"query":"Jumbo"""")
+            finishReason("length")
+        }
+        fixture.llm.enqueueText("I could not check that.")
+
+        val output = fixture.runner.run(TurnInput.voice("Is the Jumbo open?"))
+
+        assertEquals(listOf("invalid_args"), output.toolOutcomes.map { it.status })
+        assertTrue(ports.places.searchRequests.isEmpty())
+        val resentCall = fixture.llm.requestAt(1).messages.filterIsInstance<LlmMessage.Assistant>()
+            .first { it.toolCalls.isNotEmpty() }.toolCalls.single()
+        assertEquals("{}", resentCall.arguments)
+    }
+
+    @Test
+    fun `http failure body is redacted and truncated in the round trace`() = runTest {
+        val fixture = fixture()
+        fixture.llm.enqueueError(
+            LlmError.Http(
+                400,
+                // Secrets first, padding second: truncation alone cannot remove them,
+                // so only the redaction rules can make these assertions pass.
+                body = "sk-live-secret-123456 Bearer abcdefghij ${"x".repeat(400)}",
+            ),
+        )
+
+        val output = fixture.runner.run(TurnInput.voice("Anything?"))
+
+        assertEquals(TurnOutcome.FAILED, output.outcome)
+        assertEquals(AssistantFailure.BAD_REQUEST, output.failure)
+        val round = output.trace.rounds.single()
+        val body = round.httpBody
+        assertNotNull("the round trace carries the redacted body", body)
+        assertFalse("bearer tokens never reach the trace", body!!.contains("abcdefghij"))
+        assertFalse("api keys never reach the trace", body.contains("sk-live"))
+        assertTrue("the body is truncated to the 240 char bound: ${body.length}", body.length <= 240)
+        assertTrue(output.trace.dump().contains("httpBody="))
+        assertFalse(output.trace.dump().contains("sk-live"))
+    }
+
+    // --- A2: non-terminal results never end the turn -------------------------------
+
+    private enum class FinalPendingStatus {
+        NEEDS_CONFIRMATION, CHOOSE_NUMBER, MULTIPLE, BLOCKED_UNTRUSTED, BLOCKED_ANYTHING,
+    }
+
+    @Test
+    fun `non-terminal final-when-ok results never end the turn even when endsTurn is set`() = runTest {
+        val expectedWire = mapOf(
+            FinalPendingStatus.NEEDS_CONFIRMATION to "needs_confirmation",
+            FinalPendingStatus.CHOOSE_NUMBER to "choose_number",
+            FinalPendingStatus.MULTIPLE to "multiple",
+            FinalPendingStatus.BLOCKED_UNTRUSTED to "blocked_untrusted",
+            // An arbitrary blocked_* status pins the prefix branch, not one constant.
+            FinalPendingStatus.BLOCKED_ANYTHING to "blocked_anything",
+        )
+        for ((status, wire) in expectedWire) {
+            val tool = fakeTool(
+                "final_card",
+                policy = ToolPolicy(ToolRisk.UI, finalWhenOk = true),
+            ) {
+                handler = { _, _ -> ToolResult.ok(status, endsTurn = true, hint = "Ask first.") }
+            }
+            val fixture = RunnerFixture(listOf(tool))
+            fixture.llm.enqueue {
+                text("Jumbo, calling now.")
+                toolCall("final_card", """{}""")
+            }
+            fixture.llm.enqueueText("What would you like?")
+
+            val output = fixture.runner.run(TurnInput.voice("Call the Jumbo."))
+
+            assertEquals("$wire: the model gets another round", 2, fixture.llm.requestCount)
+            val round2Tool = fixture.llm.requestAt(1).messages.filterIsInstance<LlmMessage.Tool>().single()
+            assertTrue("$wire: the next round carries the result hint", round2Tool.content.contains("Ask first."))
+            assertEquals("$wire: the reply comes from the next round", "What would you like?", output.finalReply)
+            assertEquals(wire, output.toolOutcomes.single().status)
+            assertTrue(
+                "$wire: text spoken too soon in the tool round stays unspoken",
+                output.trace.unspokenTexts.any { it.text == "Jumbo, calling now." },
+            )
+            assertNull("$wire: no call was started", output.pendingDial)
+        }
+    }
+
+    private enum class FinalDoneStatus { STAGED }
+
+    @Test
+    fun `terminal final-when-ok result still ends the turn in the same round`() = runTest {
+        val tool = fakeTool(
+            "final_card",
+            policy = ToolPolicy(ToolRisk.UI, finalWhenOk = true),
+        ) {
+            handler = { _, _ -> ToolResult.ok(FinalDoneStatus.STAGED, endsTurn = true) }
+        }
+        val fixture = RunnerFixture(listOf(tool))
+        fixture.llm.enqueue {
+            text("Jumbo Centrum, open until 21:00.")
+            toolCall("final_card", """{}""")
+        }
+
+        val output = fixture.runner.run(TurnInput.voice("Is the Jumbo open?"))
+
+        assertEquals(TurnOutcome.COMPLETED, output.outcome)
+        assertEquals("terminal results keep the fast finish", 1, fixture.llm.requestCount)
+        assertEquals("Jumbo Centrum, open until 21:00.", output.finalReply)
+    }
+
+    // --- spoken=false partial commits (cancelled and failed turns) -----------------
+
+    @Test
+    fun `failed round commits its partial text unspoken so digests drop it`() = runTest {
+        val fixture = fixture()
+        fixture.llm.enqueueError(
+            LlmError.Network(),
+            partialDeltas = listOf("Partial answer"),
+            afterDeltas = 1,
+        )
+
+        val output = fixture.runner.run(TurnInput.voice("Anything?"))
+
+        assertEquals(TurnOutcome.FAILED, output.outcome)
+        val history = fixture.store.current()!!.history
+        val partial = history.filterIsInstance<LlmMessage.Assistant>().single { it.content == "Partial answer" }
+        assertFalse("a failed turn's partial text was never spoken", partial.spoken)
+        assertNull("earlier-today never surfaces the partial", Compactor().lastExchange(history))
+        assertFalse(Compactor().digest(fixture.store.current()!!).contains("Partial answer"))
+    }
+
+    @Test
+    fun `cancelled round commits its streamed partial unspoken`() = runTest {
+        val fixture = fixture()
+        fixture.llm.enqueue {
+            text("Draft reply")
+            holdBeforeFinish()
+        }
+        val job = async { fixture.runner.run(TurnInput.voice("Anything?")) }
+        testScheduler.runCurrent()
+        job.cancel()
+        runCatching { job.await() }
+
+        val history = fixture.store.current()!!.history
+        val partial = history.filterIsInstance<LlmMessage.Assistant>().single { it.content == "Draft reply" }
+        assertFalse("a cancelled turn's partial text was never spoken", partial.spoken)
+        assertNull(Compactor().lastExchange(history))
+    }
+
+    // --- A3: harness battery default card ------------------------------------------
+
+    /**
+     * A copy of the fixture's runner with a live context injected: `RunnerFixture`
+     * wires no live context (empty), and the live-only battery-card rule takes the
+     * charge/range only from there — never from the vehicle_status tool readings.
+     */
+    private fun RunnerFixture.runnerWithLive(batteryPercent: Int?, rangeKm: Int?): TurnRunner = TurnRunner(
+        store = store,
+        assembler = assembler,
+        llm = llm,
+        registry = registry,
+        executor = executor,
+        settings = settings,
+        liveContext = LiveContextProvider { LiveContext(batteryPercent = batteryPercent, rangeKm = rangeKm) },
+        clock = { mono.nowMs() },
+        wallClock = { wall.nowMs() },
+    )
+
+    @Test
+    fun `vehicle battery answer with no agent card gets the harness battery card`() = runTest {
+        val fixture = fixture()
+        fixture.llm.enqueue {
+            toolCall("vehicle_status", """{"topics":["battery"]}""")
+        }
+        fixture.llm.enqueueText("Battery is at 78 percent.")
+
+        val output = fixture.runnerWithLive(batteryPercent = 78, rangeKm = 312)
+            .run(TurnInput.voice("How is the battery?"))
+
+        assertEquals(TurnOutcome.COMPLETED, output.outcome)
+        val show = output.surfaces.single() as SurfaceRequest.Show
+        assertTrue("the battery card is a default surface", show.isDefault)
+        val card = show.card as InfoCard
+        assertEquals("Battery", card.title)
+        assertEquals("Charge", card.metrics[0].label)
+        assertEquals("78", card.metrics[0].value)
+        assertEquals("%", card.metrics[0].unit)
+        assertEquals("Range", card.metrics[1].label)
+        assertEquals("312", card.metrics[1].value)
+        assertEquals("km", card.metrics[1].unit)
+        assertEquals("Find charger", card.buttons.single().label)
+        assertEquals("Find a charger", card.buttons.single().say)
+    }
+
+    @Test
+    fun `vehicle battery answer gets no harness card when both live values are null`() = runTest {
+        // Live-only rule (round 3): the vehicle_status tool result carries 78/312
+        // readings, but with no live battery/range the harness card must not fall
+        // back to them — the reply is spoken with no card at all.
+        val fixture = fixture()
+        fixture.llm.enqueue {
+            toolCall("vehicle_status", """{"topics":["battery"]}""")
+        }
+        fixture.llm.enqueueText("Battery is at 78 percent.")
+
+        val output = fixture.runner.run(TurnInput.voice("How is the battery?"))
+
+        assertEquals(TurnOutcome.COMPLETED, output.outcome)
+        assertEquals("Battery is at 78 percent.", output.finalReply)
+        assertTrue("no live values, no harness battery card", output.surfaces.isEmpty())
+    }
+
+    @Test
+    fun `agent composed info card wins over the harness battery card`() = runTest {
+        val fixture = fixture()
+        fixture.llm.enqueue {
+            toolCall("vehicle_status", """{"topics":["battery"]}""")
+        }
+        fixture.llm.enqueue {
+            text("Battery is at 78 percent.")
+            toolCall(
+                "show_info",
+                """{"title":"My battery card","metrics":[{"label":"Charge","value":"78","unit":"%"}],""" +
+                    """"buttons":[{"label":"Find charger","say":"Find a charger"}]}""",
+            )
+        }
+
+        val output = fixture.runner.run(TurnInput.voice("How is the battery?"))
+
+        val show = output.surfaces.single() as SurfaceRequest.Show
+        assertFalse("an agent card is not a default surface", show.isDefault)
+        assertEquals("My battery card", (show.card as InfoCard).title)
     }
 }

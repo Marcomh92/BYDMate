@@ -749,7 +749,7 @@ internal fun HudProjectionSection() {
                     },
                 )
                 SettingDivider()
-                // «Способ вывода на стекло» (#266): way 1 (default) never raises the car's navigation
+                // Display-on-glass mode ([R.string.settings_hud_mode_title], #266): way 1 (default) never raises the car's navigation
                 // status, ways 2 and 3 do and add their channels (HudWayChannels).
                 val hudWays = listOf(HudController.MODE_GLASS_ONLY, HudController.MODE_NAVI_STATUS, HudController.MODE_LMCN)
                 SettingChipRow(
@@ -799,7 +799,7 @@ internal fun HudProjectionSection() {
 }
 
 /**
- * «Слепые зоны»: turn signal → blind-spot camera. Reads and writes the feature's own
+ * Blind spots ([R.string.settings_blindspot_header]): turn signal → blind-spot camera. Reads and writes the feature's own
  * SharedPreferences file directly, like the projection cards above; BlindSpotController
  * re-reads it on every tick, so a change lands without a restart. Turning the switch on asks
  * for CAMERA — the AVM stack refuses to open the preview without it (as on the probe screen).
@@ -906,7 +906,7 @@ internal fun BlindSpotCard() {
                     ensureOverlayAccess()
                 }
             }
-            // Switching off disables the "Готово" row too, so the overlay has to be taken
+            // Switching off disables the "Done" row too, so the overlay has to be taken
             // down here or nothing on screen can dismiss it.
             if (!it) positionOverlay.hide()
         },
@@ -1083,7 +1083,7 @@ internal fun resolveAppLabel(context: Context, pkg: String): String =
         pkg
     }
 
-/** Human label for a steering-wheel keycode: known name, else "Кнопка (код N)". */
+/** Human label for a steering-wheel keycode: known name, else [R.string.steering_button_unknown]. */
 @Composable
 internal fun steeringButtonLabel(keyCode: Int): String {
     val res = com.bydmate.app.cluster.knownButtonNameRes(keyCode)
@@ -1091,7 +1091,7 @@ internal fun steeringButtonLabel(keyCode: Int): String {
     else stringResource(R.string.steering_button_unknown, keyCode)
 }
 
-/** What the «Режим вывода на приборку» row shows: a fact on a forced car (#194), else the chooser. */
+/** What the cluster output mode row ([R.string.settings_projection_mode_title]) shows: a fact on a forced car (#194), else the chooser. */
 internal sealed interface ProjectionModeRow {
     /** The transport the projection actually uses, for the hints under the row. */
     val effectiveDirect: Boolean

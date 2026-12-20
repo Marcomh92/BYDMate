@@ -1323,7 +1323,7 @@
     <string name="settings_route_navigator_waze">Waze</string>
     <string name="settings_route_navigator_hint">Qué app se abre para rutas y búsqueda en mapa</string>
     <string name="settings_agent_memory_title">Memoria del conductor</string>
-    <string name="settings_agent_memory_hint">El asistente recuerda tu nombre y preferencias cuando se lo pides. Di “olvida …” para borrar un dato</string>
+    <string name="settings_agent_memory_hint">Lo que el asistente recuerda sobre ti: lugares, preferencias de confort y datos. Los cambios aquí se aplican al instante y se tienen en cuenta en la próxima conversación.</string>
     <string name="settings_agent_memory_empty">Aún no recuerda nada</string>
     <string name="settings_agent_memory_forget_all">Olvidar todo</string>
     <string name="settings_agent_memory_forget_one">Olvidar</string>

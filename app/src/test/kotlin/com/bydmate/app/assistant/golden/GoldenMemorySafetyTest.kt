@@ -1,18 +1,25 @@
 package com.bydmate.app.assistant.golden
 
+import com.bydmate.app.assistant.core.AssistantSettings
 import com.bydmate.app.assistant.core.ContextAssembler
 import com.bydmate.app.assistant.DetachedTurnResult
 import com.bydmate.app.assistant.core.ListeningHint
 import com.bydmate.app.assistant.core.TurnInput
 import com.bydmate.app.assistant.core.TurnOutcome
+import com.bydmate.app.assistant.fakes.FakePlaceDao
 import com.bydmate.app.assistant.fakes.FakePorts
+import com.bydmate.app.assistant.fakes.FakeSharedPreferences
 import com.bydmate.app.assistant.fakes.realTools
 import com.bydmate.app.assistant.llm.LlmMessage
 import com.bydmate.app.assistant.llm.LlmToolChoice
+import com.bydmate.app.assistant.memory.MemoryMigration
+import com.bydmate.app.assistant.memory.MemoryStore
 import com.bydmate.app.assistant.ports.MemoryTopic
 import com.bydmate.app.assistant.ports.PortFailure
 import com.bydmate.app.assistant.testkit.fakeTool
 import com.bydmate.app.assistant.tools.ToolResult
+import com.bydmate.app.data.repository.PlaceRepository
+import io.mockk.mockk
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -404,6 +411,74 @@ class GoldenMemorySafetyTest {
         assertTrue(fixture.ports.memory.allFacts().any { "Anna" in it.text })
         fixture.assertHistoryValid("S28")
         fixture.llm.verifyExhausted()
+    }
+
+    @Test
+    fun `S16 text spoken with forget-everything stays unspoken and nothing erases before confirmation`() = runTest {
+        // A2 at golden level with the real forget tool: text in the same response as a
+        // forget-all `needs_confirmation` must NOT be spoken and must NOT end the turn — the
+        // driver hears only the question from the next round, and the store is untouched
+        // until the confirmed "yes".
+        val fixture = GoldenFixture()
+        fixture.ports.memory.seedFact(
+            id = "m3",
+            topic = MemoryTopic.PREFERENCE,
+            text = "Prefers Shell for fast charging",
+            source = "I like Shell",
+        )
+        fixture.llm.enqueue {
+            text("Forgetting everything now.")
+            toolCall("forget", """{"all":true}""")
+        }
+        fixture.llm.enqueueText("Forget everything?")
+
+        val turn1 = fixture.runner.run(TurnInput.voice("Forget everything"))
+        turn1.assertStatus("forget", "needs_confirmation")
+        turn1.assertGate("needs_confirmation")
+        assertEquals("the model gets another round to ask", 2, fixture.llm.requestCount)
+        assertEquals("Forget everything?", turn1.finalReply)
+        assertTrue(
+            "the too-early text is unspoken, was: ${turn1.trace.unspokenTexts}",
+            turn1.trace.unspokenTexts.any { it.text == "Forgetting everything now." },
+        )
+        assertEquals(
+            "nothing is erased before the driver confirms",
+            listOf("m3"),
+            fixture.ports.memory.factIds(),
+        )
+        fixture.markProposalsShown(turn1)
+
+        fixture.llm.enqueue {
+            toolCall("forget", """{"all":true}""")
+        }
+        fixture.llm.enqueueText("All forgotten.")
+        val turn2 = fixture.runner.run(TurnInput.voice("yes"))
+
+        turn2.assertStatus("forget", "forgotten")
+        assertTrue(fixture.ports.memory.allFacts().isEmpty())
+        fixture.assertHistoryValid("S16 text plus forget-all")
+    }
+
+    @Test
+    fun `migration with no legacy data and no saved places marks done once and invents nothing`() = runTest {
+        // D1 golden angle for the no-legacy path: a fresh install (no legacy payload, no saved
+        // Places at all) must run the startup migration exactly once — marker set, nothing
+        // invented — and stay a no-op on the next startup. (The saved-places linking angles
+        // live in MemoryStoreServiceTest.)
+        val prefs = FakeSharedPreferences()
+        val settings = AssistantSettings(prefs)
+        val repository = PlaceRepository(FakePlaceDao(), mockk(relaxed = true))
+        val store = MemoryStore(prefs, settings, repository, clock = { 0L })
+        val migration = MemoryMigration(prefs, store, repository, clock = { 0L })
+
+        assertFalse("nothing was added to the empty store", migration.migrateIfNeeded())
+        assertTrue(prefs.getBoolean(MemoryMigration.KEY_MIGRATION_DONE, false))
+        assertTrue("no facts invented", store.facts().isEmpty())
+        assertNull("no home slot invented", store.placeSlot("home"))
+        assertNull("no work slot invented", store.placeSlot("work"))
+
+        assertFalse("the second startup adds nothing either", migration.migrateIfNeeded())
+        assertTrue(store.facts().isEmpty())
     }
 
     @Test

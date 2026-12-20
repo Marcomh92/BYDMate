@@ -1,6 +1,5 @@
 package com.bydmate.app.voice
 
-import com.bydmate.app.agent.AgentToolOutcome
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -42,7 +41,7 @@ class VoiceJournalDumpTest {
 
     @Test fun `agent entry clips its answer line`() {
         val e = entry(VoiceJournalEntry.Route.AGENT).copy(
-            tools = listOf(AgentToolOutcome("vehicle_control", true), AgentToolOutcome("read_state", false)),
+            tools = listOf(VoiceJournalToolOutcome("vehicle_control", true), VoiceJournalToolOutcome("read_state", false)),
             answer = "Окна закрыты, всё хорошо",
         )
         val lines = VoiceJournalDump.lines(listOf(e), 20, 10)

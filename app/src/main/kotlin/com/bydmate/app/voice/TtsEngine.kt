@@ -1,7 +1,9 @@
 package com.bydmate.app.voice
 
 import android.util.Log
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import java.util.concurrent.BlockingQueue
 
 /** Offline text-to-speech. Implementations must be safe to call from any
@@ -250,5 +252,131 @@ internal class SpeechMessageEvents {
 
     private companion object {
         private const val TAG = "SpeechMessageEvents"
+    }
+}
+
+/**
+ * [TtsEngine] decorator exposing the reply-level speech lifecycle as [replyActive] for the
+ * media coordinator's DI seam.
+ *
+ * [replyActive] becomes true when [startQueue] opens a reply queue and turns false when the
+ * queue reports [TtsEngine.SpeechQueue.MessageListener.onDrained] to an installed message
+ * listener, or when a call that supersedes or stops that speech ([stop], [speak],
+ * [speakOffline], [playPcm], [playPcmStream], [reload]) arrives. The raw [TtsEngine.speaking]
+ * flag dips false between streamed clauses of one reply (online playback sets it per clause);
+ * this flow stays true across those gaps so media handling can treat one reply as one phase.
+ *
+ * Preconditions: an `onDrained` delivered while no message listener is installed clears nothing,
+ * and [TtsEngine.SpeechQueue.setMessageListener] with `null` detaches without ending the reply —
+ * both leave [replyActive] true until `stop()` or a superseding speech call arrives (the media
+ * coordinator bounds such a stuck flag with its own timeout). A newer
+ * [startQueue] replaces the active reply, so a stale queue finishing later cannot clear it. Every
+ * other member is delegated to [delegate] unchanged.
+ */
+@Suppress("TooManyFunctions") // delegating engine wrapper: speech entry points plus queue lifecycle hooks
+class ReplyTrackedTtsEngine(private val delegate: TtsEngine) : TtsEngine by delegate {
+
+    private val _replyActive = MutableStateFlow(false)
+    val replyActive: StateFlow<Boolean> = _replyActive.asStateFlow()
+
+    private val lock = Any()
+    private var activeReply: ReplyQueue? = null
+
+    override fun startQueue(): TtsEngine.SpeechQueue? {
+        val queue = delegate.startQueue() ?: return null
+        val reply = ReplyQueue(queue)
+        synchronized(lock) {
+            activeReply = reply
+            _replyActive.value = true
+        }
+        return reply
+    }
+
+    override fun speak(text: String): Boolean {
+        endReply()
+        return delegate.speak(text)
+    }
+
+    override fun speak(text: String, onAudioStarted: (() -> Unit)?): Boolean {
+        endReply()
+        return delegate.speak(text, onAudioStarted)
+    }
+
+    override fun speakOffline(text: String): Boolean {
+        endReply()
+        return delegate.speakOffline(text)
+    }
+
+    override fun playPcm(samples: FloatArray, sampleRate: Int): Boolean {
+        endReply()
+        return delegate.playPcm(samples, sampleRate)
+    }
+
+    override fun playPcm(samples: FloatArray, sampleRate: Int, onAudioStarted: (() -> Unit)?): Boolean {
+        endReply()
+        return delegate.playPcm(samples, sampleRate, onAudioStarted)
+    }
+
+    override fun playPcmStream(chunks: BlockingQueue<FloatArray>, sampleRate: Int): Boolean {
+        endReply()
+        return delegate.playPcmStream(chunks, sampleRate)
+    }
+
+    override fun playPcmStream(
+        chunks: BlockingQueue<FloatArray>,
+        sampleRate: Int,
+        progress: StreamProgress?,
+    ): Boolean {
+        endReply()
+        return delegate.playPcmStream(chunks, sampleRate, progress)
+    }
+
+    override fun stop() {
+        endReply()
+        delegate.stop()
+    }
+
+    override fun reload() {
+        endReply()
+        delegate.reload()
+    }
+
+    // Pass the reply so a stale queue finishing after a newer reply started cannot clear it.
+    private fun endReply(reply: ReplyQueue? = null) {
+        synchronized(lock) {
+            if (reply != null && activeReply !== reply) return
+            activeReply = null
+            _replyActive.value = false
+        }
+    }
+
+    private inner class ReplyQueue(private val queue: TtsEngine.SpeechQueue) : TtsEngine.SpeechQueue {
+        override fun enqueue(text: String): Boolean = queue.enqueue(text)
+
+        override fun finish() = queue.finish()
+
+        override suspend fun awaitPlayed() = queue.awaitPlayed()
+
+        override fun endMessage() = queue.endMessage()
+
+        override fun setSpeechStartListener(listener: (() -> Unit)?) = queue.setSpeechStartListener(listener)
+
+        override fun setMessageListener(listener: TtsEngine.SpeechQueue.MessageListener?) {
+            if (listener == null) {
+                queue.setMessageListener(null)
+                return
+            }
+            val watched = object : TtsEngine.SpeechQueue.MessageListener {
+                override fun onMessageAudioStart(id: Int) = listener.onMessageAudioStart(id)
+
+                override fun onMessageAudioEnd(id: Int) = listener.onMessageAudioEnd(id)
+
+                override fun onDrained() {
+                    endReply(this@ReplyQueue)
+                    listener.onDrained()
+                }
+            }
+            queue.setMessageListener(watched)
+        }
     }
 }

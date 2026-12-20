@@ -18,7 +18,11 @@ import com.bydmate.app.assistant.ports.RouteDestination
 import com.bydmate.app.assistant.ports.RouteLauncherPort
 import com.bydmate.app.assistant.ports.SavedPlaceOutcome
 import com.bydmate.app.assistant.ports.SavedPlacesPort
-import com.bydmate.app.assistant.ports.normalizePlaceSlotLabel
+import com.bydmate.app.assistant.ports.PLACE_SLOT_HOME
+import com.bydmate.app.assistant.ports.PLACE_SLOT_WORK
+import com.bydmate.app.assistant.ports.canonicalSlotLabel
+import com.bydmate.app.voice.HomeWorkPlaceKeywords
+import com.bydmate.app.voice.VoiceLanguage
 import kotlinx.coroutines.withTimeoutOrNull
 
 /** Why a destination could not be resolved before a route or travel-time request. */
@@ -33,13 +37,20 @@ internal enum class DestinationFailure {
     UNAVAILABLE,
     FAILED,
 
-    /** A `via` stop matched several addresses; only `navigate` produces this for its waypoints. */
+    /**
+     * A waypoint-specific ambiguity marker kept for callers that still map it; `navigate` now
+     * reports an ambiguous `via` stop as `multiple` candidates like an ambiguous destination.
+     */
     WAYPOINT_AMBIGUOUS,
 }
 
 /** Outcome of resolving the `to` argument of `navigate` and `travel_time`. */
 internal sealed interface DestinationResolution {
-    data class Resolved(val destination: RouteDestination) : DestinationResolution
+    /**
+     * One destination; [approximate] is true when it is text the navigator must resolve or a
+     * street-level match without an exact house number.
+     */
+    data class Resolved(val destination: RouteDestination, val approximate: Boolean = false) : DestinationResolution
 
     data class Candidates(val candidates: List<AddressCandidate>, val backend: String) : DestinationResolution
 
@@ -48,12 +59,23 @@ internal sealed interface DestinationResolution {
 
 /**
  * Resolves the `to` argument of `navigate` and `travel_time` in the Section 4.13 order:
- * entity ref, `home`/`work` slot, `lat,lon`, saved place name, then free text through the
- * geocode chain of [RouteLauncherPort.resolveAddress].
+ * entity ref, canonical `home`/`work` slot keyword, `lat,lon`, a saved place whose name is
+ * exactly the text, localized Home/Work keyword, a saved place whose name contains the text,
+ * then free text through the geocode chain of [RouteLauncherPort.resolveAddress].
  *
- * `resolve` returns several candidates for an ambiguous spoken address; `resolveWaypoint`
- * (a `via` stop) never asks: unresolved text goes straight to the navigator, and a ref whose
- * address geocodes to several candidates falls back to the first candidate as text.
+ * Only an exact saved-place name outranks a Home/Work keyword, so a saved place named like a
+ * localized keyword ("Casa", "Office") resolves as that place, while a saved place that merely
+ * contains a keyword ("Casablanca", "Office park") never hijacks the slot. The canonical
+ * `home`/`work` words always address the slot. The localized Home/Work labels and spoken forms
+ * are matched only in the current voice language ([language]) and English, so a bare "Casa"
+ * ("Dom", "Werk", "Eve") does not route home or to work unless it is that language's own word.
+ *
+ * `resolve` returns several candidates for an ambiguous spoken address, including text without
+ * a house number that matches several streets or localities. `resolveWaypoint` (a `via` stop)
+ * uses the same chain, so an ambiguous stop returns [DestinationResolution.Candidates] and the
+ * caller asks the driver like for the destination. A resolved destination that the navigator
+ * must resolve as text, or that came from street-level text without a house number, carries
+ * [DestinationResolution.Resolved.approximate].
  */
 @Suppress("TooManyFunctions") // one resolution order per entry point, split by entity kind
 internal class DestinationResolver(
@@ -62,34 +84,21 @@ internal class DestinationResolver(
     private val memory: MemoryPort,
     private val savedPlaces: SavedPlacesPort,
     private val contacts: ContactsPort,
+    private val language: () -> VoiceLanguage,
 ) {
     suspend fun resolve(raw: String): DestinationResolution {
         val text = raw.trim()
         if (text.isEmpty()) return DestinationResolution.Failure(DestinationFailure.NOT_FOUND)
         EntityRef.parseOrNull(text)?.let { return resolveRef(it) }
-        resolveSlotKeyword(text)?.let { return it }
+        resolveSlotKeyword(canonicalSlotLabel(text))?.let { return it }
         parseCoordinates(text)?.let { (lat, lon) -> return resolvedCoordinates(lat, lon, text) }
-        resolveSavedPlace(text)?.let { return it }
-        return resolveFreeText(text)
+        val saved = savedPlaces.findSavedPlace(text)
+        exactSavedPlace(saved, text)?.let { return it }
+        resolveSlotKeyword(HomeWorkPlaceKeywords.keywordSlot(text, language()))?.let { return it }
+        return savedPlaceDestination(saved) ?: resolveFreeText(text)
     }
 
-    suspend fun resolveWaypoint(raw: String): DestinationResolution {
-        val text = raw.trim()
-        if (text.isEmpty()) return DestinationResolution.Failure(DestinationFailure.NOT_FOUND)
-        EntityRef.parseOrNull(text)?.let { return waypointOf(resolveRef(it)) }
-        resolveSlotKeyword(text)?.let { return it }
-        parseCoordinates(text)?.let { (lat, lon) -> return resolvedCoordinates(lat, lon, text) }
-        resolveSavedPlace(text)?.let { return it }
-        return DestinationResolution.Resolved(RouteDestination.Text(text, text))
-    }
-
-    /** A waypoint never asks: several address candidates fall back to the first candidate as text. */
-    private fun waypointOf(resolved: DestinationResolution): DestinationResolution {
-        if (resolved !is DestinationResolution.Candidates) return resolved
-        val first = resolved.candidates.firstOrNull()?.formatted
-            ?: return DestinationResolution.Failure(DestinationFailure.NOT_FOUND)
-        return DestinationResolution.Resolved(RouteDestination.Text(first, first))
-    }
+    suspend fun resolveWaypoint(raw: String): DestinationResolution = resolve(raw)
 
     private suspend fun resolveRef(ref: EntityRef): DestinationResolution {
         if (ref.isRoute) return DestinationResolution.Failure(DestinationFailure.NOT_FOUND)
@@ -105,14 +114,14 @@ internal class DestinationResolver(
         if (place.lat != null && place.lon != null) return resolvedCoordinates(place.lat, place.lon, place.name)
         val address = place.address?.trim()?.takeIf { it.isNotEmpty() }
             ?: return DestinationResolution.Failure(DestinationFailure.NOT_FOUND)
-        return DestinationResolution.Resolved(RouteDestination.Text(address, place.name))
+        return textOnly(address, place.name)
     }
 
     private fun addressDestination(address: Entity.Address): DestinationResolution {
         val formatted = address.formatted.trim()
         if (address.lat != null && address.lon != null) return resolvedCoordinates(address.lat, address.lon, formatted)
         if (formatted.isEmpty()) return DestinationResolution.Failure(DestinationFailure.NOT_FOUND)
-        return DestinationResolution.Resolved(RouteDestination.Text(formatted, formatted))
+        return textOnly(formatted, formatted)
     }
 
     private suspend fun contactDestination(contact: Entity.Contact): DestinationResolution {
@@ -120,11 +129,10 @@ internal class DestinationResolver(
         val address = resolved.addresses.firstOrNull()?.trim()?.takeIf { it.isNotEmpty() }
             ?: return DestinationResolution.Failure(DestinationFailure.NO_ADDRESS)
         return when (val outcome = routeLauncher.resolveAddress(address)) {
-            is AddressResolveOutcome.Resolved -> DestinationResolution.Resolved(outcome.destination)
+            is AddressResolveOutcome.Resolved -> resolvedOutcome(outcome)
             is AddressResolveOutcome.Candidates ->
                 candidatesOf(outcome.candidates, outcome.backend, address, resolved.name)
-            AddressResolveOutcome.Unresolved ->
-                DestinationResolution.Resolved(RouteDestination.Text(address, resolved.name))
+            AddressResolveOutcome.Unresolved -> textOnly(address, resolved.name)
             is AddressResolveOutcome.Failure -> addressFailure(outcome.reason, address, resolved.name)
         }
     }
@@ -152,13 +160,24 @@ internal class DestinationResolver(
         if (reason == PortFailure.UNAVAILABLE) {
             DestinationResolution.Failure(DestinationFailure.UNAVAILABLE)
         } else {
-            DestinationResolution.Resolved(RouteDestination.Text(address, label))
+            textOnly(address, label)
         }
 
-    /** Resolves `home` or `work` through the place-slot memory; null when [text] names no slot. */
-    private suspend fun resolveSlotKeyword(text: String): DestinationResolution? {
-        val label = normalizePlaceSlotLabel(text)
-        if (label != LABEL_HOME && label != LABEL_WORK) return null
+    private fun resolvedOutcome(outcome: AddressResolveOutcome.Resolved): DestinationResolution =
+        DestinationResolution.Resolved(
+            destination = outcome.destination,
+            approximate = outcome.approximate || outcome.destination is RouteDestination.Text,
+        )
+
+    private fun textOnly(query: String, label: String): DestinationResolution =
+        DestinationResolution.Resolved(RouteDestination.Text(query, label), approximate = true)
+
+    /**
+     * Resolves the home or work slot [label] through the place-slot memory; null when [label] is
+     * null (the input names no slot).
+     */
+    private suspend fun resolveSlotKeyword(label: String?): DestinationResolution? {
+        if (label == null) return null
         return when (val outcome = memory.placeSlot(label)) {
             is PlaceSlotOutcome.Found -> slotDestination(label, outcome.slot)
             PlaceSlotOutcome.NotSet -> DestinationResolution.Failure(slotNotSet(label))
@@ -167,44 +186,57 @@ internal class DestinationResolver(
     }
 
     private fun slotDestination(label: String, slot: PlaceSlot): DestinationResolution {
-        val display = if (label == LABEL_HOME) "Home" else "Work"
+        val display = if (label == PLACE_SLOT_HOME) "Home" else "Work"
         val address = slot.address?.trim()?.takeIf { it.isNotEmpty() }
         val titled = if (address != null) "$display · $address" else display
         val lat = slot.lat
         val lon = slot.lon
         return when {
             lat != null && lon != null -> resolvedCoordinates(lat, lon, titled)
-            address != null -> DestinationResolution.Resolved(RouteDestination.Text(address, titled))
+            address != null -> textOnly(address, titled)
             else -> DestinationResolution.Failure(slotNotSet(label))
         }
     }
 
     private fun slotNotSet(label: String): DestinationFailure =
-        if (label == LABEL_HOME) DestinationFailure.HOME_NOT_SET else DestinationFailure.WORK_NOT_SET
+        if (label == PLACE_SLOT_HOME) DestinationFailure.HOME_NOT_SET else DestinationFailure.WORK_NOT_SET
 
-    /** Resolves a saved place name; null when none matched so the caller continues the chain. */
-    private suspend fun resolveSavedPlace(text: String): DestinationResolution? {
-        return when (val outcome = savedPlaces.findSavedPlace(text)) {
+    /**
+     * The destination of [saved] only when it is the saved Place named exactly like [text]
+     * (trimmed, case-insensitive); null otherwise, so a saved place that merely contains the
+     * text does not outrank a Home/Work keyword.
+     */
+    private fun exactSavedPlace(saved: SavedPlaceOutcome, text: String): DestinationResolution? {
+        val found = saved as? SavedPlaceOutcome.Found ?: return null
+        return if (found.place.name.trim().equals(text, ignoreCase = true)) {
+            savedPlaceDestination(found)
+        } else {
+            null
+        }
+    }
+
+    /** The destination of a saved-place lookup; null when nothing matched so the chain continues. */
+    private fun savedPlaceDestination(saved: SavedPlaceOutcome): DestinationResolution? =
+        when (saved) {
             is SavedPlaceOutcome.Found ->
-                resolvedCoordinates(outcome.place.lat, outcome.place.lon, outcome.place.name)
+                resolvedCoordinates(saved.place.lat, saved.place.lon, saved.place.name)
             SavedPlaceOutcome.NotFound -> null
             is SavedPlaceOutcome.Failure ->
-                if (outcome.reason == PortFailure.UNAVAILABLE) {
+                if (saved.reason == PortFailure.UNAVAILABLE) {
                     DestinationResolution.Failure(DestinationFailure.UNAVAILABLE)
                 } else {
                     null
                 }
         }
-    }
 
     private suspend fun resolveFreeText(text: String): DestinationResolution {
         return when (val outcome = routeLauncher.resolveAddress(text)) {
-            is AddressResolveOutcome.Resolved -> DestinationResolution.Resolved(outcome.destination)
+            is AddressResolveOutcome.Resolved -> resolvedOutcome(outcome)
             is AddressResolveOutcome.Candidates -> candidatesOf(outcome.candidates, outcome.backend, text, text)
-            AddressResolveOutcome.Unresolved -> DestinationResolution.Resolved(RouteDestination.Text(text, text))
+            AddressResolveOutcome.Unresolved -> textOnly(text, text)
             is AddressResolveOutcome.Failure -> when (outcome.reason) {
                 PortFailure.UNAVAILABLE -> DestinationResolution.Failure(DestinationFailure.UNAVAILABLE)
-                else -> DestinationResolution.Resolved(RouteDestination.Text(text, text))
+                else -> textOnly(text, text)
             }
         }
     }
@@ -219,7 +251,7 @@ internal class DestinationResolver(
             candidate.formatted.trim().takeIf { it.isNotEmpty() }?.let { candidate.copy(formatted = it) }
         }
         return when (cleaned.size) {
-            0 -> DestinationResolution.Resolved(RouteDestination.Text(fallbackText, fallbackLabel))
+            0 -> textOnly(fallbackText, fallbackLabel)
             1 -> singleCandidate(cleaned.single())
             else -> DestinationResolution.Candidates(cleaned, backend)
         }
@@ -231,7 +263,7 @@ internal class DestinationResolver(
         return if (lat != null && lon != null) {
             resolvedCoordinates(lat, lon, candidate.formatted)
         } else {
-            DestinationResolution.Resolved(RouteDestination.Text(candidate.formatted, candidate.formatted))
+            textOnly(candidate.formatted, candidate.formatted)
         }
     }
 
@@ -256,8 +288,6 @@ internal class DestinationResolver(
     }
 
     private companion object {
-        const val LABEL_HOME = "home"
-        const val LABEL_WORK = "work"
         val COORDINATES = Regex("""(-?\d{1,3}(?:\.\d+)?)\s*[,;]\s*(-?\d{1,3}(?:\.\d+)?)""")
     }
 }

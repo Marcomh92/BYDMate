@@ -4,8 +4,10 @@ import com.bydmate.app.assistant.stage.SpeechEventListener
 import com.bydmate.app.voice.TtsEngine
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.verify
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -70,11 +72,12 @@ class SpeechSinkTest {
             reported += text
             events += "spoken:$text"
         },
+        ttsEnabled: () -> Boolean = { true },
     ): SpeechSink {
         val tts = mockk<TtsEngine>(relaxed = true) {
             every { startQueue() } returns queue
         }
-        return SpeechSink(tts, onSpoken = onSpoken)
+        return SpeechSink(tts, ttsEnabled = ttsEnabled, onSpoken = onSpoken)
     }
 
     @Test
@@ -158,6 +161,60 @@ class SpeechSinkTest {
         queue.fireStart(0)
 
         assertEquals(listOf("start:0"), events)
+    }
+
+    @Test
+    fun `tts disabled from the start returns null starts no queue and reports nothing spoken`() {
+        val queue = FakeQueue()
+        val reported = mutableListOf<String>()
+        val events = mutableListOf<String>()
+        val tts = mockk<TtsEngine>(relaxed = true) {
+            every { startQueue() } returns queue
+        }
+        val speech = SpeechSink(tts, ttsEnabled = { false }, onSpoken = { reported += it })
+
+        val handle = speech.start(RecordingListener(events))
+
+        assertNull("TTS off must enter the Stage displayed-text path", handle)
+        verify(exactly = 0) { tts.startQueue() }
+        assertEquals(emptyList<String>(), reported)
+        assertEquals(emptyList<String>(), events)
+    }
+
+    @Test
+    fun `disabling tts mid-speech stops the active handle and re-enabling starts a fresh queue`() {
+        val firstQueue = FakeQueue()
+        val secondQueue = FakeQueue()
+        val reported = mutableListOf<String>()
+        val events = mutableListOf<String>()
+        var starts = 0
+        val tts = mockk<TtsEngine>(relaxed = true) {
+            every { startQueue() } answers {
+                starts++
+                if (starts == 1) firstQueue else secondQueue
+            }
+        }
+        var enabled = true
+        val speech = SpeechSink(tts, ttsEnabled = { enabled }, onSpoken = { reported += it })
+        val firstHandle = speech.start(RecordingListener(events))!!
+        assertTrue(firstHandle.enqueue("First message"))
+        firstQueue.fireStart(0)
+        assertEquals(listOf("First message"), reported)
+
+        enabled = false
+        assertNull(speech.start(RecordingListener(events)))
+        assertEquals("no new queue may start while TTS is off", 1, starts)
+        verify(atLeast = 1) { tts.stop() }
+        assertFalse("the previously active handle is detached by the disabled start", firstHandle.enqueue("After off"))
+        firstQueue.fireStart(0)
+        assertEquals(listOf("First message"), reported)
+
+        enabled = true
+        val secondHandle = speech.start(RecordingListener(events))!!
+        assertEquals(2, starts)
+        assertTrue(secondHandle.enqueue("Back on"))
+        secondQueue.fireStart(0)
+        assertEquals(listOf("First message", "Back on"), reported)
     }
 
     @Test

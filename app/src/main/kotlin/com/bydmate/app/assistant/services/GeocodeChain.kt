@@ -14,6 +14,7 @@ import com.bydmate.app.assistant.ports.AddressResolveOutcome
 import com.bydmate.app.assistant.ports.LocationOutcome
 import com.bydmate.app.assistant.ports.LocationPort
 import com.bydmate.app.assistant.ports.RouteDestination
+import com.bydmate.app.data.automation.PlaceGeometry
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.util.Locale
 import javax.inject.Inject
@@ -24,16 +25,23 @@ import kotlinx.coroutines.withContext
 
 /**
  * The geocode chain of free-text address resolution (Section 4.13): Google Places text search
- * when a Maps key exists, then the Android [Geocoder], then nothing.
+ * when a Maps key exists, then the Android [Geocoder], then nothing. Both backends answer in the
+ * configured voice language (`AssistantSettings.voiceLanguage`).
  *
  * [resolve] never fails: a missing or failing backend degrades to the next step, and when every
  * step finds nothing the outcome is [AddressResolveOutcome.Unresolved], so the caller passes the
  * driver's text to the navigator as given. One match becomes a resolved destination (coordinates
- * when the backend returned them, the formatted address otherwise); several become candidates for
- * the caller's `multiple` answer.
+ * when the backend returned them, the formatted address otherwise), flagged `approximate` when
+ * the query had no house number; several become candidates for the caller's `multiple` answer.
+ * Text without a house number that Google Places matches once is also checked against the
+ * Android [Geocoder] for hits that share a meaningful word with the driver's text, so several
+ * matching streets or localities become candidates instead of arbitrarily keeping the first
+ * match; identical formatted text from both backends is one place regardless of their distance.
  *
  * [lookup] is the [AddressLookupSource] seam of [SavedPlacesService] (P3-U1): the same chain
- * expressed as candidates, empty when nothing matched.
+ * expressed as candidates, empty when nothing matched. [anchor] resolves one point for callers
+ * that re-anchor a stored route whose destination is text, so those never fall back to the
+ * city-level weather geocoder.
  */
 @Singleton
 @Suppress("TooManyFunctions") // one small function per chain step and per backend's candidate conversion
@@ -48,10 +56,53 @@ class GeocodeChain @Inject constructor(
     suspend fun resolve(query: String): AddressResolveOutcome {
         val text = query.trim()
         if (text.isEmpty()) return AddressResolveOutcome.Unresolved
-        searchGoogle(text)?.let { return it }
+        val google = searchGoogle(text)
+        if (google != null) return resolveGoogle(text, google)
         val geocoded = geocodeAndroid(text)
-        if (geocoded.isNotEmpty()) return outcomeOf(geocoded, BACKEND_GEOCODER)
+        if (geocoded.isNotEmpty()) return outcomeOf(geocoded, BACKEND_GEOCODER, text)
         return AddressResolveOutcome.Unresolved
+    }
+
+    /**
+     * Google's result: several hits are already candidates; one hit for text with a house number
+     * is exact; one hit for text without a house number is checked against the platform Geocoder
+     * so another street or locality with the same name surfaces as several candidates. Geocoder
+     * hits that do not share a word with the query are dropped, because the platform geocoder
+     * matches fuzzy prefixes that the driver did not say.
+     */
+    private suspend fun resolveGoogle(
+        text: String,
+        google: List<AddressCandidate>,
+    ): AddressResolveOutcome {
+        if (google.size > 1) return AddressResolveOutcome.Candidates(google, BACKEND_GOOGLE)
+        if (hasHouseNumber(text)) return outcomeOf(google, BACKEND_GOOGLE, text)
+        val geocoded = geocodeAndroid(text).filter { matchesQuery(it, text) }
+        if (geocoded.isEmpty()) return outcomeOf(google, BACKEND_GOOGLE, text)
+        val merged = distinctCandidates(google + geocoded)
+        val backend = if (merged.size > google.size) BACKEND_GOOGLE_GEOCODER else BACKEND_GOOGLE
+        return outcomeOf(merged, backend, text)
+    }
+
+    /**
+     * One point for [query], used to anchor route-relative searches and the arrival check of a
+     * text destination: the coordinates of a resolved destination, or of the first candidate
+     * that carries them. Null when the chain found nothing or only text without coordinates;
+     * never throws (see [resolve]).
+     */
+    suspend fun anchor(query: String): RouteAnchor? = when (val outcome = resolve(query)) {
+        is AddressResolveOutcome.Resolved ->
+            (outcome.destination as? RouteDestination.Coordinates)?.let { destination ->
+                RouteAnchor(destination.lat, destination.lon)
+            }
+        is AddressResolveOutcome.Candidates -> outcome.candidates.firstNotNullOfOrNull(::candidateAnchor)
+        AddressResolveOutcome.Unresolved, is AddressResolveOutcome.Failure -> null
+    }
+
+    private fun candidateAnchor(candidate: AddressCandidate): RouteAnchor? {
+        val lat = candidate.lat ?: return null
+        val lon = candidate.lon ?: return null
+        if (!validCoordinates(lat, lon)) return null
+        return RouteAnchor(lat, lon)
     }
 
     /** The [AddressLookupSource] view of [resolve]: candidates for [query], empty when nothing matched. */
@@ -67,7 +118,7 @@ class GeocodeChain @Inject constructor(
 
     /** Step one: Google Places text search when a Maps key is configured; null when it yields no match. */
     @Suppress("TooGenericExceptionCaught") // a failing search degrades to the next chain step
-    private suspend fun searchGoogle(text: String): AddressResolveOutcome? {
+    private suspend fun searchGoogle(text: String): List<AddressCandidate>? {
         val apiKey = mapsApiKey()
         if (apiKey.isEmpty()) return null
         val places = try {
@@ -88,8 +139,7 @@ class GeocodeChain @Inject constructor(
             .mapNotNull { it.toCandidate() }
             .distinctBy { it.formatted.lowercase(Locale.ROOT) }
             .take(MAX_CANDIDATES)
-        if (candidates.isEmpty()) return null
-        return outcomeOf(candidates, BACKEND_GOOGLE)
+        return candidates.takeIf { it.isNotEmpty() }
     }
 
     /** Step two: the Android platform Geocoder on the IO dispatcher; empty when it is absent or fails. */
@@ -100,7 +150,7 @@ class GeocodeChain @Inject constructor(
 
     @Suppress("DEPRECATION", "TooGenericExceptionCaught") // platform Geocoder is synchronous; any failure is no match
     private fun findPlatformAddresses(text: String): List<AddressCandidate> = try {
-        val geocoder = Geocoder(context, Locale.getDefault())
+        val geocoder = Geocoder(context, geocoderLocale())
         geocoder.getFromLocationName(text, MAX_CANDIDATES).orEmpty()
             .mapNotNull { it.toCandidate() }
             .distinctBy { it.formatted.lowercase(Locale.ROOT) }
@@ -111,7 +161,21 @@ class GeocodeChain @Inject constructor(
         emptyList()
     }
 
-    private fun outcomeOf(candidates: List<AddressCandidate>, backend: String): AddressResolveOutcome {
+    /**
+     * The locale the platform Geocoder answers in: the configured voice language, so results
+     * match the language the driver speaks, or the system default when that language tag names no
+     * locale.
+     */
+    private fun geocoderLocale(): Locale {
+        val locale = Locale.forLanguageTag(settings.voiceLanguage().code)
+        return if (locale.language.isEmpty()) Locale.getDefault() else locale
+    }
+
+    private fun outcomeOf(
+        candidates: List<AddressCandidate>,
+        backend: String,
+        query: String,
+    ): AddressResolveOutcome {
         val single = candidates.singleOrNull() ?: return AddressResolveOutcome.Candidates(candidates, backend)
         val lat = single.lat
         val lon = single.lon
@@ -120,8 +184,86 @@ class GeocodeChain @Inject constructor(
         } else {
             RouteDestination.Text(query = single.formatted, label = single.formatted)
         }
-        return AddressResolveOutcome.Resolved(destination, backend)
+        return AddressResolveOutcome.Resolved(destination, backend, approximate = !hasHouseNumber(query))
     }
+
+    /**
+     * True when [text] carries a standalone street number (optional letter suffix, optionally a
+     * range), so a single geocoded match is an exact address. Ordinals such as `2e` or `5th` and
+     * postcodes do not count.
+     */
+    private fun hasHouseNumber(text: String): Boolean =
+        HOUSE_NUMBER.containsMatchIn(POSTCODE.replace(text, " "))
+
+    /**
+     * True when [candidate] shares a meaningful word with [query]; platform Geocoder prefix
+     * matches that share nothing with what the driver said are not real candidates. Generic
+     * articles, street types and country words do not count as a shared word.
+     */
+    private fun matchesQuery(candidate: AddressCandidate, query: String): Boolean {
+        val queryTokens = significantTokens(query)
+        if (queryTokens.isEmpty()) return true
+        return significantTokens(candidate.formatted).any { it in queryTokens }
+    }
+
+    /** Candidates in order without duplicates, capped at [MAX_CANDIDATES]. */
+    private fun distinctCandidates(candidates: List<AddressCandidate>): List<AddressCandidate> {
+        val result = mutableListOf<AddressCandidate>()
+        for (candidate in candidates) {
+            if (result.none { sameCandidate(it, candidate) }) result += candidate
+            if (result.size >= MAX_CANDIDATES) break
+        }
+        return result
+    }
+
+    /**
+     * Two candidates name the same place when their normalized text matches (providers pick
+     * different representative points for the same long street or locality, so distance is
+     * ignored); differently worded hits must be within [SAME_MATCH_RADIUS_METERS] and have the
+     * same primary name tokens, with no conflicting non-generic words. A shared locality or
+     * generic street word alone is not identity evidence.
+     */
+    private fun sameCandidate(first: AddressCandidate, second: AddressCandidate): Boolean {
+        val left = normalizedText(first.formatted)
+        val right = normalizedText(second.formatted)
+        if (left == right) return true
+        val distanceMeters = candidateDistanceMeters(first, second) ?: return false
+        if (distanceMeters > SAME_MATCH_RADIUS_METERS) return false
+        val leftPrimary = primaryNameTokens(left)
+        if (leftPrimary.isEmpty() || leftPrimary != primaryNameTokens(right)) return false
+        val leftWords = significantTokens(left)
+        val rightWords = significantTokens(right)
+        return leftWords.containsAll(rightWords) || rightWords.containsAll(leftWords)
+    }
+
+    /** Distance between the candidate points in metres, or null when either lacks coordinates. */
+    private fun candidateDistanceMeters(first: AddressCandidate, second: AddressCandidate): Double? {
+        val firstLat = first.lat ?: return null
+        val firstLon = first.lon ?: return null
+        val secondLat = second.lat ?: return null
+        val secondLon = second.lon ?: return null
+        return PlaceGeometry.distanceMeters(firstLat, firstLon, secondLat, secondLon)
+    }
+
+    /** Lowercased text with surrounding whitespace trimmed and internal whitespace collapsed. */
+    private fun normalizedText(text: String): String =
+        text.trim().lowercase(Locale.ROOT).replace(WHITESPACE, " ")
+
+    /** Significant words of the primary (first comma-separated) name in [text]. */
+    private fun primaryNameTokens(text: String): Set<String> = significantTokens(text.substringBefore(','))
+
+    /**
+     * Meaningful words of [text]: at least [MIN_NAME_TOKEN_LENGTH] characters, no digits (house
+     * numbers, postcodes), and none of [GENERIC_NAME_TOKENS].
+     */
+    private fun significantTokens(text: String): Set<String> =
+        tokensOf(text).filterTo(mutableSetOf()) { token ->
+            token.length >= MIN_NAME_TOKEN_LENGTH && token.none { it.isDigit() } && token !in GENERIC_NAME_TOKENS
+        }
+
+    /** Lowercased words of [text] of at least [MIN_TOKEN_LENGTH] characters. */
+    private fun tokensOf(text: String): Set<String> =
+        text.lowercase(Locale.ROOT).split(TOKEN_SPLIT).filterTo(mutableSetOf()) { it.length >= MIN_TOKEN_LENGTH }
 
     @Suppress("TooGenericExceptionCaught") // an unreadable key degrades to the next chain step
     private suspend fun mapsApiKey(): String = try {
@@ -200,8 +342,46 @@ class GeocodeChain @Inject constructor(
         /** Backend name of a match from the Android platform Geocoder. */
         const val BACKEND_GEOCODER: String = "android_geocoder"
 
+        /** Backend name when both Google Places and the platform Geocoder supplied candidates. */
+        const val BACKEND_GOOGLE_GEOCODER: String = "google_places+android_geocoder"
+
         /** At most this many candidates are returned per lookup. */
         const val MAX_CANDIDATES: Int = 5
+
+        /** Differently worded hits this close, with the same primary name, are the same place. */
+        private const val SAME_MATCH_RADIUS_METERS: Double = 200.0
+
+        /**
+         * A standalone number token (optional single letter suffix other than `e`/`E`, optionally
+         * a range) is a house number; `2e`/`2E` ordinals and `5th`-style ordinals are excluded.
+         */
+        private val HOUSE_NUMBER =
+            Regex("""(?:^|[\s,])\d+(?:-\d+)?(?:[a-d]|[f-z]|[A-D]|[F-Z])?(?=\s|,|$)""")
+
+        /** A postcode such as `1012 AB` is not a house number. */
+        private val POSTCODE = Regex("""\b\d{4}\s?[A-Za-z]{2}\b""")
+
+        /** Words shorter than this are too short to be meaningful address words. */
+        private const val MIN_TOKEN_LENGTH = 2
+
+        /** Address words of at least this length may prove two differently worded hits match. */
+        private const val MIN_NAME_TOKEN_LENGTH = 3
+
+        /**
+         * Articles, street-type words and country names: they are never identity evidence for
+         * differently worded hits. Locality tokens stay in the full word set so two same-named
+         * streets in different cities do not merge.
+         */
+        private val GENERIC_NAME_TOKENS = setOf(
+            "de", "den", "der", "het", "the", "la", "le", "van", "in", "op", "aan", "ten", "ter",
+            "straat", "street", "road", "laan", "weg", "plein", "singel", "gracht", "dijk", "kade",
+            "avenue", "ave", "lane", "drive", "boulevard", "blvd", "st", "str",
+            "nederland", "netherlands", "belgie", "belgium", "deutschland", "germany",
+        )
+
+        private val WHITESPACE = Regex("""\s+""")
+
+        private val TOKEN_SPLIT = Regex("""[^\p{L}\p{N}]+""")
 
         private const val TAG = "GeocodeChain"
     }

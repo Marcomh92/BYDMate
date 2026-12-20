@@ -113,13 +113,14 @@ class PlaceDetailsTool @Inject constructor(
         if (records.isEmpty()) return ToolResult.fail(PlaceDetailsStatus.NOT_FOUND, hint = NOT_FOUND_HINT)
         if (records.size == 1) {
             val entity = register(records.single(), EntityLevel.DETAIL, outcome.backend, scope)
-            return foundResult(entity)
+            return foundResult(entity, hint = outcome.hint)
         }
         val entities = records.map { record -> register(record, EntityLevel.SUMMARY, outcome.backend, scope) }
         return ToolResult.ok(
             PlaceDetailsStatus.MULTIPLE,
             "matches" to entities.map { ModelViews.placeSummary(it).toPayload() },
             "total_found" to maxOf(outcome.totalFound, entities.size),
+            hint = outcome.hint ?: MULTIPLE_HINT,
         )
     }
 
@@ -154,8 +155,8 @@ class PlaceDetailsTool @Inject constructor(
         return entity
     }
 
-    private fun foundResult(entity: Entity.Place): ToolResult =
-        ToolResult.ok(PlaceDetailsStatus.FOUND, "place" to ModelViews.placeDetail(entity).toPayload())
+    private fun foundResult(entity: Entity.Place, hint: String? = null): ToolResult =
+        ToolResult.ok(PlaceDetailsStatus.FOUND, "place" to ModelViews.placeDetail(entity).toPayload(), hint = hint)
 
     private fun failure(reason: PortFailure): ToolResult = when (reason) {
         PortFailure.NOT_FOUND -> ToolResult.fail(PlaceDetailsStatus.NOT_FOUND, hint = NOT_FOUND_HINT)
@@ -180,5 +181,6 @@ class PlaceDetailsTool @Inject constructor(
         const val NO_LOCATION_HINT = "The car's location is unknown. Ask for an area or a landmark."
         const val NO_ROUTE_HINT = "There is no active route. Search near here or give an area."
         const val KEY_MISSING_HINT = "This place search needs a maps API key that is not configured. Tell the driver search is unavailable."
+        const val MULTIPLE_HINT = "Ask which one and name the differences in one question."
     }
 }

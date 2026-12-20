@@ -90,7 +90,12 @@ class VoiceControllerBridgePortTest {
         // Collector coroutines live on this scope so tearDown cancels them (L2): the
         // production Dispatchers.Default collectors used to leak one suspended
         // collector per rig for the lifetime of the test JVM.
-        private val collectorScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        // Unconfined (not Default) so both subscriptions register synchronously during
+        // Rig construction: the controller emits bargeIns/sessionEnded via tryEmit on
+        // replay=0 SharedFlows, and a value emitted with zero subscribers is dropped
+        // even with extraBufferCapacity > 0 — collecting later never receives it.
+        // Subscribing inline before any test action removes that race entirely.
+        private val collectorScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
 
         init {
             collectorScope.launch {
@@ -219,6 +224,84 @@ class VoiceControllerBridgePortTest {
         assertTrue(r.controller.listening.value)
     }
 
+    // A5: every reset trigger must invalidate the scheduled window close; the session
+    // outlives the original window while no session-ended is emitted. Windows are short
+    // real-time (the rig's delay runs on the real executor) with a wide margin.
+
+    @Test fun `Cancel output drops the open window so its timer cannot end the session`() {
+        val r = rig()
+        r.controller.onPttPressed()
+        awaitTrue { r.controller.listening.value }
+        awaitTrue { r.asr.events.subscriptionCount.value >= 1 }
+        r.controller.applyListening(ListeningOutput.Listen(ListeningMode.QUESTION, WINDOW_MS))
+
+        r.controller.applyListening(ListeningOutput.Cancel)
+        Thread.sleep(PAST_WINDOW_MS)
+
+        assertTrue("the session survives past the cancelled window", r.controller.listening.value)
+        assertEquals(0, r.sessionEndedCount())
+    }
+
+    @Test fun `PTT barge-in drops the open window without ending the session`() {
+        val r = rig()
+        r.controller.onPttPressed()
+        awaitTrue { r.controller.listening.value }
+        awaitTrue { r.asr.events.subscriptionCount.value >= 1 }
+        r.controller.applyListening(ListeningOutput.Listen(ListeningMode.QUESTION, WINDOW_MS))
+        r.speaking.value = true
+
+        r.controller.onPttPressed()
+        awaitTrue { r.bargeCount() >= 1 }
+        Thread.sleep(PAST_WINDOW_MS)
+
+        assertTrue(r.controller.listening.value)
+        assertEquals(0, r.sessionEndedCount())
+    }
+
+    @Test fun `ASR SpeechStart suspends the window timer but keeps the question mode for the utterance`() {
+        val r = rig()
+        harness.llm.enqueueText("After speech start.")
+        r.controller.onPttPressed()
+        awaitTrue { r.controller.listening.value }
+        awaitTrue { r.asr.events.subscriptionCount.value >= 1 }
+        r.controller.applyListening(ListeningOutput.Listen(ListeningMode.QUESTION, WINDOW_MS))
+
+        r.asr.events.tryEmit(ContinuousAsrEvent.SpeechStart)
+        Thread.sleep(PAST_WINDOW_MS)
+
+        assertTrue("the suspended window timer must not end the session", r.controller.listening.value)
+        assertEquals(0, r.sessionEndedCount())
+
+        r.asr.events.tryEmit(ContinuousAsrEvent.Utterance("yes please"))
+        awaitTrue { harness.speech.allTexts().contains("After speech start.") }
+        assertTrue(
+            "the utterance still routes as the answer to the held question",
+            r.journal.entries.value.any {
+                it.route == VoiceJournalEntry.Route.AGENT &&
+                    it.refusal == VoiceRefusal.AGENT_FOLLOWUP_WINDOW
+            },
+        )
+    }
+
+    @Test fun `a driver utterance clears the window timer while routing as the follow-up answer`() {
+        val r = rig()
+        harness.llm.enqueueText("Window answer.")
+        r.controller.onPttPressed()
+        awaitTrue { r.controller.listening.value }
+        awaitTrue { r.asr.events.subscriptionCount.value >= 1 }
+        r.controller.applyListening(ListeningOutput.Listen(ListeningMode.QUESTION, WINDOW_MS))
+
+        // A phrase the local resolvers would claim without a window (see PrecedenceTest):
+        // the QUESTION window must route it verbatim and drop its own timer.
+        r.asr.events.tryEmit(ContinuousAsrEvent.Utterance("закрой окна"))
+        awaitTrue { harness.speech.allTexts().contains("Window answer.") }
+        assertEquals(listOf("закрой окна"), harness.transcript.userLines.toList())
+
+        Thread.sleep(PAST_WINDOW_MS)
+        assertTrue("the answered window's timer must not end the session afterwards", r.controller.listening.value)
+        assertEquals(0, r.sessionEndedCount())
+    }
+
     @Test fun `ignored tap plays the busy earcon`() {
         val r = rig()
 
@@ -247,7 +330,7 @@ class VoiceControllerBridgePortTest {
         val sinkTts = mockk<TtsEngine>(relaxed = true) {
             every { startQueue() } returns queue
         }
-        val sink = SpeechSink(sinkTts, onSpoken = echoFilter::noteSpoken)
+        val sink = SpeechSink(sinkTts, ttsEnabled = { true }, onSpoken = echoFilter::noteSpoken)
         val handle = sink.start(object : SpeechEventListener {
             override fun onMessageAudioStart(id: Int) = Unit
             override fun onMessageAudioEnd(id: Int) = Unit
@@ -319,5 +402,7 @@ class VoiceControllerBridgePortTest {
 
     private companion object {
         const val AWAIT_MS = 10_000L
+        const val WINDOW_MS = 500L
+        const val PAST_WINDOW_MS = 1_300L
     }
 }

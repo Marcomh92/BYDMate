@@ -412,7 +412,7 @@ class DiagnosticDumpWriter @Inject @Suppress("LongParameterList") constructor( /
                 appendLine(
                     "age_s=$ageS gear=${live.gear} speed=${live.speed} powerState=${live.powerState} " +
                         "soc=${live.soc} trunk=${live.trunk} frontTrunk=${live.frontTrunk} " +
-                        // #210: the Главная slot shows both, so a "no outside temperature"
+                        // #210: the dashboard slot shows both, so a "no outside temperature"
                         // report has to be checkable against what the car actually reported.
                         "insideTemp=${live.insideTemp} exteriorTemp=${live.exteriorTemp} " +
                         "remainKwh=${live.batteryRemainKwh}"
@@ -426,7 +426,7 @@ class DiagnosticDumpWriter @Inject @Suppress("LongParameterList") constructor( /
                 )
             }
 
-            // «Состояние машины» / «Диагностика»: the stock car status provider as read right now
+            // Car state / diagnostics cards: the stock car status provider as read right now
             // (raw keys and what the card makes of them). PM2.5 is read by the Tech screen only
             // and logs its own `pm25 read:` lines under TechPanel.
             appendLine("--- car status ---")
@@ -653,7 +653,7 @@ class DiagnosticDumpWriter @Inject @Suppress("LongParameterList") constructor( /
                     com.bydmate.app.hud.HudSomeIpBridge.isServicePresent(appContext.packageManager)
                 appendLine("someip_gateway: " + if (gatewayPresent) "present" else "absent")
                 appendLine("speed_sign: ${hudPrefs.getBoolean(com.bydmate.app.hud.HudController.KEY_SPEED_SIGN, true)}")
-                // The way to the glass (1..3, «Способ вывода на стекло»).
+                // The way to glass (1..3, display-on-glass mode [R.string.settings_hud_mode_title]).
                 appendLine("mode: ${hudController.mode()}")
                 // Frame/RC counters from HudPushLoop via HudController.diag().
                 val diag = hudController.diag()
@@ -762,7 +762,7 @@ class DiagnosticDumpWriter @Inject @Suppress("LongParameterList") constructor( /
                 val pickedName = com.bydmate.app.cluster.pickProjectionDisplayName(
                     projectionDisplays.map { it.name }, preferFullDisplay)
                 val clusterDisplay = projectionDisplays.firstOrNull { it.name == pickedName }
-                // Both surfaces with their sizes: «Полный экран приборки» only matters where
+                // Both surfaces with their sizes: the full-cluster-screen option only matters where
                 // the car has two, and only these lines tell which firmwares do.
                 appendLine("surfaces: " + if (projectionDisplays.isEmpty()) "(none)" else
                     projectionDisplays.joinToString(" ") { d ->
@@ -939,7 +939,7 @@ class DiagnosticDumpWriter @Inject @Suppress("LongParameterList") constructor( /
             appendLine("--- helper daemon ---")
             try {
                 appendLine("alive: ${helperDiag.alive?.toString() ?: "(unknown — probe timed out)"}")
-                // The car's own «Опц. содержимое → Навигация» gate (#269), read only.
+                // The car's own "optional content -> navigation" gate (#269), read only.
                 appendLine("hud_navi_gate:")
                 HudDiagnostics.format(helperDiag.hud).forEach { appendLine(it) }
                 // The HUD master switch (#292) and the HUD type, read only.
@@ -1188,7 +1188,7 @@ class DiagnosticDumpWriter @Inject @Suppress("LongParameterList") constructor( /
         }
 
         // File-write failures must surface so the user sees a meaningful
-        // error instead of a "запись начата" status next to an empty file.
+        // error instead of a "recording started" status next to an empty file.
         FileWriter(file, false).use { it.write(header) }
     }
 }

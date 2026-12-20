@@ -126,7 +126,7 @@
     <ID>CyclomaticComplexMethod:TripsViewModel.kt$TripsViewModel$private fun buildChartBars( trips: List&lt;TripEntity&gt;, period: TripPeriod, metric: ChartMetric, filter: TripFilter ): List&lt;ChartBar&gt;</ID>
     <ID>CyclomaticComplexMethod:TtsModelManager.kt$TtsModelManager$suspend fun ensureStressDict(voice: TtsVoice): Boolean</ID>
     <ID>CyclomaticComplexMethod:VehicleApiImpl.kt$VehicleApiImpl$internal suspend fun doWrite( requestedAction: String, requestedValue: Int, verifyInto: MutableList&lt;WindowVerify&gt;? = null, ): Result&lt;Unit&gt;</ID>
-    <ID>CyclomaticComplexMethod:VoiceController.kt$VoiceController$private fun startContinuousSession(cause: Long)</ID>
+    <ID>CyclomaticComplexMethod:VoiceController.kt$VoiceController$private fun startContinuousSession(cause: Long, openingWindow: OpeningWindow? = null): Boolean</ID>
     <ID>CyclomaticComplexMethod:VoiceController.kt$VoiceController$private suspend fun agentFallback(transcript: String, decodeMs: Long)</ID>
     <ID>CyclomaticComplexMethod:WidgetController.kt$WidgetController.WidgetTouchListener$override fun onTouch(v: android.view.View, event: MotionEvent): Boolean</ID>
     <ID>CyclomaticComplexMethod:WriteAllowlist.kt$WriteAllowlist.Companion$private fun inferCategory(name: String): String</ID>
@@ -270,7 +270,7 @@
     <ID>LongMethod:TrackingService.kt$TrackingService$private fun startPolling()</ID>
     <ID>LongMethod:UpdateChecker.kt$UpdateChecker$suspend fun downloadAndInstall( context: Context, update: UpdateInfo, onProgress: (String) -&gt; Unit = {} )</ID>
     <ID>LongMethod:VehicleApiImpl.kt$VehicleApiImpl$internal suspend fun doWrite( requestedAction: String, requestedValue: Int, verifyInto: MutableList&lt;WindowVerify&gt;? = null, ): Result&lt;Unit&gt;</ID>
-    <ID>LongMethod:VoiceController.kt$VoiceController$private fun startContinuousSession(cause: Long)</ID>
+    <ID>LongMethod:VoiceController.kt$VoiceController$private fun startContinuousSession(cause: Long, openingWindow: OpeningWindow? = null): Boolean</ID>
     <ID>LongMethod:VoiceController.kt$VoiceController$private suspend fun agentFallback(transcript: String, decodeMs: Long)</ID>
     <ID>LongMethod:WidgetController.kt$WidgetController$@Synchronized fun attach(context: Context, reason: String = "unspecified")</ID>
     <ID>LongMethod:WidgetController.kt$WidgetController$private fun startDataSubscription(appCtx: Context)</ID>
@@ -346,7 +346,7 @@
     <ID>LongParameterList:VoiceControllerEchoFilterTest.kt$VoiceControllerEchoFilterTest$( continuousAsr: ContinuousAsr, dispatcher: ActionDispatcher, echoFilter: SelfEchoFilter = SelfEchoFilter(), journal: VoiceJournal = VoiceJournal(), ttsEngine: TtsEngine = quietTtsEngine(), earcon: VoiceEarcon = mockk(relaxed = true), ttsEnabled: Boolean = false, agentIdentity: () -&gt; AgentIdentity = { AgentIdentity("Джез", AgentPersona.NAVIGATOR) }, )</ID>
     <ID>LongParameterList:VoiceControllerSafetyTest.kt$VoiceControllerSafetyTest$( gateEnabled: Boolean, snapshot: DiParsData?, dispatcher: ActionDispatcher, journal: VoiceJournal = VoiceJournal(), ttsEnabled: Boolean = false, ttsEngine: TtsEngine = quietTtsEngine(), agentIdentity: () -&gt; AgentIdentity = { AgentIdentity("", AgentPersona.NAVIGATOR) }, continuousAsr: ContinuousAsr = FakeContinuousAsr(ready = true), )</ID>
     <ID>LongParameterList:VoiceControllerSessionTest.kt$VoiceControllerSessionTest$( continuousAsr: ContinuousAsr, dispatcher: ActionDispatcher, agentOrchestrator: AgentOrchestrator = mockk&lt;AgentOrchestrator&gt;().also { coEvery { it.ask(any(), any()) } returns AgentResult.Disabled coEvery { it.noteAction(any()) } returns Unit // Default: no pending agent question (individual tests override AFTER construction). coEvery { it.expectsFollowUp() } returns false }, ttsEngine: TtsEngine = quietTtsEngine(), audioCapture: AudioCapture = mockk&lt;AudioCapture&gt;(relaxed = true).also { every { it.captureSession(any()) } returns flow { /* fake ignores pcm content */ } }, journal: VoiceJournal = VoiceJournal(), earcon: VoiceEarcon = mockk(relaxed = true), context: Context = mockk&lt;Context&gt;(relaxed = true), agentIdentity: () -&gt; AgentIdentity = { AgentIdentity("", AgentPersona.NAVIGATOR) }, )</ID>
-    <ID>LongParameterList:VoiceModule.kt$VoiceModule$( mm: TtsModelManager, marker: RuStressMarker, @ApplicationContext ctx: Context, http: OkHttpClient, connections: LlmConnectionResolver, settings: SettingsRepository, selectedTtsVoice: () -&gt; TtsVoice, @Named("ttsLoadGuard") ttsGuard: AsrLoadGuard, )</ID>
+    <ID>LongParameterList:VoiceModule.kt$VoiceModule$( speechStream: SpeechStreamRecord, mm: TtsModelManager, marker: RuStressMarker, @ApplicationContext ctx: Context, http: OkHttpClient, connections: LlmConnectionResolver, settings: SettingsRepository, selectedTtsVoice: () -&gt; TtsVoice, @Named("ttsLoadGuard") ttsGuard: AsrLoadGuard, )</ID>
     <ID>LongParameterList:WidgetButtonPanel.kt$WidgetButtonLayout$( collapsedX: Int, collapsedY: Int, panelWpx: Int, panelHpx: Int, buttonPx: Int, gapPx: Int, screenW: Int, screenH: Int, )</ID>
     <ID>LoopWithTooManyJumpStatements:AtmTasks.kt$for</ID>
     <ID>LoopWithTooManyJumpStatements:AutomationEngine.kt$AutomationEngine$for</ID>
@@ -445,7 +445,7 @@
     <ID>ThrowsCount:MiniMaxTtsBackend.kt$MiniMaxTtsBackend$private fun synthesizeOfficial(key: String, text: String, voice: String): TtsPcm</ID>
     <ID>ThrowsCount:SplitSessionManager.kt$SplitSessionManager$private suspend fun handlePaneLocked( taskState: SplitTaskState, taskId: Int, pane: Pane, pkg: String, expectedBounds: SplitBounds, otherTaskId: Int, ): Boolean</ID>
     <ID>ThrowsCount:SplitSessionManager.kt$SplitSessionManager$private suspend fun tearDownLocked(current: SplitSessionState.Active, emitExit: Boolean)</ID>
-    <ID>ThrowsCount:VoiceController.kt$VoiceController$private fun startContinuousSession(cause: Long)</ID>
+    <ID>ThrowsCount:VoiceController.kt$VoiceController$private fun startContinuousSession(cause: Long, openingWindow: OpeningWindow? = null): Boolean</ID>
     <ID>TooGenericExceptionCaught:A11yDaemon.kt$e: Throwable</ID>
     <ID>TooGenericExceptionCaught:ActionDefBuilders.kt$e: Exception</ID>
     <ID>TooGenericExceptionCaught:ActionDispatcher.kt$ActionDispatcher$e: Exception</ID>

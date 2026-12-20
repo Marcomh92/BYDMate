@@ -6,7 +6,10 @@ import com.bydmate.app.assistant.core.SurfaceAnchor
 import com.bydmate.app.assistant.core.TurnInput
 import com.bydmate.app.assistant.core.TurnOutput
 import com.bydmate.app.assistant.core.TurnOutcome
+import com.bydmate.app.assistant.entities.Entity
 import com.bydmate.app.assistant.entities.EntityRef
+import com.bydmate.app.assistant.entities.LookupMatch
+import com.bydmate.app.assistant.llm.LlmMessage
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -326,7 +329,139 @@ class GoldenPlacesCallsTest {
     }
 
     @Test
-    fun `S6b spoken multiple without a list still needs confirmation`() = runTest {
+    fun `S4 text spoken in the call round stays unspoken when the call still needs confirmation`() = runTest {
+        // A2 at golden level with the real call tool: text in the same response as a
+        // `needs_confirmation` call must NOT be spoken and must NOT end the turn — the driver
+        // hears only the question from the next round, and nothing dials before "yes".
+        val fixture = GoldenFixture()
+        fixture.llm.enqueue {
+            text("Calling Albert Heijn Damrak now.")
+            toolCall("call", """{"name":"Albert Heijn Damrak","kind":"place"}""")
+        }
+        fixture.llm.enqueueText("Call Albert Heijn Damrak?")
+
+        val turn1 = fixture.runner.run(TurnInput.voice("Call Albert Heijn Damrak"))
+        val asked = turn1.assertStatus("call", "needs_confirmation")
+        turn1.assertGate("needs_confirmation")
+        assertEquals("the model gets another round to ask", 2, fixture.llm.requestCount)
+        assertEquals("Call Albert Heijn Damrak?", turn1.finalReply)
+        assertTrue(
+            "the too-early text is unspoken, was: ${turn1.trace.unspokenTexts}",
+            turn1.trace.unspokenTexts.any { it.text == "Calling Albert Heijn Damrak now." },
+        )
+        assertNull("no dial before confirmation", turn1.pendingDial)
+        assertTrue(fixture.ports.dialer.dialedNumbers.isEmpty())
+        val ref = refIn(asked.resultJson)
+        assertNotNull("needs_confirmation carries the resolved ref", ref)
+        fixture.markProposalsShown(turn1)
+
+        fixture.llm.enqueue {
+            toolCall("call", """{"ref":"$ref"}""")
+        }
+        val turn2 = fixture.runner.run(TurnInput.voice("yes"))
+
+        turn2.assertStatus("call", "calling")
+        assertEquals("+31205550102", turn2.pendingDial!!.number)
+        assertTrue("the harness dials, never the tool round", fixture.ports.dialer.dialedNumbers.isEmpty())
+        fixture.assertHistoryValid("S4 text plus confirmation")
+    }
+
+    @Test
+    fun `malformed truncated call arguments execute as invalid_args and never dial`() = runTest {
+        // Golden-level A1 angle with a side-effecting tool: provider arguments truncated
+        // mid-object must normalize to invalid_args with an empty-object resend — the call
+        // tool (and its dialer) never sees them, and the committed history stays valid.
+        val fixture = GoldenFixture()
+        fixture.llm.enqueue {
+            toolCall("call", """{"name":"Anna"""")
+        }
+        fixture.llm.enqueueText("Sorry, I could not place that call.")
+
+        val output = fixture.runner.run(TurnInput.voice("Call Anna"))
+
+        val failed = output.assertStatus("call", "invalid_args")
+        assertFalse(failed.ok)
+        assertNull("no dial was claimed from malformed arguments", output.pendingDial)
+        assertTrue("the dialer was never touched", fixture.ports.dialer.dialedNumbers.isEmpty())
+        assertTrue("no preflight either", fixture.ports.dialer.preflightedNumbers.isEmpty())
+        val resentCall = fixture.llm.requestAt(1).messages.filterIsInstance<LlmMessage.Assistant>()
+            .first { it.toolCalls.isNotEmpty() }.toolCalls.single()
+        assertEquals("history resends an empty object, not the raw truncation", "{}", resentCall.arguments)
+        fixture.assertHistoryValid("malformed call arguments")
+    }
+
+    @Test
+    fun `length-truncated navigate executes nothing and launches no route`() = runTest {
+        // Golden-level A1 angle with a launching tool: finish_reason=length pairs a
+        // `truncated` result and executes NO call from the cut-off round — no route starts,
+        // the lead-in stays unspoken, and the next round answers honestly.
+        val fixture = GoldenFixture()
+        fixture.llm.enqueue {
+            text("Starting the route now.")
+            toolCall("navigate", """{"to":"Albert Heijn Damrak"}""")
+            finishReason("length")
+        }
+        fixture.llm.enqueueText("I could not finish starting that route.")
+
+        val output = fixture.runner.run(TurnInput.voice("Take me to Albert Heijn Damrak"))
+
+        val cut = output.assertStatus("navigate", "truncated")
+        assertFalse(cut.ok)
+        assertTrue("the cut-off navigate launched nothing", fixture.ports.routeLauncher.launches.isEmpty())
+        assertEquals("I could not finish starting that route.", output.finalReply)
+        assertTrue(
+            "the lead-in of the cut-off round is unspoken",
+            output.trace.unspokenTexts.any { it.text == "Starting the route now." },
+        )
+        fixture.assertHistoryValid("length-truncated navigate")
+    }
+
+    @Test
+    fun `S6 by-name call repeated across turns reuses the same refs then a narrowed pick dials`() = runTest {
+        // B3 at golden level: repeating the same by-name lookup in later turns must reuse the
+        // allocated contact entities (stable refs, no new entities), and a narrowed by-name
+        // pick then dials the listed ref.
+        val fixture = GoldenFixture()
+        fixture.llm.enqueue {
+            toolCall("call", """{"name":"Jan"}""")
+        }
+        fixture.llm.enqueueText("Jan de Vries, Jan Bakker or Jan Smit?")
+        val turn1 = fixture.runner.run(TurnInput.voice("Call Jan"))
+        val firstRefs = matchRefs(turn1.assertStatus("call", "multiple").resultJson)
+        assertEquals(listOf("c1", "c2", "c3"), firstRefs)
+        val list1 = turn1.listCard()
+        assertNotNull("default or explicit list for the three Jans", list1)
+        fixture.store.current()!!.presentationLog.recordListItems(
+            list1!!.rows.mapNotNull { (it as? ListCardRow.Ref)?.ref },
+            turn1.turnId!!,
+        )
+        val entitiesAfterFirst = fixture.store.current()!!.entityStore.all().size
+
+        fixture.llm.enqueue {
+            toolCall("call", """{"name":"Jan"}""")
+        }
+        fixture.llm.enqueueText("Jan de Vries, Jan Bakker or Jan Smit?")
+        val turn2 = fixture.runner.run(TurnInput.voice("call Jan again"))
+        val secondRefs = matchRefs(turn2.assertStatus("call", "multiple").resultJson)
+        assertEquals("the repeat lookup reuses the same refs", firstRefs, secondRefs)
+        assertEquals(
+            "the repeat lookup allocates no new entities",
+            entitiesAfterFirst,
+            fixture.store.current()!!.entityStore.all().size,
+        )
+        assertTrue("still no dial while unpicked", fixture.ports.dialer.dialedNumbers.isEmpty())
+
+        fixture.llm.enqueue {
+            toolCall("call", """{"ref":"c2"}""")
+        }
+        val turn3 = fixture.runner.run(TurnInput.voice("Bakker"))
+        turn3.assertStatus("call", "calling")
+        assertEquals("+31655553302", turn3.pendingDial!!.number)
+        fixture.assertHistoryValid("S6 by-name repeats")
+    }
+
+    @Test
+    fun `S6 default list without a recorded Stage presentation still needs confirmation on the pick`() = runTest {
         val fixture = GoldenFixture()
         fixture.llm.enqueue {
             toolCall("call", """{"name":"Jan"}""")
@@ -335,8 +470,14 @@ class GoldenPlacesCallsTest {
 
         val turn1 = fixture.runner.run(TurnInput.voice("Call Jan"))
         turn1.assertStatus("call", "multiple")
-        assertNull("no list card was shown", turn1.listCard())
-        // No presentation is recorded: the names were only spoken (no list, no card, no pick).
+        // A3: an ok `multiple` from `call` is a deciding lookup, so the harness shows its
+        // default list card even though the scripted reply only speaks the names.
+        val defaultList = turn1.listCard()
+        assertNotNull("the default list card shows the three Jans", defaultList)
+        assertTrue("the list came from the default-card policy", turn1.usedDefaultCard())
+        assertEquals(listOf("c1", "c2", "c3"), defaultList!!.rows.mapNotNull { (it as? ListCardRow.Ref)?.ref?.value })
+        // This runner-only fixture records no Stage presentation for that list, so the
+        // follow-up pick is not a presented pick and still needs confirmation below.
 
         fixture.llm.enqueue {
             toolCall("call", """{"ref":"c2"}""")
@@ -349,5 +490,48 @@ class GoldenPlacesCallsTest {
         assertNull(turn2.pendingDial)
         assertTrue(fixture.ports.dialer.dialedNumbers.isEmpty())
         fixture.assertHistoryValid("S6b")
+    }
+
+    @Test
+    fun `S6b cards off spoken multiple names are presentations and the voice pick dials`() = runTest {
+        // D1/B4 at golden level: with cards OFF there is no list card — the played `multiple`
+        // reply that names the options is itself the presentation (the bridge records the named
+        // options as list items). The Stage stand-in here mirrors that bridge step exactly, so
+        // the follow-up voice pick dials directly with no confirmation round.
+        val fixture = GoldenFixture(configureSettings = { it.setCardsEnabled(false) })
+        fixture.llm.enqueue {
+            toolCall("call", """{"name":"Jan"}""")
+        }
+        fixture.llm.enqueueText("Jan de Vries, Jan Bakker or Jan Smit?")
+
+        val turn1 = fixture.runner.run(TurnInput.voice("Call Jan"))
+        val multiple = turn1.assertStatus("call", "multiple")
+        assertEquals(listOf("c1", "c2", "c3"), matchRefs(multiple.resultJson))
+        assertTrue("cards off shows no card surface", turn1.shows().isEmpty())
+        assertNull("cards off shows no list card", turn1.listCard())
+        assertTrue("no dial while unpicked", fixture.ports.dialer.dialedNumbers.isEmpty())
+        // Bridge mirror (B4): options named in the played reply count as list items.
+        val store = fixture.store.current()!!.entityStore
+        val matches = matchRefs(multiple.resultJson).mapNotNull { value ->
+            val ref = EntityRef.parseOrNull(value) ?: return@mapNotNull null
+            val name = (store.get(ref) as? Entity.Contact)?.name ?: return@mapNotNull null
+            LookupMatch(ref, name)
+        }
+        val recorded = fixture.store.current()!!.presentationLog.recordReplyListItems(
+            matches,
+            turn1.finalReply!!,
+            turn1.turnId!!,
+        )
+        assertEquals("all three named options were presented by voice", 3, recorded.size)
+
+        fixture.llm.enqueue {
+            toolCall("call", """{"ref":"c2"}""")
+        }
+        val turn2 = fixture.runner.run(TurnInput.voice("Bakker"))
+
+        turn2.assertStatus("call", "calling")
+        assertEquals("+31655553302", turn2.pendingDial!!.number)
+        assertTrue(turn2.startedCall)
+        fixture.assertHistoryValid("S6b cards off")
     }
 }

@@ -25,9 +25,16 @@ sealed interface LlmEvent {
      *   on), or null when the provider sent none.
      * @property metadata Provider fields to store on the assistant message for replay, or
      *   null when the provider sent none.
+     * @property route Route that answered the round (connection and model), or null when the
+     *   transport did not report it.
+     * @property upstream Upstream provider that answered the round (OpenRouter's `provider`
+     *   field), or null when unreported; used to scope replayed provider metadata to the
+     *   same upstream, not to choose the route.
      */
     data class Finish(
         val finishReason: String?,
         val metadata: LlmProviderMetadata? = null,
+        val route: LlmRoute? = null,
+        val upstream: String? = null,
     ) : LlmEvent
 }

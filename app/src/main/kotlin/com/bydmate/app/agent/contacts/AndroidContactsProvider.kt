@@ -23,7 +23,7 @@ import kotlinx.coroutines.withContext
  * Runs on the IO dispatcher with every cursor closed in `use`. [search] keeps the wide SQL
  * prefilter — one `LIKE` per query word plus a digit fragment against both `NORMALIZED_NUMBER` and
  * `NUMBER`, capped by a provider-side limit — and [ContactNormalizer.rank] decides the order, so a
- * reordered name ("иванова маша") still reaches the ranker. SQLite `LIKE` folds only ASCII, so a
+ * reordered name (surname before given name) still reaches the ranker. SQLite `LIKE` folds only ASCII, so a
  * non-ASCII needle or an empty ranking also reads a bounded unfiltered snapshot (each phone table
  * capped at [MAX_ROWS_PER_QUERY] rows; raw rows only when the aggregate tables were empty) and
  * ranks both sets. It reads the visible phone table and unions rows from the local invisible

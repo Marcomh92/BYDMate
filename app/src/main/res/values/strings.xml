@@ -1405,88 +1405,9 @@
     <string name="settings_voice_model_unpacking">Распаковка… %1$d%%</string>
     <string name="voice_listening">Слушаю</string>
     <string name="voice_thinking">Думаю</string>
-    <string name="voice_choice_cancelled" tools:ignore="MissingTranslation">Отменено</string>
-    <string name="voice_choice_cancel" tools:ignore="MissingTranslation">Отмена</string>
     <string name="voice_local_command_music" tools:ignore="MissingTranslation">Музыка</string>
     <string name="voice_local_command_open_navigator" tools:ignore="MissingTranslation">Запуск навигатора</string>
 
-    <!-- Assistant info cards: tool-emitted ephemeral cards under the assistant dialog -->
-    <string name="card_close" tools:ignore="MissingTranslation">Закрыть карточку</string>
-    <string name="card_weather_title" tools:ignore="MissingTranslation">Погода</string>
-    <string name="card_weather_feels" tools:ignore="MissingTranslation">Ощущается как %1$d°</string>
-    <string name="card_weather_wind" tools:ignore="MissingTranslation">Ветер %1$d м/с</string>
-    <string name="card_weather_humidity" tools:ignore="MissingTranslation">Влажность %1$d%%</string>
-    <string name="card_weather_precip" tools:ignore="MissingTranslation">Осадки %1$d%%</string>
-    <string name="card_weather_day_range" tools:ignore="MissingTranslation">%1$d° / %2$d°</string>
-    <string name="card_place_hours" tools:ignore="MissingTranslation">Сегодня: %1$s</string>
-    <string name="card_place_closed" tools:ignore="MissingTranslation">закрыто</string>
-    <string name="card_place_open_24_7" tools:ignore="MissingTranslation">круглосуточно</string>
-    <string name="card_place_travel_measured" tools:ignore="MissingTranslation">В пути %1$s · %2$s (с пробками)</string>
-    <string name="card_place_travel_estimate" tools:ignore="MissingTranslation">По прямой %1$s (оценка, время в пути неизвестно)</string>
-    <string name="card_place_travel_unknown" tools:ignore="MissingTranslation">Время в пути неизвестно: нет GPS-фикса</string>
-    <string name="card_place_minutes" tools:ignore="MissingTranslation">%1$d мин</string>
-    <string name="card_place_hours_minutes" tools:ignore="MissingTranslation">%1$d ч %2$d мин</string>
-    <string name="card_place_hours_only" tools:ignore="MissingTranslation">%1$d ч</string>
-    <string name="card_place_less_minute" tools:ignore="MissingTranslation">меньше минуты</string>
-    <string name="card_place_meters" tools:ignore="MissingTranslation">%1$d м</string>
-    <string name="card_place_km" tools:ignore="MissingTranslation">%1$s км</string>
-    <string name="card_place_phone" tools:ignore="MissingTranslation">Телефон: %1$s</string>
-    <string name="card_action_start_route" tools:ignore="MissingTranslation">Маршрут</string>
-    <string name="card_action_add_stop" tools:ignore="MissingTranslation">Добавить остановку</string>
-    <string name="card_action_call" tools:ignore="MissingTranslation">Позвонить</string>
-    <string name="card_place_add_stop_note" tools:ignore="MissingTranslation">Добавление остановки перезапустит навигацию</string>
-    <string name="card_action_done" tools:ignore="MissingTranslation">Готово</string>
-    <string name="card_action_failed" tools:ignore="MissingTranslation">Не удалось выполнить действие</string>
-    <string name="card_action_busy" tools:ignore="MissingTranslation">Действие уже выполняется</string>
-    <string name="card_contact_photo" tools:ignore="MissingTranslation">Фото контакта</string>
-    <string name="card_contact_addresses" tools:ignore="MissingTranslation">Адреса</string>
-    <string name="card_contact_emails" tools:ignore="MissingTranslation">Почта</string>
-    <string name="card_contact_note" tools:ignore="MissingTranslation">Заметка</string>
-    <string name="card_contact_call_number" tools:ignore="MissingTranslation">Позвонить: %1$s</string>
-    <string name="card_contact_phone_mobile" tools:ignore="MissingTranslation">мобильный</string>
-    <string name="card_contact_phone_home" tools:ignore="MissingTranslation">домашний</string>
-    <string name="card_contact_phone_work" tools:ignore="MissingTranslation">рабочий</string>
-    <string name="card_contact_phone_main" tools:ignore="MissingTranslation">основной</string>
-    <string name="contact_call_choice_title" tools:ignore="MissingTranslation">Кому звоним</string>
-    <string name="place_choice_title" tools:ignore="MissingTranslation">Уточните место</string>
-    <string name="place_choice_today_hours" tools:ignore="MissingTranslation">сегодня %1$s</string>
-    <!-- Localized POI choice overlay title and detour wording (BUG-015) -->
-    <string name="poi_choice_title_fuel" tools:ignore="MissingTranslation">Заправки по пути</string>
-    <string name="poi_choice_title_charging" tools:ignore="MissingTranslation">Зарядки по пути</string>
-    <string name="poi_choice_title_food" tools:ignore="MissingTranslation">Еда по пути</string>
-    <string name="poi_choice_title_coffee" tools:ignore="MissingTranslation">Кофе по пути</string>
-    <string name="poi_choice_title_parking" tools:ignore="MissingTranslation">Парковки по пути</string>
-    <string name="poi_choice_title_pharmacy" tools:ignore="MissingTranslation">Аптеки по пути</string>
-    <string name="poi_choice_title_toilet" tools:ignore="MissingTranslation">Туалеты по пути</string>
-    <string name="poi_choice_title_supermarket" tools:ignore="MissingTranslation">Магазины по пути</string>
-    <string name="poi_choice_detour_traffic" tools:ignore="MissingTranslation">крюк %1$s</string>
-    <string name="poi_choice_detour_estimate" tools:ignore="MissingTranslation">крюк %1$s (оценка)</string>
-    <!-- Localized card-action feedback for navigation tool machine reason tags (BUG-010) -->
-    <string name="nav_feedback_guidance_started" tools:ignore="MissingTranslation">Навигация запущена.</string>
-    <string name="nav_feedback_guidance_started_with_stops" tools:ignore="MissingTranslation">Навигация запущена, остановки в маршруте.</string>
-    <string name="nav_feedback_route_reissued" tools:ignore="MissingTranslation">Маршрут перестроен с новой остановкой, навигация перезапущена.</string>
-    <string name="nav_feedback_stops_dropped" tools:ignore="MissingTranslation">Оставшиеся остановки добавьте в Google Maps вручную.</string>
-    <string name="nav_feedback_clear_unsupported" tools:ignore="MissingTranslation">Этот навигатор не останавливает навигацию по команде — нажмите «Стоп» в нём.</string>
-    <string name="nav_feedback_search_only" tools:ignore="MissingTranslation">Открыт поиск в навигаторе, маршрут не запущен.</string>
-    <string name="nav_feedback_tap_start" tools:ignore="MissingTranslation">Нажмите кнопку «Поехали» в навигаторе.</string>
-    <string name="nav_feedback_no_waypoints" tools:ignore="MissingTranslation">Этот навигатор не поддерживает остановки в маршруте.</string>
-    <string name="nav_feedback_not_installed" tools:ignore="MissingTranslation">Навигатор не установлен.</string>
-    <string name="nav_feedback_launch_failed" tools:ignore="MissingTranslation">Не удалось открыть Google Maps.</string>
-    <string name="nav_feedback_route_too_long" tools:ignore="MissingTranslation">Слишком длинный маршрут для ссылки.</string>
-    <string name="nav_feedback_waypoints_dropped" tools:ignore="MissingTranslation">Часть остановок не поместилась в ссылку и не добавлена.</string>
-    <string name="nav_feedback_missing_destination" tools:ignore="MissingTranslation">Не указано место.</string>
-    <string name="nav_feedback_no_active_route" tools:ignore="MissingTranslation">Маршрут не запущен — сначала назови конечную точку.</string>
-    <string name="nav_feedback_too_many_stops" tools:ignore="MissingTranslation">Больше 5 остановок не добавлю.</string>
-    <string name="nav_feedback_provider_changed" tools:ignore="MissingTranslation">Навигатор сменился после запуска маршрута — перезапусти маршрут, чтобы добавить остановку.</string>
-    <!-- Localized card-action feedback for place-call outcomes -->
-    <string name="call_feedback_started" tools:ignore="MissingTranslation">Звоню.</string>
-    <string name="call_feedback_dial_opened" tools:ignore="MissingTranslation">Открыл экран набора — нажми зелёную кнопку.</string>
-    <string name="call_feedback_permission_denied" tools:ignore="MissingTranslation">Нет разрешения на звонки — разреши и повтори.</string>
-    <string name="call_feedback_failed" tools:ignore="MissingTranslation">Не смог позвонить — попробуй ещё раз.</string>
-    <string name="call_feedback_no_phone" tools:ignore="MissingTranslation">У этого места нет проверенного номера.</string>
-    <string name="call_feedback_expired" tools:ignore="MissingTranslation">Номер устарел — найди место заново.</string>
-    <string name="call_feedback_contact_no_number" tools:ignore="MissingTranslation">У этого контакта нет номера.</string>
-    <string name="call_feedback_contact_expired" tools:ignore="MissingTranslation">Карточка контакта устарела — попроси найти контакт заново.</string>
     <string name="voice_error_model_missing">Голосовая модель не загружена. Скачайте её в Настройках, раздел Помощник.</string>
     <string name="voice_error_cloud_stt_missing">Для распознавания речи на этом языке нужны ключ OpenRouter и детектор речи. Откройте страницу «Язык» в Настройках, раздел Помощник.</string>
     <string name="voice_block_park_required">Требуется паркинг</string>
@@ -1653,6 +1574,7 @@
     <string name="settings_assistant_memory_place_use_current" tools:ignore="MissingTranslation">Текущее местоположение</string>
     <string name="settings_assistant_memory_place_no_location" tools:ignore="MissingTranslation">Текущее местоположение недоступно</string>
     <string name="settings_assistant_memory_place_save_failed" tools:ignore="MissingTranslation">Не удалось сохранить место</string>
+    <string name="settings_assistant_memory_full" tools:ignore="MissingTranslation">Память заполнена, поэтому не сохранено. Удалите факт, чтобы освободить место.</string>
     <string name="settings_assistant_memory_place_name_reserved" tools:ignore="MissingTranslation">Для дома и работы есть отдельные строки</string>
     <string name="settings_assistant_memory_place_name_exists" tools:ignore="MissingTranslation">Место с таким названием уже есть — оно будет заменено</string>
     <string name="settings_assistant_memory_comfort_title" tools:ignore="MissingTranslation">Комфорт</string>
@@ -1777,6 +1699,9 @@
     <string name="settings_fid_recorder_desc">Пишет все изменения датчиков машины в файл в Загрузках, для разбора</string>
     <string name="settings_fid_recorder_file">Файл: %1$s</string>
     <string name="settings_fid_recorder_error">Не записывает: %1$s</string>
+    <string name="settings_fid_recorder_file_status" tools:ignore="MissingTranslation">%1$s (%2$d КБ, %3$d)</string>
+    <string name="settings_fid_recorder_error_no_response" tools:ignore="MissingTranslation">демон не ответил</string>
+    <string name="settings_fid_recorder_error_no_sensors" tools:ignore="MissingTranslation">ни один датчик не подписался</string>
     <string name="settings_quiet_notification_title">Тихое уведомление в шторке</string>
     <string name="settings_quiet_notification_desc">Уведомление BYDMate уходит в свёрнутый список без значка в строке состояния. Совсем убрать его нельзя: Android требует уведомление для работы в фоне</string>
     <string name="settings_config_restore_desc">Текущие данные будут заменены содержимым архива.</string>
@@ -3322,5 +3247,13 @@
     <string name="assistant_card_confirm_cmd_trunk_open" tools:ignore="MissingTranslation">открыть багажник</string>
     <string name="assistant_card_confirm_cmd_front_trunk_open" tools:ignore="MissingTranslation">открыть передний багажник</string>
     <string name="assistant_card_confirm_cmd_sentry_off" tools:ignore="MissingTranslation">отключить охрану</string>
+    <string name="assistant_card_battery_title" tools:ignore="MissingTranslation">Батарея</string>
+    <string name="assistant_card_battery_charge" tools:ignore="MissingTranslation">Заряд</string>
+    <string name="assistant_card_battery_charge_unit" formatted="false" tools:ignore="MissingTranslation">%</string>
+    <string name="assistant_card_battery_range" tools:ignore="MissingTranslation">Запас хода</string>
+    <string name="assistant_card_battery_range_unit" tools:ignore="MissingTranslation">км</string>
+    <string name="assistant_card_battery_find_charger" tools:ignore="MissingTranslation">Найти зарядку</string>
+    <string name="assistant_card_battery_find_charger_say" tools:ignore="MissingTranslation">Найди зарядку</string>
     <string name="assistant_connection_custom_default" tools:ignore="MissingTranslation">Своё</string>
+    <string name="settings_help_polling_hint" tools:ignore="MissingTranslation">Polling опрашивает сервер и выполняет команды через BYDMate</string>
 </resources>

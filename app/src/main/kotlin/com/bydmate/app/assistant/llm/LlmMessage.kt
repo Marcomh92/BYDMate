@@ -9,9 +9,10 @@ data class LlmRoute(val connectionId: String, val model: String)
 data class LlmToolCall(val id: String, val name: String, val arguments: String)
 
 /**
- * Provider fields captured from one assistant response, tagged with the [route] that produced
- * them. The fields are replayed verbatim only to the same [route]; the client omits them from
- * requests to any other connection or model (for example after a fallback).
+ * Provider fields captured from one assistant response, tagged with the [route] and [upstream]
+ * that produced them. The fields are replayed verbatim only to the same [route] and, once the
+ * request names an upstream, the same upstream; the client omits them from requests to any
+ * other connection, model or upstream (for example after a fallback).
  *
  * @property messageFields Assistant-message fields as received except `role`, `content` and
  *   `tool_calls`. For OpenRouter this holds `reasoning_details` with the stream deltas
@@ -19,6 +20,9 @@ data class LlmToolCall(val id: String, val name: String, val arguments: String)
  * @property toolCallFields Extra fields per tool call id as received except `id`, `type` and
  *   `function`. For Google direct this holds `extra_content.google.thought_signature` on the
  *   call that carried it. Calls without extra fields are absent.
+ * @property upstream Upstream provider that produced the response (OpenRouter's `provider`
+ *   field), or null when unreported. Replay is restricted to the same route and, for a request
+ *   with a known upstream, the same upstream.
  *
  * Instances are immutable by convention: the transport deep-copies provider JSON on the way
  * in and nobody may mutate these objects afterwards. Because `JSONObject` compares by
@@ -28,6 +32,7 @@ data class LlmProviderMetadata(
     val route: LlmRoute,
     val messageFields: JSONObject? = null,
     val toolCallFields: Map<String, JSONObject> = emptyMap(),
+    val upstream: String? = null,
 )
 
 /** One chat message in OpenAI wire vocabulary; assistant messages carry their provider metadata. */
@@ -44,11 +49,15 @@ sealed interface LlmMessage {
      * @property content Reply text, or null when the response had none.
      * @property toolCalls Tool calls in the order requested; empty for a text-only reply.
      * @property metadata Provider fields to echo on replay, or null when the provider sent none.
+     * @property spoken False when this assistant text was committed only to keep history
+     *   truthful after a cancelled or failed turn and was never spoken; true for ordinary
+     *   responses. Compaction digests treat unspoken text as not heard by the driver.
      */
     data class Assistant(
         val content: String?,
         val toolCalls: List<LlmToolCall> = emptyList(),
         val metadata: LlmProviderMetadata? = null,
+        val spoken: Boolean = true,
     ) : LlmMessage
 
     /** Result of one tool call; follows the assistant message that requested [toolCallId]. */

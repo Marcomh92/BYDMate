@@ -5,8 +5,9 @@ package com.bydmate.app.assistant.cards
  *
  * Every card label that is not entity or agent text comes from here. P2-U3 implements this
  * interface with string resources read through a locale-correct context (RU + EN); the default
- * methods are English so the P1 card layer stays self-contained and testable. Nothing here is
- * model-facing text.
+ * methods are English so the P1 card layer stays self-contained and testable. All text is
+ * driver-facing; a composed button's `say` text also reaches the model as the driver's words
+ * on tap, so it is localized for the driver's language.
  */
 @Suppress("TooManyFunctions") // one template string per card text element
 interface CardTextProvider {
@@ -122,6 +123,27 @@ interface CardTextProvider {
 
     /** Label of the confirm button that erases all stored memory. */
     fun confirmationForgetButton(): String = "Erase"
+
+    /** Title of the harness battery info card. */
+    fun batteryCardTitle(): String = "Battery"
+
+    /** Metric label of the state of charge tile on the harness battery card. */
+    fun batteryChargeLabel(): String = "Charge"
+
+    /** Metric unit of the state of charge tile on the harness battery card. */
+    fun batteryChargeUnit(): String = "%"
+
+    /** Metric label of the remaining range tile on the harness battery card. */
+    fun batteryRangeLabel(): String = "Range"
+
+    /** Metric unit of the remaining range tile on the harness battery card. */
+    fun batteryRangeUnit(): String = "km"
+
+    /** Label of the Find charger button on the harness battery card. */
+    fun batteryFindChargerButton(): String = "Find charger"
+
+    /** Say text sent to the model when the Find charger button is tapped. */
+    fun batteryFindChargerSay(): String = "Find a charger"
 }
 
 /** The English template text used until P2-U3 binds a resource-backed [CardTextProvider]. */

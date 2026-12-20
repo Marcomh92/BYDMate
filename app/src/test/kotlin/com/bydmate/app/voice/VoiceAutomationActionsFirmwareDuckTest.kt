@@ -1,6 +1,7 @@
 package com.bydmate.app.voice
 
 import android.content.Context
+import android.media.AudioManager
 import androidx.test.core.app.ApplicationProvider
 import com.bydmate.app.assistant.AssistantEngine
 import com.bydmate.app.assistant.core.AssistantSettings
@@ -56,6 +57,7 @@ class VoiceAutomationActionsFirmwareDuckTest {
             every { speaking } returns MutableStateFlow(false)
             every { speak(any()) } returns true
         },
+        speechStream: SpeechStreamRecord = SpeechStreamRecord(),
     ): VoiceAutomationActions {
         val gate = mockk<VoiceGate>()
         every { gate.isEnabled() } returns true
@@ -73,6 +75,7 @@ class VoiceAutomationActionsFirmwareDuckTest {
             context = mockk<Context>(relaxed = true),
             strings = strings,
             autoVoiceDuck = duck,
+            speechStream = speechStream,
         ).also {
             it.isOrbShowing = { false }
             it.canShowOrb = { false }
@@ -155,6 +158,21 @@ class VoiceAutomationActionsFirmwareDuckTest {
             capture.restoreMusic(20)
         }
         assertTrue(calls.isEmpty())
+    }
+
+    @Test fun `applied firmware duck - shared stream speech takes no lift and no focus`() = runTest {
+        val capture = capture()
+        val record = SpeechStreamRecord(predict = { AudioManager.STREAM_MUSIC })
+        val r = makeActions(duck(applied), capture, speechStream = record).speak("тест")
+        advanceUntilIdle()
+
+        // The firmware owns the duck: the shared-stream preparation must stay out of the way
+        // (no lift to the driver level, no transient-focus substitute) and speech still plays.
+        assertTrue(r.success)
+        verify(exactly = 0) { capture.setDuckLevel(any()) }
+        verify(exactly = 0) { capture.requestTransientMediaFocus() }
+        verify(exactly = 0) { capture.abandonTransientMediaFocus() }
+        assertEquals(listOf(true, false), calls)
     }
 
     @Test fun `cancelled speak does not drop a session lease held at the same time`() = runTest {

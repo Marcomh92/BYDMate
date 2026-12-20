@@ -48,7 +48,15 @@ internal object TraceSanitizer {
         if (raw.any { it.code > ASCII_LAST }) return TEXT
         // Fast path for the common case: a code word has nothing any rule below could match.
         if (raw.all { it.isLetter() || it == '_' || it == '-' }) return raw.ifEmpty { "-" }
-        var s = raw
+        return BLANK.replace(maskPersonalData(raw), "_").ifEmpty { "-" }
+    }
+
+    /**
+     * Masks links with a path or query, `geo:` links, coordinates, precise numbers and phone
+     * numbers in [text]; everything else, including spacing and non-ASCII text, is kept as is.
+     */
+    fun maskPersonalData(text: String): String {
+        var s = text
         s = URL.replace(s) { m -> m.groupValues[1] + if (m.groupValues[2].isNotEmpty()) "/..." else "" }
         s = HOST_WITH_PATH.replace(s) { m -> m.groupValues[1] + "/..." }
         s = GEO_URI.replace(s, "geo:...")
@@ -56,8 +64,7 @@ internal object TraceSanitizer {
         s = PRECISE_NUMBER.replace(s, "<num>")
         s = PHONE_INTL.replace(s, "<phone>")
         s = PHONE_RU.replace(s, "<phone>")
-        s = BLANK.replace(s, "_")
-        return s.ifEmpty { "-" }
+        return s
     }
 
     private fun cap(s: String): String =

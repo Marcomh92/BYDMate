@@ -21,6 +21,7 @@ import org.junit.Assert.fail
 import org.junit.Test
 
 /** OpenAiCompatLlmClient over MockWebServer: events, metadata scope, budgets, typed errors (Section 4.4). */
+@Suppress("LargeClass") // one suite per wire contract, sharing the MockWebServer/resolver wiring
 class OpenAiCompatLlmClientTest {
 
     private fun connection(id: String, server: MockWebServer, model: String = "test-model"): LlmConnection =
@@ -75,6 +76,22 @@ class OpenAiCompatLlmClientTest {
         tools = tools,
         toolChoice = toolChoice,
         sessionId = sessionId,
+    )
+
+    private fun metadataMessage(route: LlmRoute, upstream: String?): LlmMessage.Assistant = LlmMessage.Assistant(
+        content = null,
+        toolCalls = listOf(LlmToolCall("call_1", "place_details", "{}")),
+        metadata = LlmProviderMetadata(
+            route = route,
+            messageFields = JSONObject().put(
+                "reasoning_details",
+                org.json.JSONArray().put(JSONObject().put("id", "r1").put("text", "par")),
+            ),
+            toolCallFields = mapOf(
+                "call_1" to JSONObject("""{"extra_content":{"google":{"thought_signature":"sig-gemini"}}}"""),
+            ),
+            upstream = upstream,
+        ),
     )
 
     @Test
@@ -422,5 +439,398 @@ class OpenAiCompatLlmClientTest {
         assertEquals(20_000L, budgets.totalTimeoutMs)
         assertEquals(6_000L, budgets.retryWindowMs)
         assertEquals(12_000L, budgets.fallbackWindowMs)
+    }
+
+    // --- A1 follow-up: wire hardening ----------------------------------------------
+
+    @Test
+    fun `openrouter requests omit provider sort latency but keep session id`() = runBlocking {
+        MockWebServer().use { server ->
+            server.enqueue(sse(textChunk("Done"), finishChunk()))
+            val client = client(resolver(connection("openrouter", server), null))
+
+            client.stream(baseRequest(sessionId = "conv-1")).toList()
+
+            val body = server.takeRequest().body.readUtf8()
+            assertFalse("provider.sort must not be sent", body.contains("\"sort\""))
+            assertFalse(body.contains("latency"))
+            assertTrue("session_id stays the sticky-routing signal", body.contains("\"session_id\":\"conv-1\""))
+        }
+    }
+
+    @Test
+    fun `finish upstream is tagged from the provider field as string or object`() = runBlocking {
+        MockWebServer().use { server ->
+            val stringChunk =
+                """{"provider":"anthropic","choices":[{"delta":{"reasoning_details":[{"id":"r1","text":"par"}],"content":"Done."}}]}"""
+            val objectChunk =
+                """{"provider":{"name":"openai"},"choices":[{"delta":{"reasoning_details":[{"id":"r2","text":"tial"}],"content":"More."}}]}"""
+            server.enqueue(sse(stringChunk, finishChunk()))
+            server.enqueue(sse(objectChunk, finishChunk()))
+            val client = client(resolver(connection("openrouter", server), null))
+
+            val firstFinish = client.stream(baseRequest()).toList()
+                .filterIsInstance<LlmEvent.Finish>().single()
+            assertEquals("anthropic", firstFinish.upstream)
+            assertEquals("anthropic", firstFinish.metadata!!.upstream)
+
+            val secondFinish = client.stream(baseRequest()).toList()
+                .filterIsInstance<LlmEvent.Finish>().single()
+            assertEquals("a provider object contributes its name", "openai", secondFinish.upstream)
+            assertEquals("openai", secondFinish.metadata!!.upstream)
+        }
+    }
+
+    @Test
+    fun `metadata replay is scoped to the preferred upstream once known`() = runBlocking {
+        MockWebServer().use { server ->
+            repeat(3) { server.enqueue(sse(textChunk("Done"), finishChunk())) }
+            val route = LlmRoute("openrouter", "test-model")
+            val client = client(resolver(connection("openrouter", server), null))
+            fun request(metadataUpstream: String?, preferredUpstream: String?) = baseRequest(
+                messages = listOf(
+                    metadataMessage(route, metadataUpstream),
+                    LlmMessage.Tool("call_1", """{"ok":true,"status":"found"}"""),
+                ),
+            ).copy(preferredUpstream = preferredUpstream)
+
+            // Round 1 of a turn: no upstream known yet, same-route metadata still replays.
+            client.stream(request(metadataUpstream = "anthropic", preferredUpstream = null)).toList()
+            assertTrue(
+                "null preferred upstream replays same-route metadata",
+                server.takeRequest().body.readUtf8().contains("reasoning_details"),
+            )
+            // A different upstream never receives foreign metadata.
+            client.stream(request(metadataUpstream = "openai", preferredUpstream = "anthropic")).toList()
+            val foreignBody = server.takeRequest().body.readUtf8()
+            assertFalse("foreign reasoning details are dropped", foreignBody.contains("reasoning_details"))
+            assertFalse("foreign thought signatures are dropped", foreignBody.contains("thought_signature"))
+            // The same upstream replays verbatim again.
+            client.stream(request(metadataUpstream = "anthropic", preferredUpstream = "anthropic")).toList()
+            assertTrue(
+                "same-upstream metadata replays",
+                server.takeRequest().body.readUtf8().contains("reasoning_details"),
+            )
+        }
+    }
+
+    @Test
+    fun `preferred route keeps a mid-turn fallback sticky for later rounds`() = runBlocking {
+        MockWebServer().use { primaryServer ->
+            MockWebServer().use { fallbackServer ->
+                primaryServer.enqueue(MockResponse().setResponseCode(500))
+                primaryServer.enqueue(MockResponse().setResponseCode(500))
+                fallbackServer.enqueue(sse(textChunk("Fallback answer"), finishChunk()))
+                fallbackServer.enqueue(sse(textChunk("Sticky answer"), finishChunk()))
+                val primary = connection("openrouter", primaryServer, model = "primary-model")
+                val fallback = connection("google", fallbackServer, model = "fallback-model")
+                val client = client(resolver(primary, fallback))
+                val fallbackRoute = LlmRoute("google", "fallback-model")
+
+                val first = client.stream(baseRequest()).toList()
+                assertTrue(first.filterIsInstance<LlmEvent.TextDelta>().any { it.text == "Fallback answer" })
+                assertEquals(2, primaryServer.requestCount)
+
+                // The next round of the same turn names the fallback route: it starts there
+                // instead of retrying the failing primary again.
+                val second = client.stream(baseRequest().copy(preferredRoute = fallbackRoute)).toList()
+                assertTrue(second.filterIsInstance<LlmEvent.TextDelta>().any { it.text == "Sticky answer" })
+                assertEquals("primary is not retried once the turn fell back", 2, primaryServer.requestCount)
+                assertEquals(2, fallbackServer.requestCount)
+            }
+        }
+    }
+
+    @Test
+    fun `http 400 second rung drops replayed metadata and tool choice`() = runBlocking {
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setResponseCode(400).setBody("bad request"))
+            server.enqueue(MockResponse().setResponseCode(400).setBody("still bad"))
+            server.enqueue(sse(textChunk("Recovered"), finishChunk()))
+            val route = LlmRoute("openrouter", "test-model")
+            val client = client(resolver(connection("openrouter", server, model = "test-model"), null))
+            val tools = listOf(LlmTool("place_details", "Find places", JSONObject("""{"type":"object","properties":{}}""")))
+            val request = baseRequest(
+                messages = listOf(
+                    metadataMessage(route, upstream = null),
+                    LlmMessage.Tool("call_1", """{"ok":true,"status":"found"}"""),
+                ),
+                tools = tools,
+            )
+
+            val events = client.stream(request).toList()
+
+            assertTrue(events.filterIsInstance<LlmEvent.TextDelta>().any { it.text == "Recovered" })
+            assertEquals("initial attempt plus two recovery rungs", 3, server.requestCount)
+            val firstBody = server.takeRequest().body.readUtf8()
+            assertTrue(firstBody.contains("\"effort\":\"low\""))
+            assertTrue(firstBody.contains("reasoning_details"))
+            assertTrue(firstBody.contains("\"tool_choice\":\"auto\""))
+            val secondBody = server.takeRequest().body.readUtf8()
+            assertFalse("rung 1 drops provider extras", secondBody.contains("\"effort\":\"low\""))
+            assertTrue("rung 1 still replays metadata", secondBody.contains("reasoning_details"))
+            assertTrue("rung 1 still sends tool_choice", secondBody.contains("\"tool_choice\":\"auto\""))
+            val thirdBody = server.takeRequest().body.readUtf8()
+            assertFalse("rung 2 drops provider extras", thirdBody.contains("\"effort\":\"low\""))
+            assertFalse("rung 2 drops replayed reasoning details", thirdBody.contains("reasoning_details"))
+            assertFalse("rung 2 drops thought signatures", thirdBody.contains("thought_signature"))
+            assertFalse("rung 2 drops tool_choice", thirdBody.contains("tool_choice"))
+            assertTrue("the tools array itself survives rung 2", thirdBody.contains("place_details"))
+        }
+    }
+
+    @Test
+    fun `http 400 first rung success keeps metadata and tool choice`() = runBlocking {
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setResponseCode(400).setBody("bad request"))
+            server.enqueue(sse(textChunk("Recovered"), finishChunk()))
+            val route = LlmRoute("openrouter", "test-model")
+            val client = client(resolver(connection("openrouter", server, model = "test-model"), null))
+            val tools = listOf(LlmTool("place_details", "Find places", JSONObject("""{"type":"object","properties":{}}""")))
+            val request = baseRequest(
+                messages = listOf(
+                    metadataMessage(route, upstream = null),
+                    LlmMessage.Tool("call_1", """{"ok":true,"status":"found"}"""),
+                ),
+                tools = tools,
+            )
+
+            val events = client.stream(request).toList()
+
+            assertTrue(events.filterIsInstance<LlmEvent.TextDelta>().any { it.text == "Recovered" })
+            assertEquals(2, server.requestCount)
+            server.takeRequest()
+            val retryBody = server.takeRequest().body.readUtf8()
+            assertFalse("the plain retry carries no provider extras", retryBody.contains("\"effort\":\"low\""))
+            assertTrue("the plain retry still replays metadata", retryBody.contains("reasoning_details"))
+            assertTrue(retryBody.contains("\"tool_choice\":\"auto\""))
+        }
+    }
+
+    @Test
+    fun `http 400 without provider extras goes straight to the metadata dropping rung`() = runBlocking {
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setResponseCode(400).setBody("bad request"))
+            server.enqueue(sse(textChunk("Recovered"), finishChunk()))
+            val route = LlmRoute("custom", "test-model")
+            val client = client(resolver(connection("custom", server, model = "test-model"), null))
+            val tools = listOf(LlmTool("place_details", "Find places", JSONObject("""{"type":"object","properties":{}}""")))
+            val request = baseRequest(
+                messages = listOf(
+                    metadataMessage(route, upstream = null),
+                    LlmMessage.Tool("call_1", """{"ok":true,"status":"found"}"""),
+                ),
+                tools = tools,
+            )
+
+            val events = client.stream(request).toList()
+
+            assertTrue(events.filterIsInstance<LlmEvent.TextDelta>().any { it.text == "Recovered" })
+            assertEquals("no extras rung exists to try first", 2, server.requestCount)
+            server.takeRequest()
+            val retryBody = server.takeRequest().body.readUtf8()
+            assertFalse("replayed metadata is dropped", retryBody.contains("reasoning_details"))
+            assertFalse("tool_choice is dropped with it", retryBody.contains("tool_choice"))
+        }
+    }
+
+    @Test
+    fun `http 400 after both recovery rungs surfaces the last body redacted`() = runBlocking {
+        // D1 angle: when every rung rejects with 400, the terminal typed error carries the
+        // LAST response body (the rung-2 verdict), redacted and truncated — the body the
+        // eval printout shows. Earlier rungs' bodies must not be the one surfaced.
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setResponseCode(400).setBody("rung1-marker sk-live-secret-111111"))
+            server.enqueue(MockResponse().setResponseCode(400).setBody("rung2-marker sk-live-secret-222222"))
+            server.enqueue(
+                MockResponse().setResponseCode(400)
+                    .setBody("final-marker sk-live-secret-333333 Bearer abcdefghij ${"x".repeat(400)}"),
+            )
+            val route = LlmRoute("openrouter", "test-model")
+            val client = client(resolver(connection("openrouter", server, model = "test-model"), null))
+            val tools = listOf(LlmTool("place_details", "Find places", JSONObject("""{"type":"object","properties":{}}""")))
+            val request = baseRequest(
+                messages = listOf(
+                    metadataMessage(route, upstream = null),
+                    LlmMessage.Tool("call_1", """{"ok":true,"status":"found"}"""),
+                ),
+                tools = tools,
+            )
+
+            var caught: LlmError.Http? = null
+            try {
+                client.stream(request).toList()
+                fail("expected LlmError.Http")
+            } catch (error: LlmError.Http) {
+                caught = error
+            }
+
+            assertEquals("initial attempt plus two recovery rungs", 3, server.requestCount)
+            assertEquals(400, caught!!.code)
+            val body = caught.body
+            assertNotNull("the terminal error carries the last body", body)
+            assertTrue("the last rung's body is surfaced", body!!.contains("final-marker"))
+            assertFalse("earlier rung bodies are not surfaced", body.contains("rung1-marker"))
+            assertFalse("earlier rung bodies are not surfaced", body.contains("rung2-marker"))
+            assertFalse("bearer tokens are redacted", body.contains("abcdefghij"))
+            assertFalse("api keys are redacted", body.contains("sk-live"))
+            assertTrue("the body is truncated to the bound", body.length <= LlmError.Http.MAX_BODY_CHARS)
+        }
+    }
+
+    @Test
+    fun `http error body is redacted and truncated in the typed error`() = runBlocking {
+        MockWebServer().use { server ->
+            server.enqueue(
+                MockResponse().setResponseCode(401)
+                    // Secrets first, padding second: truncation alone cannot remove them,
+                    // so only the redaction rules can make these assertions pass.
+                    .setBody("sk-live-secret-123456 Bearer abcdefghij ${"x".repeat(400)}"),
+            )
+            val client = client(resolver(connection("openrouter", server), null))
+
+            var caught: LlmError.Http? = null
+            try {
+                client.stream(baseRequest()).toList()
+                fail("expected LlmError.Http")
+            } catch (error: LlmError.Http) {
+                caught = error
+            }
+
+            assertEquals(401, caught!!.code)
+            val body = caught.body
+            assertNotNull(body)
+            assertFalse("bearer tokens are redacted", body!!.contains("abcdefghij"))
+            assertTrue("bearer tokens show the redaction marker", body.contains("<redacted>"))
+            assertFalse("api keys are redacted", body.contains("sk-live"))
+            assertTrue("the body is truncated to 240 chars", body.length <= LlmError.Http.MAX_BODY_CHARS)
+            assertTrue("truncation is marked", body.endsWith("..."))
+            assertEquals(1, server.requestCount)
+        }
+    }
+
+    // --- C3: JSON error bodies keep only the provider's error fields ----------------
+
+    @Test
+    fun `json error body keeps message raw and provider name and drops echoed prompt text`() = runBlocking {
+        MockWebServer().use { server ->
+            server.enqueue(
+                MockResponse().setResponseCode(401).setBody(
+                    """{"error":{"message":"bad messages here",""" +
+                        """"metadata":{"raw":"provider said no","provider_name":"openrouter-test"}},""" +
+                        """"prompt":"ECHOED PROMPT SECRET","detail":"other field"}""",
+                ),
+            )
+            val client = client(resolver(connection("openrouter", server), null))
+
+            var caught: LlmError.Http? = null
+            try {
+                client.stream(baseRequest()).toList()
+                fail("expected LlmError.Http")
+            } catch (error: LlmError.Http) {
+                caught = error
+            }
+
+            val body = caught!!.body
+            assertNotNull("a JSON error body yields its error fields", body)
+            assertEquals("bad messages here provider said no openrouter-test", body)
+            assertFalse("echoed prompt text is dropped", body!!.contains("ECHOED PROMPT"))
+            assertFalse("non-error fields are dropped", body.contains("other field"))
+            assertEquals(1, server.requestCount)
+        }
+    }
+
+    @Test
+    fun `json body without an error object yields no body`() {
+        // Round-4 decision: JSON without `error` keeps no body at all, so nothing
+        // (prompt echo included) leaks into diagnostics.
+        assertNull(LlmError.Http(400, body = """{"detail":"only detail","prompt":"echo"}""").body)
+        assertNull(LlmError.Http(400, body = """{"error":null,"prompt":"echo"}""").body)
+        assertNull(
+            LlmError.Http(400, body = """{"error":{"code":400}}""").body,
+        )
+    }
+
+    @Test
+    fun `json null error message never renders as the text null`() {
+        val body = LlmError.Http(
+            400,
+            body = """{"error":{"message":null,"metadata":{"provider_name":"prov-x"}}}""",
+        ).body
+        assertEquals("prov-x", body)
+        assertFalse(body!!.contains("null"))
+    }
+
+    @Test
+    fun `json string error is kept as is and personal data in the message is masked`() {
+        assertEquals("plain failure", LlmError.Http(400, body = """{"error":"plain failure"}""").body)
+        val masked = LlmError.Http(
+            400,
+            body = """{"error":{"message":"call +31205550140 now"}}""",
+        ).body
+        assertNotNull(masked)
+        assertFalse("phone numbers are masked before diagnostics", masked!!.contains("31205550140"))
+        assertTrue(masked.contains("<phone>"))
+    }
+
+    @Test
+    fun `non-json fallback body is masked and capped at 240 chars`() {
+        // The non-JSON path keeps the raw text, but the same redaction, masking
+        // and 240-char cap apply.
+        val body = LlmError.Http(
+            400,
+            body = "Bearer abcdefghij +31205550140 ${"y".repeat(400)}",
+        ).body
+        assertNotNull(body)
+        assertFalse(body!!.contains("abcdefghij"))
+        assertFalse(body.contains("31205550140"))
+        assertTrue(body.length <= LlmError.Http.MAX_BODY_CHARS)
+        assertTrue(body.endsWith("..."))
+
+        val longMessage = LlmError.Http(
+            400,
+            body = """{"error":{"message":"${"m".repeat(400)}"}}""",
+        ).body
+        assertTrue(longMessage!!.length <= LlmError.Http.MAX_BODY_CHARS)
+        assertTrue(longMessage.endsWith("..."))
+    }
+
+    @Test
+    fun `strip policy default strips openrouter routes and keeps google direct`() {
+        // Pure policy test: no MockWebServer, the connection is never called.
+        val connection = LlmConnection(
+            id = "openrouter",
+            label = "openrouter",
+            baseUrl = "http://localhost/",
+            apiKey = "test-key",
+            model = "test-model",
+        )
+        // Built through create() without a stripPolicy: the production default applies.
+        val defaultClient = OpenAiCompatLlmClient.create(
+            client = OpenRouterClient(OkHttpClient()),
+            connections = resolver(connection, null),
+            settings = LlmSettingsProvider { "low" },
+        )
+        fun assistant(route: LlmRoute) = LlmMessage.Assistant(
+            content = "hi",
+            metadata = LlmProviderMetadata(route = route),
+        )
+
+        assertNull(
+            "openrouter metadata strips on commit by default",
+            defaultClient.stripOnCommit(assistant(LlmRoute("openrouter", "model-a"))).metadata,
+        )
+        assertNotNull(
+            "google direct metadata survives commit by default",
+            defaultClient.stripOnCommit(assistant(LlmRoute("google", "gemini-model"))).metadata,
+        )
+        assertNotNull(
+            "custom route metadata survives commit by default",
+            defaultClient.stripOnCommit(assistant(LlmRoute("custom", "model-a"))).metadata,
+        )
+        // The companion values name the same policy explicitly.
+        assertTrue(LlmStripPolicy.Default.stripsOnCommit(LlmRoute("openrouter", "model-a")))
+        assertFalse(LlmStripPolicy.Default.stripsOnCommit(LlmRoute("google", "gemini-model")))
+        assertFalse(LlmStripPolicy.Never.stripsOnCommit(LlmRoute("openrouter", "model-a")))
     }
 }

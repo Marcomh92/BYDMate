@@ -85,7 +85,7 @@ enum class VehicleQuestion(val id: String) {
             return if (t < 0) "min $said" else said
         }
 
-        /** The Russian form of a noun after [n] >= 0: 1 градус, 2 градуса, 5 градусов, 11 градусов. */
+        /** The Russian form of a noun after [n] >= 0: the one/few/many forms, with the 11-14 teens taking the many form. */
         internal fun plural(n: Int, one: String, few: String, many: String): String = when {
             n % 100 in 11..14 -> many
             n % 10 == 1 -> one

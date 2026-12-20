@@ -75,7 +75,7 @@ private const val RATE_DECIMALS = 3
 private const val LOSS_DECIMALS = 0
 
 /**
- * Price-history screen, built like «Техника»: the list of periods on the left, the form of the
+ * Price-history screen, built like the car-tech section: the list of periods on the left, the form of the
  * selected one on the right. Saving a period re-prices everything from its date onwards, which
  * is how a rate entered in the middle of the month reaches the charges already recorded that
  * month.
@@ -319,7 +319,7 @@ private fun PeriodList(
 }
 
 /**
- * Two cards in the «Техника» style: the dates and rates of the period, then the rule the trips
+ * Two cards in the car-tech section style: the dates and rates of the period, then the rule the trips
  * of that period are costed by. The rates sit in two columns, so the form needs no scrolling.
  */
 @Composable

@@ -32,11 +32,17 @@ import kotlinx.coroutines.withTimeoutOrNull
  * `near`), the destination of the assistant-tracked route, or the corridor of that route: the
  * bounding-box centre with a covering radius clamped to [DEFAULT_RADIUS_METERS]..[MAX_RADIUS_METERS]
  * (the old 30–100 km limits). The charger client takes one circle, so on a long route the 100 km
- * cap covers the middle of the corridor only. A route-relative request needs a fresh tracked
- * route (INV-310 asks instead of guessing when there is none) and a complete anchor chain, else
- * it fails with [PortFailure.NO_ROUTE]; its stations are then ranked and filtered by
+ * cap covers the middle of the corridor only. Its stations are then ranked and filtered by
  * [com.bydmate.app.agent.poi.DetourRanker], so only stations inside the 4 km detour budget are
  * returned as "along the route".
+ *
+ * A text destination or stop of the stored route is re-anchored through [GeocodeChain] (Places
+ * text search, then the Android Geocoder), never the city-level weather geocoder that only
+ * serves `area`. A route-relative request fails with [PortFailure.NO_ROUTE] only when neither
+ * the route store nor the navdata hub (a route the driver started in a navigation app) reports
+ * a route; when a route exists but no corridor can be built, the search falls back to a
+ * [DEFAULT_RADIUS_METERS] circle around the destination or the car (nearest first, no detour
+ * ranking), and [PortFailure.NO_LOCATION] when neither point is known.
  *
  * The car's configured connector (`charge_connector`) filters stations whose connectors the
  * source reports: a station without a fitting connector is dropped, and power and free
@@ -47,8 +53,10 @@ import kotlinx.coroutines.withTimeoutOrNull
  * power is below it or unknown.
  *
  * Stations are ordered nearest first, or by detour for a route search, and capped at
- * [MAX_MATCHES] with [ChargerSearchOutcome.Matches.totalFound] taken before the cap. The lookup
- * runs inside [SEARCH_BUDGET_MS], just under the tool budget, so a stalled chain answers
+ * [MAX_MATCHES] with [ChargerSearchOutcome.Matches.totalFound] taken before the cap. Context
+ * resolution (geocoding a text route destination or an area) and the charger lookup share
+ * [SEARCH_BUDGET_MS], just under [AssistantBudgets.TOOL_TIMEOUT_MS]: the lookup gets what the
+ * resolution left, at least [MIN_FETCH_BUDGET_MS], so a stalled chain answers
  * [PortFailure.TIMEOUT] itself; outcomes carry typed values only.
  */
 @Singleton
@@ -57,24 +65,30 @@ class ChargerService @Inject constructor(
     private val location: CurrentLocationSource,
     private val navigation: NavigationStateStore,
     private val geocoder: WeatherClient,
+    private val geocodeChain: GeocodeChain,
     private val settings: AssistantSettings,
 ) : ChargerPort {
 
-    /** Test seam: wall clock that rejects an active route older than [NavigationStateStore.MAX_ROUTE_AGE_MS]. */
+    /** Test seam: wall clock for the hub route read. */
     internal var nowMs: () -> Long = { System.currentTimeMillis() }
+
+    /** Test seam: monotonic clock (milliseconds) used to derive the charger lookup window. */
+    internal var monotonicMs: () -> Long = { System.nanoTime() / 1_000_000L }
 
     override suspend fun search(query: ChargerQuery): ChargerSearchOutcome =
         withTimeoutOrNull(AssistantBudgets.TOOL_TIMEOUT_MS) { searchWithinBudget(query) }
             ?: ChargerSearchOutcome.Failure(PortFailure.TIMEOUT)
 
     private suspend fun searchWithinBudget(query: ChargerQuery): ChargerSearchOutcome {
+        val startedMs = monotonicMs()
         val connector = settings.chargeConnector()
         val language = settings.voiceLanguage()
         val scope = when (val resolved = resolveScope(query, language)) {
             is ScopeOutcome.Rejected -> return ChargerSearchOutcome.Failure(resolved.reason)
             is ScopeOutcome.Ready -> resolved.scope
         }
-        val found = withTimeoutOrNull(SEARCH_BUDGET_MS) {
+        val lookupBudget = backendBudgetMs(monotonicMs() - startedMs)
+        val found = withTimeoutOrNull(lookupBudget) {
             chargers.find(scope.center.lat, scope.center.lon, scope.radiusMeters, connector)
         } ?: return ChargerSearchOutcome.Failure(PortFailure.TIMEOUT)
         return found.fold(
@@ -95,9 +109,10 @@ class ChargerService @Inject constructor(
             return ScopeOutcome.Ready(SearchScope(anchor, DEFAULT_RADIUS_METERS, anchor, routeAnchors = null))
         }
         val origin = location.current()
+        if (origin == null) Log.i(TAG, "search origin missing: ${describeFixGate()}")
         return when (query.near) {
-            PlaceNear.ROUTE -> routeScope(origin, language)
-            PlaceNear.DESTINATION -> destinationScope(language)
+            PlaceNear.ROUTE -> routeScope(origin)
+            PlaceNear.DESTINATION -> destinationScope(origin)
             PlaceNear.HERE -> {
                 val here = origin ?: return ScopeOutcome.Rejected(PortFailure.NO_LOCATION)
                 ScopeOutcome.Ready(SearchScope(here, DEFAULT_RADIUS_METERS, here, routeAnchors = null))
@@ -105,22 +120,79 @@ class ChargerService @Inject constructor(
         }
     }
 
-    private suspend fun routeScope(origin: RouteAnchor?, language: VoiceLanguage): ScopeOutcome {
-        val route = navigation.activeRoute(nowMs()) ?: return ScopeOutcome.Rejected(PortFailure.NO_ROUTE)
-        val geocode: suspend (String) -> RouteAnchor? = { name -> geocodeAny(geocoder, name, language) }
-        val anchors = routeAnchorChain(route, origin, geocode) ?: return ScopeOutcome.Rejected(PortFailure.NO_ROUTE)
-        val bounds = CorridorBounds.of(anchors) ?: return ScopeOutcome.Rejected(PortFailure.NO_ROUTE)
-        val center = RouteAnchor(bounds.centerLat(), bounds.centerLon())
-        val radius = bounds.coveringRadiusMeters().coerceIn(DEFAULT_RADIUS_METERS, MAX_RADIUS_METERS)
-        val scope = SearchScope(center, radius, reference = origin ?: anchors.first(), routeAnchors = anchors)
-        return ScopeOutcome.Ready(scope)
+    /**
+     * Scope of an on-route charger search: the corridor box when the route can be anchored, else
+     * the destination or car fallback. Only a missing route is `no_route`: one in neither the
+     * route store nor the navdata hub. A hub-only route with a destination in its route facts is
+     * geocoded like a stored one; without one the search runs around the car with
+     * [HUB_DESTINATION_UNKNOWN_HINT]. The route is resolved once within [ROUTE_ANCHOR_BUDGET_MS],
+     * and the resolved destination anchor is reused for the fallback.
+     */
+    private suspend fun routeScope(origin: RouteAnchor?): ScopeOutcome {
+        val route = when (val found = navigation.searchRoute(nowMs())) {
+            SearchRoute.None -> {
+                Log.i(TAG, "route search rejected: no stored route and no route from the navdata hub")
+                return ScopeOutcome.Rejected(PortFailure.NO_ROUTE)
+            }
+            SearchRoute.HubDestinationUnknown -> return hubDestinationUnknownScope(origin)
+            is SearchRoute.Known -> found.route
+        }
+        val anchors = withTimeoutOrNull(ROUTE_ANCHOR_BUDGET_MS) {
+            resolveRouteAnchors(route, origin, geocodeChain::anchor)
+        }
+        val chain = anchors?.chain
+        val bounds = chain?.let(CorridorBounds::of)
+        if (chain != null && bounds != null) {
+            val center = RouteAnchor(bounds.centerLat(), bounds.centerLon())
+            val radius = bounds.coveringRadiusMeters().coerceIn(DEFAULT_RADIUS_METERS, MAX_RADIUS_METERS)
+            val scope = SearchScope(center, radius, reference = origin ?: chain.first(), routeAnchors = chain)
+            return ScopeOutcome.Ready(scope)
+        }
+        if (anchors == null) {
+            Log.i(TAG, "route search: route anchor resolution timed out, falling back to destination or car")
+        } else {
+            Log.i(TAG, "route search: route stored but no corridor, falling back to destination or car")
+        }
+        val destination = anchors?.destination
+        val hint = if (destination != null) ROUTE_FALLBACK_DESTINATION_HINT else ROUTE_FALLBACK_CAR_HINT
+        return destinationOrCarScope(destination, origin, hint)
     }
 
-    private suspend fun destinationScope(language: VoiceLanguage): ScopeOutcome {
-        val route = navigation.activeRoute(nowMs()) ?: return ScopeOutcome.Rejected(PortFailure.NO_ROUTE)
-        val geocode: suspend (String) -> RouteAnchor? = { name -> geocodeAny(geocoder, name, language) }
-        val destination = routeDestinationAnchor(route, geocode) ?: return ScopeOutcome.Rejected(PortFailure.NO_ROUTE)
-        return ScopeOutcome.Ready(SearchScope(destination, DEFAULT_RADIUS_METERS, destination, routeAnchors = null))
+    /** Scope of a near-destination charger search; only a missing route is `no_route`. */
+    private suspend fun destinationScope(origin: RouteAnchor?): ScopeOutcome {
+        val route = when (val found = navigation.searchRoute(nowMs())) {
+            SearchRoute.None -> {
+                Log.i(TAG, "destination search rejected: no stored route and no route from the navdata hub")
+                return ScopeOutcome.Rejected(PortFailure.NO_ROUTE)
+            }
+            SearchRoute.HubDestinationUnknown -> return hubDestinationUnknownScope(origin)
+            is SearchRoute.Known -> found.route
+        }
+        val destination = withTimeoutOrNull(ROUTE_ANCHOR_BUDGET_MS) {
+            routeDestinationAnchor(route, geocodeChain::anchor)
+        }
+        if (destination != null) return destinationOrCarScope(destination, origin, hint = null)
+        Log.i(TAG, "destination search: destination point unknown, falling back to the car")
+        return destinationOrCarScope(destination = null, origin = origin, hint = DESTINATION_FALLBACK_CAR_HINT)
+    }
+
+    /** Scope for a route only the hub reports, whose destination is not visible: the car, with [HUB_DESTINATION_UNKNOWN_HINT]. */
+    private fun hubDestinationUnknownScope(origin: RouteAnchor?): ScopeOutcome {
+        Log.i(TAG, "route search: navigation active but destination not visible, searching near the car")
+        return destinationOrCarScope(destination = null, origin = origin, hint = HUB_DESTINATION_UNKNOWN_HINT)
+    }
+
+    /**
+     * Scope for a request whose route point is unavailable: a [DEFAULT_RADIUS_METERS] circle
+     * around the resolved [destination], else around the car. `NO_LOCATION` when neither is
+     * known; the route is stored, so this is never `no_route`. [hint] tells the model where the
+     * stations actually are, or is null when the destination resolved directly.
+     */
+    private fun destinationOrCarScope(destination: RouteAnchor?, origin: RouteAnchor?, hint: String?): ScopeOutcome {
+        val anchor = destination ?: origin ?: return ScopeOutcome.Rejected(PortFailure.NO_LOCATION)
+        return ScopeOutcome.Ready(
+            SearchScope(anchor, DEFAULT_RADIUS_METERS, anchor, routeAnchors = null, hint = hint),
+        )
     }
 
     private sealed interface ScopeOutcome {
@@ -131,14 +203,17 @@ class ChargerService @Inject constructor(
 
     /**
      * Anchors of one charger search: [center] and [radiusMeters] are handed to the charger
-     * client, [reference] measures the straight-line distance on the record and [routeAnchors]
-     * is the corridor chain that ranks and annotates a route search by detour.
+     * client, [reference] measures the straight-line distance on the record, [routeAnchors]
+     * is the corridor chain that ranks and annotates a route search by detour and [hint] is
+     * model-facing guidance carried in the outcome when the search fell back to another anchor
+     * (null when the request was honored as asked).
      */
     private data class SearchScope(
         val center: RouteAnchor,
         val radiusMeters: Int,
         val reference: RouteAnchor,
         val routeAnchors: List<RouteAnchor>?,
+        val hint: String? = null,
     )
 
     private fun matches(
@@ -155,7 +230,12 @@ class ChargerService @Inject constructor(
         val ordered = if (anchors != null) rankOnRoute(candidates, anchors) else candidates.sortedWith(DISTANCE_ORDER)
         val stations = ordered.take(query.limit.coerceIn(0, MAX_MATCHES)).map { it.record }
         Log.i(TAG, "charger search backend=${found.source.code} matches=${stations.size} total=${ordered.size}")
-        return ChargerSearchOutcome.Matches(stations, totalFound = ordered.size, backend = found.source.code)
+        return ChargerSearchOutcome.Matches(
+            stations,
+            totalFound = ordered.size,
+            backend = found.source.code,
+            hint = scope.hint?.takeIf { stations.isNotEmpty() },
+        )
     }
 
     /**
@@ -211,19 +291,23 @@ class ChargerService @Inject constructor(
         return Candidate(record, lat, lon)
     }
 
-    private fun ChargerStation.matchesNetwork(network: String): Boolean =
-        operator.orEmpty().contains(network, ignoreCase = true) || name.contains(network, ignoreCase = true)
-
     private data class Candidate(val record: ChargerRecord, val lat: Double, val lon: Double)
 
-    private companion object {
+    internal companion object {
         const val TAG = "ChargerService"
 
         /** The tool asks for at most five stations; a larger request is capped here. */
         const val MAX_MATCHES = 5
 
-        /** Client budget: just under the 10 s tool policy so the service answers `timeout` itself. */
+        /**
+         * Context resolution plus the charger lookup, measured from the start of the search,
+         * just under the 10 s tool timeout so the service answers `timeout` itself; the lookup
+         * gets what the resolution left, at least [MIN_FETCH_BUDGET_MS].
+         */
         const val SEARCH_BUDGET_MS = 9_500L
+
+        /** Smallest charger lookup window granted after context resolution used nearly all of [SEARCH_BUDGET_MS]. */
+        const val MIN_FETCH_BUDGET_MS = 1_000L
 
         /** Radius around the car, an area or the destination (the old 30 km default). */
         const val DEFAULT_RADIUS_METERS = 30_000
@@ -233,6 +317,35 @@ class ChargerService @Inject constructor(
 
         const val METERS_PER_KM = 1_000.0
 
-        val DISTANCE_ORDER: Comparator<Candidate> = compareBy<Candidate> { it.record.distanceKm ?: Double.MAX_VALUE }
+        /** Outcome hint for an on-route search with no corridor that fell back to the destination. */
+        const val ROUTE_FALLBACK_DESTINATION_HINT =
+            "No route corridor was available, so these stations are near the destination, not " +
+                "along the route. Say where they are; offer to search near the car or in an area."
+
+        /** Outcome hint for an on-route search with no corridor that fell back to the car. */
+        const val ROUTE_FALLBACK_CAR_HINT =
+            "No route corridor was available, so these stations are near the car, not along the " +
+                "route. Say where they are; offer to search near the destination or in an area."
+
+        /** Outcome hint for a near-destination search whose destination point is unknown. */
+        const val DESTINATION_FALLBACK_CAR_HINT =
+            "The destination point is unknown, so these stations are near the car, not near the " +
+                "destination. Say where they are; offer to search in an area."
+
+        private val DISTANCE_ORDER: Comparator<Candidate> = compareBy<Candidate> { it.record.distanceKm ?: Double.MAX_VALUE }
     }
 }
+
+/**
+ * Charger lookup window left from [ChargerService.SEARCH_BUDGET_MS] after [elapsedMs] of context
+ * resolution, never below [ChargerService.MIN_FETCH_BUDGET_MS]. Context resolution and the lookup
+ * share the search budget, so the anchor phase always leaves the lookup a workable window inside
+ * [AssistantBudgets.TOOL_TIMEOUT_MS].
+ */
+private fun backendBudgetMs(elapsedMs: Long): Long =
+    (ChargerService.SEARCH_BUDGET_MS - elapsedMs.coerceAtLeast(0L))
+        .coerceAtLeast(ChargerService.MIN_FETCH_BUDGET_MS)
+
+/** True when the station's operator or name contains [network], ignoring case. */
+private fun ChargerStation.matchesNetwork(network: String): Boolean =
+    operator.orEmpty().contains(network, ignoreCase = true) || name.contains(network, ignoreCase = true)

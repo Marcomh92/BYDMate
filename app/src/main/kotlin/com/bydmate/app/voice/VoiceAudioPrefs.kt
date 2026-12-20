@@ -1,6 +1,7 @@
 package com.bydmate.app.voice
 
 import android.content.SharedPreferences
+import android.media.AudioAttributes
 
 /**
  * Keys and pure resolvers for the assistant's audio output and media handling.
@@ -9,6 +10,7 @@ import android.content.SharedPreferences
  * is involved. Unknown persisted values fail closed to the safe defaults documented per property,
  * including values stored under the wrong preference type.
  */
+@Suppress("TooManyFunctions") // typed pref readers plus the pure route and stream resolvers
 object VoiceAudioPrefs {
 
     const val PREFS_NAME = "voice"
@@ -26,10 +28,22 @@ object VoiceAudioPrefs {
     /** Auto keeps the capability-detected BYD stream route as the primary output. */
     val DEFAULT_OUTPUT_ROUTE = AssistantOutputRoute.AUTO
 
-    // Android's STREAM_NOTIFICATION is 5 and USAGE_NOTIFICATION_EVENT is 10; kept as literals so
-    // the pure resolvers stay callable on the JVM without the Android framework stubs.
+    // Android stream id literals kept local so the pure resolvers stay callable on the JVM
+    // without the Android framework stubs. The media stream is 3; the accessibility stream is
+    // 10 (11 is the usage id USAGE_ASSISTANCE_ACCESSIBILITY, not a stream id).
+    private const val STREAM_VOICE_CALL = 0
+    private const val STREAM_SYSTEM = 1
+    private const val STREAM_RING = 2
+    private const val STREAM_MUSIC = 3
+    private const val STREAM_ALARM = 4
     private const val STREAM_NOTIFICATION = 5
+    private const val STREAM_ACCESSIBILITY = 10
     private const val USAGE_NOTIFICATION_EVENT = 10
+
+    // Stream ids the framework knows in AudioAttributes.Builder.setLegacyStreamType. Any other
+    // id (the BYD custom streams 14 and 17) is mapped by the device's audio policy or falls back
+    // to USAGE_UNKNOWN.
+    private val KNOWN_LEGACY_STREAMS = (STREAM_VOICE_CALL..STREAM_ACCESSIBILITY).toSet()
 
     /** Reads the assistant output gain percent (0..100), defaulting to 100. */
     fun volumePercent(prefs: SharedPreferences): Int = clampVolumePercent(
@@ -110,6 +124,63 @@ object VoiceAudioPrefs {
         AssistantOutputRoute.VOICE -> SherpaTtsEngine.BYD_STREAM_BTTS
         AssistantOutputRoute.NAVIGATION -> SherpaTtsEngine.BYD_STREAM_NAVI
         AssistantOutputRoute.NOTIFICATION -> STREAM_NOTIFICATION
+    }
+
+    /**
+     * Returns the legacy volume stream assistant speech plays on for [route]: its first output
+     * candidate, matching the engine's candidate order ("first resolvable candidate wins").
+     *
+     * A `Stream` candidate resolves to its own stock id (0..10) or, for a BYD custom id (17/14),
+     * through the same [AudioAttributes] the engine builds its track with; an unmapped custom id
+     * resolves to STREAM_MUSIC, so the framework would let speech share the stream the media
+     * policy lowers and callers keep the speak-phase volume guard active. A `Usage` candidate
+     * resolves through the device's speech attributes with a pure AOSP-equivalent fallback, so
+     * an explicit stock usage route (e.g. notifications, USAGE_NOTIFICATION_EVENT) reports its
+     * own stream. Appended fallback candidates are not folded in: this is only a prediction used
+     * until the engine has opened a track (see [SpeechStreamRecord], fed by [streamTypeForCandidate]
+     * with the candidate that was really opened). Never null.
+     */
+    fun speechOutputStreamType(route: AssistantOutputRoute, legacyHeadUnit: Boolean): Int {
+        val primary = outputRouteCandidates(route, legacyHeadUnit).firstOrNull() ?: return STREAM_MUSIC
+        return streamTypeForCandidate(primary)
+    }
+
+    /** Returns the legacy volume stream the framework maps a track opened for [candidate] to. */
+    fun streamTypeForCandidate(candidate: RouteCandidate): Int = when (candidate) {
+        is RouteCandidate.Stream -> legacyStreamForCandidate(candidate.streamType)
+        is RouteCandidate.Usage -> deviceStreamForUsage(candidate.usage) ?: usageStreamType(candidate.usage)
+    }
+
+    private fun legacyStreamForCandidate(streamType: Int): Int {
+        if (streamType in KNOWN_LEGACY_STREAMS) return streamType
+        return runCatching {
+            AudioAttributes.Builder().setLegacyStreamType(streamType).build().volumeControlStream
+        }.getOrNull() ?: STREAM_MUSIC
+    }
+
+    private fun deviceStreamForUsage(usage: Int): Int? = runCatching {
+        AudioAttributes.Builder()
+            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+            .setUsage(usage)
+            .build()
+            .volumeControlStream
+    }.getOrNull()
+
+    // Pure fallback mirroring the base AOSP AudioAttributes.toLegacyStreamType mapping, used when
+    // the device lookup cannot run (plain-JVM resolvers, framework mapping unavailable).
+    private fun usageStreamType(usage: Int): Int = when (usage) {
+        AudioAttributes.USAGE_NOTIFICATION,
+        AudioAttributes.USAGE_NOTIFICATION_COMMUNICATION_REQUEST,
+        AudioAttributes.USAGE_NOTIFICATION_COMMUNICATION_INSTANT,
+        AudioAttributes.USAGE_NOTIFICATION_COMMUNICATION_DELAYED,
+        AudioAttributes.USAGE_NOTIFICATION_EVENT -> STREAM_NOTIFICATION
+        AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY -> STREAM_ACCESSIBILITY
+        AudioAttributes.USAGE_ASSISTANCE_SONIFICATION -> STREAM_SYSTEM
+        AudioAttributes.USAGE_VOICE_COMMUNICATION,
+        AudioAttributes.USAGE_VOICE_COMMUNICATION_SIGNALLING -> STREAM_VOICE_CALL
+        AudioAttributes.USAGE_ALARM -> STREAM_ALARM
+        AudioAttributes.USAGE_NOTIFICATION_RINGTONE -> STREAM_RING
+        else -> STREAM_MUSIC
     }
 }
 

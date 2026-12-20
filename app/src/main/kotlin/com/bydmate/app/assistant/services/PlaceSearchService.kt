@@ -6,6 +6,7 @@ import android.util.Log
 import com.bydmate.app.agent.WeatherClient
 import com.bydmate.app.agent.contacts.ContactNormalizer
 import com.bydmate.app.agent.nav.NavigationStateStore
+import com.bydmate.app.agent.nav.parseRouteCoordinates
 import com.bydmate.app.agent.place.CurrentLocationSource
 import com.bydmate.app.agent.place.OpeningHoursParser
 import com.bydmate.app.agent.place.PlaceDetails
@@ -33,6 +34,7 @@ import com.bydmate.app.assistant.ports.PlaceSearchPort
 import com.bydmate.app.assistant.ports.PlaceSearchRequest
 import com.bydmate.app.assistant.ports.PortFailure
 import com.bydmate.app.data.automation.PlaceGeometry
+import com.bydmate.app.navdata.NavGuidanceHub
 import com.bydmate.app.voice.VoiceLanguage
 import java.util.Calendar
 import java.util.Locale
@@ -64,8 +66,20 @@ import kotlinx.coroutines.withTimeoutOrNull
  * for a route search. [PlaceRecord.travelMin] is added to a single match only when
  * [PlaceTravelTime] returns a measured drive (Routes matrix with a Maps key); without one the
  * field stays null, never an estimate. Every search runs inside
- * [AssistantBudgets.TOOL_TIMEOUT_MS]: [SEARCH_BUDGET_MS] for the backend lookup plus
- * [TRAVEL_ENRICHMENT_TIMEOUT_MS] for that enrichment.
+ * [AssistantBudgets.TOOL_TIMEOUT_MS]: context resolution (the area geocode, or a route's text
+ * destination and stops — the latter bounded by [ROUTE_ANCHOR_BUDGET_MS]) and the backend lookup
+ * share [SEARCH_BUDGET_MS] (the lookup gets what the resolution left,
+ * [MIN_FETCH_BUDGET_MS] at least), with [TRAVEL_ENRICHMENT_TIMEOUT_MS] reserved after them for
+ * the single-match enrichment.
+ *
+ * A stored route whose text destination or stop has no coordinates yet is re-anchored through
+ * [GeocodeChain] (Places text search, then the Android Geocoder), never the city-level weather
+ * geocoder that only serves `area`. A route-relative request fails with [PortFailure.NO_ROUTE]
+ * only when neither the route store nor the navdata hub (a route the driver started in a
+ * navigation app) reports a route; when a route exists but no corridor can be built (an
+ * unresolvable stop, or a single anchor with no live fix), the search falls back to the
+ * destination or to the car without detour ranking, and [PortFailure.NO_LOCATION] when neither
+ * point is known.
  *
  * [PlaceSearchOutcome.Matches.totalFound] is the match count before [PlaceSearchRequest.limit]
  * capped the list; the place and POI backends cap their own answer at five names, so the count
@@ -88,10 +102,11 @@ class PlaceSearchService @Inject constructor(
     private val location: CurrentLocationSource,
     private val navigation: NavigationStateStore,
     private val geocoder: WeatherClient,
+    private val geocodeChain: GeocodeChain,
     private val settings: AssistantSettings,
 ) : PlaceSearchPort {
 
-    /** Test seam: wall clock that rejects an active route older than [NavigationStateStore.MAX_ROUTE_AGE_MS]. */
+    /** Test seam: wall clock for the hub route read and the route-search timing. */
     internal var nowMs: () -> Long = { System.currentTimeMillis() }
 
     /** Test seam: minute of the day used to derive open status and closing/opening times. */
@@ -99,6 +114,9 @@ class PlaceSearchService @Inject constructor(
         val calendar = Calendar.getInstance()
         calendar.get(Calendar.HOUR_OF_DAY) * 60 + calendar.get(Calendar.MINUTE)
     }
+
+    /** Test seam: monotonic clock (milliseconds) used to derive the backend lookup window. */
+    internal var monotonicMs: () -> Long = { System.nanoTime() / 1_000_000L }
 
     override suspend fun search(request: PlaceSearchRequest): PlaceSearchOutcome =
         withTimeoutOrNull(AssistantBudgets.TOOL_TIMEOUT_MS) { searchWithinBudget(request) }
@@ -109,6 +127,7 @@ class PlaceSearchService @Inject constructor(
             ?: PlaceDetailsOutcome.Failure(PortFailure.TIMEOUT)
 
     private suspend fun searchWithinBudget(request: PlaceSearchRequest): PlaceSearchOutcome {
+        val startedMs = monotonicMs()
         val language = settings.voiceLanguage()
         val area = request.area?.trim().takeUnless { it.isNullOrEmpty() }
         val context = when (val resolved = resolveContext(area, request.near, language)) {
@@ -116,7 +135,8 @@ class PlaceSearchService @Inject constructor(
             is ContextOutcome.Ready -> resolved.context
         }
         val limit = request.limit.coerceIn(0, MAX_MATCHES)
-        val fetched = withTimeoutOrNull(SEARCH_BUDGET_MS) { fetch(request.query, context, language) }
+        val lookupBudget = backendBudgetMs(monotonicMs() - startedMs)
+        val fetched = withTimeoutOrNull(lookupBudget) { fetch(request.query, context, language) }
             ?: return PlaceSearchOutcome.Failure(PortFailure.TIMEOUT)
         return when (fetched) {
             is Fetched.Failure -> {
@@ -128,9 +148,19 @@ class PlaceSearchService @Inject constructor(
     }
 
     /**
+     * Backend lookup window left from [SEARCH_BUDGET_MS] after [elapsedMs] of context
+     * resolution, never below [MIN_FETCH_BUDGET_MS]. Context resolution and the lookup share
+     * [SEARCH_BUDGET_MS], so [TRAVEL_ENRICHMENT_TIMEOUT_MS] still fits inside
+     * [AssistantBudgets.TOOL_TIMEOUT_MS] after a slow anchor phase.
+     */
+    private fun backendBudgetMs(elapsedMs: Long): Long =
+        (SEARCH_BUDGET_MS - elapsedMs.coerceAtLeast(0L)).coerceAtLeast(MIN_FETCH_BUDGET_MS)
+
+    /**
      * Resolves where the search is anchored. [area] wins over [near]; `here` needs a live fix,
-     * a route-relative request needs a fresh assistant-tracked route, and a route needs a
-     * complete anchor chain (live fix or a waypoint, plus a resolvable destination).
+     * a route-relative request needs a route from the assistant-tracked store or the navdata hub
+     * (`no_route` when neither reports one). A missing origin is logged with the gate that refused
+     * the fix.
      */
     private suspend fun resolveContext(
         area: String?,
@@ -138,34 +168,97 @@ class PlaceSearchService @Inject constructor(
         language: VoiceLanguage,
     ): ContextOutcome {
         val origin = location.current()
+        if (origin == null) Log.i(TAG, "search origin missing: ${describeFixGate()}")
         return when {
             area != null -> {
                 val point = geocodeArea(geocoder, area, language)
                 val anchor = point.getOrNull() ?: return ContextOutcome.Rejected(point.geocodeFailure())
                 ContextOutcome.Ready(SearchContext(anchor, anchor, routeAnchors = null, origin = origin))
             }
-            near == PlaceNear.ROUTE -> {
-                val route = navigation.activeRoute(nowMs()) ?: return ContextOutcome.Rejected(PortFailure.NO_ROUTE)
-                val geocode: suspend (String) -> RouteAnchor? = { name -> geocodeAny(geocoder, name, language) }
-                val anchors = routeAnchorChain(route, origin, geocode)
-                    ?: return ContextOutcome.Rejected(PortFailure.NO_ROUTE)
-                val bounds = CorridorBounds.of(anchors) ?: return ContextOutcome.Rejected(PortFailure.NO_ROUTE)
-                val center = RouteAnchor(bounds.centerLat(), bounds.centerLon())
-                val reference = origin ?: anchors.first()
-                ContextOutcome.Ready(SearchContext(center, reference, routeAnchors = anchors, origin = origin))
-            }
-            near == PlaceNear.DESTINATION -> {
-                val route = navigation.activeRoute(nowMs()) ?: return ContextOutcome.Rejected(PortFailure.NO_ROUTE)
-                val geocode: suspend (String) -> RouteAnchor? = { name -> geocodeAny(geocoder, name, language) }
-                val destination = routeDestinationAnchor(route, geocode)
-                    ?: return ContextOutcome.Rejected(PortFailure.NO_ROUTE)
-                ContextOutcome.Ready(SearchContext(destination, destination, routeAnchors = null, origin = origin))
-            }
+            near == PlaceNear.ROUTE -> routeContext(origin)
+            near == PlaceNear.DESTINATION -> destinationContext(origin)
             else -> {
                 val here = origin ?: return ContextOutcome.Rejected(PortFailure.NO_LOCATION)
                 ContextOutcome.Ready(SearchContext(here, here, routeAnchors = null, origin = origin))
             }
         }
+    }
+
+    /**
+     * Context of an on-route search: the corridor chain when the route can be anchored, else the
+     * destination or car fallback. Only a missing route is `no_route`: one in neither the route
+     * store nor the navdata hub. A hub-only route with a destination in its route facts is
+     * geocoded like a stored one; without one the search runs near the car with
+     * [HUB_DESTINATION_UNKNOWN_HINT]. The route is geocoded once within [ROUTE_ANCHOR_BUDGET_MS],
+     * and the resolved destination anchor is reused for the fallback.
+     */
+    private suspend fun routeContext(origin: RouteAnchor?): ContextOutcome {
+        val route = when (val found = navigation.searchRoute(nowMs())) {
+            SearchRoute.None -> {
+                Log.i(TAG, "route search rejected: no stored route and no route from the navdata hub")
+                return ContextOutcome.Rejected(PortFailure.NO_ROUTE)
+            }
+            SearchRoute.HubDestinationUnknown -> return hubDestinationUnknownContext(origin)
+            is SearchRoute.Known -> found.route
+        }
+        val anchors = routeAnchorsWithinBudget(route, origin)
+        val chain = anchors?.chain
+        val bounds = chain?.let(CorridorBounds::of)
+        if (chain != null && bounds != null) {
+            val center = RouteAnchor(bounds.centerLat(), bounds.centerLon())
+            val reference = origin ?: chain.first()
+            return ContextOutcome.Ready(SearchContext(center, reference, routeAnchors = chain, origin = origin))
+        }
+        if (anchors == null) {
+            Log.i(TAG, "route search: route anchor resolution timed out, falling back to destination or car")
+        } else {
+            Log.i(TAG, "route search: route stored but no corridor, falling back to destination or car")
+        }
+        val destination = anchors?.destination
+        val hint = if (destination != null) ROUTE_FALLBACK_DESTINATION_HINT else ROUTE_FALLBACK_CAR_HINT
+        return destinationOrCarContext(destination, origin, hint)
+    }
+
+    /** Context of a near-destination search; only a missing route is `no_route`. */
+    private suspend fun destinationContext(origin: RouteAnchor?): ContextOutcome {
+        val route = when (val found = navigation.searchRoute(nowMs())) {
+            SearchRoute.None -> {
+                Log.i(TAG, "destination search rejected: no stored route and no route from the navdata hub")
+                return ContextOutcome.Rejected(PortFailure.NO_ROUTE)
+            }
+            SearchRoute.HubDestinationUnknown -> return hubDestinationUnknownContext(origin)
+            is SearchRoute.Known -> found.route
+        }
+        val destination = withTimeoutOrNull(ROUTE_ANCHOR_BUDGET_MS) {
+            routeDestinationAnchor(route, geocodeChain::anchor)
+        }
+        if (destination != null) return destinationOrCarContext(destination, origin, hint = null)
+        Log.i(TAG, "destination search: destination point unknown, falling back to the car")
+        return destinationOrCarContext(destination = null, origin = origin, hint = DESTINATION_FALLBACK_CAR_HINT)
+    }
+
+    /** Context for a route only the hub reports, whose destination is not visible: the car, with [HUB_DESTINATION_UNKNOWN_HINT]. */
+    private fun hubDestinationUnknownContext(origin: RouteAnchor?): ContextOutcome {
+        Log.i(TAG, "route search: navigation active but destination not visible, searching near the car")
+        return destinationOrCarContext(destination = null, origin = origin, hint = HUB_DESTINATION_UNKNOWN_HINT)
+    }
+
+    private suspend fun routeAnchorsWithinBudget(
+        route: NavigationStateStore.Route,
+        origin: RouteAnchor?,
+    ): RouteAnchors? = withTimeoutOrNull(ROUTE_ANCHOR_BUDGET_MS) {
+        resolveRouteAnchors(route, origin, geocodeChain::anchor)
+    }
+
+    /**
+     * Anchor for a request whose route point is unavailable: the resolved [destination] when
+     * known, else the car. `NO_LOCATION` when neither is known; the route is stored, so this is
+     * never `no_route`. [hint] tells the model where the results actually are, or is null when
+     * the destination resolved directly.
+     */
+    private fun destinationOrCarContext(destination: RouteAnchor?, origin: RouteAnchor?, hint: String?): ContextOutcome {
+        val anchor = destination ?: origin ?: return ContextOutcome.Rejected(PortFailure.NO_LOCATION)
+        return ContextOutcome.Ready(SearchContext(anchor, anchor, routeAnchors = null, origin = origin, hint = hint))
     }
 
     private sealed interface ContextOutcome {
@@ -180,13 +273,16 @@ class PlaceSearchService @Inject constructor(
      * search into detour ranking (null outside a route search) and [origin] is the car's live
      * position when known (the start of the travel-time enrichment). For an `area` search
      * [anchor] and [reference] are both the geocoded area point, so the distance is measured
-     * inside the area rather than from the car.
+     * inside the area rather than from the car. [hint] is model-facing guidance carried in the
+     * outcome when the search fell back to another anchor (null when the request was honored as
+     * asked).
      */
     private data class SearchContext(
         val anchor: RouteAnchor,
         val reference: RouteAnchor,
         val routeAnchors: List<RouteAnchor>?,
         val origin: RouteAnchor?,
+        val hint: String? = null,
     )
 
     private suspend fun fetch(query: String, context: SearchContext, language: VoiceLanguage): Fetched {
@@ -219,7 +315,9 @@ class PlaceSearchService @Inject constructor(
             )
             PoiSearchResult.NoCandidates, PoiSearchResult.Unreachable ->
                 Fetched.Places(emptyList(), configuredBackendLabel())
-            PoiSearchResult.NoRoute -> Fetched.Failure(PortFailure.NO_ROUTE)
+            // The corridor was built before this call, so a missing one here is a backend failure,
+            // not "no route" (that status is reserved for a missing stored route).
+            PoiSearchResult.NoRoute -> Fetched.Failure(PortFailure.FAILED)
             is PoiSearchResult.Failed -> Fetched.Failure(poiFailure(result.reason))
         }
     }
@@ -273,7 +371,12 @@ class PlaceSearchService @Inject constructor(
         val capped = ordered.take(limit)
         val places = if (capped.size == 1) listOf(enrichTravel(capped.single(), context)) else capped
         Log.i(TAG, "place search backend=${fetched.backend} matches=${places.size} total=${ordered.size}")
-        return PlaceSearchOutcome.Matches(places = places, totalFound = ordered.size, backend = fetched.backend)
+        return PlaceSearchOutcome.Matches(
+            places = places,
+            totalFound = ordered.size,
+            backend = fetched.backend,
+            hint = context.hint?.takeIf { places.isNotEmpty() },
+        )
     }
 
     /**
@@ -424,14 +527,22 @@ class PlaceSearchService @Inject constructor(
         }
     }
 
-    private companion object {
+    internal companion object {
         const val TAG = "PlaceSearchService"
 
         /** The tool asks for at most five matches; a larger request is capped here. */
         const val MAX_MATCHES = 5
 
-        /** Backend lookup budget; the rest of the 10 s tool budget is reserved for travel enrichment. */
+        /**
+         * Context resolution plus the backend lookup, measured from the start of the search:
+         * the lookup gets what the resolution left (at least [MIN_FETCH_BUDGET_MS]), so
+         * resolution + lookup + [TRAVEL_ENRICHMENT_TIMEOUT_MS] stays inside the 10 s tool
+         * timeout (8 + 1.5 = 9.5 s).
+         */
         const val SEARCH_BUDGET_MS = 8_000L
+
+        /** Smallest backend lookup window granted after context resolution used nearly all of [SEARCH_BUDGET_MS]. */
+        const val MIN_FETCH_BUDGET_MS = 1_000L
 
         /** Budget for the single-match travel-time lookup; on expiry the field is simply omitted. */
         const val TRAVEL_ENRICHMENT_TIMEOUT_MS = 1_500L
@@ -449,6 +560,21 @@ class PlaceSearchService @Inject constructor(
         val ROUTE_ORDER: Comparator<PlaceRecord> = compareBy<PlaceRecord> { it.openNow == false }
             .thenBy { it.detourMin ?: Int.MAX_VALUE }
             .thenBy { it.distanceKm ?: Double.MAX_VALUE }
+
+        /** Outcome hint for an on-route search with no corridor that fell back to the destination. */
+        const val ROUTE_FALLBACK_DESTINATION_HINT =
+            "No route corridor was available, so these results are near the destination, not along " +
+                "the route. Say where they are; offer to search near the car or in an area."
+
+        /** Outcome hint for an on-route search with no corridor that fell back to the car. */
+        const val ROUTE_FALLBACK_CAR_HINT =
+            "No route corridor was available, so these results are near the car, not along the " +
+                "route. Say where they are; offer to search near the destination or in an area."
+
+        /** Outcome hint for a near-destination search whose destination point is unknown. */
+        const val DESTINATION_FALLBACK_CAR_HINT =
+            "The destination point is unknown, so these results are near the car, not near the " +
+                "destination. Say where they are; offer to search in an area."
     }
 }
 
@@ -558,15 +684,63 @@ internal const val DETOUR_ESTIMATE_METERS_PER_MINUTE = 833.0
 private const val METERS_PER_KM = 1_000.0
 private const val SECONDS_PER_MINUTE = 60
 
-/** The assistant-tracked route while it is still active; null when there is none or it is too old. */
-internal fun NavigationStateStore.activeRoute(nowMs: Long): NavigationStateStore.Route? {
-    val route = current() ?: return null
-    return route.takeIf { nowMs - it.startedAtMs <= NavigationStateStore.MAX_ROUTE_AGE_MS }
+/**
+ * The assistant-tracked route; null when there is none. No age cut: the route end watcher owns the
+ * four-hour ceiling and keeps a moving car's route, so a search must not drop it earlier.
+ */
+internal fun NavigationStateStore.activeRoute(): NavigationStateStore.Route? = current()
+
+/** Provider id of the synthetic route built from a route only the navdata hub reports. */
+private const val HUB_ROUTE_PROVIDER_ID = "navdata"
+
+/**
+ * The route a route-relative search runs against: the assistant-tracked one, else a route the
+ * driver started in a navigation app that only the navdata hub reports (the route status and
+ * the `<context route>` read the same hub).
+ */
+internal sealed interface SearchRoute {
+    /** A route with a destination text to anchor on. */
+    data class Known(val route: NavigationStateStore.Route) : SearchRoute
+
+    /** The hub reports a route but names no destination, so only the car can anchor a search. */
+    data object HubDestinationUnknown : SearchRoute
+
+    /** Neither the route store nor the hub reports a route. */
+    data object None : SearchRoute
 }
 
 /**
- * Destination point of [route]: its stored coordinates when known, else the geocoded
- * [NavigationStateStore.Route.destination]; null when the destination cannot be resolved.
+ * Resolves the [SearchRoute] at [nowMs]. A hub-only route that carries a destination in its
+ * route facts becomes a [SearchRoute.Known] route without stops, so it takes the same geocode and
+ * corridor path as a stored route.
+ */
+internal fun NavigationStateStore.searchRoute(nowMs: Long): SearchRoute {
+    activeRoute()?.let { return SearchRoute.Known(it) }
+    val reported = NavGuidanceHub.reportedRoute(nowMs) ?: return SearchRoute.None
+    val destination = reported.facts.destination.trim()
+    if (destination.isEmpty()) return SearchRoute.HubDestinationUnknown
+    val route = NavigationStateStore.Route(
+        providerId = HUB_ROUTE_PROVIDER_ID,
+        destination = destination,
+        waypoints = emptyList(),
+        startedAtMs = nowMs,
+    )
+    return SearchRoute.Known(route)
+}
+
+/**
+ * Model-facing hint for a route-relative search while the hub reports a route without a
+ * destination: the results are around the car.
+ */
+internal const val HUB_DESTINATION_UNKNOWN_HINT =
+    "Navigation is active but its destination is not visible, so these results are near the car, " +
+        "not along the route. Say where they are; ask where the driver is heading to search along the route."
+
+/**
+ * Destination point of [route]: its stored coordinates when known (committed from `navigate`'s
+ * resolution or parsed by the provider), a `lat,lon` destination query next, else the
+ * [GeocodeChain]-backed [geocode] of [NavigationStateStore.Route.destinationQuery] (the routing
+ * query, not the display label); null when the destination cannot be resolved.
  */
 internal suspend fun routeDestinationAnchor(
     route: NavigationStateStore.Route,
@@ -575,33 +749,64 @@ internal suspend fun routeDestinationAnchor(
     val lat = route.destinationLat?.takeIf { it.isFinite() }
     val lon = route.destinationLon?.takeIf { it.isFinite() }
     if (lat != null && lon != null) return RouteAnchor(lat, lon)
-    return geocode(route.destination)
+    val parsed = parseRouteCoordinates(route.destinationQuery)
+    if (parsed != null) return RouteAnchor(parsed.first, parsed.second)
+    return geocode(route.destinationQuery)
 }
 
 /**
- * Anchors of [route] in travel order: the live [origin] when known, every waypoint and the
- * destination. Null when a waypoint or the destination cannot be resolved, because a partial
- * chain would rank places against a route the driver is not driving (INV-309/310).
+ * Resolved points of [route] for a route-relative search: [destination] and, when the car
+ * position and every stop resolve, [chain] in travel order (the live origin when known, every
+ * waypoint, the destination). [chain] is null when a waypoint or the destination cannot be
+ * resolved, because a partial chain would rank places against a route the driver is not driving
+ * (INV-309/310); [destination] still carries the resolved destination point for the fallback.
  */
-internal suspend fun routeAnchorChain(
+internal data class RouteAnchors(
+    val destination: RouteAnchor?,
+    val chain: List<RouteAnchor>?,
+)
+
+/**
+ * Resolves [route]'s destination and stop chain, geocoding the destination at most once so a
+ * fallback search reuses [RouteAnchors.destination]. A coordinate waypoint (`lat,lon`) is taken
+ * as is; any other text is resolved through [geocode].
+ */
+internal suspend fun resolveRouteAnchors(
     route: NavigationStateStore.Route,
     origin: RouteAnchor?,
     geocode: suspend (String) -> RouteAnchor?,
-): List<RouteAnchor>? {
+): RouteAnchors {
+    currentCoroutineContext().ensureActive()
+    val destination = routeDestinationAnchor(route, geocode)
+        ?: return RouteAnchors(destination = null, chain = null)
     val anchors = ArrayList<RouteAnchor>()
     if (origin != null) anchors += origin
     for (waypoint in route.waypoints) {
         currentCoroutineContext().ensureActive()
-        anchors += geocode(waypoint) ?: return null
+        anchors += waypointAnchor(waypoint, geocode) ?: return RouteAnchors(destination, chain = null)
     }
-    currentCoroutineContext().ensureActive()
-    anchors += routeDestinationAnchor(route, geocode) ?: return null
-    return anchors
+    anchors += destination
+    return RouteAnchors(destination, anchors)
 }
 
-/** Geocodes [name] to a route anchor; null when the place is unknown or the geocoder failed. */
-internal suspend fun geocodeAny(geocoder: WeatherClient, name: String, language: VoiceLanguage): RouteAnchor? =
-    geocoder.geocode(name, language).getOrNull()?.let { RouteAnchor(it.lat, it.lon) }
+/**
+ * Budget for resolving a stored route's destination and stops (geocoding text) in a
+ * route-relative search; on expiry the route counts as unanchored and the fallback runs with the
+ * car anchor while the backend lookup still gets what is left of the search window (at least
+ * 1 s). Anchor resolution + lookup + travel enrichment (3 + 5 + 1.5 = 9.5 s at the limit) stay
+ * inside the 10 s tool timeout.
+ */
+internal const val ROUTE_ANCHOR_BUDGET_MS = 3_000L
+
+/** A waypoint is either `lat,lon` text or an address to geocode; null when neither resolves. */
+private suspend fun waypointAnchor(
+    waypoint: String,
+    geocode: suspend (String) -> RouteAnchor?,
+): RouteAnchor? {
+    val parsed = parseRouteCoordinates(waypoint)
+    if (parsed != null) return RouteAnchor(parsed.first, parsed.second)
+    return geocode(waypoint)
+}
 
 /** Geocodes an area name to the anchor of a search. */
 internal suspend fun geocodeArea(

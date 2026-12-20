@@ -33,9 +33,15 @@ sealed interface LookupPresentation {
     /** A `found` result naming its single entity; it may be recorded as `SPOKEN_SINGLE`. */
     data class Found(val ref: EntityRef, val name: String) : LookupPresentation
 
-    /** A `multiple` result; its entities count only through a visible card or a pick. */
+    /**
+     * A `multiple` result; its entities count only through a visible card, a pick or — with cards
+     * off — the options a played or displayed reply names ([PresentationLog.recordReplyListItems]).
+     */
     data class Multiple(val refs: List<EntityRef>) : LookupPresentation
 }
+
+/** One option of a `multiple` lookup result: the entity [ref] and the [name] a reply names it by. */
+data class LookupMatch(val ref: EntityRef, val name: String)
 
 /**
  * Per-conversation record of which entities the driver actually saw, heard as a single result,
@@ -46,6 +52,7 @@ sealed interface LookupPresentation {
  * with its conversation. Time comes from [clock] in milliseconds of one monotonic domain, so
  * tests can drive the 10-minute window with a fake clock.
  */
+@Suppress("TooManyFunctions") // one locked log: card/reply/pick recorders, gate queries and snapshots
 class PresentationLog(private val clock: () -> Long = { System.nanoTime() / NANOS_PER_MS }) {
     private val records = mutableListOf<Presentation>()
 
@@ -80,8 +87,9 @@ class PresentationLog(private val clock: () -> Long = { System.nanoTime() / NANO
      * [replyText] is recorded, as `SPOKEN_SINGLE`; the name match is case-insensitive,
      * whitespace-normalized and bounded to whole names (the characters around the match must not
      * be letters or digits, so `An` does not match `can't`). A [LookupPresentation.Multiple]
-     * result records nothing: its entities count only through a visible card or a pick. Returns
-     * the recorded ref, or null when nothing was recorded.
+     * result records nothing here: its entities count only through a visible card, a pick or,
+     * with cards off, the options a reply names ([recordReplyListItems]). Returns the recorded
+     * ref, or null when nothing was recorded.
      */
     @Synchronized
     fun recordReply(
@@ -94,6 +102,29 @@ class PresentationLog(private val clock: () -> Long = { System.nanoTime() / NANO
         if (!replyNamesEntity(found.name, replyText)) return null
         records += Presentation(found.ref, turnId, PresentationHow.SPOKEN_SINGLE, atMs)
         return found.ref
+    }
+
+    /**
+     * Records the options of a `multiple` lookup result that a played or displayed reply named
+     * while cards are off (Section 4.8): each [LookupMatch] whose name appears in [replyText] is
+     * recorded as `LIST_ITEM` in [turnId], using the same whole-name match as [recordReply].
+     * Options the reply does not name record nothing. Returns the recorded refs in [matches]
+     * order.
+     */
+    @Synchronized
+    fun recordReplyListItems(
+        matches: List<LookupMatch>,
+        replyText: String,
+        turnId: Long,
+        atMs: Long = clock(),
+    ): List<EntityRef> {
+        val recorded = ArrayList<EntityRef>()
+        for (match in matches) {
+            if (!replyNamesEntity(match.name, replyText)) continue
+            records += Presentation(match.ref, turnId, PresentationHow.LIST_ITEM, atMs)
+            recorded += match.ref
+        }
+        return recorded
     }
 
     /**

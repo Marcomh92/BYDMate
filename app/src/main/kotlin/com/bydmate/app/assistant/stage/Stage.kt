@@ -36,15 +36,27 @@ import com.bydmate.app.voice.VoiceLanguage
  * [StageSpeech] (P2-U4), the transcript is [TranscriptSink] and microphone guidance is
  * [ListeningOutputSink]. The bridge (P2-U4) drives it through [onUserUtterance], [onTurnStarted],
  * [onTurnOutput], [interrupt], [closeByDriver], [closeForPick], [onSessionEnded],
- * [onDriverSpeaking], [announceButtonConfirmation], [announceCall] and [onDialOutcome]. Every
- * delay goes through [StageScheduler] and every reading through [clock] (monotonic) or
- * [wallClock] (epoch), so tests run the timelines on virtual time.
+ * [onDriverSpeaking], [announceButtonConfirmation], [announceCall] and [onDialOutcome]. A model
+ * reply that reached the driver (audio started, or the turn was displayed only) is reported
+ * through the [onReplyPresented] observer. Every delay goes through [StageScheduler] and every
+ * reading through [clock] (monotonic) or [wallClock] (epoch), so tests run the timelines on
+ * virtual time.
  *
- * Thread-safe: the bridge, the speech listener and the scheduler call in from different threads
- * and every state change is guarded by one lock. The sinks and the [onSurfaceEvent] observer are
- * called while the Stage holds that lock, on the bridge's or the scheduler's thread (card surface,
- * speech, transcript, listening output, dialer, surface events): they must not block and must not
- * call back into the Stage.
+ * A card exists in two steps: [CardSurface.showCard] stages a pending candidate, and the card
+ * becomes the confirmed visible card only when the surface reports [CardSurfaceEvent.Attached]
+ * through its callback. A refused or failed show drops the candidate (`not_shown`) and leaves
+ * the previous visible card and its countdown in place; a surface dismissal hides the visible
+ * card as [CardHideReason.SURFACE_DISMISSED]. The candidate's countdown starts, pauses and
+ * expires like the visible card's.
+ *
+ * Thread-safe: the bridge, the speech listener, the scheduler and the card surface callback call
+ * in from different threads and every state change is guarded by one lock. The sinks and the
+ * [onSurfaceEvent] and [onReplyPresented] observers are called while the Stage holds that lock,
+ * on the bridge's, the scheduler's, the speech listener's or the surface callback's thread (card
+ * surface, speech, transcript, listening output, dialer, surface events, reply presentations):
+ * they must not block and must not call back into the Stage.
+ * The Stage never waits on the main thread; a surface callback re-enters the lock briefly
+ * (reentrantly when a main-thread `showCard` reports [CardSurfaceEvent.Attached] synchronously).
  *
  * Ordering contract for the bridge: [onTurnStarted] returns a token identifying the turn; pass it
  * to [onTurnOutput]. An output whose token matches no awaiting turn (interrupted, superseded by a
@@ -52,7 +64,7 @@ import com.bydmate.app.voice.VoiceLanguage
  * the current turn. After [interrupt] the interrupted turn is already accounted for, so do not
  * forward its output at all.
  */
-@Suppress("TooManyFunctions", "LongParameterList") // one method per bridge/ScreenState interaction; the ports are the constructor
+@Suppress("TooManyFunctions", "LongParameterList", "LargeClass") // one method per bridge/ScreenState interaction, one lock for the whole timeline; the ports are the constructor
 class Stage(
     private val settings: AssistantSettings,
     private val speech: StageSpeech,
@@ -66,6 +78,7 @@ class Stage(
     private val phrases: PhraseCatalog = PhraseCatalog(),
     private val clock: () -> Long = { System.nanoTime() / 1_000_000L },
     private val wallClock: () -> Long = { System.currentTimeMillis() },
+    private val onReplyPresented: (ReplyPresentation) -> Unit = {},
 ) : ScreenState {
     private val lock = Any()
     private val speechPolicy = SpeechPolicy(phrases)
@@ -77,6 +90,8 @@ class Stage(
     private var activeTurn: TurnTimeline? = null
     private var activeSpeech: SpeechBatch? = null
     private var visible: VisibleEntry? = null
+    private var pendingShow: PendingShow? = null
+    private var showSequence = 0L
     private var listening: ListeningWindow? = null
     private var pendingCall: PendingCall? = null
     private var driverSpeaking = false
@@ -115,7 +130,9 @@ class Stage(
      * tool runs. Typed turns get none; the "Wait cue" setting turns it off.
      *
      * A running turn's speech stops here, so a visible entity or info card that still awaited the
-     * anchor's audio end starts its own countdown now and expires normally.
+     * anchor's audio end starts its own countdown now and expires normally. An open listening
+     * window of the previous turn is cancelled through the listening sink
+     * ([ListeningOutput.Cancel]), so the voice session does not close on its old timer.
      *
      * Returns the token that identifies this turn; pass it to [onTurnOutput]. When the turn barges
      * in on speech or on a running turn, the bridge calls [interrupt] first so the interruption is
@@ -149,8 +166,14 @@ class Stage(
      *
      * A [TurnOutcome.CANCELLED] output drops the turn's staged surfaces and keeps the visible
      * card. With cards off no card is presented: a list card's options (at most three) are spoken
-     * instead and everything else is dropped. A typed turn is displayed only: nothing is spoken,
-     * the length backstop is not applied and a started call queues no speech failure.
+     * instead and everything else is dropped. A typed turn is displayed only: nothing is spoken
+     * and the length backstop is not applied. A started call from a displayed turn (typed, or
+     * speech unavailable) dials at once without queuing `call announcement failed`: that event
+     * is reserved for an announcement whose audio stalled.
+     *
+     * A voice turn whose reply is only displayed (TTS off) keeps the session open for a reading
+     * dwell, clamp(2 s + 50 ms per character, 4 s, 12 s), or for the follow-up window when that
+     * is longer; a typed turn or a started call gets none.
      *
      * Returns true when the output was applied to the awaiting turn; false when [turnToken]
      * matched no awaiting turn (the output was ignored as stale, so surfaces it staged were not
@@ -164,6 +187,7 @@ class Stage(
         synchronized(lock) {
             val turn = resolveTurn(output, turnToken) ?: return false
             turn.awaitingOutput = false
+            turn.isTyped = output.origin == TurnOrigin.TYPED
             cancelWaitCue(turn)
             if (output.outcome == TurnOutcome.CANCELLED) {
                 finishCancelledTurn(turn)
@@ -177,7 +201,8 @@ class Stage(
             if (spoken) turn.replyMessageIndex = if (mainRole == SpeechRole.REPLY) 0 else null
             val batch = if (spoken) startBatch(BatchRole.TURN, turn, messages, announcePending) else null
             if (batch == null) {
-                finishDisplayedTurn(turn, messages, spoken && announcePending != null, pending)
+                val readOnly = output.origin != TurnOrigin.TYPED && pending == null
+                finishDisplayedTurn(turn, messages, pending, readOnly)
                 return true
             }
             // A synchronous speech double may have drained inside startBatch.
@@ -191,9 +216,21 @@ class Stage(
      * True while the post-reply listening window is open (Section 4.10): the microphone keeps
      * listening after the turn's speech drained and before the window timer or a card close ends
      * it. The bridge samples this when a voice utterance arrives to decide whether that answer
-     * is a voice confirmation of an open proposal (Section 4.9).
+     * is a voice confirmation of an open proposal (Section 4.9). A reading hold that only delays
+     * the session close ([ListeningWindow.closeOnly]) is not an open window.
      */
-    fun isListeningWindowOpen(): Boolean = synchronized(lock) { listening != null }
+    fun isListeningWindowOpen(): Boolean = synchronized(lock) { listening?.closeOnly == false }
+
+    /**
+     * Drops the open listening window without reporting [ListeningOutput.Cancel], for a window
+     * the voice layer no longer holds: an offline command claimed the utterance (the voice layer
+     * dropped its own window and arms the command's follow-up itself; the Stage's old timer
+     * would otherwise close the session inside that follow-up), or the voice layer could not
+     * open a session for the window.
+     */
+    fun dropListeningWindow() {
+        synchronized(lock) { cancelListening(report = false) }
+    }
 
     /**
      * Records [output] on [turn], plans its speech into [messages] and stages its surfaces plus
@@ -234,24 +271,30 @@ class Stage(
 
     /**
      * Interrupts the current speech and turn timeline (Section 4.10): stops TTS, drops the turn's
-     * staged surfaces, keeps the visible card (its countdown starts now when it awaited the
-     * anchor's audio end) and, when the model's timeline was cut (a live turn or a turn's own
-     * speech), queues `your reply was interrupted after: "<heard>"` with only the final-reply text
-     * the driver actually heard. Stopping a pure app phrase (a button confirmation, the call
-     * announcement of a card-button call) queues no reply-interrupted line. A pending call
-     * announcement keeps its dial deadline.
+     * staged surfaces, keeps the visible card and a pending card candidate (their countdowns
+     * start now when they awaited the anchor's audio end) and, when the model's timeline was cut
+     * (a live turn or a turn's own speech), queues `your reply was interrupted after: "<heard>"`
+     * with only the final-reply text the driver actually heard. Stopping a pure app phrase (a
+     * button confirmation, the call announcement of a card-button call) queues no
+     * reply-interrupted line. A pending call announcement keeps its dial deadline.
      *
      * After this call the bridge must not forward the interrupted turn's output: the interruption
      * is already recorded and the turn's staged surfaces are already dropped.
+     *
+     * An open listening window is cancelled and reported to the listening sink as
+     * [ListeningOutput.Cancel]. [retainListening] keeps it instead (a card tap: the visible card
+     * stays on screen, so the card-hide rule or the next turn decides whether the microphone
+     * closes; a card-linked window that the tap's card action hides closes through the
+     * close-on-card-hide rule before anything cancels it).
      */
-    fun interrupt(): InterruptResult {
+    fun interrupt(retainListening: Boolean = false): InterruptResult {
         synchronized(lock) {
             val turn = activeTurn
             val batch = activeSpeech
             val heard = heardText(batch?.takeIf { it.role == BatchRole.TURN })
             val cutModelOutput = turn != null || batch?.role == BatchRole.TURN
             val interrupted = cutModelOutput || batch != null
-            cancelListening()
+            if (!retainListening) cancelListening()
             if (batch != null) stopActiveSpeech(batch)
             if (turn != null) {
                 cancelTurnTimers(turn)
@@ -267,16 +310,19 @@ class Stage(
 
     /**
      * The driver dismissed the visible card (the close control or a Cancel button; Section 4.11):
-     * hides it and, when [emitEvent] is true, queues `card kN (<kind>) closed by the driver`.
+     * hides it — dropping a still-pending card candidate as unshown — and, when [emitEvent] is
+     * true, queues `card kN (<kind>) closed by the driver`.
      *
      * P2-U4 passes false for a confirmation card whose proposal emits its own
-     * `confirmation for <action> <name> cancelled` line. Returns the hidden card, or null when the
-     * screen is clear.
+     * `confirmation for <action> <name> cancelled` line. A card-linked listening window closes
+     * through the card-hide rule as the card hides; any other open window stays for its timer.
+     * Returns the hidden card, or null when the screen is clear.
      */
     fun closeByDriver(emitEvent: Boolean = true): VisibleCard? {
         synchronized(lock) {
             val entry = visible ?: return null
             val line = if (emitEvent) ConversationEvents.cardClosedByDriver(entry.card.id, entry.visible) else null
+            pendingShow?.let { dropPendingShow(it, CardHideReason.CLOSED_BY_DRIVER) }
             hideVisible(entry, CardHideReason.CLOSED_BY_DRIVER, line)
             return entry.visible
         }
@@ -285,14 +331,26 @@ class Stage(
     /**
      * A tap on a list row hid the list card (Section 4.11): picking is communicated by the
      * `<driver_pick>` turn itself, so no card event is queued and the new turn's listening window
-     * replaces the current one. Returns false when [cardId] is not the visible card.
+     * replaces the current one. A pending candidate (the picked card itself, or a newer card
+     * still attaching) is dropped unshown. Returns false when [cardId] is neither the visible
+     * card nor the pending candidate.
+     *
+     * The open window is cancelled before the card hides so the pick never closes the voice
+     * session: the card-hide rule protects a card the driver dismissed, while a pick is answered
+     * by the `CARD_TAP` turn whose speech opens a fresh window.
      */
     fun closeForPick(cardId: String): Boolean {
         synchronized(lock) {
-            val entry = visible ?: return false
-            if (entry.card.id != cardId) return false
+            val entry = visible?.takeIf { it.card.id == cardId }
+            if (entry != null) {
+                cancelListening()
+                pendingShow?.let { dropPendingShow(it, CardHideReason.PICKED) }
+                hideVisible(entry, CardHideReason.PICKED, null)
+                return true
+            }
+            val candidate = pendingShow?.takeIf { it.card.id == cardId } ?: return false
             cancelListening()
-            hideVisible(entry, CardHideReason.PICKED, null)
+            dropPendingShow(candidate, CardHideReason.PICKED)
             return true
         }
     }
@@ -300,57 +358,94 @@ class Stage(
     /**
      * The driver confirmed a visible confirmation card (Section 4.9): the card closes as
      * confirmed, with no card event line of its own — the gate proposal is already CONFIRMED and
-     * the confirm tap starts the call announcement or dial — and the next listening window
-     * replaces the current one. Returns false when [cardId] is not the visible card.
+     * the confirm tap starts the call announcement or dial.
+     *
+     * The card-linked listening window is cancelled (reported as [ListeningOutput.Cancel]) and the
+     * card hides **without** the card-hide rule's `Close`: the confirmed action owns the session's
+     * end — a call closes it after the dial (`closeVoiceSession`), a successful other action
+     * closes it itself, and a failed or warned action starts a `CARD_ACTION` turn that speaks and
+     * opens its own listening window on the still-open session. A tap-time `Close` would race the
+     * asynchronous session-end teardown against the call announcement and the `CARD_ACTION`
+     * turn. The card-hide rule still applies to a driver dismissal, cancellation and expiry.
+     * A pending candidate (this card or a newer one still attaching) is dropped unshown; returns
+     * false when [cardId] is neither the visible card nor the pending candidate.
      */
     fun closeConfirmed(cardId: String): Boolean {
         synchronized(lock) {
-            val entry = visible ?: return false
-            if (entry.card.id != cardId) return false
+            val entry = visible?.takeIf { it.card.id == cardId }
+            if (entry != null) {
+                cancelListening()
+                pendingShow?.let { dropPendingShow(it, CardHideReason.CLOSED) }
+                hideVisible(entry, CardHideReason.CLOSED, null, applyCardHideRule = false)
+                return true
+            }
+            val candidate = pendingShow?.takeIf { it.card.id == cardId } ?: return false
             cancelListening()
-            hideVisible(entry, CardHideReason.CLOSED, null)
+            dropPendingShow(candidate, CardHideReason.CLOSED)
             return true
         }
     }
 
     /**
-     * The voice session ended (Section 4.10): a visible list or confirmation closes with
-     * `card kN (list|confirmation) closed: voice session ended`; an entity or info card expires
-     * normally on its own timer, its countdown starting now when it still awaited the anchor's
-     * audio end (speech stops here, so that audio end never arrives).
+     * The voice session ended (Section 4.10): the open listening window is cancelled (reported as
+     * [ListeningOutput.Cancel]) and the turn timeline abandoned; a visible list or confirmation
+     * closes with `card kN (list|confirmation) closed: voice session ended` and a pending list or
+     * confirmation candidate is dropped unshown; an entity or info card expires normally on its
+     * own timer, its countdown starting now when it still awaited the anchor's audio end (speech
+     * stops here, so that audio end never arrives).
      */
     fun onSessionEnded() {
         synchronized(lock) {
             cancelListening()
             activeTurn?.let { abandonTurn(it, SurfaceDropReason.INTERRUPTED) }
             activeSpeech?.let(::stopActiveSpeech)
-            val entry = visible ?: return
-            val kind = entry.visible.kind
-            if (isListOrConfirmation(kind)) {
-                hideVisible(entry, CardHideReason.SESSION_ENDED, ConversationEvents.cardClosedSessionEnd(entry.card.id, kind))
-            } else {
-                startVisibleCountdown()
+            val entry = visible
+            if (entry != null && isListOrConfirmation(entry.visible.kind)) {
+                hideVisible(
+                    entry,
+                    CardHideReason.SESSION_ENDED,
+                    ConversationEvents.cardClosedSessionEnd(entry.card.id, entry.visible.kind),
+                )
             }
+            pendingShow?.takeIf { isListOrConfirmation(it.card.kind) }?.let {
+                dropPendingShow(it, CardHideReason.SESSION_ENDED)
+            }
+            startVisibleCountdown()
         }
     }
 
     /**
      * The driver started or stopped speaking (ASR capture): the visible card's countdown ring
-     * pauses while [active] is true and resumes with the remaining time afterwards (Section 4.10).
+     * pauses while [active] is true and resumes with the remaining time afterwards (a pending
+     * card candidate's countdown pauses and resumes likewise), and an open listening window's
+     * timer pauses likewise and restarts its full window when the driver stops speaking
+     * (Section 4.10).
      */
     fun onDriverSpeaking(active: Boolean) {
         synchronized(lock) {
             if (driverSpeaking == active) return
             driverSpeaking = active
-            val entry = visible ?: return
-            val snapshot = entry.ttl.setPaused(active) ?: return
-            if (visible === entry) isolated("card surface") { cardSurface.updateCountdown(entry.card.id, snapshot) }
+            val entry = visible
+            val snapshot = entry?.ttl?.setPaused(active)
+            if (entry != null && snapshot != null && visible === entry) {
+                isolated("card surface") { cardSurface.updateCountdown(entry.card.id, snapshot) }
+            }
+            // A pending candidate's ring state is pushed to the surface when it attaches.
+            pendingShow?.ttl?.setPaused(active)
+            val window = listening ?: return
+            if (active) {
+                window.timer?.cancel()
+                window.timer = null
+            } else if (window.timer == null) {
+                scheduleListenTimer(window)
+            }
         }
     }
 
     /**
-     * Speaks a canned confirmation of a harness entity-card button that succeeded (Section 4.11):
-     * P2-U4's CardActionRunner calls this after a Navigate or Add stop button ran. The caller
+     * Speaks the canned confirmation or feedback of a harness entity-card button that ran
+     * (Section 4.11): CardActionRunner calls this after a Navigate or Add stop button ran,
+     * including the outcomes that started no route (`multiple`, `preview_shown`). The caller
      * interrupts first for a tap during speech, so this never supersedes a turn's speech.
      */
     fun announceButtonConfirmation(confirmation: ButtonConfirmation) {
@@ -359,12 +454,19 @@ class Stage(
             val text = when (confirmation) {
                 is ButtonConfirmation.RouteStarted -> phrases.routeStarted(language, confirmation.minutes)
                 ButtonConfirmation.StopAdded -> phrases.stopAdded(language)
+                ButtonConfirmation.MultipleMatches -> phrases.multipleMatches(language)
+                ButtonConfirmation.PreviewShown -> phrases.previewShown(language)
             }
-            if (text.isBlank()) return
+            val endsInteraction = confirmation.isTerminal
+            if (text.isBlank()) {
+                if (endsInteraction) planListening(ListeningHint.CLOSE_AFTER_SPEECH)
+                return
+            }
             val message = SpokenMessage(SpeechRole.BUTTON_CONFIRMATION, text, text)
-            if (startBatch(BatchRole.APP_PHRASE, null, listOf(message)) == null) {
-                isolated("transcript sink") { transcript.onReplyLine(text) }
-            }
+            val batch = startBatch(BatchRole.APP_PHRASE, null, listOf(message), endsInteraction = endsInteraction)
+            if (batch != null) return
+            isolated("transcript sink") { transcript.onReplyLine(text) }
+            if (endsInteraction) planListening(ListeningHint.CLOSE_AFTER_SPEECH, text.length)
         }
     }
 
@@ -378,6 +480,11 @@ class Stage(
      * lands during speech, so this never supersedes a turn's speech or its TURN_END surfaces. The
      * announcement is an app phrase outside any turn, so the Stage reports no [ListeningOutput]
      * for it: the caller closes the voice session once the announcement ends or the dial is placed.
+     *
+     * When speech is unavailable (toggle off, engine not ready) the phrase is displayed only and
+     * the call dials at once. `call announcement failed` is reserved for an announcement whose
+     * queued audio never started in time; an announcement whose audio started but never ended
+     * still dials at [AssistantBudgets.CALL_DIAL_DEADLINE_MS] without an event.
      */
     fun announceCall(announcement: CallAnnouncement?, request: DialRequest) {
         synchronized(lock) {
@@ -396,8 +503,10 @@ class Stage(
             val message = SpokenMessage(SpeechRole.CALL_ANNOUNCEMENT, text, text)
             val batch = startBatch(BatchRole.APP_PHRASE, null, listOf(message), pending)
             if (batch == null) {
+                // No audio can be produced now (e.g. speech switched off): the phrase is displayed
+                // and the call dials at once. Only a stall of an announcement that was queued
+                // reports `call announcement failed` (onAnnouncementStalled / handleDrained).
                 isolated("transcript sink") { transcript.onReplyLine(text) }
-                queueEvent(StageEvents.callAnnouncementFailed(announcementName(pending), REASON_SPEECH_UNAVAILABLE))
                 dialNow(pending)
                 return
             }
@@ -505,21 +614,28 @@ class Stage(
         if (activeTurn === turn) activeTurn = null
     }
 
+    /**
+     * Finishes a turn whose messages are only displayed (typed turn or speech unavailable).
+     * [readOnly] marks a voice turn the driver has to read: the listening plan then keeps the
+     * session open for the reading dwell.
+     */
     private fun finishDisplayedTurn(
         turn: TurnTimeline,
         messages: List<SpokenMessage>,
-        announceFailed: Boolean,
         pending: PendingCall?,
+        readOnly: Boolean,
     ) {
-        messages.forEach { message -> isolated("transcript sink") { transcript.onReplyLine(message.displayed) } }
-        fireStaged(turn, turn.staged.toList(), countdownAtShow = true)
-        if (pending != null) {
-            if (announceFailed) {
-                queueEvent(StageEvents.callAnnouncementFailed(announcementName(pending), REASON_SPEECH_UNAVAILABLE))
-            }
-            dialNow(pending)
+        messages.forEach { message ->
+            isolated("transcript sink") { transcript.onReplyLine(message.displayed) }
+            if (message.role == SpeechRole.REPLY) publishReplyPresented(turn, message.displayed)
         }
-        openListening(turn)
+        fireStaged(turn, turn.staged.toList(), countdownAtShow = true)
+        // Speech unavailable (typed turn or TTS off): the announcement is only displayed, so the
+        // call dials at once and no `call announcement failed` line is queued (that event is
+        // reserved for a queued announcement whose audio stalls).
+        pending?.let(::dialNow)
+        val readingChars = if (readOnly) messages.sumOf { it.displayed.length } else 0
+        openListening(turn, readingChars)
         finishTurn(turn)
     }
 
@@ -582,10 +698,16 @@ class Stage(
         turn: TurnTimeline?,
         messages: List<SpokenMessage>,
         pending: PendingCall? = null,
+        endsInteraction: Boolean = false,
     ): SpeechBatch? {
         if (messages.isEmpty()) return null
+        // Speech starting supersedes the listening window of the previous reply or question: the
+        // driver is now hearing new speech, so the old window is cancelled (reported as Cancel)
+        // and the batch's own drain opens the next one.
+        cancelListening()
         activeSpeech = null
         val batch = SpeechBatch(role, turn, messages)
+        batch.endsInteraction = endsInteraction
         // The pending call is bound before speech.start: a listener may report a callback synchronously.
         pending?.let { call ->
             call.batch = batch
@@ -627,6 +749,10 @@ class Stage(
             val message = batch.messages[index]
             batch.turn?.trace?.messageAudioStarted(messageId(index), now)
             isolated("transcript sink") { transcript.onReplyLine(message.displayed) }
+            val turn = batch.turn
+            if (batch.role == BatchRole.TURN && turn != null && message.role == SpeechRole.REPLY) {
+                publishReplyPresented(turn, message.spoken)
+            }
             val pending = pendingCall
             if (pending != null && pending.batch === batch && pending.announcementIndex == index) {
                 pending.announcementStarted = true
@@ -634,7 +760,6 @@ class Stage(
                 pending.enqueueDeadline = null
                 armAudioDeadline(pending)
             }
-            val turn = batch.turn
             if (batch.role == BatchRole.TURN && turn != null && turn.replyMessageIndex == index) {
                 fireStaged(turn, turn.staged.filter { it.anchor != SurfaceAnchor.TURN_END }, countdownAtShow = false)
             }
@@ -666,8 +791,9 @@ class Stage(
                 }
                 dialNow(pending)
             }
-            // An app-phrase batch has no turn: no listening output is derived from it (the caller
-            // closes the session after a card-button call).
+            if (batch.endsInteraction) planListening(ListeningHint.CLOSE_AFTER_SPEECH)
+            // Any other app-phrase batch has no turn: no listening output is derived from it (the
+            // caller closes the session after a card-button call).
             val turn = batch.turn
             if (batch.role != BatchRole.TURN || turn == null || turn.done) return
             fireStaged(turn, turn.staged.toList(), countdownAtShow = true)
@@ -711,35 +837,149 @@ class Stage(
             when (surface) {
                 is StagedSurface.Show ->
                     if (position == lastShow) present(turn, surface, countdownAtShow) else dropStaged(turn, surface)
-                is StagedSurface.Close -> visible?.let { hideVisible(it, CardHideReason.CLOSED, null) }
+                is StagedSurface.Close -> closeAllCards()
             }
         }
     }
 
+    /**
+     * Asks the surface to show [surface]'s card: the card becomes a pending candidate until the
+     * surface reports it attached. A main-thread surface may report [CardSurfaceEvent.Attached]
+     * synchronously from inside `showCard`, so the candidate is installed before the call. A
+     * synchronous refusal (false) drops the candidate as `not_shown`; a posted attach failure
+     * arrives as [CardSurfaceEvent.AttachFailed] and is dropped the same way. In both cases a
+     * previously visible card keeps its own countdown.
+     */
     private fun present(turn: TurnTimeline, surface: StagedSurface.Show, countdownAtShow: Boolean) {
         val card = surface.card
-        val previous = visible
-        if (previous != null) hideVisible(previous, CardHideReason.REPLACED, null)
-        val visibleCard = SurfaceMapper.visibleCard(card)
+        // A candidate still waiting for its attach is superseded by this show: it is dropped and
+        // the surface is told to hide it, while the confirmed visible card (if any) stays until
+        // this card attaches.
+        pendingShow?.let { dropPendingShow(it, CardHideReason.REPLACED) }
         val ttlMs = settings.cardTtlMs(isListOrConfirmation(card.kind))
         val ttl = CardTtl(ttlMs, clock, scheduler) { onCardExpired(it) }
         if (driverSpeaking) ttl.setPaused(true)
         if (countdownAtShow) ttl.startCounting()
-        visible = VisibleEntry(card, visibleCard, turn.trace, ttl)
-        turn.trace?.cardShown(card.id, card.kind, previous?.card?.id, clock())
-        isolated("card surface") { cardSurface.showCard(card, ttl.snapshot()) }
-        emit(SurfaceEvent.Shown(card, visibleCard, turn.turnId, previous?.card?.id, wallClock(), surface.isDefault))
-        afterCardShown(card.kind)
+        val token = ++showSequence
+        val candidate = PendingShow(
+            token = token,
+            card = card,
+            trace = turn.trace,
+            turnId = turn.turnId,
+            ttl = ttl,
+            isDefault = surface.isDefault,
+        )
+        pendingShow = candidate
+        val accepted = isolated("card surface") {
+            cardSurface.showCard(card, ttl.snapshot()) { event -> onCardSurfaceCallback(token, event) }
+        } ?: false
+        if (!accepted && pendingShow === candidate) cancelPendingShow(candidate)
     }
 
-    private fun hideVisible(entry: VisibleEntry, reason: CardHideReason, eventLine: String?) {
+    /**
+     * Applies one [CardSurfaceEvent] of the show attempt [token]. Events arrive on the main thread
+     * — possibly synchronously from a main-thread `showCard` call — and take the Stage lock
+     * briefly; events of an attempt that is no longer pending are stale and ignored.
+     */
+    private fun onCardSurfaceCallback(token: Long, event: CardSurfaceEvent) {
+        synchronized(lock) {
+            isolated("card surface callback") { applyCardSurfaceEvent(token, event) }
+        }
+    }
+
+    private fun applyCardSurfaceEvent(token: Long, event: CardSurfaceEvent) {
+        when (event) {
+            is CardSurfaceEvent.Attached -> confirmAttached(token, event.cardId)
+            is CardSurfaceEvent.AttachFailed -> confirmAttachFailed(token, event.cardId)
+            is CardSurfaceEvent.Dismissed -> confirmDismissed(token, event.cardId)
+        }
+    }
+
+    /**
+     * The surface attached the pending candidate: it becomes the confirmed visible card. A still
+     * visible previous card is hidden as [CardHideReason.REPLACED] (one that expired while the
+     * candidate was pending was already hidden, so the new card names no replaced id), and the
+     * candidate's current countdown snapshot is pushed to the surface.
+     */
+    private fun confirmAttached(token: Long, cardId: String) {
+        val candidate = pendingShow?.takeIf { it.token == token && it.card.id == cardId } ?: return
+        pendingShow = null
+        val previous = visible
+        if (previous != null) hideVisible(previous, CardHideReason.REPLACED, null)
+        val visibleCard = SurfaceMapper.visibleCard(candidate.card)
+        visible = VisibleEntry(candidate.card, visibleCard, candidate.trace, candidate.ttl, token)
+        candidate.trace?.cardShown(candidate.card.id, candidate.card.kind, previous?.card?.id, clock())
+        isolated("card surface") { cardSurface.updateCountdown(candidate.card.id, candidate.ttl.snapshot()) }
+        emit(
+            SurfaceEvent.Shown(
+                candidate.card,
+                visibleCard,
+                candidate.turnId,
+                previous?.card?.id,
+                wallClock(),
+                candidate.isDefault,
+            ),
+        )
+        afterCardShown(candidate.card.kind)
+    }
+
+    /** A posted attach failed: the candidate never became visible and the previous card stays. */
+    private fun confirmAttachFailed(token: Long, cardId: String) {
+        val candidate = pendingShow?.takeIf { it.token == token && it.card.id == cardId } ?: return
+        cancelPendingShow(candidate)
+    }
+
+    /** Anchor geometry destroyed the visible card: the Stage hides it as SURFACE_DISMISSED. */
+    private fun confirmDismissed(token: Long, cardId: String) {
+        val entry = visible?.takeIf { it.token == token && it.card.id == cardId } ?: return
+        hideVisible(entry, CardHideReason.SURFACE_DISMISSED, null)
+    }
+
+    /**
+     * Drops a pending candidate that never became visible and that the surface never attached:
+     * its countdown stops and the Stage reports it dropped as [SurfaceDropReason.NOT_SHOWN]. A
+     * previously visible card and its countdown are untouched.
+     */
+    private fun cancelPendingShow(candidate: PendingShow) {
+        if (pendingShow === candidate) pendingShow = null
+        candidate.ttl.cancel()
+        candidate.trace?.cardHidden(candidate.card.id, SurfaceDropReason.NOT_SHOWN.wire, clock())
+        emit(SurfaceEvent.Dropped(candidate.card, SurfaceDropReason.NOT_SHOWN, wallClock()))
+    }
+
+    /**
+     * Drops a pending candidate the surface may already hold (its countdown expired, a newer card
+     * superseded it, it was closed or the session ended): the surface is told to hide the card id
+     * and the Stage reports it dropped as [SurfaceDropReason.NOT_SHOWN], never shown.
+     */
+    private fun dropPendingShow(candidate: PendingShow, hideReason: CardHideReason) {
+        if (pendingShow === candidate) pendingShow = null
+        candidate.ttl.cancel()
+        candidate.trace?.cardHidden(candidate.card.id, SurfaceDropReason.NOT_SHOWN.wire, clock())
+        isolated("card surface") { cardSurface.hideCard(candidate.card.id, hideReason) }
+        emit(SurfaceEvent.Dropped(candidate.card, SurfaceDropReason.NOT_SHOWN, wallClock()))
+    }
+
+    /** `close_card`: drops a pending candidate and hides the confirmed visible card as CLOSED. */
+    private fun closeAllCards() {
+        pendingShow?.let { dropPendingShow(it, CardHideReason.CLOSED) }
+        visible?.let { hideVisible(it, CardHideReason.CLOSED, null) }
+    }
+
+    private fun hideVisible(
+        entry: VisibleEntry,
+        reason: CardHideReason,
+        eventLine: String?,
+        applyCardHideRule: Boolean = true,
+    ) {
         if (visible === entry) visible = null
         entry.ttl.cancel()
         entry.trace?.cardHidden(entry.card.id, reason.wire, clock())
         isolated("card surface") { cardSurface.hideCard(entry.card.id, reason) }
         emit(SurfaceEvent.Hidden(entry.card, entry.visible, reason, wallClock()))
         if (eventLine != null) queueEvent(eventLine)
-        if (reason != CardHideReason.REPLACED) afterCardHidden(entry.visible.kind)
+        // Only a confirmed card skips the rule: its action owns the session's end (closeConfirmed).
+        if (applyCardHideRule && reason != CardHideReason.REPLACED) afterCardHidden(entry.visible.kind)
     }
 
     private fun dropStaged(turn: TurnTimeline, due: List<StagedSurface>, reason: SurfaceDropReason) {
@@ -759,17 +999,30 @@ class Stage(
 
     private fun onCardExpired(ttl: CardTtl) {
         synchronized(lock) {
-            val entry = visible?.takeIf { it.ttl === ttl } ?: return
-            val kind = entry.visible.kind
-            val line = if (isListOrConfirmation(kind)) ConversationEvents.cardExpired(entry.card.id, kind) else null
-            hideVisible(entry, CardHideReason.EXPIRED, line)
+            val entry = visible?.takeIf { it.ttl === ttl }
+            if (entry != null) {
+                val kind = entry.visible.kind
+                val line = if (isListOrConfirmation(kind)) ConversationEvents.cardExpired(entry.card.id, kind) else null
+                hideVisible(entry, CardHideReason.EXPIRED, line)
+                return
+            }
+            val candidate = pendingShow?.takeIf { it.ttl === ttl } ?: return
+            dropPendingShow(candidate, CardHideReason.EXPIRED)
         }
     }
 
+    /**
+     * Starts the countdown of the confirmed visible card and of a pending candidate whose anchor
+     * audio ended (or that counts from show time); a visible card's new ring state is pushed to
+     * the surface, a pending candidate receives its snapshot when it attaches.
+     */
     private fun startVisibleCountdown() {
-        val entry = visible ?: return
-        val snapshot = entry.ttl.startCounting() ?: return
-        isolated("card surface") { cardSurface.updateCountdown(entry.card.id, snapshot) }
+        val entry = visible
+        if (entry != null) {
+            val snapshot = entry.ttl.startCounting()
+            if (snapshot != null) isolated("card surface") { cardSurface.updateCountdown(entry.card.id, snapshot) }
+        }
+        pendingShow?.ttl?.startCounting()
     }
 
     private fun afterCardHidden(kind: VisibleCardKind) {
@@ -784,25 +1037,59 @@ class Stage(
         isolated("surface event observer") { onSurfaceEvent(event) }
     }
 
+    private fun publishReplyPresented(turn: TurnTimeline, text: String) {
+        isolated("reply presentation observer") {
+            onReplyPresented(ReplyPresentation(turn.token, turn.turnId, text))
+        }
+    }
+
     // --- Listening ---
 
-    private fun openListening(turn: TurnTimeline) {
-        cancelListening()
+    private fun openListening(turn: TurnTimeline, readingChars: Int = 0) {
         val hint = if (turn.closeAfterSpeech) {
             ListeningHint.CLOSE_AFTER_SPEECH
         } else {
             turn.listeningHint ?: ListeningHint.STATEMENT
         }
-        when (val plan = listeningPolicy.plan(hint, visible?.visible?.kind, settings.followUpSeconds())) {
+        planListening(hint, readingChars, canOpenSession = !turn.isTyped)
+    }
+
+    /**
+     * Replaces the listening window by the plan for [hint]. [readingChars] is the length of a
+     * reply the driver can only read (0 when it was spoken): the plan then holds the session open
+     * long enough to read it. [canOpenSession] is passed on to the voice layer with the window.
+     */
+    private fun planListening(hint: ListeningHint, readingChars: Int = 0, canOpenSession: Boolean = true) {
+        cancelListening()
+        // A card presented in this turn may still await its attach on the main thread: the window
+        // is planned from the card the turn presented, as it was when a main-thread surface
+        // attached it inline before the plan was computed (Section 4.10 card-linked listening).
+        val kind = pendingShow?.card?.kind ?: visible?.visible?.kind
+        when (val plan = listeningPolicy.plan(hint, kind, settings.followUpSeconds(), readingChars)) {
             ListeningPlan.Close -> reportListening(ListeningOutput.Close)
-            is ListeningPlan.Listen -> {
-                val window = ListeningWindow(plan.mode)
-                listening = window
-                window.timer = scheduler.schedule(plan.windowMs) {
-                    synchronized(lock) { if (listening === window) closeListening() }
-                }
-                reportListening(ListeningOutput.Listen(plan.mode, plan.windowMs))
+            is ListeningPlan.CloseAfter -> {
+                val hold = ListeningWindow(ListeningMode.FOLLOW_UP, plan.delayMs, closeOnly = true)
+                listening = hold
+                if (!driverSpeaking) scheduleListenTimer(hold)
             }
+            is ListeningPlan.Listen -> {
+                val window = ListeningWindow(plan.mode, plan.windowMs)
+                listening = window
+                if (!driverSpeaking) scheduleListenTimer(window)
+                reportListening(ListeningOutput.Listen(plan.mode, plan.windowMs, canOpenSession))
+            }
+        }
+    }
+
+    /**
+     * Arms [window]'s close timer for its full window. The timer starts when the window opens
+     * and restarts from the driver's stop-speaking edge (Section 4.10: the window does not run
+     * out while the driver is still talking).
+     */
+    private fun scheduleListenTimer(window: ListeningWindow) {
+        window.timer?.cancel()
+        window.timer = scheduler.schedule(window.windowMs) {
+            synchronized(lock) { if (listening === window) closeListening() }
         }
     }
 
@@ -810,12 +1097,24 @@ class Stage(
         val window = listening ?: return
         listening = null
         window.timer?.cancel()
+        window.timer = null
         reportListening(ListeningOutput.Close)
     }
 
-    private fun cancelListening() {
-        listening?.timer?.cancel()
+    /**
+     * Drops the open listening window without closing the microphone or the voice session: new
+     * speech, a new turn, a pick, a confirmation, a barge-in or the session end replaced the
+     * reason the window existed; the next reply opens a fresh window. Reported to the listening
+     * sink as [ListeningOutput.Cancel] when a window was open, so the voice controller resets
+     * its own window timer through the voice session port. A [ListeningWindow.closeOnly] hold
+     * and a call with [report] false are dropped silently: the voice layer has no such window.
+     */
+    private fun cancelListening(report: Boolean = true) {
+        val window = listening ?: return
+        window.timer?.cancel()
+        window.timer = null
         listening = null
+        if (report && !window.closeOnly) reportListening(ListeningOutput.Cancel)
     }
 
     private fun reportListening(output: ListeningOutput) {
@@ -867,7 +1166,6 @@ class Stage(
     private companion object {
         const val TAG = "AssistantStage"
         const val MAX_SPOKEN_OPTIONS = 3
-        const val REASON_SPEECH_UNAVAILABLE = "speech unavailable"
         const val REASON_AUDIO_DID_NOT_START = "audio did not start"
         const val REASON_PERMISSION_DENIED = "permission denied"
         const val REASON_DIAL_FAILED = "dial failed"

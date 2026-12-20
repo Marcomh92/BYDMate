@@ -2,7 +2,11 @@ package com.bydmate.app.assistant.memory
 
 import com.bydmate.app.assistant.ports.ComfortPreference
 import com.bydmate.app.assistant.ports.MemoryFact
+import com.bydmate.app.assistant.ports.PLACE_SLOT_HOME
+import com.bydmate.app.assistant.ports.PLACE_SLOT_WORK
 import com.bydmate.app.assistant.ports.PlaceSlot
+import com.bydmate.app.assistant.ports.homeWorkSlotLabel
+import com.bydmate.app.assistant.ports.normalizePlaceSlotLabel
 import java.util.Locale
 
 /**
@@ -10,10 +14,18 @@ import java.util.Locale
  *
  * The block is the fixed [HEADER], a `Places:` line, a `Comfort:` line and a `Facts:` list with
  * `- [m<n>] (<topic>) <text>` entries; a section with no data is omitted, and an empty snapshot
- * renders as a blank string so System[1] omits the block. The rendered text never exceeds
- * [MAX_BLOCK_BYTES] UTF-8 bytes: when it would, the oldest facts are dropped first, then extra
- * place slots (the last label alphabetically), then comfort preferences. `home` and `work` stay
- * as long as they exist, and the header always stays.
+ * renders as a blank string so System[1] omits the block. The rendered text stays within
+ * [MAX_BLOCK_BYTES] UTF-8 bytes: when it would not, extra place slots (the last label
+ * alphabetically) are dropped first, then comfort preferences; `home`/`work` slots and the header
+ * always stay and facts are never dropped from the block. The write paths enforce the budget up
+ * front, so only a snapshot saved before that guard or imported without one (the legacy memory
+ * migration) can exceed [MAX_BLOCK_BYTES], and it then renders with every fact intact:
+ * - [MemoryStore.rememberFact] and [MemoryStore.updateFact] return `RememberOutcome.MemoryFull`;
+ * - [MemoryStore.savePlaceSlot] returns `PlaceSlotSaveOutcome.MemoryFull` when the written slot
+ *   would not stay rendered after the trim policy of [render] ([fitsPlace]); the written slot is
+ *   never the slot trimmed to make room;
+ * - [MemoryStore.setComfort] returns `RememberOutcome.MemoryFull` when the comfort line would no
+ *   longer stay rendered ([fitsComfort]).
  */
 object MemoryPromptBlock {
 
@@ -32,25 +44,60 @@ object MemoryPromptBlock {
         if (snapshot.isEmpty) return ""
         var places = orderedPlaces(snapshot.places)
         var comfort = snapshot.comfort
-        var facts = snapshot.facts
+        val facts = snapshot.facts
         var block = assembleBlock(places, comfort, facts)
         while (block.utf8Size() > MAX_BLOCK_BYTES) {
-            if (facts.isNotEmpty()) {
-                facts = facts.drop(1)
+            val trimmedPlaces = dropLastExtraPlace(places)
+            if (trimmedPlaces != null) {
+                places = trimmedPlaces
+            } else if (comfort.isNotEmpty()) {
+                val lastKey = comfort.keys.last()
+                comfort = comfort.filterKeys { it != lastKey }
             } else {
-                val trimmedPlaces = dropLastExtraPlace(places)
-                if (trimmedPlaces != null) {
-                    places = trimmedPlaces
-                } else if (comfort.isNotEmpty()) {
-                    val lastKey = comfort.keys.last()
-                    comfort = comfort.filterKeys { it != lastKey }
-                } else {
-                    return block
-                }
+                // Facts are never dropped: the write paths refuse a fact that would not fit
+                // (Section 4.12, no silent eviction).
+                return block
             }
             block = assembleBlock(places, comfort, facts)
         }
         return block
+    }
+
+    /**
+     * True when [snapshot] renders within [MAX_BLOCK_BYTES]; false when the `home`/`work` slots
+     * and facts alone do not fit, which the fact write path refuses with its `MemoryFull`
+     * outcome. Extra place slots and comfort preferences may be trimmed by [render] here.
+     */
+    fun fits(snapshot: MemorySnapshot): Boolean = render(snapshot).utf8Size() <= MAX_BLOCK_BYTES
+
+    /**
+     * True when [snapshot] renders within [MAX_BLOCK_BYTES] with the place slot labelled [label]
+     * still rendered. The trim policy is [render]'s: extra place slots from the last label down
+     * are dropped before comfort, so a written extra survives only when the block already fits
+     * after dropping the extras that come after it, before [render] would reach it. A written
+     * `home`/`work` slot is never trimmed and fits when [fits] does. The place-slot write path
+     * refuses a slot for which this is false instead of storing a slot [render] would omit.
+     */
+    fun fitsPlace(snapshot: MemorySnapshot, label: String): Boolean {
+        val key = normalizePlaceSlotLabel(label)
+        val places = orderedPlaces(snapshot.places)
+        val written = places.firstOrNull { normalizePlaceSlotLabel(it.label) == key }
+            ?: return fits(snapshot)
+        if (homeWorkSlotLabel(written.label) != null) return fits(snapshot)
+        // render drops extra places from the last label down; keep the written extra and every
+        // extra before it in that order (labels at or below the written one), dropping the rest.
+        val kept = places.filter { homeWorkSlotLabel(it.label) != null || it.label <= written.label }
+        return assembleBlock(kept, snapshot.comfort, snapshot.facts).utf8Size() <= MAX_BLOCK_BYTES
+    }
+
+    /**
+     * True when [snapshot] fits with every comfort preference still rendered: the extra place
+     * slots may be trimmed, but the full comfort line and all facts stay. The comfort write path
+     * refuses a value that would otherwise be trimmed out of the block.
+     */
+    fun fitsComfort(snapshot: MemorySnapshot): Boolean {
+        val homeAndWork = orderedPlaces(snapshot.places).filter { homeWorkSlotLabel(it.label) != null }
+        return assembleBlock(homeAndWork, snapshot.comfort, snapshot.facts).utf8Size() <= MAX_BLOCK_BYTES
     }
 }
 
@@ -77,17 +124,17 @@ private fun assembleBlock(
 }
 
 private fun orderedPlaces(places: List<PlaceSlot>): List<PlaceSlot> {
-    val home = places.firstOrNull { it.label == MemoryStore.LABEL_HOME }
-    val work = places.firstOrNull { it.label == MemoryStore.LABEL_WORK }
+    val home = places.firstOrNull { homeWorkSlotLabel(it.label) == PLACE_SLOT_HOME }
+    val work = places.firstOrNull { homeWorkSlotLabel(it.label) == PLACE_SLOT_WORK }
     val extras = places
-        .filter { it.label != MemoryStore.LABEL_HOME && it.label != MemoryStore.LABEL_WORK }
+        .filter { homeWorkSlotLabel(it.label) == null }
         .sortedBy { it.label }
     return listOfNotNull(home, work) + extras
 }
 
 /** Without the last extra place slot, or null when [places] holds only `home`/`work`. */
 private fun dropLastExtraPlace(places: List<PlaceSlot>): List<PlaceSlot>? {
-    val index = places.indexOfLast { it.label != MemoryStore.LABEL_HOME && it.label != MemoryStore.LABEL_WORK }
+    val index = places.indexOfLast { homeWorkSlotLabel(it.label) == null }
     if (index < 0) return null
     return places.filterIndexed { position, _ -> position != index }
 }

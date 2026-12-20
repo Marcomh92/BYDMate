@@ -16,7 +16,7 @@ internal object OpeningHoursParser {
     /**
      * Today's hours for [raw] in the day/time of [calendar], or null when [raw] is empty, not
      * parseable, or any unparseable rule may cover today (so "closed" is never invented). A fully
-     * parsed schedule that does not cover today's weekday returns `"закрыто"`.
+     * parsed schedule that does not cover today's weekday returns [CLOSED].
      */
     fun today(raw: String, calendar: Calendar = Calendar.getInstance()): String? {
         val text = raw.trim()

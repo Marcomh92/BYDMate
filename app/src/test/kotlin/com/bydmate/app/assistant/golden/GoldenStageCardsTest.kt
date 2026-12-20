@@ -165,6 +165,34 @@ class GoldenStageCardsTest {
     }
 
     @Test
+    fun `S4b tap Call with TTS off dials at once, displays the phrase and queues no speech`() {
+        // A4 at golden level (full bridge + Stage + runner): with speech off there is no
+        // announcement queue to wait for — the tap dials immediately, the "Calling ..." phrase
+        // is displayed as text, and no false "call announcement failed" event is queued.
+        val card = showAnnaConfirmation()
+        harness.speech.enabled = false
+        val mobile = card.buttons.single { it.label == "Call mobile" }
+
+        harness.runner.onConfirmationButtonTapped(card, mobile)
+
+        P2Harness.awaitTrue { harness.dialerRequests.isNotEmpty() }
+        assertEquals(1, harness.dialerRequests.size)
+        assertEquals("+31612344821", harness.dialerRequests.single().number)
+        // No handle-count assertion: FakeStageSpeech.start returns null before recording while
+        // disabled, so a handles comparison could never fail. The falsifiable TTS-off checks
+        // are the immediate dial, the displayed phrase, and the absent failure event below.
+        assertEquals(ProposalState.CONFIRMED, harness.conversation().gate.proposals().single().state)
+        assertTrue(
+            "the announcement phrase is displayed, was: ${harness.transcript.replyLines}",
+            harness.transcript.replyLines.any { it.contains("Calling Anna de Vries") },
+        )
+        assertTrue(
+            "no false announcement-failure event is queued",
+            harness.conversation().drainEvents().none { it.text.contains("call announcement") },
+        )
+    }
+
+    @Test
     fun `S4c tap Cancel cancels the gate and the next turn says so without calling`() {
         val card = showAnnaConfirmation()
         val cancel = card.buttons.single { it.label == "Cancel" }

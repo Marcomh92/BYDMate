@@ -1,6 +1,7 @@
 package com.bydmate.app.voice
 
 import android.content.Context
+import android.media.AudioManager
 import androidx.test.core.app.ApplicationProvider
 import com.bydmate.app.assistant.AssistantEngine
 import com.bydmate.app.assistant.core.AssistantSettings
@@ -50,13 +51,16 @@ class VoiceAutomationActionsSpeakTest {
         },
         audioCapture: AudioCapture = mockk(relaxed = true),
         engine: AssistantEngine = mockk(relaxed = true),
+        speechStream: SpeechStreamRecord = SpeechStreamRecord(),
+        autoVoiceDuck: AutoVoiceDuck = AutoVoiceDuck.OFF,
+        sessionActiveNow: () -> Boolean = { listening },
     ): Pair<VoiceAutomationActions, TtsEngine> {
         val gate = mockk<VoiceGate>()
         every { gate.isEnabled() } returns voiceEnabled
         every { gate.ttsEnabled() } returns ttsEnabled
         val controller = mockk<VoiceController>()
         every { controller.listening } returns MutableStateFlow(listening)
-        every { controller.sessionActive() } returns listening
+        every { controller.sessionActive() } answers { sessionActiveNow() }
         val actions = VoiceAutomationActions(
             ttsEngine = ttsEngine,
             audioCapture = audioCapture,
@@ -66,6 +70,8 @@ class VoiceAutomationActionsSpeakTest {
             settings = mockk<AssistantSettings>(relaxed = true),
             context = mockk<Context>(relaxed = true),
             strings = strings,
+            autoVoiceDuck = autoVoiceDuck,
+            speechStream = speechStream,
         )
         // Never touch the real static overlay in JVM tests.
         actions.isOrbShowing = { false }
@@ -236,4 +242,67 @@ class VoiceAutomationActionsSpeakTest {
     }
 
     private fun String.hasCyrillic() = any { it in 'Ѐ'..'ӿ' }
+
+    // --- A5: shared-stream automation speech takes and abandons transient focus ---
+
+    @Test fun `shared stream speech lifts the duck and takes then abandons focus`() = runTest {
+        val capture = mockk<AudioCapture>(relaxed = true)
+        every { capture.duckMusic() } returns 20
+        every { capture.requestTransientMediaFocus() } returns true
+        val record = SpeechStreamRecord(predict = { AudioManager.STREAM_MUSIC })
+        val (actions, tts) = makeActions(audioCapture = capture, speechStream = record)
+
+        val r = actions.speak("тест")
+
+        assertTrue(r.success)
+        io.mockk.verifyOrder {
+            capture.duckMusic()
+            capture.setDuckLevel(Int.MAX_VALUE)
+            capture.requestTransientMediaFocus()
+            tts.speak(any())
+            capture.abandonTransientMediaFocus()
+            capture.restoreMusic(20)
+        }
+    }
+
+    @Test fun `session starting before the shared-stream preparation skips lift and focus but still speaks`() = runTest {
+        var sessionNow = false
+        val capture = mockk<AudioCapture>(relaxed = true)
+        // The lease duck runs after the entry gates but before prepareSharedMediaSpeech:
+        // flipping here reproduces a session that started in exactly that window.
+        every { capture.duckMusic() } answers { sessionNow = true; 20 }
+        val record = SpeechStreamRecord(predict = { AudioManager.STREAM_MUSIC })
+        val (actions, tts) = makeActions(
+            audioCapture = capture,
+            speechStream = record,
+            sessionActiveNow = { sessionNow },
+        )
+
+        val r = actions.speak("тест")
+
+        // The coordinator owns media while a session is open: no lift, no focus substitute.
+        assertTrue(r.success)
+        verify(exactly = 1) { tts.speak(any()) }
+        verify(exactly = 0) { capture.setDuckLevel(any()) }
+        verify(exactly = 0) { capture.requestTransientMediaFocus() }
+        verify(exactly = 0) { capture.abandonTransientMediaFocus() }
+        verify(exactly = 1) { capture.restoreMusic(20) }
+    }
+
+    @Test fun `throwing stream lookup skips lift and focus but still speaks and restores`() = runTest {
+        val capture = mockk<AudioCapture>(relaxed = true)
+        every { capture.duckMusic() } returns 20
+        val record = mockk<SpeechStreamRecord>()
+        every { record.streamType() } throws RuntimeException("stream lookup boom")
+        val (actions, tts) = makeActions(audioCapture = capture, speechStream = record)
+
+        val r = actions.speak("тест")
+
+        assertTrue(r.success)
+        verify(exactly = 1) { tts.speak(any()) }
+        verify(exactly = 0) { capture.setDuckLevel(any()) }
+        verify(exactly = 0) { capture.requestTransientMediaFocus() }
+        verify(exactly = 0) { capture.abandonTransientMediaFocus() }
+        verify(exactly = 1) { capture.restoreMusic(20) }
+    }
 }

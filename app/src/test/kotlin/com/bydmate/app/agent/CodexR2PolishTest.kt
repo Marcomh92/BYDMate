@@ -692,16 +692,18 @@ class CodexR2PolishTest {
     // ── 14. R1-35: Single future tariff period fallback ───────────────────────
 
 
-    // ── 15. Read 2 #2: CarPassportStore.current(includePersonalLists=false) ──
+    // ── 15. Read 2 #2: CarPassportStore.current() ──
     // L7 drop note: the v1 half of this case (askDetached must not leak personal lists) has
     // no v2 successor assertion here because a v2 detached/automation turn never receives
     // the passport at all — TurnRunner.detachedSystemMessages builds only system0 + the
     // persona block (no car passport, hence no saved places or enabled-automation names),
-    // verified in production TurnRunner.kt. Only the store-level strip contract below
-    // survives the cutover; AgentModule.provideCarPassportDetached is currently unconsumed.
+    // verified in production TurnRunner.kt. C-DEAD removed the current(Boolean) overload,
+    // so only the inclusion contract remains: current() always carries the saved places
+    // and enabled rules, and semicolon-bearing names do not break the vehicle/units
+    // segments around them.
 
     @Test
-    fun `Read2-2 CarPassportStore current includePersonalLists=false is immune to semicolons and askDetached leaks nothing`() =
+    fun `Read2-2 CarPassportStore current is immune to semicolons and includes places and rules`() =
         runBlocking {
             val settings = mockk<SettingsRepository>(relaxed = true).also {
                 every { it.observeString(SettingsRepository.KEY_UNITS) } returns flowOf("km")
@@ -735,20 +737,11 @@ class CodexR2PolishTest {
                 },
             )
 
-            val currentWithFlag = CarPassportStore::class.java.methods.firstOrNull {
-                it.name == "current" && it.parameterTypes.contentEquals(arrayOf(Boolean::class.javaPrimitiveType))
-            }
-            assertNotNull("CarPassportStore must expose current(includePersonalLists: Boolean)", currentWithFlag)
-
-            val full = currentWithFlag!!.invoke(store, true) as String
+            val full = store.current()
             assertTrue(full.contains("квартира Анны"))
             assertTrue(full.contains("секрет"))
-
-            val stripped = currentWithFlag.invoke(store, false) as String
-            assertFalse("Stripped passport leaked place: $stripped", stripped.contains("квартира Анны"))
-            assertFalse("Stripped passport leaked rule: $stripped", stripped.contains("секрет"))
             for (kept in listOf("Leopard 3", "EV", "km", "bar", "BYN")) {
-                assertTrue("Stripped passport missing $kept: $stripped", stripped.contains(kept))
+                assertTrue("Passport missing $kept: $full", full.contains(kept))
             }
 
         }

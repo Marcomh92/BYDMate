@@ -9,6 +9,7 @@ import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Before
 import org.junit.Test
 
@@ -102,5 +103,67 @@ class OpenRouterClientChatRawTest {
         val e = result.exceptionOrNull()
         assertTrue(e is LlmHttpException)
         assertEquals(429, (e as LlmHttpException).code)
+    }
+
+    @Test
+    fun `raw stream error body is bounded before it reaches the caller`() = runTest {
+        server.enqueue(MockResponse().setResponseCode(400).setBody("x".repeat(10_000)))
+        client.baseUrlForTest = null
+        var caught: LlmHttpException? = null
+        try {
+            client.chatStreamRaw(
+                server.url("/api/v1").toString().trimEnd('/'),
+                "k",
+                RawChatRequest(
+                    modelId = "m",
+                    messages = messages(),
+                    firstByteTimeoutMs = 5_000L,
+                    idleTimeoutMs = 5_000L,
+                    totalTimeoutMs = 5_000L,
+                ),
+            )
+            fail("expected LlmHttpException")
+        } catch (error: LlmHttpException) {
+            caught = error
+        }
+
+        assertEquals(400, caught!!.code)
+        val body = caught.body
+        assertTrue("the raw error body is read at most 4096 bytes", body != null && body.length <= 4096)
+        assertTrue(body!!.startsWith("xxx"))
+    }
+
+    @Test
+    fun `raw stream captures the upstream provider as string or object`() = runTest {
+        client.baseUrlForTest = null
+        val base = server.url("/api/v1").toString().trimEnd('/')
+        fun request() = RawChatRequest(
+            modelId = "m",
+            messages = messages(),
+            firstByteTimeoutMs = 5_000L,
+            idleTimeoutMs = 5_000L,
+            totalTimeoutMs = 5_000L,
+        )
+        server.enqueue(
+            MockResponse()
+                .setHeader("Content-Type", "text/event-stream")
+                .setBody(
+                    "data: {\"provider\":\"anthropic\",\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n" +
+                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n" +
+                        "data: [DONE]\n\n",
+                ),
+        )
+        assertEquals("anthropic", client.chatStreamRaw(base, "k", request()).provider)
+
+        server.enqueue(
+            MockResponse()
+                .setHeader("Content-Type", "text/event-stream")
+                .setBody(
+                    "data: {\"provider\":{\"name\":\"openai\"},\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n" +
+                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n" +
+                        "data: [DONE]\n\n",
+                ),
+        )
+        assertEquals("openai", client.chatStreamRaw(base, "k", request()).provider)
     }
 }

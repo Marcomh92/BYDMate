@@ -1,6 +1,8 @@
 package com.bydmate.app.agent
 
 import com.bydmate.app.data.charging.ChargeConnector
+import com.bydmate.app.data.charging.ChargerSearchClient
+import com.bydmate.app.data.charging.ChargerSource
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import okhttp3.OkHttpClient

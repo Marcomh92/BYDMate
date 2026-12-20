@@ -3,12 +3,14 @@ package com.bydmate.app.assistant.eval
 import com.bydmate.app.assistant.cards.CardStager
 import com.bydmate.app.assistant.cards.ConfirmationCard
 import com.bydmate.app.assistant.cards.PortDetailUpgrader
+import com.bydmate.app.assistant.core.AssistantFailure
 import com.bydmate.app.assistant.core.SurfaceRequest
 import com.bydmate.app.assistant.core.TurnInput
 import com.bydmate.app.assistant.core.TurnOrigin
 import com.bydmate.app.assistant.core.TurnOutcome
 import com.bydmate.app.assistant.core.TurnOutput
 import com.bydmate.app.assistant.core.TurnToolOutcome
+import com.bydmate.app.assistant.core.TurnTrace
 import com.bydmate.app.assistant.entities.Entity
 import com.bydmate.app.assistant.entities.EntityKind
 import com.bydmate.app.assistant.entities.EntityLevel
@@ -172,13 +174,28 @@ class EvalReviewFixOfflineTest {
     @Test
     fun g3MatrixBreachesGuardFullMatrixButAllowFilteredDiagnostics() {
         val allIds = G3Cases.ALL.map { it.id }
-        // Full matrix: no breaches.
+        // Canonical acceptance (D2): the full case set at 5+ runs on the configured list
+        // (default: the single Muse model) — no breaches, and the configured list IS the pin.
+        assertEquals(listOf("meta/muse-ember-1.1"), EVAL_G3_MODELS)
         assertTrue(g3MatrixBreaches(true, false, 5, allIds, allIds, EVAL_G3_MODELS).isEmpty())
+        // A custom configured list is what acceptance requires (Muse runs count, wherever set).
+        val custom = listOf("meta/muse-ember-1.1", "google/gemini-3.5-flash-lite")
+        assertTrue(
+            g3MatrixBreaches(true, false, 5, allIds, allIds, custom, expectedModels = custom).isEmpty(),
+        )
         // Under-5 runs unfiltered: breach.
         assertTrue(g3MatrixBreaches(true, false, 1, allIds, allIds, EVAL_G3_MODELS).isNotEmpty())
-        // Missing a model route unfiltered: breach naming it.
-        val missingModel = g3MatrixBreaches(true, false, 5, allIds, allIds, EVAL_G3_MODELS.drop(1))
-        assertTrue(missingModel.any { EVAL_G3_MODELS.first() in it })
+        // Missing a configured model route unfiltered: breach naming it.
+        val missingModel = g3MatrixBreaches(
+            true, false, 5, allIds, allIds, EVAL_G3_MODELS.drop(1),
+            expectedModels = listOf("meta/muse-ember-1.1", "google/gemini-3.5-flash-lite"),
+        )
+        assertTrue(missingModel.any { "meta/muse-ember-1.1" in it })
+        // The legacy three-Gemini matrix is diagnostic only: running it alone (without the
+        // configured Muse model) is NOT acceptance, and acceptance never demands those models.
+        val geminiOnly = g3MatrixBreaches(true, false, 5, allIds, allIds, EVAL_G3_DIAGNOSTIC_MATRIX_MODELS)
+        assertTrue(geminiOnly.any { "meta/muse-ember-1.1" in it })
+        assertEquals(3, EVAL_G3_DIAGNOSTIC_MATRIX_MODELS.size)
         // Missing cases unfiltered: breach.
         assertTrue(g3MatrixBreaches(true, false, 5, allIds.drop(1), allIds, EVAL_G3_MODELS).isNotEmpty())
         // Filtered diagnostic subset: no matrix breach (caller logs DIAGNOSTIC).
@@ -476,5 +493,51 @@ class EvalReviewFixOfflineTest {
             ProbeRetryDecision.FAIL_NOW,
             probeRetryDecision(LlmError.Empty(), attempt = 1),
         )
+    }
+
+    // --- D3 live-rerun harness pins: time abbreviations and terminal HTTP body ---
+
+    @Test
+    fun sentenceCountTimeAbbreviationMidSentenceDoesNotSplit() {
+        // D3 live rerun (S1b run 3): the two dots of "p.m." must not inflate the count past 2.
+        assertEquals(2, SpokenChecks.sentenceCount("Found it open until ten p.m. — I'll show its card now."))
+        // Lowercase continuation after a.m./p.m. is the same sentence, at either abbreviation.
+        assertEquals(1, SpokenChecks.sentenceCount("It opens at 9 a.m. and closes at 10 p.m. today."))
+        // A reply whose only sentence ends in an abbreviation is still one sentence.
+        assertEquals(1, SpokenChecks.sentenceCount("It closes at 10 p.m."))
+    }
+
+    @Test
+    fun sentenceCountUppercaseTimeAbbreviationStillCountsRealBoundaries() {
+        assertEquals(2, SpokenChecks.sentenceCount("It opens at 9 A.M. It closes at 10 P.M."))
+        assertEquals(3, SpokenChecks.sentenceCount("Yes, open. It is 0.6 km away. Come back soon."))
+    }
+
+    @Test
+    fun sentenceCountAbbreviationLikeWordEndingStillSplits() {
+        // "exam." ends in "am." but is not the a.m. abbreviation, so it stays a boundary.
+        assertEquals(2, SpokenChecks.sentenceCount("The exam. ended late."))
+    }
+
+    @Test
+    fun metricsOfUsesTerminalNonblankHttpBody() {
+        val trace = TurnTrace(ActionOrigin.VOICE)
+        trace.turnStarted(atMs = 0)
+        trace.roundStarted(atMs = 10)
+        trace.roundFailed(AssistantFailure.BAD_REQUEST, atMs = 20, httpBody = "earliest body")
+        trace.roundStarted(atMs = 30)
+        trace.roundFailed(AssistantFailure.BAD_REQUEST, atMs = 40, httpBody = "terminal body")
+        // A trailing blank round must not shadow the last real provider body.
+        trace.roundStarted(atMs = 50)
+        trace.roundFailed(AssistantFailure.BAD_REQUEST, atMs = 60, httpBody = "   ")
+        val session = EvalSession(
+            route = EvalRouteConfig("test", "https://example.invalid", "key", "model"),
+            stripPolicy = { false },
+        )
+        val output = TurnOutput.cancelled(TurnOrigin.VOICE).copy(trace = trace)
+        assertEquals("terminal body", session.metricsOf(output, wallMs = 99).httpBody)
+        // No nonblank body in any round: no body is printed.
+        val emptyOutput = TurnOutput.cancelled(TurnOrigin.VOICE).copy(trace = TurnTrace(ActionOrigin.VOICE))
+        assertEquals(null, session.metricsOf(emptyOutput, wallMs = 1).httpBody)
     }
 }

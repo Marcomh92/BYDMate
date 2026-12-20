@@ -10,6 +10,8 @@ import com.bydmate.app.assistant.llm.LlmMessage
 import kotlinx.coroutines.async
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -78,6 +80,32 @@ class HistoryValidityTest {
 
         assertEquals(TurnOutcome.FAILED, output.outcome)
         assertHistoryValid(fixture.store.current()!!.history, "failed turn")
+    }
+
+    @Test
+    fun `http 400 failure on the second round keeps the first round tool results validly paired`() = runTest {
+        // D1 eval-support angle: a terminal HTTP 400 mid-turn (after a completed tool round)
+        // must fail the turn WITHOUT corrupting history — the first round's tool results stay
+        // committed and paired, no orphan or synthetic result appears, and the redacted body
+        // rides in the round trace for the eval printout.
+        val ports = FakePorts()
+        val fixture = RunnerFixture(realTools(ports))
+        fixture.llm.enqueue {
+            toolCall("place_details", """{"query":"Albert Heijn"}""")
+        }
+        fixture.llm.enqueueError(
+            LlmError.Http(400, body = "provider rejected the request sk-live-secret-123456"),
+        )
+
+        val output = fixture.runner.run(TurnInput.voice("Any Albert Heijn open?"))
+
+        assertEquals(TurnOutcome.FAILED, output.outcome)
+        assertHistoryValid(fixture.store.current()!!.history, "http 400 second round")
+        val toolResults = fixture.store.current()!!.history.filterIsInstance<LlmMessage.Tool>()
+        assertEquals("only the first round's result is committed", 1, toolResults.size)
+        val body = output.trace.rounds.lastOrNull()?.httpBody
+        assertNotNull("the failed round trace carries the http body for eval output", body)
+        assertFalse("secrets never reach the trace body", body!!.contains("sk-live"))
     }
 
     @Test

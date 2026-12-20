@@ -3,7 +3,7 @@ package com.bydmate.app.voice
 /**
  * Pure Russian pre-pass shared by the utterance and the command dictionary. GigaAM emits
  * lowercase text without punctuation and spells numbers as words; this turns it into tokens
- * and writes every number as digits, so a template reads "на 50" however the number was said.
+ * and writes every number as digits, so a template reads "at 50" however the number was said.
  */
 object VoiceNormalizer {
 
@@ -33,8 +33,8 @@ object VoiceNormalizer {
 
     private val HALF_NOUNS = listOf("окн", "окош", "стекл", "форточ", "люк")
 
-    /** "%" -> "процентов", script-safe folding, hyphens and punctuation split tokens,
-     *  "полокна" -> "пол окна". */
+    /** "%" expands to the Russian percent word, script-safe folding, hyphens and punctuation
+     *  split tokens, and a fused "half <noun>" word is split into "half" + "<noun>". */
     fun tokens(text: String): List<String> =
         VoiceText.fold(text.replace("%", " процентов "))
             .split(' ')
@@ -47,7 +47,7 @@ object VoiceNormalizer {
     }
 
     /** [tokens] with every number word written as digits, tens and units composed:
-     *  "двадцать пять" -> "25", "пятидесяти" -> "50". Other words pass unchanged. */
+     *  "twenty five" -> "25", "of fifty" -> "50". Other words pass unchanged. */
     fun digits(tokens: List<String>): List<String> {
         val out = ArrayList<String>(tokens.size)
         var i = 0

@@ -99,10 +99,18 @@ class FakeTravelTimePort : TravelTimePort {
 
     var failure: PortFailure? = null
 
+    /** Virtual delay before answering; lets budget tests park the estimate past a deadline. */
+    var delayMs: Long = 0L
+
+    /** When set, thrown instead of answering; exercises the catch around the assessment. */
+    var throwOnEstimate: Throwable? = null
+
     val requests: MutableList<TravelTimeRequest> = mutableListOf()
 
     override suspend fun estimate(request: TravelTimeRequest): TravelTimeOutcome {
         requests += request
+        if (delayMs > 0) delay(delayMs)
+        throwOnEstimate?.let { throw it }
         failure?.let { return TravelTimeOutcome.Failure(it) }
         val label = request.destination.label
         val estimate = when {

@@ -23,100 +23,132 @@ import com.bydmate.app.assistant.ports.PlaceNear
 import com.bydmate.app.assistant.ports.PlaceSearchOutcome
 import com.bydmate.app.assistant.ports.PlaceSearchRequest
 import com.bydmate.app.assistant.ports.PortFailure
+import com.bydmate.app.navdata.NavGuidance
+import com.bydmate.app.navdata.NavGuidanceHub
+import com.bydmate.app.navdata.NavRouteFacts
 import com.bydmate.app.voice.VoiceLanguage
 import io.mockk.coEvery
+import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+
+/** Shared car anchor, place factory and [Fixture] for both test classes in this file. */
+private val car = RouteAnchor(52.0, 5.0)
+
+@Suppress("LongParameterList") // test factory: every field is a scenario knob
+private fun place(
+    name: String,
+    lat: Double,
+    lon: Double,
+    id: String = name,
+    hours: String? = null,
+    phone: String? = "+31 20 555 0100",
+    address: String? = "Street 1",
+) = PlaceDetails(
+    name = name,
+    address = address,
+    lat = lat,
+    lon = lon,
+    hoursToday = hours,
+    id = id,
+    phone = phone,
+)
+
+private class Fixture {
+    val resolver: PlaceDetailsResolver = mockk()
+    val travel: PlaceTravelTime = mockk()
+    val poi: PoiBackendResolver = mockk()
+    val geocoder: WeatherClient = mockk()
+    val geocodeChain: GeocodeChain = mockk()
+    val settings: AssistantSettings = mockk()
+    val navigation = NavigationStateStore()
+    var fix: RouteAnchor? = RouteAnchor(52.0, 5.0)
+    val location = object : CurrentLocationSource {
+        override fun current(): RouteAnchor? = fix
+    }
+    val service = PlaceSearchService(
+        resolver = resolver,
+        travel = travel,
+        poiBackend = poi,
+        location = location,
+        navigation = navigation,
+        geocoder = geocoder,
+        geocodeChain = geocodeChain,
+        settings = settings,
+    ).apply {
+        nowMs = { NOW_MS }
+        nowMinutes = { 20 * 60 }
+    }
+
+    init {
+        every { settings.voiceLanguage() } returns VoiceLanguage.EN
+        coEvery { settings.googleMapsApiKey() } returns ""
+        coEvery { poi.search(any(), any()) } returns PoiSearchResult.NoCandidates
+        // Default: the chain resolves nothing, so text destinations stay unanchored.
+        coEvery { geocodeChain.anchor(any()) } returns null
+        // Default: travel unmeasured, so a single match carries no invented minutes.
+        coEvery { travel.estimate(any(), any(), any()) } returns
+            TravelEstimate(seconds = null, meters = null, basis = TravelBasis.DISTANCE_UNKNOWN)
+    }
+
+    /** Anchor (location argument) of the most recent lookup; fallback tests pin it. */
+    var capturedLocation: RouteAnchor? = null
+
+    fun lookupReturns(places: List<PlaceDetails>, source: String = "google") {
+        coEvery {
+            resolver.lookup(query = any(), city = any(), location = any(), language = any())
+        } coAnswers {
+            capturedLocation = thirdArg<RouteAnchor?>()
+            PlaceLookupResult.Found(source, places)
+        }
+    }
+
+    /** Stores a route whose destination is unresolved text (no coordinates committed). */
+    fun setTextRoute(destination: String, waypoints: List<String> = emptyList()) {
+        navigation.set(
+            NavigationStateStore.Route(
+                providerId = "google",
+                destination = destination,
+                waypoints = waypoints,
+                startedAtMs = NOW_MS,
+            ),
+        )
+    }
+
+    fun setRoute(destinationLat: Double, destinationLon: Double, waypoints: List<String> = emptyList()) {
+        navigation.set(
+            NavigationStateStore.Route(
+                providerId = "google",
+                destination = "Destination label",
+                waypoints = waypoints,
+                startedAtMs = NOW_MS,
+                destinationLat = destinationLat,
+                destinationLon = destinationLon,
+            ),
+        )
+    }
+
+    companion object {
+        const val NOW_MS = 1_700_000_000_000L
+    }
+}
 
 /**
  * [PlaceSearchService] over mocked leaves (P3-U2): ordering (nearest first, closed last),
  * detour-budget filtering for route searches, anchor-aware `details()`, typed failures and
  * the travel-enrichment honesty rule (minutes only when measured).
+ *
+ * Split for detekt LargeClass: the main search matrix (here/route/destination modes, N1
+ * `searchRoute` resolution, fallback hints, budget arithmetic) lives here; the details(),
+ * POI-category/area-mode and opening-hours tests are in [PlaceSearchServiceDetailsTest].
  */
 class PlaceSearchServiceTest {
-
-    private val car = RouteAnchor(52.0, 5.0)
-
-    @Suppress("LongParameterList") // test factory: every field is a scenario knob
-    private fun place(
-        name: String,
-        lat: Double,
-        lon: Double,
-        id: String = name,
-        hours: String? = null,
-        phone: String? = "+31 20 555 0100",
-        address: String? = "Street 1",
-    ) = PlaceDetails(
-        name = name,
-        address = address,
-        lat = lat,
-        lon = lon,
-        hoursToday = hours,
-        id = id,
-        phone = phone,
-    )
-
-    private class Fixture {
-        val resolver: PlaceDetailsResolver = mockk()
-        val travel: PlaceTravelTime = mockk()
-        val poi: PoiBackendResolver = mockk()
-        val geocoder: WeatherClient = mockk()
-        val settings: AssistantSettings = mockk()
-        val navigation = NavigationStateStore()
-        var fix: RouteAnchor? = RouteAnchor(52.0, 5.0)
-        val location = object : CurrentLocationSource {
-            override fun current(): RouteAnchor? = fix
-        }
-        val service = PlaceSearchService(
-            resolver = resolver,
-            travel = travel,
-            poiBackend = poi,
-            location = location,
-            navigation = navigation,
-            geocoder = geocoder,
-            settings = settings,
-        ).apply {
-            nowMs = { NOW_MS }
-            nowMinutes = { 20 * 60 }
-        }
-
-        init {
-            every { settings.voiceLanguage() } returns VoiceLanguage.EN
-            coEvery { settings.googleMapsApiKey() } returns ""
-            coEvery { poi.search(any(), any()) } returns PoiSearchResult.NoCandidates
-            // Default: travel unmeasured, so a single match carries no invented minutes.
-            coEvery { travel.estimate(any(), any(), any()) } returns
-                TravelEstimate(seconds = null, meters = null, basis = TravelBasis.DISTANCE_UNKNOWN)
-        }
-
-        fun lookupReturns(places: List<PlaceDetails>, source: String = "google") {
-            coEvery {
-                resolver.lookup(query = any(), city = any(), location = any(), language = any())
-            } returns PlaceLookupResult.Found(source, places)
-        }
-
-        fun setRoute(destinationLat: Double, destinationLon: Double, waypoints: List<String> = emptyList()) {
-            navigation.set(
-                NavigationStateStore.Route(
-                    providerId = "google",
-                    destination = "Destination label",
-                    waypoints = waypoints,
-                    startedAtMs = NOW_MS,
-                    destinationLat = destinationLat,
-                    destinationLon = destinationLon,
-                ),
-            )
-        }
-
-        companion object {
-            const val NOW_MS = 1_700_000_000_000L
-        }
-    }
 
     @Test
     fun `here search without a live fix fails with no_location`() = runTest {
@@ -235,6 +267,7 @@ class PlaceSearchServiceTest {
 
         assertEquals(listOf("On route"), outcome.places.map { it.name })
         assertTrue(outcome.places.single().detourMin != null)
+        assertNull("an honored corridor search carries no fallback hint", outcome.hint)
     }
 
     @Test
@@ -247,6 +280,443 @@ class PlaceSearchServiceTest {
 
         assertEquals(PlaceSearchOutcome.Failure(PortFailure.NO_ROUTE), outcome)
     }
+
+    // --- N1: searchRoute resolution (store, hub with/without destination, none) ---
+
+    @Test
+    fun `searchRoute prefers the stored route over hub evidence`() {
+        NavGuidanceHub.reset()
+        try {
+            val navigation = NavigationStateStore()
+            val stored = NavigationStateStore.Route(
+                providerId = "google",
+                destination = "Stored destination",
+                waypoints = listOf("Stored stop"),
+                startedAtMs = Fixture.NOW_MS,
+            )
+            navigation.set(stored)
+            NavGuidanceHub.updateRouteFacts(
+                NavRouteFacts(destination = "Hub destination", remainingTimeSec = 600),
+                NavGuidanceHub.GuidanceFamily.GOOGLE,
+                nowMs = Fixture.NOW_MS,
+            )
+
+            assertEquals(SearchRoute.Known(stored), navigation.searchRoute(Fixture.NOW_MS))
+        } finally {
+            NavGuidanceHub.reset()
+        }
+    }
+
+    @Test
+    fun `searchRoute builds a known route from hub facts with a destination`() {
+        NavGuidanceHub.reset()
+        try {
+            NavGuidanceHub.updateRouteFacts(
+                NavRouteFacts(destination = "Hub destination", remainingTimeSec = 600),
+                NavGuidanceHub.GuidanceFamily.GOOGLE,
+                nowMs = Fixture.NOW_MS,
+            )
+
+            val found = NavigationStateStore().searchRoute(Fixture.NOW_MS) as SearchRoute.Known
+
+            assertEquals("Hub destination", found.route.destination)
+            assertEquals("navdata", found.route.providerId)
+            assertTrue("a hub-only route carries no stops", found.route.waypoints.isEmpty())
+            assertEquals(Fixture.NOW_MS, found.route.startedAtMs)
+        } finally {
+            NavGuidanceHub.reset()
+        }
+    }
+
+    @Test
+    fun `searchRoute is hub-destination-unknown while guidance carries no destination`() {
+        NavGuidanceHub.reset()
+        try {
+            NavGuidanceHub.updateGoogle(
+                NavGuidance(maneuverGaode = 2, etaSeconds = 600, totalDistMeters = 5_000),
+                nowMs = Fixture.NOW_MS,
+            )
+
+            assertEquals(
+                SearchRoute.HubDestinationUnknown,
+                NavigationStateStore().searchRoute(Fixture.NOW_MS),
+            )
+        } finally {
+            NavGuidanceHub.reset()
+        }
+    }
+
+    @Test
+    fun `searchRoute is none without a stored route or hub evidence`() {
+        NavGuidanceHub.reset()
+        try {
+            assertEquals(SearchRoute.None, NavigationStateStore().searchRoute(Fixture.NOW_MS))
+        } finally {
+            NavGuidanceHub.reset()
+        }
+    }
+
+    @Test
+    fun `searchRoute serves the remembered hub route stale within ten minutes, none beyond`() {
+        NavGuidanceHub.reset()
+        try {
+            NavGuidanceHub.updateRouteFacts(
+                NavRouteFacts(destination = "Hub destination", remainingTimeSec = 600),
+                NavGuidanceHub.GuidanceFamily.GOOGLE,
+                nowMs = Fixture.NOW_MS,
+            )
+            val navigation = NavigationStateStore()
+
+            val stale = navigation.searchRoute(Fixture.NOW_MS + 180_000L) as SearchRoute.Known
+            assertEquals("Hub destination", stale.route.destination)
+
+            assertEquals(
+                SearchRoute.None,
+                navigation.searchRoute(Fixture.NOW_MS + NavGuidanceHub.STALE_ROUTE_MS + 1),
+            )
+        } finally {
+            NavGuidanceHub.reset()
+        }
+    }
+
+    @Test
+    fun `searchRoute does not hide a stored route past the four hour ceiling`() {
+        // T2: no four-hour cut in the readers; the end watcher owns the ceiling.
+        val navigation = NavigationStateStore()
+        val stored = NavigationStateStore.Route(
+            providerId = "google",
+            destination = "Stored destination",
+            waypoints = emptyList(),
+            startedAtMs = Fixture.NOW_MS - NavigationStateStore.MAX_ROUTE_AGE_MS - 1,
+        )
+        navigation.set(stored)
+
+        assertEquals(SearchRoute.Known(stored), navigation.searchRoute(Fixture.NOW_MS))
+    }
+
+    @Test
+    fun `hub-only route with a destination is searchable along its corridor`() = runTest {
+        NavGuidanceHub.reset()
+        try {
+            val f = Fixture()
+            NavGuidanceHub.updateRouteFacts(
+                NavRouteFacts(destination = "Hub destination street", remainingTimeSec = 600),
+                NavGuidanceHub.GuidanceFamily.GOOGLE,
+                nowMs = Fixture.NOW_MS,
+            )
+            coEvery { f.geocodeChain.anchor("Hub destination street") } returns RouteAnchor(52.0, 5.10)
+            f.lookupReturns(
+                listOf(
+                    place("On route", 52.0, 5.05),
+                    place("Far north", 52.20, 5.05),
+                ),
+            )
+
+            val outcome = f.service.search(
+                PlaceSearchRequest(query = "Albert Heijn", near = PlaceNear.ROUTE),
+            ) as PlaceSearchOutcome.Matches
+
+            assertEquals(listOf("On route"), outcome.places.map { it.name })
+            assertTrue(outcome.places.single().detourMin != null)
+            assertNull("an honored corridor search carries no fallback hint", outcome.hint)
+            assertEquals(52.0, f.capturedLocation?.lat ?: -1.0, 1e-9)
+            assertEquals(5.05, f.capturedLocation?.lon ?: -1.0, 1e-9)
+        } finally {
+            NavGuidanceHub.reset()
+        }
+    }
+
+    @Test
+    fun `hub-only route without a destination searches near the car with the honest hint`() = runTest {
+        NavGuidanceHub.reset()
+        try {
+            val f = Fixture()
+            NavGuidanceHub.updateGoogle(
+                NavGuidance(maneuverGaode = 2, etaSeconds = 600, totalDistMeters = 5_000),
+                nowMs = Fixture.NOW_MS,
+            )
+            f.lookupReturns(listOf(place("Near car", 52.0, 5.01)))
+
+            val outcome = f.service.search(
+                PlaceSearchRequest(query = "pharmacy", near = PlaceNear.ROUTE),
+            ) as PlaceSearchOutcome.Matches
+
+            assertEquals(listOf("Near car"), outcome.places.map { it.name })
+            assertEquals(HUB_DESTINATION_UNKNOWN_HINT, outcome.hint)
+            assertEquals("the lookup anchors at the car the hint names", car, f.capturedLocation)
+        } finally {
+            NavGuidanceHub.reset()
+        }
+    }
+
+    @Test
+    fun `route search with a stored route releases no_route and falls back to the destination`() = runTest {
+        // No live fix and a single destination point: no corridor can be built (a chain needs
+        // two points), so the search anchors at the destination with an honest hint instead
+        // of claiming there is no route (A9).
+        val f = Fixture()
+        f.fix = null
+        f.setRoute(destinationLat = 52.0, destinationLon = 5.10)
+        f.lookupReturns(listOf(place("Near destination", 52.0, 5.09)))
+
+        val outcome = f.service.search(
+            PlaceSearchRequest(query = "pharmacy", near = PlaceNear.ROUTE),
+        ) as PlaceSearchOutcome.Matches
+
+        assertEquals(listOf("Near destination"), outcome.places.map { it.name })
+        assertEquals(PlaceSearchService.ROUTE_FALLBACK_DESTINATION_HINT, outcome.hint)
+        assertNull("fallback results carry no detour ranking", outcome.places.single().detourMin)
+        assertEquals(
+            "the lookup must anchor at the destination the hint names",
+            RouteAnchor(52.0, 5.10),
+            f.capturedLocation,
+        )
+    }
+
+    @Test
+    fun `route search falls back to the car when the destination cannot be resolved`() = runTest {
+        val f = Fixture()
+        f.setTextRoute("Unresolvable text destination")
+        f.lookupReturns(listOf(place("Near car", 52.0, 5.01)))
+
+        val outcome = f.service.search(
+            PlaceSearchRequest(query = "pharmacy", near = PlaceNear.ROUTE),
+        ) as PlaceSearchOutcome.Matches
+
+        assertEquals(PlaceSearchService.ROUTE_FALLBACK_CAR_HINT, outcome.hint)
+        assertNull(outcome.places.single().detourMin)
+        assertEquals(
+            "the lookup must anchor at the car the hint names",
+            car,
+            f.capturedLocation,
+        )
+    }
+
+    @Test
+    fun `route search with a stored route but no destination point and no fix fails no_location`() = runTest {
+        val f = Fixture()
+        f.fix = null
+        f.setTextRoute("Unresolvable text destination")
+
+        val outcome = f.service.search(
+            PlaceSearchRequest(query = "pharmacy", near = PlaceNear.ROUTE),
+        )
+
+        assertEquals(
+            "a stored route must never be reported as no_route (A9)",
+            PlaceSearchOutcome.Failure(PortFailure.NO_LOCATION),
+            outcome,
+        )
+    }
+
+    @Test
+    fun `text destination is re-geocoded once through the geocode chain and never the weather client`() = runTest {
+        // No live fix: the single resolved destination point cannot form a corridor, so the
+        // fallback destination hint applies; the point must come from GeocodeChain.anchor
+        // exactly once and the area-only WeatherClient must stay untouched (A9).
+        val f = Fixture()
+        f.fix = null
+        f.setTextRoute("Text destination street")
+        coEvery { f.geocodeChain.anchor("Text destination street") } returns RouteAnchor(52.0, 5.10)
+        f.lookupReturns(listOf(place("Near destination", 52.0, 5.09)))
+
+        val outcome = f.service.search(
+            PlaceSearchRequest(query = "pharmacy", near = PlaceNear.ROUTE),
+        ) as PlaceSearchOutcome.Matches
+
+        assertEquals(PlaceSearchService.ROUTE_FALLBACK_DESTINATION_HINT, outcome.hint)
+        assertEquals(
+            "the re-geocoded point must be the lookup anchor",
+            RouteAnchor(52.0, 5.10),
+            f.capturedLocation,
+        )
+        coVerify(exactly = 1) { f.geocodeChain.anchor("Text destination street") }
+        coVerify(exactly = 0) { f.geocoder.geocode(any(), any()) }
+    }
+
+    @Test
+    fun `destination search with stored coordinates needs no geocoding and carries no hint`() = runTest {
+        val f = Fixture()
+        f.fix = null
+        f.setRoute(destinationLat = 52.0, destinationLon = 5.10)
+        f.lookupReturns(listOf(place("At destination", 52.0, 5.09)))
+
+        val outcome = f.service.search(
+            PlaceSearchRequest(query = "pharmacy", near = PlaceNear.DESTINATION),
+        ) as PlaceSearchOutcome.Matches
+
+        assertNull(outcome.hint)
+        assertEquals(RouteAnchor(52.0, 5.10), f.capturedLocation)
+        coVerify(exactly = 0) { f.geocodeChain.anchor(any()) }
+    }
+
+    @Test
+    fun `destination search parses lat lon destination text without geocoding`() = runTest {
+        val f = Fixture()
+        f.fix = null
+        f.setTextRoute("52.0,5.1")
+        f.lookupReturns(listOf(place("At destination", 52.0, 5.09)))
+
+        val outcome = f.service.search(
+            PlaceSearchRequest(query = "pharmacy", near = PlaceNear.DESTINATION),
+        ) as PlaceSearchOutcome.Matches
+
+        assertNull(outcome.hint)
+        assertEquals(
+            "the parsed lat,lon text is the lookup anchor",
+            RouteAnchor(52.0, 5.1),
+            f.capturedLocation,
+        )
+        coVerify(exactly = 0) { f.geocodeChain.anchor(any()) }
+    }
+
+    @Test
+    fun `destination search falls back to the car with a hint when the destination is unknown`() = runTest {
+        val f = Fixture()
+        f.setTextRoute("Unresolvable text destination")
+        f.lookupReturns(listOf(place("Near car", 52.0, 5.01)))
+
+        val outcome = f.service.search(
+            PlaceSearchRequest(query = "pharmacy", near = PlaceNear.DESTINATION),
+        ) as PlaceSearchOutcome.Matches
+
+        assertEquals(PlaceSearchService.DESTINATION_FALLBACK_CAR_HINT, outcome.hint)
+        assertEquals("the lookup must anchor at the car the hint names", car, f.capturedLocation)
+    }
+
+    @Test
+    fun `destination search without a destination point and without a fix fails no_location`() = runTest {
+        val f = Fixture()
+        f.fix = null
+        f.setTextRoute("Unresolvable text destination")
+
+        val outcome = f.service.search(
+            PlaceSearchRequest(query = "pharmacy", near = PlaceNear.DESTINATION),
+        )
+
+        assertEquals(PlaceSearchOutcome.Failure(PortFailure.NO_LOCATION), outcome)
+    }
+
+    @Test
+    fun `empty fallback results keep the hint null`() = runTest {
+        val f = Fixture()
+        f.setTextRoute("Unresolvable text destination")
+        f.lookupReturns(emptyList())
+
+        val outcome = f.service.search(
+            PlaceSearchRequest(query = "pharmacy", near = PlaceNear.ROUTE),
+        ) as PlaceSearchOutcome.Matches
+
+        assertTrue(outcome.places.isEmpty())
+        assertNull("an empty fallback must not contradict the not-found hint", outcome.hint)
+    }
+
+    @Test
+    fun `anchor resolution timeout falls back to the car instead of consuming the tool budget`() = runTest {
+        // The chain stalls past the 3 s anchor budget; the search must still run near the
+        // car with a workable backend window, not time out (A9 budget arithmetic).
+        val f = Fixture()
+        f.setTextRoute("Slow text destination")
+        coEvery { f.geocodeChain.anchor(any()) } coAnswers {
+            delay(10_000)
+            RouteAnchor(52.0, 5.10)
+        }
+        f.lookupReturns(listOf(place("Near car", 52.0, 5.01)))
+
+        val outcome = f.service.search(
+            PlaceSearchRequest(query = "pharmacy", near = PlaceNear.ROUTE),
+        ) as PlaceSearchOutcome.Matches
+
+        assertEquals(PlaceSearchService.ROUTE_FALLBACK_CAR_HINT, outcome.hint)
+        coVerify(exactly = 1) { f.geocodeChain.anchor(any()) }
+    }
+
+    @Test
+    fun `backend lookup window shrinks by the elapsed context resolution`() = runTest {
+        // Context resolution already spent 3 s of the 8 s search window, so the lookup gets
+        // 5 s: a 5.5 s backend times out while a 4 s backend still answers inside budget.
+        val f = Fixture()
+        var monotonicCalls = 0
+        f.service.monotonicMs = {
+            monotonicCalls++
+            if (monotonicCalls == 1) 0L else 3_000L
+        }
+        f.lookupReturns(listOf(place("Near car", 52.0, 5.01)))
+        coEvery {
+            f.resolver.lookup(query = any(), city = any(), location = any(), language = any())
+        } coAnswers {
+            delay(5_500)
+            PlaceLookupResult.Found("google", listOf(place("Near car", 52.0, 5.01)))
+        }
+
+        val timedOut = f.service.search(PlaceSearchRequest(query = "shop"))
+        assertEquals(PlaceSearchOutcome.Failure(PortFailure.TIMEOUT), timedOut)
+
+        monotonicCalls = 0
+        coEvery {
+            f.resolver.lookup(query = any(), city = any(), location = any(), language = any())
+        } coAnswers {
+            delay(4_000)
+            PlaceLookupResult.Found("google", listOf(place("Near car", 52.0, 5.01)))
+        }
+        val answered = f.service.search(PlaceSearchRequest(query = "shop"))
+        assertTrue(answered is PlaceSearchOutcome.Matches)
+    }
+
+    @Test
+    fun `lookup window is floored at one second and negative elapsed is clamped to zero`() = runTest {
+        // MIN_FETCH_BUDGET_MS floor: context resolution spent MORE than the 8 s search
+        // window, so the lookup still gets exactly 1 s — a 0.9 s backend answers, a
+        // 1.1 s backend times out. Negative-elapsed clamp: a jittered monotonic seam
+        // reporting -5 s elapsed must clamp to 0 (budget 8 s), so a 9 s backend times
+        // out instead of slipping past the 10 s tool budget arithmetic.
+        val f = Fixture()
+        var elapsed = 9_000L
+        var monotonicCalls = 0
+        f.service.monotonicMs = {
+            monotonicCalls++
+            if (monotonicCalls == 1) 0L else elapsed
+        }
+        fun stubDelay(ms: Long) {
+            coEvery {
+                f.resolver.lookup(query = any(), city = any(), location = any(), language = any())
+            } coAnswers {
+                delay(ms)
+                PlaceLookupResult.Found("google", listOf(place("Near car", 52.0, 5.01)))
+            }
+        }
+
+        stubDelay(900)
+        assertTrue(
+            "a sub-second backend still answers at the floor",
+            f.service.search(PlaceSearchRequest(query = "shop")) is PlaceSearchOutcome.Matches,
+        )
+
+        monotonicCalls = 0
+        stubDelay(1_100)
+        assertEquals(
+            PlaceSearchOutcome.Failure(PortFailure.TIMEOUT),
+            f.service.search(PlaceSearchRequest(query = "shop")),
+        )
+
+        elapsed = -5_000L
+        monotonicCalls = 0
+        stubDelay(9_000)
+        assertEquals(
+            "negative elapsed must clamp to zero, leaving an 8 s window",
+            PlaceSearchOutcome.Failure(PortFailure.TIMEOUT),
+            f.service.search(PlaceSearchRequest(query = "shop")),
+        )
+    }
+
+}
+
+/**
+ * The details() refresh path, the POI-backend route-category and area search modes, and
+ * the pure opening-hours reader — split out of [PlaceSearchServiceTest] so neither class
+ * trips detekt LargeClass. Uses the same top-level [Fixture] and place factory.
+ */
+class PlaceSearchServiceDetailsTest {
 
     @Test
     fun `route category search ranks by detour through the POI backend`() = runTest {

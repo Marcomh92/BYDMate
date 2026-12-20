@@ -9,6 +9,12 @@ sealed interface ListeningPlan {
     /** Close the microphone now: follow-up listening is 0 s, or the session closes after speech. */
     data object Close : ListeningPlan
 
+    /**
+     * Close the session after [delayMs] without opening a listening window: a reply that was
+     * only displayed stays readable until then.
+     */
+    data class CloseAfter(val delayMs: Long) : ListeningPlan
+
     /** Keep listening in [mode] for [windowMs] milliseconds (capped at the 30 s mic auto-stop). */
     data class Listen(val mode: ListeningMode, val windowMs: Long) : ListeningPlan
 }
@@ -19,6 +25,8 @@ sealed interface ListeningPlan {
  *   card closes, or [AssistantBudgets.QUESTION_LISTEN_MS] without a card;
  * - after a statement: the "Follow-up listening" setting (0 closes the microphone);
  * - after a started call or `end_conversation`: close once speech drains;
+ * - a reply that was displayed but not spoken keeps the session open for a reading dwell, or
+ *   for the follow-up window when that is longer;
  * - upper bound: [AssistantBudgets.MAX_LISTEN_MS], the existing mic auto-stop.
  */
 class ListeningPolicy(
@@ -27,19 +35,40 @@ class ListeningPolicy(
 ) {
     /**
      * The plan for a turn with [hint] whose speech drained, given the visible card [visibleKind]
-     * and the follow-up setting [followUpSeconds].
+     * and the follow-up setting [followUpSeconds]. [displayedChars] is the length of the reply
+     * text the driver can only read (no speech was produced); 0 for a spoken reply.
      */
-    fun plan(hint: ListeningHint, visibleKind: VisibleCardKind?, followUpSeconds: Int): ListeningPlan {
-        if (hint == ListeningHint.CLOSE_AFTER_SPEECH) return ListeningPlan.Close
+    fun plan(
+        hint: ListeningHint,
+        visibleKind: VisibleCardKind?,
+        followUpSeconds: Int,
+        displayedChars: Int = 0,
+    ): ListeningPlan {
+        val readingMs = if (displayedChars > 0) readingDwellMs(displayedChars) else 0L
+        if (hint == ListeningHint.CLOSE_AFTER_SPEECH) return closePlan(readingMs)
         if (visibleKind == VisibleCardKind.LIST || visibleKind == VisibleCardKind.CONFIRMATION) {
             return ListeningPlan.Listen(ListeningMode.CARD, maxWindowMs)
         }
-        if (hint == ListeningHint.QUESTION) return ListeningPlan.Listen(ListeningMode.QUESTION, questionWindowMs)
-        if (followUpSeconds <= 0) return ListeningPlan.Close
-        return ListeningPlan.Listen(ListeningMode.FOLLOW_UP, (followUpSeconds * SECOND_MS).coerceAtMost(maxWindowMs))
+        if (hint == ListeningHint.QUESTION) {
+            return ListeningPlan.Listen(ListeningMode.QUESTION, maxOf(questionWindowMs, readingMs))
+        }
+        if (followUpSeconds <= 0) return closePlan(readingMs)
+        val followUpMs = followUpSeconds * SECOND_MS
+        return ListeningPlan.Listen(ListeningMode.FOLLOW_UP, maxOf(followUpMs, readingMs).coerceAtMost(maxWindowMs))
     }
+
+    private fun closePlan(readingMs: Long): ListeningPlan =
+        if (readingMs > 0L) ListeningPlan.CloseAfter(readingMs) else ListeningPlan.Close
+
+    /** Time to read [displayedChars] characters: 2 s plus 50 ms each, clamped to 4..12 s. */
+    private fun readingDwellMs(displayedChars: Int): Long =
+        (READING_BASE_MS + displayedChars * READING_MS_PER_CHAR).coerceIn(READING_MIN_MS, READING_MAX_MS)
 
     private companion object {
         const val SECOND_MS = 1_000L
+        const val READING_BASE_MS = 2_000L
+        const val READING_MS_PER_CHAR = 50L
+        const val READING_MIN_MS = 4_000L
+        const val READING_MAX_MS = 12_000L
     }
 }

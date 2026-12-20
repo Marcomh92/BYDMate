@@ -78,8 +78,13 @@ class MediaSessionListenerService : NotificationListenerService() {
     private val emptyShapes = UnknownManeuverGate(UnknownManeuverGate.MIN_INTERVAL_MS)
     /** Shape-only Google Maps diagnostic, gated like the other field logs. */
     private val googleShapes = UnknownManeuverGate(UnknownManeuverGate.MIN_INTERVAL_MS)
-    /** Id of the latest Google navigation notification that produced route facts. */
-    @Volatile private var latestGoogleNotifId: Int? = null
+    /** A notification's identity: ids are only unique per package. */
+    private data class NotificationKey(val packageName: String, val id: Int)
+
+    /** Latest Google navigation notification that produced route facts. */
+    @Volatile private var latestGoogleNotifKey: NotificationKey? = null
+    /** Latest Yandex navigation notification that fed the hub (the removal stamp's guard). */
+    @Volatile private var latestYandexNotifKey: NotificationKey? = null
 
     /** Where the notification trace goes (issue #199); logcat in production, a collector in tests. */
     internal var naviNotifSink: (String) -> Unit = { Log.i(TAG, it) }
@@ -161,12 +166,12 @@ class MediaSessionListenerService : NotificationListenerService() {
         runCatching {
             if (sbn.packageName !in NavPackages.NOTIFICATION_SOURCES) return
             if (NavPackages.isGoogle(sbn.packageName)) {
-                val id = sbn.id
+                val key = NotificationKey(sbn.packageName, sbn.id)
                 val googleLane = lane
                 if (googleLane != null) {
-                    googleLane.enqueue(Runnable { processGoogleRemoval(id) })
+                    googleLane.enqueue(Runnable { processGoogleRemoval(key) })
                 } else {
-                    processGoogleRemoval(id)
+                    processGoogleRemoval(key)
                 }
                 return
             }
@@ -175,6 +180,11 @@ class MediaSessionListenerService : NotificationListenerService() {
             // on the lane; the raw-text holder clears right away as before.
             // Null lane (onDestroy teardown race): still clear the holder.
             val l = lane
+            // The end watcher reads this stamp; only the notification that fed the hub counts.
+            if (latestYandexNotifKey == NotificationKey(sbn.packageName, sbn.id)) {
+                latestYandexNotifKey = null
+                NavGuidanceHub.noteNotificationRemoved(NavGuidanceHub.GuidanceFamily.YANDEX)
+            }
             // Field trace (#199), gated here so a suppressed removal enqueues nothing; built in
             // its own runCatching so a notification it cannot read only loses the line.
             val trace = if (l == null) null else runCatching {
@@ -246,16 +256,18 @@ class MediaSessionListenerService : NotificationListenerService() {
             arrivalTime = parsed.arrivalTime,
             source = "google_notification",
         )
-        latestGoogleNotifId = id
+        latestGoogleNotifKey = NotificationKey(pkg, id)
         NavGuidanceHub.updateRouteFacts(facts, NavGuidanceHub.GuidanceFamily.GOOGLE, nowMs)
         logGoogleShape(pkg, notification, resolver, nowMs)
     }
 
-    /** Clears notification-sourced Google facts only when the notification that supplied them goes
-     *  and no newer navigation notification replaced it; a11y-sourced facts stay untouched. */
-    private fun processGoogleRemoval(id: Int) {
-        if (latestGoogleNotifId != id) return
-        latestGoogleNotifId = null
+    /** Stamps the removal in the hub (lane-independent end signal) and clears notification-sourced
+     *  Google facts only when the notification that supplied them goes and no newer navigation
+     *  notification replaced it; a11y-sourced facts stay untouched. */
+    private fun processGoogleRemoval(key: NotificationKey) {
+        if (latestGoogleNotifKey != key) return
+        latestGoogleNotifKey = null
+        NavGuidanceHub.noteNotificationRemoved(NavGuidanceHub.GuidanceFamily.GOOGLE)
         NavGuidanceHub.clearRouteFacts(NavGuidanceHub.GuidanceFamily.GOOGLE, "google_notification")
     }
 
@@ -292,6 +304,7 @@ class MediaSessionListenerService : NotificationListenerService() {
                 return
             }
             lane?.markGuidancePosted()
+            latestYandexNotifKey = NotificationKey(pkg, id)
             val update = NaviRichPostProcessor.buildRichUpdate(rich, title, text, subText)
             NavGuidanceHub.updateFromNotification(update)
             tracePost(notification, pkg, id, "rich", update)
@@ -316,6 +329,7 @@ class MediaSessionListenerService : NotificationListenerService() {
             return
         }
         lane?.markGuidancePosted()
+        latestYandexNotifKey = NotificationKey(pkg, id)
         NavGuidanceHub.updateFromNotification(update)
         tracePost(notification, pkg, id, "extras", update)
         // Maps drops its own maneuver while the hub knows one (rule R2-1): that 0 is not unknown.

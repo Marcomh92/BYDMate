@@ -8,6 +8,7 @@ import com.bydmate.app.assistant.capabilities.places.toEntity
 import com.bydmate.app.assistant.capabilities.toActionOrigin
 import com.bydmate.app.assistant.capabilities.toPayload
 import com.bydmate.app.assistant.core.AssistantBudgets
+import com.bydmate.app.assistant.core.dialableNumber
 import com.bydmate.app.assistant.entities.Entity
 import com.bydmate.app.assistant.entities.EntityKind
 import com.bydmate.app.assistant.entities.EntityLevel
@@ -87,10 +88,14 @@ enum class CallStatus {
  * or with cards off, no number-picker card exists on that path.
  *
  * Resolution by `name` searches contacts first (unless `kind` is `place`), then places near the
- * car. A contact summary upgrades its numbers within [AssistantBudgets.DETAIL_UPGRADE_TIMEOUT_MS]
- * before dialing or asking; a place summary without a phone upgrades its details within the same
- * budget and otherwise fails with `no_number`. Places have one phone, so `number` is rejected
- * when the target is a place.
+ * car. On an open lookup (no `kind: contact`), a contacts failure for any reason other than a
+ * denied permission falls through to places; a denied permission stays an honest
+ * `permission_denied`. Repeated lookups for the same contact lookup key or place provider id
+ * reuse the stored entity and its ref, so a confirmation retry by name targets the ref the
+ * question staged. A contact summary upgrades its numbers within
+ * [AssistantBudgets.DETAIL_UPGRADE_TIMEOUT_MS] before dialing or asking; a place summary without
+ * a phone upgrades its details within the same budget and otherwise fails with `no_number`.
+ * Places have one phone, so `number` is rejected when the target is a place.
  */
 @Suppress("TooManyFunctions") // one decision tree: resolve -> gate -> preflight -> claim
 class CallTool @Inject constructor(
@@ -174,9 +179,10 @@ class CallTool @Inject constructor(
     }
 
     /**
-     * Searches contacts for [name]. Returns null only when the caller may fall through to places:
-     * no contact matched (`not_found`), or the contacts permission is denied on an open request
-     * (`kind == null`). Every other failure is returned with an outcome-specific hint.
+     * Searches contacts for [name]. Returns null when the caller may fall through to places: no
+     * contact matched, or an open lookup (`kind == null`) failed for a reason other than a denied
+     * permission. A denied permission is always `permission_denied`, and a contact-only lookup
+     * (`kind == contact`) reports every failure with its outcome-specific hint.
      */
     private suspend fun searchContacts(
         name: String,
@@ -186,17 +192,25 @@ class CallTool @Inject constructor(
         ctx: ToolContext,
     ): ToolResult? {
         return when (val outcome = contacts.search(name, MAX_MATCHES)) {
-            is ContactSearchOutcome.Failure -> when (outcome.reason) {
-                PortFailure.NOT_FOUND -> null
-                PortFailure.PERMISSION_DENIED -> if (kind == KIND_CONTACT) contactFailure(outcome.reason) else null
-                else -> contactFailure(outcome.reason)
-            }
-            is ContactSearchOutcome.Matches -> contactsMatched(outcome, number, scope, ctx)
+            is ContactSearchOutcome.Failure -> contactFailureOrFallThrough(outcome.reason, kind)
+            is ContactSearchOutcome.Matches -> contactsMatched(outcome, kind, number, scope, ctx)
         }
+    }
+
+    /**
+     * Returns the contacts failure result, or null when an open lookup may fall through to
+     * places. A denied permission stays `permission_denied`; any other failure falls through only
+     * when [kind] is not `contact`, since a contact-only lookup has no place fallback.
+     */
+    private fun contactFailureOrFallThrough(reason: PortFailure, kind: String?): ToolResult? = when {
+        reason == PortFailure.PERMISSION_DENIED -> contactFailure(reason)
+        kind == KIND_CONTACT -> contactFailure(reason)
+        else -> null
     }
 
     private suspend fun contactsMatched(
         outcome: ContactSearchOutcome.Matches,
+        kind: String?,
         number: String?,
         scope: CapabilityScope,
         ctx: ToolContext,
@@ -206,8 +220,7 @@ class CallTool @Inject constructor(
         if (matches.size > 1) return multipleContacts(matches, outcome, scope, ctx.cardsEnabled)
         val match = matches.single()
         return when (val details = contacts.details(match.providerId)) {
-            is ContactDetailsOutcome.Failure ->
-                if (details.reason == PortFailure.NOT_FOUND) null else contactFailure(details.reason)
+            is ContactDetailsOutcome.Failure -> contactFailureOrFallThrough(details.reason, kind)
             is ContactDetailsOutcome.Found -> {
                 val entity = registerContact(details.contact, details.backend, scope)
                 callContact(entity, number, scope, ctx)
@@ -221,25 +234,29 @@ class CallTool @Inject constructor(
         scope: CapabilityScope,
         cardsEnabled: Boolean,
     ): ToolResult {
-        val entities = matches.map { match ->
-            val ref = scope.entities.allocate(EntityKind.CONTACT)
-            val entity = Entity.Contact(
-                ref = ref,
-                level = EntityLevel.SUMMARY,
-                provenance = Provenance(name, outcome.backend, scope.turnId),
-                name = match.name,
-                lookupKey = match.providerId,
-                addresses = listOfNotNull(match.address),
-            )
-            scope.entities.put(entity)
-            entity
-        }
+        val entities = matches.map { match -> contactSummary(match, outcome.backend, scope) }
         return ToolResult.ok(
             CallStatus.MULTIPLE,
             "matches" to entities.map { ModelViews.contactSummary(it).toPayload() },
             "total_found" to maxOf(outcome.totalFound, entities.size),
             hint = multipleHint(cardsEnabled),
         )
+    }
+
+    /** Reuses the contact stored for [match]'s provider id, or registers a new summary for it. */
+    private fun contactSummary(match: ContactMatch, backend: String, scope: CapabilityScope): Entity.Contact {
+        scope.entities.contactByLookupKey(match.providerId)?.let { return it }
+        val ref = scope.entities.allocate(EntityKind.CONTACT)
+        val entity = Entity.Contact(
+            ref = ref,
+            level = EntityLevel.SUMMARY,
+            provenance = Provenance(name, backend, scope.turnId),
+            name = match.name,
+            lookupKey = match.providerId,
+            addresses = listOfNotNull(match.address),
+        )
+        scope.entities.put(entity)
+        return entity
     }
 
     private suspend fun searchPlaces(name: String, scope: CapabilityScope, ctx: ToolContext): ToolResult {
@@ -271,33 +288,56 @@ class CallTool @Inject constructor(
         return callPlace(entity, scope, ctx)
     }
 
+    /**
+     * Registers [record] as a place entity, reusing the entity already stored for its provider id
+     * when one exists (a stored detail is never downgraded), so repeated by-name lookups keep one
+     * ref.
+     */
     private fun registerPlace(
         record: PlaceRecord,
         level: EntityLevel,
         backend: String,
         scope: CapabilityScope,
     ): Entity.Place {
+        val existing = record.providerId?.let { scope.entities.placeByProviderId(it) }
+        if (existing != null) return existing
         val ref = scope.entities.allocate(EntityKind.PLACE)
         val entity = record.toEntity(ref, level, name, backend, scope.turnId)
         scope.entities.put(entity)
         return entity
     }
 
+    /**
+     * Registers [record] as a detail contact, reusing the entity already stored for its provider
+     * id (its lookup key) and upgrading it in place so its ref stays stable.
+     */
     private fun registerContact(record: ContactDetailsRecord, backend: String, scope: CapabilityScope): Entity.Contact {
+        val existing = scope.entities.contactByLookupKey(record.providerId)
+        if (existing != null) {
+            val detail = contactDetail(existing.ref, record, backend, scope)
+            return scope.entities.upgrade(detail) as Entity.Contact
+        }
         val ref = scope.entities.allocate(EntityKind.CONTACT)
-        val entity = Entity.Contact(
-            ref = ref,
-            level = EntityLevel.DETAIL,
-            provenance = Provenance(name, backend, scope.turnId),
-            name = record.name,
-            lookupKey = record.providerId,
-            numbers = record.numbers,
-            addresses = record.addresses,
-            photoUri = record.photoUri,
-        )
+        val entity = contactDetail(ref, record, backend, scope)
         scope.entities.put(entity)
         return entity
     }
+
+    private fun contactDetail(
+        ref: EntityRef,
+        record: ContactDetailsRecord,
+        backend: String,
+        scope: CapabilityScope,
+    ): Entity.Contact = Entity.Contact(
+        ref = ref,
+        level = EntityLevel.DETAIL,
+        provenance = Provenance(name, backend, scope.turnId),
+        name = record.name,
+        lookupKey = record.providerId,
+        numbers = record.numbers,
+        addresses = record.addresses,
+        photoUri = record.photoUri,
+    )
 
     private suspend fun callContact(
         entity: Entity.Contact,
@@ -351,16 +391,7 @@ class CallTool @Inject constructor(
         if (contact.level == EntityLevel.DETAIL || lookupKey == null) return contact
         val outcome = withTimeoutOrNull(AssistantBudgets.DETAIL_UPGRADE_TIMEOUT_MS) { contacts.details(lookupKey) }
         if (outcome !is ContactDetailsOutcome.Found) return contact
-        val detail = Entity.Contact(
-            ref = contact.ref,
-            level = EntityLevel.DETAIL,
-            provenance = Provenance(name, outcome.backend, scope.turnId),
-            name = outcome.contact.name,
-            lookupKey = outcome.contact.providerId,
-            numbers = outcome.contact.numbers,
-            addresses = outcome.contact.addresses,
-            photoUri = outcome.contact.photoUri,
-        )
+        val detail = contactDetail(contact.ref, outcome.contact, outcome.backend, scope)
         return scope.entities.upgrade(detail) as? Entity.Contact ?: contact
     }
 
@@ -466,14 +497,6 @@ class CallTool @Inject constructor(
         return ToolResult.ok(status, "name" to name, "number" to label, endsTurn = true)
     }
 
-    /** Reduces a verified number to digits with an optional leading `+`; null when it has no digits. */
-    private fun dialableNumber(raw: String): String? {
-        val trimmed = raw.trim()
-        val digits = trimmed.filter { it.isDigit() }
-        if (digits.isEmpty()) return null
-        return if (trimmed.startsWith("+")) "+$digits" else digits
-    }
-
     private fun denied(reason: GateDenyReason): ToolResult = when (reason) {
         GateDenyReason.NOT_IN_AUTOMATION -> ToolResult.fail(CallStatus.NOT_IN_AUTOMATION, hint = AUTOMATION_HINT)
         GateDenyReason.INVALID_TARGET -> ToolResult.fail(CallStatus.FAILED)
@@ -508,8 +531,11 @@ class CallTool @Inject constructor(
         const val KIND_CONTACT = "contact"
         const val KIND_PLACE = "place"
         const val NOT_FOUND_HINT = "No contact or place matched. Ask the driver which one they mean."
-        const val MULTIPLE_HINT = "Ask which one, or show_list with these refs; then call again with the chosen ref."
-        const val MULTIPLE_HINT_VOICE = "Ask which one aloud, then call again with the chosen ref."
+        const val MULTIPLE_HINT =
+            "Ask which one and name the differences in one question, or show_list with these refs; " +
+                "then call again with the chosen ref."
+        const val MULTIPLE_HINT_VOICE =
+            "Ask which one aloud and name the differences in one question, then call again with the chosen ref."
         const val ALREADY_CALLED_HINT = "A call was already started in this turn; this second call was not placed."
         const val NO_NUMBER_HINT = "No dialable phone number is available for this target. Tell the driver briefly."
         const val UNKNOWN_NUMBER_HINT = "No number matches that label or index. Use a label from the result or its 1-based index."

@@ -91,14 +91,19 @@ import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import com.bydmate.app.data.vehicle.DumpFidsResult
 import com.bydmate.app.data.vehicle.NativeAssistant
@@ -171,6 +176,9 @@ enum class MemoryPlaceSaveState {
     /** The save of the session in [MemoryUiState.placeSaveSession] succeeded; that dialog closes. */
     SAVED,
 
+    /** The save was refused because the memory block is full; the dialog says so and allows a retry. */
+    MEMORY_FULL,
+
     /** The save of the session in [MemoryUiState.placeSaveSession] failed; the dialog shows the error and allows a retry. */
     FAILED,
 }
@@ -235,7 +243,7 @@ data class SettingsUiState(
     val lastLogPath: String? = null,
     /** True when the current [lastLogPath] has already been uploaded to Telegram (#417). */
     val lastLogSent: Boolean = false,
-    /** «Отправить в Telegram» for the saved log is uploading (#324). */
+    /** The send-to-Telegram upload of the saved log ([R.string.settings_log_tg_send]) is running (#324). */
     val logSending: Boolean = false,
     /** The fid recorder row is a diagnostic tool: shown on -test and local debug builds only. */
     val fidRecorderVisible: Boolean = fidRecorderEnabled(BuildConfig.VERSION_NAME, BuildConfig.DEBUG),
@@ -260,7 +268,7 @@ data class SettingsUiState(
     val showModelPicker: Boolean = false,
     val availableModels: List<OpenRouterModel> = emptyList(),
     val modelsLoading: Boolean = false,
-    /** Newest period first — the order the «Тарифы и периоды» dialog lists them in. */
+    /** Newest period first — the order the tariff periods dialog ([R.string.settings_tariff_periods_title]) lists them in. */
     val tariffPeriods: List<TariffPeriodEntity> = emptyList(),
     val tariffRecalcStatus: String? = null,
     /** Why the last period could not be saved; shown in the dialog, cleared on the next try. */
@@ -287,11 +295,11 @@ data class SettingsUiState(
     val configStatus: String? = null,
     /** Backups offered by the restore picker, newest first. Null = picker closed. */
     val restoreCandidates: List<File>? = null,
-    /** Non-null = the «Что восстановить» dialog is open. */
+    /** Non-null = the restore-choice dialog ([R.string.settings_config_restore_dialog_title]) is open. */
     val restoreChoice: RestoreChoice? = null,
     /** A restore runs: save and restore stay disabled until it ends (the app restarts on success). */
     val restoreInProgress: Boolean = false,
-    /** Result of the last manual save; non-null = the «Поделиться» dialog is open. */
+    /** Result of the last manual save; non-null = the share dialog ([R.string.settings_backup_share]) is open. */
     val savedBackup: SavedBackup? = null,
     /** Parts the manual save offers checked: the last choice (#238). */
     val manualBackupParts: Set<BackupPart> = BackupPart.DEFAULT,
@@ -310,22 +318,22 @@ data class SettingsUiState(
     val autoBackupLastTs: Long = 0L,
     val autoBackupLastResult: String = "",
     val tgBackupToken: String = "",
-    /** Progress or error of the last «Проверить»; null = nothing to say. */
+    /** Progress or error of the last Telegram backup check ([R.string.settings_tg_backup_check]); null = nothing to say. */
     val tgBackupStatus: String? = null,
     val tgBackupChecking: Boolean = false,
     /**
      * One-time code the user sends to the bot to bind their chat; lives until a successful binding.
-     * Non-null = the stepper is on «Код».
+     * Non-null = the stepper is on the code step.
      */
     val tgBackupCode: String? = null,
-    /** Bot found by the last «Проверить»; the code step names it. */
+    /** Bot found by the last Telegram backup check ([R.string.settings_tg_backup_check]); the code step names it. */
     val tgBackupBotName: String = "",
-    /** Non-null = a bot is connected, the stepper is on «Готово». */
+    /** Non-null = a bot is connected, the stepper is on the done step. */
     val tgBackupBinding: TgBackupBinding? = null,
     /** Power-off Telegram report (3.19): the switch and its items. */
     val tgReportOffEnabled: Boolean = false,
     val tgReportOffFields: Set<ReportField> = ReportField.DEFAULT,
-    /** «Отправлять записанный лог в Telegram» (#324). */
+    /** Automatic Telegram upload of the recorded log ([R.string.settings_tg_log_auto_title], #324). */
     val tgLogAutoSendEnabled: Boolean = false,
     /** Status of the last fid-catalog dump. Null = idle. Red if starts with error prefix. */
     val fidDumpStatus: String? = null,
@@ -408,9 +416,9 @@ data class SettingsUiState(
     val assistantCardTextSize: CardTextSize = CardTextSize.STANDARD,
     val assistantConfirmAllCalls: Boolean = false,
     val assistantAnnounceCalls: Boolean = true,
-    /** Place backend for `place_details`, `call_place` and `find_on_route`: blank = auto (Google
-     *  with a Maps key, else OSM), or `osm` / `google` / `brave` (explicit Brave requires a Brave
-     *  Search key). */
+    /** Place backend for `place_details` (on-route searches included) and the place fallback of
+     *  `call`: blank = auto (Google with a Maps key, else OSM), or `osm` / `google` / `brave`
+     *  (explicit Brave requires a Brave Search key). */
     val poiSource: String = "",
     /** Maps Platform key — separate from the AI Studio key on purpose; enables Places/Routes detours. */
     val googleMapsApiKey: String = "",
@@ -611,7 +619,12 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
                 it.copy(
                     fidRecorderRunning = status?.running == true,
                     fidRecorderFile = status?.filePath?.takeIf { path -> path.isNotEmpty() }?.let { path ->
-                        "$path (${status.fileBytes / 1024} КБ, ${status.totalEvents})"
+                        appStrings.get(
+                            R.string.settings_fid_recorder_file_status,
+                            path,
+                            status.fileBytes / 1024,
+                            status.totalEvents,
+                        )
                     },
                 )
             }
@@ -626,9 +639,9 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
             if (on) {
                 val started = helperClient.recStart(IntArray(0))
                 val error = when {
-                    started == null -> "демон не ответил"
+                    started == null -> appStrings.get(R.string.settings_fid_recorder_error_no_response)
                     started.error != FID_REC_NO_ERROR -> started.error
-                    started.registered == 0 -> "ни один датчик не подписался"
+                    started.registered == 0 -> appStrings.get(R.string.settings_fid_recorder_error_no_sensors)
                     else -> null
                 }
                 _uiState.update { it.copy(fidRecorderError = error) }
@@ -1046,7 +1059,7 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
         viewModelScope.launch { settingsRepository.resetManualRangeTable() }
     }
 
-    /** Reloads the periods list and the measured-losses hint behind the «Тарифы» section. */
+    /** Reloads the periods list and the measured-losses hint behind the tariff periods section. */
     private fun loadTariffPeriods() {
         viewModelScope.launch {
             val periods = costCalculator.schedule().periods
@@ -1239,9 +1252,72 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
     fun saveCustomModel(value: String) = saveConnField(value, SettingsRepository.KEY_CUSTOM_MODEL, LlmConnectionResolver.ID_CUSTOM) { s, v -> s.copy(customModel = v) }
     fun saveCustomExtraJson(value: String) = saveConnField(value, SettingsRepository.KEY_CUSTOM_EXTRA_JSON) { s, v -> s.copy(customExtraJson = v) }
 
-    /** Google direct model id; blank is persisted as "" so the resolver falls back to its default. */
-    fun saveGoogleModel(value: String) =
-        saveConnField(value, SettingsRepository.KEY_GOOGLE_MODEL, LlmConnectionResolver.ID_GOOGLE) { s, v -> s.copy(googleModel = v) }
+    private var googleModelSaveJob: Job? = null
+    private var pendingGoogleModel: String? = null
+
+    /**
+     * Google direct model id; blank is persisted as "" so the resolver falls back to its default.
+     *
+     * The field follows every keystroke at once, while the trimmed value is written after a short
+     * pause ([GOOGLE_MODEL_SAVE_DEBOUNCE_MS]) that each new edit restarts, so a half-typed model
+     * id never replaces the stored one; the write then invalidates the connection check. A value
+     * still waiting for its pause is written when the screen clears ([onCleared]) and before a
+     * connection test reads the stored model, so leaving Settings never drops the edit.
+     */
+    fun saveGoogleModel(value: String) {
+        _uiState.update { state ->
+            state.copy(
+                googleModel = value,
+                connTestResults = state.connTestResults - LlmConnectionResolver.ID_GOOGLE,
+            )
+        }
+        pendingGoogleModel = value
+        googleModelSaveJob?.cancel()
+        googleModelSaveJob = viewModelScope.launch {
+            delay(GOOGLE_MODEL_SAVE_DEBOUNCE_MS)
+            persistGoogleModel(value)
+        }
+    }
+
+    /**
+     * Writes the pending Google model [expected] and refreshes its connection check.
+     *
+     * Persists are serialized by [googleModelPersistMutex], so an older write that was already
+     * in flight can never land after a newer one; a persist whose value a newer edit has already
+     * replaced is skipped. The store write is [NonCancellable] and [pendingGoogleModel] is
+     * cleared only after it lands, so cancelling the debounce job cannot lose a value.
+     */
+    private suspend fun persistGoogleModel(expected: String) {
+        googleModelPersistMutex.withLock {
+            if (pendingGoogleModel != null && pendingGoogleModel != expected) return
+            withContext(NonCancellable) {
+                settingsRepository.setString(SettingsRepository.KEY_GOOGLE_MODEL, expected.trim())
+                if (pendingGoogleModel == expected) pendingGoogleModel = null
+            }
+        }
+        val status = llmConnectionCheck.status(LlmConnectionResolver.ID_GOOGLE)
+        _uiState.update { it.copy(connChecks = it.connChecks + (LlmConnectionResolver.ID_GOOGLE to status)) }
+    }
+
+    /** Cancels the debounce and writes a pending Google model now; a no-op when nothing is pending. */
+    private suspend fun flushPendingGoogleModel() {
+        val value = pendingGoogleModel ?: return
+        googleModelSaveJob?.cancel()
+        googleModelSaveJob = null
+        persistGoogleModel(value)
+    }
+
+    override fun onCleared() {
+        // viewModelScope is already cancelled here, so hand a waiting Google model write to a
+        // detached IO coroutine that outlives the ViewModel; leaving Settings within the debounce
+        // window must not lose the edit, and the main thread never blocks on the Room write.
+        val value = pendingGoogleModel
+        if (value != null) {
+            pendingGoogleModel = null
+            CoroutineScope(SupervisorJob() + ioDispatcher).launch { persistGoogleModel(value) }
+        }
+        super.onCleared()
+    }
 
     private fun saveConnField(
         value: String,
@@ -1308,12 +1384,14 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
     /**
      * Round-trips a canned prompt through the given connection to verify it actually works
      * (not just that the fields are filled in). One in-flight guard per screen: a tap while
-     * another check is running is ignored.
+     * another check is running is ignored. A Google check first flushes a debounced Google
+     * model edit, so it tests the model on screen.
      */
     fun testConnection(connId: String) {
         if (_uiState.value.connTestRunning != null) return
         _uiState.update { it.copy(connTestRunning = connId) }
         viewModelScope.launch {
+            if (connId == LlmConnectionResolver.ID_GOOGLE) flushPendingGoogleModel()
             val start = SystemClock.elapsedRealtime()
             val result = llmConnectionCheck.check(connId)
             val status = llmConnectionCheck.status(connId)
@@ -1834,9 +1912,8 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
      *  voice regardless of which online source is currently selected. */
     fun previewVoice() {
         val language = VoiceLanguage.fromCode(_uiState.value.voiceLanguage)
-        val text = if (language == VoiceLanguage.RU) PREVIEW_VOICE_TEXT else language.previewPhrase
         ttsEngine.reload()
-        ttsEngine.speakOffline(text)
+        ttsEngine.speakOffline(VoiceOverlayText.voicePreviewSample(language))
     }
 
     /**
@@ -1939,7 +2016,7 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
             }
             voiceSamples.play(source, targetVoiceId, VoiceLanguage.RU)
         } else {
-            ttsEngine.speak(PREVIEW_VOICE_TEXT)
+            ttsEngine.speak(VoiceOverlayText.voicePreviewSample(VoiceLanguage.RU))
         }
     }
 
@@ -2390,10 +2467,10 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
                     source = MemoryService.SOURCE_FROM_SETTINGS,
                 ),
             )
-            val placeState = if (outcome is PlaceSlotSaveOutcome.Saved) {
-                MemoryPlaceSaveState.SAVED
-            } else {
-                MemoryPlaceSaveState.FAILED
+            val placeState = when (outcome) {
+                is PlaceSlotSaveOutcome.Saved -> MemoryPlaceSaveState.SAVED
+                is PlaceSlotSaveOutcome.MemoryFull -> MemoryPlaceSaveState.MEMORY_FULL
+                is PlaceSlotSaveOutcome.Failure -> MemoryPlaceSaveState.FAILED
             }
             _uiState.update { state ->
                 // The dialog closed or a newer session opened while the save ran: drop the outcome.
@@ -2508,11 +2585,15 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
         /** Default for new users only (decision Andy 2026-09-25): the Lite tier, cheapest and
          *  fastest of the current line, which is what the voice path is tuned for. */
         internal const val DEFAULT_OPENROUTER_MODEL = LlmConnectionResolver.DEFAULT_OPENROUTER_MODEL
-        private const val PREVIEW_VOICE_TEXT =
-            "Маршрут построен. Через двести метров поверните направо."
+        /** Model-facing connection probe: checks the tool round-trip and asks for a one-line reply. */
         private const val AGENT_TEST_PROMPT =
-            "Проверка связи. Вызови инструмент vehicle_status и ответь одним коротким " +
-                "предложением: какой заряд батареи."
+            "Connectivity check. Call the vehicle_status tool and reply in one short sentence: " +
+                "what is the battery charge."
+        /** Pause after the last edit before the Google direct model id is persisted (ms). */
+        private const val GOOGLE_MODEL_SAVE_DEBOUNCE_MS = 400L
+
+        /** Serializes Google model writes across ViewModel instances, including an [onCleared] flush. */
+        private val googleModelPersistMutex = Mutex()
         /** `poi_source` values the settings picker can persist; blank means auto. */
         private const val POI_SOURCE_OSM = "osm"
         private const val POI_SOURCE_GOOGLE = "google"
@@ -2694,8 +2775,9 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
     // -------------------------------------------------------------------------
 
     /**
-     * «Сохранить конфигурацию» (#238): exports [parts] to Download and sends a copy to the bot when
-     * it is connected. The choice is remembered for the next save. Errors go to configStatus.
+     * Save configuration ([R.string.settings_config_save_title], #238): exports [parts] to
+     * Download and sends a copy to the bot when it is connected. The choice is remembered for
+     * the next save. Errors go to configStatus.
      */
     fun saveConfiguration(parts: Set<BackupPart>) {
         if (parts.isEmpty() || _uiState.value.restoreInProgress || _uiState.value.presetInProgress) return
@@ -2713,7 +2795,7 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
                     )
                     else -> null
                 }
-                // The «Поделиться» dialog shows the saved file instead of the status line.
+                // The share dialog ([R.string.settings_backup_share]) shows the saved file instead of the status line.
                 _uiState.update { it.copy(configStatus = null, savedBackup = SavedBackup(result.file, telegram)) }
             } catch (e: Exception) {
                 _uiState.update {
@@ -2750,7 +2832,7 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
         _uiState.update { it.copy(restoreCandidates = null) }
     }
 
-    /** A file tapped in the picker: reads the parts its manifest lists, then opens «Что восстановить». */
+    /** A file tapped in the picker: reads the parts its manifest lists, then opens the restore-choice dialog. */
     fun pickRestoreFile(file: File) {
         closeRestorePicker()
         viewModelScope.launch(ioDispatcher) {
@@ -2797,7 +2879,7 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
         }
     }
 
-    /** «Поделиться» in the dialog after a manual export (#237). */
+    /** Share ([R.string.settings_backup_share]) in the dialog after a manual export (#237). */
     fun shareExportedBackup() {
         val file = _uiState.value.savedBackup?.file ?: return
         _uiState.update { it.copy(savedBackup = null) }
@@ -3066,14 +3148,14 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
         }
     }
 
-    /** «Отправлять записанный лог в Telegram»: the sender reads it at the end of each recording. */
+    /** Automatic Telegram log upload ([R.string.settings_tg_log_auto_title]): the sender reads it at the end of each recording. */
     fun setTgLogAutoSendEnabled(enabled: Boolean) {
         _uiState.update { it.copy(tgLogAutoSendEnabled = enabled) }
         Log.i(TAG_TG_REPORT, "log auto-send: enabled=$enabled")
         viewModelScope.launch { settingsRepository.setTgLogAutoSendEnabled(enabled) }
     }
 
-    /** «Отчёт при выключении машины»; phase B arms the helper daemon from these settings. */
+    /** Power-off Telegram report ([R.string.settings_tg_report_off_title]); phase B arms the helper daemon from these settings. */
     fun setTgReportOffEnabled(enabled: Boolean) {
         _uiState.update { it.copy(tgReportOffEnabled = enabled) }
         Log.i(TAG_TG_REPORT, "power-off report: enabled=$enabled")
@@ -3104,7 +3186,8 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
     }
 
     /**
-     * Token field edits stay in the state; the token is stored once «Проверить» accepts it.
+     * Token field edits stay in the state; the token is stored once the check
+     * ([R.string.settings_tg_backup_check]) accepts it.
      * Trimmed: a token pasted from a chat often carries a trailing space or newline.
      */
     fun updateTgBackupToken(value: String) {
@@ -3113,7 +3196,7 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
 
     private var tgCheckJob: Job? = null
 
-    /** «Проверить»: token, then bot name, then the chat bound by a code, then a greeting message. */
+    /** Check ([R.string.settings_tg_backup_check]): token, then bot name, then the chat bound by a code, then a greeting message. */
     fun checkTelegramBackup() {
         val token = _uiState.value.tgBackupToken.trim()
         if (token.isEmpty() || _uiState.value.tgBackupChecking) return
@@ -3159,7 +3242,7 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
         return null
     }
 
-    /** «Назад» on the code step: drops the code, the token stays in the field for another try. */
+    /** Back on the code step: drops the code, the token stays in the field for another try. */
     fun cancelTelegramCode() {
         tgCheckJob?.cancel()
         _uiState.update { it.copy(tgBackupCode = null, tgBackupStatus = null, tgBackupChecking = false) }
@@ -3173,8 +3256,8 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
     )
 
     /**
-     * «Отключить»: stops a running check and a waiting scheduled run, then forgets token, chat and
-     * bot name; backups stay local.
+     * Disconnect ([R.string.settings_tg_backup_disconnect]): stops a running check and a waiting
+     * scheduled run, then forgets token, chat and bot name; backups stay local.
      */
     fun disconnectTelegramBackup() {
         val check = tgCheckJob

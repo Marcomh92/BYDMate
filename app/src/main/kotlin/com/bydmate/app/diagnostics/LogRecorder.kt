@@ -547,10 +547,18 @@ class LogRecorder internal constructor(
             "NluParser:*",
             // Firmware fid catalog: where it came from and every address it moved.
             "FidCatalog:*",
-            // Assistant v2: engine, bridge, Stage, speech sink, turn runner, card taps and the
-            // LLM/tool warnings (the per-turn detail lives in TurnTrace under the Trace tag).
+            // Assistant v2: engine, bridge, Stage, speech sink, turn runner, card taps, the
+            // services and tools behind the v2 capabilities, the legacy memory migration and the
+            // installed-app resolver, and the LLM/tool warnings (the per-turn detail lives in
+            // TurnTrace under the Trace tag).
             "AssistantEngine:*", "AssistantVoiceBridge:*", "AssistantStage:*", "AssistantSpeech:*",
             "TurnRunner:*", "CardActionRunner:*", "LlmClient:*", "ToolExecutor:*",
+            "RouteStarter:*", "NavigatorApps:*", "DialerService:*", "ContactsService:*",
+            "PlaceSearchService:*", "ChargerService:*", "GeocodeChain:*", "WebSearchService:*",
+            "LocationService:*", "TravelTimeService:*", "RouteStatusService:*", "RangeAssessor:*",
+            "AutomationService:*", "SystemService:*", "InstalledAppResolver:*", "MediaService:*",
+            "AppHelpService:*", "ToolAttemptRunner:*", "LlmWire:*", "ShowCardTool:*",
+            "CreateAutomationTool:*", "AppHelpTool:*", "MemoryMigration:*",
             // Auto-«Поехали»: the click on the Navigator's route preview (ActionDispatcher
             // carries the split exit/restore and the wait lines around it).
             "NaviGoButton:*",
@@ -564,10 +572,10 @@ class LogRecorder internal constructor(
             // post-restore check and the APK cleanup after an update. Their acceptance lines
             // never reached the recorded log because the tags were missing here.
             "AutoBackup:*", "BackupManager:*", "PostRestoreCheck:*", "UpdateApkCleanup:*",
-            // Voice speed wave: which TTS source spoke and its per-sentence synth time, LLM
-            // retries, the per-round token usage line (prompt cache hits via cached_tokens) and
-            // the push-to-talk connection prewarm.
-            "TtsRouter:*", "LlmAgentBackend:*", "OpenRouterClient:*", "HttpPrewarm:*",
+            // Voice speed wave: which TTS source spoke and its per-sentence synth time, the
+            // per-round token usage line (prompt cache hits via cached_tokens), the
+            // push-to-talk connection prewarm and the legacy provider-extras parse warnings.
+            "TtsRouter:*", "OpenRouterClient:*", "LlmProviderExtras:*", "HttpPrewarm:*",
             // Assistant setup wave: wizard steps and writes, key entry from the phone page and
             // by hand (session start/end, outcome per slot, never the key), the car's LAN
             // address pick, the z.ai -> custom migration and the app-wide model downloads.
@@ -579,9 +587,9 @@ class LogRecorder internal constructor(
             "TgReport:*",
             // Power-off report in the helper daemon: arm, power off/on, send attempts, outcome.
             "OffReport:*",
-            // The two Overpass clients behind place search and find_chargers (per-server failures
-            // and answers), plus the two Belarus charger sources ahead of Overpass.
-            "SettlementSearch:*", "ChargerSearchClient:*", "BetaMapClient:*", "MalankaGateway:*",
+            // The Overpass client behind find_chargers (per-server failures and answers), plus
+            // the two Belarus charger sources ahead of Overpass.
+            "ChargerSearchClient:*", "BetaMapClient:*", "MalankaGateway:*",
             // Log audit 2026-10-06: tags that wrote only to logcat - the second guidance layout,
             // Amap broadcast failures, the cluster frame and probe, the split engines, the
             // HUD text transliterator, the knob, steering heat, the network edge monitor, the
@@ -599,6 +607,24 @@ class LogRecorder internal constructor(
             // Split on DiLink 3/4 (#385): who starts an activity while the split comes up, and
             // the firmware's own multi-window controllers.
             "ActivityTaskManager:I", "BydSmartMultiIviController:D", "BydSmartMultiController:D",
+            // Assistant v2 audio, card and place tags: the card overlay window, media focus
+            // reconcile, TTS message-listener failures, the sensitive-action gate probe, the
+            // navigator-foreground event sink, the phone-book reads (exception class only, never
+            // names or numbers, INV-311) and the place-details and detour clients.
+            "CardWindow:*", "AssistantMedia:*", "SpeechMessageEvents:*", "SensitiveActionGate:*",
+            "NavigationEventSink:*", "ContactsProvider:*", "PlaceDetailsResolver:*",
+            "GooglePlaceDetails:*", "OverpassPlaceDetails:*", "GoogleRoutesDetour:*",
+            // Assistant v2 supporting tags: the corrupt-memory warning, the firmware voice duck and
+            // media pauser, the Google Maps accessibility navdata, the POI backends, the contact
+            // sources and call starters (exception class, counts and outcomes only, INV-311) and
+            // the online TTS backends with their voice catalog, samples and journal.
+            "MemoryStore:*", "AutoVoiceDuck:*", "MediaSessionPauser:*", "GoogleMapsA11y:*",
+            "BravePlacePoi:*", "GooglePlacesPoi:*", "OverpassPoiClient:*", "PoiBackendResolver:*",
+            "CompositeContacts:*", "PbapContacts:*", "VendorContacts:*",
+            "BydBtCallStarter:*", "AndroidCallStarter:*",
+            "TtsModelManager:*", "ElevenLabsTts:*", "GoogleAiStudioTts:*", "MiniMaxTts:*",
+            "OpenRouterTtsBackend:*", "OnlineVoiceCatalog:*", "RuStressMarker:*", "VoiceSamples:*",
+            "VoiceJournal:*",
             // Wave 1B diagnostics: notification-listener revocation/rebinding warnings and live
             // Day/Night theme transitions.
             "NotificationManagerService:W", "ManagedServices:W", "ThemeMode:*"

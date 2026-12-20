@@ -65,10 +65,11 @@ enum class CardTextSize(val wire: String) {
  * [LlmSettingsProvider]: [reasoningEffort] answers the transport's reasoning-effort boundary from
  * `assistant_reasoning_effort`.
  *
- * Model-facing settings (AV-15): [modelFacingSignature] snapshots the four settings that shape
- * model-facing text (reply style, proactive memory, cards on/off, language). [ConversationStore]
- * compares it on every turn and starts a new conversation when it changed, so those four apply
- * from the next conversation while every other setting applies immediately.
+ * Model-facing settings (AV-15): [modelFacingSignature] snapshots every setting that shapes the
+ * session's system messages (reply style, proactive memory, cards on/off, language, persona
+ * name/character/gender and "Earlier today"). [ConversationStore] compares it on every turn and
+ * starts a new conversation when it changed, so those settings apply from the next conversation
+ * while every other setting applies immediately.
  */
 @Suppress("TooManyFunctions") // typed getters and setters for every Section 4.20 key
 class AssistantSettings(
@@ -154,12 +155,23 @@ class AssistantSettings(
         putBoolean(KEY_CARDS, enabled)
     }
 
-    /** A snapshot of the model-facing settings; a change starts a new conversation at the next turn. */
+    /**
+     * A snapshot of every setting that shapes System[0] and System[1]: reply style, proactive
+     * memory, cards on/off, language, the persona identity (name, character, gender) and
+     * "Earlier today". [ConversationStore] compares it on every turn and starts a new
+     * conversation when it changed, so the new values reach the model from the next
+     * conversation while an existing session's system messages stay byte-stable (AV-08). The
+     * name is appended last so arbitrary characters in it cannot alias a later field.
+     */
     fun modelFacingSignature(): String = buildString {
         append("reply=").append(replyStyle().wire)
         append(";memory=").append(if (proactiveMemory()) "on" else "off")
         append(";cards=").append(if (cardsEnabled()) "on" else "off")
         append(";lang=").append(voiceLanguage().code)
+        append(";persona=").append(agentPersona().id)
+        append(";gender=").append(if (agentGender() == TtsGender.FEMALE) "f" else "m")
+        append(";earlier=").append(if (earlierTodayEnabled()) "on" else "off")
+        append(";name=").append(agentName())
     }
 
     /** True when [key] is one of the settings covered by [modelFacingSignature]. */
@@ -353,16 +365,15 @@ class AssistantSettings(
 
     /**
      * Runs the one-time migrations into the new Section 4.20 keys; idempotent and safe to call on
-     * every start. The legacy keys are left untouched because the v1 code still reads them until
-     * the cutover (P4-U2/P5-U1); a marker in the `voice` prefs makes each migration run once.
+     * every start. A marker in the `voice` prefs makes each migration run once.
      *
      * - `session_resume_window_sec` (Room, seconds) becomes `assistant_idle_minutes`: seconds to
      *   minutes rounded up, at least 2, at most 60. Only written when `assistant_idle_minutes` is
      *   not set yet; skipped without a marker when no [SettingsRepository] was supplied or the
-     *   Room read fails, so a later instance retries it.
+     *   Room read fails, so a later instance retries it. The Room key stays for backups.
      * - `close_after_command` (voice prefs; true = close the mic after a command) becomes
      *   `assistant_follow_up_sec`: true becomes 0, otherwise the default 8. Only written when
-     *   `assistant_follow_up_sec` is not set yet.
+     *   `assistant_follow_up_sec` is not set yet; the legacy key is deleted once migrated.
      */
     suspend fun migrateIfNeeded() {
         migrateIdleMinutes()
@@ -384,12 +395,19 @@ class AssistantSettings(
     }
 
     private fun migrateFollowUpSeconds() {
-        if (readBoolean(KEY_FOLLOW_UP_MIGRATED, false)) return
+        if (readBoolean(KEY_FOLLOW_UP_MIGRATED, false)) {
+            // A backup from a pre-purge build can carry the marker with the legacy key still present.
+            if (prefs.contains(KEY_LEGACY_CLOSE_AFTER_COMMAND)) {
+                prefs.edit().remove(KEY_LEGACY_CLOSE_AFTER_COMMAND).apply()
+            }
+            return
+        }
         val hasNewValue = prefs.all.containsKey(KEY_FOLLOW_UP_SEC)
         val migratedSeconds = legacyFollowUpSeconds(prefs.all[KEY_LEGACY_CLOSE_AFTER_COMMAND])
         prefs.edit().apply {
             if (!hasNewValue && migratedSeconds != null) putInt(KEY_FOLLOW_UP_SEC, migratedSeconds)
             putBoolean(KEY_FOLLOW_UP_MIGRATED, true)
+            remove(KEY_LEGACY_CLOSE_AFTER_COMMAND)
         }.apply()
     }
 
@@ -470,7 +488,8 @@ class AssistantSettings(
         /** `agent_memory_max_facts`: fact limit, kept key with the v2 default and range. */
         const val KEY_MEMORY_MAX_FACTS = "agent_memory_max_facts"
 
-        // Legacy keys, read by the migrations only; never deleted here while v1 still reads them.
+        // Legacy key read by the follow-up migration only; deleted once that migration ran or by
+        // "Forget everything" (MemoryStore.forgetAll).
         const val KEY_LEGACY_CLOSE_AFTER_COMMAND = "close_after_command"
 
         // Migration markers
@@ -513,6 +532,10 @@ class AssistantSettings(
             KEY_PROACTIVE_MEMORY,
             KEY_CARDS,
             VoiceLanguage.PREF_KEY,
+            KEY_AGENT_NAME,
+            KEY_AGENT_PERSONA,
+            KEY_AGENT_GENDER,
+            KEY_EARLIER_TODAY,
         )
 
         /** The Google direct connection's default model, shared with the LLM connections. */

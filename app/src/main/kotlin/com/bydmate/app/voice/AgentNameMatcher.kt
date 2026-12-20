@@ -1,12 +1,12 @@
 package com.bydmate.app.voice
 
-/** Wake-name matching over ASR transcripts. Tokens are normalized (lowercase, ё->е,
- *  letters/digits only); a token matches the name exactly, or within Levenshtein
- *  distance 1 when the normalized name is 4+ chars AND token length differs by at
- *  most 1 (ASR near-misses like "лио" for "лео" come from vowel confusion). */
+/** Wake-name matching over ASR transcripts. Tokens are normalized (lowercase, the Russian yo
+ *  letter folded to its ye counterpart, letters/digits only); a token matches the name exactly,
+ *  or within Levenshtein distance 1 when the normalized name is 4+ chars AND token length differs
+ *  by at most 1 (ASR near-misses of a short name come from vowel confusion). */
 object AgentNameMatcher {
-    /** Drops a leading name token ("Лео, открой окно" -> "открой окно") so NLU/agent see
-     *  the command itself; a transcript that is ONLY the name is returned unchanged. */
+    /** Drops a leading name token (a spoken name followed by a command -> just the command) so
+     *  NLU/agent see the command itself; a transcript that is ONLY the name is returned unchanged. */
     fun stripLeadingName(transcript: String, name: String): String {
         val target = normalize(name)
         if (target.isEmpty()) return transcript

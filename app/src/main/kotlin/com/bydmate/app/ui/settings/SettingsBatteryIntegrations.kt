@@ -26,8 +26,9 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * One-line description of the period in force today, shown under the «Тарифы и периоды»
- * button so the section stays compact but still tells the driver what is being charged.
+ * One-line description of the period in force today, shown under the tariff periods button
+ * ([R.string.settings_tariff_periods_title]) so the section stays compact but still tells the
+ * driver what is being charged.
  */
 @Composable
 private fun currentTariffPeriodSummary(state: SettingsUiState, hybrid: Boolean): String {

@@ -22,6 +22,9 @@ class NavigationStateStore @Inject constructor() {
      * @param destinationLat latitude of [destination] when known; null for label-only routes such
      *   as Home/Work shortcuts.
      * @param destinationLon longitude of [destination] when known; null for label-only routes.
+     * @param routingQuery the text the route was issued with when [destination] was later replaced
+     *   by the human label; null while [destination] still is that text. A search that has to
+     *   re-geocode the destination uses it in preference to the label.
      */
     data class Route(
         val providerId: String,
@@ -30,7 +33,11 @@ class NavigationStateStore @Inject constructor() {
         val startedAtMs: Long,
         val destinationLat: Double? = null,
         val destinationLon: Double? = null,
-    )
+        val routingQuery: String? = null,
+    ) {
+        /** The text to geocode or re-issue the destination from: [routingQuery], else [destination]. */
+        val destinationQuery: String get() = routingQuery ?: destination
+    }
 
     private var route: Route? = null
 

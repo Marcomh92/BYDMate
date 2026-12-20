@@ -10,6 +10,7 @@ import com.bydmate.app.agent.nav.NavigationProviderResolver
 import com.bydmate.app.agent.nav.NavigationResult
 import com.bydmate.app.agent.nav.NavigationStateStore
 import com.bydmate.app.agent.nav.NavigationUriLauncher
+import com.bydmate.app.agent.place.CurrentLocationSource
 import com.bydmate.app.agent.place.PlaceTravelTime
 import com.bydmate.app.agent.place.TravelEstimate
 import com.bydmate.app.agent.poi.RouteAnchor
@@ -46,12 +47,16 @@ import com.bydmate.app.navdata.NavGuidance
 import com.bydmate.app.navdata.NavGuidanceHub
 import com.bydmate.app.navdata.NavManeuverCodes
 import com.bydmate.app.navdata.NavRouteFacts
+import com.bydmate.app.service.TrackingService
+import com.bydmate.app.split.SplitPair
+import com.bydmate.app.split.SplitSide
 import com.bydmate.app.voice.VoiceGate
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runTest
@@ -389,7 +394,9 @@ class NavigationServicesTest {
     fun `google start with coordinates sends lat lon and relabels the tracked destination`() = runTest {
         val f = RouteFixture(backgroundScope)
         f.googleExecutes(NavigationResult.Ok("started"))
-        f.seedTrackedRoute()
+        // Seed under the exact routing text the start command carries ("52,5.1"), as
+        // the real provider stores it, so the kept routingQuery is that same text.
+        f.seedTrackedRoute(destination = "52,5.1")
         var command: NavigationCommand? = null
         coEvery { f.googleMaps.execute(any()) } coAnswers {
             command = firstArg()
@@ -411,6 +418,97 @@ class NavigationServicesTest {
             "Home street",
             f.state.current()?.destination,
         )
+        assertEquals(
+            "the routing text the route was issued with is kept for re-geocoding",
+            "52,5.1",
+            f.state.current()?.routingQuery,
+        )
+        assertEquals("52,5.1", f.state.current()?.destinationQuery)
+    }
+
+    @Test
+    fun `text start keeps the issued query as routingQuery when the label differs`() = runTest {
+        // N3/T2: destination is the human label; routingQuery keeps the text the route
+        // was issued with, so a later re-geocode does not search for the display label.
+        val f = RouteFixture(backgroundScope)
+        coEvery { f.googleMaps.execute(any()) } coAnswers {
+            val command = firstArg<NavigationCommand.Start>()
+            f.state.set(
+                NavigationStateStore.Route(
+                    providerId = GoogleMapsNavigationProvider.ID,
+                    destination = command.destination,
+                    waypoints = command.waypoints,
+                    startedAtMs = NOW_MS,
+                ),
+            )
+            NavigationResult.Ok("started")
+        }
+        coEvery { f.geocode.anchor(any()) } returns RouteAnchor(52.3, 5.3)
+
+        val outcome = f.starter.launch(
+            RouteLaunchRequest(
+                RouteDestination.Text(query = "Some street address", label = "Home street"),
+            ),
+        )
+
+        assertTrue(outcome is RouteLaunchOutcome.Started)
+        val tracked = f.state.current()
+        assertEquals("Home street", tracked?.destination)
+        assertEquals("Some street address", tracked?.routingQuery)
+        assertEquals("Some street address", tracked?.destinationQuery)
+        assertEquals(52.3, tracked?.destinationLat)
+        assertEquals(5.3, tracked?.destinationLon)
+    }
+
+    @Test
+    fun `add stop reissue keeps the original routing query for a text destination`() = runTest {
+        // N3: add_stop re-issues the route through the provider by the destinationQuery
+        // (no coordinates known), and the label restore must hand that same text back
+        // as the routingQuery, never the human destination label.
+        val f = RouteFixture(backgroundScope)
+        f.state.set(
+            NavigationStateStore.Route(
+                providerId = GoogleMapsNavigationProvider.ID,
+                destination = "Home street",
+                waypoints = emptyList(),
+                startedAtMs = NOW_MS,
+                routingQuery = "Some street address",
+            ),
+        )
+        var command: NavigationCommand? = null
+        coEvery { f.googleMaps.execute(any()) } coAnswers {
+            val addStop = firstArg<NavigationCommand.AddStop>()
+            command = addStop
+            // Like the real provider: the reissued route is stored under the issued
+            // routing text, with no routingQuery of its own.
+            f.state.set(
+                NavigationStateStore.Route(
+                    providerId = GoogleMapsNavigationProvider.ID,
+                    destination = addStop.destination,
+                    waypoints = addStop.waypoints,
+                    startedAtMs = NOW_MS + 1_000L,
+                ),
+            )
+            NavigationResult.Ok("reissued")
+        }
+
+        val outcome = f.starter.launch(
+            RouteLaunchRequest(
+                destination = RouteDestination.Coordinates(52.0, 5.05, "Petrol station"),
+                mode = RouteMode.ADD_STOP,
+            ),
+        )
+
+        assertTrue(outcome is RouteLaunchOutcome.StopAdded)
+        assertEquals(
+            "the reissue went out under the kept routing query, not the label",
+            "Some street address",
+            (command as NavigationCommand.AddStop).destination,
+        )
+        val tracked = f.state.current()
+        assertEquals("Home street", tracked?.destination)
+        assertEquals("Some street address", tracked?.routingQuery)
+        assertEquals("Some street address", tracked?.destinationQuery)
     }
 
     @Test
@@ -672,6 +770,145 @@ class NavigationServicesTest {
     }
 
     @Test
+    fun `coordinate destination coordinates are committed to the tracked route`() = runTest {
+        // A9: the provider only stored its routing text; the resolved destination's
+        // coordinates must land in the store so arrival and searches can anchor on them.
+        val f = RouteFixture(backgroundScope)
+        coEvery { f.googleMaps.execute(any()) } coAnswers {
+            f.state.set(
+                NavigationStateStore.Route(
+                    providerId = GoogleMapsNavigationProvider.ID,
+                    destination = "52,5.1",
+                    waypoints = emptyList(),
+                    startedAtMs = NOW_MS,
+                ),
+            )
+            NavigationResult.Ok("started")
+        }
+
+        val outcome = f.starter.launch(
+            RouteLaunchRequest(RouteDestination.Coordinates(52.0, 5.1, "Home street")),
+        )
+
+        assertTrue(outcome is RouteLaunchOutcome.Started)
+        assertEquals("Home street", f.state.current()?.destination)
+        assertEquals(52.0, f.state.current()?.destinationLat)
+        assertEquals(5.1, f.state.current()?.destinationLon)
+    }
+
+    @Test
+    fun `text destination is re-geocoded through the geocode chain and coordinates committed`() = runTest {
+        val f = RouteFixture(backgroundScope)
+        coEvery { f.googleMaps.execute(any()) } coAnswers {
+            f.state.set(
+                NavigationStateStore.Route(
+                    providerId = GoogleMapsNavigationProvider.ID,
+                    destination = "Some street address",
+                    waypoints = emptyList(),
+                    startedAtMs = NOW_MS,
+                ),
+            )
+            NavigationResult.Ok("started")
+        }
+        coEvery { f.geocode.anchor("Some street address") } returns RouteAnchor(52.3, 5.3)
+
+        val outcome = f.starter.launch(
+            RouteLaunchRequest(RouteDestination.Text("Some street address", "Some street address")),
+        )
+
+        assertTrue(outcome is RouteLaunchOutcome.Started)
+        assertEquals("Some street address", f.state.current()?.destination)
+        assertEquals(52.3, f.state.current()?.destinationLat)
+        assertEquals(5.3, f.state.current()?.destinationLon)
+        coVerify(exactly = 1) { f.geocode.anchor("Some street address") }
+    }
+
+    @Test
+    fun `text destination without a geocode anchor keeps the label and no coordinates`() = runTest {
+        val f = RouteFixture(backgroundScope)
+        coEvery { f.googleMaps.execute(any()) } coAnswers {
+            f.state.set(
+                NavigationStateStore.Route(
+                    providerId = GoogleMapsNavigationProvider.ID,
+                    destination = "Some street address",
+                    waypoints = emptyList(),
+                    startedAtMs = NOW_MS,
+                ),
+            )
+            NavigationResult.Ok("started")
+        }
+        coEvery { f.geocode.anchor(any()) } returns null
+
+        val outcome = f.starter.launch(
+            RouteLaunchRequest(RouteDestination.Text("Some street address", "Some street address")),
+        )
+
+        assertTrue(outcome is RouteLaunchOutcome.Started)
+        assertEquals("Some street address", f.state.current()?.destination)
+        assertNull(f.state.current()?.destinationLat)
+        assertNull(f.state.current()?.destinationLon)
+    }
+
+    @Test
+    fun `degraded add stop restores the human destination label`() = runTest {
+        // Google re-issued the route with coordinate routing text but dropped the stop:
+        // the outcome is unsupported, yet the tracked route must keep its human label.
+        val f = RouteFixture(backgroundScope)
+        f.seedTrackedRoute(destination = "Home street")
+        coEvery { f.googleMaps.execute(any()) } coAnswers {
+            f.state.set(
+                NavigationStateStore.Route(
+                    providerId = GoogleMapsNavigationProvider.ID,
+                    destination = "52,5.1",
+                    waypoints = emptyList(),
+                    startedAtMs = NOW_MS + 1_000,
+                    destinationLat = 52.0,
+                    destinationLon = 5.1,
+                ),
+            )
+            NavigationResult.Degraded("waypoints_dropped_1", "manual hint")
+        }
+
+        val outcome = f.starter.launch(
+            RouteLaunchRequest(
+                destination = RouteDestination.Coordinates(52.0, 5.05, "Petrol station"),
+                mode = RouteMode.ADD_STOP,
+            ),
+        )
+
+        assertEquals(RouteLaunchOutcome.Failure(RouteLaunchFailure.UNSUPPORTED), outcome)
+        assertEquals("Home street", f.state.current()?.destination)
+    }
+
+    @Test
+    fun `add stop succeeds while another navigator family guides the hub`() = runTest {
+        // A9: the tracked route is read through liveForRouteRead, so foreign hub guidance
+        // no longer hides it from add_stop.
+        NavGuidanceHub.reset()
+        try {
+            val f = RouteFixture(backgroundScope)
+            f.captureGoogleCommands()
+            f.seedTrackedRoute(destination = "Home street")
+            NavGuidanceHub.updateRouteFacts(
+                NavRouteFacts(destination = "Foreign place", remainingTimeSec = 300),
+                NavGuidanceHub.GuidanceFamily.YANDEX,
+                nowMs = NOW_MS,
+            )
+
+            val outcome = f.starter.launch(
+                RouteLaunchRequest(
+                    destination = RouteDestination.Coordinates(52.0, 5.05, "Petrol station"),
+                    mode = RouteMode.ADD_STOP,
+                ),
+            )
+
+            assertTrue(outcome is RouteLaunchOutcome.StopAdded)
+        } finally {
+            NavGuidanceHub.reset()
+        }
+    }
+
+    @Test
     fun `preview launches the uri and touches no route state`() = runTest {
         val f = RouteFixture(backgroundScope)
 
@@ -810,14 +1047,381 @@ class NavigationServicesTest {
         assertEquals(AddressResolveOutcome.Unresolved, f.starter.resolveAddress("boom"))
     }
 
+    // --- B1 post-launch budget (B-NAV): assessment and text re-geocode run after the launch
+    // inside a 2 s / deadline budget, so a slow estimate can neither block the launch nor
+    // outlive the navigate tool timeout and retry it. Each test counts provider executions:
+    // a started route is launched exactly once whatever the assessment does.
+
+    @Test
+    fun `slow assessment past the 2 second budget is omitted and the route still starts once`() = runTest {
+        val f = RouteFixture(backgroundScope)
+        val commands = f.captureGoogleCommands()
+        f.travelTime.delayMs = 5_000L
+
+        val outcome = f.starter.launch(
+            RouteLaunchRequest(RouteDestination.Coordinates(52.0, 5.1, "Home street")),
+        ) as RouteLaunchOutcome.Started
+
+        assertNull("over-budget eta is omitted, never invented", outcome.assessment.etaMin)
+        assertNull(outcome.assessment.arrivalBatteryPct)
+        assertNull(outcome.assessment.rangeOk)
+        assertEquals("no duplicate launch after the assessment budget expires", 1, commands.size)
+        assertEquals(1, f.travelTime.requests.size)
+    }
+
+    @Test
+    fun `assessment inside the budget still supplies the range fields`() = runTest {
+        val f = RouteFixture(backgroundScope)
+        val commands = f.captureGoogleCommands()
+        f.travelTime.delayMs = 1_000L
+
+        val outcome = f.starter.launch(
+            RouteLaunchRequest(RouteDestination.Coordinates(52.0, 5.1, "Home street")),
+        ) as RouteLaunchOutcome.Started
+
+        assertEquals(24, outcome.assessment.etaMin)
+        assertEquals(1, commands.size)
+    }
+
+    @Test
+    fun `expired post launch deadline skips the assessment entirely`() = runTest {
+        val f = RouteFixture(backgroundScope)
+        val commands = f.captureGoogleCommands()
+
+        val outcome = f.starter.launch(
+            RouteLaunchRequest(
+                destination = RouteDestination.Coordinates(52.0, 5.1, "Home street"),
+                postLaunchDeadlineMs = NOW_MS,
+            ),
+        ) as RouteLaunchOutcome.Started
+
+        assertNull(outcome.assessment.etaMin)
+        assertTrue(
+            "no estimate is even attempted once the deadline has passed",
+            f.travelTime.requests.isEmpty(),
+        )
+        assertEquals(1, commands.size)
+    }
+
+    @Test
+    fun `post launch deadline caps the assessment below the default budget`() = runTest {
+        val f = RouteFixture(backgroundScope)
+        f.captureGoogleCommands()
+        // 1.5 s is inside the default 2 s budget (see the within-budget test) but past the
+        // 500 ms left until this deadline, so the fields must be omitted.
+        f.travelTime.delayMs = 1_500L
+
+        val outcome = f.starter.launch(
+            RouteLaunchRequest(
+                destination = RouteDestination.Coordinates(52.0, 5.1, "Home street"),
+                postLaunchDeadlineMs = NOW_MS + 500L,
+            ),
+        ) as RouteLaunchOutcome.Started
+
+        assertNull(outcome.assessment.etaMin)
+        assertEquals(1, f.travelTime.requests.size)
+    }
+
+    @Test
+    fun `failed assessment leaves the started route standing with omitted fields`() = runTest {
+        val f = RouteFixture(backgroundScope)
+        val commands = f.captureGoogleCommands()
+        f.travelTime.failure = PortFailure.FAILED
+
+        val outcome = f.starter.launch(
+            RouteLaunchRequest(RouteDestination.Coordinates(52.0, 5.1, "Home street")),
+        ) as RouteLaunchOutcome.Started
+
+        assertNull(outcome.assessment.etaMin)
+        assertEquals(1, commands.size)
+    }
+
+    @Test
+    fun `throwing assessment leaves the started route standing instead of a false failure`() = runTest {
+        val f = RouteFixture(backgroundScope)
+        val commands = f.captureGoogleCommands()
+        f.travelTime.throwOnEstimate = IllegalStateException("travel estimate exploded")
+
+        val outcome = f.starter.launch(
+            RouteLaunchRequest(RouteDestination.Coordinates(52.0, 5.1, "Home street")),
+        ) as RouteLaunchOutcome.Started
+
+        assertNull("thrown estimate is omitted, never a Failure after the route started", outcome.assessment.etaMin)
+        assertEquals(1, commands.size)
+        assertEquals(1, f.travelTime.requests.size)
+    }
+
+    @Test
+    fun `text destination is never assessed because no point is known`() = runTest {
+        val f = RouteFixture(backgroundScope)
+        f.captureGoogleCommands()
+
+        val outcome = f.starter.launch(
+            RouteLaunchRequest(RouteDestination.Text("Some street address", "Some street address")),
+        ) as RouteLaunchOutcome.Started
+
+        assertNull(outcome.assessment.etaMin)
+        assertTrue(f.travelTime.requests.isEmpty())
+        assertTrue("text starts are approximate", outcome.approximate)
+    }
+
+    // The provider stub stores the raw query, never the human label, so asserting the label
+    // afterwards proves commitTrackedDestination rewrote it (Finding 6: otherwise the
+    // assertion would pass from the stub alone even if the relabel write never ran).
+
+    @Test
+    fun `expired deadline skips text re-geocode but still commits the human label`() = runTest {
+        val f = RouteFixture(backgroundScope)
+        val commands = mutableListOf<NavigationCommand>()
+        coEvery { f.googleMaps.execute(any()) } coAnswers {
+            commands += firstArg<NavigationCommand>()
+            f.state.set(
+                NavigationStateStore.Route(
+                    providerId = GoogleMapsNavigationProvider.ID,
+                    destination = "kerkstraat 12 haarlem",
+                    waypoints = emptyList(),
+                    startedAtMs = NOW_MS,
+                ),
+            )
+            NavigationResult.Ok("started")
+        }
+
+        val outcome = f.starter.launch(
+            RouteLaunchRequest(
+                destination = RouteDestination.Text("kerkstraat 12 haarlem", "Kerkstraat 12, Haarlem"),
+                postLaunchDeadlineMs = NOW_MS - 1L,
+            ),
+        )
+
+        assertTrue(outcome is RouteLaunchOutcome.Started)
+        coVerify(exactly = 0) { f.geocode.anchor(any()) }
+        assertEquals("Kerkstraat 12, Haarlem", f.state.current()?.destination)
+        assertNull(f.state.current()?.destinationLat)
+        assertEquals(1, commands.size)
+    }
+
+    @Test
+    fun `unexpired deadline still re-geocodes a text destination and commits coordinates`() = runTest {
+        val f = RouteFixture(backgroundScope)
+        val commands = mutableListOf<NavigationCommand>()
+        coEvery { f.googleMaps.execute(any()) } coAnswers {
+            commands += firstArg<NavigationCommand>()
+            f.state.set(
+                NavigationStateStore.Route(
+                    providerId = GoogleMapsNavigationProvider.ID,
+                    destination = "kerkstraat 12 haarlem",
+                    waypoints = emptyList(),
+                    startedAtMs = NOW_MS,
+                ),
+            )
+            NavigationResult.Ok("started")
+        }
+        coEvery { f.geocode.anchor("kerkstraat 12 haarlem") } returns RouteAnchor(52.3, 5.3)
+
+        val outcome = f.starter.launch(
+            RouteLaunchRequest(
+                destination = RouteDestination.Text("kerkstraat 12 haarlem", "Kerkstraat 12, Haarlem"),
+                postLaunchDeadlineMs = NOW_MS + 10_000L,
+            ),
+        )
+
+        assertTrue(outcome is RouteLaunchOutcome.Started)
+        coVerify(exactly = 1) { f.geocode.anchor("kerkstraat 12 haarlem") }
+        assertEquals("Kerkstraat 12, Haarlem", f.state.current()?.destination)
+        assertEquals(52.3, f.state.current()?.destinationLat)
+        assertEquals(5.3, f.state.current()?.destinationLon)
+        assertEquals(1, commands.size)
+    }
+
+    @Test
+    fun `slow text re-geocode without a deadline is capped by the anchor budget and starts once`() = runTest {
+        val f = RouteFixture(backgroundScope)
+        val commands = mutableListOf<NavigationCommand>()
+        coEvery { f.googleMaps.execute(any()) } coAnswers {
+            commands += firstArg<NavigationCommand>()
+            f.state.set(
+                NavigationStateStore.Route(
+                    providerId = GoogleMapsNavigationProvider.ID,
+                    destination = "kerkstraat 12 haarlem",
+                    waypoints = emptyList(),
+                    startedAtMs = NOW_MS,
+                ),
+            )
+            NavigationResult.Ok("started")
+        }
+        // 5 s is past the 2 s DESTINATION_ANCHOR_TIMEOUT_MS fallback; virtual time keeps it fast.
+        coEvery { f.geocode.anchor(any()) } coAnswers { delay(5_000); RouteAnchor(52.3, 5.3) }
+
+        val outcome = f.starter.launch(
+            RouteLaunchRequest(
+                destination = RouteDestination.Text("kerkstraat 12 haarlem", "Kerkstraat 12, Haarlem"),
+            ),
+        )
+
+        assertTrue("started route is not turned into a failure by a slow re-geocode", outcome is RouteLaunchOutcome.Started)
+        assertEquals("Kerkstraat 12, Haarlem", f.state.current()?.destination)
+        assertNull("timed-out anchor leaves coordinates unknown", f.state.current()?.destinationLat)
+        assertNull(f.state.current()?.destinationLon)
+        assertEquals("exactly one launch, no retry after the anchor budget expires", 1, commands.size)
+        coVerify(exactly = 1) { f.geocode.anchor("kerkstraat 12 haarlem") }
+    }
+
+    @Test
+    fun `slow text re-geocode is capped by the post launch deadline below the anchor budget`() = runTest {
+        val f = RouteFixture(backgroundScope)
+        val commands = mutableListOf<NavigationCommand>()
+        coEvery { f.googleMaps.execute(any()) } coAnswers {
+            commands += firstArg<NavigationCommand>()
+            f.state.set(
+                NavigationStateStore.Route(
+                    providerId = GoogleMapsNavigationProvider.ID,
+                    destination = "kerkstraat 12 haarlem",
+                    waypoints = emptyList(),
+                    startedAtMs = NOW_MS,
+                ),
+            )
+            NavigationResult.Ok("started")
+        }
+        coEvery { f.geocode.anchor(any()) } coAnswers { delay(5_000); RouteAnchor(52.3, 5.3) }
+
+        val outcome = f.starter.launch(
+            RouteLaunchRequest(
+                destination = RouteDestination.Text("kerkstraat 12 haarlem", "Kerkstraat 12, Haarlem"),
+                postLaunchDeadlineMs = NOW_MS + 500L,
+            ),
+        )
+
+        assertTrue(outcome is RouteLaunchOutcome.Started)
+        assertEquals("Kerkstraat 12, Haarlem", f.state.current()?.destination)
+        assertNull(f.state.current()?.destinationLat)
+        assertEquals(1, commands.size)
+        coVerify(exactly = 1) { f.geocode.anchor("kerkstraat 12 haarlem") }
+    }
+
+    @Test
+    fun `throwing text re-geocode leaves the human label committed without coordinates`() = runTest {
+        val f = RouteFixture(backgroundScope)
+        val commands = mutableListOf<NavigationCommand>()
+        coEvery { f.googleMaps.execute(any()) } coAnswers {
+            commands += firstArg<NavigationCommand>()
+            f.state.set(
+                NavigationStateStore.Route(
+                    providerId = GoogleMapsNavigationProvider.ID,
+                    destination = "kerkstraat 12 haarlem",
+                    waypoints = emptyList(),
+                    startedAtMs = NOW_MS,
+                ),
+            )
+            NavigationResult.Ok("started")
+        }
+        coEvery { f.geocode.anchor(any()) } throws IllegalStateException("geocode chain exploded")
+
+        val outcome = f.starter.launch(
+            RouteLaunchRequest(
+                destination = RouteDestination.Text("kerkstraat 12 haarlem", "Kerkstraat 12, Haarlem"),
+                postLaunchDeadlineMs = NOW_MS + 10_000L,
+            ),
+        )
+
+        assertTrue("started route stands when the re-geocode throws", outcome is RouteLaunchOutcome.Started)
+        assertEquals("Kerkstraat 12, Haarlem", f.state.current()?.destination)
+        assertNull(f.state.current()?.destinationLat)
+        assertEquals(1, commands.size)
+    }
+
+    @Test
+    fun `split active start launches once restores the split and omits a slow assessment`() = runTest {
+        val f = RouteFixture(backgroundScope)
+        val commands = f.captureGoogleCommands()
+        f.seedTrackedRoute()
+        // Inside the default 2 s budget, but past the 500 ms the deadline leaves after the
+        // split flow: omitted only if the deadline is honoured on this path too.
+        f.travelTime.delayMs = 1_500L
+        val pair = SplitPair("com.example.left", "com.example.right", SplitSide.LEFT)
+        var exited = false
+        var restored: SplitPair? = null
+        f.starter.splitActivePair = { pair }
+        f.starter.splitExit = { exited = true; true }
+        f.starter.splitRestore = { restored = it; true }
+
+        val outcome = f.starter.launch(
+            RouteLaunchRequest(
+                destination = RouteDestination.Coordinates(52.0, 5.1, "Home street"),
+                postLaunchDeadlineMs = NOW_MS + 500L,
+            ),
+        ) as RouteLaunchOutcome.Started
+
+        assertNull("assessment runs after the split flow, within its own budget", outcome.assessment.etaMin)
+        assertEquals(1, commands.size)
+        assertTrue(exited)
+        assertEquals(pair, restored)
+        assertEquals("post-launch commit still relabels after a split launch", "Home street", f.state.current()?.destination)
+    }
+
+    @Test
+    fun `yandex start with a slow assessment starts once with omitted fields`() = runTest {
+        val f = RouteFixture(backgroundScope)
+        f.navigatorApps.installed = listOf(
+            NavigatorApp(label = "Yandex Navigator", packageName = RouteNavigatorUris.YANDEX_PACKAGE),
+        )
+        f.travelTime.delayMs = 5_000L
+
+        val outcome = f.starter.launch(
+            RouteLaunchRequest(
+                destination = RouteDestination.Coordinates(52.0, 5.1, "Home street"),
+                app = RouteNavigatorUris.YANDEX_PACKAGE,
+                // Already expired: on the Yandex path too, no estimate may be attempted.
+                postLaunchDeadlineMs = NOW_MS,
+            ),
+        ) as RouteLaunchOutcome.Started
+
+        assertEquals("yandex_navi", outcome.provider)
+        assertNull(outcome.assessment.etaMin)
+        assertTrue("expired deadline skips the assessment on the Yandex path", f.travelTime.requests.isEmpty())
+        assertEquals("exactly one navigator launch, no retry after the budget expires", 1, f.launchedUris.size)
+        assertEquals("Home street", f.state.current()?.destination)
+    }
+
+    @Test
+    fun `degraded google start keeps its warnings when the assessment times out`() = runTest {
+        val f = RouteFixture(backgroundScope)
+        val commands = mutableListOf<NavigationCommand>()
+        coEvery { f.googleMaps.execute(any()) } coAnswers {
+            commands += firstArg<NavigationCommand>()
+            NavigationResult.Degraded("waypoints_dropped_1", "manual hint")
+        }
+        f.travelTime.delayMs = 5_000L
+
+        val outcome = f.starter.launch(
+            RouteLaunchRequest(
+                destination = RouteDestination.Coordinates(52.0, 5.1, "Home street"),
+                via = listOf(RouteDestination.Coordinates(52.05, 5.05, "Stop one")),
+            ),
+        ) as RouteLaunchOutcome.Started
+
+        assertEquals(
+            listOf("1 stop did not fit in the navigation link and was not added"),
+            outcome.warnings,
+        )
+        assertNull(outcome.assessment.etaMin)
+        assertEquals(1, commands.size)
+    }
+
     // --- RouteStatusService ---
 
+    @Suppress("LongParameterList") // test factory: one knob per scenario dimension the watcher cases vary
     private fun routeStatusService(
         state: NavigationStateStore,
         scope: kotlinx.coroutines.CoroutineScope,
         events: MutableList<ConversationEvent> = mutableListOf(),
         now: () -> Long = { NOW_MS },
         verdict: RangeAssessor.RangeVerdict? = null,
+        location: CurrentLocationSource? = null,
+        // Deterministic seams by default: no parked information, car standing. Pass null to
+        // leave the production probe in place (the idle-cadence tests drive the real one
+        // through the tracking cache).
+        parkedProbe: (() -> Boolean?)? = { null },
+        movingProbe: (() -> Boolean)? = { false },
     ): RouteStatusService {
         val assessor = mockk<RangeAssessor>()
         coEvery { assessor.forDistance(any()) } returns verdict
@@ -826,9 +1430,69 @@ class NavigationServicesTest {
             assessor,
             NavigationEventSink { event -> events += event },
             scope,
+            location,
         ).apply {
             nowMs = now
+            parkedProbe?.let { carParkedProbe = it }
+            movingProbe?.let { carMovingProbe = it }
         }
+    }
+
+    private fun trackedGoogleRoute(
+        destination: String = "Home street",
+        waypoints: List<String> = emptyList(),
+        startedAtMs: Long = NOW_MS,
+        destinationLat: Double? = null,
+        destinationLon: Double? = null,
+    ) = NavigationStateStore.Route(
+        providerId = GoogleMapsNavigationProvider.ID,
+        destination = destination,
+        waypoints = waypoints,
+        startedAtMs = startedAtMs,
+        destinationLat = destinationLat,
+        destinationLon = destinationLon,
+    )
+
+    /**
+     * Contract behind the N4 real-probe seam: [TrackingService.lastDataAtMs] is a
+     * private `@Volatile var` on the companion whose backing field is a static on
+     * the outer class (javap-verified), and its setter is private, so the stamp is
+     * written by reflection — the same seam style LocationServiceLivenessTest uses
+     * for the private fix setter. If the field is renamed or moved, this lookup
+     * fails naming the contract instead of a bare [NoSuchFieldException].
+     */
+    private val lastDataAtMsField: java.lang.reflect.Field by lazy {
+        runCatching { TrackingService::class.java.getDeclaredField("lastDataAtMs") }
+            .getOrElse { cause ->
+                throw AssertionError(
+                    "TrackingService.lastDataAtMs contract broken: expected a private " +
+                        "@Volatile var (static backing field on the outer class); " +
+                        "update the N4 seam in NavigationServicesTest",
+                    cause,
+                )
+            }
+            .apply { isAccessible = true }
+    }
+
+    private fun setLastDataAtMs(atMs: Long) {
+        lastDataAtMsField.setLong(null, atMs)
+        check(TrackingService.lastDataAtMs == atMs) { "lastDataAtMs did not stick" }
+    }
+
+    /** Contract: [TrackingService.lastData] is backed by a [MutableStateFlow] at runtime. */
+    @Suppress("UNCHECKED_CAST")
+    private fun trackingDataFlow(): MutableStateFlow<DiParsData?> =
+        TrackingService.lastData as MutableStateFlow<DiParsData?>
+
+    /** Drives the real parked probe through the tracking cache: gear 1 = P, stamped [atMs]. */
+    private fun setDriveSample(gear: Int?, speed: Int?, atMs: Long) {
+        trackingDataFlow().value = snapshot().copy(gear = gear, speed = speed)
+        setLastDataAtMs(atMs)
+    }
+
+    private fun clearDriveSample() {
+        trackingDataFlow().value = null
+        setLastDataAtMs(0L)
     }
 
     @Test
@@ -858,18 +1522,28 @@ class NavigationServicesTest {
     }
 
     @Test
-    fun `expired tracked route no longer counts as active`() = runTest {
-        val state = NavigationStateStore()
-        state.set(
-            NavigationStateStore.Route(
-                providerId = "google",
-                destination = "Home street",
-                waypoints = emptyList(),
-                startedAtMs = NOW_MS - NavigationStateStore.MAX_ROUTE_AGE_MS - 1,
-            ),
-        )
-        val service = routeStatusService(state, backgroundScope)
-        assertEquals(RouteStatusOutcome.None, service.current())
+    fun `route past the four hour ceiling still counts as active for readers`() = runTest {
+        // T2: the readers dropped their own four-hour cut; the end watcher owns the ceiling
+        // and keeps a moving car's route, so route_status must not hide the route first.
+        NavGuidanceHub.reset()
+        try {
+            val state = NavigationStateStore()
+            state.set(
+                NavigationStateStore.Route(
+                    providerId = "google",
+                    destination = "Home street",
+                    waypoints = emptyList(),
+                    startedAtMs = NOW_MS - NavigationStateStore.MAX_ROUTE_AGE_MS - 1,
+                ),
+            )
+            val service = routeStatusService(state, backgroundScope)
+
+            val outcome = service.current() as RouteStatusOutcome.Active
+
+            assertEquals("Home street", outcome.route.destination)
+        } finally {
+            NavGuidanceHub.reset()
+        }
     }
 
     @Test
@@ -922,21 +1596,22 @@ class NavigationServicesTest {
     }
 
     @Test
-    fun `route end watcher emits the cancelled event once and clears the tracked route`() = runTest {
+    fun `route end watcher ends the route once when its guidance notification removal stamp stands`() = runTest {
+        // T2: the facts vanishing no longer ends a route; the hub removal stamp does, once
+        // it is at least REMOVAL_GRACE_MS old with no newer route evidence. Navdata silence
+        // alone never ends a tracked route and never reads as cancelled.
         NavGuidanceHub.reset()
         try {
             var now = NOW_MS
             val state = NavigationStateStore()
-            state.set(
-                NavigationStateStore.Route(
-                    providerId = GoogleMapsNavigationProvider.ID,
-                    destination = "Home street",
-                    waypoints = emptyList(),
-                    startedAtMs = NOW_MS,
-                ),
-            )
+            state.set(trackedGoogleRoute())
             NavGuidanceHub.updateRouteFacts(
-                NavRouteFacts(destination = "Home street", remainingTimeSec = 600, remainingDistanceMeters = 5_000),
+                NavRouteFacts(
+                    destination = "Home street",
+                    remainingTimeSec = 600,
+                    remainingDistanceMeters = 5_000,
+                    source = "google_notification",
+                ),
                 NavGuidanceHub.GuidanceFamily.GOOGLE,
                 nowMs = NOW_MS,
             )
@@ -947,7 +1622,22 @@ class NavigationServicesTest {
             assertTrue("no event while the route is live: $events", events.isEmpty())
             assertNotNull(state.current())
 
-            now += NavGuidanceHub.ROUTE_FACTS_TIMEOUT_MS + 1_000
+            // Facts vanishing without a stamp is not an end signal any more.
+            NavGuidanceHub.clearRouteFacts(NavGuidanceHub.GuidanceFamily.GOOGLE, "google_notification")
+            advanceTimeBy(RouteStatusService.WATCH_INTERVAL_MS + 1)
+            assertTrue("facts vanishing alone must not end the route: $events", events.isEmpty())
+            assertNotNull(state.current())
+
+            NavGuidanceHub.noteNotificationRemoved(
+                NavGuidanceHub.GuidanceFamily.GOOGLE,
+                nowMs = NOW_MS + 1_000L,
+            )
+            now = NOW_MS + 1_000L + RouteStatusService.REMOVAL_GRACE_MS - 1
+            advanceTimeBy(RouteStatusService.WATCH_INTERVAL_MS + 1)
+            assertTrue("inside the removal grace the route survives: $events", events.isEmpty())
+            assertNotNull(state.current())
+
+            now += 1
             advanceTimeBy(RouteStatusService.WATCH_INTERVAL_MS + 1)
 
             assertEquals(listOf("route to Home street ended: cancelled"), events.map { it.text })
@@ -961,19 +1651,94 @@ class NavigationServicesTest {
     }
 
     @Test
-    fun `route end watcher reports arrived when the arrival maneuver was seen`() = runTest {
+    fun `removal then repost within ten seconds keeps the tracked route`() = runTest {
+        // N2: a removal stamp beaten by newer route evidence inside the grace is a flicker
+        // (notification removed and posted again), not a cancellation.
         NavGuidanceHub.reset()
         try {
             var now = NOW_MS
             val state = NavigationStateStore()
-            state.set(
-                NavigationStateStore.Route(
-                    providerId = GoogleMapsNavigationProvider.ID,
+            state.set(trackedGoogleRoute())
+            NavGuidanceHub.updateRouteFacts(
+                NavRouteFacts(
                     destination = "Home street",
-                    waypoints = emptyList(),
-                    startedAtMs = NOW_MS,
+                    remainingTimeSec = 600,
+                    remainingDistanceMeters = 5_000,
+                    source = "google_notification",
                 ),
+                NavGuidanceHub.GuidanceFamily.GOOGLE,
+                nowMs = NOW_MS,
             )
+            val events = mutableListOf<ConversationEvent>()
+            routeStatusService(state, backgroundScope, events = events, now = { now })
+
+            advanceTimeBy(RouteStatusService.WATCH_INTERVAL_MS + 1)
+            NavGuidanceHub.noteNotificationRemoved(
+                NavGuidanceHub.GuidanceFamily.GOOGLE,
+                nowMs = NOW_MS + 1_000L,
+            )
+
+            // Reposted at +5 s: newer evidence than the stamp, well inside the 10 s grace.
+            NavGuidanceHub.updateRouteFacts(
+                NavRouteFacts(
+                    destination = "Home street",
+                    remainingTimeSec = 590,
+                    remainingDistanceMeters = 4_900,
+                    source = "google_notification",
+                ),
+                NavGuidanceHub.GuidanceFamily.GOOGLE,
+                nowMs = NOW_MS + 5_000L,
+            )
+            now = NOW_MS + 1_000L + RouteStatusService.REMOVAL_GRACE_MS + 5_000L
+            advanceTimeBy(3 * RouteStatusService.WATCH_INTERVAL_MS + 1)
+
+            assertTrue("remove-then-repost within the grace must not end the route: $events", events.isEmpty())
+            assertNotNull("the reposted route is still tracked", state.current())
+        } finally {
+            NavGuidanceHub.reset()
+        }
+    }
+
+    @Test
+    fun `route end watcher never ends a tracked route on navdata silence alone`() = runTest {
+        // A stationary car gets no location updates and Google sends little ongoing
+        // navdata: the watched route must survive the hub facts going silent/expired.
+        NavGuidanceHub.reset()
+        try {
+            var now = NOW_MS
+            val state = NavigationStateStore()
+            state.set(trackedGoogleRoute())
+            NavGuidanceHub.updateRouteFacts(
+                NavRouteFacts(
+                    destination = "Home street",
+                    remainingTimeSec = 600,
+                    remainingDistanceMeters = 5_000,
+                    source = "google_notification",
+                ),
+                NavGuidanceHub.GuidanceFamily.GOOGLE,
+                nowMs = NOW_MS,
+            )
+            val events = mutableListOf<ConversationEvent>()
+            val service = routeStatusService(state, backgroundScope, events = events, now = { now })
+
+            advanceTimeBy(RouteStatusService.WATCH_INTERVAL_MS + 1)
+            now += NavGuidanceHub.ROUTE_FACTS_TIMEOUT_MS + 60_000
+            advanceTimeBy(3 * RouteStatusService.WATCH_INTERVAL_MS + 1)
+
+            assertTrue("silence must not end the route: $events", events.isEmpty())
+            assertNotNull("the tracked route survives silence", state.current())
+            assertTrue(service.current() is RouteStatusOutcome.Active)
+        } finally {
+            NavGuidanceHub.reset()
+        }
+    }
+
+    @Test
+    fun `route end watcher reports arrived on the tick that sees the arrival maneuver`() = runTest {
+        NavGuidanceHub.reset()
+        try {
+            val state = NavigationStateStore()
+            state.set(trackedGoogleRoute())
             NavGuidanceHub.updateGoogle(
                 NavGuidance(
                     maneuverGaode = NavManeuverCodes.GAODE_ARRIVE,
@@ -984,16 +1749,1021 @@ class NavigationServicesTest {
                 nowMs = NOW_MS,
             )
             val events = mutableListOf<ConversationEvent>()
+            routeStatusService(state, backgroundScope, events = events, now = { NOW_MS })
+
+            advanceTimeBy(RouteStatusService.WATCH_INTERVAL_MS + 1)
+
+            assertEquals(listOf("route to Home street ended: arrived"), events.map { it.text })
+            assertNull(state.current())
+
+            advanceTimeBy(2 * RouteStatusService.WATCH_INTERVAL_MS + 1)
+            assertEquals("no duplicate route-end event", 1, events.size)
+        } finally {
+            NavGuidanceHub.reset()
+        }
+    }
+
+    @Test
+    fun `route end watcher ends the route when the car reaches the destination radius`() = runTest {
+        NavGuidanceHub.reset()
+        try {
+            val state = NavigationStateStore()
+            state.set(trackedGoogleRoute(destinationLat = 52.0, destinationLon = 5.10))
+            val events = mutableListOf<ConversationEvent>()
+            val atDestination = object : CurrentLocationSource {
+                override fun current() = RouteAnchor(52.0, 5.10)
+            }
+            routeStatusService(state, backgroundScope, events = events, now = { NOW_MS }, location = atDestination)
+
+            advanceTimeBy(RouteStatusService.WATCH_INTERVAL_MS + 1)
+
+            assertEquals(listOf("route to Home street ended: arrived"), events.map { it.text })
+            assertNull(state.current())
+        } finally {
+            NavGuidanceHub.reset()
+        }
+    }
+
+    @Test
+    fun `route end watcher keeps the route while the car is far from the destination`() = runTest {
+        NavGuidanceHub.reset()
+        try {
+            val state = NavigationStateStore()
+            state.set(trackedGoogleRoute(destinationLat = 52.0, destinationLon = 5.10))
+            val events = mutableListOf<ConversationEvent>()
+            val farAway = object : CurrentLocationSource {
+                override fun current() = RouteAnchor(52.0, 5.0)
+            }
+            routeStatusService(state, backgroundScope, events = events, now = { NOW_MS }, location = farAway)
+
+            advanceTimeBy(3 * RouteStatusService.WATCH_INTERVAL_MS + 1)
+
+            assertTrue(events.isEmpty())
+            assertNotNull(state.current())
+        } finally {
+            NavGuidanceHub.reset()
+        }
+    }
+
+    @Test
+    fun `arrival radius boundary ends at 80 m and not beyond`() = runTest {
+        // Pin ARRIVAL_RADIUS_METERS: a fix 79 m north of the destination ends the route;
+        // the same route with a fix 81 m out does not. Along a meridian the haversine
+        // distance is R * dLat, and the guard asserts the fixture geometry first.
+        NavGuidanceHub.reset()
+        try {
+            fun latitudeMetersNorth(meters: Double): Double {
+                val lat = 52.0 + meters / 111_194.93
+                val actual = PlaceGeometry.distanceMeters(52.0, 5.10, lat, 5.10)
+                assertTrue("fixture offset $meters m measured $actual m", kotlin.math.abs(actual - meters) < 1.0)
+                return lat
+            }
+            fun locationAt(lat: Double) = object : CurrentLocationSource {
+                override fun current() = RouteAnchor(lat, 5.10)
+            }
+
+            val insideState = NavigationStateStore()
+            insideState.set(trackedGoogleRoute(destinationLat = 52.0, destinationLon = 5.10))
+            val insideEvents = mutableListOf<ConversationEvent>()
+            routeStatusService(
+                insideState, backgroundScope, events = insideEvents, now = { NOW_MS },
+                location = locationAt(latitudeMetersNorth(79.0)),
+            )
+            advanceTimeBy(RouteStatusService.WATCH_INTERVAL_MS + 1)
+            assertEquals(listOf("route to Home street ended: arrived"), insideEvents.map { it.text })
+            assertNull(insideState.current())
+
+            val outsideState = NavigationStateStore()
+            outsideState.set(trackedGoogleRoute(destinationLat = 52.0, destinationLon = 5.10))
+            val outsideEvents = mutableListOf<ConversationEvent>()
+            routeStatusService(
+                outsideState, backgroundScope, events = outsideEvents, now = { NOW_MS },
+                location = locationAt(latitudeMetersNorth(81.0)),
+            )
+            advanceTimeBy(2 * RouteStatusService.WATCH_INTERVAL_MS + 1)
+            assertTrue("81 m is outside the arrival radius: $outsideEvents", outsideEvents.isEmpty())
+            assertNotNull(outsideState.current())
+        } finally {
+            NavGuidanceHub.reset()
+        }
+    }
+
+    @Test
+    fun `arrival radius is inert without a location source even with destination coordinates`() = runTest {
+        NavGuidanceHub.reset()
+        try {
+            val state = NavigationStateStore()
+            state.set(trackedGoogleRoute(destinationLat = 52.0, destinationLon = 5.10))
+            val events = mutableListOf<ConversationEvent>()
+            // No location wired (the helper default): the gate must stay inert, never crash.
+            routeStatusService(state, backgroundScope, events = events, now = { NOW_MS })
+
+            advanceTimeBy(2 * RouteStatusService.WATCH_INTERVAL_MS + 1)
+
+            assertTrue(events.isEmpty())
+            assertNotNull(state.current())
+        } finally {
+            NavGuidanceHub.reset()
+        }
+    }
+
+    @Test
+    fun `route end watcher ends the route silently at the four hour ceiling while standing`() = runTest {
+        // N2: past the ceiling with the car not moving the route ends without any event;
+        // the ceiling is strictly past, so exactly at it the route is still live.
+        NavGuidanceHub.reset()
+        try {
+            var now = NOW_MS
+            val state = NavigationStateStore()
+            state.set(trackedGoogleRoute())
+            val events = mutableListOf<ConversationEvent>()
+            routeStatusService(state, backgroundScope, events = events, now = { now })
+
+            now = NOW_MS + NavigationStateStore.MAX_ROUTE_AGE_MS
+            advanceTimeBy(RouteStatusService.WATCH_INTERVAL_MS + 1)
+            assertTrue("at exactly MAX_ROUTE_AGE_MS the route survives: $events", events.isEmpty())
+            assertNotNull(state.current())
+
+            now += 1
+            advanceTimeBy(RouteStatusService.WATCH_INTERVAL_MS + 1)
+
+            assertTrue("a ceiling end is silent, never cancelled: $events", events.isEmpty())
+            assertNull("the ceiling ends the tracked route", state.current())
+        } finally {
+            NavGuidanceHub.reset()
+        }
+    }
+
+    @Test
+    fun `route past the four hour ceiling survives while the car is moving`() = runTest {
+        // N2: the ceiling does not fire while moving; only a standing car loses the route.
+        NavGuidanceHub.reset()
+        try {
+            var now = NOW_MS
+            val state = NavigationStateStore()
+            state.set(trackedGoogleRoute())
+            val events = mutableListOf<ConversationEvent>()
+            var moving = true
+            routeStatusService(
+                state, backgroundScope, events = events, now = { now },
+                movingProbe = { moving },
+            )
+
+            now = NOW_MS + NavigationStateStore.MAX_ROUTE_AGE_MS + 60_000L
+            advanceTimeBy(2 * RouteStatusService.WATCH_INTERVAL_MS + 1)
+            assertTrue("a moving car's route outlives the ceiling: $events", events.isEmpty())
+            assertNotNull(state.current())
+
+            moving = false
+            advanceTimeBy(RouteStatusService.WATCH_INTERVAL_MS + 1)
+            assertTrue("the standing end is silent: $events", events.isEmpty())
+            assertNull("once standing, the ceiling ends the route", state.current())
+        } finally {
+            NavGuidanceHub.reset()
+        }
+    }
+
+    @Test
+    fun `parked end needs driving first and five minutes parked, boundary inclusive`() = runTest {
+        // N2: a route set up while parked is not ended before the drive begins; after a
+        // not-parked sample the end fires at exactly PARKED_END_MS of continuous parking,
+        // silently.
+        NavGuidanceHub.reset()
+        try {
+            var now = NOW_MS
+            var parked: Boolean? = true
+            val state = NavigationStateStore()
+            state.set(trackedGoogleRoute())
+            val events = mutableListOf<ConversationEvent>()
+            routeStatusService(
+                state, backgroundScope, events = events, now = { now },
+                parkedProbe = { parked },
+            )
+
+            advanceTimeBy(RouteStatusService.WATCH_INTERVAL_MS + 1)
+            now += RouteStatusService.PARKED_END_MS + 60_000L
+            advanceTimeBy(RouteStatusService.WATCH_INTERVAL_MS + 1)
+            assertTrue("parked since registration must not end the route: $events", events.isEmpty())
+            assertNotNull("the car never drove, so no parked end", state.current())
+
+            parked = false
+            advanceTimeBy(RouteStatusService.WATCH_INTERVAL_MS + 1)
+            parked = true
+            val parkStart = now
+            advanceTimeBy(RouteStatusService.WATCH_INTERVAL_MS + 1)
+
+            now = parkStart + RouteStatusService.PARKED_END_MS - 1
+            advanceTimeBy(RouteStatusService.WATCH_INTERVAL_MS + 1)
+            assertTrue("one millisecond short of five minutes: $events", events.isEmpty())
+            assertNotNull(state.current())
+
+            now += 1
+            advanceTimeBy(RouteStatusService.WATCH_INTERVAL_MS + 1)
+            assertTrue("a parked end is silent, never cancelled: $events", events.isEmpty())
+            assertNull("five minutes parked after driving ends the route", state.current())
+        } finally {
+            NavGuidanceHub.reset()
+        }
+    }
+
+    @Test
+    fun `parked end across the idle cadence survives stale and missing samples but needs a fresh one`() = runTest {
+        // N4 (real probe through the tracking cache): a parked car on the 30 s idle
+        // cadence produces samples up to ~60 s old at a watcher tick; freshness is 75 s.
+        // A 75 s-old sample still counts, a null or over-75 s gap touches no timer, and
+        // the end itself needs a fresh parked sample after the five minutes.
+        NavGuidanceHub.reset()
+        try {
+            var now = NOW_MS
+            val state = NavigationStateStore()
+            state.set(trackedGoogleRoute())
+            val events = mutableListOf<ConversationEvent>()
+            routeStatusService(
+                state, backgroundScope, events = events, now = { now },
+                parkedProbe = null,
+            )
+
+            // Driving first (gear 4 = D, moving), so the parked end is armed.
+            setDriveSample(gear = 4, speed = 50, atMs = NOW_MS)
+            advanceTimeBy(RouteStatusService.WATCH_INTERVAL_MS + 1)
+
+            val parkStart = NOW_MS + 10_000L
+            now = parkStart
+            setDriveSample(gear = 1, speed = 0, atMs = parkStart)
+            advanceTimeBy(RouteStatusService.WATCH_INTERVAL_MS + 1)
+
+            // Sample exactly 75 s old: still fresh information, timer keeps running.
+            now = parkStart + 75_000L
+            advanceTimeBy(RouteStatusService.WATCH_INTERVAL_MS + 1)
+            assertNotNull("a 75 s-old parked sample counts, no reset", state.current())
+
+            // No sample at all: no information, the timer is untouched.
+            now = parkStart + 120_000L
+            (TrackingService.lastData as MutableStateFlow<DiParsData?>).value = null
+            advanceTimeBy(RouteStatusService.WATCH_INTERVAL_MS + 1)
+            assertNotNull(state.current())
+
+            // Past five minutes but the only sample is far over the freshness bound:
+            // a frozen sample must not end the route.
+            now = parkStart + RouteStatusService.PARKED_END_MS + 10_000L
+            setDriveSample(gear = 1, speed = 0, atMs = parkStart)
+            advanceTimeBy(RouteStatusService.WATCH_INTERVAL_MS + 1)
+            assertTrue("no fresh sample, no end: $events", events.isEmpty())
+            assertNotNull("the end needs a fresh parked sample", state.current())
+
+            // Fresh parked sample: the timer survived both gaps, so the end fires now.
+            setDriveSample(gear = 1, speed = 0, atMs = now)
+            advanceTimeBy(RouteStatusService.WATCH_INTERVAL_MS + 1)
+            assertTrue("a parked end is silent: $events", events.isEmpty())
+            assertNull("fresh sample after five minutes ends the route", state.current())
+        } finally {
+            clearDriveSample()
+            NavGuidanceHub.reset()
+        }
+    }
+
+    @Test
+    fun `speed above zero resets the parked timer`() = runTest {
+        // N4: one moving sample (here gear P with speed above 0) restarts the five
+        // minutes; the original deadline passing must not end the route.
+        NavGuidanceHub.reset()
+        try {
+            var now = NOW_MS
+            val state = NavigationStateStore()
+            state.set(trackedGoogleRoute())
+            val events = mutableListOf<ConversationEvent>()
+            routeStatusService(
+                state, backgroundScope, events = events, now = { now },
+                parkedProbe = null,
+            )
+
+            setDriveSample(gear = 4, speed = 50, atMs = NOW_MS)
+            advanceTimeBy(RouteStatusService.WATCH_INTERVAL_MS + 1)
+
+            val parkStart = NOW_MS + 10_000L
+            now = parkStart
+            setDriveSample(gear = 1, speed = 0, atMs = parkStart)
+            advanceTimeBy(RouteStatusService.WATCH_INTERVAL_MS + 1)
+
+            now = parkStart + 240_000L
+            setDriveSample(gear = 1, speed = 0, atMs = now)
+            advanceTimeBy(RouteStatusService.WATCH_INTERVAL_MS + 1)
+            assertNotNull("four minutes parked, still driving the route", state.current())
+
+            // Rolling again: the parked timer resets to zero.
+            now = parkStart + 250_000L
+            setDriveSample(gear = 1, speed = 12, atMs = now)
+            advanceTimeBy(RouteStatusService.WATCH_INTERVAL_MS + 1)
+
+            val secondPark = now + 10_000L
+            now = secondPark
+            setDriveSample(gear = 1, speed = 0, atMs = now)
+            advanceTimeBy(RouteStatusService.WATCH_INTERVAL_MS + 1)
+
+            // The first parking's deadline passes with only 50 s on the new timer.
+            now = parkStart + RouteStatusService.PARKED_END_MS + 10_000L
+            setDriveSample(gear = 1, speed = 0, atMs = now)
+            advanceTimeBy(RouteStatusService.WATCH_INTERVAL_MS + 1)
+            assertTrue("the reset timer must not end the route: $events", events.isEmpty())
+            assertNotNull("speed reset the five-minute clock", state.current())
+
+            now = secondPark + RouteStatusService.PARKED_END_MS
+            setDriveSample(gear = 1, speed = 0, atMs = now)
+            advanceTimeBy(RouteStatusService.WATCH_INTERVAL_MS + 1)
+            assertTrue("the second parked end is silent: $events", events.isEmpty())
+            assertNull("five minutes parked after the reset ends the route", state.current())
+        } finally {
+            clearDriveSample()
+            NavGuidanceHub.reset()
+        }
+    }
+
+    @Test
+    fun `route end watcher survives active guidance going silent`() = runTest {
+        // The A9 fault directly: Google a11y GUIDANCE (hub active, seenActive=true) goes
+        // quiet past ACTIVE_TIMEOUT_MS. Neither the activity guard nor facts expiry may
+        // turn that silence into a route end.
+        NavGuidanceHub.reset()
+        try {
+            var now = NOW_MS
+            val state = NavigationStateStore()
+            state.set(trackedGoogleRoute())
+            NavGuidanceHub.updateGoogle(
+                NavGuidance(
+                    maneuverGaode = NavManeuverCodes.GAODE_LEFT,
+                    etaSeconds = 600,
+                    totalDistMeters = 5_000,
+                    routeFacts = NavRouteFacts(destination = "Home street"),
+                ),
+                nowMs = NOW_MS,
+            )
+            val events = mutableListOf<ConversationEvent>()
+            val service = routeStatusService(state, backgroundScope, events = events, now = { now })
+
+            advanceTimeBy(RouteStatusService.WATCH_INTERVAL_MS + 1)
+            assertTrue(events.isEmpty())
+
+            now += NavGuidanceHub.ACTIVE_TIMEOUT_MS + NavGuidanceHub.ROUTE_FACTS_TIMEOUT_MS + 60_000
+            advanceTimeBy(3 * RouteStatusService.WATCH_INTERVAL_MS + 1)
+
+            assertTrue("active-guidance silence must not end the route: $events", events.isEmpty())
+            assertNotNull("the tracked route survives guidance silence", state.current())
+            assertTrue(service.current() is RouteStatusOutcome.Active)
+        } finally {
+            NavGuidanceHub.reset()
+        }
+    }
+
+    @Test
+    fun `a new app-started route ends the old tracked route once and is kept`() = runTest {
+        NavGuidanceHub.reset()
+        try {
+            val state = NavigationStateStore()
+            state.set(trackedGoogleRoute())
+            val events = mutableListOf<ConversationEvent>()
+            routeStatusService(state, backgroundScope, events = events, now = { NOW_MS })
+
+            advanceTimeBy(RouteStatusService.WATCH_INTERVAL_MS + 1)
+            assertTrue(events.isEmpty())
+
+            state.set(trackedGoogleRoute(destination = "Office park", startedAtMs = NOW_MS + 5_000))
+            advanceTimeBy(RouteStatusService.WATCH_INTERVAL_MS + 1)
+
+            assertEquals(listOf("route to Home street ended: cancelled"), events.map { it.text })
+            assertEquals("the replacement route is not cleared", "Office park", state.current()?.destination)
+
+            advanceTimeBy(RouteStatusService.WATCH_INTERVAL_MS + 1)
+            assertEquals("no duplicate route-end event", 1, events.size)
+        } finally {
+            NavGuidanceHub.reset()
+        }
+    }
+
+    @Test
+    fun `an add-stop reissue is a continuation and emits no ended event`() = runTest {
+        NavGuidanceHub.reset()
+        try {
+            val state = NavigationStateStore()
+            state.set(trackedGoogleRoute(destinationLat = 52.0, destinationLon = 5.10))
+            val events = mutableListOf<ConversationEvent>()
+            routeStatusService(state, backgroundScope, events = events, now = { NOW_MS })
+
+            advanceTimeBy(RouteStatusService.WATCH_INTERVAL_MS + 1)
+
+            // The provider re-issues with a fresh stamp, coordinate routing text and the
+            // new stop: same destination place, stops extending the old list.
+            state.set(
+                trackedGoogleRoute(
+                    destination = "52,5.1",
+                    waypoints = listOf("52,5.05"),
+                    startedAtMs = NOW_MS + 5_000,
+                    destinationLat = 52.0,
+                    destinationLon = 5.10,
+                ),
+            )
+            advanceTimeBy(2 * RouteStatusService.WATCH_INTERVAL_MS + 1)
+
+            assertTrue("a stop reissue must not end the route: $events", events.isEmpty())
+            assertEquals(listOf("52,5.05"), state.current()?.waypoints)
+        } finally {
+            NavGuidanceHub.reset()
+        }
+    }
+
+    @Test
+    fun `a stop reissue that dropped stops is still a continuation`() = runTest {
+        NavGuidanceHub.reset()
+        try {
+            val state = NavigationStateStore()
+            state.set(
+                trackedGoogleRoute(
+                    waypoints = listOf("Stop one", "Stop two"),
+                    destinationLat = 52.0,
+                    destinationLon = 5.10,
+                ),
+            )
+            val events = mutableListOf<ConversationEvent>()
+            routeStatusService(state, backgroundScope, events = events, now = { NOW_MS })
+
+            advanceTimeBy(RouteStatusService.WATCH_INTERVAL_MS + 1)
+
+            // Google dropped a stop that did not fit: the new list is a prefix of the old.
+            state.set(
+                trackedGoogleRoute(
+                    destination = "52,5.1",
+                    waypoints = listOf("Stop one"),
+                    startedAtMs = NOW_MS + 5_000,
+                    destinationLat = 52.0,
+                    destinationLon = 5.10,
+                ),
+            )
+            advanceTimeBy(2 * RouteStatusService.WATCH_INTERVAL_MS + 1)
+
+            assertTrue("a shortened stop list must not end the route: $events", events.isEmpty())
+            assertNotNull(state.current())
+        } finally {
+            NavGuidanceHub.reset()
+        }
+    }
+
+    @Test
+    fun `the launch label commit does not look like a new route`() = runTest {
+        NavGuidanceHub.reset()
+        try {
+            val state = NavigationStateStore()
+            state.set(
+                trackedGoogleRoute(
+                    destination = "52,5.1",
+                    destinationLat = 52.0,
+                    destinationLon = 5.10,
+                ),
+            )
+            val events = mutableListOf<ConversationEvent>()
+            routeStatusService(state, backgroundScope, events = events, now = { NOW_MS })
+
+            advanceTimeBy(RouteStatusService.WATCH_INTERVAL_MS + 1)
+
+            // Same launch stamp and waypoints; only the routing text became the human label.
+            state.set(
+                trackedGoogleRoute(
+                    destination = "Home street",
+                    destinationLat = 52.0,
+                    destinationLon = 5.10,
+                ),
+            )
+            advanceTimeBy(2 * RouteStatusService.WATCH_INTERVAL_MS + 1)
+
+            assertTrue("a label commit must not end the route: $events", events.isEmpty())
+            assertEquals("Home street", state.current()?.destination)
+        } finally {
+            NavGuidanceHub.reset()
+        }
+    }
+
+    @Test
+    fun `a family switch is not misread as the notification being removed`() = runTest {
+        NavGuidanceHub.reset()
+        try {
+            val state = NavigationStateStore()
+            state.set(trackedGoogleRoute())
+            NavGuidanceHub.updateRouteFacts(
+                NavRouteFacts(
+                    destination = "Home street",
+                    remainingTimeSec = 600,
+                    source = "google_notification",
+                ),
+                NavGuidanceHub.GuidanceFamily.GOOGLE,
+                nowMs = NOW_MS,
+            )
+            val events = mutableListOf<ConversationEvent>()
+            var now = NOW_MS
+            val service = routeStatusService(state, backgroundScope, events = events, now = { now })
+
+            advanceTimeBy(RouteStatusService.WATCH_INTERVAL_MS + 1)
+
+            // Yandex takes over the hub, then its notification is removed. Neither the
+            // family switch nor the other family's removal stamp may end the tracked
+            // Google route: the stamp is checked per guidance family.
+            NavGuidanceHub.updateRouteFacts(
+                NavRouteFacts(destination = "Foreign place", remainingTimeSec = 300),
+                NavGuidanceHub.GuidanceFamily.YANDEX,
+                nowMs = NOW_MS,
+            )
+            advanceTimeBy(RouteStatusService.WATCH_INTERVAL_MS + 1)
+            NavGuidanceHub.noteNotificationRemoved(
+                NavGuidanceHub.GuidanceFamily.YANDEX,
+                nowMs = NOW_MS + 1_000L,
+            )
+            now = NOW_MS + 1_000L + RouteStatusService.REMOVAL_GRACE_MS
+            advanceTimeBy(RouteStatusService.WATCH_INTERVAL_MS + 1)
+
+            assertTrue("a family switch must not end the route: $events", events.isEmpty())
+            assertNotNull(state.current())
+            val outcome = service.current() as RouteStatusOutcome.Active
+            assertEquals("Home street", outcome.route.destination)
+        } finally {
+            NavGuidanceHub.reset()
+        }
+    }
+
+    @Test
+    fun `another navigator arrival maneuver does not end the tracked route`() = runTest {
+        NavGuidanceHub.reset()
+        try {
+            val state = NavigationStateStore()
+            state.set(trackedGoogleRoute())
+            NavGuidanceHub.update(
+                NavGuidance(
+                    maneuverGaode = NavManeuverCodes.GAODE_ARRIVE,
+                    etaSeconds = 600,
+                    totalDistMeters = 5_000,
+                    routeFacts = NavRouteFacts(destination = "Foreign place"),
+                ),
+                NavGuidanceHub.Source.A11Y,
+                nowMs = NOW_MS,
+            )
+            val events = mutableListOf<ConversationEvent>()
+            routeStatusService(state, backgroundScope, events = events, now = { NOW_MS })
+
+            advanceTimeBy(2 * RouteStatusService.WATCH_INTERVAL_MS + 1)
+
+            assertTrue("Yandex arrival must not end the Google route: $events", events.isEmpty())
+            assertNotNull(state.current())
+        } finally {
+            NavGuidanceHub.reset()
+        }
+    }
+
+    @Test
+    fun `a stale arrival maneuver from before the route launched does not end it`() = runTest {
+        // N2: the hub holds a maneuver for a while; an arrival read before this route
+        // started belongs to the previous trip and must not end the fresh route, even
+        // in the route's own guidance family.
+        NavGuidanceHub.reset()
+        try {
+            val state = NavigationStateStore()
+            state.set(trackedGoogleRoute())
+            NavGuidanceHub.updateGoogle(
+                NavGuidance(
+                    maneuverGaode = NavManeuverCodes.GAODE_ARRIVE,
+                    etaSeconds = 600,
+                    totalDistMeters = 5_000,
+                    routeFacts = NavRouteFacts(destination = "Previous place"),
+                ),
+                nowMs = NOW_MS - 5_000L,
+            )
+            val events = mutableListOf<ConversationEvent>()
+            routeStatusService(state, backgroundScope, events = events, now = { NOW_MS })
+
+            advanceTimeBy(2 * RouteStatusService.WATCH_INTERVAL_MS + 1)
+
+            assertTrue("a pre-launch arrival maneuver must not end the route: $events", events.isEmpty())
+            assertNotNull(state.current())
+        } finally {
+            NavGuidanceHub.reset()
+        }
+    }
+
+    @Test
+    fun `facts merged before the route launched never count as its notification`() = runTest {
+        // A previous same-family route's facts (stamped before this route's launch) being
+        // removed must not end the freshly tracked route: the removal stamp only counts
+        // evidence seen at or after the tracked route started.
+        NavGuidanceHub.reset()
+        try {
+            var now = NOW_MS
+            val state = NavigationStateStore()
+            state.set(trackedGoogleRoute())
+            NavGuidanceHub.updateRouteFacts(
+                NavRouteFacts(
+                    destination = "Previous place",
+                    remainingTimeSec = 600,
+                    source = "google_notification",
+                ),
+                NavGuidanceHub.GuidanceFamily.GOOGLE,
+                nowMs = NOW_MS - 10_000,
+            )
+            val events = mutableListOf<ConversationEvent>()
+            routeStatusService(state, backgroundScope, events = events, now = { now })
+
+            advanceTimeBy(RouteStatusService.WATCH_INTERVAL_MS + 1)
+            NavGuidanceHub.noteNotificationRemoved(
+                NavGuidanceHub.GuidanceFamily.GOOGLE,
+                nowMs = NOW_MS + 1_000L,
+            )
+            now = NOW_MS + 1_000L + RouteStatusService.REMOVAL_GRACE_MS + 5_000L
+            advanceTimeBy(2 * RouteStatusService.WATCH_INTERVAL_MS + 1)
+
+            assertTrue("predating facts must not end the route: $events", events.isEmpty())
+            assertNotNull(state.current())
+        } finally {
+            NavGuidanceHub.reset()
+        }
+    }
+
+    @Test
+    fun `route status shows the tracked route while another navigator guides`() = runTest {
+        NavGuidanceHub.reset()
+        try {
+            val state = NavigationStateStore()
+            state.set(trackedGoogleRoute())
+            NavGuidanceHub.updateRouteFacts(
+                NavRouteFacts(
+                    destination = "Foreign place",
+                    remainingTimeSec = 360,
+                    remainingDistanceMeters = 2_150,
+                    arrivalTime = "14:15",
+                ),
+                NavGuidanceHub.GuidanceFamily.YANDEX,
+                nowMs = NOW_MS,
+            )
+            val service = routeStatusService(state, backgroundScope)
+
+            val route = (service.current() as RouteStatusOutcome.Active).route
+
+            assertEquals("Home street", route.destination)
+            assertNull("foreign remaining time must not be borrowed", route.remainingMin)
+            assertNull("foreign distance must not be borrowed", route.remainingKm)
+            assertNull(route.nextManeuver)
+        } finally {
+            NavGuidanceHub.reset()
+        }
+    }
+
+    @Test
+    fun `stale eta from before a tracked route replaced the hub route is not shown`() = runTest {
+        // N6: the hub remembers a driver-started Google route (arrival 14:15) and goes
+        // silent; the assistant then starts a new tracked route. The previous route's
+        // arrival clock predates the tracked route and must not be presented as its ETA.
+        NavGuidanceHub.reset()
+        try {
+            var now = NOW_MS
+            NavGuidanceHub.updateRouteFacts(
+                NavRouteFacts(
+                    destination = "Previous place",
+                    remainingTimeSec = 900,
+                    remainingDistanceMeters = 9_000,
+                    arrivalTime = "14:15",
+                    source = "google_notification",
+                ),
+                NavGuidanceHub.GuidanceFamily.GOOGLE,
+                nowMs = NOW_MS,
+            )
+            val state = NavigationStateStore()
+            val service = routeStatusService(state, backgroundScope, now = { now })
+
+            // Hub silent past its TTLs; the tracked route starts only now.
+            now = NOW_MS + 180_000L
+            state.set(
+                trackedGoogleRoute(destination = "New place", startedAtMs = NOW_MS + 120_000L),
+            )
+
+            val route = (service.current() as RouteStatusOutcome.Active).route
+
+            assertEquals("New place", route.destination)
+            assertNull("the previous route's arrival clock must not be borrowed", route.eta)
+            assertFalse("no stale borrowing happened", route.isStale)
+            assertNull(route.remainingKm)
+        } finally {
+            NavGuidanceHub.reset()
+        }
+    }
+
+    @Test
+    fun `stale eta seen after the tracked route started fills the silent hub route`() = runTest {
+        // Positive control for N6: evidence of the tracked route's own navigator seen at
+        // or after it started may fill the ETA when the hub goes silent, marked stale.
+        NavGuidanceHub.reset()
+        try {
+            var now = NOW_MS
+            val state = NavigationStateStore()
+            state.set(trackedGoogleRoute())
+            NavGuidanceHub.updateRouteFacts(
+                NavRouteFacts(
+                    destination = "Home street",
+                    remainingTimeSec = 900,
+                    remainingDistanceMeters = 9_000,
+                    arrivalTime = "14:15",
+                    source = "google_notification",
+                ),
+                NavGuidanceHub.GuidanceFamily.GOOGLE,
+                nowMs = NOW_MS + 60_000L,
+            )
+            val service = routeStatusService(state, backgroundScope, now = { now })
+
+            now = NOW_MS + 60_000L + NavGuidanceHub.ROUTE_FACTS_TIMEOUT_MS + 30_000L
+            val route = (service.current() as RouteStatusOutcome.Active).route
+
+            assertEquals("Home street", route.destination)
+            assertEquals("14:15", route.eta)
+            assertTrue("the filled ETA is marked stale", route.isStale)
+            assertNull("an old remaining sample is not presented as current", route.remainingKm)
+            assertNull(route.remainingMin)
+        } finally {
+            NavGuidanceHub.reset()
+        }
+    }
+
+    // --- Navdata-only route end (driver-started route, nothing stored) ---
+
+    @Test
+    fun `navdata-only route ends arrived on the live arrival maneuver`() = runTest {
+        // No app-started route in the store: the watcher follows hub guidance alone and
+        // the arrival maneuver ends it while guidance is still live, exactly once.
+        NavGuidanceHub.reset()
+        try {
+            var now = NOW_MS
+            val state = NavigationStateStore()
+            NavGuidanceHub.updateGoogle(
+                NavGuidance(
+                    maneuverGaode = NavManeuverCodes.GAODE_ARRIVE,
+                    etaSeconds = 600,
+                    totalDistMeters = 5_000,
+                    routeFacts = NavRouteFacts(destination = "Driver place"),
+                ),
+                nowMs = NOW_MS,
+            )
+            val events = mutableListOf<ConversationEvent>()
+            routeStatusService(state, backgroundScope, events = events, now = { now })
+
+            advanceTimeBy(RouteStatusService.WATCH_INTERVAL_MS + 1)
+            assertNull("nothing is stored for a driver-started route", state.current())
+            assertEquals(listOf("route to Driver place ended: arrived"), events.map { it.text })
+
+            advanceTimeBy(2 * RouteStatusService.WATCH_INTERVAL_MS + 1)
+            assertEquals("no duplicate route-end event", 1, events.size)
+        } finally {
+            NavGuidanceHub.reset()
+        }
+    }
+
+    @Test
+    fun `navdata-only route stays stale through silence and ends silently after ten minutes`() = runTest {
+        // T2/N2: hub silence never ends a driver-started route as cancelled. It serves
+        // the last known facts marked stale (destination and arrival clock only), and
+        // only ten minutes without any update ends it, without an event.
+        NavGuidanceHub.reset()
+        try {
+            var now = NOW_MS
+            val state = NavigationStateStore()
+            NavGuidanceHub.updateGoogle(
+                NavGuidance(
+                    maneuverGaode = NavManeuverCodes.GAODE_LEFT,
+                    etaSeconds = 600,
+                    totalDistMeters = 5_000,
+                    routeFacts = NavRouteFacts(
+                        destination = "Driver place",
+                        remainingTimeSec = 600,
+                        remainingDistanceMeters = 5_000,
+                        arrivalTime = "19:42",
+                    ),
+                ),
+                nowMs = NOW_MS,
+            )
+            val events = mutableListOf<ConversationEvent>()
+            val service = routeStatusService(state, backgroundScope, events = events, now = { now })
+
+            advanceTimeBy(RouteStatusService.WATCH_INTERVAL_MS + 1)
+            assertTrue("ongoing guidance must not end the route: $events", events.isEmpty())
+
+            now += NavGuidanceHub.ACTIVE_TIMEOUT_MS + 60_000L
+            advanceTimeBy(RouteStatusService.WATCH_INTERVAL_MS + 1)
+            assertTrue("silence must never read as cancelled: $events", events.isEmpty())
+
+            val stale = (service.current() as RouteStatusOutcome.Active).route
+            assertEquals("Driver place", stale.destination)
+            assertEquals("19:42", stale.eta)
+            assertTrue("the expired sample is marked stale", stale.isStale)
+            assertNull("an old remaining distance would read as current", stale.remainingKm)
+            assertNull(stale.remainingMin)
+
+            // Ten minutes after the last evidence the remembered route expires; the
+            // silent end emits nothing and the route reads as none.
+            now = NOW_MS + NavGuidanceHub.STALE_ROUTE_MS + 1_000L
+            advanceTimeBy(RouteStatusService.WATCH_INTERVAL_MS + 1)
+            assertTrue("the ten-minute silent end emits no event: $events", events.isEmpty())
+            assertEquals(RouteStatusOutcome.None, service.current())
+        } finally {
+            NavGuidanceHub.reset()
+        }
+    }
+
+    @Test
+    fun `navdata-only route ends cancelled on the removal stamp after the grace`() = runTest {
+        // The positive cancellation signal for a driver-started route is the guidance
+        // notification removal stamp (10 s grace), not silence.
+        NavGuidanceHub.reset()
+        try {
+            var now = NOW_MS
+            val state = NavigationStateStore()
+            NavGuidanceHub.updateGoogle(
+                NavGuidance(
+                    maneuverGaode = NavManeuverCodes.GAODE_LEFT,
+                    etaSeconds = 600,
+                    totalDistMeters = 5_000,
+                    routeFacts = NavRouteFacts(destination = "Driver place"),
+                ),
+                nowMs = NOW_MS,
+            )
+            val events = mutableListOf<ConversationEvent>()
             routeStatusService(state, backgroundScope, events = events, now = { now })
 
             advanceTimeBy(RouteStatusService.WATCH_INTERVAL_MS + 1)
             assertTrue(events.isEmpty())
 
-            now += NavGuidanceHub.ACTIVE_TIMEOUT_MS + 1_000
+            NavGuidanceHub.noteNotificationRemoved(
+                NavGuidanceHub.GuidanceFamily.GOOGLE,
+                nowMs = NOW_MS + 1_000L,
+            )
+            // The stamp is consulted on the silent lane: past the hub TTLs (but well
+            // inside the ten-minute stale window) and past the removal grace.
+            now = NOW_MS + NavGuidanceHub.ACTIVE_TIMEOUT_MS + 20_000L
             advanceTimeBy(RouteStatusService.WATCH_INTERVAL_MS + 1)
 
+            assertEquals(listOf("route to Driver place ended: cancelled"), events.map { it.text })
+
+            advanceTimeBy(2 * RouteStatusService.WATCH_INTERVAL_MS + 1)
+            assertEquals("no duplicate route-end event", 1, events.size)
+        } finally {
+            NavGuidanceHub.reset()
+        }
+    }
+
+    @Test
+    fun `navdata-only route ends silently after five minutes parked`() = runTest {
+        // N2 parked end on the hub-only lane: driving first, then parked; the end is
+        // silent and forgets the remembered route.
+        NavGuidanceHub.reset()
+        try {
+            var now = NOW_MS
+            var parked: Boolean? = false
+            val state = NavigationStateStore()
+            NavGuidanceHub.updateGoogle(
+                NavGuidance(
+                    maneuverGaode = NavManeuverCodes.GAODE_LEFT,
+                    etaSeconds = 600,
+                    totalDistMeters = 5_000,
+                    routeFacts = NavRouteFacts(destination = "Driver place"),
+                ),
+                nowMs = NOW_MS,
+            )
+            val events = mutableListOf<ConversationEvent>()
+            val service = routeStatusService(
+                state, backgroundScope, events = events, now = { now },
+                parkedProbe = { parked },
+            )
+
+            advanceTimeBy(RouteStatusService.WATCH_INTERVAL_MS + 1)
+            assertTrue(events.isEmpty())
+
+            parked = true
+            val parkStart = now
+            advanceTimeBy(RouteStatusService.WATCH_INTERVAL_MS + 1)
+
+            now = parkStart + RouteStatusService.PARKED_END_MS
+            advanceTimeBy(RouteStatusService.WATCH_INTERVAL_MS + 1)
+            assertTrue("a parked end is silent, never cancelled: $events", events.isEmpty())
+            assertEquals(RouteStatusOutcome.None, service.current())
+        } finally {
+            NavGuidanceHub.reset()
+        }
+    }
+
+    @Test
+    fun `leftover hub guidance after a tracked route ends does not emit a second event`() = runTest {
+        // suppressNavdataRoute: the hub still reports the just-ended app-started route.
+        // That leftover guidance must not be followed into a second end event, yet once
+        // the hub has gone idle a later driver-started route is followed again.
+        NavGuidanceHub.reset()
+        try {
+            var now = NOW_MS
+            val state = NavigationStateStore()
+            state.set(trackedGoogleRoute())
+            NavGuidanceHub.updateGoogle(
+                NavGuidance(
+                    maneuverGaode = NavManeuverCodes.GAODE_ARRIVE,
+                    etaSeconds = 600,
+                    totalDistMeters = 5_000,
+                    routeFacts = NavRouteFacts(destination = "Home street"),
+                ),
+                nowMs = NOW_MS,
+            )
+            val events = mutableListOf<ConversationEvent>()
+            val service = routeStatusService(state, backgroundScope, events = events, now = { now })
+
+            advanceTimeBy(RouteStatusService.WATCH_INTERVAL_MS + 1)
             assertEquals(listOf("route to Home street ended: arrived"), events.map { it.text })
             assertNull(state.current())
+
+            // Leftover guidance of the ended route: followed by neither watcher.
+            advanceTimeBy(RouteStatusService.WATCH_INTERVAL_MS + 1)
+            assertEquals("no second event for the leftover guidance", 1, events.size)
+
+            // The hub going idle clears the suppression without emitting anything.
+            now += NavGuidanceHub.ACTIVE_TIMEOUT_MS + 1_000
+            advanceTimeBy(RouteStatusService.WATCH_INTERVAL_MS + 1)
+            assertEquals(1, events.size)
+            assertEquals(RouteStatusOutcome.None, service.current())
+
+            // A later driver-started route is followed again; it ends silently after
+            // ten minutes without an update, still with no second event for the first.
+            val nextSeenMs = now + 1_000L
+            NavGuidanceHub.updateGoogle(
+                NavGuidance(
+                    maneuverGaode = NavManeuverCodes.GAODE_LEFT,
+                    etaSeconds = 600,
+                    totalDistMeters = 5_000,
+                    routeFacts = NavRouteFacts(destination = "Next place"),
+                ),
+                nowMs = nextSeenMs,
+            )
+            now = nextSeenMs
+            advanceTimeBy(RouteStatusService.WATCH_INTERVAL_MS + 1)
+            assertEquals(1, events.size)
+
+            now = nextSeenMs + NavGuidanceHub.STALE_ROUTE_MS + 1_000L
+            advanceTimeBy(RouteStatusService.WATCH_INTERVAL_MS + 1)
+            assertEquals(
+                listOf("route to Home street ended: arrived"),
+                events.map { it.text },
+            )
+            assertEquals(RouteStatusOutcome.None, service.current())
+        } finally {
+            NavGuidanceHub.reset()
+        }
+    }
+
+    @Test
+    fun `an ended route does not return as a stale ghost when the navigator keeps posting`() = runTest {
+        // N2 ended-route latch: leftover arrival-screen updates after the end re-arm
+        // the hub memory; once the hub goes idle the watcher forgets that memory, so
+        // route_status reads None instead of the finished trip as a stale ghost.
+        NavGuidanceHub.reset()
+        try {
+            var now = NOW_MS
+            val state = NavigationStateStore()
+            state.set(trackedGoogleRoute())
+            NavGuidanceHub.updateGoogle(
+                NavGuidance(
+                    maneuverGaode = NavManeuverCodes.GAODE_ARRIVE,
+                    etaSeconds = 600,
+                    totalDistMeters = 5_000,
+                    routeFacts = NavRouteFacts(destination = "Home street", arrivalTime = "18:45"),
+                ),
+                nowMs = NOW_MS,
+            )
+            val events = mutableListOf<ConversationEvent>()
+            val service = routeStatusService(state, backgroundScope, events = events, now = { now })
+
+            advanceTimeBy(RouteStatusService.WATCH_INTERVAL_MS + 1)
+            assertEquals(listOf("route to Home street ended: arrived"), events.map { it.text })
+            assertNull(state.current())
+
+            // The navigator keeps posting its arrival screen after the end.
+            val leftoverSeenMs = NOW_MS + 5_000L
+            NavGuidanceHub.updateGoogle(
+                NavGuidance(
+                    maneuverGaode = NavManeuverCodes.GAODE_LEFT,
+                    etaSeconds = 600,
+                    totalDistMeters = 5_000,
+                    routeFacts = NavRouteFacts(destination = "Home street", arrivalTime = "18:45"),
+                ),
+                nowMs = leftoverSeenMs,
+            )
+            now = leftoverSeenMs
+            advanceTimeBy(2 * RouteStatusService.WATCH_INTERVAL_MS + 1)
+            assertEquals("the latch admits no second end event", 1, events.size)
+
+            // The hub goes idle once: the re-armed memory is forgotten with it.
+            now = leftoverSeenMs + NavGuidanceHub.ACTIVE_TIMEOUT_MS + 1_000L
+            advanceTimeBy(RouteStatusService.WATCH_INTERVAL_MS + 1)
+
+            assertEquals(1, events.size)
+            assertEquals(
+                "no stale ghost of the ended route",
+                RouteStatusOutcome.None,
+                service.current(),
+            )
         } finally {
             NavGuidanceHub.reset()
         }

@@ -6,6 +6,9 @@ import com.bydmate.app.data.automation.AutomationEngine
 import com.bydmate.app.data.automation.DispatchResult
 import com.bydmate.app.data.automation.VoiceFireResult
 import com.bydmate.app.R
+import com.bydmate.app.agent.LlmConnectionPrewarmer
+import com.bydmate.app.assistant.stage.ListeningMode
+import com.bydmate.app.assistant.stage.ListeningOutput
 import com.bydmate.app.data.local.entity.ActionDef
 import com.bydmate.app.util.appStringsOver
 import io.mockk.clearMocks
@@ -208,12 +211,17 @@ class VoiceControllerSessionTest {
         agentIdentity: () -> AgentIdentity = { AgentIdentity("", AgentPersona.NAVIGATOR) },
         closeAfterCommand: Boolean = false,
         ttsEnabled: Boolean = false,
+        // Null leaves followUpSeconds() unstubbed: the strict mock throws and the controller's
+        // guarded fallback to closeAfterCommand() applies, as in the pre-B5 tests.
+        followUpSeconds: Int? = null,
+        voiceEnabled: Boolean = true,
     ): VoiceController {
         val gate = mockk<VoiceGate>()
-        every { gate.isEnabled() } returns true
+        every { gate.isEnabled() } returns voiceEnabled
         every { gate.vehicleSnapshot() } returns null
         every { gate.ttsEnabled() } returns ttsEnabled
         every { gate.closeAfterCommand() } returns closeAfterCommand
+        if (followUpSeconds != null) every { gate.followUpSeconds() } returns followUpSeconds
 
         val automationEngine = mockk<AutomationEngine>(relaxed = true)
         val automationResolver = mockk<VoiceAutomationResolver>()
@@ -1522,6 +1530,211 @@ class VoiceControllerSessionTest {
         assertTrue(controller.listening.value)
     }
 
+    // --- B5: assistant_follow_up_sec also governs done offline commands -------------------
+    // gate.followUpSeconds() is stubbed explicitly here (the closeAfterCommand tests above
+    // exercise the guarded fallback). 0 closes after the reply; 5/8/15 keep the mic open
+    // for that long after the reply — immediately when nothing was spoken, armed on the
+    // reply's playback end when spoken.
+
+    /** Unspoken done command (TTS off): the FOLLOW_UP window opens at announce time and
+     *  the session closes when it runs out. Still open one second before the deadline,
+     *  closed after it — the window length, not the reading dwell, keeps it open. */
+    private fun followUpWindowClosesUnspoken(seconds: Int) {
+        val fakeAsr = FakeContinuousAsr(ready = true)
+        val controller = makeController(fakeAsr, okDispatcher(), followUpSeconds = seconds)
+        controller.dialogClearDelayMs = 50L
+        startSession(controller, fakeAsr)
+
+        fakeAsr.events.tryEmit(ContinuousAsrEvent.Utterance("закрой окна"))
+        awaitTrue { controller.state.value is VoiceUiState.Done && controller.routingJobForTest() == null }
+
+        advanceVirtualTime(seconds * 1_000L - 1_000L)
+        assertTrue("still listening inside the ${seconds}s follow-up window", controller.listening.value)
+        // Pin the upper bound too: a window treated as longer than configured (e.g. 5 s
+        // counted as 8 s) must fail here, not just eventually close within an await budget.
+        advanceVirtualTime(1_000L + 100L)
+        assertFalse("closed at the ${seconds}s window expiry", controller.listening.value)
+    }
+
+    @Test fun `follow up 5s - an unspoken done command keeps listening then closes on window expiry`() {
+        followUpWindowClosesUnspoken(5)
+    }
+
+    @Test fun `follow up 8s - an unspoken done command keeps listening then closes on window expiry`() {
+        followUpWindowClosesUnspoken(8)
+    }
+
+    @Test fun `follow up 15s - an unspoken done command keeps listening then closes on window expiry`() {
+        followUpWindowClosesUnspoken(15)
+    }
+
+    @Test fun `follow up - a spoken done reply arms the window at playback end`() {
+        val fakeAsr = FakeContinuousAsr(ready = true)
+        val speaking = MutableStateFlow(false)
+        val controller = makeController(fakeAsr, okDispatcher(), ttsEngine = speakingTts(speaking),
+            followUpSeconds = 5, ttsEnabled = true)
+        startSession(controller, fakeAsr)
+
+        fakeAsr.events.tryEmit(ContinuousAsrEvent.Utterance("закрой окна"))
+        awaitTrue { controller.state.value is VoiceUiState.Done && controller.routingJobForTest() == null }
+
+        speaking.value = true
+        advanceVirtualTime(300)
+        assertTrue(controller.listening.value)   // the reply is playing: no close, no window yet
+
+        speaking.value = false                  // playback ends: the arm opens the 5 s window
+        advanceVirtualTime(4_000)
+        assertTrue(controller.listening.value)   // inside that window
+
+        advanceVirtualTime(1_000L + 100L)        // past the 5 s deadline, not merely eventually
+        assertFalse("closed at the 5s window expiry", controller.listening.value)
+    }
+
+    @Test fun `follow up zero - a done command closes after the reply even when the legacy flag is off`() {
+        // followUpSeconds() == 0 is the contract: it wins over a contradicting legacy flag,
+        // unlike the guarded fallback path the closeAfterCommand tests above exercise.
+        val fakeAsr = FakeContinuousAsr(ready = true)
+        val speaking = MutableStateFlow(false)
+        val controller = makeController(fakeAsr, okDispatcher(), ttsEngine = speakingTts(speaking),
+            closeAfterCommand = false, followUpSeconds = 0, ttsEnabled = true)
+        startSession(controller, fakeAsr)
+
+        fakeAsr.events.tryEmit(ContinuousAsrEvent.Utterance("закрой окна"))
+        awaitTrue { controller.state.value is VoiceUiState.Done && controller.routingJobForTest() == null }
+
+        speaking.value = true
+        advanceVirtualTime(300)
+        assertTrue(controller.listening.value)   // still open while the reply plays
+
+        speaking.value = false
+        awaitTrue { !controller.listening.value }
+    }
+
+    @Test fun `follow up - blocked and handed-off phrases never arm a window`() {
+        val fakeAsr = FakeContinuousAsr(ready = true)
+        val dispatcher = mockk<ActionDispatcher>(relaxed = true)
+        coEvery { dispatcher.dispatch(any<ActionDef>(), any()) } returns DispatchResult(false, "занято")
+        val journal = VoiceJournal()
+        val controller = makeController(fakeAsr, dispatcher, journal = journal, followUpSeconds = 5)
+        controller.dialogClearDelayMs = 50L
+        startSession(controller, fakeAsr)
+
+        fakeAsr.events.tryEmit(ContinuousAsrEvent.Utterance("закрой окна"))
+        awaitTrue { controller.state.value is VoiceUiState.Blocked && controller.routingJobForTest() == null }
+        fakeAsr.events.tryEmit(ContinuousAsrEvent.Utterance("расскажи анекдот"))
+        awaitTrue {
+            journal.entries.value.any {
+                it.route == VoiceJournalEntry.Route.AGENT && it.transcript == "расскажи анекдот"
+            }
+        }
+
+        advanceVirtualTime(6_000)   // past the 5 s window a done command would have armed
+        assertTrue(controller.listening.value)
+    }
+
+    @Test fun `follow up window - a new utterance inside the window replaces it`() {
+        val fakeAsr = FakeContinuousAsr(ready = true)
+        val dispatcher = mockk<ActionDispatcher>(relaxed = true)
+        // The second phrase's dispatch is held, so it never arms a window of its own.
+        val secondStarted = AtomicBoolean(false)
+        val releaseSecond = AtomicBoolean(false)
+        val calls = AtomicInteger(0)
+        coEvery { dispatcher.dispatch(any<ActionDef>(), any()) } coAnswers {
+            if (calls.incrementAndGet() >= 2) {
+                secondStarted.set(true)
+                while (!releaseSecond.get()) delay(10)
+            }
+            DispatchResult(true)
+        }
+        val controller = makeController(fakeAsr, dispatcher, followUpSeconds = 15)
+        controller.dialogClearDelayMs = 50L
+        startSession(controller, fakeAsr)
+
+        fakeAsr.events.tryEmit(ContinuousAsrEvent.Utterance("закрой окна"))
+        awaitTrue { controller.state.value is VoiceUiState.Done && controller.routingJobForTest() == null }
+        fakeAsr.events.tryEmit(ContinuousAsrEvent.Utterance("закрой окна"))
+        awaitTrue { secondStarted.get() }
+
+        // The first command's 15 s window must not outlive the second utterance.
+        advanceVirtualTime(16_000)
+        assertTrue(controller.listening.value)
+        releaseSecond.set(true)
+    }
+
+    @Test fun `follow up arm - a stage cancel drops the pending arm`() {
+        val fakeAsr = FakeContinuousAsr(ready = true)
+        val speaking = MutableStateFlow(true)   // the reply never ends on its own
+        val controller = makeController(fakeAsr, okDispatcher(), ttsEngine = speakingTts(speaking),
+            followUpSeconds = 5, ttsEnabled = true)
+        startSession(controller, fakeAsr)
+
+        fakeAsr.events.tryEmit(ContinuousAsrEvent.Utterance("закрой окна"))
+        awaitTrue { controller.state.value is VoiceUiState.Done && controller.routingJobForTest() == null }
+        // The arm is parked waiting for playback to end; the Stage cancel replaces it.
+        controller.applyListening(ListeningOutput.Cancel)
+
+        speaking.value = false                  // playback finally ends
+        advanceVirtualTime(6_000)               // past grace + window, had the arm survived
+        assertTrue(controller.listening.value)
+    }
+
+    @Test fun `follow up arm - a stage listen window replaces the pending arm`() {
+        val fakeAsr = FakeContinuousAsr(ready = true)
+        val speaking = MutableStateFlow(true)
+        val controller = makeController(fakeAsr, okDispatcher(), ttsEngine = speakingTts(speaking),
+            followUpSeconds = 5, ttsEnabled = true)
+        startSession(controller, fakeAsr)
+
+        fakeAsr.events.tryEmit(ContinuousAsrEvent.Utterance("закрой окна"))
+        awaitTrue { controller.state.value is VoiceUiState.Done && controller.routingJobForTest() == null }
+        // The Stage opens its own long window (capped at the 30 s auto-stop): the pending
+        // 5 s arm must not shorten it when playback ends.
+        controller.applyListening(ListeningOutput.Listen(ListeningMode.FOLLOW_UP, 60_000L))
+
+        speaking.value = false
+        advanceVirtualTime(6_000)
+        assertTrue(controller.listening.value)
+    }
+
+    @Test fun `follow up arm - ptt barge-in drops the pending arm without closing the session`() {
+        val fakeAsr = FakeContinuousAsr(ready = true)
+        val speaking = MutableStateFlow(true)
+        val ttsEngine = speakingTts(speaking).also { every { it.audible() } returns true }
+        val controller = makeController(fakeAsr, okDispatcher(), ttsEngine = ttsEngine,
+            followUpSeconds = 5, ttsEnabled = true)
+        startSession(controller, fakeAsr)
+
+        fakeAsr.events.tryEmit(ContinuousAsrEvent.Utterance("закрой окна"))
+        awaitTrue { controller.state.value is VoiceUiState.Done && controller.routingJobForTest() == null }
+
+        controller.onPttPressed()               // audible playback => barge-in, session stays up
+        awaitTrue { controller.state.value is VoiceUiState.Listening }
+
+        speaking.value = false
+        advanceVirtualTime(6_000)               // no orphan window from the dropped arm
+        assertTrue(controller.listening.value)
+    }
+
+    @Test fun `follow up arm - a hard stop drops the arm so the next session is not closed by it`() {
+        val fakeAsr = FakeContinuousAsr(ready = true)
+        val speaking = MutableStateFlow(true)   // the reply keeps playing until flipped below
+        val controller = makeController(fakeAsr, okDispatcher(), ttsEngine = speakingTts(speaking),
+            followUpSeconds = 5, ttsEnabled = true)
+        startSession(controller, fakeAsr)
+
+        fakeAsr.events.tryEmit(ContinuousAsrEvent.Utterance("закрой окна"))
+        awaitTrue { controller.state.value is VoiceUiState.Done && controller.routingJobForTest() == null }
+
+        controller.onPttPressed()               // hard stop (nothing audible to barge into)
+        awaitReleased(controller)
+        controller.onPttPressed()               // a fresh session starts
+        awaitTrue { controller.listening.value }
+
+        speaking.value = false                  // the old reply finally ends, in the new session
+        advanceVirtualTime(11_000)              // past the speak-start grace + the 5 s window
+        assertTrue(controller.listening.value)
+    }
+
     // --- I-1 fix: the else-branch (model not ready / non-RU) must also reset stopRequested ---
 
     /** A continuous-session hard stop leaves stopRequested set; only startContinuousSession()
@@ -1604,6 +1817,58 @@ class VoiceControllerSessionTest {
         awaitTrue { controller.listening.value }
 
         verify(exactly = 0) { ttsEngine.prewarmNetwork() }
+    }
+
+    // --- B5: PTT also warms the LLM connection (LlmConnectionPrewarmer), launched on the
+    // controller scope so it never blocks the press; null when not injected (most tests).
+
+    @Test fun `ptt session start prewarms the llm connection once when a prewarmer is injected`() {
+        val fakeAsr = FakeContinuousAsr(ready = true)
+        val dispatcher = mockk<ActionDispatcher>(relaxed = true)
+        // ttsEnabled stays false: the LLM prewarm is independent of the spoken-reply gate
+        // that suppresses the TTS network prewarm above.
+        val controller = makeController(fakeAsr, dispatcher)
+        val prewarmer = mockk<LlmConnectionPrewarmer>(relaxed = true)
+        coEvery { prewarmer.prewarm() } coAnswers { }
+        controller.injectLlmConnectionPrewarmer(prewarmer)
+
+        controller.onPttPressed()
+        awaitTrue { controller.listening.value }
+        awaitVerify { coVerify(exactly = 1) { prewarmer.prewarm() } }
+
+        controller.onPttPressed()               // hard stop: must not prewarm again
+        awaitReleased(controller)
+        coVerify(exactly = 1) { prewarmer.prewarm() }
+    }
+
+    @Test fun `ptt session start is not blocked by a slow llm prewarm`() {
+        val fakeAsr = FakeContinuousAsr(ready = true)
+        val dispatcher = mockk<ActionDispatcher>(relaxed = true)
+        val controller = makeController(fakeAsr, dispatcher)
+        val prewarmer = mockk<LlmConnectionPrewarmer>(relaxed = true)
+        coEvery { prewarmer.prewarm() } coAnswers { delay(Long.MAX_VALUE) }
+        controller.injectLlmConnectionPrewarmer(prewarmer)
+
+        controller.onPttPressed()
+
+        // The press returns and listening opens while the prewarm is still suspended.
+        awaitTrue { controller.listening.value }
+        assertEquals(VoiceUiState.Listening, controller.state.value)
+    }
+
+    @Test fun `ptt rejected while voice is disabled never prewarms the llm connection`() {
+        val fakeAsr = FakeContinuousAsr(ready = true)
+        val dispatcher = mockk<ActionDispatcher>(relaxed = true)
+        val controller = makeController(fakeAsr, dispatcher, voiceEnabled = false)
+        val prewarmer = mockk<LlmConnectionPrewarmer>(relaxed = true)
+        coEvery { prewarmer.prewarm() } coAnswers { }
+        controller.injectLlmConnectionPrewarmer(prewarmer)
+
+        controller.onPttPressed()               // rejected at the gate, before any session start
+        advanceVirtualTime(1_000)               // run anything the press may have launched
+
+        coVerify(exactly = 0) { prewarmer.prewarm() }
+        assertFalse(controller.listening.value)
     }
 
     // --- Android 10 head units (PR #261): listening opens only once the recognizer and the VAD
@@ -1836,5 +2101,114 @@ class VoiceControllerSessionTest {
         awaitTrue { journal.entries.value.size == 2 && controller.routingJobForTest() == null }
 
         assertTrue(controller.listening.value)
+    }
+
+    // --- Round 3: card-answer openSession and suspended-window resume ---
+
+    @Test fun `openSession returns false while a session is running and leaves it untouched`() {
+        val fakeAsr = FakeContinuousAsr(ready = true)
+        val controller = makeController(fakeAsr, mockk(relaxed = true))
+
+        startSession(controller, fakeAsr)
+
+        assertFalse(
+            "a lost busy gate must report false, not a session that never opened",
+            controller.openSession(ListeningMode.QUESTION, 15_000L),
+        )
+        assertTrue(controller.listening.value)
+        // No leaked opening window may close the running session at the requested 15 s.
+        advanceVirtualTime(20_000L)
+        assertTrue(controller.listening.value)
+    }
+
+    @Test fun `openSession returns false when the recognizer is not ready`() {
+        val fakeAsr = FakeContinuousAsr(ready = false)
+        val controller = makeController(fakeAsr, mockk(relaxed = true))
+
+        assertFalse(controller.openSession(ListeningMode.CARD, 30_000L))
+        assertFalse(controller.listening.value)
+    }
+
+    @Test fun `card answer window starts at the first capture frame not at session open`() {
+        val fakeAsr = FakeContinuousAsr(ready = true)
+        val rawFrames = MutableSharedFlow<ShortArray>(extraBufferCapacity = 8)
+        val audioCapture = mockk<AudioCapture>(relaxed = true)
+        audioCapture.stubFrames(rawFrames)
+        val controller = makeController(fakeAsr, mockk(relaxed = true), audioCapture = audioCapture)
+
+        assertTrue(controller.openSession(ListeningMode.CARD, 5_000L))
+        awaitTrue { controller.listening.value }
+        awaitSubscribed(rawFrames)
+
+        // Beyond the whole window: with no frame forwarded yet, nothing may close.
+        advanceVirtualTime(10_000L)
+        assertTrue("the window must not run before the first frame", controller.listening.value)
+
+        rawFrames.tryEmit(shortArrayOf(1))
+        awaitTrue { fakeAsr.recordedFrames.isNotEmpty() }
+
+        advanceVirtualTime(4_900L)
+        assertTrue("still inside the window counted from the first frame", controller.listening.value)
+        advanceVirtualTime(200L)
+        assertFalse("the window runs from the first frame, not from the open", controller.listening.value)
+    }
+
+    @Test fun `noise speech start restores the suspended window only at a 1_5s silence tick`() {
+        val fakeAsr = FakeContinuousAsr(ready = true)
+        val controller = makeController(fakeAsr, mockk(relaxed = true), followUpSeconds = 8)
+        startSession(controller, fakeAsr)
+        controller.applyListening(ListeningOutput.Listen(ListeningMode.FOLLOW_UP, 5_000L))
+
+        fakeAsr.events.tryEmit(ContinuousAsrEvent.SpeechStart)
+        testScheduler.runCurrent()
+        advanceVirtualTime(10_000L)
+        assertTrue("the suspended window timer must not close the session", controller.listening.value)
+
+        // The 0.8 s closing tick and a 1.499 s tick must not resume the window: had either
+        // resumed it, the restarted 5 s timer would have fired during these advances.
+        fakeAsr.events.tryEmit(ContinuousAsrEvent.SilenceTick(800L))
+        testScheduler.runCurrent()
+        advanceVirtualTime(10_000L)
+        assertTrue("an 800ms tick must not resume the window", controller.listening.value)
+
+        fakeAsr.events.tryEmit(ContinuousAsrEvent.SilenceTick(1_499L))
+        testScheduler.runCurrent()
+        advanceVirtualTime(10_000L)
+        assertTrue("a tick below 1500ms must not resume the window", controller.listening.value)
+
+        fakeAsr.events.tryEmit(ContinuousAsrEvent.SilenceTick(1_500L))
+        testScheduler.runCurrent()
+        advanceVirtualTime(4_900L)
+        assertTrue("inside the resumed full window", controller.listening.value)
+        advanceVirtualTime(200L)
+        assertFalse("the resumed window closes after its full length", controller.listening.value)
+    }
+
+    @Test fun `the 0_8s closing tick before a decode does not close the session and the utterance still routes`() {
+        val fakeAsr = FakeContinuousAsr(ready = true)
+        val journal = VoiceJournal()
+        val controller = makeController(
+            fakeAsr,
+            mockk(relaxed = true),
+            journal = journal,
+            followUpSeconds = 5,
+        )
+        startSession(controller, fakeAsr)
+        controller.applyListening(ListeningOutput.Listen(ListeningMode.FOLLOW_UP, 5_000L))
+
+        fakeAsr.events.tryEmit(ContinuousAsrEvent.SpeechStart)
+        fakeAsr.events.tryEmit(ContinuousAsrEvent.SilenceTick(800L))
+        testScheduler.runCurrent()
+
+        // A decode gap longer than the window: a window resumed by the closing tick would
+        // have ended the session here and the utterance below would be lost.
+        advanceVirtualTime(10_000L)
+        assertTrue(controller.listening.value)
+
+        fakeAsr.events.tryEmit(ContinuousAsrEvent.Utterance("hello"))
+        awaitTrue {
+            journal.entries.value.any { it.transcript == "hello" } && controller.routingJobForTest() == null
+        }
+        assertTrue("the session survived the decode gap and routed the utterance", controller.listening.value)
     }
 }

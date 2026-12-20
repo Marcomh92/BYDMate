@@ -13,7 +13,7 @@ object VoiceText {
     /**
      * Folds [text] for language-independent matching: NFC -> lowercase -> strip combining marks ->
      * Turkish dotless i, Arabic alef/alef maksura, apostrophes, Eastern/Extended Arabic digits,
-     * Romanian comma-below to cedilla, Russian ё->е -> replace non-letter/non-digit runs with
+     * Romanian comma-below to cedilla, Russian yo letter to its ye counterpart -> replace non-letter/non-digit runs with
      * single spaces and trim.
      */
     fun fold(text: String): String {

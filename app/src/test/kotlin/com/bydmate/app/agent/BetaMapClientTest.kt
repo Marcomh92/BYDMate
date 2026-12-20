@@ -1,5 +1,8 @@
 package com.bydmate.app.agent
 
+import com.bydmate.app.data.charging.BetaMapClient
+import com.bydmate.app.data.charging.BetaMapParser
+import com.bydmate.app.data.charging.MapBadAnswer
 import kotlinx.coroutines.test.runTest
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse

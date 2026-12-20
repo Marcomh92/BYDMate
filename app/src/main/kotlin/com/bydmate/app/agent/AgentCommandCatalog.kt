@@ -197,7 +197,7 @@ object AgentCommandCatalog {
         value: Int?,
     ): String? = StructuredVehicleCommandResolver.resolve(device, target, action, value)
 
-    /** id — русское описание, one per line, for the vehicle_control tool description. */
+    /** id — Russian description, one per line, for the vehicle_control tool description. */
     fun idsDoc(): String = ALL.joinToString("\n") { c ->
         if (c.value == null) "${c.id} — ${c.ru}"
         else "${c.id} — ${c.ru} (value=${c.value.first}..${c.value.last})"

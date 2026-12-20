@@ -1318,7 +1318,7 @@ class SettingsViewModelTest {
                 route = com.bydmate.app.voice.VoiceJournalEntry.Route.AGENT,
                 detail = "Окна закрыты",
                 outcome = com.bydmate.app.voice.VoiceJournalEntry.Outcome.OK,
-                tools = listOf(com.bydmate.app.agent.AgentToolOutcome("vehicle_control", true)),
+                tools = listOf(com.bydmate.app.voice.VoiceJournalToolOutcome("vehicle_control", true)),
                 answer = "Окна закрыты",
             )
         )
@@ -1418,7 +1418,7 @@ class SettingsViewModelTest {
                     route = com.bydmate.app.voice.VoiceJournalEntry.Route.AGENT,
                     detail = "Окна закрыты",
                     outcome = com.bydmate.app.voice.VoiceJournalEntry.Outcome.OK,
-                    tools = listOf(com.bydmate.app.agent.AgentToolOutcome("vehicle_control", true)),
+                    tools = listOf(com.bydmate.app.voice.VoiceJournalToolOutcome("vehicle_control", true)),
                     answer = "Окна закрыты",
                 )
             )

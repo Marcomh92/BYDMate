@@ -2,6 +2,7 @@ package com.bydmate.app.ui.settings
 
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
+import com.bydmate.app.R
 import com.bydmate.app.agent.LlmConnectionCheck
 import com.bydmate.app.agent.LlmConnectionResolver
 import com.bydmate.app.assistant.core.AssistantSettings
@@ -43,6 +44,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import okhttp3.OkHttpClient
 import org.junit.After
@@ -425,5 +427,127 @@ class SettingsMemoryViewModelTest {
         val f = Fixture()
 
         assertNull(f.vm.currentMemoryLocation())
+    }
+
+    // --- C4 budget refusals reach the Settings states (MemoryPlaceSaveState / dialog outcome) ---
+
+    /** Fills the store with ~40-char Cyrillic facts until the block budget refuses the next one. */
+    private fun SettingsMemoryViewModelTest.Fixture.fillUntilBlockFull() {
+        settings.setMemoryMaxFacts(50)
+        for (index in 0 until 50) {
+            val outcome = store.rememberFact("F$index-" + "\u0416".repeat(36), MemoryTopic.OTHER, source = "driver")
+            if (outcome is RememberOutcome.MemoryFull) return
+            assertTrue("filling facts: unexpected $outcome", outcome is RememberOutcome.Saved)
+        }
+        error("block budget was never reached")
+    }
+
+    @Test
+    fun `place save at the block budget lands MEMORY_FULL stores nothing and retries after freeing space`() = runTest {
+        val f = Fixture()
+        f.fillUntilBlockFull()
+        val longAddress = "\u0414".repeat(160)
+
+        val session = f.vm.beginMemoryPlaceSession()
+        f.vm.saveMemoryPlace("home", longAddress, 52.0, 5.0, session)
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        assertEquals(MemoryPlaceSaveState.MEMORY_FULL, f.memory().placeSaveState)
+        assertNull(f.store.placeSlot("home"))
+        assertTrue("a refused save creates no Place", f.placeDao.getAllSnapshot().isEmpty())
+        // The dialog message for this state, resolved in the test locale (EN per setUp).
+        assertTrue(
+            AppStrings(f.ctx).get(R.string.settings_assistant_memory_full).contains("Memory is full"),
+        )
+
+        f.store.facts().take(3).forEach { f.store.forgetFact(it.id) }
+        val retrySession = f.vm.beginMemoryPlaceSession()
+        f.vm.saveMemoryPlace("home", longAddress, 52.0, 5.0, retrySession)
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        assertEquals(MemoryPlaceSaveState.SAVED, f.memory().placeSaveState)
+        assertEquals(longAddress, f.store.placeSlot("home")?.address)
+        assertEquals(1, f.placeDao.getAllSnapshot().size)
+    }
+
+    @Test
+    fun `place save with neither address nor coordinates lands FAILED distinct from MEMORY_FULL`() {
+        val f = Fixture()
+        val session = f.vm.beginMemoryPlaceSession()
+
+        f.vm.saveMemoryPlace("home", "  ", null, null, session)
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        assertEquals(MemoryPlaceSaveState.FAILED, f.memory().placeSaveState)
+        assertTrue(f.store.snapshot().places.isEmpty())
+    }
+
+    @Test
+    fun `comfort save at the block budget returns MemoryFull keeps the old value and retries`() {
+        val f = Fixture()
+        assertTrue(f.vm.setMemoryComfort(ComfortPreference.CLIMATE, "21 degrees") is RememberOutcome.Saved)
+        f.fillUntilBlockFull()
+
+        val refused = f.vm.setMemoryComfort(ComfortPreference.CLIMATE, "\u0414".repeat(160))
+
+        assertTrue("expected MemoryFull, got $refused", refused is RememberOutcome.MemoryFull)
+        assertEquals(
+            "the dialog stays open on the old value, nothing is overwritten",
+            "21 degrees",
+            f.memory().comfort[ComfortPreference.CLIMATE],
+        )
+
+        f.store.facts().take(3).forEach { f.store.forgetFact(it.id) }
+        val retried = f.vm.setMemoryComfort(ComfortPreference.CLIMATE, "22 degrees")
+        assertTrue("expected Updated, got $retried", retried is RememberOutcome.Updated)
+        assertEquals("22 degrees", f.memory().comfort[ComfortPreference.CLIMATE])
+    }
+
+    // --- Fact refusal causes at the ViewModel level (INT-C Low): a byte-budget MemoryFull
+    // below the fact limit, and a count-limit MemoryFull at the limit. These tests pin the
+    // ViewModel outcomes and the two localized strings; the MemoryFactDialog message
+    // selection branch itself is Compose UI and is not exercised here (known gap). ---
+
+    @Test
+    fun `fact add at the block budget below the limit returns MemoryFull and stores nothing`() {
+        val f = Fixture()
+        f.fillUntilBlockFull()
+        val factsCount = f.store.facts().size
+        assertTrue(
+            "budget refusal must be below the count limit ($factsCount < ${f.settings.memoryMaxFacts()})",
+            factsCount < f.settings.memoryMaxFacts(),
+        )
+
+        // A long fact: a short one would still fit in the <92-byte slack left by the fill.
+        val refused = f.vm.addMemoryFact("\u0416".repeat(160), MemoryTopic.OTHER)
+
+        assertTrue("expected MemoryFull, got $refused", refused is RememberOutcome.MemoryFull)
+        assertEquals("nothing is stored on a budget refusal", factsCount, f.store.facts().size)
+        assertTrue(
+            AppStrings(f.ctx).get(R.string.settings_assistant_memory_full).contains("free space"),
+        )
+
+        // An edit at the filled block is refused the same way (MemoryFull), whatever the count.
+        val edited = f.vm.updateMemoryFact(f.store.facts().first().id, "\u0416".repeat(160), MemoryTopic.OTHER)
+        assertTrue("expected MemoryFull on edit, got $edited", edited is RememberOutcome.MemoryFull)
+    }
+
+    @Test
+    fun `fact add at the count limit returns MemoryFull and keeps the stored facts`() {
+        val f = Fixture()
+        f.settings.setMemoryMaxFacts(5)
+        repeat(5) { index ->
+            val saved = f.vm.addMemoryFact("Fact $index", MemoryTopic.OTHER)
+            assertTrue("setup fact $index must save, got $saved", saved is RememberOutcome.Saved)
+        }
+
+        val refused = f.vm.addMemoryFact("One too many", MemoryTopic.OTHER)
+
+        assertTrue("expected MemoryFull, got $refused", refused is RememberOutcome.MemoryFull)
+        assertEquals(5, f.store.facts().size)
+        assertTrue(
+            "the fact-limit message names the limit",
+            AppStrings(f.ctx).get(R.string.settings_assistant_memory_fact_full, 5).contains("5"),
+        )
     }
 }

@@ -211,6 +211,7 @@ internal fun AssistantMemoryPage(
         MemoryFactDialog(
             target = target,
             maxFacts = memory.maxFacts,
+            factsCount = memory.facts.size,
             onDismiss = { factTarget = null },
             viewModel = viewModel,
         )
@@ -412,11 +413,17 @@ private fun MemoryLimitDialog(
     )
 }
 
-/** Adds a fact or edits [MemoryFactTarget.Edit] with a topic chip; errors stay inline in the dialog. */
+/**
+ * Adds a fact or edits [MemoryFactTarget.Edit] with a topic chip; errors stay inline in the
+ * dialog. A [RememberOutcome.MemoryFull] refusal shows the fact-limit message only when adding
+ * reaches the fact limit ([factsCount] >= [maxFacts]); a block-budget refusal shows the generic
+ * memory-full message, which does not name a count limit that is not the cause.
+ */
 @Composable
 private fun MemoryFactDialog(
     target: MemoryFactTarget,
     maxFacts: Int,
+    factsCount: Int,
     onDismiss: () -> Unit,
     viewModel: SettingsViewModel,
 ) {
@@ -426,7 +433,8 @@ private fun MemoryFactDialog(
     var topic by remember(target) { mutableStateOf(editing?.fact?.topic ?: MemoryTopic.OTHER) }
     var error by remember(target) { mutableStateOf<String?>(null) }
     val duplicateMessage = stringResource(R.string.settings_assistant_memory_fact_duplicate)
-    val fullMessage = stringResource(R.string.settings_assistant_memory_fact_full, maxFacts)
+    val factLimitMessage = stringResource(R.string.settings_assistant_memory_fact_full, maxFacts)
+    val blockFullMessage = stringResource(R.string.settings_assistant_memory_full)
     val failedMessage = stringResource(R.string.settings_assistant_memory_fact_failed)
     val topicOptions = MemoryTopic.entries.map { stringResource(topicLabelRes(it)) }
 
@@ -481,7 +489,11 @@ private fun MemoryFactDialog(
                     when (outcome) {
                         is RememberOutcome.Saved, is RememberOutcome.Updated -> onDismiss()
                         RememberOutcome.Duplicate -> error = duplicateMessage
-                        is RememberOutcome.MemoryFull -> error = fullMessage
+                        is RememberOutcome.MemoryFull -> error = if (editing == null && factsCount >= maxFacts) {
+                            factLimitMessage
+                        } else {
+                            blockFullMessage
+                        }
                         is RememberOutcome.Failure -> error = failedMessage
                     }
                 },
@@ -501,7 +513,10 @@ private fun MemoryFactDialog(
     )
 }
 
-/** Edits one comfort preference value read by the offline voice commands. */
+/**
+ * Edits one comfort preference value read by the offline voice commands. A memory-full refusal
+ * keeps the dialog open with that message; other outcomes dismiss it.
+ */
 @Composable
 private fun MemoryComfortDialog(
     preference: ComfortPreference,
@@ -509,7 +524,10 @@ private fun MemoryComfortDialog(
     onDismiss: () -> Unit,
     viewModel: SettingsViewModel,
 ) {
+    val colors = BydTheme.colors
     var value by remember(preference) { mutableStateOf(currentValue.orEmpty()) }
+    var error by remember(preference) { mutableStateOf<String?>(null) }
+    val fullMessage = stringResource(R.string.settings_assistant_memory_full)
 
     AppAlertDialog(
         onDismissRequest = onDismiss,
@@ -519,10 +537,16 @@ private fun MemoryComfortDialog(
                 SettingsTextField(
                     label = stringResource(R.string.settings_assistant_memory_comfort_field),
                     value = value,
-                    onValueChange = { value = it.take(MemoryStore.MAX_TEXT_CHARS) },
+                    onValueChange = {
+                        value = it.take(MemoryStore.MAX_TEXT_CHARS)
+                        error = null
+                    },
                     keyboardType = KeyboardType.Text,
                 )
                 SettingHint(stringResource(R.string.settings_assistant_memory_comfort_hint))
+                error?.let {
+                    Text(it, color = colors.socRed, fontSize = 12.sp, lineHeight = 16.sp)
+                }
             }
         },
         confirmButton = {
@@ -530,8 +554,12 @@ private fun MemoryComfortDialog(
                 text = stringResource(R.string.settings_agent_memory_save),
                 enabled = value.isNotBlank(),
                 onClick = {
-                    viewModel.setMemoryComfort(preference, value.trim())
-                    onDismiss()
+                    val outcome = viewModel.setMemoryComfort(preference, value.trim())
+                    if (outcome is RememberOutcome.MemoryFull) {
+                        error = fullMessage
+                    } else {
+                        onDismiss()
+                    }
                 },
             )
         },
@@ -716,13 +744,20 @@ private fun MemoryPlaceDialog(
                         viewModel.clearMemoryAddressSearch()
                     },
                 )
-                if (saveStatus == MemoryPlaceSaveState.FAILED) {
-                    Text(
+                when (saveStatus) {
+                    MemoryPlaceSaveState.FAILED -> Text(
                         text = stringResource(R.string.settings_assistant_memory_place_save_failed),
                         color = colors.socRed,
                         fontSize = 12.sp,
                         lineHeight = 16.sp,
                     )
+                    MemoryPlaceSaveState.MEMORY_FULL -> Text(
+                        text = stringResource(R.string.settings_assistant_memory_full),
+                        color = colors.socRed,
+                        fontSize = 12.sp,
+                        lineHeight = 16.sp,
+                    )
+                    else -> Unit
                 }
             }
         },

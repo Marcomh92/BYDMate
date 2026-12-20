@@ -2,8 +2,9 @@ package com.bydmate.app.voice
 
 /**
  * Normalizes a spoken phrase for collision detection and matching.
- * Lowercase, ё→е, strip non-letter/digit, split, drop filler words, join with a single space.
- * No stemming: «открой окно» and «открой окна» are different phrases, for matching and for
+ * Lowercase, the Russian yo letter folded to its ye counterpart, strip non-letter/digit, split,
+ * drop filler words, join with a single space.
+ * No stemming: "open the window" and "open the windows" are different phrases, for matching and for
  * collisions alike. Pure and deterministic.
  */
 object VoicePhrase {
@@ -14,7 +15,7 @@ object VoicePhrase {
     fun normalize(phrase: String): String = words(phrase).joinToString(" ")
 
     /** The words of [phrase] as spoken, without stemming: script-safe folding, no punctuation, no
-     *  fillers. Matching and collisions are judged on these, so «открой окна» is not «открой окно». */
+     *  fillers. Matching and collisions are judged on these, so "open the windows" is not "open the window". */
     fun words(phrase: String): List<String> =
         VoiceText.fold(phrase)
             .split(' ')

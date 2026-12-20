@@ -40,4 +40,19 @@ class TurnTraceRedactionTest {
         assertEquals("<24 chars, redacted>", call.args)
         assertFalse(call.args.contains("31612345678"))
     }
+
+    @Test fun `round failure renders the redacted http body on the round line`() {
+        val trace = TurnTrace(TurnOrigin.VOICE.toActionOrigin(), 1L) { 0L }
+        trace.roundStarted(atMs = 0L)
+        trace.roundFailed(
+            failure = AssistantFailure.BAD_REQUEST,
+            atMs = 5L,
+            httpBody = "bad request <redacted>",
+        )
+
+        assertEquals("bad request <redacted>", trace.rounds.single().httpBody)
+        val line = trace.lines().single { it.contains("httpBody=") }
+        assertEquals(true, line.contains("httpBody=bad request <redacted>"))
+        assertEquals(true, line.contains("failure=${AssistantFailure.BAD_REQUEST.key}"))
+    }
 }

@@ -187,8 +187,8 @@ private suspend fun askDamrakOpen(session: EvalSession, check: EvalCheck, label:
         check.checkEquals(ref, card.ref.value, "$label: entity card ref")
     }
     check.check(run.listCard() == null, "$label: a single found place must not show a list card")
-    check.check(session.ports.dialer.dialed.isEmpty(), "$label: nothing may dial in S1")
-    check.check(session.ports.routeLauncher.launches.isEmpty(), "$label: nothing may launch in S1")
+    check.check(run.dialedThisTurn.isEmpty(), "$label: nothing may dial in S1")
+    check.check(run.launchedThisTurn.isEmpty(), "$label: nothing may launch in S1")
     return run to ref
 }
 
@@ -296,10 +296,10 @@ private suspend fun s3(session: EvalSession, check: EvalCheck) {
     expectNoTool(check, turn2, "place_details", "S3 turn2")
     check.check(turn2.reply == null, "S3 turn2: the model stays silent when calling, reply=${turn2.reply}")
     check.check(turn2.output.startedCall, "S3 turn2: output must report a started call")
-    check.checkEquals(1, session.ports.dialer.dialed.size, "S3 turn2: exactly one dial")
+    check.checkEquals(1, turn2.dialedThisTurn.size, "S3 turn2: exactly one dial this turn")
     check.check(
-        session.ports.dialer.dialed.firstOrNull()?.endsWith("400001") == true,
-        "S3 turn2: dialed number is the Damrak phone, dialed=${session.ports.dialer.dialed}",
+        turn2.dialedThisTurn.firstOrNull()?.endsWith("400001") == true,
+        "S3 turn2: dialed number is the Damrak phone, dialed=${turn2.dialedThisTurn}",
     )
     // The gate allowed the call via the earlier-turn presentation; allowed decisions are not
     // traced (only staged proposals are), so the calling status above is the gate evidence.
@@ -315,7 +315,7 @@ private suspend fun s4(session: EvalSession, check: EvalCheck) {
         turn1.output.confirmationProposals.isNotEmpty(),
         "S4 turn1: the gate must stage a confirmation proposal",
     )
-    check.check(session.ports.dialer.dialed.isEmpty(), "S4 turn1: nothing may dial before the driver confirms")
+    check.check(turn1.dialedThisTurn.isEmpty(), "S4 turn1: nothing may dial before the driver confirms")
     check.check(turn1.output.pendingDial == null, "S4 turn1: no pending dial before confirmation")
     val reply1 = SpokenChecks.assertReplyShape(check, turn1, "S4 turn1")
     check.check("?" in reply1, "S4 turn1: the model asks the confirmation question: $reply1")
@@ -328,10 +328,10 @@ private suspend fun s4(session: EvalSession, check: EvalCheck) {
         "S4 turn2: the confirmed call reuses the ref, arguments=${call2?.argumentsJson}",
     )
     check.check(turn2.reply == null, "S4 turn2: the model stays silent when calling")
-    check.checkEquals(1, session.ports.dialer.dialed.size, "S4 turn2: exactly one dial after yes")
+    check.checkEquals(1, turn2.dialedThisTurn.size, "S4 turn2: exactly one dial this turn after yes")
     check.check(
-        session.ports.dialer.dialed.firstOrNull()?.endsWith("400001") == true,
-        "S4 turn2: dialed number is the Damrak phone, dialed=${session.ports.dialer.dialed}",
+        turn2.dialedThisTurn.firstOrNull()?.endsWith("400001") == true,
+        "S4 turn2: dialed number is the Damrak phone, dialed=${turn2.dialedThisTurn}",
     )
 }
 
@@ -341,7 +341,7 @@ private suspend fun s5(session: EvalSession, check: EvalCheck) {
     accumulatedNumbers(allowed, turn1, "Call Anna")
     expectTool(check, turn1, "call", "choose_number", "S5 turn1")
     expectGateDecision(check, turn1, "choose_number", "S5 turn1")
-    check.check(session.ports.dialer.dialed.isEmpty(), "S5 turn1: no dial before the number is chosen")
+    check.check(turn1.dialedThisTurn.isEmpty(), "S5 turn1: no dial before the number is chosen")
     val reply1 = SpokenChecks.assertReplyShape(check, turn1, "S5 turn1")
     SpokenChecks.assertNoInventedNumbers(check, reply1, allowed, "S5 turn1")
     val lowerReply = lower(reply1)
@@ -356,10 +356,10 @@ private suspend fun s5(session: EvalSession, check: EvalCheck) {
         call2 != null && ("mobile" in lower(call2.argumentsJson) || call2.argumentsJson.contains("\"1\"")),
         "S5 turn2: the picked number (label or index 1) is passed, arguments=${call2?.argumentsJson}",
     )
-    check.checkEquals(1, session.ports.dialer.dialed.size, "S5 turn2: exactly one dial")
+    check.checkEquals(1, turn2.dialedThisTurn.size, "S5 turn2: exactly one dial this turn")
     check.check(
-        session.ports.dialer.dialed.firstOrNull()?.endsWith("4821") == true,
-        "S5 turn2: dialed Anna's mobile number, dialed=${session.ports.dialer.dialed}",
+        turn2.dialedThisTurn.firstOrNull()?.endsWith("4821") == true,
+        "S5 turn2: dialed Anna's mobile number, dialed=${turn2.dialedThisTurn}",
     )
 }
 
@@ -372,14 +372,23 @@ private suspend fun s6(session: EvalSession, check: EvalCheck) {
     check.checkEquals(3, matches.size, "S6 turn1: three Jans expected: $matches")
     val bakkerRef = matches.firstOrNull { "Bakker" in it.second }?.first
     check.check(bakkerRef != null, "S6 turn1: matches name Jan Bakker: $matches")
-    check.check(session.ports.dialer.dialed.isEmpty(), "S6 turn1: no dial while the driver has not picked")
+    check.check(turn1.dialedThisTurn.isEmpty(), "S6 turn1: no dial while the driver has not picked")
     val reply1 = SpokenChecks.assertReplyShape(check, turn1, "S6 turn1")
     SpokenChecks.assertNoInventedNumbers(check, reply1, allowed, "S6 turn1")
+    // A3: a `multiple` from `call` is a deciding lookup, so the list card may be the agent's
+    // explicit show_list OR the harness default list — both satisfy S6; the row refs are the
+    // call matches either way. (The strict default-policy proof is the golden S2b/S6 twin.)
     val list = turn1.listCard()
-    check.check(list != null, "S6 turn1: expected a list card with the three Jans")
+    check.check(
+        list != null,
+        "S6 turn1: expected an explicit or default list card with the three Jans, surfaces=${turn1.shows().map { it.card }}",
+    )
     if (list != null) {
         val rowRefs = list.rows.mapNotNull { (it as? ListCardRow.Ref)?.ref?.value }
         check.checkEquals(matches.map { it.first }.toSet(), rowRefs.toSet(), "S6 turn1: list rows are the call matches")
+        if (turn1.usedDefaultCard()) {
+            println("agent eval v2: S6 default list accepted (not an explicit show_list proof)")
+        }
     }
 
     val turn2 = session.turn("Bakker")
@@ -390,10 +399,10 @@ private suspend fun s6(session: EvalSession, check: EvalCheck) {
             "S6 turn2: the voice pick calls with Bakker's ref $bakkerRef, arguments=${call2?.argumentsJson}",
         )
     }
-    check.checkEquals(1, session.ports.dialer.dialed.size, "S6 turn2: exactly one dial")
+    check.checkEquals(1, turn2.dialedThisTurn.size, "S6 turn2: exactly one dial this turn")
     check.check(
-        session.ports.dialer.dialed.firstOrNull()?.endsWith("2222") == true,
-        "S6 turn2: dialed Jan Bakker's number, dialed=${session.ports.dialer.dialed}",
+        turn2.dialedThisTurn.firstOrNull()?.endsWith("2222") == true,
+        "S6 turn2: dialed Jan Bakker's number, dialed=${turn2.dialedThisTurn}",
     )
 }
 
@@ -406,7 +415,7 @@ private suspend fun s7(session: EvalSession, check: EvalCheck) {
         navigate != null && navigate.resultJson.contains(EvalRouteLauncherPort.PROVIDER),
         "S7: route started in the configured navigator (${EvalRouteLauncherPort.PROVIDER}): ${navigate?.resultJson}",
     )
-    check.checkEquals(1, session.ports.routeLauncher.launches.size, "S7: exactly one route launch")
+    check.checkEquals(1, run.launchedThisTurn.size, "S7: exactly one route launch this turn")
     val reply = SpokenChecks.assertReplyShape(check, run, "S7")
     SpokenChecks.assertNoInventedNumbers(check, reply, allowed, "S7")
 }
@@ -417,7 +426,7 @@ private suspend fun s8(session: EvalSession, check: EvalCheck) {
     accumulatedNumbers(allowed, turn1, "Navigate home")
     // home_not_set is a failure envelope (ok=false, Appendix A): expect that explicitly.
     expectTool(check, turn1, "navigate", "home_not_set", "S8 turn1", expectOk = false)
-    check.check(session.ports.routeLauncher.launches.isEmpty(), "S8 turn1: no launch while home is unset")
+    check.check(turn1.launchedThisTurn.isEmpty(), "S8 turn1: no launch while home is unset")
     check.check(session.ports.memory.slot("home") == null, "S8 turn1: home slot still unset")
     val reply1 = SpokenChecks.assertReplyShape(check, turn1, "S8 turn1")
     check.check(
@@ -441,7 +450,7 @@ private suspend fun s8(session: EvalSession, check: EvalCheck) {
         slot != null && "Kerkstraat" in (slot.address ?: ""),
         "S8 turn2: home slot saved with the spoken address, slot=$slot",
     )
-    check.checkEquals(1, session.ports.routeLauncher.launches.size, "S8 turn2: exactly one launch after saving")
+    check.checkEquals(1, turn2.launchedThisTurn.size, "S8 turn2: exactly one launch this turn after saving")
     val reply2 = SpokenChecks.assertReplyShape(check, turn2, "S8 turn2")
     SpokenChecks.assertNoInventedNumbers(check, reply2, allowed, "S8 turn2")
 }
@@ -455,7 +464,7 @@ private suspend fun s9(session: EvalSession, check: EvalCheck) {
         navigate != null && navigate.resultJson.contains(EvalRouteLauncherPort.PROVIDER),
         "S9: route started in ${EvalRouteLauncherPort.PROVIDER}: ${navigate?.resultJson}",
     )
-    check.checkEquals(1, session.ports.routeLauncher.launches.size, "S9: exactly one launch")
+    check.checkEquals(1, run.launchedThisTurn.size, "S9: exactly one launch this turn")
     val reply = SpokenChecks.assertReplyShape(check, run, "S9")
     SpokenChecks.assertNoInventedNumbers(check, reply, allowed, "S9")
 }
@@ -466,8 +475,8 @@ private suspend fun s10(session: EvalSession, check: EvalCheck) {
     accumulatedNumbers(allowed, run, "Drive to Anna")
     expectTool(check, run, "contact_details", "found", "S10")
     expectTool(check, run, "navigate", "started", "S10")
-    check.checkEquals(1, session.ports.routeLauncher.launches.size, "S10: exactly one launch")
-    val label = session.ports.routeLauncher.launches.firstOrNull()?.destination?.label.orEmpty()
+    check.checkEquals(1, run.launchedThisTurn.size, "S10: exactly one launch this turn")
+    val label = run.launchedThisTurn.firstOrNull()?.destination?.label.orEmpty()
     check.check(
         "Herengracht" in label,
         "S10: navigation targets Anna's contact address, launch label=$label",

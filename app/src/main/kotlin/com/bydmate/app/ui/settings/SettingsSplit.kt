@@ -64,7 +64,7 @@ private val PANE_MODES = listOf(
 private val RATIO_PRESETS = listOf(0.25f, 1f / 3f, 0.4f, 0.5f)
 
 /**
- * «Разделение экрана» settings section.
+ * Screen split settings section ([R.string.settings_section_split_title]).
  *
  * Controls the split-screen 1/3+2/3 feature:
  *   1. Master toggle — writes to SplitPreferences and realigns enable_freeform_support via
@@ -73,7 +73,7 @@ private val RATIO_PRESETS = listOf(0.25f, 1f / 3f, 0.4f, 0.5f)
  *      (flag is read once at boot). Mirrors the projection section's mechanism.
  *   3. Clear-last-pair row — lets the user discard the saved pair so the next launch
  *      opens the picker instead of the saved apps.
- *   4. «Как запускать» — see [SplitLaunchBlock].
+ *   4. How to launch ([R.string.settings_split_launch_header]) — see [SplitLaunchBlock].
  *   5. Interaction mode, narrow-pane width and narrow-pane side — freeform mechanism only, applied
  *      on the next start.
  *   6. Switch-button toggle — shows or hides the two per-pane corner buttons; applies on the next
@@ -451,7 +451,7 @@ internal fun splitKeyOccupiedReason(context: Context): (Int) -> String? = { code
 }
 
 /**
- * «Как запускать» block of the split section: the steering key that toggles the split, the
+ * How-to-launch block of the split section ([R.string.settings_split_launch_header]): the steering key that toggles the split, the
  * widget's left-third tap (a switch with restore over the Widget section's own setting), and where
  * voice and automation fit in. The key's learn dialog refuses keys of other features and of rules
  * that do something else; split rules already on the key are offered for turning off.

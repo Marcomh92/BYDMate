@@ -40,7 +40,11 @@ sealed interface AddressLookupOutcome {
  * Implemented in P3-U1 by `SavedPlacesService` over `PlaceRepository`.
  */
 interface SavedPlacesPort {
-    /** Finds a saved Place by name (exact case-insensitive match first, then contains). */
+    /**
+     * Finds a saved Place by name: an exact case-insensitive match first, then a contains match.
+     * A caller that gives [name] another meaning (such as a Home/Work keyword) must compare the
+     * returned [SavedPlace.name] with [name] before preferring it over that meaning.
+     */
     suspend fun findSavedPlace(name: String): SavedPlaceOutcome
 
     /** All saved places, for the automation builder guide. */

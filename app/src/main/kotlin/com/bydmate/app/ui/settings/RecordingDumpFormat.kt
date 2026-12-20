@@ -56,7 +56,7 @@ internal object RecordingDumpFormat {
     /**
      * The hub snapshot without its data: the maneuver and camera icons as their byte counts
      * instead of a few KB of numbers, the road as the script it is written in instead of the
-     * street name (privacy, and the «иероглифы» reports need only the script).
+     * street name (privacy, and the CJK-rendering reports need only the script).
      */
     fun hubSnapshot(s: NavGuidanceHub.Snapshot): String {
         var text = s.toString()

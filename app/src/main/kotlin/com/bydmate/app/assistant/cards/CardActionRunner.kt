@@ -228,6 +228,8 @@ class CardActionRunner @Inject constructor(
                 ButtonConfirmation.RouteStarted(etaMinutes(result)),
             )
             NAVIGATE_STOP_ADDED -> stage.announceButtonConfirmation(ButtonConfirmation.StopAdded)
+            NAVIGATE_MULTIPLE -> stage.announceButtonConfirmation(ButtonConfirmation.MultipleMatches)
+            NAVIGATE_PREVIEW_SHOWN -> stage.announceButtonConfirmation(ButtonConfirmation.PreviewShown)
         }
     }
 
@@ -417,13 +419,6 @@ class CardActionRunner @Inject constructor(
         is Entity.Address, is Entity.Weather -> null
     }
 
-    private fun dialableNumber(raw: String): String? {
-        val trimmed = raw.trim()
-        val digits = trimmed.filter { it.isDigit() }
-        if (digits.isEmpty()) return null
-        return if (trimmed.startsWith("+")) "+$digits" else digits
-    }
-
     private class ResolvedNumber(val number: String, val name: String, val label: String?)
 
     private companion object {
@@ -439,6 +434,8 @@ class CardActionRunner @Inject constructor(
         const val CALLING_STATUS = "calling"
         const val NAVIGATE_STARTED = "started"
         const val NAVIGATE_STOP_ADDED = "stop_added"
+        const val NAVIGATE_MULTIPLE = "multiple"
+        const val NAVIGATE_PREVIEW_SHOWN = "preview_shown"
         const val WARNINGS_KEY = "warnings"
         const val RANGE_OK_KEY = "range_ok"
         val CALL_STARTED_STATUSES = setOf("calling", "dial_opened")

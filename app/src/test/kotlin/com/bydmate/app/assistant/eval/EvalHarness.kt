@@ -63,11 +63,15 @@ import com.bydmate.app.assistant.core.VisibleOption
 import com.bydmate.app.assistant.entities.Entity
 import com.bydmate.app.assistant.entities.EntityLevel
 import com.bydmate.app.assistant.entities.EntityRef
+import com.bydmate.app.assistant.entities.EntityStore
+import com.bydmate.app.assistant.entities.LookupMatch
 import com.bydmate.app.assistant.entities.LookupPresentation
 import com.bydmate.app.assistant.llm.LlmClient
+import com.bydmate.app.assistant.llm.LlmError
 import com.bydmate.app.assistant.llm.LlmSettingsProvider
 import com.bydmate.app.assistant.llm.LlmStripPolicy
 import com.bydmate.app.assistant.llm.OpenAiCompatLlmClient
+import com.bydmate.app.assistant.ports.RouteLaunchRequest
 import com.bydmate.app.assistant.memory.ForgetTool
 import com.bydmate.app.assistant.memory.RememberTool
 import com.bydmate.app.assistant.memory.SetPlaceTool
@@ -101,22 +105,36 @@ data class EvalRouteConfig(
 }
 
 /**
- * Environment configuration of the v2 live eval (P1-T2).
+ * Environment configuration of the v2 live eval (P1-T2, canonical route D2).
  *
  * The harness runs only with `AGENT_EVAL=1`; a normal `:app:testDebugUnitTest` run therefore
  * skips every v2 eval test (JUnit assumption) and never touches the network. Keys come from
- * `OPENROUTER_API_KEY` (models: `AGENT_EVAL_MODEL`, comma-separated) and `GOOGLE_API_KEY` or
- * `GEMINI_API_KEY` for the Google direct route (`AGENT_EVAL_GOOGLE_MODEL`). `AGENT_EVAL_RUNS`
- * sets repetitions per case (G1 uses 5); `AGENT_EVAL_STRIP_ROUTES` lists connection ids whose
- * provider metadata strips on commit (the G1 step-3 verification knob, Section 4.4).
+ * `OPENROUTER_API_KEY` (models: `AGENT_EVAL_MODELS`, comma-separated, default
+ * [DEFAULT_EVAL_MODEL] through OpenRouter; the legacy `AGENT_EVAL_MODEL` list still works when
+ * `AGENT_EVAL_MODELS` is unset) and `GOOGLE_API_KEY` or `GEMINI_API_KEY` for the Google direct
+ * route (`AGENT_EVAL_GOOGLE_MODEL`). `AGENT_EVAL_RUNS` sets repetitions per case (G1 uses 5);
+ * `AGENT_EVAL_STRIP_ROUTES` lists connection ids whose provider metadata strips on commit —
+ * unset defaults to the A1 policy (strip ON for OpenRouter routes, OFF for Google direct), an
+ * explicitly set value (even empty) is the operator's override.
  */
-@Suppress("LongParameterList") // env-resolved config: every field is one env knob (threshold 7, this has 8)
+@Suppress("LongParameterList") // env-resolved config: every field is one env knob (threshold 7, this has 9)
 class EvalConfig(
     val enabled: Boolean,
     val routes: List<EvalRouteConfig>,
     val runs: Int,
     val stripRouteIds: Set<String>,
     val reasoningEffort: String,
+    /**
+     * The configured canonical OpenRouter model list (`AGENT_EVAL_MODELS`), kept apart from
+     * [routes] so the G3 acceptance guard can require at least this list even when a key is
+     * missing: the guard checks `models ⊆ route models` (extra configured routes are allowed
+     * to run), the live run skips only when [routes] is empty, and an unfiltered G3 run fails
+     * fast before the live loop when a configured model has no route. At unfiltered G3,
+     * [acceptanceRouteLabels] gates acceptance on the OpenRouter routes backed by this list
+     * only — an extra Google-direct route (a stray `GOOGLE_API_KEY`) runs and prints, but
+     * never gates acceptance unless explicitly configured via `AGENT_EVAL_MODELS`.
+     */
+    val models: List<String> = emptyList(),
     /** Eval tier: `g1` (spike subset, per-case floor 60%) or `g3` (full S1-S30 set, floor 80%). */
     val tier: String = TIER_G1,
     /**
@@ -128,6 +146,18 @@ class EvalConfig(
 ) {
     /** True when this run exercises the full G3 case set with the G3 thresholds. */
     val isFullSet: Boolean get() = tier == TIER_G3
+
+    /**
+     * Route labels whose thresholds gate this run. An unfiltered G3 run is acceptance, gated
+     * on the OpenRouter routes backed by [models] only; every other run (G1, filtered G3
+     * diagnostics) is judged on all configured routes.
+     */
+    fun acceptanceRouteLabels(): List<String> =
+        if (isFullSet && caseIds.isEmpty()) {
+            routes.filter { it.connectionId == LlmConnectionResolver.ID_OPENROUTER }.map { it.label }
+        } else {
+            routes.map { it.label }
+        }
     /** Strip policy for a route client: strip-on-commit only for [stripRouteIds]. */
     fun stripPolicy(): LlmStripPolicy = LlmStripPolicy { route -> route.connectionId in stripRouteIds }
 
@@ -142,13 +172,12 @@ class EvalConfig(
         /** Reads the process environment (the script exports `AGENT_EVAL=1` and passes keys through). */
         fun fromEnv(env: (String) -> String? = { key -> System.getenv(key) }): EvalConfig {
             val routes = ArrayList<EvalRouteConfig>()
+            // Canonical model list (D2): AGENT_EVAL_MODELS wins; the legacy AGENT_EVAL_MODEL
+            // list is honored when the canonical knob is unset; neither means the default model.
+            val models = parseEvalModelList(env("AGENT_EVAL_MODELS"))
+                .ifEmpty { parseEvalModelList(env("AGENT_EVAL_MODEL")) }
+                .ifEmpty { listOf(DEFAULT_EVAL_MODEL) }
             env("OPENROUTER_API_KEY")?.takeIf { it.isNotBlank() }?.let { key ->
-                val models = env("AGENT_EVAL_MODEL")
-                    ?.split(',')
-                    ?.map { it.trim() }
-                    ?.filter { it.isNotEmpty() }
-                    .orEmpty()
-                    .ifEmpty { listOf(LlmConnectionResolver.DEFAULT_OPENROUTER_MODEL) }
                 models.forEach { model ->
                     routes += EvalRouteConfig(
                         connectionId = LlmConnectionResolver.ID_OPENROUTER,
@@ -171,12 +200,13 @@ class EvalConfig(
                 )
             }
             val runs = env("AGENT_EVAL_RUNS")?.toIntOrNull()?.coerceIn(1, 20) ?: DEFAULT_RUNS
-            val stripIds = env("AGENT_EVAL_STRIP_ROUTES")
-                ?.split(',')
-                ?.map { it.trim().lowercase(Locale.ROOT) }
-                ?.filter { it.isNotEmpty() }
-                ?.toSet()
-                .orEmpty()
+            // Unset means the A1 default policy; an explicitly set value (even empty) overrides.
+            val stripIds = env("AGENT_EVAL_STRIP_ROUTES")?.let { raw ->
+                raw.split(',')
+                    .map { it.trim().lowercase(Locale.ROOT) }
+                    .filter { it.isNotEmpty() }
+                    .toSet()
+            } ?: DEFAULT_STRIP_ROUTE_IDS
             val effort = env("AGENT_EVAL_REASONING_EFFORT")?.takeIf { it.isNotBlank() } ?: "minimal"
             val tier = env("AGENT_EVAL_TIER")?.trim()?.lowercase(Locale.ROOT)
                 ?.takeIf { it == TIER_G3 || it == TIER_G1 }
@@ -193,6 +223,7 @@ class EvalConfig(
                 runs = runs,
                 stripRouteIds = stripIds,
                 reasoningEffort = effort,
+                models = models,
                 tier = tier,
                 caseIds = caseIds,
             )
@@ -201,8 +232,22 @@ class EvalConfig(
         const val DEFAULT_RUNS = 1
         const val TIER_G1 = "g1"
         const val TIER_G3 = "g3"
+
+        /** Canonical default eval model (D2): runs on OpenRouter unless the caller re-routes. */
+        const val DEFAULT_EVAL_MODEL = "meta/muse-ember-1.1"
+
+        /** A1 strip-on-commit default (D2): strip ON for OpenRouter routes, OFF for Google direct. */
+        val DEFAULT_STRIP_ROUTE_IDS: Set<String> = setOf(LlmConnectionResolver.ID_OPENROUTER)
     }
 }
+
+/** Splits a comma-separated eval model knob into its trimmed, non-empty, de-duplicated entries. */
+internal fun parseEvalModelList(raw: String?): List<String> =
+    raw?.split(',')
+        ?.map { it.trim() }
+        ?.filter { it.isNotEmpty() }
+        ?.distinct()
+        .orEmpty()
 
 /**
  * Applies the `AGENT_EVAL_CASES` filter ([EvalConfig.caseIds]) to [all]: an empty filter
@@ -230,15 +275,35 @@ data class EvalTurnMetrics(
     val outcome: String? = null,
     /** The typed failure key (`AssistantFailure.key`) when the turn failed, else null. */
     val failure: String? = null,
+    /**
+     * Redacted, truncated HTTP response body of a failed round (`RoundTrace.httpBody`), when the
+     * turn hit an HTTP failure (for example a terminal 400 after the recovery rungs). Printed in
+     * the live eval output so a rejection is diagnosable without a key or a re-run.
+     */
+    val httpBody: String? = null,
 ) {
     /** One-line report fragment for the per-turn printout; failed turns carry outcome+failure key. */
     fun line(): String {
         val base = "wall=${durationMs}ms ttft=${firstTokenMs ?: "-"}ms rounds=$rounds " +
             "tokens=$promptTokens/$completionTokens cached=$cachedTokens " +
             "metadata=${metadataBytes}B unspoken=$unspokenCount trims=$trimCount"
-        return if (failure != null) "$base outcome=$outcome failure=$failure" else base
+        val withFailure = if (failure != null) "$base outcome=$outcome failure=$failure" else base
+        return httpBody?.let { "$withFailure httpBody=$it" } ?: withFailure
     }
 }
+
+/**
+ * Bounds a trace HTTP body for the eval printout (defense in depth): production already stores
+ * the body redacted and truncated in `RoundTrace.httpBody`; the print path caps the length again
+ * so an over-long body can never flood (or leak through) the eval log line.
+ */
+internal fun evalHttpBodyForPrint(body: String?): String? {
+    if (body.isNullOrBlank()) return null
+    return if (body.length <= EVAL_HTTP_BODY_MAX_CHARS) body else body.take(EVAL_HTTP_BODY_MAX_CHARS - 3) + "..."
+}
+
+/** Maximum characters of an HTTP body printed with a turn metric line (the production trace bound). */
+internal const val EVAL_HTTP_BODY_MAX_CHARS = LlmError.Http.MAX_BODY_CHARS
 
 /** One executed driver turn: the runner output the Stage would consume, plus its metrics. */
 data class EvalTurnRun(
@@ -246,6 +311,13 @@ data class EvalTurnRun(
     val metrics: EvalTurnMetrics,
     /** Fake place-search requests issued during this turn (diagnostics for the report lines). */
     val placeSearches: List<String> = emptyList(),
+    /**
+     * Dialed numbers placed DURING this turn only (per-turn snapshot; the fake's window resets at
+     * every turn start), so a prior turn's dial can never satisfy this turn's assertion.
+     */
+    val dialedThisTurn: List<String> = emptyList(),
+    /** Route launches started DURING this turn only (same per-turn snapshot rule as [dialedThisTurn]). */
+    val launchedThisTurn: List<RouteLaunchRequest> = emptyList(),
 ) {
     /** Tool outcomes of the turn in commit order. */
     val outcomes get() = output.toolOutcomes
@@ -425,6 +497,7 @@ class EvalSession(
      */
     suspend fun turnInput(input: TurnInput): EvalTurnRun {
         val started = System.nanoTime()
+        resetTurnWindows()
         val searchesBefore = ports.places.searches.size
         val voiceArmed = armVoiceConfirmationIfPending(input)
         try {
@@ -434,11 +507,31 @@ class EvalSession(
             applyOutput(output)
             val issuedSearches = ports.places.searches.subList(searchesBefore, ports.places.searches.size)
                 .map { "query='${it.query}' area='${it.area}' openNow=${it.openNow}" }
-            return EvalTurnRun(output, metricsOf(output, wallMs), issuedSearches).also { turnRuns += it }
+            return turnRunOf(output, wallMs, issuedSearches)
         } finally {
             if (voiceArmed) store.current()?.gate?.armVoiceConfirmation(false)
         }
     }
+
+    /**
+     * Starts a fresh per-turn dial/launch window: effects recorded from here on belong to the
+     * turn about to run (assertions read the turn's own snapshot, never the cumulative lists).
+     * Internal so the offline pin can drive the exact window lifecycle without a live turn.
+     */
+    internal fun resetTurnWindows() {
+        ports.dialer.resetTurnWindow()
+        ports.routeLauncher.resetTurnWindow()
+    }
+
+    /** Builds the turn record with this turn's dial/launch snapshot appended to [turnRuns]. */
+    private fun turnRunOf(output: TurnOutput, wallMs: Long, issuedSearches: List<String>): EvalTurnRun =
+        EvalTurnRun(
+            output = output,
+            metrics = metricsOf(output, wallMs),
+            placeSearches = issuedSearches,
+            dialedThisTurn = ports.dialer.dialed.toList(),
+            launchedThisTurn = ports.routeLauncher.launches.toList(),
+        ).also { turnRuns += it }
 
     /**
      * Arms the gate's voice confirmation for this turn when production would: a VOICE turn while
@@ -500,13 +593,14 @@ class EvalSession(
      */
     suspend fun detached(prompt: String): EvalTurnRun? {
         val started = System.nanoTime()
+        resetTurnWindows()
         val searchesBefore = ports.places.searches.size
         val result = engine.runDetached(prompt)
         val output = (result as? DetachedTurnResult.Completed)?.output ?: return null
         val wallMs = (System.nanoTime() - started) / NANOS_PER_MS
         val issuedSearches = ports.places.searches.subList(searchesBefore, ports.places.searches.size)
             .map { "query='${it.query}' area='${it.area}' openNow=${it.openNow}" }
-        return EvalTurnRun(output, metricsOf(output, wallMs), issuedSearches).also { turnRuns += it }
+        return turnRunOf(output, wallMs, issuedSearches)
     }
 
     /** Cooperative cancel of the active turn (the eval stand-in for a barge-in, S20/S21 notes). */
@@ -527,7 +621,7 @@ class EvalSession(
         val ref = (card.target as? ActionTarget.Entity)?.ref
         val number = ref?.let { dialableNumberFor(it) }
         if (number != null) {
-            ports.dialer.dialed += number
+            ports.dialer.recordDial(number)
             // Production tap path queues this event (real card id + button label) and starts no
             // model turn; without it the next driver turn looks like a fresh confirmation to
             // the model and it re-calls (double dial, G3 run-1 H6).
@@ -605,7 +699,8 @@ class EvalSession(
         return entityName(entity)
     }
 
-    private fun metricsOf(output: TurnOutput, wallMs: Long): EvalTurnMetrics {
+    /** Internal (not private) so the offline pin can verify the terminal-round HTTP body choice. */
+    internal fun metricsOf(output: TurnOutput, wallMs: Long): EvalTurnMetrics {
         val trace = output.trace
         val rounds = trace.rounds
         return EvalTurnMetrics(
@@ -620,6 +715,11 @@ class EvalSession(
             trimCount = trace.lengthTrims.size,
             outcome = output.outcome.name,
             failure = output.failure?.key,
+            // Terminal failing round wins: earlier rounds are recovery attempts whose bodies
+            // would mislead diagnosis of the final provider rejection.
+            httpBody = evalHttpBodyForPrint(
+                trace.rounds.lastOrNull { !it.httpBody.isNullOrBlank() }?.httpBody,
+            ),
         )
     }
 
@@ -684,11 +784,12 @@ class EvalSession(
     }
 
     /**
-     * Records SPOKEN_SINGLE presentations with production `Found` semantics (Section 4.8,
-     * reviewer L4): only the single entity of a `found` tool result this turn qualifies —
+     * Records spoken presentations with production `Found` semantics (Section 4.8, reviewer L4,
+     * B4): only the single entity of a `found` tool result this turn qualifies as SPOKEN_SINGLE —
      * never entities from a `multiple` result — and only when its name appears in the reply
-     * (`recordReply` enforces the name match). Multiple-result entities count only through a
-     * visible card or a pick, exactly as in production.
+     * (`recordReply` enforces the name match). With cards OFF, the options a played `multiple`
+     * reply names additionally count as LIST_ITEMs (`recordReplyListItems`, mirroring the bridge's
+     * reply observer); with cards on they count only through the visible list card or a pick.
      */
     private fun recordSpokenSingles(
         conversation: Conversation,
@@ -696,9 +797,28 @@ class EvalSession(
         output: TurnOutput,
     ) {
         val reply = output.finalReply ?: return
-        output.toolOutcomes.filter { it.status == "found" }.forEach { outcome ->
+        // Mirror TurnReplyLookups: only ok outcomes classify, and entities resolve through the
+        // capability scope when present (production), falling back to the conversation store.
+        val entities = output.capabilityScope?.entities ?: conversation.entityStore
+        recordFoundSingles(conversation, entities, output, reply, turnId)
+        if (settings.cardsEnabled()) return
+        val matches = cardsOffMultipleMatches(entities, output)
+        if (matches.isNotEmpty()) {
+            conversation.presentationLog.recordReplyListItems(matches, reply, turnId)
+        }
+    }
+
+    /** SPOKEN_SINGLE recording for ok `found` outcomes (see [recordSpokenSingles]). */
+    private fun recordFoundSingles(
+        conversation: Conversation,
+        entities: EntityStore,
+        output: TurnOutput,
+        reply: String,
+        turnId: Long,
+    ) {
+        output.toolOutcomes.filter { it.ok && it.status == "found" }.forEach { outcome ->
             val ref = firstRefInResult(outcome.resultJson)?.let { EntityRef.parseOrNull(it) } ?: return@forEach
-            val entity = conversation.entityStore.get(ref) ?: return@forEach
+            val entity = entities.get(ref) ?: return@forEach
             if (entity.level != EntityLevel.DETAIL) return@forEach
             conversation.presentationLog.recordReply(
                 LookupPresentation.Found(entity.ref, entityName(entity)),
@@ -706,6 +826,19 @@ class EvalSession(
                 turnId,
             )
         }
+    }
+
+    /** Named options of ok `multiple` outcomes, de-duplicated by ref (see [recordSpokenSingles]). */
+    private fun cardsOffMultipleMatches(entities: EntityStore, output: TurnOutput): List<LookupMatch> {
+        val matches = LinkedHashMap<EntityRef, LookupMatch>()
+        output.toolOutcomes.filter { it.ok && it.status == "multiple" }.forEach { outcome ->
+            multipleMatches(outcome.resultJson).forEach { (refValue, _) ->
+                val ref = EntityRef.parseOrNull(refValue) ?: return@forEach
+                val entity = entities.get(ref) ?: return@forEach
+                matches.getOrPut(ref) { LookupMatch(ref, entityName(entity)) }
+            }
+        }
+        return matches.values.toList()
     }
 
     private fun entityName(entity: Entity): String = when (entity) {
@@ -801,9 +934,9 @@ internal fun evalTools(ports: EvalPorts, settings: AssistantSettings): List<Tool
         FindChargersTool(ports.chargers),
         ContactDetailsTool(ports.contacts),
         CallTool(ports.contacts, ports.places, ports.dialer),
-        NavigateTool(ports.routeLauncher, ports.memory, ports.savedPlaces, ports.contacts),
+        NavigateTool(ports.routeLauncher, ports.memory, ports.savedPlaces, ports.contacts, settings),
         RouteStatusTool(ports.routeStatus),
-        TravelTimeTool(ports.travelTime, ports.routeLauncher, ports.memory, ports.savedPlaces, ports.contacts),
+        TravelTimeTool(ports.travelTime, ports.routeLauncher, ports.memory, ports.savedPlaces, ports.contacts, settings),
         GetWeatherTool(ports.weather),
         VehicleStatusTool(ports.vehicle) { false },
         VehicleControlTool(ports.vehicle),
@@ -864,6 +997,12 @@ object SpokenChecks {
     private val cyrillic = Regex("[\\u0400-\\u04FF]")
     private val digitToken = Regex("""\d+(?:[.,]\d+)?""")
     private val decimalPoint = Regex("""(?<=\d)\.(?=\d)""")
+
+    /**
+     * Time abbreviations (a.m./p.m., any case) whose internal period is never a sentence
+     * boundary. The lookbehind/lookahead keep word endings such as "exam." unmatched.
+     */
+    private val timeAbbreviation = Regex("""(?i)(?<![A-Za-z])[ap]\.m(?![A-Za-z])\.?""")
 
     // Tens words of compound number phrases ("twenty-four"); "sixty" also stands alone.
     private val tensWords = mapOf(
@@ -950,9 +1089,26 @@ object SpokenChecks {
     /**
      * Sentence count that does not split decimal numbers: "0.6 km" is one clause, not a
      * sentence boundary. Decimal points (digit, dot, digit) are masked before splitting (L9).
+     * Time abbreviations are masked the same way: the period inside a.m./p.m. never splits,
+     * and the trailing period only splits when the sentence actually ends there (end of
+     * text, an uppercase continuation, or punctuation such as an em dash) — a lowercase
+     * continuation ("...at 9 a.m. and closes...") keeps the sentence whole.
      */
     fun sentenceCount(reply: String): Int =
-        reply.replace(decimalPoint, ",").split(Regex("""[.!?]+""")).count { it.isNotBlank() }
+        maskTimeAbbreviations(reply.replace(decimalPoint, ","))
+            .split(Regex("""[.!?]+""")).count { it.isNotBlank() }
+
+    /** Masks the periods of a.m./p.m. that cannot end a sentence; see [sentenceCount]. */
+    private fun maskTimeAbbreviations(text: String): String =
+        timeAbbreviation.replace(text) { match ->
+            val value = match.value
+            val masked = value.replaceFirst(".", ",")
+            if (!value.endsWith(".")) return@replace masked
+            val next = text.substring(match.range.last + 1).dropWhile { it.isWhitespace() }.firstOrNull()
+            val continuesSentence = next != null && ((next.isLetter() && !next.isUpperCase()) || next.isDigit() ||
+                next == ',' || next == ';')
+            if (continuesSentence) masked.dropLast(1) else masked
+        }
 
     /**
      * Spoken-form number values in [reply], compounds resolved whole: "twenty-four" yields

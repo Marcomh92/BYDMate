@@ -3,6 +3,7 @@ package com.bydmate.app.voice
 import android.content.Context
 import android.util.Log
 import com.bydmate.app.R
+import com.bydmate.app.agent.LlmConnectionPrewarmer
 import com.bydmate.app.assistant.AssistantEngine
 import com.bydmate.app.assistant.core.TurnTrace
 import com.bydmate.app.assistant.memory.MemoryStore
@@ -14,8 +15,6 @@ import com.bydmate.app.assistant.services.RouteStarter
 import com.bydmate.app.assistant.stage.ListeningMode
 import com.bydmate.app.assistant.stage.ListeningOutput
 import com.bydmate.app.assistant.voice.AssistantVoiceBridge
-import com.bydmate.app.assistant.voice.CardAnchor
-import com.bydmate.app.assistant.voice.VoicePick
 import com.bydmate.app.assistant.voice.VoiceSessionPort
 import com.bydmate.app.data.automation.ActionDispatcher
 import com.bydmate.app.data.automation.AutomationEngine
@@ -37,6 +36,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -136,12 +136,19 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
     }
 
     // Method injection: attaches this controller's VoiceSessionPort to the bridge once, here, at
-    // construction. The Stage card window already follows ListeningOverlay.overlayGeometry
-    // (AssistantModule.provideCardSurface), so the port's cardAnchor flow is not collected.
-    // Tests construct the controller directly and simply never attach a bridge.
+    // construction. Tests construct the controller directly and simply never attach a bridge.
     @Inject
     internal fun injectAssistantVoiceBridge(bridge: AssistantVoiceBridge) {
-        bridge.attachSession(this, collectAnchor = false)
+        bridge.attachSession(this)
+    }
+
+    // Method injection too; null in tests that do not inject it, where push-to-talk skips the
+    // LLM connection prewarm so unit tests make no network call.
+    @Volatile private var llmConnectionPrewarmer: LlmConnectionPrewarmer? = null
+
+    @Inject
+    internal fun injectLlmConnectionPrewarmer(prewarmer: LlmConnectionPrewarmer) {
+        llmConnectionPrewarmer = prewarmer
     }
 
     // Test seam: dispatcher of the controller's process-lifetime scope. The scope is created
@@ -165,15 +172,15 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
     /** Final utterances no local resolver claimed, one per v2 turn request. */
     override val utterances: SharedFlow<String> = _utterances.asSharedFlow()
 
-    // Spoken picks ("the second one", "Damrak") are ordinary utterances the model resolves
-    // against the list in <context screen>; list-row taps go CardActionRunner -> bridge. The
-    // voice layer has no pick source of its own, so this flow never emits.
-    private val _picks = MutableSharedFlow<VoicePick>(extraBufferCapacity = PORT_BUFFER)
-    override val picks: SharedFlow<VoicePick> = _picks.asSharedFlow()
-
     private val _bargeIns = MutableSharedFlow<Unit>(extraBufferCapacity = PORT_BUFFER)
     /** PTT pressed while our own TTS is audible: the bridge cancels the turn and interrupts the Stage. */
     override val bargeIns: SharedFlow<Unit> = _bargeIns.asSharedFlow()
+
+    private val _localUtterances = MutableSharedFlow<Unit>(extraBufferCapacity = PORT_BUFFER)
+    /** An utterance an offline command claimed: the bridge drops the Stage's window it would truncate. */
+    override val localUtterances: Flow<Unit> = _localUtterances.asSharedFlow()
+
+    override val isSessionOpen: Boolean get() = sessionJob != null
 
     private val _sessionEnded = MutableSharedFlow<Unit>(extraBufferCapacity = PORT_BUFFER)
     /** Emitted once per continuous session, before the teardown cancels its jobs. */
@@ -182,11 +189,6 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
     private val _driverSpeaking = MutableStateFlow(false)
     /** True from ASR speech start until the segment's utterance or silence tick. */
     override val driverSpeaking: StateFlow<Boolean> = _driverSpeaking.asStateFlow()
-
-    // Never fed: the Stage card window follows ListeningOverlay.overlayGeometry directly
-    // (AssistantModule.provideCardSurface); the bridge attaches with collectAnchor = false.
-    private val _cardAnchor = MutableStateFlow<CardAnchor?>(null)
-    override val cardAnchor: StateFlow<CardAnchor?> = _cardAnchor.asStateFlow()
 
     private val busy = AtomicBoolean(false)
     @Volatile private var sessionJob: Job? = null
@@ -231,10 +233,25 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
     // out; silenceResetPending makes the capture coroutine restart its silence auto-stop.
     // listenMode is the mode of the open window: an agent question (QUESTION, or a visible list
     // or confirmation card: CARD) outranks the local resolvers in routeUtterance.
+    // listenLock serialises these fields between the Stage thread (applyListening), the capture
+    // thread (ASR SpeechStart / our TTS audible start) and the routing coroutine (routeUtterance).
+    private val listenLock = Any()
     private val listenGeneration = AtomicLong(0L)
     @Volatile private var listenWindowJob: Job? = null
     @Volatile private var silenceResetPending = false
     @Volatile private var listenMode: ListeningMode? = null
+    // Length of the open window, and of a window held by ASR SpeechStart that no utterance has
+    // replaced yet (0 = none): the silence tick that follows a noise segment restarts it
+    // (resumeSuspendedListeningWindow). Guarded by listenLock.
+    private var listenWindowMs = 0L
+    private var suspendedWindowMs = 0L
+    // Pending arm of the follow-up window after a spoken offline-command reply (see
+    // armFollowUpWindow). Guarded by listenLock; deliberately NOT cancelled by
+    // clearListenWindow, because our own TTS starting clears any open window while this arm
+    // still has to wait for that same playback to end. Every other path that replaces the
+    // listening state clears it together with the window (clearListenWindowAndArm,
+    // startListeningWindow) or replaces it with a newer arm.
+    private var followUpArmJob: Job? = null
     // Playback window of the continuous session: while our own TTS is audible and for
     // TTS_ECHO_GRACE_MS after it, the mic hears the agent's voice too, and the car has no working
     // echo cancellation. Frames captured in the window never reach the recognizer: the echo would
@@ -267,7 +284,7 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
     @Volatile private var pendingClose: PendingClose? = null
 
     // After a terminal state (Done/NotUnderstood/Blocked) the voice UI state auto-returns to Idle
-    // so it never sticks (the "не распознал" red used to stay forever). Kept short so it
+    // so it never sticks (the red not-understood state used to stay forever). Kept short so it
     // feels instant. resetGen invalidates a pending reset once a newer session owns the state
     // machine; the busy check stops a stale reset from firing mid-session.
     @Volatile private var resetJob: Job? = null
@@ -275,7 +292,7 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
     // Test seam — overridable so unit tests need not wait the full delay.
     internal var idleResetDelayMs: Long = IDLE_RESET_DELAY_MS
 
-    // Wave D2: the orb dialog block ("Ты: …" / "Агент: …") is cleared this long after the spoken
+    // Wave D2: the orb dialog block ("You: …" / "Agent: …") is cleared this long after the spoken
     // answer finishes (or after it is shown, if TTS is off). Overridable so unit tests need not wait
     // the full 6s -- mirrors idleResetDelayMs above.
     internal var dialogClearDelayMs: Long = DIALOG_CLEAR_MS
@@ -284,14 +301,15 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
     // block never collapses mid-conversation. Only ever touched from scheduleClear/cancelScheduledClear.
     @Volatile private var clearJob: Job? = null
 
-    // Test seams — real impl shows/updates/hides the persistent "Слушаю"/"Думаю" pill for the
-    // whole continuous-session lifetime (Wave B indication).
+    // Test seams — real impl shows/updates/hides the persistent listening/thinking pill
+    // ([R.string.voice_listening] / [R.string.voice_thinking]) for the whole continuous-session
+    // lifetime (Wave B indication).
     internal var showListeningOverlay: suspend (String) -> Unit = { text -> ListeningOverlay.show(context, text) }
     internal var updateListeningOverlay: (String) -> Unit = { text -> ListeningOverlay.update(text) }
     internal var hideListeningOverlay: () -> Unit = { ListeningOverlay.hide() }
 
     // Test seams — the running orb dialog block (Wave D2): the recognized user phrase of an
-    // offline command ("Ты: …"), the single answer shortcut, and clearing. A v2 turn shows both
+    // offline command ("You: …"), the single answer shortcut, and clearing. A v2 turn shows both
     // lines through AssistantModule.OverlayTranscriptSink (Stage transcript). All of them are
     // no-op-safe when the orb is not shown (they only mutate state the dialog window observes).
     // Mirror the overlay seams.
@@ -325,11 +343,11 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
                 didSpeak = true
             }
         }
-        // Orb dialog: mirror the detailed overlay text into the "Агент: …" row, then arm the clear.
+        // Orb dialog: mirror the detailed overlay text into the "Agent: …" row, then arm the clear.
         // Placed here so every announce() terminal (command outcomes and failures) feeds the orb.
         showAnswerHook(overlay)
         scheduleClear(overlay, didSpeak)
-        if (done) closeAfterCommand(overlay, didSpeak)
+        if (done) followUpAfterCommand(overlay, didSpeak)
     }
 
     /** The controller's own announcements speak through this: the echo filter's memory and the
@@ -391,11 +409,7 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
             return
         }
         if (continuousAsr.isReady()) {
-            if (continuousAsr.requiresWarmBeforeListening() && !continuousAsr.isWarm()) {
-                startContinuousSessionWhenWarm(ptt)
-            } else {
-                startContinuousSession(ptt)
-            }
+            startSession(ptt)
         } else {
             // ASR not ready (offline model missing for RU/EN, or cloud key / VAD missing for
             // online languages): preserve the degraded UX -- overlay + journal ERROR.
@@ -427,12 +441,45 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
         }
     }
 
+    /** The first listening window of a session a card tap opened (see [openSession]). */
+    private class OpeningWindow(val mode: ListeningMode, val windowMs: Long)
+
+    /**
+     * First window of the session being started; installed on its first forwarded capture frame,
+     * so the recognizer build time does not eat the driver's answer time. Reset at every start.
+     */
+    @Volatile private var pendingOpeningWindow: OpeningWindow? = null
+
+    /**
+     * Starts a continuous session, after the warm-up on the head units that need one. Returns
+     * false when a session start lost the [busy] gate; a warm-up start reports true.
+     */
+    private fun startSession(cause: Long, openingWindow: OpeningWindow? = null): Boolean {
+        if (continuousAsr.requiresWarmBeforeListening() && !continuousAsr.isWarm()) {
+            startContinuousSessionWhenWarm(cause, openingWindow)
+            return true
+        }
+        return startContinuousSession(cause, openingWindow)
+    }
+
+    /**
+     * Opens a session for the answer to a question a card tap raised after the previous session
+     * closed (the PTT conditions apply: voice on, recognizer ready, nothing running). The
+     * session starts with a [mode] window of [windowMs].
+     */
+    override fun openSession(mode: ListeningMode, windowMs: Long): Boolean {
+        val canStart = gate.isEnabled() && !busy.get() && warmupJob?.isActive != true && continuousAsr.isReady()
+        if (!canStart) return false
+        val cause = Trace.event(TraceArea.USER, "card-answer", "mode" to mode.name)
+        return startSession(cause, OpeningWindow(mode, windowMs))
+    }
+
     /** Android 10 head units (see [ContinuousAsr.requiresWarmBeforeListening]): the start cue and
      *  the mic wait until the recognizer and the VAD are built, or the driver's first words go
-     *  to a mic that is not open yet. The pill answers the press at once in its "Думаю" look.
+     *  to a mic that is not open yet. The pill answers the press at once in its "Thinking" look.
      *  A warm-up that could not finish still starts the session: its own build then either
      *  works or reports the failure the usual way. */
-    private fun startContinuousSessionWhenWarm(cause: Long) {
+    private fun startContinuousSessionWhenWarm(cause: Long, openingWindow: OpeningWindow? = null) {
         warmupJob = scope.launch(Dispatchers.IO) {
             runCatching { showListeningOverlay(appStrings.get(R.string.voice_thinking)) }
             val startedMs = System.currentTimeMillis()
@@ -443,7 +490,7 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
             Trace.event(TraceArea.VOICE, "warm-wait", "ms" to waitedMs, "warm" to warm, by = cause)
             if (gate.isEnabled()) {
                 runCatching { updateListeningOverlay(appStrings.get(R.string.voice_listening)) }
-                startContinuousSession(cause)
+                startContinuousSession(cause, openingWindow)
             } else {
                 runCatching { hideListeningOverlay() }
             }
@@ -454,17 +501,19 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
      *  utterances into the local router (routeUtterance); phrases it cannot claim go to the v2
      *  assistant through the bridge, so a follow-up question keeps listening for free — the loop
      *  just collects again. Auto-stops after SILENCE_AUTOSTOP_MS of continuous silence (Wave P: no
-     *  session cap) or when the Stage's listening window runs out. */
-    private fun startContinuousSession(cause: Long) {
+     *  session cap) or when the Stage's listening window runs out. [openingWindow], when given,
+     *  is the session's first listening window. Returns false when another session holds [busy]. */
+    private fun startContinuousSession(cause: Long, openingWindow: OpeningWindow? = null): Boolean {
         if (!busy.compareAndSet(false, true)) {
             Trace.event(TraceArea.VOICE, "ptt-ignored", "reason" to "busy", by = cause)
-            return
+            return false
         }
+        pendingOpeningWindow = openingWindow
         val traceId = Trace.event(TraceArea.VOICE, "session-start", by = cause)
         sessionTraceId = traceId
         stopReason = null
         sessionEndedOnce = AtomicBoolean(false)
-        clearListenWindow()
+        clearListenWindowAndArm()
         ensureSupertonicStressDict()
         // A voice archive that moved on (TtsVoice.archiveRevision) is fetched out-of-band, like
         // the stress dictionary above: the old voice keeps speaking until the new one lands.
@@ -494,9 +543,11 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
         // (unit tests) and for PAUSE, where the coordinator pauses but does not lower the volume.
         runCatching { mediaCoordinator?.enterSession() }
         val syncDuck = if (askFirmwareDuck) null else runCatching { audioCapture.duckMusic() }.getOrNull()
-        // Warm the model and online-voice connections while the driver is still speaking: a cold
-        // turn otherwise pays DNS + TLS on both hosts inside the reply latency.
+        // Warm the TTS model, the online-voice connections and the LLM host while the driver is
+        // still speaking: a cold turn otherwise pays DNS + TLS on the voice and LLM hosts inside
+        // the reply latency.
         runCatching { if (gate.ttsEnabled()) ttsEngine.prewarmNetwork() }
+        llmConnectionPrewarmer?.let { prewarmer -> scope.launch { prewarmer.prewarm() } }
         val entered = AtomicBoolean(false)
         val launchedJob = scope.launch(start = CoroutineStart.LAZY) {
             entered.set(true)
@@ -551,7 +602,12 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
                         // Transition from audible to silent: notify echo filter
                         echoFilter.onPlaybackEnd()
                     }
-                    if (audible != wasAudible) Trace.event(TraceArea.VOICE, if (audible) "tts-start" else "tts-end")
+                    if (audible != wasAudible) {
+                        Trace.event(TraceArea.VOICE, if (audible) "tts-start" else "tts-end")
+                        // Speech start replaces any open listening window: its scheduled close
+                        // must not cut off the speech that just started.
+                        if (audible) clearListenWindow()
+                    }
                     wasAudible = audible
                     val gated = inPlaybackWindow(now, lastSpeakingSeenMs + TTS_ECHO_GRACE_MS, audible)
                     if (gated != micGated) {
@@ -574,6 +630,10 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
                         !frame.mark.gated
                     }
                     .map { frame ->
+                        pendingOpeningWindow?.let {
+                            pendingOpeningWindow = null
+                            startListeningWindow(it.mode, it.windowMs)
+                        }
                         lastForwardedCapturedAtMs = frame.mark.capturedAtMs
                         frame.pcm
                     }
@@ -591,6 +651,10 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
                             // The live VAD may detect speech while the routing child of the
                             // previous utterance is still running; leave that child's state alone.
                             if (!processingUtterance) _state.value = VoiceUiState.Listening
+                            // The driver started speaking: hold the listening window's scheduled
+                            // close until the utterance is routed and the Stage reports its next
+                            // window (the window's mode stays for routing the answer).
+                            suspendListeningWindow()
                         }
                         is ContinuousAsrEvent.SilenceTick -> {
                             lastEventMs = System.currentTimeMillis()
@@ -610,6 +674,7 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
                             if (agentTurn) {
                                 inAgentTurn = true
                             } else {
+                                if (ev.silentMs >= WINDOW_RESUME_SILENCE_MS) resumeSuspendedListeningWindow()
                                 if (inAgentTurn) {
                                     inAgentTurn = false
                                     silentMs = 0L
@@ -661,7 +726,7 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
                                     val lang = agentIdentity().language
                                     val reason = t.message?.let { VoiceOverlayText.localizeKnownError(lang, it) }
                                         ?: VoiceOverlayText.internalError(lang)
-                                    announce(VoiceOverlayText.error(lang, reason), "Ошибка")
+                                    announce(VoiceOverlayText.error(lang, reason), VoiceOverlayText.OUTCOME_ERROR)
                                 } finally {
                                     if (routingJob === coroutineContext[Job]) {
                                         routingJob = null
@@ -695,7 +760,7 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
                 val lang = agentIdentity().language
                 val reason = t.message?.let { VoiceOverlayText.localizeKnownError(lang, it) }
                     ?: VoiceOverlayText.internalError(lang)
-                announce(VoiceOverlayText.error(lang, reason), "Ошибка")
+                announce(VoiceOverlayText.error(lang, reason), VoiceOverlayText.OUTCOME_ERROR)
             } finally {
                 // Cancel the in-flight routing child before busy is released: the next session
                 // takes the busy gate as proof that no earlier routing turn is still alive.
@@ -709,7 +774,7 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
                 runCatching { mediaCoordinator?.leaveSession() }
                 _listening.value = false
                 _driverSpeaking.value = false
-                clearListenWindow()
+                clearListenWindowAndArm()
                 _state.value = VoiceUiState.Idle
                 // Distinct off-cue so the driver can tell session start (ok) and stop apart by ear.
                 earcon.off()
@@ -736,7 +801,7 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
                 runCatching { mediaCoordinator?.leaveSession() }
                 _listening.value = false
                 _driverSpeaking.value = false
-                clearListenWindow()
+                clearListenWindowAndArm()
                 _state.value = VoiceUiState.Idle
                 earcon.off()
                 runCatching { hideListeningOverlay() }
@@ -749,16 +814,19 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
         sessionJob = launchedJob
         _listening.value = true
         launchedJob.start()
+        return true
     }
 
-    /** Manual PTT barge-in: cuts audible TTS and any still-streaming turn without tearing down
-     *  the continuous listening session, then cues the driver that the mic is open. The bridge
-     *  cancels the running v2 turn and interrupts the Stage speech off [bargeIns]. */
+    /** Manual PTT barge-in: cuts audible TTS, drops the listening window (the driver's new
+     *  utterance or the bridge's new turn arms the next one) and any still-streaming turn without
+     *  tearing down the continuous listening session, then cues the driver that the mic is open.
+     *  The bridge cancels the running v2 turn and interrupts the Stage speech off [bargeIns]. */
     private fun bargeInPlayback(cause: Long) {
         Trace.event(TraceArea.VOICE, "barge-in", "by" to "ptt", by = cause)
         _bargeIns.tryEmit(Unit)
         runCatching { ttsEngine.stop() }
         lastSpeakingSeenMs = 0L
+        clearListenWindowAndArm()
         pendingClose?.takeIf { it.job.isActive }?.job?.cancel()
         routingJob?.cancel()
         routingJob = null
@@ -787,7 +855,7 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
         stopReason = reason
         emitSessionEndedOnce()    // (1) the bridge cancels the turn and closes Stage surfaces/speech
         stopRequested.set(true)   // (2) gate every continuation before cancelling anything
-        clearListenWindow()
+        clearListenWindowAndArm()
         runCatching { ttsEngine.stop() }
         // The half-streamed answer would otherwise flash again when the next session opens.
         runCatching { clearDialogHook() }
@@ -803,12 +871,17 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
      * lock: never blocks and never calls back into the Stage.
      * - [ListeningOutput.Listen]: remember the window's mode (an agent question outranks the
      *   local resolvers, see [agentQuestionOpen]), restart the silence auto-stop countdown and
-     *   close the session after the window, capped at the 30 s mic auto-stop.
+     *   close the session after the window, capped at the 30 s mic auto-stop. A pending
+     *   follow-up arm of an offline command is dropped: this window replaces it.
+     * - [ListeningOutput.Cancel]: drop the window (timer, pending silence reset and mode) and a
+     *   pending follow-up arm without closing the session: new speech, a new turn, a pick, a
+     *   confirmation, a barge-in or the session end replaced the reason the window existed.
      * - [ListeningOutput.Close]: close the session, a no-op when it is already closed.
      */
     override fun applyListening(output: ListeningOutput) {
         when (output) {
             is ListeningOutput.Listen -> startListeningWindow(output.mode, output.windowMs)
+            ListeningOutput.Cancel -> clearListenWindowAndArm()
             ListeningOutput.Close -> stopContinuousSession(REASON_STAGE_CLOSE)
         }
     }
@@ -820,29 +893,127 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
 
     /** Opens a Stage listening window in [mode]: resets the silence countdown and schedules the
      *  session close for when the window runs out. An older window's scheduled close is
-     *  invalidated. A reply the Stage speaks before opening the window resolves the local
-     *  [VoiceUiState.Thinking] of a handed-off turn back to [VoiceUiState.Listening]. */
-    private fun startListeningWindow(mode: ListeningMode, windowMs: Long) {
+     *  invalidated, and a pending follow-up arm ([armFollowUpWindow]) is cancelled. A reply the
+     *  Stage speaks before opening the window resolves the local [VoiceUiState.Thinking] of a
+     *  handed-off turn back to [VoiceUiState.Listening].
+     *
+     *  [expectedArm], when given, is the follow-up arm opening this window: the window opens
+     *  only while that arm is still the current one. The check and the clearing of
+     *  [followUpArmJob] happen under the same [listenLock] acquisition as the generation bump,
+     *  so a concurrent utterance, cancel or Stage window that already ran can never be overtaken
+     *  by an orphan FOLLOW_UP window. */
+    private fun startListeningWindow(mode: ListeningMode, windowMs: Long, expectedArm: Job? = null) {
         if (sessionJob == null) return
-        listenMode = mode
-        if (_state.value is VoiceUiState.Thinking) _state.value = VoiceUiState.Listening
-        val generation = listenGeneration.incrementAndGet()
-        silenceResetPending = true
-        listenWindowJob?.cancel()
+        val generation: Long
         val window = windowMs.coerceIn(0L, SILENCE_AUTOSTOP_MS)
-        listenWindowJob = scope.launch {
+        synchronized(listenLock) {
+            if (expectedArm != null) {
+                if (followUpArmJob !== expectedArm) return
+                followUpArmJob = null
+            } else {
+                dropFollowUpArmLocked()
+            }
+            listenMode = mode
+            listenWindowMs = window
+            suspendedWindowMs = 0L
+            if (_state.value is VoiceUiState.Thinking) _state.value = VoiceUiState.Listening
+            generation = listenGeneration.incrementAndGet()
+            silenceResetPending = true
+            listenWindowJob?.cancel()
+            listenWindowJob = null
+        }
+        // Created LAZY and started outside listenLock so the timer coroutine never runs while the
+        // lock is held (a zero-length delay would otherwise run stopContinuousSession inline
+        // under the lock and reach the Stage through the session-end collector). The second lock
+        // re-checks the generation so a concurrent clearListenWindow/suspend invalidates this
+        // not-yet-started job instead of leaking a live timer.
+        val job = scope.launch(start = CoroutineStart.LAZY) {
             delay(window)
             if (listenGeneration.get() == generation) stopContinuousSession(REASON_LISTENING_WINDOW)
         }
+        val live = synchronized(listenLock) {
+            if (listenGeneration.get() == generation) {
+                listenWindowJob = job
+                true
+            } else {
+                false
+            }
+        }
+        if (live) job.start() else job.cancel()
     }
 
-    /** Drops any listening window: invalidates its scheduled close, its pending reset and its mode. */
+    /**
+     * Drops any listening window: invalidates its scheduled close, its pending reset and its mode.
+     * Used where only the window no longer applies — our own TTS starting clears the open window
+     * while a follow-up arm still waits for that playback to end. Events that replace the
+     * listening state drop the follow-up arm as well through [clearListenWindowAndArm].
+     */
     private fun clearListenWindow() {
+        synchronized(listenLock) {
+            dropListenWindowLocked()
+        }
+    }
+
+    /**
+     * Drops the listening window and any pending follow-up arm in one [listenLock] acquisition:
+     * a new utterance, PTT barge-in, hard stop, Stage [ListeningOutput.Cancel] or session end
+     * replaces both, so an arm that was about to open its window cannot outlive the event that
+     * cancelled it.
+     */
+    private fun clearListenWindowAndArm() {
+        synchronized(listenLock) {
+            dropListenWindowLocked()
+            dropFollowUpArmLocked()
+        }
+    }
+
+    /** Invalidates the window fields; callers hold [listenLock]. */
+    private fun dropListenWindowLocked() {
         listenGeneration.incrementAndGet()
         listenWindowJob?.cancel()
         listenWindowJob = null
         silenceResetPending = false
         listenMode = null
+        suspendedWindowMs = 0L
+    }
+
+    /** Cancels and clears the pending follow-up arm; callers hold [listenLock]. */
+    private fun dropFollowUpArmLocked() {
+        followUpArmJob?.cancel()
+        followUpArmJob = null
+    }
+
+    /**
+     * Holds the open listening window while the driver speaks (ASR SpeechStart): its scheduled
+     * close is invalidated, but the mode and pending silence reset stay so the utterance is still
+     * routed as the answer to an open agent question. [routeUtterance] then clears the window;
+     * when no utterance follows (a noise segment), [resumeSuspendedListeningWindow] restarts it
+     * once a silence tick shows [WINDOW_RESUME_SILENCE_MS] of real silence.
+     */
+    private fun suspendListeningWindow() {
+        synchronized(listenLock) {
+            if (listenMode != null) suspendedWindowMs = listenWindowMs
+            listenGeneration.incrementAndGet()
+            listenWindowJob?.cancel()
+            listenWindowJob = null
+        }
+    }
+
+    /**
+     * Restarts the window [suspendListeningWindow] held once the driver went silent again, so a
+     * noise segment that produced no utterance cannot leave a controller-only window (the
+     * follow-up of an offline command) without its close timer. An utterance, a Stage window or
+     * the session end drops the suspended state first and makes this a no-op.
+     */
+    private fun resumeSuspendedListeningWindow() {
+        val mode: ListeningMode
+        val windowMs: Long
+        synchronized(listenLock) {
+            mode = listenMode ?: return
+            windowMs = suspendedWindowMs.takeIf { it > 0L } ?: return
+            suspendedWindowMs = 0L
+        }
+        startListeningWindow(mode, windowMs)
     }
 
     /**
@@ -873,11 +1044,14 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
      *  choice or a command that doubles as an answer) reaches the model verbatim; a plain
      *  follow-up window after a statement still uses the offline fast path. decodeMs is also
      *  logged for RTF measurement on the car, and threaded into the VoiceJournal detail for each
-     *  utterance. */
+     *  utterance. The utterance replaces the listening window it answers: after the echo and
+     *  pending-close checks the window's mode is sampled for the routing decision and the window
+     *  is cleared, so its scheduled close cannot end the session while the answer is routed or
+     *  spoken. */
     private suspend fun routeUtterance(transcript: String, decodeMs: Long, capturedAtMs: Long?) {
         // A fresh turn: cancel a pending orb-dialog clear so the block stays visible (a v2 turn
-        // shows "Ты: <phrase>" through the Stage transcript, a local command through showHeardHook
-        // below). The pill has already flipped to "Думаю" at the call site.
+        // shows "You: <phrase>" through the Stage transcript, a local command through showHeardHook
+        // below). The pill has already flipped to "Thinking" at the call site.
         turn = Turn(startedAtMs = System.currentTimeMillis())
         val command = AgentNameMatcher.stripLeadingName(transcript, agentIdentity().name)
         cancelScheduledClear()
@@ -885,7 +1059,7 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
 
         // Echo filter: skip when the transcript had a leading agent name (stripLeadingName returned
         // a shorter command), since a driver addressing the agent by name is not self-echo.
-        // A silent drop: no earcon, no state change, no spoken "Не понял" -- speaking that phrase
+        // A silent drop: no earcon, no state change, no spoken not-understood phrase -- speaking it
         // would itself be noteSpoken'd and risk being echo-caught again, looping the agent's own voice.
         // The age is taken here, at the check: a late start of this turn must not age the phrase.
         val captureAgeMs = capturedAtMs?.let { (clock() - it).coerceAtLeast(0L) } ?: 0L
@@ -905,12 +1079,17 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
         }
 
         // An open agent question outranks every local resolver: the phrase is the driver's answer
-        // or choice and must reach the model verbatim, as in v1's follow-up window.
-        val res = if (agentQuestionOpen()) {
+        // or choice and must reach the model verbatim, as in v1's follow-up window. Sample the
+        // window first, then drop it: the utterance answers the question, so the window's own
+        // timer must not close the session while the answer is routed and answered.
+        val questionOpen = agentQuestionOpen()
+        clearListenWindowAndArm()
+        val res = if (questionOpen) {
             Resolution.None(VoiceRefusal.AGENT_FOLLOWUP_WINDOW)
         } else {
             resolve(command)
         }
+        if (res !is Resolution.None) _localUtterances.tryEmit(Unit)
         heard(decodeMs, res.route, (res as? Resolution.None)?.reason)
         _state.value = VoiceUiState.Thinking
         if (res is Resolution.None) {
@@ -938,7 +1117,7 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
             record(VoiceJournalEntry(transcript = transcript, route = VoiceJournalEntry.Route.REFUSED,
                 detail = withDecodeMs(transcript, decodeMs), outcome = VoiceJournalEntry.Outcome.NOT_UNDERSTOOD,
                 refusal = VoiceRefusal.ASR_EMPTY, asrMs = decodeMs), "Agent skipped: blank transcript")
-            announce(VoiceOverlayText.notUnderstoodBlank(agentIdentity().language), "Не понял")
+            announce(VoiceOverlayText.notUnderstoodBlank(agentIdentity().language), VoiceOverlayText.OUTCOME_NOT_UNDERSTOOD)
             return
         }
         record(VoiceJournalEntry(transcript = transcript, route = VoiceJournalEntry.Route.AGENT,
@@ -966,8 +1145,8 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
      *  2. the built-in NluParser on the full utterance;
      *  3. the agent (Resolution.None, with the parser's reason).
      *  An automation phrase goes first so the user can take over a phrase the parser gets wrong;
-     *  it never fires from inside a longer utterance, so «открой окно» never swallows
-     *  «открой окно наполовину», «не открывай окно» or «открой окно на палец». */
+     *  it never fires from inside a longer utterance, so "open the window" never swallows
+     *  "open the window halfway", "do not open the window" or "open the window a crack". */
     private suspend fun resolve(text: String): Resolution {
         automationResolver.match(text)?.let { return Resolution.Auto(it) }
         return parse(text)
@@ -1051,12 +1230,57 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
         clearJob?.cancel()
     }
 
-    /** Close-after-command toggle: a done local command closes the session once the reply is
-     *  heard, or, when nothing was said aloud, once the text had time to be read. The gate read
-     *  is guarded: a failed settings read keeps the session open, as before. */
-    private fun closeAfterCommand(text: String, spoken: Boolean) {
-        if (sessionJob == null || !runCatching { gate.closeAfterCommand() }.getOrDefault(false)) return
-        scheduleSessionClose("auto-close", waitForSpeech = spoken, dwellMs = readingDwellMs(text, spoken = false))
+    /**
+     * Applies the follow-up listening setting (`assistant_follow_up_sec`) after a done local
+     * command: 0 s closes the session once the reply is heard, or, when nothing was said aloud,
+     * once the text had time to be read ([closeAfterCommandReply]); a positive value keeps the
+     * session listening for that many seconds after the reply and closes it on silence — the
+     * same FOLLOW_UP window the Stage opens after an agent reply. The gate read is guarded: a
+     * gate that cannot report the follow-up seconds falls back to the legacy close flag, and a
+     * failed read keeps the session open, as before.
+     */
+    private fun followUpAfterCommand(text: String, spoken: Boolean) {
+        if (sessionJob == null) return
+        val seconds = runCatching { gate.followUpSeconds() }.getOrNull()
+        if (seconds == null) {
+            if (runCatching { gate.closeAfterCommand() }.getOrDefault(false)) {
+                closeAfterCommandReply(text, spoken)
+            }
+            return
+        }
+        when {
+            seconds <= 0 -> closeAfterCommandReply(text, spoken)
+            spoken -> armFollowUpWindow(seconds)
+            else -> startListeningWindow(ListeningMode.FOLLOW_UP, seconds * SECOND_MS)
+        }
+    }
+
+    /** Closes the session after a done command's reply when the follow-up listening window is off. */
+    private fun closeAfterCommandReply(text: String, spoken: Boolean) {
+        scheduleSessionClose(REASON_AUTO_CLOSE, waitForSpeech = spoken, dwellMs = readingDwellMs(text, spoken = false))
+    }
+
+    /**
+     * Arms the follow-up listening window after a spoken offline-command reply: waits for the
+     * reply's playback to end (bounded start wait, like [scheduleSessionClose]), then opens a
+     * [ListeningMode.FOLLOW_UP] window of [seconds]. Kept apart from the listening-window job
+     * ([clearListenWindow]) on purpose: our own TTS starting clears any open window, and this
+     * arm still has to run until that playback ends. A new utterance, barge-in, Stage window
+     * or session end clears it ([clearListenWindowAndArm], [startListeningWindow]); the arm
+     * hands its own job to [startListeningWindow] so the still-current check and the window
+     * registration are one atomic step under [listenLock].
+     */
+    private fun armFollowUpWindow(seconds: Int) {
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            withTimeoutOrNull(SPEAK_START_GRACE_MS) { ttsEngine.speaking.first { it } }
+            ttsEngine.speaking.first { !it }
+            startListeningWindow(ListeningMode.FOLLOW_UP, seconds * SECOND_MS, expectedArm = coroutineContext[Job])
+        }
+        synchronized(listenLock) {
+            followUpArmJob?.cancel()
+            followUpArmJob = job
+        }
+        job.start()
     }
 
     /** Closes the running session after the reply: with [waitForSpeech] once playback began and
@@ -1100,8 +1324,9 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
         val cmdLog = resolvedCommands.joinToString("+")
         // Fail CLOSED on unknown speed for window- and sunroof-open commands (both speed-gated
         // predicates after the T12 split): ActionDispatcher.safetyBlockReason() returns null
-        // (no block) when data == null, so without this guard a voice "открой окна"/"открой люк"
-        // at unknown speed would dispatch unchecked. Sunshade needs no speed and is not held.
+        // (no block) when data == null, so without this guard a voice "open the windows" /
+        // "open the sunroof" at unknown speed would dispatch unchecked. Sunshade needs no speed
+        // and is not held.
         // Automations keep the fail-soft data==null semantics untouched.
         if (snapshot == null && resolvedCommands.any {
                 ActionDispatcher.isWindowOpenCommand(it) || ActionDispatcher.isSunroofOpenCommand(it)
@@ -1111,7 +1336,7 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
             _state.value = VoiceUiState.Blocked(reason)
             record(nluEntry(transcript, decodeMs, label, VoiceJournalEntry.Outcome.BLOCKED)
                 .copy(reason = reason, refusal = VoiceRefusal.gate("speed_unknown")), "NLU blocked (speed unknown): cmd=$cmdLog transcript=\"$transcript\"")
-            announce(VoiceOverlayText.refused(agentIdentity().language, transcript, reason), "Не получилось")
+            announce(VoiceOverlayText.refused(agentIdentity().language, transcript, reason), VoiceOverlayText.OUTCOME_FAILED)
             return
         }
         // The live snapshot is passed through so ActionDispatcher's safety gates
@@ -1136,14 +1361,14 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
             _state.value = VoiceUiState.Done(transcript)
             record(nluEntry(transcript, decodeMs, label, VoiceJournalEntry.Outcome.OK),
                 "NLU dispatched: cmd=$cmdLog transcript=\"$transcript\"")
-            announce(VoiceOverlayText.done(agentIdentity().language, transcript), "Готово", done = true)
+            announce(VoiceOverlayText.done(agentIdentity().language, transcript), VoiceOverlayText.OUTCOME_DONE, done = true)
             reportLocalCommand(transcript)
         } else {
             earcon.fail()
             _state.value = VoiceUiState.Blocked(failReason)
             record(nluEntry(transcript, decodeMs, label, VoiceJournalEntry.Outcome.BLOCKED)
                 .copy(reason = failReason, refusal = VoiceRefusal.DISPATCH_FAILED), "NLU blocked: cmd=$cmdLog transcript=\"$transcript\" reason=$failReason")
-            announce(VoiceOverlayText.refused(agentIdentity().language, transcript, failReason), "Не получилось")
+            announce(VoiceOverlayText.refused(agentIdentity().language, transcript, failReason), VoiceOverlayText.OUTCOME_FAILED)
         }
     }
 
@@ -1161,7 +1386,7 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
                     reason = VoiceOverlayText.tempUnknown(VoiceLanguage.RU),
                     refusal = VoiceRefusal.gate("ac_temp_unknown"),
                 ), "NLU blocked (acTemp unknown): transcript=\"$transcript\"")
-            announce(VoiceOverlayText.refused(lang, transcript, reason), "Не получилось")
+            announce(VoiceOverlayText.refused(lang, transcript, reason), VoiceOverlayText.OUTCOME_FAILED)
             return
         }
         val target = (acTemp + sign).coerceIn(16, 33)
@@ -1185,9 +1410,9 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
         }
     }
 
-    /** «поехали домой / на работу»: the stored Home/Work slot or, without one, the configured
+    /** "let's go home / to work": the stored Home/Work slot or, without one, the configured
      *  navigator's saved shortcut through [RouteStarter.launchHomeWork] (Section 4.13, Section
-     *  4.17, AV-10). [go] is the «поехали» flag: false builds the route for the driver, true also
+     *  4.17, AV-10). [go] is the "let's go" flag: false builds the route for the driver, true also
      *  starts guidance where the navigator needs its own start button (Yandex Navigator). */
     private suspend fun dispatchHomeWork(shortcut: String, go: Boolean, transcript: String, decodeMs: Long) {
         val slot = if (shortcut == "work") HomeWorkSlot.WORK else HomeWorkSlot.HOME
@@ -1212,8 +1437,8 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
         report("navigate=$shortcut", "cmd=navigate shortcut=$shortcut go=$go via=route", failure, transcript, decodeMs)
     }
 
-    /** «открой навигатор»: the configured navigator's first launch package installed here through
-     *  [NavigatorAppsPort.configuredPackages] (Section 4.13, Section 4.17). */
+    /** "open the navigator": the configured navigator's first launch package installed here
+     *  through [NavigatorAppsPort.configuredPackages] (Section 4.13, Section 4.17). */
     private suspend fun dispatchOpenNavigator(transcript: String, decodeMs: Long) {
         val pkg = installedNavigator()
         if (pkg == null) {
@@ -1241,7 +1466,7 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
     }
 
     /** Why a dictionary action did not run: [reason] is journaled and logged; [plain], when set,
-     *  is shown and said instead of [reason] and «Не получилось». */
+     *  is shown and said instead of [reason] and [VoiceOverlayText.OUTCOME_FAILED]. */
     private class Failure(val reason: String, val plain: String? = null)
 
     /** Reports a dictionary action like any command; [label] is its journal command, [what]
@@ -1253,7 +1478,7 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
             _state.value = VoiceUiState.Done(transcript)
             record(nluEntry(transcript, decodeMs, label, VoiceJournalEntry.Outcome.OK),
                 "NLU dispatched: $what transcript=\"$transcript\"")
-            announce(VoiceOverlayText.done(lang, transcript), "Готово", done = true)
+            announce(VoiceOverlayText.done(lang, transcript), VoiceOverlayText.OUTCOME_DONE, done = true)
             reportLocalCommand(transcript)
         } else {
             val shown = failure.plain ?: failure.reason
@@ -1263,9 +1488,9 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
                 .copy(reason = failure.reason, refusal = VoiceRefusal.DISPATCH_FAILED),
                 "NLU blocked: $what transcript=\"$transcript\" reason=${failure.reason}")
             val spoken = if (lang == VoiceLanguage.RU) {
-                failure.plain ?: "Не получилось"
+                failure.plain ?: VoiceOverlayText.OUTCOME_FAILED
             } else {
-                "Не получилось"
+                VoiceOverlayText.OUTCOME_FAILED
             }
             announce(VoiceOverlayText.refused(lang, transcript, shown), spoken)
         }
@@ -1292,18 +1517,18 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
             VoiceFireResult.Fired -> {
                 // Fired means the rule's actions were handed off to the engine's own
                 // scope, not that they already finished (they may still contain a delay);
-                // say "Выполняю", not "Выполнено".
+                // say the running key ([VoiceOverlayText.OUTCOME_RUNNING]), not the done one.
                 earcon.ok(); _state.value = VoiceUiState.Done(transcript)
                 record(entry(VoiceJournalEntry.Outcome.OK),
                     "NLU automation fired: ruleId=$ruleId transcript=\"$transcript\"")
-                announce(VoiceOverlayText.running(lang, transcript), "Выполняю", done = true)
+                announce(VoiceOverlayText.running(lang, transcript), VoiceOverlayText.OUTCOME_RUNNING, done = true)
                 reportLocalCommand(transcript)
             }
             VoiceFireResult.Confirming -> {
                 earcon.ok(); _state.value = VoiceUiState.Done(transcript)
                 record(entry(VoiceJournalEntry.Outcome.OK),
                     "NLU automation confirming: ruleId=$ruleId transcript=\"$transcript\"")
-                announce(VoiceOverlayText.done(lang, transcript), "Готово", done = true)
+                announce(VoiceOverlayText.done(lang, transcript), VoiceOverlayText.OUTCOME_DONE, done = true)
                 reportLocalCommand(transcript)
             }
             VoiceFireResult.ParkRequired -> {
@@ -1313,21 +1538,21 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
                 earcon.fail(); _state.value = VoiceUiState.Blocked(reason)
                 record(entry(VoiceJournalEntry.Outcome.BLOCKED, reason, VoiceRefusal.gate("park_required")),
                     "NLU automation blocked (park required): ruleId=$ruleId transcript=\"$transcript\"")
-                announce(VoiceOverlayText.refused(lang, transcript, reason), "Не получилось")
+                announce(VoiceOverlayText.refused(lang, transcript, reason), VoiceOverlayText.OUTCOME_FAILED)
             }
             VoiceFireResult.SpeedUnknown -> {
                 val reason = ActionDispatcher.BlockReason.SpeedUnknown.toText(context)
                 earcon.fail(); _state.value = VoiceUiState.Blocked(reason)
                 record(entry(VoiceJournalEntry.Outcome.BLOCKED, reason, VoiceRefusal.gate("speed_unknown")),
                     "NLU automation blocked (speed unknown): ruleId=$ruleId transcript=\"$transcript\"")
-                announce(VoiceOverlayText.refused(lang, transcript, reason), "Не получилось")
+                announce(VoiceOverlayText.refused(lang, transcript, reason), VoiceOverlayText.OUTCOME_FAILED)
             }
             VoiceFireResult.NotFound -> {
                 earcon.fail(); _state.value = VoiceUiState.NotUnderstood(transcript)
                 record(entry(VoiceJournalEntry.Outcome.NOT_UNDERSTOOD, refusal = VoiceRefusal.RULE_NOT_FOUND),
                     "NLU automation rule not found: ruleId=$ruleId transcript=\"$transcript\"")
                 if (transcript.isNotBlank()) {
-                    announce(VoiceOverlayText.notUnderstood(lang, transcript), "Не понял")
+                    announce(VoiceOverlayText.notUnderstood(lang, transcript), VoiceOverlayText.OUTCOME_NOT_UNDERSTOOD)
                 }
             }
         }
@@ -1386,10 +1611,10 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
         private const val LOG_DETAIL_CHARS = 500
 
         // Dwell on a terminal state before auto-returning to Idle. Short on purpose —
-        // long enough to read "не распознал", short enough to feel instant.
+        // long enough to read the not-understood state, short enough to feel instant.
         private const val IDLE_RESET_DELAY_MS = 1200L
 
-        // Wave D2: dwell before the orb dialog block ("Ты: …"/"Агент: …") is cleared, measured from
+        // Wave D2: dwell before the orb dialog block ("You: …"/"Agent: …") is cleared, measured from
         // when the spoken answer finishes (or from when it is shown, if TTS is off).
         private const val DIALOG_CLEAR_MS = 6_000L
 
@@ -1405,10 +1630,21 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
         // long conversations must never be cut off; silence is the only automatic exit.
         private const val SILENCE_AUTOSTOP_MS = 30_000L
 
+        // Cumulative silence that tells post-speech silence from the closing tick the ASR emits
+        // just before it decodes a segment: that tick carries about the VAD's minimum silence
+        // (GigaAmAsrEngine.VAD_MIN_SILENCE_SEC, 0.8 s) plus one frame, so stay well above it.
+        private const val WINDOW_RESUME_SILENCE_MS = 1_500L
+
+        // One second in milliseconds; converts the follow-up listening setting to a window.
+        private const val SECOND_MS = 1_000L
+
         // Wave P play_music auto-close: how long to wait for the reply's playback to actually
         // begin (speaking=false -> true) before giving up and closing anyway. Covers offline
         // synth latency and the online 2 s per-sentence timeout with margin.
         private const val SPEAK_START_GRACE_MS = 5_000L
+
+        // Session-stop reason of a done offline command's close when follow-up listening is off.
+        private const val REASON_AUTO_CLOSE = "auto-close"
 
         // Session-stop reason of the play_music close; a new phrase never cancels that one.
         private const val REASON_PLAY_MUSIC = "play_music"

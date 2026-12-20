@@ -12,6 +12,7 @@ import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.callbackFlow
 import kotlin.concurrent.thread
 
+@Suppress("TooManyFunctions") // one capture/duck stack under one lock: capture, duck, restore, level and focus
 class AudioCapture(
     private val audioManager: AudioManager,
     private val prefs: SharedPreferences,
@@ -60,6 +61,18 @@ class AudioCapture(
     // (depth back to 0) - inner window restores must not rob the session teardown of the
     // user's latest level. Guarded by duckLock.
     private var pendingRestore: Int? = null
+
+    // The STREAM_MUSIC level this stack last wrote, compared against the live stream volume to
+    // recognize a driver's hand-set level during a hold. Guarded by duckLock.
+    private var lastAppliedLevel: Int? = null
+
+    // Dedicated listener identity for the transient focus hold that substitutes for a volume hold
+    // on the stream speech plays on, so abandoning it never drops captureSession's own focus
+    // request (which is made with a null listener). Guarded by duckLock.
+    private val transientFocusListener = AudioManager.OnAudioFocusChangeListener { }
+    private var transientFocusHeld = false
+    // Last denied focus result already logged; keeps a denial streak to one log line.
+    private var lastDeniedFocusResult: Int? = null
 
     // Serializes duckMusic / restoreMusic / applyExplicitVolume / pendingRestoreVolume.
     // Without it, a session teardown racing an explicit volume command can interleave
@@ -158,15 +171,25 @@ class AudioCapture(
         if (!applied) return null
         duckDepth++
         pendingRestore = saved
+        lastAppliedLevel = target
         prefs.edit().putInt(KEY_PRE_DUCK_VOLUME, saved).apply()
         Log.i(TAG, "duckMusic: $saved -> $target")
         return saved
     }
 
-    /** Restore the media volume captured by duckMusic(), or the explicit mid-session override. No-op if nothing was ducked. */
+    /**
+     * Restores the media volume captured by duckMusic() or the adopted mid-session level. No-op
+     * if nothing was ducked.
+     *
+     * A live level on STREAM_MUSIC that differs from the level this stack last wrote is a driver
+     * hand-set level: it is adopted as the restore target first (see [adoptManualVolumeLocked]),
+     * so a restore from any owner (coordinator, capture session, firmware lease) returns the
+     * driver's level instead of the stale pre-duck value.
+     */
     // internal for direct unit tests
     internal fun restoreMusic(saved: Int?): Unit = synchronized(duckLock) {
         saved ?: return
+        adoptManualVolumeLocked()
         duckDepth = (duckDepth - 1).coerceAtLeast(0)
         val target = pendingRestore ?: saved
         val restored = runCatching {
@@ -179,14 +202,17 @@ class AudioCapture(
             // kept marker is the only remaining chance to unstick the volume at next start.
             if (restored) prefs.edit().remove(KEY_PRE_DUCK_VOLUME).apply()
         }
+        if (restored) lastAppliedLevel = target
         Log.i(TAG, "restoreMusic: -> $target (depth $duckDepth, restored=$restored)")
     }
 
     /** The volume the live duck will restore, or null when no duck is active. Lets
      *  media_volume commands resolve "+N"/"-N" against the volume the USER perceives
-     *  (the pre-duck one), not the near-zero duck level. */
+     *  (the pre-duck one or the driver's live level), not the near-zero duck level. */
     fun pendingRestoreVolume(): Int? = synchronized(duckLock) {
-        if (duckDepth > 0) pendingRestore else null
+        if (duckDepth <= 0) return null
+        adoptManualVolumeLocked()
+        pendingRestore
     }
 
     /** True while a live duck in this process owns the media volume. */
@@ -205,6 +231,7 @@ class AudioCapture(
      */
     internal fun setDuckLevel(target: Int): Boolean = synchronized(duckLock) {
         if (duckDepth <= 0) return false
+        adoptManualVolumeLocked()
         val ceiling = (pendingRestore ?: return false).coerceAtLeast(0)
         val level = target.coerceIn(0, ceiling)
         val current = runCatching { audioManager.getStreamVolume(AudioManager.STREAM_MUSIC) }.getOrNull()
@@ -212,6 +239,7 @@ class AudioCapture(
         val applied = runCatching {
             audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, level, 0)
         }.isSuccess
+        if (applied) lastAppliedLevel = level
         Log.i(TAG, "setDuckLevel: target=$target -> $level (ceiling=$ceiling, applied=$applied)")
         applied
     }
@@ -239,6 +267,7 @@ class AudioCapture(
         if (!applied) return null
         duckDepth++
         pendingRestore = saved
+        lastAppliedLevel = target
         prefs.edit().putInt(KEY_PRE_DUCK_VOLUME, saved).apply()
         Log.i(TAG, "duckForLevel: $saved -> $target")
         return saved
@@ -252,6 +281,7 @@ class AudioCapture(
      *  the race where a session teardown lands between the two and reverts the set. */
     fun applyExplicitVolume(level: Int): Unit = synchronized(duckLock) {
         audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, level, 0)
+        lastAppliedLevel = level
         if (duckDepth > 0) {
             pendingRestore = level
             prefs.edit().putInt(KEY_PRE_DUCK_VOLUME, level).apply()
@@ -259,6 +289,78 @@ class AudioCapture(
         } else {
             Log.i(TAG, "applyExplicitVolume: -> $level")
         }
+    }
+
+    /**
+     * Returns the STREAM_MUSIC level when it differs from the level this stack last wrote under a
+     * live duck hold, or null when the stream still matches that level or no hold is live.
+     *
+     * A difference is the driver's hand-set level during a policy hold: it is adopted as the
+     * restore target and crash-recovery marker, so no later restore reverts it.
+     * [AssistantMediaCoordinator] calls this on every reconciliation to end its volume hold for
+     * the session; [restoreMusic], [setDuckLevel] and [pendingRestoreVolume] adopt the same level
+     * themselves, so a restore from any owner (capture session, firmware lease, coordinator)
+     * never overwrites the driver's choice.
+     */
+    internal fun detectManualVolumeChange(): Int? = synchronized(duckLock) {
+        adoptManualVolumeLocked()
+    }
+
+    // Compares the live STREAM_MUSIC level with lastAppliedLevel while a duck hold is live and
+    // adopts any difference (the driver turned the knob) into pendingRestore and the crash marker.
+    // Caller holds duckLock. Returns the adopted level or null when there is nothing new to adopt.
+    private fun adoptManualVolumeLocked(): Int? {
+        if (duckDepth <= 0) return null
+        val applied = lastAppliedLevel ?: return null
+        val current = runCatching { audioManager.getStreamVolume(AudioManager.STREAM_MUSIC) }.getOrNull()
+            ?: return null
+        if (current == applied) return null
+        pendingRestore = current
+        lastAppliedLevel = current
+        prefs.edit().putInt(KEY_PRE_DUCK_VOLUME, current).apply()
+        Log.i(TAG, "manual media volume change: $applied -> $current (adopted as restore level)")
+        return current
+    }
+
+    /**
+     * Requests a transient audio-focus hold on STREAM_MUSIC so other players pause without this
+     * stack touching the stream volume. Used instead of a volume duck when speech itself plays on
+     * the media stream. Returns true when focus was granted; fail-soft.
+     */
+    internal fun requestTransientMediaFocus(): Boolean = synchronized(duckLock) {
+        if (transientFocusHeld) return true
+        val result = runCatching {
+            audioManager.requestAudioFocus(
+                transientFocusListener,
+                AudioManager.STREAM_MUSIC,
+                AudioManager.AUDIOFOCUS_GAIN_TRANSIENT,
+            )
+        }.getOrDefault(AudioManager.AUDIOFOCUS_REQUEST_FAILED)
+        val granted = result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        if (granted) {
+            transientFocusHeld = true
+            lastDeniedFocusResult = null
+            Log.i(TAG, "transient media focus granted")
+        } else if (lastDeniedFocusResult != result) {
+            lastDeniedFocusResult = result
+            Log.w(TAG, "transient media focus not granted: result=$result")
+        }
+        granted
+    }
+
+    /** True while any player is active on the media stream; false when the query fails. */
+    internal fun isMusicPlaying(): Boolean = runCatching { audioManager.isMusicActive }.getOrDefault(false)
+
+    /** Releases a transient focus hold acquired by [requestTransientMediaFocus]; no-op otherwise. */
+    internal fun abandonTransientMediaFocus() {
+        val held = synchronized(duckLock) {
+            if (!transientFocusHeld) return
+            transientFocusHeld = false
+            true
+        }
+        if (!held) return
+        runCatching { audioManager.abandonAudioFocus(transientFocusListener) }
+        Log.i(TAG, "transient media focus abandoned")
     }
 
     /**
@@ -282,6 +384,7 @@ class AudioCapture(
         val cur = runCatching { audioManager.getStreamVolume(AudioManager.STREAM_MUSIC) }.getOrNull()
         if (cur != null && cur <= DUCK_VOLUME_INDEX) {
             runCatching { audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, saved, 0) }
+                .onSuccess { lastAppliedLevel = saved }
             Log.i(TAG, "restoreStuckDuck: volume stuck at $cur, restored to $saved")
         } else {
             Log.i(TAG, "restoreStuckDuck: pending $saved dropped (current volume $cur)")

@@ -3,8 +3,8 @@ package com.bydmate.app.voice
 import android.util.Log
 
 sealed interface ParseResult {
-    /** One utterance can run several dispatchable commands (both seats, the windows "кроме"
-     *  one, "A и B"). Single-command callers keep using [command]. */
+    /** One utterance can run several dispatchable commands (both seats, the windows "except"
+     *  one, "A and B"). Single-command callers keep using [command]. */
     data class Command(val commands: List<String>) : ParseResult {
         constructor(command: String) : this(listOf(command))
         val command: String? get() = commands.singleOrNull()
@@ -15,9 +15,9 @@ sealed interface ParseResult {
     data class Ask(val question: VehicleQuestion) : ParseResult
     /** Yandex Music's personal mix, started like the agent's play_music with no query. */
     data object Music : ParseResult
-    /** A route to the driver's Home or Work ([shortcut] "home" / "work"), as the agent routes «домой». */
+    /** A route to the driver's Home or Work ([shortcut] "home" / "work"), as the agent routes home. */
     data class Navigate(val shortcut: String, val go: Boolean = true) : ParseResult
-    /** The navigator chosen for routes, launched like the agent's launch_app for «навигатор». */
+    /** The navigator chosen for routes, launched like the agent's launch_app for the navigator. */
     data object OpenNavigator : ParseResult
     data object Unrecognized : ParseResult
 }

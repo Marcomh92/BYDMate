@@ -1,6 +1,7 @@
 package com.bydmate.app.voice
 
 import android.content.SharedPreferences
+import android.media.AudioManager
 import android.util.Log
 import com.bydmate.app.diagnostics.Trace
 import com.bydmate.app.diagnostics.TraceArea
@@ -16,25 +17,45 @@ import kotlinx.coroutines.launch
  * Applies the user's media-handling preferences to playing media across the assistant's phases.
  *
  * The phase is derived from two signals: [enterSession]/[leaveSession] track a listening session
- * (including its thinking/tool gaps), and the TTS `speaking` StateFlow tracks speech with a short
- * release grace so streamed clause gaps do not flap the media. Desired action is the speaking
- * preference while speaking, else the listening preference while a session is live, else none.
+ * (including its thinking/tool gaps), and speech is tracked as a latched speaking phase. The
+ * latch turns on at the first `speaking` edge and stays on until both the raw `speaking` flow
+ * and the optional reply-level [replyActive] flow are false; when both are false it releases
+ * after [speakReleaseGraceMs]. Sherpa toggles the raw `speaking` flag per streamed clause, so
+ * clause gaps longer than the grace keep the phase latched through the reply's queue lifecycle
+ * (one reply is one hold), and extra `speaking` edges while latched are gated to a no-op. The
+ * reply flag cannot hold the latch forever: when raw `speaking` stayed false for
+ * [replyStuckTimeoutMs] while the reply flag never cleared, or when the last session ends with
+ * raw `speaking` false, the latch releases and the next raw edge latches again. While a session
+ * is open and speech shares the media stream, the release grace is at least [batchGapGraceMs] so
+ * the Stage's consecutive batches (announcement, reply, app phrase) stay one hold.
  *
  * Volume actions reuse [AudioCapture]'s field-hardened duck stack (depth, pending restore target,
  * crash marker): DUCK leaves the stream at [AudioCapture.DUCK_VOLUME_INDEX], MUTE at index 0.
- * PAUSE uses [MediaPauseController] and resumes only the exact session it paused; when no media
- * session can be paused it degrades honestly to DUCK for that phase. The firmware voice duck
- * ([AutoVoiceDuck]) stays orthogonal: while the firmware owns the voice duck the volume actions
- * are skipped (the firmware ducks at track level), while PAUSE still applies independently and is
- * deliberately not routed through the firmware lease's media lambdas (a late firmware apply must
- * never resume paused media).
+ * The stream that speech itself plays on (resolved by `ttsStreamType`, once per reconcile) is
+ * never volume-ducked by the speak phase: when it is the media stream, the speak phase hands any
+ * own hold back, lifts a hold owned by someone else (firmware-lease media fallback, session
+ * sync, capture window) to the driver's level without touching its depth, and asks other players
+ * to pause with transient audio focus instead; the next non-bypassed phase re-seats the hold.
+ * A lifted foreign hold is not a manual override: a knob change during the lift becomes the
+ * restore level, but the next listen phase ducks again, unlike an own hold, which the knob ends
+ * for the session.
+ * The listen phase and every route on a separate stream keep the DUCK/MUTE policy. A driver's manual
+ * STREAM_MUSIC change during a hold ends the hold for that session (the adopted level stays the
+ * restore target through [AudioCapture]), and later speaking edges or reconciles do not
+ * overwrite it. PAUSE uses [MediaPauseController] and resumes only the exact session it paused;
+ * when no media session can be paused it degrades honestly to DUCK for that phase. The firmware
+ * voice duck ([AutoVoiceDuck]) stays orthogonal: while the firmware owns the voice duck
+ * (`isActive()` or its lease is still awaiting settlement) volume actions and the transient
+ * focus substitute are skipped, while PAUSE still applies independently and is deliberately not
+ * routed through the firmware lease's media lambdas (a late firmware apply must never resume
+ * paused media).
  *
  * All state stays in memory and is guarded by one lock. Session/phase transitions reconcile
  * synchronously on the caller thread and preference-listener updates post to the coordinator scope,
  * with all framework calls fail-soft like [com.bydmate.app.data.automation.ActionDispatcher].
  * Nothing is persisted except the duck stack's existing crash marker.
  */
-@Suppress("LongParameterList") // policy collaborators and test seams
+@Suppress("LongParameterList", "TooManyFunctions") // policy collaborators, test seams and one state machine
 class AssistantMediaCoordinator(
     private val listenAction: () -> MediaAction,
     private val speakAction: () -> MediaAction,
@@ -45,11 +66,30 @@ class AssistantMediaCoordinator(
     prefs: SharedPreferences? = null,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
     private val speakReleaseGraceMs: Long = SPEAK_RELEASE_GRACE_MS,
+    // Legacy stream speech plays on (observed from the opened track, predicted before the first
+    // one), or null when unknown. When it is the media stream the speak phase never lowers it and
+    // uses transient audio focus instead.
+    private val ttsStreamType: () -> Int? = { null },
+    // True while the speech engine has an open speech-queue reply: set at [TtsEngine.startQueue]
+    // and cleared by the reply's queue drain (onDrained delivered to its installed listener) or by
+    // a call that stops/supersedes speech; a newer queue keeps it true and stale queues cannot
+    // clear it. It does not wait for first audio: the coordinator latches the speaking phase on
+    // the first raw `speaking=true` edge and then holds while this stays true. Null when the
+    // engine is not reply-tracked.
+    private val replyActive: StateFlow<Boolean>? = null,
+    // Upper bound for a reply flag that stays true while raw speaking is false (lost drain).
+    private val replyStuckTimeoutMs: Long = REPLY_STUCK_TIMEOUT_MS,
+    // Minimum release grace while a session is open and speech shares the media stream.
+    private val batchGapGraceMs: Long = BATCH_GAP_GRACE_MS,
 ) {
     private val stateLock = Any()
 
     // Guarded by stateLock.
     private var sessionDepth = 0
+    // Raw last value of the engine's `speaking` flow (dips between streamed clauses).
+    private var rawSpeaking = false
+    // Last value of the reply-level queue flow; keeps the latch across clause gaps.
+    private var replyActiveNow = false
     private var speakingActive = false
     private var speakingEpoch = 0
     private var speakingReleaseJob: Job? = null
@@ -61,16 +101,33 @@ class AssistantMediaCoordinator(
     private var ownSavedVolume: Int? = null
     private var pausedByUs = false
     private var lastSnapshot = ""
+    // Action and STREAM_MUSIC level of the volume hold currently seated by this coordinator; null
+    // when it holds no volume. Idempotent reconciliation skips re-applying an identical hold.
+    private var seatedAction: MediaAction? = null
+    private var appliedVolumeLevel: Int? = null
+    // Level the driver changed STREAM_MUSIC to by hand during a hold. Non-null ends volume holds
+    // for the rest of the session/phase and is cleared once the coordinator returns to idle.
+    private var manualOverrideLevel: Int? = null
+    private var transientFocusHeld = false
+    // True when a player was playing (or held a duck/pause) at the moment the transient focus was
+    // taken, i.e. the focus may really have paused something that must resume already ducked.
+    private var playerActiveAtFocus = false
+    // Speech stream resolved once per reconcile (framework lookups are not free).
+    private var resolvedTtsStream: Int? = null
 
     private val prefsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
         // SharedPreferences notifies listeners on the writer's thread (often main from Settings);
         // reconcile touches AudioManager and MediaSession binder services, so move it to scope.
-        if (VoiceAudioPrefs.isMediaActionKey(key)) scope.launch { onPrefsChanged() }
+        // The output route is included because it selects the stream speech plays on.
+        if (VoiceAudioPrefs.isMediaActionKey(key) || key == VoiceAudioPrefs.KEY_ASSISTANT_OUTPUT_ROUTE) {
+            scope.launch { onPrefsChanged() }
+        }
     }
 
     init {
         prefs?.registerOnSharedPreferenceChangeListener(prefsListener)
         scope.launch { speaking.collect(::onSpeakingChanged) }
+        replyActive?.let { flow -> scope.launch { flow.collect(::onReplyActiveChanged) } }
     }
 
     /** Marks the start of media-relevant assistant work (continuous session or choice turn). */
@@ -86,7 +143,10 @@ class AssistantMediaCoordinator(
     fun leaveSession() {
         synchronized(stateLock) {
             if (sessionDepth > 0) sessionDepth--
-            if (sessionDepth == 0) firmwareAwaiting = false
+            if (sessionDepth == 0) {
+                firmwareAwaiting = false
+                if (!rawSpeaking) releaseSpeakLatchLocked()
+            }
             reconcileLocked()
         }
     }
@@ -108,32 +168,68 @@ class AssistantMediaCoordinator(
 
     private fun onSpeakingChanged(active: Boolean) {
         synchronized(stateLock) {
-            speakingEpoch++
-            val epoch = speakingEpoch
-            speakingReleaseJob?.cancel()
-            speakingReleaseJob = null
-            if (active) {
-                speakingActive = true
-                reconcileLocked()
-                return
-            }
-            if (!speakingActive) return
-            if (speakReleaseGraceMs <= 0L) {
-                speakingActive = false
-                reconcileLocked()
-                return
-            }
-            speakingReleaseJob = scope.launch {
-                delay(speakReleaseGraceMs)
-                synchronized(stateLock) {
-                    if (speakingEpoch == epoch) {
-                        speakingReleaseJob = null
-                        speakingActive = false
-                        reconcileLocked()
-                    }
+            rawSpeaking = active
+            evaluateSpeakingLatchLocked()
+        }
+    }
+
+    private fun onReplyActiveChanged(active: Boolean) {
+        synchronized(stateLock) {
+            replyActiveNow = active
+            evaluateSpeakingLatchLocked()
+        }
+    }
+
+    // Latches the speaking phase on the first real audio edge and holds it while either the raw
+    // speaking flag or the reply-level queue flow is active, so clause gaps and per-message
+    // boundaries inside one reply keep one hold. Extra edges while latched are no-ops; the phase
+    // releases after the release grace once both inputs are false, and after replyStuckTimeoutMs
+    // when only the reply flag is left true (its drain callback was lost).
+    private fun evaluateSpeakingLatchLocked() {
+        speakingEpoch++
+        val epoch = speakingEpoch
+        speakingReleaseJob?.cancel()
+        speakingReleaseJob = null
+        if (rawSpeaking) {
+            if (speakingActive) return
+            speakingActive = true
+            reconcileLocked()
+            return
+        }
+        if (!speakingActive) return
+        val delayMs = if (replyActiveNow) replyStuckTimeoutMs else releaseGraceMsLocked()
+        if (delayMs <= 0L) {
+            speakingActive = false
+            reconcileLocked()
+            return
+        }
+        speakingReleaseJob = scope.launch {
+            delay(delayMs)
+            synchronized(stateLock) {
+                if (speakingEpoch == epoch) {
+                    speakingReleaseJob = null
+                    speakingActive = false
+                    reconcileLocked()
                 }
             }
         }
+    }
+
+    // Drops the speaking latch and invalidates a pending release; the caller reconciles.
+    private fun releaseSpeakLatchLocked() {
+        if (!speakingActive) return
+        speakingEpoch++
+        speakingReleaseJob?.cancel()
+        speakingReleaseJob = null
+        speakingActive = false
+    }
+
+    // Batches of one turn arrive as separate queues, so on the shared stream the grace must also
+    // bridge a tool round between them: a release there costs a focus abandon/request cycle.
+    private fun releaseGraceMsLocked(): Long {
+        if (speakReleaseGraceMs <= 0L || sessionDepth == 0) return speakReleaseGraceMs
+        refreshTtsStreamLocked()
+        return if (speechSharesMediaStream()) maxOf(speakReleaseGraceMs, batchGapGraceMs) else speakReleaseGraceMs
     }
 
     private fun desiredActionLocked(): MediaAction? = when {
@@ -143,62 +239,173 @@ class AssistantMediaCoordinator(
     }
 
     private fun reconcileLocked() {
+        refreshTtsStreamLocked()
+        detectManualVolumeOverrideLocked()
         val desired = desiredActionLocked()
+        val keepVolumeHold = manualOverrideLevel == null && !speechSharesMediaStream()
         when (desired) {
             null -> {
+                syncTransientFocusLocked(false)
+                manualOverrideLevel = null
                 releaseOwnVolumeLocked()
-                if (pausedByUs) {
-                    pausedByUs = false
-                    runCatching { pauser.resume() }
-                }
+                resumePausedLocked()
             }
-            MediaAction.PAUSE -> {
-                if (pausedByUs) {
-                    releaseOwnVolumeLocked()
-                } else if (runCatching { pauser.pause() }.getOrDefault(false)) {
-                    pausedByUs = true
-                    // Playback stopped: hand back our own volume hold so resume uses the user's
-                    // level unless the next phase asks for a duck.
-                    releaseOwnVolumeLocked()
-                } else {
-                    applyVolumeLocked(MediaAction.DUCK)
-                }
-            }
+            MediaAction.PAUSE -> reconcilePauseLocked(keepVolumeHold)
             MediaAction.DUCK, MediaAction.MUTE -> {
-                // Settle the wanted volume BEFORE resuming: playback must never come back at
-                // full volume for a moment and then drop when leaving the pause phase. While our
-                // pause is still holding the player, the stream is not "active", so the hold must
-                // include paused playback explicitly.
-                val resuming = pausedByUs
-                applyVolumeLocked(desired, forceWhilePaused = resuming)
-                if (resuming) {
-                    pausedByUs = false
-                    runCatching { pauser.resume() }
-                }
+                if (keepVolumeHold) settleVolumeHoldLocked(desired) else bypassVolumeHoldLocked()
             }
         }
         logSnapshotLocked(desired)
     }
 
+    private fun reconcilePauseLocked(keepVolumeHold: Boolean) {
+        // A focus substitute we held was pausing the player: capture it before abandoning focus so
+        // the DUCK fallback below still settles the stream while the player is not active yet.
+        val focusPausedPlayer = transientFocusHeld && playerActiveAtFocus
+        syncTransientFocusLocked(false)
+        if (pausedByUs) {
+            releaseOwnVolumeLocked()
+            liftForeignHoldForSharedSpeechLocked()
+        } else if (runCatching { pauser.pause() }.getOrDefault(false)) {
+            pausedByUs = true
+            // Playback stopped: hand back our own volume hold so resume uses the user's
+            // level unless the next phase asks for a duck.
+            releaseOwnVolumeLocked()
+            liftForeignHoldForSharedSpeechLocked()
+        } else if (keepVolumeHold) {
+            applyVolumeLocked(MediaAction.DUCK, forceWhilePaused = pausedByUs || focusPausedPlayer)
+        } else {
+            bypassVolumeHoldLocked()
+        }
+    }
+
+    // Never lower the stream speech plays on, and never re-hold after the driver took the volume
+    // by hand: hand the level back and (for a shared speech stream) ask other players to pause
+    // with transient focus instead. Skipped entirely while the firmware owns the voice duck.
+    private fun bypassVolumeHoldLocked() {
+        if (firmwareOwnsDuck()) {
+            syncTransientFocusLocked(false)
+        } else {
+            val wantTransientFocus = manualOverrideLevel == null && speechSharesMediaStream()
+            syncTransientFocusLocked(wantTransientFocus)
+            releaseOwnVolumeLocked()
+            if (wantTransientFocus) liftForeignHoldLocked()
+        }
+        // A player we paused stays paused while our focus substitute is up: resuming it would make
+        // it re-request focus and play over the agent.
+        if (!transientFocusHeld) resumePausedLocked()
+    }
+
+    // A hold this coordinator did not seat (firmware-lease media fallback, session sync, capture
+    // window, automation speak) would keep the agent's own shared stream at the duck index. Raise
+    // it to the restore level without touching its depth; the next settle re-seats it.
+    private fun liftForeignHoldLocked() {
+        if (!runCatching { audioCapture.isDuckActive() }.getOrDefault(false)) return
+        runCatching { audioCapture.setDuckLevel(Int.MAX_VALUE) }
+    }
+
+    // PAUSE silences the music but not a foreign hold, which would still lower the shared speech
+    // stream; same conditions as the bypass path.
+    private fun liftForeignHoldForSharedSpeechLocked() {
+        if (manualOverrideLevel != null || firmwareOwnsDuck() || !speechSharesMediaStream()) return
+        liftForeignHoldLocked()
+    }
+
+    private fun settleVolumeHoldLocked(desired: MediaAction) {
+        // Settle the wanted volume BEFORE abandoning the focus substitute or resuming playback:
+        // media must never come back at full volume for a moment and then drop when leaving the
+        // pause or shared-stream speech phase. Both our own pause and our transient focus keep
+        // the player inactive, so the hold must include paused playback explicitly: the stream
+        // is not "active" until the focus is abandoned and the media player resumes. A focus
+        // taken while nothing played paused nothing, so it must not force a hold (no pumping).
+        val resumingPause = pausedByUs
+        val focusPausedPlayer = transientFocusHeld && playerActiveAtFocus
+        applyVolumeLocked(desired, forceWhilePaused = resumingPause || focusPausedPlayer)
+        syncTransientFocusLocked(false)
+        if (resumingPause) {
+            pausedByUs = false
+            runCatching { pauser.resume() }
+        }
+    }
+
+    /** True while the firmware voice duck owns media handling, or may take it after settling. */
+    private fun firmwareOwnsDuck(): Boolean =
+        firmwareAwaiting || runCatching { autoVoiceDuck.isActive() }.getOrDefault(false)
+
+    /** Ends the volume hold for the session when the driver changed STREAM_MUSIC by hand. */
+    private fun detectManualVolumeOverrideLocked() {
+        if (appliedVolumeLevel == null || manualOverrideLevel != null) return
+        val changed = runCatching { audioCapture.detectManualVolumeChange() }.getOrNull() ?: return
+        manualOverrideLevel = changed
+        releaseOwnVolumeLocked()
+    }
+
+    private fun refreshTtsStreamLocked() {
+        resolvedTtsStream = runCatching { ttsStreamType() }.getOrNull()
+    }
+
+    /** True while the TTS speaks on the same stream the media volume policy lowers. */
+    private fun speechSharesMediaStream(): Boolean =
+        speakingActive && resolvedTtsStream == AudioManager.STREAM_MUSIC
+
+    // Requests or abandons the transient media focus substitute. Never held while the firmware
+    // owns the voice duck (ADR-013 §3 orthogonality); an already held focus is abandoned when the
+    // firmware takes over.
+    private fun syncTransientFocusLocked(want: Boolean) {
+        val effective = want && !firmwareOwnsDuck()
+        if (effective) {
+            if (!transientFocusHeld) {
+                playerActiveAtFocus = pausedByUs || ownSavedVolume != null || isMediaPlayingLocked()
+                transientFocusHeld = runCatching { audioCapture.requestTransientMediaFocus() }.getOrDefault(false)
+            }
+        } else if (transientFocusHeld) {
+            transientFocusHeld = false
+            playerActiveAtFocus = false
+            runCatching { audioCapture.abandonTransientMediaFocus() }
+        }
+    }
+
+    // A live duck of any owner means a player was active when it was taken.
+    private fun isMediaPlayingLocked(): Boolean =
+        runCatching { audioCapture.isDuckActive() || audioCapture.isMusicPlaying() }.getOrDefault(false)
+
+    private fun resumePausedLocked() {
+        if (!pausedByUs) return
+        pausedByUs = false
+        runCatching { pauser.resume() }
+    }
+
     private fun applyVolumeLocked(action: MediaAction, forceWhilePaused: Boolean = false) {
-        if (autoVoiceDuck.isActive() || firmwareAwaiting) return
+        if (firmwareOwnsDuck()) return
         val target = VoiceAudioPrefs.volumeTarget(action)
+        val alreadySeated = seatedAction == action && appliedVolumeLevel == target &&
+            runCatching { audioCapture.isDuckActive() }.getOrDefault(false)
+        if (alreadySeated) return
         val saved = runCatching {
             audioCapture.duckForLevel(target, includePaused = forceWhilePaused)
         }.getOrNull()
         if (saved != null) ownSavedVolume = saved
+        val holdLive = runCatching { audioCapture.isDuckActive() }.getOrDefault(false)
+        seatedAction = if (holdLive) action else null
+        appliedVolumeLevel = if (holdLive) target else null
     }
 
     private fun releaseOwnVolumeLocked() {
+        seatedAction = null
+        appliedVolumeLevel = null
         val saved = ownSavedVolume ?: return
         ownSavedVolume = null
         runCatching { audioCapture.restoreMusic(saved) }
     }
 
     private fun logSnapshotLocked(desired: MediaAction?) {
+        val ttsStream = resolvedTtsStream
+        val sharesMedia = speechSharesMediaStream()
         val snapshot = "desired=$desired session=$sessionDepth speaking=$speakingActive " +
-            "paused=$pausedByUs ownHold=$ownSavedVolume firmwareActive=${autoVoiceDuck.isActive()} " +
-            "awaiting=$firmwareAwaiting"
+            "reply=$replyActiveNow paused=$pausedByUs ownHold=$ownSavedVolume " +
+            "firmwareActive=${autoVoiceDuck.isActive()} awaiting=$firmwareAwaiting " +
+            "ttsStream=${ttsStream ?: "unknown"} sharesMedia=$sharesMedia seated=$seatedAction " +
+            "override=$manualOverrideLevel focus=$transientFocusHeld"
         if (snapshot == lastSnapshot) return
         lastSnapshot = snapshot
         Trace.event(
@@ -207,18 +414,28 @@ class AssistantMediaCoordinator(
             "desired" to (desired?.prefValue ?: "none"),
             "session" to sessionDepth,
             "speaking" to speakingActive,
+            "reply" to replyActiveNow,
             "paused" to pausedByUs,
             "own_hold" to ownSavedVolume,
             "firmware" to autoVoiceDuck.isActive(),
             "awaiting" to firmwareAwaiting,
+            "tts_stream" to (ttsStream ?: "unknown"),
+            "shares_media" to sharesMedia,
+            "seated" to (seatedAction?.prefValue ?: "none"),
+            "override" to manualOverrideLevel,
+            "focus" to transientFocusHeld,
         )
         Log.i(TAG, "reconcile: $snapshot")
     }
 
     private companion object {
         private const val TAG = "AssistantMedia"
-        // Short release grace so the gap between streamed clauses or separate replies does not
-        // flap the media between speaking and listening actions.
+        // Release grace after speech really ends (raw speaking false and the reply queue no
+        // longer active) so a separate reply close behind does not flap the media.
         private const val SPEAK_RELEASE_GRACE_MS = 400L
+        // Raw speaking false this long with the reply flag still true means the drain was lost.
+        private const val REPLY_STUCK_TIMEOUT_MS = 12_000L
+        // Covers a tool round between Stage batches of one turn on the shared stream.
+        private const val BATCH_GAP_GRACE_MS = 1_500L
     }
 }

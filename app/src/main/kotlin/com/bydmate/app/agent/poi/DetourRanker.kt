@@ -8,8 +8,8 @@ import com.bydmate.app.data.automation.PlaceGeometry
  * The route is the chain of known anchors (start, the stops the app added, destination), not the
  * driven polyline: Maps exposes no active-route geometry, so the measurement is the triangle excess
  * `|a→c| + |c→b| − |a→b|` over the straight line between two anchors. That *underestimates* a real
- * detour and is therefore labelled [DetourBasis.ESTIMATE] — the tool must say "оценка" and must
- * never print it as traffic-aware. A traffic-aware backend replaces this ranking with real route
+ * detour and is therefore labelled [DetourBasis.ESTIMATE] — the tool must present it as an
+ * estimate and must never print it as traffic-aware. A traffic-aware backend replaces this ranking with real route
  * times (U9b) and keeps the same result shape.
  *
  * Pure and deterministic: no Android types, no clock, no I/O, so the contract is unit-testable.

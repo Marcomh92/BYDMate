@@ -12,6 +12,11 @@ data class ActiveRoute(
     val stops: List<String> = emptyList(),
     val arrivalBatteryPct: Int? = null,
     val rangeOk: Boolean? = null,
+    /**
+     * True when the navigation source stopped updating and the fields are the last known ones;
+     * the route is still treated as active until it ends or ten minutes pass without an update.
+     */
+    val isStale: Boolean = false,
 )
 
 /** Outcome of reading the active route state. */

@@ -15,6 +15,8 @@ import com.bydmate.app.agent.nav.NavigationResult
 import com.bydmate.app.agent.nav.NavigationStateStore
 import com.bydmate.app.agent.nav.NavigationUriLauncher
 import com.bydmate.app.agent.nav.guidanceFamily
+import com.bydmate.app.agent.nav.parseRouteCoordinates
+import com.bydmate.app.agent.poi.RouteAnchor
 import com.bydmate.app.assistant.core.ConversationEvent
 import com.bydmate.app.assistant.core.ConversationEvents
 import com.bydmate.app.assistant.ports.AddressResolveOutcome
@@ -53,6 +55,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * [RouteLauncherPort] over `agent.nav`: the one route-start path for `navigate`, entity-card
@@ -67,18 +70,27 @@ import kotlinx.coroutines.launch
  * - `via` waypoints use the provider's own waypoint support (Google Maps); a navigator without
  *   waypoint support reports [RouteLaunchFailure.UNSUPPORTED] instead of starting a route without
  *   them; stops the navigator dropped from its route link are reported as warnings, never hidden;
- * - `add_stop` requires a live tracked route (young, non-blank destination, compatible with the
- *   active guidance family when the hub holds one) and re-issues the whole route through the
- *   provider (INV-307); there is no `clear` command;
+ * - `add_stop` requires a live tracked route (young, non-blank destination; read through
+ *   [liveForRouteRead] so another navigator's hub guidance never hides it) and re-issues the
+ *   whole route through the provider (INV-307); there is no `clear` command;
  * - route state is committed only by a successful launch, inside the providers, through
- *   [NavigationStateStore] (INV-327); after a successful start of a coordinate destination the
- *   tracked destination is relabelled with the destination's label, keeping the provider's
- *   coordinates, so `route_status` and the route-ended event name the place (Appendix A/B);
- * - a started route's assessment comes from [TravelTimePort]: `etaMin` only when the estimate
- *   computed minutes, never invented (Section 4.13); a text-only destination is not assessed
- *   because no point is known for it;
- * - the foreground check runs in the background after a successful launch and never blocks or
- *   changes the outcome: when the navigator is not in the foreground within [FOREGROUND_WAIT_MS],
+ *   [NavigationStateStore] (INV-327); after a successful start the tracked destination is
+ *   relabelled with the destination's label and carries the destination's coordinates from the
+ *   resolution - the resolved point itself, or a text destination re-geocoded through
+ *   [GeocodeChain] when the provider stored none - so `route_status`, the route-ended event and
+ *   route-relative searches name and locate the place (Appendix A/B);
+ * - a started route's assessment comes from [TravelTimePort] after the route has launched and
+ *   outside the split launch flow, with a [ASSESSMENT_BUDGET_MS] budget: `etaMin` only when the
+ *   estimate computed minutes, never invented (Section 4.13); over-budget or failed assessments
+ *   omit the range fields instead of blocking the launch or outliving the tool timeout; a
+ *   text-only destination is not assessed because no point is known for it; post-launch
+ *   re-geocoding and assessment share the remaining time up to
+ *   [RouteLaunchRequest.postLaunchDeadlineMs] when the caller sets one;
+ * - a start whose destination or stop is text the navigator must resolve, or was flagged
+ *   approximate by the resolver, returns [RouteLaunchOutcome.Started.approximate] = true;
+ * - the foreground check is scheduled right after the provider launch, while the launch
+ *   timestamp is current, and runs in the background; it never blocks or changes the outcome:
+ *   when the navigator is not in the foreground within [FOREGROUND_WAIT_MS],
  *   [NavigationEventSink] receives the `navigator did not come to the foreground` event for the
  *   next turn.
  *
@@ -358,15 +370,25 @@ class RouteStarter(
         if (destination.isEmpty()) return RouteLaunchOutcome.Failure(RouteLaunchFailure.FAILED)
         val waypoints = request.via.map(::routingText).filter { it.isNotEmpty() }
         val autoGoSupported = provider.id == RouteNavigatorUris.YANDEX
-        return launchWithSplit(go = request.autoGo, autoGoSupported = autoGoSupported) {
+        val approximate = isApproximateStart(request)
+        val outcome = launchWithSplit(go = request.autoGo, autoGoSupported = autoGoSupported) {
             when (val result = provider.execute(NavigationCommand.Start(destination = destination, waypoints = waypoints))) {
-                is NavigationResult.Ok -> startedOutcome(provider, request.destination)
-                is NavigationResult.Degraded -> degradedStart(provider, request.destination, result)
+                is NavigationResult.Ok -> startedOutcome(provider, request.destination, approximate = approximate)
+                is NavigationResult.Degraded -> degradedStart(provider, request.destination, result, approximate)
                 is NavigationResult.Unsupported -> RouteLaunchOutcome.Failure(RouteLaunchFailure.UNSUPPORTED)
                 is NavigationResult.Failed -> launchFailure(result.reason)
             }
         }
+        if (outcome !is RouteLaunchOutcome.Started) return outcome
+        val deadlineMs = request.postLaunchDeadlineMs
+        commitTrackedDestination(provider.id, request.destination, deadlineMs)
+        return outcome.copy(assessment = assessWithinBudget(request.destination, deadlineMs))
     }
+
+    /** True when the destination or any stop is text or was flagged approximate by the resolver. */
+    private fun isApproximateStart(request: RouteLaunchRequest): Boolean =
+        request.approximate || request.destination is RouteDestination.Text ||
+            request.via.any { it is RouteDestination.Text }
 
     /**
      * Runs one route-start attempt through [NavigateSplitFlow], the same split-aware flow the
@@ -440,13 +462,14 @@ class RouteStarter(
     private fun RouteLaunchFailure.isTransient(): Boolean =
         this == RouteLaunchFailure.LAUNCH_FAILED || this == RouteLaunchFailure.FAILED
 
-    private suspend fun degradedStart(
+    private fun degradedStart(
         provider: NavigationProvider,
         destination: RouteDestination,
         result: NavigationResult.Degraded,
+        approximate: Boolean,
     ): RouteLaunchOutcome = if (provider.id == GoogleMapsNavigationProvider.ID) {
         // Google Maps started the route but dropped stops that did not fit its route link (INV-307).
-        startedOutcome(provider, destination, droppedWaypointWarnings(result.reason))
+        startedOutcome(provider, destination, droppedWaypointWarnings(result.reason), approximate)
     } else {
         // A legacy navigator opened its search screen: no route is running (INV-307 honesty).
         Log.i(TAG, "start degraded by ${provider.id}: ${result.reason}")
@@ -466,20 +489,19 @@ class RouteStarter(
         return listOf(text)
     }
 
-    private suspend fun startedOutcome(
+    private fun startedOutcome(
         provider: NavigationProvider,
         destination: RouteDestination,
         warnings: List<String> = emptyList(),
+        approximate: Boolean = false,
     ): RouteLaunchOutcome {
-        if (destination is RouteDestination.Coordinates) {
-            restoreTrackedDestination(provider.id, destination.label)
-        }
+        // Scheduled here, right after provider.execute, so the foreground window starts at the launch.
         checkForeground(provider.id)
         return RouteLaunchOutcome.Started(
             provider = providerName(provider.id),
             destination = destination.label,
-            assessment = assess(destination),
             warnings = warnings,
+            approximate = approximate,
         )
     }
 
@@ -499,9 +521,13 @@ class RouteStarter(
         )
         return when (result) {
             is NavigationResult.Ok -> stopAdded(provider, request.destination, route.destination)
-            is NavigationResult.Degraded ->
-                // Google re-issued the route without a stop that did not fit its link limit: not added.
+            is NavigationResult.Degraded -> {
+                // Google re-issued the route without a stop that did not fit its link limit: not
+                // added, but the provider already replaced the tracked route, so the running
+                // route keeps its human destination label.
+                restoreTrackedDestinationLabel(provider.id, route.destination)
                 RouteLaunchOutcome.Failure(RouteLaunchFailure.UNSUPPORTED)
+            }
             is NavigationResult.Unsupported -> RouteLaunchOutcome.Failure(RouteLaunchFailure.UNSUPPORTED)
             is NavigationResult.Failed -> launchFailure(result.reason)
         }
@@ -509,12 +535,12 @@ class RouteStarter(
 
     /**
      * Destination text for re-issuing the tracked route: its coordinates when known, because the
-     * tracked destination itself is the human label after a start; the stored text otherwise.
+     * tracked destination itself is the human label after a start; the routing query otherwise.
      */
     private fun reissueDestination(route: NavigationStateStore.Route): String {
         val lat = route.destinationLat
         val lon = route.destinationLon
-        return if (lat != null && lon != null) formatCoordinates(lat, lon) else route.destination
+        return if (lat != null && lon != null) formatCoordinates(lat, lon) else route.destinationQuery
     }
 
     private fun stopAdded(
@@ -522,28 +548,104 @@ class RouteStarter(
         stop: RouteDestination,
         routeLabel: String,
     ): RouteLaunchOutcome {
-        restoreTrackedDestination(provider.id, routeLabel)
+        restoreTrackedDestinationLabel(provider.id, routeLabel)
         checkForeground(provider.id)
         return RouteLaunchOutcome.StopAdded(provider = providerName(provider.id), destination = stop.label)
     }
 
     /**
-     * Restores the human destination text after the provider stored its routing text (`lat,lon`
-     * or the query). Coordinates and waypoints stay in the provider's record, so `add_stop`
-     * re-issues by coordinates while `route_status` and the route-ended event name the place
-     * (Appendix A/B).
+     * Commits the human destination label and coordinates to the tracked route after a
+     * successful start. The provider stored its routing text (`lat,lon` or the query); the label
+     * is written first, before any suspension, so the route store does not keep that routing
+     * text as the displayed destination across a geocode wait, while the text itself moves to
+     * [NavigationStateStore.Route.routingQuery] for any later re-geocode, and the coordinates
+     * follow from the resolved [destination] itself or from re-geocoding a text destination
+     * through [GeocodeChain]. Coordinates the provider already stored stay when no anchor is
+     * known. [deadlineMs], when set, bounds the re-geocode to the remaining post-launch budget.
      */
-    private fun restoreTrackedDestination(providerId: String, label: String) {
+    private suspend fun commitTrackedDestination(
+        providerId: String,
+        destination: RouteDestination,
+        deadlineMs: Long? = null,
+    ) {
+        val human = destination.label.trim()
+        if (human.isEmpty()) return
+        val tracked = state.current() ?: return
+        if (tracked.providerId != providerId) return
+        if (tracked.destination != human) state.set(tracked.relabeled(human))
+        if (tracked.destinationLat != null && tracked.destinationLon != null) return
+        val anchor = destinationAnchor(destination, deadlineMs) ?: return
+        val latest = state.current() ?: return
+        if (latest.providerId != providerId || latest.destination != human) return
+        if (latest.destinationLat != null && latest.destinationLon != null) return
+        state.set(latest.copy(destinationLat = anchor.lat, destinationLon = anchor.lon))
+    }
+
+    /**
+     * Coordinates of [destination]: the resolved point for coordinates, `lat,lon` text as is,
+     * and any other text through the geocode chain (Google Places text search, then the Android
+     * Geocoder), never the city-level weather geocoder.
+     */
+    private suspend fun destinationAnchor(
+        destination: RouteDestination,
+        deadlineMs: Long?,
+    ): RouteAnchor? = when (destination) {
+        is RouteDestination.Coordinates -> RouteAnchor(destination.lat, destination.lon)
+        is RouteDestination.Text -> {
+            val parsed = parseRouteCoordinates(destination.query)
+            if (parsed != null) {
+                RouteAnchor(parsed.first, parsed.second)
+            } else {
+                resolveTextAnchor(destination.query, deadlineMs)
+            }
+        }
+    }
+
+    @Suppress("TooGenericExceptionCaught") // a failed re-geocode leaves the coordinates unknown
+    private suspend fun resolveTextAnchor(query: String, deadlineMs: Long?): RouteAnchor? {
+        val budgetMs = postLaunchBudgetMs(deadlineMs, DESTINATION_ANCHOR_TIMEOUT_MS)
+        if (budgetMs <= 0L) return null
+        return try {
+            withTimeoutOrNull(budgetMs) { geocode.anchor(query) }
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (error: Exception) {
+            Log.w(TAG, "destination re-geocode failed: ${error.javaClass.simpleName}")
+            null
+        }
+    }
+
+    /**
+     * Time left for post-launch enrichment: [fallbackMs] when no [deadlineMs] is set, otherwise
+     * the remaining time up to [deadlineMs] capped at [fallbackMs] (never negative).
+     */
+    private fun postLaunchBudgetMs(deadlineMs: Long?, fallbackMs: Long): Long =
+        if (deadlineMs == null) fallbackMs else (deadlineMs - nowMs()).coerceIn(0L, fallbackMs)
+
+    /**
+     * Restores the human destination label after `add_stop` re-issued the route through the
+     * provider; the stored coordinates stay as they are, so `add_stop` re-issues by coordinates
+     * while `route_status` and the route-ended event name the place (Appendix A/B).
+     */
+    private fun restoreTrackedDestinationLabel(providerId: String, label: String) {
         val human = label.trim()
         if (human.isEmpty()) return
         val tracked = state.current() ?: return
         if (tracked.providerId != providerId || tracked.destination == human) return
-        state.set(tracked.copy(destination = human))
+        state.set(tracked.relabeled(human))
     }
 
-    /** The tracked route when it is live for the guidance family the hub holds. */
+    /** [human] as the displayed destination; the text the route was issued with moves to the routing query. */
+    private fun NavigationStateStore.Route.relabeled(human: String): NavigationStateStore.Route =
+        copy(destination = human, routingQuery = routingQuery ?: destination)
+
+    /**
+     * The tracked route for `add_stop`: the app-started route as the status readers see it
+     * ([liveForRouteRead]), so another navigator's guidance in the hub never hides it. The
+     * reissue path uses the stored coordinates or destination text, not hub guidance.
+     */
     private fun liveRoute(): NavigationStateStore.Route? =
-        state.current().liveForGuidance(nowMs(), NavGuidanceHub.activeFamily())
+        state.current().liveForRouteRead(NavGuidanceHub.activeFamily())
 
     private suspend fun preview(request: RouteLaunchRequest): RouteLaunchOutcome {
         val provider = resolveProvider(request.app)
@@ -671,18 +773,23 @@ class RouteStarter(
             .toPlainString()
 
     @Suppress("TooGenericExceptionCaught") // a failing estimate leaves the assessment empty; the launch result stands
-    private suspend fun assess(destination: RouteDestination): RouteAssessment {
+    private suspend fun assessWithinBudget(destination: RouteDestination, deadlineMs: Long?): RouteAssessment {
         // A text-only destination has no located target, so no estimate can be computed for it.
         if (destination !is RouteDestination.Coordinates) return RouteAssessment()
-        val outcome = try {
-            travelTime.estimate(TravelTimeRequest(destination))
+        val budgetMs = postLaunchBudgetMs(deadlineMs, ASSESSMENT_BUDGET_MS)
+        if (budgetMs <= 0L) return RouteAssessment()
+        return try {
+            withTimeoutOrNull(budgetMs) { estimateAssessment(destination) } ?: RouteAssessment()
         } catch (cancel: CancellationException) {
             throw cancel
         } catch (error: Exception) {
             Log.w(TAG, "route assessment failed: ${error.javaClass.simpleName}")
-            return RouteAssessment()
+            RouteAssessment()
         }
-        return when (outcome) {
+    }
+
+    private suspend fun estimateAssessment(destination: RouteDestination): RouteAssessment =
+        when (val outcome = travelTime.estimate(TravelTimeRequest(destination))) {
             is TravelTimeOutcome.Estimate -> RouteAssessment(
                 etaMin = outcome.estimate.minutes,
                 arrivalBatteryPct = outcome.estimate.arrivalBatteryPct,
@@ -690,7 +797,6 @@ class RouteStarter(
             )
             is TravelTimeOutcome.Failure -> RouteAssessment()
         }
-    }
 
     private fun launchFailure(reason: String): RouteLaunchOutcome = when (reason) {
         FAILED_NOT_INSTALLED_GOOGLE, FAILED_NOT_INSTALLED_LEGACY ->
@@ -805,6 +911,19 @@ class RouteStarter(
         /** Prefix of the Google Maps `Degraded` reason carrying the number of dropped waypoints. */
         const val DROPPED_WAYPOINTS_PREFIX = "waypoints_dropped_"
 
+        /**
+         * Budget for re-geocoding a text destination after the route already started: a slow
+         * geocode leaves the tracked destination's coordinates unknown instead of delaying the
+         * launch result.
+         */
+        const val DESTINATION_ANCHOR_TIMEOUT_MS = 2_000L
+
+        /**
+         * Budget for the post-launch detour/range assessment: a slow estimate omits the range
+         * fields instead of making the tool time out after the route has already started.
+         */
+        const val ASSESSMENT_BUDGET_MS = 2_000L
+
         // Model-facing navigator ids (NavigationProvider.id documentation; Appendix A `provider`).
         const val NAVIGATOR_GOOGLE_MAPS = "google_maps"
         const val NAVIGATOR_YANDEX_NAVI = "yandex_navi"
@@ -840,21 +959,32 @@ class RouteStarter(
 }
 
 /**
- * The tracked route when it is live for [hubFamily]: young enough (within
- * [NavigationStateStore.MAX_ROUTE_AGE_MS]), with a non-blank destination and compatible with the
- * guidance family the hub holds whenever it holds one. Shared by the route launcher (`add_stop`)
- * and the route status service so both read the route store the same way.
+ * The tracked route when it is live for [hubFamily]: with a non-blank destination and compatible
+ * with the guidance family the hub holds whenever it holds one. There is no age cut here: the
+ * end watcher owns the four-hour ceiling ([NavigationStateStore.MAX_ROUTE_AGE_MS]) and keeps a
+ * moving car's route, so a reader must not hide it earlier.
+ * Family-filtered base of [liveForRouteRead], which `add_stop` and the status/context readers use
+ * so another navigator's hub guidance never hides an app-started route.
  */
 internal fun NavigationStateStore.Route?.liveForGuidance(
-    nowMs: Long,
     hubFamily: NavGuidanceHub.GuidanceFamily?,
 ): NavigationStateStore.Route? {
     val route = this ?: return null
-    if (nowMs - route.startedAtMs > NavigationStateStore.MAX_ROUTE_AGE_MS) return null
     if (route.destination.isBlank()) return null
     if (hubFamily != null && route.guidanceFamily() != hubFamily) return null
     return route
 }
+
+/**
+ * The stored route as the status and context readers see it: live for [hubFamily] when it
+ * matches, otherwise live on its own (destination only). A route the app started must
+ * stay visible to `route_status` and `<context route>` even while the hub's guidance family
+ * names another navigator, so the family filter never hides it; callers must then ignore the
+ * other family's hub guidance.
+ */
+internal fun NavigationStateStore.Route?.liveForRouteRead(
+    hubFamily: NavGuidanceHub.GuidanceFamily?,
+): NavigationStateStore.Route? = liveForGuidance(hubFamily) ?: liveForGuidance(hubFamily = null)
 
 /**
  * Sink for navigation events the assistant queues for the next turn (Section 4.13, Appendix B):

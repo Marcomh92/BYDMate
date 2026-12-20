@@ -31,11 +31,11 @@ Kotlin, Jetpack Compose (Material3), Android 10+. Gradle build. Vehicle data is 
 - **Allow-list** — the closed set of vehicle commands the app may send; anything else is refused (DPP-002)
 - **Snapshot** — the latest vehicle-data sample held by the service; a missing or stale snapshot blocks gated actions (DPP-003)
 - **Turn** — one assistant exchange (up to 8 model rounds) ending in the single spoken final reply (`assistant/core/TurnRunner.kt`); only the final reply and app catalog phrases are spoken (AV-14)
-- **Stage** — the speech/screen timeline (`assistant/stage/`): a card becomes visible at the first audio of its anchor message, or at display when TTS is off (AV-01)
+- **Stage** — the speech/screen timeline (`assistant/stage/`): a card becomes visible at the first audio of its anchor message, or at display when TTS is off, and only once the card surface confirms attach (AV-01)
 - **Entity ref** — a per-conversation handle (`p`/`c`/`a`/`w` + counter, `assistant/entities/EntityRef.kt`) returned instead of raw data; tools take refs, contact numbers stay masked model-side (AV-05)
 - **Info card** — a native-template card in the single `ui/assistant` card window (entity/list/confirmation/info), shown by card tools, the default-card policy, or the sensitive-action gate; visible time is the "Card time" setting (default 15 s, +10 s for lists/confirmations); cards never scroll and never take focus (AV-02, AV-12)
 - **Route facts** — live Google Maps destination/remaining time/remaining distance/arrival reported to the assistant (`navdata/NavRouteFacts.kt`); facts expire after 90 s (`ROUTE_FACTS_TIMEOUT_MS`), distinct from the tracked route's 4 h freshness (`NavigationStateStore.MAX_ROUTE_AGE_MS`); unknown fields are omitted, never fabricated (INV-308)
-- **Multiple matches** — a lookup result carrying refs plus labels (`multiple`, no screen, no dial) resolved later by ref/selection or an explicit `show_list` card (ADR-015 kept, ADR-016)
+- **Multiple matches** — a lookup result carrying refs plus labels (`multiple`, no screen, no dial) resolved later by ref/selection or an explicit `show_list` card (ADR-015 kept, ADR-016); with cards off, options named in the spoken reply are recorded as list items so a voice pick satisfies the two-step gate (AV-04)
 
 ## Where to start
 

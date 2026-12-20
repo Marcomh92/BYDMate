@@ -361,8 +361,8 @@ internal class GigaAmAsrEngine @Suppress("LongParameterList") constructor(
         private const val NANOS_PER_MS = 1_000_000L
 
         // Silero VAD tuning against field defect APK 335: default threshold=0.5 clipped soft
-        // speech onsets ("лышишь меня"); default minSilenceDuration=0.25s split phrases
-        // mid-sentence ("в том это где").
+        // speech onsets (a softly started phrase like "do you hear me"); default
+        // minSilenceDuration=0.25s split phrases mid-sentence (a pause inside one sentence).
         internal const val VAD_THRESHOLD = 0.4f
         internal const val VAD_MIN_SILENCE_SEC = 0.8f
         internal const val VAD_MIN_SPEECH_SEC = 0.25f

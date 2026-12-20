@@ -16,6 +16,7 @@ import com.bydmate.app.assistant.llm.LlmEvent
 import com.bydmate.app.assistant.llm.LlmMessage
 import com.bydmate.app.assistant.llm.LlmProviderMetadata
 import com.bydmate.app.assistant.llm.LlmRequest
+import com.bydmate.app.assistant.llm.LlmRoute
 import com.bydmate.app.assistant.llm.LlmTool
 import com.bydmate.app.assistant.llm.LlmToolCall
 import com.bydmate.app.assistant.llm.LlmToolChoice
@@ -35,12 +36,14 @@ import com.bydmate.app.assistant.tools.ToolJson
 import com.bydmate.app.assistant.tools.ToolOffer
 import com.bydmate.app.assistant.tools.ToolOrigin
 import com.bydmate.app.assistant.tools.ToolRegistry
+import com.bydmate.app.assistant.tools.ToolResult
 import com.bydmate.app.voice.AgentPersonaPrompt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
+import org.json.JSONTokener
 
 /**
  * Pull seam for the live car context of a turn (`<context>`; Section 4.5). Implemented by the
@@ -65,15 +68,19 @@ fun interface LiveContextProvider {
  * the conversation history.
  *
  * Speech (AV-14): the reply of a response without tool calls, or of a response whose calls are all
- * `finalWhenOk` and all succeeded, is the spoken final reply. Text in any other response that
- * calls tools is not spoken; it stays in history as produced and is recorded as unspoken in
- * [TurnTrace]. A turn ends without another round when a response is the final reply or a
- * successful result says `endsTurn` (a started call).
+ * `finalWhenOk`, all succeeded, have terminal results (`needs_confirmation`, `choose_number`,
+ * `multiple` and `blocked_*` never end the turn) and whose response has text, is the spoken final
+ * reply. Text in any other response that calls tools is not spoken; it stays in history as
+ * produced and is recorded as unspoken in [TurnTrace]. A turn ends without another round when a
+ * response is the final reply or a successful result says `endsTurn` (a started call).
+ * A response cut off with `finish_reason=length` while requesting tool calls executes none of
+ * them: history gets paired `truncated` results and the next round runs with the cutoff note.
  *
  * History (AV-07): what happened is never removed. Executed calls, executor results and synthetic
  * `cancelled` results for calls that did not run are committed together; a cancelled or failed
- * turn keeps the partial reply (marked unspoken) when one was streamed. Provider metadata of
- * finished assistant messages is stripped at commit through [LlmClient.stripOnCommit].
+ * turn keeps the partial reply (marked unspoken, including [LlmMessage.Assistant.spoken] false)
+ * when one was streamed. Provider metadata of finished assistant messages is stripped at commit
+ * through [LlmClient.stripOnCommit].
  *
  * Deadlines: the round that starts after [AssistantBudgets.SOFT_DEADLINE_MS] runs with
  * [LlmToolChoice.None] and the [ContextAssembler.TIME_UP_NOTE] user note; reaching
@@ -350,6 +357,8 @@ class TurnRunner(
                 tools = tools,
                 toolChoice = if (forcedFinal) LlmToolChoice.None else LlmToolChoice.Auto,
                 sessionId = sessionId,
+                preferredRoute = state.preferredRoute,
+                preferredUpstream = state.preferredUpstream,
             )
             when (val response = streamRound(state, request)) {
                 is RoundResponse.Failed -> {
@@ -357,17 +366,29 @@ class TurnRunner(
                     return
                 }
                 is RoundResponse.Completed -> {
-                    if (advanceRound(state, response)) return
+                    if (advanceRound(state, response, forcedFinal)) return
                 }
             }
         }
         fail(state, AssistantFailure.TOO_MANY_TOOL_ROUNDS, partialText = null)
     }
 
-    /** Applies one completed response to the turn state; returns true when the turn is finished. */
-    private suspend fun advanceRound(state: TurnState, response: RoundResponse.Completed): Boolean {
+    /**
+     * Applies one completed response to the turn state; returns true when the turn is finished.
+     * Calls with a blank name are dropped before anything is committed. In the [forcedFinal]
+     * round no call is executed (see [runForcedFinalRound]).
+     */
+    private suspend fun advanceRound(
+        state: TurnState,
+        response: RoundResponse.Completed,
+        forcedFinal: Boolean,
+    ): Boolean {
+        if (response.route != null) {
+            state.preferredRoute = response.route
+            state.preferredUpstream = response.upstream
+        }
         val content = response.text
-        val providerCalls = response.calls
+        val providerCalls = response.calls.filter { it.name.isNotBlank() }
         if (providerCalls.isEmpty()) {
             if (content == null) {
                 state.failure = AssistantFailure.EMPTY_REPLY
@@ -380,12 +401,73 @@ class TurnRunner(
             state.outcome = TurnOutcome.COMPLETED
             return true
         }
+        val normalizedCalls = providerCalls.map { call ->
+            call.copy(arguments = normalizedToolArguments(call.arguments))
+        }
         state.turnBuffer += LlmMessage.Assistant(
             content = content,
-            toolCalls = providerCalls,
+            toolCalls = normalizedCalls,
             metadata = response.metadata,
         )
+        if (forcedFinal) return runForcedFinalRound(state, content, providerCalls)
+        if (response.finishReason.equals(FINISH_REASON_LENGTH, ignoreCase = true)) {
+            return runTruncatedToolRound(state, content, providerCalls)
+        }
         return runToolRound(state, content, providerCalls)
+    }
+
+    /**
+     * Handles tool calls returned in the forced-final round (soft deadline, `tool_choice` none):
+     * none is executed, history gets paired `cancelled` results, and the round's text is spoken
+     * as the final reply. Without text the turn fails with [AssistantFailure.TIMEOUT].
+     */
+    private fun runForcedFinalRound(
+        state: TurnState,
+        content: String?,
+        providerCalls: List<LlmToolCall>,
+    ): Boolean {
+        val now = clock()
+        providerCalls.forEach { providerCall ->
+            val call = ToolCall(id = providerCall.id, name = providerCall.name, argumentsJson = providerCall.arguments)
+            val outcome = cancelledOutcome(call)
+            state.trace.toolFinished(call.name, call.argumentsJson, outcome.status, outcome.ok, startedAtMs = now, atMs = now)
+            state.outcomes += outcome
+            state.turnBuffer += LlmMessage.Tool(toolCallId = call.id, content = outcome.resultJson)
+        }
+        if (content.isNullOrBlank()) {
+            state.failure = AssistantFailure.TIMEOUT
+            state.outcome = TurnOutcome.FAILED
+            return true
+        }
+        state.finalReply = content
+        state.finalReplyRound = state.roundIndex
+        state.outcome = TurnOutcome.COMPLETED
+        return true
+    }
+
+    /**
+     * Handles a response cut off by `finish_reason=length` that still requested tool calls:
+     * none of the calls is executed; history gets paired `truncated` (or `invalid_args` for
+     * malformed arguments) results, and the next round runs with the cutoff note so the model
+     * retries briefly. Never ends the turn here.
+     */
+    private fun runTruncatedToolRound(
+        state: TurnState,
+        content: String?,
+        providerCalls: List<LlmToolCall>,
+    ): Boolean {
+        if (content != null) state.trace.unspoken(content, UNSPOKEN_TRUNCATED_OUTPUT)
+        val trace = state.trace
+        val now = clock()
+        providerCalls.forEach { providerCall ->
+            val call = ToolCall(id = providerCall.id, name = providerCall.name, argumentsJson = providerCall.arguments)
+            val outcome = truncatedOutcome(call)
+            trace.toolFinished(call.name, call.argumentsJson, outcome.status, outcome.ok, startedAtMs = now, atMs = now)
+            state.outcomes += outcome
+            state.turnBuffer += LlmMessage.Tool(toolCallId = call.id, content = outcome.resultJson)
+        }
+        state.turnBuffer += LlmMessage.User(ContextAssembler.TRUNCATED_OUTPUT_NOTE)
+        return false
     }
 
     /** Executes the calls of one response and decides whether the turn ends here (Section 4.3 steps c and d). */
@@ -401,27 +483,24 @@ class TurnRunner(
         state.batchAllFinalWhenOk = allFinalWhenOk
         val batch = runToolBatch(state, calls)
         state.batchContent = null
-        if (batch == null) {
-            if (content != null) state.trace.unspoken(content, unspokenReason)
-            state.failure = AssistantFailure.HARD_DEADLINE
-            state.outcome = TurnOutcome.FAILED
-            return true
-        }
+        if (batch == null) return failToolRound(state, AssistantFailure.HARD_DEADLINE, content, unspokenReason)
         applyBatchEffects(state, batch)
         if (state.toolContext.isLoopLimitReached) {
-            if (content != null) state.trace.unspoken(content, UNSPOKEN_LOOP_LIMIT)
-            state.failure = AssistantFailure.LOOP_DETECTED
-            state.outcome = TurnOutcome.FAILED
-            return true
+            return failToolRound(state, AssistantFailure.LOOP_DETECTED, content, UNSPOKEN_LOOP_LIMIT)
         }
         val allSucceeded = batch.all { it.ok }
-        if (allFinalWhenOk && allSucceeded && content != null) {
-            state.finalReply = content
+        val allTerminal = batch.all { isTerminalResult(it.status) }
+        val spokenReply = content?.takeIf { allFinalWhenOk && allSucceeded && allTerminal }
+        if (spokenReply != null) {
+            state.finalReply = spokenReply
             state.finalReplyRound = state.roundIndex
             state.outcome = TurnOutcome.COMPLETED
             return true
         }
-        if (content != null) state.trace.unspoken(content, unspokenReason)
+        if (content != null) {
+            val pendingFinal = allFinalWhenOk && allSucceeded && !allTerminal
+            state.trace.unspoken(content, if (pendingFinal) UNSPOKEN_FINAL_TOOL_PENDING else unspokenReason)
+        }
         if (state.endsTurn) {
             state.outcome = TurnOutcome.COMPLETED
             return true
@@ -430,8 +509,12 @@ class TurnRunner(
     }
 
     private fun applyBatchEffects(state: TurnState, batch: List<TurnToolOutcome>) {
-        batch.forEach { outcome -> if (outcome.ok && outcome.endsTurn) state.endsTurn = true }
-        val callOutcome = batch.lastOrNull { it.ok && it.endsTurn && it.name == TOOL_CALL }
+        batch.forEach { outcome ->
+            if (outcome.ok && outcome.endsTurn && isTerminalResult(outcome.status)) state.endsTurn = true
+        }
+        val callOutcome = batch.lastOrNull {
+            it.ok && it.endsTurn && it.name == TOOL_CALL && isTerminalResult(it.status)
+        }
         if (callOutcome != null) {
             state.startedCall = true
             parseCallAnnouncement(callOutcome.resultJson)?.let { state.callAnnouncement = it }
@@ -462,7 +545,11 @@ class TurnRunner(
             state.streamingText = null
             val failure = AssistantFailure.fromLlmError(error)
             val partial = collector.text.toString()
-            trace.roundFailed(failure, textBytes = textBytes(partial))
+            trace.roundFailed(
+                failure,
+                textBytes = textBytes(partial),
+                httpBody = (error as? LlmError.Http)?.body,
+            )
             return RoundResponse.Failed(failure, partial)
         }
         state.streamingText = null
@@ -562,23 +649,6 @@ class TurnRunner(
         }
     }
 
-    private fun cancelledOutcome(call: ToolCall): TurnToolOutcome = TurnToolOutcome(
-        callId = call.id,
-        name = call.name,
-        argumentsJson = call.argumentsJson,
-        status = STATUS_CANCELLED,
-        ok = false,
-        endsTurn = false,
-        resultJson = ToolJson.encode(
-            ToolJson.obj(
-                "ok" to false,
-                "status" to STATUS_CANCELLED,
-                "hint" to CANCELLED_HINT,
-            ),
-        ),
-        durationMs = 0L,
-    )
-
     /** Records the gate proposals a batch staged and the memory guard verdicts of memory writes. */
     private fun traceSafetyDecisions(state: TurnState, batch: List<TurnToolOutcome>, newProposals: List<Proposal>) {
         val trace = state.trace
@@ -616,7 +686,7 @@ class TurnRunner(
             val partial = streaming.toString()
             state.trace.roundFailed(failure, textBytes = textBytes(partial))
             if (partial.isNotBlank()) {
-                state.turnBuffer += LlmMessage.Assistant(content = partial)
+                state.turnBuffer += LlmMessage.Assistant(content = partial, spoken = false)
                 state.trace.unspoken(partial, reason)
             }
         }
@@ -632,7 +702,7 @@ class TurnRunner(
 
     private fun fail(state: TurnState, failure: AssistantFailure, partialText: String?) {
         if (!partialText.isNullOrBlank()) {
-            state.turnBuffer += LlmMessage.Assistant(content = partialText)
+            state.turnBuffer += LlmMessage.Assistant(content = partialText, spoken = false)
             state.trace.unspoken(partialText, UNSPOKEN_FAILED)
         }
         state.failure = failure
@@ -696,6 +766,7 @@ class TurnRunner(
 
     /** Asks [DefaultCardPolicy] for the automatic card of a completed live turn (Section 4.11). */
     private suspend fun defaultCardFor(conversation: Conversation, state: TurnState): CardSpec? {
+        val live = liveContext.current()
         val input = DefaultCardInput(
             origin = state.origin.toToolOrigin(),
             cardsEnabled = state.cardsEnabled,
@@ -710,6 +781,8 @@ class TurnRunner(
                     resultJson = outcome.resultJson,
                 )
             },
+            liveBatteryPercent = live.batteryPercent,
+            liveRangeKm = live.rangeKm,
         )
         return defaultCardPolicy.cardFor(input, conversation.entityStore, state.stager)
     }
@@ -740,37 +813,6 @@ class TurnRunner(
         else -> SurfaceAnchor.TURN_END
     }
 
-    private fun buildOutput(state: TurnState, surfaces: List<SurfaceRequest>): TurnOutput {
-        val finalReply = state.finalReply
-        val completed = state.outcome == TurnOutcome.COMPLETED
-        val listening = when {
-            state.startedCall || state.endConversation -> ListeningHint.CLOSE_AFTER_SPEECH
-            finalReply != null && finalReply.trimEnd().endsWith("?") -> ListeningHint.QUESTION
-            else -> ListeningHint.STATEMENT
-        }
-        return TurnOutput(
-            origin = state.origin,
-            turnId = state.turnId,
-            outcome = state.outcome,
-            finalReply = finalReply,
-            failure = state.failure,
-            surfaces = surfaces,
-            cardStager = if (state.automation) null else state.stager,
-            confirmationProposals = if (completed && !state.automation) state.stagedProposals.toList() else emptyList(),
-            toolOutcomes = state.outcomes.toList(),
-            events = state.events,
-            suggestedEvents = state.suggestedEvents.toList(),
-            endsTurn = state.endsTurn,
-            startedCall = state.startedCall,
-            callAnnouncement = state.callAnnouncement,
-            pendingDial = if (completed) state.capabilityScope?.pendingDial() else null,
-            endConversation = state.endConversation,
-            listening = listening,
-            capabilityScope = state.capabilityScope,
-            trace = state.trace,
-        )
-    }
-
     /** Reads the callee name and number label from a `calling`/`dial_opened` result (Section 4.9). */
     private fun parseCallAnnouncement(resultJson: String): CallAnnouncement? {
         val payload = runCatching { JSONObject(resultJson) }.getOrNull() ?: return null
@@ -791,16 +833,106 @@ class TurnRunner(
     private fun llmTools(offer: ToolOffer): List<LlmTool> = offer.tools.map { tool ->
         LlmTool(name = tool.name, description = tool.description, parameters = JSONObject(tool.schema.json))
     }
+}
 
-    private fun toTurnOutcome(outcome: ToolCallOutcome): TurnToolOutcome = TurnToolOutcome(
-        callId = outcome.call.id,
-        name = outcome.call.name,
-        argumentsJson = outcome.call.argumentsJson,
-        status = outcome.result.status,
-        ok = outcome.result.ok,
-        endsTurn = outcome.result.endsTurn,
-        resultJson = outcome.result.json,
-        durationMs = outcome.durationMs,
+/** Marks the tool round as failed and returns true so the caller ends the turn. */
+private fun failToolRound(
+    state: TurnState,
+    failure: AssistantFailure,
+    content: String?,
+    reason: String,
+): Boolean {
+    if (content != null) state.trace.unspoken(content, reason)
+    state.failure = failure
+    state.outcome = TurnOutcome.FAILED
+    return true
+}
+
+/**
+ * Terminal-result rule (A2): `needs_confirmation`, `choose_number`, `multiple` and any
+ * `blocked_*` result never end the turn, even when the tool's policy is final-when-ok or
+ * the result carries `endsTurn`; the model gets the next round with the result hint.
+ */
+private fun isTerminalResult(status: String): Boolean = when {
+    status in NON_TERMINAL_STATUSES -> false
+    status.startsWith(BLOCKED_STATUS_PREFIX) -> false
+    else -> true
+}
+
+private fun truncatedOutcome(call: ToolCall): TurnToolOutcome {
+    val result = if (isValidArgumentsObject(call.argumentsJson)) {
+        ToolResult.fail(TruncatedCallStatus.TRUNCATED, hint = TRUNCATED_CALL_HINT)
+    } else {
+        ToolResult.invalidArgs(INVALID_ARGUMENTS_HINT)
+    }
+    return TurnToolOutcome(
+        callId = call.id,
+        name = call.name,
+        argumentsJson = call.argumentsJson,
+        status = result.status,
+        ok = false,
+        endsTurn = false,
+        resultJson = result.json,
+        durationMs = 0L,
+    )
+}
+
+private fun cancelledOutcome(call: ToolCall): TurnToolOutcome = TurnToolOutcome(
+    callId = call.id,
+    name = call.name,
+    argumentsJson = call.argumentsJson,
+    status = STATUS_CANCELLED,
+    ok = false,
+    endsTurn = false,
+    resultJson = ToolJson.encode(
+        ToolJson.obj(
+            "ok" to false,
+            "status" to STATUS_CANCELLED,
+            "hint" to CANCELLED_HINT,
+        ),
+    ),
+    durationMs = 0L,
+)
+
+private fun toTurnOutcome(outcome: ToolCallOutcome): TurnToolOutcome = TurnToolOutcome(
+    callId = outcome.call.id,
+    name = outcome.call.name,
+    argumentsJson = outcome.call.argumentsJson,
+    status = outcome.result.status,
+    ok = outcome.result.ok,
+    endsTurn = outcome.result.endsTurn,
+    resultJson = outcome.result.json,
+    durationMs = outcome.durationMs,
+)
+
+private fun buildOutput(state: TurnState, surfaces: List<SurfaceRequest>): TurnOutput {
+    val finalReply = state.finalReply
+    val completed = state.outcome == TurnOutcome.COMPLETED
+    val listening = when {
+        state.startedCall || state.endConversation -> ListeningHint.CLOSE_AFTER_SPEECH
+        finalReply != null && finalReply.trimEnd().endsWith("?") -> ListeningHint.QUESTION
+        else -> ListeningHint.STATEMENT
+    }
+    return TurnOutput(
+        origin = state.origin,
+        turnId = state.turnId,
+        outcome = state.outcome,
+        finalReply = finalReply,
+        failure = state.failure,
+        surfaces = surfaces,
+        cardStager = if (state.automation) null else state.stager,
+        confirmationProposals = if (completed && !state.automation) state.stagedProposals.toList() else emptyList(),
+        toolOutcomes = state.outcomes.toList(),
+        events = state.events,
+        suggestedEvents = state.suggestedEvents.toList(),
+        endsTurn = state.endsTurn,
+        startedCall = state.startedCall,
+        callAnnouncement = state.callAnnouncement,
+        pendingDial = if (completed) state.capabilityScope?.pendingDial() else null,
+        endConversation = state.endConversation,
+        listening = listening,
+        capabilityScope = state.capabilityScope,
+        trace = state.trace,
     )
 }
 
@@ -844,6 +976,8 @@ private class TurnState(
     var batchContent: String? = null
     var batchAllFinalWhenOk = false
     var guardTainted = false
+    var preferredRoute: LlmRoute? = null
+    var preferredUpstream: String? = null
 }
 
 /** A card or close request staged in [roundIndex] before its anchor is known (Section 4.10). */
@@ -860,6 +994,8 @@ private class RoundCollector(private val trace: TurnTrace) {
     private var usage = LlmUsage()
     private var finishReason: String? = null
     private var metadata: LlmProviderMetadata? = null
+    private var route: LlmRoute? = null
+    private var upstream: String? = null
 
     fun onEvent(event: LlmEvent) {
         when (event) {
@@ -872,6 +1008,8 @@ private class RoundCollector(private val trace: TurnTrace) {
             is LlmEvent.Finish -> {
                 finishReason = event.finishReason
                 metadata = event.metadata
+                route = event.route
+                upstream = event.upstream
             }
         }
     }
@@ -890,6 +1028,9 @@ private class RoundCollector(private val trace: TurnTrace) {
             text = produced.takeIf { it.isNotBlank() },
             calls = calls,
             metadata = metadata,
+            finishReason = finishReason,
+            route = route,
+            upstream = upstream,
         )
     }
 }
@@ -901,11 +1042,35 @@ private sealed interface RoundResponse {
         val text: String?,
         val calls: List<LlmToolCall>,
         val metadata: LlmProviderMetadata?,
+        val finishReason: String? = null,
+        val route: LlmRoute? = null,
+        val upstream: String? = null,
     ) : RoundResponse
 
     /** A failed round; [partialText] is the text streamed before the failure. */
     data class Failed(val failure: AssistantFailure, val partialText: String) : RoundResponse
 }
+
+/** Local status wire code of a tool call that was not run because the output was cut off. */
+private enum class TruncatedCallStatus { TRUNCATED }
+
+private fun normalizedToolArguments(raw: String): String =
+    strictArgumentsObject(raw)?.toString() ?: EMPTY_JSON_OBJECT
+
+private fun isValidArgumentsObject(raw: String): Boolean = strictArgumentsObject(raw) != null
+
+/** Parses a complete JSON object; null for blank input, non-objects or trailing garbage. */
+private fun strictArgumentsObject(raw: String): JSONObject? {
+    val text = raw.trim()
+    if (text.isEmpty()) return null
+    val tokener = JSONTokener(text)
+    val value = runCatching { tokener.nextValue() }.getOrNull()
+    if (value !is JSONObject) return null
+    val trailing = runCatching { tokener.nextClean() }.getOrNull() ?: return null
+    return if (trailing == JSON_EOF_CHAR) value else null
+}
+
+private const val JSON_EOF_CHAR = '\u0000'
 
 private const val TAG = "TurnRunner"
 private const val TOOL_CALL = "call"
@@ -914,15 +1079,27 @@ private const val KEY_NAME = "name"
 private const val KEY_NUMBER = "number"
 private const val STATUS_CANCELLED = "cancelled"
 private const val STATUS_CHOOSE_NUMBER = "choose_number"
+private const val STATUS_NEEDS_CONFIRMATION = "needs_confirmation"
+private const val STATUS_MULTIPLE = "multiple"
+private const val BLOCKED_STATUS_PREFIX = "blocked_"
 private const val STATUS_BLOCKED_UNTRUSTED = "blocked_untrusted"
 private const val STATUS_NOT_IN_AUTOMATION = "not_in_automation"
+private const val FINISH_REASON_LENGTH = "length"
+private const val EMPTY_JSON_OBJECT = "{}"
 private const val CANCELLED_HINT = "Not run because the turn was cancelled."
+private const val TRUNCATED_CALL_HINT =
+    "Not run because the model output was cut off. Call again in the next round."
+private const val INVALID_ARGUMENTS_HINT =
+    "Tool call arguments were not valid JSON; arguments must be a JSON object."
 private const val UNSPOKEN_NON_FINAL_TOOL = "called a non-final tool"
 private const val UNSPOKEN_FINAL_TOOL_FAILED = "a final tool call failed"
+private const val UNSPOKEN_FINAL_TOOL_PENDING = "a final tool call needs another round"
+private const val UNSPOKEN_TRUNCATED_OUTPUT = "model output was cut off"
 private const val UNSPOKEN_LOOP_LIMIT = "loop guard ended the turn"
 private const val UNSPOKEN_FAILED = "turn failed before the reply was spoken"
 private const val UNSPOKEN_CANCELLED = "turn cancelled before the reply was spoken"
 private const val LABEL_DONE = "done"
 private const val LABEL_FAILED = "failed"
 private const val LABEL_CANCELLED = "cancelled"
+private val NON_TERMINAL_STATUSES = setOf(STATUS_NEEDS_CONFIRMATION, STATUS_CHOOSE_NUMBER, STATUS_MULTIPLE)
 private val MEMORY_WRITE_TOOLS = setOf("remember", "forget", "set_place")

@@ -105,11 +105,23 @@ class SettingsViewModelConnectionsTest {
 
     private class FakeSettingsDao : SettingsDao {
         val map = mutableMapOf<String, String>()
+
+        /** Values in the order writes landed; lets ordering tests see stale-overwrite regressions. */
+        val writtenValues = mutableListOf<Pair<String, String>>()
+
+        /** Gates consumed one per [set] call, suspending that write until completed (default: none). */
+        val setGates = ArrayDeque<CompletableDeferred<Unit>>()
+
         override suspend fun get(key: String): String? = map[key]
         override suspend fun getMany(keys: List<String>): List<SettingEntity> =
             keys.mapNotNull { k -> map[k]?.let { SettingEntity(k, it) } }
         override fun observe(key: String): Flow<String?> = flowOf(map[key])
-        override suspend fun set(entity: SettingEntity) { map[entity.key] = entity.value ?: "" }
+        override suspend fun set(entity: SettingEntity) {
+            setGates.removeFirstOrNull()?.await()
+            val value = entity.value ?: ""
+            map[entity.key] = value
+            writtenValues += entity.key to value
+        }
         override suspend fun setAll(settings: List<SettingEntity>) { settings.forEach { set(it) } }
     }
 
@@ -1255,6 +1267,118 @@ class SettingsViewModelConnectionsTest {
         assertEquals(
             LlmConnectionResolver.DEFAULT_GOOGLE_MODEL,
             AssistantSettings(voicePrefs, settingsRepo).googleModel(),
+        )
+    }
+
+    // --- C4.8 debounce: the field follows keystrokes, writes land once after a pause ---
+
+    @Test fun `rapid google model edits write once with the trimmed final value after the pause`() = runTest {
+        val vm = buildViewModel(useRealResolver = true)
+        settingsDao.map[SettingsRepository.KEY_GOOGLE_API_KEY] = "g-1"
+        settingsDao.map[SettingsRepository.KEY_GOOGLE_MODEL] = "gemini-x"
+        testDispatcher.scheduler.advanceUntilIdle()
+        settingsDao.writtenValues.clear()
+
+        vm.saveGoogleModel("g")
+        assertEquals("g", vm.uiState.value.googleModel)
+        testDispatcher.scheduler.advanceTimeBy(399)
+        testDispatcher.scheduler.runCurrent()
+        assertEquals("no write before the pause elapses", "gemini-x", settingsDao.map[SettingsRepository.KEY_GOOGLE_MODEL])
+
+        vm.saveGoogleModel("  gemini-final  ")
+        assertEquals("the field shows the raw edit at once", "  gemini-final  ", vm.uiState.value.googleModel)
+        testDispatcher.scheduler.advanceTimeBy(399)
+        testDispatcher.scheduler.runCurrent()
+        assertEquals("the superseded edit must never land", "gemini-x", settingsDao.map[SettingsRepository.KEY_GOOGLE_MODEL])
+
+        testDispatcher.scheduler.advanceTimeBy(1)
+        testDispatcher.scheduler.runCurrent()
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        assertEquals("gemini-final", settingsDao.map[SettingsRepository.KEY_GOOGLE_MODEL])
+        assertEquals(
+            "only the final trimmed value is ever written",
+            listOf("gemini-final"),
+            settingsDao.writtenValues.filter { it.first == SettingsRepository.KEY_GOOGLE_MODEL }.map { it.second },
+        )
+    }
+
+    @Test fun `testConnection flushes a pending google model before probing`() = runTest {
+        val vm = buildViewModel(useRealResolver = true)
+        settingsDao.map[SettingsRepository.KEY_GOOGLE_API_KEY] = "g-1"
+        settingsDao.map[SettingsRepository.KEY_GOOGLE_MODEL] = "gemini-x"
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        var probedModel: String? = null
+        coEvery {
+            openRouterClient.chatRaw(LlmConnectionResolver.GOOGLE_BASE_URL, "g-1", any<String>(), any<JSONArray>(), null)
+        } coAnswers {
+            probedModel = thirdArg()
+            Result.success(JSONObject().put("role", "assistant").put("content", "ok"))
+        }
+
+        vm.saveGoogleModel("gemini-new")
+        vm.testConnection(LlmConnectionResolver.ID_GOOGLE)
+        // Well inside the debounce window: the flush must already have persisted and probed.
+        testDispatcher.scheduler.runCurrent()
+        testDispatcher.scheduler.runCurrent()
+
+        assertEquals("gemini-new", settingsDao.map[SettingsRepository.KEY_GOOGLE_MODEL])
+        assertEquals("the probe runs against the model on screen", "gemini-new", probedModel)
+
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertTrue(vm.uiState.value.connChecks[LlmConnectionResolver.ID_GOOGLE] is CheckStatus.Ok)
+    }
+
+    @Test fun `a newer google model write never lands before an in-flight older write`() = runTest {
+        val vm = buildViewModel(useRealResolver = true)
+        settingsDao.map[SettingsRepository.KEY_GOOGLE_API_KEY] = "g-1"
+        settingsDao.map[SettingsRepository.KEY_GOOGLE_MODEL] = "gemini-x"
+        testDispatcher.scheduler.advanceUntilIdle()
+        settingsDao.writtenValues.clear()
+
+        val gate = CompletableDeferred<Unit>()
+        settingsDao.setGates += gate
+
+        vm.saveGoogleModel("first-model")
+        testDispatcher.scheduler.advanceTimeBy(400)
+        testDispatcher.scheduler.runCurrent()
+        assertTrue(
+            "the first write is in flight inside the gated store",
+            settingsDao.writtenValues.none { it.first == SettingsRepository.KEY_GOOGLE_MODEL },
+        )
+
+        vm.saveGoogleModel("second-model")
+        testDispatcher.scheduler.advanceTimeBy(400)
+        testDispatcher.scheduler.runCurrent()
+        gate.complete(Unit)
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        assertEquals("second-model", settingsDao.map[SettingsRepository.KEY_GOOGLE_MODEL])
+        assertEquals(
+            "serialized writes land oldest first, so the newest edit wins",
+            listOf("first-model", "second-model"),
+            settingsDao.writtenValues.filter { it.first == SettingsRepository.KEY_GOOGLE_MODEL }.map { it.second },
+        )
+    }
+
+    @Test fun `clearing the ViewModel flushes a pending google model edit`() = runTest {
+        val vm = buildViewModel(useRealResolver = true)
+        settingsDao.map[SettingsRepository.KEY_GOOGLE_API_KEY] = "g-1"
+        settingsDao.map[SettingsRepository.KEY_GOOGLE_MODEL] = "gemini-x"
+        testDispatcher.scheduler.advanceUntilIdle()
+        vm.ioDispatcher = testDispatcher
+
+        vm.saveGoogleModel("gemini-cleared")
+        val onCleared = SettingsViewModel::class.java.getDeclaredMethod("onCleared")
+        onCleared.isAccessible = true
+        onCleared.invoke(vm)
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        assertEquals(
+            "an edit inside the debounce window survives leaving Settings",
+            "gemini-cleared",
+            settingsDao.map[SettingsRepository.KEY_GOOGLE_MODEL],
         )
     }
 }

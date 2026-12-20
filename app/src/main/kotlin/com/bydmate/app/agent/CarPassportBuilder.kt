@@ -3,7 +3,6 @@ package com.bydmate.app.agent
 import com.bydmate.app.data.local.dao.RuleDao
 import com.bydmate.app.data.nativestack.VehicleKind
 import com.bydmate.app.data.nativestack.VehicleKindMonitor
-import com.bydmate.app.data.remote.DiParsData
 import com.bydmate.app.data.repository.PlaceRepository
 import com.bydmate.app.data.repository.SettingsRepository
 import com.bydmate.app.voice.VoiceGate
@@ -13,7 +12,6 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
-import java.util.Locale
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -34,8 +32,8 @@ data class CarPassportInput(
 )
 
 /**
- * Builds the compact deterministic Car Passport (~50 tokens, <= [MAX_CHARS] chars) and the
- * per-turn live micro-tag (`[P, 68%]`, `[D, 45 km/h, 68%]`, `[P, 68%, charging]`).
+ * Builds the compact deterministic Car Passport (~50 tokens, <= [MAX_CHARS] chars) for the
+ * voice agent's System[1] message.
  */
 object CarPassportBuilder {
 
@@ -44,8 +42,6 @@ object CarPassportBuilder {
     private const val MAX_AUTOMATIONS = 6
     private const val MAX_MISSING_OPTIONS = 5
     private const val MIN_CLIP_TAIL = 8
-    private val PERSONAL_SEGMENT_PREFIXES = listOf("places:", "rules:")
-    private val VEHICLE_SEGMENT_PREFIXES = listOf("car:", "missing:", "units:")
 
     fun build(input: CarPassportInput): String {
         val parts = mutableListOf<String>()
@@ -100,64 +96,6 @@ object CarPassportBuilder {
             }
         }
         return sb.toString().trimEnd('.') + "."
-    }
-
-    /**
-     * Drops personal list segments (`places:` and `rules:`) from a built passport while
-     * keeping vehicle identity, powertrain, motor count, missing options, and units intact.
-     * Used by detached automation sessions so saved places and active automations never leak.
-     */
-    fun stripPersonalLists(passport: String): String {
-        if (passport.isBlank()) return ""
-        return passport.lines().mapNotNull(::stripPersonalSegments).joinToString("\n")
-    }
-
-    private fun stripPersonalSegments(rawLine: String): String? {
-        val trimmed = rawLine.trim()
-        if (trimmed.isEmpty()) return null
-        val hadPeriod = trimmed.endsWith(".")
-        val body = if (hadPeriod) trimmed.dropLast(1) else trimmed
-        val kept = mutableListOf<String>()
-        var inPersonal = false
-        for (segment in body.split(";")) {
-            val clean = segment.trim()
-            if (clean.isEmpty()) continue
-            val lower = clean.lowercase(Locale.ROOT)
-            when {
-                PERSONAL_SEGMENT_PREFIXES.any { lower.startsWith(it) } -> inPersonal = true
-                VEHICLE_SEGMENT_PREFIXES.any { lower.startsWith(it) } -> {
-                    inPersonal = false
-                    kept += clean
-                }
-                !inPersonal -> kept += clean
-            }
-        }
-        if (kept.isEmpty()) return null
-        val joined = kept.joinToString("; ")
-        return if (hadPeriod && !joined.endsWith(".")) "$joined." else joined
-    }
-
-    /**
-     * Compact live telemetry micro-tag attached to the User message on each turn, e.g.
-     * `[P, 68%]`, `[D, 45 km/h, 68%]`, `[P, 68%, charging]`. Null when [data] is unavailable
-     * or carries no recognizable live fields.
-     */
-    fun liveMicroTag(data: DiParsData?): String? {
-        data ?: return null
-        val fields = mutableListOf<String>()
-        when (data.gear) {
-            1 -> fields += "P"
-            2 -> fields += "R"
-            3 -> fields += "N"
-            4 -> fields += "D"
-        }
-        data.speed?.takeIf { it > 0 }?.let { fields += "$it km/h" }
-        data.soc?.let { fields += "$it%" }
-        if ((data.chargeGunState ?: 0) >= 2) {
-            fields += "charging"
-        }
-        if (fields.isEmpty()) return null
-        return "[${fields.joinToString(", ")}]"
     }
 }
 
@@ -227,8 +165,8 @@ class CarPassportStore @Inject constructor(
         }
     }
 
-    @JvmOverloads
-    fun current(includePersonalLists: Boolean = true): String {
+    /** The current deterministic Car Passport, including saved places and enabled automations. */
+    fun current(): String {
         val snap = gate.vehicleSnapshot()
         if (stickyMotorCount == null && snap != null) {
             val count = listOfNotNull(snap.motorCurrentFront, snap.motorCurrentRear).size
@@ -242,8 +180,8 @@ class CarPassportStore @Inject constructor(
                 distanceUnit = distanceUnit,
                 pressureUnit = pressureUnit,
                 currency = currency,
-                placeNames = if (includePersonalLists) placeNames else emptyList(),
-                enabledAutomationNames = if (includePersonalLists) enabledRuleNames else emptyList(),
+                placeNames = placeNames,
+                enabledAutomationNames = enabledRuleNames,
             ),
         )
     }

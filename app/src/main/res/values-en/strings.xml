@@ -1258,88 +1258,9 @@
     <string name="settings_voice_model_unpacking">Unpacking… %1$d%%</string>
     <string name="voice_listening">Listening</string>
     <string name="voice_thinking">Thinking</string>
-    <string name="voice_choice_cancelled">Cancelled</string>
-    <string name="voice_choice_cancel">Cancel</string>
     <string name="voice_local_command_music" tools:ignore="MissingTranslation">Music</string>
     <string name="voice_local_command_open_navigator" tools:ignore="MissingTranslation">Launch navigator</string>
 
-    <!-- Assistant info cards: tool-emitted ephemeral cards under the assistant dialog -->
-    <string name="card_close" tools:ignore="MissingTranslation">Close card</string>
-    <string name="card_weather_title" tools:ignore="MissingTranslation">Weather</string>
-    <string name="card_weather_feels" tools:ignore="MissingTranslation">Feels like %1$d°</string>
-    <string name="card_weather_wind" tools:ignore="MissingTranslation">Wind %1$d m/s</string>
-    <string name="card_weather_humidity" tools:ignore="MissingTranslation">Humidity %1$d%%</string>
-    <string name="card_weather_precip" tools:ignore="MissingTranslation">Precip %1$d%%</string>
-    <string name="card_weather_day_range" tools:ignore="MissingTranslation">%1$d° / %2$d°</string>
-    <string name="card_place_hours" tools:ignore="MissingTranslation">Today: %1$s</string>
-    <string name="card_place_closed" tools:ignore="MissingTranslation">closed</string>
-    <string name="card_place_open_24_7" tools:ignore="MissingTranslation">open 24/7</string>
-    <string name="card_place_travel_measured" tools:ignore="MissingTranslation">Drive %1$s · %2$s (with traffic)</string>
-    <string name="card_place_travel_estimate" tools:ignore="MissingTranslation">Straight-line %1$s (estimate, drive time unknown)</string>
-    <string name="card_place_travel_unknown" tools:ignore="MissingTranslation">Drive time unknown: no GPS fix</string>
-    <string name="card_place_minutes" tools:ignore="MissingTranslation">%1$d min</string>
-    <string name="card_place_hours_minutes" tools:ignore="MissingTranslation">%1$d h %2$d min</string>
-    <string name="card_place_hours_only" tools:ignore="MissingTranslation">%1$d h</string>
-    <string name="card_place_less_minute" tools:ignore="MissingTranslation">less than a minute</string>
-    <string name="card_place_meters" tools:ignore="MissingTranslation">%1$d m</string>
-    <string name="card_place_km" tools:ignore="MissingTranslation">%1$s km</string>
-    <string name="card_place_phone" tools:ignore="MissingTranslation">Phone: %1$s</string>
-    <string name="card_action_start_route" tools:ignore="MissingTranslation">Route</string>
-    <string name="card_action_add_stop" tools:ignore="MissingTranslation">Add stop</string>
-    <string name="card_action_call" tools:ignore="MissingTranslation">Call</string>
-    <string name="card_place_add_stop_note" tools:ignore="MissingTranslation">Adding a stop restarts navigation</string>
-    <string name="card_action_done" tools:ignore="MissingTranslation">Done</string>
-    <string name="card_action_failed" tools:ignore="MissingTranslation">Action failed</string>
-    <string name="card_action_busy" tools:ignore="MissingTranslation">Action already in progress</string>
-    <string name="card_contact_photo" tools:ignore="MissingTranslation">Contact photo</string>
-    <string name="card_contact_addresses" tools:ignore="MissingTranslation">Addresses</string>
-    <string name="card_contact_emails" tools:ignore="MissingTranslation">Email</string>
-    <string name="card_contact_note" tools:ignore="MissingTranslation">Note</string>
-    <string name="card_contact_call_number" tools:ignore="MissingTranslation">Call: %1$s</string>
-    <string name="card_contact_phone_mobile" tools:ignore="MissingTranslation">mobile</string>
-    <string name="card_contact_phone_home" tools:ignore="MissingTranslation">home</string>
-    <string name="card_contact_phone_work" tools:ignore="MissingTranslation">work</string>
-    <string name="card_contact_phone_main" tools:ignore="MissingTranslation">main</string>
-    <string name="contact_call_choice_title" tools:ignore="MissingTranslation">Who to call</string>
-    <string name="place_choice_title" tools:ignore="MissingTranslation">Clarify the place</string>
-    <string name="place_choice_today_hours" tools:ignore="MissingTranslation">today %1$s</string>
-    <!-- Localized POI choice overlay title and detour wording (BUG-015) -->
-    <string name="poi_choice_title_fuel" tools:ignore="MissingTranslation">Fuel along the route</string>
-    <string name="poi_choice_title_charging" tools:ignore="MissingTranslation">Chargers along the route</string>
-    <string name="poi_choice_title_food" tools:ignore="MissingTranslation">Food along the route</string>
-    <string name="poi_choice_title_coffee" tools:ignore="MissingTranslation">Coffee along the route</string>
-    <string name="poi_choice_title_parking" tools:ignore="MissingTranslation">Parking along the route</string>
-    <string name="poi_choice_title_pharmacy" tools:ignore="MissingTranslation">Pharmacies along the route</string>
-    <string name="poi_choice_title_toilet" tools:ignore="MissingTranslation">Toilets along the route</string>
-    <string name="poi_choice_title_supermarket" tools:ignore="MissingTranslation">Stores along the route</string>
-    <string name="poi_choice_detour_traffic" tools:ignore="MissingTranslation">detour %1$s</string>
-    <string name="poi_choice_detour_estimate" tools:ignore="MissingTranslation">detour %1$s (estimate)</string>
-    <!-- Localized card-action feedback for navigation tool machine reason tags (BUG-010) -->
-    <string name="nav_feedback_guidance_started" tools:ignore="MissingTranslation">Navigation started.</string>
-    <string name="nav_feedback_guidance_started_with_stops" tools:ignore="MissingTranslation">Navigation started, stops are on the route.</string>
-    <string name="nav_feedback_route_reissued" tools:ignore="MissingTranslation">Route rebuilt with the new stop; navigation restarted.</string>
-    <string name="nav_feedback_stops_dropped" tools:ignore="MissingTranslation">Add the remaining stops manually in Google Maps.</string>
-    <string name="nav_feedback_clear_unsupported" tools:ignore="MissingTranslation">This navigator cannot stop navigation by command — tap Stop in it.</string>
-    <string name="nav_feedback_search_only" tools:ignore="MissingTranslation">Search opened in the navigator; no route started.</string>
-    <string name="nav_feedback_tap_start" tools:ignore="MissingTranslation">Tap Go in the navigator.</string>
-    <string name="nav_feedback_no_waypoints" tools:ignore="MissingTranslation">This navigator does not support stops on the route.</string>
-    <string name="nav_feedback_not_installed" tools:ignore="MissingTranslation">Navigator is not installed.</string>
-    <string name="nav_feedback_launch_failed" tools:ignore="MissingTranslation">Could not open Google Maps.</string>
-    <string name="nav_feedback_route_too_long" tools:ignore="MissingTranslation">Route link is too long.</string>
-    <string name="nav_feedback_waypoints_dropped" tools:ignore="MissingTranslation">Some stops did not fit in the link and were not added.</string>
-    <string name="nav_feedback_missing_destination" tools:ignore="MissingTranslation">No destination specified.</string>
-    <string name="nav_feedback_no_active_route" tools:ignore="MissingTranslation">Route not started — name the final destination first.</string>
-    <string name="nav_feedback_too_many_stops" tools:ignore="MissingTranslation">I can add at most 5 stops.</string>
-    <string name="nav_feedback_provider_changed" tools:ignore="MissingTranslation">The navigator changed after the route started — restart the route to add a stop.</string>
-    <!-- Localized card-action feedback for place-call outcomes -->
-    <string name="call_feedback_started" tools:ignore="MissingTranslation">Calling.</string>
-    <string name="call_feedback_dial_opened" tools:ignore="MissingTranslation">Dialer opened — tap the green button.</string>
-    <string name="call_feedback_permission_denied" tools:ignore="MissingTranslation">No call permission — grant it and try again.</string>
-    <string name="call_feedback_failed" tools:ignore="MissingTranslation">Could not place the call — try again.</string>
-    <string name="call_feedback_no_phone" tools:ignore="MissingTranslation">No verified phone number for this place.</string>
-    <string name="call_feedback_expired" tools:ignore="MissingTranslation">This number expired — look up the place again.</string>
-    <string name="call_feedback_contact_no_number" tools:ignore="MissingTranslation">This contact has no number.</string>
-    <string name="call_feedback_contact_expired" tools:ignore="MissingTranslation">This contact card expired — ask for the contact again.</string>
     <string name="voice_error_model_missing">Voice model is not downloaded. Get it in Settings, Assistant section.</string>
     <string name="voice_error_cloud_stt_missing">Speech recognition for this language needs an OpenRouter key and the speech detector. Open the Language page in Settings, Assistant section.</string>
     <string name="voice_block_park_required">Park required</string>
@@ -1506,6 +1427,7 @@
     <string name="settings_assistant_memory_place_use_current" tools:ignore="MissingTranslation">Use current location</string>
     <string name="settings_assistant_memory_place_no_location" tools:ignore="MissingTranslation">Current location is unavailable</string>
     <string name="settings_assistant_memory_place_save_failed" tools:ignore="MissingTranslation">Could not save the place</string>
+    <string name="settings_assistant_memory_full" tools:ignore="MissingTranslation">Memory is full, so nothing was saved. Delete a fact to free space.</string>
     <string name="settings_assistant_memory_place_name_reserved" tools:ignore="MissingTranslation">Home and Work have their own rows</string>
     <string name="settings_assistant_memory_place_name_exists" tools:ignore="MissingTranslation">A place with this name already exists and will be replaced</string>
     <string name="settings_assistant_memory_comfort_title" tools:ignore="MissingTranslation">Comfort</string>
@@ -1629,6 +1551,9 @@
     <string name="settings_fid_recorder_desc">Writes every change of the car sensors to a file in Downloads, for analysis</string>
     <string name="settings_fid_recorder_file">File: %1$s</string>
     <string name="settings_fid_recorder_error">Not recording: %1$s</string>
+    <string name="settings_fid_recorder_file_status" tools:ignore="MissingTranslation">%1$s (%2$d KB, %3$d)</string>
+    <string name="settings_fid_recorder_error_no_response" tools:ignore="MissingTranslation">daemon did not respond</string>
+    <string name="settings_fid_recorder_error_no_sensors" tools:ignore="MissingTranslation">no sensor subscribed</string>
     <string name="settings_quiet_notification_title">Quiet tracking notification</string>
     <string name="settings_quiet_notification_desc">The BYDMate notification moves to the collapsed silent list with no status bar icon. It cannot be removed entirely: Android requires a notification for background work</string>
     <string name="settings_config_restore_desc">Current data will be replaced with the archive contents.</string>
@@ -3141,5 +3066,13 @@
     <string name="assistant_card_confirm_cmd_trunk_open" tools:ignore="MissingTranslation">open the trunk</string>
     <string name="assistant_card_confirm_cmd_front_trunk_open" tools:ignore="MissingTranslation">open the front trunk</string>
     <string name="assistant_card_confirm_cmd_sentry_off" tools:ignore="MissingTranslation">turn guard mode off</string>
+    <string name="assistant_card_battery_title" tools:ignore="MissingTranslation">Battery</string>
+    <string name="assistant_card_battery_charge" tools:ignore="MissingTranslation">Charge</string>
+    <string name="assistant_card_battery_charge_unit" formatted="false" tools:ignore="MissingTranslation">%</string>
+    <string name="assistant_card_battery_range" tools:ignore="MissingTranslation">Range</string>
+    <string name="assistant_card_battery_range_unit" tools:ignore="MissingTranslation">km</string>
+    <string name="assistant_card_battery_find_charger" tools:ignore="MissingTranslation">Find charger</string>
+    <string name="assistant_card_battery_find_charger_say" tools:ignore="MissingTranslation">Find a charger</string>
     <string name="assistant_connection_custom_default" tools:ignore="MissingTranslation">Custom</string>
+    <string name="settings_help_polling_hint" tools:ignore="MissingTranslation">Polling polls the server and runs commands through BYDMate</string>
 </resources>

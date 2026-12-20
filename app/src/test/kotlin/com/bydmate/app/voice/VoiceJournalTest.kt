@@ -1,6 +1,5 @@
 package com.bydmate.app.voice
 
-import com.bydmate.app.agent.AgentToolOutcome
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -47,7 +46,7 @@ class VoiceJournalTest {
             detail = "Окна закрыты",
             outcome = VoiceJournalEntry.Outcome.ERROR,
             reason = "нет сети",
-            tools = listOf(AgentToolOutcome("vehicle_control", true), AgentToolOutcome("read_state", false)),
+            tools = listOf(VoiceJournalToolOutcome("vehicle_control", true), VoiceJournalToolOutcome("read_state", false)),
             answer = "Окна закрыты",
             command = "windows_close_all",
             refusal = VoiceRefusal.UNRECOGNIZED,

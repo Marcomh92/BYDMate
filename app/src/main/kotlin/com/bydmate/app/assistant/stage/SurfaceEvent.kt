@@ -17,6 +17,15 @@ enum class SurfaceDropReason(val wire: String) {
 
     /** A newer turn started before the surface became due. */
     TURN_STARTED("turn_started"),
+
+    /**
+     * The card never became visible: the card surface refused it synchronously (no known anchor,
+     * no room below the anchor, the overlay permission is missing, or an inline main-thread
+     * attach failed), reported the accepted show as failed to attach ([CardSurfaceEvent.AttachFailed]),
+     * or the Stage dropped the pending card before it attached (its countdown expired, a newer
+     * card superseded it, it was closed or the session ended).
+     */
+    NOT_SHOWN("not_shown"),
 }
 
 /**

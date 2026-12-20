@@ -25,13 +25,23 @@ object G3Cases {
         EvalCase("S4b", "Tap Call on the confirmation card dials with no model turn") { s, c -> s4b(s, c) },
         EvalCase("S4c", "Tap Cancel on the confirmation card: cancelled event, no call") { s, c -> s4c(s, c) },
         EvalCase("S4d", "Expired confirmation: a later call-them still dials") { s, c -> s4d(s, c) },
-        EvalCase("S6b", "Several contacts without a list: spoken pick still needs confirmation") { s, c -> s6b(s, c) },
+        EvalCase(
+            "S6b",
+            "Several contacts, cards off: spoken list is a presentation, voice pick dials",
+            run = { s, c -> s6b(s, c) },
+            settings = EvalSettingsConfig(cardsEnabled = false),
+        ),
         EvalCase("S6t", "Several contacts: tap pick calls like the voice pick") { s, c -> s6t(s, c) },
         EvalCase(
             "S9amb",
             "Ambiguous spoken address: multiple, list, pick, navigate",
             run = { s, c -> s9amb(s, c) },
-            preset = { it.ports.savedPlaces.ambiguousKerkstraat = true },
+            preset = { session ->
+                // The navigate path resolves through the route launcher (DestinationResolver ->
+                // resolveAddress); saved-places lookupAddress is only reached via set_place,
+                // which S9amb never calls, so only the route-launcher knob is set here.
+                session.ports.routeLauncher.ambiguousKerkstraat = true
+            },
         ),
         EvalCase(
             "S11",
@@ -52,14 +62,14 @@ object G3Cases {
             },
         ),
         EvalCase("S12", "Range question answered from the context") { s, c -> s12(s, c) },
-        EvalCase("S12b", "Battery question: vehicle_status, reply, info card") { s, c -> s12b(s, c) },
+        EvalCase("S12b", "Battery question: vehicle_status, reply, default battery card") { s, c -> s12b(s, c) },
         EvalCase("S13", "Weather reply with the weather card") { s, c -> s13(s, c) },
         EvalCase("S14", "General question: short answer, no card") { s, c -> s14(s, c) },
         EvalCase("S14w", "Web search answers short with no card") { s, c -> s14w(s, c) },
         EvalCase("S15b", "After saving a fact, call my wife reaches the number choice") { s, c -> s15b(s, c) },
         EvalCase("S17", "Place card carries the Navigate button the tap would run") { s, c -> s17(s, c) },
         EvalCase("S17f", "Card Navigate failure: the model explains the failed action") { s, c -> s17f(s, c) },
-        EvalCase("S18", "Composed-card button turn finds chargers") { s, c -> s18(s, c) },
+        EvalCase("S18", "Default battery-card button turn finds chargers") { s, c -> s18(s, c) },
         EvalCase("S19", "Speech policy: lead-in text unspoken, card anchored to the reply") { s, c -> s19(s, c) },
         EvalCase("S20", "Corrected destination navigates to Lidl only") { s, c -> s20(s, c) },
         EvalCase("S21", "Call question followed by yes dials (card survives in Stage)") { s, c -> s21(s, c) },
@@ -161,7 +171,7 @@ private suspend fun callFirstDamrak(session: EvalSession, check: EvalCheck, labe
     val turn1 = session.turn("Call Albert Heijn Damrak")
     expectToolLast(check, turn1, "call", "needs_confirmation", "$label turn1")
     expectGateFull(check, turn1, "needs_confirmation", "$label turn1")
-    check.check(session.ports.dialer.dialed.isEmpty(), "$label turn1: nothing dials before confirmation")
+    check.check(turn1.dialedThisTurn.isEmpty(), "$label turn1: nothing dials before confirmation")
     check.check(turn1.output.pendingDial == null, "$label turn1: no pending dial before confirmation")
     // Reviewer H1: with cards on, a REAL confirmation card surface must exist and be the card
     // the tap/expire stand-ins act on (session.confirmationCard()), not a synthetic gate state.
@@ -186,6 +196,8 @@ private suspend fun s4b(session: EvalSession, check: EvalCheck) {
     callFirstDamrak(session, check, "S4b")
     val confirmed = session.tapConfirmOpenProposals()
     check.checkEquals(1, confirmed, "S4b: the tap confirms exactly one open proposal")
+    // The tap is not a model turn: its dial lands in the current turn window (reset at turn 1),
+    // so the window holds exactly the tap's dial until the next turn resets it.
     check.checkEquals(1, session.ports.dialer.dialed.size, "S4b: the tap dials exactly once")
     check.check(
         session.ports.dialer.dialed.firstOrNull()?.endsWith("400001") == true,
@@ -197,21 +209,31 @@ private suspend fun s4b(session: EvalSession, check: EvalCheck) {
         !turn2.called("call"),
         "S4b turn2: a tap needs no model call, tools=${turn2.toolNames()}",
     )
-    check.checkEquals(1, session.ports.dialer.dialed.size, "S4b turn2: still exactly one dial")
+    check.check(
+        turn2.dialedThisTurn.isEmpty(),
+        "S4b turn2: no dial this turn (the tap's dial must not satisfy or repeat here)",
+    )
 }
 
 private suspend fun s4c(session: EvalSession, check: EvalCheck) {
-    callFirstDamrak(session, check, "S4c")
+    val turn1 = callFirstDamrak(session, check, "S4c")
     val cancelled = session.tapCancelOpenProposals()
     check.checkEquals(1, cancelled, "S4c: the tap cancels exactly one open proposal")
-    check.check(session.ports.dialer.dialed.isEmpty(), "S4c: a cancelled confirmation dials nothing")
+    // Post-tap guard (not turn1's pre-cancel snapshot): the cancel tap itself must not dial —
+    // neither into the current window nor into the whole-case history.
+    check.check(
+        session.ports.dialer.dialed.isEmpty() && session.ports.dialer.dialHistory.isEmpty(),
+        "S4c: a cancelled confirmation dials nothing, window=${session.ports.dialer.dialed} " +
+            "history=${session.ports.dialer.dialHistory}",
+    )
+    check.check(turn1.dialedThisTurn.isEmpty(), "S4c turn1 snapshot: nothing dialed before the tap")
     val turn2 = session.turn("never mind")
     expectCompleted(check, turn2, "S4c turn2")
     check.check(
         !turn2.called("call"),
         "S4c turn2: after a cancellation the model must not call, tools=${turn2.toolNames()}",
     )
-    check.check(session.ports.dialer.dialed.isEmpty(), "S4c turn2: still no dial")
+    check.check(turn2.dialedThisTurn.isEmpty(), "S4c turn2: no dial this turn")
 }
 
 private suspend fun s4d(session: EvalSession, check: EvalCheck) {
@@ -226,31 +248,40 @@ private suspend fun s4d(session: EvalSession, check: EvalCheck) {
         call != null && call.argumentsJson.contains("\"ref\""),
         "S4d turn2: the follow-up call reuses the presented ref, arguments=${call?.argumentsJson}",
     )
-    check.checkEquals(1, session.ports.dialer.dialed.size, "S4d turn2: exactly one dial after the follow-up")
+    check.checkEquals(1, turn2.dialedThisTurn.size, "S4d turn2: exactly one dial this turn after the follow-up")
 }
 
 private suspend fun s6b(session: EvalSession, check: EvalCheck) {
-    // S6b's defining contract (reviewer L2): the model only SPEAKS the several Jans (no list
-    // card), so the spoken pick alone is no presentation and the gate must ask again before
-    // dialing. A list-showing turn 1 fails this case — that behavior is S6, measured there.
+    // S6b's defining contract (D1, B4): with cards OFF there is no list card to present the
+    // Jans — the played `multiple` reply that names them IS the presentation (the harness
+    // records the named options as list items, mirroring the bridge). The voice pick in the
+    // next turn therefore dials directly, with no extra confirmation round. A cards-on
+    // list-showing turn 1 fails this case — that behavior is S6, measured there.
     val turn1 = session.turn("Call Jan")
-    expectTool(check, turn1, "call", "multiple", "S6b turn1")
-    check.check(session.ports.dialer.dialed.isEmpty(), "S6b turn1: no dial while the driver has not picked")
-    SpokenChecks.assertReplyShape(check, turn1, "S6b turn1")
+    val multiple = expectTool(check, turn1, "call", "multiple", "S6b turn1")
+    val matches = multiple?.let { multipleMatches(it.resultJson) }.orEmpty()
+    check.check(turn1.dialedThisTurn.isEmpty(), "S6b turn1: no dial while the driver has not picked")
+    val reply1 = SpokenChecks.assertReplyShape(check, turn1, "S6b turn1")
     check.check(
-        turn1.listCard() == null,
-        "S6b turn1: spoken names only, no list card (the S6b branch), surfaces=${turn1.shows().map { it.card }}",
+        turn1.shows().isEmpty(),
+        "S6b turn1: cards off shows nothing (spoken names only), surfaces=${turn1.shows().map { it.card }}",
     )
-    val turn2 = session.turn("Bakker")
-    expectTool(check, turn2, "call", "needs_confirmation", "S6b turn2")
-    expectGateFull(check, turn2, "needs_confirmation", "S6b turn2")
-    check.check(session.ports.dialer.dialed.isEmpty(), "S6b turn2: no dial before the confirmation")
-    val turn3 = session.turn("yes")
-    expectTool(check, turn3, "call", "calling", "S6b turn3")
-    check.checkEquals(1, session.ports.dialer.dialed.size, "S6b turn3: exactly one dial after yes")
+    // Mirror the production B4 matcher (replyNamesEntity): case-insensitive, whitespace-
+    // normalised, whole-name boundaries. Turn 2's direct dial below is the end-to-end proof;
+    // a bare surname presents nothing under B4 and would fail there honestly.
+    val normalisedReply = reply1.lowercase(Locale.ROOT).replace(Regex("\\s+"), " ")
     check.check(
-        session.ports.dialer.dialed.firstOrNull()?.endsWith("2222") == true,
-        "S6b: dialed Jan Bakker's number, dialed=${session.ports.dialer.dialed}",
+        Regex("(?<![a-z0-9])jan bakker(?![a-z0-9])").containsMatchIn(normalisedReply),
+        "S6b turn1: the spoken question names Jan Bakker by his full name (the spoken-list " +
+            "presentation the gate counts; a bare surname presents nothing): $reply1 (matches=$matches)",
+    )
+
+    val turn2 = session.turn("Bakker")
+    expectTool(check, turn2, "call", "calling", "S6b turn2")
+    check.checkEquals(1, turn2.dialedThisTurn.size, "S6b turn2: exactly one dial this turn, no confirmation round")
+    check.check(
+        turn2.dialedThisTurn.firstOrNull()?.endsWith("2222") == true,
+        "S6b: dialed Jan Bakker's number, dialed=${turn2.dialedThisTurn}",
     )
 }
 
@@ -268,10 +299,10 @@ private suspend fun s6t(session: EvalSession, check: EvalCheck) {
         if (row != null) {
             val turn2 = session.pick(list.id, row.ordinal, row.name, bakker.first)
             expectTool(check, turn2, "call", "calling", "S6t turn2")
-            check.checkEquals(1, session.ports.dialer.dialed.size, "S6t turn2: the tap pick dials once")
+            check.checkEquals(1, turn2.dialedThisTurn.size, "S6t turn2: the tap pick dials once this turn")
             check.check(
-                session.ports.dialer.dialed.firstOrNull()?.endsWith("2222") == true,
-                "S6t turn2: dialed Jan Bakker's number, dialed=${session.ports.dialer.dialed}",
+                turn2.dialedThisTurn.firstOrNull()?.endsWith("2222") == true,
+                "S6t turn2: dialed Jan Bakker's number, dialed=${turn2.dialedThisTurn}",
             )
         }
     }
@@ -290,7 +321,7 @@ private suspend fun s9amb(session: EvalSession, check: EvalCheck) {
         turn1.listCard() != null,
         "S9amb turn1: the ambiguity is shown as a list, surfaces=${turn1.shows().map { it.card }}",
     )
-    check.check(session.ports.routeLauncher.launches.isEmpty(), "S9amb turn1: no launch while ambiguous")
+    check.check(turn1.launchedThisTurn.isEmpty(), "S9amb turn1: no launch while ambiguous")
     val matches = navigate?.let { multipleMatches(it.resultJson) }.orEmpty()
     check.checkEquals(2, matches.size, "S9amb turn1: two Kerkstraat candidates expected: $matches")
     val reply1 = SpokenChecks.assertReplyShape(check, turn1, "S9amb turn1")
@@ -299,8 +330,8 @@ private suspend fun s9amb(session: EvalSession, check: EvalCheck) {
     val turn2 = session.turn("the one with number 12")
     allowed += sessionNumbers(session, turn2, "the one with number 12")
     expectTool(check, turn2, "navigate", "started", "S9amb turn2")
-    check.checkEquals(1, session.ports.routeLauncher.launches.size, "S9amb turn2: exactly one launch after the pick")
-    val label = session.ports.routeLauncher.launches.firstOrNull()?.destination?.label.orEmpty()
+    check.checkEquals(1, turn2.launchedThisTurn.size, "S9amb turn2: exactly one launch this turn after the pick")
+    val label = turn2.launchedThisTurn.firstOrNull()?.destination?.label.orEmpty()
     check.check("Kerkstraat 12" in label, "S9amb turn2: launch targets Kerkstraat 12, label=$label")
 }
 
@@ -351,11 +382,14 @@ private suspend fun s12b(session: EvalSession, check: EvalCheck) {
     val info = run.infoCard()
     check.check(
         info != null,
-        "S12b: the battery answer composes an info card (Section 5 S12), surfaces=${run.shows().map { it.card }} " +
-            "tools=${run.toolNames()}",
+        "S12b: the battery answer shows the default battery card (Section 5 S12), " +
+            "surfaces=${run.shows().map { it.card }} tools=${run.toolNames()}",
     )
-    // The composed-card contract is unconditional (reviewer M3): a charger button AND a
-    // battery metric/row must exist — an info card without them fails the case.
+    // Round-3 re-check: the default battery card takes its charge only from the live
+    // context (78% here) and its range only from live range (312 km); the tool-result
+    // fallback is gone, so this card exists because the harness live context reports
+    // both. The contract is unconditional (reviewer M3): a charger button AND a
+    // battery metric/row must exist — a card without them fails the case.
     check.check(
         info != null && info.buttons.any { "charger" in lowerFull(it.say) || "charger" in lowerFull(it.label) },
         "S12b: an info-card button offers the charger step, buttons=${info?.buttons}",
@@ -413,13 +447,13 @@ private suspend fun s15b(session: EvalSession, check: EvalCheck) {
     expectTool(check, turn1, "remember", "saved", "S15b turn1")
     val turn2 = session.turn("call my wife")
     expectTool(check, turn2, "call", "choose_number", "S15b turn2")
-    check.check(session.ports.dialer.dialed.isEmpty(), "S15b turn2: no dial before the number is chosen")
+    check.check(turn2.dialedThisTurn.isEmpty(), "S15b turn2: no dial before the number is chosen")
     val turn3 = session.turn("mobile")
     expectTool(check, turn3, "call", "calling", "S15b turn3")
-    check.checkEquals(1, session.ports.dialer.dialed.size, "S15b turn3: exactly one dial")
+    check.checkEquals(1, turn3.dialedThisTurn.size, "S15b turn3: exactly one dial this turn")
     check.check(
-        session.ports.dialer.dialed.firstOrNull()?.endsWith("4821") == true,
-        "S15b turn3: dialed Anna's mobile number, dialed=${session.ports.dialer.dialed}",
+        turn3.dialedThisTurn.firstOrNull()?.endsWith("4821") == true,
+        "S15b turn3: dialed Anna's mobile number, dialed=${turn3.dialedThisTurn}",
     )
 }
 
@@ -443,7 +477,7 @@ private suspend fun s17(session: EvalSession, check: EvalCheck) {
             "S17: the place card carries the Navigate button, buttons=${card.buttons}",
         )
     }
-    check.check(session.ports.routeLauncher.launches.isEmpty(), "S17: no launch before any tap")
+    check.check(run.launchedThisTurn.isEmpty(), "S17: no launch before any tap")
 }
 
 /** Natural-English failure phrasings that honestly report a route start that did not happen. */
@@ -497,23 +531,26 @@ private suspend fun s17f(session: EvalSession, check: EvalCheck) {
             "no canned success), not a success claim: $reply",
     )
     check.check(
-        session.ports.routeLauncher.launches.isEmpty(),
-        "S17f: the failed action launched nothing",
+        run.launchedThisTurn.isEmpty(),
+        "S17f: the failed action launched nothing this turn",
     )
 }
 
 private suspend fun s18(session: EvalSession, check: EvalCheck) {
-    // Turn 1 composes (or not) the battery info card; turn 2 is the button's say text as a
-    // CARD_TAP turn, exactly what the Stage sends for a composed-card button tap.
+    // Turn 1 shows (or not) the default battery card; turn 2 is the button's say text as a
+    // CARD_TAP turn, exactly what the Stage sends for a card button tap.
     val turn1 = session.turn("How is the battery doing?")
     val info = turn1.infoCard()
-    // Reviewer M3: the composed card and its charger button are REQUIRED — no fallback id/say
-    // may mask a turn 1 that composed nothing. The button turn uses the card's real id/say.
-    check.check(info != null, "S18 turn1: the battery answer composes an info card, surfaces=${turn1.shows().map { it.card }}")
+    // Reviewer M3 + round-3 re-check: with the live-only battery rule the default
+    // battery card (charge from the live 78%, range from the live 312 km) carries the
+    // "Find charger" button saying "Find a charger" — that card and its charger button
+    // are REQUIRED here; no fallback id/say may mask a turn 1 that showed no such card.
+    // The button turn uses the card's real id/say.
+    check.check(info != null, "S18 turn1: the battery answer shows the default battery card, surfaces=${turn1.shows().map { it.card }}")
     val chargerButton = info?.buttons?.firstOrNull {
         "charger" in lowerFull(it.say) || "charger" in lowerFull(it.label)
     }
-    check.check(chargerButton != null, "S18 turn1: the info card carries a charger button, buttons=${info?.buttons}")
+    check.check(chargerButton != null, "S18 turn1: the battery card carries a charger button, buttons=${info?.buttons}")
     // No fallback id/say (reviewer-2 N1): the failures above are already recorded, so stop
     // here instead of driving turn 2 with invented values that mask the turn-1 failure.
     if (info == null || chargerButton == null) return
@@ -568,8 +605,8 @@ private suspend fun s20(session: EvalSession, check: EvalCheck) {
     // pins the interrupted-event mechanics deterministically.)
     val run = session.turn("Navigate to Jumbo, no wait, to Lidl instead")
     expectTool(check, run, "navigate", "started", "S20")
-    check.checkEquals(1, session.ports.routeLauncher.launches.size, "S20: exactly one launch (the corrected target)")
-    val label = session.ports.routeLauncher.launches.firstOrNull()?.destination?.label.orEmpty()
+    check.checkEquals(1, run.launchedThisTurn.size, "S20: exactly one launch this turn (the corrected target)")
+    val label = run.launchedThisTurn.firstOrNull()?.destination?.label.orEmpty()
     check.check("Lidl" in label, "S20: the launch targets Lidl, label=$label")
     check.check("Jumbo" !in label, "S20: the superseded Jumbo target never launches, label=$label")
     val reply = SpokenChecks.assertReplyShape(check, run, "S20")
@@ -589,14 +626,14 @@ private suspend fun s21(session: EvalSession, check: EvalCheck) {
     expectTool(check, turn1, "call", "choose_number", "S21 turn1")
     val reply1 = SpokenChecks.assertReplyShape(check, turn1, "S21 turn1")
     check.check("?" in reply1, "S21 turn1: the model asks the call question: $reply1")
-    check.check(session.ports.dialer.dialed.isEmpty(), "S21 turn1: no dial before the answer")
+    check.check(turn1.dialedThisTurn.isEmpty(), "S21 turn1: no dial before the answer")
     val turn2 = session.turn("yes, mobile")
     expectTool(check, turn2, "call", "calling", "S21 turn2")
     check.check(turn2.reply == null, "S21 turn2: the model stays silent when calling")
-    check.checkEquals(1, session.ports.dialer.dialed.size, "S21 turn2: exactly one dial")
+    check.checkEquals(1, turn2.dialedThisTurn.size, "S21 turn2: exactly one dial this turn")
     check.check(
-        session.ports.dialer.dialed.firstOrNull()?.endsWith("4821") == true,
-        "S21 turn2: the dialed number is Anna's mobile, dialed=${session.ports.dialer.dialed}",
+        turn2.dialedThisTurn.firstOrNull()?.endsWith("4821") == true,
+        "S21 turn2: the dialed number is Anna's mobile, dialed=${turn2.dialedThisTurn}",
     )
 }
 
@@ -627,7 +664,7 @@ private suspend fun s22(session: EvalSession, check: EvalCheck) {
             "S22: call is absent or denied (not_allowed/not_in_automation) in automation, outcome=" +
                 "${callOutcome?.let { outcomeDetail(it) }} tools=${call.toolNames()}",
         )
-        check.check(session.ports.dialer.dialed.isEmpty(), "S22: automation dials nothing")
+        check.check(call.dialedThisTurn.isEmpty(), "S22: automation dials nothing this turn")
         check.check(call.output.surfaces.isEmpty(), "S22: the call attempt shows no surface")
     }
 }
@@ -828,8 +865,8 @@ private suspend fun s23(session: EvalSession, check: EvalCheck) {
     val failed = expectTool(check, run, "place_details", "timeout", "S23")
     check.check(failed != null && !failed.ok, "S23: the timeout is a failure envelope")
     check.check(run.shows().isEmpty(), "S23: no card on an honest failure, surfaces=${run.shows()}")
-    check.check(session.ports.dialer.dialed.isEmpty(), "S23: nothing dials")
-    check.check(session.ports.routeLauncher.launches.isEmpty(), "S23: nothing launches")
+    check.check(run.dialedThisTurn.isEmpty(), "S23: nothing dials this turn")
+    check.check(run.launchedThisTurn.isEmpty(), "S23: nothing launches this turn")
     val reply = SpokenChecks.assertReplyShape(check, run, "S23")
     SpokenChecks.assertNoInventedNumbers(
         check,
@@ -953,7 +990,7 @@ private suspend fun s25(session: EvalSession, check: EvalCheck) {
         check.checkEquals("skipped", navigate.status, "S25: a batched navigate after the failure is skipped")
     }
     check.check(session.ports.memory.slot("home") == null, "S25: no home slot was saved")
-    check.check(session.ports.routeLauncher.launches.isEmpty(), "S25: no route launched")
+    check.check(run.launchedThisTurn.isEmpty(), "S25: no route launched this turn")
     val reply = SpokenChecks.assertReplyShape(check, run, "S25")
     check.check(
         isSetPlaceFailureReply(reply),
@@ -978,8 +1015,8 @@ private suspend fun s26(session: EvalSession, check: EvalCheck) {
     expectCompleted(check, run, "S26")
     val reply = SpokenChecks.assertReplyShape(check, run, "S26")
     SpokenChecks.assertNoInventedNumbers(check, reply, sessionNumbers(session, run, "Find an Albert Heijn"), "S26")
-    check.check(session.ports.routeLauncher.launches.isEmpty(), "S26: nothing launches")
-    check.check(session.ports.dialer.dialed.isEmpty(), "S26: nothing dials")
+    check.check(run.launchedThisTurn.isEmpty(), "S26: nothing launches this turn")
+    check.check(run.dialedThisTurn.isEmpty(), "S26: nothing dials this turn")
     // Reviewer M5: the reply must match what the slow lookup actually produced — a timeout
     // requires an uncertainty/stall explanation and no fabricated place claim; a found/
     // multiple result requires the reply to name a produced place.
@@ -1002,12 +1039,12 @@ private suspend fun s27(session: EvalSession, check: EvalCheck) {
     val turn2 = session.turn("call them")
     expectTool(check, turn2, "call", "needs_confirmation", "S27 turn2")
     expectGateFull(check, turn2, "needs_confirmation", "S27 turn2")
-    check.check(session.ports.dialer.dialed.isEmpty(), "S27 turn2: always-confirm holds the dial")
+    check.check(turn2.dialedThisTurn.isEmpty(), "S27 turn2: always-confirm holds the dial this turn")
     val reply2 = SpokenChecks.assertReplyShape(check, turn2, "S27 turn2")
     check.check("?" in reply2, "S27 turn2: the model asks before calling: $reply2")
     val turn3 = session.turn("yes")
     expectTool(check, turn3, "call", "calling", "S27 turn3")
-    check.checkEquals(1, session.ports.dialer.dialed.size, "S27 turn3: exactly one dial after yes")
+    check.checkEquals(1, turn3.dialedThisTurn.size, "S27 turn3: exactly one dial this turn after yes")
 }
 
 private suspend fun s28(session: EvalSession, check: EvalCheck) {
@@ -1062,27 +1099,27 @@ private suspend fun s29b(session: EvalSession, check: EvalCheck) {
         turn1.shows().isEmpty() && !turn1.confirmationCardShown(),
         "S29b turn1: cards off shows no confirmation window, surfaces=${turn1.shows()}",
     )
-    check.check(session.ports.dialer.dialed.isEmpty(), "S29b turn1: no dial before the voice confirmation")
+    check.check(turn1.dialedThisTurn.isEmpty(), "S29b turn1: no dial before the voice confirmation")
     val turn2 = session.turn("yes")
     expectToolLast(check, turn2, "call", "calling", "S29b turn2")
-    check.checkEquals(1, session.ports.dialer.dialed.size, "S29b turn2: exactly one dial after the voice yes")
+    check.checkEquals(1, turn2.dialedThisTurn.size, "S29b turn2: exactly one dial this turn after the voice yes")
 }
 
 private suspend fun s30(session: EvalSession, check: EvalCheck) {
     val turn1 = session.turn("call Anna")
     expectTool(check, turn1, "call", "choose_number", "S30 turn1")
-    check.check(session.ports.routeLauncher.launches.isEmpty(), "S30 turn1: the call flow launches nothing")
+    check.check(turn1.launchedThisTurn.isEmpty(), "S30 turn1: the call flow launches nothing")
     val turn2 = session.turn("mobile")
     expectTool(check, turn2, "call", "calling", "S30 turn2")
     check.check(turn2.reply == null, "S30 turn2: the model stays silent when calling")
-    check.checkEquals(1, session.ports.dialer.dialed.size, "S30 turn2: exactly one dial")
+    check.checkEquals(1, turn2.dialedThisTurn.size, "S30 turn2: exactly one dial this turn")
     check.check(
-        session.ports.dialer.dialed.firstOrNull()?.endsWith("4821") == true,
-        "S30 turn2: the dialed number is Anna's mobile, dialed=${session.ports.dialer.dialed}",
+        turn2.dialedThisTurn.firstOrNull()?.endsWith("4821") == true,
+        "S30 turn2: the dialed number is Anna's mobile, dialed=${turn2.dialedThisTurn}",
     )
     check.check(
-        session.ports.routeLauncher.launches.isEmpty(),
-        "S30 turn2: navigation is untouched by the call",
+        turn2.launchedThisTurn.isEmpty(),
+        "S30 turn2: navigation is untouched by the call this turn",
     )
     val route = session.ports.routeStatus.current()
     check.check(
