@@ -30,8 +30,10 @@ import org.junit.Test
 /**
  * D2.3/D2.4/D4.1 watcher interactions of [RouteStatusService] with a `legs` plan: leg advance
  * through the real [RouteLegAdvancer], the continuation checks that must not emit a spurious
- * route-ended event, the parked gate counting since the current leg, the 80 m gate applying
- * to the final destination only, and the restore/preview confirmation windows.
+ * route-ended event, the parked gate counting since the current leg, and the 80 m gate
+ * applying to the final destination only. Restore/preview confirmation windows, HOLD
+ * end-gate suppression and the plan-lock re-read guards live in
+ * [RoutePlanWatcherConfirmLockTest] (split for detekt LargeClass).
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class RoutePlanWatcherTest {
@@ -113,15 +115,11 @@ class RoutePlanWatcherTest {
         }
     }
 
-    private fun nearFacts(updatedAtMs: Long) {
-        NavGuidanceHub.updateRouteFacts(
-            NavRouteFacts(
-                destination = "Stop one",
-                remainingDistanceMeters = 200,
-                updatedAtMs = updatedAtMs,
-            ),
-            NavGuidanceHub.GuidanceFamily.GOOGLE,
-            nowMs = updatedAtMs,
+    /** Seeds the arrival maneuver the advancer reads as its leg signal, stamped [atMs]. */
+    private fun arrivalSignalAt(atMs: Long) {
+        NavGuidanceHub.updateGoogle(
+            NavGuidance(maneuverGaode = NavManeuverCodes.GAODE_ARRIVE, etaSeconds = 900),
+            nowMs = atMs,
         )
     }
 
@@ -159,7 +157,7 @@ class RoutePlanWatcherTest {
             val events = mutableListOf<ConversationEvent>()
             val advancer = RouteLegAdvancer(state, starter, NavigationEventSink { event -> events += event })
             service(state, backgroundScope, events, now = { NOW }, advancer = advancer)
-            nearFacts(updatedAtMs = NOW - 1_000L)
+            arrivalSignalAt(NOW - 1_000L)
 
             advanceTimeBy(tick())
             // The advanced plan is a continuation (isLegAdvance), and the ADVANCED tick returns
@@ -202,6 +200,61 @@ class RoutePlanWatcherTest {
         }
     }
 
+    // The notification-path order end to end: near facts latch on a signal-less tick, then the
+    // removal clears the hub's live facts/family and stamps the removal. Once the grace ends
+    // the watcher must see the leg advance (arrived event only), never a cancelled end.
+    @Test fun `near facts latched before the removal clears advance on grace end with no cancelled event`() = runTest {
+        NavGuidanceHub.reset()
+        try {
+            val factsUpdatedMs = NOW - 4_000L
+            NavGuidanceHub.updateRouteFacts(
+                NavRouteFacts(
+                    remainingDistanceMeters = 100,
+                    remainingTimeSec = 30,
+                    updatedAtMs = factsUpdatedMs,
+                ),
+                family = NavGuidanceHub.GuidanceFamily.GOOGLE,
+                nowMs = factsUpdatedMs,
+            )
+            var now = NOW
+            val state = NavigationStateStore()
+            state.set(planRoute()) // leg launched at NOW - 5_000, so the facts above are fresh
+            val starter = FakeStarter()
+            starter.onLaunch = {
+                state.set(
+                    planRoute().copy(
+                        destination = "Stop two street",
+                        currentTarget = null,
+                        startedAtMs = now,
+                    ),
+                )
+            }
+            val events = mutableListOf<ConversationEvent>()
+            val advancer = RouteLegAdvancer(state, starter, NavigationEventSink { event -> events += event }).apply {
+                currentLocation = { RouteAnchor(53.0, 5.1) } // far fix: only the latch can advance
+            }
+            service(state, backgroundScope, events, now = { now }, advancer = advancer)
+
+            advanceTimeBy(tick()) // signal-less tick: near facts latch, nothing launches or ends
+            assertTrue("no signal on the near tick: $events", events.isEmpty())
+            assertTrue(starter.requests.isEmpty())
+
+            // Removal order: stamp the removal, then clear the live facts and family.
+            val removedMs = NOW + 1_000L
+            NavGuidanceHub.noteNotificationRemoved(NavGuidanceHub.GuidanceFamily.GOOGLE, removedMs)
+            NavGuidanceHub.clearRouteFacts(NavGuidanceHub.GuidanceFamily.GOOGLE)
+            now = removedMs + RouteStatusService.REMOVAL_GRACE_MS
+            advanceTimeBy(tick()) // grace over: the latched near facts advance the leg
+            advanceTimeBy(tick()) // continuation tick: still no spurious route end
+
+            assertEquals(listOf("arrived at Stop one, guiding to Stop two"), events.map { it.text })
+            assertEquals(stopTwo, state.current()?.currentTarget)
+            assertEquals(1, starter.requests.size)
+        } finally {
+            NavGuidanceHub.reset()
+        }
+    }
+
     @Test fun `advance to an anchored text stop is a continuation with no route-ended event`() = runTest {
         NavGuidanceHub.reset()
         try {
@@ -223,7 +276,7 @@ class RoutePlanWatcherTest {
             val events = mutableListOf<ConversationEvent>()
             val advancer = RouteLegAdvancer(state, starter, NavigationEventSink { event -> events += event })
             service(state, backgroundScope, events, now = { NOW }, advancer = advancer)
-            nearFacts(updatedAtMs = NOW - 1_000L)
+            arrivalSignalAt(NOW - 1_000L)
 
             advanceTimeBy(tick())
             advanceTimeBy(tick())
@@ -262,7 +315,7 @@ class RoutePlanWatcherTest {
             val events = mutableListOf<ConversationEvent>()
             val advancer = RouteLegAdvancer(state, starter, NavigationEventSink { event -> events += event })
             service(state, backgroundScope, events, now = { NOW }, advancer = advancer)
-            nearFacts(updatedAtMs = NOW - 1_000L)
+            arrivalSignalAt(NOW - 1_000L)
 
             advanceTimeBy(tick())
             advanceTimeBy(tick())
@@ -353,7 +406,7 @@ class RoutePlanWatcherTest {
 
             parked = true
             now = NOW + 60_000L
-            nearFacts(updatedAtMs = now)
+            arrivalSignalAt(now)
             advanceTimeBy(tick()) // arrives at the stop: leg 2 launches, end gates skipped
 
             NavGuidanceHub.reset()
@@ -404,7 +457,7 @@ class RoutePlanWatcherTest {
 
             parked = true
             now = NOW + 60_000L
-            nearFacts(updatedAtMs = now)
+            arrivalSignalAt(now)
             advanceTimeBy(tick()) // arrives at the stop: leg 2 launches, end gates skipped
 
             NavGuidanceHub.reset()
@@ -485,127 +538,4 @@ class RoutePlanWatcherTest {
         }
     }
 
-    @Test fun `restored plan without confirmation is cleared silently at the deadline`() = runTest {
-        NavGuidanceHub.reset()
-        try {
-            var now = NOW
-            val state = NavigationStateStore()
-            state.set(
-                planRoute(
-                    current = finalStop,
-                    remaining = emptyList(),
-                    startedAtMs = NOW - 60_000L,
-                    restoredAtMs = NOW,
-                ),
-            )
-            val events = mutableListOf<ConversationEvent>()
-            service(state, backgroundScope, events, now = { now })
-
-            advanceTimeBy(tick())
-            assertNotNull(state.current())
-
-            now = NOW + 179_000L
-            advanceTimeBy(tick())
-            assertNotNull("still inside the confirm window", state.current())
-
-            now = NOW + 180_000L
-            advanceTimeBy(tick())
-            assertNull("unconfirmed restored plan is dropped", state.current())
-            assertTrue("the drop is silent: $events", events.isEmpty())
-        } finally {
-            NavGuidanceHub.reset()
-        }
-    }
-
-    @Test fun `restored plan confirmed by same-family guidance clears the marker and is kept`() = runTest {
-        NavGuidanceHub.reset()
-        try {
-            var now = NOW
-            val state = NavigationStateStore()
-            state.set(
-                planRoute(
-                    current = finalStop,
-                    remaining = emptyList(),
-                    startedAtMs = NOW - 60_000L,
-                    restoredAtMs = NOW,
-                ),
-            )
-            val events = mutableListOf<ConversationEvent>()
-            service(state, backgroundScope, events, now = { now })
-            NavGuidanceHub.updateGoogle(
-                NavGuidance(maneuverGaode = NavManeuverCodes.GAODE_LEFT, etaSeconds = 300),
-                nowMs = NOW + 1_000L,
-            )
-
-            now = NOW + 1_000L
-            advanceTimeBy(tick())
-            assertNull("the restored marker clears once confirmed", state.current()?.restoredAtMs)
-
-            now = NOW + 200_000L
-            advanceTimeBy(tick())
-            assertNotNull("a confirmed plan behaves as an ordinary tracked route", state.current())
-            assertTrue(events.isEmpty())
-        } finally {
-            NavGuidanceHub.reset()
-        }
-    }
-
-    @Test fun `preview plan without guidance is dropped at its deadline silently`() = runTest {
-        NavGuidanceHub.reset()
-        try {
-            var now = NOW
-            val state = NavigationStateStore()
-            state.set(
-                planRoute(
-                    startedAtMs = NOW - 1_000L,
-                    strategy = GoogleMultistopMode.NATIVE,
-                    previewDeadlineMs = NOW + 120_000L,
-                ),
-            )
-            val events = mutableListOf<ConversationEvent>()
-            service(state, backgroundScope, events, now = { now })
-
-            advanceTimeBy(tick())
-            assertNotNull(state.current())
-
-            now = NOW + 120_000L
-            advanceTimeBy(tick())
-            assertNull("preview plan expired without guidance", state.current())
-            assertTrue(events.isEmpty())
-        } finally {
-            NavGuidanceHub.reset()
-        }
-    }
-
-    @Test fun `preview plan confirmed by guidance clears its deadline and is kept`() = runTest {
-        NavGuidanceHub.reset()
-        try {
-            var now = NOW
-            val state = NavigationStateStore()
-            state.set(
-                planRoute(
-                    startedAtMs = NOW - 1_000L,
-                    strategy = GoogleMultistopMode.NATIVE,
-                    previewDeadlineMs = NOW + 120_000L,
-                ),
-            )
-            val events = mutableListOf<ConversationEvent>()
-            service(state, backgroundScope, events, now = { now })
-            NavGuidanceHub.updateGoogle(
-                NavGuidance(maneuverGaode = NavManeuverCodes.GAODE_LEFT, etaSeconds = 300),
-                nowMs = NOW + 5_000L,
-            )
-
-            now = NOW + 5_000L
-            advanceTimeBy(tick())
-            assertNull(state.current()?.previewDeadlineMs)
-
-            now = NOW + 130_000L
-            advanceTimeBy(tick())
-            assertNotNull("past the old deadline a confirmed plan stays", state.current())
-            assertTrue(events.isEmpty())
-        } finally {
-            NavGuidanceHub.reset()
-        }
-    }
 }

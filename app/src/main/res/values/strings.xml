@@ -2163,6 +2163,7 @@
     <string name="window_stuck_one">%1$s не сдвинулось с места, команда не сработала</string>
     <string name="window_stuck_many">не сдвинулись с места: %1$s</string>
     <string name="dispatch_navigate_split_not_restored">сплит не восстановлен: %1$s</string>
+    <string name="dispatch_navigate_split_restore_timeout" tools:ignore="MissingTranslation">не уложилось в %1$d мс</string>
     <string name="dispatch_navigate_split_restored">%1$s, сплит восстановлен</string>
     <string name="dispatch_navigate_route_built">маршрут построен, сплит восстановлен</string>
     <string name="dispatch_navigate_a11y_off">не удалось проверить маршрут: служба специальных возможностей выключена</string>
@@ -3262,6 +3263,7 @@
     <string name="assistant_card_weather_humidity" tools:ignore="MissingTranslation">Влажность %1$s%%</string>
     <string name="assistant_card_charger_power" tools:ignore="MissingTranslation">%1$s кВт</string>
     <string name="assistant_card_charger_free" tools:ignore="MissingTranslation">Свободно %1$s</string>
+    <string name="assistant_card_route_title" tools:ignore="MissingTranslation">Маршрут</string>
     <string name="assistant_card_eta" tools:ignore="MissingTranslation">Прибытие в %1$s</string>
     <string name="assistant_card_next_maneuver" tools:ignore="MissingTranslation">Далее: %1$s</string>
     <string name="assistant_card_stops" tools:ignore="MissingTranslation">Остановки: %1$s</string>

@@ -77,6 +77,8 @@ class AndroidCardTextProvider(private val context: Context) : CardTextProvider {
 
     override fun freeConnectors(count: String): String = text(R.string.assistant_card_charger_free, count)
 
+    override fun routeTitle(): String = text(R.string.assistant_card_route_title)
+
     override fun eta(time: String): String = text(R.string.assistant_card_eta, time)
 
     override fun nextManeuver(maneuver: String): String = text(R.string.assistant_card_next_maneuver, maneuver)

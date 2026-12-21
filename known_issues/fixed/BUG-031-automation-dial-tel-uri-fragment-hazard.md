@@ -1,6 +1,6 @@
 # BUG-031 - v1 automation dialer builds tel: URI without encoding the number
 
-- **Status:** OPEN (recorded 2026-12-21 during the assistant car-test fixes close-out; outside the plan's D6.2 hop list)
+- **Status:** FIXED 2026-12-21 (review follow-up on commit `4172d39d`; recorded OPEN 2026-12-21 during the assistant car-test fixes close-out)
 - **Found by:** U-R final review (S1); execution-plan cross-unit follow-up note
 - **Date:** 2026-12-21
 
@@ -16,9 +16,13 @@ The v1 automation dial path builds its intent with `Uri.parse("tel:$phone")` at 
 
 The automation dialer dials the exact stored number in dialable form, with `#` encoded, like every assistant dial hop.
 
-## Actual behavior
+## Actual behavior (before the fix)
 
-`Uri.parse("tel:$phone")` interpolates the raw payload phone; a `#` in the number starts a URI fragment and the dialed number is truncated.
+`Uri.parse("tel:$phone")` interpolated the raw payload phone; a `#` in the number started a URI fragment and the dialed number was truncated.
+
+## Resolution (2026-12-21)
+
+`ActionDispatcher` now dials through `CallStarter.telUri(phone)` (`app/src/main/kotlin/com/bydmate/app/data/automation/ActionDispatcher.kt`, `agent/call/CallStarter.kt`: `Uri.encode(number, "+")`), preserving `#` (`*123#`) and a leading `+` with no number rewrite. Pinned by `ActionDispatcherExceptionReasonTest`. File moved to `known_issues/fixed/`.
 
 ## Impact
 

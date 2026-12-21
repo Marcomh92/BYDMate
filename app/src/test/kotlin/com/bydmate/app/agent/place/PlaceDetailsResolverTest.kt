@@ -6,6 +6,8 @@ import io.mockk.coVerify
 import io.mockk.mockk
 import io.mockk.slot
 import java.io.InterruptedIOException
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -170,7 +172,7 @@ class PlaceDetailsResolverTest {
     fun `explicit brave passes todayHours through to the place`() = runTest {
         source("brave", braveKey = "b")
         coEvery { brave.placeSearch(any(), any()) } returns
-            Result.success(listOf(bravePlace(todayHours = "09:00–18:00")))
+            Result.success(listOf(bravePlace { todayHours = "09:00–18:00" }))
 
         val places = (resolver.lookup("Аптека", null, fix, "ru") as PlaceLookupResult.Found).places
 
@@ -182,7 +184,7 @@ class PlaceDetailsResolverTest {
     fun `explicit brave phone is trimmed and carried into the place details`() = runTest {
         source("brave", braveKey = "b")
         coEvery { brave.placeSearch(any(), any()) } returns
-            Result.success(listOf(bravePlace(phone = "  +375 17 000-00-00  ")))
+            Result.success(listOf(bravePlace { phone = "  +375 17 000-00-00  " }))
 
         val places = (resolver.lookup("Аптека", null, fix, "ru") as PlaceLookupResult.Found).places
 
@@ -193,8 +195,8 @@ class PlaceDetailsResolverTest {
     fun `explicit brave blank or absent phone yields null phone`() = runTest {
         source("brave", braveKey = "b")
         coEvery { brave.placeSearch(any(), any()) } returnsMany listOf(
-            Result.success(listOf(bravePlace(phone = "   "))),
-            Result.success(listOf(bravePlace(phone = null))),
+            Result.success(listOf(bravePlace { phone = "   " })),
+            Result.success(listOf(bravePlace { phone = null })),
         )
 
         val blankPhone = (resolver.lookup("Аптека", null, fix, "ru") as PlaceLookupResult.Found).places
@@ -211,7 +213,7 @@ class PlaceDetailsResolverTest {
     fun `brave phone survives the cache without a second backend call`() = runTest {
         source("brave", braveKey = "b")
         coEvery { brave.placeSearch(any(), any()) } returns
-            Result.success(listOf(bravePlace(phone = "+375 17 000-00-00")))
+            Result.success(listOf(bravePlace { phone = "+375 17 000-00-00" }))
         resolver.nowMs = { 0L }
 
         val first = (resolver.lookup("Аптека", null, fix, "ru") as PlaceLookupResult.Found).places
@@ -226,7 +228,7 @@ class PlaceDetailsResolverTest {
     @Test
     fun `bravePhone returns the trimmed backend phone by provider id`() = runTest {
         source("brave", braveKey = "b-key")
-        coEvery { brave.placeById("b-key", "brave:abc") } returns bravePlace(phone = "  06 12345678  ")
+        coEvery { brave.placeById("b-key", "brave:abc") } returns bravePlace { phone = "  06 12345678  " }
 
         // A Dutch national number survives trimmed only: no country code is added or replaced.
         assertEquals("06 12345678", resolver.bravePhone("brave:abc"))
@@ -245,10 +247,140 @@ class PlaceDetailsResolverTest {
     fun `bravePhone propagates a missing entry and a blank phone as null`() = runTest {
         source("brave", braveKey = "b-key")
         coEvery { brave.placeById("b-key", "brave:none") } returns null
-        coEvery { brave.placeById("b-key", "brave:blank") } returns bravePlace(phone = "   ")
+        coEvery { brave.placeById("b-key", "brave:blank") } returns bravePlace { phone = "   " }
 
         assertNull(resolver.bravePhone("brave:none"))
         assertNull(resolver.bravePhone("brave:blank"))
+    }
+
+    // --- braveRefDetails (direct by-id read, unit P) ---
+
+    @Test
+    fun `braveRefDetails returns null without network for non brave empty and synthetic ids`() = runTest {
+        // No source or key stubs: the id gate must reject before any settings or client access,
+        // so an unstubbed settings read would fail this test instead of answering.
+        val ids = listOf("google:abc", "", "brave:", "brave:   ", "brave:abc|def")
+
+        ids.forEach { id -> assertNull("id <$id>", resolver.braveRefDetails(id)) }
+
+        coVerify(exactly = 0) { brave.placeById(any(), any()) }
+        coVerify(exactly = 0) { settings.migrateLegacyPlaceDetailsToggle() }
+    }
+
+    @Test
+    fun `braveRefDetails returns null without network when brave is not the selected source`() = runTest {
+        listOf("auto", "osm", "google").forEach { selected ->
+            source(selected, braveKey = "b-key")
+
+            assertNull(selected, resolver.braveRefDetails("brave:abc"))
+        }
+
+        coVerify(exactly = 0) { brave.placeById(any(), any()) }
+    }
+
+    @Test
+    fun `braveRefDetails without a brave key returns null without calling brave`() = runTest {
+        listOf("", "   ").forEach { key ->
+            source("brave", braveKey = key)
+
+            assertNull(resolver.braveRefDetails("brave:abc"))
+        }
+
+        coVerify(exactly = 0) { brave.placeById(any(), any()) }
+    }
+
+    @Test
+    fun `braveRefDetails accepts the brave_place_search alias source`() = runTest {
+        source("brave_place_search", braveKey = "b-key")
+        coEvery { brave.placeById("b-key", "brave:abc") } returns bravePlace()
+
+        val details = resolver.braveRefDetails("brave:abc")
+
+        assertEquals("brave:abc", details?.id)
+        coVerify(exactly = 1) { brave.placeById("b-key", "brave:abc") }
+        // Eligible ids run the legacy-toggle migration before reading poi_source, like lookup.
+        coVerify(exactly = 1) { settings.migrateLegacyPlaceDetailsToggle() }
+    }
+
+    @Test
+    fun `braveRefDetails trims the provider id and the brave key before calling the client`() = runTest {
+        source("brave", braveKey = "  b-key  ")
+        // The stub only matches the trimmed key and normalized id, so any untrimmed
+        // passthrough to the client fails here instead of silently reaching the network.
+        coEvery { brave.placeById("b-key", "brave:abc") } returns bravePlace()
+
+        val details = resolver.braveRefDetails("  brave:  abc  ")
+
+        assertEquals("brave:abc", details?.id)
+        coVerify(exactly = 1) { brave.placeById("b-key", "brave:abc") }
+    }
+
+    @Test
+    fun `braveRefDetails maps id name address phone coordinates and hours`() = runTest {
+        source("brave", braveKey = "b-key")
+        coEvery { brave.placeById("b-key", "brave:abc") } returns bravePlace {
+            name = "  Cafe  "
+            lat = 52.0
+            lon = 5.01
+            address = "  Street 1  "
+            todayHours = " 08:00-23:00 "
+            phone = "  06 12345678  "
+        }
+
+        val details = resolver.braveRefDetails("brave:abc")
+
+        // The requested id replaces the client's ephemeral one; fields are trimmed like a
+        // search match, and a Dutch national number is never rewritten.
+        assertEquals("brave:abc", details?.id)
+        assertEquals("Cafe", details?.name)
+        assertEquals("Street 1", details?.address)
+        assertEquals("06 12345678", details?.phone)
+        assertEquals(52.0, details?.lat ?: -1.0, 1e-9)
+        assertEquals(5.01, details?.lon ?: -1.0, 1e-9)
+        assertEquals("08:00-23:00", details?.hoursToday)
+        coVerify(exactly = 1) { brave.placeById("b-key", "brave:abc") }
+    }
+
+    @Test
+    fun `braveRefDetails returns null when the brave client has no entry for the id`() = runTest {
+        source("brave", braveKey = "b-key")
+        // The client reports a request failure or timeout as a null entry; the resolver
+        // must surface exactly that null instead of inventing details.
+        coEvery { brave.placeById("b-key", "brave:gone") } returns null
+
+        assertNull(resolver.braveRefDetails("brave:gone"))
+        coVerify(exactly = 1) { brave.placeById("b-key", "brave:gone") }
+    }
+
+    @Test
+    fun `braveRefDetails returns null for a place without usable coordinates`() = runTest {
+        source("brave", braveKey = "b-key")
+        coEvery { brave.placeById("b-key", "brave:no-fix") } returns bravePlace { lat = null }
+        coEvery { brave.placeById("b-key", "brave:nan") } returns bravePlace { lat = Double.NaN }
+        coEvery { brave.placeById("b-key", "brave:no-lon") } returns bravePlace { lon = null }
+        coEvery { brave.placeById("b-key", "brave:inf-lon") } returns bravePlace { lon = Double.POSITIVE_INFINITY }
+
+        assertNull(resolver.braveRefDetails("brave:no-fix"))
+        assertNull(resolver.braveRefDetails("brave:nan"))
+        assertNull(resolver.braveRefDetails("brave:no-lon"))
+        assertNull(resolver.braveRefDetails("brave:inf-lon"))
+    }
+
+    @Test
+    fun `braveRefDetails propagates cancellation from the brave client`() = runTest {
+        source("brave", braveKey = "b-key")
+        coEvery { brave.placeById("b-key", "brave:abc") } coAnswers {
+            delay(Long.MAX_VALUE)
+            bravePlace()
+        }
+
+        val job = launch { resolver.braveRefDetails("brave:abc") }
+        testScheduler.runCurrent() // let the client call actually suspend before cancelling
+        job.cancel()
+        job.join()
+
+        assertTrue("cancellation at the suspension point must escape, not degrade to null", job.isCancelled)
+        coVerify(exactly = 1) { brave.placeById("b-key", "brave:abc") }
     }
 
     @Test
@@ -280,9 +412,9 @@ class PlaceDetailsResolverTest {
         source("brave", braveKey = "b")
         coEvery { brave.placeSearch(any(), any()) } returns Result.success(
             listOf(
-                bravePlace(lat = null),
-                bravePlace(name = "   "),
-                bravePlace(lat = Double.NaN),
+                bravePlace { lat = null },
+                bravePlace { name = "   " },
+                bravePlace { lat = Double.NaN },
             ),
         )
 
@@ -433,21 +565,31 @@ class PlaceDetailsResolverTest {
         listOf(PlaceDetails("Место $source", "Улица 1", 55.751, 37.618, "09:00–18:00", id = "$source:1")),
     )
 
+    /** Mutable spec for [bravePlace]; body vars keep it clear of LongParameterList. */
+    private class BravePlaceFixture {
+        var name: String = "Аптека 36.6"
+        var lat: Double? = 55.751
+        var lon: Double? = 37.618
+        var address: String? = "Ленина 1"
+        var todayHours: String? = null
+        var phone: String? = null
+    }
+
     private fun bravePlace(
-        name: String = "Аптека 36.6",
-        lat: Double? = 55.751,
-        todayHours: String? = null,
-        phone: String? = null,
-    ): com.bydmate.app.agent.poi.BravePlace = com.bydmate.app.agent.poi.BravePlace(
-        id = "ephemeral-1",
-        name = name,
-        address = "Ленина 1",
-        latitude = lat,
-        longitude = 37.618,
-        phone = phone,
-        todayHours = todayHours,
-        rating = null,
-        categories = emptyList(),
-        url = null,
-    )
+        block: BravePlaceFixture.() -> Unit = {},
+    ): com.bydmate.app.agent.poi.BravePlace {
+        val fixture = BravePlaceFixture().apply(block)
+        return com.bydmate.app.agent.poi.BravePlace(
+            id = "ephemeral-1",
+            name = fixture.name,
+            address = fixture.address,
+            latitude = fixture.lat,
+            longitude = fixture.lon,
+            phone = fixture.phone,
+            todayHours = fixture.todayHours,
+            rating = null,
+            categories = emptyList(),
+            url = null,
+        )
+    }
 }

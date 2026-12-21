@@ -10,8 +10,14 @@ package com.bydmate.app.navdata
  * methods synchronize on one lock and every snapshot is a deep copy.
  */
 internal object NavigatorTextCapture {
-    /** Maximum entries in the ring; the oldest entry is dropped when it is full. */
+    /** Maximum entries in the ring; overflow follows the pinning and eviction order of [record]. */
     const val CAPACITY = 200
+
+    /**
+     * How many of the oldest entries per source stay pinned; unpinned entries are evicted first,
+     * so the first snapshots of a source survive a long flood of later updates from that source.
+     */
+    const val PINNED_PER_SOURCE = 10
 
     /** Auto-off window after [start]: 15 minutes. */
     const val AUTO_OFF_MS = 900_000L
@@ -21,6 +27,9 @@ internal object NavigatorTextCapture {
 
     /** Maximum characters kept per key and value. */
     const val MAX_TEXT_CHARS = 160
+
+    /** Source tag of the accessibility summary-panel texts, evicted ahead of other sources. */
+    const val SOURCE_A11Y_PANEL = "a11y_panel_texts"
 
     private val LINE_BREAKS = Regex("[\\r\\n]+")
 
@@ -53,19 +62,52 @@ internal object NavigatorTextCapture {
     fun isActive(): Boolean = synchronized(lock) { isActiveLocked() }
 
     /**
-     * Records one entry while capture is active. Returns false (dropping the texts) when
-     * capture is off, caps the texts at [MAX_TEXTS_PER_ENTRY], folds each key and value to a
-     * single line of at most [MAX_TEXT_CHARS] characters, and drops the oldest entry when the
-     * ring is full.
+     * Records one entry while capture is active, capping the texts at [MAX_TEXTS_PER_ENTRY] and
+     * folding each key and value to a single line of at most [MAX_TEXT_CHARS] characters.
+     *
+     * Returns true only when the entry was appended. Returns false when capture is off, and for
+     * a snapshot whose cleaned texts equal an existing entry of the same [source]; such a
+     * duplicate neither appends nor evicts, and sources are deduplicated independently of each
+     * other. [start] clears the ring, so a snapshot can record again after a restart.
+     *
+     * The first [PINNED_PER_SOURCE] entries of each source, counted oldest first, are pinned so
+     * route-start snapshots survive a flood of later updates from the same source. When the ring
+     * is full, the oldest unpinned [SOURCE_A11Y_PANEL] entry is evicted if one is present
+     * (notification entries outrank a11y entries), otherwise the oldest unpinned entry, and only
+     * when every entry is pinned the oldest entry overall; the remaining entries keep their
+     * chronological order.
      */
     fun record(source: String, texts: List<Pair<String, String>>): Boolean = synchronized(lock) {
         if (!isActiveLocked()) return@synchronized false
         val cleaned = texts.take(MAX_TEXTS_PER_ENTRY).map { (key, value) ->
             oneLine(key).take(MAX_TEXT_CHARS) to oneLine(value).take(MAX_TEXT_CHARS)
         }
-        if (ring.size == CAPACITY) ring.removeFirst()
+        if (ring.any { it.source == source && it.texts == cleaned }) return@synchronized false
+        if (ring.size >= CAPACITY) evictOldestLocked()
         ring.addLast(Entry(nowMs(), source, cleaned))
         true
+    }
+
+    /**
+     * Frees one slot: the oldest unpinned a11y panel entry first so notification entries survive,
+     * else the oldest unpinned entry, and the oldest entry overall only when all are pinned.
+     *
+     * An entry is pinned while it is among the first [PINNED_PER_SOURCE] entries of its own
+     * source counted oldest first, so the ring is scanned in chronological order.
+     */
+    private fun evictOldestLocked() {
+        val seenPerSource = HashMap<String, Int>()
+        var a11yIndex: Int? = null
+        var unpinnedIndex: Int? = null
+        for (index in ring.indices) {
+            val entry = ring[index]
+            val occurrence = seenPerSource[entry.source] ?: 0
+            seenPerSource[entry.source] = occurrence + 1
+            val isUnpinned = occurrence >= PINNED_PER_SOURCE
+            if (isUnpinned && unpinnedIndex == null) unpinnedIndex = index
+            if (isUnpinned && a11yIndex == null && entry.source == SOURCE_A11Y_PANEL) a11yIndex = index
+        }
+        ring.removeAt(a11yIndex ?: unpinnedIndex ?: 0)
     }
 
     /** Snapshot of the captured entries, oldest first, with deep-copied text lists. */

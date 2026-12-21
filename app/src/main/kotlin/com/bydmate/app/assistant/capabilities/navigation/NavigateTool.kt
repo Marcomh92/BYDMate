@@ -61,12 +61,14 @@ enum class NavigateStatus {
  * `approximate:true` with a hint naming what was used.
  *
  * Google Maps multi-stop (D2.2–D2.6): started and stop_added results expose the strategy `mode`,
- * `guiding_to` and `relaunched`; the `legs` hint ("one stop at a time, the next leg starts
- * automatically") is added only when the start carries via stops or a stop is added in `legs`
- * mode; a `native` launch whose Start press was not confirmed is `preview_shown` with the stop
- * count (never a failure); `add_stop` against untracked Maps guidance returns
- * `needs_final_destination` plus `stop_ref`/`stop` when the stop resolved to an address
- * candidate, so the model asks for the final destination and reuses the stop as `via` (D2.6).
+ * `guiding_to` and `relaunched`, and a preview exposes `stop_count`, only when the result is a
+ * Google plan result (`mode != null`); legacy navigator and plain results omit `relaunched` and
+ * `stop_count`; the `legs` hint ("one stop at a time, the next leg starts automatically") is
+ * added only when the start carries via stops or a stop is added in `legs` mode; a `native`
+ * launch whose Start press was not confirmed is `preview_shown` with the stop count (never a
+ * failure); `add_stop` against untracked Maps guidance returns `needs_final_destination` plus
+ * `stop_ref`/`stop` when the stop resolved to an address candidate, so the model asks for the
+ * final destination and reuses the stop as `via` (D2.6).
  */
 class NavigateTool @Inject constructor(
     private val routeLauncher: RouteLauncherPort,
@@ -156,7 +158,7 @@ class NavigateTool @Inject constructor(
                 NavigateStatus.PREVIEW_SHOWN,
                 "destination" to outcome.destination,
                 "provider" to outcome.provider,
-                "stop_count" to outcome.stopCount,
+                "stop_count" to outcome.stopCount.takeIf { outcome.mode != null },
                 "mode" to outcome.mode,
                 hint = PREVIEW_SHOWN_HINT,
             )
@@ -247,7 +249,7 @@ class NavigateTool @Inject constructor(
             "approximate" to true.takeIf { approximate },
             "mode" to outcome.mode,
             "guiding_to" to outcome.guidingTo,
-            "relaunched" to outcome.relaunched,
+            "relaunched" to outcome.relaunched.takeIf { outcome.mode != null },
             hint = hints.takeIf { it.isNotEmpty() }?.joinToString(" "),
         )
     }
@@ -298,7 +300,7 @@ class NavigateTool @Inject constructor(
         "warnings" to outcome.warnings.takeIf { it.isNotEmpty() },
         "mode" to outcome.mode,
         "guiding_to" to outcome.guidingTo,
-        "relaunched" to outcome.relaunched,
+        "relaunched" to outcome.relaunched.takeIf { outcome.mode != null },
         hint = LEGS_MODE_HINT.takeIf { outcome.mode == GoogleMultistopMode.LEGS.wire },
     )
 
@@ -388,7 +390,7 @@ class NavigateTool @Inject constructor(
         /** D2.6: Maps guides a route the app did not start and does not expose its destination. */
         const val NEEDS_FINAL_DESTINATION_HINT =
             "Google Maps does not expose this route's destination. Ask the driver for the final " +
-                "destination, then call navigate with mode=start, destination=<final>, via=[<stop>]."
+                "destination, then call navigate with mode=start, to=<final>, via=[<stop>]."
 
         /** D2.4: the multi-stop preview is on screen but guidance was not confirmed. */
         const val PREVIEW_SHOWN_HINT =

@@ -54,6 +54,7 @@ import com.bydmate.app.assistant.services.NavigatorApps
 import com.bydmate.app.assistant.services.PlaceSearchService
 import com.bydmate.app.assistant.services.RangeAssessor
 import com.bydmate.app.assistant.services.RouteLegAdvancer
+import com.bydmate.app.assistant.services.RoutePlanLock
 import com.bydmate.app.assistant.services.RouteStarter
 import com.bydmate.app.assistant.services.RouteStatusService
 import com.bydmate.app.assistant.services.SavedPlacesService
@@ -317,6 +318,7 @@ abstract class AssistantPortsModule {
             appStrings: AppStrings,
             splitSession: SplitSessionManager,
             settings: AssistantSettings,
+            planLock: RoutePlanLock,
         ): RouteStarter = RouteStarter(
             context = context.applicationContext,
             resolver = resolver,
@@ -334,6 +336,7 @@ abstract class AssistantPortsModule {
             splitSession = splitSession,
             googleMultistopMode = settings::googleMultistopMode,
             navigatorId = resolver::chosen,
+            planLock = planLock,
         )
 
         /** [RouteStatusPort] watching the active route in the application scope for the route-end event. */

@@ -21,13 +21,23 @@ import com.bydmate.app.assistant.ports.RouteLaunchRequest
 import com.bydmate.app.assistant.ports.RouteMode
 import com.bydmate.app.data.automation.GoogleMultistopMode
 import com.bydmate.app.data.automation.RouteNavigatorUris
+import com.bydmate.app.assistant.ports.AddressResolveOutcome
+import com.bydmate.app.assistant.ports.RouteLauncherPort
 import com.bydmate.app.navdata.NavGuidance
 import com.bydmate.app.navdata.NavGuidanceHub
 import com.bydmate.app.navdata.NavManeuverCodes
+import com.bydmate.app.navdata.NavRouteFacts
+import com.bydmate.app.split.SplitPair
+import com.bydmate.app.split.SplitSide
 import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Test
@@ -46,6 +56,7 @@ import org.junit.Assert.assertTrue
  * pin the D2.1 invariant at the provider boundary. Robolectric because the preview URL is
  * built through android.net.Uri.
  */
+@OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [29])
 class RoutePlanStarterTest {
@@ -74,7 +85,11 @@ class RoutePlanStarterTest {
     private val stopTwoCoords = RouteDestination.Coordinates(52.3, 5.3, "Stop two")
     private val homeCoords = RouteDestination.Coordinates(52.0, 5.1, "Home street")
 
-    private class Fixture(scope: CoroutineScope, mode: GoogleMultistopMode) {
+    private class Fixture(
+        scope: CoroutineScope,
+        mode: GoogleMultistopMode,
+        val planLock: RoutePlanLock = RoutePlanLock(),
+    ) {
         val googleMaps: GoogleMapsNavigationProvider = mockk()
         val resolver: NavigationProviderResolver = mockk()
         val googlePackages: GoogleMapsPackageResolver = mockk()
@@ -94,6 +109,19 @@ class RoutePlanStarterTest {
         var confirmDelayWaits: Int? = null
         private var pendingConfirmAtWait = -1
 
+        /** Mutable clock: stays at [NOW] unless [advanceClockOnWait] advances it per wait. */
+        var clockMs = NOW
+        var advanceClockOnWait = false
+
+        /** The Start button becomes visible only after this many recorded waits. */
+        var buttonAfterWaits = 0
+
+        /** Guidance is seeded into the hub when this many waits have been recorded. */
+        var guidanceAtWait: Int? = null
+
+        /** Confirmations write notification-only route facts instead of active guidance. */
+        var confirmWithFactsOnly = false
+
         val starter = RouteStarter(
             context = mockk<Context>(relaxed = true),
             resolver = resolver,
@@ -108,15 +136,20 @@ class RoutePlanStarterTest {
             events = NavigationEventSink.None,
             scope = scope,
             googleMultistopMode = { mode },
+            planLock = planLock,
         ).apply {
-            nowMs = { NOW }
+            nowMs = { clockMs }
             foregroundPackagesSince = { listOf("com.google.android.apps.maps") }
             routeLaunchWait = { ms ->
                 waits += ms
+                if (advanceClockOnWait) clockMs += ms
                 if (waits.size == pendingConfirmAtWait) confirmGuidanceInHub()
+                if (waits.size == guidanceAtWait) confirmGuidanceInHub()
             }
             autoGoAccessibilityConnected = { a11yConnected }
-            googleStartButtonVisible = { buttonVisibleAfterLaunch && launchedUris.isNotEmpty() && clicks == 0 }
+            googleStartButtonVisible = {
+                buttonVisibleAfterLaunch && launchedUris.isNotEmpty() && clicks == 0 && waits.size >= buttonAfterWaits
+            }
             googleStartButtonClick = {
                 clicks++
                 if (clickResult && confirmGuidanceOnClick) confirmGuidanceInHub()
@@ -165,10 +198,23 @@ class RoutePlanStarterTest {
         }
 
         fun confirmGuidanceInHub() {
-            NavGuidanceHub.updateGoogle(
-                NavGuidance(maneuverGaode = NavManeuverCodes.GAODE_LEFT, etaSeconds = 900),
-                nowMs = NOW,
-            )
+            if (confirmWithFactsOnly) {
+                NavGuidanceHub.updateRouteFacts(
+                    NavRouteFacts(
+                        destination = "Home street",
+                        remainingDistanceMeters = 5_000,
+                        remainingTimeSec = 600,
+                        updatedAtMs = clockMs,
+                    ),
+                    NavGuidanceHub.GuidanceFamily.GOOGLE,
+                    nowMs = clockMs,
+                )
+            } else {
+                NavGuidanceHub.updateGoogle(
+                    NavGuidance(maneuverGaode = NavManeuverCodes.GAODE_LEFT, etaSeconds = 900),
+                    nowMs = clockMs,
+                )
+            }
         }
     }
 
@@ -480,6 +526,42 @@ class RoutePlanStarterTest {
         )
     }
 
+    // Bounded restore: a native preview with an active split whose restore hangs past the
+    // remaining deadline is cut off at the bound and still maps to preview_shown with the
+    // preview plan committed. Timeline on the advancing clock: 750 ms settle + 1000 ms
+    // restore delay leave 8250 ms of the 10 s deadline for the hanging restore.
+    @Test fun `native preview with a slow split restore times out at the deadline and commits the plan`() = runTest {
+        NavGuidanceHub.reset()
+        val f = Fixture(backgroundScope, GoogleMultistopMode.NATIVE)
+        f.advanceClockOnWait = true
+        val splitPair = SplitPair("com.google.android.apps.maps", "com.byd.music", SplitSide.LEFT)
+        var exitCalls = 0
+        var restoreCalls = 0
+        f.starter.splitActivePair = { splitPair }
+        f.starter.splitExit = { exitCalls++; true }
+        f.starter.splitRestore = { restoreCalls++; delay(60_000L); true }
+
+        val outcome = f.starter.launch(
+            RouteLaunchRequest(
+                homeCoords,
+                via = listOf(stopOneCoords),
+                postLaunchDeadlineMs = NOW + 10_000L,
+            ),
+        ) as RouteLaunchOutcome.PreviewShown
+
+        assertEquals("native", outcome.mode)
+        assertEquals(1, outcome.stopCount)
+        assertEquals("the active split is exited before the launch", 1, exitCalls)
+        assertEquals("the hanging restore is attempted exactly once", 1, restoreCalls)
+        assertEquals("only the settle and restore-delay waits run before the bound", 1_750L, f.waits.sum())
+        assertEquals("the restore is cut off at the remaining deadline, not after its 60 s", 8_250L, testScheduler.currentTime)
+        val tracked = f.state.current()
+        assertEquals(GoogleMultistopMode.NATIVE, tracked?.strategy)
+        assertEquals("Stop one", tracked?.currentTarget?.label)
+        assertEquals(listOf("Home street"), tracked?.remainingStops?.map { it.label })
+        assertEquals(NOW + 121_750L, tracked?.previewDeadlineMs)
+    }
+
     @Test fun `native launch failure when maps is not installed is a failure not a preview`() = runTest {
         NavGuidanceHub.reset()
         val f = Fixture(backgroundScope, GoogleMultistopMode.NATIVE)
@@ -534,5 +616,258 @@ class RoutePlanStarterTest {
         val tracked = f.state.current()
         assertEquals(listOf("Stop two", "Fuel stop", "Home street"), tracked?.remainingStops?.map { it.label })
         assertNull(tracked?.previewDeadlineMs)
+    }
+
+    // add_stop follows the tracked plan's recorded strategy, not the current setting: a legs
+    // plan under a native setting still appends without relaunching.
+    @Test fun `add stop on a legs plan appends even when the setting is native`() = runTest {
+        val f = Fixture(backgroundScope, GoogleMultistopMode.NATIVE)
+        val stopOne = target("Stop one", "Stop one street")
+        val stopTwo = target("Stop two", "52.3,5.3", 52.3, 5.3)
+        f.seedPlan(stopOne, listOf(stopTwo, finalTarget), GoogleMultistopMode.LEGS)
+
+        val outcome = f.starter.launch(
+            RouteLaunchRequest(
+                destination = RouteDestination.Coordinates(52.4, 5.4, "Fuel stop"),
+                mode = RouteMode.ADD_STOP,
+            ),
+        ) as RouteLaunchOutcome.StopAdded
+
+        assertEquals("legs", outcome.mode)
+        assertFalse(outcome.relaunched)
+        assertTrue("no preview is reopened for a legs plan", f.launchedUris.isEmpty() && f.commands.isEmpty())
+        assertEquals(
+            listOf("Stop two", "Fuel stop", "Home street"),
+            f.state.current()?.remainingStops?.map { it.label },
+        )
+    }
+
+    // And the converse: a native plan under a legs setting still reopens the native preview.
+    @Test fun `add stop on a native plan reopens the preview even when the setting is legs`() = runTest {
+        NavGuidanceHub.reset()
+        val f = Fixture(backgroundScope, GoogleMultistopMode.LEGS)
+        val stopOne = target("Stop one", "52.2,5.2", 52.2, 5.2)
+        val stopTwo = target("Stop two", "52.3,5.3", 52.3, 5.3)
+        f.seedPlan(stopOne, listOf(stopTwo, finalTarget), GoogleMultistopMode.NATIVE)
+
+        val outcome = f.starter.launch(
+            RouteLaunchRequest(
+                destination = RouteDestination.Coordinates(52.4, 5.4, "Fuel stop"),
+                mode = RouteMode.ADD_STOP,
+            ),
+        ) as RouteLaunchOutcome.StopAdded
+
+        assertEquals("native", outcome.mode)
+        assertTrue(outcome.relaunched)
+        assertEquals(1, f.clicks)
+        assertTrue("the native preview reopened", f.launchedUris.isNotEmpty())
+    }
+
+    // Native add_stop offers only the stops still ahead: a stop already passed (dropped from
+    // the tracked plan by the native progress pop below) is not included in the reopened
+    // preview, even though it was part of the plan when the watcher last ticked.
+    @Test fun `native add stop preview includes pending stops but not passed stops`() = runTest {
+        NavGuidanceHub.reset()
+        val f = Fixture(backgroundScope, GoogleMultistopMode.NATIVE)
+        val stopOne = target("Stop one", "52.2,5.2", 52.2, 5.2)
+        val stopTwo = target("Stop two", "52.3,5.3", 52.3, 5.3)
+        f.seedPlan(stopOne, listOf(stopTwo, finalTarget), GoogleMultistopMode.NATIVE)
+        val progress = NativeStopProgress(
+            object : com.bydmate.app.agent.place.CurrentLocationSource {
+                override fun current() = RouteAnchor(52.2, 5.2)
+            },
+        )
+        val popped = progress.onTick(
+            f.state.current()!!,
+            NavGuidanceHub.Snapshot(),
+            NavGuidanceHub.GuidanceFamily.GOOGLE,
+        ).route
+        assertEquals("precondition: the passed stop was popped", stopTwo, popped.currentTarget)
+        f.state.set(popped)
+
+        f.starter.launch(
+            RouteLaunchRequest(
+                destination = RouteDestination.Coordinates(52.4, 5.4, "Fuel stop"),
+                mode = RouteMode.ADD_STOP,
+            ),
+        )
+
+        val decoded = android.net.Uri.decode(f.launchedUris.single().first)
+        assertTrue("pending stop is in the preview: $decoded", decoded.contains("52.3,5.3"))
+        assertTrue("the new stop is in the preview: $decoded", decoded.contains("52.4,5.4"))
+        assertFalse("the passed stop is gone from the preview: $decoded", decoded.contains("52.2,5.2"))
+    }
+
+    // Notification-only confirmation: route facts without active guidance confirm the Start
+    // press of a native start.
+    @Test fun `native start confirmed by notification-only route facts starts`() = runTest {
+        NavGuidanceHub.reset()
+        val f = Fixture(backgroundScope, GoogleMultistopMode.NATIVE)
+        f.confirmWithFactsOnly = true
+
+        val outcome = f.starter.launch(
+            RouteLaunchRequest(homeCoords, via = listOf(stopOneCoords)),
+        ) as RouteLaunchOutcome.Started
+
+        assertEquals("native", outcome.mode)
+        assertEquals(1, f.clicks)
+        assertFalse(
+            "premise: the hub never became actively guiding",
+            NavGuidanceHub.snapshot(f.clockMs).active,
+        )
+        assertNull(f.state.current()?.previewDeadlineMs)
+    }
+
+    // Notification-only facts also count as untracked Google guidance for the D2.6 refusal.
+    @Test fun `add stop with only notification-only facts and no plan asks for the final destination`() = runTest {
+        NavGuidanceHub.reset()
+        val f = Fixture(backgroundScope, GoogleMultistopMode.LEGS)
+        f.confirmWithFactsOnly = true
+        f.confirmGuidanceInHub()
+
+        val outcome = f.starter.launch(
+            RouteLaunchRequest(
+                destination = RouteDestination.Coordinates(52.4, 5.4, "Fuel stop"),
+                mode = RouteMode.ADD_STOP,
+            ),
+        )
+
+        assertEquals(RouteLaunchOutcome.Failure(RouteLaunchFailure.NEEDS_FINAL_DESTINATION), outcome)
+        assertTrue(f.commands.isEmpty() && f.launchedUris.isEmpty())
+        assertNull(f.state.current())
+    }
+
+    // The confirmation window is measured from the actual Start press: guidance stamped
+    // after the preview launched but before the press does not confirm the start.
+    @Test fun `native guidance stamped before the start press does not confirm`() = runTest {
+        NavGuidanceHub.reset()
+        val f = Fixture(backgroundScope, GoogleMultistopMode.NATIVE)
+        f.advanceClockOnWait = true
+        f.buttonAfterWaits = 6 // press lands 3000 ms after the launch on the advancing clock
+        f.guidanceAtWait = 2 // guidance appears 1000 ms in, still before the press
+        f.confirmGuidanceOnClick = false
+
+        val outcome = f.starter.launch(
+            RouteLaunchRequest(
+                homeCoords,
+                via = listOf(stopOneCoords),
+                postLaunchDeadlineMs = NOW + 4_000L,
+            ),
+        )
+
+        assertEquals("pre-press guidance must not confirm", RouteLaunchOutcome.PreviewShown::class, outcome::class)
+        assertEquals(1, f.clicks)
+    }
+
+    // The press-anchored window is capped by the tool deadline without subtracting it twice:
+    // late guidance past the deadline never confirms, and total waiting stops at the deadline.
+    @Test fun `native confirmation is capped by the tool deadline measured from the press`() = runTest {
+        NavGuidanceHub.reset()
+        val f = Fixture(backgroundScope, GoogleMultistopMode.NATIVE)
+        f.advanceClockOnWait = true
+        f.buttonAfterWaits = 6
+        f.confirmGuidanceOnClick = false
+        f.confirmDelayWaits = 10 // guidance would only appear long after the deadline
+
+        val outcome = f.starter.launch(
+            RouteLaunchRequest(
+                homeCoords,
+                via = listOf(stopOneCoords),
+                postLaunchDeadlineMs = NOW + 4_000L,
+            ),
+        ) as RouteLaunchOutcome.PreviewShown
+
+        assertEquals("native", outcome.mode)
+        assertEquals(1, f.clicks)
+        assertEquals(
+            "button wait (6x500) + press readback (500) + confirm polls (2x250) stop exactly at the deadline",
+            4_000L,
+            f.waits.sum(),
+        )
+        assertEquals("the advancing clock agrees with the recorded waits", 4_000L, f.clockMs - NOW)
+    }
+
+    // An explicit app="google maps" resolves the Google plan path even when the configured
+    // navigator (resolver.resolve) is a legacy provider.
+    @Test fun `explicit google maps app takes the google plan path`() = runTest {
+        val f = Fixture(backgroundScope, GoogleMultistopMode.LEGS)
+        val legacy = mockk<com.bydmate.app.agent.nav.NavigationProvider>(relaxed = true)
+        every { legacy.id } returns "yandex_navi"
+        every { legacy.capabilities } returns NavigationCapabilities(
+            canStart = true, canAddStop = true, canManageRoute = true, canObserveGuidance = true,
+        )
+        every { f.resolver.resolve() } returns legacy
+        // Discriminates F9: the configured navigator is Yandex, so the pre-F9 condition
+        // (provider is Google AND chosen() is Google) would take the legacy path here.
+        every { f.resolver.chosen() } returns RouteNavigatorUris.YANDEX
+
+        val outcome = f.starter.launch(
+            RouteLaunchRequest(homeCoords, via = listOf(stopOneCoords), app = "google maps"),
+        ) as RouteLaunchOutcome.Started
+
+        assertEquals("legs", outcome.mode)
+        assertEquals("Stop one", outcome.guidingTo)
+        val start = f.commands.single() as NavigationCommand.Start
+        assertEquals("legs launches to the first stop alone", "52.2,5.2", start.destination)
+        assertEquals(emptyList<String>(), start.waypoints)
+    }
+
+    // A concurrent add_stop waits behind the shared plan lock while a leg advance is in its
+    // launch, then appends to the advanced plan instead of being lost or interleaved.
+    @Test fun `add stop during a leg advance is not lost`() = runTest {
+        val f = Fixture(backgroundScope, GoogleMultistopMode.LEGS)
+        val stopOne = target("Stop one", "52.1,5.1", 52.1, 5.1)
+        val stopTwo = target("Stop two", "52.2,5.2", 52.2, 5.2)
+        f.seedPlan(stopOne, listOf(stopTwo, finalTarget), GoogleMultistopMode.LEGS)
+        val route = f.state.current()!!
+
+        val gate = CompletableDeferred<Unit>()
+        val entered = CompletableDeferred<Unit>()
+        val legStarter = object : RouteLauncherPort {
+            override suspend fun resolveAddress(query: String): AddressResolveOutcome =
+                AddressResolveOutcome.Unresolved
+
+            override suspend fun launch(request: RouteLaunchRequest): RouteLaunchOutcome {
+                entered.complete(Unit)
+                gate.await()
+                return RouteLaunchOutcome.Started("google_maps", "Stop two")
+            }
+        }
+        val advancer = RouteLegAdvancer(f.state, legStarter, NavigationEventSink.None, f.planLock)
+        val arrival = NavGuidanceHub.Snapshot(
+            active = true,
+            maneuverGaode = NavManeuverCodes.GAODE_ARRIVE,
+            maneuverGaodeMs = NOW - 500L,
+            lastUpdateMs = NOW - 500L,
+        )
+        val advancing = async {
+            advancer.onWatcherTick(NOW, route, arrival, NavGuidanceHub.GuidanceFamily.GOOGLE)
+        }
+        entered.await() // the advance holds the plan lock inside its launch now
+
+        val adding = async {
+            f.starter.launch(
+                RouteLaunchRequest(
+                    destination = RouteDestination.Coordinates(52.4, 5.4, "Fuel stop"),
+                    mode = RouteMode.ADD_STOP,
+                ),
+            )
+        }
+        advanceUntilIdle()
+        assertFalse("add_stop must wait for the in-flight advance", adding.isCompleted)
+
+        gate.complete(Unit)
+        assertEquals(RouteLegAdvancer.Action.ADVANCED, advancing.await())
+        val outcome = adding.await() as RouteLaunchOutcome.StopAdded
+        assertEquals("legs", outcome.mode)
+        assertFalse("the stop appends to the advanced leg without a relaunch", outcome.relaunched)
+
+        val tracked = f.state.current()
+        assertEquals("Stop two", tracked?.currentTarget?.label)
+        assertEquals(
+            "the concurrent stop survived the advance",
+            listOf("Fuel stop", "Home street"),
+            tracked?.remainingStops?.map { it.label },
+        )
     }
 }

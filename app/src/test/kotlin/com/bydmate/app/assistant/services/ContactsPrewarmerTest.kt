@@ -4,6 +4,7 @@ import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothProfile
 import android.bluetooth.BluetoothSocket
+import android.Manifest
 import android.content.ContentResolver
 import android.content.Context
 import android.content.pm.PackageManager
@@ -16,6 +17,11 @@ import com.bydmate.app.agent.contacts.ContactsLayerOutcome
 import com.bydmate.app.agent.contacts.PbapContactsSource
 import com.bydmate.app.agent.contacts.VendorContactsSource
 import com.bydmate.app.assistant.core.AssistantBudgets
+import com.bydmate.app.assistant.core.AssistantSettings
+import com.bydmate.app.assistant.fakes.FakeSharedPreferences
+import com.bydmate.app.data.repository.SettingsRepository
+import com.bydmate.app.voice.VoiceLanguage
+import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
 import java.io.ByteArrayInputStream
@@ -46,6 +52,13 @@ import org.robolectric.annotation.Config
  * caches: session start, ACL connect + 30 s, once per TTL, no phone no prewarm, and an ACL
  * disconnect cancelling the pending/running prewarm and dropping the vendor cache. Virtual
  * time drives the delayed trigger; the in-flight disconnect case blocks a real resolver latch.
+ * Review follow-up: both triggers are gated on `contactsPrewarmAllowed` (READ_CONTACTS plus
+ * the assistant voice/agent enablement predicate), and an ACL connect drops the vendor cache
+ * synchronously before scheduling the delayed prewarm — cancelling an in-flight vendor fetch
+ * — so a reconnect refetches the vendor layer even while its cache was still fresh. The
+ * fixture invokes the PBAP ACL callbacks directly, so connect tests first call
+ * `pbap.clearCache()` themselves — exactly what the production receiver does before it
+ * notifies the prewarmer — keeping both layers' reconnect behavior production-shaped.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
@@ -119,7 +132,37 @@ class ContactsPrewarmerTest {
             nowMs = { pbapNow }
         }
 
-        val prewarmer = ContactsPrewarmer(pbap, vendor, CoroutineScope(SupervisorJob() + dispatcher))
+        // Gate seams for the review follow-up: the prewarmer reads the permission through
+        // this stub context (both check verbs, as ContextCompat may bottom out on either)
+        // and the enablement predicate through real AssistantSettings, so a test flips a
+        // gate already-installed prewarmer actually consults. The voice switch and voice
+        // language live in the fake prefs (their production home); the agent flag rides
+        // the production wiring — a mocked SettingsRepository answering isAgentEnabled(),
+        // the Room-backed source Hilt provides — never a voice-prefs entry.
+        var contactsPermissionGranted = true
+        var agentEnabledAnswer = true
+        val gatePrefs = FakeSharedPreferences()
+            .seed(SettingsRepository.KEY_VOICE_ENABLED, true)
+        val gateRepository = mockk<SettingsRepository>().also { repository ->
+            coEvery { repository.isAgentEnabled() } answers { agentEnabledAnswer }
+        }
+        val gateSettings = AssistantSettings(gatePrefs, gateRepository)
+        private val prewarmContext = mockk<Context> {
+            every { checkSelfPermission(Manifest.permission.READ_CONTACTS) } answers {
+                if (contactsPermissionGranted) PackageManager.PERMISSION_GRANTED else PackageManager.PERMISSION_DENIED
+            }
+            every { checkPermission(Manifest.permission.READ_CONTACTS, any(), any()) } answers {
+                if (contactsPermissionGranted) PackageManager.PERMISSION_GRANTED else PackageManager.PERMISSION_DENIED
+            }
+        }
+
+        val prewarmer = ContactsPrewarmer(
+            prewarmContext,
+            gateSettings,
+            pbap,
+            vendor,
+            CoroutineScope(SupervisorJob() + dispatcher),
+        )
     }
 
     @Test
@@ -236,40 +279,165 @@ class ContactsPrewarmerTest {
         }
     }
 
-    // D1.5 single-flight: overlapping triggers (a second session start plus an ACL connect
-    // scheduling its delayed prewarm) while the first prewarm is still blocked must not
-    // start a second fetch; the delayed trigger is cancelled by the closing disconnect.
+    // D1.5 single-flight meets the review follow-up: overlapping session triggers share the
+    // one in-flight prewarm, but the ACL connect in between drops the vendor cache
+    // synchronously, which cancels that blocked in-flight fetch (a lookup awaiting it would
+    // see the cancelled outcome as loading-like — pinned in CompositeContactsProviderTest).
+    // The next load therefore refetches exactly once instead of joining the discarded
+    // flight; the delayed connect prewarm is cancelled by the closing disconnect.
     @Test(timeout = 60_000)
-    fun `overlapping prewarm triggers share the single in-flight prewarm`() {
+    fun `overlapping triggers share one prewarm until an acl connect cancels the in-flight vendor fetch`() {
         val release = CountDownLatch(1)
         val f = Fixture(Dispatchers.Default, blockVendor = release)
         runBlocking {
             f.prewarmer.onSessionListening()
             assertTrue("first prewarm fetch started", f.vendorStarted.await(5, TimeUnit.SECONDS))
             f.prewarmer.onSessionListening()
+            // Model the production receiver, which clears the PBAP cache before notifying.
+            f.pbap.clearCache()
             f.pbap.onAclConnected?.invoke()
+            assertFalse("acl connect dropped the vendor cache synchronously", f.vendor.hasFreshCache())
             release.countDown()
-            // load() returns only after the shared fetch commits, so the query count is settled.
+            // load() returns only after a committed fetch, so the query count is settled:
+            // the cancelled flight queried once, the refetch queried once more.
             assertTrue(f.vendor.load() is ContactsLayerOutcome.Loaded)
-            assertEquals("one fetch for overlapping triggers", 1, f.queries.get())
+            assertEquals("connect cancelled the in-flight fetch and the next load refetched once", 2, f.queries.get())
             f.pbap.onAclDisconnected?.invoke()
         }
     }
 
-    // D1.5 once per TTL on the ACL path: a reconnect whose delayed prewarm fires while both
-    // caches are still fresh must not fetch again.
+    // Review follow-up on the ACL path: a reconnect drops the vendor cache synchronously
+    // (the head unit may resync its phonebook), so the delayed prewarm refetches the vendor
+    // layer even though its cache was still fresh. The fixture models the production
+    // receiver explicitly: PbapContactsSource's BroadcastReceiver clears the PBAP cache
+    // before notifying the prewarmer, so the test calls pbap.clearCache() itself before
+    // invoking the callback — both layers are dropped, and the delayed prewarm refetches
+    // both, exactly as a real reconnect behaves.
     @Test
-    fun `acl reconnect while caches are fresh does not prewarm again`() = runTest {
+    fun `acl reconnect clears both caches and refetches both layers after the delay`() = runTest {
+        val f = Fixture(StandardTestDispatcher(testScheduler))
+        f.prewarmer.onSessionListening()
+        advanceUntilIdle()
+        assertEquals(1, f.queries.get())
+        assertEquals(1, f.attempts.get())
+        assertTrue(f.vendor.hasFreshCache())
+        assertTrue(f.pbap.hasFreshCache())
+
+        f.pbap.clearCache()
+        f.pbap.onAclConnected?.invoke()
+        assertFalse("acl connect drops the vendor cache synchronously", f.vendor.hasFreshCache())
+        assertFalse("receiver cleared the pbap cache before notifying", f.pbap.hasFreshCache())
+        testScheduler.advanceTimeBy(AssistantBudgets.PBAP_PREWARM_DELAY_MS)
+        advanceUntilIdle()
+        assertEquals("vendor refetched after the connect cleared it", 2, f.queries.get())
+        assertEquals("pbap refetched after the receiver cleared it", 2, f.attempts.get())
+    }
+
+    // Review follow-up gate: without READ_CONTACTS neither trigger may touch a source —
+    // every provider read would only fail. The session trigger answers at once; the ACL
+    // trigger is gated when its delayed prewarm fires.
+    @Test
+    fun `no prewarm on either trigger when the contacts permission is denied`() = runTest {
+        val f = Fixture(StandardTestDispatcher(testScheduler))
+        f.contactsPermissionGranted = false
+
+        f.prewarmer.onSessionListening()
+        advanceUntilIdle()
+        assertEquals(0, f.queries.get())
+        assertEquals(0, f.attempts.get())
+
+        f.pbap.onAclConnected?.invoke()
+        testScheduler.advanceTimeBy(AssistantBudgets.PBAP_PREWARM_DELAY_MS)
+        advanceUntilIdle()
+        assertEquals("gated-off ACL prewarm never queried vendor", 0, f.queries.get())
+        assertEquals("gated-off ACL prewarm never attempted PBAP", 0, f.attempts.get())
+    }
+
+    // Review follow-up gate: with the voice master switch off the assistant cannot run a
+    // voice session, so neither trigger prewarms contacts no session can use.
+    @Test
+    fun `no prewarm on either trigger when the voice switch is off`() = runTest {
+        val f = Fixture(StandardTestDispatcher(testScheduler))
+        f.gatePrefs.seed(SettingsRepository.KEY_VOICE_ENABLED, false)
+
+        f.prewarmer.onSessionListening()
+        advanceUntilIdle()
+        assertEquals(0, f.queries.get())
+        assertEquals(0, f.attempts.get())
+
+        f.pbap.onAclConnected?.invoke()
+        testScheduler.advanceTimeBy(AssistantBudgets.PBAP_PREWARM_DELAY_MS)
+        advanceUntilIdle()
+        assertEquals("gated-off ACL prewarm never queried vendor", 0, f.queries.get())
+        assertEquals("gated-off ACL prewarm never attempted PBAP", 0, f.attempts.get())
+    }
+
+    // Review follow-up gate: agent off with the default (offline) voice language disables
+    // the engine itself, so neither trigger prewarms. The non-offline exception — agent off
+    // still allowed — is pinned in ContactsPrewarmGateTest.
+    @Test
+    fun `no prewarm on either trigger when the agent is off for the offline voice language`() = runTest {
+        val f = Fixture(StandardTestDispatcher(testScheduler))
+        f.agentEnabledAnswer = false
+
+        f.prewarmer.onSessionListening()
+        advanceUntilIdle()
+        assertEquals(0, f.queries.get())
+        assertEquals(0, f.attempts.get())
+
+        f.pbap.clearCache()
+        f.pbap.onAclConnected?.invoke()
+        testScheduler.advanceTimeBy(AssistantBudgets.PBAP_PREWARM_DELAY_MS)
+        advanceUntilIdle()
+        assertEquals("gated-off ACL prewarm never queried vendor", 0, f.queries.get())
+        assertEquals("gated-off ACL prewarm never attempted PBAP", 0, f.attempts.get())
+    }
+
+    // Review follow-up gate, allowed branch at the trigger level: agent off does not
+    // disable the assistant for a non-offline voice language (PL), so both triggers still
+    // prewarm — the session trigger at once and the ACL trigger after its delay (the
+    // reconnect first drops both caches foreground, hence the second fetch round).
+    @Test
+    fun `both triggers prewarm with the agent off for a non-offline voice language`() = runTest {
+        val f = Fixture(StandardTestDispatcher(testScheduler))
+        f.agentEnabledAnswer = false
+        f.gatePrefs.seed(VoiceLanguage.PREF_KEY, VoiceLanguage.PL.code)
+
+        f.prewarmer.onSessionListening()
+        advanceUntilIdle()
+        assertEquals(1, f.queries.get())
+        assertEquals(1, f.attempts.get())
+
+        f.pbap.clearCache()
+        f.pbap.onAclConnected?.invoke()
+        testScheduler.advanceTimeBy(AssistantBudgets.PBAP_PREWARM_DELAY_MS)
+        advanceUntilIdle()
+        assertEquals("delayed ACL prewarm still fires for the online language", 2, f.queries.get())
+        assertEquals(2, f.attempts.get())
+    }
+
+    // Delayed-path fresh-cache suppression: the connect clears both caches and schedules
+    // the delayed prewarm, but a session trigger inside the delay window refills them, so
+    // when the delayed job fires both caches are fresh again and it must not fetch.
+    @Test
+    fun `delayed acl prewarm is suppressed when a session trigger refilled both caches during the delay`() = runTest {
         val f = Fixture(StandardTestDispatcher(testScheduler))
         f.prewarmer.onSessionListening()
         advanceUntilIdle()
         assertEquals(1, f.queries.get())
         assertEquals(1, f.attempts.get())
 
+        f.pbap.clearCache()
         f.pbap.onAclConnected?.invoke()
-        testScheduler.advanceTimeBy(AssistantBudgets.PBAP_PREWARM_DELAY_MS)
+        testScheduler.advanceTimeBy(10_000L)
+        f.prewarmer.onSessionListening()
         advanceUntilIdle()
-        assertEquals("fresh caches suppress the delayed ACL prewarm too", 1, f.queries.get())
-        assertEquals(1, f.attempts.get())
+        assertEquals("session trigger refilled the vendor cache inside the delay window", 2, f.queries.get())
+        assertEquals("session trigger refilled the pbap cache inside the delay window", 2, f.attempts.get())
+
+        testScheduler.advanceTimeBy(AssistantBudgets.PBAP_PREWARM_DELAY_MS - 10_000L)
+        advanceUntilIdle()
+        assertEquals("delayed prewarm suppressed once both caches are fresh again", 2, f.queries.get())
+        assertEquals(2, f.attempts.get())
     }
 }

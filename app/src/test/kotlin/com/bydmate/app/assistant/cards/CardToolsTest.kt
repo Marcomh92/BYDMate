@@ -10,6 +10,10 @@ import com.bydmate.app.assistant.fakes.FakePorts
 import com.bydmate.app.assistant.fakes.ScopeFixture
 import com.bydmate.app.assistant.fakes.Section5Fixtures
 import com.bydmate.app.assistant.fakes.validatedArgs
+import com.bydmate.app.assistant.ports.ActiveRoute
+import com.bydmate.app.assistant.ports.DESTINATION_UNKNOWN_HINT
+import com.bydmate.app.assistant.ports.PortFailure
+import com.bydmate.app.assistant.ports.RouteStatusOutcome
 import com.bydmate.app.assistant.tools.ToolOrigin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.runTest
@@ -383,6 +387,155 @@ class CardToolsTest {
         assertEquals(EntityCardSubject.ROUTE, card.subject)
         assertEquals("Albert Heijn Damrak", card.title)
         assertTrue("route card has no buttons", card.buttons.isEmpty())
+    }
+
+    @Test
+    fun `show_card route with a hidden destination stages with the current target as title and a hint`() = runTest {
+        val ports = FakePorts()
+        ports.routeStatus.showRoute(
+            ActiveRoute(
+                destination = null,
+                currentTarget = "  Utrecht Centraal  ",
+                eta = "14:15",
+                remainingMin = 20,
+            ),
+        )
+        val factory = EntityCardFactory(routes = ports.routeStatus)
+        val scope = ScopeFixture()
+        val (stager, ctx) = stagerScope(scope)
+        val tool = ShowCardTool(factory = factory)
+
+        val result = tool.execute(validatedArgs(tool, """{"ref":"route"}"""), ctx)
+
+        assertEquals("staged", result.status)
+        assertEquals(DESTINATION_UNKNOWN_HINT, json(result).getString("hint"))
+        val card = stager.stagedCards().single() as EntityCard
+        assertEquals(EntityCardSubject.ROUTE, card.subject)
+        assertEquals("Utrecht Centraal", card.title)
+        // Lines carry only fields the route actually reported: no stops, battery or maneuver.
+        val lines = listOfNotNull(card.primaryLine) + card.secondaryLines
+        assertTrue("lines: $lines", lines.any { it.contains("20 min") })
+        assertTrue("lines: $lines", lines.any { it.contains("14:15") })
+        assertTrue(
+            "no fabricated fields in lines: $lines",
+            lines.none { it.contains("Stops:") || it.contains("Battery") || it.contains("Next:") },
+        )
+    }
+
+    @Test
+    fun `show_card route with neither destination nor target stages with the generic route title and a hint`() = runTest {
+        val ports = FakePorts()
+        ports.routeStatus.showRoute(
+            ActiveRoute(destination = "   ", currentTarget = null, remainingKm = 12.5),
+        )
+        val factory = EntityCardFactory(routes = ports.routeStatus)
+        val scope = ScopeFixture()
+        val (stager, ctx) = stagerScope(scope)
+        val tool = ShowCardTool(factory = factory)
+
+        val result = tool.execute(validatedArgs(tool, """{"ref":"route"}"""), ctx)
+
+        assertEquals("staged", result.status)
+        assertEquals(DESTINATION_UNKNOWN_HINT, json(result).getString("hint"))
+        val card = stager.stagedCards().single() as EntityCard
+        assertEquals("Route", card.title)
+        val lines = listOfNotNull(card.primaryLine) + card.secondaryLines
+        assertTrue("lines: $lines", lines.any { it.contains("12.5 km") })
+        assertTrue(
+            "no fabricated fields in lines: $lines",
+            lines.none { it.contains("ETA") || it.contains("Stops:") || it.contains("Battery") },
+        )
+    }
+
+    @Test
+    fun `show_card route with a blank whitespace current target falls back to the generic route title`() = runTest {
+        val ports = FakePorts()
+        ports.routeStatus.showRoute(
+            ActiveRoute(destination = null, currentTarget = "\t", remainingMin = 5),
+        )
+        val factory = EntityCardFactory(routes = ports.routeStatus)
+        val scope = ScopeFixture()
+        val (stager, ctx) = stagerScope(scope)
+        val tool = ShowCardTool(factory = factory)
+
+        val result = tool.execute(validatedArgs(tool, """{"ref":"route"}"""), ctx)
+
+        assertEquals("staged", result.status)
+        assertEquals(DESTINATION_UNKNOWN_HINT, json(result).getString("hint"))
+        val card = stager.stagedCards().single() as EntityCard
+        assertEquals("Route", card.title)
+        val lines = listOfNotNull(card.primaryLine) + card.secondaryLines
+        assertTrue("lines: $lines", lines.any { it.contains("5 min") })
+    }
+
+    @Test
+    fun `show_card route with a known destination keeps it as title and carries no hint`() = runTest {
+        val ports = FakePorts()
+        ports.routeStatus.showRoute(
+            ActiveRoute(destination = "Albert Heijn Damrak", currentTarget = "Somewhere else"),
+        )
+        val factory = EntityCardFactory(routes = ports.routeStatus)
+        val scope = ScopeFixture()
+        val (stager, ctx) = stagerScope(scope)
+        val tool = ShowCardTool(factory = factory)
+
+        val result = tool.execute(validatedArgs(tool, """{"ref":"route"}"""), ctx)
+
+        assertEquals("staged", result.status)
+        assertFalse("a known destination must not carry the unknown-destination hint", json(result).has("hint"))
+        assertNull(result.hint)
+        assertEquals("Albert Heijn Damrak", (stager.stagedCards().single() as EntityCard).title)
+    }
+
+    @Test
+    fun `show_card route source failure still reports route_failed and stages nothing`() = runTest {
+        val ports = FakePorts()
+        ports.routeStatus.outcome = RouteStatusOutcome.Failure(PortFailure.FAILED)
+        val factory = EntityCardFactory(routes = ports.routeStatus)
+        val scope = ScopeFixture()
+        val (stager, ctx) = stagerScope(scope)
+        val tool = ShowCardTool(factory = factory)
+
+        val result = tool.execute(validatedArgs(tool, """{"ref":"route"}"""), ctx)
+
+        assertFalse(result.ok)
+        assertEquals("route_failed", result.status)
+        assertTrue(stager.stagedCards().isEmpty())
+    }
+
+    @Test
+    fun `stageCard attaches the hint only when a non-blank hint is supplied`() {
+        val stager = CardStager().apply { startTurn() }
+        val factory = EntityCardFactory()
+        val route = ActiveRoute(destination = null, eta = "14:15")
+
+        val withHint = stageCard(
+            factory.routeCard(stager.nextCardId(), route, "Route"),
+            stager,
+            ShowCardStatus.STAGED,
+            hint = "Ask the driver",
+        )
+        assertEquals("staged", withHint.status)
+        assertEquals("Ask the driver", json(withHint).getString("hint"))
+        assertEquals("Ask the driver", withHint.hint)
+
+        val withoutHint = stageCard(
+            factory.routeCard(stager.nextCardId(), route, "Route"),
+            stager,
+            ShowCardStatus.STAGED,
+        )
+        assertFalse(json(withoutHint).has("hint"))
+        assertNull(withoutHint.hint)
+
+        val blankHint = stageCard(
+            factory.routeCard(stager.nextCardId(), route, "Route"),
+            stager,
+            ShowCardStatus.STAGED,
+            hint = "   ",
+        )
+        assertFalse("a blank hint is filtered by the result envelope", json(blankHint).has("hint"))
+        assertNull(blankHint.hint)
+        assertEquals(3, stager.stagedCards().size)
     }
 
     @Test

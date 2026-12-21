@@ -178,6 +178,35 @@ class GeocodePrecisionTest {
     }
 
     @Test
+    fun `hyphenated house number is exact at house and a decimal or postcode is not a house number`() = runTest {
+        val hyphenated = Fixture()
+        hyphenated.apiKey = "key"
+        hyphenated.googleReturns(
+            listOf(hyphenated.place("Kerkstraat 38-A, Haarlem", lat = 52.38, lon = 4.65, types = listOf("street_address"))),
+        )
+        val hyphenatedOutcome = hyphenated.service.resolve("Kerkstraat 38-A, Haarlem")
+            as AddressResolveOutcome.Resolved
+        assertEquals(AddressPrecision.HOUSE, hyphenatedOutcome.precision)
+        assertFalse("38-A is a house number, so a HOUSE match is exact", hyphenatedOutcome.approximate)
+
+        for (query in listOf("Kerkstraat 38.5, Haarlem", "12345 Berlin")) {
+            val f = Fixture()
+            f.apiKey = "key"
+            f.googleReturns(
+                listOf(f.place("Haarlem", lat = 52.38, lon = 4.65, types = listOf("street_address"))),
+            )
+
+            val outcome = f.service.resolve(query) as AddressResolveOutcome.Resolved
+
+            assertEquals("query=$query", AddressPrecision.HOUSE, outcome.precision)
+            assertTrue(
+                "query=$query carries no house number, so even a HOUSE match stays approximate",
+                outcome.approximate,
+            )
+        }
+    }
+
+    @Test
     fun `android sub thoroughfare is house precision and a blank one falls through to street`() = runTest {
         val house = Fixture()
         androidReturns(

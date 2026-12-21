@@ -43,7 +43,7 @@ class NavigatePlanToolsTest {
     private companion object {
         const val NEEDS_FINAL_HINT =
             "Google Maps does not expose this route's destination. Ask the driver for the final " +
-                "destination, then call navigate with mode=start, destination=<final>, via=[<stop>]."
+                "destination, then call navigate with mode=start, to=<final>, via=[<stop>]."
     }
 
     /** One `add_stop` against a launcher that refuses with NEEDS_FINAL_DESTINATION; asserts the shared shape. */
@@ -103,8 +103,8 @@ class NavigatePlanToolsTest {
     }
 
     // D2.6 ref reuse: the registered ADDRESS entity carries the candidate's formatted text,
-    // coordinates, precision and backend provenance, and a follow-up start naming the final
-    // destination resolves via=[stop_ref] back to the same stop.
+    // precision and backend provenance (no coordinates under text routing), and a follow-up
+    // start naming the final destination resolves via=[stop_ref] back to the same stop text.
     @Test
     fun `needs_final_destination stop_ref resolves to the registered address and the follow-up reuses it`() = runTest {
         val ports = FakePorts()
@@ -115,8 +115,10 @@ class NavigatePlanToolsTest {
         assertNotNull("stop_ref must parse as an entity ref: $body", stopRef)
         val entity = scope.entities.get(stopRef!!) as Entity.Address
         assertEquals("Kerkstraat 12, Haarlem", entity.formatted)
-        assertEquals(52.387, entity.lat!!, 1e-9)
-        assertEquals(4.646, entity.lon!!, 1e-9)
+        // Text routing (D3.4): the house-number query matched below HOUSE precision routes by
+        // its text, so the registered candidate carries no coordinates to reuse.
+        assertNull("text-routed candidate keeps no latitude", entity.lat)
+        assertNull("text-routed candidate keeps no longitude", entity.lon)
         assertEquals(AddressPrecision.UNKNOWN, entity.precision)
         assertEquals("fake-geocoder", entity.provenance.backend)
 
@@ -135,7 +137,7 @@ class NavigatePlanToolsTest {
         assertEquals(RouteMode.START, request.mode)
         assertEquals("Kerkstraat 12, Haarlem", request.destination.label)
         assertEquals(
-            listOf(RouteDestination.Coordinates(52.387, 4.646, "Kerkstraat 12, Haarlem")),
+            listOf(RouteDestination.Text("Kerkstraat 12, Haarlem", "Kerkstraat 12, Haarlem")),
             request.via,
         )
     }
@@ -229,7 +231,16 @@ class NavigatePlanToolsTest {
 
         val body = json(result)
         assertEquals("legs", body.getString("mode"))
-        assertFalse("no legs hint without via stops: $body", body.has("hint"))
+        assertFalse(
+            "no legs hint without via stops: $body",
+            body.optString("hint").contains("guides one stop at a time"),
+        )
+        assertTrue(
+            "the only hint is the approximate-destination explanation for the text-routed " +
+                "destination: $body",
+            body.optString("hint")
+                .startsWith("Navigation started with an approximate destination"),
+        )
     }
 
     @Test
@@ -275,6 +286,67 @@ class NavigatePlanToolsTest {
         assertEquals("native", body.getString("mode"))
         assertTrue(body.getBoolean("relaunched"))
         assertFalse("the legs hint belongs to legs mode only: $body", body.has("hint"))
+    }
+
+    // F9: plan-only fields are emitted only for Google plan results. A plain started result
+    // (mode == null) omits relaunched even when the launcher flags a relaunch.
+    @Test
+    fun `started without a plan mode omits relaunched and mode`() = runTest {
+        val ports = FakePorts()
+        ports.routeLauncher.startedMode = null
+        ports.routeLauncher.startedRelaunched = true
+        val scope = ScopeFixture()
+        val tool = navigateTool(ports)
+
+        val result = tool.execute(
+            validatedArgs(tool, """{"to":"Kerkstraat 12, Haarlem"}"""),
+            scope.context(),
+        )
+
+        val body = json(result)
+        assertEquals("started", body.getString("status"))
+        assertFalse("relaunched is a plan-only field: $body", body.has("relaunched"))
+        assertFalse("mode is a plan-only field: $body", body.has("mode"))
+    }
+
+    @Test
+    fun `stop_added without a plan mode omits relaunched and mode`() = runTest {
+        val ports = FakePorts()
+        ports.routeLauncher.activeRoute = true
+        ports.routeLauncher.stopAddedMode = null
+        ports.routeLauncher.stopAddedRelaunched = true
+        val scope = ScopeFixture()
+        val tool = navigateTool(ports)
+
+        val result = tool.execute(
+            validatedArgs(tool, """{"to":"Kerkstraat 12, Haarlem","mode":"add_stop"}"""),
+            scope.context(),
+        )
+
+        val body = json(result)
+        assertEquals("stop_added", body.getString("status"))
+        assertFalse("relaunched is a plan-only field: $body", body.has("relaunched"))
+        assertFalse("mode is a plan-only field: $body", body.has("mode"))
+        assertFalse("the legs hint belongs to legs-plan results: $body", body.has("hint"))
+    }
+
+    @Test
+    fun `preview without a plan mode omits stop_count and mode`() = runTest {
+        val ports = FakePorts()
+        ports.routeLauncher.previewStopCount = 3
+        ports.routeLauncher.previewMode = null
+        val scope = ScopeFixture()
+        val tool = navigateTool(ports)
+
+        val result = tool.execute(
+            validatedArgs(tool, """{"to":"Kerkstraat 12, Haarlem","mode":"preview"}"""),
+            scope.context(),
+        )
+
+        val body = json(result)
+        assertEquals("preview_shown", body.getString("status"))
+        assertFalse("stop_count is a plan-only field: $body", body.has("stop_count"))
+        assertFalse("mode is a plan-only field: $body", body.has("mode"))
     }
 
     // D2.2: with a plan the payload names the current target, scopes ETA to the next stop and

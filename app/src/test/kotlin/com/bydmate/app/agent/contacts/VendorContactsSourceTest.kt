@@ -34,6 +34,9 @@ import org.robolectric.annotation.Config
  * D1: the success TTL is the 5-minute PBAP TTL, failures cache only for the brief
  * failure window, and the read is an app-scoped single-flight fetch — a caller whose
  * deadline passes (or who is cancelled) stops waiting while the fetch fills the cache.
+ * Review follow-up: an empty merged result (no contacts read) is a null fetch result, so
+ * it caches only for the failure TTL like a failed discovery instead of the 5-minute
+ * success TTL; a non-empty snapshot keeps the full success TTL.
  * The blocking-resolver tests use real threads with bounded latches because the fake
  * ContentResolver genuinely blocks.
  */
@@ -223,6 +226,57 @@ class VendorContactsSourceTest {
             now += 1
             source.contacts()
             assertEquals(2, discoveries)
+        }
+    }
+
+    // Review follow-up: an empty merged result returns an empty list but caches only for the
+    // failure TTL (30 s), not the 5-minute success TTL — a provider that has not synced yet
+    // must not suppress vendor lookups for five minutes. Inside the failure window no
+    // re-query happens even once the provider has contacts; after it expires the retry
+    // queries again and picks the contacts up.
+    @Test fun `empty merged result caches only for the failure ttl then retries`() {
+        assertEquals(30_000L, VendorContactsSource.FAILURE_RETRY_MS)
+        var serveContact = false
+        cursorByAuthority = {
+            if (serveContact) {
+                matrix(arrayOf("display_name", "number"), arrayOf("Иван Петров", "+79161111111"))
+            } else {
+                MatrixCursor(arrayOf("display_name", "number"))
+            }
+        }
+        runBlocking {
+            assertEquals(emptyList<Contact>(), source.contacts())
+            assertEquals(1, queriedAuthorities.size)
+            serveContact = true
+            assertEquals(emptyList<Contact>(), source.contacts())
+            assertEquals("inside the failure window no requery happens", 1, queriedAuthorities.size)
+            now += VendorContactsSource.FAILURE_RETRY_MS
+            source.contacts()
+            assertEquals("still inside the failure window at its boundary", 1, queriedAuthorities.size)
+            now += 1
+            assertEquals(listOf("Иван Петров"), source.contacts().map { it.name })
+            assertEquals("after the failure TTL the empty result is retried", 2, queriedAuthorities.size)
+        }
+    }
+
+    // Review follow-up, same null-result contract through the no-authorities branch: an
+    // empty discovery result merges to nothing and likewise caches only for the failure
+    // TTL, so discovery reruns instead of being suppressed for the 5-minute success TTL.
+    @Test fun `no discovered authorities caches only for the failure ttl then retries discovery`() {
+        var discoveries = 0
+        source.authorityProvider = { discoveries++; emptyList() }
+        runBlocking {
+            assertEquals(emptyList<Contact>(), source.contacts())
+            assertEquals(1, discoveries)
+            assertTrue(queriedAuthorities.isEmpty())
+            source.contacts()
+            assertEquals("inside the failure window no rediscovery happens", 1, discoveries)
+            now += VendorContactsSource.FAILURE_RETRY_MS
+            source.contacts()
+            assertEquals("still inside the failure window at its boundary", 1, discoveries)
+            now += 1
+            assertEquals(emptyList<Contact>(), source.contacts())
+            assertEquals("after the failure TTL discovery retries", 2, discoveries)
         }
     }
 

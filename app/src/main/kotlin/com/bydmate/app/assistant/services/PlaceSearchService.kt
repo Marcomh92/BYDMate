@@ -13,6 +13,7 @@ import com.bydmate.app.agent.place.PlaceDetails
 import com.bydmate.app.agent.place.PlaceDetailsResolver
 import com.bydmate.app.agent.place.PlaceLookupResult
 import com.bydmate.app.agent.place.PlaceTravelTime
+import com.bydmate.app.agent.place.braveRefIdOf
 import com.bydmate.app.agent.poi.CorridorBounds
 import com.bydmate.app.agent.poi.DetourBasis
 import com.bydmate.app.agent.poi.DetourRanker
@@ -66,12 +67,13 @@ import kotlinx.coroutines.withTimeoutOrNull
  * for a route search. [PlaceRecord.travelMin] is added to a single match only when
  * [PlaceTravelTime] returns a measured drive (Routes matrix with a Maps key); without one the
  * field stays null, never an estimate. A single match from `poi_source=brave` (and a Brave ref
- * detail upgrade in [details]) whose record has no phone but has a provider id is enriched once
+ * fallback match in [details]) whose record has no phone but has a provider id is enriched once
  * through [PlaceDetailsResolver.bravePhone] inside [AssistantBudgets.DETAIL_UPGRADE_TIMEOUT_MS];
- * lists and on-route POI corridor searches are never enriched. Every search runs inside
- * [AssistantBudgets.TOOL_TIMEOUT_MS]: context resolution (the area geocode, or a route's text
- * destination and stops — the latter bounded by [ROUTE_ANCHOR_BUDGET_MS]) and the backend lookup
- * share [SEARCH_BUDGET_MS] (the lookup gets what the resolution left,
+ * a direct Brave ref read in [details] already returns that place's own record and is never
+ * enriched again. Lists and on-route POI corridor searches are never enriched. Every search
+ * runs inside [AssistantBudgets.TOOL_TIMEOUT_MS]: context resolution (the area geocode, or a
+ * route's text destination and stops — the latter bounded by [ROUTE_ANCHOR_BUDGET_MS]) and the
+ * backend lookup share [SEARCH_BUDGET_MS] (the lookup gets what the resolution left,
  * [MIN_FETCH_BUDGET_MS] at least), with [TRAVEL_ENRICHMENT_TIMEOUT_MS] reserved after them for
  * the single-match travel estimate; the Brave phone enrichment gets what is left of the window
  * after that reservation and [BUDGET_MARGIN_MS], never more than
@@ -90,14 +92,22 @@ import kotlinx.coroutines.withTimeoutOrNull
  * capped the list; the place and POI backends cap their own answer at five names, so the count
  * stays inside that backend window.
  *
- * [details] asks the place resolver for the earlier match by name and address. The lookup is
- * anchored at the request's own coordinates when it carries them (where the match was found),
- * else at the car's live position, and the result must be the `providerId` match or the only
- * same-named result; an ambiguous answer is [PortFailure.NOT_FOUND] rather than a guess. Travel
+ * [details] prefers the direct Brave ref read: a request whose `providerId` is a real `brave:`
+ * id asks [PlaceDetailsResolver.braveRefDetails] for the full details first, inside the
+ * [AssistantBudgets.DETAIL_UPGRADE_TIMEOUT_MS] window, and returns that record with the Brave
+ * source without a search; when it returns nothing or its budget runs out (or the id is a
+ * synthetic or empty `brave:` ref) the detail falls back to asking the place resolver for the
+ * earlier match by name and address. That lookup is anchored at the request's own coordinates
+ * when it carries them (where the match was found), else at the car's live position, and the
+ * result must be the `providerId` match or the only same-named result; an ambiguous answer is
+ * [PortFailure.NOT_FOUND] rather than a guess. Any `brave:` ref's fallback lookup is bounded
+ * by what is left of the detail window instead of [SEARCH_BUDGET_MS], so the direct attempt
+ * and the fallback share that one window and an ineligible synthetic or empty `brave:` id
+ * keeps the whole remaining search budget; other refs keep [SEARCH_BUDGET_MS]. Travel
  * enrichment is skipped because the tools bound the call to
- * [AssistantBudgets.DETAIL_UPGRADE_TIMEOUT_MS]; a Brave match lacking a phone is enriched
- * inside what is left of that window. Outcomes carry typed values only; the optional `hours`
- * text is the provider's own "today" string.
+ * [AssistantBudgets.DETAIL_UPGRADE_TIMEOUT_MS]; a fallback Brave match lacking a phone is
+ * enriched inside what is left of that window. Outcomes carry typed values only; the optional
+ * `hours` text is the provider's own "today" string.
  */
 @Singleton
 @Suppress("LongParameterList") // the place leaves, travel, POI corridor and the route context each do one job
@@ -451,14 +461,27 @@ class PlaceSearchService @Inject constructor(
     }
 
     /**
-     * Budget left for the Brave phone enrichment inside the
-     * [AssistantBudgets.DETAIL_UPGRADE_TIMEOUT_MS] detail window after the lookup at
-     * [startedMs] spent part of it, minus [BUDGET_MARGIN_MS] for the timer started before
-     * [startedMs] was sampled; 0 or less when the lookup used the window.
+     * Budget left inside the [AssistantBudgets.DETAIL_UPGRADE_TIMEOUT_MS] detail window after
+     * the work at [startedMs] spent part of it, minus [BUDGET_MARGIN_MS] for the timer started
+     * before [startedMs] was sampled; 0 or less when the window is used. Bounds the direct Brave
+     * ref details read and the Brave phone enrichment; a Brave ref's fallback lookup instead
+     * gets the whole remaining window through [detailWindowBudgetMs].
      */
     private fun detailPhoneBudgetMs(startedMs: Long): Long {
         val elapsed = (monotonicMs() - startedMs).coerceAtLeast(0L)
         return AssistantBudgets.DETAIL_UPGRADE_TIMEOUT_MS - elapsed - BUDGET_MARGIN_MS
+    }
+
+    /**
+     * Time left in the [AssistantBudgets.DETAIL_UPGRADE_TIMEOUT_MS] detail window after the
+     * work at [startedMs], without the [BUDGET_MARGIN_MS] reserve: bounds the fallback lookup
+     * of a `brave:` ref (including a synthetic or empty id that never reached the direct read),
+     * so it keeps the search budget the quick direct rejection did not use, while the callers'
+     * outer detail timeout remains the backstop. 0 or less once the window is spent.
+     */
+    private fun detailWindowBudgetMs(startedMs: Long): Long {
+        val elapsed = (monotonicMs() - startedMs).coerceAtLeast(0L)
+        return AssistantBudgets.DETAIL_UPGRADE_TIMEOUT_MS - elapsed
     }
 
     /**
@@ -478,17 +501,42 @@ class PlaceSearchService @Inject constructor(
         return record.copy(travelMin = travelMinutes(seconds))
     }
 
+    /**
+     * Detail of one earlier match. A real `brave:` ref first reads its full details directly by
+     * id inside the remaining detail window, returning that record without a name search; when
+     * the direct read gives nothing or times out (or a synthetic or empty `brave:` id skips the
+     * direct read), the request falls back to the name and address lookup. Any `brave:` ref's
+     * fallback lookup is bounded by what is left of the detail window ([detailWindowBudgetMs],
+     * never the larger [SEARCH_BUDGET_MS]) rather than the phone-enrichment margin, so an
+     * ineligible ref does not lose search budget to a direct read it never made; if the
+     * fallback returns a phoneless Brave match, its phone enrichment may retry the same id once
+     * inside what is left of the window minus [BUDGET_MARGIN_MS]. Other refs keep
+     * [SEARCH_BUDGET_MS].
+     */
     private suspend fun detailsWithinBudget(request: PlaceDetailsRequest): PlaceDetailsOutcome {
         val startedMs = monotonicMs()
         val language = settings.voiceLanguage()
         val origin = location.current()
+        val isBraveRef = request.providerId.trim().startsWith(BRAVE_REF_PREFIX)
+        if (braveRefIdOf(request.providerId) != null) {
+            val direct = withTimeoutOrNull(detailPhoneBudgetMs(startedMs)) {
+                resolver.braveRefDetails(request.providerId)
+            }
+            if (direct != null) {
+                return PlaceDetailsOutcome.Found(
+                    direct.toPlaceRecord(origin, detourMin = null),
+                    PoiBackendResolver.SOURCE_BRAVE,
+                )
+            }
+        }
         val query = listOfNotNull(
             request.name.trim().takeIf { it.isNotEmpty() },
             request.address?.trim()?.takeIf { it.isNotEmpty() },
         ).joinToString(", ")
         if (query.isEmpty()) return PlaceDetailsOutcome.Failure(PortFailure.NOT_FOUND)
         val lookupAnchor = requestAnchor(request) ?: origin
-        val result = withTimeoutOrNull(SEARCH_BUDGET_MS) {
+        val lookupBudget = if (isBraveRef) detailWindowBudgetMs(startedMs) else SEARCH_BUDGET_MS
+        val result = withTimeoutOrNull(lookupBudget) {
             resolver.lookup(query = query, city = null, location = lookupAnchor, language = language.code)
         } ?: return PlaceDetailsOutcome.Failure(PortFailure.TIMEOUT)
         return when (result) {
@@ -648,6 +696,9 @@ class PlaceSearchService @Inject constructor(
         const val STATUS_KEY_MISSING = "key_missing"
         const val STATUS_NO_FIX = "no_fix"
         const val STATUS_TIMEOUT = "timeout"
+
+        /** Provider id prefix of a Brave ref, the only refs eligible for a direct details read. */
+        const val BRAVE_REF_PREFIX = "brave:"
 
         /** Nearest first, closed places last; unknown distances keep backend order at the end. */
         val DISTANCE_ORDER: Comparator<PlaceRecord> =

@@ -1,6 +1,6 @@
 # BUG-032 - Below-HOUSE single-candidate coordinates keep their precision stamp downstream
 
-- **Status:** OPEN (recorded 2026-12-21 during the assistant car-test fixes close-out; accepted U3b trade-off)
+- **Status:** OPEN (recorded 2026-12-21 during the assistant car-test fixes close-out; accepted U3b trade-off; scope widened 2026-12-21 in the review follow-up — see below)
 - **Found by:** Wave C contract §5.3; U-R final review
 - **Date:** 2026-12-21
 
@@ -28,3 +28,7 @@ Low: single-candidate results only; multiple/ambiguous results already return `m
 ## Reproduction
 
 See `GeocodePrecisionTest` / `RouteAnchorPrecisionTest` cases for a single below-HOUSE candidate ending as `RouteDestination.Coordinates`.
+
+## Scope widening (2026-12-21, review follow-up on commit `4172d39d`)
+
+The shared `shouldRouteAddressByText` predicate (`assistant/ports/PortTypes.kt`) now routes **non-slot** house-number addresses with precision ≠ HOUSE by query text for Google (approximate, no coordinates, pinned by `DestinationResolverTextRoutingTest`), but the coordinates-first paths remain in scope for this issue: non-Google navigators, slot routing, and the single-candidate `RouteDestination.Coordinates` carry-over described above. The issue therefore stays OPEN for those paths; only the Google non-slot path is covered by the new text routing.

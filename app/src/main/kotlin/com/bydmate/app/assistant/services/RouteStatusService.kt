@@ -19,6 +19,7 @@ import com.bydmate.app.data.remote.DiParsData
 import com.bydmate.app.navdata.NavGuidanceHub
 import com.bydmate.app.navdata.NavManeuverCodes
 import com.bydmate.app.navdata.NavRouteFacts
+import com.bydmate.app.navdata.guidanceSeenSince
 import com.bydmate.app.service.TrackingService
 import java.time.Instant
 import java.time.ZoneId
@@ -28,6 +29,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -54,10 +56,18 @@ import kotlin.math.roundToInt
  *   removed after the route was seen (the hub-level stamp, whichever lane merged the facts), a
  *   new route in the store, the car parked for [PARKED_END_MS] (silent) counted as driving
  *   since the current leg launched, or the four-hour ceiling
- *   ([NavigationStateStore.MAX_ROUTE_AGE_MS]) once the car stands (silent); a `legs` plan with
- *   pending stops is advanced leg by leg by [RouteLegAdvancer] first, and a restored plan that
- *   its navigator's guidance never confirms within [AssistantBudgets.RESTORED_ROUTE_CONFIRM_MS]
+ *   ([NavigationStateStore.MAX_ROUTE_AGE_MS]) once the car stands (silent); a `native` plan's
+ *   already-passed intermediate stops are dropped from the plan by [NativeStopProgress] (by
+ *   proximity, or by the arrival maneuver while the car is not known far; its arrival hold and
+ *   remaining intermediate stops suppress the arrival maneuver end gate), a
+ *   `legs` plan with pending stops is advanced leg by leg by [RouteLegAdvancer] first (a
+ *   [RouteLegAdvancer.Action.HOLD] suppresses the destination-radius, arrival-maneuver and
+ *   notification-removal end gates for that tick while the ceiling and parked gates still
+ *   apply), and a restored plan whose
+ *   navigator's guidance is never confirmed within [AssistantBudgets.RESTORED_ROUTE_CONFIRM_MS]
  *   or a native preview plan that sees no guidance by its preview deadline is cleared silently;
+ *   guidance confirmation counts notification-only route facts as well as active guidance
+ *   ([guidanceSeenSince]);
  * - a route only navdata reports (the driver started it in a navigation app): the arrival
  *   maneuver ([NavManeuverCodes.GAODE_ARRIVE], `arrived`), the notification removal
  *   (`cancelled`), the parked car (silent) or [NavGuidanceHub.STALE_ROUTE_MS] without any update
@@ -73,8 +83,10 @@ import kotlin.math.roundToInt
  * is the engine's event-queue sink ([NavigationEventSink.None] only in tests) and [scope] is the
  * application scope the watcher runs in. [location] supplies the current fix for the arrival
  * check; without it the arrival radius is not evaluated. [advancer] moves a `legs` route plan
- * from one stop to the next; null leaves multi-stop plans to the plain end gates. [nowMs] is
- * the seam for deterministic tests.
+ * from one stop to the next; null leaves multi-stop plans to the plain end gates. The native
+ * passed-stop progress shares the advancer's [RouteLegAdvancer.planLock] (a private lock when
+ * there is no advancer) so its plan update is serialized with `add_stop`. [nowMs] is the seam
+ * for deterministic tests.
  */
 @Suppress("TooManyFunctions") // one small helper per status field of the active route
 class RouteStatusService(
@@ -130,6 +142,15 @@ class RouteStatusService(
 
     /** Set when an app-started route ended, so the hub's leftover guidance of it is not followed again. */
     private var suppressNavdataRoute = false
+
+    /**
+     * The lock guarding tracked-plan mutations: the advancer's shared [RouteLegAdvancer.planLock]
+     * (the DI singleton, also held by `add_stop`) or a private lock when there is no advancer.
+     */
+    private val planLock: RoutePlanLock = advancer?.planLock ?: RoutePlanLock()
+
+    /** Drops intermediate stops a `native` plan already passed from the tracked plan (F2). */
+    private val nativeProgress = NativeStopProgress(location)
 
     init {
         scope.launch { watchLoop() }
@@ -333,15 +354,31 @@ class RouteStatusService(
      * four-hour ceiling once the car stands (silent). Navdata silence and another navigator's
      * guidance leave it running.
      *
-     * A restored plan is kept only when its navigator's guidance is seen within
-     * [AssistantBudgets.RESTORED_ROUTE_CONFIRM_MS] of the restore stamp, and a native preview
-     * plan only until its preview deadline without guidance; whichever expires is cleared
-     * silently first. A `legs` plan with stops left is then handed to [advancer]: a next leg
-     * being launched ([RouteLegAdvancer.Action.ADVANCED]) ends this tick without end gates, a
-     * driver cancellation far from the stop ([RouteLegAdvancer.Action.END_PLAN]) ends the plan
-     * as cancelled.
+     * A restored plan is kept only when its navigator's guidance evidence (active guidance or
+     * route facts) is seen within [AssistantBudgets.RESTORED_ROUTE_CONFIRM_MS] of the restore
+     * stamp, and a native preview plan only until its preview deadline without guidance;
+     * whichever expires is cleared silently first. A `native` plan's passed intermediate stops
+     * are then popped by [NativeStopProgress] under [planLock] (by proximity or by the arrival
+     * maneuver; its arrival hold, or intermediate stops still pending on a native plan, keep the
+     * arrival end gate from ending the route). A `legs` plan with stops left
+     * is then handed to [advancer]: a next leg being launched
+     * ([RouteLegAdvancer.Action.ADVANCED]) ends this tick without end gates, a driver
+     * cancellation far from the stop ([RouteLegAdvancer.Action.END_PLAN]) ends the plan as
+     * cancelled, and [RouteLegAdvancer.Action.HOLD] suppresses the destination-radius,
+     * arrival-maneuver and notification-removal end gates for this tick while the ceiling and
+     * parked gates still apply.
      *
-     * @return the tracked route still being followed, or null when there is none.
+     * Plan writes in a tick are serialized by [planLock] and run only after re-reading
+     * [NavigationStateStore.current] under that lock: the restore/preview confirmation write or
+     * expiry clear ([confirmTrackedPlan]), the passed-stop update ([progressNativeStops]), the
+     * leg-advance decision and commit ([RouteLegAdvancer]), the `END_PLAN` end and the end
+     * gates. A tick whose snapshot was cleared or replaced while it waited for the lock (a
+     * concurrent `add_stop`, or a manual start that replaced it) aborts without touching
+     * [watched], without emitting an end event and without running the end gates on the stale
+     * plan, and the next tick reads the new plan.
+     *
+     * @return the tracked route still being followed, or null when there is none, the route was
+     * replaced or ended, or the snapshot was superseded while waiting for [planLock].
      */
     private suspend fun watchTrackedRoute(
         now: Long,
@@ -365,20 +402,77 @@ class RouteStatusService(
             trackedSinceMs = current.startedAtMs
             resetParkedTracking()
         }
-        current = watchPlanConfirmation(now, current, hub, hubFamily) ?: return null
-        // Keep the watched snapshot current so a label commit or stop reissue is a continuation.
-        watched = current
-        when (advancer?.onWatcherTick(now, current, hub, hubFamily)) {
-            RouteLegAdvancer.Action.ADVANCED -> return null
-            RouteLegAdvancer.Action.END_PLAN -> {
-                Log.i(TAG, "route end gate: guidance removed far from the intermediate stop")
-                endTrackedRoute(now, current, arrived = false)
+        current = confirmTrackedPlan(now, current, hub, hubFamily) ?: return null
+        val progress = progressNativeStops(current, hub, hubFamily) ?: return null
+        current = progress.route
+        val action = advancer?.onWatcherTick(now, current, hub, hubFamily) ?: RouteLegAdvancer.Action.NONE
+        when (action) {
+            RouteLegAdvancer.Action.ADVANCED -> {
+                // Keep the pre-advance snapshot watched: the advanced plan is a continuation of it.
+                watched = current
                 return null
             }
-            else -> Unit
+            RouteLegAdvancer.Action.END_PLAN -> {
+                planLock.mutex.withLock {
+                    if (state.current() != current) return@withLock
+                    Log.i(TAG, "route end gate: guidance removed far from the intermediate stop")
+                    endTrackedRoute(now, current, arrived = false)
+                }
+                return null
+            }
+            RouteLegAdvancer.Action.NONE, RouteLegAdvancer.Action.HOLD -> Unit
         }
-        return watchEndGates(now, current, hub, hubFamily)
+        val hold = gateHold(action, current, progress.holdArrivalGate)
+        return planLock.mutex.withLock {
+            if (state.current() != current) return@withLock null
+            // Keep the watched snapshot current so a label commit, stop reissue or passed stop is a continuation.
+            watched = current
+            watchEndGates(now, current, hub, hubFamily, hold)
+        }
     }
+
+    /**
+     * The positive end gates this tick skips: a [RouteLegAdvancer.Action.HOLD] holds them all;
+     * a native plan holds the arrival maneuver gate while intermediate stops remain or its
+     * [NativeStopProgress] arrival hold is exposed by an arrival maneuver. That hold clears on a
+     * non-arrival tick once an arrival exposed it, when the route launch stamp changes, when the
+     * route leaves a confirmed native plan, or at the final destination with unknown coordinates
+     * once the continuously refreshed arrival has outlived
+     * [NavGuidanceHub.MANEUVER_TIMEOUT_MS] since it latched. An unexposed hold from a proximity
+     * pop keeps the gate unexposed across non-arrival ticks until an arrival appears.
+     */
+    private fun gateHold(
+        action: RouteLegAdvancer.Action,
+        route: NavigationStateStore.Route,
+        nativeArrivalHold: Boolean,
+    ): EndGateHold = EndGateHold(
+        positive = action == RouteLegAdvancer.Action.HOLD,
+        arrival = nativeArrivalHold || hasPendingNativeIntermediates(route),
+    )
+
+    /**
+     * Drops one intermediate stop a `native` plan already passed from the tracked route (F2),
+     * under [planLock] so the read-modify-write is serialized with `add_stop`.
+     *
+     * @return this tick's [NativeStopProgress.Result] (the route to follow and whether its
+     * arrival hold suppresses the arrival end gate), or null when the stored plan is gone or was
+     * changed since [route] was read, so the caller must abort the tick instead of evaluating
+     * end gates on a stale snapshot.
+     */
+    private suspend fun progressNativeStops(
+        route: NavigationStateStore.Route,
+        hub: NavGuidanceHub.Snapshot,
+        hubFamily: NavGuidanceHub.GuidanceFamily?,
+    ): NativeStopProgress.Result? =
+        planLock.mutex.withLock {
+            val stored = state.current()
+            if (stored != route) return@withLock null
+            val result = nativeProgress.onTick(stored, hub, hubFamily)
+            if (result.route == stored) return@withLock result
+            state.set(result.route)
+            Log.i(TAG, "native plan: passed an intermediate stop, the next stop is now current")
+            result
+        }
 
     /** Ends [previous] when a different route replaced it, or forgets it when the launcher cleared it. */
     private fun endReplacedRoute(
@@ -398,12 +492,30 @@ class RouteStatusService(
     }
 
     /**
+     * Runs [watchPlanConfirmation] under [planLock] after re-reading [NavigationStateStore.current]:
+     * returns null, aborting the tick, when the tracked plan was cleared or changed since
+     * [route] was read, so a confirmation write or an expiry clear never touches a concurrent
+     * `add_stop` plan.
+     */
+    private suspend fun confirmTrackedPlan(
+        now: Long,
+        route: NavigationStateStore.Route,
+        hub: NavGuidanceHub.Snapshot,
+        hubFamily: NavGuidanceHub.GuidanceFamily?,
+    ): NavigationStateStore.Route? = planLock.mutex.withLock {
+        if (state.current() != route) return@withLock null
+        watchPlanConfirmation(now, route, hub, hubFamily)
+    }
+
+    /**
      * Applies the restore and preview confirmation windows to [route] (D4.1, D2.4): a restored
-     * plan is kept only once its navigator's guidance is seen within
-     * [AssistantBudgets.RESTORED_ROUTE_CONFIRM_MS] of its restore stamp (the stamp is then
-     * cleared so the plan behaves as an ordinary tracked route), and a native preview plan is
-     * kept only once guidance appears or until its preview deadline passes. A plan that expires
-     * is cleared silently through [endTrackedRoute] and null is returned.
+     * plan is kept only once its navigator's guidance evidence (active guidance or route facts,
+     * [guidanceSeenSince]) is seen within [AssistantBudgets.RESTORED_ROUTE_CONFIRM_MS] of its
+     * restore stamp (the stamp is then cleared so the plan behaves as an ordinary tracked
+     * route), and a native preview plan is kept only once such guidance evidence appears or
+     * until its preview deadline passes. A plan that expires is cleared silently through
+     * [endTrackedRoute] and null is returned. Callers hold [planLock] and have verified [route]
+     * is the current tracked plan ([confirmTrackedPlan]).
      */
     private fun watchPlanConfirmation(
         now: Long,
@@ -414,7 +526,7 @@ class RouteStatusService(
         var current = route
         val restoredAt = current.restoredAtMs
         if (restoredAt != null) {
-            if (guidanceSeenSince(current, restoredAt, hub, hubFamily)) {
+            if (hub.guidanceSeenSince(current.guidanceFamily(), hubFamily, restoredAt)) {
                 current = current.copy(restoredAtMs = null)
                 state.set(current)
                 Log.i(TAG, "restored route confirmed by its navigator's guidance")
@@ -426,7 +538,7 @@ class RouteStatusService(
         }
         val previewDeadline = current.previewDeadlineMs
         if (previewDeadline != null) {
-            if (guidanceSeenSince(current, current.startedAtMs, hub, hubFamily)) {
+            if (hub.guidanceSeenSince(current.guidanceFamily(), hubFamily, current.startedAtMs)) {
                 current = current.copy(previewDeadlineMs = null)
                 state.set(current)
                 Log.i(TAG, "native preview confirmed by guidance")
@@ -439,37 +551,37 @@ class RouteStatusService(
         return current
     }
 
-    /** True when [hub] actively guides [route]'s own navigator family with an update at or after [sinceMs]. */
-    private fun guidanceSeenSince(
-        route: NavigationStateStore.Route,
-        sinceMs: Long,
-        hub: NavGuidanceHub.Snapshot,
-        hubFamily: NavGuidanceHub.GuidanceFamily?,
-    ): Boolean = hub.active && hubFamily == route.guidanceFamily() && hub.lastUpdateMs >= sinceMs
-
-    /** The plain end gates of a tracked route; null when one of them ended the route. */
+    /**
+     * The plain end gates of a tracked route; null when one of them ended the route.
+     * [hold.positive] is true for a [RouteLegAdvancer.Action.HOLD] tick: the destination-radius,
+     * arrival-maneuver and notification-removal gates are skipped then. [hold.arrival] skips only
+     * the arrival maneuver gate, so an intermediate arrival of a `native` plan does not end the
+     * route while stops remain or its arrival hold is latched. The ceiling and parked gates
+     * always apply.
+     */
     private fun watchEndGates(
         now: Long,
         current: NavigationStateStore.Route,
         hub: NavGuidanceHub.Snapshot,
         hubFamily: NavGuidanceHub.GuidanceFamily?,
+        hold: EndGateHold,
     ): NavigationStateStore.Route? = when {
         isPastCeilingAndStanding(now, current) -> {
             Log.i(TAG, "route end gate: four-hour ceiling reached, car not moving")
             endTrackedRoute(now, current, arrived = false, isSilent = true)
             null
         }
-        isArrivedAtDestination(current) -> {
+        !hold.positive && isArrivedAtDestination(current) -> {
             Log.i(TAG, "route end gate: car within ${ARRIVAL_RADIUS_METERS.toInt()} m of the destination")
             endTrackedRoute(now, current, arrived = true)
             null
         }
-        isArrivalManeuverOf(current, hub, hubFamily) -> {
+        !hold.positive && !hold.arrival && isArrivalManeuverOf(current, hub, hubFamily) -> {
             Log.i(TAG, "route end gate: arrival maneuver seen")
             endTrackedRoute(now, current, arrived = true)
             null
         }
-        isNotificationRemoved(now, current.guidanceFamily(), sinceMs = trackedSinceMs) -> {
+        !hold.positive && isNotificationRemoved(now, current.guidanceFamily(), sinceMs = trackedSinceMs) -> {
             Log.i(TAG, "route end gate: guidance notification removed after the route was seen")
             endTrackedRoute(now, current, arrived = false)
             null
@@ -481,6 +593,12 @@ class RouteStatusService(
         }
         else -> current
     }
+
+    /** True when [route] is a Google Maps `native` plan with intermediate stops still to drive to. */
+    private fun hasPendingNativeIntermediates(route: NavigationStateStore.Route): Boolean =
+        route.providerId == GoogleMapsNavigationProvider.ID &&
+            route.strategy == GoogleMultistopMode.NATIVE &&
+            route.remainingStops.isNotEmpty()
 
     /** True when [route] outlived [NavigationStateStore.MAX_ROUTE_AGE_MS] and the car is not moving. */
     private fun isPastCeilingAndStanding(now: Long, route: NavigationStateStore.Route): Boolean =
@@ -854,3 +972,13 @@ class RouteStatusService(
         )
     }
 }
+
+/**
+ * Which positive end gates of the route watcher a tick skips: [positive] for a
+ * [RouteLegAdvancer.Action.HOLD] tick (destination radius, arrival maneuver and notification
+ * removal), [arrival] for a native intermediate arrival (arrival maneuver only).
+ */
+private data class EndGateHold(
+    val positive: Boolean = false,
+    val arrival: Boolean = false,
+)

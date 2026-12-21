@@ -2003,6 +2003,7 @@
     <string name="window_stuck_one">%1$s did not move, the command did not work</string>
     <string name="window_stuck_many">did not move: %1$s</string>
     <string name="dispatch_navigate_split_not_restored">split screen not restored: %1$s</string>
+    <string name="dispatch_navigate_split_restore_timeout" tools:ignore="MissingTranslation">did not finish within %1$d ms</string>
     <string name="dispatch_navigate_split_restored">%1$s, split screen restored</string>
     <string name="dispatch_navigate_route_built">route built, split screen restored</string>
     <string name="dispatch_navigate_a11y_off">could not check the route: the accessibility service is off</string>
@@ -3081,6 +3082,7 @@
     <string name="assistant_card_weather_humidity" tools:ignore="MissingTranslation">Humidity %1$s%%</string>
     <string name="assistant_card_charger_power" tools:ignore="MissingTranslation">%1$s kW</string>
     <string name="assistant_card_charger_free" tools:ignore="MissingTranslation">%1$s free</string>
+    <string name="assistant_card_route_title" tools:ignore="MissingTranslation">Route</string>
     <string name="assistant_card_eta" tools:ignore="MissingTranslation">ETA %1$s</string>
     <string name="assistant_card_next_maneuver" tools:ignore="MissingTranslation">Next: %1$s</string>
     <string name="assistant_card_stops" tools:ignore="MissingTranslation">Stops: %1$s</string>

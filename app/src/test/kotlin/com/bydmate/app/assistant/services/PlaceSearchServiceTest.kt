@@ -32,6 +32,7 @@ import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -92,6 +93,8 @@ private class Fixture {
         coEvery { poi.search(any(), any()) } returns PoiSearchResult.NoCandidates
         // Default: the chain resolves nothing, so text destinations stay unanchored.
         coEvery { geocodeChain.anchor(any()) } returns null
+        // Default: no direct Brave ref read, so details() exercises the search fallback path.
+        coEvery { resolver.braveRefDetails(any()) } returns null
         // Default: travel unmeasured, so a single match carries no invented minutes.
         coEvery { travel.estimate(any(), any(), any()) } returns
             TravelEstimate(seconds = null, meters = null, basis = TravelBasis.DISTANCE_UNKNOWN)
@@ -1096,5 +1099,492 @@ class PlaceSearchServiceDetailsTest {
         val state = PlaceOpeningHours.read("08:00-18:00", nowMinutes = 17 * 60)
         assertEquals(true, state.openNow)
         assertEquals("18:00", state.closesAt)
+    }
+}
+
+/**
+ * The direct Brave ref read in `details()` (unit P): a real `brave:` ref is read by id first
+ * inside the detail budget and answered without a search; a direct miss or timeout falls back
+ * to the name search bounded by the remaining detail window, with Brave phone enrichment as
+ * before. Non-Brave and synthetic refs never reach the direct read.
+ */
+class PlaceSearchServiceDirectBraveTest {
+
+    @Test
+    fun `details brave ref direct read returns phone hours and open now without a search`() = runTest {
+        val f = Fixture()
+        f.service.monotonicMs = { 0L }
+        coEvery { f.resolver.braveRefDetails("brave:abc") } returns place(
+            "Direct Cafe", 52.0, 5.01, id = "brave:abc", hours = "08:00-23:00", phone = "+31 20 555 0100",
+        )
+        f.lookupReturns(
+            listOf(place("Search Cafe", 52.0, 5.02, id = "brave:abc", phone = "+31 20 555 0111")),
+            source = "brave",
+        )
+
+        val outcome = f.service.details(
+            PlaceDetailsRequest(providerId = "brave:abc", name = "Cafe", address = "Street 1"),
+        ) as PlaceDetailsOutcome.Found
+
+        assertEquals("brave", outcome.backend)
+        assertEquals("Direct Cafe", outcome.place.name)
+        assertEquals("brave:abc", outcome.place.providerId)
+        assertEquals("Street 1", outcome.place.address)
+        assertEquals("+31 20 555 0100", outcome.place.phone)
+        assertEquals("08:00-23:00", outcome.place.hours)
+        assertEquals(true, outcome.place.openNow)
+        assertEquals("23:00", outcome.place.closesAt)
+        assertEquals(52.0, outcome.place.lat ?: -1.0, 1e-9)
+        assertEquals(5.01, outcome.place.lon ?: -1.0, 1e-9)
+        coVerify(exactly = 1) { f.resolver.braveRefDetails("brave:abc") }
+        coVerify(exactly = 0) {
+            f.resolver.lookup(query = any(), city = any(), location = any(), language = any())
+        }
+        coVerify(exactly = 0) { f.resolver.bravePhone(any()) }
+    }
+
+    @Test
+    fun `details brave ref direct read without a phone is found without re-searching for one`() = runTest {
+        val f = Fixture()
+        f.service.monotonicMs = { 0L }
+        coEvery { f.resolver.braveRefDetails("brave:abc") } returns place(
+            "Direct Cafe", 52.0, 5.01, id = "brave:abc", phone = null,
+        )
+        f.lookupReturns(
+            listOf(place("Search Cafe", 52.0, 5.02, id = "brave:abc", phone = "+31 20 555 0111")),
+            source = "brave",
+        )
+        coEvery { f.resolver.bravePhone(any()) } returns "+31 20 555 9999"
+
+        val outcome = f.service.details(
+            PlaceDetailsRequest(providerId = "brave:abc", name = "Cafe"),
+        ) as PlaceDetailsOutcome.Found
+
+        assertEquals("brave", outcome.backend)
+        assertEquals("Direct Cafe", outcome.place.name)
+        assertNull("a phoneless direct record stays found, never re-searched or enriched", outcome.place.phone)
+        coVerify(exactly = 0) {
+            f.resolver.lookup(query = any(), city = any(), location = any(), language = any())
+        }
+        coVerify(exactly = 0) { f.resolver.bravePhone(any()) }
+    }
+
+    @Test
+    fun `details brave ref direct miss falls back to search and phone enrichment`() = runTest {
+        val f = Fixture()
+        f.service.monotonicMs = { 0L }
+        coEvery { f.resolver.braveRefDetails("brave:abc") } returns null
+        f.lookupReturns(
+            listOf(place("Cafe", 52.0, 5.01, id = "brave:abc", phone = null)),
+            source = "brave",
+        )
+        coEvery { f.resolver.bravePhone("brave:abc") } returns "+31 20 555 0999"
+
+        val outcome = f.service.details(
+            PlaceDetailsRequest(providerId = "brave:abc", name = "Cafe"),
+        ) as PlaceDetailsOutcome.Found
+
+        assertEquals("brave", outcome.backend)
+        assertEquals("+31 20 555 0999", outcome.place.phone)
+        coVerify(exactly = 1) { f.resolver.braveRefDetails("brave:abc") }
+        coVerify(exactly = 1) {
+            f.resolver.lookup(query = any(), city = any(), location = any(), language = any())
+        }
+        coVerify(exactly = 1) { f.resolver.bravePhone("brave:abc") }
+    }
+
+    @Test
+    fun `details brave ref direct timeout falls back to search and returns found`() = runTest {
+        val f = Fixture()
+        f.service.monotonicMs = { 0L }
+        coEvery { f.resolver.braveRefDetails("brave:abc") } coAnswers {
+            delay(10_000)
+            place("Slow Direct Cafe", 52.0, 5.01, id = "brave:abc", phone = "+31 20 555 0100")
+        }
+        f.lookupReturns(
+            listOf(place("Fallback Cafe", 52.0, 5.02, id = "brave:abc", phone = "+31 20 555 0111")),
+            source = "brave",
+        )
+
+        val outcome = f.service.details(
+            PlaceDetailsRequest(providerId = "brave:abc", name = "Cafe"),
+        ) as PlaceDetailsOutcome.Found
+
+        assertEquals(
+            "a direct-read timeout must fall back, never surface as a timeout failure",
+            "Fallback Cafe",
+            outcome.place.name,
+        )
+        assertEquals("+31 20 555 0111", outcome.place.phone)
+        assertEquals("brave", outcome.backend)
+        coVerify(exactly = 1) { f.resolver.braveRefDetails("brave:abc") }
+        coVerify(exactly = 1) {
+            f.resolver.lookup(query = any(), city = any(), location = any(), language = any())
+        }
+    }
+
+    @Test
+    fun `details non brave ref never calls the direct brave read`() = runTest {
+        val f = Fixture()
+        f.service.monotonicMs = { 0L }
+        coEvery { f.resolver.braveRefDetails(any()) } returns place(
+            "Direct Cafe", 52.0, 5.01, id = "brave:abc",
+        )
+        f.lookupReturns(
+            listOf(place("Search Cafe", 52.0, 5.01, id = "google:abc", phone = "+31 20 555 0111")),
+            source = "google",
+        )
+
+        val outcome = f.service.details(
+            PlaceDetailsRequest(providerId = "google:abc", name = "Cafe"),
+        ) as PlaceDetailsOutcome.Found
+
+        assertEquals("google", outcome.backend)
+        assertEquals("Search Cafe", outcome.place.name)
+        coVerify(exactly = 0) { f.resolver.braveRefDetails(any()) }
+        coVerify(exactly = 1) {
+            f.resolver.lookup(query = any(), city = any(), location = any(), language = any())
+        }
+    }
+
+    @Test
+    fun `details synthetic brave ref skips the direct read and searches instead`() = runTest {
+        val f = Fixture()
+        f.service.monotonicMs = { 0L }
+        coEvery { f.resolver.braveRefDetails(any()) } returns place(
+            "Direct Cafe", 52.0, 5.01, id = "brave:abc",
+        )
+        f.lookupReturns(
+            listOf(place("Cafe", 52.0, 5.01, id = "brave:52.0,5.0|Cafe", phone = "+31 20 555 0111")),
+            source = "brave",
+        )
+
+        val outcome = f.service.details(
+            PlaceDetailsRequest(providerId = "brave:52.0,5.0|Cafe", name = "Cafe"),
+        ) as PlaceDetailsOutcome.Found
+
+        assertEquals("Cafe", outcome.place.name)
+        assertEquals("brave:52.0,5.0|Cafe", outcome.place.providerId)
+        coVerify(exactly = 0) { f.resolver.braveRefDetails(any()) }
+        coVerify(exactly = 1) {
+            f.resolver.lookup(query = any(), city = any(), location = any(), language = any())
+        }
+    }
+
+    @Test
+    fun `details brave ref fallback lookup timeout status maps to timeout failure`() = runTest {
+        val f = Fixture()
+        f.service.monotonicMs = { 0L }
+        coEvery { f.resolver.braveRefDetails("brave:abc") } returns null
+        coEvery {
+            f.resolver.lookup(query = any(), city = any(), location = any(), language = any())
+        } returns PlaceLookupResult.Failed("timeout", "hint")
+
+        val outcome = f.service.details(
+            PlaceDetailsRequest(providerId = "brave:abc", name = "Cafe"),
+        )
+
+        assertEquals(PlaceDetailsOutcome.Failure(PortFailure.TIMEOUT), outcome)
+        coVerify(exactly = 1) { f.resolver.braveRefDetails("brave:abc") }
+        coVerify(exactly = 1) {
+            f.resolver.lookup(query = any(), city = any(), location = any(), language = any())
+        }
+    }
+
+    @Test
+    fun `details brave ref fallback lookup expiry maps to timeout failure`() = runTest {
+        val f = Fixture()
+        f.service.monotonicMs = { 0L }
+        coEvery { f.resolver.braveRefDetails("brave:abc") } returns null
+        coEvery {
+            f.resolver.lookup(query = any(), city = any(), location = any(), language = any())
+        } coAnswers {
+            delay(10_000)
+            PlaceLookupResult.Found(
+                "brave",
+                listOf(place("Cafe", 52.0, 5.01, id = "brave:abc")),
+            )
+        }
+
+        val outcome = f.service.details(
+            PlaceDetailsRequest(providerId = "brave:abc", name = "Cafe"),
+        )
+
+        assertEquals(
+            "a fallback lookup past the remaining detail window is a timeout, not a hang",
+            PlaceDetailsOutcome.Failure(PortFailure.TIMEOUT),
+            outcome,
+        )
+        coVerify(exactly = 1) {
+            f.resolver.lookup(query = any(), city = any(), location = any(), language = any())
+        }
+    }
+
+    // --- Budget boundaries (Finding 1): budgets are pinned at their edges, not just cut off
+    // by the 10 s outer wrapper. Direct = 2 000 - elapsed - 500; Brave-ref fallback =
+    // 2 000 - elapsed; non-Brave fallback = SEARCH_BUDGET_MS (8 000). ---
+
+    @Test
+    fun `details brave ref direct read inside its budget answers direct and past it falls back`() = runTest {
+        val f = Fixture()
+        f.service.monotonicMs = { 0L }
+        f.lookupReturns(
+            listOf(place("Fallback Cafe", 52.0, 5.02, id = "brave:abc", phone = "+31 20 555 0111")),
+            source = "brave",
+        )
+        coEvery { f.resolver.braveRefDetails("brave:abc") } coAnswers {
+            delay(1_400)
+            place("Direct Cafe", 52.0, 5.01, id = "brave:abc", phone = "+31 20 555 0100")
+        }
+
+        val direct = f.service.details(
+            PlaceDetailsRequest(providerId = "brave:abc", name = "Cafe"),
+        ) as PlaceDetailsOutcome.Found
+        assertEquals("1 400 ms is inside the 1 500 ms direct budget", "Direct Cafe", direct.place.name)
+
+        coEvery { f.resolver.braveRefDetails("brave:abc") } coAnswers {
+            delay(1_600)
+            place("Direct Cafe", 52.0, 5.01, id = "brave:abc", phone = "+31 20 555 0100")
+        }
+        val fallback = f.service.details(
+            PlaceDetailsRequest(providerId = "brave:abc", name = "Cafe"),
+        ) as PlaceDetailsOutcome.Found
+        assertEquals(
+            "1 600 ms is past the 1 500 ms direct budget (not the 2 000 ms window): search answers",
+            "Fallback Cafe",
+            fallback.place.name,
+        )
+        assertEquals("+31 20 555 0111", fallback.place.phone)
+    }
+
+    @Test
+    fun `details brave ref fallback lookup inside the detail window returns found and past it times out`() = runTest {
+        val f = Fixture()
+        f.service.monotonicMs = { 0L }
+        coEvery { f.resolver.braveRefDetails("brave:abc") } returns null
+        fun stubLookupDelay(ms: Long) {
+            coEvery {
+                f.resolver.lookup(query = any(), city = any(), location = any(), language = any())
+            } coAnswers {
+                delay(ms)
+                PlaceLookupResult.Found(
+                    "brave",
+                    listOf(place("Fallback Cafe", 52.0, 5.02, id = "brave:abc", phone = "+31 20 555 0111")),
+                )
+            }
+        }
+
+        stubLookupDelay(1_900)
+        val found = f.service.details(
+            PlaceDetailsRequest(providerId = "brave:abc", name = "Cafe"),
+        ) as PlaceDetailsOutcome.Found
+        assertEquals("1 900 ms is inside the 2 000 ms detail window", "Fallback Cafe", found.place.name)
+
+        stubLookupDelay(2_100)
+        val timedOut = f.service.details(
+            PlaceDetailsRequest(providerId = "brave:abc", name = "Cafe"),
+        )
+        assertEquals(
+            "2 100 ms is past the 2 000 ms detail window (not the 8 000 ms search budget)",
+            PlaceDetailsOutcome.Failure(PortFailure.TIMEOUT),
+            timedOut,
+        )
+    }
+
+    @Test
+    fun `details brave ref fallback window shrinks by the time the direct read spent`() = runTest {
+        val f = Fixture()
+        // Samples 1 (start) and 2 (direct budget) read 0, so the direct read gets 1 500 ms and
+        // is cut there; sample 3 (fallback window) reads 1 500, leaving exactly 500 ms.
+        var monotonicCalls = 0
+        f.service.monotonicMs = {
+            monotonicCalls++
+            if (monotonicCalls <= 2) 0L else 1_500L
+        }
+        coEvery { f.resolver.braveRefDetails("brave:abc") } coAnswers {
+            delay(10_000)
+            place("Slow Direct Cafe", 52.0, 5.01, id = "brave:abc", phone = "+31 20 555 0100")
+        }
+        fun stubLookupDelay(ms: Long) {
+            coEvery {
+                f.resolver.lookup(query = any(), city = any(), location = any(), language = any())
+            } coAnswers {
+                delay(ms)
+                PlaceLookupResult.Found(
+                    "brave",
+                    listOf(place("Fallback Cafe", 52.0, 5.02, id = "brave:abc", phone = "+31 20 555 0111")),
+                )
+            }
+        }
+
+        stubLookupDelay(400)
+        val found = f.service.details(
+            PlaceDetailsRequest(providerId = "brave:abc", name = "Cafe"),
+        ) as PlaceDetailsOutcome.Found
+        assertEquals("400 ms fits the 500 ms left after the direct read spent 1 500 ms", "Fallback Cafe", found.place.name)
+
+        monotonicCalls = 0
+        stubLookupDelay(600)
+        val timedOut = f.service.details(
+            PlaceDetailsRequest(providerId = "brave:abc", name = "Cafe"),
+        )
+        assertEquals(
+            "600 ms exceeds the 500 ms remaining window (elapsed must be subtracted)",
+            PlaceDetailsOutcome.Failure(PortFailure.TIMEOUT),
+            timedOut,
+        )
+        coVerify(exactly = 2) { f.resolver.braveRefDetails(any()) }
+        coVerify(exactly = 2) {
+            f.resolver.lookup(query = any(), city = any(), location = any(), language = any())
+        }
+    }
+
+    @Test
+    fun `details google ref lookup past the detail window still returns found`() = runTest {
+        val f = Fixture()
+        f.service.monotonicMs = { 0L }
+        coEvery { f.resolver.braveRefDetails(any()) } returns place(
+            "Direct Cafe", 52.0, 5.01, id = "brave:abc",
+        )
+        coEvery {
+            f.resolver.lookup(query = any(), city = any(), location = any(), language = any())
+        } coAnswers {
+            delay(3_000)
+            PlaceLookupResult.Found(
+                "google",
+                listOf(place("Search Cafe", 52.0, 5.01, id = "google:abc", phone = "+31 20 555 0111")),
+            )
+        }
+
+        val outcome = f.service.details(
+            PlaceDetailsRequest(providerId = "google:abc", name = "Cafe"),
+        ) as PlaceDetailsOutcome.Found
+
+        assertEquals(
+            "a non-Brave ref keeps the 8 000 ms search budget, so 3 000 ms still answers",
+            "Search Cafe",
+            outcome.place.name,
+        )
+        assertEquals("google", outcome.backend)
+        coVerify(exactly = 0) { f.resolver.braveRefDetails(any()) }
+    }
+
+    @Test
+    fun `details synthetic brave ref lookup is bounded by the detail window`() = runTest {
+        val f = Fixture()
+        f.service.monotonicMs = { 0L }
+        // Any brave: ref takes the detail-window budget in the fallback, synthetic included
+        // (PlaceSearchService lookupBudget branch); only non-Brave refs keep SEARCH_BUDGET_MS.
+        fun stubLookupDelay(ms: Long) {
+            coEvery {
+                f.resolver.lookup(query = any(), city = any(), location = any(), language = any())
+            } coAnswers {
+                delay(ms)
+                PlaceLookupResult.Found(
+                    "brave",
+                    listOf(place("Cafe", 52.0, 5.01, id = "brave:52.0,5.0|Cafe", phone = "+31 20 555 0111")),
+                )
+            }
+        }
+
+        stubLookupDelay(1_900)
+        val found = f.service.details(
+            PlaceDetailsRequest(providerId = "brave:52.0,5.0|Cafe", name = "Cafe"),
+        ) as PlaceDetailsOutcome.Found
+        assertEquals("1 900 ms is inside the detail window a synthetic ref keeps whole", "Cafe", found.place.name)
+
+        stubLookupDelay(2_100)
+        val timedOut = f.service.details(
+            PlaceDetailsRequest(providerId = "brave:52.0,5.0|Cafe", name = "Cafe"),
+        )
+        assertEquals(
+            "2 100 ms is past the 2 000 ms detail window a synthetic ref is bounded by",
+            PlaceDetailsOutcome.Failure(PortFailure.TIMEOUT),
+            timedOut,
+        )
+        coVerify(exactly = 0) { f.resolver.braveRefDetails(any()) }
+    }
+
+    @Test
+    fun `details empty brave ref skips the direct read and searches`() = runTest {
+        val f = Fixture()
+        f.service.monotonicMs = { 0L }
+        coEvery { f.resolver.braveRefDetails(any()) } returns place(
+            "Direct Cafe", 52.0, 5.01, id = "brave:abc",
+        )
+        f.lookupReturns(
+            listOf(place("Cafe", 52.0, 5.01, id = "brave:", phone = "+31 20 555 0111")),
+            source = "brave",
+        )
+
+        val outcome = f.service.details(
+            PlaceDetailsRequest(providerId = "brave:", name = "Cafe"),
+        ) as PlaceDetailsOutcome.Found
+
+        assertEquals("Cafe", outcome.place.name)
+        assertEquals("brave:", outcome.place.providerId)
+        coVerify(exactly = 0) { f.resolver.braveRefDetails(any()) }
+        coVerify(exactly = 1) {
+            f.resolver.lookup(query = any(), city = any(), location = any(), language = any())
+        }
+    }
+
+    // --- Cancellation (Finding 2): parent cancellation must escape both withTimeoutOrNull
+    // wrappers, never degrade into a fallback search or a TIMEOUT failure. ---
+
+    @Test
+    fun `details cancellation during the direct brave read propagates without fallback`() = runTest {
+        val f = Fixture()
+        f.service.monotonicMs = { 0L }
+        coEvery { f.resolver.braveRefDetails("brave:abc") } coAnswers {
+            delay(Long.MAX_VALUE)
+            place("Direct Cafe", 52.0, 5.01, id = "brave:abc")
+        }
+        f.lookupReturns(
+            listOf(place("Fallback Cafe", 52.0, 5.02, id = "brave:abc", phone = "+31 20 555 0111")),
+            source = "brave",
+        )
+
+        val job = launch {
+            f.service.details(PlaceDetailsRequest(providerId = "brave:abc", name = "Cafe"))
+        }
+        testScheduler.runCurrent() // let the direct read actually suspend before cancelling
+        job.cancel()
+        job.join()
+
+        assertTrue("cancellation must escape details(), not degrade to fallback or failure", job.isCancelled)
+        coVerify(exactly = 1) { f.resolver.braveRefDetails("brave:abc") }
+        coVerify(exactly = 0) {
+            f.resolver.lookup(query = any(), city = any(), location = any(), language = any())
+        }
+    }
+
+    @Test
+    fun `details cancellation during the fallback lookup propagates`() = runTest {
+        val f = Fixture()
+        f.service.monotonicMs = { 0L }
+        coEvery { f.resolver.braveRefDetails("brave:abc") } returns null
+        coEvery {
+            f.resolver.lookup(query = any(), city = any(), location = any(), language = any())
+        } coAnswers {
+            delay(Long.MAX_VALUE)
+            PlaceLookupResult.Found(
+                "brave",
+                listOf(place("Cafe", 52.0, 5.01, id = "brave:abc")),
+            )
+        }
+
+        val job = launch {
+            f.service.details(PlaceDetailsRequest(providerId = "brave:abc", name = "Cafe"))
+        }
+        testScheduler.runCurrent() // let the fallback lookup actually suspend before cancelling
+        job.cancel()
+        job.join()
+
+        assertTrue("cancellation must escape details(), not degrade to a timeout failure", job.isCancelled)
+        coVerify(exactly = 1) { f.resolver.braveRefDetails("brave:abc") }
+        coVerify(exactly = 1) {
+            f.resolver.lookup(query = any(), city = any(), location = any(), language = any())
+        }
     }
 }

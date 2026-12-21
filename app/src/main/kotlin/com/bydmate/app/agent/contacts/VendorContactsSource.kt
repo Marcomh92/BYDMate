@@ -36,9 +36,12 @@ import kotlinx.coroutines.withContext
  * The read is one app-scoped single-flight job (D1.3): a slow vendor provider is no longer cut
  * off by a caller's deadline, because the fetch keeps running in the background, fills the
  * [CACHE_TTL_MS] snapshot cache and is joined by later callers. Only [clearCache] cancels it;
- * the contacts prewarmer calls it on a Bluetooth ACL disconnect. A failed discovery or a failed
- * read of every discovered authority is cached only for [FAILURE_RETRY_MS], like the PBAP failure
- * window, so a transient provider failure does not suppress vendor lookups for five minutes.
+ * the contacts prewarmer calls it on a Bluetooth ACL connect and disconnect, because the head
+ * unit's own phonebook sync may change the provider contents. An empty merged result — a failed
+ * discovery, no discovered authority, no contacts, or a failed read of every discovered
+ * authority — is a `null` fetch result and is cached only for [FAILURE_RETRY_MS], like the PBAP
+ * failure window, so a provider that has not synced yet does not suppress vendor lookups for
+ * five minutes; a non-empty snapshot keeps the full [CACHE_TTL_MS].
  */
 @Singleton
 class VendorContactsSource @Inject constructor(
@@ -84,11 +87,16 @@ class VendorContactsSource @Inject constructor(
     fun hasFreshCache(): Boolean = cache.hasFresh()
 
     /**
-     * Drops the vendor snapshot cache and cancels an in-flight fetch; tests and the contacts
-     * prewarmer's ACL-disconnect hook use it.
+     * Drops the vendor snapshot cache and cancels an in-flight fetch; the contacts prewarmer
+     * calls it on a Bluetooth ACL connect and disconnect, and tests use it to reset the cache.
      */
     internal fun clearCache() = cache.clear()
 
+    /**
+     * Reads every discovered vendor authority, or returns `null` when the merged result is
+     * empty (no authority, no contacts, or every read failed) so [ContactsLayerCache] caches the
+     * failure only for [FAILURE_RETRY_MS] instead of [CACHE_TTL_MS].
+     */
     private suspend fun loadAll(): List<Contact>? {
         val authorities = runCatching { authorityProvider() }.getOrElse { e ->
             if (e is CancellationException) throw e
@@ -102,7 +110,6 @@ class VendorContactsSource @Inject constructor(
             .distinct()
             .sortedBy { if (it in KNOWN_AUTHORITIES) 0 else 1 }
             .take(MAX_AUTHORITIES)
-        var failures = 0
         for (authority in ordered) {
             currentCoroutineContext().ensureActive()
             val outcome = runCatching { readAuthority(authority) }
@@ -110,12 +117,14 @@ class VendorContactsSource @Inject constructor(
             if (error is CancellationException) throw error
             if (error != null) {
                 Log.w(TAG, "vendor provider read failed: ${error.javaClass.simpleName}")
-                failures++
             }
             for (contact in outcome.getOrDefault(emptyList())) mergeInto(merged, contact)
         }
         if (merged.isNotEmpty()) Log.d(TAG, "vendor contacts count=${merged.size}")
-        if (merged.isEmpty() && ordered.isNotEmpty() && failures == ordered.size) return null
+        if (merged.isEmpty()) {
+            Log.d(TAG, "vendor contacts count=0 authorities=${ordered.size}")
+            return null
+        }
         return merged.values.toList()
     }
 

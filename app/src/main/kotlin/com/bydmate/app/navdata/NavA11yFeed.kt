@@ -195,7 +195,7 @@ object NavA11yFeed {
      *  alive through a repaint without asserting a maneuver; anything else counts as a lost read. */
     private fun readGoogleWindow(root: AccessibilityNodeInfo, nowMs: Long, src: String): Boolean =
         when (val result = GoogleMapsA11yExtractor.read(root) { texts ->
-            NavigatorTextCapture.record("a11y_panel_texts", texts)
+            NavigatorTextCapture.record(NavigatorTextCapture.SOURCE_A11Y_PANEL, texts)
         }) {
             is GoogleMapsA11yExtractor.Result.Guidance -> {
                 NavGuidanceHub.updateGoogle(result.data, nowMs)

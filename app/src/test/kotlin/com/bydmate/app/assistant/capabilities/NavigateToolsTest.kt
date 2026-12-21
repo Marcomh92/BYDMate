@@ -1,5 +1,6 @@
 package com.bydmate.app.assistant.capabilities
 
+import com.bydmate.app.agent.place.AddressPrecision
 import com.bydmate.app.assistant.capabilities.navigation.NavigateTool
 import com.bydmate.app.assistant.capabilities.navigation.RouteStatusTool
 import com.bydmate.app.assistant.capabilities.navigation.TravelTimeTool
@@ -503,6 +504,7 @@ class NavigateToolsTest {
                 destination = RouteDestination.Coordinates(52.387, 4.646, "Kerkstraat 12, Haarlem"),
                 backend = "stub",
                 approximate = false,
+                precision = AddressPrecision.HOUSE,
             ),
         )
         val ports = FakePorts()
@@ -597,7 +599,10 @@ class NavigateToolsTest {
     }
 
     @Test
-    fun `via stop resolves through the geocode chain to coordinates`() = runTest {
+    fun `via stop with a house number matched below house routes by text on google`() = runTest {
+        // The fake geocoder resolves house-number queries at UNKNOWN precision (its
+        // AddressResolveOutcome carries no precision), so D3.4 routes the stop by its
+        // original query text instead of the match coordinates.
         val ports = FakePorts()
         val scope = ScopeFixture()
         val tool = navigateTool(ports)
@@ -609,9 +614,14 @@ class NavigateToolsTest {
 
         val body = json(result)
         assertEquals("started", body.getString("status"))
-        assertFalse("a geocoded via stop is exact", body.has("approximate"))
-        val via = ports.routeLauncher.launches.single().via.single()
-        assertTrue("via went through resolution, not text passthrough: $via", via is RouteDestination.Coordinates)
+        assertTrue("a below-house house-number via stop is approximate", body.getBoolean("approximate"))
+        val hint = body.getString("hint")
+        assertTrue(hint, hint.contains("approximate stop"))
+        assertTrue(hint, hint.contains("the stop \"Kerkstraat 12, Haarlem\""))
+        val launch = ports.routeLauncher.launches.single()
+        assertTrue(launch.approximate)
+        val via = launch.via.single() as RouteDestination.Text
+        assertEquals("Kerkstraat 12, Haarlem", via.query)
         assertEquals("Kerkstraat 12, Haarlem", via.label)
     }
 

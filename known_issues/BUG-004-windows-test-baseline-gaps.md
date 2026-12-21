@@ -6,10 +6,15 @@ Scope: `:app:testDebugUnitTest` on this Windows host
 
 ## Summary
 
-Latest full-suite run (2026-12-18, assistant-reported-bugs validation):
-`:app:testDebugUnitTest` ran 11,334 tests, 23 failed (exactly the documented Windows
-baseline: the 19 failures below including `SettingsViewModelTest` 3, plus the 4
-fail-fast `WebhookTelemetryClientTest` loopback failures), 2 skipped;
+Latest full-suite run (2026-12-21, review round 2 second full-suite run):
+`:app:testDebugUnitTest` ran 11,528 tests completed, 21 failed (exactly the documented
+Windows baseline below), 3 skipped; `:app:detekt` passed and `:app:lintDebug` passed
+(0 errors) on the frozen baselines. The first round-2 full-suite run had 22 failures —
+the same 21 plus the load-dependent `YearInReviewCodexR1FixesTest` flake recorded in
+`known_issues/BUG-020` (passes in isolation). The previous run (2026-12-21, assistant
+review follow-up final gate) was 11,464 tests, 21 failed, 3 skipped; the run before that
+(2026-12-18, assistant-reported-bugs validation) was 11,334 tests, 23 failed, 2 skipped
+(the same baseline set as then documented).
 `:app:lintDebug` and `:app:detekt` passed on the frozen baselines. Status remains
 OPEN — no new failures were attributed to that work, and the classes below (plus
 `RuleShareTest`/`BackupManagerRestoreTest` and `CodexR2PolishTest`, 1 failure, in the

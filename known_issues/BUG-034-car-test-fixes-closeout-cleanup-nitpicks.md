@@ -14,6 +14,8 @@ Accepted close-out debt from the car-test fixes. None blocks the gates (detekt/l
 4. **B2 continuation trade-off:** `RoutePlanWatcher.isPlanContinuation` drops the `sameDestination` check for an in-flight stop relaunch (a new same-destination start inside the ≤1 s window is treated as a continuation); pinned by `RoutePlanWatcherTest`, revisit only if a false continuation is observed.
 5. **Preset codec literal:** `SetupPresetCodec` validates `setOf("legs", "native")` as a literal duplicating the `GoogleMultistopMode` enum wire values; derive the set from the enum so the two cannot drift.
 6. **C3 accessibility allocation:** deferred allocation optimisation in the Google Maps Start-button finder (`media/GoogleMapsStartButton.kt`), noted during the Wave C review.
+7. **Accepted (plan-author review round 2, 2026-12-21) — relaunch reported as failed after split-restore failure:** a relaunch that succeeds but fails split restore is still reported as failed. Accepted as stated; not scheduled for a fix.
+8. **Accepted (plan-author review round 2, 2026-12-21) — Start-button finder ancestor press:** the Start-button finder can press a large clickable ancestor. Accepted as stated; not scheduled for a fix.
 
 ## Location
 

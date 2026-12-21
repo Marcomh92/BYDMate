@@ -37,6 +37,12 @@ enum class PortFailure {
 
     /** The port is bound to the placeholder stub until its real service is wired. */
     UNAVAILABLE,
+
+    /**
+     * An active route exists but its destination is unknown (not exposed by the navigator), so
+     * a destination-relative request cannot be answered.
+     */
+    DESTINATION_UNKNOWN,
 }
 
 /** Where a place or charger search is anchored (Section 4.7). */
@@ -63,10 +69,15 @@ data class AddressCandidate(
 )
 
 /**
- * True when [text] carries a standalone house number (optional letter suffix, optionally a
- * range), so a match can be a house-level address. Ordinals such as `2e` or `5th` and postcodes
- * do not count. Shared by the geocode chain's `approximate` rule (D3.2), the slot saves (D3.3)
- * and the slot routing rule (D3.4).
+ * True when [text] carries a standalone house number, so a match can be a house-level address.
+ *
+ * Accepted forms are a plain number (`12`), a single-letter suffix other than `e`/`E` (`12a`), a
+ * hyphenated or slashed addition (`38-A`, `38/A`, `38-2`, `38/2`, `38/2a`), a range (`10-12`) and
+ * a letter suffix followed by a range (`38a-2`); trailing sentence punctuation does not hide the
+ * number (`Kerkstraat 38.`). Ordinals such as `2e` or `5th` and postcodes such as `1012 AB`,
+ * `1012 Amsterdam` or `12345 Berlin` do not count, while a number-first address such as
+ * `1234 Main Street` does. Shared by the geocode chain's `approximate` rule (D3.2), the slot
+ * saves (D3.3), the slot routing rule (D3.4) and the non-slot Google routing rule (D3.4).
  */
 internal fun hasHouseNumber(text: String): Boolean =
     HOUSE_NUMBER.containsMatchIn(POSTCODE.replace(text, " "))
@@ -86,6 +97,25 @@ internal fun shouldRouteSlotByText(navigatorId: String, address: String?, coordP
 }
 
 /**
+ * True when a non-slot address on [navigatorId] must be routed by its [query] text instead of
+ * its matched coordinates (D3.4).
+ *
+ * Applies only to Google Maps, which geocodes full addresses itself, and only when [query]
+ * contains a house number while the match [precision] is not [AddressPrecision.HOUSE]. Callers
+ * pass the original query text, never the formatted label of a weaker match. Every other
+ * navigator and a `HOUSE` match keep coordinates-first.
+ */
+internal fun shouldRouteAddressByText(
+    navigatorId: String,
+    query: String,
+    precision: AddressPrecision,
+): Boolean {
+    if (!navigatorId.trim().equals(RouteNavigatorUris.GOOGLE, ignoreCase = true)) return false
+    if (!hasHouseNumber(query)) return false
+    return precision != AddressPrecision.HOUSE
+}
+
+/**
  * True when a slot write for [address] keeps its coordinates (D3.3).
  *
  * A house-number address from a source other than `EXACT` or `HOUSE` (a street, area or
@@ -100,14 +130,26 @@ internal fun keepsSlotCoordinates(address: String?, coordPrecision: String?): Bo
 }
 
 /**
- * A standalone number token (optional single letter suffix other than `e`/`E`, optionally a
- * range) is a house number; `2e`/`2E` ordinals and `5th`-style ordinals are excluded.
+ * A standalone number token is a house number: a plain number, an optional single letter suffix
+ * other than `e`/`E` (which keeps ordinals such as `2e`/`2E` out), a hyphenated or slashed
+ * addition (`38-A`, `38/A`, `38/2`, `38/2a`), a range (`10-12`, `38-2`) or a letter suffix
+ * followed by a range (`38a-2`). A terminal dot or semicolon ends the token; `5th`-style
+ * ordinals and decimals such as `38.5` do not match.
  */
-private val HOUSE_NUMBER =
-    Regex("""(?:^|[\s,])\d+(?:-\d+)?(?:[a-d]|[f-z]|[A-D]|[F-Z])?(?=\s|,|$)""")
+private val HOUSE_NUMBER = Regex(
+    """(?:^|[\s,])\d+(?:[a-df-zA-DF-Z](?:[-/]\d+[A-Za-z]?)?|[-/](?:\d+[A-Za-z]?|[a-df-zA-DF-Z]\d*))?(?=\s|,|$|[.;](?=\s|$))""",
+)
 
-/** A postcode such as `1012 AB` is not a house number. */
-private val POSTCODE = Regex("""\b\d{4}\s?[A-Za-z]{2}\b""")
+/**
+ * A postcode is not a house number: the Dutch `1012 AB` form anywhere in the text and a bare
+ * 4- or 5-digit postcode followed by a single word, usually a city name (`12345 Berlin`,
+ * `1234 Köln`, `1012 Amsterdam`), at the start or after a street name
+ * (`Kerkstraat, 1012 Amsterdam`). A number-first street address such as `1234 Main Street` or
+ * `1600 Pennsylvania Avenue` is not a postcode and keeps its house number.
+ */
+private val POSTCODE = Regex(
+    """\b\d{4}\s?[A-Za-z]{2}\b|(?:^|[\s,])\d{4,5}\s+\p{L}+(?=\s*(?:[,.;]|$))""",
+)
 
 /** How a route action reaches the navigator (Section 4.13). */
 enum class RouteMode {

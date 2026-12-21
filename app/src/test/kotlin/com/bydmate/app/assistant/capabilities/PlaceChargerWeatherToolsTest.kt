@@ -189,6 +189,55 @@ class PlaceChargerWeatherToolsTest {
     }
 
     @Test
+    fun `get_weather destination_unknown maps to the typed status with an English hint`() = runTest {
+        val ports = FakePorts()
+        val scope = ScopeFixture()
+        val tool = GetWeatherTool(ports.weather)
+        ports.weather.failure = PortFailure.DESTINATION_UNKNOWN
+
+        val result = tool.execute(validatedArgs(tool, """{"where":"destination"}"""), scope.context())
+
+        assertEquals("destination", ports.weather.requests.single().where)
+        assertFalse(result.ok)
+        assertEquals("destination_unknown", result.status)
+        val hint = json(result).getString("hint")
+        assertEquals(
+            "The active route's destination is hidden by the navigator. " +
+                "Ask the driver for a town or use here.",
+            hint,
+        )
+        assertFalse("model-facing hint stays English", hint.any { it in '\u0400'..'\u04FF' })
+    }
+
+    @Test
+    fun `get_weather other failure mappings are unchanged`() = runTest {
+        val ports = FakePorts()
+        val scope = ScopeFixture()
+        val tool = GetWeatherTool(ports.weather)
+        val cases = listOf(
+            PortFailure.NOT_FOUND to "not_found",
+            PortFailure.NO_LOCATION to "no_location",
+            PortFailure.KEY_MISSING to "key_missing",
+            PortFailure.TIMEOUT to "timeout",
+            PortFailure.UNAVAILABLE to "unavailable",
+            // No active route still falls through to the generic failure, unchanged.
+            PortFailure.NO_ROUTE to "failed",
+        )
+        for ((failure, expectedStatus) in cases) {
+            ports.weather.failure = failure
+            val result = tool.execute(validatedArgs(tool, """{"where":"destination"}"""), scope.context())
+            assertEquals("$failure status", expectedStatus, result.status)
+            assertFalse("$failure is a failure", result.ok)
+        }
+        ports.weather.failure = PortFailure.NOT_FOUND
+        val notFound = tool.execute(validatedArgs(tool, """{"where":"destination"}"""), scope.context())
+        assertEquals(
+            "No weather was found for that place. Ask the driver for a town or use here.",
+            json(notFound).getString("hint"),
+        )
+    }
+
+    @Test
     fun `capability tools without a scope fail as internal error`() = runTest {
         val ports = FakePorts()
         val tool = PlaceDetailsTool(ports.places)

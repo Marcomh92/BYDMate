@@ -15,6 +15,23 @@ import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.CancellationException
 
+private const val BRAVE_REF_PREFIX = "brave:"
+
+/** Synthetic fallback ids join coordinates and name with this marker; never sent. */
+private const val SYNTHETIC_ID_MARKER = "|"
+
+/**
+ * The normalized `brave:` id of [providerId], the only refs read directly by id, or null when it
+ * is not `brave:` prefixed after trimming, has an empty raw id or carries the synthetic marker.
+ */
+internal fun braveRefIdOf(providerId: String): String? {
+    val trimmed = providerId.trim()
+    if (!trimmed.startsWith(BRAVE_REF_PREFIX)) return null
+    val rawId = trimmed.removePrefix(BRAVE_REF_PREFIX).trim()
+    if (rawId.isEmpty() || rawId.contains(SYNTHETIC_ID_MARKER)) return null
+    return BRAVE_REF_PREFIX + rawId
+}
+
 /**
  * Maps one Brave place result to a complete [PlaceDetails], or null when it has no finite
  * coordinates or name.
@@ -26,7 +43,7 @@ internal fun BravePlace.toPlaceDetails(): PlaceDetails? {
     val trimmedName = name.trim()
     if (trimmedName.isEmpty()) return null
     return PlaceDetails(
-        id = "brave:$id",
+        id = BRAVE_REF_PREFIX + id,
         name = trimmedName,
         address = address?.trim()?.takeIf { it.isNotEmpty() },
         lat = lat,
@@ -46,6 +63,8 @@ internal fun BravePlace.toPlaceDetails(): PlaceDetails? {
  * backend failure is reported honestly instead of silently switching providers. Keys are read
  * live on every call. A Brave match that came back without a phone can be enriched by its id
  * through [bravePhone]; the caller decides which single match is enriched.
+ * [braveRefDetails] reads a Brave ref's full details directly by id while `poi_source` selects
+ * Brave.
  */
 @Suppress("TooManyFunctions") // backend policy, key lookup, caching and result mapping for one tool
 @Singleton
@@ -108,6 +127,33 @@ class PlaceDetailsResolver @Inject constructor(
         val apiKey = settings.getString(SettingsRepository.KEY_BRAVE_API_KEY, "").trim()
         if (apiKey.isEmpty()) return null
         return braveClient.placeById(apiKey, providerId)?.let { placePhone(it.phone) }
+    }
+
+    /**
+     * Reads the full details of one Brave ref by [providerId] through
+     * `/res/v1/local/pois?ids=`, at most one request inside the client's detail budget.
+     *
+     * Returns the mapped [PlaceDetails] (address, today's hours, coordinates and trimmed phone
+     * parsed like a search match, keeping the normalized requested id), or null when [providerId]
+     * is not a real `brave:` id, `poi_source` does not select Brave, the Brave key is not
+     * configured, the place has no usable entry (no result, or missing or non-finite coordinates
+     * or name), or the request fails or times out; cancellation still cancels the caller.
+     */
+    internal suspend fun braveRefDetails(providerId: String): PlaceDetails? {
+        val braveId = braveRefIdOf(providerId) ?: return null
+        if (!braveSelected()) return null
+        val apiKey = settings.getString(SettingsRepository.KEY_BRAVE_API_KEY, "").trim()
+        if (apiKey.isEmpty()) return null
+        return braveClient.placeById(apiKey, braveId)?.toPlaceDetails()?.copy(id = braveId)
+    }
+
+    /** True when `poi_source` resolves to Brave, the same branch [lookup] sends to [brave]. */
+    private suspend fun braveSelected(): Boolean {
+        settings.migrateLegacyPlaceDetailsToggle()
+        val source = settings.getString(SettingsRepository.KEY_POI_SOURCE, "")
+            .trim()
+            .lowercase(Locale.ROOT)
+        return source == PoiBackendResolver.SOURCE_BRAVE || source == PoiBackendResolver.SOURCE_BRAVE_ALIAS
     }
 
     private suspend fun auto(

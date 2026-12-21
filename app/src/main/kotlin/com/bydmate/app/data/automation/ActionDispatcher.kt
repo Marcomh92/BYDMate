@@ -17,6 +17,7 @@ import android.util.Log
 import android.view.KeyEvent
 import androidx.core.app.NotificationCompat
 import com.bydmate.app.R
+import com.bydmate.app.agent.call.telUri
 import com.bydmate.app.cluster.ClusterMode
 import com.bydmate.app.cluster.ClusterVoiceControl
 import com.bydmate.app.data.autoservice.SentinelDecoder
@@ -1432,7 +1433,7 @@ class ActionDispatcher @Inject @Suppress("LongParameterList") constructor( // Hi
         val payload = parsePayload(action.payload)
         val phone = payload?.optString("phone")?.takeIf(String::isNotBlank)
             ?: return DispatchResult(false, appStrings.get(R.string.dispatch_phone_missing))
-        val intent = Intent(Intent.ACTION_DIAL, Uri.parse("tel:$phone"))
+        val intent = Intent(Intent.ACTION_DIAL, telUri(phone))
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         val result = tryStartActivity(intent, "dial:$phone")
         if (result.success && payload.optBoolean("autoDial", false)) {

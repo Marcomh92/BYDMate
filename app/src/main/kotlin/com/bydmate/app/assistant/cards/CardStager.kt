@@ -123,8 +123,9 @@ class CardStager {
 
 /**
  * Validates [card], stages it on [stager] and builds the `staged` tool result
- * (`{"ok":true,"status":"staged","card":"k<n>","warnings":[...]}`; `warnings` is present only when
- * text was shortened). An invalid card fails with `invalid_args` and [CardValidation.Invalid.hint].
+ * (`{"ok":true,"status":"staged","card":"k<n>","warnings":[...],"hint"?}`; `warnings` is present
+ * only when text was shortened, `hint` only when [hint] is non-blank). An invalid card fails with
+ * `invalid_args` and [CardValidation.Invalid.hint]; [hint] is not attached to that failure.
  * [extraWarnings] (emitted when a tool restored text that the argument validator cut) come first,
  * then the validator's warnings, with duplicates removed.
  */
@@ -133,6 +134,7 @@ internal fun stageCard(
     stager: CardStager,
     status: Enum<*>,
     extraWarnings: List<String> = emptyList(),
+    hint: String? = null,
 ): ToolResult = when (val validation = CardValidator.validate(card)) {
     is CardValidation.Invalid -> ToolResult.invalidArgs(validation.hint)
     is CardValidation.Valid -> {
@@ -142,6 +144,7 @@ internal fun stageCard(
             status,
             "card" to validation.card.id,
             "warnings" to warnings.takeIf { it.isNotEmpty() },
+            hint = hint,
         )
     }
 }

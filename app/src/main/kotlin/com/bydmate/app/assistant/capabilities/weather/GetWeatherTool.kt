@@ -28,6 +28,12 @@ enum class WeatherStatus {
     FOUND,
     NOT_FOUND,
     NO_LOCATION,
+
+    /**
+     * The active route's destination is unknown (hidden by the navigator) and it has no current
+     * target; ask the driver for a town or use here.
+     */
+    DESTINATION_UNKNOWN,
     KEY_MISSING,
     TIMEOUT,
     UNAVAILABLE,
@@ -38,7 +44,9 @@ enum class WeatherStatus {
  * `get_weather`: weather now and forecast up to 7 days (Section 4.7, Appendix A).
  *
  * A report is registered as a detail weather entity and returned as `w<n>` through
- * [ModelViews.weatherView]; `show_card{w<n>}` shows it. A lookup never draws.
+ * [ModelViews.weatherView]; `show_card{w<n>}` shows it. A lookup never draws. An active route
+ * whose destination the navigator hides falls back to the route's current target; when neither is
+ * known it fails `destination_unknown` with a hint to ask the driver for a town or use `here`.
  */
 class GetWeatherTool @Inject constructor(
     private val weather: WeatherPort,
@@ -88,6 +96,8 @@ class GetWeatherTool @Inject constructor(
     private fun failure(reason: PortFailure): ToolResult = when (reason) {
         PortFailure.NOT_FOUND -> ToolResult.fail(WeatherStatus.NOT_FOUND, hint = NOT_FOUND_HINT)
         PortFailure.NO_LOCATION -> ToolResult.fail(WeatherStatus.NO_LOCATION, hint = NO_LOCATION_HINT)
+        PortFailure.DESTINATION_UNKNOWN ->
+            ToolResult.fail(WeatherStatus.DESTINATION_UNKNOWN, hint = DESTINATION_UNKNOWN_HINT)
         PortFailure.KEY_MISSING -> ToolResult.fail(WeatherStatus.KEY_MISSING)
         PortFailure.TIMEOUT -> ToolResult.fail(WeatherStatus.TIMEOUT)
         PortFailure.UNAVAILABLE -> ToolResult.fail(WeatherStatus.UNAVAILABLE)
@@ -97,5 +107,7 @@ class GetWeatherTool @Inject constructor(
     private companion object {
         const val NOT_FOUND_HINT = "No weather was found for that place. Ask the driver for a town or use here."
         const val NO_LOCATION_HINT = "The car's location is unknown. Ask the driver for a town."
+        const val DESTINATION_UNKNOWN_HINT =
+            "The active route's destination is hidden by the navigator. Ask the driver for a town or use here."
     }
 }

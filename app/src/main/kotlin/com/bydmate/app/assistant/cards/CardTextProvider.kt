@@ -67,6 +67,12 @@ interface CardTextProvider {
     /** Charger fact: number of free connectors. */
     fun freeConnectors(count: String): String = "$count free"
 
+    /**
+     * Generic title of the route card when the active route exposes neither a destination nor a
+     * current target, e.g. `Route`.
+     */
+    fun routeTitle(): String = "Route"
+
     /** Route card fact: expected arrival clock time, e.g. `ETA 14:15`. */
     fun eta(time: String): String = "ETA $time"
 

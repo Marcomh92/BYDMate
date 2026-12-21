@@ -104,6 +104,18 @@ class NavigationStateStore @Inject constructor(
         runCatching { persistence.save(route) }
     }
 
+    /**
+     * Records [route] only when no route is tracked: the check and the write are atomic, so a
+     * fallback restore cannot overwrite a route a lock-free new-route launch committed
+     * concurrently. Returns true when [route] was stored.
+     */
+    @Synchronized
+    fun setIfNull(route: Route): Boolean {
+        if (this.route != null) return false
+        set(route)
+        return true
+    }
+
     /** The assistant-tracked route, or null when the assistant did not start one. */
     @Synchronized
     fun current(): Route? = route

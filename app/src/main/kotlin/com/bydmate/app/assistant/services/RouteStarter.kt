@@ -57,6 +57,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
@@ -82,11 +83,14 @@ import kotlinx.coroutines.withTimeoutOrNull
  *   complete; a single destination without stops keeps the auto-start deep link in both modes;
  * - `add_stop` requires a live tracked route (young, non-blank destination; read through
  *   [liveForRouteRead] so another navigator's hub guidance never hides it); on a Google plan it
- *   appends to the pending stops when the plan still has stops and relaunches to the new stop
- *   when already heading to the final destination, while active Google guidance without any
- *   tracked plan asks for the final destination ([RouteLaunchFailure.NEEDS_FINAL_DESTINATION]);
- *   other navigators re-issue the whole route through the provider (INV-307); there is no
- *   `clear` command;
+ *   uses the tracked plan's recorded `strategy` (not the current setting) and appends to the
+ *   pending stops when the plan still has stops and relaunches to the new stop when already
+ *   heading to the final destination, while active Google guidance or notification-only
+ *   route facts without any tracked plan ask for the final destination
+ *   ([RouteLaunchFailure.NEEDS_FINAL_DESTINATION]); other
+ *   navigators re-issue the whole route through the provider (INV-307); there is no `clear`
+ *   command; the plan read, update and launch decision run under the shared [RoutePlanLock] so
+ *   an in-flight leg advance cannot lose or interleave an `add_stop`;
  * - route state is committed only by a successful launch, inside the providers, through
  *   [NavigationStateStore] (INV-327); after a successful start the tracked destination is
  *   relabelled with the destination's label and carries the destination's coordinates from the
@@ -138,10 +142,10 @@ import kotlinx.coroutines.withTimeoutOrNull
  * forgotten wire is a compile error instead of silently dropped events: [events] is the engine's
  * event-queue sink ([NavigationEventSink.None] only in tests) and [scope] is the application
  * scope the background foreground check runs in. [appStrings], [splitSession],
- * [googleMultistopMode] and [navigatorId] are wired by DI; standalone tests may omit them (the
- * reason text falls back to the app context strings, no split session is seen, the `legs`
- * strategy is used and Google Maps is assumed to be the configured navigator for the D3.4
- * slot routing rule).
+ * [googleMultistopMode], [navigatorId] and [planLock] are wired by DI; standalone tests may
+ * omit them (the reason text falls back to the app context strings, no split session is seen,
+ * the `legs` strategy is used, Google Maps is assumed to be the configured navigator for the
+ * D3.4 slot routing rule and the starter uses its own [RoutePlanLock]).
  * [nowMs], [foregroundPackagesSince], [shortcutIntentLauncher], [autoGoAccessibilityConnected],
  * [autoGoButtonVisible], [autoGoClick], [googleStartButtonVisible], [googleStartButtonClick],
  * [routeLaunchWait], [splitActivePair], [splitExit] and [splitRestore] are seams for
@@ -166,6 +170,12 @@ class RouteStarter(
     private val googleMultistopMode: () -> GoogleMultistopMode = { GoogleMultistopMode.LEGS },
     /** Configured navigator id from `AssistantSettings.routeNavigator`; decides the D3.4 slot routing rule. */
     private val navigatorId: () -> String = { RouteNavigatorUris.GOOGLE },
+    /**
+     * Shared lock serializing plan mutations between `add_stop` and the watcher's
+     * [RouteLegAdvancer] / native stop progress; DI passes the [RoutePlanLock] singleton, a
+     * standalone starter gets its own.
+     */
+    private val planLock: RoutePlanLock = RoutePlanLock(),
 ) : RouteLauncherPort {
 
     /** Test seam: wall clock for the foreground-check window and event timestamps. */
@@ -514,10 +524,14 @@ class RouteStarter(
         return outcome.copy(assessment = assessWithinBudget(request.destination, deadlineMs))
     }
 
-    /** True when the launch targets Google Maps and Google Maps is the configured navigator. */
+    /**
+     * True when the resolved [provider] is Google Maps, so the Google route-plan paths run
+     * whatever the configured navigator is: an explicit `app="google maps"` with another
+     * configured navigator still gets the `via`/`legs`/`native` planning instead of a legacy
+     * launch that drops waypoints.
+     */
     private fun isGooglePlanNavigator(provider: NavigationProvider): Boolean =
-        provider.id == GoogleMapsNavigationProvider.ID &&
-            RouteNavigatorUris.normalize(resolver.chosen()) == RouteNavigatorUris.GOOGLE
+        provider.id == GoogleMapsNavigationProvider.ID
 
     /**
      * Runs one route-start attempt through [NavigateSplitFlow], the same split-aware flow the
@@ -527,9 +541,11 @@ class RouteStarter(
      * when requested, and the split pair is restored. [buttonTimeoutMs][NavigateSplitFlow.Config]
      * bounds the wait for that button: by default the Yandex Navigator Go button seams, or the
      * Google Maps Start button seams and the confirm budget for a `native` multi-stop preview.
-     * A launch that returns [RouteLaunchOutcome.Failure] keeps its typed failure; a launched
-     * route whose auto-go or split restore then fails clears any tracked route the launch
-     * committed and becomes [RouteLaunchFailure.FAILED].
+     * The flow's wait clamping ([NavigateSplitFlow.Config.deadlineMs]) reads the [nowMs] seam so
+     * deterministic tests keep a deterministic clock. A launch that returns
+     * [RouteLaunchOutcome.Failure] keeps its typed failure; a launched route whose auto-go or
+     * split restore then fails clears any tracked route the launch committed and becomes
+     * [RouteLaunchFailure.FAILED].
      */
     @Suppress("TooGenericExceptionCaught") // a refused launch is reported typed; provider failures come as exceptions
     private suspend fun launchWithSplit(
@@ -575,6 +591,8 @@ class RouteStarter(
             override fun clickGo(): Boolean = buttonClick()
 
             override suspend fun wait(ms: Long) = routeLaunchWait(ms)
+
+            override fun nowMs(): Long = this@RouteStarter.nowMs()
 
             override fun log(line: String) {
                 Log.i(TAG, line)
@@ -630,15 +648,16 @@ class RouteStarter(
     /**
      * `add_stop` on the tracked route: on a Google Maps plan the stop extends the plan without
      * relaunch while stops are pending and relaunches to the new stop when guidance already
-     * heads to the final destination; other navigators re-issue the whole route. With active
-     * Google Maps guidance and no tracked route the stop is refused with
-     * [RouteLaunchFailure.NEEDS_FINAL_DESTINATION] and nothing is launched or committed.
+     * heads to the final destination, using the tracked plan's recorded `strategy`; other
+     * navigators re-issue the whole route. With active Google Maps guidance and no tracked
+     * route the stop is refused with [RouteLaunchFailure.NEEDS_FINAL_DESTINATION] and nothing is
+     * launched or committed. The whole plan read, update and launch decision runs under the
+     * shared [RoutePlanLock].
      */
-    private suspend fun addStop(request: RouteLaunchRequest): RouteLaunchOutcome {
-        val strategy = googleMultistopMode()
+    private suspend fun addStop(request: RouteLaunchRequest): RouteLaunchOutcome = planLock.mutex.withLock {
         val route = liveRoute()
         if (route == null) {
-            return RouteLaunchOutcome.Failure(
+            return@withLock RouteLaunchOutcome.Failure(
                 if (googlePlan.isGoogleGuidanceActive()) {
                     RouteLaunchFailure.NEEDS_FINAL_DESTINATION
                 } else {
@@ -647,14 +666,16 @@ class RouteStarter(
             )
         }
         val provider = providerFor(route.providerId)
-        if (!provider.capabilities.canAddStop) return RouteLaunchOutcome.Failure(RouteLaunchFailure.UNSUPPORTED)
+        if (!provider.capabilities.canAddStop) {
+            return@withLock RouteLaunchOutcome.Failure(RouteLaunchFailure.UNSUPPORTED)
+        }
         if (googlePendingStopCount(route) >= MAX_STOPS) {
-            return RouteLaunchOutcome.Failure(RouteLaunchFailure.UNSUPPORTED)
+            return@withLock RouteLaunchOutcome.Failure(RouteLaunchFailure.UNSUPPORTED)
         }
         val stop = routingText(request.destination)
-        if (stop.isEmpty()) return RouteLaunchOutcome.Failure(RouteLaunchFailure.FAILED)
+        if (stop.isEmpty()) return@withLock RouteLaunchOutcome.Failure(RouteLaunchFailure.FAILED)
         if (isGooglePlanNavigator(provider)) {
-            return googlePlan.addGoogleStop(provider, route, request, strategy)
+            return@withLock googlePlan.addGoogleStop(provider, route, request, route.strategy)
         }
         val result = provider.execute(
             NavigationCommand.AddStop(
@@ -663,7 +684,7 @@ class RouteStarter(
                 waypoints = route.waypoints + stop,
             ),
         )
-        return when (result) {
+        when (result) {
             is NavigationResult.Ok -> stopAdded(provider, request.destination, route.destination)
             is NavigationResult.Degraded -> {
                 // Google re-issued the route without a stop that did not fit its link limit: not

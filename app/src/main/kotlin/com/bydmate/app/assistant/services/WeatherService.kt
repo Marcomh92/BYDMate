@@ -48,11 +48,14 @@ data class WeatherSources @Inject constructor(
  * [WeatherPort] over [WeatherClient], the car's location and the saved place memory
  * (Section 4.7; the `get_weather` tool registers the returned report as a weather entity).
  *
- * `where` resolves `here` (default), `destination` (the active route's destination), `home`,
- * `work` or a place name through the memory slots, saved places and the geocoder. A location with
- * no saved Place around it is named `here` rather than left blank. `when` narrows the returned
- * forecast to the asked day; an unknown day or unrecognised `when` text fails with
- * [PortFailure.NOT_FOUND] instead of returning another day's weather.
+ * `where` resolves `here` (default), `destination` (the active route's destination, or the route's
+ * current target when the navigator hides the destination), `home`, `work` or a place name through
+ * the memory slots, saved places and the geocoder. A `destination` request with neither a
+ * destination nor a current target fails with [PortFailure.DESTINATION_UNKNOWN]; with no active
+ * route it fails with [PortFailure.NO_ROUTE]. A location with no saved Place around it is named
+ * `here` rather than left blank. `when` narrows the returned forecast to the asked day; an unknown
+ * day or unrecognised `when` text fails with [PortFailure.NOT_FOUND] instead of returning another
+ * day's weather.
  */
 @Singleton
 class WeatherService @Inject constructor(
@@ -106,14 +109,19 @@ class WeatherService @Inject constructor(
             is RouteStatusOutcome.Failure -> LocationResult.Failed(current.reason)
             RouteStatusOutcome.None -> LocationResult.Failed(PortFailure.NO_ROUTE)
             is RouteStatusOutcome.Active -> {
-                val destination = current.route.destination?.trim().orEmpty()
-                if (destination.isEmpty()) return LocationResult.Failed(PortFailure.NO_ROUTE)
-                val direct = geocode(destination, language)
+                // A hidden destination falls back to the honest current-target label, never to a
+                // fabricated destination; neither known means the request cannot be answered.
+                val route = current.route
+                val destination = route.destination?.trim()?.takeIf { it.isNotEmpty() }
+                val label = destination
+                    ?: route.currentTarget?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: return LocationResult.Failed(PortFailure.DESTINATION_UNKNOWN)
+                val direct = geocode(label, language)
                 if (direct !is LocationResult.Failed) return direct
                 // A route label reads "Label \u00B7 Street, City": retry with the address tail when
                 // the whole label does not geocode.
-                val tail = destination.substringAfterLast('\u00B7').substringAfterLast(',').trim()
-                if (tail.isEmpty() || tail == destination) direct else geocode(tail, language)
+                val tail = label.substringAfterLast('\u00B7').substringAfterLast(',').trim()
+                if (tail.isEmpty() || tail == label) direct else geocode(tail, language)
             }
         }
     }

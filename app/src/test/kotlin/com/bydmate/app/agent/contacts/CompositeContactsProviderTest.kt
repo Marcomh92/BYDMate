@@ -34,6 +34,10 @@ import org.robolectric.annotation.Config
  * D1 additions: provider and vendor layers run concurrently under a deadline-aware search
  * (primary bounded by PRIMARY_TIMEOUT_MS, vendor grace cut after a ranked primary match),
  * and a phonebook still loading at the deadline surfaces as Loading instead of timeout.
+ * Review follow-up: a layer outcome of Failed(CancellationException) — the shared fetch was
+ * cancelled by an ACL change or cache clear while the lookup awaited it — is loading-like
+ * alongside Loading for both vendor and PBAP, unless another layer already ranked a match;
+ * a non-cancellation Failed keeps its existing handling.
  * The legacy entry points keep the pre-D1 runBlocking/Unconfined harness; the D1 timing
  * cases use runTest virtual time.
  */
@@ -495,6 +499,91 @@ class CompositeContactsProviderTest {
             val result = composite.searchWithDeadline("Иван", 8, false, Long.MAX_VALUE)
             val matches = (result as ContactsSearchResult.Matches).contacts
             assertEquals(listOf("Иван PBAP"), matches.map { it.name })
+        }
+    }
+
+    // Review follow-up (MF6): the vendor fetch was cancelled by an ACL change or cache clear
+    // while this lookup awaited it, so its Failed(CancellationException) outcome is
+    // loading-like — with an empty primary and a finished-empty PBAP the lookup reports
+    // Loading, not a false empty phonebook.
+    @Test fun `vendor cancelled with a finished empty pbap layer yields Loading`() {
+        coEvery { vendor.load(any()) } returns ContactsLayerOutcome.Failed(CancellationException("vendor fetch cancelled"))
+        coEvery { pbap.load(any()) } returns ContactsLayerOutcome.Loaded(emptyList())
+        runBlocking {
+            val result = composite.searchWithDeadline("Иван", 8, false, Long.MAX_VALUE)
+            assertEquals(ContactsSearchResult.Loading, result)
+        }
+    }
+
+    // Review follow-up (MF6): the symmetric PBAP case — a PBAP fetch cancelled while awaited
+    // is loading-like, so an otherwise empty lookup reports Loading instead of no match.
+    @Test fun `pbap cancelled with empty primary and vendor layers yields Loading`() {
+        coEvery { pbap.load(any()) } returns ContactsLayerOutcome.Failed(CancellationException("pbap fetch cancelled"))
+        runBlocking {
+            val result = composite.searchWithDeadline("Иван", 8, false, Long.MAX_VALUE)
+            assertEquals(ContactsSearchResult.Loading, result)
+        }
+    }
+
+    // Review follow-up (MF6): a cancelled vendor fetch must not mask a layer that answered —
+    // the PBAP hit still wins and is returned as Matches.
+    @Test fun `pbap hit is returned while the vendor fetch was cancelled`() {
+        coEvery { vendor.load(any()) } returns ContactsLayerOutcome.Failed(CancellationException("vendor fetch cancelled"))
+        coEvery { pbap.load(any()) } returns ContactsLayerOutcome.Loaded(
+            listOf(contact(0, "Иван PBAP", phone("+79161234567"))),
+        )
+        runBlocking {
+            val result = composite.searchWithDeadline("Иван", 8, false, Long.MAX_VALUE)
+            val matches = (result as ContactsSearchResult.Matches).contacts
+            assertEquals(listOf("Иван PBAP"), matches.map { it.name })
+        }
+    }
+
+    // Review follow-up (MF6): only cancellation is loading-like. A non-cancellation vendor
+    // failure keeps its existing handling — swallowed, and with every other layer empty and
+    // finished the result is an empty Matches, not Loading.
+    @Test fun `vendor non-cancellation failure with a finished empty pbap layer yields empty Matches`() {
+        coEvery { vendor.load(any()) } returns ContactsLayerOutcome.Failed(IOException("vendor down"))
+        coEvery { pbap.load(any()) } returns ContactsLayerOutcome.Loaded(emptyList())
+        runBlocking {
+            val result = composite.searchWithDeadline("Иван", 8, false, Long.MAX_VALUE)
+            assertEquals(ContactsSearchResult.Matches(emptyList()), result)
+        }
+    }
+
+    // Review follow-up (MF6): the PBAP side of the same guard — a non-cancellation PBAP
+    // failure is not loading-like, so an otherwise empty, finished lookup stays empty Matches.
+    @Test fun `pbap non-cancellation failure with empty primary and vendor layers yields empty Matches`() {
+        coEvery { pbap.load(any()) } returns ContactsLayerOutcome.Failed(IOException("pbap down"))
+        runBlocking {
+            val result = composite.searchWithDeadline("Иван", 8, false, Long.MAX_VALUE)
+            assertEquals(ContactsSearchResult.Matches(emptyList()), result)
+        }
+    }
+
+    // Review follow-up precedence edge: a cancelled vendor fetch must not mask a ranked
+    // primary hit either — the answered lookup returns its Matches and PBAP is never
+    // consulted.
+    @Test fun `ranked primary hit is returned while the vendor fetch was cancelled`() {
+        primary.searchResult = Result.success(listOf(contact(42, "Иван Основной", phone("+79161234567"))))
+        coEvery { vendor.load(any()) } returns ContactsLayerOutcome.Failed(CancellationException("vendor fetch cancelled"))
+        runBlocking {
+            val result = composite.searchWithDeadline("Иван", 8, false, Long.MAX_VALUE)
+            val matches = (result as ContactsSearchResult.Matches).contacts
+            assertEquals(listOf(42L), matches.map { it.id })
+        }
+        coVerify(exactly = 0) { pbap.load(any()) }
+    }
+
+    // Review follow-up precedence edge: a cancelled PBAP fetch is loading-like through the
+    // PBAP branch specifically, so it outranks even a primary failure — the phonebook is
+    // coming, not gone.
+    @Test fun `pbap cancelled outranks a primary failure with an empty vendor layer`() {
+        primary.searchResult = Result.failure(IOException("db gone"))
+        coEvery { pbap.load(any()) } returns ContactsLayerOutcome.Failed(CancellationException("pbap fetch cancelled"))
+        runBlocking {
+            val result = composite.searchWithDeadline("Иван", 8, false, Long.MAX_VALUE)
+            assertEquals(ContactsSearchResult.Loading, result)
         }
     }
 

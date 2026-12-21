@@ -3,11 +3,13 @@ package com.bydmate.app.data.automation
 import android.app.NotificationManager
 import android.content.ActivityNotFoundException
 import android.content.Context
+import android.content.Intent
 import com.bydmate.app.R
 import com.bydmate.app.data.local.entity.ActionDef
 import com.bydmate.app.util.AppStrings
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.slot
 import com.bydmate.app.split.SplitSessionManager
 import com.bydmate.app.split.SplitSessionState
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -91,6 +93,45 @@ class ActionDispatcherExceptionReasonTest {
         val log = dispatcherLog()
         assertTrue(log, log.contains("dial:<phone>: ActivityNotFoundException"))
         assertFalse(log, log.contains("291234567"))
+    }
+
+    // --- dial intent: telUri encodes the hash instead of leaking it as a URI fragment ---
+
+    @Test fun `dial action with a service code keeps the hash in the tel URI`() = runBlocking {
+        val captured = slot<Intent>()
+        every { context.startActivity(capture(captured)) } returns Unit
+
+        val result = dispatcher.dispatch(ActionDef("call", "c", "call", """{"phone":"*123#"}"""), null)
+
+        assertTrue(result.success)
+        val intent = captured.captured
+        assertEquals(Intent.ACTION_DIAL, intent.action)
+        assertEquals("tel", intent.data?.scheme)
+        assertEquals("no fragment may swallow the service code", null, intent.data?.fragment)
+        assertEquals("*123%23", intent.data?.encodedSchemeSpecificPart)
+        val schemeSpecificPart = intent.data?.schemeSpecificPart
+        assertTrue(
+            "schemeSpecificPart keeps the hash: $schemeSpecificPart",
+            schemeSpecificPart == "*123#" || schemeSpecificPart == "*123%23",
+        )
+        assertEquals("tel:*123%23", intent.data.toString())
+    }
+
+    @Test fun `dial action leaves an international number unchanged in the tel URI`() = runBlocking {
+        val captured = slot<Intent>()
+        every { context.startActivity(capture(captured)) } returns Unit
+
+        val result = dispatcher.dispatch(
+            ActionDef("call", "c", "call", """{"phone":"+375291234567"}"""), null,
+        )
+
+        assertTrue(result.success)
+        val intent = captured.captured
+        assertEquals(Intent.ACTION_DIAL, intent.action)
+        assertEquals("tel", intent.data?.scheme)
+        assertEquals(null, intent.data?.fragment)
+        assertEquals("+375291234567", intent.data?.encodedSchemeSpecificPart)
+        assertEquals("tel:+375291234567", intent.data.toString())
     }
 
     @Test fun `a navigate step logs its deep link and label without coordinates`() = runBlocking {

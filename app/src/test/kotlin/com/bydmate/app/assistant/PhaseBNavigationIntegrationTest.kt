@@ -252,6 +252,9 @@ class PhaseBNavigationIntegrationTest {
     @Test
     fun `assessment past the tool deadline budget is omitted but launches exactly once through the tool`() = runTest {
         val f = Fixture(backgroundScope)
+        // An exact coordinate match under the converged D3.4 rule is a HOUSE-precision
+        // resolution: a weaker precision on a house-number query would route by text and
+        // never reach the assessment budget this test exists to pin.
         coEvery { f.geocode.resolve(any()) } returns AddressResolveOutcome.Resolved(
             destination = RouteDestination.Coordinates(
                 lat = 52.387,
@@ -259,6 +262,7 @@ class PhaseBNavigationIntegrationTest {
                 label = "Kerkstraat 12, Haarlem",
             ),
             backend = "google-geocoder",
+            precision = AddressPrecision.HOUSE,
         )
         // 1.5 s estimate: inside the starter's 2 s fallback budget, outside the ~700 ms
         // left of the tool's post-launch deadline once the starter clock is parked 8.8 s
@@ -284,8 +288,10 @@ class PhaseBNavigationIntegrationTest {
     }
 
     // D2.3 legs (the fixture starter's default strategy): the via stop resolves through the
-    // same chain, then guidance launches to that stop alone as coordinates — the provider
-    // never sees waypoints next to a guidance start.
+    // same chain, then guidance launches to that stop alone — the provider never sees
+    // waypoints next to a guidance start. Under the D3.4 text-routing rule both house-number
+    // queries matched below HOUSE precision route by their original text, so the provider
+    // receives the via query as spoken and the plan labels follow the query texts.
     @Test
     fun `via stops resolve through the same chain and legs launches to the first stop`() = runTest {
         val f = Fixture(backgroundScope)
@@ -320,15 +326,20 @@ class PhaseBNavigationIntegrationTest {
 
         assertEquals("started", result.status)
         val start = f.commands.single() as NavigationCommand.Start
-        assertEquals("legs guidance starts at the geocoded via stop, not raw text", "52.378,4.9", start.destination)
+        assertEquals(
+            "legs guidance starts at the via stop's routed text (D3.4 below-HOUSE match)",
+            "Stationsplein 11 Amsterdam",
+            start.destination,
+        )
         assertEquals("a guidance start carries no waypoints (D2.1)", emptyList<String>(), start.waypoints)
         val body = json(result)
         assertEquals("legs", body.getString("mode"))
-        assertEquals("Stationsplein 11, Amsterdam", body.getString("guiding_to"))
+        assertEquals("Stationsplein 11 Amsterdam", body.getString("guiding_to"))
+        assertTrue("text-routed stops report approximate", body.getBoolean("approximate"))
         assertFalse(body.getBoolean("relaunched"))
-        assertEquals("Kerkstraat 12, Haarlem", f.state.current()?.destination)
-        assertEquals("Stationsplein 11, Amsterdam", f.state.current()?.currentTarget?.label)
-        assertEquals(listOf("Kerkstraat 12, Haarlem"), f.state.current()?.remainingStops?.map { it.label })
+        assertEquals("Kerkstraat 12 Haarlem", f.state.current()?.destination)
+        assertEquals("Stationsplein 11 Amsterdam", f.state.current()?.currentTarget?.label)
+        assertEquals(listOf("Kerkstraat 12 Haarlem"), f.state.current()?.remainingStops?.map { it.label })
     }
 
     // --- M2: Home/Work keyword language scope through DestinationResolver wiring ---

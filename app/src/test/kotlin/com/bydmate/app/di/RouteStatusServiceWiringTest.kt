@@ -6,15 +6,31 @@ import androidx.test.core.app.ApplicationProvider
 import com.bydmate.app.agent.nav.GoogleMapsNavigationProvider
 import com.bydmate.app.agent.nav.NavigationStateStore
 import com.bydmate.app.agent.nav.SharedPrefsRoutePlanPersistence
+import com.bydmate.app.agent.nav.GoogleMapsPackageResolver
+import com.bydmate.app.agent.nav.NavigationProviderResolver
+import com.bydmate.app.agent.nav.NavigationUriLauncher
 import com.bydmate.app.agent.place.CurrentLocationSource
 import com.bydmate.app.agent.place.TrackingLocationSource
+import com.bydmate.app.assistant.core.AssistantSettings
 import com.bydmate.app.assistant.core.ConversationEvent
+import com.bydmate.app.assistant.fakes.FakeMemoryPort
+import com.bydmate.app.assistant.fakes.FakeNavigatorAppsPort
+import com.bydmate.app.assistant.fakes.FakeSharedPreferences
+import com.bydmate.app.assistant.fakes.FakeTravelTimePort
+import com.bydmate.app.assistant.ports.MemoryPort
+import com.bydmate.app.assistant.ports.NavigatorAppsPort
 import com.bydmate.app.assistant.ports.RouteLauncherPort
 import com.bydmate.app.assistant.ports.RouteStatusOutcome
+import com.bydmate.app.assistant.ports.TravelTimePort
+import com.bydmate.app.assistant.services.GeocodeChain
 import com.bydmate.app.assistant.services.NavigationEventSink
 import com.bydmate.app.assistant.services.RangeAssessor
 import com.bydmate.app.assistant.services.RouteLegAdvancer
+import com.bydmate.app.assistant.services.RoutePlanLock
+import com.bydmate.app.assistant.services.RouteStarter
 import com.bydmate.app.assistant.services.RouteStatusService
+import com.bydmate.app.split.SplitSessionManager
+import com.bydmate.app.util.AppStrings
 import com.bydmate.app.navdata.NavGuidanceHub
 import com.bydmate.app.service.TrackingService
 import io.mockk.mockk
@@ -74,6 +90,7 @@ class RouteStatusServiceWiringTest {
         state: NavigationStateStore,
         events: MutableList<ConversationEvent>,
         locationSource: CurrentLocationSource,
+        advancerOverride: RouteLegAdvancer? = null,
     ): RouteStatusService {
         val companion = AssistantPortsModule.Companion
         val method = companion.javaClass.methods.firstOrNull {
@@ -88,7 +105,7 @@ class RouteStatusServiceWiringTest {
                 CurrentLocationSource::class.java.isAssignableFrom(type) -> locationSource
                 // Wave B (D2.3): the provider also wires the leg advancer; build the real
                 // one over a relaxed starter (its launcher is never driven here).
-                type == RouteLegAdvancer::class.java -> RouteLegAdvancer(
+                type == RouteLegAdvancer::class.java -> advancerOverride ?: RouteLegAdvancer(
                     state,
                     mockk<RouteLauncherPort>(relaxed = true),
                     NavigationEventSink { event -> events += event },
@@ -187,6 +204,89 @@ class RouteStatusServiceWiringTest {
 
         assertNull("the no-arg store stays process-local (NoOp persistence)", NavigationStateStore().current())
         persistence.clear()
+    }
+
+    // The plan lock is a DI singleton shared by add_stop (starter), the leg advancer and the
+    // status watcher: each provider must hand the same instance through, or the lock
+    // serializing plan mutations silently splits per component.
+    @Test
+    fun `route wiring shares one plan lock between starter advancer and status service`() = runTest {
+        val ctx: Context = ApplicationProvider.getApplicationContext()
+        val state = NavigationStateStore()
+        val events = mutableListOf<ConversationEvent>()
+        val lock = RoutePlanLock()
+        val sink = NavigationEventSink { event: ConversationEvent -> events += event }
+        val advancer = RouteLegAdvancer(state, mockk<RouteLauncherPort>(relaxed = true), sink, lock)
+
+        val service = buildViaProvider(
+            backgroundScope,
+            state,
+            events,
+            TrackingLocationSource(),
+            advancerOverride = advancer,
+        )
+        assertSame("the watcher must serialize on the advancer's lock", lock, fieldOf(service, "planLock"))
+
+        val starter = buildStarterViaProvider(ctx, state, sink, lock, backgroundScope)
+
+        assertSame("add_stop must serialize on the shared lock", lock, fieldOf(starter, "planLock"))
+
+        // Structural guard for the advancer's DI binding: its constructor must declare the
+        // RoutePlanLock parameter Hilt injects the singleton into. (Asserting the instance
+        // this test passed in would be tautological; without a Hilt test this reflection is
+        // what fails if the parameter is dropped and the lock silently splits.)
+        assertTrue(
+            "RouteLegAdvancer must declare a RoutePlanLock constructor parameter for DI",
+            RouteLegAdvancer::class.java.constructors.any { ctor ->
+                ctor.parameterTypes.any { it == RoutePlanLock::class.java }
+            },
+        )
+    }
+
+    /**
+     * Builds the starter through the production `provideRouteStarter`, filling parameters by
+     * type from one lookup map (a `when` over every parameter type would blow the complexity
+     * budget without adding assertions).
+     */
+    private fun buildStarterViaProvider(
+        ctx: Context,
+        state: NavigationStateStore,
+        sink: NavigationEventSink,
+        lock: RoutePlanLock,
+        scope: CoroutineScope,
+    ): RouteStarter {
+        val companion = AssistantPortsModule.Companion
+        val method = companion.javaClass.methods.firstOrNull {
+            it.name == "provideRouteStarter" && !it.isSynthetic
+        } ?: throw AssertionError("AssistantPortsModule.provideRouteStarter not found")
+        val byType: Map<Class<*>, Any> = mapOf(
+            Context::class.java to ctx,
+            NavigationProviderResolver::class.java to mockk<NavigationProviderResolver>(relaxed = true),
+            GoogleMapsNavigationProvider::class.java to mockk<GoogleMapsNavigationProvider>(relaxed = true),
+            GoogleMapsPackageResolver::class.java to mockk<GoogleMapsPackageResolver>(relaxed = true),
+            NavigationStateStore::class.java to state,
+            NavigationUriLauncher::class.java to mockk<NavigationUriLauncher>(relaxed = true),
+            NavigatorAppsPort::class.java to FakeNavigatorAppsPort(),
+            GeocodeChain::class.java to mockk<GeocodeChain>(relaxed = true),
+            TravelTimePort::class.java to FakeTravelTimePort(),
+            MemoryPort::class.java to FakeMemoryPort(),
+            NavigationEventSink::class.java to sink,
+            CoroutineScope::class.java to scope,
+            AppStrings::class.java to AppStrings(ctx),
+            SplitSessionManager::class.java to mockk<SplitSessionManager>(relaxed = true),
+            AssistantSettings::class.java to AssistantSettings(FakeSharedPreferences()),
+            RoutePlanLock::class.java to lock,
+        )
+        val args = method.parameterTypes.map { type ->
+            byType[type] ?: throw AssertionError("unknown provideRouteStarter parameter type: $type")
+        }.toTypedArray()
+        return method.invoke(companion, *args) as RouteStarter
+    }
+
+    private fun fieldOf(target: Any, name: String): Any? {
+        val field = target.javaClass.getDeclaredField(name)
+        field.isAccessible = true
+        return field.get(target)
     }
 
     // D4.2/D4.1: a restored plan is the tracked destination route_status reads; a restored

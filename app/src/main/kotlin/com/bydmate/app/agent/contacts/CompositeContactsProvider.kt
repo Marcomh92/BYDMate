@@ -31,16 +31,20 @@ import kotlinx.coroutines.withTimeoutOrNull
  * Layers 1 and 2 start together, so the lookup costs the slowest layer rather than their sum.
  * Vendor and PBAP fetches are app-scoped single-flight jobs (D1.3): a wait that ends leaves the
  * fetch running, and a layer still in flight at the caller's [searchWithDeadline] deadline with
- * nothing matched yields [ContactsSearchResult.Loading] instead of an empty result (D1.4). When
- * the provider layer already ranked a match, the vendor wait is bounded by [VENDOR_GRACE_MS] so
- * a cold vendor provider cannot delay an answered lookup. A layer timeout never turns a ranked
- * match into nothing, because every layer that answered is merged before ranking.
+ * nothing matched yields [ContactsSearchResult.Loading] instead of an empty result (D1.4). A
+ * fetch cancelled while a lookup awaited it — a Bluetooth ACL change or a cache clear in the
+ * head unit — is treated as still loading rather than as an empty phonebook, so that lookup also
+ * yields [ContactsSearchResult.Loading] unless another layer matched. When the provider layer
+ * already ranked a match, the vendor wait is bounded by [VENDOR_GRACE_MS] so a cold vendor
+ * provider cannot delay an answered lookup. A layer timeout never turns a ranked match into
+ * nothing, because every layer that answered is merged before ranking.
  *
- * The permission gate always runs first; vendor/PBAP failures are swallowed (cancellation still
- * propagates) and contacts from layered sources receive stable negative synthetic ids resolved by
- * [details]. Search results keep the existing view contract (mobile-first at most three numbers,
- * address only when requested) while details returns the complete entry. Diagnostics log one line
- * per layer with duration and hit count only — no names and no numbers.
+ * The permission gate always runs first; vendor/PBAP failures are swallowed (only the caller's
+ * own cancellation propagates) and contacts from layered sources receive stable negative
+ * synthetic ids resolved by [details]. Search results keep the existing view contract
+ * (mobile-first at most three numbers, address only when requested) while details returns the
+ * complete entry. Diagnostics log one line per layer with duration and hit count only — no
+ * names and no numbers.
  */
 @Suppress("TooManyFunctions")
 class CompositeContactsProvider(
@@ -146,7 +150,7 @@ class CompositeContactsProvider(
         val vendorOutcome = vendorWait.outcome
         val vendorContacts = (vendorOutcome as? ContactsLayerOutcome.Loaded)?.contacts.orEmpty()
         val vendorHits = ContactNormalizer.rank(vendorContacts, needle).size
-        val vendorLoading = vendorOutcome == ContactsLayerOutcome.Loading
+        val vendorLoading = vendorOutcome.isLoadingLike()
         logLayer("vendor", nowMs() - vendorStartedAt, vendorHits, loading = vendorLoading || vendorWait.cutAtGrace)
         ProviderLayers(
             primaryContacts = primaryOutcome.getOrElse { emptyList() },
@@ -226,6 +230,16 @@ class CompositeContactsProvider(
     private suspend fun loadPbap(deadlineMs: Long): ContactsLayerOutcome =
         softRun("pbap search", ContactsLayerOutcome.Loaded(emptyList())) { pbap.load(deadlineMs) }
 
+    /**
+     * True when a layer outcome means "still loading": it was in flight at the deadline, or its
+     * shared fetch was cancelled by an ACL change or cache clear (D1.3) while a lookup awaited
+     * it. A cancelled fetch is not an empty phonebook, so the lookup reports loading instead of a
+     * false `not_found`; a non-cancellation failure keeps its existing handling.
+     */
+    private fun ContactsLayerOutcome.isLoadingLike(): Boolean =
+        this == ContactsLayerOutcome.Loading ||
+            (this is ContactsLayerOutcome.Failed && error is CancellationException)
+
     private suspend fun searchPbap(
         needle: String,
         limit: Int,
@@ -237,13 +251,13 @@ class CompositeContactsProvider(
         val outcome = loadPbap(deadlineMs)
         val contacts = (outcome as? ContactsLayerOutcome.Loaded)?.contacts.orEmpty()
         val ranked = ContactNormalizer.rank(contacts, needle).take(limit)
-        logLayer("pbap", nowMs() - startedAt, ranked.size, loading = outcome == ContactsLayerOutcome.Loading)
+        logLayer("pbap", nowMs() - startedAt, ranked.size, loading = outcome.isLoadingLike())
         return when {
             ranked.isNotEmpty() -> {
                 val registered = ranked.map { registerSynthetic(it) }
                 ContactsSearchResult.Matches(registered.map { searchView(it, synthetic = true, includeAddresses) })
             }
-            outcome == ContactsLayerOutcome.Loading || layers.vendorLoading -> ContactsSearchResult.Loading
+            outcome.isLoadingLike() || layers.vendorLoading -> ContactsSearchResult.Loading
             layers.primaryFailure != null -> ContactsSearchResult.Failure(layers.primaryFailure)
             else -> ContactsSearchResult.Matches(emptyList())
         }

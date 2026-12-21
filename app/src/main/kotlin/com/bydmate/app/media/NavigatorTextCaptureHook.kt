@@ -2,6 +2,7 @@ package com.bydmate.app.media
 
 import android.app.Notification
 import android.content.Context
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -14,9 +15,10 @@ import com.bydmate.app.navdata.NavPackages
 import com.bydmate.app.navdata.NavigatorTextCapture
 
 /**
- * Opt-in D4.4 capture hook for Google Maps notifications: records the notification extras and
- * the inflated RemoteViews text into [NavigatorTextCapture] while capture is active. Captured
- * values go only into that in-memory ring; nothing here logs, traces or sends them.
+ * Opt-in D4.4 capture hook for Google Maps notifications: records the notification extras
+ * (priority ordered, see [recordExtras]) and the inflated RemoteViews text into
+ * [NavigatorTextCapture] while capture is active. Captured values go only into that in-memory
+ * ring; nothing here logs, traces or sends them.
  */
 internal object NavigatorTextCaptureHook {
     private const val TIMEOUT_MS = 3000L
@@ -25,6 +27,22 @@ internal object NavigatorTextCaptureHook {
     private const val SOURCE_CONTENT = "notification_content_view"
     private const val SOURCE_HEADS_UP = "notification_heads_up_content_view"
     private const val NON_TEXT = "(non-text)"
+    private val STANDARD_TEXT_KEYS = setOf(
+        "android.title",
+        "android.text",
+        "android.subtext",
+        "android.bigtext",
+        "android.summarytext",
+    )
+
+    /** Case-insensitive key fragments of vendor destination and arrival extras. */
+    private val DESTINATION_ARRIVAL_MARKERS = listOf("destination", "arrival")
+    /** Extra-key word boundaries: non-alphanumerics and camelCase lower-to-upper transitions. */
+    private val KEY_SEPARATORS = Regex("[^A-Za-z0-9]+|(?<=[a-z])(?=[A-Z])")
+    private const val RANK_DESTINATION_ETA = 0
+    private const val RANK_STANDARD_TEXT = 1
+    private const val RANK_VENDOR = 2
+    private const val RANK_ANDROID_METADATA = 3
 
     /**
      * Captures [notification] for a Google Maps [pkg]; a no-op for other packages or while
@@ -39,12 +57,43 @@ internal object NavigatorTextCaptureHook {
         recordRemoteViews(ctx, source, rv, resolveName)
     }
 
-    /** Records every extra, keys sorted: text values as-is, text arrays space-joined, the rest as a marker. */
+    /**
+     * Records every extra in priority order before the [NavigatorTextCapture.MAX_TEXTS_PER_ENTRY]
+     * cap: destination, ETA and arrival vendor keys first, then the standard notification text
+     * keys, then other vendor keys, then the remaining `android.*` metadata ([extraPriority]).
+     * Text values are kept as-is, text arrays space-joined, the rest as a marker.
+     */
     private fun recordExtras(notification: Notification) {
         val extras = notification.extras ?: return
-        val texts = extras.keySet().sorted().map { key -> key to extraText(extras.get(key)) }
+        val texts = orderedExtras(extras).map { (key, value) -> key to extraText(value) }
         NavigatorTextCapture.record(SOURCE_EXTRAS, texts)
     }
+
+    /** The extras of [extras] ordered for the per-entry text cap, ties broken by lowercased then original key. */
+    private fun orderedExtras(extras: Bundle): List<Pair<String, Any?>> =
+        extras.keySet()
+            .sortedWith(compareBy<String>({ extraPriority(it) }, { it.lowercase() }, { it }))
+            .map { key -> key to extras.get(key) }
+
+    /**
+     * Capture priority of [key]: rank 0 for a destination or arrival key or a standalone `eta`
+     * word, 1 standard text key, 2 vendor key, 3 android metadata. `eta` is matched as a word
+     * only, so keys like `metadata` or `beta` are not promoted.
+     */
+    private fun extraPriority(key: String): Int {
+        val lower = key.lowercase()
+        return when {
+            DESTINATION_ARRIVAL_MARKERS.any { lower.contains(it) } || hasEtaWord(key) ->
+                RANK_DESTINATION_ETA
+            lower in STANDARD_TEXT_KEYS -> RANK_STANDARD_TEXT
+            !lower.startsWith("android.") -> RANK_VENDOR
+            else -> RANK_ANDROID_METADATA
+        }
+    }
+
+    /** True when [key] has a standalone `eta` word: `nav_eta_ms`, `etaText` and `ETA` do, `metadata` does not. */
+    private fun hasEtaWord(key: String): Boolean =
+        key.split(KEY_SEPARATORS).any { it.equals("eta", ignoreCase = true) }
 
     private fun extraText(value: Any?): String = when {
         value is CharSequence -> value.toString()

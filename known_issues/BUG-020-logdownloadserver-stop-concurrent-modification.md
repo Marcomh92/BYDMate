@@ -28,6 +28,10 @@ Low/flaky test-only visibility today; a production `LogDownloadServer.stop()` co
 
 Run the full `:app:testDebugUnitTest` suite on Windows (or repeatedly run `com.bydmate.app.ui.yearinreview.YearInReviewCodexR1FixesTest`) under load; if it fails, verify `adb`/stack trace at `LogDownloadServer.kt:148-155`. Isolated rerun on 2026-12-19 passed.
 
+## Recurrence (2026-12-21, review round 2)
+
+The same `R1-25` test failed once in the first full-suite run on 2026-12-21 (`NoSuchElementException` at `YearInReviewCodexR1FixesTest.kt:445`, `server.stop()` in `finally`), passed in isolation (13 s) and in the next full-suite run. This file already records the defect, so no duplicate entry was created; the recurrence confirms the load-dependent race above.
+
 ## Suggested fix
 
 Use an explicit synchronized/`ConcurrentHashMap.keys.toList()`-style safe snapshot or an atomic tracking collection; ensure close/disconnect removes entries without iterating while mutating; add a teardown stress test if touched.

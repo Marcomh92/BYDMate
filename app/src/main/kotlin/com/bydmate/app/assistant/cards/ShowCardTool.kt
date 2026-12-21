@@ -6,9 +6,10 @@ import com.bydmate.app.assistant.entities.Entity
 import com.bydmate.app.assistant.entities.EntityLevel
 import com.bydmate.app.assistant.entities.EntityRef
 import com.bydmate.app.assistant.entities.EntityStore
+import com.bydmate.app.assistant.ports.ActiveRoute
+import com.bydmate.app.assistant.ports.DESTINATION_UNKNOWN_HINT
 import com.bydmate.app.assistant.ports.PortFailure
 import com.bydmate.app.assistant.ports.RouteStatusOutcome
-import com.bydmate.app.assistant.services.DESTINATION_UNKNOWN_HINT
 import com.bydmate.app.assistant.tools.AvailabilityContext
 import com.bydmate.app.assistant.tools.Tool
 import com.bydmate.app.assistant.tools.ToolAutomation
@@ -39,11 +40,7 @@ enum class ShowCardStatus {
     /** The route state source is unavailable; whether a route is active is unknown. */
     ROUTE_UNAVAILABLE,
 
-    /**
-     * The route state source failed; whether a route is active is unknown. Also used when the
-     * active route's navigator does not expose its destination, so the route card cannot be
-     * shown.
-     */
+    /** The route state source failed; whether a route is active is unknown. */
     ROUTE_FAILED,
 }
 
@@ -55,14 +52,17 @@ enum class ShowCardStatus {
  * `AssistantBudgets.DETAIL_UPGRADE_TIMEOUT_MS`; on timeout, failure or a null result the card
  * shows what is already known, so the call never blocks the turn indefinitely. The card is
  * normalized by [CardValidator] before it is staged: over-length text is shortened and reported in
- * the result's `warnings`. Success is `{"ok":true,"status":"staged","card":"k<n>","warnings":[...]}`
- * (`warnings` only when text was shortened); structural failures (`invalid_args`) carry a hint.
+ * the result's `warnings`. Success is
+ * `{"ok":true,"status":"staged","card":"k<n>","warnings":[...],"hint"?}` (`warnings` only when text
+ * was shortened, `hint` only on a route card whose destination is hidden); structural failures
+ * (`invalid_args`) carry a hint.
  *
  * `ref:"route"` stages the active route card. It fails `no_active_route` only when the route
  * source reports that no route is active; when the route state cannot be read it fails
  * `route_timeout`, `route_unavailable` or `route_failed` with a hint not to claim whether a route
- * is active. An active route whose destination the navigator does not expose fails
- * `route_failed` with the destination-unknown hint and stages no card.
+ * is active. An active route whose destination the navigator hides still stages its card: the
+ * title is the destination, else the route's current target, else the generic localized route
+ * title ([CardTextProvider.routeTitle]), and the result carries the destination-unknown hint.
  *
  * The entity store and the card stager are read from the turn's [ToolContext] attachments through
  * [entityStore] and [cardStager]; a turn without them fails with `internal_error`. The tool is
@@ -110,19 +110,28 @@ class ShowCardTool(
 
     private suspend fun stageRouteCard(stager: CardStager): ToolResult {
         return when (val outcome = readRouteOutcome()) {
-            is RouteStatusOutcome.Active -> {
-                val destination = outcome.route.destination
-                    ?: return ToolResult.fail(ShowCardStatus.ROUTE_FAILED, hint = DESTINATION_UNKNOWN_HINT)
-                stageCard(
-                    factory.routeCard(stager.nextCardId(), outcome.route, destination),
-                    stager,
-                    ShowCardStatus.STAGED,
-                )
-            }
+            is RouteStatusOutcome.Active -> stageActiveRouteCard(outcome.route, stager)
             RouteStatusOutcome.None -> ToolResult.fail(ShowCardStatus.NO_ACTIVE_ROUTE, hint = NO_ROUTE_HINT)
             is RouteStatusOutcome.Failure -> routeFailure(outcome.reason)
             else -> ToolResult.fail(ShowCardStatus.ROUTE_FAILED, hint = ROUTE_UNKNOWN_HINT)
         }
+    }
+
+    /**
+     * Stages the card of an active [route] for [stager]. The title is the destination when known,
+     * else the tracked current target, else the generic localized route title; a hidden destination
+     * attaches [DESTINATION_UNKNOWN_HINT] to the staged result. No destination is fabricated.
+     */
+    private fun stageActiveRouteCard(route: ActiveRoute, stager: CardStager): ToolResult {
+        val destination = route.destination.nonBlankOrNull()
+        val title = destination ?: route.currentTarget.nonBlankOrNull() ?: factory.text.routeTitle()
+        val hint = if (destination == null) DESTINATION_UNKNOWN_HINT else null
+        return stageCard(
+            factory.routeCard(stager.nextCardId(), route, title),
+            stager,
+            ShowCardStatus.STAGED,
+            hint = hint,
+        )
     }
 
     private fun routeFailure(reason: PortFailure): ToolResult = when (reason) {
@@ -179,3 +188,5 @@ private fun unknownRefHint(refValue: String): String =
 
 private fun addressRefHint(refValue: String): String =
     "Ref \"$refValue\" is an address; show_card cannot show an address. $VALID_REFS_HINT"
+
+private fun String?.nonBlankOrNull(): String? = this?.trim()?.takeIf { it.isNotEmpty() }

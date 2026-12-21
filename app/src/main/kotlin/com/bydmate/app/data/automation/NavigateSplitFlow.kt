@@ -6,6 +6,10 @@ import com.bydmate.app.split.SplitPair
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+
+/** Bound on the best-effort split start when [NavigateSplitFlow.Config.deadlineMs] is spent. */
+private const val RESTORE_KICK_MS = 1L
 
 /**
  * One `navigate` dispatch, split-aware and able to press «Поехали» for the driver.
@@ -18,18 +22,38 @@ import kotlinx.coroutines.withContext
  *  - «Поехали» is a plain text node in the Navigator's a11y tree, so the route-preview screen
  *    is both the readback that the route was built and the button to start guidance.
  *
- * Everything the flow touches is behind [Env]; the flow itself is pure control logic.
+ * Everything the flow touches is behind [Env]; the flow itself is pure control logic. When
+ * [Config.deadlineMs] is set, every wait is clamped to the remaining flow budget; when a split
+ * pair has to be restored, [Config.restoreReserveMs] is kept free before the deadline so the
+ * restore delay and [restore] still run before it, and the restore await itself is bounded by
+ * the time left before the deadline. A restore whose budget is already spent still starts
+ * with a short bounded kick; a timeout is reported as a failed restore while the split start
+ * underneath keeps running in its own scope and may pop the pair back up late.
  */
 internal class NavigateSplitFlow(
     private val env: Env,
     private val cfg: Config = Config(),
 ) {
 
-    interface Env {
+    /**
+     * Wall clock [Env] reads to clamp waits to [Config.deadlineMs]. Kept apart from [Env] so
+     * the interface stays within the project's per-interface function limit; callers and tests
+     * still implement or override [nowMs] on an [Env].
+     */
+    interface EnvClock {
+        /** Wall clock (epoch ms) used to clamp waits to [Config.deadlineMs]; tests override it. */
+        fun nowMs(): Long = System.currentTimeMillis()
+    }
+
+    interface Env : EnvClock {
         /** The pair of the split session standing right now, or null when there is none. */
         fun activeSplitPair(): SplitPair?
         suspend fun exitSplit(): Boolean
-        /** Restarts the split; null = restored, otherwise the reason it did not come back. */
+        /**
+         * Restarts the split; null = restored, otherwise the reason it did not come back.
+         * The flow stops awaiting it when its deadline bound runs out, so the start should
+         * keep running in its own scope and still restore the pair late.
+         */
         suspend fun restoreSplit(pair: SplitPair): String?
         suspend fun sendIntent(): DispatchResult
         /** The accessibility service is bound — without it nothing can be read or pressed. */
@@ -54,6 +78,27 @@ internal class NavigateSplitFlow(
         val postExitRetryDelayMs: Long = 600L,
         /** Settle time between the route screen and restarting the split. */
         val restoreDelayMs: Long = 1_000L,
+        /**
+         * Wall-clock deadline (epoch ms) the wait sequence, the split restore await included,
+         * is clamped to; a restore reached with the deadline already spent still gets a
+         * [RESTORE_KICK_MS] kick. Null keeps every wait at its configured length and never
+         * reads [Env.nowMs] for clamping ([onGoPressed] still reports [Env.nowMs] when a
+         * press happens).
+         */
+        val deadlineMs: Long? = null,
+        /**
+         * Part of [deadlineMs] kept free for the split restore when a split pair is active:
+         * route, button and preview waits stop this long before the deadline so the restore
+         * delay and [Env.restoreSplit] still fit before it. No reserve is taken when the run
+         * finds no split pair to restore.
+         */
+        val restoreReserveMs: Long = 3_000L,
+        /**
+         * Called with the press time ([Env.nowMs]) right after a successful [Env.clickGo], so
+         * the caller can measure its guidance-confirmation window from the actual press. Not
+         * called when the press fails or is never attempted.
+         */
+        val onGoPressed: ((pressedAtMs: Long) -> Unit)? = null,
     )
 
     /**
@@ -65,6 +110,8 @@ internal class NavigateSplitFlow(
      */
     suspend fun run(go: Boolean, autoGoSupported: Boolean): DispatchResult {
         val pair = env.activeSplitPair()
+        val reserveMs = if (pair == null) 0L else cfg.restoreReserveMs.coerceAtLeast(0L)
+        actionDeadlineMs = cfg.deadlineMs?.let { it - reserveMs }
         // The driver's split must not be a casualty of anything below: a failed intent, an
         // unexpected Binder/ActivityStarter exception, or the voice session being cancelled —
         // even if cancellation lands while exitSplit() is already tearing down the split.
@@ -80,7 +127,9 @@ internal class NavigateSplitFlow(
             } else {
                 false
             }
-            if (pair != null && exitOk && cfg.postExitSettleMs > 0L) env.wait(cfg.postExitSettleMs)
+            if (pair != null && exitOk && cfg.postExitSettleMs > 0L) {
+                waitWithin(cfg.postExitSettleMs, actionDeadlineMs)
+            }
             return sendAndAwait(go, autoGoSupported, pair, exitOk) { restored = true }
         } catch (e: CancellationException) {
             if (!restored && pair != null) {
@@ -102,8 +151,8 @@ internal class NavigateSplitFlow(
         val first = env.sendIntent()
         val retryable = pair != null && exitOk && first.errorCode == "failed" && cfg.postExitRetryDelayMs > 0L
         if (first.success || !retryable) return first
-        env.log("navigate split: intent failed after exit, retrying in ${cfg.postExitRetryDelayMs}ms")
-        env.wait(cfg.postExitRetryDelayMs)
+        val waited = waitWithin(cfg.postExitRetryDelayMs, actionDeadlineMs)
+        env.log("navigate split: intent failed after exit, retrying in ${waited}ms")
         return env.sendIntent()
     }
 
@@ -137,7 +186,7 @@ internal class NavigateSplitFlow(
         if (pair == null) {
             return if (failure == null) sent else sent.copy(success = false, reason = failure)
         }
-        env.wait(cfg.restoreDelayMs)
+        waitWithin(cfg.restoreDelayMs, cfg.deadlineMs)
         onRestore()
         return restoreVerdict(pair, failure, sent.navigation)
     }
@@ -179,14 +228,17 @@ internal class NavigateSplitFlow(
             // The old preview never left: its «Поехали» cannot be told from the new route's.
             return if (go) env.text(R.string.dispatch_navigate_stale_route) else null
         }
+        val buttonTimeoutMs = clampWait(cfg.buttonTimeoutMs, actionDeadlineMs)
         var waited = 0L
-        while (waited < cfg.buttonTimeoutMs && !env.goButtonVisible()) {
-            env.wait(cfg.pollMs)
-            waited += cfg.pollMs
+        while (waited < buttonTimeoutMs && !env.goButtonVisible()) {
+            val step = clampWait(minOf(cfg.pollMs, buttonTimeoutMs - waited), actionDeadlineMs)
+            if (step <= 0L) break
+            env.wait(step)
+            waited += step
         }
-        if (waited >= cfg.buttonTimeoutMs && !env.goButtonVisible()) {
-            env.log("auto-go: button not found in ${cfg.buttonTimeoutMs}ms")
-            return env.text(R.string.dispatch_navigate_go_not_found, cfg.buttonTimeoutMs / 1000)
+        if (!env.goButtonVisible()) {
+            env.log("auto-go: button not found in ${buttonTimeoutMs}ms")
+            return env.text(R.string.dispatch_navigate_go_not_found, maxOf(1L, (buttonTimeoutMs + 999L) / 1000L))
         }
         env.log("auto-go: go=$go button seen after ${waited}ms")
         return if (go) pressGo() else null
@@ -194,10 +246,13 @@ internal class NavigateSplitFlow(
 
     /** A preview was on screen before the intent: wait for it to give way. False = it never did. */
     private suspend fun awaitStaleGone(): Boolean {
+        val timeoutMs = clampWait(cfg.staleGoneTimeoutMs, actionDeadlineMs)
         var waited = 0L
-        while (waited < cfg.staleGoneTimeoutMs && env.goButtonVisible()) {
-            env.wait(cfg.pollMs)
-            waited += cfg.pollMs
+        while (waited < timeoutMs && env.goButtonVisible()) {
+            val step = clampWait(minOf(cfg.pollMs, timeoutMs - waited), actionDeadlineMs)
+            if (step <= 0L) break
+            env.wait(step)
+            waited += step
         }
         val gone = !env.goButtonVisible()
         env.log(
@@ -210,30 +265,76 @@ internal class NavigateSplitFlow(
     /** Presses «Поехали» and reads the press back: the button is gone on the guidance screen. */
     private suspend fun pressGo(): String? {
         val clicked = env.clickGo()
+        if (!clicked) {
+            env.log("auto-go: click=fail gone_after=-")
+            return env.text(R.string.dispatch_navigate_go_click_failed)
+        }
+        cfg.onGoPressed?.invoke(env.nowMs())
+        val timeoutMs = clampWait(cfg.clickGoneTimeoutMs, actionDeadlineMs)
         var waited = 0L
-        var gone = false
-        while (clicked && waited < cfg.clickGoneTimeoutMs) {
-            env.wait(cfg.pollMs)
-            waited += cfg.pollMs
-            if (!env.goButtonVisible()) {
-                gone = true
-                break
-            }
+        while (waited < timeoutMs && env.goButtonVisible()) {
+            val step = clampWait(minOf(cfg.pollMs, timeoutMs - waited), actionDeadlineMs)
+            if (step <= 0L) break
+            env.wait(step)
+            waited += step
         }
-        env.log(
-            "auto-go: click=${if (clicked) "ok" else "fail"} " +
-                "gone_after=${if (gone) "${waited}ms" else "-"}"
-        )
-        return when {
-            !clicked -> env.text(R.string.dispatch_navigate_go_click_failed)
-            !gone -> env.text(R.string.dispatch_navigate_go_no_guidance)
-            else -> null
-        }
+        // The loop ends once the button is gone or the budget is spent; a zero or exhausted
+        // budget never enters it, so sampling here covers both cases and a button already gone
+        // right after the press still reads as guidance started.
+        val gone = !env.goButtonVisible()
+        env.log("auto-go: click=ok gone_after=${if (gone) "${waited}ms" else "-"}")
+        return if (gone) null else env.text(R.string.dispatch_navigate_go_no_guidance)
     }
 
-    private suspend fun restore(pair: SplitPair): String? {
-        val failure = env.restoreSplit(pair)
-        env.log("navigate split: restore=${failure?.let { "fail $it" } ?: "ok"}")
-        return failure
+    /**
+     * Latest time the current run's route, button and preview waits may use: [Config.deadlineMs]
+     * minus [Config.restoreReserveMs] when the run has a split pair to restore, the full
+     * deadline when it has none; null when no deadline is set. Set at the start of [run].
+     */
+    private var actionDeadlineMs: Long? = null
+
+    /** [ms] clamped to the time left before [endMs]; unchanged when [endMs] is null. */
+    private fun clampWait(ms: Long, endMs: Long?): Long {
+        if (ms <= 0L) return 0L
+        if (endMs == null) return ms
+        return minOf(ms, (endMs - env.nowMs()).coerceAtLeast(0L))
     }
+
+    /** Waits [ms] clamped to the time left before [endMs]; returns the time actually waited. */
+    private suspend fun waitWithin(ms: Long, endMs: Long?): Long {
+        val allowed = clampWait(ms, endMs)
+        if (allowed > 0L) env.wait(allowed)
+        return allowed
+    }
+
+    /**
+     * Puts the pair back and returns the reason it did not come back, or null when it did.
+     *
+     * Without [Config.deadlineMs] the await is unbounded, as before. With it set the await is
+     * bounded by the time left before the deadline. When that budget is already spent the
+     * restore is still started and awaited for a [RESTORE_KICK_MS] kick, so a start running
+     * in its own scope completes and can pop the pair back late while the flow reports a
+     * timeout; a restore that answers within its bound (including synchronously inside the
+     * kick) reports its own result. A parent cancellation propagates instead of being
+     * reported as a timeout.
+     */
+    private suspend fun restore(pair: SplitPair): String? {
+        val remainingMs = cfg.deadlineMs?.let { it - env.nowMs() }
+        if (remainingMs == null) {
+            val failure = env.restoreSplit(pair)
+            env.log("navigate split: restore=${failure?.let { "fail $it" } ?: "ok"}")
+            return failure
+        }
+        val waitMs = remainingMs.coerceAtLeast(RESTORE_KICK_MS)
+        val outcome = withTimeoutOrNull(waitMs) { RestoreOutcome(env.restoreSplit(pair)) }
+        if (outcome == null) {
+            env.log("navigate split: restore=timeout after ${waitMs}ms")
+            return env.text(R.string.dispatch_navigate_split_restore_timeout, waitMs)
+        }
+        env.log("navigate split: restore=${outcome.failure?.let { "fail $it" } ?: "ok"}")
+        return outcome.failure
+    }
+
+    /** Distinguishes a [withTimeoutOrNull] timeout (null) from an awaited restore's null failure. */
+    private data class RestoreOutcome(val failure: String?)
 }

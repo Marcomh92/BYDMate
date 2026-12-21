@@ -5,12 +5,14 @@ import com.bydmate.app.assistant.core.AssistantSettings
 import com.bydmate.app.assistant.fakes.FakeLocationPort
 import com.bydmate.app.assistant.fakes.FakeMemoryPort
 import com.bydmate.app.assistant.fakes.FakeRouteStatusPort
+import com.bydmate.app.assistant.ports.ActiveRoute
 import com.bydmate.app.assistant.ports.CarDataOutcome
 import com.bydmate.app.assistant.ports.CarDataRequest
 import com.bydmate.app.assistant.ports.ChargeLogOutcome
 import com.bydmate.app.assistant.ports.ChargeLogRequest
 import com.bydmate.app.assistant.ports.PlaceSlot
 import com.bydmate.app.assistant.ports.PortFailure
+import com.bydmate.app.assistant.ports.RouteStatusOutcome
 import com.bydmate.app.assistant.ports.SavedPlace
 import com.bydmate.app.assistant.ports.SavedPlaceOutcome
 import com.bydmate.app.assistant.ports.SavedPlacesPort
@@ -196,6 +198,113 @@ class WeatherCarDataServicesTest {
         assertEquals(
             WeatherOutcome.Failure(PortFailure.FAILED),
             f.service.report(WeatherRequest()),
+        )
+    }
+
+    @Test
+    fun `weather destination with a hidden destination geocodes the trimmed current target`() = runTest {
+        val f = WeatherFixture()
+        f.routeStatus.showRoute(
+            ActiveRoute(destination = "   ", currentTarget = "  Utrecht Centraal  "),
+        )
+        coEvery { f.client.geocode("Utrecht Centraal", any()) } returns
+            Result.success(WeatherClient.GeoPoint(52.09, 5.12, "Utrecht Centraal"))
+
+        val outcome = f.service.report(WeatherRequest(where = "destination")) as WeatherOutcome.Found
+
+        assertEquals(52.09, f.forecastLat!!, 1e-9)
+        assertEquals(5.12, f.forecastLon!!, 1e-9)
+        // The report honestly names the current target it resolved, never a fabricated destination.
+        assertEquals("Utrecht Centraal", outcome.report.location)
+    }
+
+    @Test
+    fun `weather destination falls back to the address tail of an ungeocodable current target`() = runTest {
+        val f = WeatherFixture()
+        val label = "Stop \u00B7 Kerkstraat 12, Utrecht"
+        f.routeStatus.showRoute(ActiveRoute(destination = null, currentTarget = label))
+        coEvery { f.client.geocode(label, any()) } returns
+            Result.failure(WeatherClient.UserError("unknown label"))
+        coEvery { f.client.geocode("Utrecht", any()) } returns
+            Result.success(WeatherClient.GeoPoint(52.09, 5.12, "Utrecht"))
+
+        val outcome = f.service.report(WeatherRequest(where = "destination")) as WeatherOutcome.Found
+
+        assertEquals(52.09, f.forecastLat!!, 1e-9)
+        assertEquals("Utrecht", outcome.report.location)
+    }
+
+    @Test
+    fun `weather destination known destination wins over the current target`() = runTest {
+        val f = WeatherFixture()
+        f.routeStatus.showRoute(
+            ActiveRoute(destination = "Amsterdam", currentTarget = "Utrecht Centraal"),
+        )
+        coEvery { f.client.geocode("Amsterdam", any()) } returns
+            Result.success(WeatherClient.GeoPoint(52.374, 4.899, "Amsterdam"))
+
+        val outcome = f.service.report(WeatherRequest(where = "destination")) as WeatherOutcome.Found
+
+        assertEquals(52.374, f.forecastLat!!, 1e-9)
+        assertEquals("Amsterdam", outcome.report.location)
+    }
+
+    @Test
+    fun `weather destination on an active route without destination or target is destination_unknown`() = runTest {
+        val f = WeatherFixture()
+        f.routeStatus.showRoute(ActiveRoute(destination = null, currentTarget = null))
+        assertEquals(
+            WeatherOutcome.Failure(PortFailure.DESTINATION_UNKNOWN),
+            f.service.report(WeatherRequest(where = "destination")),
+        )
+
+        f.routeStatus.showRoute(ActiveRoute(destination = "  ", currentTarget = "\t"))
+        assertEquals(
+            WeatherOutcome.Failure(PortFailure.DESTINATION_UNKNOWN),
+            f.service.report(WeatherRequest(where = "destination")),
+        )
+    }
+
+    @Test
+    fun `weather destination without an active route stays no_route`() = runTest {
+        val f = WeatherFixture()
+
+        assertEquals(
+            WeatherOutcome.Failure(PortFailure.NO_ROUTE),
+            f.service.report(WeatherRequest(where = "destination")),
+        )
+    }
+
+    @Test
+    fun `weather destination passes a route status failure through unchanged`() = runTest {
+        val f = WeatherFixture()
+
+        f.routeStatus.outcome = RouteStatusOutcome.Failure(PortFailure.FAILED)
+        assertEquals(
+            WeatherOutcome.Failure(PortFailure.FAILED),
+            f.service.report(WeatherRequest(where = "destination")),
+        )
+
+        f.routeStatus.outcome = RouteStatusOutcome.Failure(PortFailure.TIMEOUT)
+        assertEquals(
+            WeatherOutcome.Failure(PortFailure.TIMEOUT),
+            f.service.report(WeatherRequest(where = "destination")),
+        )
+    }
+
+    @Test
+    fun `weather destination tail retry failure returns the tail failure`() = runTest {
+        val f = WeatherFixture()
+        val label = "Stop \u00B7 Kerkstraat 12, Utrecht"
+        f.routeStatus.showRoute(ActiveRoute(destination = null, currentTarget = label))
+        coEvery { f.client.geocode(label, any()) } returns
+            Result.failure(WeatherClient.UserError("unknown label"))
+        coEvery { f.client.geocode("Utrecht", any()) } returns
+            Result.failure(WeatherClient.UserError("unknown tail"))
+
+        assertEquals(
+            WeatherOutcome.Failure(PortFailure.NOT_FOUND),
+            f.service.report(WeatherRequest(where = "destination")),
         )
     }
 

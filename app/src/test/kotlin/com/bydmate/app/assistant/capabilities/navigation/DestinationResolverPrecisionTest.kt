@@ -15,6 +15,7 @@ import com.bydmate.app.assistant.ports.RouteDestination
 import com.bydmate.app.assistant.ports.hasHouseNumber
 import com.bydmate.app.assistant.ports.keepsSlotCoordinates
 import com.bydmate.app.assistant.ports.normalizeCoordPrecision
+import com.bydmate.app.assistant.ports.shouldRouteAddressByText
 import com.bydmate.app.assistant.ports.shouldRouteSlotByText
 import com.bydmate.app.data.automation.RouteNavigatorUris
 import com.bydmate.app.voice.VoiceLanguage
@@ -34,6 +35,9 @@ import org.robolectric.shadows.ShadowLog
  * `assistant/ports`: a legacy (or unknown-precision) Google slot with a house number routes by
  * address text, `EXACT`/`HOUSE` slots and every non-Google navigator keep coordinates-first,
  * and slot resolutions log only the slot shape (D3.6) — never the address or coordinates.
+ * The non-slot address-text predicate ([shouldRouteAddressByText]) and the address-ref entry
+ * point below share the same D3.4 rule; the free-text, single-candidate and contact entry
+ * points are pinned in `DestinationResolverTextRoutingTest`.
  * Robolectric only for the [ShadowLog] capture seam, mirroring `BravePlacePoiClientLogTest`.
  */
 @RunWith(RobolectricTestRunner::class)
@@ -80,11 +84,32 @@ class DestinationResolverPrecisionTest {
             "Kerkstraat 12a" to true,
             "Kerkstraat 10-12" to true,
             "12 Kerkstraat" to true,
+            "38-A" to true,
+            "38/A" to true,
+            "38/2" to true,
+            "38/2a" to true,
+            "38-2" to true,
+            "38a-2" to true,
+            "Kerkstraat 38." to true,
+            "Hosterd 38." to true,
+            "1234 Main Street" to true,
+            "1600 Pennsylvania Avenue" to true,
             "Kerkstraat" to false,
             "" to false,
             "5th Avenue" to false,
             "Kerkstraat 2e" to false,
             "Kerkstraat 1012 AB" to false,
+            "12345 Berlin" to false,
+            "1234 Berlin" to false,
+            "1012 Amsterdam" to false,
+            "12345 München" to false,
+            "1234 Köln" to false,
+            "Kerkstraat, 1012 Amsterdam" to false,
+            "38e" to false,
+            "38E" to false,
+            "38-e" to false,
+            "38-E" to false,
+            "38.5" to false,
         )
         for ((text, expected) in cases) {
             assertEquals("hasHouseNumber(\"$text\")", expected, hasHouseNumber(text))
@@ -113,6 +138,36 @@ class DestinationResolverPrecisionTest {
                 "shouldRouteSlotByText(${row.navigator}, ${row.address}, ${row.precision})",
                 row.expected,
                 shouldRouteSlotByText(row.navigator, row.address, row.precision),
+            )
+        }
+    }
+
+    @Test
+    fun `shouldRouteAddressByText is google plus house number plus below house precision only`() {
+        data class Row(
+            val navigator: String,
+            val query: String,
+            val precision: AddressPrecision,
+            val expected: Boolean,
+        )
+
+        val cases = listOf(
+            Row(RouteNavigatorUris.GOOGLE, HOUSE_ADDRESS, AddressPrecision.AREA, true),
+            Row(RouteNavigatorUris.GOOGLE, HOUSE_ADDRESS, AddressPrecision.STREET, true),
+            Row(RouteNavigatorUris.GOOGLE, HOUSE_ADDRESS, AddressPrecision.UNKNOWN, true),
+            Row(RouteNavigatorUris.GOOGLE, HOUSE_ADDRESS, AddressPrecision.HOUSE, false),
+            Row(RouteNavigatorUris.YANDEX, HOUSE_ADDRESS, AddressPrecision.AREA, false),
+            Row(RouteNavigatorUris.WAZE, HOUSE_ADDRESS, AddressPrecision.UNKNOWN, false),
+            Row(RouteNavigatorUris.GOOGLE, "Kerkstraat, Haarlem", AddressPrecision.AREA, false),
+            Row(" GOOGLE ", HOUSE_ADDRESS, AddressPrecision.AREA, true),
+            Row("Google", HOUSE_ADDRESS, AddressPrecision.STREET, true),
+            Row(" google ", HOUSE_ADDRESS, AddressPrecision.HOUSE, false),
+        )
+        for (row in cases) {
+            assertEquals(
+                "shouldRouteAddressByText(${row.navigator}, ${row.query}, ${row.precision})",
+                row.expected,
+                shouldRouteAddressByText(row.navigator, row.query, row.precision),
             )
         }
     }
@@ -238,14 +293,25 @@ class DestinationResolverPrecisionTest {
     // --- D3.2 through address refs ---
 
     @Test
-    fun `address ref is exact only for a house-number text matched at house precision`() = runTest {
-        val cases = listOf(
-            Triple(HOUSE_ADDRESS, AddressPrecision.HOUSE, false),
-            Triple(HOUSE_ADDRESS, AddressPrecision.AREA, true),
-            Triple(HOUSE_ADDRESS, AddressPrecision.UNKNOWN, true),
-            Triple("Kerkstraat, Haarlem", AddressPrecision.HOUSE, true),
+    fun `address ref on google routes by text below house and by coordinates at house or without a house number`() = runTest {
+        data class Row(
+            val formatted: String,
+            val precision: AddressPrecision,
+            val navigator: String,
+            val expectedText: Boolean,
+            val expectedApproximate: Boolean,
         )
-        for ((formatted, precision, expectedApproximate) in cases) {
+
+        val cases = listOf(
+            Row(HOUSE_ADDRESS, AddressPrecision.HOUSE, RouteNavigatorUris.GOOGLE, false, false),
+            Row(HOUSE_ADDRESS, AddressPrecision.AREA, RouteNavigatorUris.GOOGLE, true, true),
+            Row(HOUSE_ADDRESS, AddressPrecision.STREET, RouteNavigatorUris.GOOGLE, true, true),
+            Row(HOUSE_ADDRESS, AddressPrecision.UNKNOWN, RouteNavigatorUris.GOOGLE, true, true),
+            Row(HOUSE_ADDRESS, AddressPrecision.AREA, RouteNavigatorUris.YANDEX, false, true),
+            Row("Kerkstraat, Haarlem", AddressPrecision.HOUSE, RouteNavigatorUris.GOOGLE, false, true),
+            Row("Kerkstraat, Haarlem", AddressPrecision.AREA, RouteNavigatorUris.GOOGLE, false, true),
+        )
+        for (row in cases) {
             val ports = FakePorts()
             val scope = ScopeFixture()
             val ref = EntityRef.of(EntityKind.ADDRESS, 1)
@@ -254,20 +320,34 @@ class DestinationResolverPrecisionTest {
                     ref = ref,
                     level = EntityLevel.DETAIL,
                     provenance = Provenance("navigate", "test-geocoder", scope.turnId),
-                    formatted = formatted,
+                    formatted = row.formatted,
                     lat = 52.38,
                     lon = 4.65,
-                    precision = precision,
+                    precision = row.precision,
                 ),
             )
 
-            val resolved = resolver(ports, scope, RouteNavigatorUris.GOOGLE).resolve(ref.value)
+            val resolved = resolver(ports, scope, row.navigator).resolve(ref.value)
                 as DestinationResolution.Resolved
 
-            assertTrue(resolved.destination is RouteDestination.Coordinates)
             assertEquals(
-                "approximate for ($formatted, $precision)",
-                expectedApproximate,
+                "text routing for (${row.formatted}, ${row.precision}, ${row.navigator})",
+                row.expectedText,
+                resolved.destination is RouteDestination.Text,
+            )
+            if (row.expectedText) {
+                val text = resolved.destination as RouteDestination.Text
+                assertEquals(row.formatted, text.query)
+                assertEquals(row.formatted, text.label)
+            } else {
+                val coords = resolved.destination as RouteDestination.Coordinates
+                assertEquals(52.38, coords.lat, 1e-9)
+                assertEquals(4.65, coords.lon, 1e-9)
+                assertEquals(row.formatted, coords.label)
+            }
+            assertEquals(
+                "approximate for (${row.formatted}, ${row.precision}, ${row.navigator})",
+                row.expectedApproximate,
                 resolved.approximate,
             )
         }

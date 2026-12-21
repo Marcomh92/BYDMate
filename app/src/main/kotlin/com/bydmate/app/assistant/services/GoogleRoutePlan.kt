@@ -6,6 +6,7 @@ import com.bydmate.app.agent.nav.NavigationCommand
 import com.bydmate.app.agent.nav.NavigationProvider
 import com.bydmate.app.agent.nav.NavigationResult
 import com.bydmate.app.agent.nav.NavigationStateStore
+import com.bydmate.app.agent.nav.parseRouteCoordinates
 import com.bydmate.app.agent.place.AddressPrecision
 import com.bydmate.app.agent.poi.RouteAnchor
 import com.bydmate.app.assistant.core.AssistantBudgets
@@ -16,9 +17,13 @@ import com.bydmate.app.assistant.ports.RouteLaunchOutcome
 import com.bydmate.app.assistant.ports.RouteLaunchRequest
 import com.bydmate.app.data.automation.GoogleMultistopMode
 import com.bydmate.app.data.automation.NavigateSplitFlow
+import com.bydmate.app.data.automation.PlaceGeometry
 import com.bydmate.app.navdata.NavGuidanceHub
+import com.bydmate.app.navdata.guidanceSeenSince
+import com.bydmate.app.navdata.hasGuidanceOf
 import java.math.BigDecimal
 import java.math.RoundingMode
+import java.util.Locale
 
 /**
  * Google Maps multi-stop route planning for [RouteStarter]: the `legs` and `native` start
@@ -38,10 +43,13 @@ internal class GoogleRoutePlan(
 
     private val plans = GooglePlanCommit(state, nowMs, host)
 
-    /** True when the hub actively guides Google Maps, even without a tracked route (D2.6). */
+    /**
+     * True when the hub reports Google Maps guidance or route facts, even without a tracked
+     * route (D2.6). Notification-only route facts (no active guidance) count as well.
+     */
     fun isGoogleGuidanceActive(): Boolean {
         val hub = NavGuidanceHub.snapshot(nowMs())
-        return hub.active && NavGuidanceHub.activeFamily() == NavGuidanceHub.GuidanceFamily.GOOGLE
+        return hub.hasGuidanceOf(NavGuidanceHub.GuidanceFamily.GOOGLE, NavGuidanceHub.activeFamily())
     }
 
     /**
@@ -199,8 +207,11 @@ internal class GoogleRoutePlan(
     }
 
     /**
-     * `add_stop` on a Google Maps route plan: `legs` appends to the pending stops without a
-     * relaunch while stops are pending and relaunches to the new stop when heading to the final
+     * `add_stop` on a Google Maps route plan, in either strategy: a stop the plan already
+     * carries (its current target, a remaining stop or the final destination, matched by
+     * [GooglePlanCommit.plannedStopMatch]) is reported with the `already on the route` warning
+     * and changes nothing. Otherwise `legs` appends to the pending stops without a relaunch
+     * while stops are pending and relaunches to the new stop when heading to the final
      * destination; `native` re-opens the directions preview with the stop included.
      */
     suspend fun addGoogleStop(
@@ -210,6 +221,17 @@ internal class GoogleRoutePlan(
         strategy: GoogleMultistopMode,
     ): RouteLaunchOutcome {
         val stopTarget = plans.targetOf(request.destination)
+        val matched = plans.plannedStopMatch(route, stopTarget)
+        if (matched != null) {
+            return RouteLaunchOutcome.StopAdded(
+                provider = GOOGLE_MAPS_PROVIDER_NAME,
+                destination = request.destination.label,
+                warnings = listOf(DUPLICATE_STOP_WARNING),
+                mode = strategy.wire,
+                guidingTo = route.currentTarget?.label ?: matched.label,
+                relaunched = false,
+            )
+        }
         val pending = plans.pendingTargets(route)
         return when {
             strategy == GoogleMultistopMode.NATIVE ->
@@ -332,10 +354,14 @@ internal class GoogleRoutePlan(
     }
 
     /**
-     * `add_stop` in the `native` strategy: re-opens the preview with the pending stops plus
+     * `add_stop` in the `native` strategy: re-opens the preview with the pending stops,
      * [stopTarget] and the final destination, presses Start and reports `stop_added` only when
      * Google guidance is confirmed; otherwise the preview is reported and its plan recorded
      * with a preview deadline.
+     *
+     * [pending] lists only the intermediate stops still ahead: [RouteStatusService]'s
+     * [NativeStopProgress] drops each stop already driven past from the plan, so a passed stop
+     * is not offered to the preview again.
      */
     private suspend fun nativeAddStop(
         provider: NavigationProvider,
@@ -403,19 +429,24 @@ internal class GoogleRoutePlan(
     /**
      * Opens the Google Maps directions preview to [destinationRouting] with [waypoints]
      * (`GoogleMapsUris.route` with `startGuidance = false`: all stops shown, no `dir_action`)
-     * and presses Start through the split-aware flow with the Google start-button seams.
+     * and presses Start through the split-aware flow with the Google start-button seams. The
+     * flow receives [deadlineMs] so all its waits are clamped to the tool budget with the
+     * restore reserve kept free.
      *
      * The confirmation window of [AssistantBudgets.NATIVE_START_CONFIRM_MS] is measured from
-     * the URI launch ([launchStartedAtMs]) and is shared with the Start-button wait, bounded by
-     * [deadlineMs] and the remaining post-launch budget; the confirmed guidance must be an
-     * active Google hub snapshot updated at or after that launch. A previously active Google
-     * route that keeps updating the hub while the preview opens also satisfies the freshness
-     * stamp (L2); [buildOutcome] receives the count of waypoints dropped from the link and
-     * builds the claimed success result once the preview launched.
+     * the actual Start-button press, captured through [NavigateSplitFlow.Config.onGoPressed]
+     * ([launchStartedAtMs] is the fallback when no press was captured), and is capped by
+     * [deadlineMs]; the Start-button wait keeps the existing `NATIVE_START_CONFIRM_MS` and
+     * remaining post-launch cap. The confirmed guidance must be Google Maps evidence (active
+     * guidance or route facts) stamped at or after that press ([guidanceSeenSince]). A
+     * previously active Google route that keeps updating the hub while the preview opens also
+     * satisfies the freshness stamp (L2); [buildOutcome] receives the count of waypoints
+     * dropped from the link and builds the claimed success result once the preview launched.
      *
      * A launch that never opened Maps (not installed, refused, URL too long, exception) keeps
      * its typed [RouteLaunchOutcome.Failure] as [NativePreview.Failed]; only a real open whose
-     * Start press or confirmation misses becomes [NativePreview.Shown].
+     * Start press or confirmation misses (including a flow that ran out of budget) becomes
+     * [NativePreview.Shown].
      */
     private suspend fun launchNativePreview(
         destinationRouting: String,
@@ -426,8 +457,15 @@ internal class GoogleRoutePlan(
         val confirmCapMs = postLaunchBudgetMs(nowMs, deadlineMs, AssistantBudgets.NATIVE_START_CONFIRM_MS)
         var launched: RouteLaunchOutcome? = null
         var launchStartedAtMs = 0L
+        var pressedAtMs: Long? = null
         var shownStops = waypoints.size
-        val flowOutcome = host.previewLaunch(NavigateSplitFlow.Config(buttonTimeoutMs = confirmCapMs)) {
+        val flowOutcome = host.previewLaunch(
+            NavigateSplitFlow.Config(
+                buttonTimeoutMs = confirmCapMs,
+                deadlineMs = deadlineMs,
+                onGoPressed = { pressedAtMs = it },
+            ),
+        ) {
             val built = GoogleMapsUris.route(destinationRouting, waypoints, startGuidance = false)
                 ?: return@previewLaunch RouteLaunchOutcome.Failure(RouteLaunchFailure.FAILED)
             val failure = host.launchUri(built.url)
@@ -446,7 +484,7 @@ internal class GoogleRoutePlan(
             Log.i(TAG, "native preview: start not confirmed (${flowOutcome.reason})")
             return NativePreview.Shown(shownStops, launchStartedAtMs)
         }
-        val confirmed = awaitGoogleGuidance(host, nowMs, deadlineMs, launchStartedAtMs)
+        val confirmed = awaitGoogleGuidance(host, nowMs, deadlineMs, pressedAtMs ?: launchStartedAtMs)
         Log.i(TAG, "native preview: stopCount=$shownStops confirmed=$confirmed")
         return if (confirmed) {
             NativePreview.Confirmed(claimed, launchStartedAtMs)
@@ -464,8 +502,9 @@ internal class GoogleRoutePlan(
 
 /**
  * Plan records written into [NavigationStateStore] for a Google Maps route: the plan shape
- * one start commits, the destination target resolution, the pending-stop queue maths and the
- * post-launch re-geocode that anchors a text final destination (D2.2, D2.3, D3.5).
+ * one start commits, the destination target resolution, the pending-stop queue maths, the
+ * planned-stop duplicate match of `add_stop` and the post-launch re-geocode that anchors a text
+ * final destination (D2.2, D2.3, D3.5).
  */
 private class GooglePlanCommit(
     private val state: NavigationStateStore,
@@ -634,6 +673,50 @@ private class GooglePlanCommit(
         return listOf(current) + route.remainingStops.dropLast(1)
     }
 
+    /**
+     * The planned stop of [route] that [stopTarget] repeats, or null when it is a new stop.
+     *
+     * Candidates are the route's current target, its remaining stops and [finalTargetOf] as the
+     * final destination fallback. [stopTarget] repeats a candidate when both routing texts are
+     * equal after trimming, collapsing whitespace and lowercasing, or when both points lie within
+     * [RouteStatusService.ARRIVAL_RADIUS_METERS] and at least one routing text is coordinate
+     * shaped ([parseRouteCoordinates]): the same place named once by its address and once by its
+     * coordinates is one stop, while two distinct named places near each other stay separate.
+     *
+     * The coordinate match needs a known point on both sides, so a re-added stop in a different
+     * shape is only caught when both shapes carry a point: an address-text stop without
+     * coordinates does not match a coordinate-shaped planned target, and a text planned target
+     * without an anchor does not match a re-added coordinate stop. Same-shape re-adds (equal
+     * normalized text, or two coordinate-shaped targets) are always detected.
+     */
+    fun plannedStopMatch(
+        route: NavigationStateStore.Route,
+        stopTarget: NavigationStateStore.RouteTarget,
+    ): NavigationStateStore.RouteTarget? {
+        fun normalized(text: String): String = text.trim().replace(WHITESPACE, " ").lowercase(Locale.ROOT)
+
+        fun pointOf(target: NavigationStateStore.RouteTarget): Pair<Double, Double>? {
+            val lat = target.lat
+            val lon = target.lon
+            if (lat != null && lon != null) return lat to lon
+            return parseRouteCoordinates(target.routingText)
+        }
+
+        fun matches(planned: NavigationStateStore.RouteTarget): Boolean {
+            if (normalized(planned.routingText) == normalized(stopTarget.routingText)) return true
+            val coordinateShaped = parseRouteCoordinates(planned.routingText) != null ||
+                parseRouteCoordinates(stopTarget.routingText) != null
+            if (!coordinateShaped) return false
+            val plannedPoint = pointOf(planned) ?: return false
+            val stopPoint = pointOf(stopTarget) ?: return false
+            return PlaceGeometry.distanceMeters(
+                plannedPoint.first, plannedPoint.second, stopPoint.first, stopPoint.second,
+            ) <= RouteStatusService.ARRIVAL_RADIUS_METERS
+        }
+
+        val planned = listOfNotNull(route.currentTarget) + route.remainingStops + finalTargetOf(route)
+        return planned.firstOrNull { matches(it) }
+    }
 }
 
 /** Operations of [RouteStarter] the [GoogleRoutePlan] collaborator delegates to. */
@@ -678,10 +761,13 @@ internal interface GoogleRoutePlanHost {
 }
 
 /**
- * Waits for active Google guidance updated no earlier than [sinceMs] to appear in
- * [NavGuidanceHub] within the remaining part of the [AssistantBudgets.NATIVE_START_CONFIRM_MS]
- * window that started at [sinceMs], bounded by [deadlineMs], polling through [host]'s launch
- * wait.
+ * Waits for Google Maps guidance evidence updated no earlier than [sinceMs] (the Start press,
+ * or the launch when no press was captured) in [NavGuidanceHub] until the window ending at
+ * [sinceMs] + [AssistantBudgets.NATIVE_START_CONFIRM_MS], capped by [deadlineMs].
+ *
+ * The wait budget is that end minus the current time, computed once: a deadline is never
+ * subtracted twice. Polling goes through [host]'s launch wait and is also bounded by the
+ * accumulated poll time, so a frozen clock still terminates deterministically.
  */
 private suspend fun awaitGoogleGuidance(
     host: GoogleRoutePlanHost,
@@ -689,9 +775,8 @@ private suspend fun awaitGoogleGuidance(
     deadlineMs: Long?,
     sinceMs: Long,
 ): Boolean {
-    val windowMs = postLaunchBudgetMs(nowMs, deadlineMs, AssistantBudgets.NATIVE_START_CONFIRM_MS)
-    val elapsedMs = (nowMs() - sinceMs).coerceAtLeast(0L)
-    val budgetMs = (windowMs - elapsedMs).coerceAtLeast(0L)
+    val windowEndMs = minOf(sinceMs + AssistantBudgets.NATIVE_START_CONFIRM_MS, deadlineMs ?: Long.MAX_VALUE)
+    val budgetMs = (windowEndMs - nowMs()).coerceAtLeast(0L)
     var waited = 0L
     while (true) {
         if (isGoogleGuidanceSince(nowMs, sinceMs)) return true
@@ -702,11 +787,10 @@ private suspend fun awaitGoogleGuidance(
     }
 }
 
-/** True when the hub actively guides Google Maps with an update at or after [sinceMs]. */
+/** True when the hub holds Google Maps guidance evidence updated at or after [sinceMs]. */
 private fun isGoogleGuidanceSince(nowMs: () -> Long, sinceMs: Long): Boolean {
     val hub = NavGuidanceHub.snapshot(nowMs())
-    return hub.active && NavGuidanceHub.activeFamily() == NavGuidanceHub.GuidanceFamily.GOOGLE &&
-        hub.lastUpdateMs >= sinceMs
+    return hub.guidanceSeenSince(NavGuidanceHub.GuidanceFamily.GOOGLE, NavGuidanceHub.activeFamily(), sinceMs)
 }
 
 /**
@@ -769,6 +853,11 @@ private const val TAG = "RouteStarter"
 private const val GOOGLE_MAPS_PROVIDER_NAME = "google_maps"
 private const val GOOGLE_GUIDANCE_POLL_MS = 250L
 private const val COORDINATE_SCALE = 6
+
+/** Warning of a Google Maps `add_stop` whose stop is already on the tracked route plan. */
+private const val DUPLICATE_STOP_WARNING = "already on the route"
+
+private val WHITESPACE = Regex("\\s+")
 
 /** Prefix of the Google Maps `Degraded` reason carrying the number of dropped waypoints. */
 internal const val DROPPED_WAYPOINTS_PREFIX = "waypoints_dropped_"

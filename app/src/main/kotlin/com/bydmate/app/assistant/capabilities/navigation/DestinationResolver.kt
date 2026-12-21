@@ -24,6 +24,7 @@ import com.bydmate.app.assistant.ports.PLACE_SLOT_HOME
 import com.bydmate.app.assistant.ports.PLACE_SLOT_WORK
 import com.bydmate.app.assistant.ports.canonicalSlotLabel
 import com.bydmate.app.assistant.ports.hasHouseNumber
+import com.bydmate.app.assistant.ports.shouldRouteAddressByText
 import com.bydmate.app.assistant.ports.shouldRouteSlotByText
 import com.bydmate.app.data.automation.RouteNavigatorUris
 import com.bydmate.app.voice.HomeWorkPlaceKeywords
@@ -53,8 +54,8 @@ internal enum class DestinationFailure {
 internal sealed interface DestinationResolution {
     /**
      * One destination; [approximate] is true when the destination is text the navigator must
-     * resolve, or when the match is not exact under D3.2 (the query had a house number and the
-     * match precision is `HOUSE`).
+     * resolve, or when the match is not exact under D3.2 (anything other than a house-number
+     * query matched at `HOUSE` precision).
      *
      * [candidate] is the single geocode candidate this destination came from and [backend] the
      * geocode source that produced it; both are null when no address chain resolved the
@@ -100,6 +101,14 @@ internal sealed interface DestinationResolution {
  * legacy slots) routes by the address text, so Maps geocodes the full address itself; every
  * other case keeps coordinates-first. Each slot resolution logs its shape (coordinates presence,
  * coordinate precision, house-number presence), never the address or coordinates (D3.6).
+ *
+ * The same D3.4 text rule covers every non-slot resolution on Google Maps: a house-number query
+ * matched below [AddressPrecision.HOUSE] routes by the original query text instead of the
+ * match's coordinates, so a town-centre or street match cannot send the driver to the wrong
+ * point. That applies to free text, a contact address, a single geocode candidate and an
+ * address ref; non-Google navigators and `HOUSE` matches keep coordinates-first. A
+ * non-house-number address still routes by coordinates, whose provenance (street or area match)
+ * [RouteDestination.Coordinates] does not carry (BUG-032).
  */
 @Suppress("TooManyFunctions", "LongParameterList") // per-entry-point resolution order; + navigatorId seam (D3.4)
 internal class DestinationResolver(
@@ -143,9 +152,13 @@ internal class DestinationResolver(
         return textOnly(address, place.name)
     }
 
+    /** An address ref; on Google a house-number address below HOUSE precision routes by its text. */
     private fun addressDestination(address: Entity.Address): DestinationResolution {
         val formatted = address.formatted.trim()
         if (address.lat != null && address.lon != null) {
+            if (shouldRouteAddressByText(navigatorId(), formatted, address.precision)) {
+                return textOnly(formatted, formatted)
+            }
             val exact = hasHouseNumber(formatted) && address.precision == AddressPrecision.HOUSE
             return DestinationResolution.Resolved(
                 RouteDestination.Coordinates(address.lat, address.lon, formatted),
@@ -161,7 +174,7 @@ internal class DestinationResolver(
         val address = resolved.addresses.firstOrNull()?.trim()?.takeIf { it.isNotEmpty() }
             ?: return DestinationResolution.Failure(DestinationFailure.NO_ADDRESS)
         return when (val outcome = routeLauncher.resolveAddress(address)) {
-            is AddressResolveOutcome.Resolved -> resolvedOutcome(outcome)
+            is AddressResolveOutcome.Resolved -> resolvedOutcome(outcome, address)
             is AddressResolveOutcome.Candidates ->
                 candidatesOf(outcome.candidates, outcome.backend, address, resolved.name)
             AddressResolveOutcome.Unresolved -> textOnly(address, resolved.name)
@@ -195,8 +208,18 @@ internal class DestinationResolver(
             textOnly(address, label)
         }
 
-    private fun resolvedOutcome(outcome: AddressResolveOutcome.Resolved): DestinationResolution =
-        DestinationResolution.Resolved(
+    /**
+     * The destination of a single geocode outcome for [query]; on Google a house-number query
+     * matched below [AddressPrecision.HOUSE] routes by [query] text (D3.4).
+     */
+    private fun resolvedOutcome(
+        outcome: AddressResolveOutcome.Resolved,
+        query: String,
+    ): DestinationResolution {
+        if (shouldRouteAddressByText(navigatorId(), query, outcome.precision)) {
+            return routedByText(query, outcome.precision, outcome.backend)
+        }
+        return DestinationResolution.Resolved(
             destination = outcome.destination,
             approximate = outcome.approximate || outcome.destination is RouteDestination.Text,
             candidate = when (val destination = outcome.destination) {
@@ -212,6 +235,25 @@ internal class DestinationResolver(
                 )
             },
             backend = outcome.backend,
+        )
+    }
+
+    /**
+     * Routes [query] by text on Google when the match [precision] is not HOUSE, keeping a
+     * text-only candidate at that precision for `add_stop` reuse (D3.4). The candidate carries
+     * the discarded match's [precision] only to record that the original match was weaker than
+     * HOUSE; its coordinates are never reused.
+     */
+    private fun routedByText(
+        query: String,
+        precision: AddressPrecision,
+        backend: String,
+    ): DestinationResolution =
+        DestinationResolution.Resolved(
+            destination = RouteDestination.Text(query, query),
+            approximate = true,
+            candidate = AddressCandidate(formatted = query, precision = precision),
+            backend = backend,
         )
 
     private fun textOnly(query: String, label: String): DestinationResolution =
@@ -284,7 +326,7 @@ internal class DestinationResolver(
 
     private suspend fun resolveFreeText(text: String): DestinationResolution {
         return when (val outcome = routeLauncher.resolveAddress(text)) {
-            is AddressResolveOutcome.Resolved -> resolvedOutcome(outcome)
+            is AddressResolveOutcome.Resolved -> resolvedOutcome(outcome, text)
             is AddressResolveOutcome.Candidates -> candidatesOf(outcome.candidates, outcome.backend, text, text)
             AddressResolveOutcome.Unresolved -> textOnly(text, text)
             is AddressResolveOutcome.Failure -> when (outcome.reason) {
@@ -310,12 +352,19 @@ internal class DestinationResolver(
         }
     }
 
-    /** One candidate for [query]; exact only for a house-number query matched at HOUSE (D3.2). */
+    /**
+     * One candidate for [query]; on Google a house-number query matched below HOUSE routes by
+     * [query] text (D3.4), and the match is exact only for a house-number query matched at HOUSE
+     * (D3.2).
+     */
     private fun singleCandidate(
         candidate: AddressCandidate,
         query: String,
         backend: String,
     ): DestinationResolution {
+        if (shouldRouteAddressByText(navigatorId(), query, candidate.precision)) {
+            return routedByText(query, candidate.precision, backend)
+        }
         val lat = candidate.lat
         val lon = candidate.lon
         if (lat == null || lon == null) {
