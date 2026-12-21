@@ -44,7 +44,8 @@ internal fun BravePlace.toPlaceDetails(): PlaceDetails? {
  * Google when a Maps Platform key is set and falls back to OSM when Google fails, otherwise OSM;
  * `auto` never picks Brave. An explicit `google` or `brave` setting is a promise: a missing key or
  * backend failure is reported honestly instead of silently switching providers. Keys are read
- * live on every call.
+ * live on every call. A Brave match that came back without a phone can be enriched by its id
+ * through [bravePhone]; the caller decides which single match is enriched.
  */
 @Suppress("TooManyFunctions") // backend policy, key lookup, caching and result mapping for one tool
 @Singleton
@@ -94,6 +95,19 @@ class PlaceDetailsResolver @Inject constructor(
                 }
             }
         }
+    }
+
+    /**
+     * Looks up the business phone of a Brave place by [providerId] through
+     * `/res/v1/local/pois?ids=`, at most one request inside the client's 2 s detail budget.
+     *
+     * Returns the backend phone trimmed, or null when the place has none, the Brave key is not
+     * configured, or the request fails or times out; cancellation still cancels the caller.
+     */
+    internal suspend fun bravePhone(providerId: String): String? {
+        val apiKey = settings.getString(SettingsRepository.KEY_BRAVE_API_KEY, "").trim()
+        if (apiKey.isEmpty()) return null
+        return braveClient.placeById(apiKey, providerId)?.let { placePhone(it.phone) }
     }
 
     private suspend fun auto(

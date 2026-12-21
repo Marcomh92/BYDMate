@@ -1,5 +1,7 @@
 package com.bydmate.app.assistant.entities
 
+import com.bydmate.app.agent.place.AddressPrecision
+
 /** How much is known about an entity: a [SUMMARY] from a `multiple` match list, or a [DETAIL] from `found`/`ref`. */
 enum class EntityLevel {
     SUMMARY,
@@ -99,6 +101,8 @@ sealed interface Entity {
         val formatted: String,
         val lat: Double? = null,
         val lon: Double? = null,
+        /** How precisely the geocoder matched the address (D3.1); unknown when unclassified. */
+        val precision: AddressPrecision = AddressPrecision.UNKNOWN,
     ) : Entity {
         init {
             require(ref.kind == EntityKind.ADDRESS) { "an address entity requires an a ref" }

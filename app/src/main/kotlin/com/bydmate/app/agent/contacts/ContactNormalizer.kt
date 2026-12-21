@@ -3,7 +3,7 @@ package com.bydmate.app.agent.contacts
 import java.util.Locale
 
 /**
- * Pure string helpers for contact lookup: query cleanup, digit-canonical numbers, and ranking.
+ * Pure string helpers for contact lookup: query cleanup, phone matching keys, and ranking.
  *
  * Everything here is a pure function so the matching rules stay unit-testable without Android.
  * the Russian yo letter folds to its ye counterpart before anything compares (drivers type and say
@@ -42,9 +42,12 @@ object ContactNormalizer {
             .trim()
 
     /**
-     * Canonical digit form of [number]: only digits survive; a 10-digit Russian number and an
-     * 11-digit one starting with 8 both become `+7…`. Anything else keeps its digits with a `+`
-     * prefix, or is empty when there are no digits at all.
+     * Matching/deduplication key of [number]: only digits survive; a 10-digit Russian number and
+     * an 11-digit one starting with 8 both become `+7…`. Anything else keeps its digits with a
+     * `+` prefix, or is empty when there are no digits at all.
+     *
+     * This key is for comparisons only and is never dialed: the dialed string comes from
+     * `PhoneNumbers.dialString`, which never adds or replaces a country code.
      */
     fun normalizeNumber(number: String): String {
         val digits = number.replace(NON_DIGITS, "")

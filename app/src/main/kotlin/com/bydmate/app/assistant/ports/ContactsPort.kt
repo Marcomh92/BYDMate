@@ -30,7 +30,11 @@ data class ContactDetailsRecord(
     val photoUri: String? = null,
 )
 
-/** Outcome of a contact search; an empty [ContactSearchOutcome.Matches.matches] list means nothing matched. */
+/**
+ * Outcome of a contact search; an empty [ContactSearchOutcome.Matches.matches] list means nothing
+ * matched, while [Loading] means the Bluetooth phonebook was still being fetched when the search
+ * deadline passed and no other layer matched (D1.4).
+ */
 sealed interface ContactSearchOutcome {
     data class Matches(
         val matches: List<ContactMatch>,
@@ -39,7 +43,21 @@ sealed interface ContactSearchOutcome {
     ) : ContactSearchOutcome
 
     data class Failure(val reason: PortFailure) : ContactSearchOutcome
+
+    /**
+     * The search deadline passed while the phone's phonebook was still loading over Bluetooth
+     * and no other layer produced a match; the fetch keeps running, so a later lookup can hit.
+     */
+    data object Loading : ContactSearchOutcome
 }
+
+/**
+ * Model-facing hint for a [ContactSearchOutcome.Loading] search (D1.4): the driver is told the
+ * phonebook is still loading and offered another try, never that the contact does not exist.
+ */
+const val CONTACTS_LOADING_HINT: String =
+    "The phone's contacts are still loading over Bluetooth. Tell the driver and offer to try again " +
+        "in a few seconds. Do not say the contact does not exist."
 
 /** Outcome of a contact details lookup. */
 sealed interface ContactDetailsOutcome {
@@ -57,6 +75,17 @@ sealed interface ContactDetailsOutcome {
 interface ContactsPort {
     /** Searches contacts by [query], returning at most [limit] matches; `PERMISSION_DENIED` without contacts access. */
     suspend fun search(query: String, limit: Int): ContactSearchOutcome
+
+    /**
+     * Deadline-aware [search]: [deadlineMs] is an absolute epoch-millisecond instant (compare it
+     * with `System.currentTimeMillis()`, like `RouteLauncherPort.postLaunchDeadlineMs`). When the
+     * phonebook layer is still loading at that instant and nothing else matched, the result is
+     * [ContactSearchOutcome.Loading] instead of an empty match or a framework timeout.
+     *
+     * The default delegates to [search] for ports without a layered phonebook.
+     */
+    suspend fun search(query: String, limit: Int, deadlineMs: Long): ContactSearchOutcome =
+        search(query, limit)
 
     /** Fetches the full numbers and addresses of one contact identified by [providerId]. */
     suspend fun details(providerId: String): ContactDetailsOutcome

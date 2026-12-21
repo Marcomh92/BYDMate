@@ -19,6 +19,7 @@ import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.json.JSONArray
 import org.json.JSONObject
 
 /** Inputs of a Brave place lookup. */
@@ -67,6 +68,11 @@ internal data class BravePlace(
  *
  * Brave's `country` defaults to `US` when omitted. A route search sends `country=ALL` because the
  * car's country is not known.
+ *
+ * A named lookup whose `results[]` is empty also reads the `addresses[].pois` and `streets[].pois`
+ * buckets, never `pois_nearby`. [placeById] enriches one place lacking a phone through
+ * `/res/v1/local/pois?ids=` inside the 2 s detail budget ([poisCallTimeoutMs]); one request at
+ * most, and a positional `null` entry in the answer stays "no entry".
  */
 @Singleton
 @Suppress("TooManyFunctions") // endpoint request, compact parser and corridor mapper live together
@@ -76,7 +82,11 @@ class BravePlacePoiClient @Inject constructor(
 ) {
     /** Test seams. */
     internal var endpoint = "${BraveSearchClient.BASE_URL}/res/v1/local/place_search"
+    internal var poisEndpoint = "${BraveSearchClient.BASE_URL}/res/v1/local/pois"
     internal var callTimeoutMs = 8_000L
+
+    /** Detail budget of one `/res/v1/local/pois?ids=` enrichment request. */
+    internal var poisCallTimeoutMs = 2_000L
     internal var nowMs: () -> Long = { System.currentTimeMillis() }
 
     /**
@@ -90,10 +100,12 @@ class BravePlacePoiClient @Inject constructor(
         if (apiKey.isBlank()) return@withContext Result.failure(IOException("Brave Search key required in settings"))
         try {
             val placesHttp = http.newBuilder().callTimeout(callTimeoutMs, TimeUnit.MILLISECONDS).build()
-            val places = placesHttp.newCall(requestOf(apiKey, query)).awaitRead { resp ->
+            val parsed = placesHttp.newCall(requestOf(apiKey, query)).awaitRead { resp ->
                 parse(resp.body?.string().orEmpty())
             }
-            Result.success(places)
+            val withPhone = parsed.places.count { !it.phone.isNullOrBlank() }
+            Log.i(TAG, "brave place bucket=${parsed.bucket} with_phone=$withPhone/${parsed.places.size}")
+            Result.success(parsed.places)
         } catch (e: IOException) {
             // A cancel that raced the failure: report it as a cancel, not as a key/quota problem.
             currentCoroutineContext().ensureActive()
@@ -103,6 +115,33 @@ class BravePlacePoiClient @Inject constructor(
             currentCoroutineContext().ensureActive()
             Log.w(TAG, "brave places: ${e.javaClass.simpleName}")
             Result.failure(e)
+        }
+    }
+
+    /**
+     * Reads the details of one Brave place through `/res/v1/local/pois?ids=<id>`.
+     *
+     * [id] may carry the `brave:` prefix this module adds to provider ids. Returns null when the
+     * API has no usable entry for the id (a positional `null` counts as none), and on any
+     * request failure or timeout within [poisCallTimeoutMs]; a synthetic fallback id is not
+     * sent. One request at most.
+     */
+    internal suspend fun placeById(apiKey: String, id: String): BravePlace? = withContext(Dispatchers.IO) {
+        val rawId = id.trim().removePrefix(BRAVE_ID_PREFIX).trim()
+        if (apiKey.isBlank() || rawId.isEmpty() || rawId.contains(SYNTHETIC_ID_MARKER)) return@withContext null
+        try {
+            val poisHttp = http.newBuilder().callTimeout(poisCallTimeoutMs, TimeUnit.MILLISECONDS).build()
+            poisHttp.newCall(poisRequestOf(apiKey, rawId)).awaitRead { resp ->
+                parsePois(resp.body?.string().orEmpty())
+            }
+        } catch (e: IOException) {
+            currentCoroutineContext().ensureActive()
+            Log.w(TAG, "brave pois: ${mapOutcome(e)}")
+            null
+        } catch (e: IllegalArgumentException) {
+            currentCoroutineContext().ensureActive()
+            Log.w(TAG, "brave pois: ${e.javaClass.simpleName}")
+            null
         }
     }
 
@@ -136,7 +175,8 @@ class BravePlacePoiClient @Inject constructor(
             val candidates = places.mapNotNull { place -> candidateOf(place, request.kind, box) }
                 .distinctBy { it.id }
             cache.put(cacheKey, nowMs(), candidates)
-            Log.i(TAG, "brave places ok: ${request.kind.name} ${candidates.size}")
+            val withPhone = candidates.count { it.phone != null }
+            Log.i(TAG, "brave places ok: ${request.kind.name} ${candidates.size} with_phone=$withPhone/${candidates.size}")
             candidates
         }
     }
@@ -146,7 +186,7 @@ class BravePlacePoiClient @Inject constructor(
         val lon = place.longitude ?: return null
         if (!box.contains(lat, lon)) return null
         return PoiCandidate(
-            id = "brave:" + place.id,
+            id = BRAVE_ID_PREFIX + place.id,
             name = place.name,
             kind = kind,
             lat = lat,
@@ -183,34 +223,85 @@ class BravePlacePoiClient @Inject constructor(
             .build()
     }
 
+    private fun poisRequestOf(apiKey: String, rawId: String): Request =
+        Request.Builder()
+            .url(poisEndpoint.toHttpUrl().newBuilder().addQueryParameter("ids", rawId).build())
+            .header("Accept", "application/json")
+            .header("X-Subscription-Token", apiKey)
+            .header("User-Agent", MAP_USER_AGENT)
+            .get()
+            .build()
+
     private fun HttpUrl.Builder.addIfPresent(name: String, value: String?) {
         value?.trim()?.takeIf { it.isNotEmpty() }?.let { addQueryParameter(name, it) }
     }
 
-    private fun parse(body: String): List<BravePlace> {
-        val results = JSONObject(body).optJSONArray("results") ?: return emptyList()
-        return (0 until results.length()).mapNotNull { index ->
-            val obj = results.optJSONObject(index) ?: return@mapNotNull null
-            val name = obj.text("title")?.trim().orEmpty()
-            if (name.isEmpty()) return@mapNotNull null
-            val coordinates = obj.optJSONArray("coordinates")
-            val lat = coordinates?.optDouble(0, Double.NaN)?.takeIf { it.isFinite() }
-            val lon = coordinates?.optDouble(1, Double.NaN)?.takeIf { it.isFinite() }
-            val openingHours = obj.optJSONObject("opening_hours")
-            val profile = obj.optJSONObject("profile")
-            BravePlace(
-                id = obj.text("id")?.trim().orEmpty().ifEmpty { fallbackId(name, lat, lon) },
-                name = name,
-                address = obj.optJSONObject("postal_address")?.text("displayAddress")?.trim(),
-                latitude = lat,
-                longitude = lon,
-                phone = obj.optJSONObject("contact")?.text("telephone")?.trim(),
-                todayHours = BraveSearchClient.currentDayHours(openingHours),
-                rating = ratingOf(obj),
-                categories = categoriesOf(obj),
-                url = profile?.text("url")?.trim() ?: obj.text("url")?.trim(),
-            )
+    /**
+     * Parses one place-search body: `results[]` wins; when it is empty, the POIs at
+     * `addresses[].pois` and `streets[].pois` are read together. `pois_nearby` is never read: a
+     * nearby business is not the place the driver named.
+     */
+    private fun parse(body: String): ParsedPlaces {
+        val root = JSONObject(body)
+        val results = placeListOf(root.optJSONArray("results"))
+        if (results.isNotEmpty()) return ParsedPlaces(results, BUCKET_RESULTS)
+        val addresses = bucketPlaces(root.optJSONArray("addresses"))
+        val streets = bucketPlaces(root.optJSONArray("streets"))
+        val fromBuckets = addresses + streets
+        return when {
+            fromBuckets.isEmpty() -> ParsedPlaces(emptyList(), BUCKET_NONE)
+            addresses.isNotEmpty() && streets.isNotEmpty() -> ParsedPlaces(fromBuckets, BUCKET_ADDRESSES_STREETS)
+            addresses.isNotEmpty() -> ParsedPlaces(fromBuckets, BUCKET_ADDRESSES)
+            else -> ParsedPlaces(fromBuckets, BUCKET_STREETS)
         }
+    }
+
+    /**
+     * Parses one `/res/v1/local/pois?ids=` body: the first LocationResult that parses from
+     * `results[]`, or from the top-level `pois[]` array the same endpoint is documented with.
+     * A positional `null` entry (an id Brave has no details for) is skipped, not fatal.
+     */
+    private fun parsePois(body: String): BravePlace? {
+        val root = JSONObject(body)
+        val results = root.optJSONArray("results") ?: root.optJSONArray("pois") ?: return null
+        return placeListOf(results).firstOrNull()
+    }
+
+    /** LocationResult objects of a `results` or `pois` array; a null, nameless or unparseable entry is skipped. */
+    private fun placeListOf(array: JSONArray?): List<BravePlace> {
+        if (array == null) return emptyList()
+        return (0 until array.length()).mapNotNull { index -> array.optJSONObject(index)?.let(::placeOf) }
+    }
+
+    /** LocationResult objects carried by the `pois` array of each address or street bucket entry. */
+    private fun bucketPlaces(array: JSONArray?): List<BravePlace> {
+        if (array == null) return emptyList()
+        return (0 until array.length()).flatMap { index ->
+            val entry = array.optJSONObject(index) ?: return@flatMap emptyList()
+            placeListOf(entry.optJSONArray("pois"))
+        }
+    }
+
+    private fun placeOf(obj: JSONObject): BravePlace? {
+        val name = obj.text("title")?.trim().orEmpty()
+        if (name.isEmpty()) return null
+        val coordinates = obj.optJSONArray("coordinates")
+        val lat = coordinates?.optDouble(0, Double.NaN)?.takeIf { it.isFinite() }
+        val lon = coordinates?.optDouble(1, Double.NaN)?.takeIf { it.isFinite() }
+        val openingHours = obj.optJSONObject("opening_hours")
+        val profile = obj.optJSONObject("profile")
+        return BravePlace(
+            id = obj.text("id")?.trim().orEmpty().ifEmpty { fallbackId(name, lat, lon) },
+            name = name,
+            address = obj.optJSONObject("postal_address")?.text("displayAddress")?.trim(),
+            latitude = lat,
+            longitude = lon,
+            phone = obj.optJSONObject("contact")?.text("telephone")?.trim(),
+            todayHours = BraveSearchClient.currentDayHours(openingHours),
+            rating = ratingOf(obj),
+            categories = categoriesOf(obj),
+            url = profile?.text("url")?.trim() ?: obj.text("url")?.trim(),
+        )
     }
 
     private fun ratingOf(obj: JSONObject): String? {
@@ -238,6 +329,15 @@ class BravePlacePoiClient @Inject constructor(
         const val MIN_POI_COUNT = 5
         const val MAX_POI_COUNT = 20
         const val SEARCH_COUNTRY_ALL = "ALL"
+        const val BRAVE_ID_PREFIX = "brave:"
+
+        /** [fallbackId] joins coordinates and the name with `|` when Brave gave no id; such an id is never sent. */
+        const val SYNTHETIC_ID_MARKER = "|"
+        const val BUCKET_RESULTS = "results"
+        const val BUCKET_ADDRESSES = "addresses"
+        const val BUCKET_STREETS = "streets"
+        const val BUCKET_ADDRESSES_STREETS = "addresses+streets"
+        const val BUCKET_NONE = "none"
         val QUERY_OF = mapOf(
             PoiKind.FUEL to "gas station",
             PoiKind.CHARGING to "electric vehicle charging station",
@@ -250,3 +350,6 @@ class BravePlacePoiClient @Inject constructor(
         )
     }
 }
+
+/** One parsed place-search body: the places and the response bucket they came from. */
+private data class ParsedPlaces(val places: List<BravePlace>, val bucket: String)

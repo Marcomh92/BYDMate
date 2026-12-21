@@ -16,6 +16,40 @@ class DumpDiagnosticsTest {
         assertTrue(args.contains("ThemeMode:*"))
     }
 
+    // D2.0: the settings block of the dump carries the normalized multistop wire. The writer
+    // itself needs a full Android runtime, so pin the emitted line at its source: the exact
+    // appendLine shape (normalized .wire), located inside the settings block right after the
+    // route navigator line. The rendered output is pinned by the header golden fixture and by
+    // the real-dump test in SettingsViewModelTest.
+    @Test
+    fun `diagnostic dump settings block prints the google multistop mode`() {
+        val source = listOf(
+            java.io.File("src/main/kotlin/com/bydmate/app/ui/settings/DiagnosticDumpWriter.kt"),
+            java.io.File("app/src/main/kotlin/com/bydmate/app/ui/settings/DiagnosticDumpWriter.kt"),
+        ).firstOrNull { it.isFile }?.readText()
+
+        assertTrue("dump writer source must be locatable from user.dir=${System.getProperty("user.dir")}", source != null)
+        val text = source!!
+        val lineShape = Regex(
+            """appendLine\("google_multistop_mode=".*?GoogleMultistopMode\.fromWire\(.*?KEY_GOOGLE_MULTISTOP_MODE.*?\)\.wire\)""",
+            RegexOption.DOT_MATCHES_ALL,
+        )
+        val lineAt = text.indexOf("google_multistop_mode=")
+        assertTrue("settings block must print the normalized multistop wire", lineShape.containsMatchIn(text))
+        assertTrue("the multistop line must exist", lineAt >= 0)
+        val settingsStart = text.indexOf("--- settings ---")
+        val nextSection = text.indexOf("--- tariff periods ---", settingsStart)
+        val navigatorAt = text.indexOf("route_navigator=")
+        assertTrue(
+            "the multistop line sits inside the settings block after route_navigator=",
+            settingsStart in 0 until lineAt && lineAt < nextSection && navigatorAt in settingsStart until lineAt,
+        )
+        assertTrue(
+            "the multistop line is adjacent to the route_navigator line",
+            lineAt - navigatorAt < 500,
+        )
+    }
+
     @Test
     fun `shouldCollectA11yDump returns false when connected and framework bound`() {
         val component = "com.bydmate.app/com.bydmate.app.cluster.SteeringWheelKeyService"

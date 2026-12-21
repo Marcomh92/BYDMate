@@ -41,6 +41,7 @@ import com.bydmate.app.data.repository.TripRepository
 import com.bydmate.app.data.vehicle.HelperBootstrap
 import com.bydmate.app.data.vehicle.HelperClient
 import com.bydmate.app.data.vehicle.SeatChannelStore
+import com.bydmate.app.navdata.NavigatorTextCapture
 import com.bydmate.app.service.UpdateChecker
 import com.bydmate.app.ui.setup.AssistantSettingsPort
 import com.bydmate.app.voice.TtsModelManager
@@ -101,6 +102,7 @@ class SettingsViewModelConnectionsTest {
     @After
     fun tearDown() {
         Dispatchers.resetMain()
+        NavigatorTextCapture.resetForTest()
     }
 
     // --- Fake DAOs (mirrors SettingsViewModelTest) ---
@@ -1292,6 +1294,42 @@ class SettingsViewModelConnectionsTest {
         assertFalse(reread.cardsEnabled())
         assertTrue(reread.confirmAllCalls())
         assertFalse(reread.announceCalls())
+    }
+
+    @Test fun `capture navigator text setter persists starts and stops the holder`() = runTest {
+        // D4.4: the setter stores the pref, starts/stops the in-memory holder, and the
+        // uiState flag follows the holder (the holder owns the 15-minute auto-off).
+        val voicePrefs = clearedVoicePrefs()
+        val vm = buildViewModel()
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertFalse("off by default", vm.uiState.value.captureNavigatorText)
+
+        vm.setCaptureNavigatorText(true)
+        assertTrue(vm.uiState.value.captureNavigatorText)
+        assertTrue(voicePrefs.getBoolean(AssistantSettings.KEY_CAPTURE_NAVIGATOR_TEXT, false))
+        assertTrue("enabling starts the holder", NavigatorTextCapture.isActive())
+
+        vm.setCaptureNavigatorText(false)
+        assertFalse(vm.uiState.value.captureNavigatorText)
+        assertFalse(voicePrefs.getBoolean(AssistantSettings.KEY_CAPTURE_NAVIGATOR_TEXT, true))
+        assertFalse("disabling stops the holder", NavigatorTextCapture.isActive())
+    }
+
+    @Test fun `a stored capture opt-in with an inactive holder is healed off on load`() = runTest {
+        // Process restart / auto-off: the in-memory holder is off, so the pref self-heals
+        // to false and the toggle reads off instead of lying.
+        val voicePrefs = clearedVoicePrefs()
+        NavigatorTextCapture.resetForTest()
+        AssistantSettings(voicePrefs).setCaptureNavigatorText(true)
+
+        val vm = buildViewModel()
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        assertFalse(vm.uiState.value.captureNavigatorText)
+        assertFalse(
+            "the pref heals back to false",
+            voicePrefs.getBoolean(AssistantSettings.KEY_CAPTURE_NAVIGATOR_TEXT, true),
+        )
     }
 
     @Test fun `setMemoryMaxFacts accepts in-range limits and rejects out-of-range ones unchanged`() = runTest {

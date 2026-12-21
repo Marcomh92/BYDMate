@@ -24,6 +24,7 @@ import com.bydmate.app.assistant.tools.ToolRisk
 import com.bydmate.app.assistant.tools.ToolSchema
 import com.bydmate.app.assistant.tools.ValidatedArgs
 import com.bydmate.app.assistant.tools.stringItem
+import com.bydmate.app.data.automation.GoogleMultistopMode
 import javax.inject.Inject
 
 /** Wire statuses of `navigate` (Section 4.7, Appendix A). */
@@ -36,6 +37,7 @@ enum class NavigateStatus {
     WORK_NOT_SET,
     NOT_FOUND,
     NO_ACTIVE_ROUTE,
+    NEEDS_FINAL_DESTINATION,
     NAVIGATOR_NOT_INSTALLED,
     LAUNCH_FAILED,
     UNSUPPORTED,
@@ -57,6 +59,14 @@ enum class NavigateStatus {
  * [RouteLauncherPort], so the configured navigator is honored (AV-10) and `eta_min` appears only
  * when the service computed an estimate. A text-only or approximate start reports
  * `approximate:true` with a hint naming what was used.
+ *
+ * Google Maps multi-stop (D2.2–D2.6): started and stop_added results expose the strategy `mode`,
+ * `guiding_to` and `relaunched`; the `legs` hint ("one stop at a time, the next leg starts
+ * automatically") is added only when the start carries via stops or a stop is added in `legs`
+ * mode; a `native` launch whose Start press was not confirmed is `preview_shown` with the stop
+ * count (never a failure); `add_stop` against untracked Maps guidance returns
+ * `needs_final_destination` plus `stop_ref`/`stop` when the stop resolved to an address
+ * candidate, so the model asks for the final destination and reuses the stop as `via` (D2.6).
  */
 class NavigateTool @Inject constructor(
     private val routeLauncher: RouteLauncherPort,
@@ -73,8 +83,9 @@ class NavigateTool @Inject constructor(
             "saved place name, an address as said, or \"lat,lon\"; for a person call " +
             "contact_details, for a business place_details, never pass their name as to. app: " +
             "only when the driver names a navigation app. Returns started (approximate:true + " +
-            "hint when text or an approximate match was used), stop_added, preview_shown, " +
-            "multiple (ask which candidate) or a failure such as home_not_set."
+            "hint when text or a loose match was used), stop_added, preview_shown, " +
+            "multiple (ask which) or a failure such as home_not_set. Maps legs: " +
+            "one stop per leg; native: all stops + Start."
 
     override val schema: ToolSchema = ToolSchema {
         string(
@@ -107,13 +118,17 @@ class NavigateTool @Inject constructor(
         val rawTo = args.string("to")?.trim().orEmpty()
         if (rawTo.isEmpty()) return ToolResult.invalidArgs("Parameter \"to\" must not be blank.")
         val resolver = DestinationResolver(
-            scope, routeLauncher, memory, savedPlaces, contacts, language = settings::voiceLanguage,
+            scope, routeLauncher, memory, savedPlaces, contacts,
+            language = settings::voiceLanguage,
+            navigatorId = settings::routeNavigator,
         )
         val mode = parseMode(args.enumValue("mode"))
+        var stopRef: String? = null
         var destinationApproximate = false
         val destination = when (val resolved = resolver.resolve(rawTo)) {
             is DestinationResolution.Resolved -> {
                 destinationApproximate = resolved.approximate
+                stopRef = registerStopCandidate(resolved, mode, scope)
                 resolved.destination
             }
             is DestinationResolution.Candidates -> return multipleResult(resolved, scope)
@@ -137,8 +152,15 @@ class NavigateTool @Inject constructor(
         return when (val outcome = routeLauncher.launch(request)) {
             is RouteLaunchOutcome.Started -> startedResult(outcome, destination, destinationApproximate, via)
             is RouteLaunchOutcome.StopAdded -> stopAddedResult(outcome)
-            is RouteLaunchOutcome.PreviewShown -> previewResult(outcome)
-            is RouteLaunchOutcome.Failure -> launchFailure(outcome.reason)
+            is RouteLaunchOutcome.PreviewShown -> ToolResult.ok(
+                NavigateStatus.PREVIEW_SHOWN,
+                "destination" to outcome.destination,
+                "provider" to outcome.provider,
+                "stop_count" to outcome.stopCount,
+                "mode" to outcome.mode,
+                hint = PREVIEW_SHOWN_HINT,
+            )
+            is RouteLaunchOutcome.Failure -> launchFailure(outcome.reason, stopRef, destination.label)
         }
     }
 
@@ -174,6 +196,29 @@ class NavigateTool @Inject constructor(
         )
     }
 
+    /**
+     * D2.6: registers the single address candidate an `add_stop` resolved to as a summary
+     * ADDRESS entity, returning the new ref so the follow-up `navigate mode=start` can pass the
+     * stop as `via=[<stop_ref>]`; null when this is not an `add_stop` or the destination did
+     * not come from an address candidate (a ref, slot, saved place, `lat,lon` or unresolved
+     * text).
+     */
+    private fun registerStopCandidate(
+        resolved: DestinationResolution.Resolved,
+        mode: RouteMode,
+        scope: CapabilityScope,
+    ): String? {
+        if (mode != RouteMode.ADD_STOP) return null
+        val candidate = resolved.candidate ?: return null
+        val entity = registerAddressCandidates(
+            listOf(candidate),
+            resolved.backend ?: name,
+            name,
+            scope,
+        ).single()
+        return entity.ref.value
+    }
+
     private fun startedResult(
         outcome: RouteLaunchOutcome.Started,
         destination: RouteDestination,
@@ -182,6 +227,13 @@ class NavigateTool @Inject constructor(
     ): ToolResult {
         val approximate = outcome.approximate || destinationApproximate || via.approximate ||
             destination is RouteDestination.Text || via.destinations.any { it is RouteDestination.Text }
+        val approximation = approximateHint(outcome.destination, destination, destinationApproximate, via, approximate)
+        // D2.3: the legs explanation only applies when the start actually carries via stops; a
+        // caller that reports `mode = legs` for a plain single-destination start gets no hint.
+        val legsHint = LEGS_MODE_HINT.takeIf {
+            outcome.mode == GoogleMultistopMode.LEGS.wire && via.destinations.isNotEmpty()
+        }
+        val hints = listOfNotNull(approximation, legsHint)
         return ToolResult.ok(
             NavigateStatus.STARTED,
             "destination" to outcome.destination,
@@ -193,7 +245,10 @@ class NavigateTool @Inject constructor(
             "range_ok" to outcome.assessment.rangeOk,
             "warnings" to outcome.warnings.takeIf { it.isNotEmpty() },
             "approximate" to true.takeIf { approximate },
-            hint = approximateHint(outcome.destination, destination, destinationApproximate, via, approximate),
+            "mode" to outcome.mode,
+            "guiding_to" to outcome.guidingTo,
+            "relaunched" to outcome.relaunched,
+            hint = hints.takeIf { it.isNotEmpty() }?.joinToString(" "),
         )
     }
 
@@ -241,18 +296,31 @@ class NavigateTool @Inject constructor(
         "arrival_battery_pct" to outcome.assessment.arrivalBatteryPct,
         "range_ok" to outcome.assessment.rangeOk,
         "warnings" to outcome.warnings.takeIf { it.isNotEmpty() },
+        "mode" to outcome.mode,
+        "guiding_to" to outcome.guidingTo,
+        "relaunched" to outcome.relaunched,
+        hint = LEGS_MODE_HINT.takeIf { outcome.mode == GoogleMultistopMode.LEGS.wire },
     )
 
-    private fun previewResult(outcome: RouteLaunchOutcome.PreviewShown): ToolResult = ToolResult.ok(
-        NavigateStatus.PREVIEW_SHOWN,
-        "destination" to outcome.destination,
-        "provider" to outcome.provider,
-    )
-
-    private fun launchFailure(reason: RouteLaunchFailure): ToolResult = when (reason) {
+    /**
+     * Maps a failed launch to its status; when D2.6 registered the `add_stop` stop ([stopRef]
+     * non-null) the `needs_final_destination` result carries `stop_ref` and `stop`
+     * ([stopLabel]) so the follow-up `navigate mode=start` can pass the stop as `via`.
+     */
+    private fun launchFailure(
+        reason: RouteLaunchFailure,
+        stopRef: String?,
+        stopLabel: String?,
+    ): ToolResult = when (reason) {
         RouteLaunchFailure.NO_ACTIVE_ROUTE -> ToolResult.fail(
             NavigateStatus.NO_ACTIVE_ROUTE,
             hint = "There is no active route to add a stop to. Start a route first or use mode start.",
+        )
+        RouteLaunchFailure.NEEDS_FINAL_DESTINATION -> ToolResult.fail(
+            NavigateStatus.NEEDS_FINAL_DESTINATION,
+            "stop_ref" to stopRef,
+            "stop" to stopLabel.takeIf { stopRef != null },
+            hint = NEEDS_FINAL_DESTINATION_HINT,
         )
         RouteLaunchFailure.NAVIGATOR_NOT_INSTALLED -> ToolResult.fail(
             NavigateStatus.NAVIGATOR_NOT_INSTALLED,
@@ -316,5 +384,18 @@ class NavigateTool @Inject constructor(
 
         /** Margin kept before [TOOL_TIMEOUT_MS] so the tool returns its result instead of timing out. */
         const val POST_LAUNCH_SAFETY_MS = 500L
+
+        /** D2.6: Maps guides a route the app did not start and does not expose its destination. */
+        const val NEEDS_FINAL_DESTINATION_HINT =
+            "Google Maps does not expose this route's destination. Ask the driver for the final " +
+                "destination, then call navigate with mode=start, destination=<final>, via=[<stop>]."
+
+        /** D2.4: the multi-stop preview is on screen but guidance was not confirmed. */
+        const val PREVIEW_SHOWN_HINT =
+            "The route with all stops is shown in Google Maps; tell the driver to tap Start."
+
+        /** D2.3: what `legs` mode does, so the model describes the route correctly. */
+        const val LEGS_MODE_HINT =
+            "Google Maps guides one stop at a time; the next leg starts automatically when you arrive."
     }
 }

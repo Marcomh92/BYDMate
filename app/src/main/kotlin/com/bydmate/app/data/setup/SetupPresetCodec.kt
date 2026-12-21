@@ -724,6 +724,7 @@ private object SetupFieldValidators {
             SetupField.SYSTEM_KNOB_PLAY_PAUSE to boolParser,
             SetupField.SYSTEM_ADB_RESTORE_ENABLED to boolParser,
             SetupField.SYSTEM_ROUTE_NAVIGATOR to strIn(navigators),
+            SetupField.SYSTEM_GOOGLE_MULTISTOP_MODE to strIn(setOf("legs", "native")),
             SetupField.ASSISTANT_VOICE_LANGUAGE to strIn(voiceLanguages),
             SetupField.ASSISTANT_AGENT_GENDER to strIn(setOf("m", "f")),
             SetupField.ASSISTANT_AGENT_PERSONA to strIn(personas),

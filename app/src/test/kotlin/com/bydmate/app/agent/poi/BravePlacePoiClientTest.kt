@@ -41,6 +41,7 @@ class BravePlacePoiClientTest {
         cache = PoiSearchCache()
         client = BravePlacePoiClient(OkHttpClient(), cache).also {
             it.endpoint = server.url("/res/v1/local/place_search").toString()
+            it.poisEndpoint = server.url("/res/v1/local/pois").toString()
             it.nowMs = { now }
         }
     }
@@ -279,6 +280,110 @@ class BravePlacePoiClientTest {
         server.enqueue(MockResponse().setBody(
             """{"results":[${placeJson()},${placeJson()}]}}"""))
         assertEquals(1, client.search(request(), "key", "ru").getOrThrow().size)
+    }
+
+    // --- buckets when results[] is empty (D5.1) ---
+
+    @Test fun `empty results reads addresses pois and keeps their phone`() = runTest {
+        server.enqueue(MockResponse().setBody(
+            """{"results":[],"addresses":[{"pois":[{"id":"a1","title":"Address Cafe",""" +
+                """"coordinates":[55.05,37.05],"contact":{"telephone":"+31 20 555 0100"}}]}],""" +
+                """"pois_nearby":[{"id":"near1","title":"Nearby Cafe","coordinates":[55.05,37.05]}]}"""))
+        val raw = runPlaceSearchRaw("key", BravePlaceQuery(query = "cafe"))
+        assertEquals(listOf("Address Cafe"), raw.map { it.name })
+        assertEquals("+31 20 555 0100", raw.single().phone)
+    }
+
+    @Test fun `empty results reads streets pois when there are no addresses`() = runTest {
+        server.enqueue(MockResponse().setBody(
+            """{"results":[],"streets":[{"pois":[{"id":"s1","title":"Street Bakery",""" +
+                """"coordinates":[55.05,37.05],"contact":{"telephone":"+31 20 555 0101"}}]}]}"""))
+        val raw = runPlaceSearchRaw("key", BravePlaceQuery(query = "bakery"))
+        assertEquals(listOf("Street Bakery"), raw.map { it.name })
+        assertEquals("+31 20 555 0101", raw.single().phone)
+    }
+
+    @Test fun `empty results merges addresses and streets pois in bucket order`() = runTest {
+        server.enqueue(MockResponse().setBody(
+            """{"results":[],""" +
+                """"addresses":[{"pois":[{"id":"a1","title":"Address Cafe","coordinates":[55.05,37.05]}]}],""" +
+                """"streets":[{"pois":[{"id":"s1","title":"Street Bakery","coordinates":[55.06,37.06]}]}]}"""))
+        val raw = runPlaceSearchRaw("key", BravePlaceQuery(query = "cafe"))
+        assertEquals(listOf("Address Cafe", "Street Bakery"), raw.map { it.name })
+    }
+
+    @Test fun `pois nearby alone is never read as the named place`() = runTest {
+        server.enqueue(MockResponse().setBody(
+            """{"results":[],"pois_nearby":[{"id":"near1","title":"Nearby Cafe",""" +
+                """"coordinates":[55.05,37.05],"contact":{"telephone":"+31 20 555 0102"}}]}"""))
+        assertTrue(runPlaceSearchRaw("key", BravePlaceQuery(query = "cafe")).isEmpty())
+    }
+
+    @Test fun `non-empty results win over the address and street buckets`() = runTest {
+        server.enqueue(MockResponse().setBody(
+            """{"results":[{"id":"r1","title":"Result Cafe","coordinates":[55.05,37.05]}],""" +
+                """"addresses":[{"pois":[{"id":"a1","title":"Address Cafe","coordinates":[55.05,37.05]}]}],""" +
+                """"streets":[{"pois":[{"id":"s1","title":"Street Bakery","coordinates":[55.05,37.05]}]}]}"""))
+        val raw = runPlaceSearchRaw("key", BravePlaceQuery(query = "cafe"))
+        assertEquals(listOf("Result Cafe"), raw.map { it.name })
+    }
+
+    @Test fun `null entry inside a bucket pois array is skipped not fatal`() = runTest {
+        server.enqueue(MockResponse().setBody(
+            """{"results":[],"addresses":[{"pois":[null,""" +
+                """{"id":"a1","title":"Address Cafe","coordinates":[55.05,37.05]}]}]}"""))
+        val raw = runPlaceSearchRaw("key", BravePlaceQuery(query = "cafe"))
+        assertEquals(listOf("Address Cafe"), raw.map { it.name })
+    }
+
+    // --- pois enrichment by id (D5.2) ---
+
+    @Test fun `pois by id strips the brave prefix and returns the trimmed phone`() = runTest {
+        server.enqueue(MockResponse().setBody(
+            """{"results":[{"id":"abc","title":"Cafe","coordinates":[55.05,37.05],""" +
+                """"contact":{"telephone":"  +31 20 555 0100  "}}]}"""))
+        val place = client.placeById("secret-key", "brave:abc")
+        assertEquals("+31 20 555 0100", place?.phone)
+        val req = server.takeRequest(5, TimeUnit.SECONDS)
+        assertNotNull(req)
+        assertEquals("/res/v1/local/pois", req!!.requestUrl!!.encodedPath)
+        assertEquals("abc", req!!.requestUrl!!.queryParameter("ids"))
+        assertEquals("secret-key", req!!.getHeader("X-Subscription-Token"))
+    }
+
+    @Test fun `pois by id reads the top level pois array`() = runTest {
+        server.enqueue(MockResponse().setBody(
+            """{"pois":[{"id":"abc","title":"Cafe","coordinates":[55.05,37.05],""" +
+                """"contact":{"telephone":"+31 20 555 0103"}}]}"""))
+        assertEquals("+31 20 555 0103", client.placeById("key", "abc")?.phone)
+    }
+
+    @Test fun `pois by id positional null entry yields null`() = runTest {
+        server.enqueue(MockResponse().setBody("""{"results":[null]}"""))
+        assertNull(client.placeById("key", "abc"))
+    }
+
+    @Test fun `pois by id skips a positional null and reads the next entry`() = runTest {
+        server.enqueue(MockResponse().setBody(
+            """{"results":[null,{"id":"abc","title":"Cafe","coordinates":[55.05,37.05],""" +
+                """"contact":{"telephone":"+31 20 555 0104"}}]}"""))
+        assertEquals("+31 20 555 0104", client.placeById("key", "abc")?.phone)
+    }
+
+    @Test fun `pois by id never sends a blank key or a synthetic id`() = runTest {
+        assertNull(client.placeById("   ", "abc"))
+        assertNull(client.placeById("key", "brave:55.05|37.05|Cafe"))
+        assertEquals(0, server.requestCount)
+    }
+
+    @Test fun `pois by id times out inside the detail budget and returns null`() = runBlocking {
+        assertEquals("default detail budget is 2 s", 2_000L, client.poisCallTimeoutMs)
+        client.poisCallTimeoutMs = 100L
+        server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
+        // Bounded: a client ignoring poisCallTimeoutMs would hang on NO_RESPONSE until this wrapper fires.
+        val place = withTimeout(5_000) { client.placeById("key", "abc") }
+        assertNull(place)
+        assertEquals(1, server.requestCount)
     }
 
     // --- cache ---

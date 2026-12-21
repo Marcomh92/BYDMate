@@ -16,10 +16,10 @@ import javax.inject.Named
 import javax.inject.Singleton
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 /**
@@ -32,48 +32,68 @@ import kotlinx.coroutines.withContext
  * provider degrades to an empty result. Columns are mapped adaptively (plain phonebook tables as
  * well as Contacts-style Data rows with MIME types) and contact data is never logged — diagnostics
  * carry counts/exception class names only.
+ *
+ * The read is one app-scoped single-flight job (D1.3): a slow vendor provider is no longer cut
+ * off by a caller's deadline, because the fetch keeps running in the background, fills the
+ * [CACHE_TTL_MS] snapshot cache and is joined by later callers. Only [clearCache] cancels it;
+ * the contacts prewarmer calls it on a Bluetooth ACL disconnect. A failed discovery or a failed
+ * read of every discovered authority is cached only for [FAILURE_RETRY_MS], like the PBAP failure
+ * window, so a transient provider failure does not suppress vendor lookups for five minutes.
  */
 @Singleton
 class VendorContactsSource @Inject constructor(
     @ApplicationContext context: Context,
     @Named("io") io: CoroutineDispatcher,
+    @Named("contacts") private val appScope: CoroutineScope = CoroutineScope(SupervisorJob() + io),
 ) {
 
     internal var contentResolver: ContentResolver = context.contentResolver
     internal var packageManager: PackageManager? = context.packageManager
     internal var authorityProvider: () -> List<String> = { discoverAuthorities() }
     internal var nowMs: () -> Long = { SystemClock.elapsedRealtime() }
+    internal var wallClockMs: () -> Long = { System.currentTimeMillis() }
     internal var cacheTtlMs: Long = CACHE_TTL_MS
+    internal var failureTtlMs: Long = FAILURE_RETRY_MS
     internal var ioDispatcher: CoroutineDispatcher = io
     private val ownPackage: String = context.packageName
-    private val mutex = Mutex()
-    @Volatile
-    private var cached: CachedContacts? = null
+    private val cache = ContactsLayerCache(appScope, { nowMs() }, { cacheTtlMs }, { failureTtlMs }) { loadAll() }
 
-    /** All readable contacts from discovered vendor providers (deduplicated, placeholder id 0). */
-    suspend fun contacts(): List<Contact> = withContext(ioDispatcher) {
-        mutex.withLock {
-            val now = nowMs()
-            cached?.let { entry ->
-                val age = now - entry.fetchedAtMs
-                if (age in 0..cacheTtlMs) return@withLock entry.contacts
-            }
-            val loaded = loadAll()
-            cached = CachedContacts(loaded, nowMs())
-            loaded
-        }
+    /**
+     * Returns the vendor phonebook, awaiting the app-scoped single-flight fetch until [deadlineMs].
+     *
+     * [deadlineMs] is an absolute epoch-millisecond instant; [Long.MAX_VALUE] waits for the fetch
+     * to finish. A fresh cache answers at once without starting a fetch. When the deadline passes
+     * while the fetch is still running, the result is [ContactsLayerOutcome.Loading] and the fetch
+     * continues in the background for the next caller.
+     */
+    suspend fun load(deadlineMs: Long = Long.MAX_VALUE): ContactsLayerOutcome = withContext(ioDispatcher) {
+        cache.load(deadlineMs, wallClockMs)
     }
 
-    /** Drops the vendor snapshot cache; tests and future provider-change hooks use it. */
-    internal fun clearCache() {
-        cached = null
+    /**
+     * All readable contacts from discovered vendor providers (deduplicated, placeholder id 0).
+     * A caller that stops waiting does not cancel the fetch; see [load].
+     */
+    suspend fun contacts(): List<Contact> = when (val outcome = load()) {
+        is ContactsLayerOutcome.Loaded -> outcome.contacts
+        ContactsLayerOutcome.Loading -> emptyList()
+        is ContactsLayerOutcome.Failed -> throw outcome.error
     }
 
-    private suspend fun loadAll(): List<Contact> {
+    /** True while the cached vendor snapshot is still within its TTL. */
+    fun hasFreshCache(): Boolean = cache.hasFresh()
+
+    /**
+     * Drops the vendor snapshot cache and cancels an in-flight fetch; tests and the contacts
+     * prewarmer's ACL-disconnect hook use it.
+     */
+    internal fun clearCache() = cache.clear()
+
+    private suspend fun loadAll(): List<Contact>? {
         val authorities = runCatching { authorityProvider() }.getOrElse { e ->
             if (e is CancellationException) throw e
             Log.w(TAG, "vendor authority discovery failed: ${e.javaClass.simpleName}")
-            emptyList()
+            return null
         }
         val merged = LinkedHashMap<String, Contact>()
         val ordered = authorities
@@ -82,16 +102,20 @@ class VendorContactsSource @Inject constructor(
             .distinct()
             .sortedBy { if (it in KNOWN_AUTHORITIES) 0 else 1 }
             .take(MAX_AUTHORITIES)
+        var failures = 0
         for (authority in ordered) {
             currentCoroutineContext().ensureActive()
-            val parsed = runCatching { readAuthority(authority) }.getOrElse { e ->
-                if (e is CancellationException) throw e
-                Log.w(TAG, "vendor provider read failed: ${e.javaClass.simpleName}")
-                emptyList()
+            val outcome = runCatching { readAuthority(authority) }
+            val error = outcome.exceptionOrNull()
+            if (error is CancellationException) throw error
+            if (error != null) {
+                Log.w(TAG, "vendor provider read failed: ${error.javaClass.simpleName}")
+                failures++
             }
-            for (contact in parsed) mergeInto(merged, contact)
+            for (contact in outcome.getOrDefault(emptyList())) mergeInto(merged, contact)
         }
         if (merged.isNotEmpty()) Log.d(TAG, "vendor contacts count=${merged.size}")
+        if (merged.isEmpty() && ordered.isNotEmpty() && failures == ordered.size) return null
         return merged.values.toList()
     }
 
@@ -317,27 +341,14 @@ class VendorContactsSource @Inject constructor(
             candidates.firstNotNullOfOrNull { names[it] }
     }
 
-    private data class CachedContacts(
-        val contacts: List<Contact>,
-        val fetchedAtMs: Long,
-    )
-
-    private fun parsePhoneType(raw: String?): Int {
-        val text = raw?.trim().orEmpty()
-        text.toIntOrNull()?.let { return it }
-        return when (text.uppercase(Locale.ROOT)) {
-            "MOBILE", "CELL" -> Phone.TYPE_MOBILE
-            "HOME" -> Phone.TYPE_HOME
-            "WORK" -> Phone.TYPE_WORK
-            "FAX" -> Phone.TYPE_FAX_WORK
-            "PAGER" -> Phone.TYPE_PAGER
-            else -> Phone.TYPE_OTHER
-        }
-    }
-
     companion object {
         private const val TAG = "VendorContacts"
-        private const val CACHE_TTL_MS = 60_000L
+
+        /** Vendor success TTL, aligned with the PBAP cache (D1.3). */
+        const val CACHE_TTL_MS = PbapContactsSource.CACHE_TTL_MS
+
+        /** Retry TTL after a failed vendor discovery or provider read, aligned with PBAP. */
+        const val FAILURE_RETRY_MS = PbapContactsSource.FAILURE_RETRY_MS
 
         /** Discovery is bounded to the first six authorities (known allowlist first) and 2000 rows each. */
         private const val MAX_AUTHORITIES = 6
@@ -350,5 +361,18 @@ class VendorContactsSource @Inject constructor(
             "$BYD_CALL_PACKAGE.phonebook",
         )
         private val RELEVANT_WORDS = listOf("contacts", "phonebook", "bluetooth")
+    }
+}
+
+private fun parsePhoneType(raw: String?): Int {
+    val text = raw?.trim().orEmpty()
+    text.toIntOrNull()?.let { return it }
+    return when (text.uppercase(Locale.ROOT)) {
+        "MOBILE", "CELL" -> Phone.TYPE_MOBILE
+        "HOME" -> Phone.TYPE_HOME
+        "WORK" -> Phone.TYPE_WORK
+        "FAX" -> Phone.TYPE_FAX_WORK
+        "PAGER" -> Phone.TYPE_PAGER
+        else -> Phone.TYPE_OTHER
     }
 }

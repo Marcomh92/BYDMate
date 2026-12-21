@@ -50,6 +50,32 @@ class BydBtCallStarterTest {
         verify(exactly = 0) { context.sendBroadcast(any()) }
     }
 
+    // A `#` in a dial code must be percent-encoded in the tel URI, never a fragment cut:
+    // the scheme-specific part decodes back to the exact dial string, `*` included.
+    @Test fun `a dial code hash is encoded in the tel uri and reaches the dialer intact`() = runTest {
+        val telecom = mockk<TelecomManager>()
+        every { telecom.isInCall } returns true
+        val context = mockk<Context>()
+        every { context.checkSelfPermission(any()) } returns PackageManager.PERMISSION_GRANTED
+        every { context.checkPermission(any(), any(), any()) } returns PackageManager.PERMISSION_GRANTED
+        every { context.getSystemService(TelecomManager::class.java) } returns telecom
+        every { context.startActivity(any()) } just Runs
+
+        val outcome = BydBtCallStarter(context).start("*123#")
+
+        assertTrue("an active call must never be claimed as ours: $outcome", outcome is CallOutcome.NeedsUserTap)
+        verify(exactly = 1) {
+            context.startActivity(
+                match {
+                    it.action == Intent.ACTION_DIAL &&
+                        it.dataString?.contains('#') == false &&
+                        it.data?.schemeSpecificPart == "*123#"
+                },
+            )
+        }
+        verify(exactly = 0) { context.sendBroadcast(any()) }
+    }
+
     @Test fun `no resolving receiver opens the dialer without broadcasting`() = runTest {
         val telecom = mockk<TelecomManager>()
         every { telecom.isInCall } returns false

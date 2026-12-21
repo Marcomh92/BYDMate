@@ -8,13 +8,14 @@ import com.bydmate.app.assistant.capabilities.places.toEntity
 import com.bydmate.app.assistant.capabilities.toActionOrigin
 import com.bydmate.app.assistant.capabilities.toPayload
 import com.bydmate.app.assistant.core.AssistantBudgets
-import com.bydmate.app.assistant.core.dialableNumber
+import com.bydmate.app.assistant.core.dialString
 import com.bydmate.app.assistant.entities.Entity
 import com.bydmate.app.assistant.entities.EntityKind
 import com.bydmate.app.assistant.entities.EntityLevel
 import com.bydmate.app.assistant.entities.EntityRef
 import com.bydmate.app.assistant.entities.ModelViews
 import com.bydmate.app.assistant.entities.Provenance
+import com.bydmate.app.assistant.ports.CONTACTS_LOADING_HINT
 import com.bydmate.app.assistant.ports.ContactDetailsOutcome
 import com.bydmate.app.assistant.ports.ContactDetailsRecord
 import com.bydmate.app.assistant.ports.ContactMatch
@@ -67,6 +68,9 @@ enum class CallStatus {
     TIMEOUT,
     UNAVAILABLE,
     FAILED,
+
+    /** The phonebook was still loading over Bluetooth at the search deadline (D1.4). */
+    CONTACTS_LOADING,
 }
 
 /**
@@ -81,6 +85,10 @@ enum class CallStatus {
  * call through [DialerPort.dial], reporting a post-announcement failure as an event. A second
  * `call` in the same turn fails with `already_called` instead of placing another call.
  *
+ * Every hop to [DialerPort] hands over the stored number exactly as the contact or place carries
+ * it: dialability is checked with `PhoneNumbers.dialString`, and what is dialed is the stored
+ * string, never a matching normal form (D6.2).
+ *
  * Outcome hints follow the turn's `cardsEnabled`: with cards on they may mention the confirmation
  * card and a tap; with cards off they offer the voice answer only (no `show_list`, no tap).
  * `choose_number` carries the tap promise only when the gate staged a confirmation proposal and
@@ -88,7 +96,10 @@ enum class CallStatus {
  * or with cards off, no number-picker card exists on that path.
  *
  * Resolution by `name` searches contacts first (unless `kind` is `place`), then places near the
- * car. On an open lookup (no `kind: contact`), a contacts failure for any reason other than a
+ * car. The contacts search passes an epoch-ms deadline of the remaining tool budget minus
+ * [AssistantBudgets.CONTACT_DEADLINE_MARGIN_MS]; a phonebook still loading at that deadline is
+ * answered with `contacts_loading` and the loading hint, without a place fallthrough (D1.2,
+ * D1.4). On an open lookup (no `kind: contact`), a contacts failure for any reason other than a
  * denied permission falls through to places; a denied permission stays an honest
  * `permission_denied`. Repeated lookups for the same contact lookup key or place provider id
  * reuse the stored entity and its ref, so a confirmation retry by name targets the ref the
@@ -106,13 +117,13 @@ class CallTool @Inject constructor(
     override val name: String = "call"
 
     override val description: String =
-        "Phone a contact or place. Give exactly one of ref or name, never both. With ref, pass " +
-            "ONLY ref (kind is only for name). \"Call them/him/her/it\" about a place or contact " +
-            "found or shown: use its ref; name only when no ref exists yet. By name: contacts " +
-            "first, then nearby places. number is a label or index as a string (\"mobile\", " +
-            "\"1\"), never JSON. Results: calling (app announces and dials; say nothing), " +
-            "needs_confirmation (ask \"Call <name>?\" and wait), choose_number (ask which number " +
-            "aloud; never show_list), multiple (ask which one), not_found. After a yes, pick or " +
+        "Phone a contact or place. Give one of ref or name, never both. With ref, pass ONLY ref " +
+            "(kind only with name). \"Call them/him/her/it\" about a place or contact: use its " +
+            "ref; name only when no ref exists. By name: contacts first, then nearby places. " +
+            "number is a label or index string (\"mobile\", \"1\"), never JSON. Results: calling " +
+            "(app announces and dials; say nothing), needs_confirmation (ask \"Call <name>?\" and " +
+            "wait), choose_number (which number; never show_list), multiple (which one), " +
+            "not_found, contacts_loading (still loading; retry shortly). After a yes, pick or " +
             "number, call again with the ref."
 
     override val schema: ToolSchema = ToolSchema {
@@ -127,7 +138,7 @@ class CallTool @Inject constructor(
     override val policy: ToolPolicy = ToolPolicy(
         risk = ToolRisk.SENSITIVE,
         concurrency = ToolConcurrency.EXCLUSIVE,
-        timeoutMs = 10_000L,
+        timeoutMs = AssistantBudgets.TOOL_TIMEOUT_MS,
         automation = ToolAutomation.DENIED,
     )
 
@@ -182,7 +193,9 @@ class CallTool @Inject constructor(
      * Searches contacts for [name]. Returns null when the caller may fall through to places: no
      * contact matched, or an open lookup (`kind == null`) failed for a reason other than a denied
      * permission. A denied permission is always `permission_denied`, and a contact-only lookup
-     * (`kind == contact`) reports every failure with its outcome-specific hint.
+     * (`kind == contact`) reports every failure with its outcome-specific hint. A phonebook that
+     * was still loading at the search deadline is always `contacts_loading` with the loading
+     * hint, never a place fallthrough.
      */
     private suspend fun searchContacts(
         name: String,
@@ -191,9 +204,14 @@ class CallTool @Inject constructor(
         scope: CapabilityScope,
         ctx: ToolContext,
     ): ToolResult? {
-        return when (val outcome = contacts.search(name, MAX_MATCHES)) {
+        val budgetMs = minOf(ctx.remainingBudgetMs(), policy.timeoutMs)
+        val deadlineMs = System.currentTimeMillis() +
+            (budgetMs - AssistantBudgets.CONTACT_DEADLINE_MARGIN_MS).coerceAtLeast(1L)
+        return when (val outcome = contacts.search(name, MAX_MATCHES, deadlineMs)) {
             is ContactSearchOutcome.Failure -> contactFailureOrFallThrough(outcome.reason, kind)
             is ContactSearchOutcome.Matches -> contactsMatched(outcome, kind, number, scope, ctx)
+            ContactSearchOutcome.Loading ->
+                ToolResult.fail(CallStatus.CONTACTS_LOADING, hint = CONTACTS_LOADING_HINT)
         }
     }
 
@@ -478,18 +496,20 @@ class CallTool @Inject constructor(
 
     /**
      * Checks dialability, claims the turn's single call slot and hands the harness a [DialRequest].
-     * The harness announces and then dials (Section 4.9); the tool itself never dials.
+     * The harness announces and then dials (Section 4.9); the tool itself never dials. The stored
+     * [rawNumber] is passed unchanged to [DialerPort]; the dialer applies the dial rule (D6.2).
      */
     private suspend fun placeCall(name: String, rawNumber: String, label: String?, scope: CapabilityScope): ToolResult {
-        val dialable = dialableNumber(rawNumber)
-            ?: return ToolResult.fail(CallStatus.NO_NUMBER, hint = NO_NUMBER_HINT)
-        val mode = when (dialer.preflight(dialable)) {
+        if (dialString(rawNumber) == null) {
+            return ToolResult.fail(CallStatus.NO_NUMBER, hint = NO_NUMBER_HINT)
+        }
+        val mode = when (dialer.preflight(rawNumber)) {
             DialPreflight.DirectCall -> DialMode.CALL
             DialPreflight.DialScreenOnly -> DialMode.DIAL_SCREEN
             DialPreflight.PermissionDenied -> return ToolResult.fail(CallStatus.PERMISSION_DENIED, hint = DIAL_PERMISSION_HINT)
             DialPreflight.Failed -> return ToolResult.fail(CallStatus.CALL_FAILED, hint = CALL_FAILED_HINT)
         }
-        val request = DialRequest(number = dialable, name = name, label = label, mode = mode)
+        val request = DialRequest(number = rawNumber, name = name, label = label, mode = mode)
         if (!scope.claimDial(request)) {
             return ToolResult.fail(CallStatus.ALREADY_CALLED, hint = ALREADY_CALLED_HINT)
         }

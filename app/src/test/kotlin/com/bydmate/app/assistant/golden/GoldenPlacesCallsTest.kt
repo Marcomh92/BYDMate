@@ -217,7 +217,7 @@ class GoldenPlacesCallsTest {
         assertTrue(output.startedCall)
         assertTrue(output.endsTurn)
         assertNotNull(output.pendingDial)
-        assertEquals("+31205550102", output.pendingDial!!.number)
+        assertEquals("+31 20 555 0102", output.pendingDial!!.number)
         assertEquals("Albert Heijn Damrak", output.callAnnouncement?.name)
         assertEquals(ListeningHint.CLOSE_AFTER_SPEECH, output.listening)
         assertTrue("the harness dials, never the tool round", fixture.ports.dialer.dialedNumbers.isEmpty())
@@ -254,7 +254,7 @@ class GoldenPlacesCallsTest {
         turn2.assertStatus("call", "calling")
         assertTrue(turn2.startedCall)
         assertNull("the model stays silent when calling", turn2.finalReply)
-        assertEquals("+31205550102", turn2.pendingDial!!.number)
+        assertEquals("+31 20 555 0102", turn2.pendingDial!!.number)
         fixture.assertHistoryValid("S4")
     }
 
@@ -286,7 +286,7 @@ class GoldenPlacesCallsTest {
         val turn2 = fixture.runner.run(TurnInput.voice("mobile"))
 
         turn2.assertStatus("call", "calling")
-        assertEquals("+31612344821", turn2.pendingDial!!.number)
+        assertEquals("+31 6 1234 4821", turn2.pendingDial!!.number)
         assertEquals("mobile", turn2.pendingDial!!.label)
         assertTrue(turn2.startedCall)
         fixture.assertHistoryValid("S5")
@@ -322,7 +322,7 @@ class GoldenPlacesCallsTest {
         val turn2 = fixture.runner.run(TurnInput.voice("Bakker"))
 
         turn2.assertStatus("call", "calling")
-        assertEquals("+31655553302", turn2.pendingDial!!.number)
+        assertEquals("+31 6 5555 3302", turn2.pendingDial!!.number)
         assertEquals("Jan Bakker", turn2.callAnnouncement?.name)
         assertTrue(turn2.startedCall)
         fixture.assertHistoryValid("S6")
@@ -361,7 +361,7 @@ class GoldenPlacesCallsTest {
         val turn2 = fixture.runner.run(TurnInput.voice("yes"))
 
         turn2.assertStatus("call", "calling")
-        assertEquals("+31205550102", turn2.pendingDial!!.number)
+        assertEquals("+31 20 555 0102", turn2.pendingDial!!.number)
         assertTrue("the harness dials, never the tool round", fixture.ports.dialer.dialedNumbers.isEmpty())
         fixture.assertHistoryValid("S4 text plus confirmation")
     }
@@ -456,7 +456,7 @@ class GoldenPlacesCallsTest {
         }
         val turn3 = fixture.runner.run(TurnInput.voice("Bakker"))
         turn3.assertStatus("call", "calling")
-        assertEquals("+31655553302", turn3.pendingDial!!.number)
+        assertEquals("+31 6 5555 3302", turn3.pendingDial!!.number)
         fixture.assertHistoryValid("S6 by-name repeats")
     }
 
@@ -530,7 +530,7 @@ class GoldenPlacesCallsTest {
         val turn2 = fixture.runner.run(TurnInput.voice("Bakker"))
 
         turn2.assertStatus("call", "calling")
-        assertEquals("+31655553302", turn2.pendingDial!!.number)
+        assertEquals("+31 6 5555 3302", turn2.pendingDial!!.number)
         assertTrue(turn2.startedCall)
         fixture.assertHistoryValid("S6b cards off")
     }

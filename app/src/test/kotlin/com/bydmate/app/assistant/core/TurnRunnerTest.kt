@@ -124,7 +124,7 @@ class TurnRunnerTest {
         assertTrue("a started call ends the turn; the model stays silent", output.endsTurn)
         assertNull(output.finalReply)
         assertNotNull("pendingDial carries the dial after the announcement", output.pendingDial)
-        assertEquals("+31205550140", output.pendingDial!!.number)
+        assertEquals("+31 20 555 0140", output.pendingDial!!.number)
         assertEquals("Jumbo Centrum", output.callAnnouncement?.name)
         assertEquals(ListeningHint.CLOSE_AFTER_SPEECH, output.listening)
         assertEquals("calling", output.toolOutcomes.single().status)
@@ -774,6 +774,7 @@ class TurnRunnerTest {
 
     private enum class FinalPendingStatus {
         NEEDS_CONFIRMATION, CHOOSE_NUMBER, MULTIPLE, BLOCKED_UNTRUSTED, BLOCKED_ANYTHING,
+        NEEDS_FINAL_DESTINATION,
     }
 
     @Test
@@ -785,6 +786,8 @@ class TurnRunnerTest {
             FinalPendingStatus.BLOCKED_UNTRUSTED to "blocked_untrusted",
             // An arbitrary blocked_* status pins the prefix branch, not one constant.
             FinalPendingStatus.BLOCKED_ANYTHING to "blocked_anything",
+            // D2.6: the model must get another round to ask for the final destination.
+            FinalPendingStatus.NEEDS_FINAL_DESTINATION to "needs_final_destination",
         )
         for ((status, wire) in expectedWire) {
             val tool = fakeTool(

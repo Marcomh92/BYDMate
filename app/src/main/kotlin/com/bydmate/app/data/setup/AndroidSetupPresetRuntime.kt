@@ -14,6 +14,7 @@ import com.bydmate.app.cluster.DEFAULT_SCALE_PCT
 import com.bydmate.app.cluster.MAX_PROJECTION_PCT
 import com.bydmate.app.cluster.NAVI_PACKAGE
 import com.bydmate.app.data.autoservice.AdbRestoreManager
+import com.bydmate.app.data.automation.GoogleMultistopMode
 import com.bydmate.app.data.automation.RouteNavigatorUris
 import com.bydmate.app.data.local.LocalePreferences
 import com.bydmate.app.data.repository.SettingsRepository
@@ -450,6 +451,11 @@ class AndroidSetupPresetRuntime(
         out[SetupField.SYSTEM_ADB_RESTORE_ENABLED] = SetupValue.Bool(adbRestoreManager.isEnabled())
         out[SetupField.SYSTEM_ROUTE_NAVIGATOR] = SetupValue.Str(
             RouteNavigatorUris.normalize(voice.getString(RouteNavigatorUris.KEY_ROUTE_NAVIGATOR, null)),
+        )
+        out[SetupField.SYSTEM_GOOGLE_MULTISTOP_MODE] = SetupValue.Str(
+            GoogleMultistopMode.fromWire(
+                voice.getString(RouteNavigatorUris.KEY_GOOGLE_MULTISTOP_MODE, null),
+            ).wire,
         )
         out[SetupField.ASSISTANT_VOICE_LANGUAGE] = SetupValue.Str(
             VoiceLanguage.fromCode(voice.getString(VoiceLanguage.PREF_KEY, null)).code,

@@ -40,11 +40,13 @@ import com.bydmate.app.R
 import com.bydmate.app.assistant.core.AssistantSettings
 import com.bydmate.app.assistant.memory.MemoryStore
 import com.bydmate.app.assistant.ports.AddressCandidate
+import com.bydmate.app.assistant.ports.COORD_PRECISION_EXACT
 import com.bydmate.app.assistant.ports.ComfortPreference
 import com.bydmate.app.assistant.ports.MemoryFact
 import com.bydmate.app.assistant.ports.MemoryTopic
 import com.bydmate.app.assistant.ports.PlaceSlot
 import com.bydmate.app.assistant.ports.RememberOutcome
+import com.bydmate.app.assistant.ports.keepsSlotCoordinates
 import com.bydmate.app.assistant.ports.normalizePlaceSlotLabel
 import com.bydmate.app.assistant.services.MemoryService
 import com.bydmate.app.ui.components.AppAlertDialog
@@ -602,6 +604,8 @@ private fun MemoryPlaceDialog(
     var address by remember(target) { mutableStateOf(initialSlot?.address.orEmpty()) }
     var lat by remember(target) { mutableStateOf(initialSlot?.lat) }
     var lon by remember(target) { mutableStateOf(initialSlot?.lon) }
+    // Source precision of the current coordinates: EXACT for a live fix, else the picked candidate's precision.
+    var coordPrecision by remember(target) { mutableStateOf(initialSlot?.coordPrecision) }
     var locationUnavailable by remember(target) { mutableStateOf(false) }
     // Save session of this dialog instance; 0 until the open effect obtains it.
     var saveSession by remember(target) { mutableStateOf(0L) }
@@ -689,6 +693,7 @@ private fun MemoryPlaceDialog(
                         address = newValue
                         lat = null
                         lon = null
+                        coordPrecision = null
                         locationUnavailable = false
                         if (memory.addressQuery != null) viewModel.clearMemoryAddressSearch()
                     },
@@ -709,6 +714,7 @@ private fun MemoryPlaceDialog(
                         } else {
                             lat = fix.lat
                             lon = fix.lon
+                            coordPrecision = COORD_PRECISION_EXACT
                             // Coordinates replace typed text so the slot links to a saved Place.
                             address = ""
                             locationUnavailable = false
@@ -737,9 +743,13 @@ private fun MemoryPlaceDialog(
                 PlaceSearchResults(
                     memory = memory,
                     onPick = { candidate ->
+                        val precision = candidate.precision.name
+                        // A house-number address matched weaker than HOUSE keeps its text only (D3.3).
+                        val keepCoordinates = keepsSlotCoordinates(candidate.formatted, precision)
                         address = candidate.formatted
-                        lat = candidate.lat
-                        lon = candidate.lon
+                        lat = if (keepCoordinates) candidate.lat else null
+                        lon = if (keepCoordinates) candidate.lon else null
+                        coordPrecision = precision
                         locationUnavailable = false
                         viewModel.clearMemoryAddressSearch()
                     },
@@ -772,6 +782,7 @@ private fun MemoryPlaceDialog(
                         lat = lat,
                         lon = lon,
                         session = saveSession,
+                        coordPrecision = coordPrecision,
                     )
                 },
             )

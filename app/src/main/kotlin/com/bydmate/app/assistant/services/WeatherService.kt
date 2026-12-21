@@ -106,7 +106,7 @@ class WeatherService @Inject constructor(
             is RouteStatusOutcome.Failure -> LocationResult.Failed(current.reason)
             RouteStatusOutcome.None -> LocationResult.Failed(PortFailure.NO_ROUTE)
             is RouteStatusOutcome.Active -> {
-                val destination = current.route.destination.trim()
+                val destination = current.route.destination?.trim().orEmpty()
                 if (destination.isEmpty()) return LocationResult.Failed(PortFailure.NO_ROUTE)
                 val direct = geocode(destination, language)
                 if (direct !is LocationResult.Failed) return direct

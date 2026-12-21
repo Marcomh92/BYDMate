@@ -56,6 +56,27 @@ class AndroidCallStarterTest {
         }
     }
 
+    // A `#` in a dial code must be percent-encoded in the tel URI, never a fragment cut:
+    // the scheme-specific part decodes back to the exact dial string, `*` included.
+    @Test fun `a dial code hash is encoded in the tel uri and reaches the dialer intact`() = runTest {
+        val telecom = mockk<TelecomManager>()
+        every { telecom.callCapablePhoneAccounts } returns emptyList()
+        val context = grantedContext(telecom)
+
+        val outcome = AndroidCallStarter(context).start("*123#")
+
+        assertTrue("expected a dial screen, not a placed call: $outcome", outcome is CallOutcome.NeedsUserTap)
+        verify(exactly = 1) {
+            context.startActivity(
+                match {
+                    it.action == Intent.ACTION_DIAL &&
+                        it.dataString?.contains('#') == false &&
+                        it.data?.schemeSpecificPart == "*123#"
+                },
+            )
+        }
+    }
+
     @Test fun `granted with a call-capable account places the call`() = runTest {
         val telecom = mockk<TelecomManager>()
         every { telecom.callCapablePhoneAccounts } returns listOf(mockk<PhoneAccountHandle>())

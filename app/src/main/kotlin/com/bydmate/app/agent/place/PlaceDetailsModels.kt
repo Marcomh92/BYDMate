@@ -22,7 +22,26 @@ internal data class PlaceDetails(
     val id: String = "",
     /** Backend-returned business phone number, trimmed; null when the backend gave none. */
     val phone: String? = null,
+    /**
+     * Places API `types` of the result as returned; empty when the backend gives none. The
+     * geocode chain derives the address precision from them (D3.1).
+     */
+    val types: List<String> = emptyList(),
 )
+
+/**
+ * How precisely a geocoded match locates the queried address (D3.1).
+ *
+ * [HOUSE] is a house-level match (a street number or a named building); [STREET] is a street
+ * without a house number; [AREA] is a locality, postcode or larger area; [UNKNOWN] is an
+ * unclassified backend result. Only [HOUSE] makes a house-number query an exact match (D3.2).
+ */
+enum class AddressPrecision {
+    HOUSE,
+    STREET,
+    AREA,
+    UNKNOWN,
+}
 
 /** Normalises a backend phone number to trimmed non-blank text, or null when absent. */
 internal fun placePhone(raw: String?): String? = raw?.trim()?.takeIf { it.isNotEmpty() }

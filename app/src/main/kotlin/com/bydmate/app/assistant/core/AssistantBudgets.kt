@@ -1,5 +1,6 @@
 package com.bydmate.app.assistant.core
 
+import com.bydmate.app.agent.contacts.CompositeContactsProvider
 import com.bydmate.app.assistant.llm.LlmBudgets
 
 /**
@@ -27,6 +28,46 @@ object AssistantBudgets {
 
     /** Detail-upgrade budget for `show_card` / `call` on a summary entity (Section 4.8). */
     const val DETAIL_UPGRADE_TIMEOUT_MS = 2_000L
+
+    /**
+     * Margin the lookup tools keep between their own timeout and the contacts deadline they hand
+     * to the contacts port, so a still-loading phonebook yields `contacts_loading` before the
+     * executor's framework timeout (D1.2).
+     */
+    const val CONTACT_DEADLINE_MARGIN_MS = 1_000L
+
+    /**
+     * Bound of the standard contacts provider layer in one composite contacts search (D1.2);
+     * defined by the contacts layer ([CompositeContactsProvider.PRIMARY_TIMEOUT_MS]).
+     */
+    const val PRIMARY_TIMEOUT_MS = CompositeContactsProvider.PRIMARY_TIMEOUT_MS
+
+    /** Delay after a Bluetooth ACL connect before the contacts prewarm runs (D1.5). */
+    const val PBAP_PREWARM_DELAY_MS = 30_000L
+
+    /**
+     * Google Maps `native` multi-stop: how long after pressing Start guidance must appear in the
+     * navdata hub before the launch is reported as the preview shown instead (D2.4).
+     */
+    const val NATIVE_START_CONFIRM_MS = 8_000L
+
+    /**
+     * Distance from an intermediate stop at which a `legs` route plan advances to its next leg:
+     * guidance removed within it counts as arrival, farther away as the driver's cancellation (D2.3).
+     */
+    const val LEG_ARRIVAL_RADIUS_METERS: Double = 300.0
+
+    /**
+     * How long a restored route plan stays tracked awaiting guidance of its own navigator
+     * family before it is cleared (D4.1).
+     */
+    const val RESTORED_ROUTE_CONFIRM_MS = 180_000L
+
+    /**
+     * How long an unconfirmed `native` preview plan stays tracked when no guidance appears
+     * after the preview was shown (D2.4).
+     */
+    const val PREVIEW_CONFIRM_WINDOW_MS = 120_000L
 
     /** Wait cue: silence in a turn that triggers the app's single short wait phrase (Section 4.10). */
     const val WAIT_CUE_MS = 2_500L

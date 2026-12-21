@@ -1,17 +1,19 @@
 package com.bydmate.app.assistant.services
 
 import android.util.Log
+import com.bydmate.app.agent.nav.GoogleMapsNavigationProvider
 import com.bydmate.app.agent.nav.NavigationStateStore
 import com.bydmate.app.agent.nav.guidanceFamily
 import com.bydmate.app.agent.nav.parseRouteCoordinates
-import com.bydmate.app.agent.nav.routeDestinationLabel
 import com.bydmate.app.agent.place.CurrentLocationSource
+import com.bydmate.app.assistant.core.AssistantBudgets
 import com.bydmate.app.assistant.core.ConversationEvent
 import com.bydmate.app.assistant.core.ConversationEvents
 import com.bydmate.app.assistant.ports.ActiveRoute
 import com.bydmate.app.assistant.ports.PortFailure
 import com.bydmate.app.assistant.ports.RouteStatusOutcome
 import com.bydmate.app.assistant.ports.RouteStatusPort
+import com.bydmate.app.data.automation.GoogleMultistopMode
 import com.bydmate.app.data.automation.PlaceGeometry
 import com.bydmate.app.data.remote.DiParsData
 import com.bydmate.app.navdata.NavGuidanceHub
@@ -40,16 +42,22 @@ import kotlin.math.roundToInt
  * numbers.
  *
  * The service also watches the route end in [scope], for the lifetime of the service, and queues
- * `route to <destination> ended: arrived | cancelled` for the next turn. Navdata silence never
+ * `route to <destination> ended: arrived | cancelled` (or `route ended: arrived | cancelled`
+ * when the destination is unknown) for the next turn. Navdata silence never
  * ends a route and never reads as `cancelled`, for either lane: Google Maps sends little ongoing
  * navdata and a stationary car gets no location updates. Both lanes end on the same kinds of
  * positive signals, and silently (no event) on the last two:
  * - an app-started route (in [NavigationStateStore]): the car within [ARRIVAL_RADIUS_METERS] of
- *   the destination coordinates, the navigation app's arrival maneuver (read after the route
- *   started, only while the hub guides the route's own navigator family), the guidance
- *   notification removed after the route was seen (the hub-level stamp, whichever lane merged the
- *   facts), a new route in the store, the car parked for [PARKED_END_MS] (silent), or the
- *   four-hour ceiling ([NavigationStateStore.MAX_ROUTE_AGE_MS]) once the car stands (silent);
+ *   the destination coordinates (the final destination only; intermediate stops advance through
+ *   [RouteLegAdvancer]), the navigation app's arrival maneuver (read after the route started,
+ *   only while the hub guides the route's own navigator family), the guidance notification
+ *   removed after the route was seen (the hub-level stamp, whichever lane merged the facts), a
+ *   new route in the store, the car parked for [PARKED_END_MS] (silent) counted as driving
+ *   since the current leg launched, or the four-hour ceiling
+ *   ([NavigationStateStore.MAX_ROUTE_AGE_MS]) once the car stands (silent); a `legs` plan with
+ *   pending stops is advanced leg by leg by [RouteLegAdvancer] first, and a restored plan that
+ *   its navigator's guidance never confirms within [AssistantBudgets.RESTORED_ROUTE_CONFIRM_MS]
+ *   or a native preview plan that sees no guidance by its preview deadline is cleared silently;
  * - a route only navdata reports (the driver started it in a navigation app): the arrival
  *   maneuver ([NavManeuverCodes.GAODE_ARRIVE], `arrived`), the notification removal
  *   (`cancelled`), the parked car (silent) or [NavGuidanceHub.STALE_ROUTE_MS] without any update
@@ -64,8 +72,9 @@ import kotlin.math.roundToInt
  * so a forgotten wire is a compile error instead of a silently missing route-end event: [events]
  * is the engine's event-queue sink ([NavigationEventSink.None] only in tests) and [scope] is the
  * application scope the watcher runs in. [location] supplies the current fix for the arrival
- * check; without it the arrival radius is not evaluated. [nowMs] is the seam for deterministic
- * tests.
+ * check; without it the arrival radius is not evaluated. [advancer] moves a `legs` route plan
+ * from one stop to the next; null leaves multi-stop plans to the plain end gates. [nowMs] is
+ * the seam for deterministic tests.
  */
 @Suppress("TooManyFunctions") // one small helper per status field of the active route
 class RouteStatusService(
@@ -74,6 +83,7 @@ class RouteStatusService(
     private val events: NavigationEventSink,
     scope: CoroutineScope,
     private val location: CurrentLocationSource? = null,
+    private val advancer: RouteLegAdvancer? = null,
 ) : RouteStatusPort {
 
     /** Test seam: wall clock for route age, ETA computation and event timestamps. */
@@ -173,9 +183,11 @@ class RouteStatusService(
     private fun staleRoute(now: Long): RouteStatusOutcome? {
         val reported = NavGuidanceHub.reportedRoute(now)?.takeIf { it.isStale } ?: return null
         val facts = reported.facts
+        val resolution = resolveRouteDestination(null, facts.destination)
         return RouteStatusOutcome.Active(
             ActiveRoute(
-                destination = routeDestinationLabel(null, facts.destination) ?: UNKNOWN_DESTINATION,
+                destination = resolution.label,
+                destinationReason = resolution.reason,
                 eta = facts.arrivalTime.trim().takeIf { it.isNotEmpty() },
                 isStale = true,
             ),
@@ -203,16 +215,40 @@ class RouteStatusService(
         val remainingKm = remainingDistanceKm(hub, facts)
         val remainingSec = remainingTimeSec(hub, facts)
         val verdict = rangeVerdict(remainingKm)
+        val resolution = resolveRouteDestination(tracked?.destination, facts.destination)
+        val currentTarget = cleanDestinationLabel(tracked?.currentTarget?.label)
         return ActiveRoute(
-            destination = routeDestinationLabel(tracked?.destination, facts.destination) ?: UNKNOWN_DESTINATION,
+            destination = resolution.label,
+            destinationReason = resolution.reason,
             eta = arrivalEta(now, facts, remainingSec),
             remainingMin = remainingMinutes(remainingSec),
             remainingKm = remainingKm,
             nextManeuver = nextManeuver(hub),
-            stops = tracked?.waypoints?.map { it.trim() }?.filter { it.isNotEmpty() }.orEmpty(),
+            stops = planStops(tracked),
             arrivalBatteryPct = verdict?.arrivalBatteryPct,
             rangeOk = verdict?.enough,
+            currentTarget = currentTarget,
+            etaScope = ETA_SCOPE_NEXT_STOP.takeIf {
+                currentTarget != null && currentTarget != resolution.label
+            },
         )
+    }
+
+    /**
+     * The remaining stops of [tracked]'s route plan after the current target (ending with the
+     * final destination); empty for a single-destination plan, and the legacy `waypoints` for a
+     * route without a plan. The current target is reported separately as
+     * `ActiveRoute.currentTarget`, never repeated in `stops`. Labels that are blank or look like
+     * coordinates are dropped.
+     */
+    private fun planStops(tracked: NavigationStateStore.Route?): List<String> {
+        val route = tracked ?: return emptyList()
+        val stops = if (route.currentTarget != null) {
+            route.remainingStops.map { it.label }
+        } else {
+            route.waypoints
+        }
+        return stops.mapNotNull { cleanDestinationLabel(it) }
     }
 
     /** Remaining distance reported by navdata: live guidance first, route facts second; null when unknown. */
@@ -275,26 +311,39 @@ class RouteStatusService(
         }
     }
 
-    private fun watchTick() {
+    private suspend fun watchTick() {
         val now = nowMs()
         val hub = NavGuidanceHub.snapshot(now)
         val facts = hub.routeFacts
         val hubFamily = NavGuidanceHub.activeFamily()
-        if (watchTrackedRoute(now, hub, hubFamily) == null) watchNavdataRoute(now, hub, facts)
+        val watchedNow = watchTrackedRoute(now, hub, hubFamily)
+        // A tick that advanced the plan keeps the advanced route tracked (state.current() is not
+        // null), so navdata must not be re-evaluated over it; an ended or absent route falls
+        // through to the navdata lane as before.
+        if (watchedNow == null && state.current() == null) watchNavdataRoute(now, hub, facts)
     }
 
     /**
      * Follows the app-started route in [NavigationStateStore] and ends it only on a positive
-     * signal: arrival within [ARRIVAL_RADIUS_METERS] of the destination coordinates, the
-     * navigation app's arrival maneuver (read after the route started) while the hub guides the
-     * route's own navigator family ([hubFamily]), the guidance notification removed after the
-     * route was seen, a new route in the store, the car parked for [PARKED_END_MS] (silent), or
-     * the four-hour ceiling once the car stands (silent). Navdata silence and another
-     * navigator's guidance leave it running.
+     * signal: arrival within [ARRIVAL_RADIUS_METERS] of the final destination coordinates (no
+     * intermediate stops left), the navigation app's arrival maneuver (read after the route
+     * started) while the hub guides the route's own navigator family ([hubFamily]), the
+     * guidance notification removed after the route was seen, a new route in the store, the car
+     * parked for [PARKED_END_MS] (silent) after driving since the current leg launched, or the
+     * four-hour ceiling once the car stands (silent). Navdata silence and another navigator's
+     * guidance leave it running.
+     *
+     * A restored plan is kept only when its navigator's guidance is seen within
+     * [AssistantBudgets.RESTORED_ROUTE_CONFIRM_MS] of the restore stamp, and a native preview
+     * plan only until its preview deadline without guidance; whichever expires is cleared
+     * silently first. A `legs` plan with stops left is then handed to [advancer]: a next leg
+     * being launched ([RouteLegAdvancer.Action.ADVANCED]) ends this tick without end gates, a
+     * driver cancellation far from the stop ([RouteLegAdvancer.Action.END_PLAN]) ends the plan
+     * as cancelled.
      *
      * @return the tracked route still being followed, or null when there is none.
      */
-    private fun watchTrackedRoute(
+    private suspend fun watchTrackedRoute(
         now: Long,
         hub: NavGuidanceHub.Snapshot,
         hubFamily: NavGuidanceHub.GuidanceFamily?,
@@ -302,52 +351,135 @@ class RouteStatusService(
         val stored = state.current()
         val previous = watched
         if (previous != null && !sameRoute(previous, stored)) {
-            watched = null
-            if (stored != null) {
-                Log.i(TAG, "route end gate: a new route replaced the tracked route")
-                endTrackedRoute(now, previous, arrived = false)
-            } else {
-                Log.i(TAG, "route end gate: tracked route was cleared by its launcher")
-                suppressNavdataRoute = true
-                trackedSinceMs = 0L
-            }
+            endReplacedRoute(now, previous, stored)
         }
-        val current = stored ?: return null
+        var current = stored ?: return null
         if (watched == null) {
             suppressNavdataRoute = true
             resetNavdataRoute()
             trackedSinceMs = current.startedAtMs
             resetParkedTracking()
             Log.i(TAG, "tracked route registered for the end watcher")
+        } else if (watched?.startedAtMs != current.startedAtMs) {
+            // A continuation whose launch stamp moved (new leg, add-stop relaunch): timers restart.
+            trackedSinceMs = current.startedAtMs
+            resetParkedTracking()
         }
+        current = watchPlanConfirmation(now, current, hub, hubFamily) ?: return null
         // Keep the watched snapshot current so a label commit or stop reissue is a continuation.
         watched = current
-        if (isPastCeilingAndStanding(now, current)) {
-            Log.i(TAG, "route end gate: four-hour ceiling reached, car not moving")
-            endTrackedRoute(now, current, arrived = false, isSilent = true)
-            return null
+        when (advancer?.onWatcherTick(now, current, hub, hubFamily)) {
+            RouteLegAdvancer.Action.ADVANCED -> return null
+            RouteLegAdvancer.Action.END_PLAN -> {
+                Log.i(TAG, "route end gate: guidance removed far from the intermediate stop")
+                endTrackedRoute(now, current, arrived = false)
+                return null
+            }
+            else -> Unit
         }
-        if (isArrivedAtDestination(current)) {
-            Log.i(TAG, "route end gate: car within ${ARRIVAL_RADIUS_METERS.toInt()} m of the destination")
-            endTrackedRoute(now, current, arrived = true)
-            return null
+        return watchEndGates(now, current, hub, hubFamily)
+    }
+
+    /** Ends [previous] when a different route replaced it, or forgets it when the launcher cleared it. */
+    private fun endReplacedRoute(
+        now: Long,
+        previous: NavigationStateStore.Route,
+        stored: NavigationStateStore.Route?,
+    ) {
+        watched = null
+        if (stored != null) {
+            Log.i(TAG, "route end gate: a new route replaced the tracked route")
+            endTrackedRoute(now, previous, arrived = false)
+        } else {
+            Log.i(TAG, "route end gate: tracked route was cleared by its launcher")
+            suppressNavdataRoute = true
+            trackedSinceMs = 0L
         }
-        if (isArrivalManeuverOf(current, hub, hubFamily)) {
-            Log.i(TAG, "route end gate: arrival maneuver seen")
-            endTrackedRoute(now, current, arrived = true)
-            return null
+    }
+
+    /**
+     * Applies the restore and preview confirmation windows to [route] (D4.1, D2.4): a restored
+     * plan is kept only once its navigator's guidance is seen within
+     * [AssistantBudgets.RESTORED_ROUTE_CONFIRM_MS] of its restore stamp (the stamp is then
+     * cleared so the plan behaves as an ordinary tracked route), and a native preview plan is
+     * kept only once guidance appears or until its preview deadline passes. A plan that expires
+     * is cleared silently through [endTrackedRoute] and null is returned.
+     */
+    private fun watchPlanConfirmation(
+        now: Long,
+        route: NavigationStateStore.Route,
+        hub: NavGuidanceHub.Snapshot,
+        hubFamily: NavGuidanceHub.GuidanceFamily?,
+    ): NavigationStateStore.Route? {
+        var current = route
+        val restoredAt = current.restoredAtMs
+        if (restoredAt != null) {
+            if (guidanceSeenSince(current, restoredAt, hub, hubFamily)) {
+                current = current.copy(restoredAtMs = null)
+                state.set(current)
+                Log.i(TAG, "restored route confirmed by its navigator's guidance")
+            } else if (now - restoredAt >= AssistantBudgets.RESTORED_ROUTE_CONFIRM_MS) {
+                Log.i(TAG, "route end gate: restored route not confirmed in time, cleared")
+                endTrackedRoute(now, current, arrived = false, isSilent = true)
+                return null
+            }
         }
-        if (isNotificationRemoved(now, current.guidanceFamily(), sinceMs = trackedSinceMs)) {
-            Log.i(TAG, "route end gate: guidance notification removed after the route was seen")
-            endTrackedRoute(now, current, arrived = false)
-            return null
-        }
-        if (isParkedLongEnough(now)) {
-            Log.i(TAG, "route end gate: car parked for ${PARKED_END_MS / 60_000L} min")
-            endTrackedRoute(now, current, arrived = false, isSilent = true)
-            return null
+        val previewDeadline = current.previewDeadlineMs
+        if (previewDeadline != null) {
+            if (guidanceSeenSince(current, current.startedAtMs, hub, hubFamily)) {
+                current = current.copy(previewDeadlineMs = null)
+                state.set(current)
+                Log.i(TAG, "native preview confirmed by guidance")
+            } else if (now >= previewDeadline) {
+                Log.i(TAG, "route end gate: preview plan expired without guidance, cleared")
+                endTrackedRoute(now, current, arrived = false, isSilent = true)
+                return null
+            }
         }
         return current
+    }
+
+    /** True when [hub] actively guides [route]'s own navigator family with an update at or after [sinceMs]. */
+    private fun guidanceSeenSince(
+        route: NavigationStateStore.Route,
+        sinceMs: Long,
+        hub: NavGuidanceHub.Snapshot,
+        hubFamily: NavGuidanceHub.GuidanceFamily?,
+    ): Boolean = hub.active && hubFamily == route.guidanceFamily() && hub.lastUpdateMs >= sinceMs
+
+    /** The plain end gates of a tracked route; null when one of them ended the route. */
+    private fun watchEndGates(
+        now: Long,
+        current: NavigationStateStore.Route,
+        hub: NavGuidanceHub.Snapshot,
+        hubFamily: NavGuidanceHub.GuidanceFamily?,
+    ): NavigationStateStore.Route? = when {
+        isPastCeilingAndStanding(now, current) -> {
+            Log.i(TAG, "route end gate: four-hour ceiling reached, car not moving")
+            endTrackedRoute(now, current, arrived = false, isSilent = true)
+            null
+        }
+        isArrivedAtDestination(current) -> {
+            Log.i(TAG, "route end gate: car within ${ARRIVAL_RADIUS_METERS.toInt()} m of the destination")
+            endTrackedRoute(now, current, arrived = true)
+            null
+        }
+        isArrivalManeuverOf(current, hub, hubFamily) -> {
+            Log.i(TAG, "route end gate: arrival maneuver seen")
+            endTrackedRoute(now, current, arrived = true)
+            null
+        }
+        isNotificationRemoved(now, current.guidanceFamily(), sinceMs = trackedSinceMs) -> {
+            Log.i(TAG, "route end gate: guidance notification removed after the route was seen")
+            endTrackedRoute(now, current, arrived = false)
+            null
+        }
+        isParkedLongEnough(now) -> {
+            Log.i(TAG, "route end gate: car parked for ${PARKED_END_MS / 60_000L} min")
+            endTrackedRoute(now, current, arrived = false, isSilent = true)
+            null
+        }
+        else -> current
     }
 
     /** True when [route] outlived [NavigationStateStore.MAX_ROUTE_AGE_MS] and the car is not moving. */
@@ -404,8 +536,15 @@ class RouteStatusService(
         parkedSinceMs = 0L
     }
 
-    /** True when the current fix is within [ARRIVAL_RADIUS_METERS] of the tracked destination. */
+    /**
+     * True when the current fix is within [ARRIVAL_RADIUS_METERS] of the tracked final
+     * destination and no intermediate stop is left; a `legs` plan's stops advance through
+     * [RouteLegAdvancer] instead, so its arrival gate waits for the final destination. A
+     * `native` plan's remaining stops are driven by Maps itself and its destination
+     * coordinates are the final destination's, so the gate applies.
+     */
     private fun isArrivedAtDestination(route: NavigationStateStore.Route): Boolean {
+        if (route.strategy == GoogleMultistopMode.LEGS && route.remainingStops.isNotEmpty()) return false
         val lat = route.destinationLat ?: return false
         val lon = route.destinationLon ?: return false
         val here = location?.current() ?: return false
@@ -415,13 +554,98 @@ class RouteStatusService(
     /**
      * Whether [other] continues the route [route] the watcher follows. A launch stamp still
      * equal is the same launch, whose destination the launcher may still be rewriting from the
-     * provider's routing text to the human label; a later stamp is an `add_stop` reissue for the
-     * same destination place or a new route.
+     * provider's routing text to the human label and whose plan it may be recording for the same
+     * launch; a later stamp is an `add_stop` reissue for the same destination place, or a plan
+     * changing leg or stop for the same final destination (a next leg launched by
+     * [RouteLegAdvancer], an appended stop before the final destination, or a relaunch when
+     * heading to the final destination), or a new route.
      */
     private fun sameRoute(route: NavigationStateStore.Route, other: NavigationStateStore.Route?): Boolean {
         if (other == null || other.providerId != route.providerId) return false
-        if (other.startedAtMs == route.startedAtMs) return other.waypoints == route.waypoints
-        return isStopReissue(route, other)
+        if (other.startedAtMs == route.startedAtMs) {
+            return other.waypoints == route.waypoints ||
+                isLaunchCommit(route, other) ||
+                isPlanContinuation(route, other)
+        }
+        return isStopReissue(route, other) || isPlanContinuation(route, other)
+    }
+
+    /**
+     * True when [other] is the same launch's plan commit: one side is the provider's stored
+     * routing text (no plan yet) and the other is the plan the launcher recorded for that same
+     * launch, whose current target carries that routing text.
+     */
+    private fun isLaunchCommit(route: NavigationStateStore.Route, other: NavigationStateStore.Route): Boolean {
+        if (route.currentTarget != null && other.currentTarget != null) return false
+        val plain = if (route.currentTarget == null) route else other
+        val plan = if (route.currentTarget == null) other else route
+        val target = plan.currentTarget ?: return false
+        return plain.destination == target.routingText && plain.waypoints.isEmpty()
+    }
+
+    /**
+     * True when [other] is a continuation of [route]'s route plan for the same final
+     * destination: the same stop queue, the next leg (the queue without its current target), a
+     * stop appended before the final destination, or a relaunch to a new stop when [route] was
+     * already heading to the final destination.
+     */
+    private fun isPlanContinuation(route: NavigationStateStore.Route, other: NavigationStateStore.Route): Boolean {
+        if (other.currentTarget == null) return isInFlightStopRelaunch(route, other)
+        if (!sameDestination(route, other)) return false
+        if (route.currentTarget == null) return isStopRelaunch(route, other)
+        val sameQueue = route.currentTarget == other.currentTarget &&
+            route.remainingStops == other.remainingStops
+        return sameQueue ||
+            isLegAdvance(route, other) ||
+            isStopAppend(route, other) ||
+            isStopRelaunch(route, other)
+    }
+
+    /**
+     * True when [other] is the provider's intermediate fresh route written while a Google stop
+     * relaunch is still committing its plan (the few non-suspending statements between
+     * `provider.execute` and the plan commit): [route] is a Google plan heading to its final
+     * destination and [other] is a fresh, unplanned route with a new stamp to the stop's
+     * routing text. A legacy route (no current target) keeps route-replacement semantics.
+     */
+    private fun isInFlightStopRelaunch(
+        route: NavigationStateStore.Route,
+        other: NavigationStateStore.Route,
+    ): Boolean {
+        if (other.providerId != GoogleMapsNavigationProvider.ID || other.currentTarget != null) return false
+        if (route.providerId != other.providerId || route.currentTarget == null) return false
+        if (route.remainingStops.isNotEmpty() || other.startedAtMs <= route.startedAtMs) return false
+        if (other.waypoints.isNotEmpty()) return false
+        return other.destination != route.destination
+    }
+
+    /**
+     * True when [other]'s current target is [route]'s next stop and the stops after it match.
+     * The stop matches by routing text and label (the identity [RouteLegAdvancer] adopts when
+     * it keeps a re-geocoded anchor), so an anchored text stop still counts as the same leg.
+     */
+    private fun isLegAdvance(route: NavigationStateStore.Route, other: NavigationStateStore.Route): Boolean {
+        val next = route.remainingStops.firstOrNull() ?: return false
+        val target = other.currentTarget ?: return false
+        if (target.routingText != next.routingText || target.label != next.label) return false
+        return route.remainingStops.drop(1) == other.remainingStops
+    }
+
+    /** True when [other] inserted one stop before the final destination, keeping target and earlier stops. */
+    private fun isStopAppend(route: NavigationStateStore.Route, other: NavigationStateStore.Route): Boolean {
+        if (other.currentTarget != route.currentTarget || route.remainingStops.isEmpty()) return false
+        if (other.remainingStops.size != route.remainingStops.size + 1) return false
+        return other.remainingStops.last() == route.remainingStops.last() &&
+            other.remainingStops.dropLast(2) == route.remainingStops.dropLast(1)
+    }
+
+    /** True when [route] headed to the final destination and [other] guides to a new stop before it. */
+    private fun isStopRelaunch(route: NavigationStateStore.Route, other: NavigationStateStore.Route): Boolean {
+        if (route.remainingStops.isNotEmpty()) return false
+        val final = route.currentTarget
+        if (final != null) return other.remainingStops == listOf(final)
+        // Legacy route heading to its final destination: the new stop first, then the same final.
+        return other.remainingStops.size == 1 && other.remainingStops[0].label == route.destination
     }
 
     /**
@@ -468,7 +692,7 @@ class RouteStatusService(
         resetNavdataRoute()
         NavGuidanceHub.forgetRoute(now)
         if (sameRoute(route, state.current())) state.clear()
-        if (!isSilent) emitEnded(now, route.destination.ifBlank { UNKNOWN_DESTINATION }, arrived)
+        if (!isSilent) emitEnded(now, cleanDestinationLabel(route.destination), arrived)
     }
 
     /**
@@ -500,7 +724,7 @@ class RouteStatusService(
             resetParkedTracking()
         }
         if (isLive) {
-            destination = routeDestinationLabel(null, facts.destination) ?: destination
+            destination = resolveRouteDestination(null, facts.destination).label ?: destination
             followLiveNavdataRoute(now, hub)
         } else {
             followSilentNavdataRoute(now)
@@ -535,7 +759,7 @@ class RouteStatusService(
     }
 
     private fun endNavdataRoute(now: Long, arrived: Boolean, isSilent: Boolean = false) {
-        val label = destination ?: UNKNOWN_DESTINATION
+        val label = destination
         resetNavdataRoute()
         suppressNavdataRoute = true
         NavGuidanceHub.forgetRoute(now)
@@ -547,8 +771,14 @@ class RouteStatusService(
         destination = null
     }
 
-    private fun emitEnded(now: Long, label: String, arrived: Boolean) {
-        events.emitSafely(ConversationEvent.of(ConversationEvents.routeEnded(label, arrived), atMs = now))
+    /** Queues the route-ended event for the next turn; a null [label] names no destination. */
+    private fun emitEnded(now: Long, label: String?, arrived: Boolean) {
+        val text = if (label != null) {
+            ConversationEvents.routeEnded(label, arrived)
+        } else {
+            "route ended: ${if (arrived) "arrived" else "cancelled"}"
+        }
+        events.emitSafely(ConversationEvent.of(text, atMs = now))
     }
 
     /**
@@ -571,8 +801,8 @@ class RouteStatusService(
         /** How often the route-end watcher reads the navdata hub (its guidance updates once a second). */
         const val WATCH_INTERVAL_MS: Long = 1_000L
 
-        /** Destination label used when neither the navdata sources nor the route store knows one. */
-        const val UNKNOWN_DESTINATION: String = "unknown destination"
+        /** [ActiveRoute.etaScope] when the ETA and distance cover only the current leg to the next stop. */
+        const val ETA_SCOPE_NEXT_STOP: String = "next_stop"
 
         /**
          * Distance from the tracked destination's coordinates at which the car counts as arrived;

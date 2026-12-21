@@ -41,6 +41,16 @@ class FakeRouteLauncherPort : RouteLauncherPort {
     var activeRoute: Boolean = false
     var installedAppLabels: List<String> = listOf("Waze")
 
+    // Wave B outcome fields (D2.5): echoed verbatim on started/stop_added/preview results.
+    var startedMode: String? = null
+    var startedGuidingTo: String? = null
+    var startedRelaunched: Boolean = false
+    var stopAddedMode: String? = null
+    var stopAddedGuidingTo: String? = null
+    var stopAddedRelaunched: Boolean = false
+    var previewStopCount: Int = 0
+    var previewMode: String? = null
+
     val launches: MutableList<RouteLaunchRequest> = mutableListOf()
     val resolveQueries: MutableList<String> = mutableListOf()
 
@@ -87,9 +97,17 @@ class FakeRouteLauncherPort : RouteLauncherPort {
         val label = request.destination.label
         val assessment = assessmentFor(label)
         return when (request.mode) {
-            RouteMode.START -> RouteLaunchOutcome.Started(provider, label, assessment)
-            RouteMode.ADD_STOP -> RouteLaunchOutcome.StopAdded(provider, label, assessment)
-            RouteMode.PREVIEW -> RouteLaunchOutcome.PreviewShown(provider, label)
+            RouteMode.START -> RouteLaunchOutcome.Started(
+                provider, label, assessment,
+                mode = startedMode, guidingTo = startedGuidingTo, relaunched = startedRelaunched,
+            )
+            RouteMode.ADD_STOP -> RouteLaunchOutcome.StopAdded(
+                provider, label, assessment,
+                mode = stopAddedMode, guidingTo = stopAddedGuidingTo, relaunched = stopAddedRelaunched,
+            )
+            RouteMode.PREVIEW -> RouteLaunchOutcome.PreviewShown(
+                provider, label, stopCount = previewStopCount, mode = previewMode,
+            )
         }
     }
 

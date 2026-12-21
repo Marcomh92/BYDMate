@@ -5,7 +5,6 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.net.Uri
 import android.os.Build
 import android.telecom.TelecomManager
 import android.util.Log
@@ -32,11 +31,11 @@ class BydBtCallStarter @Inject constructor(
     @ApplicationContext private val context: Context,
 ) : CallStarter {
 
-    override suspend fun start(normalizedNumber: String): CallOutcome {
+    override suspend fun start(number: String): CallOutcome {
         // Sampled before the dial: a call that was already up would satisfy the post-condition
         // below without this dial having placed anything, so it has to be part of the answer.
         val wasInCall = isCallActive()
-        val dial = Intent(Intent.ACTION_DIAL, Uri.parse("tel:$normalizedNumber"))
+        val dial = Intent(Intent.ACTION_DIAL, telUri(number))
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         val launched = runCatching {
             context.startActivity(dial)

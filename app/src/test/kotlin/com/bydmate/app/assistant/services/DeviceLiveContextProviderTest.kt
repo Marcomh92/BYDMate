@@ -231,7 +231,9 @@ class DeviceLiveContextProviderTest {
     }
 
     @Test
-    fun `a coordinate-only tracked destination yields unknown destination`() {
+    fun `a coordinate-only tracked destination is omitted never reported as coordinates or unknown`() {
+        // D4.2/INV-308: no readable label anywhere means the destination is null (omitted
+        // from <context route>), never the raw coordinates and never a fabricated label.
         navigation.set(
             NavigationStateStore.Route(
                 providerId = "google",
@@ -241,7 +243,48 @@ class DeviceLiveContextProviderTest {
             ),
         )
 
-        assertEquals("unknown destination", provider.current().route?.destination)
+        val route = provider.current().route
+        assertNull("a coordinate-only label must be omitted, not reported", route?.destination)
+    }
+
+    @Test
+    fun `a coordinate-only tracked destination yields to the facts destination`() {
+        NavGuidanceHub.updateRouteFacts(
+            NavRouteFacts(destination = "Facts place", updatedAtMs = NOW_MS),
+            family = NavGuidanceHub.GuidanceFamily.GOOGLE,
+            nowMs = NOW_MS,
+        )
+        navigation.set(
+            NavigationStateStore.Route(
+                providerId = "google",
+                destination = "52.387,4.646",
+                waypoints = emptyList(),
+                startedAtMs = NOW_MS,
+            ),
+        )
+
+        assertEquals("Facts place", provider.current().route?.destination)
+    }
+
+    @Test
+    fun `route facts without a destination yield an omitted destination`() {
+        // A Maps-started route: facts carry ETA and distance but no destination.
+        NavGuidanceHub.updateRouteFacts(
+            NavRouteFacts(
+                remainingTimeSec = 360,
+                remainingDistanceMeters = 2_150,
+                arrivalTime = "14:15",
+                source = "google_notification",
+                updatedAtMs = NOW_MS,
+            ),
+            family = NavGuidanceHub.GuidanceFamily.GOOGLE,
+            nowMs = NOW_MS,
+        )
+
+        val route = provider.current().route
+        assertNull("no source names a destination: it is omitted", route?.destination)
+        assertEquals("ETA and distance survive the omitted destination", "14:15", route?.eta)
+        assertEquals(2.2, route?.distanceKm)
     }
 
     @Test

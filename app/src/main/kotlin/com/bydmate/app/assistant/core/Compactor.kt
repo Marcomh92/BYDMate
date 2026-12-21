@@ -246,7 +246,14 @@ class Compactor {
             "end_conversation",
         )
         private val UNTRUSTED_TOOLS = setOf("web_search")
-        private val NON_TERMINAL_STATUSES = setOf("needs_confirmation", "choose_number", "multiple")
+        private val NON_TERMINAL_STATUSES =
+            setOf(
+                "needs_confirmation",
+                "choose_number",
+                "multiple",
+                "contacts_loading",
+                "needs_final_destination",
+            )
         private const val BLOCKED_STATUS_PREFIX = "blocked_"
 
         private fun describeProposal(action: String, target: ActionTarget, conversation: Conversation): String =

@@ -1,10 +1,34 @@
 package com.bydmate.app.assistant.memory
 
+import com.bydmate.app.agent.place.AddressPrecision
+import com.bydmate.app.assistant.entities.Entity
+import com.bydmate.app.assistant.entities.EntityKind
+import com.bydmate.app.assistant.entities.EntityLevel
+import com.bydmate.app.assistant.entities.EntityRef
+import com.bydmate.app.assistant.entities.Provenance
 import com.bydmate.app.assistant.fakes.FakePorts
 import com.bydmate.app.assistant.fakes.ScopeFixture
 import com.bydmate.app.assistant.fakes.validatedArgs
+import com.bydmate.app.assistant.ports.AddressCandidate
+import com.bydmate.app.assistant.ports.AddressLookupOutcome
+import com.bydmate.app.assistant.ports.ComfortOutcome
+import com.bydmate.app.assistant.ports.ComfortPreference
+import com.bydmate.app.assistant.ports.ForgetOutcome
 import com.bydmate.app.assistant.ports.GeoFix
+import com.bydmate.app.assistant.ports.MemoryChange
+import com.bydmate.app.assistant.ports.MemoryPort
 import com.bydmate.app.assistant.ports.MemoryTopic
+import com.bydmate.app.assistant.ports.PlaceSlot
+import com.bydmate.app.assistant.ports.PlaceSlotOutcome
+import com.bydmate.app.assistant.ports.PlaceSlotSaveOutcome
+import com.bydmate.app.assistant.ports.PlaceSlotWrite
+import com.bydmate.app.assistant.ports.PortFailure
+import com.bydmate.app.assistant.ports.RememberOutcome
+import com.bydmate.app.assistant.ports.SavedPlaceOutcome
+import com.bydmate.app.assistant.ports.SavedPlacesOutcome
+import com.bydmate.app.assistant.ports.SavedPlacesPort
+import com.bydmate.app.assistant.ports.normalizeCoordPrecision
+import com.bydmate.app.assistant.ports.normalizePlaceSlotLabel
 import com.bydmate.app.assistant.safety.ActionTarget
 import com.bydmate.app.assistant.safety.SensitiveActionKind
 import com.bydmate.app.assistant.tools.ToolOrigin
@@ -78,7 +102,7 @@ class MemoryToolsTest {
 
         assertEquals("saved", result.status)
         assertEquals("climate", json(result).getString("applies_to"))
-        assertEquals("20 degrees", ports.memory.comfortText(com.bydmate.app.assistant.ports.ComfortPreference.CLIMATE))
+        assertEquals("20 degrees", ports.memory.comfortText(ComfortPreference.CLIMATE))
     }
 
     @Test
@@ -236,22 +260,217 @@ class MemoryToolsTest {
     }
 
     @Test
-    fun `set_place from a spoken address saves the slot`() = runTest {
-        val ports = FakePorts()
-        val scope = ScopeFixture(driverSource = "I moved to Dorpsstraat 3, Bloemendaal")
-        val tool = SetPlaceTool(ports.memory, ports.savedPlaces, ports.location)
+    fun `set_place house-number address with an unclassified match saves text only and is approximate`() =
+        runTest {
+            val ports = FakePorts()
+            val scope = ScopeFixture(driverSource = "I moved to Dorpsstraat 3, Bloemendaal")
+            val tool = SetPlaceTool(ports.memory, ports.savedPlaces, ports.location)
+
+            val result = tool.execute(
+                validatedArgs(tool, """{"name":"home","address":"Dorpsstraat 3, Bloemendaal"}"""),
+                scope.context(),
+            )
+
+            // The fake geocoder candidate carries no precision (UNKNOWN): a house-number
+            // address matched below HOUSE is saved as address text only (D3.3), keeping the
+            // driver's own text so the navigator geocodes the full address itself (D3.4).
+            assertEquals("saved", result.status)
+            val body = json(result)
+            assertEquals("home", body.getString("name"))
+            assertEquals("Dorpsstraat 3, Bloemendaal", body.getString("address"))
+            assertFalse(body.getBoolean("has_coordinates"))
+            assertTrue(body.getBoolean("approximate"))
+            val slot = ports.memory.slot("home")!!
+            assertEquals("Dorpsstraat 3, Bloemendaal", slot.address)
+            assertNull(slot.lat)
+            assertNull(slot.lon)
+        }
+
+    @Test
+    fun `set_place house-level match saves coordinates with house precision and no approximate flag`() =
+        runTest {
+            val memory = CapturingMemoryPort()
+            val savedPlaces = StubSavedPlacesPort(
+                AddressCandidate(
+                    formatted = "Kerkstraat 12, Haarlem",
+                    lat = 52.38,
+                    lon = 4.65,
+                    precision = AddressPrecision.HOUSE,
+                ),
+            )
+            val scope = ScopeFixture(driverSource = "home is Kerkstraat 12, Haarlem")
+            val tool = SetPlaceTool(memory, savedPlaces, FakePorts().location)
+
+            val result = tool.execute(
+                validatedArgs(tool, """{"name":"home","address":"Kerkstraat 12, Haarlem"}"""),
+                scope.context(),
+            )
+
+            assertEquals("saved", result.status)
+            val body = json(result)
+            assertTrue(body.getBoolean("has_coordinates"))
+            assertFalse("an exact house match carries no approximate flag", body.has("approximate"))
+            val write = memory.savedWrite!!
+            assertEquals("Kerkstraat 12, Haarlem", write.address)
+            assertEquals(52.38, write.lat)
+            assertEquals(4.65, write.lon)
+            assertEquals("HOUSE", write.coordPrecision)
+        }
+
+    @Test
+    fun `set_place town-level match for a house-number address saves the spoken text only`() = runTest {
+        val memory = CapturingMemoryPort()
+        val savedPlaces = StubSavedPlacesPort(
+            AddressCandidate(
+                formatted = "Haarlem",
+                lat = 52.38,
+                lon = 4.65,
+                precision = AddressPrecision.AREA,
+            ),
+        )
+        val scope = ScopeFixture(driverSource = "home is Kerkstraat 12, Haarlem")
+        val tool = SetPlaceTool(memory, savedPlaces, FakePorts().location)
 
         val result = tool.execute(
-            validatedArgs(tool, """{"name":"home","address":"Dorpsstraat 3, Bloemendaal"}"""),
+            validatedArgs(tool, """{"name":"home","address":"Kerkstraat 12, Haarlem"}"""),
             scope.context(),
         )
 
         assertEquals("saved", result.status)
         val body = json(result)
-        assertEquals("home", body.getString("name"))
-        assertEquals("Dorpsstraat 3, Bloemendaal", body.getString("address"))
+        assertFalse(body.getBoolean("has_coordinates"))
+        assertTrue(body.getBoolean("approximate"))
+        val write = memory.savedWrite!!
+        assertEquals(
+            "the driver's house-number text is kept, not the town-level match text",
+            "Kerkstraat 12, Haarlem",
+            write.address,
+        )
+        assertNull("town-centre coordinates must never be saved for a house address", write.lat)
+        assertNull(write.lon)
+        assertNull(write.coordPrecision)
+    }
+
+    @Test
+    fun `set_place here saves coordinates with exact precision`() = runTest {
+        val ports = FakePorts()
+        ports.location.fix = GeoFix(lat = 52.374, lon = 4.899, isLive = true)
+        val memory = CapturingMemoryPort()
+        val scope = ScopeFixture(driverSource = "save this spot as home")
+        val tool = SetPlaceTool(memory, ports.savedPlaces, ports.location)
+
+        val result = tool.execute(
+            validatedArgs(tool, """{"name":"home","here":true}"""),
+            scope.context(),
+        )
+
+        assertEquals("saved", result.status)
+        val body = json(result)
         assertTrue(body.getBoolean("has_coordinates"))
-        assertEquals("Dorpsstraat 3, Bloemendaal", ports.memory.slot("home")!!.address)
+        assertFalse(body.has("approximate"))
+        assertEquals("EXACT", memory.savedWrite!!.coordPrecision)
+    }
+
+    @Test
+    fun `set_place from a place ref saves coordinates with exact precision`() = runTest {
+        val memory = CapturingMemoryPort()
+        val scope = ScopeFixture(driverSource = "save that cafe as koffie")
+        val ref = EntityRef.of(EntityKind.PLACE, 1)
+        scope.entities.put(
+            Entity.Place(
+                ref = ref,
+                level = EntityLevel.DETAIL,
+                provenance = Provenance("place_details", "fake-places", scope.turnId),
+                name = "Koffiehuis",
+                address = "Damrak 1, Amsterdam",
+                lat = 52.37,
+                lon = 4.89,
+            ),
+        )
+        val tool = SetPlaceTool(memory, FakePorts().savedPlaces, FakePorts().location)
+
+        val result = tool.execute(
+            validatedArgs(tool, """{"name":"koffie","ref":"${ref.value}"}"""),
+            scope.context(),
+        )
+
+        assertEquals("saved", result.status)
+        val body = json(result)
+        assertTrue(body.getBoolean("has_coordinates"))
+        assertFalse("a place ref with coordinates is exact (D3.3)", body.has("approximate"))
+        val write = memory.savedWrite!!
+        assertEquals("Damrak 1, Amsterdam", write.address)
+        assertEquals(52.37, write.lat)
+        assertEquals(4.89, write.lon)
+        assertEquals("EXACT", write.coordPrecision)
+    }
+
+    @Test
+    fun `set_place from a house-precision address ref saves coordinates with house precision`() = runTest {
+        val memory = CapturingMemoryPort()
+        val scope = ScopeFixture(driverSource = "home is Kerkstraat 12, Haarlem")
+        val ref = EntityRef.of(EntityKind.ADDRESS, 1)
+        scope.entities.put(
+            Entity.Address(
+                ref = ref,
+                level = EntityLevel.DETAIL,
+                provenance = Provenance("navigate", "fake-geocoder", scope.turnId),
+                formatted = "Kerkstraat 12, Haarlem",
+                lat = 52.38,
+                lon = 4.65,
+                precision = AddressPrecision.HOUSE,
+            ),
+        )
+        val tool = SetPlaceTool(memory, FakePorts().savedPlaces, FakePorts().location)
+
+        val result = tool.execute(
+            validatedArgs(tool, """{"name":"home","ref":"${ref.value}"}"""),
+            scope.context(),
+        )
+
+        assertEquals("saved", result.status)
+        val body = json(result)
+        assertTrue(body.getBoolean("has_coordinates"))
+        assertFalse("a house-level address ref is exact (D3.2/D3.3)", body.has("approximate"))
+        val write = memory.savedWrite!!
+        assertEquals("Kerkstraat 12, Haarlem", write.address)
+        assertEquals(52.38, write.lat)
+        assertEquals(4.65, write.lon)
+        assertEquals("HOUSE", write.coordPrecision)
+    }
+
+    @Test
+    fun `set_place from an area-precision address ref saves the address text only`() = runTest {
+        val memory = CapturingMemoryPort()
+        val scope = ScopeFixture(driverSource = "home is Kerkstraat 12, Haarlem")
+        val ref = EntityRef.of(EntityKind.ADDRESS, 1)
+        scope.entities.put(
+            Entity.Address(
+                ref = ref,
+                level = EntityLevel.DETAIL,
+                provenance = Provenance("navigate", "fake-geocoder", scope.turnId),
+                formatted = "Kerkstraat 12, Haarlem",
+                lat = 52.38,
+                lon = 4.65,
+                precision = AddressPrecision.AREA,
+            ),
+        )
+        val tool = SetPlaceTool(memory, FakePorts().savedPlaces, FakePorts().location)
+
+        val result = tool.execute(
+            validatedArgs(tool, """{"name":"home","ref":"${ref.value}"}"""),
+            scope.context(),
+        )
+
+        assertEquals("saved", result.status)
+        val body = json(result)
+        assertFalse(body.getBoolean("has_coordinates"))
+        assertTrue("an area-level match for a house-number address is approximate (D3.3)", body.getBoolean("approximate"))
+        val write = memory.savedWrite!!
+        assertEquals("Kerkstraat 12, Haarlem", write.address)
+        assertNull("area-level coordinates must not be saved for a house-number address", write.lat)
+        assertNull(write.lon)
+        assertNull(write.coordPrecision)
     }
 
     @Test
@@ -326,7 +545,7 @@ class MemoryToolsTest {
     fun `set_place budget refusal surfaces memory_full with the oldest ids and stores nothing`() = runTest {
         val ports = FakePorts()
         ports.memory.forcedPlaceSaveOutcome =
-            com.bydmate.app.assistant.ports.PlaceSlotSaveOutcome.MemoryFull(listOf("m1", "m2"))
+            PlaceSlotSaveOutcome.MemoryFull(listOf("m1", "m2"))
         val scope = ScopeFixture(driverSource = "home is Dorpsstraat 3, Bloemendaal")
         val tool = SetPlaceTool(ports.memory, ports.savedPlaces, ports.location)
 
@@ -380,7 +599,7 @@ class MemoryToolsTest {
     fun `remember comfort budget refusal surfaces memory_full without storing`() = runTest {
         val ports = FakePorts()
         ports.memory.forcedComfortOutcome =
-            com.bydmate.app.assistant.ports.RememberOutcome.MemoryFull(emptyList())
+            RememberOutcome.MemoryFull(emptyList())
         val scope = ScopeFixture(driverSource = "remember I like it at 20 degrees")
         val tool = RememberTool(ports.memory)
 
@@ -394,7 +613,77 @@ class MemoryToolsTest {
         assertTrue(
             json(result).getString("hint").contains("Forget an old fact first"),
         )
-        assertNull(ports.memory.comfortText(com.bydmate.app.assistant.ports.ComfortPreference.CLIMATE))
+        assertNull(ports.memory.comfortText(ComfortPreference.CLIMATE))
     }
 
+    /** [SavedPlacesPort] whose address lookup always returns the one seeded [candidate]. */
+    private class StubSavedPlacesPort(private val candidate: AddressCandidate) : SavedPlacesPort {
+
+        override suspend fun findSavedPlace(name: String): SavedPlaceOutcome = SavedPlaceOutcome.NotFound
+
+        override suspend fun listSavedPlaces(): SavedPlacesOutcome =
+            SavedPlacesOutcome.Places(emptyList())
+
+        override suspend fun lookupAddress(query: String): AddressLookupOutcome =
+            AddressLookupOutcome.Candidates(listOf(candidate), "stub-geocoder")
+    }
+
+    /**
+     * [MemoryPort] capturing the last [PlaceSlotWrite] so precision tests can assert what
+     * `set_place` asked to store; reads and other writes are inert stubs.
+     */
+    private class CapturingMemoryPort : MemoryPort {
+
+        var savedWrite: PlaceSlotWrite? = null
+            private set
+
+        private var slot: PlaceSlot? = null
+
+        override suspend fun placeSlot(label: String): PlaceSlotOutcome =
+            slot?.let(PlaceSlotOutcome::Found) ?: PlaceSlotOutcome.NotSet
+
+        override suspend fun savePlaceSlot(write: PlaceSlotWrite): PlaceSlotSaveOutcome {
+            savedWrite = write
+            val saved = PlaceSlot(
+                label = normalizePlaceSlotLabel(write.label),
+                address = write.address,
+                lat = write.lat,
+                lon = write.lon,
+                source = write.source,
+                coordPrecision = normalizeCoordPrecision(write.coordPrecision),
+            )
+            slot = saved
+            return PlaceSlotSaveOutcome.Saved(saved)
+        }
+
+        override suspend fun rememberFact(
+            text: String,
+            topic: MemoryTopic,
+            source: String,
+        ): RememberOutcome = RememberOutcome.Saved("m1")
+
+        override suspend fun updateFact(
+            id: String,
+            text: String,
+            topic: MemoryTopic?,
+            source: String,
+        ): RememberOutcome = RememberOutcome.Failure(PortFailure.FAILED)
+
+        override suspend fun setComfort(
+            preference: ComfortPreference,
+            text: String,
+            source: String,
+        ): RememberOutcome = RememberOutcome.Saved(null)
+
+        override suspend fun comfort(preference: ComfortPreference): ComfortOutcome =
+            ComfortOutcome.Value(null)
+
+        override suspend fun forgetFact(id: String): ForgetOutcome = ForgetOutcome.NotFound
+
+        override suspend fun forgetAll(): ForgetOutcome = ForgetOutcome.Forgotten
+
+        override suspend fun conversationChanges(): List<MemoryChange> = emptyList()
+
+        override suspend fun clearConversationChanges() = Unit
+    }
 }

@@ -194,7 +194,9 @@ object NavA11yFeed {
      *  counts do not apply. The weaker [GoogleMapsA11yExtractor.Result.Panel] keeps a live route
      *  alive through a repaint without asserting a maneuver; anything else counts as a lost read. */
     private fun readGoogleWindow(root: AccessibilityNodeInfo, nowMs: Long, src: String): Boolean =
-        when (val result = GoogleMapsA11yExtractor.read(root)) {
+        when (val result = GoogleMapsA11yExtractor.read(root) { texts ->
+            NavigatorTextCapture.record("a11y_panel_texts", texts)
+        }) {
             is GoogleMapsA11yExtractor.Result.Guidance -> {
                 NavGuidanceHub.updateGoogle(result.data, nowMs)
                 lastGoogleGuidanceMs = nowMs

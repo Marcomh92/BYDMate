@@ -3,6 +3,7 @@ package com.bydmate.app.ui.settings
 import android.content.Context
 import androidx.annotation.StringRes
 import com.bydmate.app.R
+import com.bydmate.app.data.automation.GoogleMultistopMode
 import com.bydmate.app.data.automation.RouteNavigatorUris
 import com.bydmate.app.data.charging.ChargeConnector
 import com.bydmate.app.data.repository.SettingsRepository
@@ -97,10 +98,11 @@ object SetupPresetLabels {
         SetupField.SPLIT_WIDE_PKG to R.string.settings_split_wide_app_title,
         SetupField.SPLIT_NARROW_PKG to R.string.settings_split_narrow_app_title,
         SetupField.SPLIT_NARROW_SIDE to R.string.settings_preset_field_split_narrow_side,
-        // System (3)
+        // System (4)
         SetupField.SYSTEM_KNOB_PLAY_PAUSE to R.string.settings_knob_play_pause_title,
         SetupField.SYSTEM_ADB_RESTORE_ENABLED to R.string.settings_adb_restore_title,
         SetupField.SYSTEM_ROUTE_NAVIGATOR to R.string.settings_route_navigator_label,
+        SetupField.SYSTEM_GOOGLE_MULTISTOP_MODE to R.string.settings_assistant_google_multistop_mode_label,
         // Assistant (7)
         SetupField.ASSISTANT_VOICE_LANGUAGE to R.string.settings_assistant_lang_page_title,
         SetupField.ASSISTANT_AGENT_GENDER to R.string.settings_preset_field_agent_gender,
@@ -160,6 +162,10 @@ object SetupPresetLabels {
             RouteNavigatorUris.DGIS to R.string.settings_route_navigator_dgis,
             RouteNavigatorUris.MAPS to R.string.settings_route_navigator_maps,
             RouteNavigatorUris.WAZE to R.string.settings_route_navigator_waze,
+        ),
+        SetupField.SYSTEM_GOOGLE_MULTISTOP_MODE to mapOf(
+            GoogleMultistopMode.LEGS.wire to R.string.settings_assistant_google_multistop_mode_legs,
+            GoogleMultistopMode.NATIVE.wire to R.string.settings_assistant_google_multistop_mode_native,
         ),
         SetupField.ASSISTANT_AGENT_GENDER to mapOf(
             "m" to R.string.settings_agent_gender_male,

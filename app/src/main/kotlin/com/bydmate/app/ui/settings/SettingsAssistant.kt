@@ -70,6 +70,7 @@ import com.bydmate.app.assistant.core.AssistantSettings
 import com.bydmate.app.assistant.core.CardTextSize
 import com.bydmate.app.assistant.core.ReplyStyle
 import com.bydmate.app.cluster.DEFAULT_VOICE_KEYCODE
+import com.bydmate.app.data.automation.GoogleMultistopMode
 import com.bydmate.app.data.automation.RouteNavigatorUris
 import com.bydmate.app.diagnostics.Trace
 import com.bydmate.app.diagnostics.TraceArea
@@ -876,6 +877,36 @@ private fun AssistantPersonaAndRoutingCard(state: SettingsUiState, viewModel: Se
                 ),
                 selectedIndex = routeNavigatorIds.indexOf(state.routeNavigator).coerceAtLeast(0),
                 onSelect = { viewModel.setRouteNavigator(routeNavigatorIds[it]) },
+            )
+            if (state.routeNavigator == RouteNavigatorUris.GOOGLE) {
+                SettingDivider()
+                val multistopModes = GoogleMultistopMode.entries
+                SettingChipRow(
+                    title = stringResource(R.string.settings_assistant_google_multistop_mode_label),
+                    description = stringResource(R.string.settings_assistant_google_multistop_mode_hint),
+                    options = multistopModes.map { mode ->
+                        stringResource(
+                            when (mode) {
+                                GoogleMultistopMode.LEGS ->
+                                    R.string.settings_assistant_google_multistop_mode_legs
+                                GoogleMultistopMode.NATIVE ->
+                                    R.string.settings_assistant_google_multistop_mode_native
+                            },
+                        )
+                    },
+                    selectedIndex = multistopModes.indexOf(state.googleMultistopMode).coerceAtLeast(0),
+                    onSelect = { index ->
+                        multistopModes.getOrNull(index)?.let { viewModel.setGoogleMultistopMode(it) }
+                    },
+                )
+            }
+            SettingDivider()
+            SettingToggleRow(
+                title = stringResource(R.string.settings_assistant_capture_navigator_text_label),
+                description = stringResource(R.string.settings_assistant_capture_navigator_text_hint),
+                checked = state.captureNavigatorText,
+                onCheckedChange = { viewModel.setCaptureNavigatorText(it) },
+                traceId = "assistant_capture_navigator_text",
             )
             SettingDivider()
             val poiSourceIds = listOf(POI_SOURCE_AUTO, POI_SOURCE_OSM, POI_SOURCE_GOOGLE, POI_SOURCE_BRAVE)

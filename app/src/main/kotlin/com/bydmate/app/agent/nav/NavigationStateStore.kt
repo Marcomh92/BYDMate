@@ -1,5 +1,7 @@
 package com.bydmate.app.agent.nav
 
+import com.bydmate.app.agent.place.AddressPrecision
+import com.bydmate.app.data.automation.GoogleMultistopMode
 import com.bydmate.app.navdata.NavGuidanceHub
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -12,11 +14,35 @@ import javax.inject.Singleton
  * replaces a route and cleared when it clears one or loses route certainty (for example a
  * search-only fallback). A route the driver started by hand is deliberately unknown here: callers
  * must ask instead of guessing a destination.
+ *
+ * Every [set] mirrors the route to [persistence] and [clear] removes the stored copy. On
+ * construction a stored route younger than [MAX_ROUTE_AGE_MS] is restored, so a process restart
+ * keeps the plan; such a route carries the restore stamp in [Route.restoredAtMs].
  */
 @Singleton
-class NavigationStateStore @Inject constructor() {
+class NavigationStateStore @Inject constructor(
+    private val persistence: RoutePlanPersistence,
+) {
+
+    /** Process-local store with [NoOpRoutePlanPersistence]; used by standalone code and tests. */
+    constructor() : this(NoOpRoutePlanPersistence)
 
     /**
+     * One stop of the route plan: the [label] the driver knows it by and the [routingText] Google
+     * Maps is given for it. [lat] and [lon] are set when the point is known and [precision] says
+     * how exact that point is; only a house- or street-level point may arm arrival or leg advance.
+     */
+    data class RouteTarget(
+        val label: String,
+        val routingText: String,
+        val lat: Double? = null,
+        val lon: Double? = null,
+        val precision: AddressPrecision = AddressPrecision.UNKNOWN,
+    )
+
+    /**
+     * The tracked route and, once multi-stop planning is in use, its plan (D2.2).
+     *
      * @param startedAtMs epoch milliseconds, stamped when the route was issued, so cached searches
      *   keyed on this route can be invalidated cheaply.
      * @param destinationLat latitude of [destination] when known; null for label-only routes such
@@ -25,6 +51,15 @@ class NavigationStateStore @Inject constructor() {
      * @param routingQuery the text the route was issued with when [destination] was later replaced
      *   by the human label; null while [destination] still is that text. A search that has to
      *   re-geocode the destination uses it in preference to the label.
+     * @param currentTarget the stop Maps is guiding to right now; null when no plan is active.
+     * @param remainingStops the ordered stops left after [currentTarget], ending with the final
+     *   destination when that is not [currentTarget]; empty for a single-destination route.
+     * @param strategy the multi-stop strategy the plan was launched with.
+     * @param previewDeadlineMs epoch milliseconds after which an unconfirmed preview plan expires;
+     *   null when not waiting for guidance to appear.
+     * @param restoredAtMs epoch milliseconds when this route was restored from persistence; null
+     *   for a route issued in this process. A restored route is kept only when guidance confirms
+     *   within the restore window (D4.1).
      */
     data class Route(
         val providerId: String,
@@ -34,6 +69,11 @@ class NavigationStateStore @Inject constructor() {
         val destinationLat: Double? = null,
         val destinationLon: Double? = null,
         val routingQuery: String? = null,
+        val currentTarget: RouteTarget? = null,
+        val remainingStops: List<RouteTarget> = emptyList(),
+        val strategy: GoogleMultistopMode = GoogleMultistopMode.LEGS,
+        val previewDeadlineMs: Long? = null,
+        val restoredAtMs: Long? = null,
     ) {
         /** The text to geocode or re-issue the destination from: [routingQuery], else [destination]. */
         val destinationQuery: String get() = routingQuery ?: destination
@@ -41,20 +81,41 @@ class NavigationStateStore @Inject constructor() {
 
     private var route: Route? = null
 
-    /** Records a route the assistant just issued. */
+    init {
+        val nowMs = System.currentTimeMillis()
+        val restored = runCatching { persistence.restore() }.getOrNull()
+        route = when {
+            restored == null -> null
+            restored.startedAtMs in (nowMs - MAX_ROUTE_AGE_MS + 1)..nowMs ->
+                restored.copy(restoredAtMs = nowMs)
+            else -> {
+                // An expired or impossible stored plan must not linger on disk with its addresses.
+                runCatching { persistence.clear() }
+                null
+            }
+        }
+    }
+
+    /** Records a route the assistant just issued and mirrors it to [persistence]. */
     @Synchronized
     fun set(route: Route) {
         this.route = route
+        // Persistence is a mirror; a failing write must never abort an already-launched route.
+        runCatching { persistence.save(route) }
     }
 
     /** The assistant-tracked route, or null when the assistant did not start one. */
     @Synchronized
     fun current(): Route? = route
 
-    /** Forgets the route; called when guidance is cleared or the assistant loses certainty. */
+    /**
+     * Forgets the route in memory and in [persistence]; called when guidance is cleared or the
+     * assistant loses certainty.
+     */
     @Synchronized
     fun clear() {
         route = null
+        runCatching { persistence.clear() }
     }
 
     /** How long a recorded route still counts as the active one. */

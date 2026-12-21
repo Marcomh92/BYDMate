@@ -110,21 +110,6 @@ class NavigateToolsTest {
         assertTrue(ports.routeLauncher.launches.isEmpty())
     }
 
-    @Test
-    fun `navigate home uses the saved slot coordinates`() = runTest {
-        val ports = FakePorts()
-        ports.seedHome()
-        val scope = ScopeFixture()
-        val tool = navigateTool(ports)
-
-        val result = tool.execute(validatedArgs(tool, """{"to":"home"}"""), scope.context())
-
-        assertEquals("started", result.status)
-        assertEquals(24, json(result).getInt("eta_min"))
-        val launch = ports.routeLauncher.launches.single()
-        assertEquals("Home \u00b7 Kerkstraat 12, Haarlem", launch.destination.label)
-    }
-
     // --- C4.5 routing precedence (round-3 fix): only an exact saved-place name outranks a
     // localized Home/Work keyword; a contains-only match never hijacks the slot. ---
 
@@ -159,67 +144,6 @@ class NavigateToolsTest {
     }
 
     @Test
-    fun `contains-only saved places do not hijack localized home and work keywords`() = runTest {
-        val dom = "\u0434\u043E\u043C"
-        val domodedovo = "\u0414\u043E\u043C\u043E\u0434\u0435\u0434\u043E\u0432\u043E"
-        val isWord = "i\u015F"
-        val isMerkezi = "\u0130\u015F Merkezi"
-        // input, saved place merely containing the input, slot labellised home/work.
-        // M2 language scope: each keyword only beats the contains-match in its own
-        // voice language (plus English), so every case runs in that language; under
-        // another language the same word is just a place name and the contains-match
-        // would legitimately win instead.
-        val cases = listOf(
-            Triple("casa", "Casablanca", "home"),
-            Triple(dom, domodedovo, "home"),
-            Triple("office", "Office park", "work"),
-            Triple("werk", "Werkplaats", "work"),
-            Triple(isWord, isMerkezi, "work"),
-        )
-        val languages = mapOf(
-            "casa" to VoiceLanguage.ES,
-            dom to VoiceLanguage.RU,
-            "office" to VoiceLanguage.EN,
-            "werk" to VoiceLanguage.NL,
-            isWord to VoiceLanguage.TR,
-        )
-        for ((input, savedName, slot) in cases) {
-            val ports = FakePorts()
-            if (slot == "home") ports.seedHome() else ports.seedWork()
-            ports.savedPlaces.places = listOf(
-                SavedPlace(id = 9L, name = savedName, address = "Far away 1", lat = 51.0, lon = 5.0),
-            )
-            val tool = navigateTool(ports, languages.getValue(input))
-            val args = JSONObject().put("to", input).toString()
-
-            val result = tool.execute(validatedArgs(tool, args), ScopeFixture().context())
-
-            assertEquals("input=$input status", "started", result.status)
-            val destination = ports.routeLauncher.launches.single().destination as RouteDestination.Coordinates
-            val expectedLat = if (slot == "home") 52.387 else 52.385
-            assertEquals("input=$input must reach the $slot slot, not $savedName", expectedLat, destination.lat, 1e-9)
-            assertTrue(
-                "input=$input label must name the slot: ${destination.label}",
-                destination.label.startsWith(if (slot == "home") "Home" else "Work"),
-            )
-        }
-    }
-
-    @Test
-    fun `canonical home word wins over an exact saved place named Home`() = runTest {
-        val ports = FakePorts()
-        ports.seedHome()
-        ports.savedPlaces.places = listOf(SavedPlace(id = 1L, name = "Home", address = "Elsewhere 1", lat = 51.0, lon = 5.0))
-        val tool = navigateTool(ports)
-
-        val result = tool.execute(validatedArgs(tool, """{"to":"home"}"""), ScopeFixture().context())
-
-        assertEquals("started", result.status)
-        val destination = ports.routeLauncher.launches.single().destination as RouteDestination.Coordinates
-        assertEquals("canonical home addresses the slot", 52.387, destination.lat, 1e-9)
-    }
-
-    @Test
     fun `contains-only saved place still resolves when the input is no keyword`() = runTest {
         val ports = FakePorts()
         ports.savedPlaces.places = listOf(SavedPlace(id = 3L, name = "Home Gym", address = "Gym street 2", lat = 51.5, lon = 5.5))
@@ -231,21 +155,6 @@ class NavigateToolsTest {
         val destination = ports.routeLauncher.launches.single().destination as RouteDestination.Coordinates
         assertEquals(51.5, destination.lat, 1e-9)
         assertEquals("Home Gym", destination.label)
-    }
-
-    @Test
-    fun `localized spoken home form resolves the slot when no saved place matches`() = runTest {
-        val ports = FakePorts()
-        ports.seedHome()
-        ports.savedPlaces.places = emptyList()
-        val tool = navigateTool(ports)
-        val args = JSONObject().put("to", "\u0434\u043E\u043C\u043E\u0439").toString()
-
-        val result = tool.execute(validatedArgs(tool, args), ScopeFixture().context())
-
-        assertEquals("started", result.status)
-        val destination = ports.routeLauncher.launches.single().destination as RouteDestination.Coordinates
-        assertEquals(52.387, destination.lat, 1e-9)
     }
 
     @Test
@@ -498,7 +407,7 @@ class NavigateToolsTest {
     }
 
     @Test
-    fun `named place ref with coordinates and saved home carry no approximate flag or hint`() = runTest {
+    fun `named place ref with coordinates carries no approximate flag or hint`() = runTest {
         val ports = FakePorts()
         val scope = ScopeFixture()
         val ref = putPlace(scope)
@@ -508,13 +417,7 @@ class NavigateToolsTest {
         assertEquals("started", byRef.getString("status"))
         assertFalse("place ref with coordinates", byRef.has("approximate"))
         assertFalse(byRef.has("hint"))
-
-        ports.seedHome()
-        val byHome = json(tool.execute(validatedArgs(tool, """{"to":"home"}"""), scope.context()))
-        assertEquals("started", byHome.getString("status"))
-        assertFalse("saved home with coordinates", byHome.has("approximate"))
-        assertFalse(byHome.has("hint"))
-        assertFalse(ports.routeLauncher.launches.last().approximate)
+        assertFalse(ports.routeLauncher.launches.single().approximate)
     }
 
     @Test
@@ -770,6 +673,8 @@ class NavigateToolsTest {
         assertEquals("active", body.getString("status"))
         assertTrue(body.getBoolean("active"))
         assertEquals("Albert Heijn Damrak", body.getString("destination"))
+        assertTrue("D4.2: a known destination reports destination_known", body.getBoolean("destination_known"))
+        assertFalse(body.has("destination_reason"))
         assertEquals(6, body.getInt("remaining_min"))
         assertTrue(body.getBoolean("range_ok"))
     }

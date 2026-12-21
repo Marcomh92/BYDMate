@@ -45,6 +45,25 @@ class ContactsDialerServicesTest {
         var searchCalls = 0
         var detailsCalls = 0
 
+        /** When true, [searchWithDeadline] reports the phonebook still loading (D1.4). */
+        var loading = false
+        val searchDeadlines = mutableListOf<Long>()
+
+        override suspend fun searchWithDeadline(
+            query: String,
+            limit: Int,
+            includeAddresses: Boolean,
+            deadlineMs: Long,
+        ): com.bydmate.app.agent.contacts.ContactsSearchResult {
+            searchCalls++
+            searchDeadlines += deadlineMs
+            if (loading) return com.bydmate.app.agent.contacts.ContactsSearchResult.Loading
+            return searchResult.fold(
+                onSuccess = { com.bydmate.app.agent.contacts.ContactsSearchResult.Matches(it) },
+                onFailure = { com.bydmate.app.agent.contacts.ContactsSearchResult.Failure(it) },
+            )
+        }
+
         override suspend fun search(
             query: String,
             limit: Int,
@@ -102,10 +121,55 @@ class ContactsDialerServicesTest {
             listOf("mobile", "Cabin phone", null),
             outcome.contact.numbers.map { it.label },
         )
+        // D6.2: the verified number is the raw stored number as read (trimmed), never the
+        // normalized matching key - "+31 (0)20 ..." must not collapse to "+3120...".
         assertEquals(
-            listOf("+31201234821", "020111", "020222"),
+            listOf("+31 (0)20 123 4821", "020 111", "020 222"),
             outcome.contact.numbers.map { it.number },
         )
+    }
+
+    // D6.2 regression (the in-car +7 defect): a Dutch national stored number whose matching
+    // key is rewritten to +7 stays exactly as stored, whitespace trimmed, for the dialer.
+    @Test
+    fun `details keeps the raw stored dutch number never the plus seven matching key`() = runTest {
+        val provider = FakeProvider()
+        provider.detailsResult = Result.success(
+            contact(
+                phones = listOf(
+                    phone("  06-12345678 ", "+70612345678", Phone.TYPE_MOBILE),
+                    phone("0031 6 1234 5678", "+31612345678", Phone.TYPE_HOME),
+                ),
+            ),
+        )
+        val service = ContactsService(provider)
+
+        val outcome = service.details("7") as ContactDetailsOutcome.Found
+
+        assertEquals(
+            listOf("06-12345678", "0031 6 1234 5678"),
+            outcome.contact.numbers.map { it.number },
+        )
+    }
+
+    // D1.2/D1.4: the deadline-aware search passes Loading through unchanged (also at a
+    // non-positive limit, where matches would be emptied but loading still surfaces), and
+    // the caller's deadline reaches the provider untouched.
+    @Test
+    fun `search passes loading through with the caller deadline even at a zero limit`() = runTest {
+        val provider = FakeProvider()
+        provider.loading = true
+        val service = ContactsService(provider)
+
+        assertEquals(
+            ContactSearchOutcome.Loading,
+            service.search("Anna", limit = 5, deadlineMs = 123_456L),
+        )
+        assertEquals(
+            ContactSearchOutcome.Loading,
+            service.search("Anna", limit = 0, deadlineMs = 123_456L),
+        )
+        assertEquals(listOf(123_456L, 123_456L), provider.searchDeadlines)
     }
 
     @Test

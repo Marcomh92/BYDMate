@@ -4,7 +4,6 @@ import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.net.Uri
 import android.telecom.TelecomManager
 import android.util.Log
 import androidx.core.content.ContextCompat
@@ -27,17 +26,17 @@ class AndroidCallStarter @Inject constructor(
     @ApplicationContext private val context: Context,
 ) : CallStarter {
 
-    override suspend fun start(normalizedNumber: String): CallOutcome {
+    override suspend fun start(number: String): CallOutcome {
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.CALL_PHONE) !=
             PackageManager.PERMISSION_GRANTED
         ) {
             return CallOutcome.Failed(REASON_PERMISSION_DENIED)
         }
         if (!hasCallCapableAccount()) {
-            if (!openDialer(normalizedNumber)) return CallOutcome.Failed(REASON_LAUNCH_FAILED)
+            if (!openDialer(number)) return CallOutcome.Failed(REASON_LAUNCH_FAILED)
             return CallOutcome.NeedsUserTap(dialUri = DIAL_URI_TAG)
         }
-        val call = Intent(Intent.ACTION_CALL, Uri.parse("tel:$normalizedNumber"))
+        val call = Intent(Intent.ACTION_CALL, telUri(number))
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         val launched = runCatching {
             context.startActivity(call)
@@ -68,9 +67,9 @@ class AndroidCallStarter @Inject constructor(
      * Opens the dial screen without placing a call. True only when the screen actually launched —
      * a failure here must surface as [CallOutcome.Failed], never as a `dial_opened` claim.
      */
-    private fun openDialer(normalizedNumber: String): Boolean = runCatching {
+    private fun openDialer(number: String): Boolean = runCatching {
         context.startActivity(
-            Intent(Intent.ACTION_DIAL, Uri.parse("tel:$normalizedNumber"))
+            Intent(Intent.ACTION_DIAL, telUri(number))
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
         )
         true

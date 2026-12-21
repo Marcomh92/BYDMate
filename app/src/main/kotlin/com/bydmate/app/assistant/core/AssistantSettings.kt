@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import com.bydmate.app.agent.LlmConnectionResolver
 import com.bydmate.app.assistant.llm.LlmSettingsProvider
+import com.bydmate.app.data.automation.GoogleMultistopMode
 import com.bydmate.app.data.automation.RouteNavigatorUris
 import com.bydmate.app.data.charging.ChargeConnector
 import com.bydmate.app.data.repository.SettingsRepository
@@ -128,6 +129,15 @@ class AssistantSettings(
     fun setWaitCueEnabled(enabled: Boolean) {
         putBoolean(KEY_WAIT_CUE, enabled)
     }
+
+    /**
+     * `capture_navigator_text`: opt-in in-memory navigator text capture for the local
+     * diagnostic dump; off by default and auto-off after 15 minutes.
+     */
+    fun captureNavigatorText(): Boolean = readBoolean(KEY_CAPTURE_NAVIGATOR_TEXT, false)
+
+    /** Stores the navigator text capture opt-in; the caller starts or stops the in-memory holder. */
+    fun setCaptureNavigatorText(enabled: Boolean) = putBoolean(KEY_CAPTURE_NAVIGATOR_TEXT, enabled)
 
     // --- Model-facing settings (apply from the next conversation, AV-15) ---
 
@@ -304,10 +314,20 @@ class AssistantSettings(
     /** `media_on_speak`: media action while speaking. */
     fun mediaOnSpeak(): MediaAction = VoiceAudioPrefs.mediaOnSpeak(prefs)
 
-    // --- Places and search (kept Room keys) ---
+    // --- Navigator selection (voice prefs) ---
 
     /** `route_navigator` normalized by [RouteNavigatorUris] (blank or unknown becomes Google). */
     fun routeNavigator(): String = RouteNavigatorUris.normalize(readStringOrNull(RouteNavigatorUris.KEY_ROUTE_NAVIGATOR))
+
+    /** `google_multistop_mode`: Google Maps multi-stop strategy; blank or unknown becomes [GoogleMultistopMode.LEGS]. */
+    fun googleMultistopMode(): GoogleMultistopMode =
+        GoogleMultistopMode.fromWire(readStringOrNull(RouteNavigatorUris.KEY_GOOGLE_MULTISTOP_MODE))
+
+    /** Stores the Google Maps multi-stop strategy; the route planner reads it on the next launch. */
+    fun setGoogleMultistopMode(mode: GoogleMultistopMode) =
+        putString(RouteNavigatorUris.KEY_GOOGLE_MULTISTOP_MODE, mode.wire)
+
+    // --- Places and search (kept Room keys) ---
 
     /** `poi_source` (trimmed, lowercase); blank means `auto`, matching the existing resolver contract. */
     suspend fun poiSource(): String = roomString(SettingsRepository.KEY_POI_SOURCE).trim().lowercase(Locale.ROOT)
@@ -481,6 +501,7 @@ class AssistantSettings(
         const val KEY_CONFIRM_ALL_CALLS = "assistant_confirm_all_calls"
         const val KEY_ANNOUNCE_CALLS = "assistant_announce_calls"
         const val KEY_PROACTIVE_MEMORY = "assistant_proactive_memory"
+        const val KEY_CAPTURE_NAVIGATOR_TEXT = "capture_navigator_text"
 
         /** `assistant_memory_v3`: JSON store of memory v3 in the `voice` prefs, owned by P3-U1. */
         const val KEY_MEMORY_V3 = "assistant_memory_v3"

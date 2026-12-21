@@ -74,8 +74,11 @@ fun interface DriverMemorySource {
 
 /** Route facts of the active route for `<context route>` (Appendix B); null fields are omitted. */
 data class RouteSummary(
-    /** Destination as the driver knows it, e.g. `Albert Heijn Damrak`. */
-    val destination: String,
+    /**
+     * Destination as the driver knows it, e.g. `Albert Heijn Damrak`; null when the navigation
+     * source does not expose it, so `<context route>` omits the destination.
+     */
+    val destination: String? = null,
     /** Arrival clock time `HH:mm`, only from a computed estimate; null when unknown. */
     val eta: String? = null,
     /** Remaining distance in km; null when unknown. */
@@ -221,17 +224,19 @@ class ContextAssembler(
         live.batteryPercent?.let { attributes += "battery" to "$it%" }
         live.rangeKm?.let { attributes += "range" to "$it km" }
         live.location?.let { oneLine(it) }?.takeIf { it.isNotEmpty() }?.let { attributes += "location" to it }
-        live.route?.let { attributes += "route" to routeText(it) }
+        live.route?.let { routeText(it).takeIf { s -> s.isNotEmpty() }?.let { attributes += "route" to it } }
         screen?.let { attributes += "screen" to it.toScreenText() }
         val rendered = attributes.joinToString(" ") { (name, value) -> "$name=\"${attribute(value)}\"" }
         return "<context $rendered/>"
     }
 
-    private fun routeText(route: RouteSummary): String = buildString {
-        append("to ").append(oneLine(route.destination))
-        if (route.stale) append(" \u00b7 last known")
-        route.eta?.let { oneLine(it) }?.takeIf { it.isNotEmpty() }?.let { append(" \u00b7 ETA ").append(it) }
-        route.distanceKm?.let { append(" \u00b7 ").append(formatKm(it)).append(" km") }
+    private fun routeText(route: RouteSummary): String {
+        val parts = mutableListOf<String>()
+        route.destination?.let { parts += "to ${oneLine(it)}" }
+        if (route.stale) parts += "last known"
+        route.eta?.let { oneLine(it) }?.takeIf { it.isNotEmpty() }?.let { parts += "ETA $it" }
+        route.distanceKm?.let { parts += "${formatKm(it)} km" }
+        return parts.joinToString(" \u00b7 ")
     }
 
     private fun eventsBlock(events: List<ConversationEvent>): String {

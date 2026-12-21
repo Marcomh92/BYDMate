@@ -22,9 +22,13 @@ enum class DialMode {
  * A call the `call` tool has claimed and handed to the harness to place after the announcement
  * (Section 4.9): the app speaks "Calling {name}" and then places the call from this request.
  *
- * Never model-facing: [number] is the verified dialable number of the target entity (INV-311).
+ * Never model-facing: [number] is the raw stored number of the target entity as the contact or
+ * place holds it (INV-311), never a matching key. The dialer boundary applies
+ * `PhoneNumbers.dialString` to it, which keeps `*`/`#` and turns a leading `00` into `+` without
+ * ever adding or replacing a country code.
  *
- * @property number dialable number reduced to digits with an optional leading `+`.
+ * @property number raw stored number of the target entity (a display form is fine); the dialer
+ *   boundary derives the dialed string from it.
  * @property name target name spoken in the announcement.
  * @property label number label ("mobile") when the target has one; null for a place.
  * @property mode whether the harness places the call or only opens the dial screen.

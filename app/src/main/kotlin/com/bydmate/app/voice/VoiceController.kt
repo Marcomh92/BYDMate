@@ -10,6 +10,7 @@ import com.bydmate.app.assistant.memory.MemoryStore
 import com.bydmate.app.assistant.ports.NavigatorAppsPort
 import com.bydmate.app.assistant.ports.RouteLaunchFailure
 import com.bydmate.app.assistant.ports.RouteLaunchOutcome
+import com.bydmate.app.assistant.services.ContactsPrewarmer
 import com.bydmate.app.assistant.services.HomeWorkSlot
 import com.bydmate.app.assistant.services.RouteStarter
 import com.bydmate.app.assistant.stage.ListeningMode
@@ -149,6 +150,15 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
     @Inject
     internal fun injectLlmConnectionPrewarmer(prewarmer: LlmConnectionPrewarmer) {
         llmConnectionPrewarmer = prewarmer
+    }
+
+    // Method injection; null in tests that do not inject it, where a session start skips the
+    // Bluetooth phonebook prewarm (D1.5).
+    @Volatile private var contactsPrewarmer: ContactsPrewarmer? = null
+
+    @Inject
+    internal fun injectContactsPrewarmer(prewarmer: ContactsPrewarmer) {
+        contactsPrewarmer = prewarmer
     }
 
     // Test seam: dispatcher of the controller's process-lifetime scope. The scope is created
@@ -548,6 +558,8 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
         // the reply latency.
         runCatching { if (gate.ttsEnabled()) ttsEngine.prewarmNetwork() }
         llmConnectionPrewarmer?.let { prewarmer -> scope.launch { prewarmer.prewarm() } }
+        // Warm a cold Bluetooth phonebook when the session starts listening (D1.5).
+        contactsPrewarmer?.onSessionListening()
         val entered = AtomicBoolean(false)
         val launchedJob = scope.launch(start = CoroutineStart.LAZY) {
             entered.set(true)

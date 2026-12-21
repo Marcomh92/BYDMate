@@ -188,6 +188,49 @@ class ContextAssemblerTest {
     }
 
     @Test
+    fun `live route without a destination renders ETA and distance with no destination part`() {
+        // D4.2: an omitted destination leaves no `to ` fragment and no leading separator.
+        val assembler = assembler()
+        val message = assembler.turnMessage(
+            input = TurnDriverInput.Utterance("how long to go?"),
+            live = LiveContext(
+                route = RouteSummary(destination = null, eta = "14:15", distanceKm = 6.1),
+            ),
+            events = emptyList(),
+            nowMs = fixedDayMs,
+        )
+        assertTrue(message.contains("route=\"ETA 14:15 \u00b7 6.1 km\""))
+        assertFalse("no fabricated destination", message.contains("to \u00b7"))
+        assertFalse(message.contains("unknown destination"))
+    }
+
+    @Test
+    fun `stale route without a destination renders last known then ETA`() {
+        val assembler = assembler()
+        val message = assembler.turnMessage(
+            input = TurnDriverInput.Utterance("how long to go?"),
+            live = LiveContext(
+                route = RouteSummary(destination = null, eta = "14:15", stale = true),
+            ),
+            events = emptyList(),
+            nowMs = fixedDayMs,
+        )
+        assertTrue(message.contains("route=\"last known \u00b7 ETA 14:15\""))
+    }
+
+    @Test
+    fun `a route summary with no parts omits the route attribute entirely`() {
+        val assembler = assembler()
+        val message = assembler.turnMessage(
+            input = TurnDriverInput.Utterance("how long to go?"),
+            live = LiveContext(route = RouteSummary(destination = null)),
+            events = emptyList(),
+            nowMs = fixedDayMs,
+        )
+        assertFalse("an empty route summary leaves no route attribute: $message", message.contains("route="))
+    }
+
+    @Test
     fun `system0 clock rule is stated once as native-speech wording with no invented times`() {
         // T2: one clock-time rule. The Reply section says to speak clock times as a
         // native speaker of the reply language would, keeping the value and never

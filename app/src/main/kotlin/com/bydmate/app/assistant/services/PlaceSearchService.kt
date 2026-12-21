@@ -65,12 +65,17 @@ import kotlinx.coroutines.withTimeoutOrNull
  * inside the area, not from the car) and the car's live position, else the first route anchor,
  * for a route search. [PlaceRecord.travelMin] is added to a single match only when
  * [PlaceTravelTime] returns a measured drive (Routes matrix with a Maps key); without one the
- * field stays null, never an estimate. Every search runs inside
+ * field stays null, never an estimate. A single match from `poi_source=brave` (and a Brave ref
+ * detail upgrade in [details]) whose record has no phone but has a provider id is enriched once
+ * through [PlaceDetailsResolver.bravePhone] inside [AssistantBudgets.DETAIL_UPGRADE_TIMEOUT_MS];
+ * lists and on-route POI corridor searches are never enriched. Every search runs inside
  * [AssistantBudgets.TOOL_TIMEOUT_MS]: context resolution (the area geocode, or a route's text
  * destination and stops — the latter bounded by [ROUTE_ANCHOR_BUDGET_MS]) and the backend lookup
  * share [SEARCH_BUDGET_MS] (the lookup gets what the resolution left,
  * [MIN_FETCH_BUDGET_MS] at least), with [TRAVEL_ENRICHMENT_TIMEOUT_MS] reserved after them for
- * the single-match enrichment.
+ * the single-match travel estimate; the Brave phone enrichment gets what is left of the window
+ * after that reservation and [BUDGET_MARGIN_MS], never more than
+ * [AssistantBudgets.DETAIL_UPGRADE_TIMEOUT_MS].
  *
  * A stored route whose text destination or stop has no coordinates yet is re-anchored through
  * [GeocodeChain] (Places text search, then the Android Geocoder), never the city-level weather
@@ -90,8 +95,9 @@ import kotlinx.coroutines.withTimeoutOrNull
  * else at the car's live position, and the result must be the `providerId` match or the only
  * same-named result; an ambiguous answer is [PortFailure.NOT_FOUND] rather than a guess. Travel
  * enrichment is skipped because the tools bound the call to
- * [AssistantBudgets.DETAIL_UPGRADE_TIMEOUT_MS]. Outcomes carry typed values only; the optional
- * `hours` text is the provider's own "today" string.
+ * [AssistantBudgets.DETAIL_UPGRADE_TIMEOUT_MS]; a Brave match lacking a phone is enriched
+ * inside what is left of that window. Outcomes carry typed values only; the optional `hours`
+ * text is the provider's own "today" string.
  */
 @Singleton
 @Suppress("LongParameterList") // the place leaves, travel, POI corridor and the route context each do one job
@@ -143,7 +149,7 @@ class PlaceSearchService @Inject constructor(
                 Log.w(TAG, "place search failed: ${fetched.reason.name}")
                 PlaceSearchOutcome.Failure(fetched.reason)
             }
-            is Fetched.Places -> finish(fetched, request.openNow, context, limit)
+            is Fetched.Places -> finish(fetched, request.openNow, context, limit, startedMs)
         }
     }
 
@@ -312,9 +318,10 @@ class PlaceSearchService @Inject constructor(
                 } else {
                     PoiBackendResolver.SOURCE_OSM
                 },
+                corridor = true,
             )
             PoiSearchResult.NoCandidates, PoiSearchResult.Unreachable ->
-                Fetched.Places(emptyList(), configuredBackendLabel())
+                Fetched.Places(emptyList(), configuredBackendLabel(), corridor = true)
             // The corridor was built before this call, so a missing one here is a backend failure,
             // not "no route" (that status is reserved for a missing stored route).
             PoiSearchResult.NoRoute -> Fetched.Failure(PortFailure.FAILED)
@@ -350,17 +357,29 @@ class PlaceSearchService @Inject constructor(
     }
 
     private sealed interface Fetched {
-        data class Places(val records: List<PlaceRecord>, val backend: String) : Fetched
+        /**
+         * [corridor] is true for the on-route POI corridor search, whose single match is never
+         * phone-enriched.
+         */
+        data class Places(
+            val records: List<PlaceRecord>,
+            val backend: String,
+            val corridor: Boolean = false,
+        ) : Fetched
 
         data class Failure(val reason: PortFailure) : Fetched
     }
 
-    /** Applies `open_now`, orders, caps at [limit] and enriches a single match with travel time. */
+    /**
+     * Applies `open_now`, orders, caps at [limit] and enriches a single match with travel time
+     * and, for a Brave match outside the corridor search, a missing business phone.
+     */
     private suspend fun finish(
         fetched: Fetched.Places,
         openNow: Boolean,
         context: SearchContext,
         limit: Int,
+        startedMs: Long,
     ): PlaceSearchOutcome {
         val matching = if (openNow) fetched.records.filter { it.openNow == true } else fetched.records
         val ordered = if (context.routeAnchors != null) {
@@ -369,14 +388,77 @@ class PlaceSearchService @Inject constructor(
             matching.sortedWith(DISTANCE_ORDER)
         }
         val capped = ordered.take(limit)
-        val places = if (capped.size == 1) listOf(enrichTravel(capped.single(), context)) else capped
-        Log.i(TAG, "place search backend=${fetched.backend} matches=${places.size} total=${ordered.size}")
+        val places = if (capped.size == 1) {
+            listOf(enrichSingle(capped.single(), context, fetched.backend, fetched.corridor, startedMs))
+        } else {
+            capped
+        }
+        val withPhone = places.count { it.phone != null }
+        Log.i(
+            TAG,
+            "place search backend=${fetched.backend} matches=${places.size} total=${ordered.size} " +
+                "with_phone=$withPhone/${places.size}",
+        )
         return PlaceSearchOutcome.Matches(
             places = places,
             totalFound = ordered.size,
             backend = fetched.backend,
             hint = context.hint?.takeIf { places.isNotEmpty() },
         )
+    }
+
+    /**
+     * Enriches the single match of a search: the Brave phone first (only outside the corridor
+     * search), then the travel estimate on that record.
+     */
+    private suspend fun enrichSingle(
+        record: PlaceRecord,
+        context: SearchContext,
+        backend: String,
+        corridor: Boolean,
+        startedMs: Long,
+    ): PlaceRecord {
+        val withPhone = if (corridor) record else enrichPhone(record, backend, searchPhoneBudgetMs(startedMs))
+        return enrichTravel(withPhone, context)
+    }
+
+    /**
+     * Fills a missing business phone from Brave's Local POIs endpoint: one request inside
+     * [budgetMs]. Only a Brave record with a provider id and no phone reaches the request; a
+     * failure, timeout or undialable answer returns [record] unchanged instead of failing.
+     */
+    private suspend fun enrichPhone(record: PlaceRecord, backend: String, budgetMs: Long): PlaceRecord {
+        if (backend != PoiBackendResolver.SOURCE_BRAVE) return record
+        if (record.phone != null) return record
+        val providerId = record.providerId?.takeIf { it.isNotBlank() } ?: return record
+        if (budgetMs <= 0L) return record
+        val phone = withTimeoutOrNull(budgetMs) { resolver.bravePhone(providerId) } ?: return record
+        return dialablePhone(phone)?.let { record.copy(phone = it) } ?: record
+    }
+
+    /**
+     * Budget for the single-match Brave phone enrichment at [startedMs]: the
+     * [AssistantBudgets.DETAIL_UPGRADE_TIMEOUT_MS] detail budget, shrunk by what the search
+     * already spent and never eating the [TRAVEL_ENRICHMENT_TIMEOUT_MS] reserved for the travel
+     * estimate or [BUDGET_MARGIN_MS], so the whole search stays strictly inside
+     * [AssistantBudgets.TOOL_TIMEOUT_MS] even when both enrichments run to their budgets.
+     */
+    private fun searchPhoneBudgetMs(startedMs: Long): Long {
+        val elapsed = (monotonicMs() - startedMs).coerceAtLeast(0L)
+        val reserved = TRAVEL_ENRICHMENT_TIMEOUT_MS + BUDGET_MARGIN_MS
+        val remaining = AssistantBudgets.TOOL_TIMEOUT_MS - elapsed - reserved
+        return minOf(AssistantBudgets.DETAIL_UPGRADE_TIMEOUT_MS, remaining)
+    }
+
+    /**
+     * Budget left for the Brave phone enrichment inside the
+     * [AssistantBudgets.DETAIL_UPGRADE_TIMEOUT_MS] detail window after the lookup at
+     * [startedMs] spent part of it, minus [BUDGET_MARGIN_MS] for the timer started before
+     * [startedMs] was sampled; 0 or less when the lookup used the window.
+     */
+    private fun detailPhoneBudgetMs(startedMs: Long): Long {
+        val elapsed = (monotonicMs() - startedMs).coerceAtLeast(0L)
+        return AssistantBudgets.DETAIL_UPGRADE_TIMEOUT_MS - elapsed - BUDGET_MARGIN_MS
     }
 
     /**
@@ -397,6 +479,7 @@ class PlaceSearchService @Inject constructor(
     }
 
     private suspend fun detailsWithinBudget(request: PlaceDetailsRequest): PlaceDetailsOutcome {
+        val startedMs = monotonicMs()
         val language = settings.voiceLanguage()
         val origin = location.current()
         val query = listOfNotNull(
@@ -410,7 +493,7 @@ class PlaceSearchService @Inject constructor(
         } ?: return PlaceDetailsOutcome.Failure(PortFailure.TIMEOUT)
         return when (result) {
             is PlaceLookupResult.Failed -> PlaceDetailsOutcome.Failure(placeFailure(result.status))
-            is PlaceLookupResult.Found -> foundDetails(result, request, origin)
+            is PlaceLookupResult.Found -> foundDetails(result, request, origin, startedMs)
         }
     }
 
@@ -428,17 +511,21 @@ class PlaceSearchService @Inject constructor(
     /**
      * The detail of one earlier match: the `providerId` result when the backend still returns
      * it, else the only same-named result. Several same-named results are ambiguous and fail
-     * instead of handing back another branch's phone or hours.
+     * instead of handing back another branch's phone or hours. A Brave match lacking a phone is
+     * enriched by its id within what is left of the detail-upgrade budget at [startedMs].
      */
-    private fun foundDetails(
+    private suspend fun foundDetails(
         found: PlaceLookupResult.Found,
         request: PlaceDetailsRequest,
         origin: RouteAnchor?,
+        startedMs: Long,
     ): PlaceDetailsOutcome {
         val match = found.places.firstOrNull { it.id == request.providerId }
             ?: found.places.filter { it.name.trim().equals(request.name.trim(), ignoreCase = true) }.singleOrNull()
             ?: return PlaceDetailsOutcome.Failure(PortFailure.NOT_FOUND)
-        return PlaceDetailsOutcome.Found(match.toPlaceRecord(origin, detourMin = null), found.source)
+        val record = match.toPlaceRecord(origin, detourMin = null)
+        val enriched = enrichPhone(record, found.source, detailPhoneBudgetMs(startedMs))
+        return PlaceDetailsOutcome.Found(enriched, found.source)
     }
 
     private fun PlaceDetails.toPlaceRecord(reference: RouteAnchor?, detourMin: Int?): PlaceRecord {
@@ -537,9 +624,19 @@ class PlaceSearchService @Inject constructor(
          * Context resolution plus the backend lookup, measured from the start of the search:
          * the lookup gets what the resolution left (at least [MIN_FETCH_BUDGET_MS]), so
          * resolution + lookup + [TRAVEL_ENRICHMENT_TIMEOUT_MS] stays inside the 10 s tool
-         * timeout (8 + 1.5 = 9.5 s).
+         * timeout (8 + 1.5 = 9.5 s). The remaining 0.5 s is [BUDGET_MARGIN_MS]: it keeps a
+         * Brave phone enrichment (see [searchPhoneBudgetMs]) and the timer and dispatch skew of
+         * the outer timeout from ever reaching the 10 s deadline.
          */
         const val SEARCH_BUDGET_MS = 8_000L
+
+        /**
+         * Slack reserved against the [AssistantBudgets.TOOL_TIMEOUT_MS] and
+         * [AssistantBudgets.DETAIL_UPGRADE_TIMEOUT_MS] outer timeouts: they start before the
+         * search or detail lookup samples its own monotonic start, so an inner budget computed
+         * from that later sample must leave room for the skew and for the remaining enrichment.
+         */
+        const val BUDGET_MARGIN_MS = 500L
 
         /** Smallest backend lookup window granted after context resolution used nearly all of [SEARCH_BUDGET_MS]. */
         const val MIN_FETCH_BUDGET_MS = 1_000L

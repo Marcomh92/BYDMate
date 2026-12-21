@@ -321,7 +321,7 @@ class GoldenNavigationContextTest {
 
         turn2.assertStatus("call", "calling")
         assertTrue("the model is silent when calling", turn2.finalReply == null && turn2.startedCall)
-        assertEquals("+31612344821", turn2.pendingDial!!.number)
+        assertEquals("+31 6 1234 4821", turn2.pendingDial!!.number)
         assertTrue("navigation untouched: no new launch", fixture.ports.routeLauncher.launches.isEmpty())
         assertEquals(
             "route still active",

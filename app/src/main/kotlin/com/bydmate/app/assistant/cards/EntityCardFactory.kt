@@ -42,14 +42,17 @@ class EntityCardFactory(
         is Entity.Address -> null
     }
 
-    /** Builds the raw route entity card from [route]; the route card has no buttons. */
-    fun routeCard(id: String, route: ActiveRoute): EntityCard {
+    /**
+     * Builds the raw route entity card from [route] with the resolved non-blank [title]; the route
+     * card has no buttons.
+     */
+    fun routeCard(id: String, route: ActiveRoute, title: String): EntityCard {
         val lines = routeLines(route, text)
         return EntityCard(
             id = id,
             subject = EntityCardSubject.ROUTE,
             ref = EntityRef.ROUTE,
-            title = route.destination,
+            title = title,
             primaryLine = lines.firstOrNull(),
             secondaryLines = lines.drop(1).take(CardValidator.MAX_SECONDARY_LINES),
         )
@@ -115,7 +118,7 @@ class EntityCardFactory(
             ref = place.ref,
             title = place.name,
             primaryLine = lines.firstOrNull(),
-            secondaryLines = lines.drop(1),
+            secondaryLines = lines.drop(1).take(CardValidator.MAX_SECONDARY_LINES),
             buttons = buttons,
         )
     }
@@ -165,11 +168,17 @@ class EntityCardFactory(
 private const val MAX_CONTACT_CALL_BUTTONS = 3
 private const val PART_SEPARATOR = " · "
 
-private fun placeLines(place: Entity.Place, text: CardTextProvider): List<String> = listOfNotNull(
-    place.address?.trim()?.takeIf { it.isNotEmpty() },
-    openStatus(place, text),
-    distanceAndTravel(place, text),
-)
+private fun placeLines(place: Entity.Place, text: CardTextProvider): List<String> {
+    val address = place.address?.trim()?.takeIf { it.isNotEmpty() }
+    val status = openStatus(place, text)
+    val distance = distanceAndTravel(place, text)
+    // Shown only when dialable, the same rule as the Call button; the entity's text is shown as
+    // given. The phone then takes one of the two secondary lines CardValidator allows, so open
+    // status and distance share the other instead of making a third.
+    val phone = place.phone?.trim()?.takeIf { dialableNumber(it) != null }
+        ?: return listOfNotNull(address, status, distance)
+    return listOfNotNull(address, phone, joinParts(listOf(status, distance)))
+}
 
 private fun chargerLines(place: Entity.Place, text: CardTextProvider): List<String> = listOfNotNull(
     place.address?.trim()?.takeIf { it.isNotEmpty() },

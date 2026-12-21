@@ -3,6 +3,7 @@ package com.bydmate.app.assistant.capabilities
 import com.bydmate.app.assistant.capabilities.contacts.ContactDetailsTool
 import com.bydmate.app.assistant.capabilities.phone.CallTool
 import com.bydmate.app.assistant.capabilities.places.PlaceDetailsTool
+import com.bydmate.app.assistant.core.AssistantBudgets
 import com.bydmate.app.assistant.entities.Entity
 import com.bydmate.app.assistant.entities.EntityKind
 import com.bydmate.app.assistant.entities.EntityLevel
@@ -80,10 +81,10 @@ class CallToolTest {
         assertEquals("Albert Heijn Damrak", json(result).getString("name"))
         val pending = next.scope.pendingDial()
         assertNotNull("harness side channel carries the dial", pending)
-        assertEquals("+31205550102", pending!!.number)
+        assertEquals("+31 20 555 0102", pending!!.number)
         assertEquals(DialMode.CALL, pending.mode)
         assertTrue("the tool itself never dials", ports.dialer.dialedNumbers.isEmpty())
-        assertEquals(listOf("+31205550102"), ports.dialer.preflightedNumbers)
+        assertEquals(listOf("+31 20 555 0102"), ports.dialer.preflightedNumbers)
     }
 
     @Test
@@ -147,7 +148,7 @@ class CallToolTest {
         assertTrue(result.endsTurn)
         assertEquals("Anna de Vries", json(result).getString("name"))
         assertEquals("mobile", json(result).getString("number"))
-        assertEquals("+31612344821", next.scope.pendingDial()!!.number)
+        assertEquals("+31 6 1234 4821", next.scope.pendingDial()!!.number)
         assertEquals("mobile", next.scope.pendingDial()!!.label)
     }
 
@@ -426,12 +427,12 @@ class CallToolTest {
         assertEquals("calling", result.status)
         assertTrue(result.endsTurn)
         assertEquals("Jan Bakker", json(result).getString("name"))
-        assertEquals("+31655553302", next.scope.pendingDial()!!.number)
+        assertEquals("+31 6 5555 3302", next.scope.pendingDial()!!.number)
         val contacts = scope.entities.all().filterIsInstance<Entity.Contact>()
         assertEquals(1, contacts.size)
         assertEquals(ref, contacts.single().ref)
         // The tool preflights the dial but never dials itself; the harness side channel carries it.
-        assertEquals(listOf("+31655553302"), ports.dialer.preflightedNumbers)
+        assertEquals(listOf("+31 6 5555 3302"), ports.dialer.preflightedNumbers)
         assertTrue("the tool itself never dials", ports.dialer.dialedNumbers.isEmpty())
     }
 
@@ -463,7 +464,7 @@ class CallToolTest {
         val dialed = tool.execute(validatedArgs(tool, """{"name":"Jan Bakker"}"""), dialTurn.context())
 
         assertEquals("calling", dialed.status)
-        assertEquals("+31655553302", dialTurn.scope.pendingDial()!!.number)
+        assertEquals("+31 6 5555 3302", dialTurn.scope.pendingDial()!!.number)
         assertEquals(3, scope.entities.all().filterIsInstance<Entity.Contact>().size)
     }
 
@@ -486,7 +487,7 @@ class CallToolTest {
 
         assertEquals("calling", result.status)
         assertEquals("Jan Bakker", json(result).getString("name"))
-        assertEquals("+31655553302", next.scope.pendingDial()!!.number)
+        assertEquals("+31 6 5555 3302", next.scope.pendingDial()!!.number)
         val contacts = scope.entities.all().filterIsInstance<Entity.Contact>()
         assertEquals(1, contacts.size)
         assertEquals(ref, contacts.single().ref)
@@ -503,7 +504,7 @@ class CallToolTest {
         )
         assertEquals("found", found.status)
         val placeJson = json(found).getJSONObject("place")
-        assertFalse("place_details must mask the raw phone", found.json.contains("555 0102"))
+        assertEquals("+31 20 555 0102", placeJson.getString("phone"))
         assertFalse("place_details must not leak the provider id", found.json.contains("ah-damrak"))
         val ref = EntityRef.parseOrNull(placeJson.getString("ref"))!!
         val next = scope.nextTurn()
@@ -545,7 +546,7 @@ class CallToolTest {
 
         assertEquals("calling", result.status)
         assertTrue(result.endsTurn)
-        assertEquals("+31205550102", next.scope.pendingDial()!!.number)
+        assertEquals("+31 20 555 0102", next.scope.pendingDial()!!.number)
         val places = scope.entities.all().filterIsInstance<Entity.Place>()
         assertEquals(1, places.size)
         assertEquals(ref, places.single().ref)
@@ -791,6 +792,205 @@ class CallToolTest {
         val bakker = contacts.single { it.ref == detailRef }
         assertEquals(EntityLevel.DETAIL, bakker.level)
         assertEquals(1, bakker.numbers.size)
+    }
+
+    // --- D1 contacts_loading (D1.4) and deadline arithmetic (D1.2) ---
+
+    private val loadingHint =
+        "The phone's contacts are still loading over Bluetooth. Tell the driver and offer to try again " +
+            "in a few seconds. Do not say the contact does not exist."
+
+    @Test
+    fun `contact details reports contacts_loading with the loading hint never timeout when the phonebook is loading`() = runTest {
+        val ports = FakePorts()
+        ports.contacts.loading = true
+        val tool = ContactDetailsTool(ports.contacts)
+        val scope = ScopeFixture()
+        val before = System.currentTimeMillis()
+
+        val result = tool.execute(validatedArgs(tool, """{"query":"Anna"}"""), scope.context())
+
+        assertEquals("contacts_loading", result.status)
+        assertFalse("loading is a failure envelope, not an ok result", result.ok)
+        assertEquals(loadingHint, json(result).getString("hint"))
+        assertTrue("no contact entity is registered for a loading search", scope.entities.all().isEmpty())
+        // D1.2 arithmetic at the full budget: deadline = now + (10 s policy - 1 s margin).
+        // The window stays discriminating (well above 8 s, below the un-margined 10 s)
+        // while tolerating GC/clock pauses between the two wall-clock reads.
+        val delta = ports.contacts.searchDeadlines.single() - before
+        assertTrue("deadline delta was $delta", delta in 8_001L..9_899L)
+    }
+
+    // D1.1: both lookup tools share the TOOL_TIMEOUT_MS policy budget directly, not just
+    // by inference from the deadline delta above.
+    @Test
+    fun `contact details and call share the tool timeout budget`() {
+        val ports = FakePorts()
+        assertEquals(10_000L, AssistantBudgets.TOOL_TIMEOUT_MS)
+        assertEquals(
+            AssistantBudgets.TOOL_TIMEOUT_MS,
+            ContactDetailsTool(ports.contacts).policy.timeoutMs,
+        )
+        assertEquals(
+            AssistantBudgets.TOOL_TIMEOUT_MS,
+            CallTool(ports.contacts, ports.places, ports.dialer).policy.timeoutMs,
+        )
+    }
+
+    @Test
+    fun `call by name reports contacts_loading without falling through to places`() = runTest {
+        val ports = FakePorts()
+        ports.contacts.loading = true
+        val tool = CallTool(ports.contacts, ports.places, ports.dialer)
+        val scope = ScopeFixture()
+        val before = System.currentTimeMillis()
+
+        val result = tool.execute(validatedArgs(tool, """{"name":"Anna"}"""), scope.context())
+
+        assertEquals("contacts_loading", result.status)
+        assertFalse(result.ok)
+        assertEquals(loadingHint, json(result).getString("hint"))
+        assertTrue("loading must not fall through to a place search", ports.places.searchRequests.isEmpty())
+        assertTrue(ports.dialer.preflightedNumbers.isEmpty())
+        assertTrue(scope.entities.all().isEmpty())
+        // D1.2 pinned on the call path too: the same budget-minus-margin deadline formula
+        // as contact_details (now + 9 s at the full policy budget, wide tolerances).
+        val delta = ports.contacts.searchDeadlines.single() - before
+        assertTrue("call deadline delta was $delta", delta in 8_001L..9_899L)
+    }
+
+    @Test
+    fun `contact-only call reports contacts_loading never not_found`() = runTest {
+        val ports = FakePorts()
+        ports.contacts.loading = true
+        val tool = CallTool(ports.contacts, ports.places, ports.dialer)
+        val scope = ScopeFixture()
+
+        val result = tool.execute(
+            validatedArgs(tool, """{"name":"Anna","kind":"contact"}"""),
+            scope.context(),
+        )
+
+        assertEquals("contacts_loading", result.status)
+        assertTrue(ports.places.searchRequests.isEmpty())
+    }
+
+    // D1.2: when the executor granted less than the policy budget, the port deadline is the
+    // granted remainder minus the same 1 s margin, not the full policy horizon.
+    @Test
+    fun `contact deadline shrinks with a smaller granted tool budget`() = runTest {
+        val ports = FakePorts()
+        val tool = ContactDetailsTool(ports.contacts)
+        val scope = ScopeFixture()
+        val before = System.currentTimeMillis()
+
+        val result = scope.context().withAttemptBudget(4_000L, System::currentTimeMillis) {
+            tool.execute(validatedArgs(tool, """{"query":"Anna"}"""), scope.context())
+        }
+
+        assertEquals("found", json(result).getString("status"))
+        val delta = ports.contacts.searchDeadlines.single() - before
+        assertTrue("deadline delta was $delta", delta in 2_001L..3_899L)
+    }
+
+    // D1.2 floor: a granted budget below the margin still hands the port a deadline of
+    // now + at least 1 ms (never a past deadline, never the full budget).
+    @Test
+    fun `contact deadline floors at one millisecond when the granted budget is below the margin`() = runTest {
+        val ports = FakePorts()
+        val tool = ContactDetailsTool(ports.contacts)
+        val scope = ScopeFixture()
+        val before = System.currentTimeMillis()
+
+        val result = scope.context().withAttemptBudget(500L, System::currentTimeMillis) {
+            tool.execute(validatedArgs(tool, """{"query":"Anna"}"""), scope.context())
+        }
+
+        assertEquals("found", json(result).getString("status"))
+        val delta = ports.contacts.searchDeadlines.single() - before
+        assertTrue("deadline delta was $delta", delta in 0L..400L)
+    }
+
+    // --- D6.2 raw-number hops to the dialer port (ContactsPort side) ---
+
+    private fun dutchContact() = ContactDetailsRecord(
+        providerId = "piet-mobiel",
+        name = "Piet Mobiel",
+        numbers = listOf(Entity.ContactNumber(label = "mobile", number = "06-12345678")),
+    )
+
+    @Test
+    fun `call by name dials the raw stored dutch number never a rewritten country code`() = runTest {
+        val ports = FakePorts()
+        ports.contacts.contacts = listOf(dutchContact())
+        val tool = CallTool(ports.contacts, ports.places, ports.dialer)
+        val scope = ScopeFixture()
+
+        val asked = tool.execute(validatedArgs(tool, """{"name":"Piet Mobiel"}"""), scope.context())
+        assertEquals("needs_confirmation", asked.status)
+        val ref = EntityRef.parseOrNull(json(asked).getString("ref"))!!
+        scope.gate.markShown(SensitiveActionKind.CALL, ActionTarget.Entity(ref))
+        val next = scope.nextTurn()
+
+        val result = tool.execute(validatedArgs(tool, """{"name":"Piet Mobiel"}"""), next.context())
+
+        assertEquals("calling", result.status)
+        assertEquals("06-12345678", next.scope.pendingDial()!!.number)
+        assertEquals(listOf("06-12345678"), ports.dialer.preflightedNumbers)
+        assertTrue("the tool itself never dials", ports.dialer.dialedNumbers.isEmpty())
+    }
+
+    @Test
+    fun `call by ref dials the raw stored number exactly as stored`() = runTest {
+        val ports = FakePorts()
+        val scope = ScopeFixture()
+        val ref = putContact(
+            scope,
+            "piet-mobiel",
+            "Piet Mobiel",
+            listOf(Entity.ContactNumber(label = "mobile", number = "06-12345678")),
+        )
+        scope.presentOnCard(ref)
+        val next = scope.nextTurn()
+        val tool = CallTool(ports.contacts, ports.places, ports.dialer)
+
+        val result = tool.execute(validatedArgs(tool, """{"ref":"${ref.value}"}"""), next.context())
+
+        assertEquals("calling", result.status)
+        assertEquals("06-12345678", next.scope.pendingDial()!!.number)
+        assertEquals(listOf("06-12345678"), ports.dialer.preflightedNumbers)
+    }
+
+    @Test
+    fun `choose_number then the picked number dials the raw stored number`() = runTest {
+        val ports = FakePorts()
+        ports.contacts.contacts = listOf(
+            dutchContact().copy(
+                numbers = listOf(
+                    Entity.ContactNumber(label = "mobile", number = "06-12345678"),
+                    Entity.ContactNumber(label = "work", number = "+31 20 555 1170"),
+                ),
+            ),
+        )
+        val tool = CallTool(ports.contacts, ports.places, ports.dialer)
+        val scope = ScopeFixture()
+
+        val asked = tool.execute(validatedArgs(tool, """{"name":"Piet Mobiel"}"""), scope.context())
+
+        assertEquals("choose_number", asked.status)
+        assertFalse("choose_number payload stays masked", asked.json.contains("06-12345678"))
+        val ref = EntityRef.parseOrNull(json(asked).getString("ref"))!!
+        scope.gate.markShown(SensitiveActionKind.CALL, ActionTarget.Entity(ref))
+        val next = scope.nextTurn()
+
+        val result = tool.execute(
+            validatedArgs(tool, """{"ref":"${ref.value}","number":"1"}"""),
+            next.context(),
+        )
+
+        assertEquals("calling", result.status)
+        assertEquals("06-12345678", next.scope.pendingDial()!!.number)
+        assertEquals(listOf("06-12345678"), ports.dialer.preflightedNumbers)
     }
 
     private fun ScopeFixture.copyScope(confirmAllCalls: Boolean): ScopeFixture = ScopeFixture(

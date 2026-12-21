@@ -1,6 +1,7 @@
 package com.bydmate.app.assistant.cards
 
 import android.telephony.PhoneNumberUtils
+import com.bydmate.app.assistant.core.dialString
 import com.bydmate.app.assistant.entities.Entity
 import com.bydmate.app.assistant.entities.EntityStore
 import com.bydmate.app.assistant.safety.ActionTarget
@@ -13,12 +14,14 @@ import java.util.Locale
  *
  * The confirmation card is a system template the agent cannot compose: its title, target line
  * and button labels come from the resource-backed [CardTextProvider], never from model text.
- * A `call` proposal renders the contact or place name in the title and the resolved number(s)
- * on the card:
+ * A `call` proposal renders the contact or place name in the title and the dialed string of the
+ * stored number(s) — [dialString] formatted for display only, never a rewritten number — on the
+ * card:
  * - a contact with several numbers becomes a choose-number card: one 1-based number button per
  *   number (at most [CardValidator.MAX_CONFIRM_BUTTONS]) plus Cancel; a number without a label
  *   falls back to its ordinal so the buttons stay distinct;
- * - every other call and every non-call action gets one confirm button plus Cancel.
+ * - every other call and every non-call action gets one confirm button plus Cancel; a place
+ *   without a dialable phone falls back to the generic confirmation.
  * A dangerous vehicle command titles the card with the command subject (`sentry off`) and a
  * run button; `forget{all}` titles it "Erase all memory?" with an erase button; any other
  * non-call target uses the generic confirm template with the target name.
@@ -116,7 +119,7 @@ class ConfirmationCardFactory(private val text: CardTextProvider = EnglishCardTe
 
     private fun placeCallCard(id: String, proposal: Proposal, place: Entity.Place): ConfirmationCard? {
         val phone = place.phone?.trim().orEmpty()
-        if (phone.isEmpty()) return genericCard(id, proposal, place.name)
+        if (dialString(phone) == null) return genericCard(id, proposal, place.name)
         return ConfirmationCard(
             id = id,
             title = text.confirmationCallTitle(place.name),
@@ -207,24 +210,26 @@ class ConfirmationCardFactory(private val text: CardTextProvider = EnglishCardTe
 }
 
 /**
- * Formats a raw phone number for the confirmation card with the platform formatter
+ * Formats a raw stored phone number for the confirmation card from the exact string that will be
+ * dialed ([dialString]), for display only, with the platform formatter
  * ([PhoneNumberUtils.formatNumber]) using the default country of [locale], so the number is
  * grouped the way the driver's language reads it (`+31612345678` -> `+31 6 12345678`). The
  * default [locale] is `Locale.getDefault()`, which the app sets to its active language, so
  * national numbers format with the app language's country.
  *
- * On Android the platform formatter returns unparseable input unchanged; it throws or returns
- * blank only outside a real device (JVM unit-test stubs). In that case the digits are grouped in
- * threes keeping a leading `+`, so a number is never lost. Text without digits is returned
- * trimmed as-is.
+ * A dial code holding `*` or `#` is shown as the dialed string itself. When [raw] has no digits
+ * the trimmed raw text is returned. On Android the platform formatter returns unparseable input
+ * unchanged; it throws or returns blank only outside a real device (JVM unit-test stubs). In
+ * that case the digits are grouped in threes keeping a leading `+`, so a number is never lost.
  */
 internal fun formatNumber(raw: String, locale: Locale = Locale.getDefault()): String {
-    val trimmed = raw.trim()
-    val digits = trimmed.filter { it.isDigit() }
-    if (digits.isEmpty()) return trimmed
-    val platform = runCatching { PhoneNumberUtils.formatNumber(trimmed, locale.country) }.getOrNull()
+    val display = dialString(raw) ?: raw.trim()
+    val digits = display.filter { it.isDigit() }
+    if (digits.isEmpty()) return display
+    if (display.any { it == '*' || it == '#' }) return display
+    val platform = runCatching { PhoneNumberUtils.formatNumber(display, locale.country) }.getOrNull()
     if (!platform.isNullOrBlank()) return platform
-    val prefix = if (trimmed.startsWith("+")) "+" else ""
+    val prefix = if (display.startsWith("+")) "+" else ""
     return prefix + digits.chunked(NUMBER_GROUP_DIGITS).joinToString(" ")
 }
 

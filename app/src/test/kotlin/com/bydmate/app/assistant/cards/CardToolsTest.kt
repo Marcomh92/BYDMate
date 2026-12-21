@@ -114,6 +114,10 @@ class CardToolsTest {
         val card = factory.card("k1", place)!!
 
         assertEquals(listOf("Navigate", "Call"), card.buttons.map { it.label })
+        assertTrue(
+            "a dialable phone also renders as a card line (D5.4): ${card.secondaryLines}",
+            card.secondaryLines.contains("+31 20 555 0102"),
+        )
     }
 
     @Test

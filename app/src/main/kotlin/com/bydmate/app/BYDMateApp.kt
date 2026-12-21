@@ -19,6 +19,7 @@ import androidx.core.os.LocaleListCompat
 import com.bydmate.app.agent.LlmConnectionMigration
 import com.bydmate.app.assistant.core.AssistantSettings
 import com.bydmate.app.assistant.memory.MemoryMigration
+import com.bydmate.app.assistant.services.ContactsPrewarmer
 import com.bydmate.app.data.local.DataThinningWorker
 import com.bydmate.app.data.local.HistoryImporter
 import com.bydmate.app.data.local.LocalePreferences
@@ -65,6 +66,9 @@ class BYDMateApp : Application(), Configuration.Provider {
     @Inject lateinit var powerStateRuleMigration: PowerStateRuleMigration
     @Inject lateinit var llmConnectionMigration: LlmConnectionMigration
     @Inject lateinit var memoryMigration: MemoryMigration
+    // Eager at app start so PbapContactsSource (its dependency) is constructed and its Bluetooth
+    // ACL receiver registers for the contacts prewarm triggers (D1.5).
+    @Inject lateinit var contactsPrewarmer: ContactsPrewarmer
     @Inject lateinit var assistantSettings: AssistantSettings
     @Inject lateinit var traceJournal: TraceJournal
     @Inject lateinit var themeModeController: ThemeModeController

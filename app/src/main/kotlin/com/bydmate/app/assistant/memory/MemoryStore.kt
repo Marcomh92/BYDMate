@@ -4,6 +4,7 @@ import android.content.SharedPreferences
 import android.util.Log
 import com.bydmate.app.assistant.core.AssistantSettings
 import com.bydmate.app.assistant.core.DriverMemorySource
+import com.bydmate.app.assistant.ports.COORD_PRECISION_EXACT
 import com.bydmate.app.assistant.ports.ComfortPreference
 import com.bydmate.app.assistant.ports.ForgetOutcome
 import com.bydmate.app.assistant.ports.MemoryChange
@@ -18,6 +19,7 @@ import com.bydmate.app.assistant.ports.PlaceSlotWrite
 import com.bydmate.app.assistant.ports.PortFailure
 import com.bydmate.app.assistant.ports.RememberOutcome
 import com.bydmate.app.assistant.ports.homeWorkSlotLabel
+import com.bydmate.app.assistant.ports.normalizeCoordPrecision
 import com.bydmate.app.assistant.ports.normalizePlaceSlotLabel
 import com.bydmate.app.data.local.entity.PlaceEntity
 import com.bydmate.app.data.repository.PlaceRepository
@@ -76,7 +78,11 @@ data class MigratedMemory(
  * A place slot the driver cleared ([clearPlaceSlot], [forgetAll]) is remembered in the persisted
  * state, so the startup Home/Work link ([MemoryMigration]) never recreates it. Saving the slot
  * again clears that mark. [placeSlotResolved] reads the coordinates through the slot's linked
- * saved Place, so an edit in the Places screen reaches navigation.
+ * saved Place, so an edit in the Places screen reaches navigation; coordinates that differ from
+ * the stored slot (a real Places-screen edit or map pick) are synthesised as
+ * [COORD_PRECISION_EXACT], while a mirror row keeps the slot's own precision. A slot's optional
+ * `coord_precision` is stored in the same v3 JSON (absent means legacy or unknown precision; the
+ * schema version stays 3).
  *
  * All reads and the non-suspending writes are thread-safe; [savePlaceSlot] serializes its Place
  * linking on an internal mutex so concurrent saves cannot create duplicate Places.
@@ -136,6 +142,12 @@ class MemoryStore(
      * The place slot stored under [label] with its coordinates taken from the linked saved Place
      * ([PlaceSlot.placeId]), so an edit of that Place in the Places screen reaches navigation.
      *
+     * A Place row whose coordinates differ from the stored slot's is a real edit (Places-screen
+     * edit or map pick), so its override carries [COORD_PRECISION_EXACT] (D3.3). A mirror row
+     * with the slot's own coordinates is not an edit and keeps [PlaceSlot.coordPrecision], so a
+     * legacy linked slot stays legacy and routes by its house-number address text on Google Maps
+     * (D3.4) while a stored `HOUSE` precision stays visible.
+     *
      * A slot without a linked Place, a slot whose Place row no longer exists, a row with
      * non-finite coordinates or a failed repository read returns the stored copy unchanged.
      * Navigation and weather read slots through this method.
@@ -145,11 +157,13 @@ class MemoryStore(
         val placeId = slot.placeId ?: return slot
         val repository = places ?: return slot
         val place = repositoryCall { repository.getById(placeId) }.getOrNull() ?: return slot
-        return if (validCoordinates(place.lat, place.lon) != null) {
-            slot.copy(lat = place.lat, lon = place.lon)
-        } else {
-            slot
-        }
+        if (validCoordinates(place.lat, place.lon) == null) return slot
+        val placeEdited = place.lat != slot.lat || place.lon != slot.lon
+        return slot.copy(
+            lat = place.lat,
+            lon = place.lon,
+            coordPrecision = if (placeEdited) COORD_PRECISION_EXACT else slot.coordPrecision,
+        )
     }
 
     /** All stored place slots: `home`, `work`, then labelled extras sorted by label. */
@@ -224,8 +238,10 @@ class MemoryStore(
      * any automation referencing it stay valid; otherwise a Place is created (the localized
      * Home/Work name for `home`/`work`, else the address or label). A text-only slot stores no
      * coordinates and no Place link. Without a [PlaceRepository] the coordinates are stored
-     * unlinked. Returns [PlaceSlotSaveOutcome.MemoryFull] with the five oldest fact ids when the
-     * written slot would not stay rendered in the DRIVER MEMORY block within
+     * unlinked. [PlaceSlotWrite.coordPrecision] is normalised and stored only when the write has
+     * coordinates; an absent or unknown value stays null. Returns
+     * [PlaceSlotSaveOutcome.MemoryFull] with the five oldest fact ids when the written slot would
+     * not stay rendered in the DRIVER MEMORY block within
      * [MemoryPromptBlock.MAX_BLOCK_BYTES] (the block budget is checked with
      * [MemoryPromptBlock.fitsPlace], so the slot being written is never the one trimmed to fit),
      * storing nothing and creating no Place, and [PlaceSlotSaveOutcome.Failure] for a blank
@@ -248,6 +264,7 @@ class MemoryStore(
         val address = cleanText(write.address).take(MAX_TEXT_CHARS).takeIf { it.isNotEmpty() }
         val coordinates = validCoordinates(write.lat, write.lon)
         if (address == null && coordinates == null) return@withLock failed
+        val coordPrecision = coordinates?.let { normalizeCoordPrecision(write.coordPrecision) }
         val current = synchronized(this) { load() }
         val existing = current.places[label]
         val prospective = PlaceSlot(
@@ -257,6 +274,7 @@ class MemoryStore(
             lon = coordinates?.second,
             updatedAtMs = clock(),
             source = cleanSource(write.source),
+            coordPrecision = coordPrecision,
         )
         val prospectiveSnapshot = snapshot(current, places = current.places + (label to prospective))
         if (!MemoryPromptBlock.fitsPlace(prospectiveSnapshot, label)) {
@@ -278,6 +296,7 @@ class MemoryStore(
                 placeId = link.placeId,
                 updatedAtMs = clock(),
                 source = cleanSource(write.source),
+                coordPrecision = coordPrecision,
             )
             save(
                 state.copy(
@@ -738,6 +757,7 @@ class MemoryStore(
                 }
                 slot.placeId?.let { item.put("placeId", it) }
                 slot.source?.let { item.put("source", it) }
+                slot.coordPrecision?.let { item.put("coord_precision", it) }
                 placesArray.put(item)
             }
             val comfortObject = JSONObject()
@@ -850,6 +870,7 @@ class MemoryStore(
                 placeId = placeId,
                 updatedAtMs = item.optLong("updatedAt", 0L),
                 source = cleanSource(item.optString("source", "")).takeIf { it.isNotEmpty() },
+                coordPrecision = normalizeCoordPrecision(item.optString("coord_precision", "")),
             )
         }
 

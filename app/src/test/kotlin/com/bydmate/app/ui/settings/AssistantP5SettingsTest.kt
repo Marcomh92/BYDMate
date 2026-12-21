@@ -76,6 +76,12 @@ class AssistantP5SettingsTest {
         "settings_assistant_reasoning_medium",
         "settings_google_model_label",
         "settings_google_model_hint",
+        "settings_assistant_google_multistop_mode_label",
+        "settings_assistant_google_multistop_mode_hint",
+        "settings_assistant_google_multistop_mode_legs",
+        "settings_assistant_google_multistop_mode_native",
+        "settings_assistant_capture_navigator_text_label",
+        "settings_assistant_capture_navigator_text_hint",
     )
 
     private fun localeFile(dir: String): File = File(resRoot, "$dir/strings.xml")
@@ -165,6 +171,72 @@ class AssistantP5SettingsTest {
     }
 
     @Test
+    fun `preset labels map the google multistop mode field and its values to the three resources`() {
+        val ctx: Context = ApplicationProvider.getApplicationContext()
+        val field = SetupField.SYSTEM_GOOGLE_MULTISTOP_MODE
+        assertEquals(
+            R.string.settings_assistant_google_multistop_mode_label,
+            SetupPresetLabels.fieldTitleRes(field),
+        )
+        // The hint resolves too (RU+EN presence is pinned by the p5Keys check above).
+        assertTrue(ctx.getString(R.string.settings_assistant_google_multistop_mode_hint).isNotBlank())
+        assertEquals(
+            ctx.getString(R.string.settings_assistant_google_multistop_mode_legs),
+            SetupPresetLabels.formatValue(ctx, field, SetupValue.Str("legs")),
+        )
+        assertEquals(
+            ctx.getString(R.string.settings_assistant_google_multistop_mode_native),
+            SetupPresetLabels.formatValue(ctx, field, SetupValue.Str("native")),
+        )
+    }
+
+    // D2.0: the multi-stop strategy row sits under the navigator row and is shown only while
+    // Google Maps is the selected navigator. The block is bounded by the next section's anchor
+    // (poiSourceIds) instead of a fixed character window, so growing the row cannot silently
+    // drop assertions; the state/setter side is pinned behaviorally in SettingsViewModelTest.
+    @Test
+    fun `assistant page shows the google multistop row only for the google navigator`() {
+        val assistant = File(sourceRoot, "SettingsAssistant.kt").readText()
+        val gate = assistant.indexOf("if (state.routeNavigator == RouteNavigatorUris.GOOGLE)")
+        assertTrue("the multistop row must be gated on the Google navigator", gate >= 0)
+        val blockEnd = assistant.indexOf("val poiSourceIds", gate)
+        assertTrue("the POI section anchor after the navigator row must exist", blockEnd > gate)
+        val block = assistant.substring(gate, blockEnd)
+        assertTrue(block.contains("SettingChipRow"))
+        assertTrue(block.contains("settings_assistant_google_multistop_mode_label"))
+        assertTrue(block.contains("settings_assistant_google_multistop_mode_hint"))
+        assertTrue(block.contains("viewModel.setGoogleMultistopMode(it)"))
+        assertTrue(block.contains("state.googleMultistopMode"))
+    }
+
+    // D4.4: the capture toggle row sits unconditionally after the Google-only multistop
+    // block and before the POI-source row, bound to the uiState flag and its setter.
+    @Test
+    fun `assistant page shows the capture toggle after the multistop block and before the poi row`() {
+        val assistant = File(sourceRoot, "SettingsAssistant.kt").readText()
+        val multistop = assistant.indexOf("settings_assistant_google_multistop_mode_label")
+        val capture = assistant.indexOf("settings_assistant_capture_navigator_text_label")
+        val poi = assistant.indexOf("val poiSourceIds")
+        assertTrue("multistop label must exist", multistop >= 0)
+        assertTrue("capture label must exist", capture > multistop)
+        assertTrue("capture row must precede the POI row", poi > capture)
+        // Unconditional placement pin: between the multistop row and the capture row the
+        // Google-only block must CLOSE, then a divider frames the toggle at outer indent.
+        // Moving the toggle inside the `if (GOOGLE)` block would break this snippet.
+        val between = assistant.substring(multistop, capture).replace("\r\n", "\n")
+        assertTrue(
+            "the Google-only block must close before the capture toggle",
+            between.contains("            }\n            SettingDivider()\n            SettingToggleRow("),
+        )
+        val block = assistant.substring(capture, poi)
+        assertTrue(block.contains("settings_assistant_capture_navigator_text_hint"))
+        assertTrue(block.contains("checked = state.captureNavigatorText"))
+        assertTrue(block.contains("viewModel.setCaptureNavigatorText(it)"))
+        assertTrue(block.contains("assistant_capture_navigator_text"))
+        assertTrue("the toggle is framed by a closing divider", block.contains("SettingDivider()"))
+    }
+
+    @Test
     fun `settings screen threads the active subpage into the assistant page`() {
         val screen = File(sourceRoot, "SettingsScreen.kt").readText()
         val anchor = screen.indexOf("SettingsSection.ASSISTANT -> VoiceSettingsContent(")
@@ -239,6 +311,7 @@ class AssistantP5SettingsTest {
             "viewModel::setAssistantCardTextSize",
             "viewModel.setAssistantConfirmAllCalls(",
             "viewModel.setAssistantAnnounceCalls(",
+            "viewModel.setCaptureNavigatorText(",
         )) {
             assertTrue("SettingsAssistant.kt must bind $callback", assistant.contains(callback))
         }

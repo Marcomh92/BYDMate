@@ -1,5 +1,6 @@
 package com.bydmate.app.agent.poi
 
+import com.bydmate.app.agent.place.AddressPrecision
 import com.bydmate.app.data.automation.PlaceGeometry
 import java.util.Locale
 import kotlin.math.ceil
@@ -77,8 +78,16 @@ enum class DetourBasis { ESTIMATE, TRAFFIC_AWARE }
  * One point of the route the ranking walks. [NavigationStateStore] holds the destination and stops
  * as text, so the caller resolves them to coordinates before searching; an unresolvable route has no
  * anchors and the search reports that instead of inventing a corridor.
+ *
+ * [precision] is how precisely a geocoded point was matched (D3.1); it stays
+ * [AddressPrecision.UNKNOWN] for points that did not come from address resolution (a live fix,
+ * a stored place).
  */
-data class RouteAnchor(val lat: Double, val lon: Double)
+data class RouteAnchor(
+    val lat: Double,
+    val lon: Double,
+    val precision: AddressPrecision = AddressPrecision.UNKNOWN,
+)
 
 data class PoiSearchRequest(
     val kind: PoiKind,

@@ -34,9 +34,23 @@ class AssistantSettingsTest {
         assertTrue(settings.earlierTodayEnabled())
         assertTrue(settings.announceCalls())
         assertFalse(settings.confirmAllCalls())
+        assertFalse("navigator text capture is off by default (D4.4)", settings.captureNavigatorText())
         assertEquals(ReplyStyle.BRIEF, settings.replyStyle())
         assertEquals(CardTextSize.STANDARD, settings.cardTextSize())
         assertEquals(ReasoningEffort.MINIMAL, settings.reasoningEffortSetting())
+    }
+
+    @Test
+    fun `capture navigator text round-trips under its own key`() {
+        // D4.4: the opt-in lives in the voice prefs; the holder (not the pref) owns auto-off.
+        val prefs = FakeSharedPreferences()
+        val settings = AssistantSettings(prefs)
+        assertEquals("capture_navigator_text", AssistantSettings.KEY_CAPTURE_NAVIGATOR_TEXT)
+        settings.setCaptureNavigatorText(true)
+        assertTrue(settings.captureNavigatorText())
+        assertTrue(prefs.getBoolean(AssistantSettings.KEY_CAPTURE_NAVIGATOR_TEXT, false))
+        settings.setCaptureNavigatorText(false)
+        assertFalse(settings.captureNavigatorText())
     }
 
     @Test
@@ -206,6 +220,7 @@ class AssistantSettingsTest {
         settings.setWaitCueEnabled(false)
         settings.setConfirmAllCalls(true)
         settings.setAnnounceCalls(false)
+        settings.setCaptureNavigatorText(true)
         assertEquals(before, settings.modelFacingSignature())
     }
 
@@ -233,6 +248,7 @@ class AssistantSettingsTest {
             AssistantSettings.KEY_MEMORY_MAX_FACTS,
             AssistantSettings.KEY_WAIT_CUE,
             AssistantSettings.KEY_CONFIRM_ALL_CALLS,
+            AssistantSettings.KEY_CAPTURE_NAVIGATOR_TEXT,
         )) {
             assertFalse("$key must apply immediately, not from the next conversation", settings.isModelFacingKey(key))
         }

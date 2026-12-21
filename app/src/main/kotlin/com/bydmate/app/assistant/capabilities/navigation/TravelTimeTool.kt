@@ -83,7 +83,9 @@ class TravelTimeTool @Inject constructor(
             return ToolResult.invalidArgs("Parameter \"depart_at\" must be HH:MM today.")
         }
         val resolver = DestinationResolver(
-            scope, routeLauncher, memory, savedPlaces, contacts, language = settings::voiceLanguage,
+            scope, routeLauncher, memory, savedPlaces, contacts,
+            language = settings::voiceLanguage,
+            navigatorId = settings::routeNavigator,
         )
         val destination = when (val resolved = resolver.resolve(rawTo)) {
             is DestinationResolution.Resolved -> resolved.destination

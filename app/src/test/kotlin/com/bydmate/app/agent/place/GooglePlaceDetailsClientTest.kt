@@ -61,7 +61,7 @@ class GooglePlaceDetailsClientTest {
         assertEquals(
             "places.id,places.displayName,places.formattedAddress,places.location," +
                 "places.businessStatus,places.currentOpeningHours,places.regularOpeningHours," +
-                "places.nationalPhoneNumber,places.internationalPhoneNumber",
+                "places.nationalPhoneNumber,places.internationalPhoneNumber,places.types",
             recorded!!.getHeader("X-Goog-FieldMask"),
         )
         assertEquals("test-key", recorded.getHeader("X-Goog-Api-Key"))
@@ -89,6 +89,31 @@ class GooglePlaceDetailsClientTest {
         assertEquals(
             "places.id,places.displayName,places.formattedAddress,places.location,places.businessStatus",
             recorded!!.getHeader("X-Goog-FieldMask"),
+        )
+    }
+
+    @Test
+    fun `places types are parsed trimmed without blanks and absent types stay empty`() = runTest {
+        server.enqueue(
+            MockResponse().setBody(
+                """{"places":[
+                    {"id":"a","displayName":{"text":"Kerkstraat 12"},"formattedAddress":"Kerkstraat 12, Haarlem",
+                     "location":{"latitude":52.38,"longitude":4.65},"businessStatus":"OPERATIONAL",
+                     "types":["street_address","  route ",""]},
+                    {"id":"b","displayName":{"text":"Haarlem"},"formattedAddress":"Haarlem",
+                     "location":{"latitude":52.39,"longitude":4.66},"businessStatus":"OPERATIONAL"}
+                ]}""",
+            ),
+        )
+        todayIs(Calendar.MONDAY)
+
+        val places = client.search("Kerkstraat 12", null, anchor, "test-key", "en").getOrThrow()
+
+        assertEquals(listOf("street_address", "route"), places[0].types)
+        assertEquals(
+            "a result without types keeps an empty list so its precision stays UNKNOWN (D3.1)",
+            emptyList<String>(),
+            places[1].types,
         )
     }
 

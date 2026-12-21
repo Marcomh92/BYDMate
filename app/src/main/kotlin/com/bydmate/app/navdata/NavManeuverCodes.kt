@@ -195,13 +195,15 @@ object NavManeuverCodes {
     // -- the competitors' dictionaries, for what the donor tables leave at 0 --
 
     /** Our icon table, OpenBYD's exact names, OpenBYD's Russian stems, the English of Kom-BYDMate
-     *  (with OpenBYD's English words added); 0 when none reads it (not straight, unlike OpenBYD). */
+     *  (with OpenBYD's English words added), and finally the Dutch arrival forms; 0 when none reads
+     *  it (not straight, unlike OpenBYD). */
     private fun fromCompetitors(lower: String): Int =
         fromNotificationRes(lower).takeIf { it != 0 }
             ?: OPENBYD_EXACT[lower]
             ?: russianExit(lower)
             ?: fromOpenBydRussian(lower).takeIf { it != 0 }
-            ?: fromEnglish(lower)
+            ?: fromEnglish(lower).takeIf { it != 0 }
+            ?: nlArriveCode(lower)
 
     /** OpenBYD's exact names our tables do not read: its transliterations and the bare «круг».
      *  Their codes are ours but for slight right (their 5, our 4) and the roundabout (their 20, our 13). */
@@ -297,6 +299,8 @@ object NavManeuverCodes {
     private val EN_ARRIVE = bounded(
         "arrive|arrived|arriving|arrival|destination|route ended|finish|finished|completed|end of route|done",
     )
+    /** Dutch arrival candidates from the NL table, wired per language and read last, fail-closed. */
+    private val NL_ARRIVE = bounded(wordAlternation(NAV_WORD_SETS.getValue(NavLanguage.NL).arrivalPhrases))
     private val EN_WAYPOINT = bounded("waypoint|waypoints|via point|way point|intermediate")
     private val EN_STRAIGHT = bounded("straight|continue|ahead|forward")
     private val EN_FERRY_EXIT = bounded("exit the ferry|exit ferry")
@@ -335,6 +339,10 @@ object NavManeuverCodes {
             else -> 0
         }
     }
+
+    /** Dutch arrival only: a bounded arrival phrase codes [GAODE_ARRIVE], anything else stays 0. */
+    private fun nlArriveCode(lower: String): Int =
+        if (NL_ARRIVE.containsMatchIn(lower)) GAODE_ARRIVE else 0
 
     // -- donor rich-notification mappings (RemoteViewsParser/ManeuverMapper port) --
 
@@ -470,7 +478,7 @@ object NavManeuverCodes {
     private val DICTIONARY_PATTERNS = RU_EXIT + EN_EXIT + listOf(
         RU_RING, RU_SMOOTH, RU_SHARP, RU_UTURN, RU_LEFT, RU_RIGHT,
         EN_FERRY_EXIT, EN_FERRY, EN_RING_EXIT, EN_RING, EN_WAYPOINT, EN_ARRIVE, EN_TUNNEL,
-        EN_UTURN, EN_SLIGHT, EN_SHARP, EN_LEFT, EN_RIGHT, EN_STRAIGHT,
+        EN_UTURN, EN_SLIGHT, EN_SHARP, EN_LEFT, EN_RIGHT, EN_STRAIGHT, NL_ARRIVE,
     )
 
     /** The table entry a maneuver text matches: a phrase-table key, or the words the dictionary
@@ -489,16 +497,8 @@ object NavManeuverCodes {
             .takeIf { it.isNotEmpty() }?.joinToString("+")
     }
 
-    /** The words of the dictionary patterns above, their regex forms spelled out. */
-    private val PATTERN_WORDS = listOf(
-        "left", "right", "slight", "slightly", "bear", "keep", "fork", "veer", "exit", "sharp", "sharply", "hard",
-        "u-turn", "u", "turn", "uturn", "around", "back", "arrive", "arrived", "arriving", "arrival", "destination",
-        "route", "ended", "finish", "finished", "completed", "end", "of", "done", "waypoint", "waypoints", "via",
-        "point", "way", "intermediate", "straight", "continue", "ahead", "forward", "the", "ferry", "leave",
-        "roundabout", "traffic", "circle", "circular", "tunnel", "number",
-        "влево", "вправо", "лево", "право", "левый", "левая", "правый", "правая", "плавно", "резко", "круто",
-        "кольца", "кольцевая", "круговая", "разворачивайтесь", "съезд", "съезда", "№",
-    )
+    /** Plain lower-case words from every language's `patternWords` table; `VOCABULARY` treats them as vocabulary words. */
+    private val PATTERN_WORDS = NAV_WORD_SETS.values.flatMap { it.patternWords }.distinct()
 
     /** Every word our tables and patterns read a maneuver from, lowercased: the only words of an
      *  unmatched text the field journal keeps. */

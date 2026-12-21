@@ -302,7 +302,7 @@ class AssistantVoiceBridgeTest {
         }
         harness.speech.lastHandle().fireEnd(0)
         assertEquals(1, harness.dialerRequests.size)
-        assertEquals("+31612344821", harness.dialerRequests.single().number)
+        assertEquals("+31 6 1234 4821", harness.dialerRequests.single().number)
         assertEquals(
             ProposalState.CONFIRMED,
             harness.conversation().gate.proposals().single().state,
@@ -376,7 +376,7 @@ class AssistantVoiceBridgeTest {
         voiceConfirmCardsOn()
 
         assertEquals(1, harness.dialerRequests.size)
-        assertEquals("+31612344821", harness.dialerRequests.single().number)
+        assertEquals("+31 6 1234 4821", harness.dialerRequests.single().number)
         assertEquals(
             ProposalState.CONFIRMED,
             harness.conversation().gate.proposals().single().state,
@@ -387,7 +387,7 @@ class AssistantVoiceBridgeTest {
         )
         assertEquals(
             "the voice-confirmed call preflights exactly once (in CallTool)",
-            listOf("+31612344821"),
+            listOf("+31 6 1234 4821"),
             harness.ports.dialer.preflightedNumbers.toList(),
         )
 
@@ -504,7 +504,7 @@ class AssistantVoiceBridgeTest {
         assertEquals("still exactly one dial", 1, harness.dialerRequests.size)
         assertEquals(
             "the late tap never reached preflight a second time",
-            listOf("+31612344821"),
+            listOf("+31 6 1234 4821"),
             harness.ports.dialer.preflightedNumbers.toList(),
         )
         assertEquals(

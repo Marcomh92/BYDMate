@@ -66,6 +66,23 @@ enum class ComfortPreference(val wire: String) {
     }
 }
 
+/** Value of [PlaceSlot.coordPrecision] for coordinates from a live fix, map pick or Places row (D3.3). */
+const val COORD_PRECISION_EXACT = "EXACT"
+
+/** Value of [PlaceSlot.coordPrecision] for a house-level geocode match (D3.3). */
+const val COORD_PRECISION_HOUSE = "HOUSE"
+
+/**
+ * Normalizes a stored or incoming `coord_precision` to [COORD_PRECISION_EXACT] or
+ * [COORD_PRECISION_HOUSE] (trimmed, case-insensitive); null for an absent or unknown value,
+ * which means legacy or unknown precision.
+ */
+fun normalizeCoordPrecision(raw: String?): String? = when (raw?.trim()?.uppercase(Locale.ROOT)) {
+    COORD_PRECISION_EXACT -> COORD_PRECISION_EXACT
+    COORD_PRECISION_HOUSE -> COORD_PRECISION_HOUSE
+    else -> null
+}
+
 /** A place slot: `home`, `work` or a labelled extra (Section 4.12); [label] is always normalized with [normalizePlaceSlotLabel]. */
 data class PlaceSlot(
     val label: String,
@@ -77,6 +94,12 @@ data class PlaceSlot(
     val updatedAtMs: Long = 0L,
     /** Where the slot came from: the driver's utterance, or `(migrated)` for migrated data. */
     val source: String? = null,
+    /**
+     * How exact the slot coordinates are: [COORD_PRECISION_EXACT] (live fix, map pick, Places
+     * row) or [COORD_PRECISION_HOUSE] (house-level geocode); null for a legacy or unknown
+     * precision, which the Google Maps slot routing rule treats as not exact (D3.3, D3.4).
+     */
+    val coordPrecision: String? = null,
 ) {
     /** True when the slot carries coordinates that can be geofenced and routed by coordinate. */
     val hasCoordinates: Boolean get() = lat != null && lon != null
@@ -100,6 +123,11 @@ data class PlaceSlotWrite(
     val lat: Double? = null,
     val lon: Double? = null,
     val source: String,
+    /**
+     * Precision of the written coordinates: [COORD_PRECISION_EXACT] or [COORD_PRECISION_HOUSE];
+     * null or an unknown value stores a slot without precision ([normalizeCoordPrecision]).
+     */
+    val coordPrecision: String? = null,
 )
 
 /** Outcome of saving a place slot. */

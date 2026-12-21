@@ -166,6 +166,20 @@ class NavRouteFactsParserTest {
         assertEquals("19:42", merged.arrivalTime)
     }
 
+    // D4.3: Dutch units and the aankomst label ride the same shaped-summary gate.
+    @Test fun `dutch combined summary yields all three fields`() {
+        val facts = NavRouteFactsParser.parseSummary("1 uur 20 minuten · 5,4 km · aankomst 19:42")
+        assertEquals(4800, facts?.remainingTimeSec)
+        assertEquals(5400, facts?.remainingDistanceMeters)
+        assertEquals("19:42", facts?.arrivalTime)
+        assertTrue(NavRouteFactsParser.isSummaryMarker("1 uur 20 minuten · 5,4 km · aankomst 19:42"))
+    }
+
+    @Test fun `dutch labelled arrival alone is a shaped summary`() {
+        val facts = NavRouteFactsParser.parseSummary("aankomst 19:42")
+        assertEquals("19:42", facts?.arrivalTime)
+    }
+
     @Test fun `parse never invents a destination`() {
         val facts = NavRouteFactsParser.parse("12 мин · 5,4 км · Прибытие 19:42")
         assertEquals("", facts.destination)

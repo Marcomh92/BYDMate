@@ -11,6 +11,8 @@ import com.bydmate.app.agent.nav.GoogleMapsPackageResolver
 import com.bydmate.app.agent.nav.NavigationProviderResolver
 import com.bydmate.app.agent.nav.NavigationStateStore
 import com.bydmate.app.agent.nav.NavigationUriLauncher
+import com.bydmate.app.agent.nav.RoutePlanPersistence
+import com.bydmate.app.agent.nav.SharedPrefsRoutePlanPersistence
 import com.bydmate.app.agent.place.CurrentLocationSource
 import com.bydmate.app.assistant.AssistantEngine
 import com.bydmate.app.assistant.core.AssistantSettings
@@ -51,6 +53,7 @@ import com.bydmate.app.assistant.services.NavigationEventSink
 import com.bydmate.app.assistant.services.NavigatorApps
 import com.bydmate.app.assistant.services.PlaceSearchService
 import com.bydmate.app.assistant.services.RangeAssessor
+import com.bydmate.app.assistant.services.RouteLegAdvancer
 import com.bydmate.app.assistant.services.RouteStarter
 import com.bydmate.app.assistant.services.RouteStatusService
 import com.bydmate.app.assistant.services.SavedPlacesService
@@ -89,9 +92,10 @@ annotation class AssistantApplicationScope
  * Binds every assistant domain port (Section 4.2) to its P3 service: 14 ports are the `@Singleton
  * @Inject` services themselves, and the plain (non-`@Inject`) collaborators — the shared
  * [MemoryStore], [MemoryService], [SavedPlacesService], [MemoryMigration], [RouteStarter],
- * [RouteStatusService], the two engine event sinks, the contacts provider and
- * [AssistantApplicationScope] — are built by the companion factories because they need the
- * `voice` preferences, the engine event queue, an IO dispatcher or a coroutine scope.
+ * [RouteStatusService], the two engine event sinks, the contacts provider, the contacts
+ * single-flight scope and [AssistantApplicationScope] — are built by the companion factories
+ * because they need the `voice` preferences, the engine event queue, an IO dispatcher or a
+ * coroutine scope.
  *
  * Dagger cycle break: [MemoryEventSink] and [NavigationEventSink] reach [AssistantEngine] through
  * [Provider], because the engine owns a [com.bydmate.app.assistant.core.TurnRunner] whose tool
@@ -188,6 +192,15 @@ abstract class AssistantPortsModule {
             CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
         /**
+         * Persistence of the tracked route plan (D4.1): an app-private SharedPreferences file
+         * so a process restart keeps the plan for [NavigationStateStore] to restore.
+         */
+        @Provides
+        @Singleton
+        fun provideRoutePlanPersistence(@ApplicationContext context: Context): RoutePlanPersistence =
+            SharedPrefsRoutePlanPersistence(context.applicationContext)
+
+        /**
          * The layered phone-book provider [ContactsService] reads: ContactsContract (visible +
          * invisible directory + raw fallback), vendor-provider discovery, and the PBAP fallback
          * behind it, so tests can still substitute a fake provider.
@@ -201,6 +214,17 @@ abstract class AssistantPortsModule {
             pbap: PbapContactsSource,
             @Named("io") io: CoroutineDispatcher,
         ): ContactsProvider = CompositeContactsProvider(context, primary, vendor, pbap, io)
+
+        /**
+         * Application scope of the app-scoped single-flight contacts fetches and the contacts
+         * prewarmer: a phonebook fetch must outlive the tool call that started it, so a caller
+         * reaching its deadline only stops waiting, never the fetch itself (D1.3, PAT-002).
+         */
+        @Provides
+        @Singleton
+        @Named("contacts")
+        fun provideContactsScope(@Named("io") io: CoroutineDispatcher): CoroutineScope =
+            CoroutineScope(SupervisorJob() + io)
 
         /**
          * The one [MemoryStore] singleton: the `assistant_memory_v3` store in the `voice` prefs.
@@ -292,6 +316,7 @@ abstract class AssistantPortsModule {
             @AssistantApplicationScope scope: CoroutineScope,
             appStrings: AppStrings,
             splitSession: SplitSessionManager,
+            settings: AssistantSettings,
         ): RouteStarter = RouteStarter(
             context = context.applicationContext,
             resolver = resolver,
@@ -307,23 +332,28 @@ abstract class AssistantPortsModule {
             scope = scope,
             appStrings = appStrings,
             splitSession = splitSession,
+            googleMultistopMode = settings::googleMultistopMode,
+            navigatorId = resolver::chosen,
         )
 
         /** [RouteStatusPort] watching the active route in the application scope for the route-end event. */
         @Provides
         @Singleton
+        @Suppress("LongParameterList") // six provider parameters: state, range assessor, events, scope, location source, leg advancer
         fun provideRouteStatusService(
             state: NavigationStateStore,
             rangeAssessor: RangeAssessor,
             events: NavigationEventSink,
             @AssistantApplicationScope scope: CoroutineScope,
             location: CurrentLocationSource,
+            advancer: RouteLegAdvancer,
         ): RouteStatusService = RouteStatusService(
             state = state,
             rangeAssessor = rangeAssessor,
             events = events,
             scope = scope,
             location = location,
+            advancer = advancer,
         )
     }
 }

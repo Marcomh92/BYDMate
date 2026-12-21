@@ -5,6 +5,8 @@ import android.util.Log
 import com.bydmate.app.agent.contacts.Contact
 import com.bydmate.app.agent.contacts.ContactPhone
 import com.bydmate.app.agent.contacts.ContactsProvider
+import com.bydmate.app.agent.contacts.ContactsSearchResult
+import com.bydmate.app.assistant.core.dialString
 import com.bydmate.app.assistant.entities.Entity
 import com.bydmate.app.assistant.ports.ContactDetailsOutcome
 import com.bydmate.app.assistant.ports.ContactDetailsRecord
@@ -21,40 +23,56 @@ import kotlinx.coroutines.CancellationException
  *
  * Every lookup runs on the device through [ContactsProvider], which layers the standard
  * `ContactsContract` provider, vendor phonebooks and the Bluetooth PBAP fallback behind one
- * call. The service returns verified, dialable numbers only, in the provider's details order,
- * each with its display label from [phoneTypeLabel]; names, canonical numbers, addresses and
- * photo URIs are handed in full to the tool layer, which masks numbers for the model through
- * `ModelViews`. A missing `READ_CONTACTS` grant maps to [PortFailure.PERMISSION_DENIED], every
- * other provider failure to [PortFailure.FAILED]; logs carry counts and exception class names
- * only.
+ * call. The service returns dialable numbers only, in the provider's details order, each with its
+ * display label from [phoneTypeLabel]: the number is the provider's stored number as read
+ * ([ContactPhone.number]), never its matching normal form, so dialing cannot invent or rewrite a
+ * country code (D6.2). Names, stored numbers, addresses and photo URIs are handed in full to the
+ * tool layer, which masks numbers for the model through `ModelViews`. A missing `READ_CONTACTS`
+ * grant maps to [PortFailure.PERMISSION_DENIED], every other provider failure to
+ * [PortFailure.FAILED]; logs carry counts and exception class names only.
  */
 @Singleton
 class ContactsService @Inject constructor(
     private val provider: ContactsProvider,
 ) : ContactsPort {
 
+    override suspend fun search(query: String, limit: Int): ContactSearchOutcome =
+        search(query, limit, Long.MAX_VALUE)
+
+    /**
+     * Searches contacts under [deadlineMs] (absolute epoch ms): [ContactSearchOutcome.Loading]
+     * passes through unchanged when the phonebook was still loading at the deadline and nothing
+     * else matched. A non-positive [limit] still checks permission through the provider; only
+     * successful matches become empty for it, while loading passes through either way.
+     */
     @Suppress("TooGenericExceptionCaught") // a misbehaving provider must become a typed failure, never crash the tool
-    override suspend fun search(query: String, limit: Int): ContactSearchOutcome {
+    override suspend fun search(query: String, limit: Int, deadlineMs: Long): ContactSearchOutcome {
         val found = try {
             // Addresses cost one provider query per match, but a `multiple` summary reports
             // `has_address` from the search result without a details call per match. The provider
             // checks the contacts permission first, so even a non-positive limit sees a denial.
-            provider.search(query, limit = limit.coerceAtLeast(1), includeAddresses = true)
+            provider.searchWithDeadline(
+                query,
+                limit = limit.coerceAtLeast(1),
+                includeAddresses = true,
+                deadlineMs = deadlineMs,
+            )
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
             return ContactSearchOutcome.Failure(failureOf(SEARCH_FAILURE, error))
         }
-        return found.fold(
-            onSuccess = { contacts ->
+        return when (found) {
+            is ContactsSearchResult.Matches ->
                 if (limit <= 0) {
                     ContactSearchOutcome.Matches(emptyList(), 0, BACKEND)
                 } else {
-                    matchesOf(contacts)
+                    matchesOf(found.contacts)
                 }
-            },
-            onFailure = { error -> ContactSearchOutcome.Failure(failureOf(SEARCH_FAILURE, error)) },
-        )
+            ContactsSearchResult.Loading -> ContactSearchOutcome.Loading
+            is ContactsSearchResult.Failure ->
+                ContactSearchOutcome.Failure(failureOf(SEARCH_FAILURE, found.error))
+        }
     }
 
     @Suppress("TooGenericExceptionCaught") // a misbehaving provider must become a typed failure, never crash the tool
@@ -125,11 +143,16 @@ private fun contactRecord(contact: Contact): ContactDetailsRecord = ContactDetai
     photoUri = contact.photoUri?.takeIf { it.isNotBlank() },
 )
 
-/** One dialable stored number; undialable rows (no digits) are dropped so they can never be called. */
+/**
+ * One dialable stored number as the provider stored it: the raw [ContactPhone.number] trimmed,
+ * kept unchanged so dialing applies the dial rule once (`PhoneNumbers.dialString`) and never a
+ * rewritten country code (D6.2). Rows whose stored number has no digit are dropped so they can
+ * never be called.
+ */
 private fun verifiedNumber(phone: ContactPhone): Entity.ContactNumber? {
-    val normalized = phone.normalized.trim()
-    if (normalized.isEmpty() || normalized.none { it.isDigit() }) return null
-    return Entity.ContactNumber(label = phoneTypeLabel(phone), number = normalized)
+    val raw = phone.number.trim()
+    if (dialString(raw) == null) return null
+    return Entity.ContactNumber(label = phoneTypeLabel(phone), number = raw)
 }
 
 private fun contactAddresses(contact: Contact): List<String> {

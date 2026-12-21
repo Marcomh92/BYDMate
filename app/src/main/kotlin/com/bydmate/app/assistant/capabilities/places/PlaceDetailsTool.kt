@@ -46,8 +46,12 @@ enum class PlaceDetailsStatus {
  * (Section 4.7, Appendix A).
  *
  * A single match is registered as a detail place entity, several matches as summary entities in
- * the order the port returned them (nearest first, closed places last). A lookup never draws; the
- * card tools or the default-card policy show the result.
+ * the order the port returned them (nearest first, closed places last). A ref on a summary
+ * upgrades it through the detail budget; when that refresh fails, is ambiguous or times out, the
+ * stored summary entity is returned in the detail view with a hint that the details could not be
+ * refreshed, so the phone already found is never discarded and the entity stays a summary, so a
+ * later ref call retries the refresh. A lookup never draws; the card tools or the default-card
+ * policy show the result.
  */
 class PlaceDetailsTool @Inject constructor(
     private val places: PlaceSearchPort,
@@ -135,14 +139,11 @@ class PlaceDetailsTool @Inject constructor(
             places.details(
                 PlaceDetailsRequest(providerId, entity.name, entity.address, entity.lat, entity.lon),
             )
-        } ?: return ToolResult.fail(PlaceDetailsStatus.TIMEOUT)
-        return when (outcome) {
-            is PlaceDetailsOutcome.Failure -> failure(outcome.reason)
-            is PlaceDetailsOutcome.Found -> {
-                val detail = outcome.place.toEntity(entity.ref, EntityLevel.DETAIL, name, outcome.backend, scope.turnId)
-                foundResult(scope.entities.upgrade(detail) as Entity.Place)
-            }
         }
+        // Not upgraded: a failed refresh leaves the summary as a summary so a later ref call retries.
+        if (outcome !is PlaceDetailsOutcome.Found) return foundResult(entity, hint = NOT_REFRESHED_HINT)
+        val detail = outcome.place.toEntity(entity.ref, EntityLevel.DETAIL, name, outcome.backend, scope.turnId)
+        return foundResult(scope.entities.upgrade(detail) as Entity.Place)
     }
 
     private fun upgradeKnown(entity: Entity.Place, scope: CapabilityScope): Entity.Place =
@@ -182,5 +183,8 @@ class PlaceDetailsTool @Inject constructor(
         const val NO_ROUTE_HINT = "There is no active route. Search near here or give an area."
         const val KEY_MISSING_HINT = "This place search needs a maps API key that is not configured. Tell the driver search is unavailable."
         const val MULTIPLE_HINT = "Ask which one and name the differences in one question."
+        const val NOT_REFRESHED_HINT =
+            "The details could not be refreshed; this is the earlier match with the fields already found. " +
+                "Tell the driver what is known and that details may be out of date."
     }
 }

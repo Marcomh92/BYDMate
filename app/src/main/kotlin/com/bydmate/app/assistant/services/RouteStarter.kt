@@ -35,11 +35,15 @@ import com.bydmate.app.assistant.ports.RouteMode
 import com.bydmate.app.assistant.ports.TravelTimeOutcome
 import com.bydmate.app.assistant.ports.TravelTimePort
 import com.bydmate.app.assistant.ports.TravelTimeRequest
+import com.bydmate.app.assistant.ports.hasHouseNumber
+import com.bydmate.app.assistant.ports.shouldRouteSlotByText
 import com.bydmate.app.cluster.SteeringWheelKeyService
 import com.bydmate.app.data.automation.DispatchResult
+import com.bydmate.app.data.automation.GoogleMultistopMode
 import com.bydmate.app.data.automation.NavigateSplitFlow
 import com.bydmate.app.data.automation.RouteNavigatorUris
 import com.bydmate.app.data.camera.CameraStateMonitor
+import com.bydmate.app.media.GoogleMapsStartButton
 import com.bydmate.app.media.NaviGoButton
 import com.bydmate.app.navdata.NavGuidanceHub
 import com.bydmate.app.navdata.NavPackages
@@ -48,8 +52,6 @@ import com.bydmate.app.split.SplitSessionManager
 import com.bydmate.app.split.SplitSessionState
 import com.bydmate.app.split.SplitStartResult
 import com.bydmate.app.util.AppStrings
-import java.math.BigDecimal
-import java.math.RoundingMode
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -67,18 +69,33 @@ import kotlinx.coroutines.withTimeoutOrNull
  * - `app` is honored only when it names a navigator that is installed;
  * - coordinates go to the provider as `lat,lon`; a text-only destination goes as its query text,
  *   which real navigation starts on Google Maps and which legacy navigators can only search;
- * - `via` waypoints use the provider's own waypoint support (Google Maps); a navigator without
- *   waypoint support reports [RouteLaunchFailure.UNSUPPORTED] instead of starting a route without
- *   them; stops the navigator dropped from its route link are reported as warnings, never hidden;
+ * - `via` waypoints on other navigators use the provider's own waypoint support; a navigator
+ *   without waypoint support reports [RouteLaunchFailure.UNSUPPORTED] instead of starting a
+ *   route without them; stops the navigator dropped from its route link are reported as
+ *   warnings, never hidden;
+ * - multi-stop routes on Google Maps follow [googleMultistopMode]: `legs` launches
+ *   single-destination guidance to the first stop and records the full route plan in
+ *   [NavigationStateStore] so [RouteLegAdvancer] can advance stop by stop and `add_stop` can
+ *   append to the plan before the final destination without relaunching; `native` opens the
+ *   directions preview with all stops and presses Google Maps' Start button, reporting the
+ *   preview shown (never a failure) when the press or its guidance confirmation does not
+ *   complete; a single destination without stops keeps the auto-start deep link in both modes;
  * - `add_stop` requires a live tracked route (young, non-blank destination; read through
- *   [liveForRouteRead] so another navigator's hub guidance never hides it) and re-issues the
- *   whole route through the provider (INV-307); there is no `clear` command;
+ *   [liveForRouteRead] so another navigator's hub guidance never hides it); on a Google plan it
+ *   appends to the pending stops when the plan still has stops and relaunches to the new stop
+ *   when already heading to the final destination, while active Google guidance without any
+ *   tracked plan asks for the final destination ([RouteLaunchFailure.NEEDS_FINAL_DESTINATION]);
+ *   other navigators re-issue the whole route through the provider (INV-307); there is no
+ *   `clear` command;
  * - route state is committed only by a successful launch, inside the providers, through
  *   [NavigationStateStore] (INV-327); after a successful start the tracked destination is
  *   relabelled with the destination's label and carries the destination's coordinates from the
  *   resolution - the resolved point itself, or a text destination re-geocoded through
  *   [GeocodeChain] when the provider stored none - so `route_status`, the route-ended event and
- *   route-relative searches name and locate the place (Appendix A/B);
+ *   route-relative searches name and locate the place (Appendix A/B); only a house- or
+ *   street-precise anchor is accepted (D3.5), explicit coordinates counting as house-level
+ *   precise, so a town-level re-geocode leaves the tracked coordinates unknown instead of
+ *   arming the arrival gate;
  * - a started route's assessment comes from [TravelTimePort] after the route has launched and
  *   outside the split launch flow, with a [ASSESSMENT_BUDGET_MS] budget: `etaMin` only when the
  *   estimate computed minutes, never invented (Section 4.13); over-budget or failed assessments
@@ -106,20 +123,31 @@ import kotlinx.coroutines.withTimeoutOrNull
  * split-aware launch the automation navigate action uses: with an active split session the
  * split is exited and restored around the launch (the firmware otherwise recreates the
  * Navigator inside the split root and loses the route), and a requested auto-go is waited for
- * and pressed there. A failed launch, a missing or refused Go press, a stale preview or a split
- * that does not come back ends as [RouteLaunchOutcome.Failure] so the driver hears the failure
- * instead of a false success.
+ * and pressed there through the navigator's start button (Yandex Navigator's Go button, or
+ * Google Maps' Start in the `native` multi-stop strategy). A failed launch, a missing or
+ * refused press, a stale preview or a split that does not come back ends as
+ * [RouteLaunchOutcome.Failure] so the driver hears the failure instead of a false success -
+ * except the `native` multi-stop preview (D2.4), whose missing, disconnected or refused Start
+ * press or unconfirmed start is reported as [RouteLaunchOutcome.PreviewShown] because the
+ * preview itself is real, while a launch that never opened Maps stays a failure.
+ *
+ * Google Maps route planning (`legs`/`native` starts, the recorded plan and the Google
+ * `add_stop` paths) lives in the [GoogleRoutePlan] collaborator this class delegates to.
  *
  * Plain class: the P3 integration round provides it. [events] and [scope] have no defaults, so a
  * forgotten wire is a compile error instead of silently dropped events: [events] is the engine's
  * event-queue sink ([NavigationEventSink.None] only in tests) and [scope] is the application
- * scope the background foreground check runs in. [appStrings] and [splitSession] are wired by
- * DI; standalone tests may omit them (the reason text falls back to the app context strings and
- * no split session is seen). [nowMs], [foregroundPackagesSince], [shortcutIntentLauncher],
- * [autoGoAccessibilityConnected], [autoGoButtonVisible], [autoGoClick], [routeLaunchWait],
- * [splitActivePair], [splitExit] and [splitRestore] are seams for deterministic tests.
+ * scope the background foreground check runs in. [appStrings], [splitSession],
+ * [googleMultistopMode] and [navigatorId] are wired by DI; standalone tests may omit them (the
+ * reason text falls back to the app context strings, no split session is seen, the `legs`
+ * strategy is used and Google Maps is assumed to be the configured navigator for the D3.4
+ * slot routing rule).
+ * [nowMs], [foregroundPackagesSince], [shortcutIntentLauncher], [autoGoAccessibilityConnected],
+ * [autoGoButtonVisible], [autoGoClick], [googleStartButtonVisible], [googleStartButtonClick],
+ * [routeLaunchWait], [splitActivePair], [splitExit] and [splitRestore] are seams for
+ * deterministic tests.
  */
-@Suppress("LongParameterList", "TooManyFunctions") // DI dependencies and one helper per resolution step and navigator family
+@Suppress("LongParameterList", "TooManyFunctions") // DI dependencies and one helper per resolution step, strategy and navigator family
 class RouteStarter(
     private val context: Context,
     private val resolver: NavigationProviderResolver,
@@ -135,6 +163,9 @@ class RouteStarter(
     private val scope: CoroutineScope,
     private val appStrings: AppStrings? = null,
     private val splitSession: SplitSessionManager? = null,
+    private val googleMultistopMode: () -> GoogleMultistopMode = { GoogleMultistopMode.LEGS },
+    /** Configured navigator id from `AssistantSettings.routeNavigator`; decides the D3.4 slot routing rule. */
+    private val navigatorId: () -> String = { RouteNavigatorUris.GOOGLE },
 ) : RouteLauncherPort {
 
     /** Test seam: wall clock for the foreground-check window and event timestamps. */
@@ -166,6 +197,16 @@ class RouteStarter(
         withNavigatorRoot { NaviGoButton.click(it) }
     }
 
+    /** Test seam: Google Maps' directions preview with its Start button is on screen. */
+    internal var googleStartButtonVisible: () -> Boolean = {
+        withNavigatorRoot { GoogleMapsStartButton.visible(it) }
+    }
+
+    /** Test seam: presses Google Maps' Start button; false when absent or refused. */
+    internal var googleStartButtonClick: () -> Boolean = {
+        withNavigatorRoot { GoogleMapsStartButton.click(it) }
+    }
+
     /** Test seam: the pause the split-aware launch and auto-go wait use. */
     internal var routeLaunchWait: suspend (Long) -> Unit = { delay(it) }
 
@@ -189,6 +230,57 @@ class RouteStarter(
     internal var splitRestore: suspend (SplitPair) -> Boolean = { pair ->
         splitSession?.start(pair) == SplitStartResult.OK
     }
+
+    /** Google Maps multi-stop planning, plan recording and Google `add_stop` paths. */
+    private val googlePlan = GoogleRoutePlan(
+        state = state,
+        nowMs = { nowMs() },
+        host = object : GoogleRoutePlanHost {
+            override suspend fun splitLaunch(
+                go: Boolean,
+                launch: suspend () -> RouteLaunchOutcome,
+            ): RouteLaunchOutcome = launchWithSplit(go = go, autoGoSupported = false, launch = launch)
+
+            override suspend fun previewLaunch(
+                cfg: NavigateSplitFlow.Config,
+                launch: suspend () -> RouteLaunchOutcome,
+            ): RouteLaunchOutcome = launchWithSplit(
+                go = true,
+                autoGoSupported = true,
+                buttonVisible = googleStartButtonVisible,
+                buttonClick = googleStartButtonClick,
+                cfg = cfg,
+                launch = launch,
+            )
+
+            override suspend fun wait(ms: Long) = routeLaunchWait(ms)
+
+            override fun launchUri(uri: String): RouteLaunchOutcome.Failure? = launchGoogleUri(uri)
+
+            override fun started(
+                provider: NavigationProvider,
+                destination: RouteDestination,
+                warnings: List<String>,
+                approximate: Boolean,
+            ): RouteLaunchOutcome.Started = startedOutcome(provider, destination, warnings, approximate)
+
+            override suspend fun destinationAnchor(
+                destination: RouteDestination,
+                deadlineMs: Long?,
+            ): RouteAnchor? = this@RouteStarter.destinationAnchor(destination, deadlineMs)
+
+            override suspend fun assess(
+                destination: RouteDestination,
+                deadlineMs: Long?,
+            ): RouteAssessment = assessWithinBudget(destination, deadlineMs)
+
+            override fun checkForeground(providerId: String) =
+                this@RouteStarter.checkForeground(providerId)
+
+            override fun restoreTrackedLabel(providerId: String, label: String) =
+                restoreTrackedDestinationLabel(providerId, label)
+        },
+    )
 
     @Suppress("TooGenericExceptionCaught") // a failing geocode chain falls back to the text itself
     override suspend fun resolveAddress(query: String): AddressResolveOutcome = try {
@@ -218,7 +310,12 @@ class RouteStarter(
      * Starts the driver's Home or Work for the offline voice path (Section 4.17).
      *
      * The slot from [MemoryPort] is used first: its coordinates when it has them, its address
-     * text otherwise. Only when no usable slot exists does this fall back to the configured
+     * text otherwise. On Google Maps a slot whose address contains a house number and whose
+     * coordinates are not `EXACT`/`HOUSE` (including legacy slots) routes by the address text
+     * instead, so Maps geocodes the full address itself; every other case keeps
+     * coordinates-first (D3.4). Each slot resolution logs its shape - coordinates presence,
+     * coordinate precision, house-number presence - never the address, coordinates or label
+     * (D3.6). Only when no usable slot exists does this fall back to the configured
      * navigator's own saved Home/Work shortcut (Waze favourites; the shortcut action on Yandex
      * Navigator or Yandex Maps). A shortcut falls back to the Yandex Navigator one only when the
      * configured app is not installed, the same fallback routes use; an installed app that
@@ -263,13 +360,26 @@ class RouteStarter(
         return launchShortcut(slot, go)
     }
 
-    /** The slot as a destination: coordinates when known, its address text otherwise, null when empty. */
+    /**
+     * The slot as a destination: on Google Maps an address with a house number whose slot
+     * coordinates are not `EXACT`/`HOUSE` routes by the address text (D3.4); otherwise the
+     * coordinates when known, the address text when only that exists, null when empty. The
+     * slot's shape is logged without address, coordinates or label (D3.6).
+     */
     private fun slotDestination(slot: HomeWorkSlot, place: PlaceSlot): RouteDestination? {
         val title = slotTitle(slot, place)
         val lat = place.lat
         val lon = place.lon
         val address = place.address?.trim()?.takeIf { it.isNotEmpty() }
+        val routeByText = shouldRouteSlotByText(navigatorId(), address, place.coordPrecision)
+        Log.i(
+            TAG,
+            "slot route: has_coords=${lat != null && lon != null} " +
+                "coord_precision=${place.coordPrecision ?: NONE_PRECISION} " +
+                "has_house_number=${hasHouseNumber(address.orEmpty())} route_by_text=$routeByText",
+        )
         return when {
+            routeByText && address != null -> RouteDestination.Text(address, title)
             lat != null && lon != null -> RouteDestination.Coordinates(lat, lon, title)
             address != null -> RouteDestination.Text(address, title)
             else -> null
@@ -363,12 +473,31 @@ class RouteStarter(
     }
 
     private suspend fun startRoute(request: RouteLaunchRequest): RouteLaunchOutcome {
+        val strategy = googleMultistopMode()
         val provider = resolveProvider(request.app)
             ?: return RouteLaunchOutcome.Failure(RouteLaunchFailure.NAVIGATOR_NOT_INSTALLED)
         if (!provider.capabilities.canStart) return RouteLaunchOutcome.Failure(RouteLaunchFailure.UNSUPPORTED)
         val destination = routingText(request.destination)
         if (destination.isEmpty()) return RouteLaunchOutcome.Failure(RouteLaunchFailure.FAILED)
-        val waypoints = request.via.map(::routingText).filter { it.isNotEmpty() }
+        val viaStops = request.via.filter { routingText(it).isNotEmpty() }
+        val waypoints = viaStops.map(::routingText)
+        if (isGooglePlanNavigator(provider)) {
+            return when {
+                waypoints.isEmpty() -> googlePlan.planStart(provider, request, strategy)
+                strategy == GoogleMultistopMode.NATIVE -> googlePlan.nativeStart(provider, request, viaStops, waypoints)
+                else -> googlePlan.legsStart(provider, request, viaStops)
+            }
+        }
+        return legacyStart(provider, request, destination, waypoints)
+    }
+
+    /** Start path for navigators without a Google Maps route plan: one provider start with waypoints. */
+    private suspend fun legacyStart(
+        provider: NavigationProvider,
+        request: RouteLaunchRequest,
+        destination: String,
+        waypoints: List<String>,
+    ): RouteLaunchOutcome {
         val autoGoSupported = provider.id == RouteNavigatorUris.YANDEX
         val approximate = isApproximateStart(request)
         val outcome = launchWithSplit(go = request.autoGo, autoGoSupported = autoGoSupported) {
@@ -385,24 +514,30 @@ class RouteStarter(
         return outcome.copy(assessment = assessWithinBudget(request.destination, deadlineMs))
     }
 
-    /** True when the destination or any stop is text or was flagged approximate by the resolver. */
-    private fun isApproximateStart(request: RouteLaunchRequest): Boolean =
-        request.approximate || request.destination is RouteDestination.Text ||
-            request.via.any { it is RouteDestination.Text }
+    /** True when the launch targets Google Maps and Google Maps is the configured navigator. */
+    private fun isGooglePlanNavigator(provider: NavigationProvider): Boolean =
+        provider.id == GoogleMapsNavigationProvider.ID &&
+            RouteNavigatorUris.normalize(resolver.chosen()) == RouteNavigatorUris.GOOGLE
 
     /**
      * Runs one route-start attempt through [NavigateSplitFlow], the same split-aware flow the
      * automation navigate action uses: an active split is exited, the launch runs fullscreen
-     * with one retry on a transient failure after a real exit, a Yandex Navigator route screen
-     * is waited for and its Go button pressed when requested, and the split pair is restored.
+     * with one retry on a transient failure after a real exit, the navigator's route screen is
+     * waited for through [buttonVisible] and its start button pressed through [buttonClick]
+     * when requested, and the split pair is restored. [buttonTimeoutMs][NavigateSplitFlow.Config]
+     * bounds the wait for that button: by default the Yandex Navigator Go button seams, or the
+     * Google Maps Start button seams and the confirm budget for a `native` multi-stop preview.
      * A launch that returns [RouteLaunchOutcome.Failure] keeps its typed failure; a launched
      * route whose auto-go or split restore then fails clears any tracked route the launch
      * committed and becomes [RouteLaunchFailure.FAILED].
      */
-    @Suppress("TooGenericExceptionCaught") // a refused launch is reported typed; cancellation propagates
+    @Suppress("TooGenericExceptionCaught") // a refused launch is reported typed; provider failures come as exceptions
     private suspend fun launchWithSplit(
         go: Boolean,
         autoGoSupported: Boolean,
+        buttonVisible: () -> Boolean = autoGoButtonVisible,
+        buttonClick: () -> Boolean = autoGoClick,
+        cfg: NavigateSplitFlow.Config = NavigateSplitFlow.Config(),
         launch: suspend () -> RouteLaunchOutcome,
     ): RouteLaunchOutcome {
         var launched: RouteLaunchOutcome? = null
@@ -435,9 +570,9 @@ class RouteStarter(
 
             override fun a11yConnected(): Boolean = autoGoAccessibilityConnected()
 
-            override fun goButtonVisible(): Boolean = autoGoButtonVisible()
+            override fun goButtonVisible(): Boolean = buttonVisible()
 
-            override fun clickGo(): Boolean = autoGoClick()
+            override fun clickGo(): Boolean = buttonClick()
 
             override suspend fun wait(ms: Long) = routeLaunchWait(ms)
 
@@ -447,7 +582,7 @@ class RouteStarter(
 
             override fun text(id: Int, vararg args: Any): String =
                 appStrings?.get(id, *args) ?: context.getString(id, *args)
-        })
+        }, cfg)
         val result = flow.run(go = go, autoGoSupported = autoGoSupported)
         val outcome = launched ?: return RouteLaunchOutcome.Failure(RouteLaunchFailure.FAILED)
         if (outcome is RouteLaunchOutcome.Failure) return outcome
@@ -476,25 +611,12 @@ class RouteStarter(
         RouteLaunchOutcome.Failure(RouteLaunchFailure.UNSUPPORTED)
     }
 
-    /** Model-facing warnings for waypoints that did not fit the navigator's route link. */
-    private fun droppedWaypointWarnings(reason: String): List<String> {
-        if (!reason.startsWith(DROPPED_WAYPOINTS_PREFIX)) return emptyList()
-        val count = reason.removePrefix(DROPPED_WAYPOINTS_PREFIX).toIntOrNull()?.takeIf { it > 0 }
-            ?: return emptyList()
-        val text = if (count == 1) {
-            "1 stop did not fit in the navigation link and was not added"
-        } else {
-            "$count stops did not fit in the navigation link and were not added"
-        }
-        return listOf(text)
-    }
-
     private fun startedOutcome(
         provider: NavigationProvider,
         destination: RouteDestination,
         warnings: List<String> = emptyList(),
         approximate: Boolean = false,
-    ): RouteLaunchOutcome {
+    ): RouteLaunchOutcome.Started {
         // Scheduled here, right after provider.execute, so the foreground window starts at the launch.
         checkForeground(provider.id)
         return RouteLaunchOutcome.Started(
@@ -505,13 +627,35 @@ class RouteStarter(
         )
     }
 
+    /**
+     * `add_stop` on the tracked route: on a Google Maps plan the stop extends the plan without
+     * relaunch while stops are pending and relaunches to the new stop when guidance already
+     * heads to the final destination; other navigators re-issue the whole route. With active
+     * Google Maps guidance and no tracked route the stop is refused with
+     * [RouteLaunchFailure.NEEDS_FINAL_DESTINATION] and nothing is launched or committed.
+     */
     private suspend fun addStop(request: RouteLaunchRequest): RouteLaunchOutcome {
-        val route = liveRoute() ?: return RouteLaunchOutcome.Failure(RouteLaunchFailure.NO_ACTIVE_ROUTE)
+        val strategy = googleMultistopMode()
+        val route = liveRoute()
+        if (route == null) {
+            return RouteLaunchOutcome.Failure(
+                if (googlePlan.isGoogleGuidanceActive()) {
+                    RouteLaunchFailure.NEEDS_FINAL_DESTINATION
+                } else {
+                    RouteLaunchFailure.NO_ACTIVE_ROUTE
+                },
+            )
+        }
         val provider = providerFor(route.providerId)
         if (!provider.capabilities.canAddStop) return RouteLaunchOutcome.Failure(RouteLaunchFailure.UNSUPPORTED)
-        if (route.waypoints.size >= MAX_STOPS) return RouteLaunchOutcome.Failure(RouteLaunchFailure.UNSUPPORTED)
+        if (googlePendingStopCount(route) >= MAX_STOPS) {
+            return RouteLaunchOutcome.Failure(RouteLaunchFailure.UNSUPPORTED)
+        }
         val stop = routingText(request.destination)
         if (stop.isEmpty()) return RouteLaunchOutcome.Failure(RouteLaunchFailure.FAILED)
+        if (isGooglePlanNavigator(provider)) {
+            return googlePlan.addGoogleStop(provider, route, request, strategy)
+        }
         val result = provider.execute(
             NavigationCommand.AddStop(
                 origin = null,
@@ -561,7 +705,10 @@ class RouteStarter(
      * [NavigationStateStore.Route.routingQuery] for any later re-geocode, and the coordinates
      * follow from the resolved [destination] itself or from re-geocoding a text destination
      * through [GeocodeChain]. Coordinates the provider already stored stay when no anchor is
-     * known. [deadlineMs], when set, bounds the re-geocode to the remaining post-launch budget.
+     * known. Only an anchor at house or street precision is written (D3.5): an imprecise
+     * re-geocode leaves the coordinates unknown, so the arrival gate is never armed from a
+     * town-level point. [deadlineMs], when set, bounds the re-geocode to the remaining
+     * post-launch budget.
      */
     private suspend fun commitTrackedDestination(
         providerId: String,
@@ -575,6 +722,7 @@ class RouteStarter(
         if (tracked.destination != human) state.set(tracked.relabeled(human))
         if (tracked.destinationLat != null && tracked.destinationLon != null) return
         val anchor = destinationAnchor(destination, deadlineMs) ?: return
+        if (!anchor.isPreciseAnchor()) return
         val latest = state.current() ?: return
         if (latest.providerId != providerId || latest.destination != human) return
         if (latest.destinationLat != null && latest.destinationLon != null) return
@@ -582,19 +730,25 @@ class RouteStarter(
     }
 
     /**
-     * Coordinates of [destination]: the resolved point for coordinates, `lat,lon` text as is,
-     * and any other text through the geocode chain (Google Places text search, then the Android
-     * Geocoder), never the city-level weather geocoder.
+     * Anchor of [destination]: the resolved point for coordinates and `lat,lon` text as is,
+     * both stamped [RESOLVED_COORD_PRECISION], and any other text through the geocode chain
+     * (Google Places text search, then the Android Geocoder), never the city-level weather
+     * geocoder; the geocode result keeps its backend precision so the commit gates can reject
+     * a town-level match (D3.5).
      */
     private suspend fun destinationAnchor(
         destination: RouteDestination,
         deadlineMs: Long?,
     ): RouteAnchor? = when (destination) {
-        is RouteDestination.Coordinates -> RouteAnchor(destination.lat, destination.lon)
+        is RouteDestination.Coordinates -> RouteAnchor(
+            destination.lat,
+            destination.lon,
+            precision = RESOLVED_COORD_PRECISION,
+        )
         is RouteDestination.Text -> {
             val parsed = parseRouteCoordinates(destination.query)
             if (parsed != null) {
-                RouteAnchor(parsed.first, parsed.second)
+                RouteAnchor(parsed.first, parsed.second, precision = RESOLVED_COORD_PRECISION)
             } else {
                 resolveTextAnchor(destination.query, deadlineMs)
             }
@@ -753,25 +907,6 @@ class RouteStarter(
         else -> providerId
     }
 
-    /** What the provider receives as its destination or waypoint text. */
-    private fun routingText(destination: RouteDestination): String = when (destination) {
-        is RouteDestination.Coordinates -> formatCoordinates(destination.lat, destination.lon)
-        is RouteDestination.Text -> destination.query.trim()
-    }
-
-    /**
-     * A point as the `lat,lon` text the providers parse back with `parseRouteCoordinates`: six
-     * decimals at most, trailing zeros stripped, plain notation.
-     */
-    private fun formatCoordinates(lat: Double, lon: Double): String =
-        "${plainCoordinate(lat)},${plainCoordinate(lon)}"
-
-    private fun plainCoordinate(value: Double): String =
-        BigDecimal.valueOf(value)
-            .setScale(COORDINATE_SCALE, RoundingMode.HALF_UP)
-            .stripTrailingZeros()
-            .toPlainString()
-
     @Suppress("TooGenericExceptionCaught") // a failing estimate leaves the assessment empty; the launch result stands
     private suspend fun assessWithinBudget(destination: RouteDestination, deadlineMs: Long?): RouteAssessment {
         // A text-only destination has no located target, so no estimate can be computed for it.
@@ -797,13 +932,6 @@ class RouteStarter(
             )
             is TravelTimeOutcome.Failure -> RouteAssessment()
         }
-
-    private fun launchFailure(reason: String): RouteLaunchOutcome = when (reason) {
-        FAILED_NOT_INSTALLED_GOOGLE, FAILED_NOT_INSTALLED_LEGACY ->
-            RouteLaunchOutcome.Failure(RouteLaunchFailure.NAVIGATOR_NOT_INSTALLED)
-        FAILED_LAUNCH_REFUSED_GOOGLE -> RouteLaunchOutcome.Failure(RouteLaunchFailure.LAUNCH_FAILED)
-        else -> RouteLaunchOutcome.Failure(RouteLaunchFailure.FAILED)
-    }
 
     /** Schedules the non-blocking foreground check for the navigator behind [providerId]. */
     private fun checkForeground(providerId: String) {
@@ -891,7 +1019,9 @@ class RouteStarter(
 
     private companion object {
         const val TAG = "RouteStarter"
-        const val COORDINATE_SCALE = 6
+
+        /** Log placeholder for a slot without a stored coordinate precision (D3.6). */
+        const val NONE_PRECISION = "none"
 
         /** Stops after which `add_stop` is refused; matches the `via` limit of the tool schema. */
         const val MAX_STOPS = 5
@@ -902,14 +1032,6 @@ class RouteStarter(
 
         /** Launch timestamps may lag the foreground proof slightly; the v1 window started 1 s back. */
         const val FOREGROUND_SLACK_MS = 1_000L
-
-        // Provider detail tags mapped to typed launch failures; kept equal to the providers' own tags.
-        const val FAILED_NOT_INSTALLED_GOOGLE = "google_maps_not_installed"
-        const val FAILED_NOT_INSTALLED_LEGACY = "navigator_not_installed"
-        const val FAILED_LAUNCH_REFUSED_GOOGLE = "google_maps_launch_failed"
-
-        /** Prefix of the Google Maps `Degraded` reason carrying the number of dropped waypoints. */
-        const val DROPPED_WAYPOINTS_PREFIX = "waypoints_dropped_"
 
         /**
          * Budget for re-geocoding a text destination after the route already started: a slow

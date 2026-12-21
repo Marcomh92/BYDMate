@@ -70,8 +70,9 @@ fun interface LiveContextProvider {
  *
  * Speech (AV-14): the reply of a response without tool calls, or of a response whose calls are all
  * `finalWhenOk`, all succeeded, have terminal results (`needs_confirmation`, `choose_number`,
- * `multiple` and `blocked_*` never end the turn) and whose response has text, is the spoken final
- * reply. Text in any other response that calls tools is not spoken; it stays in history as
+ * `multiple`, `contacts_loading`, `needs_final_destination` and `blocked_*` never end the turn)
+ * and whose response has text,
+ * is the spoken final reply. Text in any other response that calls tools is not spoken; it stays in history as
  * produced and is recorded as unspoken in [TurnTrace]. A turn ends without another round when a
  * response is the final reply or a successful result says `endsTurn` (a started call).
  * A response cut off with `finish_reason=length` while requesting tool calls executes none of
@@ -853,9 +854,10 @@ private fun failToolRound(
 }
 
 /**
- * Terminal-result rule (A2): `needs_confirmation`, `choose_number`, `multiple` and any
- * `blocked_*` result never end the turn, even when the tool's policy is final-when-ok or
- * the result carries `endsTurn`; the model gets the next round with the result hint.
+ * Terminal-result rule (A2): `needs_confirmation`, `choose_number`, `multiple`, `contacts_loading`,
+ * `needs_final_destination` and any `blocked_*` result never end the turn, even when the tool's
+ * policy is final-when-ok or the result carries `endsTurn`; the model gets the next round with the
+ * result hint.
  */
 private fun isTerminalResult(status: String): Boolean = when {
     status in NON_TERMINAL_STATUSES -> false
@@ -1085,6 +1087,8 @@ private const val STATUS_CANCELLED = "cancelled"
 private const val STATUS_CHOOSE_NUMBER = "choose_number"
 private const val STATUS_NEEDS_CONFIRMATION = "needs_confirmation"
 private const val STATUS_MULTIPLE = "multiple"
+private const val STATUS_CONTACTS_LOADING = "contacts_loading"
+private const val STATUS_NEEDS_FINAL_DESTINATION = "needs_final_destination"
 private const val BLOCKED_STATUS_PREFIX = "blocked_"
 private const val STATUS_BLOCKED_UNTRUSTED = "blocked_untrusted"
 private const val STATUS_NOT_IN_AUTOMATION = "not_in_automation"
@@ -1105,5 +1109,12 @@ private const val UNSPOKEN_CANCELLED = "turn cancelled before the reply was spok
 private const val LABEL_DONE = "done"
 private const val LABEL_FAILED = "failed"
 private const val LABEL_CANCELLED = "cancelled"
-private val NON_TERMINAL_STATUSES = setOf(STATUS_NEEDS_CONFIRMATION, STATUS_CHOOSE_NUMBER, STATUS_MULTIPLE)
+private val NON_TERMINAL_STATUSES =
+    setOf(
+        STATUS_NEEDS_CONFIRMATION,
+        STATUS_CHOOSE_NUMBER,
+        STATUS_MULTIPLE,
+        STATUS_CONTACTS_LOADING,
+        STATUS_NEEDS_FINAL_DESTINATION,
+    )
 private val MEMORY_WRITE_TOOLS = setOf("remember", "forget", "set_place")

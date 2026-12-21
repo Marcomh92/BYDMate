@@ -46,7 +46,7 @@ class PlaceChargerWeatherToolsTest {
     }
 
     @Test
-    fun `place_details single match returns found detail with masked phone`() = runTest {
+    fun `place_details single match returns found detail with the business phone`() = runTest {
         val ports = FakePorts()
         val scope = ScopeFixture()
         val tool = PlaceDetailsTool(ports.places)
@@ -56,8 +56,8 @@ class PlaceChargerWeatherToolsTest {
         val place = json(result).getJSONObject("place")
         assertEquals("found", json(result).getString("status"))
         assertEquals("Jumbo Centrum", place.getString("name"))
-        assertFalse("model views never leak lat/lon/phone", place.has("lat") || place.has("lon"))
-        assertFalse(place.toString().contains("555 0140"))
+        assertFalse("model views never leak lat/lon", place.has("lat") || place.has("lon"))
+        assertEquals("+31 20 555 0140", place.getString("phone"))
         assertTrue(place.getBoolean("has_phone"))
     }
 

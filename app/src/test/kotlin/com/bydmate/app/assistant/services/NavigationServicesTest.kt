@@ -1,6 +1,7 @@
 package com.bydmate.app.assistant.services
 
 import android.content.Context
+import com.bydmate.app.agent.place.AddressPrecision
 import com.bydmate.app.agent.place.TravelBasis
 import com.bydmate.app.agent.nav.GoogleMapsNavigationProvider
 import com.bydmate.app.agent.nav.GoogleMapsPackageResolver
@@ -443,7 +444,7 @@ class NavigationServicesTest {
             )
             NavigationResult.Ok("started")
         }
-        coEvery { f.geocode.anchor(any()) } returns RouteAnchor(52.3, 5.3)
+        coEvery { f.geocode.anchor(any()) } returns RouteAnchor(52.3, 5.3, AddressPrecision.HOUSE)
 
         val outcome = f.starter.launch(
             RouteLaunchRequest(
@@ -461,10 +462,10 @@ class NavigationServicesTest {
     }
 
     @Test
-    fun `add stop reissue keeps the original routing query for a text destination`() = runTest {
-        // N3: add_stop re-issues the route through the provider by the destinationQuery
-        // (no coordinates known), and the label restore must hand that same text back
-        // as the routingQuery, never the human destination label.
+    fun `add stop relaunch keeps the original routing query for a text destination`() = runTest {
+        // D2.3: a plan-less Google route heads to its final destination, so add_stop relaunches
+        // guidance to the new stop; the final destination keeps its original routingQuery
+        // ("Some street address"), never the human label, as the plan's last target.
         val f = RouteFixture(backgroundScope)
         f.state.set(
             NavigationStateStore.Route(
@@ -477,19 +478,18 @@ class NavigationServicesTest {
         )
         var command: NavigationCommand? = null
         coEvery { f.googleMaps.execute(any()) } coAnswers {
-            val addStop = firstArg<NavigationCommand.AddStop>()
-            command = addStop
-            // Like the real provider: the reissued route is stored under the issued
-            // routing text, with no routingQuery of its own.
+            val start = firstArg<NavigationCommand.Start>()
+            command = start
+            // Like the real provider: the relaunched route is stored under the stop routing text.
             f.state.set(
                 NavigationStateStore.Route(
                     providerId = GoogleMapsNavigationProvider.ID,
-                    destination = addStop.destination,
-                    waypoints = addStop.waypoints,
+                    destination = start.destination,
+                    waypoints = start.waypoints,
                     startedAtMs = NOW_MS + 1_000L,
                 ),
             )
-            NavigationResult.Ok("reissued")
+            NavigationResult.Ok("started")
         }
 
         val outcome = f.starter.launch(
@@ -499,16 +499,23 @@ class NavigationServicesTest {
             ),
         )
 
-        assertTrue(outcome is RouteLaunchOutcome.StopAdded)
-        assertEquals(
-            "the reissue went out under the kept routing query, not the label",
-            "Some street address",
-            (command as NavigationCommand.AddStop).destination,
-        )
+        val added = outcome as RouteLaunchOutcome.StopAdded
+        assertEquals("legs", added.mode)
+        assertEquals("Petrol station", added.guidingTo)
+        assertTrue("relaunching to the stop reports relaunched", added.relaunched)
+        val start = command as NavigationCommand.Start
+        assertEquals("guidance relaunches to the stop only", "52,5.05", start.destination)
+        assertEquals(emptyList<String>(), start.waypoints)
         val tracked = f.state.current()
         assertEquals("Home street", tracked?.destination)
         assertEquals("Some street address", tracked?.routingQuery)
         assertEquals("Some street address", tracked?.destinationQuery)
+        assertEquals("Petrol station", tracked?.currentTarget?.label)
+        assertEquals(
+            "the final destination stays last, under its kept routing text",
+            "Some street address",
+            tracked?.remainingStops?.single()?.routingText,
+        )
     }
 
     @Test
@@ -549,8 +556,10 @@ class NavigationServicesTest {
         )
     }
 
+    // D2.3 legs: guidance starts to the FIRST via stop only, with no waypoints on the link;
+    // the full plan (first stop, then the rest ending at the final destination) is recorded.
     @Test
-    fun `start with via forwards the mapped waypoints to the provider`() = runTest {
+    fun `start with via launches the first stop only and records the full legs plan`() = runTest {
         val f = RouteFixture(backgroundScope)
         val commands = f.captureGoogleCommands()
 
@@ -562,12 +571,20 @@ class NavigationServicesTest {
                     RouteDestination.Coordinates(52.2, 5.2, "Stop two"),
                 ),
             ),
-        )
+        ) as RouteLaunchOutcome.Started
 
-        assertTrue(outcome is RouteLaunchOutcome.Started)
+        assertEquals("legs", outcome.mode)
+        assertEquals("Stop one", outcome.guidingTo)
+        assertFalse(outcome.relaunched)
         val start = commands.single() as NavigationCommand.Start
-        assertEquals("52,5.1", start.destination)
-        assertEquals(listOf("Stop one", "52.2,5.2"), start.waypoints)
+        assertEquals("guidance goes to the first stop only", "Stop one", start.destination)
+        assertEquals("a guidance start carries no waypoints (D2.1)", emptyList<String>(), start.waypoints)
+        val tracked = f.state.current()
+        assertEquals("Home street", tracked?.destination)
+        assertEquals("Stop one", tracked?.currentTarget?.label)
+        assertEquals("Stop one", tracked?.currentTarget?.routingText)
+        assertEquals(listOf("Stop two", "Home street"), tracked?.remainingStops?.map { it.label })
+        assertEquals(listOf("Stop one", "52.2,5.2"), tracked?.waypoints)
     }
 
     @Test
@@ -748,8 +765,10 @@ class NavigationServicesTest {
         assertEquals(RouteLaunchOutcome.Failure(RouteLaunchFailure.NO_ACTIVE_ROUTE), outcome)
     }
 
+    // D2.3 legs: a plan-less Google route already heads to its final destination, so add_stop
+    // relaunches guidance to the new stop and the plan becomes [stop, final].
     @Test
-    fun `add stop reissues through the provider and keeps the route label`() = runTest {
+    fun `add stop on a plan-less google route relaunches to the stop and keeps the final label`() = runTest {
         val f = RouteFixture(backgroundScope)
         val commands = f.captureGoogleCommands()
         f.seedTrackedRoute(destination = "Home street")
@@ -763,10 +782,15 @@ class NavigationServicesTest {
 
         val added = outcome as RouteLaunchOutcome.StopAdded
         assertEquals("Petrol station", added.destination)
+        assertEquals("legs", added.mode)
+        assertEquals("Petrol station", added.guidingTo)
+        assertTrue(added.relaunched)
         assertEquals("Home street", f.state.current()?.destination)
-        val command = commands.single() as NavigationCommand.AddStop
-        assertEquals("reissue uses the tracked destination coordinates", "52,5.1", command.destination)
-        assertEquals("stop appended after the tracked waypoints", listOf("52,5.05"), command.waypoints)
+        val command = commands.single() as NavigationCommand.Start
+        assertEquals("guidance relaunches to the new stop", "52,5.05", command.destination)
+        assertEquals(emptyList<String>(), command.waypoints)
+        assertEquals("Petrol station", f.state.current()?.currentTarget?.label)
+        assertEquals(listOf("Home street"), f.state.current()?.remainingStops?.map { it.label })
     }
 
     @Test
@@ -810,7 +834,7 @@ class NavigationServicesTest {
             )
             NavigationResult.Ok("started")
         }
-        coEvery { f.geocode.anchor("Some street address") } returns RouteAnchor(52.3, 5.3)
+        coEvery { f.geocode.anchor("Some street address") } returns RouteAnchor(52.3, 5.3, AddressPrecision.HOUSE)
 
         val outcome = f.starter.launch(
             RouteLaunchRequest(RouteDestination.Text("Some street address", "Some street address")),
@@ -847,6 +871,63 @@ class NavigationServicesTest {
         assertEquals("Some street address", f.state.current()?.destination)
         assertNull(f.state.current()?.destinationLat)
         assertNull(f.state.current()?.destinationLon)
+    }
+
+    // D3.5: a town-level (AREA) or unproven (UNKNOWN) re-geocode never arms the arrival
+    // gate: the label is kept and the tracked coordinates stay unknown.
+    @Test
+    fun `imprecise re-geocode leaves anchor coordinates unknown and keeps the label`() = runTest {
+        for (precision in listOf(AddressPrecision.AREA, AddressPrecision.UNKNOWN)) {
+            val f = RouteFixture(backgroundScope)
+            coEvery { f.googleMaps.execute(any()) } coAnswers {
+                f.state.set(
+                    NavigationStateStore.Route(
+                        providerId = GoogleMapsNavigationProvider.ID,
+                        destination = "Some street address",
+                        waypoints = emptyList(),
+                        startedAtMs = NOW_MS,
+                    ),
+                )
+                NavigationResult.Ok("started")
+            }
+            coEvery { f.geocode.anchor("Some street address") } returns RouteAnchor(52.3, 5.3, precision)
+
+            val outcome = f.starter.launch(
+                RouteLaunchRequest(RouteDestination.Text("Some street address", "Some street address")),
+            )
+
+            assertTrue(outcome is RouteLaunchOutcome.Started)
+            assertEquals("label kept for precision=$precision", "Some street address", f.state.current()?.destination)
+            assertNull("precision=$precision must not commit coordinates", f.state.current()?.destinationLat)
+            assertNull(f.state.current()?.destinationLon)
+        }
+    }
+
+    // D3.5: a street-level re-geocode is precise enough to commit coordinates.
+    @Test
+    fun `street-level re-geocode commits anchor coordinates`() = runTest {
+        val f = RouteFixture(backgroundScope)
+        coEvery { f.googleMaps.execute(any()) } coAnswers {
+            f.state.set(
+                NavigationStateStore.Route(
+                    providerId = GoogleMapsNavigationProvider.ID,
+                    destination = "Some street address",
+                    waypoints = emptyList(),
+                    startedAtMs = NOW_MS,
+                ),
+            )
+            NavigationResult.Ok("started")
+        }
+        coEvery { f.geocode.anchor("Some street address") } returns
+            RouteAnchor(52.3, 5.3, AddressPrecision.STREET)
+
+        val outcome = f.starter.launch(
+            RouteLaunchRequest(RouteDestination.Text("Some street address", "Some street address")),
+        )
+
+        assertTrue(outcome is RouteLaunchOutcome.Started)
+        assertEquals(52.3, f.state.current()?.destinationLat)
+        assertEquals(5.3, f.state.current()?.destinationLon)
     }
 
     @Test
@@ -1216,7 +1297,7 @@ class NavigationServicesTest {
             )
             NavigationResult.Ok("started")
         }
-        coEvery { f.geocode.anchor("kerkstraat 12 haarlem") } returns RouteAnchor(52.3, 5.3)
+        coEvery { f.geocode.anchor("kerkstraat 12 haarlem") } returns RouteAnchor(52.3, 5.3, AddressPrecision.HOUSE)
 
         val outcome = f.starter.launch(
             RouteLaunchRequest(
@@ -1250,7 +1331,7 @@ class NavigationServicesTest {
             NavigationResult.Ok("started")
         }
         // 5 s is past the 2 s DESTINATION_ANCHOR_TIMEOUT_MS fallback; virtual time keeps it fast.
-        coEvery { f.geocode.anchor(any()) } coAnswers { delay(5_000); RouteAnchor(52.3, 5.3) }
+        coEvery { f.geocode.anchor(any()) } coAnswers { delay(5_000); RouteAnchor(52.3, 5.3, AddressPrecision.HOUSE) }
 
         val outcome = f.starter.launch(
             RouteLaunchRequest(
@@ -1282,7 +1363,7 @@ class NavigationServicesTest {
             )
             NavigationResult.Ok("started")
         }
-        coEvery { f.geocode.anchor(any()) } coAnswers { delay(5_000); RouteAnchor(52.3, 5.3) }
+        coEvery { f.geocode.anchor(any()) } coAnswers { delay(5_000); RouteAnchor(52.3, 5.3, AddressPrecision.HOUSE) }
 
         val outcome = f.starter.launch(
             RouteLaunchRequest(
@@ -1515,6 +1596,77 @@ class NavigationServicesTest {
         assertNull(outcome.route.rangeOk)
     }
 
+    // D2.2: current() on a tracked plan reports the final destination, the target Maps is
+    // guiding to, eta_scope=next_stop while a stop is being approached, and the plan's
+    // remaining stops (current target not repeated; legacy waypoints ignored for a plan).
+    @Test
+    fun `route status on a tracked plan reports current target eta scope and plan stops`() = runTest {
+        NavGuidanceHub.reset()
+        try {
+            val finalTarget = NavigationStateStore.RouteTarget(
+                "Home street", "Home street 1", 52.0, 5.1, AddressPrecision.HOUSE,
+            )
+            val state = NavigationStateStore()
+            state.set(
+                NavigationStateStore.Route(
+                    providerId = GoogleMapsNavigationProvider.ID,
+                    destination = "Home street",
+                    waypoints = listOf("Stop one street", "Home street 1"),
+                    startedAtMs = NOW_MS,
+                    destinationLat = 52.0,
+                    destinationLon = 5.1,
+                    currentTarget = NavigationStateStore.RouteTarget(
+                        "Stop one", "Stop one street", 52.1, 5.2, AddressPrecision.HOUSE,
+                    ),
+                    remainingStops = listOf(finalTarget),
+                ),
+            )
+            val service = routeStatusService(state, backgroundScope)
+
+            val route = (service.current() as RouteStatusOutcome.Active).route
+
+            assertEquals("final destination, not the current stop", "Home street", route.destination)
+            assertEquals("Stop one", route.currentTarget)
+            assertEquals("next_stop", route.etaScope)
+            assertEquals("plan stops after the current target", listOf("Home street"), route.stops)
+        } finally {
+            NavGuidanceHub.reset()
+        }
+    }
+
+    @Test
+    fun `route status heading to the final destination carries no eta scope`() = runTest {
+        NavGuidanceHub.reset()
+        try {
+            val finalTarget = NavigationStateStore.RouteTarget(
+                "Home street", "Home street 1", 52.0, 5.1, AddressPrecision.HOUSE,
+            )
+            val state = NavigationStateStore()
+            state.set(
+                NavigationStateStore.Route(
+                    providerId = GoogleMapsNavigationProvider.ID,
+                    destination = "Home street",
+                    waypoints = listOf("Stop one street"),
+                    startedAtMs = NOW_MS,
+                    destinationLat = 52.0,
+                    destinationLon = 5.1,
+                    currentTarget = finalTarget,
+                    remainingStops = emptyList(),
+                ),
+            )
+            val service = routeStatusService(state, backgroundScope)
+
+            val route = (service.current() as RouteStatusOutcome.Active).route
+
+            assertEquals("Home street", route.destination)
+            assertEquals("Home street", route.currentTarget)
+            assertNull("ETA covers the final destination: no next-stop scope", route.etaScope)
+            assertEquals("plan with nothing left after the final target", emptyList<String>(), route.stops)
+        } finally {
+            NavGuidanceHub.reset()
+        }
+    }
+
     @Test
     fun `route status is none without a tracked route`() = runTest {
         val service = routeStatusService(NavigationStateStore(), backgroundScope)
@@ -1590,6 +1742,113 @@ class NavigationServicesTest {
             assertEquals(listOf("Petrol station"), route.stops)
             assertEquals(55, route.arrivalBatteryPct)
             assertEquals(true, route.rangeOk)
+        } finally {
+            NavGuidanceHub.reset()
+        }
+    }
+
+    // D4.2: a coordinate-only tracked label with no facts destination is omitted with the
+    // reason, never returned raw and never replaced by a fabricated label; the rest of the
+    // route (stops) is still reported.
+    @Test
+    fun `route status omits a coordinate-only tracked destination with the reason`() = runTest {
+        NavGuidanceHub.reset()
+        try {
+            val state = NavigationStateStore()
+            state.set(
+                NavigationStateStore.Route(
+                    providerId = GoogleMapsNavigationProvider.ID,
+                    destination = "52.0,5.1",
+                    waypoints = listOf("Petrol station"),
+                    startedAtMs = NOW_MS,
+                    destinationLat = 52.0,
+                    destinationLon = 5.1,
+                ),
+            )
+            val service = routeStatusService(state, backgroundScope)
+
+            val route = (service.current() as RouteStatusOutcome.Active).route
+
+            assertNull("raw coordinates are never a destination", route.destination)
+            assertEquals("not_exposed_by_navigator", route.destinationReason)
+            assertEquals(listOf("Petrol station"), route.stops)
+        } finally {
+            NavGuidanceHub.reset()
+        }
+    }
+
+    // D4.2: the stale path omits just like the live path and carries the reason; its ETA
+    // and stale marker are unchanged.
+    @Test
+    fun `stale route status omits the destination with the reason when facts name none`() = runTest {
+        NavGuidanceHub.reset()
+        try {
+            var now = NOW_MS
+            val state = NavigationStateStore()
+            NavGuidanceHub.updateGoogle(
+                NavGuidance(
+                    maneuverGaode = NavManeuverCodes.GAODE_LEFT,
+                    etaSeconds = 600,
+                    totalDistMeters = 5_000,
+                    routeFacts = NavRouteFacts(
+                        destination = "",
+                        remainingTimeSec = 600,
+                        remainingDistanceMeters = 5_000,
+                        arrivalTime = "19:42",
+                    ),
+                ),
+                nowMs = NOW_MS,
+            )
+            val service = routeStatusService(state, backgroundScope, now = { now })
+            now = NOW_MS + NavGuidanceHub.ACTIVE_TIMEOUT_MS + 60_000L
+
+            val stale = (service.current() as RouteStatusOutcome.Active).route
+
+            assertTrue(stale.isStale)
+            assertNull("a stale route with no known destination omits it", stale.destination)
+            assertEquals("not_exposed_by_navigator", stale.destinationReason)
+            assertEquals("19:42", stale.eta)
+        } finally {
+            NavGuidanceHub.reset()
+        }
+    }
+
+    // D4.2: coordinate-shaped current-target and remaining-stop labels are dropped from the
+    // plan payload, while readable stops stay.
+    @Test
+    fun `route status drops coordinate shaped current target and stop labels`() = runTest {
+        NavGuidanceHub.reset()
+        try {
+            val state = NavigationStateStore()
+            state.set(
+                NavigationStateStore.Route(
+                    providerId = GoogleMapsNavigationProvider.ID,
+                    destination = "Home street",
+                    waypoints = emptyList(),
+                    startedAtMs = NOW_MS,
+                    destinationLat = 52.0,
+                    destinationLon = 5.1,
+                    currentTarget = NavigationStateStore.RouteTarget(
+                        "52.1,5.2", "Stop one street", 52.1, 5.2, AddressPrecision.HOUSE,
+                    ),
+                    remainingStops = listOf(
+                        NavigationStateStore.RouteTarget(
+                            "52.2,5.3", "Stop two street", 52.2, 5.3, AddressPrecision.HOUSE,
+                        ),
+                        NavigationStateStore.RouteTarget(
+                            "Home street", "Home street 1", 52.0, 5.1, AddressPrecision.HOUSE,
+                        ),
+                    ),
+                ),
+            )
+            val service = routeStatusService(state, backgroundScope)
+
+            val route = (service.current() as RouteStatusOutcome.Active).route
+
+            assertEquals("Home street", route.destination)
+            assertNull("a coordinate target label is dropped", route.currentTarget)
+            assertNull("no readable current target means no next-stop scope", route.etaScope)
+            assertEquals(listOf("Home street"), route.stops)
         } finally {
             NavGuidanceHub.reset()
         }
@@ -1758,6 +2017,72 @@ class NavigationServicesTest {
 
             advanceTimeBy(2 * RouteStatusService.WATCH_INTERVAL_MS + 1)
             assertEquals("no duplicate route-end event", 1, events.size)
+        } finally {
+            NavGuidanceHub.reset()
+        }
+    }
+
+    // D4.2/M1: a tracked route whose destination is coordinate-only ends with the literal
+    // null-label event — never the raw coordinates, an empty `route to  ended`, or a
+    // fabricated `unknown destination`.
+    @Test
+    fun `route end for a coordinate-only tracked destination emits the literal arrived event`() = runTest {
+        NavGuidanceHub.reset()
+        try {
+            val state = NavigationStateStore()
+            state.set(trackedGoogleRoute(destination = "52.0,5.1"))
+            NavGuidanceHub.updateGoogle(
+                NavGuidance(
+                    maneuverGaode = NavManeuverCodes.GAODE_ARRIVE,
+                    etaSeconds = 600,
+                    totalDistMeters = 5_000,
+                    routeFacts = NavRouteFacts(destination = ""),
+                ),
+                nowMs = NOW_MS,
+            )
+            val events = mutableListOf<ConversationEvent>()
+            routeStatusService(state, backgroundScope, events = events, now = { NOW_MS })
+
+            advanceTimeBy(RouteStatusService.WATCH_INTERVAL_MS + 1)
+
+            assertEquals(listOf("route ended: arrived"), events.map { it.text })
+            assertNull(state.current())
+        } finally {
+            NavGuidanceHub.reset()
+        }
+    }
+
+    // D4.2/M1: a Maps-started (navdata-only) route with no facts destination ends cancelled
+    // with the same literal null-label event.
+    @Test
+    fun `navdata route end without a destination emits the literal cancelled event`() = runTest {
+        NavGuidanceHub.reset()
+        try {
+            var now = NOW_MS
+            val state = NavigationStateStore()
+            NavGuidanceHub.updateGoogle(
+                NavGuidance(
+                    maneuverGaode = NavManeuverCodes.GAODE_LEFT,
+                    etaSeconds = 600,
+                    totalDistMeters = 5_000,
+                    routeFacts = NavRouteFacts(destination = ""),
+                ),
+                nowMs = NOW_MS,
+            )
+            val events = mutableListOf<ConversationEvent>()
+            routeStatusService(state, backgroundScope, events = events, now = { now })
+
+            advanceTimeBy(RouteStatusService.WATCH_INTERVAL_MS + 1)
+            assertTrue(events.isEmpty())
+
+            NavGuidanceHub.noteNotificationRemoved(
+                NavGuidanceHub.GuidanceFamily.GOOGLE,
+                nowMs = NOW_MS + 1_000L,
+            )
+            now = NOW_MS + NavGuidanceHub.ACTIVE_TIMEOUT_MS + 20_000L
+            advanceTimeBy(RouteStatusService.WATCH_INTERVAL_MS + 1)
+
+            assertEquals(listOf("route ended: cancelled"), events.map { it.text })
         } finally {
             NavGuidanceHub.reset()
         }

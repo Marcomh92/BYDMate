@@ -13,6 +13,7 @@ import com.bydmate.app.diagnostics.TraceArea
 import com.bydmate.app.navdata.NavGuidanceHub
 import com.bydmate.app.navdata.NavPackages
 import com.bydmate.app.navdata.NavRouteFacts
+import com.bydmate.app.navdata.NavigatorTextCapture
 import com.bydmate.app.navdata.UnknownManeuverGate
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -238,6 +239,9 @@ class MediaSessionListenerService : NotificationListenerService() {
     /** Google Maps route facts, lane thread: parse its own navigation notification layout and
      *  feed the hub's Google family only. Never routed through the Yandex parser or holder. */
     private fun processGooglePost(notification: Notification, pkg: String, id: Int) {
+        if (NavPackages.isGoogle(pkg) && NavigatorTextCapture.isActive()) {
+            runCatching { NavigatorTextCaptureHook.capture(this, notification, pkg, naviResourceResolver(pkg)) }
+        }
         val nowMs = System.currentTimeMillis()
         val resolver = naviResourceResolver(pkg)
         val parsed = if (GoogleMapsNotificationParser.isNavigationNotification(notification)) {

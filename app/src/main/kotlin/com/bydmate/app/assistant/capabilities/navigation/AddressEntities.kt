@@ -22,6 +22,7 @@ internal fun registerAddressCandidates(
         formatted = candidate.formatted,
         lat = candidate.lat,
         lon = candidate.lon,
+        precision = candidate.precision,
     )
     scope.entities.put(entity)
     entity

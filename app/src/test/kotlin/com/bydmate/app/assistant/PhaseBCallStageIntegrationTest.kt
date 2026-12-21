@@ -84,7 +84,7 @@ class PhaseBCallStageIntegrationTest {
         harness.speech.lastHandle().fireEnd(0)
         P2Harness.awaitTrue { harness.dialerRequests.isNotEmpty() }
 
-        assertEquals("+31655553302", harness.dialerRequests.single().number)
+        assertEquals("+31 6 5555 3302", harness.dialerRequests.single().number)
         // The by-name retry necessarily re-searches and re-fetches details to obtain the
         // provider id (CallTool registers/reuses by that key only afterwards,
         // CallTool.kt:221-224,313-317); the B3 contract it must keep — asserted below — is
@@ -146,7 +146,7 @@ class PhaseBCallStageIntegrationTest {
         harness.speech.lastHandle().fireEnd(0)
         P2Harness.awaitTrue { harness.dialerRequests.isNotEmpty() }
 
-        assertEquals("+31205550102", harness.dialerRequests.single().number)
+        assertEquals("+31 20 555 0102", harness.dialerRequests.single().number)
         assertEquals(1, places().size)
         assertTrue(contacts().isEmpty())
     }
@@ -171,7 +171,7 @@ class PhaseBCallStageIntegrationTest {
         harness.speech.lastHandle().fireEnd(0)
         P2Harness.awaitTrue { harness.dialerRequests.isNotEmpty() }
 
-        assertEquals("+31205550102", harness.dialerRequests.single().number)
+        assertEquals("+31 20 555 0102", harness.dialerRequests.single().number)
         assertFalse(
             "a presented target must not be re-asked for confirmation",
             harness.speech.allTexts().any { it.contains("Shall I call") },
@@ -207,7 +207,7 @@ class PhaseBCallStageIntegrationTest {
         harness.port.say("Call them.")
         P2Harness.awaitTrue { harness.dialerRequests.isNotEmpty() }
 
-        assertEquals("+31205550102", harness.dialerRequests.single().number)
+        assertEquals("+31 20 555 0102", harness.dialerRequests.single().number)
         assertTrue(
             "no confirmation proposal was staged for the presented call",
             harness.conversation().gate.proposals().none { it.state == ProposalState.STAGED },

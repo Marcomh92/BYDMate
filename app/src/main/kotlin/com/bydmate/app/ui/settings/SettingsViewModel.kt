@@ -36,14 +36,18 @@ import com.bydmate.app.assistant.ports.PlaceSlot
 import com.bydmate.app.assistant.ports.PlaceSlotSaveOutcome
 import com.bydmate.app.assistant.ports.PlaceSlotWrite
 import com.bydmate.app.assistant.ports.RememberOutcome
+import com.bydmate.app.assistant.ports.keepsSlotCoordinates
+import com.bydmate.app.assistant.ports.normalizeCoordPrecision
 import com.bydmate.app.assistant.services.MemoryService
 import com.bydmate.app.assistant.services.SavedPlacesService
 import com.bydmate.app.cluster.ClusterEntryPoint
+import com.bydmate.app.navdata.NavigatorTextCapture
 import com.bydmate.app.data.backup.AutoBackupPeriod
 import com.bydmate.app.data.backup.AutoBackupRunner
 import com.bydmate.app.data.backup.AutoBackupScheduler
 import com.bydmate.app.data.backup.BackupPart
 import com.bydmate.app.data.charging.ChargeConnector
+import com.bydmate.app.data.automation.GoogleMultistopMode
 import com.bydmate.app.data.backup.BackupManager
 import com.bydmate.app.data.backup.TelegramBackupSink
 import com.bydmate.app.data.backup.TelegramChat
@@ -400,6 +404,11 @@ data class SettingsUiState(
      *  installed navigators stay selectable. `normalize()` in RouteNavigatorUris maps unknown
      *  values to Google, so this default and the resolver agree. */
     val routeNavigator: String = com.bydmate.app.data.automation.RouteNavigatorUris.GOOGLE,
+    /** Google Maps multi-stop strategy (D2.0): `legs` guides one stop at a time, `native` starts
+     *  the multi-stop preview and presses Start; blank or unknown stored values mean `legs`. */
+    val googleMultistopMode: GoogleMultistopMode = GoogleMultistopMode.LEGS,
+    /** True while the opt-in in-memory navigator text capture is running (auto-off after 15 min). */
+    val captureNavigatorText: Boolean = false,
     // Assistant behaviour (Section 4.20), stored in the "voice" prefs through AssistantSettings
     /** Reasoning effort for the LLM transport: minimal, low or medium. */
     val assistantReasoningEffort: ReasoningEffort = ReasoningEffort.MINIMAL,
@@ -690,6 +699,18 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
         }
     }
 
+    /**
+     * Resolved capture state for [loadSettings]: the stored opt-in AND the in-memory holder
+     * being active. A true pref with an inactive holder (process restart or auto-off) is
+     * healed back to false so the pref never lies.
+     */
+    private fun loadCaptureNavigatorText(): Boolean {
+        val preferred = assistantSettings.captureNavigatorText()
+        val active = preferred && NavigatorTextCapture.isActive()
+        if (preferred && !active) assistantSettings.setCaptureNavigatorText(false)
+        return active
+    }
+
     private var loadSettingsJob: Job? = null
 
     /** Load all settings from the repository on init. */
@@ -823,10 +844,12 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
                 appContext.getSharedPreferences(
                     com.bydmate.app.data.automation.RouteNavigatorUris.PREFS_NAME, Context.MODE_PRIVATE
                 ).getString(com.bydmate.app.data.automation.RouteNavigatorUris.KEY_ROUTE_NAVIGATOR, null))
+            val googleMultistopMode = assistantSettings.googleMultistopMode()
             val assistantReasoningEffort = assistantSettings.reasoningEffortSetting()
             val assistantIdleMinutes = assistantSettings.idleMinutes()
             val assistantFollowUpSec = assistantSettings.followUpSeconds()
             val assistantWaitCue = assistantSettings.waitCueEnabled()
+            val captureNavigatorText = loadCaptureNavigatorText()
             val assistantReplyStyle = assistantSettings.replyStyle()
             val assistantEarlierToday = assistantSettings.earlierTodayEnabled()
             val assistantCards = assistantSettings.cardsEnabled()
@@ -890,10 +913,12 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
                     agentGender = agentGender,
                     voiceLanguage = voiceLanguage,
                     routeNavigator = routeNavigator,
+                    googleMultistopMode = googleMultistopMode,
                     assistantReasoningEffort = assistantReasoningEffort,
                     assistantIdleMinutes = assistantIdleMinutes,
                     assistantFollowUpSec = assistantFollowUpSec,
                     assistantWaitCue = assistantWaitCue,
+                    captureNavigatorText = captureNavigatorText,
                     assistantReplyStyle = assistantReplyStyle,
                     assistantEarlierToday = assistantEarlierToday,
                     assistantCards = assistantCards,
@@ -1836,6 +1861,16 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
         _uiState.update { it.copy(assistantWaitCue = enabled) }
     }
 
+    /**
+     * Stores `capture_navigator_text` and starts or stops the in-memory capture ring; the
+     * holder owns the 15-minute auto-off, so no timer is scheduled here.
+     */
+    fun setCaptureNavigatorText(enabled: Boolean) {
+        assistantSettings.setCaptureNavigatorText(enabled)
+        if (enabled) NavigatorTextCapture.start() else NavigatorTextCapture.stop()
+        _uiState.update { it.copy(captureNavigatorText = enabled && NavigatorTextCapture.isActive()) }
+    }
+
     /** Stores `assistant_reply_style` (model-facing: applies from the next conversation). */
     fun setAssistantReplyStyle(style: ReplyStyle) {
         assistantSettings.setReplyStyle(style)
@@ -2291,6 +2326,17 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
             .apply()
     }
 
+    /**
+     * Picks the Google Maps multi-stop strategy (D2.0): `legs` lets Maps guide one stop at a
+     * time and start the next leg automatically; `native` opens the multi-stop preview and
+     * presses Maps' Start button. Persisted in the `voice` prefs through [AssistantSettings];
+     * the route planner reads it on the next launch.
+     */
+    fun setGoogleMultistopMode(mode: GoogleMultistopMode) {
+        assistantSettings.setGoogleMultistopMode(mode)
+        _uiState.update { it.copy(googleMultistopMode = mode) }
+    }
+
     /** `auto` | `osm` | `google` | `brave`; "auto" is stored blank, matching the resolver's contract. */
     fun setPoiSource(value: String) {
         val normalized = normalizePoiSource(value)
@@ -2572,22 +2618,38 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
      * to a saved Place and the `memory_changed` event is emitted. Progress lands in
      * [MemoryUiState.placeSaveState] under [session] (see [beginMemoryPlaceSession]).
      *
+     * [coordPrecision] names the source of the coordinates: `EXACT` for a live fix or map pick,
+     * `HOUSE` for a house-level geocode match, or a geocode candidate's precision name (for
+     * example `AREA`); null is a caller that names no source and keeps coordinates-first
+     * behaviour. A house-number address from a weaker source is saved as address text only, and
+     * only `EXACT`/`HOUSE` are stored on the slot (D3.3).
+     *
      * One save runs at a time within a session: a call while another save is in flight, or with
      * a [session] that is not the open dialog's, is ignored.
      */
-    fun saveMemoryPlace(label: String, address: String?, lat: Double?, lon: Double?, session: Long) {
+    @Suppress("LongParameterList") // the dialog's save form plus the coordinate source precision
+    fun saveMemoryPlace(
+        label: String,
+        address: String?,
+        lat: Double?,
+        lon: Double?,
+        session: Long,
+        coordPrecision: String? = null,
+    ) {
         val memory = _uiState.value.memory
         if (session == 0L || memory.placeSaveSession != session) return
         if (memory.placeSaveState == MemoryPlaceSaveState.SAVING) return
         _uiState.update { it.copy(memory = it.memory.copy(placeSaveState = MemoryPlaceSaveState.SAVING)) }
+        val keepCoordinates = keepsSlotCoordinates(address, coordPrecision)
         memoryPlaceSaveJob = viewModelScope.launch {
             val outcome = memoryService.settingsSavePlaceSlot(
                 PlaceSlotWrite(
                     label = label,
                     address = address,
-                    lat = lat,
-                    lon = lon,
+                    lat = if (keepCoordinates) lat else null,
+                    lon = if (keepCoordinates) lon else null,
                     source = MemoryService.SOURCE_FROM_SETTINGS,
+                    coordPrecision = normalizeCoordPrecision(coordPrecision),
                 ),
             )
             val placeState = when (outcome) {

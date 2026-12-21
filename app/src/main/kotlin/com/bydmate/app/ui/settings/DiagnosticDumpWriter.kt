@@ -10,6 +10,7 @@ import com.bydmate.app.data.local.LocalePreferences
 import com.bydmate.app.data.vehicle.DumpDiagExtras
 import com.bydmate.app.diagnostics.DumpDiagnostics
 import com.bydmate.app.diagnostics.Trace
+import com.bydmate.app.navdata.NavigatorTextCapture
 import com.bydmate.app.ui.theme.ThemeModeController
 import com.bydmate.app.helper.push.fidRecorderStatusLines
 import com.bydmate.app.domain.cost.CostCalculator
@@ -349,6 +350,11 @@ class DiagnosticDumpWriter @Inject @Suppress("LongParameterList") constructor( /
                     appContext.getSharedPreferences(
                         com.bydmate.app.data.automation.RouteNavigatorUris.PREFS_NAME, Context.MODE_PRIVATE
                     ).getString(com.bydmate.app.data.automation.RouteNavigatorUris.KEY_ROUTE_NAVIGATOR, null)))
+                appendLine("google_multistop_mode=" + com.bydmate.app.data.automation.GoogleMultistopMode.fromWire(
+                    appContext.getSharedPreferences(
+                        com.bydmate.app.data.automation.RouteNavigatorUris.PREFS_NAME, Context.MODE_PRIVATE
+                    ).getString(com.bydmate.app.data.automation.RouteNavigatorUris.KEY_GOOGLE_MULTISTOP_MODE, null)
+                ).wire)
                 val secureSettingsGranted = appContext.checkSelfPermission(
                     android.Manifest.permission.WRITE_SECURE_SETTINGS
                 ) == android.content.pm.PackageManager.PERMISSION_GRANTED
@@ -1191,6 +1197,17 @@ class DiagnosticDumpWriter @Inject @Suppress("LongParameterList") constructor( /
                     }
                 }
             } catch (e: Exception) { appendLine("(failed to gather crash log: ${e.message})") }
+
+            // Opt-in navigator text capture (D4.4): present only while the ring holds entries.
+            val captureLines = NavigatorTextCapture.lines()
+            if (captureLines.isNotEmpty()) {
+                try {
+                    appendLine("--- navigator text capture ---")
+                    captureLines.forEach { appendLine(it) }
+                } catch (_: Exception) {
+                    appendLine("(failed to gather navigator text capture)")
+                }
+            }
 
             // What the app did before this recording: logcat was cleared when it started.
             appendLine("--- trace ---")

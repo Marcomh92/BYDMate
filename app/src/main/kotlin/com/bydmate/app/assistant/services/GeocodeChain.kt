@@ -4,6 +4,7 @@ import android.content.Context
 import android.location.Address
 import android.location.Geocoder
 import android.util.Log
+import com.bydmate.app.agent.place.AddressPrecision
 import com.bydmate.app.agent.place.GooglePlaceDetailsClient
 import com.bydmate.app.agent.place.PlaceDetails
 import com.bydmate.app.agent.poi.RouteAnchor
@@ -14,6 +15,7 @@ import com.bydmate.app.assistant.ports.AddressResolveOutcome
 import com.bydmate.app.assistant.ports.LocationOutcome
 import com.bydmate.app.assistant.ports.LocationPort
 import com.bydmate.app.assistant.ports.RouteDestination
+import com.bydmate.app.assistant.ports.hasHouseNumber
 import com.bydmate.app.data.automation.PlaceGeometry
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.util.Locale
@@ -31,8 +33,10 @@ import kotlinx.coroutines.withContext
  * [resolve] never fails: a missing or failing backend degrades to the next step, and when every
  * step finds nothing the outcome is [AddressResolveOutcome.Unresolved], so the caller passes the
  * driver's text to the navigator as given. One match becomes a resolved destination (coordinates
- * when the backend returned them, the formatted address otherwise), flagged `approximate` when
- * the query had no house number; several become candidates for the caller's `multiple` answer.
+ * when the backend returned them, the formatted address otherwise) carrying the match's
+ * [AddressPrecision]; it is flagged `approximate` unless the query had a house number and the
+ * match precision is [AddressPrecision.HOUSE] (D3.2). Several become candidates for the
+ * caller's `multiple` answer; every resolution logs the backend and precision (D3.6).
  * Text without a house number that Google Places matches once is also checked against the
  * Android [Geocoder] for hits that share a meaningful word with the driver's text, so several
  * matching streets or localities become candidates instead of arbitrarily keeping the first
@@ -65,10 +69,11 @@ class GeocodeChain @Inject constructor(
 
     /**
      * Google's result: several hits are already candidates; one hit for text with a house number
-     * is exact; one hit for text without a house number is checked against the platform Geocoder
-     * so another street or locality with the same name surfaces as several candidates. Geocoder
-     * hits that do not share a word with the query are dropped, because the platform geocoder
-     * matches fuzzy prefixes that the driver did not say.
+     * is resolved directly (the match precision decides whether it is exact, D3.2); one hit for
+     * text without a house number is checked against the platform Geocoder so another street or
+     * locality with the same name surfaces as several candidates. Geocoder hits that do not
+     * share a word with the query are dropped, because the platform geocoder matches fuzzy
+     * prefixes that the driver did not say.
      */
     private suspend fun resolveGoogle(
         text: String,
@@ -86,13 +91,13 @@ class GeocodeChain @Inject constructor(
     /**
      * One point for [query], used to anchor route-relative searches and the arrival check of a
      * text destination: the coordinates of a resolved destination, or of the first candidate
-     * that carries them. Null when the chain found nothing or only text without coordinates;
-     * never throws (see [resolve]).
+     * that carries them, with the match's [AddressPrecision]. Null when the chain found nothing
+     * or only text without coordinates; never throws (see [resolve]).
      */
     suspend fun anchor(query: String): RouteAnchor? = when (val outcome = resolve(query)) {
         is AddressResolveOutcome.Resolved ->
             (outcome.destination as? RouteDestination.Coordinates)?.let { destination ->
-                RouteAnchor(destination.lat, destination.lon)
+                RouteAnchor(destination.lat, destination.lon, outcome.precision)
             }
         is AddressResolveOutcome.Candidates -> outcome.candidates.firstNotNullOfOrNull(::candidateAnchor)
         AddressResolveOutcome.Unresolved, is AddressResolveOutcome.Failure -> null
@@ -102,13 +107,13 @@ class GeocodeChain @Inject constructor(
         val lat = candidate.lat ?: return null
         val lon = candidate.lon ?: return null
         if (!validCoordinates(lat, lon)) return null
-        return RouteAnchor(lat, lon)
+        return RouteAnchor(lat, lon, candidate.precision)
     }
 
     /** The [AddressLookupSource] view of [resolve]: candidates for [query], empty when nothing matched. */
     override suspend fun lookup(query: String): AddressLookupOutcome = when (val outcome = resolve(query)) {
         is AddressResolveOutcome.Resolved -> AddressLookupOutcome.Candidates(
-            candidates = listOf(outcome.destination.asCandidate()),
+            candidates = listOf(outcome.destination.asCandidate(outcome.precision)),
             backend = outcome.backend,
         )
         is AddressResolveOutcome.Candidates -> AddressLookupOutcome.Candidates(outcome.candidates, outcome.backend)
@@ -184,16 +189,22 @@ class GeocodeChain @Inject constructor(
         } else {
             RouteDestination.Text(query = single.formatted, label = single.formatted)
         }
-        return AddressResolveOutcome.Resolved(destination, backend, approximate = !hasHouseNumber(query))
+        val approximate = !isExactHouseMatch(query, single.precision)
+        Log.i(TAG, "resolve backend=$backend precision=${single.precision} approximate=$approximate")
+        return AddressResolveOutcome.Resolved(
+            destination = destination,
+            backend = backend,
+            approximate = approximate,
+            precision = single.precision,
+        )
     }
 
     /**
-     * True when [text] carries a standalone street number (optional letter suffix, optionally a
-     * range), so a single geocoded match is an exact address. Ordinals such as `2e` or `5th` and
-     * postcodes do not count.
+     * True when [query] is a house-number address and the match [precision] is
+     * [AddressPrecision.HOUSE], the only case where a match is exact (D3.2).
      */
-    private fun hasHouseNumber(text: String): Boolean =
-        HOUSE_NUMBER.containsMatchIn(POSTCODE.replace(text, " "))
+    private fun isExactHouseMatch(query: String, precision: AddressPrecision): Boolean =
+        hasHouseNumber(query) && precision == AddressPrecision.HOUSE
 
     /**
      * True when [candidate] shares a meaningful word with [query]; platform Geocoder prefix
@@ -291,11 +302,40 @@ class GeocodeChain @Inject constructor(
 
     private fun PlaceDetails.toCandidate(): AddressCandidate? {
         val formatted = formattedPlace(name, address) ?: return null
+        val precision = googlePrecision(types)
         return if (validCoordinates(lat, lon)) {
-            AddressCandidate(formatted, lat, lon)
+            AddressCandidate(formatted, lat, lon, precision)
         } else {
-            AddressCandidate(formatted)
+            AddressCandidate(formatted, precision = precision)
         }
+    }
+
+    /**
+     * Address precision of a Google Places result from its `types` (D3.1): a house-level type
+     * wins over a street, which wins over an area; anything else is unknown.
+     */
+    private fun googlePrecision(types: List<String>): AddressPrecision {
+        val normalized = types.map { it.trim().lowercase(Locale.ROOT) }
+        return when {
+            normalized.any { it in GOOGLE_HOUSE_TYPES } -> AddressPrecision.HOUSE
+            normalized.any { it in GOOGLE_STREET_TYPES } -> AddressPrecision.STREET
+            normalized.any(::isGoogleAreaType) -> AddressPrecision.AREA
+            else -> AddressPrecision.UNKNOWN
+        }
+    }
+
+    private fun isGoogleAreaType(type: String): Boolean =
+        type in GOOGLE_AREA_TYPES || type.startsWith(GOOGLE_SUBLOCALITY_PREFIX) ||
+            type.startsWith(GOOGLE_ADMIN_AREA_PREFIX)
+
+    /**
+     * Address precision of a platform [Address] (D3.1): a sub-thoroughfare (house number) is
+     * HOUSE, a thoroughfare alone is STREET, and anything else is AREA.
+     */
+    private fun Address.platformPrecision(): AddressPrecision = when {
+        !subThoroughfare.isNullOrBlank() -> AddressPrecision.HOUSE
+        !thoroughfare.isNullOrBlank() -> AddressPrecision.STREET
+        else -> AddressPrecision.AREA
     }
 
     private fun Address.toCandidate(): AddressCandidate? {
@@ -303,10 +343,11 @@ class GeocodeChain @Inject constructor(
             .mapNotNull { index -> getAddressLine(index)?.trim()?.takeIf { it.isNotEmpty() } }
         val formatted = lines.joinToString(", ")
         if (formatted.isEmpty()) return null
+        val precision = platformPrecision()
         return if (validCoordinates(latitude, longitude)) {
-            AddressCandidate(formatted, latitude, longitude)
+            AddressCandidate(formatted, latitude, longitude, precision)
         } else {
-            AddressCandidate(formatted)
+            AddressCandidate(formatted, precision = precision)
         }
     }
 
@@ -330,9 +371,9 @@ class GeocodeChain @Inject constructor(
         }
     }
 
-    private fun RouteDestination.asCandidate(): AddressCandidate = when (this) {
-        is RouteDestination.Coordinates -> AddressCandidate(label, lat, lon)
-        is RouteDestination.Text -> AddressCandidate(label)
+    private fun RouteDestination.asCandidate(precision: AddressPrecision): AddressCandidate = when (this) {
+        is RouteDestination.Coordinates -> AddressCandidate(label, lat, lon, precision)
+        is RouteDestination.Text -> AddressCandidate(label, precision = precision)
     }
 
     companion object {
@@ -351,15 +392,18 @@ class GeocodeChain @Inject constructor(
         /** Differently worded hits this close, with the same primary name, are the same place. */
         private const val SAME_MATCH_RADIUS_METERS: Double = 200.0
 
-        /**
-         * A standalone number token (optional single letter suffix other than `e`/`E`, optionally
-         * a range) is a house number; `2e`/`2E` ordinals and `5th`-style ordinals are excluded.
-         */
-        private val HOUSE_NUMBER =
-            Regex("""(?:^|[\s,])\d+(?:-\d+)?(?:[a-d]|[f-z]|[A-D]|[F-Z])?(?=\s|,|$)""")
+        /** Google `places.types` that name a house-level location (D3.1). */
+        private val GOOGLE_HOUSE_TYPES = setOf("street_address", "premise", "subpremise")
 
-        /** A postcode such as `1012 AB` is not a house number. */
-        private val POSTCODE = Regex("""\b\d{4}\s?[A-Za-z]{2}\b""")
+        /** Google `places.types` that name a street without a house number (D3.1). */
+        private val GOOGLE_STREET_TYPES = setOf("route")
+
+        /** Google `places.types` that name an area (D3.1); sublocality and admin-area prefixes add more. */
+        private val GOOGLE_AREA_TYPES = setOf("locality", "postal_code")
+
+        private const val GOOGLE_SUBLOCALITY_PREFIX = "sublocality"
+
+        private const val GOOGLE_ADMIN_AREA_PREFIX = "administrative_area"
 
         /** Words shorter than this are too short to be meaningful address words. */
         private const val MIN_TOKEN_LENGTH = 2

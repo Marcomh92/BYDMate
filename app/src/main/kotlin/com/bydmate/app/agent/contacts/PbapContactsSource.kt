@@ -3,6 +3,7 @@ package com.bydmate.app.agent.contacts
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothProfile
 import android.bluetooth.BluetoothSocket
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -15,16 +16,17 @@ import java.io.IOException
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import javax.inject.Named
 import javax.inject.Singleton
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -39,6 +41,12 @@ import kotlinx.coroutines.withTimeoutOrNull
  * after the standard and vendor providers yielded nothing; failures, disabled Bluetooth and
  * timeouts simply produce an empty list. Logs carry counts/exception class names only — never
  * device addresses, names or contact data.
+ *
+ * The fetch is one app-scoped single-flight job (D1.3): callers share it and stop waiting at
+ * their own deadline without cancelling it, so a cold phonebook keeps loading after a lookup
+ * gave up and the next lookup hits the cache. Only [clearCache] — called on a Bluetooth ACL
+ * change — cancels it. The ACL receiver is registered when the source is constructed, so the
+ * singleton must be created at app start for the prewarm triggers to fire (D1.5).
  */
 @SuppressLint("MissingPermission") // targetSdk 29: legacy BLUETOOTH permission covers these public APIs; SecurityException is contained
 @Singleton
@@ -46,6 +54,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 class PbapContactsSource @Inject constructor(
     @ApplicationContext context: Context,
     @Named("io") io: CoroutineDispatcher,
+    @Named("contacts") private val appScope: CoroutineScope = CoroutineScope(SupervisorJob() + io),
 ) {
 
     internal var adapterProvider: () -> BluetoothAdapter? = { BluetoothAdapter.getDefaultAdapter() }
@@ -58,14 +67,23 @@ class PbapContactsSource @Inject constructor(
         PbapVCardParser.parseBytes(bytes, skipFirstOwner = true)
     }
     internal var nowMs: () -> Long = { SystemClock.elapsedRealtime() }
+    internal var wallClockMs: () -> Long = { System.currentTimeMillis() }
     internal var fetchTimeoutMs: Long = FETCH_TIMEOUT_MS
     internal var totalTimeoutMs: Long = TOTAL_TIMEOUT_MS
     internal var ioDispatcher: CoroutineDispatcher = io
 
+    /** Invoked on the main thread after an ACL connect was recorded and the cache dropped. */
+    internal var onAclConnected: (() -> Unit)? = null
+
+    /** Invoked on the main thread after an ACL disconnect was recorded and the cache dropped. */
+    internal var onAclDisconnected: (() -> Unit)? = null
+
     private val connected: MutableSet<String> = ConcurrentHashMap.newKeySet()
-    private val mutex = Mutex()
+    private val cacheLock = Any()
+    private val cacheGeneration = AtomicLong(0L)
     @Volatile
     private var cache: CacheEntry? = null
+    private val flight = ContactsSingleFlight<ContactsLayerOutcome>(appScope) { fetchPhonebook() }
 
     private val aclReceiver = object : BroadcastReceiver() {
         @SuppressLint("MissingPermission")
@@ -77,11 +95,18 @@ class PbapContactsSource @Inject constructor(
             if (address.isEmpty()) return
             val normalized = address.uppercase(Locale.ROOT)
             when (action) {
-                BluetoothDevice.ACTION_ACL_CONNECTED -> connected += normalized
-                BluetoothDevice.ACTION_ACL_DISCONNECTED -> connected.removeIf { it.equals(normalized, true) }
+                BluetoothDevice.ACTION_ACL_CONNECTED -> {
+                    connected += normalized
+                    clearCache()
+                    notifyAcl(onAclConnected)
+                }
+                BluetoothDevice.ACTION_ACL_DISCONNECTED -> {
+                    connected.removeIf { it.equals(normalized, true) }
+                    clearCache()
+                    notifyAcl(onAclDisconnected)
+                }
                 else -> return
             }
-            clearCache()
         }
     }
 
@@ -98,6 +123,24 @@ class PbapContactsSource @Inject constructor(
     }
 
     /**
+     * Returns the PBAP phonebook, awaiting the app-scoped single-flight fetch until [deadlineMs].
+     *
+     * [deadlineMs] is an absolute epoch-millisecond instant; [Long.MAX_VALUE] waits for the fetch
+     * to finish. A usable cache answers at once without starting a fetch (the fetch's own
+     * [totalTimeoutMs] budget is unrelated to the caller's deadline). When the deadline passes
+     * while the fetch is still running, the result is [ContactsLayerOutcome.Loading] and the
+     * fetch keeps loading in the background; a disabled adapter or no bonded/connected device is
+     * an empty [ContactsLayerOutcome.Loaded].
+     */
+    suspend fun load(deadlineMs: Long = Long.MAX_VALUE): ContactsLayerOutcome = withContext(ioDispatcher) {
+        when (val access = resolveAccess()) {
+            is Access.Ready -> ContactsLayerOutcome.Loaded(access.contacts)
+            Access.Unavailable -> ContactsLayerOutcome.Loaded(emptyList())
+            is Access.Fetch -> awaitLayerOutcome(flight.current(), deadlineMs, wallClockMs)
+        }
+    }
+
+    /**
      * Returns cached PBAP contacts, refreshing per-device on TTL or Bluetooth connection change.
      *
      * A non-empty phonebook is cached for [CACHE_TTL_MS]; an empty parse or failed fetch is treated
@@ -105,32 +148,116 @@ class PbapContactsSource @Inject constructor(
      * suppress retries for five minutes. Fetches share a [totalTimeoutMs] budget across the
      * per-UUID attempts, each itself bounded by [fetchTimeoutMs].
      */
-    suspend fun contacts(): List<Contact> = withContext(ioDispatcher) {
-        mutex.withLock {
-            val adapter = adapterOrNull() ?: return@withLock emptyList()
-            if (!isAdapterEnabled(adapter)) return@withLock emptyList()
-            val connectedAddresses = readConnectedAddresses()
-            val devices = candidateDevices(adapter, connectedAddresses)
-            if (devices.isEmpty()) return@withLock emptyList()
-            val now = nowMs()
-            val existing = cache
-            if (existing != null && isCacheUsable(existing, connectedAddresses, devices, now)) {
-                return@withLock existing.contacts
-            }
-            val fetched = fetchDevices(adapter, devices)
-            cache = if (fetched != null) {
-                CacheEntry(fetched.first, fetched.second, nowMs(), success = true)
-            } else {
-                CacheEntry(null, emptyList(), nowMs(), success = false)
-            }
-            fetched?.second ?: emptyList()
+    suspend fun contacts(): List<Contact> = when (val outcome = load()) {
+        is ContactsLayerOutcome.Loaded -> outcome.contacts
+        ContactsLayerOutcome.Loading -> emptyList()
+        is ContactsLayerOutcome.Failed -> throw outcome.error
+    }
+
+    /** True while the cached phonebook (success or brief failure entry) is still within its TTL. */
+    fun hasFreshCache(): Boolean {
+        val entry = cache ?: return false
+        val age = nowMs() - entry.fetchedAtMs
+        if (age < 0) return false
+        return age <= if (entry.success) CACHE_TTL_MS else FAILURE_RETRY_MS
+    }
+
+    /**
+     * True when Bluetooth is enabled and a phone is connected: an ACL connect this receiver saw
+     * (or an address the [connectedAddresses] seam reports), or a headset/A2DP profile that
+     * [BluetoothAdapter.getProfileConnectionState] reports as `BluetoothAdapter.STATE_CONNECTED`
+     * (the hidden `BluetoothDevice.isConnected` member is not available to this build).
+     */
+    fun isPhoneConnected(): Boolean {
+        val adapter = adapterOrNull() ?: return false
+        if (!isAdapterEnabled(adapter)) return false
+        if (readConnectedAddresses().isNotEmpty()) return true
+        val headset = runCatching {
+            adapter.getProfileConnectionState(BluetoothProfile.HEADSET) == BluetoothAdapter.STATE_CONNECTED
+        }.getOrDefault(false)
+        if (headset) return true
+        return runCatching {
+            adapter.getProfileConnectionState(BluetoothProfile.A2DP) == BluetoothAdapter.STATE_CONNECTED
+        }.getOrDefault(false)
+    }
+
+    /**
+     * Drops the in-memory PBAP cache and cancels an in-flight fetch (used on Bluetooth ACL
+     * changes and by tests); the next lookup starts a fresh fetch, and a fetch that was already
+     * running discards its result instead of writing it back.
+     */
+    fun clearCache() {
+        synchronized(cacheLock) {
+            cacheGeneration.incrementAndGet()
+            cache = null
+        }
+        flight.cancel()
+    }
+
+    private sealed interface Access {
+        data class Ready(val contacts: List<Contact>) : Access
+        data object Unavailable : Access
+        data class Fetch(val adapter: BluetoothAdapter, val devices: List<BluetoothDevice>) : Access
+    }
+
+    private fun resolveAccess(): Access {
+        val adapter = adapterOrNull() ?: return Access.Unavailable
+        if (!isAdapterEnabled(adapter)) return Access.Unavailable
+        val addresses = readConnectedAddresses()
+        val devices = candidateDevices(adapter, addresses)
+        if (devices.isEmpty()) return Access.Unavailable
+        val existing = cache
+        if (existing != null && isCacheUsable(existing, addresses, devices, nowMs())) {
+            return Access.Ready(existing.contacts)
+        }
+        return Access.Fetch(adapter, devices)
+    }
+
+    private suspend fun fetchPhonebook(): ContactsLayerOutcome {
+        // Snapshot before access resolution: a clear during either step makes the commit stale.
+        val startedGeneration = cacheGeneration.get()
+        return when (val access = resolveAccess()) {
+            is Access.Ready -> ContactsLayerOutcome.Loaded(access.contacts)
+            Access.Unavailable -> ContactsLayerOutcome.Loaded(emptyList())
+            is Access.Fetch -> fetchAndCache(access.adapter, access.devices, startedGeneration)
         }
     }
 
-    /** Drops the in-memory PBAP cache (used on Bluetooth ACL changes and by tests). */
-    fun clearCache() {
-        cache = null
+    private suspend fun fetchAndCache(
+        adapter: BluetoothAdapter,
+        devices: List<BluetoothDevice>,
+        startedGeneration: Long,
+    ): ContactsLayerOutcome = try {
+        val fetched = fetchDevices(adapter, devices)
+        currentCoroutineContext().ensureActive()
+        val entry = if (fetched != null) {
+            CacheEntry(fetched.first, fetched.second, nowMs(), success = true)
+        } else {
+            CacheEntry(null, emptyList(), nowMs(), success = false)
+        }
+        synchronized(cacheLock) {
+            if (cacheGeneration.get() == startedGeneration) cache = entry
+        }
+        ContactsLayerOutcome.Loaded(fetched?.second ?: emptyList())
+    } catch (cancelled: CancellationException) {
+        // A CancellationException raised by the fetch itself becomes a typed failure; cancelling
+        // this job (cache clear or ACL change) rethrows through ensureActive().
+        currentCoroutineContext().ensureActive()
+        ContactsLayerOutcome.Failed(cancelled)
     }
+
+    private fun notifyAcl(listener: (() -> Unit)?) {
+        runCatching { listener?.invoke() }.onFailure { error ->
+            Log.w(TAG, "pbap acl listener failed: ${error.javaClass.simpleName}")
+        }
+    }
+
+    private fun bondedDevices(adapter: BluetoothAdapter): Set<BluetoothDevice> =
+        runCatching { adapter.bondedDevices.orEmpty() }.getOrElse { error ->
+            if (error is CancellationException) throw error
+            Log.w(TAG, "pbap bonded lookup failed: ${error.javaClass.simpleName}")
+            emptySet()
+        }
 
     private fun adapterOrNull(): BluetoothAdapter? =
         runCatching { adapterProvider() }.getOrElse { error ->
@@ -155,12 +282,7 @@ class PbapContactsSource @Inject constructor(
 
     private fun candidateDevices(adapter: BluetoothAdapter, connected: Set<String>): List<BluetoothDevice> {
         val found = LinkedHashMap<String, BluetoothDevice>()
-        val bonded = runCatching { adapter.bondedDevices.orEmpty() }.getOrElse { error ->
-            if (error is CancellationException) throw error
-            Log.w(TAG, "pbap bonded lookup failed: ${error.javaClass.simpleName}")
-            emptySet()
-        }
-        for (device in bonded) {
+        for (device in bondedDevices(adapter)) {
             val address = addressOf(device) ?: continue
             found[address] = device
         }
@@ -295,7 +417,7 @@ class PbapContactsSource @Inject constructor(
         // budget below bounds multi-device/UUID retries and lets PBAP close its own socket.
         private const val FETCH_TIMEOUT_MS = 8_000L
 
-        /** Total PBAP budget shared across UUID/device attempts; the composite layer outlives it. */
+        /** Total PBAP budget shared across UUID/device attempts of one fetch. */
         internal const val TOTAL_TIMEOUT_MS = 10_000L
         private const val MAX_DEVICE_ATTEMPTS = 3
     }

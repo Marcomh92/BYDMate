@@ -37,10 +37,12 @@ data class NavRouteFacts(
 /**
  * Locale-aware parser for route summary texts from Google Maps notifications and its a11y panel.
  *
- * Accepts Russian and English duration, distance and arrival clock formats ("1 ч 20 мин · 5,4 км",
- * "1h 20min · 3.4 mi · ETA 19:42"), including NBSP/NNBSP between a number and its unit. It never
- * invents a destination: none of these strings names one reliably, so a caller supplies
- * [Facts.destination] only from an explicit destination field.
+ * Word tables for every language live in [NAV_WORD_SETS]; the parser accepts the combined English,
+ * Russian and Dutch duration and arrival formats and the shared distance units ("1 ч 20 мин · 5,4 км",
+ * "1h 20min · 3.4 mi · ETA 19:42", "1 uur 20 minuten · 5,4 km · aankomst 19:42"), including
+ * NBSP/NNBSP between a number and its unit. It never invents a destination: none of these strings
+ * names one reliably, so a caller supplies [Facts.destination] only from an explicit destination
+ * field.
  *
  * [parse] is the loose field extractor for callers that already know the input is a route summary
  * slot (e.g. a notification subText). [parseSummary] is the shaped entry point for arbitrary
@@ -67,8 +69,9 @@ object NavRouteFactsParser {
         )
     }
 
-    private const val HOUR_UNITS = "hours|hour|hrs|hr|h|часов|часа|час|ч"
-    private const val MINUTE_UNITS = "minutes|minute|mins|min|минут|минуты|минута|мин"
+    private val HOUR_UNITS = navAlternation { it.hourUnits }
+    private val MINUTE_UNITS = navAlternation { it.minuteUnits }
+    private val ARRIVAL_LABELS = navAlternation { it.labelledArrival }
     private const val DISTANCE_UNITS =
         "kilometers?|kilometres?|km|км|miles?|mi|meters?|metres?|m|м|feet|foot|ft"
     private const val SEP = """[\s\u00A0\u202F]*"""
@@ -89,7 +92,7 @@ object NavRouteFactsParser {
         """(?<!\d)\d{1,2}:\d{2}[\s\u00A0\u202F]*[-–—][\s\u00A0\u202F]*\d{1,2}:\d{2}(?!\d)""",
     )
     private val LABELLED_ARRIVAL = regex(
-        """(?i)(?<![\p{L}])(?:eta|arrival|прибытие|прибытия|прибыть)(?:$SEP(?:в|at))?$SEP[:\-–—]?$SEP\d{1,2}:\d{2}""",
+        """(?i)(?<![\p{L}])(?:$ARRIVAL_LABELS)(?:$SEP(?:в|at))?$SEP[:\-–—]?$SEP\d{1,2}:\d{2}""",
     )
 
     private fun regex(pattern: String): Regex = Regex(pattern, RegexOption.IGNORE_CASE)

@@ -276,7 +276,7 @@ class SpokenPresentationsBridgeTest {
         harness.speech.lastHandle().fireEnd(0)
 
         P2Harness.awaitTrue { harness.dialerRequests.isNotEmpty() }
-        assertEquals("+31655553302", harness.dialerRequests.single().number)
+        assertEquals("+31 6 5555 3302", harness.dialerRequests.single().number)
     }
 
     @Test

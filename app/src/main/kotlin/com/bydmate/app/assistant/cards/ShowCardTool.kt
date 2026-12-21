@@ -8,6 +8,7 @@ import com.bydmate.app.assistant.entities.EntityRef
 import com.bydmate.app.assistant.entities.EntityStore
 import com.bydmate.app.assistant.ports.PortFailure
 import com.bydmate.app.assistant.ports.RouteStatusOutcome
+import com.bydmate.app.assistant.services.DESTINATION_UNKNOWN_HINT
 import com.bydmate.app.assistant.tools.AvailabilityContext
 import com.bydmate.app.assistant.tools.Tool
 import com.bydmate.app.assistant.tools.ToolAutomation
@@ -38,7 +39,11 @@ enum class ShowCardStatus {
     /** The route state source is unavailable; whether a route is active is unknown. */
     ROUTE_UNAVAILABLE,
 
-    /** The route state source failed; whether a route is active is unknown. */
+    /**
+     * The route state source failed; whether a route is active is unknown. Also used when the
+     * active route's navigator does not expose its destination, so the route card cannot be
+     * shown.
+     */
     ROUTE_FAILED,
 }
 
@@ -56,7 +61,8 @@ enum class ShowCardStatus {
  * `ref:"route"` stages the active route card. It fails `no_active_route` only when the route
  * source reports that no route is active; when the route state cannot be read it fails
  * `route_timeout`, `route_unavailable` or `route_failed` with a hint not to claim whether a route
- * is active.
+ * is active. An active route whose destination the navigator does not expose fails
+ * `route_failed` with the destination-unknown hint and stages no card.
  *
  * The entity store and the card stager are read from the turn's [ToolContext] attachments through
  * [entityStore] and [cardStager]; a turn without them fails with `internal_error`. The tool is
@@ -102,12 +108,21 @@ class ShowCardTool(
         return stageCard(card, stager, ShowCardStatus.STAGED)
     }
 
-    private suspend fun stageRouteCard(stager: CardStager): ToolResult = when (val outcome = readRouteOutcome()) {
-        is RouteStatusOutcome.Active ->
-            stageCard(factory.routeCard(stager.nextCardId(), outcome.route), stager, ShowCardStatus.STAGED)
-        RouteStatusOutcome.None -> ToolResult.fail(ShowCardStatus.NO_ACTIVE_ROUTE, hint = NO_ROUTE_HINT)
-        is RouteStatusOutcome.Failure -> routeFailure(outcome.reason)
-        else -> ToolResult.fail(ShowCardStatus.ROUTE_FAILED, hint = ROUTE_UNKNOWN_HINT)
+    private suspend fun stageRouteCard(stager: CardStager): ToolResult {
+        return when (val outcome = readRouteOutcome()) {
+            is RouteStatusOutcome.Active -> {
+                val destination = outcome.route.destination
+                    ?: return ToolResult.fail(ShowCardStatus.ROUTE_FAILED, hint = DESTINATION_UNKNOWN_HINT)
+                stageCard(
+                    factory.routeCard(stager.nextCardId(), outcome.route, destination),
+                    stager,
+                    ShowCardStatus.STAGED,
+                )
+            }
+            RouteStatusOutcome.None -> ToolResult.fail(ShowCardStatus.NO_ACTIVE_ROUTE, hint = NO_ROUTE_HINT)
+            is RouteStatusOutcome.Failure -> routeFailure(outcome.reason)
+            else -> ToolResult.fail(ShowCardStatus.ROUTE_FAILED, hint = ROUTE_UNKNOWN_HINT)
+        }
     }
 
     private fun routeFailure(reason: PortFailure): ToolResult = when (reason) {

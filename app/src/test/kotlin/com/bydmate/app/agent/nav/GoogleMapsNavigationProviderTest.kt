@@ -127,6 +127,8 @@ class GoogleMapsNavigationProviderTest {
         assertEquals(37.62, state.current()?.destinationLon)
     }
 
+    // D2.1: a guidance start cannot carry waypoints, so the reissue reports the stop as
+    // dropped instead of pretending it was added; the same-route coordinates still survive.
     @Test fun `reissue to the same label destination preserves stored coordinates`() = runTest {
         install(NavPackages.GOOGLE_MAPS_MICROG)
         provider.nowMs = { 9_000L }
@@ -134,9 +136,9 @@ class GoogleMapsNavigationProviderTest {
 
         val result = provider.execute(NavigationCommand.AddStop(null, "Казань", listOf("Остановка А")))
 
-        assertTrue("expected Ok, was $result", result is NavigationResult.Ok)
+        assertEquals(NavigationResult.Degraded("waypoints_dropped_1", "stops_dropped_add_them_in_maps"), result)
         val recorded = state.current()
-        assertEquals(listOf("Остановка А"), recorded?.waypoints)
+        assertEquals(emptyList<String>(), recorded?.waypoints)
         assertEquals(55.79, recorded?.destinationLat)
         assertEquals(49.12, recorded?.destinationLon)
         assertEquals(9_000L, recorded?.startedAtMs)
@@ -172,34 +174,32 @@ class GoogleMapsNavigationProviderTest {
         assertEquals(37.62, state.current()?.destinationLon)
     }
 
-    @Test fun `stops beyond the waypoint cap are trimmed to the cap and recorded`() = runTest {
+    // D2.1: guidance starts carry no waypoints at all, so every requested stop is reported
+    // dropped (12 here, including the ones beyond the preview cap of 9).
+    @Test fun `stops beyond the waypoint cap are all reported dropped on a guidance start`() = runTest {
         install(NavPackages.GOOGLE_MAPS_MICROG)
         val stops = (1..12).map { "Остановка $it" }
 
         val result = provider.execute(NavigationCommand.Start("55.75,37.62", stops))
 
-        assertEquals(NavigationResult.Ok("guidance_started_with_stops"), result)
-        assertEquals(9, state.current()?.waypoints?.size)
+        assertEquals(NavigationResult.Degraded("waypoints_dropped_12", "stops_dropped_add_them_in_maps"), result)
+        assertEquals(emptyList<String>(), state.current()?.waypoints)
         assertEquals(55.75, state.current()?.destinationLat)
     }
 
-    @Test fun `url-length dropped waypoints degraded launch still records the route`() = runTest {
+    // D2.1: with guidance start every stop is dropped up front, so the degraded count is the
+    // full non-blank request (9) regardless of URL length, and no waypoints are recorded.
+    @Test fun `guidance start with stops degrades waypoints_dropped and still records the route`() = runTest {
         install(NavPackages.GOOGLE_MAPS_MICROG)
-        // Long enough that even the capped waypoint list overflows the URL length budget, so
-        // stops are dropped from the end and the degraded path must still record the route.
         val stops = (1..9).map { "Остановка номер $it " + "а".repeat(300) }
 
         val result = provider.execute(NavigationCommand.Start("55.75,37.62", stops))
 
-        assertTrue("expected Degraded, was $result", result is NavigationResult.Degraded)
-        assertTrue(
-            "reason was ${(result as NavigationResult.Degraded).reason}",
-            result.reason.startsWith("waypoints_dropped_"),
-        )
+        assertEquals(NavigationResult.Degraded("waypoints_dropped_9", "stops_dropped_add_them_in_maps"), result)
         val recorded = state.current()
-        assertTrue("recorded waypoints were ${recorded?.waypoints?.size}", recorded!!.waypoints.size in 1..8)
-        assertEquals(55.75, recorded.destinationLat)
-        assertEquals(37.62, recorded.destinationLon)
+        assertEquals(emptyList<String>(), recorded?.waypoints)
+        assertEquals(55.75, recorded?.destinationLat)
+        assertEquals(37.62, recorded?.destinationLon)
     }
 
     @Test fun `failed launch writes no route and keeps the previous one`() = runTest {
@@ -223,9 +223,10 @@ class GoogleMapsNavigationProviderTest {
 
         val result = provider.execute(NavigationCommand.Start("Казань", listOf("B")))
 
-        assertTrue("expected Ok, was $result", result is NavigationResult.Ok)
+        // D2.1: the stop cannot ride a guidance start, so it is reported dropped, not recorded.
+        assertEquals(NavigationResult.Degraded("waypoints_dropped_1", "stops_dropped_add_them_in_maps"), result)
         val recorded = state.current()
-        assertEquals(listOf("B"), recorded?.waypoints)
+        assertEquals(emptyList<String>(), recorded?.waypoints)
         assertEquals(55.79, recorded?.destinationLat)
         assertEquals(49.12, recorded?.destinationLon)
         assertEquals(10_000L, recorded?.startedAtMs)
@@ -269,7 +270,8 @@ class GoogleMapsNavigationProviderTest {
 
         val result = provider.execute(NavigationCommand.AddStop(null, "Казань", listOf("Роснефть, Мира 5")))
 
-        assertTrue("expected Ok, was $result", result is NavigationResult.Ok)
+        // D2.1: the pin still wins, but the stop is dropped from the guidance link and reported.
+        assertEquals(NavigationResult.Degraded("waypoints_dropped_1", "stops_dropped_add_them_in_maps"), result)
         assertEquals(listOf(NavPackages.GOOGLE_MAPS_MICROG), launched.map { it.second })
     }
 

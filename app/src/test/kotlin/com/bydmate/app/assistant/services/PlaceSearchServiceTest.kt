@@ -712,9 +712,10 @@ class PlaceSearchServiceTest {
 }
 
 /**
- * The details() refresh path, the POI-backend route-category and area search modes, and
- * the pure opening-hours reader — split out of [PlaceSearchServiceTest] so neither class
- * trips detekt LargeClass. Uses the same top-level [Fixture] and place factory.
+ * The details() refresh path, the POI-backend route-category and area search modes, the
+ * Brave phone enrichment cases (search and details), and the pure opening-hours reader —
+ * split out of [PlaceSearchServiceTest] so neither class trips detekt LargeClass. Uses the
+ * same top-level [Fixture] and place factory.
  */
 class PlaceSearchServiceDetailsTest {
 
@@ -863,6 +864,214 @@ class PlaceSearchServiceDetailsTest {
 
         val found = outcome as PlaceDetailsOutcome.Found
         assertEquals(null, found.place.distanceKm)
+    }
+
+    // --- Brave phone enrichment (D5.2): search and details ---
+    // Search-side cases live here with the other search-mode tests so neither class in this
+    // file grows past the detekt LargeClass threshold.
+
+    @Test
+    fun `single brave match without a phone is enriched by provider id`() = runTest {
+        val f = Fixture()
+        f.service.monotonicMs = { 0L }
+        f.lookupReturns(
+            listOf(place("Cafe", 52.0, 5.01, id = "brave:abc", phone = null)),
+            source = "brave",
+        )
+        coEvery { f.resolver.bravePhone("brave:abc") } returns "  +31 20 555 0999  "
+
+        val outcome = f.service.search(PlaceSearchRequest(query = "cafe")) as PlaceSearchOutcome.Matches
+
+        assertEquals("+31 20 555 0999", outcome.places.single().phone)
+        coVerify(exactly = 1) { f.resolver.bravePhone("brave:abc") }
+    }
+
+    @Test
+    fun `brave enrichment is skipped when the phone is present and a dutch number survives unchanged`() = runTest {
+        val f = Fixture()
+        f.service.monotonicMs = { 0L }
+        f.lookupReturns(
+            listOf(place("Cafe", 52.0, 5.01, id = "brave:abc", phone = " 06 12345678 ")),
+            source = "brave",
+        )
+        coEvery { f.resolver.bravePhone(any()) } returns "+31 20 555 9999"
+
+        val outcome = f.service.search(PlaceSearchRequest(query = "cafe")) as PlaceSearchOutcome.Matches
+
+        assertEquals("06 12345678", outcome.places.single().phone)
+        coVerify(exactly = 0) { f.resolver.bravePhone(any()) }
+    }
+
+    @Test
+    fun `brave enrichment is skipped for a non brave single match`() = runTest {
+        val f = Fixture()
+        f.service.monotonicMs = { 0L }
+        f.lookupReturns(
+            listOf(place("Cafe", 52.0, 5.01, id = "google:abc", phone = null)),
+            source = "google",
+        )
+        coEvery { f.resolver.bravePhone(any()) } returns "+31 20 555 9999"
+
+        val outcome = f.service.search(PlaceSearchRequest(query = "cafe")) as PlaceSearchOutcome.Matches
+
+        assertNull(outcome.places.single().phone)
+        coVerify(exactly = 0) { f.resolver.bravePhone(any()) }
+    }
+
+    @Test
+    fun `brave enrichment is skipped for a list of matches`() = runTest {
+        val f = Fixture()
+        f.service.monotonicMs = { 0L }
+        f.lookupReturns(
+            listOf(
+                place("Cafe One", 52.0, 5.01, id = "brave:a", phone = null),
+                place("Cafe Two", 52.0, 5.02, id = "brave:b", phone = null),
+            ),
+            source = "brave",
+        )
+        coEvery { f.resolver.bravePhone(any()) } returns "+31 20 555 9999"
+
+        val outcome = f.service.search(PlaceSearchRequest(query = "cafe")) as PlaceSearchOutcome.Matches
+
+        assertEquals(2, outcome.places.size)
+        assertTrue(outcome.places.all { it.phone == null })
+        coVerify(exactly = 0) { f.resolver.bravePhone(any()) }
+    }
+
+    @Test
+    fun `brave enrichment never runs for a corridor category search`() = runTest {
+        val f = Fixture()
+        f.service.monotonicMs = { 0L }
+        f.setRoute(destinationLat = 52.0, destinationLon = 5.10)
+        val candidate = PoiCandidate(
+            id = "brave:pharmacy1", name = "Pharmacy", kind = PoiKind.PHARMACY,
+            lat = 52.0, lon = 5.04, openingHours = "08:00-23:00", phone = null,
+        )
+        coEvery { f.poi.search(any(), any()) } returns PoiSearchResult.Found(
+            ranked = listOf(
+                RankedPoi(candidate, detourMeters = 500, progressFraction = 0.4, basis = DetourBasis.ESTIMATE),
+            ),
+            basis = DetourBasis.ESTIMATE,
+            source = "brave",
+        )
+        coEvery { f.resolver.bravePhone(any()) } returns "+31 20 555 9999"
+
+        val outcome = f.service.search(
+            PlaceSearchRequest(query = "pharmacy", near = PlaceNear.ROUTE),
+        ) as PlaceSearchOutcome.Matches
+
+        assertNull(outcome.places.single().phone)
+        coVerify(exactly = 0) { f.resolver.bravePhone(any()) }
+    }
+
+    @Test
+    fun `brave enrichment is skipped when the match has no provider id`() = runTest {
+        val f = Fixture()
+        f.service.monotonicMs = { 0L }
+        f.lookupReturns(
+            listOf(place("Cafe", 52.0, 5.01, id = "", phone = null)),
+            source = "brave",
+        )
+        coEvery { f.resolver.bravePhone(any()) } returns "+31 20 555 9999"
+
+        val outcome = f.service.search(PlaceSearchRequest(query = "cafe")) as PlaceSearchOutcome.Matches
+
+        assertNull(outcome.places.single().phone)
+        coVerify(exactly = 0) { f.resolver.bravePhone(any()) }
+    }
+
+    @Test
+    fun `brave enrichment with an undialable answer leaves the phone null`() = runTest {
+        val f = Fixture()
+        f.service.monotonicMs = { 0L }
+        f.lookupReturns(
+            listOf(place("Cafe", 52.0, 5.01, id = "brave:abc", phone = null)),
+            source = "brave",
+        )
+        coEvery { f.resolver.bravePhone(any()) } returns "call the cafe"
+
+        val outcome = f.service.search(PlaceSearchRequest(query = "cafe")) as PlaceSearchOutcome.Matches
+
+        assertNull("a digit-less answer must never become the record phone", outcome.places.single().phone)
+        coVerify(exactly = 1) { f.resolver.bravePhone(any()) }
+    }
+
+    @Test
+    fun `brave enrichment timeout keeps the single match without a phone`() = runTest {
+        val f = Fixture()
+        f.service.monotonicMs = { 0L }
+        f.lookupReturns(
+            listOf(place("Cafe", 52.0, 5.01, id = "brave:abc", phone = null)),
+            source = "brave",
+        )
+        coEvery { f.resolver.bravePhone(any()) } coAnswers {
+            delay(10_000)
+            "+31 20 555 0999"
+        }
+
+        val outcome = f.service.search(PlaceSearchRequest(query = "cafe")) as PlaceSearchOutcome.Matches
+
+        assertEquals(listOf("Cafe"), outcome.places.map { it.name })
+        assertNull("enrichment expiry returns the match unchanged, never a failure", outcome.places.single().phone)
+    }
+
+    // --- details() Brave phone enrichment (D5.2) ---
+
+    @Test
+    fun `details brave match without a phone is enriched by id`() = runTest {
+        val f = Fixture()
+        f.service.monotonicMs = { 0L }
+        f.lookupReturns(
+            listOf(place("Cafe", 52.0, 5.01, id = "brave:abc", phone = null)),
+            source = "brave",
+        )
+        coEvery { f.resolver.bravePhone("brave:abc") } returns "+31 20 555 0999"
+
+        val outcome = f.service.details(
+            PlaceDetailsRequest(providerId = "brave:abc", name = "Cafe"),
+        ) as PlaceDetailsOutcome.Found
+
+        assertEquals("+31 20 555 0999", outcome.place.phone)
+        coVerify(exactly = 1) { f.resolver.bravePhone("brave:abc") }
+    }
+
+    @Test
+    fun `details brave enrichment is skipped when the phone is already present`() = runTest {
+        val f = Fixture()
+        f.service.monotonicMs = { 0L }
+        f.lookupReturns(
+            listOf(place("Cafe", 52.0, 5.01, id = "brave:abc", phone = "+31 20 555 0111")),
+            source = "brave",
+        )
+        coEvery { f.resolver.bravePhone(any()) } returns "+31 20 555 9999"
+
+        val outcome = f.service.details(
+            PlaceDetailsRequest(providerId = "brave:abc", name = "Cafe"),
+        ) as PlaceDetailsOutcome.Found
+
+        assertEquals("+31 20 555 0111", outcome.place.phone)
+        coVerify(exactly = 0) { f.resolver.bravePhone(any()) }
+    }
+
+    @Test
+    fun `details enrichment timeout returns the found record without a phone`() = runTest {
+        val f = Fixture()
+        f.service.monotonicMs = { 0L }
+        f.lookupReturns(
+            listOf(place("Cafe", 52.0, 5.01, id = "brave:abc", phone = null)),
+            source = "brave",
+        )
+        coEvery { f.resolver.bravePhone(any()) } coAnswers {
+            delay(10_000)
+            "+31 20 555 0999"
+        }
+
+        val outcome = f.service.details(
+            PlaceDetailsRequest(providerId = "brave:abc", name = "Cafe"),
+        ) as PlaceDetailsOutcome.Found
+
+        assertNull("enrichment expiry must not fail the detail", outcome.place.phone)
+        assertEquals("brave:abc", outcome.place.providerId)
     }
 
     // --- Opening hours reader (pure helper) ---

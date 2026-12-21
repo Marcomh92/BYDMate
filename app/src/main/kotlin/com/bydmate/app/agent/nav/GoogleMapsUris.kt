@@ -7,10 +7,13 @@ import android.net.Uri
  * proprietary scheme.
  *
  * Why these URLs and not `google.navigation:`: the universal URL is the only documented form that
- * carries **waypoints** (up to 9) in the Maps app, needs no API key and no billing, and does not
- * require the driver to tap anything. `google.navigation:q=…` is documented for a single destination
- * only. Both are opened with `ACTION_VIEW`; the resolved Maps package is pinned by the caller so an
- * installed browser cannot win the intent.
+ * carries **waypoints** (up to 9) in the Maps app and needs no API key and no billing.
+ * `google.navigation:q=…` is documented for a single destination only. Both are opened with
+ * `ACTION_VIEW`; the resolved Maps package is pinned by the caller so an installed browser cannot
+ * win the intent.
+ *
+ * Maps ignores `waypoints` when `dir_action=navigate` is present, so no link ever carries both
+ * (D2.1): starting guidance is single-destination, while stops only ride on the directions preview.
  *
  * `api=1` is mandatory. `|` must be percent-encoded (`%7C`) or the waypoint list is truncated by the
  * parser, hence [Uri.encode] on the joined list.
@@ -25,7 +28,14 @@ object GoogleMapsUris {
 
     private const val DIRECTIONS_BASE = "https://www.google.com/maps/dir/?api=1"
 
-    /** A built route link plus what had to be dropped to fit [MAX_URL_LENGTH]. */
+    /**
+     * A built route link plus what had to be left out to fit [MAX_URL_LENGTH] and the link form.
+     *
+     * @param usedWaypoints the stops present in [url]; empty for a guidance start.
+     * @param droppedWaypoints non-blank stops the caller passed that are not in [url]: beyond
+     *   [MAX_WAYPOINTS], suppressed because guidance start cannot carry stops, or cut to fit
+     *   [MAX_URL_LENGTH].
+     */
     data class RouteUrl(
         val url: String,
         val usedWaypoints: List<String>,
@@ -33,11 +43,14 @@ object GoogleMapsUris {
     )
 
     /**
-     * Builds a "start guidance to [destination] via [waypoints]" link.
+     * Builds a directions link to [destination], with [waypoints] only when [startGuidance] is
+     * false.
      *
-     * `origin` is deliberately omitted: by the documented rules `dir_action=navigate` starts
-     * turn-by-turn guidance only when the origin is absent (the app then uses the device location).
-     * Passing the current position as text would make Maps show a preview and wait for a tap.
+     * With [startGuidance] true the link starts turn-by-turn guidance straight away and carries no
+     * waypoints (Maps ignores them together with `dir_action=navigate`); with false it opens the
+     * directions preview showing all stops, without `dir_action`. `origin` is deliberately omitted:
+     * by the documented rules `dir_action=navigate` starts guidance only when the origin is absent
+     * (the app then uses the device location).
      *
      * @return null when even the destination alone exceeds [MAX_URL_LENGTH] — a caller bug, since
      *   destinations are capped upstream; waypoints are dropped from the end to fit and reported.
@@ -48,12 +61,13 @@ object GoogleMapsUris {
         travelMode: String = "driving",
         startGuidance: Boolean = true,
     ): RouteUrl? {
+        val requested = waypoints.count { it.isNotBlank() }
         val capped = waypoints.filter { it.isNotBlank() }.take(MAX_WAYPOINTS)
-        var used = capped
+        var used = if (startGuidance) emptyList() else capped
         while (true) {
             val url = buildRoute(destination, used, travelMode, startGuidance)
             if (url.length <= MAX_URL_LENGTH) {
-                return RouteUrl(url, used, capped.size - used.size)
+                return RouteUrl(url, used, requested - used.size)
             }
             if (used.isEmpty()) return null
             used = used.dropLast(1)
@@ -84,7 +98,8 @@ object GoogleMapsUris {
     ): String = buildString {
         append(DIRECTIONS_BASE)
         append("&destination=").append(Uri.encode(destination))
-        if (waypoints.isNotEmpty()) {
+        // D2.1: Maps ignores waypoints alongside dir_action=navigate, so they ride only the preview.
+        if (!startGuidance && waypoints.isNotEmpty()) {
             // One encode over the joined list turns each separator into %7C.
             append("&waypoints=").append(Uri.encode(waypoints.joinToString("|")))
         }

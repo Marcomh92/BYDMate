@@ -1,5 +1,8 @@
 package com.bydmate.app.assistant.ports
 
+import com.bydmate.app.agent.place.AddressPrecision
+import com.bydmate.app.data.automation.RouteNavigatorUris
+
 /**
  * Typed reason a domain port could not answer (Sections 4.6, 4.7).
  *
@@ -48,12 +51,63 @@ enum class PlaceNear {
     DESTINATION,
 }
 
-/** One address candidate from geocoding; [lat] and [lon] are null for a text-only match. */
+/**
+ * One address candidate from geocoding; [lat] and [lon] are null for a text-only match and
+ * [precision] says how precisely the backend matched the address (D3.1).
+ */
 data class AddressCandidate(
     val formatted: String,
     val lat: Double? = null,
     val lon: Double? = null,
+    val precision: AddressPrecision = AddressPrecision.UNKNOWN,
 )
+
+/**
+ * True when [text] carries a standalone house number (optional letter suffix, optionally a
+ * range), so a match can be a house-level address. Ordinals such as `2e` or `5th` and postcodes
+ * do not count. Shared by the geocode chain's `approximate` rule (D3.2), the slot saves (D3.3)
+ * and the slot routing rule (D3.4).
+ */
+internal fun hasHouseNumber(text: String): Boolean =
+    HOUSE_NUMBER.containsMatchIn(POSTCODE.replace(text, " "))
+
+/**
+ * True when a slot on [navigatorId] must be routed by its [address] text instead of its
+ * coordinates (D3.4).
+ *
+ * Applies only to Google Maps, which geocodes full addresses itself, and only when [address]
+ * contains a house number while [coordPrecision] is not `EXACT` or `HOUSE` (which includes
+ * legacy slots without a precision). Every other navigator keeps coordinates-first.
+ */
+internal fun shouldRouteSlotByText(navigatorId: String, address: String?, coordPrecision: String?): Boolean {
+    if (!navigatorId.trim().equals(RouteNavigatorUris.GOOGLE, ignoreCase = true)) return false
+    if (!hasHouseNumber(address.orEmpty())) return false
+    return normalizeCoordPrecision(coordPrecision) == null
+}
+
+/**
+ * True when a slot write for [address] keeps its coordinates (D3.3).
+ *
+ * A house-number address from a source other than `EXACT` or `HOUSE` (a street, area or
+ * unknown geocode match) is saved as address text only, so the navigator geocodes the full
+ * address itself. A null [coordPrecision] is a write that names no source and keeps its
+ * coordinates (the legacy behaviour).
+ */
+internal fun keepsSlotCoordinates(address: String?, coordPrecision: String?): Boolean {
+    if (coordPrecision == null) return true
+    if (!hasHouseNumber(address.orEmpty())) return true
+    return normalizeCoordPrecision(coordPrecision) != null
+}
+
+/**
+ * A standalone number token (optional single letter suffix other than `e`/`E`, optionally a
+ * range) is a house number; `2e`/`2E` ordinals and `5th`-style ordinals are excluded.
+ */
+private val HOUSE_NUMBER =
+    Regex("""(?:^|[\s,])\d+(?:-\d+)?(?:[a-d]|[f-z]|[A-D]|[F-Z])?(?=\s|,|$)""")
+
+/** A postcode such as `1012 AB` is not a house number. */
+private val POSTCODE = Regex("""\b\d{4}\s?[A-Za-z]{2}\b""")
 
 /** How a route action reaches the navigator (Section 4.13). */
 enum class RouteMode {

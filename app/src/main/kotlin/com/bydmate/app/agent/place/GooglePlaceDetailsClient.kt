@@ -32,7 +32,8 @@ import org.json.JSONObject
  * for opening hours: that moves a call to the Places Enterprise SKU. The on-route POI search
  * (`find_chargers` and the place search behind `place_details`) stays on its deliberately narrow
  * Pro-tier mask; widening this client's [FIELD_MASK] never raises the cost of that search. Phone
- * fields are Enterprise-tier too, so requesting them here does not raise this client's SKU.
+ * fields are Enterprise-tier too, so requesting them here does not raise this client's SKU, and
+ * `places.types` (Pro tier) rides along in the same mask to classify the match precision (D3.1).
  *
  * The key is header-only and never logged. A blank key is a failure, not an empty result.
  */
@@ -132,8 +133,16 @@ class GooglePlaceDetailsClient @Inject constructor(
                 lon = lon,
                 hoursToday = todayHoursOf(place, today, language)?.trim()?.takeIf { it.isNotEmpty() },
                 phone = phoneOf(place),
+                types = typesOf(place),
             )
         }.take(MAX_RESULTS)
+    }
+
+    /** The place `types` array, trimmed and without blanks; empty when absent. */
+    private fun typesOf(place: JSONObject): List<String> {
+        val types = place.optJSONArray("types") ?: return emptyList()
+        return (0 until types.length())
+            .mapNotNull { index -> types.optString(index).trim().takeIf { it.isNotEmpty() } }
     }
 
     /** Prefers the national phone number and falls back to the international format when absent. */
@@ -212,7 +221,7 @@ class GooglePlaceDetailsClient @Inject constructor(
         const val FIELD_MASK =
             "places.id,places.displayName,places.formattedAddress,places.location," +
                 "places.businessStatus,places.currentOpeningHours,places.regularOpeningHours," +
-                "places.nationalPhoneNumber,places.internationalPhoneNumber"
+                "places.nationalPhoneNumber,places.internationalPhoneNumber,places.types"
         val JSON = "application/json; charset=utf-8".toMediaType()
         val COMBINING_MARKS = Regex("\\p{M}+")
     }

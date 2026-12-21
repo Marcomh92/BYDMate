@@ -1,5 +1,7 @@
 package com.bydmate.app.assistant.entities
 
+import com.bydmate.app.agent.place.AddressPrecision
+
 /**
  * Per-conversation entity registry: allocates refs, holds entities by ref and finds a stored
  * entity by its device lookup key so repeated lookups reuse one ref (Section 4.8).
@@ -157,6 +159,7 @@ private fun mergeAddress(summary: Entity.Address, detail: Entity.Address): Entit
     formatted = detail.formatted.ifBlank { summary.formatted },
     lat = preferDetail(detail.lat, summary.lat),
     lon = preferDetail(detail.lon, summary.lon),
+    precision = if (detail.precision == AddressPrecision.UNKNOWN) summary.precision else detail.precision,
 )
 
 private fun mergeWeather(summary: Entity.Weather, detail: Entity.Weather): Entity.Weather = detail.copy(

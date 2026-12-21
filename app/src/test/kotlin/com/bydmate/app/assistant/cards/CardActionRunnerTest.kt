@@ -88,6 +88,25 @@ class CardActionRunnerTest {
         return card
     }
 
+    /** Drives a by-ref `call` turn for a single-number contact to its confirmation card. */
+    private fun showSingleNumberConfirmation(name: String, rawNumber: String): ConfirmationCard {
+        val ref = harness.seedContact(
+            name,
+            listOf(com.bydmate.app.assistant.entities.Entity.ContactNumber("mobile", rawNumber)),
+        )
+        harness.llm.enqueue {
+            toolCall("call", """{"ref":"${ref.value}"}""")
+        }
+        harness.llm.enqueueText("Shall I call $name?")
+        harness.port.say("Call $name.")
+        P2Harness.awaitTrue { harness.speech.handles.isNotEmpty() }
+        harness.speech.lastHandle().fireStart(0)
+        P2Harness.awaitTrue { harness.surface.shownCards.any { it is ConfirmationCard } }
+        val card = harness.surface.shownCards.filterIsInstance<ConfirmationCard>().single()
+        harness.speech.lastHandle().fireEnd(0)
+        return card
+    }
+
     @Test
     fun `navigate button success speaks canned confirmation, queues event and starts no model turn`() {
         val ref = harness.seedPlace("Albert Heijn Damrak", phone = "+31 20 555 0102")
@@ -255,7 +274,8 @@ class CardActionRunnerTest {
         harness.speech.lastHandle().fireEnd(0)
 
         assertEquals(1, harness.dialerRequests.size)
-        assertEquals("+31205550102", harness.dialerRequests.single().number)
+        // The dial request carries the raw stored number; the dialer boundary derives the dial string.
+        assertEquals("+31 20 555 0102", harness.dialerRequests.single().number)
         assertEquals("Albert Heijn Damrak", harness.dialerRequests.single().name)
         assertEquals(DialMode.CALL, harness.dialerRequests.single().mode)
 
@@ -434,13 +454,14 @@ class CardActionRunnerTest {
         P2Harness.awaitTrue {
             harness.speech.allTexts().any { it.contains("Calling Anna de Vries") }
         }
-        assertEquals(listOf("+31205551170"), harness.ports.dialer.preflightedNumbers.toList())
+        // The confirmation hop passes the raw stored number, never a dialableNumber-stripped form.
+        assertEquals(listOf("+31 20 555 1170"), harness.ports.dialer.preflightedNumbers.toList())
         assertTrue("the runner schedules the dial through the Stage", harness.ports.dialer.dialedNumbers.isEmpty())
 
         harness.speech.lastHandle().fireEnd(0)
 
         assertEquals(1, harness.dialerRequests.size)
-        assertEquals("+31205551170", harness.dialerRequests.single().number)
+        assertEquals("+31 20 555 1170", harness.dialerRequests.single().number)
         assertEquals("work", harness.dialerRequests.single().label)
         assertEquals(DialMode.CALL, harness.dialerRequests.single().mode)
         assertEquals(
@@ -458,7 +479,8 @@ class CardActionRunnerTest {
 
         // Late tap after confirm: no second preflight, no second dial.
         harness.runner.onConfirmationButtonTapped(card, work)
-        assertEquals(listOf("+31205551170"), harness.ports.dialer.preflightedNumbers.toList())
+        // The confirmation hop passes the raw stored number, never a dialableNumber-stripped form.
+        assertEquals(listOf("+31 20 555 1170"), harness.ports.dialer.preflightedNumbers.toList())
         assertEquals(1, harness.dialerRequests.size)
     }
 
@@ -525,7 +547,7 @@ class CardActionRunnerTest {
 
         harness.runner.onConfirmationButtonTapped(card, mobile)
 
-        assertEquals(listOf("+31612344821"), harness.ports.dialer.preflightedNumbers.toList())
+        assertEquals(listOf("+31 6 1234 4821"), harness.ports.dialer.preflightedNumbers.toList())
         assertTrue(harness.dialerRequests.isEmpty())
 
         harness.llm.enqueueText("OK.")
@@ -558,7 +580,7 @@ class CardActionRunnerTest {
 
         harness.runner.onConfirmationButtonTapped(card, mobile)
 
-        assertEquals(listOf("+31612344821"), harness.ports.dialer.preflightedNumbers.toList())
+        assertEquals(listOf("+31 6 1234 4821"), harness.ports.dialer.preflightedNumbers.toList())
         assertTrue(harness.dialerRequests.isEmpty())
 
         harness.llm.enqueueText("OK.")
@@ -846,5 +868,56 @@ class CardActionRunnerTest {
                 "card ${card.id} button \"Call mobile\": failed: no_number",
             ),
         )
+    }
+
+    @Test
+    fun `call button on a place passes the raw stored national number to preflight and the dial request`() {
+        val ref = harness.seedPlace("Albert Heijn Damrak", phone = "06-12345678")
+        val button = EntityCardButton("Call", CardAction.Call(ref))
+
+        harness.runner.onEntityButtonTapped(entityCard("k1", ref, listOf(button)), button)
+
+        P2Harness.awaitTrue {
+            harness.speech.allTexts().any { it.contains("Calling Albert Heijn Damrak") }
+        }
+        assertEquals(listOf("06-12345678"), harness.ports.dialer.preflightedNumbers.toList())
+
+        harness.speech.lastHandle().fireEnd(0)
+
+        assertEquals("06-12345678", harness.dialerRequests.single().number)
+    }
+
+    @Test
+    fun `confirmation tap on a national number passes the raw stored number to preflight and the dial request`() {
+        val card = showSingleNumberConfirmation("Dutch Mobile", "06-12345678")
+        val confirm = card.buttons.single { it.label == "Call mobile" }
+
+        harness.runner.onConfirmationButtonTapped(card, confirm)
+
+        P2Harness.awaitTrue {
+            harness.speech.allTexts().any { it.contains("Calling Dutch Mobile") }
+        }
+        assertEquals(listOf("06-12345678"), harness.ports.dialer.preflightedNumbers.toList())
+
+        harness.speech.lastHandle().fireEnd(0)
+
+        assertEquals("06-12345678", harness.dialerRequests.single().number)
+    }
+
+    @Test
+    fun `confirmation tap on a dial code passes the raw stored code to preflight and the dial request`() {
+        val card = showSingleNumberConfirmation("Service Code", "*123#")
+        val confirm = card.buttons.single { it.label == "Call mobile" }
+
+        harness.runner.onConfirmationButtonTapped(card, confirm)
+
+        P2Harness.awaitTrue {
+            harness.speech.allTexts().any { it.contains("Calling Service Code") }
+        }
+        assertEquals(listOf("*123#"), harness.ports.dialer.preflightedNumbers.toList())
+
+        harness.speech.lastHandle().fireEnd(0)
+
+        assertEquals("*123#", harness.dialerRequests.single().number)
     }
 }

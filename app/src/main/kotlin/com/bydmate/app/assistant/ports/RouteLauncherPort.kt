@@ -1,5 +1,7 @@
 package com.bydmate.app.assistant.ports
 
+import com.bydmate.app.agent.place.AddressPrecision
+
 /** One route action for [RouteLauncherPort.launch]. */
 data class RouteLaunchRequest(
     val destination: RouteDestination,
@@ -11,9 +13,10 @@ data class RouteLaunchRequest(
     /**
      * True when the driver asked to start driving (the go / start command), not only to build
      * the route.
-     * On a navigator that needs its own start button (Yandex Navigator) the route-start path
-     * presses that button after a successful launch; navigators that start guidance from the
-     * link itself ignore it. Default false keeps existing callers unchanged.
+     * On a navigator that needs its own start button (Yandex Navigator, or Google Maps in the
+     * `native` multi-stop strategy) the route-start path presses that button after a successful
+     * launch; navigators that start guidance from the link itself ignore it. Default false keeps
+     * existing callers unchanged.
      */
     val autoGo: Boolean = false,
     /**
@@ -42,6 +45,13 @@ enum class RouteLaunchFailure {
 
     /** The configured navigator cannot perform the requested mode or waypoints. */
     UNSUPPORTED,
+
+    /**
+     * `add_stop` was requested while Google Maps guidance is active but the assistant has no
+     * tracked route plan to add the stop to (a route started in Maps, D2.6): the caller must
+     * ask the driver for the final destination instead of replacing the route.
+     */
+    NEEDS_FINAL_DESTINATION,
 
     /** The destination could not be resolved. */
     NOT_FOUND,
@@ -84,6 +94,12 @@ sealed interface RouteLaunchOutcome {
          * address is only text stays true.
          */
         val approximate: Boolean = false,
+        /** Multi-stop strategy that started the route (`legs` or `native`); null for single-destination starts. */
+        val mode: String? = null,
+        /** Label of the stop guidance heads to first; null for single-destination starts. */
+        val guidingTo: String? = null,
+        /** True when an active route was relaunched to add the stop instead of extending the plan. */
+        val relaunched: Boolean = false,
     ) : RouteLaunchOutcome
 
     /** A stop was added to the active route; [destination] is the stop label. */
@@ -93,10 +109,27 @@ sealed interface RouteLaunchOutcome {
         val assessment: RouteAssessment = RouteAssessment(),
         /** Model-facing warnings about the re-issued route; empty when none. */
         val warnings: List<String> = emptyList(),
+        /** Multi-stop strategy the plan uses (`legs` or `native`); null for legacy navigators. */
+        val mode: String? = null,
+        /** Label of the stop guidance heads to after adding the stop; null when unknown. */
+        val guidingTo: String? = null,
+        /** True when guidance was relaunched (to the new stop or a preview); false when appended to the plan. */
+        val relaunched: Boolean = false,
     ) : RouteLaunchOutcome
 
-    /** The destination was shown on the map without guidance. */
-    data class PreviewShown(val provider: String, val destination: String) : RouteLaunchOutcome
+    /**
+     * The destination was shown on the map without guidance.
+     *
+     * For a `native` multi-stop preview shown because the Start press or its confirmation did
+     * not complete, [stopCount] is the number of stops Maps shows in the preview (the final
+     * destination excluded) and [mode] is `native`; both keep their defaults for plain previews.
+     */
+    data class PreviewShown(
+        val provider: String,
+        val destination: String,
+        val stopCount: Int = 0,
+        val mode: String? = null,
+    ) : RouteLaunchOutcome
 
     data class Failure(val reason: RouteLaunchFailure) : RouteLaunchOutcome
 }
@@ -104,14 +137,15 @@ sealed interface RouteLaunchOutcome {
 /** Outcome of resolving a spoken address through the geocode chain (Section 4.13). */
 sealed interface AddressResolveOutcome {
     /**
-     * Exactly one destination was resolved; [approximate] is true when it came from text without
-     * a house number (a street-level match the driver may not have meant exactly) or from a
-     * text-only destination.
+     * Exactly one destination was resolved. [approximate] is true unless the query had a house
+     * number and [precision] is [AddressPrecision.HOUSE] (D3.2), so a house-number query
+     * matched at street or town level is never silently exact.
      */
     data class Resolved(
         val destination: RouteDestination,
         val backend: String,
         val approximate: Boolean = false,
+        val precision: AddressPrecision = AddressPrecision.UNKNOWN,
     ) : AddressResolveOutcome
 
     /** Several candidates; the caller asks which and navigates to the picked address ref. */

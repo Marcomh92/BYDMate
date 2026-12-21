@@ -26,12 +26,27 @@ class FakeContactsPort(
     var searchDelayMs: Long = 0L
     var detailsDelayMs: Long = 0L
 
+    /** When true, every search reports the phonebook still loading (D1.4) instead of matching. */
+    var loading: Boolean = false
+
     val searchQueries: MutableList<Pair<String, Int>> = mutableListOf()
+
+    /** Epoch-ms deadlines handed to the deadline-aware search, in call order (D1.2). */
+    val searchDeadlines: MutableList<Long> = mutableListOf()
     val detailsRequests: MutableList<String> = mutableListOf()
 
-    override suspend fun search(query: String, limit: Int): ContactSearchOutcome {
+    override suspend fun search(query: String, limit: Int): ContactSearchOutcome =
+        search(query, limit, Long.MAX_VALUE)
+
+    override suspend fun search(
+        query: String,
+        limit: Int,
+        deadlineMs: Long,
+    ): ContactSearchOutcome {
         searchQueries += query to limit
+        searchDeadlines += deadlineMs
         if (searchDelayMs > 0) delay(searchDelayMs)
+        if (loading) return ContactSearchOutcome.Loading
         failure?.let { return ContactSearchOutcome.Failure(it) }
         val matched = contacts.filter { matchesAllTokens(it.name, query) }
         return ContactSearchOutcome.Matches(

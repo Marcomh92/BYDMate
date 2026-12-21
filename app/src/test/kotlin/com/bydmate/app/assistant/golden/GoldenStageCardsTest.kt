@@ -124,13 +124,13 @@ class GoldenStageCardsTest {
         val card = showAnnaConfirmation()
         voiceConfirmCardsOn()
 
-        assertEquals("+31612344821", harness.dialerRequests.single().number)
+        assertEquals("+31 6 1234 4821", harness.dialerRequests.single().number)
         assertEquals(ProposalState.CONFIRMED, harness.conversation().gate.proposals().single().state)
         assertEquals(
             listOf(card.id to CardHideReason.CLOSED),
             harness.surface.hidden.filter { it.first == card.id },
         )
-        assertEquals(listOf("+31612344821"), harness.ports.dialer.preflightedNumbers.toList())
+        assertEquals(listOf("+31 6 1234 4821"), harness.ports.dialer.preflightedNumbers.toList())
 
         harness.port.endSession()
         harness.advance(60_001)
@@ -150,13 +150,13 @@ class GoldenStageCardsTest {
 
         P2Harness.awaitTrue { harness.speech.allTexts().any { it.contains("Calling Anna de Vries") } }
         assertEquals("a tap Call starts no model turn", requestsBefore, harness.llm.requestCount)
-        assertEquals(listOf("+31612344821"), harness.ports.dialer.preflightedNumbers.toList())
+        assertEquals(listOf("+31 6 1234 4821"), harness.ports.dialer.preflightedNumbers.toList())
         assertTrue("the runner dials through the Stage, never the port", harness.ports.dialer.dialedNumbers.isEmpty())
 
         harness.speech.lastHandle().fireStart(0)
         harness.speech.lastHandle().fireEnd(0)
         assertEquals(1, harness.dialerRequests.size)
-        assertEquals("+31612344821", harness.dialerRequests.single().number)
+        assertEquals("+31 6 1234 4821", harness.dialerRequests.single().number)
         assertEquals(ProposalState.CONFIRMED, harness.conversation().gate.proposals().single().state)
 
         sayThanksAndAwaitRequest()
@@ -177,7 +177,7 @@ class GoldenStageCardsTest {
 
         P2Harness.awaitTrue { harness.dialerRequests.isNotEmpty() }
         assertEquals(1, harness.dialerRequests.size)
-        assertEquals("+31612344821", harness.dialerRequests.single().number)
+        assertEquals("+31 6 1234 4821", harness.dialerRequests.single().number)
         // No handle-count assertion: FakeStageSpeech.start returns null before recording while
         // disabled, so a handles comparison could never fail. The falsifiable TTS-off checks
         // are the immediate dial, the displayed phrase, and the absent failure event below.
@@ -275,7 +275,7 @@ class GoldenStageCardsTest {
         harness.speech.lastHandle().fireEnd(0)
         P2Harness.awaitTrue { harness.dialerRequests.isNotEmpty() }
         assertEquals(1, harness.dialerRequests.size)
-        assertEquals("+31205550102", harness.dialerRequests.single().number)
+        assertEquals("+31 20 555 0102", harness.dialerRequests.single().number)
 
         // The retry turn saw the queued expiry events (Appendix B): both the bridge
         // confirmation line and the Stage card line ride its newest user message.
@@ -521,8 +521,8 @@ class GoldenStageCardsTest {
         val bakkerRow = list.rows.filterIsInstance<ListCardRow.Ref>()[1]
         assertEquals("c2", bakkerRow.ref.value)
         // The listed SUMMARY contact carries no numbers yet; the call upgrades it and
-        // dials Jan Bakker's fixture mobile (+31 6 5555 3302, spaces stripped).
-        val expectedNumber = "+31655553302"
+        // dials Jan Bakker's fixture mobile as stored (raw number, D6).
+        val expectedNumber = "+31 6 5555 3302"
 
         // The tap is the pick (no voice turn): the runner starts the pick turn, the model
         // calls the picked ref, and the LIST_ITEM presentation lets it dial directly.
@@ -641,7 +641,7 @@ class GoldenStageCardsTest {
         P2Harness.awaitTrue { harness.speech.allTexts().any { it.contains("Calling Anna de Vries") } }
         harness.speech.lastHandle().fireStart(0)
         harness.speech.lastHandle().fireEnd(0)
-        assertEquals("+31612344821", harness.dialerRequests.single().number)
+        assertEquals("+31 6 1234 4821", harness.dialerRequests.single().number)
         assertEquals(ProposalState.CONFIRMED, harness.conversation().gate.proposals().single().state)
         assertTrue(harness.surface.shownCards.isEmpty())
     }

@@ -233,10 +233,11 @@ class CompactorTest {
 
     @Test
     fun `final tool text with a non-terminal result is not treated as spoken`() {
-        // Parity with TurnRunner: needs_confirmation, choose_number, multiple and any
-        // blocked_* result mean the model got another round, so the text beside the
-        // call was never spoken even when the tool result itself is ok.
-        for (status in listOf("needs_confirmation", "choose_number", "multiple", "blocked_untrusted", "blocked_anything")) {
+        // Parity with TurnRunner: needs_confirmation, choose_number, multiple,
+        // contacts_loading (D1.4), needs_final_destination (D2.6) and any blocked_* result
+        // mean the model got another round, so the text beside the call was never spoken
+        // even when the tool result itself is ok.
+        for (status in listOf("needs_confirmation", "choose_number", "multiple", "contacts_loading", "needs_final_destination", "blocked_untrusted", "blocked_anything")) {
             val history = listOf(
                 user("call them"),
                 LlmMessage.Assistant(

@@ -385,7 +385,7 @@ class GoldenMemorySafetyTest {
         val turn3 = fixture.runner.run(TurnInput.voice("yes"))
         turn3.assertStatus("call", "calling")
         assertTrue(turn3.startedCall)
-        assertEquals("+31205550102", turn3.pendingDial!!.number)
+        assertEquals("+31 20 555 0102", turn3.pendingDial!!.number)
         assertNull(turn3.finalReply)
         fixture.assertHistoryValid("S27")
     }

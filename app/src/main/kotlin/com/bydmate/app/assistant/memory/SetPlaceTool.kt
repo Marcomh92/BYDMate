@@ -1,5 +1,6 @@
 package com.bydmate.app.assistant.memory
 
+import com.bydmate.app.agent.place.AddressPrecision
 import com.bydmate.app.assistant.capabilities.CapabilityScope
 import com.bydmate.app.assistant.capabilities.capabilityScope
 import com.bydmate.app.assistant.capabilities.navigation.registerAddressCandidates
@@ -8,7 +9,10 @@ import com.bydmate.app.assistant.capabilities.toPayload
 import com.bydmate.app.assistant.entities.Entity
 import com.bydmate.app.assistant.entities.EntityRef
 import com.bydmate.app.assistant.entities.ModelViews
+import com.bydmate.app.assistant.ports.AddressCandidate
 import com.bydmate.app.assistant.ports.AddressLookupOutcome
+import com.bydmate.app.assistant.ports.COORD_PRECISION_EXACT
+import com.bydmate.app.assistant.ports.COORD_PRECISION_HOUSE
 import com.bydmate.app.assistant.ports.LocationOutcome
 import com.bydmate.app.assistant.ports.LocationPort
 import com.bydmate.app.assistant.ports.MemoryPort
@@ -16,6 +20,8 @@ import com.bydmate.app.assistant.ports.PlaceSlotSaveOutcome
 import com.bydmate.app.assistant.ports.PlaceSlotWrite
 import com.bydmate.app.assistant.ports.PortFailure
 import com.bydmate.app.assistant.ports.SavedPlacesPort
+import com.bydmate.app.assistant.ports.hasHouseNumber
+import com.bydmate.app.assistant.ports.keepsSlotCoordinates
 import com.bydmate.app.assistant.ports.normalizePlaceSlotLabel
 import com.bydmate.app.assistant.safety.MemoryWriteDecision
 import com.bydmate.app.assistant.tools.Tool
@@ -54,7 +60,14 @@ enum class SetPlaceStatus {
  * is linked to a saved Place by the port. `name` is normalized with [normalizePlaceSlotLabel],
  * so `Home` and `home` address the same slot. A save that would push the DRIVER MEMORY block
  * past its budget returns `memory_full` with the oldest fact ids as the hint, like `remember`.
+ *
+ * Slot coordinates carry a precision (D3.3): `EXACT` for `here:true` and a place ref, `HOUSE`
+ * for a house-level geocode match. A house-number address whose match is weaker than HOUSE is
+ * saved as address text only (no coordinates), so the navigator geocodes the full address
+ * itself (D3.4). The `saved` result reports `has_coordinates` and, when the slot is not an
+ * exact point, `approximate:true`.
  */
+@Suppress("TooManyFunctions") // one function per source (ref, address, here) and per slot-write rule
 class SetPlaceTool @Inject constructor(
     private val memory: MemoryPort,
     private val savedPlaces: SavedPlacesPort,
@@ -113,38 +126,68 @@ class SetPlaceTool @Inject constructor(
     ): ToolResult {
         val ref = EntityRef.parseOrNull(rawRef)
             ?: return ToolResult.fail(SetPlaceStatus.NOT_FOUND, hint = REF_HINT)
-        val write = when (val entity = scope.entities.get(ref)) {
+        val slotSave = when (val entity = scope.entities.get(ref)) {
             is Entity.Place -> placeWrite(label, entity, source)
             is Entity.Address -> addressWrite(label, entity, source)
             else -> return ToolResult.fail(SetPlaceStatus.NOT_FOUND, hint = REF_HINT)
         }
-        return save(write)
+        return save(slotSave)
     }
 
     /** Uses the place address when known; a place without coordinates keeps its name as text. */
-    private fun placeWrite(label: String, place: Entity.Place, source: String): PlaceSlotWrite {
+    private fun placeWrite(label: String, place: Entity.Place, source: String): SlotSave {
         val hasCoordinates = place.lat != null && place.lon != null
         val address = place.address?.trim()?.takeIf { it.isNotEmpty() }
             ?: if (hasCoordinates) null else place.name.trim().takeIf { it.isNotEmpty() }
-        return PlaceSlotWrite(
+        val write = PlaceSlotWrite(
             label = label,
             address = address,
             lat = if (hasCoordinates) place.lat else null,
             lon = if (hasCoordinates) place.lon else null,
             source = source,
+            coordPrecision = if (hasCoordinates) COORD_PRECISION_EXACT else null,
         )
+        return SlotSave(write, approximate = !hasCoordinates)
     }
 
-    /** Keeps coordinates only when both are present, so a slot is never stored with half a coordinate. */
-    private fun addressWrite(label: String, address: Entity.Address, source: String): PlaceSlotWrite {
-        val hasCoordinates = address.lat != null && address.lon != null
-        return PlaceSlotWrite(
-            label = label,
-            address = address.formatted.trim().takeIf { it.isNotEmpty() },
-            lat = if (hasCoordinates) address.lat else null,
-            lon = if (hasCoordinates) address.lon else null,
-            source = source,
+    /**
+     * Slot save for an address ref (D3.3): the picked candidate's formatted text is the slot
+     * address, and its precision drives the coordinate and `HOUSE` decisions via [addressSlotSave].
+     */
+    private fun addressWrite(label: String, address: Entity.Address, source: String): SlotSave {
+        val formatted = address.formatted.trim().takeIf { it.isNotEmpty() }
+        val match = AddressMatch(
+            addressText = formatted,
+            numberText = formatted.orEmpty(),
+            lat = address.lat,
+            lon = address.lon,
+            precision = address.precision,
         )
+        return addressSlotSave(label, source, match)
+    }
+
+    /**
+     * The one slot-write rule for geocoded addresses (D3.2, D3.3). Coordinates are kept only
+     * when both are present and [keepsSlotCoordinates] allows them, so a house-number
+     * [AddressMatch.numberText] from a source weaker than `HOUSE` saves the address text only.
+     * Kept coordinates carry `HOUSE` precision whenever the match itself is house-level
+     * ([AddressPrecision.HOUSE]), independent of whether the text has a house number. The save
+     * is exact only for a house-number text matched at `HOUSE`.
+     */
+    private fun addressSlotSave(label: String, source: String, match: AddressMatch): SlotSave {
+        val keepCoordinates = keepsSlotCoordinates(match.numberText, match.precision.name)
+        val hasCoordinates = keepCoordinates && match.lat != null && match.lon != null
+        val houseMatch = hasCoordinates && match.precision == AddressPrecision.HOUSE
+        val houseExact = houseMatch && hasHouseNumber(match.numberText)
+        val write = PlaceSlotWrite(
+            label = label,
+            address = match.addressText,
+            lat = if (hasCoordinates) match.lat else null,
+            lon = if (hasCoordinates) match.lon else null,
+            source = source,
+            coordPrecision = if (houseMatch) COORD_PRECISION_HOUSE else null,
+        )
+        return SlotSave(write, approximate = !houseExact)
     }
 
     private suspend fun saveFromAddress(
@@ -156,23 +199,21 @@ class SetPlaceTool @Inject constructor(
         if (address.isEmpty()) return ToolResult.invalidArgs("Parameter \"address\" must not be blank.")
         return when (val outcome = savedPlaces.lookupAddress(address)) {
             is AddressLookupOutcome.Failure -> failure(outcome.reason)
-            is AddressLookupOutcome.Candidates -> candidatesResult(label, source, outcome, scope)
+            is AddressLookupOutcome.Candidates -> candidatesResult(label, source, address, outcome, scope)
         }
     }
 
     private suspend fun candidatesResult(
         label: String,
         source: String,
+        query: String,
         outcome: AddressLookupOutcome.Candidates,
         scope: CapabilityScope,
     ): ToolResult {
         val candidates = outcome.candidates.filter { it.formatted.isNotBlank() }
         return when {
             candidates.isEmpty() -> ToolResult.fail(SetPlaceStatus.NOT_FOUND, hint = ADDRESS_NOT_FOUND_HINT)
-            candidates.size == 1 -> {
-                val only = candidates.single()
-                save(PlaceSlotWrite(label, only.formatted.trim(), only.lat, only.lon, source))
-            }
+            candidates.size == 1 -> save(singleAddressWrite(label, source, query, candidates.single()))
             else -> {
                 val entities = registerAddressCandidates(candidates, outcome.backend, name, scope)
                 ToolResult.ok(
@@ -184,17 +225,45 @@ class SetPlaceTool @Inject constructor(
         }
     }
 
+    /**
+     * Slot save for one geocoded match of the driver's [query] (D3.2, D3.3). A house-number
+     * query matched weaker than HOUSE is saved as its own address text, so the house number the
+     * driver said is kept for the navigator to geocode (D3.4) instead of the coarser match text;
+     * every other match saves the matched formatted address via [addressSlotSave].
+     */
+    private fun singleAddressWrite(
+        label: String,
+        source: String,
+        query: String,
+        match: AddressCandidate,
+    ): SlotSave {
+        val weakerHouseMatch = hasHouseNumber(query) && match.precision != AddressPrecision.HOUSE
+        val addressText = if (weakerHouseMatch) query else match.formatted.trim()
+        val addressMatch = AddressMatch(
+            addressText = addressText,
+            numberText = query,
+            lat = match.lat,
+            lon = match.lon,
+            precision = match.precision,
+        )
+        return addressSlotSave(label, source, addressMatch)
+    }
+
     private suspend fun saveHere(label: String, source: String): ToolResult =
         when (val outcome = location.currentFix()) {
             is LocationOutcome.Failure -> failure(outcome.reason)
             is LocationOutcome.Fix -> if (outcome.fix.isLive) {
                 save(
-                    PlaceSlotWrite(
-                        label = label,
-                        address = null,
-                        lat = outcome.fix.lat,
-                        lon = outcome.fix.lon,
-                        source = source,
+                    SlotSave(
+                        PlaceSlotWrite(
+                            label = label,
+                            address = null,
+                            lat = outcome.fix.lat,
+                            lon = outcome.fix.lon,
+                            source = source,
+                            coordPrecision = COORD_PRECISION_EXACT,
+                        ),
+                        approximate = false,
                     ),
                 )
             } else {
@@ -202,8 +271,8 @@ class SetPlaceTool @Inject constructor(
             }
         }
 
-    private suspend fun save(write: PlaceSlotWrite): ToolResult =
-        when (val outcome = memory.savePlaceSlot(write)) {
+    private suspend fun save(request: SlotSave): ToolResult =
+        when (val outcome = memory.savePlaceSlot(request.write)) {
             is PlaceSlotSaveOutcome.Failure -> failure(outcome.reason)
             is PlaceSlotSaveOutcome.MemoryFull -> ToolResult.fail(
                 SetPlaceStatus.MEMORY_FULL,
@@ -214,6 +283,7 @@ class SetPlaceTool @Inject constructor(
                 "name" to outcome.slot.label,
                 "address" to outcome.slot.address,
                 "has_coordinates" to outcome.slot.hasCoordinates,
+                "approximate" to true.takeIf { request.approximate },
             )
         }
 
@@ -225,6 +295,22 @@ class SetPlaceTool @Inject constructor(
         PortFailure.UNAVAILABLE -> ToolResult.fail(SetPlaceStatus.UNAVAILABLE)
         else -> ToolResult.fail(SetPlaceStatus.FAILED)
     }
+
+    /** One slot write plus whether the saved slot is an approximate point for `saved.approximate`. */
+    private data class SlotSave(val write: PlaceSlotWrite, val approximate: Boolean)
+
+    /**
+     * A geocoded address source for a slot write: [addressText] is stored as the slot address,
+     * [numberText] is the text tested for a house number, and [lat]/[lon] come from a match of
+     * [precision].
+     */
+    private data class AddressMatch(
+        val addressText: String?,
+        val numberText: String,
+        val lat: Double?,
+        val lon: Double?,
+        val precision: AddressPrecision,
+    )
 
     private companion object {
         const val MAX_SOURCE_LENGTH = 160

@@ -257,6 +257,7 @@ class SetupPresetApplier(
 
         private val VOICE_PREF_KEYS: List<Pair<SetupField, String>> = listOf(
             SetupField.SYSTEM_ROUTE_NAVIGATOR to RouteNavigatorUris.KEY_ROUTE_NAVIGATOR,
+            SetupField.SYSTEM_GOOGLE_MULTISTOP_MODE to RouteNavigatorUris.KEY_GOOGLE_MULTISTOP_MODE,
             SetupField.ASSISTANT_AGENT_PERSONA to KEY_AGENT_PERSONA,
             SetupField.ASSISTANT_FOLLOW_UP_SEC to KEY_FOLLOW_UP_SEC,
             SetupField.ASSISTANT_TTS_ENABLED to SettingsRepository.KEY_TTS_ENABLED,

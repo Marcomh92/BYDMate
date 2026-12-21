@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import androidx.test.core.app.ApplicationProvider
+import com.bydmate.app.data.automation.GoogleMultistopMode
 import com.bydmate.app.data.automation.RouteNavigatorUris
 import com.bydmate.app.diagnostics.Trace
 import com.bydmate.app.diagnostics.TraceArea
@@ -946,6 +947,81 @@ class SettingsViewModelTest {
         assertEquals(30, vm.uiState.value.memory.maxFacts)
         assertFalse(prefs.contains(com.bydmate.app.assistant.core.AssistantSettings.KEY_MEMORY_MAX_FACTS))
     }
+
+    // --- Memory place save precision (D3.3): a weaker-than-HOUSE source for a house-number
+    // address saves text only; HOUSE/EXACT sources keep coordinates with that precision. ---
+
+    private fun storedHomeSlot() = com.bydmate.app.assistant.memory.MemoryStore(
+        voicePrefs(),
+        com.bydmate.app.assistant.core.AssistantSettings(voicePrefs()),
+    ).placeSlot("home")
+
+    @Test fun `saveMemoryPlace with an area source for a house-number address saves text only`() = runTest {
+        voicePrefs().edit().clear().commit()
+        val vm = buildViewModel()
+        testDispatcher.scheduler.advanceUntilIdle()
+        val session = vm.beginMemoryPlaceSession()
+
+        vm.saveMemoryPlace(
+            label = "home",
+            address = "Kerkstraat 12, Haarlem",
+            lat = 52.38,
+            lon = 4.65,
+            session = session,
+            coordPrecision = "AREA",
+        )
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        val slot = storedHomeSlot()!!
+        assertEquals("Kerkstraat 12, Haarlem", slot.address)
+        assertNull("town-level coordinates must not be saved for a house-number address", slot.lat)
+        assertNull(slot.lon)
+        assertNull(slot.coordPrecision)
+    }
+
+    @Test fun `saveMemoryPlace with a house source keeps coordinates and stores house precision`() = runTest {
+        voicePrefs().edit().clear().commit()
+        val vm = buildViewModel()
+        testDispatcher.scheduler.advanceUntilIdle()
+        val session = vm.beginMemoryPlaceSession()
+
+        vm.saveMemoryPlace(
+            label = "home",
+            address = "Kerkstraat 12, Haarlem",
+            lat = 52.38,
+            lon = 4.65,
+            session = session,
+            coordPrecision = "HOUSE",
+        )
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        val slot = storedHomeSlot()!!
+        assertEquals(52.38, slot.lat)
+        assertEquals(4.65, slot.lon)
+        assertEquals("HOUSE", slot.coordPrecision)
+    }
+
+    @Test fun `saveMemoryPlace with an exact source keeps coordinates and stores exact precision`() = runTest {
+        voicePrefs().edit().clear().commit()
+        val vm = buildViewModel()
+        testDispatcher.scheduler.advanceUntilIdle()
+        val session = vm.beginMemoryPlaceSession()
+
+        vm.saveMemoryPlace(
+            label = "home",
+            address = "Kerkstraat 12, Haarlem",
+            lat = 52.38,
+            lon = 4.65,
+            session = session,
+            coordPrecision = "EXACT",
+        )
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        val slot = storedHomeSlot()!!
+        assertEquals(52.38, slot.lat)
+        assertEquals("EXACT", slot.coordPrecision)
+    }
+
     // Final review fix, finding 3: a legacy "denis"/"dmitri" id read verbatim into state left no
     // radio row selected in Settings, even though playback already resolves it via byId(). State
     // must resolve through the same catalog lookup so the migrated voice shows selected.
@@ -1291,6 +1367,28 @@ class SettingsViewModelTest {
         assertEquals("waze", reread.uiState.value.routeNavigator)
     }
 
+    /** D2.0: the multi-stop mode defaults to legs, the setter persists the wire, a fresh VM reads it back. */
+    @Test fun `google multistop mode defaults to legs persists and reads back`() = runTest {
+        val vm = buildViewModel()
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        assertEquals(GoogleMultistopMode.LEGS, vm.uiState.value.googleMultistopMode)
+
+        vm.setGoogleMultistopMode(GoogleMultistopMode.NATIVE)
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        assertEquals(GoogleMultistopMode.NATIVE, vm.uiState.value.googleMultistopMode)
+        val ctx: Context = ApplicationProvider.getApplicationContext()
+        assertEquals(
+            "native",
+            ctx.getSharedPreferences(RouteNavigatorUris.PREFS_NAME, Context.MODE_PRIVATE)
+                .getString(RouteNavigatorUris.KEY_GOOGLE_MULTISTOP_MODE, ""),
+        )
+        val reread = buildViewModel()
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertEquals(GoogleMultistopMode.NATIVE, reread.uiState.value.googleMultistopMode)
+    }
+
     /** The dump header must carry the choice: it is the only place a user log shows it. */
     @Test fun `the diagnostic header reports the chosen route navigator`() = runTest {
         val vm = buildViewModel()
@@ -1306,6 +1404,24 @@ class SettingsViewModelTest {
         assertTrue(
             "the settings block must report the navigator, was:\n$header",
             header.contains("route_navigator=dgis"),
+        )
+    }
+
+    /** D2.0: the real dump output carries the default multistop wire inside the settings block. */
+    @Test fun `the diagnostic header reports the default google multistop mode`() = runTest {
+        val vm = buildViewModel()
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        vm.startLogRecording()
+        testDispatcher.scheduler.advanceUntilIdle()
+        val header = awaitDiagnosticHeader()
+
+        val lineAt = header.indexOf("google_multistop_mode=legs")
+        assertTrue("the settings block must report the default multistop mode, was:\n$header", lineAt >= 0)
+        assertTrue(
+            "the multistop line sits inside the settings block",
+            header.indexOf("--- settings ---") in 0 until lineAt &&
+                lineAt < header.indexOf("adb_restore=", lineAt),
         )
     }
 

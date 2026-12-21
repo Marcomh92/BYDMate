@@ -11,6 +11,7 @@ import android.database.MatrixCursor
 import android.net.Uri
 import android.provider.ContactsContract.CommonDataKinds.Phone
 import androidx.test.core.app.ApplicationProvider
+import java.util.concurrent.TimeUnit
 import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -24,14 +25,21 @@ import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 
 /**
  * U4 vendor lane: flat vendor tables group by a real contact-id column or by normalized
  * name (never by the row `_id`), MIME-shaped Data rows assemble one contact, unreadable
- * providers degrade to empty, and the 60 s cache serves repeat reads without re-querying.
+ * providers degrade to empty, and the cache serves repeat reads without re-querying.
+ * D1: the success TTL is the 5-minute PBAP TTL, failures cache only for the brief
+ * failure window, and the read is an app-scoped single-flight fetch — a caller whose
+ * deadline passes (or who is cancelled) stops waiting while the fetch fills the cache.
+ * The blocking-resolver tests use real threads with bounded latches because the fake
+ * ContentResolver genuinely blocks.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
+@Config(sdk = [29])
 class VendorContactsSourceTest {
 
     private val context: Context get() = ApplicationProvider.getApplicationContext()
@@ -168,14 +176,17 @@ class VendorContactsSourceTest {
     }
 
     @Test fun `authority discovery failure degrades to empty`() {
-        source.authorityProvider = { throw IllegalStateException("pm gone") }
+        source.authorityProvider = { error("pm gone") }
         runBlocking {
             assertEquals(emptyList<Contact>(), source.contacts())
         }
         assertTrue(queriedAuthorities.isEmpty())
     }
 
-    @Test fun `contacts are cached for the ttl and clearCache drops the cache`() {
+    // D1.3: the vendor success TTL rose from 60 s to the 5-minute PBAP TTL.
+    @Test fun `contacts are cached for the five minute ttl and clearCache drops the cache`() {
+        assertEquals(PbapContactsSource.CACHE_TTL_MS, VendorContactsSource.CACHE_TTL_MS)
+        assertEquals(300_000L, VendorContactsSource.CACHE_TTL_MS)
         cursorByAuthority = {
             matrix(arrayOf("display_name", "number"), arrayOf("Иван Петров", "+79161111111"))
         }
@@ -183,15 +194,97 @@ class VendorContactsSourceTest {
             source.contacts()
             source.contacts()
             assertEquals(1, queriedAuthorities.size)
-            now += 60_000L
+            now += VendorContactsSource.CACHE_TTL_MS
             source.contacts()
-            assertEquals(1, queriedAuthorities.size)
+            assertEquals("still fresh at the exact TTL boundary", 1, queriedAuthorities.size)
             now += 1
             source.contacts()
             assertEquals(2, queriedAuthorities.size)
             source.clearCache()
             source.contacts()
             assertEquals(3, queriedAuthorities.size)
+        }
+    }
+
+    // D1.3: a failed discovery is cached only for the brief failure window, so a transient
+    // PackageManager failure retries shortly instead of suppressing lookups for 5 minutes.
+    @Test fun `failed discovery caches only for the failure ttl then retries`() {
+        assertEquals(PbapContactsSource.FAILURE_RETRY_MS, VendorContactsSource.FAILURE_RETRY_MS)
+        var discoveries = 0
+        source.authorityProvider = { discoveries++; error("pm gone") }
+        runBlocking {
+            assertEquals(emptyList<Contact>(), source.contacts())
+            assertEquals(1, discoveries)
+            source.contacts()
+            assertEquals("inside the failure window no rediscovery happens", 1, discoveries)
+            now += VendorContactsSource.FAILURE_RETRY_MS
+            source.contacts()
+            assertEquals("still inside the failure window at its boundary", 1, discoveries)
+            now += 1
+            source.contacts()
+            assertEquals(2, discoveries)
+        }
+    }
+
+    // D1.3/D1.4 at the source layer: a caller whose deadline passes while the vendor fetch
+    // is still running sees Loading, the app-scoped fetch keeps running, fills the cache,
+    // and the next caller hits that cache with no second query round.
+    @Test fun `deadline passes during the vendor fetch giving Loading then the next caller hits the cache`() {
+        val started = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        val slowResolver = mockk<ContentResolver> {
+            every { query(any<Uri>(), any(), any(), any(), any()) } answers {
+                queriedAuthorities += firstArg<Uri>().authority.orEmpty()
+                started.countDown()
+                release.await(10, TimeUnit.SECONDS)
+                matrix(arrayOf("display_name", "number"), arrayOf("Иван Петров", "+79161111111"))
+            }
+        }
+        val slow = VendorContactsSource(context, kotlinx.coroutines.Dispatchers.Default).apply {
+            contentResolver = slowResolver
+            authorityProvider = { listOf("vendor.flat") }
+            nowMs = { now }
+            wallClockMs = { now }
+        }
+        runBlocking {
+            val first = async(kotlinx.coroutines.Dispatchers.Default) { slow.load(deadlineMs = now + 100L) }
+            assertTrue("fetch started", started.await(5, TimeUnit.SECONDS))
+            val outcome = first.await()
+            assertEquals(ContactsLayerOutcome.Loading, outcome)
+            release.countDown()
+            val second = slow.load()
+            assertEquals(listOf("Иван Петров"), (second as ContactsLayerOutcome.Loaded).contacts.map { it.name })
+            assertEquals("one shared fetch filled the cache", 1, queriedAuthorities.size)
+        }
+    }
+
+    // D1.3: cancelling the waiting caller does not cancel the app-scoped fetch; it still
+    // fills the cache for the next caller and no second query round runs.
+    @Test fun `caller cancellation does not cancel the app scoped vendor fetch`() {
+        val started = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        val slowResolver = mockk<ContentResolver> {
+            every { query(any<Uri>(), any(), any(), any(), any()) } answers {
+                queriedAuthorities += firstArg<Uri>().authority.orEmpty()
+                started.countDown()
+                release.await(10, TimeUnit.SECONDS)
+                matrix(arrayOf("display_name", "number"), arrayOf("Иван Петров", "+79161111111"))
+            }
+        }
+        val slow = VendorContactsSource(context, kotlinx.coroutines.Dispatchers.Default).apply {
+            contentResolver = slowResolver
+            authorityProvider = { listOf("vendor.flat") }
+            nowMs = { now }
+        }
+        runBlocking {
+            val waiting = async(kotlinx.coroutines.Dispatchers.Default) { slow.contacts() }
+            assertTrue("fetch started", started.await(5, TimeUnit.SECONDS))
+            waiting.cancel()
+            runCatching { waiting.await() }
+            release.countDown()
+            val contacts = slow.contacts()
+            assertEquals(listOf("Иван Петров"), contacts.map { it.name })
+            assertEquals("cancelled caller did not restart the fetch", 1, queriedAuthorities.size)
         }
     }
 

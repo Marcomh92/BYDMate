@@ -2,6 +2,7 @@ package com.bydmate.app.data.setup
 
 import com.bydmate.app.assistant.core.AssistantSettings
 import com.bydmate.app.assistant.fakes.FakeSharedPreferences
+import com.bydmate.app.data.automation.RouteNavigatorUris
 import com.bydmate.app.cluster.ClusterProjectionManager
 import com.bydmate.app.data.repository.SettingsRepository
 import com.bydmate.app.split.SplitPair
@@ -481,6 +482,25 @@ class SetupPresetApplierTest {
         assertFalse(SetupField.CLUSTER_TARGET_PACKAGE in preview.skippedFields)
         applier.apply(preview)
         assertTrue("reprojectCluster" in runtime.events)
+    }
+
+    // D2.0: the multistop field lands in the voice prefs under the assistant's own key.
+    @Test fun `google_multistop_mode applies under the voice pref key`() = runTest {
+        val runtime = FakeSetupPresetRuntime(
+            snapshot = mapOf(SetupField.SYSTEM_GOOGLE_MULTISTOP_MODE to SetupValue.Str("legs")),
+        )
+        val applier = SetupPresetApplier(runtime)
+        val preset = SetupPreset(
+            name = "NativeStops",
+            values = mapOf(SetupField.SYSTEM_GOOGLE_MULTISTOP_MODE to SetupValue.Str("native")),
+        )
+
+        val applied = applier.apply(applier.preview(preset))
+
+        assertEquals(1, applied)
+        val voice = runtime.voicePrefsCalls.fold(emptyMap<String, Any>()) { acc, m -> acc + m }
+        assertEquals("native", voice[RouteNavigatorUris.KEY_GOOGLE_MULTISTOP_MODE])
+        assertEquals("native", voice["google_multistop_mode"])
     }
 
     // --- P5: follow-up listening replaces close_after_command in onboarding presets ---

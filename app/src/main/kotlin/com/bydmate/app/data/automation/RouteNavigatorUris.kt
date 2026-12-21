@@ -17,6 +17,9 @@ object RouteNavigatorUris {
     const val PREFS_NAME = "voice"
     const val KEY_ROUTE_NAVIGATOR = "route_navigator"
 
+    /** Preference key of the Google Maps multi-stop strategy (D2.0, [GoogleMultistopMode]). */
+    const val KEY_GOOGLE_MULTISTOP_MODE = "google_multistop_mode"
+
     const val YANDEX = "yandex"
     const val DGIS = "dgis"
 
@@ -137,4 +140,20 @@ object RouteNavigatorUris {
     fun mapsShowPoint(lat: Double, lon: Double): String = "yandexmaps://maps.yandex.ru/?pt=$lat,$lon&z=14"
 
     fun mapsRoute(lat: Double, lon: Double): String = "yandexmaps://maps.yandex.ru/?rtext=~$lat,$lon&rtt=auto"
+}
+
+/**
+ * Google Maps multi-stop strategy (`google_multistop_mode`, D2.0). [LEGS] lets Maps guide one
+ * stop at a time and starts the next leg automatically; [NATIVE] opens the multi-stop preview
+ * and presses Maps' Start button through the accessibility service.
+ */
+enum class GoogleMultistopMode(val wire: String) {
+    LEGS("legs"),
+    NATIVE("native");
+
+    companion object {
+        /** Maps a stored wire value case-insensitively to a mode; blank or unknown values yield [LEGS]. */
+        fun fromWire(value: String?): GoogleMultistopMode =
+            entries.firstOrNull { it.wire.equals(value?.trim(), ignoreCase = true) } ?: LEGS
+    }
 }

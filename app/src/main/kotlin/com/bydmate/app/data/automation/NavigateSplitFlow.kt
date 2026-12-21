@@ -57,9 +57,11 @@ internal class NavigateSplitFlow(
     )
 
     /**
-     * @param go             the driver said «поехали», not «построй маршрут»: press the button.
-     * @param autoGoSupported this dispatch ends on a Yandex Navigator route screen (2GIS and the
-     *                        search/show modes have no «Поехали» node to wait for).
+     * @param go               the driver said «поехали», not «построй маршрут»: press the button.
+     * @param autoGoSupported  this dispatch ends on a navigator route-preview screen with an
+     *                         auto-go button the caller's [Env] exposes (for example Yandex
+     *                         Navigator's «Поехали» or Google Maps' Start); the search/show modes
+     *                         have no such button to wait for.
      */
     suspend fun run(go: Boolean, autoGoSupported: Boolean): DispatchResult {
         val pair = env.activeSplitPair()

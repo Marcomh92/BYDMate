@@ -1384,6 +1384,12 @@
     <string name="settings_route_navigator_maps">Yandex Maps</string>
     <string name="settings_route_navigator_waze">Waze</string>
     <string name="settings_route_navigator_hint">Which app opens for routes and map search</string>
+    <string name="settings_assistant_google_multistop_mode_label" tools:ignore="MissingTranslation">Multi-stop routes in Google Maps</string>
+    <string name="settings_assistant_google_multistop_mode_hint" tools:ignore="MissingTranslation">How Google Maps drives a route with stops. Stop by stop (legs): Maps guides to one stop at a time and starts the next leg automatically after arrival. Native multi-stop (native): Maps opens the preview with all stops shown and the app presses Start through the accessibility service.</string>
+    <string name="settings_assistant_google_multistop_mode_legs" tools:ignore="MissingTranslation">Stop by stop (legs)</string>
+    <string name="settings_assistant_google_multistop_mode_native" tools:ignore="MissingTranslation">Native multi-stop</string>
+    <string name="settings_assistant_capture_navigator_text_label" tools:ignore="MissingTranslation">Capture navigation texts (15 min)</string>
+    <string name="settings_assistant_capture_navigator_text_hint" tools:ignore="MissingTranslation">Records navigation texts — addresses and notification texts — into the local diagnostic dump only. Turns off automatically after 15 minutes.</string>
     <string name="settings_session_window_label" tools:ignore="MissingTranslation">Keep the conversation</string>
     <string name="settings_session_window_hint" tools:ignore="MissingTranslation">How many minutes after an answer the assistant keeps the same conversation when you press the button or speak again. Checked at the moment you start. Default 10 minutes.</string>
     <string name="settings_session_window_value" tools:ignore="MissingTranslation">%1$d min</string>

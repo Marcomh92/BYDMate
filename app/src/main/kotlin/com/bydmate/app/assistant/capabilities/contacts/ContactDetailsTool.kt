@@ -10,6 +10,7 @@ import com.bydmate.app.assistant.entities.EntityLevel
 import com.bydmate.app.assistant.entities.EntityRef
 import com.bydmate.app.assistant.entities.ModelViews
 import com.bydmate.app.assistant.entities.Provenance
+import com.bydmate.app.assistant.ports.CONTACTS_LOADING_HINT
 import com.bydmate.app.assistant.ports.ContactDetailsOutcome
 import com.bydmate.app.assistant.ports.ContactDetailsRecord
 import com.bydmate.app.assistant.ports.ContactMatch
@@ -36,6 +37,9 @@ enum class ContactDetailsStatus {
     TIMEOUT,
     UNAVAILABLE,
     FAILED,
+
+    /** The phonebook was still loading over Bluetooth at the search deadline (D1.4). */
+    CONTACTS_LOADING,
 }
 
 /**
@@ -45,6 +49,11 @@ enum class ContactDetailsStatus {
  * Results carry masked numbers only (`index`, `label`, `last4`) through [ModelViews]; raw
  * numbers, addresses and photo URIs stay on the device (INV-311). A single match is registered as
  * a detail contact entity, several matches as summary entities.
+ *
+ * A query search passes the contacts port an epoch-ms deadline of the remaining tool budget minus
+ * [AssistantBudgets.CONTACT_DEADLINE_MARGIN_MS], so a cold Bluetooth phonebook returns
+ * [ContactDetailsStatus.CONTACTS_LOADING] with a hint to offer another try shortly instead of
+ * running into the framework timeout (D1.2, D1.4).
  */
 class ContactDetailsTool @Inject constructor(
     private val contacts: ContactsPort,
@@ -54,8 +63,9 @@ class ContactDetailsTool @Inject constructor(
     override val description: String =
         "Find a person in the phone's contacts, e.g. to see their numbers or drive to them. " +
             "query: a name (for \"my wife\" use the name from memory); ref: full details of an " +
-            "earlier match. Returns found (numbers as label and last 4 digits, has_address) or " +
-            "multiple (up to 5 with refs). To phone someone, use call directly."
+            "earlier match. Returns found (numbers as label and last 4 digits, has_address), " +
+            "multiple (up to 5 with refs), or contacts_loading (the phone's contacts are still " +
+            "loading; offer to try again shortly). To phone someone, use call directly."
 
     override val schema: ToolSchema = ToolSchema {
         string("query", maxLength = 80)
@@ -65,7 +75,7 @@ class ContactDetailsTool @Inject constructor(
 
     override val policy: ToolPolicy = ToolPolicy(
         risk = ToolRisk.READ,
-        timeoutMs = 8_000L,
+        timeoutMs = AssistantBudgets.TOOL_TIMEOUT_MS,
         automation = ToolAutomation.DENIED,
     )
 
@@ -73,14 +83,19 @@ class ContactDetailsTool @Inject constructor(
         val scope = ctx.capabilityScope() ?: return ToolResult.internalError()
         val query = args.string("query")?.trim()
         val ref = args.string("ref")?.trim().orEmpty()
-        return if (query != null) search(query, scope) else details(ref, scope)
+        return if (query != null) search(query, scope, ctx) else details(ref, scope)
     }
 
-    private suspend fun search(query: String, scope: CapabilityScope): ToolResult {
+    private suspend fun search(query: String, scope: CapabilityScope, ctx: ToolContext): ToolResult {
         if (query.isEmpty()) return ToolResult.invalidArgs("Parameter \"query\" must not be blank.")
-        return when (val outcome = contacts.search(query, MAX_MATCHES)) {
+        val budgetMs = minOf(ctx.remainingBudgetMs(), policy.timeoutMs)
+        val deadlineMs = System.currentTimeMillis() +
+            (budgetMs - AssistantBudgets.CONTACT_DEADLINE_MARGIN_MS).coerceAtLeast(1L)
+        return when (val outcome = contacts.search(query, MAX_MATCHES, deadlineMs)) {
             is ContactSearchOutcome.Failure -> failure(outcome.reason)
             is ContactSearchOutcome.Matches -> matched(outcome, scope)
+            ContactSearchOutcome.Loading ->
+                ToolResult.fail(ContactDetailsStatus.CONTACTS_LOADING, hint = CONTACTS_LOADING_HINT)
         }
     }
 

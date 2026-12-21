@@ -8,27 +8,39 @@ import android.provider.ContactsContract.CommonDataKinds.Phone
 import android.util.Log
 import androidx.core.content.ContextCompat
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Composite phone-book provider behind the [ContactsProvider] port.
  *
- * Search layers in order:
+ * Search layers:
  * 1. the standard `ContactsContract` provider (visible + invisible directories, raw/Data fallback),
+ *    bounded by [PRIMARY_TIMEOUT_MS];
  * 2. defensive vendor phonebook providers ([VendorContactsSource]),
  * 3. the Bluetooth PBAP fallback ([PbapContactsSource]) only when the provider layers yield no
  *    ranked match.
  *
+ * Layers 1 and 2 start together, so the lookup costs the slowest layer rather than their sum.
+ * Vendor and PBAP fetches are app-scoped single-flight jobs (D1.3): a wait that ends leaves the
+ * fetch running, and a layer still in flight at the caller's [searchWithDeadline] deadline with
+ * nothing matched yields [ContactsSearchResult.Loading] instead of an empty result (D1.4). When
+ * the provider layer already ranked a match, the vendor wait is bounded by [VENDOR_GRACE_MS] so
+ * a cold vendor provider cannot delay an answered lookup. A layer timeout never turns a ranked
+ * match into nothing, because every layer that answered is merged before ranking.
+ *
  * The permission gate always runs first; vendor/PBAP failures are swallowed (cancellation still
  * propagates) and contacts from layered sources receive stable negative synthetic ids resolved by
- * [details]. Vendor and PBAP layers run under bounded budgets so a stalled provider cannot hang the
- * composite lookup. Search results keep the existing view contract (mobile-first at most three
- * numbers, address only when requested) while details returns the complete entry. Logs carry counts
- * and exception class names only.
+ * [details]. Search results keep the existing view contract (mobile-first at most three numbers,
+ * address only when requested) while details returns the complete entry. Diagnostics log one line
+ * per layer with duration and hit count only — no names and no numbers.
  */
 @Suppress("TooManyFunctions")
 class CompositeContactsProvider(
@@ -40,6 +52,9 @@ class CompositeContactsProvider(
 ) : ContactsProvider {
 
     internal var nowMs: () -> Long = { SystemClock.elapsedRealtime() }
+
+    /** Wall-clock seam for epoch-millisecond deadlines (D1.2); tests override it. */
+    internal var wallClockMs: () -> Long = { System.currentTimeMillis() }
     private val syntheticIds = ConcurrentHashMap<Long, SyntheticEntry>()
     private val keyToSyntheticId = ConcurrentHashMap<String, Long>()
     private val nextSyntheticId = AtomicLong(-1L)
@@ -48,32 +63,39 @@ class CompositeContactsProvider(
         query: String,
         limit: Int,
         includeAddresses: Boolean,
-    ): Result<List<Contact>> {
-        if (!hasReadPermission()) return Result.failure(ContactsAccessDenied())
+    ): Result<List<Contact>> = when (val result = searchWithDeadline(query, limit, includeAddresses, Long.MAX_VALUE)) {
+        is ContactsSearchResult.Matches -> Result.success(result.contacts)
+        ContactsSearchResult.Loading -> Result.success(emptyList())
+        is ContactsSearchResult.Failure -> Result.failure(result.error)
+    }
+
+    override suspend fun searchWithDeadline(
+        query: String,
+        limit: Int,
+        includeAddresses: Boolean,
+        deadlineMs: Long,
+    ): ContactsSearchResult {
+        if (!hasReadPermission()) return ContactsSearchResult.Failure(ContactsAccessDenied())
         val needle = ContactNormalizer.normalizeQuery(query)
-        if (needle.isEmpty()) return Result.success(emptyList())
+        if (needle.isEmpty()) return ContactsSearchResult.Matches(emptyList())
         return withContext(ioDispatcher) {
             pruneSynthetic()
             val safeLimit = limit.coerceAtLeast(1)
-            val primaryOutcome = searchPrimary(query, safeLimit, includeAddresses)
-            val primaryFailure = primaryOutcome.exceptionOrNull()
-            val primaryContacts = primaryOutcome.getOrElse { emptyList() }
-            val vendorContacts = loadVendor()
-            val merged = mergePrimaryAndVendor(primaryContacts, vendorContacts)
+            val layers = searchProviderLayers(query, safeLimit, includeAddresses, needle, deadlineMs)
+            val merged = mergePrimaryAndVendor(layers.primaryContacts, layers.vendorContacts)
             val ranked = ContactNormalizer.rank(merged, needle).take(safeLimit)
             if (ranked.isNotEmpty()) {
-                return@withContext Result.success(prepareSearchResults(ranked, primaryContacts, includeAddresses))
+                return@withContext ContactsSearchResult.Matches(
+                    prepareSearchResults(ranked, layers.primaryContacts, includeAddresses),
+                )
             }
-            val pbapContacts = loadPbap()
-            val pbapRanked = ContactNormalizer.rank(pbapContacts, needle).take(safeLimit)
-            if (pbapRanked.isNotEmpty()) {
-                val registered = pbapRanked.map { registerSynthetic(it) }
-                return@withContext Result.success(registered.map { searchView(it, synthetic = true, includeAddresses) })
-            }
-            if (primaryFailure != null) {
-                return@withContext Result.failure(primaryFailure)
-            }
-            Result.success(emptyList())
+            searchPbap(
+                needle = needle,
+                limit = safeLimit,
+                includeAddresses = includeAddresses,
+                layers = layers,
+                deadlineMs = deadlineMs,
+            )
         }
     }
 
@@ -89,32 +111,146 @@ class CompositeContactsProvider(
         }
     }
 
+    private class ProviderLayers(
+        val primaryContacts: List<Contact>,
+        val primaryFailure: Throwable?,
+        val vendorContacts: List<Contact>,
+        val vendorLoading: Boolean,
+    )
+
+    /** Result of awaiting the vendor layer; [cutAtGrace] means the fetch is still running. */
+    private class VendorWait(
+        val outcome: ContactsLayerOutcome,
+        val cutAtGrace: Boolean,
+    )
+
+    private suspend fun searchProviderLayers(
+        query: String,
+        limit: Int,
+        includeAddresses: Boolean,
+        needle: String,
+        deadlineMs: Long,
+    ): ProviderLayers = coroutineScope {
+        val primaryLayer = async {
+            val startedAt = nowMs()
+            val outcome = searchPrimary(query, limit, includeAddresses, deadlineMs)
+            val hits = ContactNormalizer.rank(outcome.getOrElse { emptyList() }, needle).size
+            logLayer("primary", nowMs() - startedAt, hits)
+            outcome
+        }
+        val vendorStartedAt = nowMs()
+        val vendorLayer = async { loadVendor(deadlineMs) }
+        val primaryOutcome = primaryLayer.await()
+        val primaryRanked = ContactNormalizer.rank(primaryOutcome.getOrElse { emptyList() }, needle).isNotEmpty()
+        val vendorWait = awaitVendor(vendorLayer, primaryRanked, deadlineMs)
+        val vendorOutcome = vendorWait.outcome
+        val vendorContacts = (vendorOutcome as? ContactsLayerOutcome.Loaded)?.contacts.orEmpty()
+        val vendorHits = ContactNormalizer.rank(vendorContacts, needle).size
+        val vendorLoading = vendorOutcome == ContactsLayerOutcome.Loading
+        logLayer("vendor", nowMs() - vendorStartedAt, vendorHits, loading = vendorLoading || vendorWait.cutAtGrace)
+        ProviderLayers(
+            primaryContacts = primaryOutcome.getOrElse { emptyList() },
+            primaryFailure = primaryOutcome.exceptionOrNull(),
+            vendorContacts = vendorContacts,
+            vendorLoading = vendorLoading,
+        )
+    }
+
+    /**
+     * Awaits the concurrently started vendor layer: to the full deadline when the primary layer
+     * ranked nothing, and at most [VENDOR_GRACE_MS] past the primary answer when it already
+     * ranked a match. The app-scoped fetch keeps running either way; only this coroutine's wait
+     * is cancelled at the grace bound, which is reported as [VendorWait.cutAtGrace] so the layer
+     * line still shows the vendor fetch as loading.
+     */
+    private suspend fun awaitVendor(
+        vendorLayer: Deferred<ContactsLayerOutcome>,
+        primaryRanked: Boolean,
+        deadlineMs: Long,
+    ): VendorWait {
+        if (!primaryRanked) return VendorWait(vendorLayer.await(), cutAtGrace = false)
+        val graceMs = vendorGraceRemainingMs(deadlineMs)
+        val outcome = if (graceMs <= 0L) {
+            if (vendorLayer.isCompleted) vendorLayer.await() else null
+        } else {
+            withTimeoutOrNull(graceMs) { vendorLayer.await() }
+        }
+        if (outcome != null) return VendorWait(outcome, cutAtGrace = false)
+        vendorLayer.cancel()
+        return VendorWait(ContactsLayerOutcome.Loaded(emptyList()), cutAtGrace = true)
+    }
+
+    private fun vendorGraceRemainingMs(deadlineMs: Long): Long {
+        val graceDeadline = if (deadlineMs == Long.MAX_VALUE) {
+            Long.MAX_VALUE
+        } else {
+            minOf(deadlineMs, wallClockMs() + VENDOR_GRACE_MS)
+        }
+        return if (graceDeadline == Long.MAX_VALUE) {
+            VENDOR_GRACE_MS
+        } else {
+            (graceDeadline - wallClockMs()).coerceAtLeast(0L)
+        }
+    }
+
     private suspend fun searchPrimary(
         query: String,
         limit: Int,
         includeAddresses: Boolean,
+        deadlineMs: Long,
     ): Result<List<Contact>> = guardedResult("primary search") {
-        primary.search(query, limit, includeAddresses)
+        val budgetMs = primaryBudgetMs(deadlineMs)
+        val result = withTimeoutOrNull(budgetMs) {
+            primary.searchWithDeadline(query, limit, includeAddresses, deadlineMs)
+        }
+        when (result) {
+            null -> {
+                Log.w(TAG, "primary search timed out after ${budgetMs}ms")
+                Result.failure(TimeoutException("primary contacts search timed out"))
+            }
+            is ContactsSearchResult.Matches -> Result.success(result.contacts)
+            ContactsSearchResult.Loading -> Result.success(emptyList())
+            is ContactsSearchResult.Failure -> Result.failure(result.error)
+        }
     }
 
-    private suspend fun loadVendor(): List<Contact> =
-        boundedLayer("vendor search", VENDOR_TIMEOUT_MS) { vendor.contacts() }
+    private fun primaryBudgetMs(deadlineMs: Long): Long {
+        if (deadlineMs == Long.MAX_VALUE) return PRIMARY_TIMEOUT_MS
+        val remainingMs = deadlineMs - wallClockMs()
+        return minOf(PRIMARY_TIMEOUT_MS, remainingMs.coerceAtLeast(1L))
+    }
 
-    private suspend fun loadPbap(): List<Contact> =
-        boundedLayer("pbap search", PBAP_TIMEOUT_MS) { pbap.contacts() }
+    private suspend fun loadVendor(deadlineMs: Long): ContactsLayerOutcome =
+        softRun("vendor search", ContactsLayerOutcome.Loaded(emptyList())) { vendor.load(deadlineMs) }
 
-    private suspend fun boundedLayer(
-        label: String,
-        timeoutMs: Long,
-        block: suspend () -> List<Contact>,
-    ): List<Contact> = softRun(label, emptyList()) {
-        val contacts = withTimeoutOrNull(timeoutMs) { block() }
-        if (contacts == null) {
-            Log.w(TAG, "$label timed out after ${timeoutMs}ms")
-            emptyList()
-        } else {
-            contacts
+    private suspend fun loadPbap(deadlineMs: Long): ContactsLayerOutcome =
+        softRun("pbap search", ContactsLayerOutcome.Loaded(emptyList())) { pbap.load(deadlineMs) }
+
+    private suspend fun searchPbap(
+        needle: String,
+        limit: Int,
+        includeAddresses: Boolean,
+        layers: ProviderLayers,
+        deadlineMs: Long,
+    ): ContactsSearchResult {
+        val startedAt = nowMs()
+        val outcome = loadPbap(deadlineMs)
+        val contacts = (outcome as? ContactsLayerOutcome.Loaded)?.contacts.orEmpty()
+        val ranked = ContactNormalizer.rank(contacts, needle).take(limit)
+        logLayer("pbap", nowMs() - startedAt, ranked.size, loading = outcome == ContactsLayerOutcome.Loading)
+        return when {
+            ranked.isNotEmpty() -> {
+                val registered = ranked.map { registerSynthetic(it) }
+                ContactsSearchResult.Matches(registered.map { searchView(it, synthetic = true, includeAddresses) })
+            }
+            outcome == ContactsLayerOutcome.Loading || layers.vendorLoading -> ContactsSearchResult.Loading
+            layers.primaryFailure != null -> ContactsSearchResult.Failure(layers.primaryFailure)
+            else -> ContactsSearchResult.Matches(emptyList())
         }
+    }
+
+    private fun logLayer(layer: String, durationMs: Long, hits: Int, loading: Boolean = false) {
+        Log.i(TAG, "lookup layer=$layer durationMs=$durationMs hits=$hits loading=$loading")
     }
 
     private suspend fun <T> guardedResult(
@@ -248,16 +384,21 @@ class CompositeContactsProvider(
         ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CONTACTS) ==
             PackageManager.PERMISSION_GRANTED
 
-    private companion object {
-        const val TAG = "CompositeContacts"
-        const val MAX_SEARCH_PHONES = 3
-        const val SYNTHETIC_ID_TTL_MS = 10 * 60_000L
-        const val VENDOR_TIMEOUT_MS = 2_500L
+    companion object {
+        private const val TAG = "CompositeContacts"
+        private const val MAX_SEARCH_PHONES = 3
+        private const val SYNTHETIC_ID_TTL_MS = 10 * 60_000L
 
         /**
-         * Stays above [PbapContactsSource.TOTAL_TIMEOUT_MS] so PBAP can exhaust its own budget,
-         * close its socket and log before the composite cancels the layer.
+         * Bound of the standard contacts provider layer in one search (D1.2); the vendor layer
+         * runs alongside it and PBAP starts only when neither ranked a match.
          */
-        const val PBAP_TIMEOUT_MS = PbapContactsSource.TOTAL_TIMEOUT_MS + 1_000L
+        const val PRIMARY_TIMEOUT_MS = 3_000L
+
+        /**
+         * Bound of the vendor wait after the primary layer already ranked a match (D1.2); the
+         * app-scoped vendor fetch keeps running past it.
+         */
+        private const val VENDOR_GRACE_MS = 2_500L
     }
 }

@@ -179,7 +179,7 @@ class EntityStoreModelViewsTest {
     }
 
     @Test
-    fun `model views never emit lookup keys provider ids or raw numbers`() {
+    fun `model views never emit lookup keys or provider ids and contact numbers stay masked`() {
         val contactView = ModelViews.contactDetail(
             contact(
                 EntityRef.of(EntityKind.CONTACT, 1),
@@ -198,7 +198,8 @@ class EntityStoreModelViewsTest {
         assertFalse(placeView.has("provider_id"))
         assertFalse(placeView.has("providerId"))
         assertFalse("place view must not leak its provider id", placeView.toString().contains("ah-damrak"))
-        assertFalse("place view must not leak the raw phone", placeView.toString().contains("555 0102"))
+        // D5.3: the detail view exposes the backend business phone; contacts stay masked above.
+        assertEquals("+31 20 555 0102", placeView.getString("phone"))
     }
 
     @Test
@@ -209,6 +210,7 @@ class EntityStoreModelViewsTest {
         assertFalse("summary must not leak lat", view.has("lat"))
         assertFalse("summary must not leak lon", view.has("lon"))
         assertFalse("summary must not leak the raw phone", view.toString().contains("555 0102"))
+        assertFalse("summary keeps has_phone only, never the phone key", view.has("phone"))
         assertFalse("summary must not leak provider id", view.has("provider_id"))
         assertEquals(0.6, view.getDouble("distance_km"), 0.0)
     }
@@ -220,12 +222,42 @@ class EntityStoreModelViewsTest {
     }
 
     @Test
-    fun `place detail view adds hours but still masks phone`() {
+    fun `place detail view adds hours and exposes the trimmed business phone`() {
         val view = ModelViews.placeDetail(
-            place(EntityRef.of(EntityKind.PLACE, 1), level = EntityLevel.DETAIL, phone = "+31 20 555 0102"),
+            place(
+                EntityRef.of(EntityKind.PLACE, 1),
+                level = EntityLevel.DETAIL,
+                phone = "  +31 20 555 0102  ",
+            ),
         )
         assertEquals("07:00-22:00", view.getString("hours"))
-        assertFalse(view.toString().contains("555 0102"))
+        assertTrue(view.getBoolean("has_phone"))
+        assertEquals("+31 20 555 0102", view.getString("phone"))
+    }
+
+    @Test
+    fun `place detail view keeps a dutch national number unchanged trimmed only`() {
+        val stored = place(
+            EntityRef.of(EntityKind.PLACE, 1),
+            level = EntityLevel.DETAIL,
+            phone = " 06 12345678 ",
+        )
+
+        val detail = ModelViews.placeDetail(stored)
+        assertEquals("06 12345678", detail.getString("phone"))
+
+        val summary = ModelViews.placeSummary(stored)
+        assertTrue(summary.getBoolean("has_phone"))
+        assertFalse("summary never carries the number itself", summary.has("phone"))
+    }
+
+    @Test
+    fun `place detail view without a phone omits the phone key`() {
+        val view = ModelViews.placeDetail(
+            place(EntityRef.of(EntityKind.PLACE, 1), level = EntityLevel.DETAIL),
+        )
+        assertFalse(view.has("phone"))
+        assertFalse(view.getBoolean("has_phone"))
     }
 
     @Test

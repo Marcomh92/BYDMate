@@ -245,6 +245,7 @@ class SettingsSearchIndexTest {
             "assistant_card_text_size",
             "assistant_confirm_all_calls",
             "assistant_announce_calls",
+            "assistant_capture_navigator_text",
         ).forEach { id ->
             val entry = entryById(id)
             assertEquals("destination of $id", root, entry.destination)
@@ -264,6 +265,8 @@ class SettingsSearchIndexTest {
         assertSearchFinds("Earlier today", "assistant_earlier_today")
         assertSearchFinds("Card text size", "assistant_card_text_size")
         assertSearchFinds("announce calls", "assistant_announce_calls")
+        assertSearchFinds("Capture navigation texts", "assistant_capture_navigator_text")
+        assertSearchFinds("dump", "assistant_capture_navigator_text")
     }
 
     @Test

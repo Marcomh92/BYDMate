@@ -10,9 +10,14 @@ import kotlinx.coroutines.withTimeoutOrNull
 /**
  * Runs one tool call under its policy budget and applies the single READ retry (Section 4.6).
  *
- * The framework timeout is enforced with [withTimeoutOrNull]. A [TimeoutCancellationException]
- * escaping from inside the tool is a tool-internal timeout, not turn cancellation: cancellation
- * propagates only when the caller's coroutine is actually cancelled.
+ * The framework timeout is enforced with [withTimeoutOrNull], and the attempt's deadline is
+ * exposed on [ToolContext.remainingBudgetMs] measured on the injected monotonic [ToolClock] (so
+ * elapsed time counts) so a tool can size its own port deadline inside it. A
+ * [TimeoutCancellationException] escaping from inside the tool is a tool-internal timeout, not
+ * turn cancellation: cancellation propagates only when the caller's coroutine is actually
+ * cancelled. A framework timeout, a tool exception or the transient `timeout` status is retried
+ * once when the policy allows it and 3 s of budget remain, so a deliberate non-terminal answer
+ * such as `contacts_loading` is returned as it is.
  */
 internal class ToolAttemptRunner(private val clock: ToolClock) {
 
@@ -33,7 +38,9 @@ internal class ToolAttemptRunner(private val clock: ToolClock) {
     @Suppress("TooGenericExceptionCaught", "InstanceOfCheckForException") // boundary: any failure becomes internal_error; cancellation is rethrown
     private suspend fun attempt(tool: Tool, args: ValidatedArgs, ctx: ToolContext, budgetMs: Long): Attempt {
         return try {
-            val result = withTimeoutOrNull(budgetMs) { tool.execute(args, ctx) }
+            val result = withTimeoutOrNull(budgetMs) {
+                ctx.withAttemptBudget(budgetMs, clock::nowMs) { tool.execute(args, ctx) }
+            }
             if (result == null) Attempt.TimedOut else Attempt.Completed(result)
         } catch (ignored: TimeoutCancellationException) {
             currentCoroutineContext().ensureActive()
@@ -68,7 +75,10 @@ internal class ToolAttemptRunner(private val clock: ToolClock) {
     private companion object {
         const val MIN_RETRY_REMAINING_MS = 3_000L
 
-        /** A tool-returned failure with this status is transient and may be retried once. */
+        /**
+         * A failed tool result with this status is the only transient tool-returned failure, so
+         * it is retried once; a deliberate non-terminal answer such as `contacts_loading` is not.
+         */
         const val TRANSIENT_TIMEOUT = "timeout"
         const val TAG = "ToolAttemptRunner"
     }

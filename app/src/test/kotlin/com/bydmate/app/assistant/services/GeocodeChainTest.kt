@@ -62,7 +62,15 @@ class GeocodeChainTest {
             address: String? = null,
             lat: Double = 52.37,
             lon: Double = 4.89,
-        ) = PlaceDetails(name = name, address = address, lat = lat, lon = lon, hoursToday = null)
+            types: List<String> = emptyList(),
+        ) = PlaceDetails(
+            name = name,
+            address = address,
+            lat = lat,
+            lon = lon,
+            hoursToday = null,
+            types = types,
+        )
     }
 
     @Before
@@ -82,11 +90,15 @@ class GeocodeChainTest {
         lines: List<String>,
         lat: Double = 52.09,
         lon: Double = 5.12,
+        subValue: String? = null,
+        thoroughValue: String? = null,
     ): Address = mockk {
         every { maxAddressLineIndex } returns lines.lastIndex
         lines.forEachIndexed { index, line -> every { getAddressLine(index) } returns line }
         every { latitude } returns lat
         every { longitude } returns lon
+        every { subThoroughfare } returns subValue
+        every { thoroughfare } returns thoroughValue
     }
 
     private fun androidReturns(addresses: List<Address>) {
@@ -560,7 +572,18 @@ class GeocodeChainTest {
         houseQueries.forEach { query ->
             val f = Fixture()
             f.apiKey = "key"
-            f.googleReturns(listOf(f.place("Kerkstraat, Haarlem", lat = 52.38, lon = 4.65)))
+            // A house-level Google match (street_address): only then is a house-number query
+            // exact under D3.2, alongside resolving directly without a candidate cross-check.
+            f.googleReturns(
+                listOf(
+                    f.place(
+                        "Kerkstraat, Haarlem",
+                        lat = 52.38,
+                        lon = 4.65,
+                        types = listOf("street_address"),
+                    ),
+                ),
+            )
             // A distinct matching-token hit: consulted, it would surface as a second candidate.
             androidReturns(
                 listOf(

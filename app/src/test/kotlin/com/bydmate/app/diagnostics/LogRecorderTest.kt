@@ -131,7 +131,7 @@ class LogRecorderTest {
         // MemoryMigration / InstalledAppResolver additions) rides the same allowlist.
         for (tag in listOf(
             "RouteStarter:*", "NavigatorApps:*", "DialerService:*", "ContactsService:*",
-            "PlaceSearchService:*", "ChargerService:*", "GeocodeChain:*", "WebSearchService:*",
+            "PlaceSearchService:*", "ChargerService:*", "GeocodeChain:*", "DestinationResolver:*", "WebSearchService:*",
             "LocationService:*", "TravelTimeService:*", "RouteStatusService:*", "RangeAssessor:*",
             "AutomationService:*", "SystemService:*", "MediaService:*", "AppHelpService:*",
             "ToolAttemptRunner:*", "LlmWire:*", "ShowCardTool:*", "CreateAutomationTool:*",

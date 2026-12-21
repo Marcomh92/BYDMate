@@ -1,13 +1,19 @@
 package com.bydmate.app.di
 
+import android.content.Context
 import android.location.Location
+import androidx.test.core.app.ApplicationProvider
 import com.bydmate.app.agent.nav.GoogleMapsNavigationProvider
 import com.bydmate.app.agent.nav.NavigationStateStore
+import com.bydmate.app.agent.nav.SharedPrefsRoutePlanPersistence
 import com.bydmate.app.agent.place.CurrentLocationSource
 import com.bydmate.app.agent.place.TrackingLocationSource
 import com.bydmate.app.assistant.core.ConversationEvent
+import com.bydmate.app.assistant.ports.RouteLauncherPort
+import com.bydmate.app.assistant.ports.RouteStatusOutcome
 import com.bydmate.app.assistant.services.NavigationEventSink
 import com.bydmate.app.assistant.services.RangeAssessor
+import com.bydmate.app.assistant.services.RouteLegAdvancer
 import com.bydmate.app.assistant.services.RouteStatusService
 import com.bydmate.app.navdata.NavGuidanceHub
 import com.bydmate.app.service.TrackingService
@@ -21,6 +27,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -79,6 +86,13 @@ class RouteStatusServiceWiringTest {
                 type == NavigationEventSink::class.java -> NavigationEventSink { event -> events += event }
                 CoroutineScope::class.java.isAssignableFrom(type) -> scope
                 CurrentLocationSource::class.java.isAssignableFrom(type) -> locationSource
+                // Wave B (D2.3): the provider also wires the leg advancer; build the real
+                // one over a relaxed starter (its launcher is never driven here).
+                type == RouteLegAdvancer::class.java -> RouteLegAdvancer(
+                    state,
+                    mockk<RouteLauncherPort>(relaxed = true),
+                    NavigationEventSink { event -> events += event },
+                )
                 else -> throw AssertionError("unknown provideRouteStatusService parameter type: $type")
             }
         }.toTypedArray()
@@ -144,6 +158,69 @@ class RouteStatusServiceWiringTest {
 
         assertEquals(listOf("route to Home street ended: arrived"), events.map { it.text })
         assertNull("the finished tracked route is cleared", state.current())
+    }
+
+    // D4.1 wiring pin: the provider must hand NavigationStateStore the real SharedPreferences
+    // persistence, or process-restart restore is inert in production while every unit test
+    // (which injects by hand) stays green. The no-arg secondary ctor stays NoOp for tests.
+    @Test
+    fun `provideRoutePlanPersistence wires shared prefs persistence into the store`() {
+        val ctx: Context = ApplicationProvider.getApplicationContext()
+        val persistence = AssistantPortsModule.provideRoutePlanPersistence(ctx)
+
+        assertTrue(
+            "provideRoutePlanPersistence must return SharedPrefsRoutePlanPersistence",
+            persistence is SharedPrefsRoutePlanPersistence,
+        )
+
+        val route = NavigationStateStore.Route(
+            providerId = GoogleMapsNavigationProvider.ID,
+            destination = "Home street",
+            waypoints = emptyList(),
+            startedAtMs = System.currentTimeMillis(),
+        )
+        persistence.save(route)
+
+        val restored = NavigationStateStore(persistence)
+        assertEquals("Home street", restored.current()?.destination)
+        assertNotNull("a restored plan is stamped", restored.current()?.restoredAtMs)
+
+        assertNull("the no-arg store stays process-local (NoOp persistence)", NavigationStateStore().current())
+        persistence.clear()
+    }
+
+    // D4.2/D4.1: a restored plan is the tracked destination route_status reads; a restored
+    // coordinate-only label is omitted with the reason instead of being returned raw.
+    @Test
+    fun `a restored coordinate-only plan reads as an omitted destination`() = runTest {
+        NavGuidanceHub.reset()
+        val ctx: Context = ApplicationProvider.getApplicationContext()
+        val persistence = AssistantPortsModule.provideRoutePlanPersistence(ctx)
+        try {
+            persistence.save(
+                NavigationStateStore.Route(
+                    providerId = GoogleMapsNavigationProvider.ID,
+                    destination = "52.0,5.1",
+                    waypoints = emptyList(),
+                    startedAtMs = System.currentTimeMillis(),
+                ),
+            )
+            val restored = NavigationStateStore(persistence)
+            val service = buildViaProvider(
+                backgroundScope,
+                restored,
+                mutableListOf(),
+                TrackingLocationSource(),
+            )
+
+            val route = (service.current() as RouteStatusOutcome.Active).route
+
+            assertNull("a restored coordinate-only label is never returned", route.destination)
+            assertEquals("not_exposed_by_navigator", route.destinationReason)
+        } finally {
+            persistence.clear()
+            NavGuidanceHub.reset()
+        }
     }
 
     /** Test-only write path for `lastLocationFix` (see TrackingLocationSourceTest). */

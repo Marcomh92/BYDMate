@@ -1531,6 +1531,12 @@
     <string name="settings_route_navigator_maps">Яндекс Карты</string>
     <string name="settings_route_navigator_waze">Waze</string>
     <string name="settings_route_navigator_hint">Какое приложение открывать для маршрутов и поиска на карте</string>
+    <string name="settings_assistant_google_multistop_mode_label" tools:ignore="MissingTranslation">Многопунктовые маршруты в Google Maps</string>
+    <string name="settings_assistant_google_multistop_mode_hint" tools:ignore="MissingTranslation">Как Google Maps ведёт маршрут с остановками. По остановкам (legs): Maps ведёт к одной остановке за раз и сама начинает следующий участок после прибытия. Нативный мультистоп (native): Maps открывает предпросмотр сразу со всеми остановками, а кнопку «Старт» нажимает приложение через службу специальных возможностей.</string>
+    <string name="settings_assistant_google_multistop_mode_legs" tools:ignore="MissingTranslation">По остановкам (legs)</string>
+    <string name="settings_assistant_google_multistop_mode_native" tools:ignore="MissingTranslation">Нативный мультистоп</string>
+    <string name="settings_assistant_capture_navigator_text_label" tools:ignore="MissingTranslation">Захват текстов навигации (15 мин)</string>
+    <string name="settings_assistant_capture_navigator_text_hint" tools:ignore="MissingTranslation">Записывает тексты навигации — адреса и тексты уведомлений — только в локальный диагностический дамп. Через 15 минут отключается автоматически.</string>
     <string name="settings_session_window_label" tools:ignore="MissingTranslation">Продолжать разговор</string>
     <string name="settings_session_window_hint" tools:ignore="MissingTranslation">Сколько минут после ответа ассистент продолжает тот же разговор, если вы снова нажмёте кнопку или заговорите. Проверяется в момент начала. По умолчанию 10 минут.</string>
     <string name="settings_session_window_value" tools:ignore="MissingTranslation">%1$d мин</string>

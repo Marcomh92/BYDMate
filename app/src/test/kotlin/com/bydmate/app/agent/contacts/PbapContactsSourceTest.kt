@@ -12,12 +12,14 @@ import io.mockk.mockk
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.util.Collections
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import org.junit.Assert.assertEquals
@@ -27,20 +29,31 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows
+import org.robolectric.annotation.Config
 
 /**
  * U4 PBAP source containment: unavailable/disabled Bluetooth is an empty list (never a
  * throw), connected devices are tried first (at most three), successes cache for the TTL,
  * failures only briefly, and a hung exchange times out, closes its socket and frees the lock.
+ * The D1 single-flight tests below use real IO threads and explicit latches because the
+ * fake socket/OBEX seams genuinely block; all latch waits are bounded.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
+@Config(sdk = [29])
 class PbapContactsSourceTest {
 
     private val context: Context get() = ApplicationProvider.getApplicationContext()
     private var now = 1_000_000L
-    private val attemptedDevices = mutableListOf<String>()
-    private val attemptedUuids = mutableListOf<UUID>()
+
+    // Written from IO fetch threads and read from the test thread: synchronized lists.
+    private val attemptedDevices = Collections.synchronizedList(mutableListOf<String>())
+    private val attemptedUuids = Collections.synchronizedList(mutableListOf<UUID>())
+
+    // D1 latch coordination: counted down by the socket factory / blocking OBEX mock on
+    // the fetch thread, awaited (bounded) by the test thread — no sleep-based sync.
+    private var attemptStarted = CountDownLatch(1)
+    private var exchangeArmed = CountDownLatch(1)
     private val sockets = mutableListOf<FakeSocket>()
     private var obexResult: ByteArray? = byteArrayOf(1, 2, 3)
     private var obexError: Throwable? = null
@@ -77,6 +90,7 @@ class PbapContactsSourceTest {
         created.socketFactory = { dev, uuid ->
             attemptedDevices += dev.address
             attemptedUuids += uuid
+            attemptStarted.countDown()
             val socket = socketFor(dev.address)
             socket.mock
         }
@@ -89,6 +103,7 @@ class PbapContactsSourceTest {
                         // the next uuid attempt blocks on its own latch and times out too.
                         val latch = CountDownLatch(1)
                         exchangeLatch = latch
+                        exchangeArmed.countDown()
                         latch.await(10, TimeUnit.SECONDS)
                         byteArrayOf(7)
                     } else {
@@ -105,7 +120,10 @@ class PbapContactsSourceTest {
     private var connectedNow: Set<String> = emptySet()
     private val socketOverrides = mutableMapOf<String, FakeSocket>()
     private val blocking = AtomicBoolean(false)
-    private var exchangeLatch = CountDownLatch(1)
+
+    // Assigned on the fetch thread, counted down from the socket close / test thread;
+    // volatile plus the exchangeArmed latch give the happens-before the tests rely on.
+    @Volatile private var exchangeLatch = CountDownLatch(1)
 
     private fun socketFor(address: String): FakeSocket =
         socketOverrides.getOrPut(address) { FakeSocket(address) }.also { sockets += it }
@@ -129,6 +147,8 @@ class PbapContactsSourceTest {
         parserContacts = listOf(stubContact("Иван PBAP"))
         blocking.set(false)
         exchangeLatch = CountDownLatch(1)
+        attemptStarted = CountDownLatch(1)
+        exchangeArmed = CountDownLatch(1)
     }
 
     @Test fun `missing adapter yields empty without touching a socket`() {
@@ -392,6 +412,7 @@ class PbapContactsSourceTest {
         created.socketFactory = { dev, uuid ->
             attemptedUuids += uuid
             attemptedDevices += dev.address
+            attemptStarted.countDown()
             socketFor(dev.address).mock
         }
         created.obexClientFactory = {
@@ -512,5 +533,124 @@ class PbapContactsSourceTest {
         obexResult = null
         runBlocking { source.contacts() }
         assertEquals("AA:00:00:00:00:09", attemptedDevices.first())
+    }
+
+    // -- D1: deadline-aware single-flight PBAP fetch (app-scoped, cache on completion) --
+    // Synchronization is latch-based only: the timed load runs async, the test awaits
+    // attemptStarted/exchangeArmed (bounded) before asserting or releasing the exchange,
+    // so no assertion depends on dispatch speed or fixed sleeps.
+
+    private fun awaitFetchBlocked() {
+        assertTrue("pbap attempt started", attemptStarted.await(5, TimeUnit.SECONDS))
+        assertTrue("blocking exchange latch armed", exchangeArmed.await(5, TimeUnit.SECONDS))
+    }
+
+    // D1.3/D1.4: the deadline passes while the cold fetch runs -> Loading, and the fetch
+    // keeps running, fills the cache, and serves the next caller with no second fetch.
+    @Test(timeout = 60_000)
+    fun `deadline during the cold fetch gives Loading then the next load hits the cache`() {
+        source = newSource(adapterOf(enabled = true, device("AA:00:00:00:00:01")), Dispatchers.IO)
+        val wallNow = 7_000_000L
+        source.wallClockMs = { wallNow }
+        blocking.set(true)
+        try {
+            runBlocking {
+                val timed = async(Dispatchers.Default) { source.load(deadlineMs = wallNow + 150L) }
+                // The fetch is provably blocked mid-exchange before the deadline result
+                // is asserted, so Loading cannot be a dispatch-speed artifact.
+                awaitFetchBlocked()
+                assertEquals(ContactsLayerOutcome.Loading, timed.await())
+                assertEquals("fetch is running in the background", 1, attemptedUuids.size)
+                blocking.set(false)
+                exchangeLatch.countDown()
+                val second = source.load()
+                assertEquals(
+                    listOf("Иван PBAP"),
+                    (second as ContactsLayerOutcome.Loaded).contacts.map { it.name },
+                )
+                assertEquals("no second fetch after the first completed", 1, attemptedUuids.size)
+            }
+        } finally {
+            blocking.set(false)
+            exchangeLatch.countDown()
+        }
+    }
+
+    // D1.3: cancelling the waiting caller leaves the app-scoped fetch running; it still
+    // fills the cache, so the next caller is served without another socket attempt.
+    @Test(timeout = 60_000)
+    fun `caller cancellation does not cancel the app scoped pbap fetch`() {
+        source = newSource(adapterOf(enabled = true, device("AA:00:00:00:00:01")), Dispatchers.IO)
+        blocking.set(true)
+        try {
+            runBlocking {
+                val waiting = async(Dispatchers.Default) { source.load() }
+                awaitFetchBlocked()
+                waiting.cancel()
+                runCatching { waiting.await() }
+                blocking.set(false)
+                exchangeLatch.countDown()
+                val second = source.load()
+                assertEquals(
+                    listOf("Иван PBAP"),
+                    (second as ContactsLayerOutcome.Loaded).contacts.map { it.name },
+                )
+                assertEquals("cancelled caller did not restart the fetch", 1, attemptedUuids.size)
+            }
+        } finally {
+            blocking.set(false)
+            exchangeLatch.countDown()
+        }
+    }
+
+    // D1.3: concurrent callers join the one in-flight fetch instead of starting their own.
+    @Test(timeout = 60_000)
+    fun `concurrent pbap callers share one fetch`() {
+        source = newSource(adapterOf(enabled = true, device("AA:00:00:00:00:01")), Dispatchers.IO)
+        blocking.set(true)
+        try {
+            runBlocking {
+                val callers = (1..3).map { async(Dispatchers.Default) { source.load() } }
+                awaitFetchBlocked()
+                blocking.set(false)
+                exchangeLatch.countDown()
+                val outcomes = callers.map { it.await() }
+                assertTrue(outcomes.all { it is ContactsLayerOutcome.Loaded })
+                assertEquals("one socket attempt for three callers", 1, attemptedUuids.size)
+            }
+        } finally {
+            blocking.set(false)
+            exchangeLatch.countDown()
+        }
+    }
+
+    // D1.3: clearing the cache mid-fetch (the ACL-change path) cancels the fetch and its
+    // result is discarded even if the exchange later completes; the next load refetches.
+    @Test(timeout = 60_000)
+    fun `clearCache during the fetch discards its result and the next load refetches`() {
+        source = newSource(adapterOf(enabled = true, device("AA:00:00:00:00:01")), Dispatchers.IO)
+        blocking.set(true)
+        try {
+            runBlocking {
+                val waiting = async(Dispatchers.Default) { source.load() }
+                awaitFetchBlocked()
+                val attemptsBeforeClear = attemptedUuids.size
+                source.clearCache()
+                blocking.set(false)
+                exchangeLatch.countDown()
+                runCatching { waiting.await() }
+                assertEquals(listOf("Иван PBAP"), source.contacts().map { it.name })
+                assertTrue(
+                    "discarded fetch must be repeated: $attemptedUuids",
+                    attemptedUuids.size > attemptsBeforeClear,
+                )
+                val settled = attemptedUuids.size
+                assertEquals(listOf("Иван PBAP"), source.contacts().map { it.name })
+                assertEquals("the refetched result is cached", settled, attemptedUuids.size)
+            }
+        } finally {
+            blocking.set(false)
+            exchangeLatch.countDown()
+        }
     }
 }

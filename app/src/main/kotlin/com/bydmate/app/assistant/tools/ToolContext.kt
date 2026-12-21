@@ -1,6 +1,10 @@
 package com.bydmate.app.assistant.tools
 
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.withContext
 
 /**
  * Per-turn execution context handed to tools and the [ToolExecutor] (Section 4.6).
@@ -14,6 +18,10 @@ import java.util.concurrent.atomic.AtomicBoolean
  * delay guard propagation). For example `TurnRunner` uses it to taint the conversation's
  * `MemoryWriteGuard` as soon as an untrusted-output tool is about to run or returns, so an
  * earlier call in the same tool batch already observes it.
+ *
+ * During an executor run, [remainingBudgetMs] reports the time left of the current attempt's
+ * budget on the executor's monotonic clock, so a tool with a layered slow port can size its own
+ * epoch-millisecond deadline inside the framework timeout.
  *
  * @property origin who started the turn; decides automation restrictions.
  * @property turnId opaque turn identifier for traces and presentations; empty when unknown.
@@ -51,6 +59,21 @@ class ToolContext(
     /** Returns the turn-scoped collaborator attached under [key], or null when none is attached. */
     fun <T : Any> attachment(key: String, type: Class<T>): T? = type.cast(attached[key])
 
+    /**
+     * Time left in milliseconds of the tool attempt running on this coroutine, measured on the
+     * executor's monotonic clock from the attempt's grant (the policy timeout, or what is left
+     * for the single retry), so elapsed time is already subtracted; [Long.MAX_VALUE] when a tool
+     * runs outside the executor.
+     */
+    suspend fun remainingBudgetMs(): Long = currentCoroutineContext()[ToolAttempt]?.remainingMs() ?: Long.MAX_VALUE
+
+    /** Runs [block] on this coroutine with [remainingBudgetMs] measured against [clockMs] from now. */
+    internal suspend fun <T> withAttemptBudget(
+        budgetMs: Long,
+        clockMs: () -> Long,
+        block: suspend () -> T,
+    ): T = withContext(ToolAttempt(clockMs() + budgetMs, clockMs)) { block() }
+
     internal fun markTainted() {
         if (taintedMark.compareAndSet(false, true)) onTainted?.invoke()
     }
@@ -62,3 +85,16 @@ class ToolContext(
 
 /** Reified shorthand for [ToolContext.attachment]: `ctx.attachment<EntityStore>("entities")`. */
 inline fun <reified T : Any> ToolContext.attachment(key: String): T? = attachment(key, T::class.java)
+
+/**
+ * Coroutine-context element carrying the deadline of the current tool attempt and the monotonic
+ * clock it is measured on, so [remainingMs] shrinks as the attempt runs.
+ */
+private class ToolAttempt(
+    private val deadlineMs: Long,
+    private val clockMs: () -> Long,
+) : AbstractCoroutineContextElement(ToolAttempt) {
+    fun remainingMs(): Long = (deadlineMs - clockMs()).coerceAtLeast(0L)
+
+    companion object Key : CoroutineContext.Key<ToolAttempt>
+}

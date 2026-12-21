@@ -6,9 +6,12 @@ import org.json.JSONObject
 /**
  * Model-facing JSON views of entities (AV-05, INV-311).
  *
- * Contact numbers are masked to `{index, label, last4}`, place phones collapse to `has_phone`, and
- * only `has_address` reveals that a contact has an address. Full numbers, contact addresses,
- * photo URIs and coordinates never reach the model. [summary] is the compact `multiple` match
+ * Contact numbers are masked to `{index, label, last4}`, so a contact's raw number never reaches
+ * the model, and only `has_address` reveals that a contact has an address. Contact addresses,
+ * photo URIs and coordinates never reach the model. A place's `multiple` summary ([placeSummary])
+ * carries `has_phone` only; the single-match/detail view ([placeDetail]) also carries the backend
+ * business `phone` trimmed, because a business number is public and the model may read it while
+ * calls still resolve a ref inside the service (AV-04). [summary] is the compact `multiple` match
  * shape; [detail] is the `found` / `ref` shape. A field is present only when its value is known.
  */
 object ModelViews {
@@ -46,8 +49,12 @@ object ModelViews {
         }
     }
 
-    /** Place detail view for a `found` result: the match fields plus today's opening hours. */
+    /**
+     * Place detail view for a `found` result: the match fields, the backend business `phone`
+     * (trimmed, only when known) and today's opening hours.
+     */
     fun placeDetail(place: Entity.Place): JSONObject = placeSummary(place).apply {
+        place.phone?.trim()?.takeIf { it.isNotEmpty() }?.let { put("phone", it) }
         place.hours?.let { put("hours", it) }
     }
 

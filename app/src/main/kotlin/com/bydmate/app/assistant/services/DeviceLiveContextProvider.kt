@@ -2,7 +2,6 @@ package com.bydmate.app.assistant.services
 
 import com.bydmate.app.agent.nav.NavigationStateStore
 import com.bydmate.app.agent.nav.guidanceFamily
-import com.bydmate.app.agent.nav.routeDestinationLabel
 import com.bydmate.app.assistant.core.LiveContext
 import com.bydmate.app.assistant.core.LiveContextProvider
 import com.bydmate.app.assistant.core.RouteSummary
@@ -39,10 +38,11 @@ import kotlin.math.roundToInt
  *   silent. A route the app started shows even
  *   when the hub's guidance family names another navigator; the hub's guidance, facts, ETA and
  *   distance are then ignored instead of being mixed with the tracked route's destination. The
- *   destination prefers the tracked route's label and falls back to the route-facts destination
- *   (coordinate-only labels yield to the facts label; `unknown destination` when neither names
- *   one); `eta` comes from the route facts' arrival clock, else is computed from the remaining
- *   minutes at the snapshot time; `distanceKm` is the remaining distance rounded to 0.1 km.
+ *   destination is resolved by [resolveRouteDestination] (tracked plan label first, route-facts
+ *   destination second; coordinate-only and blank labels are rejected) and is null when neither
+ *   names one, so `<context route>` omits it (INV-308); `eta` comes from the route facts' arrival
+ *   clock, else is computed from the remaining minutes at the snapshot time; `distanceKm` is the
+ *   remaining distance rounded to 0.1 km.
  */
 @Singleton
 class DeviceLiveContextProvider @Inject constructor(
@@ -80,7 +80,7 @@ class DeviceLiveContextProvider @Inject constructor(
         val stale = if (!hasLiveRoute && !foreignHub) staleHubRoute(now, tracked) else null
         if (!hasLiveRoute && tracked == null && stale == null) return null
         val facts = stale?.facts ?: liveFacts
-        val label = destinationLabel(tracked, facts)
+        val label = resolveRouteDestination(tracked?.destination, facts.destination).label
         if (stale != null) {
             // Same as route_status: an old sample's distance and remaining time would read as current.
             return RouteSummary(
@@ -96,13 +96,6 @@ class DeviceLiveContextProvider @Inject constructor(
             distanceKm = remainingDistanceKm(hubActive, hub, facts),
         )
     }
-
-    /** The route's destination for the summary: a readable name, never bare coordinates. */
-    private fun destinationLabel(tracked: NavigationStateStore.Route?, facts: NavRouteFacts): String =
-        routeDestinationLabel(tracked?.destination, facts.destination)
-            ?.trim()
-            ?.takeIf { it.isNotEmpty() && !COORDINATES.matches(it) }
-            ?: UNKNOWN_DESTINATION
 
     /**
      * The hub's last known route after its live data expired (see [NavGuidanceHub.reportedRoute]),
@@ -146,9 +139,6 @@ class DeviceLiveContextProvider @Inject constructor(
     }
 
     internal companion object {
-        const val UNKNOWN_DESTINATION = "unknown destination"
-
         private val ETA_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm", Locale.ROOT)
-        private val COORDINATES = Regex("""^-?\d+(?:\.\d+)?[,;]\s*-?\d+(?:\.\d+)?$""")
     }
 }

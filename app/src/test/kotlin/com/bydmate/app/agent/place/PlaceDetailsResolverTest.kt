@@ -224,6 +224,34 @@ class PlaceDetailsResolverTest {
     }
 
     @Test
+    fun `bravePhone returns the trimmed backend phone by provider id`() = runTest {
+        source("brave", braveKey = "b-key")
+        coEvery { brave.placeById("b-key", "brave:abc") } returns bravePlace(phone = "  06 12345678  ")
+
+        // A Dutch national number survives trimmed only: no country code is added or replaced.
+        assertEquals("06 12345678", resolver.bravePhone("brave:abc"))
+        coVerify(exactly = 1) { brave.placeById("b-key", "brave:abc") }
+    }
+
+    @Test
+    fun `bravePhone without a brave key returns null without calling brave`() = runTest {
+        source("brave", braveKey = "   ")
+
+        assertNull(resolver.bravePhone("brave:abc"))
+        coVerify(exactly = 0) { brave.placeById(any(), any()) }
+    }
+
+    @Test
+    fun `bravePhone propagates a missing entry and a blank phone as null`() = runTest {
+        source("brave", braveKey = "b-key")
+        coEvery { brave.placeById("b-key", "brave:none") } returns null
+        coEvery { brave.placeById("b-key", "brave:blank") } returns bravePlace(phone = "   ")
+
+        assertNull(resolver.bravePhone("brave:none"))
+        assertNull(resolver.bravePhone("brave:blank"))
+    }
+
+    @Test
     fun `unsupported search language omits search_lang`() = runTest {
         source("brave", braveKey = "b")
         val query = slot<com.bydmate.app.agent.poi.BravePlaceQuery>()

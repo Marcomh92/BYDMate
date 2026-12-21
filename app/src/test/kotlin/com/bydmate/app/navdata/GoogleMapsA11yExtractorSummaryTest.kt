@@ -76,6 +76,49 @@ class GoogleMapsA11yExtractorSummaryTest {
         assertTrue(result is GoogleMapsA11yExtractor.Result.None)
     }
 
+    @Test fun `dutch summary facts ride along with an instruction panel`() {
+        // D4.3: the NL summary line parses through the same summaryFacts lane as RU/EN.
+        val root = node(
+            null,
+            node(null, node("Поверните налево")),
+            node("1 uur 20 minuten · 5,4 km · aankomst 19:42"),
+        )
+        val result = GoogleMapsA11yExtractor.read(root)
+        assertTrue(result is GoogleMapsA11yExtractor.Result.Panel)
+        val panel = result as GoogleMapsA11yExtractor.Result.Panel
+        assertEquals(NavManeuverCodes.GAODE_LEFT, panel.maneuverGaode)
+        assertEquals(4800, panel.routeFacts.remainingTimeSec)
+        assertEquals(5400, panel.routeFacts.remainingDistanceMeters)
+        assertEquals("19:42", panel.routeFacts.arrivalTime)
+    }
+
+    @Test fun `a standalone dutch arrival is an arrive panel with facts`() {
+        // D4.3 consequence: the NL arrival codes GAODE_ARRIVE like the RU arrival phrase, so a
+        // summary-only screen reads as an arrival panel carrying its facts, not as None.
+        val root = node(null, node("aankomst 19:42"))
+        val result = GoogleMapsA11yExtractor.read(root)
+        assertTrue(result is GoogleMapsA11yExtractor.Result.Panel)
+        val panel = result as GoogleMapsA11yExtractor.Result.Panel
+        assertEquals(NavManeuverCodes.GAODE_ARRIVE, panel.maneuverGaode)
+        assertEquals("19:42", panel.routeFacts.arrivalTime)
+    }
+
+    @Test fun `the text observer receives every visited text keyed by node id`() {
+        // D4.4: NavA11yFeed feeds these texts into the capture ring; the read result is unchanged.
+        val root = node(
+            null,
+            node(null, node("Поверните налево")),
+            node("aankomst 19:42"),
+        )
+        var observed: List<Pair<String, String>>? = null
+        val result = GoogleMapsA11yExtractor.read(root) { texts -> observed = texts }
+
+        assertTrue(result is GoogleMapsA11yExtractor.Result.Panel)
+        val texts = observed ?: error("the observer must be invoked once after the walk")
+        assertTrue(texts.all { it.first.startsWith("node_") })
+        assertEquals(listOf("Поверните налево", "aankomst 19:42"), texts.map { it.second })
+    }
+
     @Test fun `null root is none`() {
         assertTrue(GoogleMapsA11yExtractor.read(null) is GoogleMapsA11yExtractor.Result.None)
     }

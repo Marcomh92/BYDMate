@@ -5,7 +5,6 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.net.Uri
 import android.os.Build
 import android.telecom.TelecomManager
 import android.util.Log
@@ -14,7 +13,8 @@ import com.bydmate.app.agent.call.AndroidCallStarter
 import com.bydmate.app.agent.call.BydBtCallStarter
 import com.bydmate.app.agent.call.CallOutcome
 import com.bydmate.app.agent.call.CallStarterResolver
-import com.bydmate.app.agent.contacts.ContactNormalizer
+import com.bydmate.app.agent.call.telUri
+import com.bydmate.app.assistant.core.dialString
 import com.bydmate.app.assistant.ports.DialOutcome
 import com.bydmate.app.assistant.ports.DialPreflight
 import com.bydmate.app.assistant.ports.DialerPort
@@ -27,11 +27,13 @@ import kotlinx.coroutines.CancellationException
  * [DialerPort] over the kept call starters (Section 4.9; INV-311, INV-312).
  *
  * The `call` tool runs [preflight] without dialing and reports `calling` or `dial_opened`; the
- * harness then calls [dial] after the call announcement. Both methods accept a verified number
- * in display or digit form and canonicalize it through [ContactNormalizer.normalizeNumber], so
- * the starter always receives the digit-canonical number v1 dialed. Outcomes are mapped
- * honestly: only [CallOutcome.Started] becomes [DialOutcome.CallPlaced], a dial screen waiting
- * for the green button is [DialOutcome.DialOpened], and a missing call permission is
+ * harness then calls [dial] after the call announcement. Both methods accept the raw stored
+ * number and derive the dial string through [dialString]: digits, `*` and `#`, a kept leading
+ * `+`, and a leading `00` turned into `+`. A country code is never added or replaced — the
+ * matching key `ContactNormalizer.normalizeNumber` is never dialed — and input without digits is
+ * [DialPreflight.Failed] / [DialOutcome.Failed]. Outcomes are mapped honestly: only
+ * [CallOutcome.Started] becomes [DialOutcome.CallPlaced], a dial screen waiting for the green
+ * button is [DialOutcome.DialOpened], and a missing call permission is
  * [DialOutcome.PermissionDenied] — never a silent fake success.
  *
  * [preflight] predicts what the resolved starter will do without launching anything. The
@@ -52,19 +54,19 @@ class DialerService @Inject constructor(
 ) : DialerPort {
 
     override suspend fun preflight(number: String): DialPreflight {
-        val canonical = canonicalNumber(number) ?: return DialPreflight.Failed
+        val dialNumber = dialString(number) ?: return DialPreflight.Failed
         return if (starters.resolve() is BydBtCallStarter) {
-            preflightByd(canonical)
+            preflightByd(dialNumber)
         } else {
-            preflightPlatform(canonical)
+            preflightPlatform(dialNumber)
         }
     }
 
     @Suppress("TooGenericExceptionCaught") // a throwing starter must report a failed call, never fake success
     override suspend fun dial(number: String): DialOutcome {
-        val canonical = canonicalNumber(number) ?: return DialOutcome.Failed
+        val dialNumber = dialString(number) ?: return DialOutcome.Failed
         val outcome = try {
-            starters.resolve().start(canonical)
+            starters.resolve().start(dialNumber)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
@@ -94,10 +96,10 @@ class DialerService @Inject constructor(
     }
 
     /** Platform starter: `CALL_PHONE` gates placing vs. refusing; capability and the launch intent pick the path. */
-    private fun preflightPlatform(canonical: String): DialPreflight {
+    private fun preflightPlatform(dialNumber: String): DialPreflight {
         if (!context.hasPermission(Manifest.permission.CALL_PHONE)) return DialPreflight.PermissionDenied
-        if (!hasCallCapableAccount()) return preflightDialScreen(canonical)
-        val call = Intent(Intent.ACTION_CALL, Uri.parse("tel:$canonical"))
+        if (!hasCallCapableAccount()) return preflightDialScreen(dialNumber)
+        val call = Intent(Intent.ACTION_CALL, telUri(dialNumber))
         return if (context.isResolvable(call)) DialPreflight.DirectCall else DialPreflight.Failed
     }
 
@@ -110,14 +112,14 @@ class DialerService @Inject constructor(
     }
 
     /** Dial screen path of both starters; an intent nothing resolves is an unavailable dialer. */
-    private fun preflightDialScreen(canonical: String): DialPreflight {
-        val dial = Intent(Intent.ACTION_DIAL, Uri.parse("tel:$canonical"))
+    private fun preflightDialScreen(dialNumber: String): DialPreflight {
+        val dial = Intent(Intent.ACTION_DIAL, telUri(dialNumber))
         return if (context.isResolvable(dial)) DialPreflight.DialScreenOnly else DialPreflight.Failed
     }
 
     /** BYD starter: dial screen must resolve; direct dial adds call-state, idle-line and receiver checks. */
-    private fun preflightByd(canonical: String): DialPreflight {
-        val dial = Intent(Intent.ACTION_DIAL, Uri.parse("tel:$canonical"))
+    private fun preflightByd(dialNumber: String): DialPreflight {
+        val dial = Intent(Intent.ACTION_DIAL, telUri(dialNumber))
         if (!context.isResolvable(dial)) return DialPreflight.Failed
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
             !context.hasPermission(Manifest.permission.READ_PHONE_STATE)
@@ -159,7 +161,3 @@ private fun Context.hasPermission(permission: String): Boolean =
 /** True when an activity resolves [intent] the way `startActivity` would; a failed query counts as unresolvable. */
 private fun Context.isResolvable(intent: Intent): Boolean =
     runCatching { intent.resolveActivity(packageManager) != null }.getOrDefault(false)
-
-/** Digit-canonical dialable form of [raw]; null when it has no digits. */
-private fun canonicalNumber(raw: String): String? =
-    ContactNormalizer.normalizeNumber(raw.trim()).takeIf { it.isNotEmpty() }

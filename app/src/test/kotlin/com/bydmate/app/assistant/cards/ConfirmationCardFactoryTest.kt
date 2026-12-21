@@ -9,7 +9,9 @@ import com.bydmate.app.assistant.entities.Provenance
 import com.bydmate.app.assistant.safety.ActionTarget
 import com.bydmate.app.assistant.safety.Proposal
 import com.bydmate.app.assistant.safety.SensitiveActionKind
+import java.util.Locale
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -22,6 +24,9 @@ import org.junit.Test
  * losing its distinct button, a place without a phone rendered as a call card, a vehicle
  * command subject losing its value, templates bypassing the injected text provider (model or
  * hardcoded English), and cards built for entities that do not exist.
+ *
+ * U2/D6 additions: a call card shows exactly the string that will be dialed, formatted for
+ * display only — a stored national number is never shown rewritten to a `+7…` form.
  */
 class ConfirmationCardFactoryTest {
 
@@ -336,5 +341,70 @@ class ConfirmationCardFactoryTest {
         assertTrue(card.title.length <= 28)
         val result = CardValidator.validate(card)
         assertTrue(result is CardValidation.Valid)
+    }
+
+    // --- U2/D6: the displayed number is the dialed string formatted for display only. ---
+    // This class runs on the plain JVM, where the platform formatter is a stub and
+    // formatNumber falls back to grouping the dialString digits by three (as above), so the
+    // expected lines below are the exact formatted forms of the dial strings.
+
+    @Test
+    fun `single-number call card shows the dialed national number and never a rewritten code`() {
+        val jan = contact(
+            name = "Jan de Vries",
+            numbers = listOf(Entity.ContactNumber(label = "mobile", number = "06-12345678")),
+        )
+        val card = ConfirmationCardFactory().card("k9", callProposal(jan.ref), storeOf(jan))!!
+
+        assertEquals("Jan de Vries · mobile · 061 234 567 8", card.targetLine)
+        assertFalse(
+            "a stored national number is never displayed as +7: ${card.targetLine}",
+            card.targetLine.orEmpty().contains("+7"),
+        )
+    }
+
+    @Test
+    fun `choose-number call card shows every dialed string formatted for display`() {
+        val anna = contact(
+            numbers = listOf(
+                Entity.ContactNumber(label = "mobile", number = "06-12345678"),
+                Entity.ContactNumber(label = "work", number = "+31 20 555 1170"),
+            ),
+        )
+        val card = ConfirmationCardFactory().card("k9", callProposal(anna.ref), storeOf(anna))!!
+
+        assertEquals("mobile 061 234 567 8 · work +312 055 511 70", card.targetLine)
+        assertFalse(
+            "no number may be displayed rewritten: ${card.targetLine}",
+            card.targetLine.orEmpty().contains("+7"),
+        )
+    }
+
+    @Test
+    fun `place call card shows the dialed national number and never a rewritten code`() {
+        val shop = place(name = "Albert Heijn", phone = "06-12345678")
+        val card = ConfirmationCardFactory().card("k9", callProposal(shop.ref), storeOf(shop))!!
+
+        assertEquals("Albert Heijn · 061 234 567 8", card.targetLine)
+        assertFalse(
+            "a stored national number is never displayed as +7: ${card.targetLine}",
+            card.targetLine.orEmpty().contains("+7"),
+        )
+    }
+
+    @Test
+    fun `formatNumber displays the dialString of a raw stored number via the JVM fallback`() {
+        // On this plain-JVM class the platform formatter is a stub, so formatNumber always
+        // takes its three-digit fallback and the locale argument has no observable effect:
+        // what is verified here is the dialString pre-processing (00 -> +, */# kept), not the
+        // platform formatter's country handling, which is device-only behavior.
+        val nl = Locale.forLanguageTag("nl-NL")
+
+        // No country code is invented for a national number.
+        assertEquals("061 234 567 8", formatNumber("06-12345678", nl))
+        // A leading 00 becomes the dialed + form before display formatting.
+        assertEquals("+316 123 456 78", formatNumber("0031 6 1234 5678", nl))
+        // A dial code is shown as the dialed string itself.
+        assertEquals("*123#", formatNumber("*123#", nl))
     }
 }

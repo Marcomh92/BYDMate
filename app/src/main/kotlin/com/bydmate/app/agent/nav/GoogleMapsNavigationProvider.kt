@@ -6,12 +6,14 @@ import javax.inject.Singleton
 /**
  * Drives Google Maps.
  *
- * There is no append-to-live-route API for Maps, so adding a stop re-issues the whole route with
- * every stop included; guidance restarts and the result says so rather than pretending the stop was
- * inserted into a running session. The active route is recorded in [NavigationStateStore] because
- * Maps exposes no public way to read it back; a coordinate destination carries its parsed
- * coordinates, and a reissue keeps the previous destination coordinates when the destination text
- * did not change.
+ * There is no append-to-live-route API for Maps, and Maps ignores `waypoints` together with
+ * `dir_action=navigate` (D2.1), so `Start` and `AddStop` launch single-destination guidance; a
+ * launch asked for stops leaves them out of the link and reports [NavigationResult.Degraded]
+ * `waypoints_dropped_N` rather than pretending they were added. Stops reach Maps only through the
+ * directions preview built with `startGuidance = false`, which `RouteStarter` launches. The active
+ * route is recorded in [NavigationStateStore] because Maps exposes no public way to read it back;
+ * a coordinate destination carries its parsed coordinates, and a same-route reissue keeps the
+ * previous destination coordinates and route-plan fields when the destination text did not change.
  */
 @Singleton
 class GoogleMapsNavigationProvider @Inject constructor(
@@ -57,7 +59,7 @@ class GoogleMapsNavigationProvider @Inject constructor(
                 MANUAL_PICK_STOPS,
             )
         } else {
-            NavigationResult.Ok(if (built.usedWaypoints.isEmpty()) OK_STARTED else OK_STARTED_STOPS)
+            NavigationResult.Ok(OK_STARTED)
         }
     }
 
@@ -79,29 +81,45 @@ class GoogleMapsNavigationProvider @Inject constructor(
 
     /**
      * Records the launched route, using parsed destination coordinates or, when the same provider
-     * re-issues the same destination text, coordinates already known for it.
+     * re-issues the same destination text, coordinates already known for it. A same-route reissue
+     * also keeps the plan fields the provider does not own (routing query, current target,
+     * remaining stops, strategy, preview deadline, restore stamp); a fresh route to another
+     * destination starts with plan defaults.
      */
     private fun setTrackedRoute(
         destination: String,
         waypoints: List<String>,
         previous: NavigationStateStore.Route?,
     ) {
-        val preserved = previous
-            ?.takeIf { it.providerId == id && it.destination == destination }
-            ?.let { route ->
-                val lat = route.destinationLat
-                val lon = route.destinationLon
-                if (lat != null && lon != null) lat to lon else null
-            }
+        val sameRoute = previous?.takeIf { it.providerId == id && it.destination == destination }
+        val preserved = sameRoute?.let { route ->
+            val lat = route.destinationLat
+            val lon = route.destinationLon
+            if (lat != null && lon != null) lat to lon else null
+        }
         val coordinates = parseRouteCoordinates(destination) ?: preserved
-        state.set(NavigationStateStore.Route(
+        val fresh = NavigationStateStore.Route(
             providerId = id,
             destination = destination,
             waypoints = waypoints,
             startedAtMs = nowMs(),
             destinationLat = coordinates?.first,
             destinationLon = coordinates?.second,
-        ))
+        )
+        state.set(
+            if (sameRoute == null) {
+                fresh
+            } else {
+                fresh.copy(
+                    routingQuery = sameRoute.routingQuery,
+                    currentTarget = sameRoute.currentTarget,
+                    remainingStops = sameRoute.remainingStops,
+                    strategy = sameRoute.strategy,
+                    previewDeadlineMs = sameRoute.previewDeadlineMs,
+                    restoredAtMs = sameRoute.restoredAtMs,
+                )
+            },
+        )
     }
 
     /**
@@ -124,7 +142,6 @@ class GoogleMapsNavigationProvider @Inject constructor(
         private const val FAILED_LAUNCH = "google_maps_not_installed"
         private const val FAILED_LAUNCH_REFUSED = "google_maps_launch_failed"
         private const val OK_STARTED = "guidance_started"
-        private const val OK_STARTED_STOPS = "guidance_started_with_stops"
         private const val OK_REISSUED = "route_reissued_guidance_restarted"
         private const val DROPPED_PREFIX = "waypoints_dropped_"
         private const val MANUAL_PICK_STOPS = "stops_dropped_add_them_in_maps"

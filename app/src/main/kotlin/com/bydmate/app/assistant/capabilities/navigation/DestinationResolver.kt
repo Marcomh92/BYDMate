@@ -1,5 +1,7 @@
 package com.bydmate.app.assistant.capabilities.navigation
 
+import android.util.Log
+import com.bydmate.app.agent.place.AddressPrecision
 import com.bydmate.app.assistant.capabilities.CapabilityScope
 import com.bydmate.app.assistant.core.AssistantBudgets
 import com.bydmate.app.assistant.entities.Entity
@@ -21,6 +23,9 @@ import com.bydmate.app.assistant.ports.SavedPlacesPort
 import com.bydmate.app.assistant.ports.PLACE_SLOT_HOME
 import com.bydmate.app.assistant.ports.PLACE_SLOT_WORK
 import com.bydmate.app.assistant.ports.canonicalSlotLabel
+import com.bydmate.app.assistant.ports.hasHouseNumber
+import com.bydmate.app.assistant.ports.shouldRouteSlotByText
+import com.bydmate.app.data.automation.RouteNavigatorUris
 import com.bydmate.app.voice.HomeWorkPlaceKeywords
 import com.bydmate.app.voice.VoiceLanguage
 import kotlinx.coroutines.withTimeoutOrNull
@@ -47,10 +52,22 @@ internal enum class DestinationFailure {
 /** Outcome of resolving the `to` argument of `navigate` and `travel_time`. */
 internal sealed interface DestinationResolution {
     /**
-     * One destination; [approximate] is true when it is text the navigator must resolve or a
-     * street-level match without an exact house number.
+     * One destination; [approximate] is true when the destination is text the navigator must
+     * resolve, or when the match is not exact under D3.2 (the query had a house number and the
+     * match precision is `HOUSE`).
+     *
+     * [candidate] is the single geocode candidate this destination came from and [backend] the
+     * geocode source that produced it; both are null when no address chain resolved the
+     * destination (a ref, a Home/Work slot, `lat,lon`, a saved place, or an unresolved text
+     * fallback). `navigate mode=add_stop` registers [candidate] as an address ref so a D2.6
+     * follow-up can reuse the stop.
      */
-    data class Resolved(val destination: RouteDestination, val approximate: Boolean = false) : DestinationResolution
+    data class Resolved(
+        val destination: RouteDestination,
+        val approximate: Boolean = false,
+        val candidate: AddressCandidate? = null,
+        val backend: String? = null,
+    ) : DestinationResolution
 
     data class Candidates(val candidates: List<AddressCandidate>, val backend: String) : DestinationResolution
 
@@ -74,10 +91,17 @@ internal sealed interface DestinationResolution {
  * a house number that matches several streets or localities. `resolveWaypoint` (a `via` stop)
  * uses the same chain, so an ambiguous stop returns [DestinationResolution.Candidates] and the
  * caller asks the driver like for the destination. A resolved destination that the navigator
- * must resolve as text, or that came from street-level text without a house number, carries
- * [DestinationResolution.Resolved.approximate].
+ * must resolve as text, or whose match is not exact under D3.2 (a house-number query matched
+ * below [AddressPrecision.HOUSE]), carries [DestinationResolution.Resolved.approximate]; a
+ * single-result address-chain resolution also carries its candidate and backend there (D2.6).
+ *
+ * Home/Work slots follow the routing rule of D3.4: on Google Maps ([navigatorId]), a slot whose
+ * address contains a house number and whose coordinates are not `EXACT`/`HOUSE` (including
+ * legacy slots) routes by the address text, so Maps geocodes the full address itself; every
+ * other case keeps coordinates-first. Each slot resolution logs its shape (coordinates presence,
+ * coordinate precision, house-number presence), never the address or coordinates (D3.6).
  */
-@Suppress("TooManyFunctions") // one resolution order per entry point, split by entity kind
+@Suppress("TooManyFunctions", "LongParameterList") // per-entry-point resolution order; + navigatorId seam (D3.4)
 internal class DestinationResolver(
     private val scope: CapabilityScope,
     private val routeLauncher: RouteLauncherPort,
@@ -85,6 +109,8 @@ internal class DestinationResolver(
     private val savedPlaces: SavedPlacesPort,
     private val contacts: ContactsPort,
     private val language: () -> VoiceLanguage,
+    /** Configured navigator id from `AssistantSettings.routeNavigator`; decides D3.4. */
+    private val navigatorId: () -> String = { RouteNavigatorUris.GOOGLE },
 ) {
     suspend fun resolve(raw: String): DestinationResolution {
         val text = raw.trim()
@@ -119,7 +145,13 @@ internal class DestinationResolver(
 
     private fun addressDestination(address: Entity.Address): DestinationResolution {
         val formatted = address.formatted.trim()
-        if (address.lat != null && address.lon != null) return resolvedCoordinates(address.lat, address.lon, formatted)
+        if (address.lat != null && address.lon != null) {
+            val exact = hasHouseNumber(formatted) && address.precision == AddressPrecision.HOUSE
+            return DestinationResolution.Resolved(
+                RouteDestination.Coordinates(address.lat, address.lon, formatted),
+                approximate = !exact,
+            )
+        }
         if (formatted.isEmpty()) return DestinationResolution.Failure(DestinationFailure.NOT_FOUND)
         return textOnly(formatted, formatted)
     }
@@ -167,6 +199,19 @@ internal class DestinationResolver(
         DestinationResolution.Resolved(
             destination = outcome.destination,
             approximate = outcome.approximate || outcome.destination is RouteDestination.Text,
+            candidate = when (val destination = outcome.destination) {
+                is RouteDestination.Coordinates -> AddressCandidate(
+                    formatted = destination.label,
+                    lat = destination.lat,
+                    lon = destination.lon,
+                    precision = outcome.precision,
+                )
+                is RouteDestination.Text -> AddressCandidate(
+                    formatted = destination.label,
+                    precision = outcome.precision,
+                )
+            },
+            backend = outcome.backend,
         )
 
     private fun textOnly(query: String, label: String): DestinationResolution =
@@ -191,7 +236,15 @@ internal class DestinationResolver(
         val titled = if (address != null) "$display · $address" else display
         val lat = slot.lat
         val lon = slot.lon
+        val routeByText = shouldRouteSlotByText(navigatorId(), address, slot.coordPrecision)
+        Log.i(
+            TAG,
+            "slot route: has_coords=${lat != null && lon != null} " +
+                "coord_precision=${slot.coordPrecision ?: NONE_PRECISION} " +
+                "has_house_number=${hasHouseNumber(address.orEmpty())} route_by_text=$routeByText",
+        )
         return when {
+            routeByText && address != null -> textOnly(address, titled)
             lat != null && lon != null -> resolvedCoordinates(lat, lon, titled)
             address != null -> textOnly(address, titled)
             else -> DestinationResolution.Failure(slotNotSet(label))
@@ -252,19 +305,34 @@ internal class DestinationResolver(
         }
         return when (cleaned.size) {
             0 -> textOnly(fallbackText, fallbackLabel)
-            1 -> singleCandidate(cleaned.single())
+            1 -> singleCandidate(cleaned.single(), fallbackText, backend)
             else -> DestinationResolution.Candidates(cleaned, backend)
         }
     }
 
-    private fun singleCandidate(candidate: AddressCandidate): DestinationResolution {
+    /** One candidate for [query]; exact only for a house-number query matched at HOUSE (D3.2). */
+    private fun singleCandidate(
+        candidate: AddressCandidate,
+        query: String,
+        backend: String,
+    ): DestinationResolution {
         val lat = candidate.lat
         val lon = candidate.lon
-        return if (lat != null && lon != null) {
-            resolvedCoordinates(lat, lon, candidate.formatted)
-        } else {
-            textOnly(candidate.formatted, candidate.formatted)
+        if (lat == null || lon == null) {
+            return DestinationResolution.Resolved(
+                RouteDestination.Text(candidate.formatted, candidate.formatted),
+                approximate = true,
+                candidate = candidate,
+                backend = backend,
+            )
         }
+        val exact = hasHouseNumber(query) && candidate.precision == AddressPrecision.HOUSE
+        return DestinationResolution.Resolved(
+            RouteDestination.Coordinates(lat, lon, candidate.formatted),
+            approximate = !exact,
+            candidate = candidate,
+            backend = backend,
+        )
     }
 
     private fun resolvedCoordinates(lat: Double, lon: Double, label: String): DestinationResolution =
@@ -288,6 +356,11 @@ internal class DestinationResolver(
     }
 
     private companion object {
+        const val TAG = "DestinationResolver"
+
+        /** Log placeholder for a slot without a stored coordinate precision. */
+        const val NONE_PRECISION = "none"
+
         val COORDINATES = Regex("""(-?\d{1,3}(?:\.\d+)?)\s*[,;]\s*(-?\d{1,3}(?:\.\d+)?)""")
     }
 }

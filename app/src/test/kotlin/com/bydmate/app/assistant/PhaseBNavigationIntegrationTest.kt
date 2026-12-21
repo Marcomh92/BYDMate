@@ -9,6 +9,7 @@ import com.bydmate.app.agent.nav.NavigationProviderResolver
 import com.bydmate.app.agent.nav.NavigationResult
 import com.bydmate.app.agent.nav.NavigationStateStore
 import com.bydmate.app.agent.nav.NavigationUriLauncher
+import com.bydmate.app.agent.place.AddressPrecision
 import com.bydmate.app.agent.poi.RouteAnchor
 import com.bydmate.app.assistant.capabilities.navigation.NavigateTool
 import com.bydmate.app.assistant.core.AssistantSettings
@@ -37,6 +38,7 @@ import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -172,7 +174,13 @@ class PhaseBNavigationIntegrationTest {
     fun `text-only start through the tool reports approximate with its hint and commits the re-geocoded coordinates`() = runTest {
         val f = Fixture(backgroundScope)
         coEvery { f.geocode.resolve(any()) } returns AddressResolveOutcome.Unresolved
-        coEvery { f.geocode.anchor(any()) } returns RouteAnchor(lat = 52.420, lon = 4.608)
+        // D3.5: the re-geocode commits only at HOUSE/STREET precision — a street-level
+        // anchor for the town text is precise enough to arm the arrival gate.
+        coEvery { f.geocode.anchor(any()) } returns RouteAnchor(
+            lat = 52.420,
+            lon = 4.608,
+            precision = AddressPrecision.STREET,
+        )
         val scope = ScopeFixture()
 
         val result = f.tool.execute(
@@ -199,6 +207,45 @@ class PhaseBNavigationIntegrationTest {
             52.420,
             tracked?.destinationLat ?: -1.0,
             0.0,
+        )
+    }
+
+    // D3.5 negative companion: an AREA-precision re-geocode must NOT commit coordinates
+    // onto the tracked route (a town-centre point can never arm the 80 m arrival gate),
+    // while the approximate/hint outcome of the text-only start stays unchanged.
+    @Test
+    fun `text-only start with an area precision re-geocode keeps the destination label but commits no coordinates`() = runTest {
+        val f = Fixture(backgroundScope)
+        coEvery { f.geocode.resolve(any()) } returns AddressResolveOutcome.Unresolved
+        coEvery { f.geocode.anchor(any()) } returns RouteAnchor(
+            lat = 52.420,
+            lon = 4.608,
+            precision = AddressPrecision.AREA,
+        )
+        val scope = ScopeFixture()
+
+        val result = f.tool.execute(
+            validatedArgs(f.tool, """{"to":"Dorpsstraat Bloemendaal"}"""),
+            scope.context(),
+        )
+
+        val body = json(result)
+        assertEquals("started", body.getString("status"))
+        assertTrue("a text-only start is approximate", body.getBoolean("approximate"))
+        assertTrue(
+            "the hint names what was used, was: ${body.optString("hint")}",
+            body.getString("hint").contains("Dorpsstraat Bloemendaal"),
+        )
+        val tracked = f.state.current()
+        assertNotNull("the started route is tracked", tracked)
+        assertNull(
+            "an AREA re-geocode leaves the anchor coordinates unset",
+            tracked?.destinationLat,
+        )
+        assertNull(tracked?.destinationLon)
+        assertTrue(
+            "the destination label is kept, was: ${tracked?.destination}",
+            tracked?.destination?.contains("Dorpsstraat") == true,
         )
     }
 
@@ -236,8 +283,11 @@ class PhaseBNavigationIntegrationTest {
         assertEquals("the estimate was attempted once, inside the post-launch budget", 1, f.travelTime.requests.size)
     }
 
+    // D2.3 legs (the fixture starter's default strategy): the via stop resolves through the
+    // same chain, then guidance launches to that stop alone as coordinates — the provider
+    // never sees waypoints next to a guidance start.
     @Test
-    fun `via stops resolve through the same chain and reach the provider as coordinates`() = runTest {
+    fun `via stops resolve through the same chain and legs launches to the first stop`() = runTest {
         val f = Fixture(backgroundScope)
         coEvery { f.geocode.resolve(any()) } coAnswers {
             val query = firstArg<String>()
@@ -270,8 +320,15 @@ class PhaseBNavigationIntegrationTest {
 
         assertEquals("started", result.status)
         val start = f.commands.single() as NavigationCommand.Start
-        assertEquals("52.387,4.646", start.destination)
-        assertEquals("the via stop is forwarded geocoded, not as raw text", listOf("52.378,4.9"), start.waypoints)
+        assertEquals("legs guidance starts at the geocoded via stop, not raw text", "52.378,4.9", start.destination)
+        assertEquals("a guidance start carries no waypoints (D2.1)", emptyList<String>(), start.waypoints)
+        val body = json(result)
+        assertEquals("legs", body.getString("mode"))
+        assertEquals("Stationsplein 11, Amsterdam", body.getString("guiding_to"))
+        assertFalse(body.getBoolean("relaunched"))
+        assertEquals("Kerkstraat 12, Haarlem", f.state.current()?.destination)
+        assertEquals("Stationsplein 11, Amsterdam", f.state.current()?.currentTarget?.label)
+        assertEquals(listOf("Kerkstraat 12, Haarlem"), f.state.current()?.remainingStops?.map { it.label })
     }
 
     // --- M2: Home/Work keyword language scope through DestinationResolver wiring ---

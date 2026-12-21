@@ -1121,6 +1121,103 @@ class MemoryStoreServiceTest {
         assertNull(resolved.placeId)
     }
 
+    // --- D3.3 coord_precision in memory v3 JSON ---
+
+    @Test
+    fun `v3 json without coord_precision loads as legacy and unknown values behave the same`() {
+        val json = """{"v":3,"nextFactId":1,"places":[
+            {"label":"home","address":"Kerkstraat 12, Haarlem","lat":52.38,"lon":4.65,"updatedAt":0},
+            {"label":"work","address":"Stationsplein 11","lat":52.37,"lon":4.89,"updatedAt":0,"coord_precision":"BOGUS"},
+            {"label":"gym","address":"Gymkwartier 3","lat":52.1,"lon":5.1,"updatedAt":0,"coord_precision":"house"},
+            {"label":"cottage","address":"Dune path 1","lat":52.2,"lon":5.2,"updatedAt":0,"coord_precision":"EXACT"}
+        ],"comfort":{},"facts":[],"clearedPlaces":[]}"""
+        val prefs = FakeSharedPreferences().seed(AssistantSettings.KEY_MEMORY_V3, json)
+        val f = Fixture(prefs = prefs)
+
+        val legacy = f.store.placeSlot("home")!!
+        assertNull("an absent coord_precision is legacy/unknown (D3.3)", legacy.coordPrecision)
+        assertEquals(52.38, legacy.lat)
+        assertNull("an unknown stored precision normalizes to legacy", f.store.placeSlot("work")?.coordPrecision)
+        assertEquals("HOUSE", f.store.placeSlot("gym")?.coordPrecision)
+        assertEquals("EXACT", f.store.placeSlot("cottage")?.coordPrecision)
+    }
+
+    @Test
+    fun `coord precision round-trips through a store rebuild and only exact or house are stored`() = runTest {
+        val f = Fixture()
+        f.store.savePlaceSlot(
+            PlaceSlotWrite(
+                "home", "Kerkstraat 12, Haarlem", 52.38, 4.65,
+                source = "driver", coordPrecision = "HOUSE",
+            ),
+        )
+        // The store layer keeps coordinates for any write; dropping weak coordinates for a
+        // house-number address is the tool/Settings layer's job (keepsSlotCoordinates).
+        f.store.savePlaceSlot(
+            PlaceSlotWrite(
+                "work", "Stationsplein 11", 52.37, 4.89,
+                source = "driver", coordPrecision = "AREA",
+            ),
+        )
+        f.store.savePlaceSlot(
+            PlaceSlotWrite(
+                "cottage", "Dune path 1", null, null,
+                source = "driver", coordPrecision = "EXACT",
+            ),
+        )
+
+        val rebuilt = MemoryStore(f.prefs, f.settings, f.repository, clock = { Fixture.NOW_MS })
+        assertEquals("HOUSE", rebuilt.placeSlot("home")?.coordPrecision)
+        val work = rebuilt.placeSlot("work")!!
+        assertEquals(52.37, work.lat)
+        assertNull("AREA is never stored as a slot precision", work.coordPrecision)
+        assertNull(
+            "a text-only write carries no coord precision",
+            rebuilt.placeSlot("cottage")?.coordPrecision,
+        )
+    }
+
+    @Test
+    fun `linked place mirror row keeps the slot coord precision including legacy null`() = runTest {
+        val f = Fixture()
+        val legacySaved = f.store.savePlaceSlot(
+            PlaceSlotWrite("home", "Kerkstraat 12, Haarlem", 52.38, 4.65, source = "driver"),
+        ) as PlaceSlotSaveOutcome.Saved
+        val houseSaved = f.store.savePlaceSlot(
+            PlaceSlotWrite(
+                "work", "Stationsplein 11", 52.37, 4.89,
+                source = "driver", coordPrecision = "HOUSE",
+            ),
+        ) as PlaceSlotSaveOutcome.Saved
+        assertNotNull(legacySaved.slot.placeId)
+        assertNotNull(houseSaved.slot.placeId)
+
+        // The linked rows hold the slots' own coordinates (a mirror, not a Places edit):
+        // a legacy slot stays legacy so Google routing still goes by its address text (D3.4).
+        assertNull(f.store.placeSlotResolved("home")?.coordPrecision)
+        assertEquals("HOUSE", f.store.placeSlotResolved("work")?.coordPrecision)
+    }
+
+    @Test
+    fun `linked place row with different coordinates resolves as exact`() = runTest {
+        val f = Fixture()
+        val saved = f.store.savePlaceSlot(
+            PlaceSlotWrite("home", "Kerkstraat 12, Haarlem", 52.38, 4.65, source = "driver"),
+        ) as PlaceSlotSaveOutcome.Saved
+        val row = f.placeDao.getById(saved.slot.placeId!!)!!
+        f.placeDao.update(row.copy(lat = 53.0, lon = 6.0))
+
+        val resolved = f.store.placeSlotResolved("home")!!
+
+        assertEquals(53.0, resolved.lat)
+        assertEquals(
+            "a Places-screen edit or map pick differs from the stored slot, so it is EXACT (D3.3)",
+            "EXACT",
+            resolved.coordPrecision,
+        )
+        assertNull("the stored slot copy keeps its legacy precision", f.store.placeSlot("home")?.coordPrecision)
+    }
+
     @Test
     fun `blank legacy payload marks done and purges both legacy keys`() = runTest {
         val f = Fixture()

@@ -11,6 +11,7 @@ import com.bydmate.app.assistant.core.Conversation
 import com.bydmate.app.assistant.core.ConversationEvents
 import com.bydmate.app.assistant.core.ConversationStore
 import com.bydmate.app.assistant.core.TurnInput
+import com.bydmate.app.assistant.core.dialString
 import com.bydmate.app.assistant.entities.Entity
 import com.bydmate.app.assistant.ports.DialOutcome
 import com.bydmate.app.assistant.ports.DialPreflight
@@ -308,7 +309,11 @@ class CardActionRunner @Inject constructor(
         }
     }
 
-    /** Announces and dials a confirmed call; records the lifecycle event or the failed reason. */
+    /**
+     * Announces and dials a confirmed call; records the lifecycle event or the failed reason.
+     * The preflight and the [DialRequest] carry the entity's raw stored number — [dialString]
+     * only decides whether it is dialable, and the dialer boundary derives the dialed string.
+     */
     private suspend fun confirmCall(
         card: ConfirmationCard,
         buttonLabel: String,
@@ -318,23 +323,23 @@ class CardActionRunner @Inject constructor(
         val target = card.target as? ActionTarget.Entity
         val entity = target?.let { binding.entities.get(it.ref) }
         val number = entity?.let { resolveNumber(it, numberIndex) }
-        val dialable = number?.let { dialableNumber(it.number) }
-        if (number == null || dialable == null) {
+        if (number == null || dialString(number.number) == null) {
             failConfirmed(card, buttonLabel, if (entity == null) "no_target" else "no_number")
             return
         }
-        val preflight = runCatching { dialer.preflight(dialable) }.getOrNull()
+        val rawNumber = number.number
+        val preflight = runCatching { dialer.preflight(rawNumber) }.getOrNull()
         val mode = when (preflight) {
             DialPreflight.DirectCall -> DialMode.CALL
             DialPreflight.DialScreenOnly -> DialMode.DIAL_SCREEN
             DialPreflight.PermissionDenied, DialPreflight.Failed, null -> {
                 val failed = if (preflight == DialPreflight.Failed) DialOutcome.Failed else DialOutcome.PermissionDenied
-                stage.onDialOutcome(DialRequest(dialable, number.name, number.label, DialMode.CALL), failed)
+                stage.onDialOutcome(DialRequest(rawNumber, number.name, number.label, DialMode.CALL), failed)
                 bridge.closeVoiceSession()
                 return
             }
         }
-        val request = DialRequest(dialable, number.name, number.label, mode)
+        val request = DialRequest(rawNumber, number.name, number.label, mode)
         engine.recordEvent(ConversationEvents.cardButtonResult(card.id, buttonLabel, CALLING_STATUS))
         stage.announceCall(CallAnnouncement(number.name, number.label), request)
     }

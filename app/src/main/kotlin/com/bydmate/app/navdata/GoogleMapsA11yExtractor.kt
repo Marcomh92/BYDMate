@@ -65,10 +65,21 @@ internal object GoogleMapsA11yExtractor {
         var truncated = false
     }
 
-    fun read(root: AccessibilityNodeInfo?): Result {
+    /** Reads the tree without the optional text observer; equivalent to `read(root, null)`. */
+    fun read(root: AccessibilityNodeInfo?): Result = read(root, null)
+
+    /**
+     * Reads the tree; when [onTexts] is non-null it is invoked once after the walk with every
+     * visited text as `"node_<id>" to text`, before any [Result] is built.
+     */
+    internal fun read(
+        root: AccessibilityNodeInfo?,
+        onTexts: ((List<Pair<String, String>>) -> Unit)?,
+    ): Result {
         if (root == null) return Result.None(0, false)
         val walk = Walk()
         walkNode(root, walk, parentId = -1, ancestors = emptyList(), depth = 0, siblingIndex = 0, inScrollable = false)
+        onTexts?.invoke(walk.texts.map { "node_${it.id}" to it.text })
         // A summary line ("Прибытие 12:34") can match the dictionary before the maneuver card is
         // reached, so take the first instruction that actually has a distance, not the first one.
         val coupled = walk.instructions.firstNotNullOfOrNull { instruction ->
