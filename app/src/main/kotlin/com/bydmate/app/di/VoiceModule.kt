@@ -24,6 +24,7 @@ import com.bydmate.app.voice.online.MiniMaxTtsBackend
 import com.bydmate.app.voice.online.OnlineProviderCatalog
 import com.bydmate.app.voice.online.OnlineTtsFailureKind
 import com.bydmate.app.voice.online.OnlineTtsFailureNotifier
+import com.bydmate.app.voice.online.OnlineTtsFailureOutcome
 import com.bydmate.app.voice.online.OnlineVoiceCatalog
 import com.bydmate.app.voice.online.OpenRouterSttClient
 import com.bydmate.app.voice.online.OpenRouterTtsBackend
@@ -64,6 +65,13 @@ internal fun failureReasonRes(kind: OnlineTtsFailureKind): Int = when (kind) {
     OnlineTtsFailureKind.GOOGLE_KEY_RESTRICTED -> R.string.tts_online_failed_google_key_restricted
     OnlineTtsFailureKind.GOOGLE_KEY_TYPE_UNSUPPORTED -> R.string.tts_online_failed_google_key_type
     OnlineTtsFailureKind.OTHER -> R.string.tts_online_failed_other
+}
+
+/** The toast clause that says what covered the rest of a reply the online voice failed to speak. */
+internal fun failureOutcomeRes(outcome: OnlineTtsFailureOutcome): Int = when (outcome) {
+    OnlineTtsFailureOutcome.LOCAL -> R.string.tts_online_failed_spoken_local
+    OnlineTtsFailureOutcome.SILENT -> R.string.tts_online_failed_silent
+    OnlineTtsFailureOutcome.PARTIAL -> R.string.tts_online_failed_partial
 }
 
 @Module
@@ -211,16 +219,15 @@ object VoiceModule {
             route = { VoiceAudioPrefs.outputRoute(prefs()) },
             speechStream = speechStream,
         )
-        // Tells the driver why the online voice went quiet, once per voice and reason.
-        val failureNotifier = OnlineTtsFailureNotifier { kind, spokenOffline ->
+        // Tells the driver why the online voice went quiet, once per voice and reason, and what
+        // covered the rest of the reply.
+        val failureNotifier = OnlineTtsFailureNotifier { kind, outcome ->
             Handler(Looper.getMainLooper()).post {
                 runCatching {
                     val localized = ctx.appLocalizedContext()
                     val reason = localized.getString(failureReasonRes(kind))
-                    val outcome = localized.getString(
-                        if (spokenOffline) R.string.tts_online_failed_spoken_local else R.string.tts_online_failed_silent,
-                    )
-                    Toast.makeText(localized, "$reason $outcome", Toast.LENGTH_LONG).show()
+                    val outcomeText = localized.getString(failureOutcomeRes(outcome))
+                    Toast.makeText(localized, "$reason $outcomeText", Toast.LENGTH_LONG).show()
                 }.onFailure { Log.w("VoiceModule", "online tts failure toast failed", it) }
             }
         }
@@ -240,6 +247,7 @@ object VoiceModule {
                     effectiveTtsSource(migrated, gender, lang)
                 },
                 selectedGender = { if (prefs().getString("agent_gender", "m") == "f") TtsGender.FEMALE else TtsGender.MALE },
+                selectedLanguage = languageFor(prefs),
                 precachePhrases = {
                     val p = prefs()
                     val lang = VoiceLanguage.fromCode(p.getString(VoiceLanguage.PREF_KEY, null))
@@ -310,7 +318,8 @@ object VoiceModule {
                     modelFor = modelFor(prefs, OnlineVoiceCatalog.GEMINI),
                 ),
             ),
-            // Chirp 3: HD speaks Cloud Text-to-Speech REST per clause using the same Google key.
+            // Chirp 3: HD speaks the full reply text in one Cloud Text-to-Speech REST request
+            // using the same Google key.
             CloudTtsChirpBackend(
                 voiceFor = onlineVoiceFor(prefs, OnlineVoiceCatalog.CHIRP),
                 languageFor = languageFor(prefs),

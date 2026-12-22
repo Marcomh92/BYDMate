@@ -13,11 +13,13 @@ import org.junit.Test
 class PhoneNumbersTest {
 
     @Test
-    fun `dialableNumber keeps digits and a leading plus and rejects digit-free text`() {
+    fun `dialableNumber returns the dialString form and rejects numbers with no dialable digit`() {
         assertEquals("+31612344821", dialableNumber("+31 6 1234 4821"))
         assertEquals("0205550102", dialableNumber(" 020 555 0102 "))
         assertEquals("+123", dialableNumber("+abc123"))
         assertEquals("123", dialableNumber("call 123 now"))
+        assertEquals("*123#", dialableNumber("*123#"))
+        assertNull(dialableNumber("00"))
         assertNull(dialableNumber(null))
         assertNull(dialableNumber("   "))
         assertNull(dialableNumber("no digits here"))
@@ -34,6 +36,8 @@ class PhoneNumbersTest {
             "8 (916) 123-45-67" to "89161234567",
             "+7 916 123-45-67" to "+79161234567",
             "*123#" to "*123#",
+            "+31 (0)6 12345678" to "+31612345678",
+            "0031 (0)6 12345678" to "+31612345678",
         )
         for ((raw, expected) in table) {
             assertEquals("raw stored number $raw", expected, dialString(raw))
@@ -51,5 +55,22 @@ class PhoneNumbersTest {
         assertNull(dialString("*#"))
         // A bare international prefix converts to a lone `+`, which holds no digit either.
         assertNull(dialString("00"))
+    }
+
+    @Test
+    fun `dialableNumber agrees with dialString on every dialability verdict`() {
+        // AC3 contract pin: guards against re-introducing a second dialability rule in
+        // dialableNumber (the value tables above already pin the concrete verdicts).
+        val raws = listOf(
+            "+31 (0)6 12345678",
+            "0031 (0)6 12345678",
+            "*123#",
+            "00",
+            "no digits here",
+            null,
+        )
+        for (raw in raws) {
+            assertEquals("raw stored number $raw", dialString(raw), dialableNumber(raw))
+        }
     }
 }

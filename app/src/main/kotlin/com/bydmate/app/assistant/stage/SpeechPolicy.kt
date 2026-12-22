@@ -6,12 +6,15 @@ import com.bydmate.app.assistant.core.ReplyStyle
 import com.bydmate.app.assistant.core.TurnOrigin
 import com.bydmate.app.assistant.core.TurnOutcome
 import com.bydmate.app.assistant.core.TurnOutput
+import com.bydmate.app.voice.SpokenTextSanitizer
 import com.bydmate.app.voice.VoiceLanguage
 
 /** The logged cut of a final reply by the length backstop (Section 4.10). */
 data class ReplyTrim(val originalChars: Int, val keptChars: Int, val reason: String)
 
-/** The final reply after the length backstop: [spoken] goes to TTS, [displayed] is the transcript text. */
+/** The final reply after the length backstop: [spoken] is the sanitized TTS text (falling back
+ *  to the trimmed backstop text when sanitization leaves nothing speakable); [displayed] is the
+ *  trimmed raw transcript text. */
 data class SpokenReply(val spoken: String, val displayed: String, val trim: ReplyTrim? = null)
 
 /** What the Stage speaks as the main message of one turn (Section 4.10, AV-14). */
@@ -39,6 +42,8 @@ sealed interface TurnSpeechPlan {
  * is moving to [AssistantBudgets.BRIEF_MOVING_MAX_SENTENCES] sentences or
  * [AssistantBudgets.BRIEF_MOVING_MAX_WORDS] words, whichever ends first; the rest stays in the
  * transcript only and the cut is logged in the turn's trace through `TurnTrace.lengthTrim`.
+ * Only the spoken variant of a final reply is sanitized for TTS ([SpokenTextSanitizer]);
+ * [SpokenReply.displayed] stays raw for the transcript.
  */
 class SpeechPolicy(private val phrases: PhraseCatalog) {
 
@@ -48,7 +53,9 @@ class SpeechPolicy(private val phrases: PhraseCatalog) {
      *
      * A typed turn ([TurnOrigin.TYPED]) is displayed only: the plan is still produced for the
      * transcript, but the length backstop is not applied and the trace records no trim, so the G1
-     * trim metric counts only replies the backstop could actually shorten.
+     * trim metric counts only replies the backstop could actually shorten. Its
+     * [SpokenReply.spoken] is sanitized like any [TurnSpeechPlan.Reply], but Stage never speaks a
+     * typed turn.
      */
     fun plan(
         output: TurnOutput,
@@ -62,10 +69,24 @@ class SpeechPolicy(private val phrases: PhraseCatalog) {
         TurnOutcome.COMPLETED -> completedPlan(output, language, replyStyle, announceCalls, moving)
     }
 
-    /** Applies the length backstop of Section 4.10 to a final reply [text]. */
-    fun replyForSpeech(text: String, replyStyle: ReplyStyle, moving: Boolean): SpokenReply {
+    /**
+     * Applies the length backstop of Section 4.10 to a final reply [text], then sanitizes the
+     * spoken variant for TTS with [SpokenTextSanitizer] for [language] (the backstop itself is
+     * language-independent). [SpokenReply.displayed] stays the raw trimmed reply; when
+     * sanitization leaves nothing speakable, [SpokenReply.spoken] falls back to the trimmed
+     * backstop result so the reply still starts audio. The default [language] exists for direct
+     * callers; [plan] always passes the turn language.
+     */
+    fun replyForSpeech(
+        text: String,
+        replyStyle: ReplyStyle,
+        moving: Boolean,
+        language: VoiceLanguage = VoiceLanguage.RU,
+    ): SpokenReply {
         val full = text.trim()
-        if (replyStyle != ReplyStyle.BRIEF || !moving) return SpokenReply(full, full)
+        if (replyStyle != ReplyStyle.BRIEF || !moving) {
+            return SpokenReply(spoken = sanitizeSpoken(full, language), displayed = full)
+        }
         val sentences = splitSentences(full)
         val maxSentences = AssistantBudgets.BRIEF_MOVING_MAX_SENTENCES
         var kept = full
@@ -80,9 +101,13 @@ class SpeechPolicy(private val phrases: PhraseCatalog) {
             kept = words.take(maxWords).joinToString(" ")
             reason = "brief reply while moving: kept $maxWords words"
         }
-        if (reason == null) return SpokenReply(full, full)
-        return SpokenReply(spoken = kept, displayed = full, trim = ReplyTrim(full.length, kept.length, reason))
+        val trim = reason?.let { ReplyTrim(full.length, kept.length, it) }
+        return SpokenReply(spoken = sanitizeSpoken(kept, language), displayed = full, trim = trim)
     }
+
+    /** Strips spoken formatting, falling back to trimmed raw [text] when nothing speakable remains. */
+    private fun sanitizeSpoken(text: String, language: VoiceLanguage): String =
+        SpokenTextSanitizer.sanitize(text, language).ifBlank { text.trim() }
 
     private fun failurePlan(output: TurnOutput, language: VoiceLanguage): TurnSpeechPlan {
         val failure = output.failure ?: AssistantFailure.INTERNAL_ERROR
@@ -99,7 +124,11 @@ class SpeechPolicy(private val phrases: PhraseCatalog) {
         val reply = output.finalReply?.trim().orEmpty()
         if (reply.isNotEmpty()) {
             val speaks = output.origin != TurnOrigin.TYPED
-            val spoken = if (speaks) replyForSpeech(reply, replyStyle, moving) else SpokenReply(reply, reply)
+            val spoken = if (speaks) {
+                replyForSpeech(reply, replyStyle, moving, language)
+            } else {
+                SpokenReply(spoken = sanitizeSpoken(reply, language), displayed = reply)
+            }
             spoken.trim?.let { output.trace.lengthTrim(it.originalChars, it.keptChars, it.reason) }
             return TurnSpeechPlan.Reply(spoken)
         }

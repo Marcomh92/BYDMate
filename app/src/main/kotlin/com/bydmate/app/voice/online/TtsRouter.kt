@@ -4,13 +4,15 @@ import android.util.Log
 import com.bydmate.app.diagnostics.Trace
 import com.bydmate.app.diagnostics.TraceArea
 import com.bydmate.app.voice.SpeechMessageEvents
+import com.bydmate.app.voice.SpokenTextSanitizer
 import com.bydmate.app.voice.StreamProgress
 import com.bydmate.app.voice.TtsEngine
 import com.bydmate.app.voice.TtsGender
+import com.bydmate.app.voice.VoiceLanguage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -29,25 +31,39 @@ import java.io.IOException
 import java.util.concurrent.BlockingQueue
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
-/** Wraps an offline [TtsEngine] (the Sherpa/Piper voice) and, when an online source is selected,
- *  speaks through a cloud [OnlineTtsBackend]. Online playback streams clauses live; a failed
- *  clause is retried/reconnected on the same provider (bounded per clause and per reply) and only
- *  then is the exact remainder spoken by the offline engine (silent only when it is unavailable,
- *  e.g. its model is not downloaded; the text stays visible in the orb dialog). [onOnlineFailure]
- *  hears about the failure once per reply. The offline engine is always the delegate for
- *  stop/speaking/audible/reload, so barge-in and the mic-mute machinery stay exactly as they are
- *  today regardless of which source spoke. */
-class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambdas plus test seams
+/**
+ * Wraps an offline [TtsEngine] (the Sherpa/Piper voice) and, when an online source is selected,
+ * speaks each output message through a cloud [OnlineTtsBackend] in ONE request from the full
+ * sanitized message text (see [OnlineTtsBackend] for the whole-message contract).
+ *
+ * Every reply (or single `speak` / preview) calls [OnlineTtsBackend.bind] once; the bound speech
+ * fixes the phrase-cache identity, the TTFA identity and the synthesis transport. A message that
+ * fails before any audio of it was heard is retried once on the same provider (unless the failure
+ * is a Google project-setup error) and then handed, whole, to the warm local voice. A failure
+ * after audio was heard aborts the remainder silently, drops buffered chunks, reports
+ * [OnlineTtsFailureOutcome.PARTIAL] once and continues with the next message independently. A
+ * playback refusal (the engine wrote audio but ended the pump/refused the write) silences the
+ * rest without a report or fallback. [onOnlineFailure] hears about the failure once per reply.
+ *
+ * The offline engine is always the delegate for stop/speaking/audible/reload, so barge-in and the
+ * mic-mute machinery stay exactly as they are today regardless of which source spoke.
+ */
+@Suppress("TooManyFunctions", "LargeClass") // TtsEngine contract: one override per member plus routing helpers
+class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambdas and test seams
     private val delegate: TtsEngine,
     private val backends: List<OnlineTtsBackend> = emptyList(),
     private val selectedSource: () -> String = { OFFLINE },
     private val selectedGender: () -> TtsGender = { TtsGender.MALE },
+    /** Language the text sanitizer expands units for before online synthesis. */
+    private val selectedLanguage: () -> VoiceLanguage = { VoiceLanguage.RU },
     /** Short phrases worth synthesizing ahead of use (the persona's confirmation pools). */
     private val precachePhrases: () -> List<String> = { emptyList() },
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+    /** Test seam: upper bound per attempt's first-chunk/synthesis wait; production default
+     *  leaves [BoundSpeech.firstChunkDeadlineMs] authoritative (minOf with it). */
     private val synthTimeoutMs: Long = TtsTimeouts.UNARY_MS,
     /** App-private directory for the persisted phrase cache; null keeps phrases in memory only. */
     phraseDir: File? = null,
@@ -59,32 +75,79 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
 
     override val speaking: StateFlow<Boolean> = delegate.speaking
 
-    // Every online job still in flight (single speak() calls and agent reply queues), so stop()
-    // -- called on barge-in -- can never let a sentence still awaiting synthesis play out after
-    // the caller already considers speech stopped. Several speak() calls can overlap (an
-    // automation's consecutive "speak" actions), so one slot is not enough. Guarded by [inFlightLock];
-    // cancel handles run outside the lock (a job's completion handler removes itself under it).
+    // Every online job still in flight (single speak()/preview calls and agent reply queues), so
+    // stop() -- called on barge-in -- can never let speech still awaiting synthesis play out after
+    // the caller already considers speech stopped. Guarded by [inFlightLock]; cancel handles run
+    // outside the lock (a job's completion handler removes itself under it).
     private class InFlight(val isQueue: Boolean, val cancel: () -> Unit)
-    // Cancel handle of a preview's clause queue, set once the preview job created the queue.
-    private class PreviewQueueHolder { @Volatile var queue: OnlineSpeechQueue? = null }
+    // Cancel handle of a single speech/preview queue, set once the job created the queue.
+    private class SpeechQueueHolder { @Volatile var queue: OnlineSpeechQueue? = null }
     private val inFlightLock = Any()
     private val inFlight = mutableListOf<InFlight>()
+
+    // Consecutive single speak() calls (an automation's "speak" actions) run FIFO and never
+    // overlap; a preview, a reply queue or stop() cancels all of them.
+    private val singleLock = Any()
+    private var singleTail: Job? = null
+
+    /** Removes the matching in-flight entries and registers [add] in ONE critical section, returning
+     *  the removed entries so their cancel handles can run outside every lock. */
+    private fun mutateInFlight(add: InFlight?, which: (InFlight) -> Boolean): List<InFlight> =
+        synchronized(inFlightLock) {
+            inFlight.filter(which).also { inFlight.removeAll(it); if (add != null) inFlight += add }
+        }
 
     /** Removes the matching in-flight entries and registers [add] in ONE critical section (so two
      *  racing calls behave as if sequential: the later one always cancels the earlier), then runs
      *  the removed entries' cancel handles outside the lock. */
     private fun replaceInFlight(add: InFlight?, which: (InFlight) -> Boolean) {
-        val dropped = synchronized(inFlightLock) {
-            inFlight.filter(which).also { inFlight.removeAll(it); if (add != null) inFlight += add }
+        mutateInFlight(add, which).forEach { it.cancel() }
+    }
+
+    // Lazy: registered before it can run, so a stop() racing this call cancels it too. Reading the
+    // previous tail, replacing it and registering the in-flight entry are ONE critical section on
+    // [singleLock], so two concurrent callers chain in call order instead of both joining null.
+    // [supersedes] decides which other entries go; [onCancel] runs before the job cancel.
+    @Suppress("TooGenericExceptionCaught") // a failed single speech is logged, never escapes the scope
+    private fun launchSingleSpeech(
+        supersedes: (InFlight) -> Boolean = { it.isQueue },
+        onCancel: () -> Unit = {},
+        block: suspend () -> Unit,
+    ) {
+        val (job, dropped) = synchronized(singleLock) {
+            val prev = singleTail
+            val launched = scope.launch(start = CoroutineStart.LAZY) {
+                prev?.join()
+                currentCoroutineContext().ensureActive()
+                try {
+                    block()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    Log.w(TAG, "online single speech failed", e)
+                }
+            }
+            singleTail = launched
+            val entry = InFlight(isQueue = false) {
+                onCancel()
+                launched.cancel()
+            }
+            launched.invokeOnCompletion {
+                synchronized(inFlightLock) { inFlight.remove(entry) }
+                synchronized(singleLock) { if (singleTail === launched) singleTail = null }
+            }
+            launched to mutateInFlight(entry, supersedes)
         }
         dropped.forEach { it.cancel() }
+        job.start()
     }
 
     // Short phrases (persona confirmations) replay from memory instead of paying a network
-    // round-trip every time. The key carries source + gender + voice identity + text, so a switch
-    // of voice or source never replays the old voice; LRU-bounded so stray short replies cannot
-    // grow it. Disk is the second level: a phrase survives restarts and is synthesized once per voice.
-    private val phraseDisk = phraseDir?.let(::PhraseDiskCache)
+    // round-trip every time. The key carries source + gender + bound voice identity + text, so a
+    // switch of voice or source never replays the old voice; LRU-bounded so stray short replies
+    // cannot grow it. Disk is the second level: a phrase survives restarts and is synthesized once
+    // per voice.
+    private val phraseDisk = phraseDir?.let { PhraseDiskCache(it) }
     private val phraseCache = object : LinkedHashMap<String, TtsPcm>(16, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, TtsPcm>) =
             size > PHRASE_CACHE_ENTRIES
@@ -102,35 +165,58 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
 
     override fun speak(text: String, onAudioStarted: (() -> Unit)?): Boolean {
         if (text.isBlank()) return false
+        val spoken = sanitizeForSpeech(text)
         val backend = onlineBackend()
         Log.i(TAG, "route: source=${backend?.id ?: OFFLINE}")
-        if (backend == null) return delegate.speak(text, onAudioStarted)
-        launchSingleSpeech { speakOnline(backend, text, onAudioStarted) }
-        return true
-    }
-
-    /** Previews go through the clause-streamed pipeline (prefetch, first-chunk retry, local
-     *  fallback) when the online backend can stream, so the first clause plays while the rest
-     *  renders; other backends keep the unary [speak] path. A preview supersedes every earlier
-     *  preview, single [speak] and reply queue synchronously, and [stop] cancels it the same way. */
-    override fun speakPreview(text: String): Boolean {
-        if (text.isBlank()) return false
-        val backend = onlineBackend()
-        Log.i(TAG, "route: preview source=${backend?.id ?: OFFLINE}")
-        if (backend == null) return delegate.speak(text)
-        val holder = PreviewQueueHolder()
-        launchSingleSpeech(supersedes = { true }, onCancel = { holder.queue?.cancel() }) {
-            if (runCatching { backend.streamCapabilities() }.getOrNull() != null) {
-                speakStreamed(backend, text, holder)
-            } else {
-                speakOnline(backend, text, null)
-            }
+        if (backend == null) {
+            replaceInFlight(add = null) { true }
+            return delegate.speak(spoken, onAudioStarted)
+        }
+        val holder = SpeechQueueHolder()
+        launchSingleSpeech(onCancel = { holder.queue?.cancel() }) {
+            speakOnlineSingle(backend, spoken, QueueMode.SINGLE, holder, onAudioStarted)
         }
         return true
     }
 
-    private suspend fun speakStreamed(backend: OnlineTtsBackend, text: String, holder: PreviewQueueHolder) {
-        val queue = OnlineSpeechQueue(backend, isPreview = true)
+    /** Speaks a settings preview of the online voice as one whole-message request (streaming when
+     *  the bound backend streams). A preview supersedes every earlier preview, single [speak] and
+     *  reply queue synchronously, and [stop] cancels it the same way. */
+    override fun speakPreview(text: String): Boolean {
+        if (text.isBlank()) return false
+        val spoken = sanitizeForSpeech(text)
+        val backend = onlineBackend()
+        Log.i(TAG, "route: preview source=${backend?.id ?: OFFLINE}")
+        if (backend == null) {
+            replaceInFlight(add = null) { true }
+            return delegate.speak(spoken)
+        }
+        val holder = SpeechQueueHolder()
+        launchSingleSpeech(supersedes = { true }, onCancel = { holder.queue?.cancel() }) {
+            speakOnlineSingle(backend, spoken, QueueMode.PREVIEW, holder, onAudioStarted = null)
+        }
+        return true
+    }
+
+    /** Preview of a LOCAL voice row must bypass the online source and always speak through the
+     *  offline delegate, regardless of which source is currently selected. Text passes through
+     *  unchanged, as before: the online sanitizer runs for [speak], [speakPreview] and queued
+     *  replies only. */
+    override fun speakOffline(text: String): Boolean {
+        replaceInFlight(add = null) { true }
+        return delegate.speak(text)
+    }
+
+    /** Single online `speak`/preview path: one message through the same whole-message pipeline as a
+     *  reply queue (no SpeechSink events, preview TTFA logging or none for single speak). */
+    private suspend fun speakOnlineSingle(
+        backend: OnlineTtsBackend,
+        text: String,
+        mode: QueueMode,
+        holder: SpeechQueueHolder,
+        onAudioStarted: (() -> Unit)?,
+    ) {
+        val queue = OnlineSpeechQueue(backend, mode, onAudioStarted)
         holder.queue = queue
         try {
             // A cancel that ran before the queue was published could not reach it.
@@ -144,66 +230,15 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
         }
     }
 
-    // A new reply supersedes an agent reply queue still awaiting synthesis: its sentences must
-    // not play after (or between) the new audio. [supersedes] also decides which other entries
-    // go: by default a previous single speak() is left alone, so an automation's consecutive
-    // "speak" actions all still play. [onCancel] runs before the job is cancelled.
-    // Lazy: registered before it can run, so a stop() racing this call cancels it too.
-    private fun launchSingleSpeech(
-        supersedes: (InFlight) -> Boolean = { it.isQueue },
-        onCancel: () -> Unit = {},
-        block: suspend () -> Unit,
-    ) {
-        val job = scope.launch(start = CoroutineStart.LAZY) { block() }
-        val entry = InFlight(isQueue = false) {
-            onCancel()
-            job.cancel()
-        }
-        replaceInFlight(entry, supersedes)
-        job.invokeOnCompletion { synchronized(inFlightLock) { inFlight.remove(entry) } }
-        job.start()
-    }
-
-    /** Preview of a LOCAL voice row must bypass the online source and always speak through
-     *  the offline delegate, regardless of which source is currently selected. */
-    override fun speakOffline(text: String): Boolean = delegate.speak(text)
-
-    private suspend fun speakOnline(
-        backend: OnlineTtsBackend,
-        text: String,
-        onAudioStarted: (() -> Unit)?,
-    ) {
-        val result = synthesizeOnline(backend, text)
-        // A cache hit never suspends, so a stop() that already cancelled this job must be
-        // observed here or the interrupted phrase would still play.
-        currentCoroutineContext().ensureActive()
-        val pcm = result.getOrElse { cause ->
-            reportOnlineFailure(
-                backend,
-                cause,
-                spokenOffline = delegate.isReady() && delegate.speak(text, onAudioStarted),
-            )
-            return
-        }
-        val played = delegate.playPcm(pcm.samples, pcm.sampleRate, onAudioStarted)
-        Log.i(TAG, "online pcm: samples=${pcm.samples.size} rate=${pcm.sampleRate} played=$played")
-        if (!played) Log.w(TAG, "online playback failed; reply stays silent")
-    }
-
-    // One line per failed reply, at WARN so a user's log recording keeps the reason. The callback
-    // runs on a speech coroutine whose scope has no exception handler: it must never escape.
-    private fun reportOnlineFailure(backend: OnlineTtsBackend, cause: Throwable?, spokenOffline: Boolean) {
-        Log.w(TAG, "online voice failed: backend=${backend.id} spoken_offline=$spokenOffline cause=$cause")
-        runCatching { onOnlineFailure(OnlineTtsFailure(backend.id, cause, spokenOffline)) }
-            .onFailure { Log.w(TAG, "online failure callback failed", it) }
-    }
-
     override fun stop() {
         replaceInFlight(add = null) { true }
         delegate.stop()
     }
 
-    override fun reload() = delegate.reload()
+    override fun reload() {
+        replaceInFlight(add = null) { true }
+        delegate.reload()
+    }
 
     /** Loads the offline model ahead of time always: the online voice may drop mid-reply and the
      *  local engine must be warm then, not start loading while the driver waits. When an online
@@ -217,18 +252,32 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
     // One request at a time, in the background: a burst would compete with the driver's first
     // turn and risk the provider's rate limit. The first failure (no network yet at ignition,
     // 429, auth, a "success" without audio) stops the pass; the remaining phrases get cached on
-    // first use.
-    // Phrases already on disk (the usual case after the first start with this voice) cost no
-    // network call; only the missing ones are synthesized.
+    // first use. Phrases already on disk (the usual case after the first start with this voice)
+    // cost no network call; only the missing ones are synthesized.
     private suspend fun precache(backend: OnlineTtsBackend) {
-        if (!runCatching { backend.configured() }.getOrDefault(false)) return
-        val phrases = runCatching { precachePhrases() }.getOrDefault(emptyList())
+        val gender = selectedGender()
+        val bound = catchingCancellationAware { backend.bind(gender) }.getOrNull() ?: return
+        val phrases = catchingCancellationAware { precachePhrases() }.getOrDefault(emptyList())
         val hits = mutableMapOf<String, Int>()
-        val done = phrases.indexOfFirst { text ->
-            val hit = cachedPcm(phraseKey(backend, selectedGender(), text))
-            if (hit != null) hits.merge(hit.tier, 1, Int::plus)
-            hit == null && synthesizeOnline(backend, text).getOrNull()?.samples?.isNotEmpty() != true
-        }.let { if (it < 0) phrases.size else it }
+        var done = 0
+        var stopped = false
+        for (text in phrases) {
+            if (stopped) break
+            val key = phraseKey(bound, gender, text)
+            val hit = cachedPcm(key)
+            if (hit != null) {
+                hits.merge(hit.tier, 1, Int::plus)
+                done++
+            } else {
+                val pcm = synthesizeResult(bound, text).getOrNull()
+                if (pcm == null || pcm.samples.isEmpty()) {
+                    stopped = true
+                } else {
+                    cachePhrase(key, pcm)
+                    done++
+                }
+            }
+        }
         val memory = hits[TIER_MEMORY] ?: 0
         val disk = hits[TIER_DISK] ?: 0
         Log.i(
@@ -241,12 +290,12 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
 
     override fun prewarmNetwork() {
         val backend = onlineBackend() ?: return
-        scope.launch { runCatching { backend.prewarm() } }
+        scope.launch { catchingCancellationAware { backend.prewarm() } }
     }
 
     override fun prewarmNetwork(sourceId: String) {
         val backend = backends.find { it.id == sourceId } ?: return
-        scope.launch { runCatching { backend.prewarm() } }
+        scope.launch { catchingCancellationAware { backend.prewarm() } }
     }
 
     override fun audible(): Boolean = delegate.audible()
@@ -267,15 +316,17 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
         progress: StreamProgress?,
     ): Boolean = delegate.playPcmStream(chunks, sampleRate, progress)
 
-    /** For an online source, synthesis runs one sentence AHEAD of playback (prefetch), so the
-     *  network round-trip of sentence N+1 overlaps the playback of sentence N -- this removes
-     *  audible inter-sentence pauses. Playback order stays strict. A failed sentence and the rest
-     *  of the reply go to the offline voice. */
+    /** For an online source each output message is one request; the next message is prefetched
+     *  while the current one plays, and playback order stays strict. A failed message and the rest
+     *  of the reply go to the offline voice as whole messages. */
     override fun startQueue(): TtsEngine.SpeechQueue? {
         val backend = onlineBackend()
         Log.i(TAG, "route: source=${backend?.id ?: OFFLINE}")
-        if (backend == null) return delegate.startQueue()
-        val queue = OnlineSpeechQueue(backend)
+        if (backend == null) {
+            replaceInFlight(add = null) { true }
+            return delegate.startQueue()
+        }
+        val queue = OnlineSpeechQueue(backend, QueueMode.REPLY)
         // A new agent reply drops whatever online speech is still pending.
         replaceInFlight(InFlight(isQueue = true) { queue.cancel() }) { true }
         return queue
@@ -287,51 +338,27 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
         return backends.find { it.id == source }
     }
 
-    // One line per sentence: the network+synthesis leg of the reply latency, per backend.
-    private suspend fun synthesizeOnline(
-        backend: OnlineTtsBackend,
-        text: String,
-        onCacheHit: (() -> Unit)? = null,
-    ): Result<TtsPcm> {
-        val gender = selectedGender()
-        val key = phraseKey(backend, gender, text)
-        cachedPcm(key)?.let {
-            onCacheHit?.invoke()
-            Log.i(TAG, "online synth: backend=${backend.id} chars=${text.length} cached=${it.tier}")
-            return Result.success(it.pcm)
-        }
-        val startNs = System.nanoTime()
-        val result = synthesizeCatching(backend, text, gender)
-        val tookMs = elapsedMs(startNs)
-        Log.i(TAG, "online synth: backend=${backend.id} chars=${text.length} ms=$tookMs ok=${result.isSuccess}")
-        traceTts(backend, "synth", result.isSuccess, tookMs, tookMs)
-        result.onSuccess { cacheIfKeyStable(backend, gender, text, key, it) }
-        return result
+    // One line per failure, at WARN so a user's log recording keeps the reason. The callback runs
+    // on a speech coroutine whose scope has no exception handler: it must never escape. Single
+    // report site per reply: guarded by the queue's AtomicBoolean.
+    private fun reportOnlineFailure(backendId: String, cause: Throwable?, outcome: OnlineTtsFailureOutcome) {
+        Log.w(TAG, "online voice failed: backend=$backendId outcome=${outcome.name.lowercase()} cause=$cause")
+        runCatching { onOnlineFailure(OnlineTtsFailure(backendId, cause, outcome)) }
+            .onFailure { Log.w(TAG, "online failure callback failed", it) }
     }
 
-    /** [persist] is false when the backend cannot describe its voice: such a phrase could replay
-     *  a stale voice after a settings change, so it stays in memory only. */
+    /** [persist] is false when the bound speech cannot describe its voice: such a phrase could
+     *  replay a stale voice after a settings change, so it stays in memory only. */
     private class PhraseKey(val value: String, val text: String, val persist: Boolean)
 
     private class CacheHit(val pcm: TtsPcm, val tier: String)
 
-    private suspend fun phraseKey(backend: OnlineTtsBackend, gender: TtsGender, text: String): PhraseKey {
-        val identity = runCatching { backend.voiceIdentity(gender) }.getOrNull()
-        return PhraseKey("v$PHRASE_FORMAT|${backend.id}|$gender|${identity ?: "-"}|$text", text, identity != null)
-    }
-
-    // The voice identity a key carries can drift while synthesis is in flight (the user switches
-    // provider or voice mid-request): caching under the pre-synthesis key would then persist audio
-    // of the OLD voice under a key that, from now on, names the NEW voice -- permanently, since the
-    // disk file survives restarts. Recomputing the key right after synthesis and requiring both to
-    // match closes that window; a mismatch only skips caching, the audio just synthesized still plays.
-    private suspend fun cacheIfKeyStable(backend: OnlineTtsBackend, gender: TtsGender, text: String, before: PhraseKey, pcm: TtsPcm) {
-        val after = phraseKey(backend, gender, text)
-        if (after.value != before.value) {
-            Log.w(TAG, "voice identity changed mid-synthesis; not caching '${backend.id}' chars=${text.length}")
-            return
-        }
-        cachePhrase(before, pcm)
+    // The bound speech fixes the audio identity for the whole reply, so the key never has to be
+    // re-checked mid-request: a settings switch later starts a new bind and a new key.
+    private fun phraseKey(bound: BoundSpeech, gender: TtsGender, text: String): PhraseKey {
+        val identity = bound.identity
+        val value = "v$PHRASE_FORMAT|${bound.backendId}|$gender|${identity ?: "-"}|$text"
+        return PhraseKey(value, text, persist = identity != null)
     }
 
     // Memory first; a disk hit (one small file read, on the router's IO scope) is promoted to memory.
@@ -363,208 +390,124 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
     /** Test seam: entry count of the phrase cache. */
     internal fun phraseCacheSizeForTest(): Int = synchronized(phraseCache) { phraseCache.size }
 
-    /** One clause-time view of the engine: reports the frames actually rendered once the engine
-     *  settled this clause's stream. The value is relative to the stream call and drives the
-     *  resume offset, so a reconnect repeats at most the clause (or, with word timings, the word)
-     *  that was cut. */
-    private class SettledProgress(private val onFrameProgress: (Long) -> Unit) : StreamProgress {
-        @Volatile
-        var settledFrames: Long = 0L
-            private set
+    private fun deadlineMs(bound: BoundSpeech): Long = minOf(synthTimeoutMs, bound.firstChunkDeadlineMs)
 
-        // Synthesis progress is tracked by SessionStream.delivered in onStreamChunk; playback
-        // frame progress only signals the first audible write of this clause.
-        override fun onFramesWritten(frames: Long) = onFrameProgress(frames)
+    private fun firstChunkDeadline(bound: BoundSpeech, cause: Throwable? = null): IOException =
+        IOException("${bound.backendId} TTS: first chunk deadline", cause)
 
-        override fun onPlaybackSettled(frames: Long) {
-            settledFrames = frames
-        }
-    }
-
-    /** A clause request in flight: its chunk queue, terminal outcome, stream progress and the
-     *  job that feeds [chunks] (tracked in the queue's job set so cancel/fallback can stop it). */
-    private class ClauseSession(
-        val clause: SpeechClause,
-        val chunks: LinkedBlockingQueue<FloatArray>,
-        val sampleRate: Int,
-        val outcome: CompletableDeferred<ClauseFailure?>,
-        val job: Job,
-    ) {
-        val framesWritten = AtomicLong()
-        @Volatile var wordTimings: List<WordTiming>? = null
-        @Volatile var firstChunkAtNs: Long = 0L
-        @Volatile var firstChunkFromCache: Boolean = false
-
-        /** Records this clause's first chunk once; later chunks are ignored. */
-        fun recordFirstChunk(atNs: Long, fromCache: Boolean) {
-            if (firstChunkAtNs != 0L) return
-            firstChunkFromCache = fromCache
-            firstChunkAtNs = atNs
-        }
-    }
-
-    /** Mutable state of one streamed clause job, kept out of the coroutine body for readability. */
-    private class SessionStream(
-        val clause: SpeechClause,
-        val chunks: LinkedBlockingQueue<FloatArray>,
-        val outcome: CompletableDeferred<ClauseFailure?>,
-        val startedNs: Long,
-    ) {
-        val delivered = AtomicInteger(0)
-        val frames = AtomicLong(0)
-        val chunkLock = Any()
-        var firstChunkSeen = false
-        var keyBefore: PhraseKey? = null
-        var kept: MutableList<FloatArray>? = null
-        var session: ClauseSession? = null
-        var firstChunkMs = -1L
-    }
-
-    /** Why one clause did not come out online; [heard] = audio of it already committed. */
-    private class ClauseFailure(val cause: Throwable?, val heard: Boolean)
-
-    private class ClauseOutcome(val failure: ClauseFailure?, val settledFrames: Long, val sampleRate: Int)
-
-    /** Ordered queue input: text of one output message, or the boundary that ends it. */
-    private sealed interface QueueInput {
-        data class Text(val value: String) : QueueInput
-        data object MessageEnd : QueueInput
-    }
-
-    private class PrefetchedClause(val clause: SpeechClause, val session: ClauseSession?)
-
-    /** Trace: a synthesis/stream that failed, or kept the driver waiting for its first audio
-     *  longer than [Trace.SLOW_CALL_MS]. A long clause streams for long by design, so a stream is
-     *  judged by its first chunk. */
-    private fun traceTts(backend: OnlineTtsBackend, mode: String, ok: Boolean, firstAudioMs: Long, totalMs: Long) {
-        if (ok && firstAudioMs <= Trace.SLOW_CALL_MS) return
-        Trace.event(TraceArea.NET, "tts", "src" to backend.id, "mode" to mode, "ok" to ok,
-            "first_audio_ms" to firstAudioMs, "ms" to totalMs)
-    }
-
-    /** Renders the pause between two output messages as silence in the shared track and returns
-     *  the playback result (false = dead route, caller silences the reply). Using the streaming
-     *  playback path makes this call block until the silence drained and the track parked, so the
-     *  next clause's settled-frame accounting stays relative to its own audio (the silence is
-     *  never counted as part of that clause). The delegate applies the current playback speech
-     *  rate to the silence, matching how speech audio is paced. */
-    private fun insertInterMessagePause(rate: Int): Boolean {
-        val frames = (rate.toLong() * TtsEngine.INTER_MESSAGE_PAUSE_MS / 1000L).toInt()
-        if (frames <= 0) return true
-        val silence = LinkedBlockingQueue<FloatArray>()
-        silence.put(FloatArray(frames))
-        silence.put(END_OF_STREAM)
-        val played = delegate.playPcmStream(silence, rate)
-        Log.i(TAG, "inter-message pause: ms=${TtsEngine.INTER_MESSAGE_PAUSE_MS} played=$played")
-        return played
-    }
-
-    private suspend fun synthesizeCatching(backend: OnlineTtsBackend, text: String, gender: TtsGender): Result<TtsPcm> =
-        catchingWithTimeout { backend.synthesize(text, gender) }
-            .onFailure { Log.w(TAG, "online tts synth failed for '${backend.id}'", it) }
-
-    // Timeouts and ordinary failures come back as a failed Result (the caller switches to the
-    // offline voice); a structural cancellation (stop() tearing down this job on barge-in) must
-    // propagate instead, or the coroutine would carry on past the cancellation point and speak
-    // the interrupted reply anyway. The backend's exception is caught inside withTimeout: rethrown
-    // through it, it would arrive as a stack-trace-recovered copy instead of the original.
-    private suspend fun <T> catchingWithTimeout(block: suspend () -> T): Result<T> =
+    // One attempt's bounded unary synthesis wait. The per-attempt timeout becomes an IOException
+    // so it classifies as an unheard failure (retry then local); cancellation of the router job
+    // itself (stop/supersede) propagates as CancellationException.
+    private suspend fun <T> attemptWithTimeout(bound: BoundSpeech, block: suspend () -> T): T =
         try {
-            withTimeout(synthTimeoutMs) {
-                try {
-                    Result.success(block())
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Throwable) {
-                    Result.failure(e)
-                }
-            }
+            withTimeout(deadlineMs(bound)) { block() }
         } catch (e: TimeoutCancellationException) {
+            throw firstChunkDeadline(bound, e)
+        }
+
+    @Suppress("TooGenericExceptionCaught") // a failed phrase stops the pass; cancellation propagates
+    private suspend fun synthesizeResult(bound: BoundSpeech, text: String): Result<TtsPcm> =
+        try {
+            Result.success(attemptWithTimeout(bound) { bound.synthesize(text) })
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
             Result.failure(e)
         }
 
-    /** Online playback is clause-by-clause, live, with one clause prefetched while the current
-     *  one plays. A clause that fails before any audio is retried on the same provider; a clause
-     *  that drops after audio is re-issued from the ledger's resume point (at most that clause,
-     *  or the word when the provider supplies timings). Only when the provider is unusable or the
-     *  retry bounds are exhausted does the exact remainder go to the warm local queue. */
-    @Suppress("TooManyFunctions") // one clause state machine: segment/retry/stream/play/hand-off + message boundary
+    /** [runCatching] for a suspending background call: a normal failure becomes a failed [Result],
+     *  while coroutine cancellation is rethrown so scope teardown is never swallowed. */
+    @Suppress("TooGenericExceptionCaught") // background failure is returned; cancellation propagates
+    private suspend fun <T> catchingCancellationAware(block: suspend () -> T): Result<T> =
+        try {
+            Result.success(block())
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            Result.failure(e)
+        }
+
+    private fun sanitizeForSpeech(raw: String): String =
+        SpokenTextSanitizer.sanitize(raw, selectedLanguage()).ifBlank { raw.trim() }
+
+    /** Trace: a synthesis/stream that failed, or kept the driver waiting for its first audio
+     *  longer than [Trace.SLOW_CALL_MS]. A long reply streams for long by design, so a stream is
+     *  judged by its first chunk. */
+    private fun traceTts(bound: BoundSpeech, mode: String, ok: Boolean, firstAudioMs: Long, totalMs: Long) {
+        if (ok && firstAudioMs <= Trace.SLOW_CALL_MS) return
+        Trace.event(
+            TraceArea.NET, "tts", "src" to bound.backendId, "mode" to mode, "ok" to ok,
+            "first_audio_ms" to firstAudioMs, "ms" to totalMs,
+        )
+    }
+
+    private class BoundReply(val bound: BoundSpeech, val gender: TtsGender)
+
+    private class CancelState(
+        val first: Boolean,
+        val prefetchJob: Job?,
+        val prefetchedSession: MessageSession?,
+        val activeSession: MessageSession?,
+        val stopDelegate: Boolean,
+    )
+
+    @Suppress("TooManyFunctions", "LargeClass") // one reply's pipeline: SpeechQueue API, attempts, prefetch, fallback
     private inner class OnlineSpeechQueue(
         private val backend: OnlineTtsBackend,
-        private val isPreview: Boolean = false,
+        private val mode: QueueMode,
+        onAudioStarted: (() -> Unit)? = null,
     ) : TtsEngine.SpeechQueue {
         private val queueJob = SupervisorJob(scope.coroutineContext[Job])
         private val queueScope = CoroutineScope(scope.coroutineContext + queueJob)
         private val lock = Any()
+        private val handoffLock = Any()
+        // Serializes endMessage/finish sealing (so sanitized messages keep their id order) without
+        // holding [lock] during the sanitizer regexes; lock order is sealLock then lock.
+        private val sealLock = Any()
+        private val messages = Channel<QueuedMessage>(Channel.UNLIMITED)
+        private val messageEvents = SpeechMessageEvents()
+        private val current = StringBuilder()
+        private var nextMessageId = 0
+        private var finished = false
         private var superseded = false
         private var silenced = false
+        private var playbackStarted = false
         private var offline: TtsEngine.SpeechQueue? = null
-        private var previousClauseText: String? = null
-        private val recoveredClauses = mutableListOf<SpeechClause>()
-
-        private val pending = Channel<QueueInput>(Channel.UNLIMITED)
-        private val clauses = Channel<SpeechClause>(Channel.UNLIMITED) { lost ->
-            synchronized(lock) { if (!superseded) recoveredClauses += lost }
-        }
+        private var offlineFinished = false
+        private var fallingBack = false
         private var prefetchJob: Job? = null
-        private var prefetchClaimedClause: SpeechClause? = null
-        private var prefetchedSession: ClauseSession? = null
-        private val prefetchReady = Channel<Unit>(Channel.CONFLATED)
-        private val sessionJobs = mutableSetOf<Job>()
-        @Volatile private var speechStartListener: (() -> Unit)? = null
-        // Reply TTFA: T0 first clause enqueued, T3 first chunk of the clause currently playing,
-        // T4 first audio written (the first notifySpeechStart). Recorded once per reply.
+        private var prefetchClaimed: QueuedMessage? = null
+        private var prefetched: Prefetched? = null
+        private var activeSession: MessageSession? = null
+        private val handoffMessageIds = mutableListOf<Int>()
+
+        private val ttfaMode = when (mode) {
+            QueueMode.REPLY -> TtfaMode.REPLY
+            QueueMode.PREVIEW -> TtfaMode.PREVIEW
+            QueueMode.SINGLE -> TtfaMode.NONE
+        }
+        private val singleAudioStarted: (() -> Unit)? = onAudioStarted
+        @Volatile private var speechStartListener: (() -> Unit)? = onAudioStarted
+        @Volatile private var playingMessageId = -1
+        @Volatile private var activeBound: BoundSpeech? = null
         private val replyStartNs = AtomicLong(0L)
         private val firstChunkNs = AtomicLong(0L)
         private val firstChunkFromCache = AtomicBoolean(false)
-        @Volatile private var activeClauseId = -1
         private val ttfaRecorded = AtomicBoolean(false)
-        @Volatile private var replyIdentity: String? = null
-        // Whole-clause backends (one REST call per clause) get the longer first-chunk budget.
-        @Volatile private var firstChunkDeadlineMs = TtsTimeouts.FIRST_CHUNK_MS
-        private val retry = RetryPolicy()
-        private val streams = ClauseStreams()
-        private val messageEvents = SpeechMessageEvents()
-        // Message boundary (segmenter messageIndex) whose audio is current; -1 before any clause
-        // arrived. Written by the play job, read by the offline hand-off's drained bridge.
-        @Volatile private var playingMessageIndex = -1
-        // Offline fallback message ids (0, 1, ... handed-off groups) -> this queue's message ids.
-        private val handoffLock = Any()
-        private val handoffMessageIds = mutableListOf<Int>()
+        private val reported = AtomicBoolean(false)
+
         private val offlineMessageListener = object : TtsEngine.SpeechQueue.MessageListener {
             override fun onMessageAudioStart(id: Int) {
-                val mapped = handoffMessageIndex(id) ?: return
-                closeOnlineMessageBefore(mapped)
+                val mapped = handoffMessageId(id) ?: return
                 notifyMessageStart(mapped)
             }
 
             override fun onMessageAudioEnd(id: Int) {
-                val mapped = handoffMessageIndex(id) ?: return
-                closeOnlineMessageBefore(mapped)
+                val mapped = handoffMessageId(id) ?: return
                 notifyMessageEnd(mapped)
             }
 
             override fun onDrained() = finishMessageAudio()
-        }
-
-        @Suppress("TooGenericExceptionCaught") // a failed segmenter must only silence this reply
-        private val segmentJob: Job = queueScope.launch {
-            val segmenter = SpeechSegmenter()
-            try {
-                for (input in pending) {
-                    when (input) {
-                        is QueueInput.Text -> for (clause in segmenter.feed(input.value)) clauses.send(clause)
-                        QueueInput.MessageEnd -> for (clause in segmenter.endMessage()) clauses.send(clause)
-                    }
-                }
-                for (clause in segmenter.flush()) clauses.send(clause)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.w(TAG, "clause segmentation failed", e)
-            } finally {
-                clauses.close()
-            }
         }
 
         @Suppress("TooGenericExceptionCaught") // playback failures are logged, never crash the app
@@ -573,216 +516,64 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
                 playReply()
             } catch (e: CancellationException) {
                 throw e
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 Log.w(TAG, "online reply playback failed", e)
             } finally {
-                offline?.finish()
-                if (offline == null && queueJob.isActive) {
-                    // playPcm returns when the buffer write completed; the online message end and
-                    // drained must wait for the audio itself to play out (streaming and pause
-                    // paths already block until drained; the default engine hook is a no-op).
+                finishOfflineOnce()
+                val local = synchronized(lock) { offline }
+                if (local == null && queueJob.isActive) {
+                    // playPcm returns when the buffer write completed; the message end and drained
+                    // must wait for the audio itself to play out (streaming already blocks).
                     delegate.awaitPlaybackDrained()
                     finishMessageAudio()
                 }
             }
         }
 
-        @Suppress("CyclomaticComplexMethod") // linear clause/retry state machine; helpers below split its stages
-        private suspend fun playReply() {
-            replyIdentity = runCatching { backend.voiceIdentity(selectedGender()) }.getOrNull()
-            val capabilities = runCatching { backend.streamCapabilities() }.getOrNull()
-            val rate = capabilities?.sampleRate ?: DEFAULT_STREAM_RATE
-            if (capabilities?.wholeClausePerChunk == true) firstChunkDeadlineMs = TtsTimeouts.WHOLE_CLAUSE_FIRST_CHUNK_MS
-            var current = clauses.receiveCatching().getOrNull() ?: return
-            var currentMessageIndex = current.messageIndex
-            playingMessageIndex = currentMessageIndex
-            var lastPlayedRate = rate
-            var session: ClauseSession? =
-                if (capabilities != null) streams.startSession(current, rate, previousClauseText) else null
-            while (true) {
-                if (silenced) return
-                activeClauseId = current.id
-                if (capabilities != null && session == null) {
-                    session = streams.startSession(current, rate, previousClauseText)
-                }
-                session?.let(::adoptFirstChunk)
-                if (capabilities != null) streams.startPrefetch(rate, current)
-                val activeSession = session
-                val outcome = activeSession?.let { playStreamed(it) } ?: streams.playWholeClause(current)
-                session = null
-                if (outcome.failure == null) {
-                    synchronized(retry) { retry.onSuccess(current.id) }
-                    previousClauseText = current.text
-                    lastPlayedRate = outcome.sampleRate
-                } else {
-                    current = recoverClause(current, outcome, activeSession) ?: return
-                    continue
-                }
-                if (silenced) return
-                val next = receiveNext(capabilities) ?: return
-                current = next.clause
-                session = next.session
-                if (current.messageIndex != currentMessageIndex) {
-                    // Unary playPcm reports after its buffer write, seconds before the audio
-                    // drained; end the message only once the previous message's audio played out.
-                    delegate.awaitPlaybackDrained()
-                    if (synchronized(lock) { superseded } || silenced) return
-                    notifyMessageEnd(currentMessageIndex)
-                    if (!insertInterMessagePause(lastPlayedRate)) {
-                        silenced = true
-                        return
-                    }
-                    previousClauseText = null
-                    currentMessageIndex = current.messageIndex
-                    playingMessageIndex = currentMessageIndex
-                }
-            }
-        }
-
-        private suspend fun receiveNext(capabilities: StreamCapabilities?): PrefetchedClause? =
-            if (capabilities == null) {
-                clauses.receiveCatching().getOrNull()?.let { PrefetchedClause(it, null) }
-            } else {
-                streams.awaitPrefetch()
-            }
-
-        private suspend fun recoverClause(
-            clause: SpeechClause,
-            outcome: ClauseOutcome,
-            session: ClauseSession?,
-        ): SpeechClause? {
-            if (silenced) return null
-            val failure = outcome.failure ?: return clause
-            // A Google project/key setup problem cannot succeed on retry: report it right away.
-            val decision = if (hasGoogleSetupCause(failure.cause)) {
-                RetryDecision.LOCAL
-            } else {
-                synchronized(retry) { retry.onFailure(clause.id) }
-            }
-            val reconnects = synchronized(retry) { retry.totalReconnects() }
-            Log.w(
-                TAG,
-                "online clause failed: backend=${backend.id} chars=${clause.text.length} " +
-                    "heard=${failure.heard} decision=$decision reconnects=$reconnects",
-            )
-            if (decision == RetryDecision.LOCAL) {
-                switchToLocal(clause, failure.cause)
-                return null
-            }
-            val backoff = synchronized(retry) { retry.backoffMs(clause.id) }
-            if (backoff > 0) delay(backoff)
-            if (silenced) return null
-            return streams.resumeClause(clause, outcome, session)
-        }
-
-        private suspend fun playStreamed(session: ClauseSession): ClauseOutcome {
-            currentCoroutineContext().ensureActive() // see speakOnline
-            val started = AtomicBoolean(false)
-            val progress = SettledProgress { frames ->
-                if (frames > 0 && started.compareAndSet(false, true)) {
-                    notifySpeechStart()
-                    notifyMessageStart(session.clause.messageIndex)
-                }
-            }
-            val played = delegate.playPcmStream(session.chunks, session.sampleRate, progress)
-            if (!played && !session.outcome.isCompleted) {
-                // The device refused playback while the stream was still running: stop it now,
-                // don't wait for the clause to finish synthesizing into a dead track.
-                silenced = true
-                session.job.cancel(CancellationException("playback ended"))
-            }
-            val failure = session.outcome.await()
-            // A refusal by the audio device (no failure, or audio was already committed) ends the
-            // reply. A clause that failed before delivering any chunk is a synthesis failure: the
-            // engine reports the empty stream as "not played" too, but the router must retry it
-            // and eventually hand the remainder to the local voice instead of silencing the rest.
-            if (!played && (failure == null || failure.heard)) {
-                silenced = true
-                if (!session.job.isCompleted) session.job.cancel(CancellationException("playback ended"))
-            }
-            val settled = progress.settledFrames
-            Log.i(
-                TAG,
-                "online clause stream: chars=${session.clause.text.length} played=$played settled=$settled ok=${failure == null}",
-            )
-            if (failure != null) return ClauseOutcome(failure, settled, session.sampleRate)
-            if (!played) {
-                val cause = IOException("${backend.id} TTS: playback ended before the clause finished")
-                return ClauseOutcome(
-                    ClauseFailure(cause, heard = session.framesWritten.get() > 0 && settled > 0),
-                    settled,
-                    session.sampleRate,
-                )
-            }
-            return ClauseOutcome(null, settled, session.sampleRate)
-        }
-
-        /** Abandons the online voice for the exact unplayed remainder. The current clause may be
-         *  repeated (at most one), everything after it plays once. */
-        private suspend fun switchToLocal(clause: SpeechClause, cause: Throwable?) {
-            val queue = synchronized(lock) {
-                if (superseded || !delegate.isReady()) {
-                    null
-                } else {
-                    delegate.startQueue().also { offline = it }
-                }
-            }
-            queue?.setSpeechStartListener { notifySpeechStart(recordTtfa = false) }
-            queue?.setMessageListener(offlineMessageListener)
-            reportOnlineFailure(backend, cause, spokenOffline = queue != null)
-            val (claimed, claimedSession, lost) = streams.takePrefetchHandoff()
-            claimedSession?.job?.cancel(CancellationException("switching to local"))
-            val onlineJobs = synchronized(lock) { sessionJobs.toList().also { sessionJobs.clear() } }
-            onlineJobs.forEach { it.cancel() }
-            if (queue == null) return
-            // Hand the unplayed remainder to the local queue in clause order, preserving message
-            // boundaries: a messageIndex change marks the end of a message with endMessage().
-            var lastMessageIndex = clause.messageIndex
-            var lastOfflineGroup = -1
-            val queuedIds = mutableSetOf<Int>()
-            fun handOff(next: SpeechClause) {
-                if (!queuedIds.add(next.id)) return
-                if (next.messageIndex != lastMessageIndex) {
-                    queue.endMessage()
-                    lastMessageIndex = next.messageIndex
-                }
-                if (next.messageIndex != lastOfflineGroup) {
-                    lastOfflineGroup = next.messageIndex
-                    synchronized(handoffLock) { handoffMessageIds += next.messageIndex }
-                }
-                queue.enqueue(next.text)
-            }
-            handOff(clause)
-            if (claimed != null) handOff(claimed)
-            lost.forEach(::handOff)
-            for (remaining in clauses) {
-                if (synchronized(lock) { superseded }) return
-                handOff(remaining)
-            }
-        }
-
-        private fun registerSession(job: Job): Boolean {
-            val registered = synchronized(lock) {
-                if (superseded) false else {
-                    sessionJobs += job
-                    true
-                }
-            }
-            if (registered) job.invokeOnCompletion { synchronized(lock) { sessionJobs.remove(job) } }
-            return registered
-        }
-
         override fun enqueue(text: String): Boolean {
-            if (text.isBlank() || synchronized(lock) { superseded }) return false
+            if (text.isBlank()) return false
             val startNs = System.nanoTime()
-            val accepted = pending.trySend(QueueInput.Text(text)).isSuccess
-            if (accepted) replyStartNs.compareAndSet(0L, startNs)
-            return accepted
+            return synchronized(lock) {
+                if (superseded || finished) return false
+                current.append(text)
+                replyStartNs.compareAndSet(0L, startNs)
+                true
+            }
         }
 
         override fun endMessage() {
-            if (synchronized(lock) { superseded }) return
-            pending.trySend(QueueInput.MessageEnd)
+            synchronized(sealLock) {
+                val captured = synchronized(lock) {
+                    if (superseded || finished) return
+                    nextMessageId++ to takeCurrentLocked()
+                }
+                sealMessage(captured.first, captured.second)?.let { messages.trySend(it) }
+            }
+        }
+
+        override fun finish() {
+            synchronized(sealLock) {
+                val captured = synchronized(lock) {
+                    if (finished) return
+                    finished = true
+                    if (superseded) null else nextMessageId to takeCurrentLocked()
+                }
+                captured?.let { sealMessage(it.first, it.second) }?.let { messages.trySend(it) }
+                messages.close()
+            }
+        }
+
+        // Caller holds [lock]. A blank message still consumed its id (advanced by endMessage).
+        private fun takeCurrentLocked(): String {
+            val raw = current.toString()
+            current.setLength(0)
+            return raw
+        }
+
+        private fun sealMessage(messageId: Int, raw: String): QueuedMessage? {
+            if (raw.isBlank()) return null
+            val spoken = sanitizeForSpeech(raw)
+            return if (spoken.isBlank()) null else QueuedMessage(messageId, spoken)
         }
 
         override fun setSpeechStartListener(listener: (() -> Unit)?) {
@@ -791,6 +582,89 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
 
         override fun setMessageListener(listener: TtsEngine.SpeechQueue.MessageListener?) {
             messageEvents.setListener(listener)
+        }
+
+        override suspend fun awaitPlayed() {
+            try {
+                playJob.join()
+                synchronized(lock) { offline }?.awaitPlayed()
+            } finally {
+                queueJob.cancel()
+            }
+        }
+
+        /** stop() or a newer reply cancels the whole queue immediately (even mid-synthesis);
+         *  nothing more reaches the local queue and further enqueue() calls are rejected. */
+        fun cancel() {
+            val state = synchronized(lock) {
+                val first = !superseded
+                superseded = true
+                CancelState(
+                    first = first,
+                    prefetchJob = prefetchJob,
+                    prefetchedSession = prefetched?.session,
+                    activeSession = activeSession,
+                    stopDelegate = playbackStarted || offline != null,
+                ).also {
+                    prefetchJob = null
+                    prefetchClaimed = null
+                    prefetched = null
+                    activeSession = null
+                }
+            }
+            if (!state.first) return
+            messageEvents.cancel()
+            state.prefetchJob?.cancel()
+            state.prefetchedSession?.let(::cancelSession)
+            state.activeSession?.let(::cancelSession)
+            messages.close()
+            playJob.cancel()
+            queueJob.cancel()
+            if (state.stopDelegate) delegate.stop()
+        }
+
+        private fun finishOfflineOnce() {
+            val local = synchronized(lock) {
+                if (offlineFinished) return
+                offlineFinished = true
+                offline
+            }
+            local?.finish()
+        }
+
+        private fun isStopped(): Boolean = synchronized(lock) { superseded || silenced }
+
+        private fun setSilenced() {
+            synchronized(lock) { silenced = true }
+        }
+
+        // Sets the playback marker atomically with the supersede check, so cancel() either sees
+        // playback started (and calls delegate.stop()) or we skip the playback call entirely.
+        private fun beginPlayback(): Boolean = synchronized(lock) {
+            if (superseded || silenced) {
+                false
+            } else {
+                playbackStarted = true
+                true
+            }
+        }
+
+        private fun setActiveSession(session: MessageSession): Boolean = synchronized(lock) {
+            if (superseded) {
+                false
+            } else {
+                activeSession = session
+                true
+            }
+        }
+
+        private fun clearActiveSession(session: MessageSession) {
+            synchronized(lock) { if (activeSession === session) activeSession = null }
+        }
+
+        private fun cancelSession(session: MessageSession) {
+            session.queue.cancel()
+            session.job?.cancel()
         }
 
         private fun notifySpeechStart(recordTtfa: Boolean = true) {
@@ -802,356 +676,687 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
         }
 
         /**
-         * T3: the first chunk of the clause currently playing arrived, from the backend or the
-         * phrase cache. Chunks of a prefetched next clause are ignored until that clause is
-         * active, so a cached or live next-clause chunk cannot stamp the reply's T3 early.
-         */
-        private fun markFirstChunk(atNs: Long, fromCache: Boolean) {
-            if (firstChunkNs.compareAndSet(0L, atNs)) firstChunkFromCache.set(fromCache)
-        }
-
-        /** Adopts a prefetched session's first chunk when it becomes the active clause. */
-        private fun adoptFirstChunk(session: ClauseSession) {
-            if (firstChunkNs.get() != 0L) return
-            val atNs = session.firstChunkAtNs
-            if (atNs != 0L) markFirstChunk(atNs, session.firstChunkFromCache)
-        }
-
-        /**
-         * Records the reply's TTFA once, when its first online audio was written (T4, called
-         * from the first [notifySpeechStart]). A reply that never received a chunk or whose
-         * first audio came from the local fallback after an unheard online chunk records
-         * nothing. A phrase-cache-hit first chunk is logged but kept out of [latencyStats],
-         * whose percentiles compare live provider latency across sources and models.
+         * Records the reply's TTFA once, when its first online audio was written (T4, called from
+         * the first [notifySpeechStart]). A reply that never received a chunk or whose first
+         * audio came from the local fallback records nothing. A phrase-cache-hit first chunk is
+         * logged but kept out of [latencyStats], whose percentiles compare live provider latency.
+         * Single `speak()` logs nothing; previews log `preview_ttfa` and never touch stats.
          */
         private fun recordReplyTtfa() {
+            if (ttfaMode == TtfaMode.NONE) return
             val start = replyStartNs.get()
             val chunk = firstChunkNs.get()
             if (start <= 0L || chunk <= 0L) return
             if (!ttfaRecorded.compareAndSet(false, true)) return
-            val audioNs = System.nanoTime()
+            val bound = activeBound ?: return
+            val nowNs = System.nanoTime()
             val firstChunkMs = (chunk - start) / 1_000_000
-            val replyTtfaMs = (audioNs - start) / 1_000_000
-            // Backends with no identity still keep a source-scoped key so their samples never merge.
-            val identity = replyIdentity?.takeIf { it.isNotBlank() } ?: "${backend.id}|-"
-            if (isPreview) {
-                Log.i(TAG, "preview_ttfa source=${backend.id} first_chunk_ms=$firstChunkMs ttfa_ms=$replyTtfaMs")
+            val ttfaMs = (nowNs - start) / 1_000_000
+            if (ttfaMode == TtfaMode.PREVIEW) {
+                Log.i(TAG, "preview_ttfa source=${bound.backendId} first_chunk_ms=$firstChunkMs ttfa_ms=$ttfaMs")
                 return
             }
-            Log.i(
-                TAG,
-                "ttfa source=${backend.id} identity=$identity first_chunk_ms=$firstChunkMs reply_ttfa_ms=$replyTtfaMs",
-            )
-            if (!firstChunkFromCache.get()) latencyStats?.record(identity, firstChunkMs, replyTtfaMs)
+            // Backends with no identity still keep a source-scoped key so their samples never merge.
+            val identity = bound.identity?.takeIf { it.isNotBlank() } ?: "${bound.backendId}|-"
+            Log.i(TAG, "ttfa source=${bound.backendId} identity=$identity first_chunk_ms=$firstChunkMs reply_ttfa_ms=$ttfaMs")
+            if (!firstChunkFromCache.get()) latencyStats?.record(identity, firstChunkMs, ttfaMs)
         }
 
-        private fun notifyMessageStart(messageIndex: Int) {
+        private fun markFirstChunk(atNs: Long, fromCache: Boolean) {
+            if (firstChunkNs.compareAndSet(0L, atNs)) firstChunkFromCache.set(fromCache)
+        }
+
+        /** Adopts a prefetched session's first chunk only when it becomes the active message. */
+        private fun adoptFirstChunk(session: MessageSession) {
+            if (firstChunkNs.get() != 0L) return
+            val atNs = session.firstChunkAtNs.get()
+            if (atNs != 0L) markFirstChunk(atNs, fromCache = false)
+        }
+
+        private fun notifyMessageStart(id: Int) {
+            if (mode != QueueMode.REPLY) return
             if (synchronized(lock) { superseded }) return
-            messageEvents.messageStarted(messageIndex) { synchronized(lock) { !superseded } }
+            playingMessageId = id
+            messageEvents.messageStarted(id) { synchronized(lock) { !superseded } }
         }
 
-        private fun notifyMessageEnd(messageIndex: Int) {
+        private fun notifyMessageEnd(id: Int) {
+            if (mode != QueueMode.REPLY) return
             if (synchronized(lock) { superseded }) return
-            messageEvents.messageEnded(messageIndex) { synchronized(lock) { !superseded } }
-        }
-
-        private fun handoffMessageIndex(offlineId: Int): Int? =
-            synchronized(handoffLock) { handoffMessageIds.getOrNull(offlineId) }
-
-        /** Offline fallback emitted audio for a later message while the online path's last
-         *  message never reported its end (its hand-off group produced no audio): end it first
-         *  so events stay ordered start(k), end(k) before start(k+1). */
-        private fun closeOnlineMessageBefore(nextMessageIndex: Int) {
-            val stale = synchronized(lock) {
-                val current = playingMessageIndex
-                if (!superseded && current >= 0 && current < nextMessageIndex) {
-                    playingMessageIndex = -1
-                    current
-                } else {
-                    -1
-                }
-            }
-            if (stale >= 0) notifyMessageEnd(stale)
+            if (playingMessageId == id) playingMessageId = -1
+            messageEvents.messageEnded(id) { synchronized(lock) { !superseded } }
         }
 
         private fun finishMessageAudio() {
+            if (mode != QueueMode.REPLY) return
             if (synchronized(lock) { superseded }) return
-            val current = playingMessageIndex
-            if (current >= 0) notifyMessageEnd(current)
+            val currentId = playingMessageId
+            if (currentId >= 0) notifyMessageEnd(currentId)
             messageEvents.drained { synchronized(lock) { !superseded } }
         }
 
-        override fun finish() { pending.close() }
+        private fun handoffMessageId(offlineId: Int): Int? =
+            synchronized(handoffLock) { handoffMessageIds.getOrNull(offlineId) }
 
-        // The player ends once every clause was played or handed to the local queue.
-        override suspend fun awaitPlayed() {
+        private fun reportOnlineFailure(backendId: String, cause: Throwable?, outcome: OnlineTtsFailureOutcome) {
+            if (synchronized(lock) { superseded }) return
+            if (!reported.compareAndSet(false, true)) return
+            this@TtsRouter.reportOnlineFailure(backendId, cause, outcome)
+        }
+
+        /** Renders the pause between two output messages as silence in the shared track and returns
+         *  the playback result (false = dead route, caller silences the reply). Using the streaming
+         *  playback path makes the call block until the silence drained. */
+        private fun insertInterMessagePause(rate: Int): Boolean {
+            val frames = (rate.toLong() * TtsEngine.INTER_MESSAGE_PAUSE_MS / 1000L).toInt()
+            if (frames <= 0) return true
+            val silence = LinkedBlockingQueue<FloatArray>()
+            silence.put(FloatArray(frames))
+            silence.put(END_OF_STREAM)
+            if (!beginPlayback()) return false
+            val played = delegate.playPcmStream(silence, rate)
+            Log.i(TAG, "inter-message pause: ms=${TtsEngine.INTER_MESSAGE_PAUSE_MS} played=$played")
+            return played
+        }
+
+        @Suppress("CyclomaticComplexMethod") // message loop: bind, pause, play, next
+        private suspend fun playReply() {
+            val first = messages.receiveCatching().getOrNull() ?: return
+            val gender = selectedGender()
+            val bound = bindOrFallback(gender, first) ?: return
+            activeBound = bound
+            val reply = BoundReply(bound, gender)
+            var pending: Prefetched? = resolveMessage(bound, gender, first)
+            var isFirst = true
+            var lastRate = 0
+            while (pending != null) {
+                val item = pending
+                if (!isFirst && mode == QueueMode.REPLY && !pauseBeforeMessage(item, lastRate)) return
+                isFirst = false
+                val outcome = playMessage(reply, item)
+                if (outcome !is MessageOutcome.Played) return
+                lastRate = outcome.rate
+                pending = if (isStopped()) null else nextMessage(bound, gender)
+            }
+        }
+
+        /** Renders the reply-mode pause before [item] and returns false when the pause failed or
+         *  speech stopped; the route is then silenced (unless already stopped) and any prefetched
+         *  session cancelled. */
+        private suspend fun pauseBeforeMessage(item: Prefetched, lastRate: Int): Boolean {
+            if (insertInterMessagePause(lastRate) && !isStopped()) return true
+            if (!isStopped()) setSilenced()
+            item.session?.let(::cancelSession)
+            return false
+        }
+
+        @Suppress("TooGenericExceptionCaught") // a bind failure is the first unheard failure
+        private suspend fun bindOrFallback(gender: TtsGender, first: QueuedMessage): BoundSpeech? =
             try {
-                playJob.join()
-                offline?.awaitPlayed()
+                backend.bind(gender)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                fallbackToLocal(e, bound = null, startMessage = first)
+                null
+            }
+
+        private suspend fun playMessage(reply: BoundReply, item: Prefetched): MessageOutcome {
+            if (item.cached != null) return playCached(reply, item)
+            return if (reply.bound.capabilities == null) playUnary(reply, item.message) else playStreaming(reply, item)
+        }
+
+        private suspend fun playCached(reply: BoundReply, item: Prefetched): MessageOutcome {
+            val pcm = item.cached ?: return MessageOutcome.Terminal
+            val bound = reply.bound
+            val message = item.message
+            currentCoroutineContext().ensureActive()
+            if (isStopped()) return MessageOutcome.Terminal
+            if (bound.capabilities != null) startPrefetch(bound, reply.gender)
+            if (!beginPlayback()) return MessageOutcome.Terminal
+            markFirstChunk(System.nanoTime(), fromCache = true)
+            val played = delegate.playPcm(pcm.samples, pcm.sampleRate) {
+                notifySpeechStart()
+                notifyMessageStart(message.messageId)
+            }
+            if (!played) {
+                setSilenced()
+                notifyMessageEnd(message.messageId)
+                dropPrefetch()
+                return MessageOutcome.Terminal
+            }
+            if (isStopped()) return MessageOutcome.Terminal
+            delegate.awaitPlaybackDrained()
+            if (isStopped()) return MessageOutcome.Terminal
+            notifyMessageEnd(message.messageId)
+            return MessageOutcome.Played(pcm.sampleRate)
+        }
+
+        private suspend fun playUnary(reply: BoundReply, message: QueuedMessage): MessageOutcome {
+            val first = unaryAttempt(reply.bound, reply.gender, message)
+            return retryThenOutcome(reply, message, first) { unaryAttempt(reply.bound, reply.gender, message) }
+        }
+
+        @Suppress("TooGenericExceptionCaught") // backend synthesis failures become attempt failures
+        private suspend fun unaryAttempt(bound: BoundSpeech, gender: TtsGender, message: QueuedMessage): AttemptOutcome {
+            currentCoroutineContext().ensureActive()
+            if (isStopped()) return AttemptOutcome.Stopped
+            val startedNs = System.nanoTime()
+            val pcm = try {
+                attemptWithTimeout(bound) { bound.synthesize(message.text) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                val failedMs = elapsedMs(startedNs)
+                traceTts(bound, "synth", false, failedMs, failedMs)
+                return AttemptOutcome.Unheard(e)
+            }
+            val tookMs = elapsedMs(startedNs)
+            traceTts(bound, "synth", true, tookMs, tookMs)
+            if (pcm.samples.isEmpty()) {
+                return AttemptOutcome.Unheard(IOException("${bound.backendId} TTS: synthesis ended without audio"))
+            }
+            currentCoroutineContext().ensureActive()
+            if (isStopped()) return AttemptOutcome.Stopped
+            if (!beginPlayback()) return AttemptOutcome.Stopped
+            markFirstChunk(System.nanoTime(), fromCache = false)
+            val played = delegate.playPcm(pcm.samples, pcm.sampleRate) {
+                notifySpeechStart()
+                notifyMessageStart(message.messageId)
+            }
+            if (!played) {
+                setSilenced()
+                notifyMessageEnd(message.messageId)
+                return AttemptOutcome.Stopped
+            }
+            if (isStopped()) return AttemptOutcome.Stopped
+            delegate.awaitPlaybackDrained()
+            if (isStopped()) return AttemptOutcome.Stopped
+            cachePhraseIfEligible(bound, gender, message.text, pcm)
+            notifyMessageEnd(message.messageId)
+            return AttemptOutcome.Continue(pcm.sampleRate)
+        }
+
+        private suspend fun playStreaming(reply: BoundReply, item: Prefetched): MessageOutcome {
+            val first = streamingFirstAttempt(reply, item)
+            return retryThenOutcome(reply, item.message, first) { streamingFreshAttempt(reply, item.message) }
+        }
+
+        private suspend fun streamingFirstAttempt(reply: BoundReply, item: Prefetched): AttemptOutcome {
+            item.failure?.let { return AttemptOutcome.Unheard(it) }
+            val session = item.session ?: return streamingFreshAttempt(reply, item.message)
+            if (!sessionFailedBeforeActivation(session)) return streamingAttempt(reply, item.message, session)
+            val cause = sessionFailureCause(session, reply.bound)
+            cancelSession(session)
+            return AttemptOutcome.Unheard(cause)
+        }
+
+        private suspend fun streamingFreshAttempt(reply: BoundReply, message: QueuedMessage): AttemptOutcome {
+            val bound = reply.bound
+            val capabilities = bound.capabilities
+            val rate = capabilities?.sampleRate ?: 0
+            if (rate <= 0) return AttemptOutcome.Unheard(IOException("${bound.backendId} TTS: invalid sample rate $rate"))
+            return streamingAttempt(reply, message, startStreamSession(message, bound, rate))
+        }
+
+        private suspend fun retryThenOutcome(
+            reply: BoundReply,
+            message: QueuedMessage,
+            first: AttemptOutcome,
+            retry: suspend () -> AttemptOutcome,
+        ): MessageOutcome {
+            var outcome = first
+            if (outcome is AttemptOutcome.Unheard) {
+                if (hasGoogleSetupCause(outcome.cause)) {
+                    fallbackToLocal(outcome.cause, reply.bound, message)
+                    return MessageOutcome.Terminal
+                }
+                delay(RETRY_BACKOFF_MS)
+                currentCoroutineContext().ensureActive()
+                if (isStopped()) return MessageOutcome.Terminal
+                outcome = retry()
+                if (outcome is AttemptOutcome.Unheard) {
+                    fallbackToLocal(outcome.cause, reply.bound, message)
+                    return MessageOutcome.Terminal
+                }
+            }
+            return when (outcome) {
+                is AttemptOutcome.Continue -> MessageOutcome.Played(outcome.rate)
+                else -> MessageOutcome.Terminal
+            }
+        }
+
+        // Any failure path records session.failure (backend errors, bad chunk header, first-chunk
+        // timeout), so a set failure or timeout flag means the prefetched attempt ended unheard.
+        private fun sessionFailedBeforeActivation(session: MessageSession): Boolean =
+            session.timedOut.get() || session.failure.get() != null
+
+        private fun sessionFailureCause(session: MessageSession, bound: BoundSpeech): Throwable {
+            session.failure.get()?.let { return it }
+            if (session.timedOut.get()) return firstChunkDeadline(bound)
+            return IOException("${bound.backendId} TTS: stream failed before playback")
+        }
+
+        private fun startStreamSession(message: QueuedMessage, bound: BoundSpeech, rate: Int): MessageSession {
+            val session = MessageSession(message, PcmChunkQueue(), rate)
+            session.keep = if (message.text.length <= PHRASE_CACHE_MAX_CHARS) mutableListOf() else null
+            val producer = queueScope.launch(start = CoroutineStart.LAZY) { runSession(session, bound) }
+            session.job = producer
+            // First audio is what the driver waits for: an attempt that never produces a chunk is
+            // abandoned after the deadline and retried. A fresh watchdog is started per attempt.
+            val watchdog = queueScope.launch(start = CoroutineStart.LAZY) {
+                delay(deadlineMs(bound))
+                armFirstChunkDeadline(session, bound, producer)
+            }
+            producer.invokeOnCompletion { watchdog.cancel() }
+            producer.start()
+            watchdog.start()
+            return session
+        }
+
+        private fun armFirstChunkDeadline(session: MessageSession, bound: BoundSpeech, producer: Job) {
+            // The deadline decision and first-chunk acceptance share [MessageSession.chunkLock], so
+            // exactly one of them wins: an accepted first chunk can never be timed out afterwards.
+            val expired = synchronized(session.chunkLock) {
+                if (session.firstChunkAtNs.get() != 0L) {
+                    false
+                } else {
+                    session.timedOut.set(true)
+                    session.failure.compareAndSet(null, firstChunkDeadline(bound))
+                    true
+                }
+            }
+            if (expired) producer.cancel(CancellationException("first chunk deadline"))
+        }
+
+        @Suppress("TooGenericExceptionCaught") // backend exceptions become a session failure
+        private suspend fun runSession(session: MessageSession, bound: BoundSpeech) {
+            var completed: Boolean? = null
+            try {
+                session.queue.produce(
+                    onChunk = { chunk ->
+                        recordingFailure(session) { guardChunk(session, bound, chunk) }
+                    },
+                ) { sink ->
+                    recordingFailure(session) {
+                        bound.synthesizeStream(SpeechRequest(session.message.text, session.message.messageId), sink)
+                    }
+                }
+                session.outcome.complete(null)
+                completed = true
+            } catch (e: CancellationException) {
+                onSessionCancelled(session, bound)
+                throw e
+            } catch (e: Throwable) {
+                val failure = session.failure.get() ?: e.also { session.failure.compareAndSet(null, it) }
+                session.outcome.complete(failure)
+                completed = false
             } finally {
-                queueJob.cancel()
+                // Router-initiated cancellation (supersede, stop, fallback, pause failure) is not a
+                // provider failure: trace only completed streams and real failures/timeouts.
+                val failed = session.failure.get() != null || session.timedOut.get()
+                if (completed != null || failed) {
+                    traceSession(bound, session, ok = completed == true && !failed)
+                }
             }
         }
 
-        /** stop() or a newer reply cancels the whole queue immediately (even mid-synthesis);
-         *  nothing more reaches the local queue and further enqueue() calls are rejected. */
-        fun cancel() {
-            val (handedOff, jobs) = synchronized(lock) {
-                superseded = true
-                val list = sessionJobs.toList()
-                sessionJobs.clear()
-                (offline != null) to list
+        /** Runs [block] for [session], recording the first thrown failure as the session cause
+         *  before rethrowing it; cancellation propagates without touching [MessageSession.failure]. */
+        @Suppress("TooGenericExceptionCaught") // the recorded cause is the session failure
+        private suspend fun recordingFailure(session: MessageSession, block: suspend () -> Unit) {
+            try {
+                block()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                session.failure.compareAndSet(null, e)
+                throw e
             }
-            messageEvents.cancel()
-            segmentJob.cancel()
-            playJob.cancel()
-            synchronized(lock) { prefetchJob }?.cancel()
-            jobs.forEach { it.cancel() }
-            queueJob.cancel()
-            pending.close()
-            clauses.close()
-            if (handedOff) delegate.stop()
         }
 
-        /** Clause synthesis/playback helpers for this queue: reads a clause from cache or the
-         *  backend, feeds a [ClauseSession], and builds a resume clause from the ledger. */
-        private inner class ClauseStreams {
-            fun startSession(clause: SpeechClause, sampleRate: Int, previousText: String?): ClauseSession {
-                val state = SessionStream(clause, LinkedBlockingQueue(), CompletableDeferred(), System.nanoTime())
-                val job = queueScope.launch(start = CoroutineStart.LAZY) {
-                    runStreamJob(state, sampleRate, previousText)
-                }
-                val session = ClauseSession(clause, state.chunks, sampleRate, state.outcome, job)
-                state.session = session
-                val endSent = AtomicBoolean(false)
-                job.invokeOnCompletion { cause ->
-                    state.outcome.complete(
-                        ClauseFailure(cause ?: IOException("${backend.id} TTS: stream ended without outcome"), state.delivered.get() > 0),
-                    )
-                    if (endSent.compareAndSet(false, true)) state.chunks.put(END_OF_STREAM)
-                }
-                if (!registerSession(job)) {
-                    job.cancel(CancellationException("superseded"))
-                    return session
-                }
-                // First audio is what the driver waits for: a request that never produces a chunk
-                // is abandoned after the deadline and retried, instead of holding the reply hostage.
-                // The deadline applies per attempt, so retries multiply the worst-case wait.
-                val deadline = queueScope.launch {
-                    delay(firstChunkDeadlineMs)
-                    synchronized(state.chunkLock) {
-                        if (!state.firstChunkSeen) job.cancel(CancellationException("first chunk deadline"))
-                    }
-                }
-                job.invokeOnCompletion { deadline.cancel() }
-                job.start()
-                return session
-            }
-
-            @Suppress("TooGenericExceptionCaught") // backend exceptions become a clause failure
-            private suspend fun runStreamJob(state: SessionStream, sampleRate: Int, previousText: String?) {
-                state.keyBefore = runCatching { phraseKey(backend, selectedGender(), state.clause.text) }.getOrNull()
-                state.kept = if (state.clause.text.length <= PHRASE_CACHE_MAX_CHARS) mutableListOf() else null
-                var ok = false
-                try {
-                    val cached = streamClause(state.clause, state.keyBefore, previousText) { samples, timings, fromCache ->
-                        onStreamChunk(state, samples, timings, fromCache)
-                    }
-                    finishStream(state, cached, sampleRate)
-                    ok = true
-                } catch (e: CancellationException) {
-                    state.outcome.complete(ClauseFailure(e, state.delivered.get() > 0))
-                    throw e
-                } catch (e: Exception) {
-                    state.outcome.complete(ClauseFailure(e, state.delivered.get() > 0))
-                } finally {
-                    val totalMs = elapsedMs(state.startedNs)
-                    val firstAudioMs = if (state.firstChunkMs >= 0) state.firstChunkMs else totalMs
-                    traceTts(backend, "stream", ok, firstAudioMs, totalMs)
-                    Log.i(
-                        TAG,
-                        "online clause: chars=${state.clause.text.length} first_chunk_ms=${state.firstChunkMs} " +
-                            "chunks=${state.delivered.get()} ok=$ok",
-                    )
-                }
-            }
-
-            private fun onStreamChunk(
-                state: SessionStream,
-                samples: FloatArray,
-                timings: List<WordTiming>?,
-                fromCache: Boolean,
-            ) {
-                if (samples.isEmpty()) return
-                if (timings != null) state.session?.wordTimings = timings
-                val frames = samples.size.toLong()
-                state.frames.addAndGet(frames)
-                state.session?.framesWritten?.addAndGet(frames)
-                val first = synchronized(state.chunkLock) {
-                    val wasFirst = !state.firstChunkSeen
-                    state.firstChunkSeen = true
-                    wasFirst
-                }
-                state.delivered.incrementAndGet()
-                if (first) {
-                    val atNs = System.nanoTime()
-                    state.firstChunkMs = (atNs - state.startedNs) / 1_000_000
-                    state.session?.recordFirstChunk(atNs, fromCache)
-                    if (state.clause.id == activeClauseId) markFirstChunk(atNs, fromCache)
-                    synchronized(retry) { retry.onFirstChunk(state.clause.id) }
-                } else {
-                    synchronized(retry) { retry.onChunk(state.clause.id) }
-                }
-                state.kept?.add(samples)
-                state.chunks.put(samples)
-            }
-
-            @Suppress("TooGenericExceptionCaught") // a cache write failure must never fail a played clause
-            private suspend fun finishStream(state: SessionStream, cached: Boolean, sampleRate: Int) {
-                if (state.delivered.get() == 0) {
-                    throw IOException("${backend.id} TTS: stream ended without audio")
-                }
-                val kept = state.kept
-                val key = state.keyBefore
-                if (!cached && kept != null && key != null) {
-                    try {
-                        cacheIfKeyStable(
-                            backend, selectedGender(), state.clause.text, key,
-                            TtsPcm(mergeChunks(kept), sampleRate),
-                        )
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        Log.w(TAG, "online clause cache write failed", e)
-                    }
-                }
-                state.outcome.complete(null)
-            }
-
-            fun startPrefetch(rate: Int, current: SpeechClause) {
-                synchronized(lock) { if (superseded || prefetchJob != null) return }
-                val job = queueScope.launch(start = CoroutineStart.LAZY) {
-                    try {
-                        val clause = clauses.receiveCatching().getOrNull() ?: return@launch
-                        val claimed = synchronized(lock) {
-                            if (superseded) false else {
-                                prefetchClaimedClause = clause
-                                true
-                            }
-                        }
-                        if (!claimed) return@launch
-                        // Prosody continuity only inside one message: a new message starts fresh.
-                        val previousText = if (clause.messageIndex == current.messageIndex) current.text else null
-                        val session = startSession(clause, rate, previousText)
-                        synchronized(lock) { if (!superseded) prefetchedSession = session }
-                    } finally {
-                        prefetchReady.trySend(Unit)
-                    }
-                }
-                synchronized(lock) {
-                    if (superseded) {
-                        job.cancel()
-                        return
-                    }
-                    prefetchJob = job
-                }
-                job.start()
-            }
-
-            /** Stops the prefetch job and returns everything it claimed before the local hand-off. */
-            suspend fun takePrefetchHandoff(): Triple<SpeechClause?, ClauseSession?, List<SpeechClause>> {
-                val runningPrefetch = synchronized(lock) { prefetchJob }
-                runningPrefetch?.cancelAndJoin()
-                return synchronized(lock) {
-                    val c = prefetchClaimedClause
-                    val s = prefetchedSession
-                    prefetchClaimedClause = null
-                    prefetchedSession = null
-                    prefetchJob = null
-                    Triple(c, s, recoveredClauses.toList().also { recoveredClauses.clear() })
-                }
-            }
-
-            suspend fun awaitPrefetch(): PrefetchedClause? {
-                val job = synchronized(lock) { prefetchJob } ?: return null
-                prefetchReady.receive()
-                job.join()
-                return synchronized(lock) {
-                    val clause = prefetchClaimedClause
-                    val session = prefetchedSession
-                    prefetchJob = null
-                    prefetchClaimedClause = null
-                    prefetchedSession = null
-                    if (clause != null && session != null) PrefetchedClause(clause, session) else null
-                }
-            }
-
-            /** Emits the clause audio; returns true when the audio came from the phrase cache. */
-            suspend fun streamClause(
-                clause: SpeechClause,
-                key: PhraseKey?,
-                previousText: String?,
-                emit: (FloatArray, List<WordTiming>?, Boolean) -> Unit,
-            ): Boolean {
-                if (key != null) {
-                    cachedPcm(key)?.let {
-                        Log.i(TAG, "online clause cached: tier=${it.tier} chars=${clause.text.length}")
-                        emit(it.pcm.samples, null, true)
-                        return true
-                    }
-                }
-                val gender = selectedGender()
-                backend.synthesizeStream(
-                    SpeechRequest(
-                        text = clause.text,
-                        clauseId = clause.id,
-                        gender = gender,
-                        locale = null,
-                        model = "",
-                        voice = "",
-                        previousText = previousText,
-                    ),
-                    SpeechChunkSink { chunk -> if (chunk.samples.isNotEmpty()) emit(chunk.samples, chunk.wordTimings, false) },
+        private fun guardChunk(session: MessageSession, bound: BoundSpeech, chunk: SpeechChunk) {
+            if (chunk.messageId != session.message.messageId || chunk.sampleRate != session.rate) {
+                throw IOException(
+                    "${bound.backendId} TTS: bad chunk header " +
+                        "(message=${chunk.messageId} rate=${chunk.sampleRate}, " +
+                        "expected message=${session.message.messageId} rate=${session.rate})",
                 )
-                return false
             }
-
-            fun resumeClause(clause: SpeechClause, outcome: ClauseOutcome, session: ClauseSession?): SpeechClause {
-                val failure = outcome.failure ?: return clause
-                if (!failure.heard || session == null) return clause
-                val ledger = RecoveryLedger(listOf(clause), session.sampleRate)
-                // A cut stream wrote fewer frames than the clause spans; word timings carry the
-                // clause's full duration, so the ledger sees the clause as partial and narrows
-                // to the first unheard word instead of treating the written prefix as complete.
-                val timingEndMs = session.wordTimings?.maxOfOrNull { it.endMs } ?: 0L
-                val timingFrames = timingEndMs * session.sampleRate / 1_000L
-                val endFrame = maxOf(session.framesWritten.get(), timingFrames, 1L)
-                ledger.onClauseComplete(clause.id, endFrame, session.wordTimings)
-                val point = ledger.resumePoint(outcome.settledFrames.coerceAtLeast(0L))
-                if (point.clauseIndex >= 1) return clause
-                val offset = point.charOffset.coerceIn(0, clause.text.length)
-                Log.i(TAG, "online clause resume: id=${clause.id} offset=$offset settled=${outcome.settledFrames}")
-                return if (offset > 0) {
-                    clause.copy(text = clause.text.substring(offset), charStart = clause.charStart + offset)
+            // Once the first-chunk deadline expired no chunk is admitted, so a late chunk can never
+            // turn a timed-out session into a heard (PARTIAL) one.
+            val accepted = synchronized(session.chunkLock) {
+                if (session.timedOut.get()) {
+                    false
                 } else {
-                    clause
+                    session.firstChunkAtNs.compareAndSet(0L, System.nanoTime())
+                    true
                 }
             }
+            if (!accepted) throw CancellationException("first chunk deadline")
+            session.keep?.add(chunk.samples)
+        }
 
-            suspend fun playWholeClause(clause: SpeechClause): ClauseOutcome {
-                var fromCache = false
-                val result = synthesizeOnline(backend, clause.text) { fromCache = true }
-                result.onSuccess { markFirstChunk(System.nanoTime(), fromCache) }
-                val pcm = result.getOrElse { return ClauseOutcome(ClauseFailure(it, heard = false), 0, 0) }
-                currentCoroutineContext().ensureActive() // see speakOnline
-                val played = delegate.playPcm(pcm.samples, pcm.sampleRate, {
-                    notifySpeechStart()
-                    notifyMessageStart(clause.messageIndex)
-                })
-                Log.i(TAG, "online clause pcm: samples=${pcm.samples.size} rate=${pcm.sampleRate} played=$played")
-                if (!played) silenced = true
-                return ClauseOutcome(null, pcm.samples.size.toLong(), pcm.sampleRate)
+        private fun onSessionCancelled(session: MessageSession, bound: BoundSpeech) {
+            if (session.timedOut.get()) {
+                val failure = session.failure.get() ?: firstChunkDeadline(bound)
+                session.failure.compareAndSet(null, failure)
+                session.outcome.complete(failure)
+                return
             }
+            // Router cleanup (supersede, stop, fallback, abort): no reportable failure, and the
+            // deferred is finished without a CancellationException so no waiter misreads cleanup.
+            session.outcome.complete(null)
+        }
+
+        private fun traceSession(bound: BoundSpeech, session: MessageSession, ok: Boolean) {
+            val totalMs = elapsedMs(session.startedNs)
+            val firstAt = session.firstChunkAtNs.get()
+            val firstAudioMs = if (firstAt > 0L) minOf((firstAt - session.startedNs) / 1_000_000, totalMs) else totalMs
+            traceTts(bound, "stream", ok, firstAudioMs, totalMs)
+        }
+
+        private suspend fun streamingAttempt(reply: BoundReply, message: QueuedMessage, session: MessageSession): AttemptOutcome {
+            currentCoroutineContext().ensureActive()
+            if (isStopped()) return AttemptOutcome.Stopped
+            val bound = reply.bound
+            if (session.rate <= 0) {
+                cancelSession(session)
+                return AttemptOutcome.Unheard(IOException("${bound.backendId} TTS: invalid sample rate ${session.rate}"))
+            }
+            if (!setActiveSession(session)) {
+                cancelSession(session)
+                return AttemptOutcome.Stopped
+            }
+            adoptFirstChunk(session)
+            val watcher = queueScope.launch { watchSession(session, bound, reply.gender) }
+            val progress = streamProgress(session, message)
+            var played = false
+            var heard = false
+            var failure: Throwable? = null
+            var timedOut = false
+            try {
+                if (beginPlayback()) played = delegate.playPcmStream(session.queue.chunks, session.rate, progress)
+            } finally {
+                heard = session.heard.get()
+                failure = session.failure.get()
+                timedOut = session.timedOut.get()
+                watcher.cancel()
+                clearActiveSession(session)
+                // The pump has no view of the producer: cancelling both drops buffered chunks and
+                // unblocks a producer parked in HTTP read (per OnlineTtsBackend's session flow).
+                cancelSession(session)
+            }
+            if (isStopped()) return AttemptOutcome.Stopped
+            val cause = failure ?: if (timedOut) firstChunkDeadline(bound) else null
+            return classifyStream(bound, reply.gender, message, session, PlaybackProbe(played, heard, cause))
+        }
+
+        private fun streamProgress(session: MessageSession, message: QueuedMessage): StreamProgress =
+            object : StreamProgress {
+                override fun onFramesWritten(frames: Long) {
+                    if (frames <= 0) return
+                    if (session.heard.compareAndSet(false, true)) {
+                        adoptFirstChunk(session)
+                        notifySpeechStart()
+                        notifyMessageStart(message.messageId)
+                    }
+                }
+
+                override fun onPlaybackSettled(frames: Long) = Unit
+            }
+
+        // Watches the active session: a failure cancels the queue and the producer at once so
+        // buffered chunks do not keep playing; success starts the next message's prefetch.
+        private suspend fun watchSession(session: MessageSession, bound: BoundSpeech, gender: TtsGender) {
+            val result = session.outcome.await()
+            if (result != null) {
+                session.queue.cancel()
+                session.job?.cancel()
+            } else {
+                startPrefetch(bound, gender)
+            }
+        }
+
+        private fun classifyStream(
+            bound: BoundSpeech,
+            gender: TtsGender,
+            message: QueuedMessage,
+            session: MessageSession,
+            probe: PlaybackProbe,
+        ): AttemptOutcome {
+            val rate = session.rate
+            val played = probe.played
+            val heard = probe.heard
+            val failure = probe.failure
+            if (!played && !heard) {
+                // Zero-delivery: the pump stalled/ended before any frame (also the UNARY_MS ==
+                // STREAM_STALL_MS race) -- a retryable attempt failure, never a playback refusal.
+                val cause = failure ?: IOException("${bound.backendId} TTS: playback pump ended before first audio")
+                return AttemptOutcome.Unheard(cause)
+            }
+            if (failure != null) return classifyFailureAfterStart(bound, message, rate, heard, failure)
+            if (!heard) {
+                return AttemptOutcome.Unheard(IOException("${bound.backendId} TTS: playback ended without audio"))
+            }
+            if (!played) {
+                // Playback refusal after heard audio: silence the rest, no report, no fallback.
+                setSilenced()
+                notifyMessageEnd(message.messageId)
+                dropPrefetch()
+                return AttemptOutcome.Stopped
+            }
+            notifyMessageEnd(message.messageId)
+            cacheStreamed(session, bound, gender, message)
+            startPrefetch(bound, gender)
+            return AttemptOutcome.Continue(rate)
+        }
+
+        private fun classifyFailureAfterStart(
+            bound: BoundSpeech,
+            message: QueuedMessage,
+            rate: Int,
+            heard: Boolean,
+            failure: Throwable,
+        ): AttemptOutcome {
+            if (!heard) return AttemptOutcome.Unheard(failure)
+            // Heard mid-stream failure: the buffered remainder was dropped by the watcher and
+            // already-written audio drained; report PARTIAL once and continue with the next
+            // message independently (never retry, resume, repeat or hand this message to local).
+            reportOnlineFailure(bound.backendId, failure, OnlineTtsFailureOutcome.PARTIAL)
+            notifyMessageEnd(message.messageId)
+            return AttemptOutcome.Continue(rate)
+        }
+
+        private fun cacheStreamed(session: MessageSession, bound: BoundSpeech, gender: TtsGender, message: QueuedMessage) {
+            if (session.failure.get() != null || message.text.length > PHRASE_CACHE_MAX_CHARS) return
+            val kept = session.keep?.toList()?.takeIf { it.isNotEmpty() } ?: return
+            val merged = mergeChunks(kept)
+            if (merged.isEmpty()) return
+            cachePhrase(phraseKey(bound, gender, message.text), TtsPcm(merged, session.rate))
+        }
+
+        private fun cachePhraseIfEligible(bound: BoundSpeech, gender: TtsGender, text: String, pcm: TtsPcm) {
+            if (text.length > PHRASE_CACHE_MAX_CHARS || pcm.samples.isEmpty()) return
+            cachePhrase(phraseKey(bound, gender, text), pcm)
+        }
+
+        private fun resolveMessage(bound: BoundSpeech, gender: TtsGender, message: QueuedMessage): Prefetched {
+            val cached = cachedPcm(phraseKey(bound, gender, message.text))
+            if (cached != null) {
+                Log.i(TAG, "online message cached: backend=${bound.backendId} chars=${message.text.length} tier=${cached.tier}")
+                return Prefetched(message, null, cached.pcm)
+            }
+            val capabilities = bound.capabilities ?: return Prefetched(message, null, null)
+            val rate = capabilities.sampleRate
+            if (rate <= 0) {
+                return Prefetched(message, null, null, IOException("${bound.backendId} TTS: invalid sample rate $rate"))
+            }
+            return Prefetched(message, startStreamSession(message, bound, rate), null)
+        }
+
+        // Prefetch: after the current producer completed successfully (or the current message was
+        // a cache hit) the next message's request runs ahead while playback continues; its chunks
+        // fill at most PcmChunkQueue.MAX_BUFFERED_CHUNKS, then the producer suspends.
+        private fun startPrefetch(bound: BoundSpeech, gender: TtsGender) {
+            if (mode != QueueMode.REPLY || bound.capabilities == null) return
+            val job = queueScope.launch(start = CoroutineStart.LAZY) { runPrefetch(bound, gender) }
+            val started = synchronized(lock) {
+                val blocked = superseded || silenced || fallingBack ||
+                    prefetchJob != null || prefetched != null || prefetchClaimed != null
+                if (blocked) {
+                    false
+                } else {
+                    prefetchJob = job
+                    true
+                }
+            }
+            if (started) job.start() else job.cancel()
+        }
+
+        private suspend fun runPrefetch(bound: BoundSpeech, gender: TtsGender) {
+            val message = messages.receiveCatching().getOrNull() ?: return
+            // Always expose a received message through [prefetchClaimed] so a fallback that races
+            // this job collects it and hands it to the local voice instead of losing it.
+            synchronized(lock) {
+                if (superseded) return
+                prefetchClaimed = message
+            }
+            val result = resolveMessage(bound, gender, message)
+            val stored = synchronized(lock) {
+                if (superseded || silenced || fallingBack) {
+                    false
+                } else {
+                    prefetched = result
+                    true
+                }
+            }
+            if (!stored) result.session?.let(::cancelSession)
+        }
+
+        private suspend fun nextMessage(bound: BoundSpeech, gender: TtsGender): Prefetched? {
+            val job = synchronized(lock) { prefetchJob.also { prefetchJob = null } }
+            if (job != null) job.join()
+            val ready = synchronized(lock) {
+                val result = prefetched
+                val claimed = prefetchClaimed
+                prefetched = null
+                prefetchClaimed = null
+                result ?: claimed?.let { Prefetched(it, null, null) }
+            }
+            if (ready != null) return ready
+            val message = messages.receiveCatching().getOrNull() ?: return null
+            return resolveMessage(bound, gender, message)
+        }
+
+        private fun dropPrefetch() {
+            val state = synchronized(lock) {
+                val job = prefetchJob
+                val result = prefetched
+                prefetchJob = null
+                prefetchClaimed = null
+                prefetched = null
+                job to result
+            }
+            state.first?.cancel()
+            state.second?.session?.let(::cancelSession)
+        }
+
+        /** Cancels the prefetch job and drops its session, returning the queued message it claimed
+         *  (if any) so the local fallback can speak it whole. */
+        private suspend fun cancelPrefetchCollectMessage(): QueuedMessage? {
+            val job = synchronized(lock) { prefetchJob.also { prefetchJob = null } }
+            job?.cancelAndJoin()
+            val state = synchronized(lock) {
+                val result = prefetched
+                val claimed = prefetchClaimed
+                prefetched = null
+                prefetchClaimed = null
+                result to claimed
+            }
+            val (result, claimed) = state
+            result?.session?.let(::cancelSession)
+            return result?.message ?: claimed
+        }
+
+        /** Hands the rest of the reply to the local voice whole: the failed message, any prefetched
+         *  message and every later message, preserving message boundaries with `endMessage()`. */
+        @Suppress("CyclomaticComplexMethod") // mode split + local availability + hand-off loop
+        private suspend fun fallbackToLocal(cause: Throwable, bound: BoundSpeech?, startMessage: QueuedMessage) {
+            // Close the prefetch door before draining it: a late watcher success must not start a
+            // prefetch that would steal a channel message from the local hand-off below.
+            synchronized(lock) { fallingBack = true }
+            val prefetchedMessage = cancelPrefetchCollectMessage()
+            synchronized(lock) { activeSession }?.let { session ->
+                clearActiveSession(session)
+                cancelSession(session)
+            }
+            if (mode != QueueMode.REPLY) {
+                fallbackSingle(startMessage, cause, bound)
+                return
+            }
+            val backendId = bound?.backendId ?: backend.id
+            if (synchronized(lock) { superseded }) return
+            val candidate = if (delegate.isReady()) delegate.startQueue() else null
+            if (candidate == null) {
+                if (synchronized(lock) { !superseded }) {
+                    reportOnlineFailure(backendId, cause, OnlineTtsFailureOutcome.SILENT)
+                }
+                return
+            }
+            val registered = synchronized(lock) {
+                if (superseded) {
+                    false
+                } else {
+                    offline = candidate
+                    true
+                }
+            }
+            if (!registered) {
+                // Superseded while the local queue was being created: release it, no report.
+                candidate.finish()
+                return
+            }
+            val local = candidate
+            local.setSpeechStartListener { notifySpeechStart(recordTtfa = false) }
+            local.setMessageListener(offlineMessageListener)
+            val handed = mutableSetOf<Int>()
+            var handOffCount = 0
+            fun handOff(message: QueuedMessage) {
+                if (!handed.add(message.messageId)) return
+                synchronized(handoffLock) { handoffMessageIds += message.messageId }
+                if (handOffCount > 0) local.endMessage()
+                local.enqueue(message.text)
+                handOffCount++
+            }
+            handOff(startMessage)
+            if (prefetchedMessage != null) handOff(prefetchedMessage)
+            if (synchronized(lock) { !superseded }) {
+                reportOnlineFailure(backendId, cause, OnlineTtsFailureOutcome.LOCAL)
+            }
+            for (message in messages) {
+                if (synchronized(lock) { superseded }) return
+                handOff(message)
+            }
+            finishOfflineOnce()
+        }
+
+        // Single speak/preview fallback speaks the whole message through the delegate directly. The
+        // drain keeps the FIFO single chain from starting the next utterance over this one.
+        private suspend fun fallbackSingle(message: QueuedMessage, cause: Throwable, bound: BoundSpeech?) {
+            val backendId = bound?.backendId ?: backend.id
+            if (!beginPlayback()) return
+            val spoken = if (mode == QueueMode.PREVIEW) {
+                delegate.speak(message.text)
+            } else {
+                delegate.speak(message.text, singleAudioStarted)
+            }
+            if (synchronized(lock) { superseded }) return
+            reportOnlineFailure(
+                backendId, cause,
+                if (spoken) OnlineTtsFailureOutcome.LOCAL else OnlineTtsFailureOutcome.SILENT,
+            )
+            if (spoken) delegate.awaitPlaybackDrained()
         }
     }
 
@@ -1162,8 +1367,8 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
         // TtsEngine.playPcmStream's end-of-stream marker.
         private val END_OF_STREAM = FloatArray(0)
 
-        // Fallback rate for backends that report no streaming capabilities (unary path only).
-        private const val DEFAULT_STREAM_RATE = 24_000
+        // One same-provider retry after an unheard failure waits this long (cancellable).
+        private const val RETRY_BACKOFF_MS = 150L
 
         private fun elapsedMs(startNs: Long): Long = (System.nanoTime() - startNs) / 1_000_000
 
@@ -1186,8 +1391,64 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
         // v2: file header gained a CRC32 check, see PhraseDiskCache.
         // v3: a take is frozen once cached; re-roll every phrase after the filler text change.
         // v4: clause streaming and provider model selection change the request; stale audio off.
-        private const val PHRASE_FORMAT = 4
+        // v5: one full-message request per output message, keyed by the bound speech identity.
+        private const val PHRASE_FORMAT = 5
         private const val TIER_MEMORY = "memory"
         private const val TIER_DISK = "disk"
     }
+}
+
+/** One sealed output message: the full sanitized text sent in ONE online request. */
+private data class QueuedMessage(val messageId: Int, val text: String)
+
+private enum class QueueMode { REPLY, SINGLE, PREVIEW }
+
+private enum class TtfaMode { NONE, PREVIEW, REPLY }
+
+/** Mutable state of one streamed whole-message attempt; [outcome] completes with null on success
+ *  or the failure cause (never a CancellationException for router-cancelled cleanup). */
+private class MessageSession(
+    val message: QueuedMessage,
+    val queue: PcmChunkQueue,
+    val rate: Int,
+) {
+    val startedNs: Long = System.nanoTime()
+    val outcome: CompletableDeferred<Throwable?> = CompletableDeferred()
+    var job: Job? = null
+    val firstChunkAtNs = AtomicLong(0L)
+    /** Serializes first-chunk acceptance ([OnlineSpeechQueue.guardChunk]) with the deadline firing. */
+    val chunkLock = Any()
+    val heard = AtomicBoolean(false)
+    val failure = AtomicReference<Throwable?>(null)
+    val timedOut = AtomicBoolean(false)
+    /** Chunks kept for the phrase cache; only allocated for messages up to the cache length cap. */
+    var keep: MutableList<FloatArray>? = null
+}
+
+/** A message ready to play: a phrase-cache hit, a running streamed session, or a failure to
+ *  resolve it (invalid sample rate). */
+private class Prefetched(
+    val message: QueuedMessage,
+    val session: MessageSession?,
+    val cached: TtsPcm?,
+    val failure: Throwable? = null,
+)
+
+private sealed interface AttemptOutcome {
+    data class Continue(val rate: Int) : AttemptOutcome
+    data class Unheard(val cause: Throwable) : AttemptOutcome
+    data object Stopped : AttemptOutcome
+}
+
+/** Snapshot of what one streaming attempt's playback pump reported: frames heard, pump result
+ *  and the session failure observed before cleanup. */
+private class PlaybackProbe(
+    val played: Boolean,
+    val heard: Boolean,
+    val failure: Throwable?,
+)
+
+private sealed interface MessageOutcome {
+    data class Played(val rate: Int) : MessageOutcome
+    data object Terminal : MessageOutcome
 }

@@ -1436,6 +1436,81 @@
     <string name="voice_journal_reason_no_speech" tools:ignore="MissingTranslation">речь не выделена из шума</string>
     <string name="voice_journal_reason_echo" tools:ignore="MissingTranslation">Эхо своей речи</string>
 
+    <!-- Session transcripts debug screen (item 1): last 10 assistant conversation chains -->
+    <string name="settings_session_transcripts_entry_title" tools:ignore="MissingTranslation">Транскрипты сессий</string>
+    <string name="settings_session_transcripts_entry_description" tools:ignore="MissingTranslation">Последние 10 диалогов ассистента (отладка)</string>
+    <string name="session_transcripts_title" tools:ignore="MissingTranslation">Транскрипты сессий</string>
+    <string name="session_transcripts_empty" tools:ignore="MissingTranslation">Пока нет записанных транскриптов. После первого хода ассистента здесь появятся последние 10 цепочек диалога.</string>
+    <string name="session_transcripts_export" tools:ignore="MissingTranslation">Экспорт JSON</string>
+    <string name="session_transcripts_exporting" tools:ignore="MissingTranslation">Экспорт…</string>
+    <string name="session_transcripts_export_done" tools:ignore="MissingTranslation">Экспортировано: %1$s (%2$d Б)</string>
+    <string name="session_transcripts_export_failed" tools:ignore="MissingTranslation">Не удалось экспортировать: %1$s</string>
+    <string name="session_transcripts_dismiss" tools:ignore="MissingTranslation">Скрыть</string>
+    <string name="session_transcripts_expand" tools:ignore="MissingTranslation">Развернуть</string>
+    <string name="session_transcripts_collapse" tools:ignore="MissingTranslation">Свернуть</string>
+    <string name="session_transcripts_finalized" tools:ignore="MissingTranslation">Завершена</string>
+    <string name="session_transcripts_active" tools:ignore="MissingTranslation">Активна</string>
+    <string name="session_transcripts_none" tools:ignore="MissingTranslation">—</string>
+    <string name="session_transcripts_turns_count" tools:ignore="MissingTranslation">Ходов: %1$d</string>
+    <string name="session_transcripts_ms" tools:ignore="MissingTranslation">%1$d мс</string>
+    <string name="session_transcripts_redacted" tools:ignore="MissingTranslation">Персональные данные замаскированы</string>
+    <string name="session_transcripts_metadata" tools:ignore="MissingTranslation">Метаданные</string>
+    <string name="session_transcripts_chain_id" tools:ignore="MissingTranslation">ID цепочки</string>
+    <string name="session_transcripts_status" tools:ignore="MissingTranslation">Статус</string>
+    <string name="session_transcripts_origin" tools:ignore="MissingTranslation">Источник</string>
+    <string name="session_transcripts_route" tools:ignore="MissingTranslation">Маршрут</string>
+    <string name="session_transcripts_model" tools:ignore="MissingTranslation">Модель</string>
+    <string name="session_transcripts_upstream" tools:ignore="MissingTranslation">Провайдер</string>
+    <string name="session_transcripts_started" tools:ignore="MissingTranslation">Начата</string>
+    <string name="session_transcripts_ended" tools:ignore="MissingTranslation">Окончена</string>
+    <string name="session_transcripts_sessions" tools:ignore="MissingTranslation">Сессии</string>
+    <string name="session_transcripts_compactions" tools:ignore="MissingTranslation">Сжатия контекста</string>
+    <string name="session_transcripts_turns" tools:ignore="MissingTranslation">Ходы</string>
+    <string name="session_transcripts_no_turns" tools:ignore="MissingTranslation">Ходов нет</string>
+    <string name="session_transcripts_turn_header" tools:ignore="MissingTranslation">Ход %1$d · %2$s</string>
+    <string name="session_transcripts_turn_time" tools:ignore="MissingTranslation">%1$s – %2$s</string>
+    <string name="session_transcripts_outcome_value" tools:ignore="MissingTranslation">Итог: %1$s</string>
+    <string name="session_transcripts_turn_id" tools:ignore="MissingTranslation">Ход: %1$s</string>
+    <string name="session_transcripts_failure" tools:ignore="MissingTranslation">Сбой</string>
+    <string name="session_transcripts_input" tools:ignore="MissingTranslation">Ввод</string>
+    <string name="session_transcripts_input_source" tools:ignore="MissingTranslation">Источник ввода</string>
+    <string name="session_transcripts_input_kind" tools:ignore="MissingTranslation">Вид ввода</string>
+    <string name="session_transcripts_llm_output" tools:ignore="MissingTranslation">Ответ LLM</string>
+    <string name="session_transcripts_unspoken" tools:ignore="MissingTranslation">Не озвучено</string>
+    <string name="session_transcripts_reasoning" tools:ignore="MissingTranslation">Рассуждения</string>
+    <string name="session_transcripts_tts" tools:ignore="MissingTranslation">Озвучка</string>
+    <string name="session_transcripts_spoken" tools:ignore="MissingTranslation">Озвучено</string>
+    <string name="session_transcripts_displayed" tools:ignore="MissingTranslation">На экране</string>
+    <string name="session_transcripts_rounds" tools:ignore="MissingTranslation">Раунды LLM</string>
+    <string name="session_transcripts_round_summary" tools:ignore="MissingTranslation">Раунд %1$d · %2$d мс</string>
+    <string name="session_transcripts_round_ttft" tools:ignore="MissingTranslation">TTFT: %1$d мс</string>
+    <string name="session_transcripts_round_tokens" tools:ignore="MissingTranslation">Токены: запрос %1$d, ответ %2$d, кэш %3$d · метаданные %4$d Б</string>
+    <string name="session_transcripts_round_finish" tools:ignore="MissingTranslation">Причина завершения: %1$s</string>
+    <string name="session_transcripts_round_failure" tools:ignore="MissingTranslation">Сбой раунда: %1$s</string>
+    <string name="session_transcripts_round_http_body" tools:ignore="MissingTranslation">Тело ответа: %1$s</string>
+    <string name="session_transcripts_tools" tools:ignore="MissingTranslation">Вызовы инструментов</string>
+    <string name="session_transcripts_call_id" tools:ignore="MissingTranslation">ID вызова</string>
+    <string name="session_transcripts_tool_arguments" tools:ignore="MissingTranslation">Аргументы</string>
+    <string name="session_transcripts_tool_result" tools:ignore="MissingTranslation">Результат</string>
+    <string name="session_transcripts_tool_ends_turn" tools:ignore="MissingTranslation">завершает ход</string>
+    <string name="session_transcripts_tool_ok" tools:ignore="MissingTranslation">Инструмент выполнен успешно</string>
+    <string name="session_transcripts_tool_error" tools:ignore="MissingTranslation">Инструмент завершился с ошибкой</string>
+    <string name="session_transcripts_error_kind" tools:ignore="MissingTranslation">Вид ошибки</string>
+    <string name="session_transcripts_duration" tools:ignore="MissingTranslation">Длительность</string>
+    <string name="session_transcripts_stage_events" tools:ignore="MissingTranslation">События Stage</string>
+    <string name="session_transcripts_stage_event" tools:ignore="MissingTranslation">%1$s в %2$d мс</string>
+    <string name="session_transcripts_enqueue_to_audio" tools:ignore="MissingTranslation">очередь → звук: %1$d мс</string>
+    <string name="session_transcripts_card" tools:ignore="MissingTranslation">карточка: %1$s</string>
+    <string name="session_transcripts_kind" tools:ignore="MissingTranslation">вид: %1$s</string>
+    <string name="session_transcripts_safety" tools:ignore="MissingTranslation">Решения безопасности</string>
+    <string name="session_transcripts_errors" tools:ignore="MissingTranslation">Ошибки</string>
+    <string name="session_transcripts_durations" tools:ignore="MissingTranslation">Длительности</string>
+    <string name="session_transcripts_input_to_text" tools:ignore="MissingTranslation">Ввод → первый текст</string>
+    <string name="session_transcripts_first_audio" tools:ignore="MissingTranslation">Текст → первый звук</string>
+    <string name="session_transcripts_tool_ms" tools:ignore="MissingTranslation">Инструменты</string>
+    <string name="session_transcripts_total_ms" tools:ignore="MissingTranslation">Всего</string>
+    <string name="session_transcripts_first_audio_latency" tools:ignore="MissingTranslation">Старт → первый звук</string>
+
     <!-- TTS: offline synthesis of agent replies (Phase 2) -->
     <string name="settings_tts_toggle">Озвучивать ответы агента</string>
     <string name="settings_tts_subtitle">Агент отвечает вслух, работает без интернета.</string>
@@ -1466,6 +1541,7 @@
     <string name="tts_online_failed_other">Онлайн-голос не ответил.</string>
     <string name="tts_online_failed_spoken_local">Отвечаю локальным голосом.</string>
     <string name="tts_online_failed_silent">Локальный голос недоступен, ответ только на экране.</string>
+    <string name="tts_online_failed_partial" tools:ignore="MissingTranslation">Онлайн-голос прервался на середине ответа. Остальная часть ответа — на экране.</string>
 
     <!-- TTS: keys for online voices (Wave N) -->
     <string name="settings_tts_keys_openrouter_hint">Для онлайн-голосов Gemini и Seed нужен ключ OpenRouter. Задайте его на странице «Подключение».</string>
@@ -1481,10 +1557,10 @@
     <string name="settings_tts_model_gemini_flash_lite" tools:ignore="MissingTranslation">Gemini 3.8 Flash-Lite TTS · быстрая</string>
     <string name="settings_tts_model_gemini_flash" tools:ignore="MissingTranslation">Gemini 3.8 Flash TTS · качественная</string>
     <string name="setup_voice_chirp_meta" tools:ignore="MissingTranslation">ключ Google</string>
-    <string name="tts_online_failed_google_api_disabled" tools:ignore="MissingTranslation">Озвучка Google недоступна: включите API Cloud Text-to-Speech и оплату в проекте Google Cloud этого ключа.</string>
-    <string name="tts_online_failed_google_billing_disabled" tools:ignore="MissingTranslation">Озвучка Google недоступна: в проекте Google Cloud этого ключа не включена оплата (billing).</string>
-    <string name="tts_online_failed_google_key_restricted" tools:ignore="MissingTranslation">Озвучка Google недоступна: добавьте Cloud Text-to-Speech в ограничения API этого ключа.</string>
-    <string name="tts_online_failed_google_key_type" tools:ignore="MissingTranslation">Озвучка Google недоступна: Cloud Text-to-Speech не принимает ключ этого типа.</string>
+    <string name="tts_online_failed_google_api_disabled" tools:ignore="MissingTranslation">Голос Google недоступен: включите Gemini API (Generative Language API) в проекте Google Cloud для этого ключа.</string>
+    <string name="tts_online_failed_google_billing_disabled" tools:ignore="MissingTranslation">Голос Google недоступен: в проекте Google Cloud для этого ключа не включён биллинг (billing).</string>
+    <string name="tts_online_failed_google_key_restricted" tools:ignore="MissingTranslation">Голос Google недоступен: добавьте Gemini API в ограничения API для этого ключа.</string>
+    <string name="tts_online_failed_google_key_type" tools:ignore="MissingTranslation">Голос Google недоступен: Gemini API не принимает ключ этого типа.</string>
     <string name="settings_tts_chirp_google_key_hint" tools:ignore="MissingTranslation,UnusedResources">Chirp 3: HD использует ваш ключ Google; включите API Cloud Text-to-Speech в проекте Google Cloud этого ключа.</string>
     <string name="settings_tts_google_free_tier_hint" tools:ignore="MissingTranslation">Бесплатные ключи Google разрешают Google использовать озвученный текст для улучшения своих продуктов; используйте ключ с включённой оплатой.</string>
     <string name="settings_voice_language_row" tools:ignore="MissingTranslation">Язык: %1$s</string>
@@ -1639,6 +1715,12 @@
     <string name="settings_assistant_card_text_size_hint" tools:ignore="MissingTranslation">Крупный текст легче читать на ходу. Используется, когда карточки включены.</string>
     <string name="settings_assistant_card_text_size_standard" tools:ignore="MissingTranslation">Обычный</string>
     <string name="settings_assistant_card_text_size_large" tools:ignore="MissingTranslation">Крупный</string>
+    <string name="settings_assistant_card_position_label" tools:ignore="MissingTranslation">Положение карточки</string>
+    <string name="settings_assistant_card_position_hint" tools:ignore="MissingTranslation">Где показывать карточку относительно окна чата. Если места нет, ассистент сам выберет свободную сторону. Используется, когда карточки включены.</string>
+    <string name="settings_assistant_card_position_below" tools:ignore="MissingTranslation">Снизу</string>
+    <string name="settings_assistant_card_position_above" tools:ignore="MissingTranslation">Сверху</string>
+    <string name="settings_assistant_card_position_left" tools:ignore="MissingTranslation">Слева</string>
+    <string name="settings_assistant_card_position_right" tools:ignore="MissingTranslation">Справа</string>
     <string name="settings_assistant_confirm_all_calls_label" tools:ignore="MissingTranslation">Всегда подтверждать звонки</string>
     <string name="settings_assistant_confirm_all_calls_hint" tools:ignore="MissingTranslation">Ассистент спрашивает перед каждым звонком, даже если номер уже известен.</string>
     <string name="settings_assistant_announce_calls_label" tools:ignore="MissingTranslation">Озвучивать звонок</string>

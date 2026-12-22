@@ -21,6 +21,11 @@ import com.bydmate.app.assistant.safety.SensitiveActionGate
  * store, presentation log, gate, memory guard, event queue, turn counter and memory changes
  * to the successor conversation (Section 4.14: the entity store survives compaction); idle
  * expiry drops them with the conversation.
+ *
+ * [chainId] is the session transcript chain this conversation belongs to: the conversation
+ * context sent to the LLM API. A conversation that opens a context starts a fresh chain (its
+ * own id); a compaction successor inherits its predecessor's [chainId], while idle expiry and a
+ * model-facing settings change start fresh chains with the new conversation.
  */
 @Suppress("TooManyFunctions", "LongParameterList") // small state-holder API; internal aggregate created only by ConversationStore
 class Conversation internal constructor(
@@ -47,6 +52,8 @@ class Conversation internal constructor(
     initialMemoryChanges: List<String>,
     private val clock: () -> Long,
     private val wallClock: () -> Long,
+    /** Session transcript chain inherited by a compaction successor; defaults to this conversation's own id. */
+    val chainId: String = id,
 ) {
     private val historyList = ArrayList(initialHistory)
     private val eventList = ArrayList(initialEvents)

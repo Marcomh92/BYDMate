@@ -61,6 +61,18 @@ class ContactNormalizerTest {
         assertEquals(canonical, ContactNormalizer.normalizeNumber("+7 916 123-45-67"))
     }
 
+    // International trunk-zero: both the `+` and `00` spellings lose the `(0)` group and key
+    // exactly like the dialed digits PhoneNumbers.dialString produces (+31612345678).
+    @Test fun `international trunk-zero numbers key like their dialed digits`() {
+        assertEquals("+31612345678", ContactNormalizer.normalizeNumber("+31 (0)6 12345678"))
+        assertEquals("+31612345678", ContactNormalizer.normalizeNumber("0031 (0)6 12345678"))
+        // The plain 00 spelling (no trunk group) converts to `+` on its own.
+        assertEquals("+31612345678", ContactNormalizer.normalizeNumber("0031 6 1234 5678"))
+        assertEquals("+31612345678", ContactNormalizer.normalizeNumber("+31612345678"))
+        // Domestic parentheses are not a trunk group and stay untouched.
+        assertEquals("+79161234567", ContactNormalizer.normalizeNumber("8 (916) 123-45-67"))
+    }
+
     @Test fun `empty and digitless numbers canonicalize to empty`() {
         assertEquals("", ContactNormalizer.normalizeNumber(""))
         assertEquals("", ContactNormalizer.normalizeNumber("—"))

@@ -117,6 +117,104 @@ class DestinationResolverPrecisionTest {
     }
 
     @Test
+    fun `hasHouseNumber accepts 38bis mid-text numbers and number-first street addresses`() {
+        // BUG-038 item 5 acceptance examples (true side): the `bis` suffix branch, a number
+        // after a street name mid-text, and a number-first address whose tail names a street.
+        val cases = listOf(
+            "38bis" to true,
+            "Kerkstraat 38bis" to true,
+            "Kerkstraat 1234 Haarlem" to true,
+            "1234 Main Street" to true,
+        )
+        for ((text, expected) in cases) {
+            assertEquals("hasHouseNumber(\"$text\")", expected, hasHouseNumber(text))
+        }
+    }
+
+    @Test
+    fun `hasHouseNumber rejects postcode plus city including six digit codes`() {
+        // BUG-038 item 5 acceptance examples (false side): postcode-plus-city shapes and
+        // 6-digit codes at the start, after a word, and before a comma.
+        val cases = listOf(
+            "2511 Den Haag" to false,
+            "1234 Berlin" to false,
+            "1012 Amsterdam" to false,
+            "Kerkstraat, 1012 Amsterdam" to false,
+            "125009 Moscow" to false,
+            "123456 Berlin" to false,
+            "Moscow 125009" to false,
+            "125009, Moscow" to false,
+        )
+        for ((text, expected) in cases) {
+            assertEquals("hasHouseNumber(\"$text\")", expected, hasHouseNumber(text))
+        }
+    }
+
+    @Test
+    fun `hasHouseNumber keeps number-first street addresses compound street names and comma separated house numbers`() {
+        // Reviewer-1/2 regression rows for U5-C: common street suffixes, a Rue tail, a
+        // comma-separated 4-digit house number, Dutch/German compound street names, and
+        // terminal street abbreviations (`Main St`, `Main Ter`) that only count at the tail end.
+        val cases = listOf(
+            "1600 Amphitheatre Parkway" to true,
+            "1234 Elm Court" to true,
+            "1234 Maple Way" to true,
+            "1234 Cedar Place" to true,
+            "1234 Sunset Terrace" to true,
+            "1234 Elm Circle" to true,
+            "1234 Pine Trail" to true,
+            "1234 Oak Ct" to true,
+            "1234 Oak Pl" to true,
+            "1234 Oak Pkwy" to true,
+            "1234 Oak Hwy" to true,
+            "1234 Oak Square" to true,
+            "1234 Rue de Rivoli" to true,
+            "Kerkstraat, 1234" to true,
+            "Leninsky prospekt, 1234" to true,
+            "1234 Kerkstraat" to true,
+            "1234 Hauptstraße" to true,
+            "1234 Main Ter" to true,
+            "1234 Main St" to true,
+            "1600 Pennsylvania Ave" to true,
+            "1234 Oak Dr" to true,
+            "1234 Oak Rd" to true,
+            "1234 Oak Ln" to true,
+            "1234 Dijk" to true,
+            "1234 Dijkstraat" to true,
+            "1234, Main Street" to true,
+        )
+        for ((text, expected) in cases) {
+            assertEquals("hasHouseNumber(\"$text\")", expected, hasHouseNumber(text))
+        }
+    }
+
+    @Test
+    fun `hasHouseNumber rejects postcodes before St cities apostrophe cities and four word cities`() {
+        // Reviewer-1/2 Low fixes for U5-C: St-city postcodes, an apostrophe-leading city,
+        // a four-word city, `Ter` city prefixes, `-dijk` place names (whole-word `dijk` only,
+        // so `Kanaaldijk` is the documented trade-off), and trailing comma-separated
+        // 5-6 digit postcodes.
+        val cases = listOf(
+            "191023 St Petersburg" to false,
+            "123456 St Louis" to false,
+            "123456 St. Louis" to false,
+            "1012 's-Hertogenbosch" to false,
+            "2401 Alphen aan den Rijn" to false,
+            "Moscow, 125009" to false,
+            "9561 Ter Apel" to false,
+            "1234 Ter Aar" to false,
+            "2931 Kinderdijk" to false,
+            "1234 Kanaaldijk" to false,
+            "Kerkstraat, 12345" to false,
+            "Kerkstraat, 123456" to false,
+            "1234 's-Gravenhage" to false,
+        )
+        for ((text, expected) in cases) {
+            assertEquals("hasHouseNumber(\"$text\")", expected, hasHouseNumber(text))
+        }
+    }
+
+    @Test
     fun `shouldRouteSlotByText is google plus house number plus non exact precision only`() {
         data class Row(val navigator: String, val address: String?, val precision: String?, val expected: Boolean)
 

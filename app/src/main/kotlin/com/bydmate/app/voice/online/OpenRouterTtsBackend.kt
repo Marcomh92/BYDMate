@@ -1,6 +1,7 @@
 package com.bydmate.app.voice.online
 
 import android.util.Log
+import com.bydmate.app.agent.LlmConnection
 import com.bydmate.app.agent.LlmConnectionResolver
 import com.bydmate.app.data.remote.HttpPrewarm
 import com.bydmate.app.voice.TtsGender
@@ -18,8 +19,14 @@ import java.io.IOException
  * OpenRouter TTS (POST {baseUrl}/audio/speech), BYOK via the user's OpenRouter connection.
  * Authenticated with the user's OpenRouter key.
  *
- * [model] is the static fallback; [modelFor] (when supplied) resolves the model per call so a
- * user-facing model preference takes effect without rebuilding the backend list.
+ * The transport is unary: one request carries the full reply text and answers with the whole
+ * audio, so [bind] reports no stream capabilities and the router plays the single
+ * [BoundSpeech.synthesize] result of the bound connection.
+ *
+ * [model] is the static fallback; [modelFor] (when supplied) resolves the model for each new
+ * speech at [bind], so a user-facing model preference takes effect without rebuilding the backend
+ * list. Connection, model, voice and language are all captured there, so one speech can never mix
+ * two of them.
  */
 @Suppress("LongParameterList") // DI wires each collaborator explicitly; no test-only defaults.
 class OpenRouterTtsBackend(
@@ -46,60 +53,121 @@ class OpenRouterTtsBackend(
         connections.get(LlmConnectionResolver.ID_OPENROUTER)?.let { HttpPrewarm.fire(ttsHttp, it.baseUrl) }
     }
 
-    override suspend fun voiceIdentity(gender: TtsGender): String =
-        "openrouter|${effectiveModel()}|${voiceFor(gender)}|pcm|${languageFor().code}"
+    /**
+     * Resolves the OpenRouter connection, model, voice and language ONCE for [gender]; the
+     * returned bound speech sends the full reply text of one message in a single request.
+     */
+    override suspend fun bind(gender: TtsGender): BoundSpeech {
+        val connection = connections.get(LlmConnectionResolver.ID_OPENROUTER)
+            ?: throw IOException("OpenRouter TTS: connection not configured")
+        return BoundOpenRouterTts(connection, effectiveModel(), voiceFor(gender), languageFor())
+    }
 
-    override suspend fun synthesize(text: String, gender: TtsGender): TtsPcm =
-        withContext(Dispatchers.IO) {
-            val connection = connections.get(LlmConnectionResolver.ID_OPENROUTER)
-                ?: throw IOException("OpenRouter TTS: connection not configured")
-            val voice = voiceFor(gender)
-            val requestModel = effectiveModel()
-            Log.d(TAG, "synthesize id=$id model=$requestModel voice=$voice gender=$gender chars=${text.length}")
-            val payload = JSONObject().apply {
-                put("model", requestModel)
-                put("input", text)
-                put("voice", voice)
-                put("response_format", "pcm")
-            }
-            val request = Request.Builder()
-                .url("${connection.baseUrl}/audio/speech")
-                .addHeader("Authorization", "Bearer ${connection.apiKey}")
-                .post(payload.toString().toRequestBody(JSON_MEDIA))
-                .build()
-            val call = ttsHttp.newCall(request)
-            callWithCancelWatcher(call) {
-                call.execute().use { resp ->
-                    if (!resp.isSuccessful) {
-                        val errBody = runCatching { resp.body?.string() }.getOrNull()?.take(MAX_ERROR_CHARS)?.trim().orEmpty()
-                        throw IOException(
-                            if (errBody.isEmpty()) "OpenRouter TTS HTTP ${resp.code}"
-                            else "OpenRouter TTS HTTP ${resp.code}: $errBody"
-                        )
+    /**
+     * A provider or gateway error keeps its reason within [MAX_ERROR_CHARS] (a data policy
+     * refusal names the cause the router classifies); the key is masked in case the body
+     * echoes it.
+     */
+    private fun httpError(code: Int, raw: String, apiKey: String): IOException {
+        val redacted = if (apiKey.isBlank()) raw else raw.replace(apiKey, "[redacted]")
+        val detail = redacted.take(MAX_ERROR_CHARS).trim()
+        return IOException(
+            if (detail.isEmpty()) "OpenRouter TTS HTTP $code" else "OpenRouter TTS HTTP $code: $detail"
+        )
+    }
+
+    /**
+     * Sample rate for a headerless PCM answer: the `rate=` parameter of the response
+     * `Content-Type`, or [DEFAULT_PCM_RATE] when the header names none. A `rate=` parameter that
+     * is not a positive integer fails instead of guessing.
+     */
+    private fun pcmRate(contentType: String?): Int {
+        val raw = RATE_REGEX.find(contentType ?: "")?.groupValues?.get(1) ?: return DEFAULT_PCM_RATE
+        return raw.trim('"').toIntOrNull()?.takeIf { it > 0 }
+            ?: throw IOException("OpenRouter TTS: invalid sample rate")
+    }
+
+    /** Decodes a WAV answer; malformed or non-PCM16 audio fails as [IOException]. */
+    private fun decodeWavAudio(bytes: ByteArray): TtsPcm =
+        runCatching { WavCodec.decodeWav(bytes) }
+            .getOrElse { throw IOException("OpenRouter TTS: undecodable WAV audio", it) }
+
+    /** Enforces the unary contract on a decoded answer: non-empty samples at a positive rate. */
+    private fun requirePlayable(pcm: TtsPcm): TtsPcm {
+        if (pcm.samples.isEmpty() || pcm.sampleRate <= 0) {
+            throw IOException("OpenRouter TTS: invalid audio (samples=${pcm.samples.size}, rate=${pcm.sampleRate})")
+        }
+        return pcm
+    }
+
+    /** One bound whole-message speech of the OpenRouter transport: every request field resolved at [bind]. */
+    private inner class BoundOpenRouterTts(
+        private val connection: LlmConnection,
+        private val model: String,
+        private val voice: String,
+        private val language: VoiceLanguage,
+    ) : BoundSpeech {
+        override val backendId: String get() = this@OpenRouterTtsBackend.id
+
+        /** Carries the transport and the locale: the same voice on another transport or in
+         *  another language is different audio. */
+        override val identity: String =
+            "openrouter|$model|$voice|pcm|${language.code}"
+
+        /** Unary: one response carries the whole message, so there is nothing to stream. */
+        override val capabilities: StreamCapabilities? = null
+
+        override suspend fun synthesize(text: String): TtsPcm =
+            withContext(Dispatchers.IO) {
+                Log.d(TAG, "synthesize id=$backendId model=$model voice=$voice chars=${text.length}")
+                val payload = JSONObject().apply {
+                    put("model", model)
+                    put("input", text)
+                    put("voice", voice)
+                    put("response_format", "pcm")
+                }
+                val request = Request.Builder()
+                    .url("${connection.baseUrl}/audio/speech")
+                    .addHeader("Authorization", "Bearer ${connection.apiKey}")
+                    .post(payload.toString().toRequestBody(JSON_MEDIA))
+                    .build()
+                val call = ttsHttp.newCall(request)
+                callWithCancelWatcher(call) {
+                    call.execute().use { resp ->
+                        if (!resp.isSuccessful) {
+                            val raw = runCatching { resp.peekBody(MAX_ERROR_BODY_BYTES).string() }
+                                .getOrNull().orEmpty()
+                            throw httpError(resp.code, raw, connection.apiKey)
+                        }
+                        val bytes = resp.body?.bytes()
+                        if (bytes == null || bytes.size < MIN_AUDIO_BYTES) {
+                            throw IOException("OpenRouter TTS: empty audio (${bytes?.size ?: 0} bytes)")
+                        }
+                        // "pcm" normally comes back headerless, but the provider may wrap it in a
+                        // WAV container; a RIFF header played as samples is a click at the wrong rate.
+                        val pcm = if (isWav(bytes)) {
+                            decodeWavAudio(bytes)
+                        } else {
+                            WavCodec.decodePcm16(bytes, pcmRate(resp.header("Content-Type")))
+                        }
+                        requirePlayable(pcm)
                     }
-                    val bytes = resp.body?.bytes()
-                    if (bytes == null || bytes.size < MIN_AUDIO_BYTES) {
-                        throw IOException("OpenRouter TTS: empty audio (${bytes?.size ?: 0} bytes)")
-                    }
-                    // "pcm" normally comes back headerless, but the provider may wrap it in a WAV
-                    // container; a RIFF header played as samples is a click at the wrong rate.
-                    if (isWav(bytes)) return@use WavCodec.decodeWav(bytes)
-                    val rate = RATE_REGEX.find(resp.header("Content-Type") ?: "")
-                        ?.groupValues?.get(1)?.toIntOrNull() ?: DEFAULT_PCM_RATE
-                    WavCodec.decodePcm16(bytes, rate)
                 }
             }
-        }
+    }
 
     companion object {
         private const val TAG = "OpenRouterTtsBackend"
         private val JSON_MEDIA = "application/json".toMediaType()
-        private val RATE_REGEX = Regex("""\brate\s*=\s*(\d+)""", RegexOption.IGNORE_CASE)
+        private val RATE_REGEX = Regex("""\brate\s*=\s*([^;\s]+)""", RegexOption.IGNORE_CASE)
         private const val MIN_AUDIO_BYTES = 256
         private const val DEFAULT_PCM_RATE = 24_000
         // The error text names the reason (a data policy refusal lists every removed endpoint);
         // the cap only guards the log against a huge HTML error page.
         private const val MAX_ERROR_CHARS = 2_000
+        // Error bodies are read as a bounded prefix (4 bytes per char covers UTF-8) so a huge
+        // gateway error page is never buffered whole.
+        private const val MAX_ERROR_BODY_BYTES = MAX_ERROR_CHARS * 4L
 
         // Successor of gemini-3.1-flash-tts-preview, which Google retires on 2026-11-17 (#423).
         // Same endpoint and voices; listed at openrouter.ai/api/v1/models?output_modalities=speech.

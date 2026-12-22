@@ -2,6 +2,7 @@ package com.bydmate.app.assistant.services
 
 import android.content.Context
 import android.util.Log
+import com.bydmate.app.agent.contacts.ContactsLayerOutcome
 import com.bydmate.app.agent.contacts.PbapContactsSource
 import com.bydmate.app.agent.contacts.VendorContactsSource
 import com.bydmate.app.assistant.core.AssistantBudgets
@@ -27,15 +28,30 @@ import kotlinx.coroutines.launch
  * [contactsPrewarmAllowed] (`READ_CONTACTS` granted and the assistant enabled for voice), so an
  * assistant that cannot read contacts or is switched off never warms them. Triggers:
  * - a voice session starting to listen while a phone is connected and the caches are absent or
- *   expired (or absent from the vendor side);
+ *   expired (or absent from the vendor side while the vendor layer is not latched absent);
  * - [AssistantBudgets.PBAP_PREWARM_DELAY_MS] after a Bluetooth ACL connect, leaving the head
  *   unit's own phonebook sync room first.
  *
  * The constructor hooks the ACL callbacks on [PbapContactsSource], so the prewarmer (and with it
  * the source and its receiver) must be created eagerly at app start. An ACL connect drops the
- * vendor cache synchronously before the delayed prewarm is scheduled, and an ACL disconnect
- * cancels the pending and running prewarm and drops the vendor cache; the PBAP source already
- * dropped its own cache and cancelled its own fetch on the same ACL change.
+ * vendor cache and clears the vendor-absent latch synchronously before the delayed prewarm is
+ * scheduled, and an ACL disconnect cancels the pending and running prewarm, drops the vendor
+ * cache and clears the latch; the PBAP source already dropped its own cache and cancelled its
+ * own fetch on the same ACL change.
+ *
+ * A vendor layer whose completed read returned no contacts is latched absent: proactive
+ * prewarming then skips the vendor fetch and treats the vendor layer as satisfied while still
+ * prewarming PBAP, so a head unit without a vendor phonebook is not re-queried on every trigger
+ * once [VendorContactsSource.FAILURE_RETRY_MS] lapses. Only a [ContactsLayerOutcome.Loaded]
+ * outcome updates the latch — an empty list sets it, a non-empty list clears it — while
+ * [ContactsLayerOutcome.Failed] (the shared fetch was cancelled by a cache clear or ACL change)
+ * leaves it unchanged; the prewarm awaits `load()` without a deadline, so `Loading` is never
+ * returned. Because the vendor layer is not queried while the latch is set, a set latch is in
+ * practice cleared only by an ACL connect or disconnect; a non-empty load merely does not set
+ * it. [VendorContactsSource] surfaces provider and discovery failures as an empty `Loaded`
+ * result cached for [VendorContactsSource.FAILURE_RETRY_MS], so such a failure latches the
+ * vendor layer absent as well; direct lookups still query the vendor source until the next ACL
+ * change.
  */
 @Singleton
 class ContactsPrewarmer @Inject constructor(
@@ -49,6 +65,12 @@ class ContactsPrewarmer @Inject constructor(
     private var delayedJob: Job? = null
     private var prewarmJob: Job? = null
 
+    // Guarded by [lock]. [vendorAbsentLatched] records that the last completed vendor read
+    // returned no contacts; [vendorEpoch] advances on every ACL change so a vendor read still
+    // in flight across the change cannot apply its stale result to the latch.
+    private var vendorAbsentLatched = false
+    private var vendorEpoch = 0L
+
     init {
         pbap.onAclConnected = { onConnected() }
         pbap.onAclDisconnected = { onDisconnected() }
@@ -56,8 +78,9 @@ class ContactsPrewarmer @Inject constructor(
 
     /**
      * Starts a prewarm when an assistant voice session begins listening, provided the assistant
-     * may prewarm contacts, a phone is connected and a cache is absent or expired; otherwise
-     * does nothing.
+     * may prewarm contacts, a phone is connected and a cache is absent or expired. A vendor
+     * layer latched absent counts as satisfied, so only PBAP is prewarmed while the latch is
+     * set; otherwise this does nothing.
      */
     fun onSessionListening() {
         scope.launch { prewarmIfNeeded() }
@@ -66,17 +89,25 @@ class ContactsPrewarmer @Inject constructor(
     private suspend fun prewarmIfNeeded() {
         if (!contactsPrewarmAllowed(context, settings)) return
         if (!pbap.isPhoneConnected()) return
-        if (pbap.hasFreshCache() && vendor.hasFreshCache()) return
+        val vendorSatisfied = synchronized(lock) { vendorAbsentLatched || vendor.hasFreshCache() }
+        if (pbap.hasFreshCache() && vendorSatisfied) return
         startPrewarm()
     }
 
     /**
-     * Drops the vendor snapshot synchronously on an ACL connect — the head unit may resync its
-     * phonebook — then schedules the delayed prewarm; the PBAP source already dropped its own
-     * cache on the same broadcast.
+     * Drops the vendor snapshot and clears the vendor-absent latch, advancing the epoch so an
+     * in-flight vendor read cannot re-apply a stale result, synchronously on an ACL connect —
+     * the head unit may resync its phonebook — then schedules the delayed prewarm; the PBAP
+     * source already dropped its own cache on the same broadcast.
      */
     private fun onConnected() {
-        vendor.clearCache()
+        // Cache first, then epoch and latch, all under [lock]: a prewarm capturing the new
+        // epoch must never observe the pre-change cache and re-latch its failure entry.
+        synchronized(lock) {
+            vendor.clearCache()
+            vendorEpoch++
+            vendorAbsentLatched = false
+        }
         scheduleAfterConnect()
     }
 
@@ -100,7 +131,32 @@ class ContactsPrewarmer @Inject constructor(
     private suspend fun runPrewarm() {
         coroutineScope {
             launch { prewarmLayer("pbap") { pbap.load() } }
-            launch { prewarmLayer("vendor") { vendor.load() } }
+            launch { prewarmVendorIfNeeded() }
+        }
+    }
+
+    private suspend fun prewarmVendorIfNeeded() {
+        val epoch = synchronized(lock) {
+            if (vendorAbsentLatched) return
+            vendorEpoch
+        }
+        prewarmLayer("vendor") { refreshVendor(epoch) }
+    }
+
+    /**
+     * Loads the vendor phonebook and reflects a [ContactsLayerOutcome.Loaded] outcome in the
+     * absent latch: an empty list sets it and a non-empty list clears it. A
+     * [ContactsLayerOutcome.Failed] outcome (the shared fetch was cancelled by a cache clear or
+     * ACL change) leaves the latch unchanged, and a result from a read that crosses an ACL
+     * change (epoch mismatch) is ignored. [VendorContactsSource] returns a provider or discovery
+     * failure as an empty `Loaded` result, so such a failure sets the latch.
+     */
+    private suspend fun refreshVendor(epoch: Long) {
+        val outcome = vendor.load()
+        if (outcome !is ContactsLayerOutcome.Loaded) return
+        synchronized(lock) {
+            if (epoch != vendorEpoch) return
+            vendorAbsentLatched = outcome.contacts.isEmpty()
         }
     }
 
@@ -121,8 +177,11 @@ class ContactsPrewarmer @Inject constructor(
             prewarmJob?.cancel()
             delayedJob = null
             prewarmJob = null
+            // Cache first, then epoch and latch, matching [onConnected].
+            vendor.clearCache()
+            vendorEpoch++
+            vendorAbsentLatched = false
         }
-        vendor.clearCache()
     }
 
     private companion object {

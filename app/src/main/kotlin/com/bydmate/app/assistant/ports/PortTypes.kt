@@ -72,15 +72,23 @@ data class AddressCandidate(
  * True when [text] carries a standalone house number, so a match can be a house-level address.
  *
  * Accepted forms are a plain number (`12`), a single-letter suffix other than `e`/`E` (`12a`), a
- * hyphenated or slashed addition (`38-A`, `38/A`, `38-2`, `38/2`, `38/2a`), a range (`10-12`) and
- * a letter suffix followed by a range (`38a-2`); trailing sentence punctuation does not hide the
- * number (`Kerkstraat 38.`). Ordinals such as `2e` or `5th` and postcodes such as `1012 AB`,
- * `1012 Amsterdam` or `12345 Berlin` do not count, while a number-first address such as
- * `1234 Main Street` does. Shared by the geocode chain's `approximate` rule (D3.2), the slot
- * saves (D3.3), the slot routing rule (D3.4) and the non-slot Google routing rule (D3.4).
+ * case-insensitive `bis` suffix (`38bis`), a hyphenated or slashed addition (`38-A`, `38/A`,
+ * `38-2`, `38/2`, `38/2a`), a range (`10-12`) and a letter suffix followed by a range (`38a-2`);
+ * trailing sentence punctuation does not hide the number (`Kerkstraat 38.`). Ordinals such as
+ * `2e` or `5th` and postcodes do not count: the Dutch `1012 AB`/`1012AB` form, a 4-6 digit code
+ * followed by a city at the start of the text or after a comma (`1012 Amsterdam`,
+ * `2511 Den Haag`, `12345 Berlin`), a 5-6 digit code after a comma at the end
+ * (`Moscow, 125009`, never the house number of `Kerkstraat, 1234`), a 6-digit code after a word
+ * at the end (`Moscow 125009`) and a 5-6 digit code before a comma at the start
+ * (`125009, Moscow`). A number-first street address (`1234 Main Street`, `1234 Rue de Rivoli`)
+ * keeps its house number only when the following words carry a [STREET_TYPE] or
+ * [TERMINAL_STREET_TYPE] token, and a number mid-text after a street name (`Kerkstraat 1234
+ * Haarlem`) is not treated as a postcode. Shared by the geocode chain's `approximate` rule
+ * (D3.2), the slot saves (D3.3), the slot routing rule (D3.4) and the non-slot Google routing
+ * rule (D3.4).
  */
 internal fun hasHouseNumber(text: String): Boolean =
-    HOUSE_NUMBER.containsMatchIn(POSTCODE.replace(text, " "))
+    HOUSE_NUMBER.containsMatchIn(stripPostcodes(text))
 
 /**
  * True when a slot on [navigatorId] must be routed by its [address] text instead of its
@@ -130,26 +138,75 @@ internal fun keepsSlotCoordinates(address: String?, coordPrecision: String?): Bo
 }
 
 /**
- * A standalone number token is a house number: a plain number, an optional single letter suffix
- * other than `e`/`E` (which keeps ordinals such as `2e`/`2E` out), a hyphenated or slashed
- * addition (`38-A`, `38/A`, `38/2`, `38/2a`), a range (`10-12`, `38-2`) or a letter suffix
- * followed by a range (`38a-2`). A terminal dot or semicolon ends the token; `5th`-style
- * ordinals and decimals such as `38.5` do not match.
+ * A standalone number token is a house number: a plain number, a single-letter suffix other than
+ * `e`/`E` (which keeps ordinals such as `2e`/`2E` out) or a case-insensitive `bis` suffix
+ * (`38bis`), a hyphenated or slashed addition (`38-A`, `38/A`, `38/2`, `38/2a`), a range
+ * (`10-12`, `38-2`) or a letter suffix followed by a range (`38a-2`). A terminal dot or
+ * semicolon ends the token; `5th`-style ordinals and decimals such as `38.5` do not match.
  */
 private val HOUSE_NUMBER = Regex(
-    """(?:^|[\s,])\d+(?:[a-df-zA-DF-Z](?:[-/]\d+[A-Za-z]?)?|[-/](?:\d+[A-Za-z]?|[a-df-zA-DF-Z]\d*))?(?=\s|,|$|[.;](?=\s|$))""",
+    """(?:^|[\s,])\d+(?:(?:[a-df-zA-DF-Z]|(?i:bis))(?:[-/]\d+[A-Za-z]?)?|[-/](?:\d+[A-Za-z]?|[a-df-zA-DF-Z]\d*))?(?=\s|,|$|[.;](?=\s|$))""",
 )
 
 /**
- * A postcode is not a house number: the Dutch `1012 AB` form anywhere in the text and a bare
- * 4- or 5-digit postcode followed by a single word, usually a city name (`12345 Berlin`,
- * `1234 Köln`, `1012 Amsterdam`), at the start or after a street name
- * (`Kerkstraat, 1012 Amsterdam`). A number-first street address such as `1234 Main Street` or
- * `1600 Pennsylvania Avenue` is not a postcode and keeps its house number.
+ * Street-type words that mark a number-first run as a street address rather than a postcode with
+ * a city (`1234 Main Street`, `1600 Pennsylvania Avenue`, `1234 Rue de Rivoli`): common English,
+ * Dutch, German and transliterated Russian tokens, plus the Dutch and German compound suffixes
+ * (`1234 Kerkstraat`, `1234 Hauptstraße`, `1234 Alexanderplatz`). `dijk` is a whole word only:
+ * the `-dijk` compounds (`Kinderdijk`, `Moerdijk`) are real Dutch place names. Matched as whole
+ * words, case-insensitively, with Unicode letter/digit boundaries so a token such as `way` does
+ * not match inside a name like `Broadway`.
+ */
+private val STREET_TYPE = Regex(
+    """(?<![\p{L}\p{N}])(?:street|avenue|road|lane|drive|boulevard|blvd|way|court|ct|place|pl|circle|cir|terrace|trail|trl|parkway|pkwy|highway|hwy|square|sq|loop|path|row|close|grove|view|crescent|cres|walk|mews|quay|rue|via|calle|avenida|plaza|piazza|park|ring|dijk|ulitsa|prospekt|pereulok|ploshchad|\p{L}*(?:straat|weg|laan|plein|gracht|kade|singel|baan|pad|steeg|straße|strasse|gasse|platz|damm|steig|allee))(?![\p{L}\p{N}])""",
+    RegexOption.IGNORE_CASE,
+)
+
+/**
+ * Abbreviated street-type tokens that also occur as city-name prefixes or particles
+ * (`St Petersburg`, `St. Louis`, Dutch `Ter Apel`), so they mark a street only when they end the
+ * city tail after another word (`1234 Main St`, `1600 Pennsylvania Ave`, `1234 Main Ter`); a
+ * lone `St` or `Ter` is a postcode plus city.
+ */
+private val TERMINAL_STREET_TYPE = Regex(
+    """\p{L}+[\s-]+(?:st|ave|dr|rd|ln|ul|ter)$""",
+    RegexOption.IGNORE_CASE,
+)
+
+/**
+ * A postcode is not a house number, removed in five shapes: the Dutch `1012 AB`/`1012AB` form
+ * (any 4 digits plus 2 ASCII letters) anywhere in the text; a 4-6 digit code followed by a city
+ * tail of up to four words at the start of the text or after a comma (`1012 Amsterdam`,
+ * `2511 Den Haag`, `12345 Berlin`, `1012 's-Hertogenbosch`), never mid-text after a plain
+ * street name (`Kerkstraat 1234 Haarlem`); a comma-prefixed trailing 5-6 digit code
+ * (`Moscow, 125009`, never a 4-digit house number such as `Kerkstraat, 1234`); a 6-digit code
+ * after a word at the end (`Moscow 125009`); and a 5-6 digit code before a comma at the start
+ * (`125009, Moscow`). The single capture group is the city tail of the numeric branch; that
+ * branch also matches a number-first street address (`1234 Main Street`), which [stripPostcodes]
+ * keeps when the tail carries a [STREET_TYPE] or [TERMINAL_STREET_TYPE] token.
  */
 private val POSTCODE = Regex(
-    """\b\d{4}\s?[A-Za-z]{2}\b|(?:^|[\s,])\d{4,5}\s+\p{L}+(?=\s*(?:[,.;]|$))""",
+    """\b\d{4}\s?[A-Za-z]{2}\b|(?:^\s*|,\s*)\d{4,6}\s+(['\u2019]?\p{L}+(?:[\s-]+\p{L}+){0,3})(?=\s*(?:[,.;]|$))|,\s*\d{5,6}(?=\s*(?:[,.;]|$))|(?<=\p{L})\s+\d{6}(?=\s*(?:[,.;]|$))|^\s*\d{5,6}(?=\s*,)""",
 )
+
+/**
+ * Replaces postcode-shaped runs in [text] with a space so a postcode can never match
+ * [HOUSE_NUMBER]. A number-first run whose city tail names a street (`1234 Main Street`) is kept
+ * unchanged.
+ */
+private fun stripPostcodes(text: String): String =
+    POSTCODE.replace(text) { match ->
+        val cityTail = match.groups[1]?.value
+        if (cityTail != null && isStreetTail(cityTail)) match.value else " "
+    }
+
+/**
+ * Whether a [POSTCODE] city tail names a street rather than a city: it carries a [STREET_TYPE]
+ * token (`Main Street`, `Rue de Rivoli`, `Kerkstraat`) or ends with a [TERMINAL_STREET_TYPE]
+ * abbreviation (`Main St`, `Pennsylvania Ave`).
+ */
+private fun isStreetTail(cityTail: String): Boolean =
+    STREET_TYPE.containsMatchIn(cityTail) || TERMINAL_STREET_TYPE.containsMatchIn(cityTail)
 
 /** How a route action reaches the navigator (Section 4.13). */
 enum class RouteMode {

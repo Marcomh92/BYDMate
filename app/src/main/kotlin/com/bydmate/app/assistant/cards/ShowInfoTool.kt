@@ -19,12 +19,19 @@ enum class ShowInfoStatus {
 }
 
 /**
- * `show_info{title, metrics | rows, buttons}`: stages a composed info card holding up to 3 metric
- * tiles or 2 label/value rows and up to 3 say-buttons (Sections 4.7 and 4.11; Appendix A).
+ * `show_info{title, metrics | rows, buttons, image_ref?}`: stages a composed info card holding up
+ * to 3 metric tiles or 2 label/value rows and up to 3 say-buttons (Sections 4.7 and 4.11;
+ * Appendix A).
  *
- * The card composes text only: a button carries a `say` text that the Stage sends to the model as
- * the driver's words ([InfoCardButton]); composed cards cannot run tools directly, so they cannot
- * bypass the sensitive-action gate. Structural problems fail with `invalid_args` and a hint: both
+ * The card's copy is model-composed (plus at most one image ref, below): a button carries a `say`
+ * text that the Stage sends to the model as the driver's words ([InfoCardButton]); composed
+ * cards cannot run tools directly, so they cannot bypass the sensitive-action gate. The optional
+ * `image_ref` is an opaque ref returned by `web_search` with `kind:"image"`; it is attached to
+ * [InfoCard.imageRef] and resolved through [ImageRefStore] during validation, so an unknown or
+ * URL-shaped ref fails with `invalid_args` and the hint `image ref not found`. The store is read
+ * from the [ToolContext] attachment [IMAGE_REFS_ATTACHMENT] when attached, else from the store
+ * passed to the constructor — a fresh per-tool instance unless DI supplies the shared
+ * `@Singleton` store. Structural problems fail with `invalid_args` and a hint: both
  * metrics and rows, too many items, or blank labels/values (the schema already rejects both
  * metrics and rows via `atMostOneOf`). Over-length text is shortened with an ellipsis and reported
  * in the result's `warnings`: the metric limits are label 14, value 8, unit 5; row label 14,
@@ -37,6 +44,7 @@ enum class ShowInfoStatus {
  */
 class ShowInfoTool(
     private val availability: CardAvailability = CardAvailability.AlwaysOn,
+    private val imageRefs: ImageRefStore = ImageRefStore(),
 ) : Tool {
     override val name: String = "show_info"
 
@@ -44,7 +52,8 @@ class ShowInfoTool(
         "Show a few facts at a glance: up to 3 figures (metrics) or 2 label-value rows, with up to 3 buttons. " +
             "Keep metric values to 4 characters plus the unit and labels to 10 characters so three tiles fit, " +
             "and start a button label with a verb. A button tap sends its say text to you as the driver's " +
-            "words. For car stats, route details and similar."
+            "words. For car stats, route details and similar. Optionally pass image_ref from web_search " +
+            "kind image to add one image."
 
     override val schema: ToolSchema = ToolSchema {
         string("title", maxLength = 28, truncate = true)
@@ -77,6 +86,12 @@ class ShowInfoTool(
             },
             maxItems = 3,
         )
+        string(
+            "image_ref",
+            description = "Image ref from web_search kind image",
+            maxLength = 16,
+            truncate = true,
+        )
         required("title")
         atMostOneOf("metrics", "rows")
     }
@@ -101,8 +116,15 @@ class ShowInfoTool(
             metrics = args.objects("metrics").orEmpty().map { metricOf(it, warnings) },
             rows = args.objects("rows").orEmpty().map { rowOf(it, warnings) },
             buttons = args.objects("buttons").orEmpty().map { buttonOf(it, warnings) },
+            imageRef = args.string("image_ref")?.trim()?.takeIf { it.isNotEmpty() },
         )
-        return stageCard(card, stager, ShowInfoStatus.STAGED, warnings.toList())
+        return stageCardWithImageRefs(
+            card = card,
+            stager = stager,
+            status = ShowInfoStatus.STAGED,
+            imageRefs = ctx.imageRefStore() ?: imageRefs,
+            extraWarnings = warnings.toList(),
+        )
     }
 }
 

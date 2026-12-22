@@ -4,9 +4,39 @@ import org.json.JSONException
 import org.json.JSONObject
 import java.io.IOException
 
-/** One reply the online voice failed to speak: [cause] is what the backend threw (or the
- *  timeout), [spokenOffline] whether the reply went to the local voice instead. */
-class OnlineTtsFailure(val backendId: String, val cause: Throwable?, val spokenOffline: Boolean)
+/** How much of a failed reply the driver heard, and what covered the rest. */
+enum class OnlineTtsFailureOutcome {
+    /** Nothing was heard; the reply went to the local voice instead. */
+    LOCAL,
+
+    /** Nothing was heard and the reply stayed silent (no local voice available). */
+    SILENT,
+
+    /** Audio was already heard when the failure hit: the remainder was aborted and stays
+     *  silent (no local fallback after heard online audio). */
+    PARTIAL,
+}
+
+/**
+ * One reply the online voice failed to speak: [cause] is what the backend threw (or the
+ * timeout), [outcome] says whether the reply went to the local voice, stayed silent, or was cut
+ * short after audio had already been heard.
+ */
+class OnlineTtsFailure(
+    val backendId: String,
+    val cause: Throwable?,
+    val outcome: OnlineTtsFailureOutcome,
+) {
+    /** True when the reply went to the local voice instead ([outcome] is [OnlineTtsFailureOutcome.LOCAL]). */
+    val spokenOffline: Boolean get() = outcome == OnlineTtsFailureOutcome.LOCAL
+
+    /** Convenience for callers that only distinguish local fallback from a silent reply. */
+    constructor(backendId: String, cause: Throwable?, spokenOffline: Boolean) : this(
+        backendId,
+        cause,
+        if (spokenOffline) OnlineTtsFailureOutcome.LOCAL else OnlineTtsFailureOutcome.SILENT,
+    )
+}
 
 /** Why a Google API rejected the project/key setup (HTTP 401/403), each fixable only by the user. */
 enum class GoogleSetupReason(val code: String) {
@@ -89,20 +119,27 @@ private fun GoogleSetupReason.toFailureKind(): OnlineTtsFailureKind = when (this
     GoogleSetupReason.ACCESS_TOKEN_TYPE_UNSUPPORTED -> OnlineTtsFailureKind.GOOGLE_KEY_TYPE_UNSUPPORTED
 }
 
-/** Shows a failure to the driver once per (backendId, kind) for the life of the object. */
-class OnlineTtsFailureNotifier(private val show: (OnlineTtsFailureKind, Boolean) -> Unit) {
+/**
+ * Shows a failure to the driver once per (backendId, kind) for the life of the object. [show]
+ * receives the classified kind and the [OnlineTtsFailureOutcome] so the caller can pick the
+ * wording for local fallback, silence, or a partial reply cut after heard audio. The dedupe key
+ * stays (backendId, kind): a later failure of an already-shown kind is recorded in
+ * [LastOnlineTtsFailure] but not shown again, whatever its outcome.
+ */
+class OnlineTtsFailureNotifier(private val show: (OnlineTtsFailureKind, OnlineTtsFailureOutcome) -> Unit) {
     private val shown = mutableSetOf<Pair<String, OnlineTtsFailureKind>>()
 
     fun onFailure(failure: OnlineTtsFailure) {
         LastOnlineTtsFailure.record(failure)
         val kind = failure.kind()
         val first = synchronized(shown) { shown.add(failure.backendId to kind) }
-        if (first) show(kind, failure.spokenOffline)
+        if (first) show(kind, failure.outcome)
     }
 }
 
 /** Process-wide record of the most recent online voice failure, for the diagnostic dump. Holds
- *  the backend id and a reason label only; never the exception message or key material. */
+ *  the backend id, a reason label and the outcome only; never the exception message or key
+ *  material. */
 object LastOnlineTtsFailure {
     @Volatile private var line: String? = null
     @Volatile private var recordedAtMillis: Long? = null
@@ -111,11 +148,13 @@ object LastOnlineTtsFailure {
         val cause = failure.cause
         val setup = generateSequence(cause) { it.cause }.filterIsInstance<GoogleSetupException>().firstOrNull()
         val reason = setup?.reason?.code ?: cause?.javaClass?.simpleName ?: "unknown"
-        line = "backend=${failure.backendId} reason=$reason spoken_offline=${failure.spokenOffline}"
+        line = "backend=${failure.backendId} reason=$reason spoken_offline=${failure.spokenOffline} " +
+            "outcome=${failure.outcome.name.lowercase()}"
         recordedAtMillis = System.currentTimeMillis()
     }
 
-    /** The last failure as `backend=... reason=... spoken_offline=...`, or null when none occurred. */
+    /** The last failure as `backend=... reason=... spoken_offline=... outcome=...`, or null when
+     *  none occurred. */
     fun describe(): String? = line
 
     /** Wall-clock epoch milliseconds of the failure [describe] reports, or null when none occurred. */

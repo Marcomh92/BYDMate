@@ -4,26 +4,29 @@ import okhttp3.OkHttpClient
 import java.util.concurrent.TimeUnit
 
 /**
- * Timeout budget of the online speech path. Streaming requests are bounded per read, never by a
- * whole-call wall clock: a healthy multi-second answer must not be cut (the defect this replaces
- * was one 18 s `withTimeout` around the entire stream).
+ * Timeout budget of the online speech path. Streaming requests are bounded per read and per
+ * first chunk, never by a whole-message wall clock: a healthy multi-second answer must not be
+ * cut (the defect this replaces was one 18 s `withTimeout` around the entire stream).
  */
 object TtsTimeouts {
     /** TCP/TLS connect budget; also bounds a stalled reconnect attempt. */
     const val CONNECT_MS = 15_000L
 
-    /** How long the router waits for the first audio chunk of a clause before retrying it. */
-    const val FIRST_CHUNK_MS = 3_500L
-
-    /** First-chunk wait for backends whose chunk is a whole synthesized clause
-     *  ([StreamCapabilities.wholeClausePerChunk]); must stay below [UNARY_MS]. */
-    const val WHOLE_CLAUSE_FIRST_CHUNK_MS = 10_000L
+    /** How long one streaming attempt may wait for its first audio chunk before the router
+     *  retries it. */
+    const val FIRST_CHUNK_MS = 10_000L
 
     /** Maximum silence between two chunks of one stream (OkHttp `readTimeout`). */
-    const val PER_CHUNK_IDLE_MS = 6_000L
+    const val PER_CHUNK_IDLE_MS = 15_000L
 
-    /** Whole-call budget for unary synthesis only; streaming clients carry no `callTimeout`. */
-    const val UNARY_MS = 35_000L
+    /** Whole-call budget for unary synthesis only; also the first-chunk deadline for unary
+     *  binds and for backends whose single chunk is a whole message
+     *  ([StreamCapabilities.wholeMessagePerChunk]). Streaming clients carry no `callTimeout`,
+     *  so a long stream is never cut. Note: this equals the offline engine's stream stall
+     *  bound (`SherpaTtsEngine.STREAM_STALL_MS`, 60 s), so for a whole-message-per-chunk bind
+     *  the pump's stall rescue and the router's first-chunk deadline expire at the same budget;
+     *  the router treats a pump-stall return like a first-chunk timeout. */
+    const val UNARY_MS = 60_000L
 }
 
 /** Streaming client: bounded connect and per-read idle, no whole-call cap. */

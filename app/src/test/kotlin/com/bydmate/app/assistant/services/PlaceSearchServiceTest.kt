@@ -1000,6 +1000,34 @@ class PlaceSearchServiceDetailsTest {
     }
 
     @Test
+    fun `place phones survive only when dialString can dial them`() = runTest {
+        val f = Fixture()
+        f.service.monotonicMs = { 0L }
+        f.lookupReturns(
+            listOf(
+                place("Star Cafe", 52.0, 5.01, id = "p1", phone = "  *123#  "),
+                place("Zero Cafe", 52.0, 5.02, id = "p2", phone = "00"),
+                place("Letters Cafe", 52.0, 5.03, id = "p3", phone = "call the cafe"),
+                place("Trunk Cafe", 52.0, 5.04, id = "p4", phone = "  +31 (0)6 12345678  "),
+            ),
+        )
+
+        val outcome = f.service.search(PlaceSearchRequest(query = "cafe")) as PlaceSearchOutcome.Matches
+
+        // Dialable phones keep their trimmed raw display text (not the cleaned dial string);
+        // a bare "00" and digit-free text are dropped, matching dialString != null.
+        assertEquals(
+            mapOf(
+                "Star Cafe" to "*123#",
+                "Zero Cafe" to null,
+                "Letters Cafe" to null,
+                "Trunk Cafe" to "+31 (0)6 12345678",
+            ),
+            outcome.places.associate { it.name to it.phone },
+        )
+    }
+
+    @Test
     fun `brave enrichment timeout keeps the single match without a phone`() = runTest {
         val f = Fixture()
         f.service.monotonicMs = { 0L }

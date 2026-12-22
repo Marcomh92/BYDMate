@@ -116,6 +116,18 @@ class NavigationStateStore @Inject constructor(
         return true
     }
 
+    /**
+     * Records [next] only when the tracked route is still [expected] (null when none): the
+     * comparison and the write are atomic, so a conditional plan commit cannot overwrite a route
+     * a lock-free new-route launch committed concurrently. Returns true when [next] was stored.
+     */
+    @Synchronized
+    fun replaceIf(expected: Route?, next: Route): Boolean {
+        if (this.route != expected) return false
+        set(next)
+        return true
+    }
+
     /** The assistant-tracked route, or null when the assistant did not start one. */
     @Synchronized
     fun current(): Route? = route

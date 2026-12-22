@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -222,11 +223,26 @@ internal fun CardButtonRow(buttons: List<CardButtonItem>, modifier: Modifier = M
     }
 }
 
+/**
+ * Number of grid rows [buttonCount] card buttons occupy in `CardButtonGrid`: up to three share
+ * one row unless a leading primary third is alone on the first row, and four or more form rows
+ * of two. Shared by the grid and the show-time image-slot height budget so the mirror cannot drift.
+ */
+internal fun cardButtonRowCount(buttonCount: Int, leadingPrimary: Boolean): Int = when {
+    buttonCount <= 0 -> 0
+    buttonCount == 3 && leadingPrimary -> 2
+    buttonCount <= 3 -> 1
+    else -> (buttonCount + 1) / 2
+}
+
 /** Splits [buttons] into rows: up to three share one row, a leading primary third leads its own row, four form a 2×2 grid. */
-private fun buttonRowsOf(buttons: List<CardButtonItem>): List<List<CardButtonItem>> = when {
-    buttons.size == 3 && buttons.first().primary -> listOf(buttons.take(1), buttons.drop(1))
-    buttons.size <= 3 -> listOf(buttons)
-    else -> buttons.chunked(2)
+private fun buttonRowsOf(buttons: List<CardButtonItem>): List<List<CardButtonItem>> {
+    val rows = cardButtonRowCount(buttons.size, buttons.firstOrNull()?.primary == true)
+    return when {
+        rows <= 1 -> listOf(buttons)
+        buttons.size == 3 -> listOf(buttons.take(1), buttons.drop(1))
+        else -> buttons.chunked(2)
+    }
 }
 
 /**
@@ -267,8 +283,11 @@ internal fun OrdinalBadge(ordinal: Int) {
 
 /**
  * Entity card template (place, charger, contact, weather, route): the title, an optional primary
- * line, up to two secondary lines and the harness buttons the factory attached. Blank lines are
- * omitted; the button block is omitted entirely when there are no buttons.
+ * line, up to two secondary lines, the optional image slot and the harness buttons the factory
+ * attached. Blank lines are omitted; the slot renders only when the card carries an image ref
+ * and [imageSlotHeight] is positive, after the lines and before the buttons, and [imageState]
+ * is passed straight to the slot; the button block is omitted entirely when there are no
+ * buttons.
  */
 @Composable
 internal fun EntityCardView(
@@ -279,11 +298,15 @@ internal fun EntityCardView(
     onButtonTap: (EntityCardButton) -> Unit,
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
+    imageState: State<CardImageState?>? = null,
+    imageSlotHeight: Dp = 0.dp,
 ) {
     val colors = BydTheme.colors
     val primaryLine = card.primaryLine?.takeIf { it.isNotBlank() }
     val secondaryLines = card.secondaryLines.filter { it.isNotBlank() }
     val hasLines = primaryLine != null || secondaryLines.isNotEmpty()
+    val imageRef = card.imageRef
+    val hasImage = imageRef != null && imageRef.isNotBlank() && imageSlotHeight > 0.dp
     CardFrame(
         title = card.title,
         titleMaxLines = titleMaxLines,
@@ -315,8 +338,16 @@ internal fun EntityCardView(
                 }
             }
         }
-        if (card.buttons.isNotEmpty()) {
+        if (hasImage) {
             Spacer(Modifier.height(if (hasLines) CardDimens.SectionGap else CardDimens.TitleBodyGap))
+            CardImageSlot(
+                imageState = imageState,
+                slotHeight = imageSlotHeight,
+                title = card.title,
+            )
+        }
+        if (card.buttons.isNotEmpty()) {
+            Spacer(Modifier.height(if (hasLines || hasImage) CardDimens.SectionGap else CardDimens.TitleBodyGap))
             CardButtonGrid(
                 buttons = card.buttons.map { button ->
                     CardButtonItem(
@@ -331,8 +362,9 @@ internal fun EntityCardView(
 }
 
 /**
- * Draws [card] with the template of its kind. Stateless: ring progress, resolved strings and the
- * title line budget come in, and taps leave through the per-kind callbacks.
+ * Draws [card] with the template of its kind. Stateless: ring progress, resolved strings, the
+ * title line budget and the hoisted image state/slot height come in, and taps leave through the
+ * per-kind callbacks. Only entity and info cards forward the image slot parameters.
  */
 @Composable
 internal fun AssistantCardView(
@@ -345,6 +377,8 @@ internal fun AssistantCardView(
     onListRow: (ListCardRow) -> Unit,
     onConfirmationButton: (ConfirmationCardButton) -> Unit,
     onClose: () -> Unit,
+    imageState: State<CardImageState?>? = null,
+    imageSlotHeight: Dp = 0.dp,
 ) {
     when (card) {
         is EntityCard -> EntityCardView(
@@ -354,6 +388,8 @@ internal fun AssistantCardView(
             titleMaxLines = titleMaxLines,
             onButtonTap = onEntityButton,
             onClose = onClose,
+            imageState = imageState,
+            imageSlotHeight = imageSlotHeight,
         )
         is ListCard -> ListCardView(
             card = card,
@@ -370,6 +406,8 @@ internal fun AssistantCardView(
             titleMaxLines = titleMaxLines,
             onButtonTap = onInfoButton,
             onClose = onClose,
+            imageState = imageState,
+            imageSlotHeight = imageSlotHeight,
         )
         is ConfirmationCard -> ConfirmCardView(
             card = card,

@@ -14,6 +14,7 @@ import android.view.WindowManager
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -28,10 +29,12 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.ViewCompositionStrategy
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.setViewTreeLifecycleOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import com.bydmate.app.assistant.cards.CardSpec
@@ -71,10 +74,20 @@ import javax.inject.Singleton
  * (150 ms) before the window is removed. [updateCountdown] drives the close ring from the
  * Stage's remaining time; a paused countdown holds the ring where it is.
  *
+ * [showCard] places the card at the user's preferred side of the pill/dialog
+ * ([AssistantSettings.cardPosition]) and falls back to the side that fits best, with the card
+ * draggable by touch; the drag offset lives in memory only and is clamped inside the safe screen
+ * area on every move and anchor update.
+ *
+ * Entity and info cards carrying an `imageRef` show a fixed-height image slot whose tier is
+ * frozen when the card is shown; the window content loads the image off the main thread, and
+ * image state changes never move the window, re-attach the view, restart the fade or ring, or
+ * emit surface events.
+ *
  * [onAnchor] is fed the current overlay geometry by the voice overlay. [showCard] checks the
  * card surface's preconditions synchronously on the calling thread — a known anchor, the
- * overlay permission (`Settings.canDrawOverlays`) and enough room below the anchor — and
- * returns false when one is missing or when an inline main-thread attach fails, so the Stage
+ * overlay permission (`Settings.canDrawOverlays`) and a feasible placement around the anchor —
+ * and returns false when one is missing or when an inline main-thread attach fails, so the Stage
  * reports the card dropped instead of shown. Otherwise it returns true and reports the outcome
  * through the `onEvent` callback: [CardSurfaceEvent.Attached] once the window holds the card
  * (before the call returns on the main thread, later on the main thread when the show was
@@ -83,10 +96,10 @@ import javax.inject.Singleton
  * [lastAnchor] keeps the last non-null geometry: a null geometry (the overlay hid when the
  * voice session ended) is ignored and does not dismiss a visible card, so cards live for their
  * Card time after the session ends (Section 4.10). A non-null update moves/resizes the window
- * without restarting the ring; only a non-null anchor with no room below it dismisses the card
- * (see [applyGeometry]). Taps are reported to [listener] on the main thread and only while the
- * card is visible; the window never calls the Stage directly. The surface callback runs on the
- * main thread and must not block.
+ * without restarting the ring, re-applying the drag offset; only a non-null anchor with no room
+ * on any side dismisses the card (see [onAnchor]). Taps are reported to [listener] on the
+ * main thread and only while the card is visible; the window never calls the Stage directly. The
+ * surface callback runs on the main thread and must not block.
  *
  * All entry points may be called from any thread: the [showCard] precondition check runs on the
  * caller's thread against [lastAnchor], and window work is posted to the main looper.
@@ -112,6 +125,20 @@ class CardWindow @Inject constructor(
     private var window: WindowHandle? = null
     private var windowLayout: CardWindowLayout? = null
 
+    /** Geometry-derived layout of the current card before the user's drag offset; main thread only. */
+    private var baseLayout: CardWindowLayout? = null
+
+    /** Display profile the current card was laid out against, reused while dragging; main thread only. */
+    private var activeProfile: CardDisplayProfile? = null
+
+    /**
+     * In-memory drag offset in pixels from [baseLayout], applied on top of the anchor placement
+     * and clamped to the safe screen bounds. Never persisted; reset when a new card is shown and
+     * cleared by [dismiss] when the card is gone. Main thread only.
+     */
+    private var dragOffsetXPx = 0f
+    private var dragOffsetYPx = 0f
+
     /** Callback of the card attached (or being shown) in the window; main thread only. */
     private var surfaceCallback: SurfaceCallback? = null
 
@@ -132,8 +159,8 @@ class CardWindow @Inject constructor(
             return false
         }
         val profile = displayProfileOf(context)
-        if (computeAssistantCardLayout(anchor, profile, card.kind) == null) {
-            Log.w(TAG, "showCard(${card.id}): no room below the anchor; card not shown")
+        if (cardLayoutFor(context, anchor, profile, card.kind) == null) {
+            Log.w(TAG, "showCard(${card.id}): no room for a card around the anchor; card not shown")
             return false
         }
         if (Looper.myLooper() == Looper.getMainLooper()) return showLocked(card, countdown, profile, onEvent)
@@ -161,18 +188,53 @@ class CardWindow @Inject constructor(
     }
 
     /**
-     * Places the card below the overlay anchor: `x` from [geometry], bottom below the lower of
-     * the pill and dialog plus 8 dp, clamped to the screen. [geometry] is remembered as the
-     * last-known anchor: a `null` (the voice overlay hid when the voice session ended) is
-     * ignored and never dismisses a visible card, so the card lives out its Card time
-     * (Section 4.10). A non-null geometry moves/resizes a visible window, dismissing it only
-     * when there is no room below the new anchor.
+     * Places the card at the user's preferred side of the overlay anchor (below, above, left or
+     * right, falling back to the side with the most free room), clamped to the safe screen area;
+     * the last drag offset is re-applied on top of the new anchor placement and re-normalized when
+     * the new bounds clamp it. [geometry] is remembered as the last-known anchor: a `null` (the
+     * voice overlay hid when the voice session ended) is ignored and never dismisses a visible
+     * card, so the card lives out its Card time (Section 4.10). A non-null geometry moves/resizes
+     * a visible window, dismissing it only when no side of the new anchor has room: a visible card
+     * (not fading out) is reported [CardSurfaceEvent.Dismissed] first, with its callback released
+     * so a re-entrant hide cannot report twice, so the Stage hides a card the driver can no longer
+     * see; lastAnchor stays at the no-room anchor, so a later showCard refuses until a roomier
+     * anchor arrives.
      *
      * Preferred before the first [showCard] (P2-U4 feeds it the voice overlay's current geometry
      * at startup and on every change). A [showCard] arriving before any anchor is refused
      * (`false`) so the Stage reports the card dropped.
      */
-    internal fun onAnchor(geometry: OverlayGeometry?) = onMain(main) { applyGeometry(geometry) }
+    internal fun onAnchor(geometry: OverlayGeometry?) = onMain(main) {
+        if (geometry == null) {
+            // The voice overlay hid (its geometry is null while hidden): keep the last-known
+            // anchor so a visible card is not dismissed and lives out its Card time (Section 4.10).
+            return@onMain
+        }
+        lastAnchor = geometry
+        val current = state.value ?: return@onMain
+        val profile = displayProfileOf(context)
+        val base = cardLayoutFor(context, geometry, profile, current.card.kind) ?: run {
+            if (!current.hidden) {
+                val callback = surfaceCallback?.takeIf { it.cardId == current.card.id }
+                surfaceCallback = null
+                callback?.onEvent(CardSurfaceEvent.Dismissed(current.card.id))
+            }
+            dismiss()
+            return@onMain
+        }
+        baseLayout = base
+        activeProfile = profile
+        val placement = placeCardLayout(base, geometry, profile, dragOffsetXPx, dragOffsetYPx)
+        dragOffsetXPx = placement.offsetXPx
+        dragOffsetYPx = placement.offsetYPx
+        val nextLayout = placement.layout
+        windowLayout = nextLayout
+        window?.let { updateWindowLayout(it, nextLayout) }
+        val titleMaxLines = CardLayoutProfile.of(profile).titleMaxLines
+        if (current.maxHeightPx != nextLayout.maxHeightPx || current.titleMaxLines != titleMaxLines) {
+            state.value = current.copy(maxHeightPx = nextLayout.maxHeightPx, titleMaxLines = titleMaxLines)
+        }
+    }
 
     /**
      * Last measured size of the visible card in pixels, or null when no card is attached. Read by
@@ -215,22 +277,43 @@ class CardWindow @Inject constructor(
             Log.w(TAG, "showLocked(${card.id}): no anchor known; card stays hidden")
             return false
         }
-        val targetLayout = computeAssistantCardLayout(anchor, profile, card.kind) ?: run {
-            Log.w(TAG, "showCard(${card.id}): no room below the anchor; card stays hidden")
+        val targetLayout = cardLayoutFor(context, anchor, profile, card.kind) ?: run {
+            Log.w(TAG, "showCard(${card.id}): no room for a card around the anchor; card stays hidden")
             return false
         }
-        if (window == null && !attachWindow(targetLayout)) return false
-        windowLayout = targetLayout
-        window?.let { updateWindowLayout(it, targetLayout) }
+        val placement = placeCardLayout(targetLayout, anchor, profile, 0f, 0f)
+        val placed = placement.layout
+        if (window == null && !attachWindow(placed)) return false
+        dragOffsetXPx = 0f
+        dragOffsetYPx = 0f
+        baseLayout = targetLayout
+        activeProfile = profile
+        windowLayout = placed
+        window?.let { updateWindowLayout(it, placed) }
         measured = null
         surfaceCallback = SurfaceCallback(card.id, onEvent)
+        val titleMaxLines = CardLayoutProfile.of(profile).titleMaxLines
+        val cardTextSize = readCardTextSize(context)
+        val textScale = CardImageBudget.effectiveTextScale(
+            fontScale = context.resources.configuration.fontScale,
+            cardTextSize = cardTextSize,
+        )
+        val density = profile.density.takeIf { it > 0f && it.isFinite() } ?: 1f
+        // Frozen with the presentation: anchor updates never re-budget the image slot.
+        val imageSlotHeightDp = CardImageBudget.slotHeightDp(
+            card = card,
+            titleMaxLines = titleMaxLines,
+            effectiveTextScale = textScale,
+            maxHeightDp = placed.maxHeightPx / density,
+        )
         state.value = CardPresentation(
             card = card,
             countdown = countdown,
             strings = cardStrings(context),
-            cardTextSize = readCardTextSize(context),
-            titleMaxLines = CardLayoutProfile.of(profile).titleMaxLines,
-            maxHeightPx = targetLayout.maxHeightPx,
+            cardTextSize = cardTextSize,
+            titleMaxLines = titleMaxLines,
+            maxHeightPx = placed.maxHeightPx,
+            imageSlotHeightDp = imageSlotHeightDp,
             hidden = false,
         )
         // Emitted after the state holds the card: the callback may synchronously hide the
@@ -239,41 +322,14 @@ class CardWindow @Inject constructor(
         return true
     }
 
-    private fun applyGeometry(newGeometry: OverlayGeometry?) {
-        if (newGeometry == null) {
-            // The voice overlay hid (its geometry is null while hidden): keep the last-known
-            // anchor so a visible card is not dismissed and lives out its Card time (Section 4.10).
-            return
-        }
-        lastAnchor = newGeometry
-        val current = state.value ?: return
-        val profile = displayProfileOf(context)
-        val nextLayout = computeAssistantCardLayout(newGeometry, profile, current.card.kind) ?: run {
-            // No room below the new anchor: the window is destroyed. A visible card (not fading
-            // out) is reported Dismissed first, with its callback released so a re-entrant hide
-            // cannot report twice, so the Stage hides a card the driver can no longer see;
-            // lastAnchor stays at the no-room anchor, so a later showCard refuses until a roomier
-            // anchor arrives.
-            if (!current.hidden) {
-                val callback = surfaceCallback?.takeIf { it.cardId == current.card.id }
-                surfaceCallback = null
-                callback?.onEvent(CardSurfaceEvent.Dismissed(current.card.id))
-            }
-            dismiss()
-            return
-        }
-        windowLayout = nextLayout
-        window?.let { updateWindowLayout(it, nextLayout) }
-        val titleMaxLines = CardLayoutProfile.of(profile).titleMaxLines
-        if (current.maxHeightPx != nextLayout.maxHeightPx || current.titleMaxLines != titleMaxLines) {
-            state.value = current.copy(maxHeightPx = nextLayout.maxHeightPx, titleMaxLines = titleMaxLines)
-        }
-    }
-
     private fun dismiss() {
         window?.destroy()
         window = null
         windowLayout = null
+        baseLayout = null
+        activeProfile = null
+        dragOffsetXPx = 0f
+        dragOffsetYPx = 0f
         surfaceCallback = null
         measured = null
         state.value = null
@@ -319,11 +375,42 @@ class CardWindow @Inject constructor(
         }
     }
 
+    /**
+     * Touch-drag modifier of the card window: moves the visible card by the pointer delta in
+     * memory, clamped to the safe screen area. Only pointer events past the touch slop are
+     * consumed, so taps still reach the card buttons and list rows.
+     */
+    private fun Modifier.cardDrag(cardId: String): Modifier = pointerInput(cardId) {
+        detectDragGestures(
+            onDrag = drag@{ change, dragAmount ->
+                change.consume()
+                val shown = state.value ?: return@drag
+                if (shown.hidden) return@drag
+                val base = baseLayout ?: return@drag
+                val anchor = lastAnchor ?: return@drag
+                val profile = activeProfile ?: return@drag
+                val placement = placeCardLayout(
+                    base = base,
+                    anchor = anchor,
+                    profile = profile,
+                    offsetXPx = dragOffsetXPx + dragAmount.x,
+                    offsetYPx = dragOffsetYPx + dragAmount.y,
+                )
+                dragOffsetXPx = placement.offsetXPx
+                dragOffsetYPx = placement.offsetYPx
+                if (placement.layout == windowLayout) return@drag
+                windowLayout = placement.layout
+                window?.let { updateWindowLayout(it, placement.layout) }
+            },
+        )
+    }
+
     @Composable
     private fun CardWindowContent() {
         val presentation by state.collectAsState()
         BYDMateOverlayTheme(context = context, applyFontScale = true) {
             val current = presentation ?: return@BYDMateOverlayTheme
+            val imageState = rememberCardImageState(context, current.card.id, current.card.imageRefOrNull(), current.imageSlotHeightDp)
             val alpha = remember { Animatable(0f) }
             val ringProgress = rememberRingProgress(current)
             val taps = rememberCardTapCallbacks(state, listener = { listener })
@@ -343,6 +430,7 @@ class CardWindow @Inject constructor(
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(max = maxHeightDp)
+                    .cardDrag(current.card.id)
                     .graphicsLayer { this.alpha = alpha.value },
             ) {
                 Box(
@@ -367,6 +455,8 @@ class CardWindow @Inject constructor(
                             onListRow = taps.onListRow,
                             onConfirmationButton = taps.onConfirmationButton,
                             onClose = taps.onClose,
+                            imageState = imageState,
+                            imageSlotHeight = current.imageSlotHeightDp.dp,
                         )
                     }
                 }
@@ -423,6 +513,7 @@ private data class CardPresentation(
     val cardTextSize: CardTextSize,
     val titleMaxLines: Int,
     val maxHeightPx: Int,
+    val imageSlotHeightDp: Float,
     val hidden: Boolean,
 )
 
@@ -471,6 +562,24 @@ private fun realDisplaySizePx(context: Context): Pair<Int, Int>? {
 
 private fun readCardTextSize(context: Context): CardTextSize =
     AssistantSettings.from(context.applicationContext).cardTextSize()
+
+/**
+ * Computes the card placement for [kind] around [anchor] at the user's preferred side from
+ * [AssistantSettings.cardPosition], falling back to the best side that fits.
+ */
+private fun cardLayoutFor(
+    context: Context,
+    anchor: OverlayGeometry,
+    profile: CardDisplayProfile,
+    kind: VisibleCardKind,
+): CardWindowLayout? = computeAssistantCardLayout(
+    CardPlacementRequest(
+        geometry = anchor,
+        profile = profile,
+        kind = kind,
+        preferred = AssistantSettings.from(context.applicationContext).cardPosition(),
+    ),
+)
 
 @Suppress("TooGenericExceptionCaught") // window-manager boundary: a stale window must not crash the caller
 private fun updateWindowLayout(handle: WindowHandle, target: CardWindowLayout) {

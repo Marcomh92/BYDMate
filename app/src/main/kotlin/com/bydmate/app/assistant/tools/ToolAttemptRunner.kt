@@ -18,21 +18,47 @@ import kotlinx.coroutines.withTimeoutOrNull
  * cancelled. A framework timeout, a tool exception or the transient `timeout` status is retried
  * once when the policy allows it and 3 s of budget remain, so a deliberate non-terminal answer
  * such as `contacts_loading` is returned as it is.
+ *
+ * Every [run] reports each attempt (input [ToolCall], mapped [ToolResult], [ToolAttemptCapture.errorKind]
+ * and attempt duration) to an optional/defaulted observer, so a failed attempt or tool error can
+ * reach the session transcript; the observer never alters the attempt's result.
  */
 internal class ToolAttemptRunner(private val clock: ToolClock) {
 
     /**
-     * Executes [tool] with [args]; on a transient failure it retries once when [ToolPolicy.retryOnTimeout]
-     * is set and at least 3 s of [ToolPolicy.timeoutMs] remain after the first attempt.
+     * Executes [call] of [tool] with [args]; on a transient failure it retries once when
+     * [ToolPolicy.retryOnTimeout] is set and at least 3 s of [ToolPolicy.timeoutMs] remain after
+     * the first attempt. [onAttempt] receives each attempt's [ToolAttemptCapture] and must not
+     * block or alter the result; a throwing observer is logged and ignored.
      */
-    suspend fun run(tool: Tool, args: ValidatedArgs, ctx: ToolContext): ToolResult {
+    suspend fun run(
+        call: ToolCall,
+        tool: Tool,
+        args: ValidatedArgs,
+        ctx: ToolContext,
+        onAttempt: (ToolAttemptCapture) -> Unit = {},
+    ): ToolResult {
         val startedAt = clock.nowMs()
-        val first = attempt(tool, args, ctx, tool.policy.timeoutMs)
-        if (!shouldRetry(tool, first)) return toResult(first)
+        val first = measuredAttempt(call, FIRST_ATTEMPT, onAttempt) { attempt(tool, args, ctx, tool.policy.timeoutMs) }
+        if (!shouldRetry(tool, first)) return first.result
         val elapsedMs = clock.nowMs() - startedAt
         val remainingMs = tool.policy.timeoutMs - elapsedMs
-        if (remainingMs < MIN_RETRY_REMAINING_MS) return toResult(first)
-        return toResult(attempt(tool, args, ctx, remainingMs))
+        if (remainingMs < MIN_RETRY_REMAINING_MS) return first.result
+        return measuredAttempt(call, RETRY_ATTEMPT, onAttempt) { attempt(tool, args, ctx, remainingMs) }.result
+    }
+
+    /** Times one [attempt] and reports its capture; returns the attempt unchanged. */
+    private suspend fun measuredAttempt(
+        call: ToolCall,
+        attemptNumber: Int,
+        onAttempt: (ToolAttemptCapture) -> Unit,
+        block: suspend () -> Attempt,
+    ): Attempt {
+        val startedAt = clock.nowMs()
+        val outcome = block()
+        val durationMs = (clock.nowMs() - startedAt).coerceAtLeast(0L)
+        notifyAttempt(onAttempt, ToolAttemptCapture(call, attemptNumber, outcome.result, outcome.errorKind, durationMs))
+        return outcome
     }
 
     @Suppress("TooGenericExceptionCaught", "InstanceOfCheckForException") // boundary: any failure becomes internal_error; cancellation is rethrown
@@ -48,32 +74,33 @@ internal class ToolAttemptRunner(private val clock: ToolClock) {
         } catch (error: Exception) {
             if (error is CancellationException) throw error
             Log.w(TAG, "Tool ${tool.name} threw", error)
-            Attempt.Failed
+            Attempt.Failed(error.javaClass.simpleName)
         }
-    }
-
-    private fun toResult(attempt: Attempt): ToolResult = when (attempt) {
-        is Attempt.Completed -> attempt.result
-        Attempt.TimedOut -> ToolResult.timeout()
-        Attempt.Failed -> ToolResult.internalError()
     }
 
     private fun shouldRetry(tool: Tool, attempt: Attempt): Boolean {
         if (!tool.policy.retryOnTimeout) return false
         return when (attempt) {
-            Attempt.TimedOut, Attempt.Failed -> true
+            Attempt.TimedOut, is Attempt.Failed -> true
             is Attempt.Completed -> !attempt.result.ok && attempt.result.status == TRANSIENT_TIMEOUT
         }
     }
 
-    private sealed class Attempt {
-        data class Completed(val result: ToolResult) : Attempt()
-        object TimedOut : Attempt()
-        object Failed : Attempt()
+    private fun notifyAttempt(onAttempt: (ToolAttemptCapture) -> Unit, capture: ToolAttemptCapture) {
+        runCatching { onAttempt(capture) }
+            .onFailure { error -> Log.w(TAG, "attempt observer failed: ${error.javaClass.simpleName}") }
+    }
+
+    private sealed class Attempt(val result: ToolResult, val errorKind: String?) {
+        class Completed(result: ToolResult) : Attempt(result, null)
+        object TimedOut : Attempt(ToolResult.timeout(), TIMEOUT_ERROR_KIND)
+        class Failed(kind: String) : Attempt(ToolResult.internalError(), kind)
     }
 
     private companion object {
         const val MIN_RETRY_REMAINING_MS = 3_000L
+        const val FIRST_ATTEMPT = 1
+        const val RETRY_ATTEMPT = 2
 
         /**
          * A failed tool result with this status is the only transient tool-returned failure, so
@@ -83,3 +110,18 @@ internal class ToolAttemptRunner(private val clock: ToolClock) {
         const val TAG = "ToolAttemptRunner"
     }
 }
+
+/**
+ * One attempt of a tool call: the input [call], its one-based [attempt] number, the mapped
+ * [result] (the tool's result, `timeout` or `internal_error`), the failure [errorKind] (exception
+ * simple class name, `timeout` or null for a completed attempt) and its [durationMs].
+ */
+internal data class ToolAttemptCapture(
+    val call: ToolCall,
+    val attempt: Int,
+    val result: ToolResult,
+    val errorKind: String?,
+    val durationMs: Long,
+)
+
+private const val TIMEOUT_ERROR_KIND = "timeout"

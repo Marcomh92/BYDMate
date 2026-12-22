@@ -29,6 +29,8 @@ import java.io.ByteArrayOutputStream
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -36,6 +38,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -59,6 +62,10 @@ import org.robolectric.annotation.Config
  * fixture invokes the PBAP ACL callbacks directly, so connect tests first call
  * `pbap.clearCache()` themselves — exactly what the production receiver does before it
  * notifies the prewarmer — keeping both layers' reconnect behavior production-shaped.
+ * BUG-038 item 4 latch coverage: a completed empty vendor load latches the vendor layer
+ * absent while PBAP still prewarms, an ACL connect/disconnect clears the latch, a
+ * non-empty load and a Failed/cancelled load do not latch, and a stale vendor result
+ * from before an ACL epoch reset is ignored.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
@@ -68,32 +75,68 @@ class ContactsPrewarmerTest {
     private val context: Context get() = ApplicationProvider.getApplicationContext()
 
     /** Real sources with counting/blocking seams; the mutable vars steer time and connectivity. */
-    private inner class Fixture(dispatcher: CoroutineDispatcher, blockVendor: CountDownLatch? = null) {
+    private inner class Fixture(
+        dispatcher: CoroutineDispatcher,
+        blockVendor: CountDownLatch? = null,
+        gateVendorLoad: Boolean = false,
+    ) {
         var vendorNow = 500_000L
         var pbapNow = 500_000L
         var connected = true
+
+        // Vendor latch seams (BUG-038 item 4): empty cursor yields a completed empty
+        // vendor load; throwing CancellationException surfaces as a Failed outcome.
+        // Defaults keep the one-row answer every pre-existing test relies on.
+        var vendorReturnsEmpty = false
+        var vendorThrowsCancellation = false
 
         // Counted on fetch threads, read on the test thread: atomic.
         val queries = AtomicInteger(0)
         val attempts = AtomicInteger(0)
         val vendorStarted = CountDownLatch(1)
 
+        // Epoch-test seams: the gated mock vendor suspends load() on this gate.
+        val vendorGate = CompletableDeferred<Unit>()
+        val vendorLoadCalls = AtomicInteger(0)
+
         val vendorResolver = mockk<ContentResolver> {
             every { query(any<Uri>(), any(), any(), any(), any()) } answers {
                 queries.incrementAndGet()
                 vendorStarted.countDown()
                 blockVendor?.await(10, TimeUnit.SECONDS)
+                if (vendorThrowsCancellation) throw CancellationException("vendor read cancelled")
                 MatrixCursor(arrayOf("display_name", "number")).apply {
-                    addRow(arrayOf("Anna de Vries", "+31612345678"))
+                    if (!vendorReturnsEmpty) addRow(arrayOf("Anna de Vries", "+31612345678"))
                 }
             }
         }
 
-        val vendor: VendorContactsSource = VendorContactsSource(context, dispatcher).apply {
-            contentResolver = vendorResolver
-            packageManager = mockk<PackageManager>()
-            authorityProvider = { listOf("vendor.flat") }
-            nowMs = { vendorNow }
+        val vendor: VendorContactsSource = if (gateVendorLoad) {
+            gatedVendor()
+        } else {
+            VendorContactsSource(context, dispatcher).apply {
+                contentResolver = vendorResolver
+                packageManager = mockk<PackageManager>()
+                authorityProvider = { listOf("vendor.flat") }
+                nowMs = { vendorNow }
+            }
+        }
+
+        // Gated mock vendor for the epoch test: load() suspends on [vendorGate], then
+        // returns a completed empty result, so a test can reset the epoch (ACL connect)
+        // while the stale read is still in flight and then release it. The relaxed
+        // mock answers hasFreshCache() = false and clearCache() = Unit (absent cache).
+        // Mocking the vendor here follows CompositeContactsProviderTest, which stubs
+        // vendor.load() the same way; the real source cannot pause a Loaded result
+        // across an ACL reset (a cancelled flight surfaces as Failed instead).
+        private fun gatedVendor(): VendorContactsSource {
+            val mock = mockk<VendorContactsSource>(relaxed = true)
+            coEvery { mock.load(any()) } coAnswers {
+                vendorLoadCalls.incrementAndGet()
+                vendorGate.await()
+                ContactsLayerOutcome.Loaded(emptyList())
+            }
+            return mock
         }
 
         private val device = mockk<BluetoothDevice> { every { address } returns "AA:00:00:00:00:01" }
@@ -163,6 +206,21 @@ class ContactsPrewarmerTest {
             vendor,
             CoroutineScope(SupervisorJob() + dispatcher),
         )
+    }
+
+    // Shared latch precondition: past both TTL windows a trigger must refetch only
+    // PBAP (vendor queries stay 1, attempts reach 2). The hasFreshCache assertion
+    // keeps the precondition discriminating — if the vendor failure TTL ever grows
+    // past the advance below, the cache would still be fresh and the query count
+    // would prove cache freshness, not the latch.
+    private fun TestScope.triggerPastWindowsAssertVendorLatched(f: Fixture, latchedMessage: String) {
+        f.vendorNow += VendorContactsSource.FAILURE_RETRY_MS + 1
+        f.pbapNow += PbapContactsSource.CACHE_TTL_MS + 1
+        assertFalse("vendor failure cache lapsed, latch is the only guard", f.vendor.hasFreshCache())
+        f.prewarmer.onSessionListening()
+        advanceUntilIdle()
+        assertEquals(latchedMessage, 1, f.queries.get())
+        assertEquals(2, f.attempts.get())
     }
 
     @Test
@@ -439,5 +497,168 @@ class ContactsPrewarmerTest {
         advanceUntilIdle()
         assertEquals("delayed prewarm suppressed once both caches are fresh again", 2, f.queries.get())
         assertEquals(2, f.attempts.get())
+    }
+
+    // BUG-038 item 4: a completed empty vendor load latches the vendor layer absent at
+    // the prewarmer, so triggers past the vendor failure window (30 s) do not re-query
+    // it. PBAP is expired on a later trigger to prove a real prewarm still runs (and
+    // still fetches PBAP) while the vendor query is skipped.
+    @Test
+    fun `empty vendor result latches absent so vendor queries once while pbap still prewarms`() = runTest {
+        val f = Fixture(StandardTestDispatcher(testScheduler))
+        f.vendorReturnsEmpty = true
+        f.prewarmer.onSessionListening()
+        advanceUntilIdle()
+        assertEquals(1, f.queries.get())
+        assertEquals(1, f.attempts.get())
+
+        // Vendor failure cache lapses (>30 s) but PBAP is still fresh: latched vendor
+        // counts as satisfied, so the trigger does not re-query vendor (nor PBAP).
+        f.vendorNow += VendorContactsSource.FAILURE_RETRY_MS + 1
+        assertFalse("vendor failure cache lapsed, latch is the only guard", f.vendor.hasFreshCache())
+        f.prewarmer.onSessionListening()
+        advanceUntilIdle()
+        assertEquals("latched vendor not re-queried past its failure window", 1, f.queries.get())
+        assertEquals("fresh PBAP cache, no new attempt", 1, f.attempts.get())
+
+        // Expire PBAP too: a prewarm really starts and refetches PBAP, yet the latched
+        // vendor layer is still not queried.
+        f.pbapNow += PbapContactsSource.CACHE_TTL_MS + 1
+        f.prewarmer.onSessionListening()
+        advanceUntilIdle()
+        assertEquals("latched vendor skipped even when a prewarm runs", 1, f.queries.get())
+        assertEquals("PBAP prewarm still runs while vendor is latched absent", 2, f.attempts.get())
+
+        // A further trigger beyond another vendor window keeps the same counts.
+        f.vendorNow += VendorContactsSource.FAILURE_RETRY_MS + 1
+        assertFalse("vendor failure cache lapsed again", f.vendor.hasFreshCache())
+        f.pbapNow += PbapContactsSource.CACHE_TTL_MS + 1
+        f.prewarmer.onSessionListening()
+        advanceUntilIdle()
+        assertEquals("repeated triggers still issue only one vendor load", 1, f.queries.get())
+        assertEquals(3, f.attempts.get())
+    }
+
+    // BUG-038 item 4: the latch engages on the empty load, then an ACL connect clears
+    // it (and drops both caches foreground, as in the reconnect test above), so the
+    // delayed connect prewarm queries the vendor layer again.
+    @Test
+    fun `acl connect clears the vendor absent latch and the delayed prewarm re-queries vendor`() = runTest {
+        val f = Fixture(StandardTestDispatcher(testScheduler))
+        f.vendorReturnsEmpty = true
+        f.prewarmer.onSessionListening()
+        advanceUntilIdle()
+        assertEquals(1, f.queries.get())
+        assertEquals(1, f.attempts.get())
+
+        triggerPastWindowsAssertVendorLatched(f, "vendor latched before the connect")
+
+        f.pbap.clearCache()
+        f.pbap.onAclConnected?.invoke()
+        testScheduler.advanceTimeBy(AssistantBudgets.PBAP_PREWARM_DELAY_MS)
+        advanceUntilIdle()
+        assertEquals("connect cleared the latch, delayed prewarm re-queried vendor", 2, f.queries.get())
+        assertEquals(3, f.attempts.get())
+    }
+
+    // BUG-038 item 4, disconnect path: disconnect clears the latch (and both caches),
+    // so the next session trigger queries the vendor layer again.
+    @Test
+    fun `acl disconnect clears the vendor absent latch so the next trigger re-queries vendor`() = runTest {
+        val f = Fixture(StandardTestDispatcher(testScheduler))
+        f.vendorReturnsEmpty = true
+        f.prewarmer.onSessionListening()
+        advanceUntilIdle()
+        assertEquals(1, f.queries.get())
+        assertEquals(1, f.attempts.get())
+
+        triggerPastWindowsAssertVendorLatched(f, "vendor latched before the disconnect")
+
+        f.pbap.clearCache()
+        f.pbap.onAclDisconnected?.invoke()
+        // Callback invoked directly while the fixture still reports connected, so the
+        // session trigger reaches the latch check; a real reconnect would also fire
+        // the connect reset and mask the disconnect-path reset under test.
+        f.prewarmer.onSessionListening()
+        advanceUntilIdle()
+        assertEquals("disconnect cleared the latch, next trigger re-queried vendor", 2, f.queries.get())
+        assertEquals(3, f.attempts.get())
+    }
+
+    // BUG-038 item 4: after an ACL reset lets a vendor load through again, a non-empty
+    // result does not latch the layer absent — once its success cache lapses, the next
+    // trigger queries vendor again instead of treating it as satisfied forever.
+    @Test
+    fun `non-empty vendor load leaves latch cleared so vendor re-queries after cache ttl`() = runTest {
+        val f = Fixture(StandardTestDispatcher(testScheduler))
+        f.vendorReturnsEmpty = true
+        f.prewarmer.onSessionListening()
+        advanceUntilIdle()
+        assertEquals(1, f.queries.get())
+        assertEquals(1, f.attempts.get())
+
+        triggerPastWindowsAssertVendorLatched(f, "vendor latched before the non-empty load")
+
+        f.vendorReturnsEmpty = false
+        f.pbap.clearCache()
+        f.pbap.onAclConnected?.invoke()
+        testScheduler.advanceTimeBy(AssistantBudgets.PBAP_PREWARM_DELAY_MS)
+        advanceUntilIdle()
+        assertEquals("vendor re-queried after the connect reset", 2, f.queries.get())
+        assertEquals(3, f.attempts.get())
+        assertTrue("non-empty vendor result cached fresh", f.vendor.hasFreshCache())
+
+        f.vendorNow += VendorContactsSource.CACHE_TTL_MS + 1
+        f.pbapNow += PbapContactsSource.CACHE_TTL_MS + 1
+        f.prewarmer.onSessionListening()
+        advanceUntilIdle()
+        assertEquals("non-empty load did not latch, vendor re-queried past its TTL", 3, f.queries.get())
+        assertEquals(4, f.attempts.get())
+    }
+
+    // BUG-038 item 4: a vendor load that ends Failed (here a CancellationException from
+    // the provider, which the layer surfaces as Failed rather than a completed empty
+    // result) must not latch. The next trigger past the PBAP window re-queries vendor.
+    @Test
+    fun `cancelled vendor load fails without latching so the next trigger re-queries vendor`() = runTest {
+        val f = Fixture(StandardTestDispatcher(testScheduler))
+        f.vendorThrowsCancellation = true
+        f.prewarmer.onSessionListening()
+        advanceUntilIdle()
+        assertEquals(1, f.queries.get())
+        assertEquals(1, f.attempts.get())
+
+        f.vendorNow += VendorContactsSource.FAILURE_RETRY_MS + 1
+        assertFalse("failed vendor load wrote no fresh cache entry", f.vendor.hasFreshCache())
+        f.pbapNow += PbapContactsSource.CACHE_TTL_MS + 1
+        f.prewarmer.onSessionListening()
+        advanceUntilIdle()
+        assertEquals("failed vendor load did not latch, vendor re-queried", 2, f.queries.get())
+        assertEquals(2, f.attempts.get())
+    }
+
+    // BUG-038 item 4 epoch guard: a vendor read that started before an ACL reset must
+    // not apply its result to the latch afterwards. The gated mock vendor suspends
+    // load() on a gate and then returns a completed empty result — the Loaded outcome
+    // a fresh-cache hit racing the reset would produce (the real source surfaces a
+    // cancelled flight as Failed instead, covered by the in-flight tests above). The
+    // connect resets the epoch while the stale read is suspended; releasing it must
+    // leave the latch cleared, so the delayed connect prewarm issues a second load.
+    // If the epoch check were removed, the stale empty result would latch and the
+    // delayed prewarm would skip vendor, leaving the load count at 1.
+    @Test
+    fun `stale vendor result from before an acl connect is ignored after the epoch reset`() = runTest {
+        val f = Fixture(StandardTestDispatcher(testScheduler), gateVendorLoad = true)
+        f.prewarmer.onSessionListening()
+        runCurrent()
+        assertEquals("first prewarm entered the gated vendor load", 1, f.vendorLoadCalls.get())
+        assertEquals(1, f.attempts.get())
+
+        f.pbap.clearCache()
+        f.pbap.onAclConnected?.invoke()
+        f.vendorGate.complete(Unit)
+        advanceUntilIdle()
+        assertEquals("stale result ignored, delayed prewarm re-queried vendor", 2, f.vendorLoadCalls.get())
+        assertEquals("pbap refetched by the delayed prewarm", 2, f.attempts.get())
     }
 }

@@ -55,6 +55,23 @@ enum class CardTextSize(val wire: String) {
 }
 
 /**
+ * Preferred placement of assistant cards relative to the pill/dialog (`assistant_card_position`):
+ * below the dialog (default), above it, or to its left or right.
+ */
+enum class AssistantCardPosition(val wire: String) {
+    BELOW("below"),
+    ABOVE("above"),
+    LEFT("left"),
+    RIGHT("right");
+
+    companion object {
+        /** Maps a stored wire value to a position; blank or unknown values fall back to [BELOW]. */
+        fun fromWire(value: String?): AssistantCardPosition =
+            entries.firstOrNull { it.wire == value?.trim()?.lowercase(Locale.ROOT) } ?: BELOW
+    }
+}
+
+/**
  * Typed access to the assistant settings (Section 4.20).
  *
  * All new keys live in the `voice` SharedPreferences file; kept keys that already lived in the
@@ -223,6 +240,43 @@ class AssistantSettings(
     /** Stores the card text size. */
     fun setCardTextSize(size: CardTextSize) {
         putString(KEY_CARD_TEXT_SIZE, size.wire)
+    }
+
+    /**
+     * `assistant_card_position`: preferred side of the chat where cards open (default
+     * [AssistantCardPosition.BELOW]). Visual only, so it applies immediately and is not
+     * model-facing.
+     */
+    fun cardPosition(): AssistantCardPosition = AssistantCardPosition.fromWire(readStringOrNull(KEY_CARD_POSITION))
+
+    /** Stores the preferred card position. */
+    fun setCardPosition(value: AssistantCardPosition) {
+        putString(KEY_CARD_POSITION, value.wire)
+    }
+
+    // --- Overlay pill position ---
+
+    /**
+     * Saved left edge of the floating assistant pill in pixels, or null when no position was
+     * saved ([KEY_ORB_X_ABS] absent or still the [ORB_X_UNSET] sentinel).
+     */
+    fun pillX(): Int? = readInt(KEY_ORB_X_ABS, ORB_X_UNSET).takeIf { it != ORB_X_UNSET }
+
+    /**
+     * Saved top edge of the floating assistant pill in pixels, or null when no position was
+     * saved ([KEY_ORB_Y] absent or still the [ORB_Y_UNSET] sentinel).
+     */
+    fun pillY(): Int? = readInt(KEY_ORB_Y, ORB_Y_UNSET).takeIf { it != ORB_Y_UNSET }
+
+    /**
+     * Stores the floating pill position in raw pixels; the overlay clamps it to the safe screen
+     * area when restoring and dragging.
+     */
+    fun setPillPosition(x: Int, y: Int) {
+        prefs.edit()
+            .putInt(KEY_ORB_X_ABS, x)
+            .putInt(KEY_ORB_Y, y)
+            .apply()
     }
 
     // --- Calls ---
@@ -498,6 +552,7 @@ class AssistantSettings(
         const val KEY_CARDS = "assistant_cards"
         const val KEY_CARD_SECONDS = "assistant_card_seconds"
         const val KEY_CARD_TEXT_SIZE = "assistant_card_text_size"
+        const val KEY_CARD_POSITION = "assistant_card_position"
         const val KEY_CONFIRM_ALL_CALLS = "assistant_confirm_all_calls"
         const val KEY_ANNOUNCE_CALLS = "assistant_announce_calls"
         const val KEY_PROACTIVE_MEMORY = "assistant_proactive_memory"
@@ -531,6 +586,16 @@ class AssistantSettings(
         const val KEY_TTS_VOICE = "tts_voice"
         const val KEY_TTS_RATE = "tts_rate"
         const val KEY_TTS_LIVELINESS = "tts_liveliness"
+
+        // Legacy pill-position wire keys kept from the floating overlay's raw prefs; both live in
+        // the `voice` prefs file and are written together by AssistantSettings.setPillPosition.
+        const val KEY_ORB_X_ABS = "orb_x_abs"
+        const val KEY_ORB_Y = "orb_y"
+
+        // Sentinels for "no saved pill position yet". Int.MIN_VALUE can never be a legitimate left
+        // edge; 0 is a legitimate y, so the y sentinel is -1.
+        const val ORB_X_UNSET = Int.MIN_VALUE
+        const val ORB_Y_UNSET = -1
 
         // Defaults and allowed values
         const val DEFAULT_IDLE_MINUTES = 10

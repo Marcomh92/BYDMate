@@ -7,20 +7,21 @@ import com.bydmate.app.voice.VoiceLanguage
 import io.mockk.Runs
 import io.mockk.coEvery
 import io.mockk.coVerify
+import io.mockk.every
 import io.mockk.just
 import io.mockk.mockk
-import io.mockk.slot
 import kotlinx.coroutines.test.runTest
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okio.Buffer
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
-import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Before
@@ -31,7 +32,7 @@ import java.nio.ByteOrder
 import java.util.Base64
 import java.util.concurrent.TimeUnit
 
-/** Pins the `gemini` facade: Google-direct wins per call, both transports honor the model pref. */
+/** Pins the `gemini` facade: Google-direct wins at bind, and the bound transport is used as-is. */
 class GeminiTtsBackendTest {
 
     private val openRouter = mockk<OnlineTtsBackend>()
@@ -47,38 +48,86 @@ class GeminiTtsBackendTest {
 
     @After fun tearDown() { server.shutdown() }
 
-    @Test
-    fun `uses Google-direct whenever the Google key exists, even with OpenRouter configured`() = runTest {
-        coEvery { google.configured() } returns true
-        coEvery { openRouter.configured() } returns true
-        coEvery { google.voiceIdentity(TtsGender.MALE) } returns "google-identity"
-        coEvery { google.synthesize("hallo", TtsGender.MALE) } returns TtsPcm(FloatArray(8), 24_000)
-
-        assertEquals("google-identity", backend.voiceIdentity(TtsGender.MALE))
-        val pcm = backend.synthesize("hallo", TtsGender.MALE)
-        assertEquals(8, pcm.samples.size)
-
-        coVerify(exactly = 1) { google.synthesize("hallo", TtsGender.MALE) }
-        coVerify(exactly = 1) { google.voiceIdentity(TtsGender.MALE) }
-        // The losing transport is never consulted, not even for readiness.
-        coVerify(exactly = 0) { openRouter.configured() }
-        coVerify(exactly = 0) { openRouter.synthesize(any(), any()) }
-        coVerify(exactly = 0) { openRouter.voiceIdentity(any()) }
+    private fun fakeBound(
+        identity: String,
+        samples: Int = 8,
+        capabilities: StreamCapabilities? = null,
+    ): BoundSpeech {
+        val bound = mockk<BoundSpeech>()
+        every { bound.backendId } returns OnlineVoiceCatalog.GEMINI
+        every { bound.identity } returns identity
+        every { bound.capabilities } returns capabilities
+        coEvery { bound.synthesize(any()) } returns TtsPcm(FloatArray(samples) { 0.1f }, 24_000)
+        coEvery { bound.synthesizeStream(any(), any()) } coAnswers {
+            val request = firstArg<SpeechRequest>()
+            secondArg<SpeechChunkSink>().onChunk(
+                SpeechChunk(request.messageId, 0, floatArrayOf(0.5f), 24_000),
+            )
+        }
+        return bound
     }
 
     @Test
-    fun `falls back to the OpenRouter transport when Google is not configured`() = runTest {
+    fun `bind uses Google-direct whenever the Google key exists, even with OpenRouter configured`() = runTest {
+        coEvery { google.configured() } returns true
+        val googleBound = fakeBound("google-identity")
+        coEvery { google.bind(TtsGender.MALE) } returns googleBound
+
+        val bound = backend.bind(TtsGender.MALE)
+
+        assertSame(googleBound, bound)
+        assertEquals("google-identity", bound.identity)
+        coVerify(exactly = 1) { google.bind(TtsGender.MALE) }
+        coVerify(exactly = 0) { openRouter.bind(any()) }
+        coVerify(exactly = 0) { openRouter.configured() }
+    }
+
+    @Test
+    fun `bind falls back to the OpenRouter transport when Google is not configured`() = runTest {
         coEvery { google.configured() } returns false
-        coEvery { openRouter.configured() } returns true
-        coEvery { openRouter.voiceIdentity(TtsGender.FEMALE) } returns "or-identity"
-        coEvery { openRouter.synthesize("hallo", TtsGender.FEMALE) } returns TtsPcm(FloatArray(4), 24_000)
+        val openRouterBound = fakeBound("or-identity")
+        coEvery { openRouter.bind(TtsGender.FEMALE) } returns openRouterBound
 
-        assertEquals("or-identity", backend.voiceIdentity(TtsGender.FEMALE))
-        backend.synthesize("hallo", TtsGender.FEMALE)
+        val bound = backend.bind(TtsGender.FEMALE)
 
-        coVerify(exactly = 1) { openRouter.synthesize("hallo", TtsGender.FEMALE) }
-        coVerify(exactly = 0) { google.synthesize(any(), any()) }
-        coVerify(exactly = 0) { google.voiceIdentity(any()) }
+        assertSame(openRouterBound, bound)
+        assertEquals("or-identity", bound.identity)
+        coVerify(exactly = 1) { openRouter.bind(TtsGender.FEMALE) }
+        coVerify(exactly = 0) { google.bind(any()) }
+    }
+
+    @Test
+    fun `the transport decision is taken once at bind, not again per synthesis`() = runTest {
+        coEvery { google.configured() } returns true
+        val googleBound = fakeBound("google-identity", samples = 4)
+        coEvery { google.bind(TtsGender.MALE) } returns googleBound
+
+        val bound = backend.bind(TtsGender.MALE)
+        // The Google key disappears after bind: the bound speech still synthesizes through
+        // the Google transport captured at bind, and OpenRouter is never consulted.
+        coEvery { google.configured() } returns false
+
+        val pcm = bound.synthesize("hallo")
+        assertEquals(4, pcm.samples.size)
+        coVerify(exactly = 1) { bound.synthesize("hallo") }
+        coVerify(exactly = 0) { openRouter.bind(any()) }
+    }
+
+    @Test
+    fun `bound streaming goes through the transport bound at bind`() = runTest {
+        coEvery { google.configured() } returns true
+        val googleBound = fakeBound("google-identity", capabilities = StreamCapabilities(24_000))
+        coEvery { google.bind(TtsGender.FEMALE) } returns googleBound
+
+        val bound = backend.bind(TtsGender.FEMALE)
+        val received = mutableListOf<SpeechChunk>()
+        bound.synthesizeStream(SpeechRequest("hallo", messageId = 2), SpeechChunkSink { received += it })
+
+        assertEquals(1, received.size)
+        assertEquals(2, received[0].messageId)
+        assertEquals(listOf(0.5f), received[0].samples.toList())
+        coVerify(exactly = 1) { googleBound.synthesizeStream(any(), any()) }
+        coVerify(exactly = 0) { openRouter.bind(any()) }
     }
 
     @Test
@@ -112,108 +161,39 @@ class GeminiTtsBackendTest {
     }
 
     @Test
-    fun `prewarm and streamCapabilities route through the selected transport`() = runTest {
+    fun `prewarm routes through the selected transport`() = runTest {
         coEvery { google.configured() } returns true
         coEvery { google.prewarm() } just Runs
-        coEvery { google.streamCapabilities() } returns StreamCapabilities(24_000, wordAlignment = false)
 
         backend.prewarm()
-        assertEquals(StreamCapabilities(24_000, wordAlignment = false), backend.streamCapabilities())
 
         coVerify(exactly = 1) { google.prewarm() }
-        coVerify(exactly = 1) { google.streamCapabilities() }
         coVerify(exactly = 0) { openRouter.prewarm() }
-        coVerify(exactly = 0) { openRouter.streamCapabilities() }
         coVerify(exactly = 0) { openRouter.configured() }
     }
 
     @Test
-    fun `legacy streamSampleRate follows the selected transport`() = runTest {
+    fun `bind with neither transport configured propagates the OpenRouter failure`() = runTest {
         coEvery { google.configured() } returns false
-        coEvery { openRouter.configured() } returns true
-        // The legacy rate derives from capabilities now, so the transport mock serves
-        // streamCapabilities instead of the old per-transport rate.
-        coEvery { openRouter.streamCapabilities() } returns null
-
-        assertNull(backend.streamSampleRate())
-
-        coEvery { openRouter.streamCapabilities() } returns StreamCapabilities(24_000, wordAlignment = false)
-        assertEquals(24_000, backend.streamSampleRate())
-
-        coVerify(exactly = 2) { openRouter.streamCapabilities() }
-        coVerify(exactly = 0) { google.streamCapabilities() }
-    }
-
-    @Test
-    fun `synthesizeStream routes the same request through the selected transport`() = runTest {
-        coEvery { google.configured() } returns true
-        val sinkSlot = slot<SpeechChunkSink>()
-        coEvery { google.synthesizeStream(any(), capture(sinkSlot)) } coAnswers {
-            sinkSlot.captured.onChunk(SpeechChunk(2, 0, floatArrayOf(0.5f), 24_000))
-        }
-
-        val received = mutableListOf<SpeechChunk>()
-        val request = SpeechRequest("hallo", 2, TtsGender.FEMALE, null, model = "", voice = "")
-        backend.synthesizeStream(request, SpeechChunkSink { received += it })
-
-        assertEquals(1, received.size)
-        assertEquals(listOf(0.5f), received[0].samples.toList())
-        coVerify(exactly = 0) { openRouter.synthesizeStream(any(), any<SpeechChunkSink>()) }
-    }
-
-    @Test
-    fun `synthesize with neither transport configured propagates the OpenRouter failure`() = runTest {
-        coEvery { google.configured() } returns false
-        coEvery { openRouter.configured() } returns false
         val failure = IOException("OpenRouter TTS: connection not configured")
-        coEvery { openRouter.synthesize("hallo", TtsGender.MALE) } throws failure
+        coEvery { openRouter.bind(TtsGender.MALE) } throws failure
 
         try {
-            backend.synthesize("hallo", TtsGender.MALE)
-            fail("expected synthesize to throw")
+            backend.bind(TtsGender.MALE)
+            fail("expected bind to throw")
         } catch (e: IOException) {
             assertEquals(failure.message, e.message)
         }
     }
 
+    // The phrase cache keys on the bound identity: the OpenRouter route and the Google direct
+    // route produce different audio for the same voice, so identities must stay distinct.
     @Test
-    fun `synthesizeStream with neither transport configured propagates the OpenRouter failure`() = runTest {
-        coEvery { google.configured() } returns false
-        coEvery { openRouter.configured() } returns false
-        val failure = IOException("OpenRouter TTS: connection not configured")
-        coEvery { openRouter.synthesizeStream(any(), any<SpeechChunkSink>()) } throws failure
-
-        try {
-            backend.synthesizeStream(
-                SpeechRequest("hallo", 1, TtsGender.MALE, locale = null, model = "", voice = ""),
-                SpeechChunkSink { },
-            )
-            fail("expected synthesizeStream to throw")
-        } catch (e: IOException) {
-            assertEquals(failure.message, e.message)
-        }
-    }
-
-    @Test
-    fun `legacy synthesizeStream delegates to the selected transport with the same arguments`() = runTest {
-        coEvery { google.configured() } returns true
-        val slot = slot<(FloatArray) -> Unit>()
-        coEvery { google.synthesizeStream(eq("hallo"), eq(TtsGender.FEMALE), capture(slot)) } coAnswers {
-            slot.captured.invoke(floatArrayOf(0.5f))
-        }
-
-        val received = mutableListOf<FloatArray>()
-        backend.synthesizeStream("hallo", TtsGender.FEMALE) { received += it }
-
-        assertEquals(1, received.size)
-        assertEquals(listOf(0.5f), received[0].toList())
-        coVerify(exactly = 0) { openRouter.synthesizeStream(any(), any(), any<(FloatArray) -> Unit>()) }
-    }
-
-    // The phrase cache keys on voiceIdentity: the OpenRouter route and the Google direct route
-    // produce different audio for the same voice, so a cached phrase must never replay across transports.
-    @Test
-    fun `transports report distinct voice identities for the same voice and language`() = runTest {
+    fun `transports report distinct bound identities for the same voice and language`() = runTest {
+        coEvery { connections.get(LlmConnectionResolver.ID_GOOGLE) } returns
+            LlmConnection(LlmConnectionResolver.ID_GOOGLE, "Google", "https://unused.test", "g-key", "")
+        coEvery { connections.get(LlmConnectionResolver.ID_OPENROUTER) } returns
+            LlmConnection(LlmConnectionResolver.ID_OPENROUTER, "OpenRouter", "https://unused.test", "sk-test", "")
         val voiceFor: (TtsGender) -> String = { if (it == TtsGender.MALE) "Charon" else "Kore" }
         val openRouterBackend = OpenRouterTtsBackend(
             id = OnlineVoiceCatalog.GEMINI,
@@ -229,12 +209,12 @@ class GeminiTtsBackendTest {
             connections = connections,
         )
 
-        val openRouterIdentity = openRouterBackend.voiceIdentity(TtsGender.MALE)
-        val googleIdentity = googleBackend.voiceIdentity(TtsGender.MALE)
+        val openRouterIdentity = openRouterBackend.bind(TtsGender.MALE).identity
+        val googleIdentity = googleBackend.bind(TtsGender.MALE).identity
 
         assertNotEquals(openRouterIdentity, googleIdentity)
-        assertTrue(openRouterIdentity.contains("pcm"))
-        assertTrue(googleIdentity.startsWith("google|"))
+        assertTrue(openRouterIdentity!!.contains("pcm"))
+        assertTrue(googleIdentity!!.startsWith("google|"))
         assertTrue(googleIdentity.contains("nl-NL"))
         // With no stored preference both transports default to Flash-Lite now.
         assertTrue(
@@ -265,13 +245,33 @@ class GeminiTtsBackendTest {
             modelFor = { OnlineProviderCatalog.GEMINI_FAST_MODEL },
         )
         val body = JSONObject()
-            .put("candidates", org.json.JSONArray().put(JSONObject().put("content", JSONObject().put("parts", org.json.JSONArray().put(JSONObject().put("inlineData", JSONObject().put("data", Base64.getEncoder().encodeToString(rawPcm16()))))))))
+            .put(
+                "candidates",
+                JSONArray().put(
+                    JSONObject().put(
+                        "content",
+                        JSONObject().put(
+                            "parts",
+                            JSONArray().put(
+                                JSONObject().put(
+                                    "inlineData",
+                                    JSONObject().put("data", Base64.getEncoder().encodeToString(rawPcm16()))
+                                        .put("mimeType", "audio/L16;rate=24000"),
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+            )
             .toString()
         server.enqueue(MockResponse().setBody(body))
-        fast.synthesize("hallo", TtsGender.MALE)
+        fast.bind(TtsGender.MALE).synthesize("hallo")
         val req = server.takeRequest(5, TimeUnit.SECONDS)!!
         assertTrue(req.path!!.contains("gemini-3.8-flash-lite-tts:generateContent"))
-        assertEquals("google|gemini-3.8-flash-lite-tts|Charon|nl-NL|pcm24000", fast.voiceIdentity(TtsGender.MALE))
+        assertEquals(
+            "google|gemini-3.8-flash-lite-tts|Charon|nl-NL|pcm24000",
+            fast.bind(TtsGender.MALE).identity,
+        )
     }
 
     @Test
@@ -292,12 +292,12 @@ class GeminiTtsBackendTest {
                 .addHeader("Content-Type", "audio/pcm;rate=24000")
                 .setBody(Buffer().write(rawPcm16())),
         )
-        fast.synthesize("hallo", TtsGender.MALE)
+        fast.bind(TtsGender.MALE).synthesize("hallo")
         val sent = JSONObject(server.takeRequest(5, TimeUnit.SECONDS)!!.body.readUtf8())
         assertEquals("google/gemini-3.8-flash-lite-tts", sent.getString("model"))
         assertEquals(
             "openrouter|google/gemini-3.8-flash-lite-tts|Charon|pcm|nl",
-            fast.voiceIdentity(TtsGender.MALE),
+            fast.bind(TtsGender.MALE).identity,
         )
     }
 }

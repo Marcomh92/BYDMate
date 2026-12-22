@@ -37,6 +37,8 @@ internal data class BravePlaceQuery(
     val units: String? = null,
     val safeSearch: String? = null,
     val spellcheck: Boolean? = null,
+    /** Whether an empty `results[]` may fall back to the `addresses[]`/`streets[]` POI buckets. */
+    val includeBuckets: Boolean = true,
 ) {
     companion object {
         const val DEFAULT_TOOL_COUNT = 5
@@ -70,9 +72,11 @@ internal data class BravePlace(
  * car's country is not known.
  *
  * A named lookup whose `results[]` is empty also reads the `addresses[].pois` and `streets[].pois`
- * buckets, never `pois_nearby`. [placeById] enriches one place lacking a phone through
- * `/res/v1/local/pois?ids=` inside the 2 s detail budget ([poisCallTimeoutMs]); one request at
- * most, and a positional `null` entry in the answer stays "no entry".
+ * buckets, never `pois_nearby`; a corridor search sets [BravePlaceQuery.includeBuckets] false so
+ * those buckets are never read. [placeById] reads one place by id (phone enrichment and direct
+ * `brave:` ref details) through `/res/v1/local/pois?ids=` inside the 2 s detail budget
+ * ([poisCallTimeoutMs]); one request at most, a positional `null` entry in the answer stays
+ * "no entry", and only the entry whose returned id equals the requested id is accepted.
  */
 @Singleton
 @Suppress("TooManyFunctions") // endpoint request, compact parser and corridor mapper live together
@@ -101,7 +105,7 @@ class BravePlacePoiClient @Inject constructor(
         try {
             val placesHttp = http.newBuilder().callTimeout(callTimeoutMs, TimeUnit.MILLISECONDS).build()
             val parsed = placesHttp.newCall(requestOf(apiKey, query)).awaitRead { resp ->
-                parse(resp.body?.string().orEmpty())
+                parse(resp.body?.string().orEmpty(), query.includeBuckets)
             }
             val withPhone = parsed.places.count { !it.phone.isNullOrBlank() }
             Log.i(TAG, "brave place bucket=${parsed.bucket} with_phone=$withPhone/${parsed.places.size}")
@@ -121,10 +125,11 @@ class BravePlacePoiClient @Inject constructor(
     /**
      * Reads the details of one Brave place through `/res/v1/local/pois?ids=<id>`.
      *
-     * [id] may carry the `brave:` prefix this module adds to provider ids. Returns null when the
-     * API has no usable entry for the id (a positional `null` counts as none), and on any
-     * request failure or timeout within [poisCallTimeoutMs]; a synthetic fallback id is not
-     * sent. One request at most.
+     * [id] may carry the `brave:` prefix this module adds to provider ids. Only an entry whose
+     * returned id equals the requested id (after prefix stripping) is accepted; a mismatched id,
+     * an entry without a real id (synthetic fallback) or a positional `null` counts as no entry.
+     * Returns null when the API has no matching entry, and on any request failure or timeout
+     * within [poisCallTimeoutMs]; a synthetic fallback id is not sent. One request at most.
      */
     internal suspend fun placeById(apiKey: String, id: String): BravePlace? = withContext(Dispatchers.IO) {
         val rawId = id.trim().removePrefix(BRAVE_ID_PREFIX).trim()
@@ -132,7 +137,7 @@ class BravePlacePoiClient @Inject constructor(
         try {
             val poisHttp = http.newBuilder().callTimeout(poisCallTimeoutMs, TimeUnit.MILLISECONDS).build()
             poisHttp.newCall(poisRequestOf(apiKey, rawId)).awaitRead { resp ->
-                parsePois(resp.body?.string().orEmpty())
+                parsePois(resp.body?.string().orEmpty(), rawId)
             }
         } catch (e: IOException) {
             currentCoroutineContext().ensureActive()
@@ -147,7 +152,9 @@ class BravePlacePoiClient @Inject constructor(
 
     /**
      * Candidates of [request]'s kind inside its corridor, or a failure. A blank [apiKey] is a
-     * failure, not an empty result: the caller must tell the user the key is missing.
+     * failure, not an empty result: the caller must tell the user the key is missing. Only
+     * `results[]` is read: the address/street POI buckets belong to named lookups, not to a
+     * corridor search.
      */
     suspend fun search(
         request: PoiSearchRequest,
@@ -170,6 +177,7 @@ class BravePlacePoiClient @Inject constructor(
             count = (request.limit * 3).coerceIn(MIN_POI_COUNT, MAX_POI_COUNT),
             country = SEARCH_COUNTRY_ALL,
             searchLang = searchLangOf(languageCode),
+            includeBuckets = false,
         )
         return placeSearch(apiKey, query).map { places ->
             val candidates = places.mapNotNull { place -> candidateOf(place, request.kind, box) }
@@ -237,14 +245,16 @@ class BravePlacePoiClient @Inject constructor(
     }
 
     /**
-     * Parses one place-search body: `results[]` wins; when it is empty, the POIs at
-     * `addresses[].pois` and `streets[].pois` are read together. `pois_nearby` is never read: a
-     * nearby business is not the place the driver named.
+     * Parses one place-search body: `results[]` wins; when it is empty and [includeBuckets] is
+     * true, the POIs at `addresses[].pois` and `streets[].pois` are read together. A corridor
+     * search passes [includeBuckets] false so those buckets are never read. `pois_nearby` is
+     * never read: a nearby business is not the place the driver named.
      */
-    private fun parse(body: String): ParsedPlaces {
+    private fun parse(body: String, includeBuckets: Boolean): ParsedPlaces {
         val root = JSONObject(body)
         val results = placeListOf(root.optJSONArray("results"))
         if (results.isNotEmpty()) return ParsedPlaces(results, BUCKET_RESULTS)
+        if (!includeBuckets) return ParsedPlaces(emptyList(), BUCKET_NONE)
         val addresses = bucketPlaces(root.optJSONArray("addresses"))
         val streets = bucketPlaces(root.optJSONArray("streets"))
         val fromBuckets = addresses + streets
@@ -257,14 +267,18 @@ class BravePlacePoiClient @Inject constructor(
     }
 
     /**
-     * Parses one `/res/v1/local/pois?ids=` body: the first LocationResult that parses from
-     * `results[]`, or from the top-level `pois[]` array the same endpoint is documented with.
-     * A positional `null` entry (an id Brave has no details for) is skipped, not fatal.
+     * Parses one `/res/v1/local/pois?ids=` body: the LocationResult whose id equals
+     * [requestedId] from `results[]`, or from the top-level `pois[]` array the same endpoint is
+     * documented with. A positional `null` entry (an id Brave has no details for) is skipped,
+     * not fatal. An entry with another id never matches; a missing id becomes a synthetic
+     * fallback carrying `|`, which the caller's request gate excludes from the requested id, so
+     * it never matches either.
      */
-    private fun parsePois(body: String): BravePlace? {
+    private fun parsePois(body: String, requestedId: String): BravePlace? {
         val root = JSONObject(body)
-        val results = root.optJSONArray("results") ?: root.optJSONArray("pois") ?: return null
-        return placeListOf(results).firstOrNull()
+        val candidates = placeListOf(root.optJSONArray("results")) +
+            placeListOf(root.optJSONArray("pois"))
+        return candidates.firstOrNull { place -> place.id == requestedId }
     }
 
     /** LocationResult objects of a `results` or `pois` array; a null, nameless or unparseable entry is skipped. */

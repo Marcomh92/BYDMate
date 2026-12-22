@@ -2,7 +2,7 @@
 description: Entry point for BYDMate documentation: overview, stack, structure, glossary, and reading path.
 keywords: []
 status: Current
-related: [ARCHITECTURE.md, VOICE_COMMANDS.md, features/SPLIT_SCREEN.md, features/ASSISTANT.md, features/TTS.md]
+related: [ARCHITECTURE.md, VOICE_COMMANDS.md, features/SPLIT_SCREEN.md, features/ASSISTANT.md, features/TTS.md, DECISIONS/019-single-request-online-tts.md]
 ---
 # MASTER.md
 
@@ -39,8 +39,12 @@ Kotlin, Jetpack Compose (Material3), Android 10+. Gradle build. Vehicle data is 
 - **Route plan** — the tracked ordered stop list behind an app-started route (`NavigationStateStore`: `currentTarget` + `remainingStops` ending in the final destination, persisted app-privately, every mutation under the shared `RoutePlanLock` mutex); Google Maps multi-stop runs as `legs` (sequential single-destination guidance, advancing leg by leg only on a positive signal plus proximity — including near route facts remembered per leg, since notification removal clears the live facts) or `native` (directions preview + Start press, passed stops dropped by `NativeStopProgress` on proximity or the arrival maneuver under an arrival hold, confirmation by hub-a11y or notification-only route facts via `NavGuidanceEvidence`) under `google_multistop_mode`, never sending `waypoints` with `dir_action=navigate` (D2.1, ADR-018; contract in `docs/features/ASSISTANT.md`)
 - **Multiple matches** — a lookup result carrying refs plus labels (`multiple`, no screen, no dial) resolved later by ref/selection or an explicit `show_list` card (ADR-015 kept, ADR-016); with cards off, options named in the spoken reply are recorded as list items so a voice pick satisfies the two-step gate (AV-04)
 - **OpenCode Go slot** — the fourth fixed LLM connection (`opencode_go`, ADR-017): chat-completions wire only, session carried in the `x-opencode-session` header, never the default primary; no STT/TTS/search
-- **Chirp 3: HD** — a `chirp` online TTS source over Cloud Text-to-Speech REST (`text:synthesize`) on the existing Google key, one request per clause with prefetch (ADR-017); no Chirp voices for KK/UZ
-- **TTFA** — time-to-first-audio per reply (`TtsLatencyStats`, ADR-017): first-chunk and first-audio-written offsets from first clause enqueued, logged per reply and summarized (count/p50/p90) in diagnostics
+- **Chirp 3: HD** — a `chirp` online TTS source over Cloud Text-to-Speech REST (`text:synthesize`) on the existing Google key, one request per message (ADR-017, hidden/disabled); no Chirp voices for KK/UZ
+- **TTFA** — time-to-first-audio per reply (`TtsLatencyStats`, ADR-017): first-chunk and first-audio-written offsets from the message's single request, logged per reply and summarized (count/p50/p90) in diagnostics
+- **Online TTS failure policy** — single-request, no clause splitting (ADR-019): an unheard failure retries once on the same provider (never setup errors) then speaks the whole message locally; a heard/mid-stream failure aborts the remainder with one PARTIAL report, no retry/resume/local restart
+- **Session transcript** — redacted debug record of one conversation chain (`assistant/core/SessionTranscript.kt`): ring of the last 10 chains in `filesDir/session_transcripts.json` (schema v1), chain follows the `assistant_idle_minutes` idle timeout (compaction stays in-chain), personal data masked at record time, JSON export to Downloads from Settings → Assistant → Additional → Session transcripts
+- **Card image ref** — opaque in-memory handle (`i<n>`, `assistant/cards/ImageRefStore.kt`) for a `web_search` image result; raw URLs never reach the model; images render in a fixed slot on Info/Entity cards only, fetched/decoded in memory (`ui/assistant/CardImage.kt`)
+- **Card placement** — preferred position of assistant cards (`assistant_card_position`: BELOW default/ABOVE/LEFT/RIGHT, not model-facing); placement falls back preferred → BELOW → ABOVE → LEFT → RIGHT with safe-area clamping (`ui/assistant/CardGeometry.kt`, `ui/overlay/OverlayClamp.kt`); the listening pill position (`orb_x_abs`/`orb_y`) and in-memory card drag are likewise clamped and never model-facing
 
 ## Where to start
 

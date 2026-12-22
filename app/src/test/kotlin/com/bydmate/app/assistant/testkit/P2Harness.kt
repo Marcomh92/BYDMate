@@ -240,7 +240,7 @@ class FakeCardSurface : CardSurface {
 
     /**
      * Destroys a still-visible attached card (anchor geometry with no room): the callback is
-     * released before `Dismissed` fires, mirroring `CardWindow.applyGeometry`. No-op for a
+     * released before `Dismissed` fires, mirroring `CardWindow.onAnchor`. No-op for a
      * card that never attached or was already hidden.
      */
     fun fireDismissed(cardId: String) {

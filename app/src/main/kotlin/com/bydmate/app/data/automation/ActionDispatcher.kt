@@ -18,6 +18,7 @@ import android.view.KeyEvent
 import androidx.core.app.NotificationCompat
 import com.bydmate.app.R
 import com.bydmate.app.agent.call.telUri
+import com.bydmate.app.assistant.core.dialString
 import com.bydmate.app.cluster.ClusterMode
 import com.bydmate.app.cluster.ClusterVoiceControl
 import com.bydmate.app.data.autoservice.SentinelDecoder
@@ -1433,7 +1434,10 @@ class ActionDispatcher @Inject @Suppress("LongParameterList") constructor( // Hi
         val payload = parsePayload(action.payload)
         val phone = payload?.optString("phone")?.takeIf(String::isNotBlank)
             ?: return DispatchResult(false, appStrings.get(R.string.dispatch_phone_missing))
-        val intent = Intent(Intent.ACTION_DIAL, telUri(phone))
+        // dialString drops spaces and separators (Uri.encode would send a space as `%20`) while
+        // keeping `*`/`#`/`+`; when dialString returns null, the raw phone goes to telUri as before.
+        val dialTarget = dialString(phone) ?: phone
+        val intent = Intent(Intent.ACTION_DIAL, telUri(dialTarget))
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         val result = tryStartActivity(intent, "dial:$phone")
         if (result.success && payload.optBoolean("autoDial", false)) {

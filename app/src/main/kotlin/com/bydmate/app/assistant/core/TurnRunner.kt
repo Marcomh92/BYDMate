@@ -97,8 +97,15 @@ fun interface LiveContextProvider {
  *
  * [memory] is optional only so tests of the turn loop need no memory port; the engine always
  * wires the real port (null skips the memory-delta sync).
+ *
+ * [transcript] is the optional session transcript recorder (item 1, U1-A): every finished live
+ * turn (in [run]) and detached turn (in [runDetached]) is recorded once through
+ * `TurnTranscriptSink.onTurn` with its conversation id and chain id, and failed tool calls are
+ * forwarded through [SessionTranscriptRecorder.onToolFailure] for the turn's session id.
+ * [recordFallbackTurn] records a fallback output produced outside this runner (the engine's
+ * disabled switch or crash fallback).
  */
-@Suppress("LongParameterList", "TooManyFunctions")
+@Suppress("LongParameterList", "TooManyFunctions", "LargeClass") // one turn loop: the live and detached paths share the turn buffer, loop guard and transcript recording
 class TurnRunner(
     private val store: ConversationStore,
     private val assembler: ContextAssembler,
@@ -111,6 +118,7 @@ class TurnRunner(
     private val clock: () -> Long = { System.nanoTime() / 1_000_000L },
     private val wallClock: () -> Long = { System.currentTimeMillis() },
     private val memory: MemoryPort? = null,
+    private val transcript: SessionTranscriptRecorder? = null,
 ) {
     private val stagerLock = Any()
     private var stagerEntityStore: EntityStore? = null
@@ -124,7 +132,8 @@ class TurnRunner(
      * [pendingEvents] are engine-queued events (surface transitions, local commands) recorded into
      * the conversation before this turn's `<events>` block is drained. Cancelling the calling
      * coroutine stops the stream or tool batch cooperatively, commits what happened per AV-07 and
-     * returns an output with [TurnOutcome.CANCELLED].
+     * returns an output with [TurnOutcome.CANCELLED]. When [transcript] is set the finished turn
+     * is recorded once under the conversation's id and chain id.
      *
      * @throws IllegalArgumentException when [input] is an automation prompt.
      */
@@ -163,6 +172,8 @@ class TurnRunner(
             memoryGuard = conversation.memoryGuard,
             gate = conversation.gate,
             capabilityScope = scope,
+            sessionId = conversation.id,
+            chainId = conversation.chainId,
         )
         if (pendingEvents.isNotEmpty()) conversation.recordEvents(pendingEvents)
         // Stable sort: engine-queued events are recorded after the store drained the screen's ones.
@@ -177,7 +188,7 @@ class TurnRunner(
             ),
         )
         runRounds(state, conversation.systemMessages, conversation.history, conversation.id)
-        return commitLive(conversation, state)
+        return commitLive(conversation, state, input)
     }
 
     /**
@@ -191,34 +202,21 @@ class TurnRunner(
      * no `<events>`, and [prompt] inside `<driver>`. Only tools whose policy is
      * [com.bydmate.app.assistant.tools.ToolAutomation.ALLOWED] are offered; the gate and the
      * memory guard deny sensitive actions and memory writes; the live conversation, its guard
-     * state, its card stager and its history are untouched.
+     * state, its card stager and its history are untouched. When [transcript] is set the finished
+     * detached turn is recorded once under its own fresh session and chain id, isolated from the
+     * live conversation's chain (which stays active and is never finalized by this turn).
      */
     suspend fun runDetached(prompt: String): TurnOutput {
         val startedAt = clock()
         val origin = TurnOrigin.AUTOMATION
+        val detachedSessionId = UUID.randomUUID().toString()
         val trace = TurnTrace(origin = origin.toActionOrigin(), turnId = null, clock = clock)
         trace.turnStarted(startedAt)
         val stager = CardStager()
         val entities = EntityStore()
         val gate = SensitiveActionGate(PresentationLog(clock), clock)
         val guard = MemoryWriteGuard()
-        val toolContext = ToolContext(
-            origin = ToolOrigin.AUTOMATION,
-            cardsEnabled = false,
-            attachments = mapOf(
-                CapabilityScope.ATTACHMENT_KEY to CapabilityScope(
-                    turnId = 0L,
-                    entities = entities,
-                    gate = gate,
-                    memoryGuard = guard,
-                    driverSource = prompt,
-                    confirmAllCalls = false,
-                    tappedCard = null,
-                ),
-                CardAttachments.ENTITIES to entities,
-                CardAttachments.CARDS to stager,
-            ),
-        )
+        val toolContext = detachedToolContext(prompt, entities, stager, gate, guard)
         val state = TurnState(
             turnId = null,
             origin = origin,
@@ -231,6 +229,8 @@ class TurnRunner(
             memoryGuard = null,
             gate = gate,
             capabilityScope = null,
+            sessionId = detachedSessionId,
+            chainId = detachedSessionId,
         )
         val profile = assembler.sessionProfile().copy(
             cardsEnabled = false,
@@ -248,11 +248,66 @@ class TurnRunner(
         // One fresh session id per detached run, stable across its rounds: OpenRouter sticky
         // routing and the OpenCode Go session header follow the run without touching the live
         // conversation's id (the live session is isolated and its prefix cache stays intact).
-        runRounds(state, detachedSystemMessages(profile), emptyList(), sessionId = UUID.randomUUID().toString())
-        return withContext(NonCancellable) {
-            trace.turnEnded(outcomeLabel(state.outcome), clock())
-            buildOutput(state, emptyList())
+        runRounds(state, detachedSystemMessages(profile), emptyList(), sessionId = detachedSessionId)
+        return withContext(NonCancellable) { finishDetached(prompt, state) }
+    }
+
+    /** Builds the isolated [ToolContext] of a detached automation run driven by [prompt]. */
+    private fun detachedToolContext(
+        prompt: String,
+        entities: EntityStore,
+        stager: CardStager,
+        gate: SensitiveActionGate,
+        guard: MemoryWriteGuard,
+    ): ToolContext = ToolContext(
+        origin = ToolOrigin.AUTOMATION,
+        cardsEnabled = false,
+        attachments = mapOf(
+            CapabilityScope.ATTACHMENT_KEY to CapabilityScope(
+                turnId = 0L,
+                entities = entities,
+                gate = gate,
+                memoryGuard = guard,
+                driverSource = prompt,
+                confirmAllCalls = false,
+                tappedCard = null,
+            ),
+            CardAttachments.ENTITIES to entities,
+            CardAttachments.CARDS to stager,
+        ),
+    )
+
+    /** Ends the detached [state] trace, builds its output and records the turn in the transcript. */
+    private fun finishDetached(prompt: String, state: TurnState): TurnOutput {
+        state.trace.turnEnded(outcomeLabel(state.outcome), clock())
+        val output = buildOutput(state, emptyList())
+        transcript?.onTurn(TurnInput.Automation(prompt), output, output.sessionId, output.chainId)
+        return output
+    }
+
+    /**
+     * Records a fallback output that did not come through [run] or [runDetached] (the engine's
+     * disabled switch, cancellation or crash fallback) and returns it with explicit session and
+     * chain ids. A live fallback uses the current live conversation's identity when [output] has
+     * none; a detached fallback ([TurnInput.Automation]) gets a fresh isolated session/chain id,
+     * so it never touches the live chain. Empty ids remain only when no live conversation exists.
+     */
+    fun recordFallbackTurn(input: TurnInput, output: TurnOutput): TurnOutput {
+        val detached = input.origin == TurnOrigin.AUTOMATION
+        val live = if (detached) null else store.current()
+        val sessionId = output.sessionId.ifEmpty {
+            if (detached) UUID.randomUUID().toString() else live?.id.orEmpty()
         }
+        val chainId = output.chainId.ifEmpty {
+            if (detached) sessionId else (live?.chainId ?: sessionId)
+        }
+        val resolved = if (sessionId == output.sessionId && chainId == output.chainId) {
+            output
+        } else {
+            output.copy(sessionId = sessionId, chainId = chainId)
+        }
+        transcript?.onTurn(input, resolved, resolved.sessionId, resolved.chainId)
+        return resolved
     }
 
     /**
@@ -585,18 +640,25 @@ class TurnRunner(
             null
         } else {
             withTimeoutOrNull(remaining) {
-                executor.execute(calls, state.toolContext) { outcome ->
-                    state.batchOutcomes[outcome.call.id] = toTurnOutcome(outcome)
-                    val now = clock()
-                    trace.toolFinished(
-                        name = outcome.call.name,
-                        arguments = outcome.call.argumentsJson,
-                        status = outcome.result.status,
-                        ok = outcome.result.ok,
-                        startedAtMs = now - outcome.durationMs,
-                        atMs = now,
-                    )
-                }
+                executor.execute(
+                    calls,
+                    state.toolContext,
+                    onOutcome = { outcome ->
+                        state.batchOutcomes[outcome.call.id] = toTurnOutcome(outcome)
+                        val now = clock()
+                        trace.toolFinished(
+                            name = outcome.call.name,
+                            arguments = outcome.call.argumentsJson,
+                            status = outcome.result.status,
+                            ok = outcome.result.ok,
+                            startedAtMs = now - outcome.durationMs,
+                            atMs = now,
+                        )
+                    },
+                    onFailure = { call, result, durationMs ->
+                        transcript?.onToolFailure(state.sessionId, call, result, durationMs)
+                    },
+                )
                 true
             }
         }
@@ -718,11 +780,12 @@ class TurnRunner(
      * Commits the live turn (AV-07): strips provider metadata of finished assistant messages,
      * appends the buffer to the conversation, advances the memory guard, queues the `turn failed`
      * event on failure, applies [DefaultCardPolicy] to a completed turn, copies the turn's memory
-     * changes into the conversation, schedules compaction and builds the [TurnOutput]. Runs in
+     * changes into the conversation, schedules compaction and builds the [TurnOutput], which is
+     * recorded once in the session transcript under the conversation's id and chain id. Runs in
      * [NonCancellable] so a cancellation arriving at commit time cannot leave the history
      * half-applied.
      */
-    private suspend fun commitLive(conversation: Conversation, state: TurnState): TurnOutput =
+    private suspend fun commitLive(conversation: Conversation, state: TurnState, input: TurnInput): TurnOutput =
         withContext(NonCancellable) {
             val committed = state.turnBuffer.map { message ->
                 if (message is LlmMessage.Assistant) llm.stripOnCommit(message) else message
@@ -742,7 +805,9 @@ class TurnRunner(
             recordMemoryChanges(conversation)
             store.compactIfNeeded(clock())
             lastConversationId = store.current()?.id ?: conversation.id
-            buildOutput(state, surfaces)
+            val output = buildOutput(state, surfaces)
+            transcript?.onTurn(input, output, conversation.id, conversation.chainId)
+            output
         }
 
     /**
@@ -939,6 +1004,8 @@ private fun buildOutput(state: TurnState, surfaces: List<SurfaceRequest>): TurnO
         listening = listening,
         capabilityScope = state.capabilityScope,
         trace = state.trace,
+        sessionId = state.sessionId,
+        chainId = state.chainId,
     )
 }
 
@@ -956,6 +1023,8 @@ private class TurnState(
     val memoryGuard: MemoryWriteGuard?,
     val gate: SensitiveActionGate?,
     val capabilityScope: CapabilityScope?,
+    val sessionId: String,
+    val chainId: String,
 ) {
     val turnBuffer = ArrayList<LlmMessage>()
     val outcomes = ArrayList<TurnToolOutcome>()

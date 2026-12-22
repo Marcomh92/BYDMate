@@ -36,6 +36,7 @@ import com.bydmate.app.assistant.cards.EntityCard
 import com.bydmate.app.assistant.cards.EntityCardButton
 import com.bydmate.app.assistant.cards.EntityCardFactory
 import com.bydmate.app.assistant.cards.EntityDetailUpgrader
+import com.bydmate.app.assistant.cards.ImageRefStore
 import com.bydmate.app.assistant.cards.InfoCard
 import com.bydmate.app.assistant.cards.InfoCardButton
 import com.bydmate.app.assistant.cards.ListCard
@@ -53,10 +54,12 @@ import com.bydmate.app.assistant.core.EarlierTodayStore
 import com.bydmate.app.assistant.core.LiveContextProvider
 import com.bydmate.app.assistant.core.Powertrain
 import com.bydmate.app.assistant.core.ScreenState
+import com.bydmate.app.assistant.core.SessionTranscriptRecorder
 import com.bydmate.app.assistant.core.TurnRunner
 import com.bydmate.app.assistant.llm.LlmClient
 import com.bydmate.app.assistant.llm.LlmStripPolicy
 import com.bydmate.app.assistant.llm.OpenAiCompatLlmClient
+import com.bydmate.app.assistant.llm.RecordingLlmClient
 import com.bydmate.app.assistant.memory.ForgetTool
 import com.bydmate.app.assistant.memory.MemoryStore
 import com.bydmate.app.assistant.memory.RememberTool
@@ -117,6 +120,10 @@ import javax.inject.Singleton
  * controller. The LLM client strips OpenRouter-route metadata on commit via
  * [LlmStripPolicy.Default] while Google-direct routes keep it. The driver memory block of
  * System[1] is the real [MemoryStore] singleton bound in [AssistantPortsModule].
+ *
+ * Session transcripts (item 1): the single app-scoped [SessionTranscriptRecorder] observes the
+ * whole turn pipeline: it is the LLM client decorator's sink, the conversation store's chain
+ * lifecycle, the turn runner's turn/tool recorder and the Stage's speech and trace hooks.
  */
 @Module
 @InstallIn(SingletonComponent::class)
@@ -178,27 +185,33 @@ object AssistantModule {
     @Singleton
     fun provideCompactor(): Compactor = Compactor()
 
+    /** The live conversation store; [transcript] records each conversation's transcript chain lifecycle. */
     @Provides
     @Singleton
+    @Suppress("LongParameterList") // one parameter per collaborator the store composes
     fun provideConversationStore(
         settings: AssistantSettings,
         screenState: ScreenState,
         assembler: ContextAssembler,
         earlierToday: EarlierTodayStore,
         compactor: Compactor,
+        transcript: SessionTranscriptRecorder,
     ): ConversationStore = ConversationStore(
         settings = settings,
         screenState = screenState,
         assembler = assembler,
         earlierToday = earlierToday,
         compactor = compactor,
+        transcript = transcript,
     )
 
     /**
      * The OpenAI-compatible LLM client over the existing transport (Sections 4.4): reasoning
      * effort comes from [AssistantSettings], budgets from `AssistantBudgets.llmBudgets()`.
      * [LlmStripPolicy.Default] strips OpenRouter-route metadata on commit and keeps the
-     * metadata of Google-direct and custom routes.
+     * metadata of Google-direct and custom routes. The client is wrapped in
+     * [RecordingLlmClient] so every round is reported to [transcript]; the decorator re-emits
+     * every event and delegates [LlmClient.stripOnCommit] unchanged.
      */
     @Provides
     @Singleton
@@ -206,12 +219,16 @@ object AssistantModule {
         openRouterClient: OpenRouterClient,
         connections: LlmConnectionResolver,
         settings: AssistantSettings,
-    ): LlmClient = OpenAiCompatLlmClient.create(
-        client = openRouterClient,
-        connections = connections,
-        settings = settings,
-        stripPolicy = LlmStripPolicy.Default,
-        budgets = AssistantBudgets.llmBudgets(),
+        transcript: SessionTranscriptRecorder,
+    ): LlmClient = RecordingLlmClient(
+        delegate = OpenAiCompatLlmClient.create(
+            client = openRouterClient,
+            connections = connections,
+            settings = settings,
+            stripPolicy = LlmStripPolicy.Default,
+            budgets = AssistantBudgets.llmBudgets(),
+        ),
+        sink = transcript,
     )
 
     @Provides
@@ -250,22 +267,34 @@ object AssistantModule {
     fun provideCardAvailability(settings: AssistantSettings): CardAvailability =
         CardAvailability { settings.cardsEnabled() }
 
+    /**
+     * Shares the app-scoped [ImageRefStore] singleton with the image search so an `image_ref`
+     * returned by `web_search kind:"image"` resolves when this tool validates the card.
+     */
     @Provides
     @IntoSet
     fun provideShowCardTool(
         factory: EntityCardFactory,
         upgrader: EntityDetailUpgrader,
         availability: CardAvailability,
-    ): Tool = ShowCardTool(factory = factory, upgrader = upgrader, availability = availability)
+        imageRefs: ImageRefStore,
+    ): Tool = ShowCardTool(
+        factory = factory,
+        upgrader = upgrader,
+        availability = availability,
+        imageRefs = imageRefs,
+    )
 
     @Provides
     @IntoSet
     fun provideShowListTool(factory: EntityCardFactory, availability: CardAvailability): Tool =
         ShowListTool(factory = factory, availability = availability)
 
+    /** Shares the app-scoped [ImageRefStore] singleton with the image search and [ShowCardTool]. */
     @Provides
     @IntoSet
-    fun provideShowInfoTool(availability: CardAvailability): Tool = ShowInfoTool(availability = availability)
+    fun provideShowInfoTool(availability: CardAvailability, imageRefs: ImageRefStore): Tool =
+        ShowInfoTool(availability = availability, imageRefs = imageRefs)
 
     @Provides
     @IntoSet
@@ -372,6 +401,7 @@ object AssistantModule {
         defaultCardPolicy: DefaultCardPolicy,
         memory: MemoryPort,
         liveContext: LiveContextProvider,
+        transcript: SessionTranscriptRecorder,
     ): TurnRunner = TurnRunner(
         store = store,
         assembler = assembler,
@@ -382,15 +412,21 @@ object AssistantModule {
         defaultCardPolicy = defaultCardPolicy,
         liveContext = liveContext,
         memory = memory,
+        transcript = transcript,
     )
 
     /**
      * The Stage over the voice TTS queue ([SpeechSink]), the card window, the coroutine timer
-     * scheduler on the assistant application scope, the overlay transcript sink, the voice
-     * session's listening sink, the app dialer and the live car context. Surface events and
-     * reply presentations are forwarded to the bridge through a [Provider] because the bridge
-     * itself depends on the Stage; the reply observer lets the bridge record the turn's spoken
+     * scheduler on the assistant application scope, the transcript sink, the voice session's
+     * listening sink, the app dialer and the live car context. Surface events and reply
+     * presentations are forwarded to the bridge through a [Provider] because the bridge itself
+     * depends on the Stage; the reply observer lets the bridge record the turn's spoken
      * presentations (`SPOKEN_SINGLE`, and `LIST_ITEM` with cards off).
+     *
+     * The Stage's turn-bound transcript hooks report to [recorder]: spoken lines at audio start,
+     * displayed lines at audio start or display time, and the turn's `TurnTrace` when the turn
+     * finishes. [recorder] is optional only so wiring tests can call this provider without a
+     * store; Hilt always injects the singleton recorder.
      */
     @Provides
     @Singleton
@@ -405,6 +441,7 @@ object AssistantModule {
         callDialer: CallDialer,
         liveContext: LiveContextProvider,
         bridge: Provider<AssistantVoiceBridge>,
+        recorder: SessionTranscriptRecorder? = null,
     ): Stage = Stage(
         settings = settings,
         speech = speech,
@@ -416,6 +453,9 @@ object AssistantModule {
         onSurfaceEvent = { event -> bridge.get().onSurfaceEvent(event) },
         onReplyPresented = { event -> bridge.get().onReplyPresented(event) },
         liveContext = liveContext,
+        onReplySpoken = { text -> recorder?.onSpokenLine(text) },
+        onStageTrace = { sessionId, trace -> recorder?.onStageTrace(sessionId, trace) },
+        onReplyDisplayed = { text -> recorder?.onDisplayedLine(text) },
     )
 
     /**
@@ -437,10 +477,14 @@ object AssistantModule {
         ttsEnabled = gate::ttsEnabled,
     )
 
-    /** Forwards the Stage's dialog lines to the voice overlay's transcript until P4-U2 owns it. */
+    /**
+     * Forwards the Stage's dialog lines to the voice overlay's transcript until P4-U2 owns it,
+     * and the driver's utterance line to [recorder] (the session transcript's input line).
+     */
     @Provides
     @Singleton
-    fun provideTranscriptSink(): TranscriptSink = OverlayTranscriptSink
+    fun provideTranscriptSink(recorder: SessionTranscriptRecorder): TranscriptSink =
+        RecorderTranscriptSink(recorder)
 
     /** Forwards the Stage's microphone guidance to the attached voice session (through the bridge). */
     @Provides
@@ -495,6 +539,25 @@ object AssistantModule {
         window.onAnchor(ListeningOverlay.overlayGeometry.value)
         scope.launch { ListeningOverlay.overlayGeometry.collect { window.onAnchor(it) } }
         return window
+    }
+
+    /**
+     * Dialog transcript over the existing voice overlay hooks, which the Stage calls without
+     * blocking: the last user line and the current reply's messages (up to three rows, Section
+     * 4.10), reset on each new user line. The driver's utterance also reaches [recorder], so the
+     * session transcript records it as the turn's input line; `onReplyLine` stays overlay-only
+     * because it also carries wait cues and app phrases (turn-bound displayed replies go to the
+     * recorder through the Stage's `onReplyDisplayed` hook instead).
+     */
+    private class RecorderTranscriptSink(private val recorder: SessionTranscriptRecorder) : TranscriptSink {
+        override fun onUserLine(text: String) {
+            OverlayTranscriptSink.onUserLine(text)
+            recorder.onUserLine(text)
+        }
+
+        override fun onReplyLine(text: String) {
+            OverlayTranscriptSink.onReplyLine(text)
+        }
     }
 
     /**

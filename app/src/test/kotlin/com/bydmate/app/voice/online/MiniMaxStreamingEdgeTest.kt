@@ -8,7 +8,6 @@ import kotlinx.coroutines.test.runTest
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
-import org.json.JSONException
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -16,6 +15,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Before
 import org.junit.Test
+import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
@@ -56,9 +56,9 @@ class MiniMaxStreamingEdgeTest {
     private fun sse(vararg events: String) =
         MockResponse().setHeader("Content-Type", "text/event-stream").setBody(events.joinToString(""))
 
-    private suspend fun collectStream(text: String = "привет"): List<FloatArray> {
-        val chunks = mutableListOf<FloatArray>()
-        backend.synthesizeStream(text, TtsGender.MALE) { chunks += it }
+    private suspend fun collectStream(text: String = "privet"): List<SpeechChunk> {
+        val chunks = mutableListOf<SpeechChunk>()
+        backend.bind(TtsGender.MALE).synthesizeStream(SpeechRequest(text, messageId = 4), SpeechChunkSink { chunks += it })
         return chunks
     }
 
@@ -72,7 +72,11 @@ class MiniMaxStreamingEdgeTest {
         )
         val chunks = collectStream()
         assertEquals(1, chunks.size)
-        assertEquals(listOf(1000 / 32_768f, -1000 / 32_768f), chunks[0].toList())
+        assertEquals(4, chunks[0].messageId)
+        assertEquals(0, chunks[0].chunkIndex)
+        assertEquals(24_000, chunks[0].sampleRate)
+        assertTrue(chunks[0].samples.isNotEmpty())
+        assertEquals(listOf(1000 / 32_768f, -1000 / 32_768f), chunks[0].samples.toList())
     }
 
     @Test
@@ -86,7 +90,7 @@ class MiniMaxStreamingEdgeTest {
         )
         val chunks = collectStream()
         assertEquals(1, chunks.size)
-        assertEquals(listOf(1000 / 32_768f), chunks[0].toList())
+        assertEquals(listOf(1000 / 32_768f), chunks[0].samples.toList())
     }
 
     @Test
@@ -104,7 +108,7 @@ class MiniMaxStreamingEdgeTest {
         )
         val chunks = collectStream()
         assertEquals(1, chunks.size)
-        assertEquals(listOf(1000 / 32_768f), chunks[0].toList())
+        assertEquals(listOf(1000 / 32_768f), chunks[0].samples.toList())
     }
 
     @Test
@@ -118,23 +122,39 @@ class MiniMaxStreamingEdgeTest {
         )
         val chunks = collectStream()
         assertEquals(1, chunks.size)
-        assertEquals(listOf(500 / 32_768f), chunks[0].toList())
+        assertEquals(listOf(500 / 32_768f), chunks[0].samples.toList())
     }
 
     @Test
-    fun `a truncated SSE event fails the clause instead of hanging it`() = runTest {
-        // handleEvent parses each data: line with a bare JSONObject (no runCatching), so a
-        // truncated event throws JSONException — unlike Gemini, which wraps the same shape as
-        // IOException. Pinned here so the asymmetry (and any future wrap) is deliberate; the
-        // production side is tracked as P3 in the R2 test review.
+    fun `a truncated SSE event fails with IOException instead of hanging`() = runTest {
+        // parseJson wraps the malformed event as IOException, like every other backend
+        // failure, so the router's queue ends on the error path too.
         official.enqueue(
             MockResponse().setHeader("Content-Type", "text/event-stream").setBody("data: {\"data\": {\"audi\n\n"),
         )
         try {
             collectStream()
             fail("expected synthesizeStream to throw")
-        } catch (e: JSONException) {
-            assertTrue("malformed event should explain itself, got: ${e.message}", e.message.orEmpty().isNotEmpty())
+        } catch (e: IOException) {
+            assertTrue(e.message!!.contains("malformed stream event"))
         }
+    }
+
+    @Test
+    fun `EOF after audio but before status 2 is a truncated-stream failure`() = runTest {
+        official.enqueue(sse(sseEvent(hex(pcm16(1000, -1000)))))
+        val chunks = mutableListOf<SpeechChunk>()
+        try {
+            backend.bind(TtsGender.MALE).synthesizeStream(
+                SpeechRequest("privet", messageId = 4),
+                SpeechChunkSink { chunks += it },
+            )
+            fail("expected synthesizeStream to throw")
+        } catch (e: IOException) {
+            assertTrue(e.message!!.contains("before synthesis completed"))
+        }
+        // The audio that did arrive was still delivered before the failure.
+        assertEquals(1, chunks.size)
+        assertEquals(listOf(1000 / 32_768f, -1000 / 32_768f), chunks[0].samples.toList())
     }
 }

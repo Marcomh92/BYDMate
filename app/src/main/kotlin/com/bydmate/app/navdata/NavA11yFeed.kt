@@ -192,11 +192,16 @@ object NavA11yFeed {
 
     /** Google Maps: its panel is read from visible text, so the Yandex id probes and the widget
      *  counts do not apply. The weaker [GoogleMapsA11yExtractor.Result.Panel] keeps a live route
-     *  alive through a repaint without asserting a maneuver; anything else counts as a lost read. */
-    private fun readGoogleWindow(root: AccessibilityNodeInfo, nowMs: Long, src: String): Boolean =
-        when (val result = GoogleMapsA11yExtractor.read(root) { texts ->
-            NavigatorTextCapture.record(NavigatorTextCapture.SOURCE_A11Y_PANEL, texts)
-        }) {
+     *  alive through a repaint without asserting a maneuver; anything else counts as a lost read.
+     *  The text snapshot is only mapped and passed on while [NavigatorTextCapture] is active. */
+    private fun readGoogleWindow(root: AccessibilityNodeInfo, nowMs: Long, src: String): Boolean {
+        val onTexts: ((List<Pair<String, String>>) -> Unit)? =
+            if (NavigatorTextCapture.isActive()) {
+                { texts -> NavigatorTextCapture.record(NavigatorTextCapture.SOURCE_A11Y_PANEL, texts) }
+            } else {
+                null
+            }
+        return when (val result = GoogleMapsA11yExtractor.read(root, onTexts)) {
             is GoogleMapsA11yExtractor.Result.Guidance -> {
                 NavGuidanceHub.updateGoogle(result.data, nowMs)
                 lastGoogleGuidanceMs = nowMs
@@ -224,6 +229,7 @@ object NavA11yFeed {
                 false
             }
         }
+    }
 
     /** The hub is empty or owned by Google; a foreign active route must not be touched. */
     private fun googleOwnsHub(): Boolean {

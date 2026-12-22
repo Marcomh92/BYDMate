@@ -28,6 +28,12 @@ import java.util.UUID
  * guarded by the store's monitor. [acquire] reads settings and the System[1] pull seams (driver
  * memory, earlier-today prefs, car passport) under that monitor, so the engine calls it off the
  * main thread.
+ *
+ * Transcript chain lifecycle (item 1 D1): a conversation that opens a context starts a fresh
+ * chain and binds it through [SessionTranscriptRecorder.onSessionBound]; idle expiry and a
+ * model-facing settings change close the previous chain ([SessionTranscriptRecorder.onChainClosed]);
+ * a compaction successor inherits its predecessor's chain id and records the compaction marker
+ * through [SessionTranscriptRecorder.onCompaction] without finalizing the parent chain.
  */
 @Suppress("TooManyFunctions", "LongParameterList") // lifetime transitions plus the small read helpers
 class ConversationStore(
@@ -39,6 +45,7 @@ class ConversationStore(
     private val clock: () -> Long = { System.nanoTime() / 1_000_000L },
     private val wallClock: () -> Long = { System.currentTimeMillis() },
     private val idGenerator: () -> String = { UUID.randomUUID().toString() },
+    private val transcript: SessionTranscriptRecorder? = null,
 ) {
     private var live: Conversation? = null
 
@@ -51,7 +58,8 @@ class ConversationStore(
      * when it is still valid, otherwise a new one. Pulls pending [ScreenState] events into the
      * conversation; events of an ended conversation are discarded, and a suspended idle expiry
      * returns the live conversation without touching its activity time, so the idle window keeps
-     * counting from the last real activity.
+     * counting from the last real activity. A new conversation (idle expiry or a model-facing
+     * settings change) starts a fresh transcript chain; a compaction successor inherits the chain.
      */
     @Synchronized
     fun acquire(now: Long = clock()): Conversation {
@@ -61,8 +69,10 @@ class ConversationStore(
             if (expirySuspended(existing, now)) return existing
             if (isIdleExpired(existing, now)) {
                 recordEarlierToday(existing)
+                closeChain(existing)
                 live = null
             } else if (modelFacingChanged(existing)) {
+                closeChain(existing)
                 live = null
             } else if (compactor.shouldCompact(existing)) {
                 return compactLocked(existing, now)
@@ -73,7 +83,7 @@ class ConversationStore(
         }
         // Stale screen events of the ended conversation never reach the new one.
         screenState.drainEvents()
-        val created = buildConversation(now)
+        val created = bindConversation(buildConversation(now))
         live = created
         return created
     }
@@ -94,9 +104,28 @@ class ConversationStore(
     private fun compactLocked(conversation: Conversation, now: Long): Conversation {
         conversation.recordEvents(screenState.drainEvents())
         val digest = compactor.digest(conversation, screenState.visibleCard())
-        val successor = buildConversation(now = now, predecessor = conversation, digest = digest)
+        val successor = bindConversation(
+            buildConversation(
+                now = now,
+                predecessor = conversation,
+                digest = digest,
+                inheritedChainId = conversation.chainId,
+            ),
+        )
+        transcript?.onCompaction(conversation.chainId, digest, wallClock())
         live = successor
         return successor
+    }
+
+    /** Closes the chain of a conversation that ended (idle expiry or a model-facing settings change). */
+    private fun closeChain(conversation: Conversation) {
+        transcript?.onChainClosed(conversation.chainId, wallClock())
+    }
+
+    /** Binds a freshly created conversation to its transcript chain so its first rounds attach there. */
+    private fun bindConversation(conversation: Conversation): Conversation {
+        transcript?.onSessionBound(conversation.id, conversation.chainId)
+        return conversation
     }
 
     private fun expirySuspended(conversation: Conversation, now: Long): Boolean =
@@ -124,12 +153,18 @@ class ConversationStore(
         )
     }
 
-    private fun buildConversation(now: Long, predecessor: Conversation? = null, digest: String = ""): Conversation {
+    private fun buildConversation(
+        now: Long,
+        predecessor: Conversation? = null,
+        digest: String = "",
+        inheritedChainId: String? = null,
+    ): Conversation {
         val presentationLog = predecessor?.presentationLog ?: PresentationLog(clock)
         val gate = predecessor?.gate ?: SensitiveActionGate(presentationLog, clock)
         val wall = wallClock()
+        val id = idGenerator()
         return Conversation(
-            id = idGenerator(),
+            id = id,
             createdAtMs = now,
             systemMessages = assembler.sessionSystem(nowMs = wall, digest = digest).toMessages(),
             entityStore = predecessor?.entityStore ?: EntityStore(),
@@ -145,6 +180,7 @@ class ConversationStore(
             initialMemoryChanges = predecessor?.memoryChanges.orEmpty(),
             clock = clock,
             wallClock = wallClock,
+            chainId = inheritedChainId ?: id,
         )
     }
 

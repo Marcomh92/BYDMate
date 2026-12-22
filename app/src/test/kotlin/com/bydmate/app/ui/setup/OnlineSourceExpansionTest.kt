@@ -9,6 +9,7 @@ import com.bydmate.app.voice.VoiceLanguage
 import com.bydmate.app.voice.online.OnlineTtsFailureKind
 import com.bydmate.app.voice.online.OnlineVoiceCatalog
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -71,5 +72,18 @@ class OnlineSourceExpansionTest {
         assertTrue(texts.all { it.isNotBlank() })
         assertEquals("distinct sentence per kind", texts.size, texts.toSet().size)
         assertEquals(R.string.tts_online_failed_other, failureReasonRes(OnlineTtsFailureKind.OTHER))
+    }
+
+    @Test
+    fun `the partial outcome sentence exists and is distinct from the reason sentences`() {
+        val ctx: Context = ApplicationProvider.getApplicationContext()
+        val partial = ctx.getString(R.string.tts_online_failed_partial)
+        assertTrue(partial, partial.isNotBlank())
+        assertTrue(partial, partial.contains("mid-answer"))
+        val reasons = OnlineTtsFailureKind.entries.map { ctx.getString(failureReasonRes(it)) }
+        assertFalse(partial in reasons)
+        // The sibling outcome sentences the partial outcome sits beside stay wired too.
+        assertTrue(ctx.getString(R.string.tts_online_failed_spoken_local).isNotBlank())
+        assertTrue(ctx.getString(R.string.tts_online_failed_silent).isNotBlank())
     }
 }

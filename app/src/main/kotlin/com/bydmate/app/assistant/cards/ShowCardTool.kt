@@ -45,14 +45,23 @@ enum class ShowCardStatus {
 }
 
 /**
- * `show_card{ref}`: stages the entity card for a place, charger, contact, weather report, or the
- * active route with `"route"` (Sections 4.7 and 4.11; Appendix A).
+ * `show_card{ref, image_ref?}`: stages the entity card for a place, charger, contact, weather
+ * report, or the active route with `"route"` (Sections 4.7 and 4.11; Appendix A).
+ *
+ * The optional `image_ref` is an opaque ref returned by `web_search` with `kind:"image"`; it is
+ * attached to [EntityCard.imageRef] on the staged card and resolved through [ImageRefStore]
+ * during validation, so an unknown or URL-shaped ref fails with `invalid_args` and the hint
+ * `image ref not found`. A supplied `image_ref` is checked before any entity lookup, detail
+ * upgrade or route read, so an invalid ref fails without side effects. The store is read from
+ * the [ToolContext] attachment [IMAGE_REFS_ATTACHMENT] when attached, else from the store passed
+ * to the constructor — a fresh per-tool instance unless DI supplies the shared `@Singleton`
+ * store. Without `image_ref` the staged card carries no image.
  *
  * A summary entity is upgraded to its detail through [upgrader] within
  * `AssistantBudgets.DETAIL_UPGRADE_TIMEOUT_MS`; on timeout, failure or a null result the card
  * shows what is already known, so the call never blocks the turn indefinitely. The card is
- * normalized by [CardValidator] before it is staged: over-length text is shortened and reported in
- * the result's `warnings`. Success is
+ * normalized by [CardValidator] before it is staged ([stageCardWithImageRefs]): over-length text
+ * is shortened and reported in the result's `warnings`. Success is
  * `{"ok":true,"status":"staged","card":"k<n>","warnings":[...],"hint"?}` (`warnings` only when text
  * was shortened, `hint` only on a route card whose destination is hidden); structural failures
  * (`invalid_args`) carry a hint.
@@ -72,16 +81,24 @@ class ShowCardTool(
     private val factory: EntityCardFactory = EntityCardFactory(),
     private val upgrader: EntityDetailUpgrader = EntityDetailUpgrader.None,
     private val availability: CardAvailability = CardAvailability.AlwaysOn,
+    private val imageRefs: ImageRefStore = ImageRefStore(),
 ) : Tool {
     override val name: String = "show_card"
 
     override val description: String =
         "Show the card for something you found: a place, charger, contact or weather ref, or \"route\" for the " +
             "active route. Include your spoken reply in the same response as this call; a card call without it " +
-            "wastes a round. Its buttons (Navigate, Call, Add stop) work on their own."
+            "wastes a round. Its buttons (Navigate, Call, Add stop) work on their own. Optionally pass " +
+            "image_ref from web_search kind image to show one image on the card."
 
     override val schema: ToolSchema = ToolSchema {
         string("ref")
+        string(
+            "image_ref",
+            description = "Image ref from web_search kind image",
+            maxLength = 16,
+            truncate = true,
+        )
         required("ref")
     }
 
@@ -100,17 +117,29 @@ class ShowCardTool(
         stager.recordCardToolCall()
         val rawRef = args.string("ref") ?: return ToolResult.invalidArgs(MISSING_REF_HINT)
         val ref = EntityRef.parseOrNull(rawRef.trim()) ?: return ToolResult.invalidArgs(malformedRefHint(rawRef))
-        if (ref.isRoute) return stageRouteCard(stager)
+        val imageRef = args.string("image_ref")?.trim()?.takeIf { it.isNotEmpty() }
+        val imageStore = ctx.imageRefStore() ?: imageRefs
+        CardValidator.imageRefError(imageRef, imageStore)?.let { return ToolResult.invalidArgs(it) }
+        if (ref.isRoute) return stageRouteCard(stager, imageRef, imageStore)
         val stored = store.get(ref) ?: return ToolResult.invalidArgs(unknownRefHint(ref.value))
         if (stored is Entity.Address) return ToolResult.invalidArgs(addressRefHint(ref.value))
         val entity = upgradeIfSummary(stored, store)
         val card = factory.card(stager.nextCardId(), entity) ?: return ToolResult.invalidArgs(addressRefHint(ref.value))
-        return stageCard(card, stager, ShowCardStatus.STAGED)
+        return stageCardWithImageRefs(
+            card = card.copy(imageRef = imageRef),
+            stager = stager,
+            status = ShowCardStatus.STAGED,
+            imageRefs = imageStore,
+        )
     }
 
-    private suspend fun stageRouteCard(stager: CardStager): ToolResult {
+    private suspend fun stageRouteCard(
+        stager: CardStager,
+        imageRef: String?,
+        imageRefs: ImageRefStore,
+    ): ToolResult {
         return when (val outcome = readRouteOutcome()) {
-            is RouteStatusOutcome.Active -> stageActiveRouteCard(outcome.route, stager)
+            is RouteStatusOutcome.Active -> stageActiveRouteCard(outcome.route, stager, imageRef, imageRefs)
             RouteStatusOutcome.None -> ToolResult.fail(ShowCardStatus.NO_ACTIVE_ROUTE, hint = NO_ROUTE_HINT)
             is RouteStatusOutcome.Failure -> routeFailure(outcome.reason)
             else -> ToolResult.fail(ShowCardStatus.ROUTE_FAILED, hint = ROUTE_UNKNOWN_HINT)
@@ -122,14 +151,20 @@ class ShowCardTool(
      * else the tracked current target, else the generic localized route title; a hidden destination
      * attaches [DESTINATION_UNKNOWN_HINT] to the staged result. No destination is fabricated.
      */
-    private fun stageActiveRouteCard(route: ActiveRoute, stager: CardStager): ToolResult {
+    private fun stageActiveRouteCard(
+        route: ActiveRoute,
+        stager: CardStager,
+        imageRef: String?,
+        imageRefs: ImageRefStore,
+    ): ToolResult {
         val destination = route.destination.nonBlankOrNull()
         val title = destination ?: route.currentTarget.nonBlankOrNull() ?: factory.text.routeTitle()
         val hint = if (destination == null) DESTINATION_UNKNOWN_HINT else null
-        return stageCard(
-            factory.routeCard(stager.nextCardId(), route, title),
-            stager,
-            ShowCardStatus.STAGED,
+        return stageCardWithImageRefs(
+            card = factory.routeCard(stager.nextCardId(), route, title).copy(imageRef = imageRef),
+            stager = stager,
+            status = ShowCardStatus.STAGED,
+            imageRefs = imageRefs,
             hint = hint,
         )
     }

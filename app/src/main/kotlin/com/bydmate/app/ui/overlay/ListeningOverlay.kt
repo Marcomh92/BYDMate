@@ -1,13 +1,19 @@
 package com.bydmate.app.ui.overlay
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.PixelFormat
+import android.hardware.display.DisplayManager
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.util.DisplayMetrics
 import android.util.Log
+import android.view.Display
 import android.view.Gravity
 import android.view.View
+import android.view.WindowInsets
 import android.view.WindowManager
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -46,12 +52,14 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.setViewTreeLifecycleOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import com.bydmate.app.R
+import com.bydmate.app.assistant.core.AssistantSettings
 import com.bydmate.app.ui.theme.BYDMateOverlayTheme
 import com.bydmate.app.ui.theme.BydTheme
 import com.bydmate.app.util.appLocalizedContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.withContext
+import kotlin.math.roundToInt
 
 /**
  * Persistent "Слушаю"/"Думаю" pill shown for the whole lifetime of a continuous voice session
@@ -60,7 +68,8 @@ import kotlinx.coroutines.withContext
  *
  * v2 (Wave D2): the pill sits below the DiLink status bar and is draggable; a second window below
  * it shows the running dialog ("Ты: …" / "Агент: …"). Both windows share one x/y position, which is
- * persisted across sessions.
+ * persisted across sessions through [AssistantSettings] and clamped inside the safe screen area by
+ * [OverlayClamp] on restore, first layout and every drag tick.
  *
  * v3 (Wave F): both windows are anchored at TOP|START instead of TOP|CENTER_HORIZONTAL, so x is an
  * absolute left-edge offset that does not shift when the pill's content width changes.
@@ -70,20 +79,12 @@ object ListeningOverlay {
     private const val TAG = "ListeningOverlay"
     // Distance from the top edge to the pill; below the DiLink status bar so the pill is not clipped.
     internal const val TOP_MARGIN_DP = 56
-    // Gap between the pill window and the dialog window below it.
-    internal const val PILL_OFFSET_DP = 48
+    // Offset from the pill window's top edge to the dialog window's top edge (top-to-top, not the
+    // visual gap); shared with [OverlayClamp.PILL_DIALOG_OFFSET_DP] so layout and clamp stay in step.
+    internal const val PILL_OFFSET_DP = OverlayClamp.PILL_DIALOG_OFFSET_DP
     // The dialog block grows with the answer up to this share of the screen height; beyond that
     // it would cover the road view behind the overlay.
     private const val DIALOG_MAX_HEIGHT_FRACTION = 0.5f
-    // SharedPreferences the persisted orb position lives in (shared with the voice feature).
-    private const val PREFS_NAME = "voice"
-    private const val KEY_ORB_X_ABS = "orb_x_abs"
-    private const val KEY_ORB_Y = "orb_y"
-    // Sentinel for "no saved y yet": fall back to TOP_MARGIN_DP. 0 is a legitimate saved value, so
-    // it cannot be the default.
-    private const val ORB_Y_UNSET = -1
-    // Sentinel for "no saved x yet". Int.MIN_VALUE can never be a legitimate saved left-edge offset.
-    private const val ORB_X_UNSET = Int.MIN_VALUE
 
     private val textState = MutableStateFlow("")
     private val heardState = MutableStateFlow<String?>(null)   // "Ты: …" row text (no label)
@@ -307,16 +308,13 @@ object ListeningOverlay {
     private fun realAttach(context: Context, initial: String): OverlayHandle {
         val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
         val density = context.resources.displayMetrics.density
-        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val pillOffsetPx = (PILL_OFFSET_DP * density).toInt()
-
-        val screenW = context.resources.displayMetrics.widthPixels
-        val screenHeightPx = context.resources.displayMetrics.heightPixels
-        val savedX = prefs.getInt(KEY_ORB_X_ABS, ORB_X_UNSET)
+        val settings = AssistantSettings.from(context)
+        val pillOffsetPx = (PILL_OFFSET_DP * density).roundToInt()
+        val savedPosition = readSavedPosition(settings)
         // Rough centered estimate until the first layout pass reports the real pill width below.
-        val startX = if (savedX == ORB_X_UNSET) screenW / 2 - (90 * density).toInt() else savedX
-        val savedY = prefs.getInt(KEY_ORB_Y, ORB_Y_UNSET)
-        val startY = if (savedY == ORB_Y_UNSET) (TOP_MARGIN_DP * density).toInt() else savedY
+        val rawStartX = savedPosition?.x ?: (realDisplayMetrics(context).widthPixels / 2 - (90 * density).toInt())
+        val rawStartY = savedPosition?.y ?: (TOP_MARGIN_DP * density).toInt()
+        val start = clampPillToScreen(context, rawStartX, rawStartY, density)
 
         relocale(context)
 
@@ -332,12 +330,12 @@ object ListeningOverlay {
             PixelFormat.TRANSLUCENT,
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = startX
-            y = startY
+            x = start.x
+            y = start.y
         }
 
         // Dialog window: NOT_TOUCHABLE so touches pass straight through the text; it just follows the
-        // pill's x and sits a fixed gap below it.
+        // pill's x and sits the fixed top-to-top offset below the pill's top edge.
         val dialogParams = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -348,8 +346,8 @@ object ListeningOverlay {
             PixelFormat.TRANSLUCENT,
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = startX
-            y = startY + pillOffsetPx
+            x = start.x
+            y = start.y + pillOffsetPx
         }
 
         val pillOwner = OverlayLifecycleOwner().also { it.onCreate() }
@@ -357,68 +355,127 @@ object ListeningOverlay {
         val pillView = ComposeView(context)
         val dialogView = ComposeView(context)
         var selfHandle: OverlayHandle? = null
-        val geometryNow: () -> OverlayGeometry = {
+        // System-bar insets and the display metrics are re-read on every geometry pass, so a
+        // resize, rotation or cutout change reaches the clamp with the frame WindowManager now
+        // enforces. Builds the geometry snapshot for a pill top-left corner; the dialog shares the
+        // pill's x and sits [pillOffsetPx] below it, so both rects derive from the same corner.
+        val geometryAt: (Int, Int, DisplayMetrics) -> OverlayGeometry = { x, y, metrics ->
+            val insets = overlayInsets(context, wm, metrics)
             computeOverlayGeometry(
-                x = pillParams.x,
-                pillTopY = pillParams.y,
+                x = x,
+                pillTopY = y,
                 pillHeight = pillView.height,
-                dialogTopY = dialogParams.y,
+                dialogTopY = y + pillOffsetPx,
                 dialogHeight = dialogView.height,
-                screenHeightPx = screenHeightPx,
+                screenHeightPx = metrics.heightPixels,
+                screenWidthPx = metrics.widthPixels,
+                density = density,
+                pillRect = OverlayRect(x, y, pillView.width, pillView.height),
+                dialogRect = OverlayRect(x, y + pillOffsetPx, dialogView.width, dialogView.height),
+                insetTopPx = insets.topPx,
+                insetBottomPx = insets.bottomPx,
             )
         }
-        val publishFromViews: () -> Unit = {
-            selfHandle?.let { current -> publishGeometry(current, geometryNow()) }
+        val geometryNow: () -> OverlayGeometry = {
+            geometryAt(pillParams.x, pillParams.y, realDisplayMetrics(context))
         }
+        val publishGeometryWith: (OverlayGeometry) -> Unit = { geometry ->
+            selfHandle?.let { current -> publishGeometry(current, geometry) }
+        }
+        // Applies one clamped pill position to both windows (the dialog keeps pill x + fixed
+        // offset) and publishes the geometry snapshot the clamp was computed from, re-anchored at
+        // the new position, so one event reads the display metrics and the bar insets only once.
+        val applyPosition: (OverlayPosition, OverlayGeometry) -> Unit = { position, snapshot ->
+            pillParams.x = position.x
+            pillParams.y = position.y
+            dialogParams.x = position.x
+            dialogParams.y = position.y + pillOffsetPx
+            try {
+                wm.updateViewLayout(pillView, pillParams)
+                wm.updateViewLayout(dialogView, dialogParams)
+            } catch (e: Exception) {
+                Log.w(TAG, "overlay position update failed: ${e.message}")
+            }
+            val geometry = snapshot.copy(
+                x = position.x,
+                pillBottomY = position.y + pillView.height,
+                dialogBottomY = position.y + pillOffsetPx + dialogView.height,
+                pillRect = OverlayRect(position.x, position.y, pillView.width, pillView.height),
+                dialogRect = OverlayRect(position.x, position.y + pillOffsetPx, dialogView.width, dialogView.height),
+            )
+            publishGeometryWith(geometry)
+        }
+        // Clamps a raw pill position against the current measured window sizes and returns the
+        // clamped position together with the geometry snapshot it was computed from, so one event
+        // reads the display metrics and the bar insets only once.
+        val clampWith: (Int, Int, DisplayMetrics) -> ClampedPill = { rawX, rawY, metrics ->
+            val snapshot = geometryAt(pillParams.x, pillParams.y, metrics)
+            ClampedPill(
+                position = OverlayClamp.clampPillPosition(
+                    x = rawX,
+                    y = rawY,
+                    pillWidthPx = pillView.width,
+                    pillHeightPx = pillView.height,
+                    dialogWidthPx = dialogView.width,
+                    dialogHeightPx = dialogView.height,
+                    geometry = snapshot,
+                ),
+                geometry = snapshot,
+            )
+        }
+        // Re-clamps the pill+dialog block against the current layout: dialog content growth and
+        // the dialog's first measure (the pill window lays out first) reach it through the layout
+        // listeners, and a display size/orientation change reaches it through the display listener
+        // registered below. Applies a new position only when the clamp actually moves the block,
+        // so the updateViewLayout-triggered relayout settles after one pass instead of looping.
+        val reclampFromViews: () -> Unit = {
+            val clamped = clampWith(pillParams.x, pillParams.y, realDisplayMetrics(context))
+            if (clamped.position.x != pillParams.x || clamped.position.y != pillParams.y) {
+                applyPosition(clamped.position, clamped.geometry)
+            } else {
+                publishGeometryWith(clamped.geometry)
+            }
+        }
+
+        // One-shot first-layout pass for the pill: centers a fresh pill (no saved position) and
+        // clamps it with the pill's measured size; the dialog may still be unmeasured here, so its
+        // own layout change runs reclampFromViews and tightens the bounds once it has a size.
+        // Registered before the geometry listener so the first publish carries the centered position.
+        pillView.addOnLayoutChangeListener(object : View.OnLayoutChangeListener {
+            override fun onLayoutChange(
+                v: View, l: Int, t: Int, r: Int, b: Int,
+                ol: Int, ot: Int, orr: Int, ob: Int,
+            ) {
+                if (v.width == 0) return
+                v.removeOnLayoutChangeListener(this)
+                val metrics = realDisplayMetrics(context)
+                val rawX = if (savedPosition == null) {
+                    (metrics.widthPixels - v.width) / 2
+                } else {
+                    pillParams.x
+                }
+                val clamped = clampWith(rawX, pillParams.y, metrics)
+                applyPosition(clamped.position, clamped.geometry)
+            }
+        })
         val geometryListener = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
-            publishFromViews()
+            reclampFromViews()
         }
         pillView.addOnLayoutChangeListener(geometryListener)
         dialogView.addOnLayoutChangeListener(geometryListener)
-
-        // Default centering after the first layout pass (only when there is no saved position).
-        if (savedX == ORB_X_UNSET) {
-            pillView.addOnLayoutChangeListener(object : View.OnLayoutChangeListener {
-                override fun onLayoutChange(
-                    v: View, l: Int, t: Int, r: Int, b: Int,
-                    ol: Int, ot: Int, orr: Int, ob: Int,
-                ) {
-                    if (v.width == 0) return
-                    v.removeOnLayoutChangeListener(this)
-                    pillParams.x = (screenW - v.width) / 2
-                    dialogParams.x = pillParams.x
-                    runCatching {
-                        wm.updateViewLayout(pillView, pillParams)
-                        wm.updateViewLayout(dialogView, dialogParams)
-                    }
-                    publishFromViews()
-                }
-            })
-        }
 
         // Gravity is TOP|START, so x is an absolute offset from the left edge. With the old
         // TOP|CENTER_HORIZONTAL anchor a WRAP_CONTENT window re-centered itself whenever its
         // content width changed, so the pill/dialog visibly jumped when the "Ты:/Агент:" text
         // appeared (field defect APK 336). A start anchor keeps the left edge fixed instead.
         val onDrag: (Int, Int) -> Unit = { dx, dy ->
-            pillParams.x += dx
-            pillParams.y += dy
-            dialogParams.x = pillParams.x
-            dialogParams.y = pillParams.y + pillOffsetPx
-            try {
-                wm.updateViewLayout(pillView, pillParams)
-                wm.updateViewLayout(dialogView, dialogParams)
-            } catch (e: Exception) {
-                Log.w(TAG, "drag updateViewLayout failed: ${e.message}")
-            }
-            publishFromViews()
+            val metrics = realDisplayMetrics(context)
+            val clamped = clampWith(pillParams.x + dx, pillParams.y + dy, metrics)
+            applyPosition(clamped.position, clamped.geometry)
         }
         // Persist only on drag end (not per frame) to avoid a SharedPreferences write every gesture tick.
         val onDragEnd: () -> Unit = {
-            prefs.edit()
-                .putInt(KEY_ORB_X_ABS, pillParams.x)
-                .putInt(KEY_ORB_Y, pillParams.y)
-                .apply()
+            settings.setPillPosition(pillParams.x, pillParams.y)
         }
 
         pillView.apply {
@@ -449,19 +506,164 @@ object ListeningOverlay {
         wm.addView(pillView, pillParams)
         wm.addView(dialogView, dialogParams)
 
+        // A display size/orientation change can leave both WRAP_CONTENT windows' own bounds
+        // unchanged, so their OnLayoutChangeListeners may never fire; re-clamp directly from the
+        // display change instead.
+        val unregisterDisplayListener = registerDisplayReclamp(context) { reclampFromViews() }
+
         val handle = CompositeOverlayHandle(
             listOf(
                 RealOverlayHandle(wm, pillView, pillOwner) {
                     pillView.removeOnLayoutChangeListener(geometryListener)
+                    unregisterDisplayListener()
                 },
                 RealOverlayHandle(wm, dialogView, dialogOwner) {
                     dialogView.removeOnLayoutChangeListener(geometryListener)
+                    unregisterDisplayListener()
                 },
             ),
             geometryNow,
         )
         selfHandle = handle
         return handle
+    }
+
+    /**
+     * Registers a main-looper [DisplayManager.DisplayListener] that invokes [onDefaultDisplayChanged]
+     * when the default display changes size or orientation, and returns the matching unregister
+     * action. The unregister action is a no-op when the display service is unavailable or the
+     * registration itself failed.
+     */
+    private fun registerDisplayReclamp(
+        context: Context,
+        onDefaultDisplayChanged: () -> Unit,
+    ): () -> Unit {
+        val displayManager = context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+        val displayListener = object : DisplayManager.DisplayListener {
+            override fun onDisplayAdded(displayId: Int) = Unit
+
+            override fun onDisplayRemoved(displayId: Int) = Unit
+
+            override fun onDisplayChanged(displayId: Int) {
+                if (displayId == Display.DEFAULT_DISPLAY) onDefaultDisplayChanged()
+            }
+        }
+        val registered = displayManager?.let { manager ->
+            runCatching {
+                manager.registerDisplayListener(displayListener, Handler(Looper.getMainLooper()))
+            }.isSuccess
+        } ?: false
+        return {
+            if (registered) {
+                runCatching { displayManager?.unregisterDisplayListener(displayListener) }
+            }
+        }
+    }
+
+    /** Saved pill position, or null when either coordinate is unset (both are written together). */
+    private fun readSavedPosition(settings: AssistantSettings): OverlayPosition? {
+        val x = settings.pillX() ?: return null
+        val y = settings.pillY() ?: return null
+        return OverlayPosition(x, y)
+    }
+
+    /**
+     * Clamps the attach-time pill position before any view is measured: only the screen bounds,
+     * system-bar insets, margins and density are known here. The layout listeners re-clamp with
+     * the measured pill/dialog sizes once the windows have been laid out.
+     */
+    private fun clampPillToScreen(
+        context: Context,
+        rawX: Int,
+        rawY: Int,
+        density: Float,
+    ): OverlayPosition {
+        val metrics = realDisplayMetrics(context)
+        val wm = context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+        val insets = if (wm != null) overlayInsets(context, wm, metrics) else OverlayInsets(0, 0)
+        // Only screen bounds, density and insets are read by the clamp; the anchor coordinates
+        // and window rects are placeholders until the views are measured.
+        val geometry = OverlayGeometry(
+            x = 0,
+            pillBottomY = 0,
+            dialogBottomY = 0,
+            screenHeightPx = metrics.heightPixels,
+            screenWidthPx = metrics.widthPixels,
+            density = density,
+            insetTopPx = insets.topPx,
+            insetBottomPx = insets.bottomPx,
+        )
+        return OverlayClamp.clampPillPosition(
+            x = rawX,
+            y = rawY,
+            pillWidthPx = 0,
+            pillHeightPx = 0,
+            dialogWidthPx = 0,
+            dialogHeightPx = 0,
+            geometry = geometry,
+        )
+    }
+
+    /**
+     * Current real display metrics read fresh from the default display; falls back to
+     * `resources.displayMetrics` when the display service is unavailable or reports no size.
+     * `resources.displayMetrics` reflects the app configuration and compatibility scaling rather
+     * than the full real display, so it cannot stand in for the real bounds.
+     */
+    @Suppress("DEPRECATION") // Display.getRealMetrics is the API 29-compatible full-bounds read
+    private fun realDisplayMetrics(context: Context): DisplayMetrics {
+        val fallback = context.resources.displayMetrics
+        val real = DisplayMetrics()
+        val read = runCatching {
+            val manager = context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+            val display = manager?.getDisplay(Display.DEFAULT_DISPLAY) ?: return@runCatching false
+            display.getRealMetrics(real)
+            real.widthPixels > 0 && real.heightPixels > 0
+        }.getOrDefault(false)
+        return if (read) real else fallback
+    }
+
+    /**
+     * System-bar insets (top, bottom) of the full-display frame the overlay windows are laid out
+     * in, in screen pixels.
+     *
+     * The view's `rootWindowInsets` reports 0 for these `FLAG_LAYOUT_IN_SCREEN` overlay windows
+     * (the visible insets are clamped to the window's overlap with the system bars), so the clamp
+     * would allow the block above the display frame while WindowManager pins the pill window below
+     * the status bar and the dialog lands on top of it. API 30+ reads the stable system-bar and
+     * display-cutout insets of the display's maximum window metrics (the full display, not the
+     * bounds of the app's own activity). API 29, and the API 30+ fallback when those metrics
+     * cannot be read, derives them from the display's real versus app-usable bounds with
+     * [deriveFallbackInsets].
+     */
+    @Suppress("DEPRECATION") // Display.getMetrics is the API 29-compatible usable-bounds read
+    private fun overlayInsets(
+        context: Context,
+        wm: WindowManager,
+        realMetrics: DisplayMetrics,
+    ): OverlayInsets {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val insets = runCatching {
+                wm.maximumWindowMetrics.windowInsets.getInsetsIgnoringVisibility(
+                    WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()
+                )
+            }.getOrNull()
+            if (insets != null) {
+                return OverlayInsets(insets.top.coerceAtLeast(0), insets.bottom.coerceAtLeast(0))
+            }
+        }
+        val usable = runCatching {
+            val manager = context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+            val display = manager?.getDisplay(Display.DEFAULT_DISPLAY) ?: return@runCatching null
+            DisplayMetrics().also { display.getMetrics(it) }
+        }.getOrNull() ?: return OverlayInsets(0, 0)
+        return deriveFallbackInsets(
+            realWidthPx = realMetrics.widthPixels,
+            realHeightPx = realMetrics.heightPixels,
+            usableWidthPx = usable.widthPixels,
+            usableHeightPx = usable.heightPixels,
+            statusBarPx = statusBarHeightPx(context),
+        )
     }
 
     @Composable
@@ -537,9 +739,11 @@ object ListeningOverlay {
 
 /**
  * Maps the pill/dialog window metrics into the absolute-pixel geometry consumed by the card
- * overlay. Top edges and heights are separate so the pure mapping stays testable off-device.
+ * overlay. Top edges and heights are separate so the pure mapping stays testable off-device; the
+ * display size, density, measured window rectangles and system-bar insets are appended with
+ * defaults so anchor-only callers keep their old geometry.
  */
-@Suppress("LongParameterList") // one coordinate/metric per overlay window edge and height
+@Suppress("LongParameterList") // one coordinate/metric per overlay window edge and display field
 internal fun computeOverlayGeometry(
     x: Int,
     pillTopY: Int,
@@ -547,9 +751,88 @@ internal fun computeOverlayGeometry(
     dialogTopY: Int,
     dialogHeight: Int,
     screenHeightPx: Int,
+    screenWidthPx: Int = 0,
+    density: Float = 1f,
+    pillRect: OverlayRect = OverlayRect(0, 0, 0, 0),
+    dialogRect: OverlayRect = OverlayRect(0, 0, 0, 0),
+    insetTopPx: Int = 0,
+    insetBottomPx: Int = 0,
 ): OverlayGeometry = OverlayGeometry(
     x = x,
     pillBottomY = pillTopY + pillHeight,
     dialogBottomY = dialogTopY + dialogHeight,
     screenHeightPx = screenHeightPx,
+    screenWidthPx = screenWidthPx,
+    density = density,
+    pillRect = pillRect,
+    dialogRect = dialogRect,
+    insetTopPx = insetTopPx,
+    insetBottomPx = insetBottomPx,
 )
+
+/** A clamped pill position together with the geometry snapshot the clamp was computed from. */
+private data class ClampedPill(val position: OverlayPosition, val geometry: OverlayGeometry)
+
+/** Top and bottom insets of the display frame the overlay windows are laid out in, in pixels. */
+internal data class OverlayInsets(val topPx: Int, val bottomPx: Int)
+
+/** Status bar height assumed by [deriveFallbackInsets] when the framework dimension is missing. */
+private const val FALLBACK_STATUS_BAR_DP = 24
+
+/**
+ * Derives the system-bar insets (top, bottom) of the overlay display frame from the display's
+ * real and app-usable bounds, for platforms without stable window-metrics insets (API 29 and the
+ * API 30+ fallback path).
+ *
+ * The vertical difference between the real and the app-usable display height is the height of the
+ * system decorations the usable bounds exclude. In portrait the status bar takes at most that
+ * difference from the top and the remainder is the bottom navigation bar. In landscape a side
+ * navigation bar takes the horizontal difference, so the whole vertical difference is the top
+ * decoration (the status bar, or nothing when it is hidden) and nothing is charged to the bottom.
+ *
+ * Pure and safe for any input: a non-positive dimension yields `(0, 0)`, a usable height at least
+ * the real height yields `(0, 0)`, a usable width at least the real width disables the landscape
+ * side-bar branch (the height still splits as in portrait), and a negative or oversized
+ * [statusBarPx] is clamped to the available vertical difference.
+ */
+internal fun deriveFallbackInsets(
+    realWidthPx: Int,
+    realHeightPx: Int,
+    usableWidthPx: Int,
+    usableHeightPx: Int,
+    statusBarPx: Int,
+): OverlayInsets {
+    if (realWidthPx <= 0 || realHeightPx <= 0) {
+        return OverlayInsets(0, 0)
+    }
+    if (usableWidthPx <= 0 || usableHeightPx <= 0) {
+        return OverlayInsets(0, 0)
+    }
+    val verticalPx = (realHeightPx - usableHeightPx).coerceAtLeast(0)
+    val sideBarPx = (realWidthPx - usableWidthPx).coerceAtLeast(0)
+    if (realWidthPx > realHeightPx && sideBarPx > 0) {
+        return OverlayInsets(topPx = verticalPx, bottomPx = 0)
+    }
+    val topPx = statusBarPx.coerceAtLeast(0).coerceAtMost(verticalPx)
+    return OverlayInsets(topPx = topPx, bottomPx = verticalPx - topPx)
+}
+
+/**
+ * Height of the system status bar in pixels: the framework `status_bar_height` dimension, or
+ * [FALLBACK_STATUS_BAR_DP] dp when that resource cannot be resolved (e.g. a vendor ROM that hides
+ * the identifier). The dimension is not part of the public `android.R` API, so it is resolved by
+ * name; used only by [deriveFallbackInsets].
+ */
+@SuppressLint("DiscouragedApi") // status_bar_height is not in the public android.R.dimen API
+private fun statusBarHeightPx(context: Context): Int {
+    val resources = context.resources
+    val id = runCatching { resources.getIdentifier("status_bar_height", "dimen", "android") }
+        .getOrDefault(0)
+    val heightPx = if (id > 0) {
+        runCatching { resources.getDimensionPixelSize(id) }.getOrNull()
+    } else {
+        null
+    }
+    return heightPx?.takeIf { it > 0 }
+        ?: (FALLBACK_STATUS_BAR_DP * resources.displayMetrics.density).roundToInt()
+}

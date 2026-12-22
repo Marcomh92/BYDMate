@@ -19,6 +19,39 @@ class OnlineTtsFailureTest {
     private fun failure(cause: Throwable?, backendId: String = "gemini") =
         OnlineTtsFailure(backendId, cause, spokenOffline = true)
 
+    private fun failure(cause: Throwable?, backendId: String, outcome: OnlineTtsFailureOutcome) =
+        OnlineTtsFailure(backendId, cause, outcome)
+
+    @Test
+    fun `the secondary constructor maps spokenOffline onto LOCAL and SILENT`() {
+        val local = OnlineTtsFailure("gemini", IOException("x"), spokenOffline = true)
+        assertEquals(OnlineTtsFailureOutcome.LOCAL, local.outcome)
+        assertTrue(local.spokenOffline)
+
+        val silent = OnlineTtsFailure("gemini", IOException("x"), spokenOffline = false)
+        assertEquals(OnlineTtsFailureOutcome.SILENT, silent.outcome)
+        assertFalse(silent.spokenOffline)
+    }
+
+    @Test
+    fun `a partial failure is neither spoken offline nor silent`() {
+        val f = failure(IOException("stream cut"), "gemini", OnlineTtsFailureOutcome.PARTIAL)
+        assertEquals(OnlineTtsFailureOutcome.PARTIAL, f.outcome)
+        assertFalse(f.spokenOffline)
+    }
+
+    @Test
+    fun `hasGoogleSetupCause walks causes and is false without one`() {
+        assertTrue(
+            hasGoogleSetupCause(
+                IOException("outer", GoogleSetupException(GoogleSetupReason.SERVICE_DISABLED, 403)),
+            ),
+        )
+        assertTrue(hasGoogleSetupCause(GoogleSetupException(GoogleSetupReason.BILLING_DISABLED, 403)))
+        assertFalse(hasGoogleSetupCause(IOException("plain")))
+        assertFalse(hasGoogleSetupCause(null))
+    }
+
     @Test
     fun `a data policy refusal from OpenRouter is classified as DATA_POLICY`() {
         val f = failure(IOException("OpenRouter TTS HTTP 404: " + fixture()))
@@ -116,6 +149,7 @@ class OnlineTtsFailureTest {
         assertTrue(line, line.contains("backend=chirp"))
         assertTrue(line, line.contains("reason=BILLING_DISABLED"))
         assertTrue(line, line.contains("spoken_offline=true"))
+        assertTrue(line, line.contains("outcome=local"))
         // a non-Google failure reports only the exception class, never its message
         notifier.onFailure(failure(IOException("secret-key-AIza123"), backendId = "gemini"))
         val other = LastOnlineTtsFailure.describe()!!
@@ -124,13 +158,29 @@ class OnlineTtsFailureTest {
     }
 
     @Test
+    fun `the last failure line names the outcome for local, silent and partial`() {
+        val notifier = OnlineTtsFailureNotifier { _, _ -> }
+        val cause = IOException("boom")
+        notifier.onFailure(failure(cause, "gemini", OnlineTtsFailureOutcome.LOCAL))
+        assertTrue(LastOnlineTtsFailure.describe()!!, LastOnlineTtsFailure.describe()!!.contains("outcome=local"))
+        notifier.onFailure(failure(cause, "gemini", OnlineTtsFailureOutcome.SILENT))
+        val silent = LastOnlineTtsFailure.describe()!!
+        assertTrue(silent, silent.contains("outcome=silent"))
+        assertTrue(silent, silent.contains("spoken_offline=false"))
+        notifier.onFailure(failure(cause, "gemini", OnlineTtsFailureOutcome.PARTIAL))
+        val partial = LastOnlineTtsFailure.describe()!!
+        assertTrue(partial, partial.contains("outcome=partial"))
+        assertTrue(partial, partial.contains("spoken_offline=false"))
+    }
+
+    @Test
     fun `the notifier shows a failure once per backend and kind`() {
-        val shown = mutableListOf<Pair<OnlineTtsFailureKind, Boolean>>()
-        val notifier = OnlineTtsFailureNotifier { kind, offline -> shown += kind to offline }
+        val shown = mutableListOf<Pair<OnlineTtsFailureKind, OnlineTtsFailureOutcome>>()
+        val notifier = OnlineTtsFailureNotifier { kind, outcome -> shown += kind to outcome }
         val policy = IOException("HTTP 404: data policy")
 
         notifier.onFailure(failure(policy))
-        assertEquals(listOf(OnlineTtsFailureKind.DATA_POLICY to true), shown)
+        assertEquals(listOf(OnlineTtsFailureKind.DATA_POLICY to OnlineTtsFailureOutcome.LOCAL), shown)
 
         notifier.onFailure(failure(policy))
         assertEquals(1, shown.size)
@@ -140,5 +190,19 @@ class OnlineTtsFailureTest {
 
         notifier.onFailure(failure(policy, backendId = "minimax"))
         assertEquals(3, shown.size)
+    }
+
+    @Test
+    fun `dedupe is per backend and kind whatever the outcome, but the record still updates`() {
+        val shown = mutableListOf<Pair<OnlineTtsFailureKind, OnlineTtsFailureOutcome>>()
+        val notifier = OnlineTtsFailureNotifier { kind, outcome -> shown += kind to outcome }
+        val policy = IOException("HTTP 404: data policy")
+
+        notifier.onFailure(failure(policy))
+        // Same (backend, kind) with a PARTIAL outcome: not shown again, but recorded.
+        notifier.onFailure(failure(policy, "gemini", OnlineTtsFailureOutcome.PARTIAL))
+
+        assertEquals(listOf(OnlineTtsFailureKind.DATA_POLICY to OnlineTtsFailureOutcome.LOCAL), shown)
+        assertTrue(LastOnlineTtsFailure.describe()!!.contains("outcome=partial"))
     }
 }

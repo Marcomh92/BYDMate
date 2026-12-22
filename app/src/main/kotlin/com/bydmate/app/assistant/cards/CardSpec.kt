@@ -150,6 +150,11 @@ data class EntityCard(
     /** At most [CardValidator.MAX_SECONDARY_LINES] secondary lines. */
     val secondaryLines: List<String> = emptyList(),
     val buttons: List<EntityCardButton> = emptyList(),
+    /**
+     * Opaque ref of one image from `ImageRefStore` for the card's fixed image slot, or null
+     * when the card shows no image. [CardValidator] rejects unknown or URL-shaped values.
+     */
+    val imageRef: String? = null,
 ) : CardSpec {
     override val kind: VisibleCardKind get() = VisibleCardKind.ENTITY
 }
@@ -170,6 +175,11 @@ data class InfoCard(
     val metrics: List<InfoMetric> = emptyList(),
     val rows: List<InfoRow> = emptyList(),
     val buttons: List<InfoCardButton> = emptyList(),
+    /**
+     * Opaque ref of one image from `ImageRefStore` for the card's fixed image slot, or null
+     * when the card shows no image. [CardValidator] rejects unknown or URL-shaped values.
+     */
+    val imageRef: String? = null,
 ) : CardSpec {
     override val kind: VisibleCardKind get() = VisibleCardKind.INFO
 }

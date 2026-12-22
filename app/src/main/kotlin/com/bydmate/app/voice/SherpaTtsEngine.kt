@@ -273,7 +273,7 @@ internal class MessageAudioTimeline(
  *  AudioTrack (MODE_STREAM) so speech starts before synthesis finishes.
  *  Each speak() supersedes queued/playing speech via a generation counter;
  *  stop() invalidates all pending jobs. */
-@Suppress("LongParameterList") // injected runtime config lambdas and test seams
+@Suppress("LongParameterList", "LargeClass") // injected config lambdas/test seams; one TtsEngine override per member plus JNI-confined playback/route helpers
 class SherpaTtsEngine(
     private val modelManager: TtsModelManager,
     private val selectedVoice: () -> TtsVoice = { TtsVoiceCatalog.byId(TtsModelManager.DEFAULT_VOICE_ID) },
@@ -314,6 +314,12 @@ class SherpaTtsEngine(
     // tail (reply cut mid-word, field defect APK 347), which replayed at the start of the
     // NEXT reply; the same short target also let audible() unmute the mic mid-speech.
     private var trackFramesWritten = 0L
+
+    // Generation that created or last claimed [track]. A same-rate track still owned by an
+    // older generation that holds unplayed audio must be discarded rather than reused, or its
+    // tail replays at the start of the new utterance. Worker-thread-confined like
+    // [trackFramesWritten].
+    private var trackOwnerGen = 0
 
     init {
         // First engine creation preloads the dictionary too, so the very first reply after app
@@ -447,7 +453,7 @@ class SherpaTtsEngine(
                                 stampAudibleClock(samples.size, engine.sampleRate())
                             },
                             stillCurrent = { generation.get() == myGen },
-                            retract = { pendingTarget = null; audibleUntilMs = 0L },
+                            retract = { writtenFrames -> pendingTarget = null; if (writtenFrames <= 0) audibleUntilMs = 0L },
                         )
                         if (written > 0) {
                             trackFramesWritten += written
@@ -570,7 +576,7 @@ class SherpaTtsEngine(
                                 stampAudibleClock(samples.size, effectiveSampleRate)
                             },
                             stillCurrent = { generation.get() == myGen },
-                            retract = { pendingTarget = null; audibleUntilMs = 0L },
+                            retract = { writtenFrames -> pendingTarget = null; if (writtenFrames <= 0) audibleUntilMs = 0L },
                         )
                         if (written > 0) {
                             framesWritten += written
@@ -753,7 +759,7 @@ class SherpaTtsEngine(
                 stampAudibleClock(samples.size, effectiveSampleRate)
             },
             stillCurrent = { generation.get() == myGen },
-            retract = { pendingTarget = null; audibleUntilMs = 0L },
+            retract = { writtenFrames -> pendingTarget = null; if (writtenFrames <= 0) audibleUntilMs = 0L },
         ).also { if (it > 0) trackFramesWritten += it }
 
     /** Applies the user speech rate via time-stretch; piper PCM is already rate-adjusted at
@@ -798,31 +804,66 @@ class SherpaTtsEngine(
         }
 
     /** Reuses the current worker-thread-confined [track] when its sample rate already matches
-     *  [sampleRate]; otherwise releases it and creates a fresh one. Shared by speak(), playPcm()
-     *  and the offline queue's enqueue() so a mid-reply fallback (online PCM at one rate, then a
-     *  live speak()/enqueue() call at another -- e.g. an online TTS answer followed by an
-     *  offline announce()) recreates the track instead of silently reusing it at the wrong rate
-     *  -- speak() and enqueue() used to skip this guard entirely and always reuse a non-null
-     *  track. Not private: exercised directly by SherpaTtsEngineTest, since driving it through
-     *  speak()/enqueue() would require a real OfflineTts, which cannot be constructed or mocked
-     *  on the JVM unit test stub jar (its native library load always throws in <clinit>). */
+     *  [sampleRate] and it carries no unplayed tail from an older generation; otherwise releases
+     *  it and creates a fresh one. A same-rate track still owned by an older generation with
+     *  unplayed frames ([shouldDiscardStaleTrack]) is paused, flushed, and released instead of
+     *  reused -- the flushed track object is never reused. Shared by speak(), playPcm() and the
+     *  offline queue's enqueue() so a mid-reply fallback (online PCM at one rate, then a live
+     *  speak()/enqueue() call at another -- e.g. an online TTS answer followed by an offline
+     *  announce()) recreates the track instead of silently reusing it at the wrong rate.
+     *  Same-generation reuse (QueuedSpeech sentences) is unchanged. Not private: exercised
+     *  directly by SherpaTtsEngineTest, since driving it through speak()/enqueue() would require
+     *  a real OfflineTts, which cannot be constructed or mocked on the JVM unit test stub jar
+     *  (its native library load always throws in <clinit>). */
     internal fun ensureTrackForRate(sampleRate: Int, tailOwnerGen: Int? = null): AudioTrack {
         val existing = track
-        return if (existing != null && !shouldRecreateTrack(existing.sampleRate, sampleRate)) {
-            Log.i(TAG, "track reused: rate=$sampleRate")
-            existing
-        } else {
-            Log.i(TAG, "track recreated: rate=$sampleRate existing=${existing?.sampleRate}")
-            // The local voice taking over from an online sentence (another rate) must not cut
-            // the tail still buffered in the old track. Only speak()/enqueue() pass a generation:
-            // playPcm()'s caller waits for its write under a bound this wait would not fit in.
-            if (existing != null && tailOwnerGen != null) awaitWrittenAudio(tailOwnerGen)
-            runCatching { existing?.release() }
-            createTrack(sampleRate).also {
-                track = it
-                trackFramesWritten = 0L // fresh track, head restarts at 0
+        val claimGen = tailOwnerGen ?: generation.get()
+        if (existing != null && !shouldRecreateTrack(existing.sampleRate, sampleRate)) {
+            if (shouldDiscardStaleTrack(
+                    ownerGen = trackOwnerGen,
+                    claimGen = claimGen,
+                    pendingGen = pendingTarget?.gen,
+                    floorActive = audibleUntilMs > SystemClock.elapsedRealtime(),
+                    bufferedFramesRemain = trackFramesWritten > playbackFrames(existing),
+                )
+            ) {
+                Log.i(TAG, "stale track discarded: rate=$sampleRate ownerGen=$trackOwnerGen claimGen=$claimGen")
+                discardStaleTrack(existing)
+                return createOwnedTrack(sampleRate, claimGen)
             }
+            Log.i(TAG, "track reused: rate=$sampleRate")
+            trackOwnerGen = claimGen
+            return existing
         }
+        Log.i(TAG, "track recreated: rate=$sampleRate existing=${existing?.sampleRate}")
+        // The local voice taking over from an online sentence (another rate) must not cut
+        // the tail still buffered in the old track. Only speak()/enqueue() pass a generation:
+        // playPcm()'s caller waits for its write under a bound this wait would not fit in.
+        if (existing != null && tailOwnerGen != null) awaitWrittenAudio(tailOwnerGen)
+        runCatching { existing?.release() }
+        return createOwnedTrack(sampleRate, claimGen)
+    }
+
+    /** Creates a fresh [sampleRate] track and makes [ownerGen] its owning generation. */
+    private fun createOwnedTrack(sampleRate: Int, ownerGen: Int): AudioTrack =
+        createTrack(sampleRate).also {
+            track = it
+            trackFramesWritten = 0L // fresh track, head restarts at 0
+            trackOwnerGen = ownerGen
+        }
+
+    /** Pauses, flushes, and releases [stale], a same-rate track carrying an older generation's
+     *  unplayed tail. Its pending target and audible floor are cleared because the flushed tail
+     *  is silent; the caller builds a fresh track (a flushed track object is never reused). */
+    private fun discardStaleTrack(stale: AudioTrack) {
+        track = null
+        pendingTarget = null
+        audibleUntilMs = 0L
+        runCatching {
+            stale.pause()
+            stale.flush()
+        }.onFailure { Log.w(TAG, "stale track pause/flush failed", it) }
+        runCatching { stale.release() }
     }
 
     /** Blocks (worker thread only) until the audio already written to the track has nominally
@@ -879,6 +920,7 @@ class SherpaTtsEngine(
         audibleUntilMs: Long = 0L,
     ) {
         this.track = track
+        trackOwnerGen = generation.get()
         _speaking.value = speaking
         this.audibleUntilMs = audibleUntilMs
         pendingTarget =
@@ -1004,7 +1046,7 @@ class SherpaTtsEngine(
                     stampAudibleClock(samples.size, engine.sampleRate())
                 },
                 stillCurrent = { generation.get() == myGen },
-                retract = { pendingTarget = null; audibleUntilMs = 0L },
+                retract = { writtenFrames -> pendingTarget = null; if (writtenFrames <= 0) audibleUntilMs = 0L },
             )
             if (written <= 0) return
             totalFramesWritten += written
@@ -1057,7 +1099,7 @@ class SherpaTtsEngine(
                         stampAudibleClock(samples.size, engine.sampleRate())
                     },
                     stillCurrent = { generation.get() == myGen },
-                    retract = { pendingTarget = null; audibleUntilMs = 0L },
+                    retract = { writtenFrames -> pendingTarget = null; if (writtenFrames <= 0) audibleUntilMs = 0L },
                 )
                 if (written > 0) {
                     totalFramesWritten += written
@@ -1421,6 +1463,20 @@ class SherpaTtsEngine(
         internal fun shouldRecreateTrack(currentSampleRate: Int, requestedSampleRate: Int): Boolean =
             currentSampleRate != requestedSampleRate
 
+        /** True when a same-rate track last owned by [ownerGen] still carries unplayed audio
+         *  from that older generation and must be discarded instead of reused by [claimGen]:
+         *  a pending playback target from another generation, an active audible floor, or
+         *  buffered frames past the playback head. A track already claimed by [claimGen] is
+         *  always reusable so a live queue keeps appending sentences to one track. */
+        internal fun shouldDiscardStaleTrack(
+            ownerGen: Int,
+            claimGen: Int,
+            pendingGen: Int?,
+            floorActive: Boolean,
+            bufferedFramesRemain: Boolean,
+        ): Boolean = ownerGen != claimGen &&
+            ((pendingGen != null && pendingGen != claimGen) || floorActive || bufferedFramesRemain)
+
         /** Pure outcome decision for [playPcm]: a write covering all expected frames is real
          *  sound; a short write (dead route, wrong stream, HAL refusing) is silence and must
          *  surface as failure so [com.bydmate.app.voice.online.TtsRouter] can drop the rest of
@@ -1514,22 +1570,24 @@ class SherpaTtsEngine(
         }
 
         /** Publishes the playback target/wall-clock floor via [publish] BEFORE calling [write],
-         *  then retracts via [retract] if [stillCurrent] went false while the write was blocked
-         *  -- a stop() landing mid-write already zeroes both fields itself, so retract() is a
-         *  no-op belt-and-suspenders there, but it also catches a same-thread reload() that
-         *  bumped the generation without touching either field. Pure so the publish-before-write
-         *  ordering and the retract-on-supersession behaviour are unit-testable without a real
-         *  AudioTrack/JNI (same seam pattern as [accumulateSentence]/[awaitDrain]). */
+         *  then retracts via [retract] with the written frame count if [stillCurrent] went false
+         *  while the write was blocked. A superseded write that still landed frames leaves them
+         *  queued in the track, so callers keep the audible floor when `written > 0` (a `stop()`
+         *  landing mid-write already zeroes both fields itself); retract() also catches a
+         *  same-thread reload() that bumped the generation without touching either field. Pure so
+         *  the publish-before-write ordering and the retract-on-supersession behaviour are
+         *  unit-testable without a real AudioTrack/JNI (same seam pattern as
+         *  [accumulateSentence]/[awaitDrain]). */
         internal fun writeSentence(
             samples: FloatArray,
             write: (FloatArray) -> Int,
             publish: () -> Unit,
             stillCurrent: () -> Boolean,
-            retract: () -> Unit,
+            retract: (written: Int) -> Unit,
         ): Int {
             publish()
             val written = write(samples)
-            if (!stillCurrent()) retract()
+            if (!stillCurrent()) retract(written)
             return written
         }
 

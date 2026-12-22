@@ -56,7 +56,8 @@ internal object CardType {
 
 /**
  * Sizes and spacing of the assistant v3 cards in dp. Spacing stays on the closed 4/8/12/16/20/24
- * scale; control sizes never scale with the font, so touch targets stay at least 76 dp.
+ * scale; control sizes never scale with the font, so touch targets stay at least 76 dp. The card
+ * image slot keeps fixed dp heights and icon size regardless of the card text scale.
  */
 internal object CardDimens {
     val CardRadius = 16.dp
@@ -81,6 +82,9 @@ internal object CardDimens {
     val RailWidth = 4.dp
     val RailRadius = 2.dp
     val TileMinHeight = 96.dp
+    val ImageSlotHeight = 120.dp
+    val ImageSlotCompactHeight = 72.dp
+    val ImageSlotIconSize = 32.dp
     val TilePadding = 12.dp
     val ButtonPaddingHorizontal = 12.dp
     val ButtonPaddingVertical = 10.dp

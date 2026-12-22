@@ -830,6 +830,7 @@ internal fun AssistantMorePage(
     viewModel: SettingsViewModel,
     onBack: () -> Unit,
     onNavigateToVoiceJournal: () -> Unit,
+    onNavigateToSessionTranscripts: () -> Unit,
     onNavigateToAgentChat: () -> Unit,
 ) {
     val colors = BydTheme.colors
@@ -857,6 +858,14 @@ internal fun AssistantMorePage(
                 description = stringResource(R.string.settings_voice_journal_entry_description),
                 buttonLabel = stringResource(R.string.settings_voice_journal_entry_title),
                 onClick = onNavigateToVoiceJournal,
+                style = SettingButtonStyle.Secondary,
+            )
+            SettingDivider()
+            SettingActionRow(
+                title = stringResource(R.string.settings_session_transcripts_entry_title),
+                description = stringResource(R.string.settings_session_transcripts_entry_description),
+                buttonLabel = stringResource(R.string.settings_session_transcripts_entry_title),
+                onClick = onNavigateToSessionTranscripts,
                 style = SettingButtonStyle.Secondary,
             )
             SettingDivider()

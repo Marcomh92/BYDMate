@@ -13,11 +13,10 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
+import okhttp3.Call
+import okhttp3.EventListener
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -41,7 +40,6 @@ import java.nio.ByteOrder
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
-import kotlin.concurrent.thread
 
 class MiniMaxTtsBackendTest {
 
@@ -131,14 +129,14 @@ class MiniMaxTtsBackendTest {
         stubSettings(provider = "official")
         official.enqueue(MockResponse().setBody(officialSuccessBody()))
 
-        val pcm = backend.synthesize("привет", TtsGender.MALE)
+        val pcm = backend.bind(TtsGender.MALE).synthesize("privet")
 
         val req = official.takeRequest()
         assertEquals("/v1/t2a_v2", req.path)
         assertEquals("Bearer mm-test-key", req.getHeader("Authorization"))
         val sent = JSONObject(req.body.readUtf8())
         assertEquals("speech-2.8-turbo", sent.getString("model"))
-        assertEquals("привет", sent.getString("text"))
+        assertEquals("privet", sent.getString("text"))
         assertEquals("Russian_ReliableMan", sent.getJSONObject("voice_setting").getString("voice_id"))
         val audioSetting = sent.getJSONObject("audio_setting")
         assertEquals("pcm", audioSetting.getString("format"))
@@ -155,8 +153,8 @@ class MiniMaxTtsBackendTest {
         official.enqueue(MockResponse().setBody(officialSuccessBody()))
         official.enqueue(MockResponse().setBody(officialSuccessBody()))
 
-        backend.synthesize("Заряд 80 процентов", TtsGender.MALE)
-        backend.synthesize("Battery at 80 percent", TtsGender.MALE)
+        backend.bind(TtsGender.MALE).synthesize("\u0417\u0430\u0440\u044F\u0434 80 \u043F\u0440\u043E\u0446\u0435\u043D\u0442\u043E\u0432")
+        backend.bind(TtsGender.MALE).synthesize("Battery at 80 percent")
 
         assertEquals("Russian", JSONObject(official.takeRequest().body.readUtf8()).getString("language_boost"))
         assertFalse(JSONObject(official.takeRequest().body.readUtf8()).has("language_boost"))
@@ -168,8 +166,8 @@ class MiniMaxTtsBackendTest {
         official.enqueue(MockResponse().setBody(officialSuccessBody()))
         official.enqueue(MockResponse().setBody(officialSuccessBody()))
 
-        backend.synthesize("Зарад восемдзесят працэнтаў", TtsGender.MALE)
-        backend.synthesize("Заряд вісімдесят відсотків", TtsGender.MALE)
+        backend.bind(TtsGender.MALE).synthesize("\u0417\u0430\u0440\u045E\u0434 80 \u043F\u0440\u043E\u0446\u0435\u043D\u0442\u0430\u045E")
+        backend.bind(TtsGender.MALE).synthesize("\u0417\u0430\u0440\u0456\u0434 80 \u043F\u0440\u043E\u0446\u0435\u043D\u0442\u0456\u0432")
 
         assertFalse(JSONObject(official.takeRequest().body.readUtf8()).has("language_boost"))
         assertFalse(JSONObject(official.takeRequest().body.readUtf8()).has("language_boost"))
@@ -179,7 +177,7 @@ class MiniMaxTtsBackendTest {
     fun `official transport uses the female voice for FEMALE gender`() = runTest {
         stubSettings(provider = "official")
         official.enqueue(MockResponse().setBody(officialSuccessBody()))
-        backend.synthesize("привет", TtsGender.FEMALE)
+        backend.bind(TtsGender.FEMALE).synthesize("privet")
         val sent = JSONObject(official.takeRequest().body.readUtf8())
         assertEquals("Russian_BrightHeroine", sent.getJSONObject("voice_setting").getString("voice_id"))
     }
@@ -195,7 +193,7 @@ class MiniMaxTtsBackendTest {
         }
         official.enqueue(MockResponse().setBody(body.toString()))
         try {
-            backend.synthesize("привет", TtsGender.MALE)
+            backend.bind(TtsGender.MALE).synthesize("privet")
             fail("expected synthesize to throw")
         } catch (e: IOException) {
             assertTrue(e.message!!.contains("rate limited"))
@@ -207,7 +205,7 @@ class MiniMaxTtsBackendTest {
         stubSettings(provider = "official")
         official.enqueue(MockResponse().setBody(officialSuccessBody(audioHex = "abc")))
         try {
-            backend.synthesize("привет", TtsGender.MALE)
+            backend.bind(TtsGender.MALE).synthesize("privet")
             fail("expected synthesize to throw")
         } catch (e: IOException) {
             assertTrue(e.message!!.contains("odd length"))
@@ -219,7 +217,7 @@ class MiniMaxTtsBackendTest {
         stubSettings(provider = "official")
         official.enqueue(MockResponse().setBody(officialSuccessBody(audioHex = "zzzz")))
         try {
-            backend.synthesize("привет", TtsGender.MALE)
+            backend.bind(TtsGender.MALE).synthesize("privet")
             fail("expected synthesize to throw")
         } catch (e: IOException) {
             assertTrue(e.message!!.contains("invalid character"))
@@ -238,13 +236,13 @@ class MiniMaxTtsBackendTest {
         )
         fal.enqueue(MockResponse().setBody(Buffer().write(minimalWav())))
 
-        val pcm = backend.synthesize("привет", TtsGender.MALE)
+        val pcm = backend.bind(TtsGender.MALE).synthesize("privet")
 
         val postReq = fal.takeRequest()
         assertEquals("/fal-ai/minimax/speech-2.8-turbo", postReq.path)
         assertEquals("Key mm-test-key", postReq.getHeader("Authorization"))
         val sent = JSONObject(postReq.body.readUtf8())
-        assertEquals("привет", sent.getString("text"))
+        assertEquals("privet", sent.getString("text"))
         assertEquals("Russian_ReliableMan", sent.getJSONObject("voice_setting").getString("voice_id"))
         assertEquals("wav", sent.getString("output_format"))
 
@@ -265,7 +263,7 @@ class MiniMaxTtsBackendTest {
         fal.enqueue(MockResponse().setBody(Buffer().write(byteArrayOf(0x49, 0x44, 0x33)))) // "ID3" mp3 tag
 
         try {
-            backend.synthesize("привет", TtsGender.MALE)
+            backend.bind(TtsGender.MALE).synthesize("privet")
             fail("expected synthesize to throw")
         } catch (e: IOException) {
             assertTrue(e.message!!.contains("unsupported format"))
@@ -284,7 +282,7 @@ class MiniMaxTtsBackendTest {
         )
         replicate.enqueue(MockResponse().setBody(Buffer().write(minimalWav())))
 
-        val pcm = backend.synthesize("привет", TtsGender.FEMALE)
+        val pcm = backend.bind(TtsGender.FEMALE).synthesize("privet")
 
         val postReq = replicate.takeRequest()
         assertEquals("/v1/models/minimax/speech-2.8-turbo/predictions", postReq.path)
@@ -292,7 +290,7 @@ class MiniMaxTtsBackendTest {
         assertEquals("wait", postReq.getHeader("Prefer"))
         val sent = JSONObject(postReq.body.readUtf8())
         val input = sent.getJSONObject("input")
-        assertEquals("привет", input.getString("text"))
+        assertEquals("privet", input.getString("text"))
         assertEquals("Russian_BrightHeroine", input.getString("voice_id"))
 
         val audioReq = replicate.takeRequest()
@@ -312,7 +310,7 @@ class MiniMaxTtsBackendTest {
         replicate.enqueue(MockResponse().setBody(Buffer().write(byteArrayOf(0x49, 0x44, 0x33))))
 
         try {
-            backend.synthesize("привет", TtsGender.MALE)
+            backend.bind(TtsGender.MALE).synthesize("privet")
             fail("expected synthesize to throw")
         } catch (e: IOException) {
             assertTrue(e.message!!.contains("unsupported format"))
@@ -329,7 +327,7 @@ class MiniMaxTtsBackendTest {
         } answers { secondArg() }
         official.enqueue(MockResponse().setBody(officialSuccessBody()))
 
-        backend.synthesize("привет", TtsGender.MALE)
+        backend.bind(TtsGender.MALE).synthesize("privet")
 
         assertEquals("/v1/t2a_v2", official.takeRequest().path)
         assertEquals(0, fal.requestCount)
@@ -346,7 +344,7 @@ class MiniMaxTtsBackendTest {
         )
         fal.enqueue(MockResponse().setBody(Buffer().write(minimalWav())))
 
-        backend.synthesize("привет", TtsGender.MALE)
+        backend.bind(TtsGender.MALE).synthesize("privet")
 
         assertEquals(0, official.requestCount)
         assertEquals(0, replicate.requestCount)
@@ -367,9 +365,9 @@ class MiniMaxTtsBackendTest {
     private fun sse(vararg events: String) =
         MockResponse().setHeader("Content-Type", "text/event-stream").setBody(events.joinToString(""))
 
-    private suspend fun collectStream(text: String = "привет"): List<FloatArray> {
-        val chunks = mutableListOf<FloatArray>()
-        backend.synthesizeStream(text, TtsGender.MALE) { chunks += it }
+    private suspend fun collectStream(text: String = "privet"): List<SpeechChunk> {
+        val chunks = mutableListOf<SpeechChunk>()
+        backend.bind(TtsGender.MALE).synthesizeStream(SpeechRequest(text, messageId = 6), SpeechChunkSink { chunks += it })
         return chunks
     }
 
@@ -378,12 +376,13 @@ class MiniMaxTtsBackendTest {
         stubSettings(provider = "official")
         official.enqueue(sse(sseEvent(hex(pcm16(1000))), sseEvent("", status = 2)))
 
-        collectStream("Заряд 80 процентов")
+        collectStream("\u0417\u0430\u0440\u044F\u0434 80 \u043F\u0440\u043E\u0446\u0435\u043D\u0442\u043E\u0432")
 
         val req = official.takeRequest()
         assertEquals("/v1/t2a_v2", req.path)
         assertEquals("Bearer mm-test-key", req.getHeader("Authorization"))
         val sent = JSONObject(req.body.readUtf8())
+        assertEquals("\u0417\u0430\u0440\u044F\u0434 80 \u043F\u0440\u043E\u0446\u0435\u043D\u0442\u043E\u0432", sent.getString("text"))
         assertTrue(sent.getBoolean("stream"))
         assertTrue(sent.getJSONObject("stream_options").getBoolean("exclude_aggregated_audio"))
         assertEquals("Russian", sent.getString("language_boost"))
@@ -405,8 +404,14 @@ class MiniMaxTtsBackendTest {
         val chunks = collectStream()
 
         assertEquals(2, chunks.size)
-        assertArrayEquals(floatArrayOf(1000 / 32_768f, -1000 / 32_768f), chunks[0], 0f)
-        assertArrayEquals(floatArrayOf(2000 / 32_768f), chunks[1], 0f)
+        assertArrayEquals(floatArrayOf(1000 / 32_768f, -1000 / 32_768f), chunks[0].samples, 0f)
+        assertArrayEquals(floatArrayOf(2000 / 32_768f), chunks[1].samples, 0f)
+        chunks.forEachIndexed { index, chunk ->
+            assertEquals(6, chunk.messageId)
+            assertEquals(index, chunk.chunkIndex)
+            assertEquals(24_000, chunk.sampleRate)
+            assertTrue(chunk.samples.isNotEmpty())
+        }
     }
 
     @Test
@@ -421,7 +426,7 @@ class MiniMaxTtsBackendTest {
             ),
         )
 
-        val samples = collectStream().flatMap { it.toList() }
+        val samples = collectStream().flatMap { it.samples.toList() }
 
         assertEquals(listOf(1000 / 32_768f, -1000 / 32_768f, 3000 / 32_768f), samples)
     }
@@ -470,14 +475,18 @@ class MiniMaxTtsBackendTest {
     fun `stream closed after audio without a status 2 event is a failure`() = runTest {
         stubSettings(provider = "official")
         official.enqueue(sse(sseEvent(hex(pcm16(1000, -1000)))))
-        val chunks = mutableListOf<FloatArray>()
+        val chunks = mutableListOf<SpeechChunk>()
         try {
-            backend.synthesizeStream("привет", TtsGender.MALE) { chunks += it }
+            backend.bind(TtsGender.MALE).synthesizeStream(
+                SpeechRequest("privet", messageId = 6),
+                SpeechChunkSink { chunks += it },
+            )
             fail("expected synthesizeStream to throw")
         } catch (e: IOException) {
             assertTrue(e.message!!.contains("before synthesis completed"))
         }
         assertEquals(1, chunks.size) // the audio that did arrive was still delivered
+        assertEquals(6, chunks[0].messageId)
     }
 
     @Test
@@ -488,7 +497,7 @@ class MiniMaxTtsBackendTest {
         mockkStatic(Log::class)
         try {
             every { Log.w(any(), any<String>()) } returns 0
-            val samples = collectStream().flatMap { it.toList() }
+            val samples = collectStream().flatMap { it.samples.toList() }
             assertEquals(listOf(1000 / 32_768f, -1000 / 32_768f), samples)
             verify { Log.w(any(), match<String> { it.contains("unpaired PCM byte") }) }
         } finally {
@@ -497,26 +506,54 @@ class MiniMaxTtsBackendTest {
     }
 
     @Test
-    fun `a cancellation landing before the watcher is dispatched still cancels the blocking call`() {
+    fun `a cancellation landing inside the IO call cancels the blocking stream read`() {
         stubSettings(provider = "official")
-        // The job is cancelled while synthesizeStream is already inside its IO block, before the
-        // watcher is launched; the server never answers, so only call.cancel() can unblock execute().
-        coEvery { settingsRepository.getString(SettingsRepository.KEY_MINIMAX_TTS_KEY, "") } coAnswers {
-            currentCoroutineContext().job.cancel()
-            "mm-test-key"
-        }
-        official.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
+        // The job is cancelled from inside the HTTP call itself: the EventListener fires on
+        // the IO thread while execute() is running — after withContext(Dispatchers.IO) and
+        // callWithCancelWatcher have started — so the watcher must cancel the call and the
+        // blocked body read must surface as CancellationException, not a plain IOException.
+        val job = Job()
+        val failure = AtomicReference<Throwable?>()
+        val finished = CountDownLatch(1)
+        val headersSeen = CountDownLatch(1)
+        val http = OkHttpClient.Builder()
+            .readTimeout(60, TimeUnit.SECONDS)
+            .eventListener(object : EventListener() {
+                override fun responseHeadersStart(call: Call) {
+                    headersSeen.countDown()
+                    job.cancel()
+                }
+            })
+            .build()
         val slowBackend = MiniMaxTtsBackend(
-            http = OkHttpClient.Builder().readTimeout(60, TimeUnit.SECONDS).build(),
+            http = http,
             settingsRepository = settingsRepository,
             officialBaseUrl = official.url("/").toString().trimEnd('/'),
         )
-        val finished = CountDownLatch(1)
-        thread {
-            runCatching { runBlocking { slowBackend.synthesizeStream("привет", TtsGender.MALE) {} } }
-            finished.countDown()
+        // Headers arrive at once (so the request demonstrably reached the server and the
+        // listener fired); the body is delayed, so only call cancellation can unblock the
+        // stream read promptly.
+        official.enqueue(
+            sse(sseEvent(hex(pcm16(1000, -1000))), sseEvent("", status = 2))
+                .setBodyDelay(5, TimeUnit.SECONDS),
+        )
+        val start = System.nanoTime()
+        CoroutineScope(Dispatchers.IO + job).launch {
+            try {
+                slowBackend.bind(TtsGender.MALE)
+                    .synthesizeStream(SpeechRequest("privet", messageId = 0), SpeechChunkSink { })
+            } catch (e: Throwable) {
+                failure.set(e)
+            } finally {
+                finished.countDown()
+            }
         }
-        assertTrue("execute() stayed blocked after cancellation", finished.await(10, TimeUnit.SECONDS))
+        assertNotNull("MockWebServer never received the request", official.takeRequest(5, TimeUnit.SECONDS))
+        assertTrue("response headers never arrived", headersSeen.await(5, TimeUnit.SECONDS))
+        assertTrue("stream read stayed blocked after cancellation", finished.await(10, TimeUnit.SECONDS))
+        val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)
+        assertTrue("cancellation took ${elapsedMs}ms, expected well under the 5s body delay", elapsedMs < 5_000)
+        assertTrue("expected CancellationException, got ${failure.get()}", failure.get() is CancellationException)
     }
 
     @Test
@@ -537,7 +574,7 @@ class MiniMaxTtsBackendTest {
         val finished = CountDownLatch(1)
         CoroutineScope(Dispatchers.IO + job).launch {
             try {
-                slowBackend.synthesize("привет", TtsGender.MALE)
+                slowBackend.bind(TtsGender.MALE).synthesize("privet")
             } catch (e: Throwable) {
                 failure.set(e)
             } finally {
@@ -554,18 +591,96 @@ class MiniMaxTtsBackendTest {
     }
 
     @Test
-    fun `streamSampleRate is 24000 for official, unset and unknown providers, null for fal and replicate`() = runTest {
+    fun `bound capabilities are 24000 for official, unset and unknown providers, null for fal and replicate`() = runTest {
         stubSettings(provider = "official")
-        assertEquals(24_000, backend.streamSampleRate())
+        assertEquals(StreamCapabilities(24_000, wholeMessagePerChunk = false), backend.bind(TtsGender.MALE).capabilities)
         stubSettings(provider = "something-new")
-        assertEquals(24_000, backend.streamSampleRate())
+        assertEquals(StreamCapabilities(24_000, wholeMessagePerChunk = false), backend.bind(TtsGender.MALE).capabilities)
         stubSettings(provider = "fal")
-        assertNull(backend.streamSampleRate())
+        assertNull(backend.bind(TtsGender.MALE).capabilities)
         stubSettings(provider = "replicate")
-        assertNull(backend.streamSampleRate())
+        assertNull(backend.bind(TtsGender.MALE).capabilities)
         coEvery {
             settingsRepository.getString(SettingsRepository.KEY_MINIMAX_TTS_PROVIDER, any())
         } answers { secondArg() }
-        assertEquals(24_000, backend.streamSampleRate())
+        assertEquals(StreamCapabilities(24_000, wholeMessagePerChunk = false), backend.bind(TtsGender.MALE).capabilities)
+    }
+
+    @Test
+    fun `bound identity names provider, model, voice and format per transport`() = runTest {
+        stubSettings(provider = "official")
+        val officialBound = backend.bind(TtsGender.MALE)
+        assertEquals(OnlineProviderCatalog.MINIMAX, officialBound.backendId)
+        assertEquals(
+            "official|speech-2.8-turbo|Russian_ReliableMan|pcm24000|ru",
+            officialBound.identity,
+        )
+        assertEquals(TtsTimeouts.FIRST_CHUNK_MS, officialBound.firstChunkDeadlineMs)
+
+        stubSettings(provider = "fal")
+        val falBound = backend.bind(TtsGender.FEMALE)
+        assertEquals("fal|speech-2.8-turbo|Russian_BrightHeroine|wav|ru", falBound.identity)
+        assertNull(falBound.capabilities)
+        assertEquals(TtsTimeouts.UNARY_MS, falBound.firstChunkDeadlineMs)
+    }
+
+    @Test
+    fun `bind keeps the provider and key captured at bind when settings flip afterwards`() = runTest {
+        stubSettings(provider = "official")
+        val bound = backend.bind(TtsGender.MALE)
+        stubSettings(key = "other-key", provider = "fal")
+
+        official.enqueue(MockResponse().setBody(officialSuccessBody()))
+        bound.synthesize("privet")
+
+        val req = official.takeRequest()
+        assertEquals("/v1/t2a_v2", req.path)
+        assertEquals("Bearer mm-test-key", req.getHeader("Authorization"))
+        assertEquals(0, fal.requestCount)
+    }
+
+    @Test
+    fun `bind without a key throws before any network call`() = runTest {
+        stubSettings(key = "")
+        try {
+            backend.bind(TtsGender.MALE)
+            fail("expected bind to throw")
+        } catch (e: IOException) {
+            assertTrue(e.message!!.contains("connection not configured"))
+        }
+        assertEquals(0, official.requestCount)
+        assertEquals(0, fal.requestCount)
+        assertEquals(0, replicate.requestCount)
+    }
+
+    @Test
+    fun `fal download of an empty wav is rejected as invalid audio`() = runTest {
+        stubSettings(provider = "fal")
+        fal.enqueue(
+            MockResponse().setBody(
+                JSONObject().put("audio", JSONObject().put("url", fal.url("/files/out.wav").toString())).toString(),
+            ),
+        )
+        fal.enqueue(MockResponse().setBody(Buffer().write(WavCodec.encodeWav(FloatArray(0), 16_000))))
+        try {
+            backend.bind(TtsGender.MALE).synthesize("privet")
+            fail("expected synthesize to throw")
+        } catch (e: IOException) {
+            assertTrue(e.message!!.contains("invalid audio"))
+        }
+    }
+
+    @Test
+    fun `official http errors are bounded and redact the api key`() = runTest {
+        stubSettings(provider = "official")
+        official.enqueue(MockResponse().setResponseCode(500).setBody("boom mm-test-key " + "x".repeat(3_000)))
+        try {
+            backend.bind(TtsGender.MALE).synthesize("privet")
+            fail("expected synthesize to throw")
+        } catch (e: IOException) {
+            assertFalse(e.message!!.contains("mm-test-key"))
+            assertTrue(e.message!!.contains("[redacted]"))
+            assertTrue("message was ${e.message!!.length} chars", e.message!!.length <= 2_100)
+        }
     }
 }

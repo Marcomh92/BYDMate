@@ -4,6 +4,7 @@ import android.util.Log
 import com.bydmate.app.agent.nav.GoogleMapsNavigationProvider
 import com.bydmate.app.agent.nav.NavigationStateStore
 import com.bydmate.app.agent.nav.guidanceFamily
+import com.bydmate.app.agent.nav.parseRouteCoordinates
 import com.bydmate.app.agent.place.TrackingLocationSource
 import com.bydmate.app.agent.poi.RouteAnchor
 import com.bydmate.app.assistant.core.AssistantBudgets
@@ -19,6 +20,7 @@ import com.bydmate.app.navdata.NavGuidanceHub
 import com.bydmate.app.navdata.NavManeuverCodes
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlin.math.abs
 import kotlinx.coroutines.sync.withLock
 
 /**
@@ -48,15 +50,26 @@ import kotlinx.coroutines.sync.withLock
  * untouched ([Action.NONE]).
  *
  * A failed or refused next-leg launch and the retry backoff also return [Action.HOLD],
- * leaving the plan intact. When the failed launch had already cleared the tracked route (the
- * provider started the next leg but the split restore then failed), the pre-launch plan is
- * written back through [NavigationStateStore.setIfNull] so the remaining stops survive for the
- * retry without overwriting a route a concurrent new-route start committed.
+ * leaving the plan intact. Each leg (its launch stamp and next stop's routing text) is tried at
+ * most [MAX_NEXT_LEG_LAUNCH_ATTEMPTS] times; once all attempts failed, the exhausted attempt
+ * stays sticky for that leg and further ticks return [Action.NONE], so the watcher's end gates
+ * can end the route instead of holding it forever. Residual of that [Action.NONE] return: an
+ * arrival maneuver at an intermediate stop of an exhausted `legs` plan ends the plan as `arrived`
+ * naming the final destination while intermediate stops remain (the route is not left stuck;
+ * the removal gate ends it as `cancelled`). When the failed launch had already
+ * cleared the tracked route (the provider started the next leg but the split restore then
+ * failed), the pre-launch plan is written back through [NavigationStateStore.setIfNull] so the
+ * remaining stops survive for the retry without overwriting a route a concurrent new-route
+ * start committed.
  *
  * On advance the next leg is launched through the [RouteLauncherPort] (the same split-aware
  * launch path as any route start), the plan in [NavigationStateStore] moves to the next stop,
  * and one `arrived at <stop>, guiding to <next>` conversation event is queued for the next
- * turn; no proactive speech is started.
+ * turn; no proactive speech is started. Because the launch suspends, the store is re-read
+ * after it and the commit runs through [NavigationStateStore.replaceIf]: only a state the
+ * launch itself left (the unchanged route, the provider's fresh route for the next stop, or
+ * the starter's committed plan for it) is advanced, so a newer route started concurrently is
+ * never overwritten and no event is emitted for it.
  *
  * A tick holds the shared [RoutePlanLock] for its whole duration and re-reads the tracked route
  * inside the lock: when the plan was cleared or changed since [onWatcherTick]'s route was read
@@ -64,6 +77,7 @@ import kotlinx.coroutines.sync.withLock
  * `native` strategy is owned by Google Maps across its stops and is left alone here.
  */
 @Singleton
+@Suppress("TooManyFunctions") // one small helper per leg check and launch decision
 class RouteLegAdvancer @Inject constructor(
     private val state: NavigationStateStore,
     private val starter: RouteLauncherPort,
@@ -84,7 +98,8 @@ class RouteLegAdvancer @Inject constructor(
          * A positive leg signal triggered a next-leg launch that must not run now: the car is
          * known far from the stop (arrival only), or the last launch attempt failed or is in
          * backoff (arrival, or removal with NEAR proximity). The plan stays intact and the
-         * watcher's arrival and removal end gates are suppressed for this tick.
+         * watcher's arrival and removal end gates are suppressed for this tick. Once every
+         * launch attempt of the leg failed the advancer returns [NONE] instead.
          */
         HOLD,
 
@@ -95,12 +110,24 @@ class RouteLegAdvancer @Inject constructor(
     /** How far the car is known to be from the current stop. */
     private enum class Proximity { NEAR, FAR, UNKNOWN }
 
+    /** What the next-leg launch gate decides for a tick with a positive leg signal. */
+    private enum class LaunchGate { LAUNCH, WAIT, EXHAUSTED }
+
     private val location = TrackingLocationSource()
     private var lastFailedAttempt: Attempt? = null
     private var nearFactsLatch: NearFacts? = null
 
-    /** One failed next-leg launch, remembered so the same leg is not retried on every tick. */
-    private data class Attempt(val startedAtMs: Long, val nextRouting: String, val atMs: Long)
+    /**
+     * One failed (or not yet finished) next-leg launch, remembered so the same leg is not
+     * retried on every tick: the leg key ([startedAtMs], [nextRouting] of the next stop) and
+     * [attempts] launched for it so far, capped per leg at [MAX_NEXT_LEG_LAUNCH_ATTEMPTS].
+     */
+    private data class Attempt(
+        val startedAtMs: Long,
+        val nextRouting: String,
+        val atMs: Long,
+        val attempts: Int,
+    )
 
     /**
      * Near route facts remembered for the current leg: the leg's launch stamp, the stop's
@@ -281,6 +308,26 @@ class RouteLegAdvancer @Inject constructor(
     }
 
     /**
+     * Decides whether a next-leg launch for [route]'s [nextRouting] may start at [nowMs]: once
+     * [MAX_NEXT_LEG_LAUNCH_ATTEMPTS] attempts failed for that leg key it stays
+     * [LaunchGate.EXHAUSTED] (never retried), inside [RETRY_BACKOFF_MS] of the last attempt it is
+     * [LaunchGate.WAIT], otherwise the attempt is counted and [LaunchGate.LAUNCH] is returned.
+     */
+    private fun beginLaunchAttempt(
+        nowMs: Long,
+        route: NavigationStateStore.Route,
+        nextRouting: String,
+    ): LaunchGate {
+        val previous = lastFailedAttempt?.takeIf {
+            it.startedAtMs == route.startedAtMs && it.nextRouting == nextRouting
+        }
+        if (previous != null && previous.attempts >= MAX_NEXT_LEG_LAUNCH_ATTEMPTS) return LaunchGate.EXHAUSTED
+        if (previous != null && nowMs - previous.atMs in 0 until RETRY_BACKOFF_MS) return LaunchGate.WAIT
+        lastFailedAttempt = Attempt(route.startedAtMs, nextRouting, nowMs, (previous?.attempts ?: 0) + 1)
+        return LaunchGate.LAUNCH
+    }
+
+    /**
      * Launches guidance to [next] as a single destination through [starter] and, once that
      * launch succeeded, moves the plan forward. A failed or refused launch returns [Action.HOLD]
      * so the watcher keeps the plan and suppresses its arrival and removal end gates; a launch
@@ -289,7 +336,12 @@ class RouteLegAdvancer @Inject constructor(
      * [NavigationStateStore.setIfNull], so the plan is not lost, a concurrently started new
      * route is left in place, and the next attempt can retry the leg. The same leg is retried
      * at most once per [RETRY_BACKOFF_MS] while the positive signal persists, returning
-     * [Action.HOLD] during the backoff.
+     * [Action.HOLD] during the backoff; after [MAX_NEXT_LEG_LAUNCH_ATTEMPTS] launch attempts the
+     * leg is exhausted ([beginLaunchAttempt]) and [Action.NONE] is returned without launching
+     * again. A successful launch re-reads the tracked route and commits the advanced plan only
+     * when that state is one the launch itself left ([ownLaunchState]); a route started
+     * concurrently during the suspended launch is neither overwritten nor reported with an
+     * advanced event ([Action.NONE]).
      */
     private suspend fun advance(
         nowMs: Long,
@@ -297,11 +349,11 @@ class RouteLegAdvancer @Inject constructor(
         current: NavigationStateStore.RouteTarget,
         next: NavigationStateStore.RouteTarget,
     ): Action {
-        val last = lastFailedAttempt
-        if (last != null && last.startedAtMs == route.startedAtMs && last.nextRouting == next.routingText) {
-            if (nowMs - last.atMs in 0 until RETRY_BACKOFF_MS) return Action.HOLD
+        when (beginLaunchAttempt(nowMs, route, next.routingText)) {
+            LaunchGate.EXHAUSTED -> return Action.NONE
+            LaunchGate.WAIT -> return Action.HOLD
+            LaunchGate.LAUNCH -> Unit
         }
-        lastFailedAttempt = Attempt(route.startedAtMs, next.routingText, nowMs)
         val lat = next.lat
         val lon = next.lon
         // The null checks only narrow the locals for Coordinates(...);
@@ -329,12 +381,17 @@ class RouteLegAdvancer @Inject constructor(
         lastFailedAttempt = null
         // The remembered near facts belong to the finished leg only.
         nearFactsLatch = null
+        val observed = ownLaunchState(state.current(), route, next, destination)
+        if (observed == null) {
+            Log.i(TAG, "leg advance: tracked route changed during the next-leg launch, leaving it")
+            return Action.NONE
+        }
         val remaining = route.remainingStops.drop(1)
         // Adopt the target the launch re-geocoded and anchored on the tracked route (D3.5), so
         // the arrival radius of this leg can see its coordinates; otherwise keep it as planned.
         // A non-precise anchor (town level, unknown) is rejected: the unanchored text target
         // stays, matching the text launch chosen above for a non-precise next target.
-        val anchored = state.current()?.takeIf { it != route }?.currentTarget
+        val anchored = observed.takeIf { it != route }?.currentTarget
             ?.takeIf { it.isPreciseTarget() }
         val nextTarget = if (anchored != null && anchored.routingText == next.routingText &&
             anchored.label == next.label
@@ -343,7 +400,10 @@ class RouteLegAdvancer @Inject constructor(
         } else {
             next
         }
-        state.set(advancedPlan(nowMs, route, nextTarget, remaining))
+        if (!state.replaceIf(observed, advancedPlan(nowMs, route, observed, nextTarget, remaining))) {
+            Log.i(TAG, "leg advance: tracked route changed before the advance commit, leaving it")
+            return Action.NONE
+        }
         events.emitSafely(
             ConversationEvent.of(
                 "arrived at ${oneLine(current.label)}, guiding to ${oneLine(next.label)}",
@@ -355,21 +415,74 @@ class RouteLegAdvancer @Inject constructor(
     }
 
     /**
+     * The state the successful next-leg launch for [destination] left from [route], or null
+     * when the tracked route changed concurrently and must not be advanced. Accepted states:
+     * - [route] itself (a launcher that left the store unchanged);
+     * - the provider's fresh route: same provider, a newer launch stamp, no current target and
+     *   a destination naming the launched target (its routing text, [next]'s planned routing
+     *   text, or coordinates matching [next]'s point);
+     * - the starter's committed plan for the launch: a current target that is either the
+     *   planned [next] target verbatim or the launch's canonical target ([destination]'s
+     *   routing text compared by value — coordinate-formatted for a coordinate launch — and
+     *   [destination]'s trimmed label, falling back to that routing text when blank), with an
+     *   empty remaining-stop list or exactly the stops after [next].
+     */
+    private fun ownLaunchState(
+        observed: NavigationStateStore.Route?,
+        route: NavigationStateStore.Route,
+        next: NavigationStateStore.RouteTarget,
+        destination: RouteDestination,
+    ): NavigationStateStore.Route? {
+        if (observed == null) return null
+        if (observed == route) return observed
+        if (observed.providerId != route.providerId) return null
+        if (observed.startedAtMs <= route.startedAtMs) return null
+        val target = observed.currentTarget
+            ?: return observed.takeIf { isProviderRouteFor(it.destination, next, destination) }
+        val launchedRouting = routingText(destination)
+        val launchedLabel = destination.label.trim().ifEmpty { launchedRouting }
+        val plannedTarget = target.routingText == next.routingText && target.label == next.label
+        val committedTarget = target.label == launchedLabel && sameRoutingText(target.routingText, launchedRouting)
+        if (!plannedTarget && !committedTarget) return null
+        val remaining = observed.remainingStops
+        if (remaining.isNotEmpty() && remaining != route.remainingStops.drop(1)) return null
+        return observed
+    }
+
+    /**
+     * True when [observedDestination] names the target launched as [destination]: its canonical
+     * routing text, [next]'s planned routing text, or coordinates matching [next]'s point.
+     */
+    private fun isProviderRouteFor(
+        observedDestination: String,
+        next: NavigationStateStore.RouteTarget,
+        destination: RouteDestination,
+    ): Boolean {
+        if (sameRoutingText(observedDestination, routingText(destination))) return true
+        if (sameRoutingText(observedDestination, next.routingText)) return true
+        val lat = next.lat ?: return false
+        val lon = next.lon ?: return false
+        val parsed = parseRouteCoordinates(observedDestination) ?: return false
+        return abs(parsed.first - lat) <= COORDINATE_EPSILON && abs(parsed.second - lon) <= COORDINATE_EPSILON
+    }
+
+    /**
      * The plan after the next leg started: [next] is the current target, [remainingAfter] the
-     * stops after it (ending with the final destination when that is not [next]). The launch
-     * stamp moves to the new leg so the watcher timers restart with it; the final destination
-     * stays, and its coordinates become the route-level destination coordinates only when the
-     * final target is precise (D3.5).
+     * stops after it (ending with the final destination when that is not [next]). [observed] is
+     * the validated state the launch left ([ownLaunchState]): its launch stamp becomes the new
+     * leg's stamp when it is a new launch, otherwise [nowMs] is used. The final destination stays,
+     * and its coordinates become the route-level destination coordinates only when the final
+     * target is precise (D3.5).
      */
     private fun advancedPlan(
         nowMs: Long,
         route: NavigationStateStore.Route,
+        observed: NavigationStateStore.Route,
         next: NavigationStateStore.RouteTarget,
         remainingAfter: List<NavigationStateStore.RouteTarget>,
     ): NavigationStateStore.Route {
         val finalTarget = route.remainingStops.lastOrNull()
-        val observed = state.current()
-        val startedAtMs = observed?.takeIf { it != route }?.startedAtMs ?: nowMs
+        val startedAtMs = if (observed != route) observed.startedAtMs else nowMs
         return route.copy(
             waypoints = pendingWaypoints(next, remainingAfter),
             currentTarget = next,
@@ -402,13 +515,38 @@ class RouteLegAdvancer @Inject constructor(
     private fun oneLine(text: String): String =
         text.replace(WHITESPACE, " ").replace('"', '\'').trim()
 
-    private companion object {
-        const val TAG = "RouteLegAdvancer"
-        const val FACTS_NEAR_TIME_SEC = 60
+    internal companion object {
+        private const val TAG = "RouteLegAdvancer"
+        private const val FACTS_NEAR_TIME_SEC = 60
 
         /** Minimum wait before retrying a failed next-leg launch while the signal persists. */
-        const val RETRY_BACKOFF_MS = 15_000L
+        private const val RETRY_BACKOFF_MS = 15_000L
 
-        val WHITESPACE = Regex("\\s+")
+        /**
+         * Total next-leg launch attempts per leg (its launch stamp and next stop's routing
+         * text) before the leg is exhausted and ticks return [Action.NONE] instead of holding.
+         */
+        const val MAX_NEXT_LEG_LAUNCH_ATTEMPTS = 3
+
+        private val WHITESPACE = Regex("\\s+")
     }
+}
+
+/**
+ * Tolerance when comparing routing texts or points parsed as coordinate pairs (`lat,lon`):
+ * coordinate formatting rounds to six decimals, so two renderings of one point agree in value
+ * while their strings may differ.
+ */
+internal const val COORDINATE_EPSILON = 1e-5
+
+/**
+ * True when [first] and [second] name the same routing text: equal strings, or coordinate
+ * texts for the same point within [COORDINATE_EPSILON].
+ */
+private fun sameRoutingText(first: String, second: String): Boolean {
+    if (first == second) return true
+    val firstPoint = parseRouteCoordinates(first) ?: return false
+    val secondPoint = parseRouteCoordinates(second) ?: return false
+    return abs(firstPoint.first - secondPoint.first) <= COORDINATE_EPSILON &&
+        abs(firstPoint.second - secondPoint.second) <= COORDINATE_EPSILON
 }

@@ -478,9 +478,35 @@ class SherpaTtsEngineTest {
             write = { events += "write"; it.size },
             publish = { events += "publish" },
             stillCurrent = { false }, // stop() landed during the write
-            retract = { events += "retract" },
+            retract = { events += "retract:$it" },
         )
-        assertEquals(listOf("publish", "write", "retract"), events)
+        assertEquals(listOf("publish", "write", "retract:1"), events)
+    }
+
+    @Test
+    fun `writeSentence passes the landed frame count to retract on a superseded partial write`() {
+        var retractedWith: Int? = null
+        SherpaTtsEngine.writeSentence(
+            samples = floatArrayOf(1f, 2f, 3f),
+            write = { 2 }, // short write: two frames still landed in the track
+            publish = {},
+            stillCurrent = { false },
+            retract = { retractedWith = it },
+        )
+        assertEquals(2, retractedWith)
+    }
+
+    @Test
+    fun `writeSentence passes zero to retract when a superseded write landed nothing`() {
+        var retractedWith: Int? = null
+        SherpaTtsEngine.writeSentence(
+            samples = floatArrayOf(1f, 2f, 3f),
+            write = { 0 },
+            publish = {},
+            stillCurrent = { false },
+            retract = { retractedWith = it },
+        )
+        assertEquals(0, retractedWith)
     }
 
     @Test
@@ -636,14 +662,14 @@ class SherpaTtsEngineTest {
     }
 
     @Test
-    fun `playPcm targets cumulative written frames when the previous sentence is still buffered`() {
-        // Field defect APK 347: each playPcm() computed its drain/audible target as "playback
-        // head at write start + its own samples". With the 8s track buffer the online queue
-        // writes sentence N+1 while N's tail is still buffered, so the head lags the total
-        // written frames and the target lands short -- the final drain returned early and
-        // pause() parked the track with seconds of unplayed tail (reply cut mid-word), which
-        // then replayed at the start of the NEXT reply. The target must be the cumulative
-        // frames written into the track, not head-relative.
+    fun `second playPcm generation discards the stale same-rate track instead of appending behind its tail`() {
+        // U2-D supersedes the old per-clause contract pinned here before (one playPcm per
+        // sentence, appending behind the previous sentence's tail with a cumulative
+        // head-relative target). The converged contract is one playPcm/playPcmStream call per
+        // reply: a NEW generation claiming a same-rate track that still carries the older
+        // generation's unplayed tail must discard (pause+flush+release) and recreate it, never
+        // append behind the tail and never reuse the flushed track. Within its single call the
+        // drain/audible target still covers every frame written into the fresh track.
         val mm = mockk<TtsModelManager>(relaxed = true) { every { isReady(any()) } returns true }
         val engine = SherpaTtsEngine(mm)
         val rate = 16_000
@@ -655,14 +681,157 @@ class SherpaTtsEngineTest {
         }
         engine.primeAudibleStateForTest(track = track, speaking = false, pendingTargetFrames = -1L)
 
-        assertTrue(engine.playPcm(FloatArray(1_000), rate)) // sentence 1 fully written
-        head.set(300)                                       // only 300 of its 1000 frames played yet
-        assertTrue(engine.playPcm(FloatArray(500), rate))   // sentence 2 written behind the tail
+        assertTrue(engine.playPcm(FloatArray(1_000), rate)) // the reply's one playPcm call
+        // Supersede at once so the first call's drain bails on the generation check instead of
+        // timing out on the real clock (762 ms here): a timed-out drain would park the track
+        // (an extra pause()) and its finally would clear the pending target mid-assertion.
+        engine.startQueue()
+        assertEquals(1_000L, engine.pendingTargetFramesForTest())
+        head.set(300) // only 300 of its 1000 frames played yet: the tail is still buffered
 
-        // 1500 frames entered the track; a head-relative target stops at 300+500=800 and
-        // parks the track with 700 unplayed frames still buffered.
-        assertEquals(1_500L, engine.pendingTargetFramesForTest())
-        engine.stop() // release the drain wait pinned by the frozen head
+        // A fresh generation at the same rate discards the stale track and attempts recreation;
+        // createTrack() cannot build a real track on the JVM stub jar, so the attempt surfaces
+        // as a failed playPcm (the same seam the rate-differs test below relies on).
+        assertFalse(engine.playPcm(FloatArray(500), rate))
+        verify(exactly = 1) { track.pause() }
+        verify(exactly = 1) { track.flush() }
+        verify(exactly = 1) { track.release() }
+        engine.stop() // release any drain wait pinned by the frozen head
+    }
+
+    @Test
+    fun `superseded playPcm write that landed frames retains the audible floor so the stale track is discarded`() {
+        // retract(written) keeps the stamped audible floor when written > 0: those frames are
+        // queued in the track even though the write was superseded mid-block. The floor alone
+        // must then make the next same-rate claim discard the track -- here the head has caught
+        // up (buffered signal gone) and retract cleared the pending target, so only the floor
+        // can fire the discard. stop() is not the superseder: it zeroes the floor itself.
+        val mm = mockk<TtsModelManager>(relaxed = true) { every { isReady(any()) } returns true }
+        val engine = SherpaTtsEngine(mm)
+        val rate = 16_000
+        val head = java.util.concurrent.atomic.AtomicInteger(0)
+        val track = mockk<AudioTrack>(relaxed = true) {
+            every { sampleRate } returns rate
+            every { playbackHeadPosition } answers { head.get() }
+            every { write(any<FloatArray>(), any(), any(), any()) } answers {
+                engine.startQueue() // supersede mid-write without touching the floor
+                arg<FloatArray>(0).size
+            }
+        }
+        engine.primeAudibleStateForTest(track = track, speaking = false, pendingTargetFrames = -1L)
+
+        assertTrue(engine.playPcm(FloatArray(1_000), rate)) // interrupted write is not a failure
+        head.set(1_000) // head caught up: no buffered-frames signal remains
+        val discardAttempted = runCatching { engine.ensureTrackForRate(rate) }.isFailure
+
+        assertTrue(discardAttempted)
+        verify(exactly = 1) { track.pause() }
+        verify(exactly = 1) { track.flush() }
+        verify(exactly = 1) { track.release() }
+        engine.stop()
+    }
+
+    @Test
+    fun `superseded playPcm write that landed nothing clears the audible floor so the same-rate track is reused`() {
+        // The other retract branch: written <= 0 means nothing is queued, so the floor is
+        // cleared and no stale-track signal remains. The next same-rate claim by the newer
+        // generation reuses the track instead of discarding it.
+        val mm = mockk<TtsModelManager>(relaxed = true) { every { isReady(any()) } returns true }
+        val engine = SherpaTtsEngine(mm)
+        val rate = 16_000
+        val head = java.util.concurrent.atomic.AtomicInteger(0)
+        val track = mockk<AudioTrack>(relaxed = true) {
+            every { sampleRate } returns rate
+            every { playbackHeadPosition } answers { head.get() }
+            every { write(any<FloatArray>(), any(), any(), any()) } answers {
+                engine.startQueue() // supersede mid-write without touching the floor
+                0
+            }
+        }
+        engine.primeAudibleStateForTest(track = track, speaking = false, pendingTargetFrames = -1L)
+
+        assertTrue(engine.playPcm(FloatArray(1_000), rate)) // interrupted write is not a failure
+        val out = engine.ensureTrackForRate(rate)
+
+        assertSame(track, out)
+        verify(exactly = 0) { track.release() }
+        engine.stop()
+    }
+
+    @Test
+    fun `streamed chunks publish cumulative pending targets while the playback head lags the writes`() {
+        // APK-347 guard within one generation: every chunk's publish must target
+        // trackFramesWritten + samples.size (cumulative over the track), not the lagging head
+        // plus this chunk and not this chunk alone. The mock head advances only 1000 frames per
+        // 3000-frame write, so chunk 2 already separates the formulas (cumulative 6000 vs
+        // head-relative 1000+3000=4000 vs own-samples 3000). The progress callback reads the
+        // just-published target synchronously after each write lands, before the finally clears it.
+        val mm = mockk<TtsModelManager>(relaxed = true) { every { isReady(any()) } returns true }
+        val engine = SherpaTtsEngine(mm)
+        val rate = 8_000
+        val head = java.util.concurrent.atomic.AtomicLong(0)
+        val track = mockk<AudioTrack>(relaxed = true) {
+            every { sampleRate } returns rate
+            every { playState } returns AudioTrack.PLAYSTATE_STOPPED
+            every { playbackHeadPosition } answers { head.get().toInt() }
+            every { write(any<FloatArray>(), any(), any(), any()) } answers {
+                head.addAndGet(1_000) // the head lags 2000 frames behind every write
+                arg<FloatArray>(0).size
+            }
+        }
+        engine.primeAudibleStateForTest(track = track, speaking = false, pendingTargetFrames = -1L)
+        val targets = mutableListOf<Long?>()
+        val progress = object : StreamProgress {
+            override fun onFramesWritten(frames: Long) {
+                targets += engine.pendingTargetFramesForTest()
+                if (frames == 9_000L) head.set(9_000) // caught up: the drain can finish at once
+            }
+
+            override fun onPlaybackSettled(frames: Long) = Unit
+        }
+        val queue = java.util.concurrent.LinkedBlockingQueue<FloatArray>().apply {
+            repeat(3) { add(FloatArray(3_000)) }
+            add(FloatArray(0)) // end marker
+        }
+
+        assertTrue(engine.playPcmStream(queue, rate, progress))
+
+        assertEquals(listOf(3_000L, 6_000L, 9_000L), targets)
+        engine.stop()
+    }
+
+    @Test
+    fun `ensureTrackForRate discards on buffered frames alone when pending and floor are clear`() {
+        // Buffered-frames signal in isolation: the pure truth table pins the predicate, this
+        // pins ensureTrackForRate's wiring of bufferedFramesRemain = trackFramesWritten > head.
+        // A real playPcm first puts 1000 frames into the track; re-priming the SAME track then
+        // clears the pending target and the audible floor (primeAudibleStateForTest does not
+        // reset trackFramesWritten), and with the head at 300 the buffered tail is the only
+        // signal left when a newer generation claims the track.
+        val mm = mockk<TtsModelManager>(relaxed = true) { every { isReady(any()) } returns true }
+        val engine = SherpaTtsEngine(mm)
+        val rate = 16_000
+        val head = java.util.concurrent.atomic.AtomicInteger(0)
+        val track = mockk<AudioTrack>(relaxed = true) {
+            every { sampleRate } returns rate
+            every { playbackHeadPosition } answers { head.get() }
+            every { write(any<FloatArray>(), any(), any(), any()) } answers { arg<FloatArray>(0).size }
+        }
+        engine.primeAudibleStateForTest(track = track, speaking = false, pendingTargetFrames = -1L)
+
+        assertTrue(engine.playPcm(FloatArray(1_000), rate))
+        engine.startQueue() // supersede: the blocked drain bails instead of parking the track
+        engine.primeAudibleStateForTest(track = track, speaking = false, pendingTargetFrames = -1L)
+        head.set(300) // 700 of the 1000 written frames are still buffered in the track
+        engine.startQueue() // a newer generation claims the track
+
+        val discardAttempted = runCatching { engine.ensureTrackForRate(rate) }.isFailure
+
+        assertTrue(discardAttempted)
+        verify(exactly = 1) { track.pause() }
+        verify(exactly = 1) { track.flush() }
+        verify(exactly = 1) { track.release() }
+        engine.stop()
     }
 
     @Test
@@ -775,6 +944,43 @@ class SherpaTtsEngineTest {
         )
         runCatching { engine.ensureTrackForRate(24_000) }
         io.mockk.verify(exactly = 1) { track.release() }
+    }
+
+    // --- U2-D: shouldDiscardStaleTrack truth table. A same-rate track is discarded only when a
+    // NEWER generation claims it while it still carries the older generation's unplayed tail:
+    // a foreign pending target, an active audible floor, or buffered frames past the head. ---
+
+    @Test
+    fun `shouldDiscardStaleTrack is false for the owning generation even with every tail signal set`() {
+        assertFalse(SherpaTtsEngine.shouldDiscardStaleTrack(7, 7, 3, floorActive = true, bufferedFramesRemain = true))
+        assertFalse(SherpaTtsEngine.shouldDiscardStaleTrack(7, 7, 7, floorActive = true, bufferedFramesRemain = true))
+        assertFalse(SherpaTtsEngine.shouldDiscardStaleTrack(7, 7, null, floorActive = false, bufferedFramesRemain = false))
+    }
+
+    @Test
+    fun `shouldDiscardStaleTrack fires on each unplayed-tail signal separately for a newer generation`() {
+        // Older generation's pending playback target alone.
+        assertTrue(SherpaTtsEngine.shouldDiscardStaleTrack(7, 9, 7, floorActive = false, bufferedFramesRemain = false))
+        // Audible floor alone, and buffered frames alone.
+        assertTrue(SherpaTtsEngine.shouldDiscardStaleTrack(7, 9, null, floorActive = true, bufferedFramesRemain = false))
+        assertTrue(SherpaTtsEngine.shouldDiscardStaleTrack(7, 9, null, floorActive = false, bufferedFramesRemain = true))
+        // The claimant's own pending target does not mask either of the other signals.
+        assertTrue(SherpaTtsEngine.shouldDiscardStaleTrack(7, 9, 9, floorActive = true, bufferedFramesRemain = false))
+        assertTrue(SherpaTtsEngine.shouldDiscardStaleTrack(7, 9, 9, floorActive = false, bufferedFramesRemain = true))
+    }
+
+    @Test
+    fun `shouldDiscardStaleTrack is false for a newer generation when no tail signal remains`() {
+        assertFalse(
+            SherpaTtsEngine.shouldDiscardStaleTrack(
+                ownerGen = 7, claimGen = 9, pendingGen = null, floorActive = false, bufferedFramesRemain = false,
+            ),
+        )
+        assertFalse(
+            SherpaTtsEngine.shouldDiscardStaleTrack(
+                ownerGen = 7, claimGen = 9, pendingGen = 9, floorActive = false, bufferedFramesRemain = false,
+            ),
+        )
     }
 
     @Test

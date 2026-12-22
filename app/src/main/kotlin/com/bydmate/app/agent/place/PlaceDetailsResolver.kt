@@ -134,17 +134,18 @@ class PlaceDetailsResolver @Inject constructor(
      * `/res/v1/local/pois?ids=`, at most one request inside the client's detail budget.
      *
      * Returns the mapped [PlaceDetails] (address, today's hours, coordinates and trimmed phone
-     * parsed like a search match, keeping the normalized requested id), or null when [providerId]
-     * is not a real `brave:` id, `poi_source` does not select Brave, the Brave key is not
-     * configured, the place has no usable entry (no result, or missing or non-finite coordinates
-     * or name), or the request fails or times out; cancellation still cancels the caller.
+     * parsed like a search match, carrying the normalized id the client verified), or null when
+     * [providerId] is not a real `brave:` id, `poi_source` does not select Brave, the Brave key
+     * is not configured, the place has no usable entry (no result, a result whose id does not
+     * match the requested id, or missing or non-finite coordinates or name), or the request
+     * fails or times out; cancellation still cancels the caller.
      */
     internal suspend fun braveRefDetails(providerId: String): PlaceDetails? {
         val braveId = braveRefIdOf(providerId) ?: return null
         if (!braveSelected()) return null
         val apiKey = settings.getString(SettingsRepository.KEY_BRAVE_API_KEY, "").trim()
         if (apiKey.isEmpty()) return null
-        return braveClient.placeById(apiKey, braveId)?.toPlaceDetails()?.copy(id = braveId)
+        return braveClient.placeById(apiKey, braveId)?.toPlaceDetails()?.takeIf { it.id == braveId }
     }
 
     /** True when `poi_source` resolves to Brave, the same branch [lookup] sends to [brave]. */

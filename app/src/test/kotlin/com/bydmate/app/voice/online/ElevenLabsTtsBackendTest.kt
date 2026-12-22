@@ -5,8 +5,10 @@ import com.bydmate.app.voice.TtsGender
 import com.bydmate.app.voice.VoiceLanguage
 import io.mockk.coEvery
 import io.mockk.mockk
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
@@ -17,6 +19,7 @@ import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Before
@@ -57,18 +60,11 @@ class ElevenLabsTtsBackendTest {
 
     private suspend fun collectStream(request: SpeechRequest): List<SpeechChunk> {
         val chunks = mutableListOf<SpeechChunk>()
-        backend.synthesizeStream(request, SpeechChunkSink { chunks += it })
+        backend.bind(TtsGender.MALE).synthesizeStream(request, SpeechChunkSink { chunks += it })
         return chunks
     }
 
-    private fun request(text: String = "hallo wereld, dit is een test") = SpeechRequest(
-        text = text,
-        clauseId = 3,
-        gender = TtsGender.MALE,
-        locale = null,
-        model = "",
-        voice = "",
-    )
+    private fun request(text: String = "hallo wereld, dit is een test") = SpeechRequest(text, messageId = 3)
 
     @Test
     fun `stream posts voice, pcm_24000 format and model_id to the stream endpoint`() = runTest {
@@ -85,21 +81,14 @@ class ElevenLabsTtsBackendTest {
     }
 
     @Test
-    fun `stream carries previous and next clause text for prosody continuity`() = runTest {
+    fun `stream sends the full message text in one request without neighbour hints`() = runTest {
         server.enqueue(MockResponse().setBody(Buffer().write(rawPcm16())))
-        collectStream(request().copy(previousText = "eerste zin.", nextText = "derde zin."))
+        collectStream(request("eerste zin. tweede zin. derde zin."))
         val sent = JSONObject(server.takeRequest(5, TimeUnit.SECONDS)!!.body.readUtf8())
-        assertEquals("eerste zin.", sent.getString("previous_text"))
-        assertEquals("derde zin.", sent.getString("next_text"))
-    }
-
-    @Test
-    fun `stream omits blank neighbour texts`() = runTest {
-        server.enqueue(MockResponse().setBody(Buffer().write(rawPcm16())))
-        collectStream(request())
-        val sent = JSONObject(server.takeRequest(5, TimeUnit.SECONDS)!!.body.readUtf8())
+        assertEquals("eerste zin. tweede zin. derde zin.", sent.getString("text"))
         assertFalse(sent.has("previous_text"))
         assertFalse(sent.has("next_text"))
+        assertEquals(1, server.requestCount)
     }
 
     @Test
@@ -112,9 +101,11 @@ class ElevenLabsTtsBackendTest {
         val chunks = collectStream(request())
         val samples = chunks.flatMap { it.samples.toList() }
         assertEquals(300, samples.size)
-        chunks.forEach {
-            assertEquals(3, it.clauseId)
-            assertEquals(24_000, it.sampleRate)
+        chunks.forEachIndexed { index, chunk ->
+            assertEquals(3, chunk.messageId)
+            assertEquals(index, chunk.chunkIndex)
+            assertEquals(24_000, chunk.sampleRate)
+            assertTrue("chunk $index must not be empty", chunk.samples.isNotEmpty())
         }
         val expected = WavCodec.decodePcm16(audio, 24_000).samples
         assertEquals(expected.toList(), samples)
@@ -165,7 +156,7 @@ class ElevenLabsTtsBackendTest {
     @Test
     fun `unary synthesis posts the same format and decodes pcm24000`() = runTest {
         server.enqueue(MockResponse().setBody(Buffer().write(rawPcm16())))
-        val pcm = backend.synthesize("hallo", TtsGender.MALE)
+        val pcm = backend.bind(TtsGender.MALE).synthesize("hallo")
         assertEquals(24_000, pcm.sampleRate)
         assertEquals(200, pcm.samples.size)
         val req = server.takeRequest(5, TimeUnit.SECONDS)!!
@@ -181,16 +172,50 @@ class ElevenLabsTtsBackendTest {
     }
 
     @Test
-    fun `synthesizeStream without a key fails before any network call`() = runTest {
+    fun `bind without a key fails before any network call`() = runTest {
         coEvery { settings.getString(SettingsRepository.KEY_ELEVENLABS_API_KEY, "") } returns ""
         assertFalse(backend.configured())
         try {
-            collectStream(request())
-            fail("expected synthesizeStream to throw")
+            backend.bind(TtsGender.MALE)
+            fail("expected bind to throw")
         } catch (e: IOException) {
             assertTrue(e.message!!.contains("not configured"))
         }
         assertEquals(0, server.requestCount)
+    }
+
+    @Test
+    fun `http errors are bounded and redact the api key`() = runTest {
+        server.enqueue(MockResponse().setResponseCode(500).setBody("boom el-key " + "x".repeat(3_000)))
+        try {
+            collectStream(request())
+            fail("expected synthesizeStream to throw")
+        } catch (e: IOException) {
+            assertFalse(e.message!!.contains("el-key"))
+            assertTrue(e.message!!.contains("[redacted]"))
+            assertTrue("message was ${e.message!!.length} chars", e.message!!.length <= 2_100)
+        }
+    }
+
+    @Test
+    fun `bound speech keeps the voice and key captured at bind when settings flip`() = runTest {
+        var maleVoice = "pNInz6obpgDQGcFmaJgB"
+        val dynamic = ElevenLabsTtsBackend(
+            http = OkHttpClient(),
+            settingsRepository = settings,
+            voiceFor = { if (it == TtsGender.MALE) maleVoice else "21m00Tcm4TlvDq8ikWAM" },
+            languageFor = { VoiceLanguage.NL },
+            modelFor = { OnlineProviderCatalog.ELEVEN_FLASH_MODEL },
+            baseUrl = server.url("").toString().trimEnd('/'),
+        )
+        val bound = dynamic.bind(TtsGender.MALE)
+        maleVoice = "changed-voice"
+        coEvery { settings.getString(SettingsRepository.KEY_ELEVENLABS_API_KEY, "") } returns "other-key"
+        server.enqueue(MockResponse().setBody(Buffer().write(rawPcm16())))
+        bound.synthesizeStream(request(), SpeechChunkSink { })
+        val req = server.takeRequest(5, TimeUnit.SECONDS)!!
+        assertTrue(req.path!!.contains("/v1/text-to-speech/pNInz6obpgDQGcFmaJgB/stream"))
+        assertEquals("el-key", req.getHeader("xi-api-key"))
     }
 
     @Test
@@ -199,7 +224,7 @@ class ElevenLabsTtsBackendTest {
         // the decoder instead of emitting a blip.
         server.enqueue(MockResponse().setBody(Buffer().write(rawPcm16(numSamples = 50))))
         try {
-            backend.synthesize("hallo", TtsGender.MALE)
+            backend.bind(TtsGender.MALE).synthesize("hallo")
             fail("expected synthesize to throw")
         } catch (e: IOException) {
             assertTrue(e.message!!.contains("empty audio"))
@@ -207,13 +232,15 @@ class ElevenLabsTtsBackendTest {
     }
 
     @Test
-    fun `cancelling mid-stream aborts the read instead of hanging to the streaming budget`() = runTest {
+    fun `cancelling mid-stream aborts the read instead of hanging to the streaming budget`() = runBlocking {
         server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
-        val job = launch {
-            backend.synthesizeStream(request(), SpeechChunkSink { })
+        val bound = backend.bind(TtsGender.MALE)
+        val job = launch(Dispatchers.IO) {
+            bound.synthesizeStream(request(), SpeechChunkSink { })
         }
-        // Let the request reach the server, then cancel: barge-in must surface promptly.
-        server.takeRequest(5, TimeUnit.SECONDS)
+        // Real dispatcher, so the launched stream actually runs: let the request reach
+        // the server, then cancel — barge-in must surface promptly.
+        assertNotNull("server never received request", server.takeRequest(5, TimeUnit.SECONDS))
         val start = System.nanoTime()
         job.cancelAndJoin()
         val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)
@@ -222,19 +249,22 @@ class ElevenLabsTtsBackendTest {
     }
 
     @Test
-    fun `voice identity names transport, model, voice, format and locale`() = runTest {
+    fun `bound identity names transport, model, voice, format and locale`() = runTest {
         assertEquals(
             "elevenlabs|http|eleven_flash_v2_5|pNInz6obpgDQGcFmaJgB|pcm24000|nl",
-            backend.voiceIdentity(TtsGender.MALE),
+            backend.bind(TtsGender.MALE).identity,
         )
         assertEquals(
             "elevenlabs|http|eleven_flash_v2_5|21m00Tcm4TlvDq8ikWAM|pcm24000|nl",
-            backend.voiceIdentity(TtsGender.FEMALE),
+            backend.bind(TtsGender.FEMALE).identity,
         )
     }
 
     @Test
-    fun `stream capabilities advertise 24 kHz without word alignment`() = runTest {
-        assertEquals(StreamCapabilities(24_000, wordAlignment = false), backend.streamCapabilities())
+    fun `bound capabilities advertise progressive 24 kHz with the streaming deadline`() = runTest {
+        val bound = backend.bind(TtsGender.MALE)
+        assertEquals(OnlineProviderCatalog.ELEVENLABS, bound.backendId)
+        assertEquals(StreamCapabilities(24_000, wholeMessagePerChunk = false), bound.capabilities)
+        assertEquals(TtsTimeouts.FIRST_CHUNK_MS, bound.firstChunkDeadlineMs)
     }
 }

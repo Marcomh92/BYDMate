@@ -96,6 +96,42 @@ class ListeningOverlayGeometryTest {
         )
     }
 
+    @Test fun `computeOverlayGeometry carries the full display metrics and window rects`() {
+        // The populated path realAttach uses: display size/density, measured pill/dialog
+        // rectangles and system-bar insets must all reach the published geometry untouched,
+        // with the bottom edges derived from the separate top/height inputs. The dialog top
+        // (296) is the pill top (200) plus the 48dp pill/dialog offset at density 2 (96px),
+        // so the two rects model a real layout and do not overlap.
+        assertEquals(
+            OverlayGeometry(
+                x = 32,
+                pillBottomY = 250,
+                dialogBottomY = 468,
+                screenHeightPx = 800,
+                screenWidthPx = 400,
+                density = 2f,
+                pillRect = OverlayRect(32, 200, 120, 50),
+                dialogRect = OverlayRect(32, 296, 300, 172),
+                insetTopPx = 24,
+                insetBottomPx = 48,
+            ),
+            computeOverlayGeometry(
+                x = 32,
+                pillTopY = 200,
+                pillHeight = 50,
+                dialogTopY = 296,
+                dialogHeight = 172,
+                screenHeightPx = 800,
+                screenWidthPx = 400,
+                density = 2f,
+                pillRect = OverlayRect(32, 200, 120, 50),
+                dialogRect = OverlayRect(32, 296, 300, 172),
+                insetTopPx = 24,
+                insetBottomPx = 48,
+            ),
+        )
+    }
+
     @Test fun `show publishes geometry to the flow and the callback`() = runBlocking {
         ListeningOverlay.show(context, "Слушаю")
 
@@ -201,7 +237,8 @@ class ListeningOverlayGeometryTest {
 }
 
 /*
- * Logic Verified: computeOverlayGeometry pure mapping incl. empty-window edges; show/hide
+ * Logic Verified: computeOverlayGeometry pure mapping incl. empty-window edges and the
+ * populated display-metrics/rects/insets path (U4-A); show/hide
  * publish geometry/null to both the StateFlow and onGeometryChanged; active-handle publishes
  * flow through while torn-down/replaced handles are dropped by the identity guard; a throwing
  * listener is contained on the unprotected publishGeometry/hide paths; the composite handle

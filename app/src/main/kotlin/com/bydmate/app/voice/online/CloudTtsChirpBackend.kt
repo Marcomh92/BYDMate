@@ -1,6 +1,7 @@
 package com.bydmate.app.voice.online
 
 import android.util.Log
+import com.bydmate.app.agent.LlmConnection
 import com.bydmate.app.agent.LlmConnectionResolver
 import com.bydmate.app.data.remote.HttpPrewarm
 import com.bydmate.app.voice.TtsGender
@@ -11,6 +12,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import org.json.JSONException
 import org.json.JSONObject
 import java.io.IOException
@@ -21,11 +23,11 @@ import java.util.concurrent.atomic.AtomicBoolean
  * Chirp 3: HD speech through the Cloud Text-to-Speech REST `v1/text:synthesize` endpoint,
  * authenticated with the user's existing Google (Gemini) API key (`x-goog-api-key`).
  *
- * One request per clause returns a base64 LINEAR16 24 kHz WAV. The router treats this backend
- * as streaming-capable only in the sense that it delivers one whole-clause chunk from
- * [synthesizeStream] ([StreamCapabilities.wholeClausePerChunk], so the router allows the longer
- * first-chunk budget): clause N+1 is synthesized while clause N plays, so only the first
- * clause's synthesis is exposed. Plain `input.text` only — no SSML or markup.
+ * The transport is unary: one request carries the FULL message text and answers with a base64
+ * LINEAR16 24 kHz WAV. The bound speech reports [StreamCapabilities.wholeMessagePerChunk], so the
+ * router allows the longer whole-call first-chunk budget, and relies on the default
+ * [BoundSpeech.synthesizeStream], which delivers the single response as one chunk. Plain
+ * `input.text` only — no SSML or markup.
  */
 class CloudTtsChirpBackend(
     private val voiceFor: (TtsGender) -> String,
@@ -48,33 +50,44 @@ class CloudTtsChirpBackend(
     }
 
     /**
-     * The full Chirp voice name carries the locale, so a phrase must never replay across
-     * languages or voices: `chirp|texttospeech|<locale>-Chirp3-HD-<Star>|linear16|24000`.
+     * Resolves the Google connection, voice and language ONCE for [gender]; the returned bound
+     * speech sends the full reply text of one message in a single request.
      */
-    override suspend fun voiceIdentity(gender: TtsGender): String =
-        "chirp|texttospeech|${fullVoiceName(voiceFor(gender), languageFor())}|linear16|$PCM_RATE"
-
-    /** Reports streaming capability so the router prefetches clause N+1 while clause N plays. */
-    override suspend fun streamCapabilities(): StreamCapabilities =
-        StreamCapabilities(PCM_RATE, wordAlignment = false, wholeClausePerChunk = true)
-
-    override suspend fun synthesize(text: String, gender: TtsGender): TtsPcm =
-        withContext(Dispatchers.IO) {
-            synthesizeClause(text, voiceFor(gender), languageFor())
-        }
-
-    /** Delivers the whole clause as one chunk; prefetch runs this one clause ahead. */
-    override suspend fun synthesizeStream(request: SpeechRequest, sink: SpeechChunkSink) {
-        withContext(Dispatchers.IO) {
-            val star = request.voice.ifBlank { voiceFor(request.gender) }
-            val pcm = synthesizeClause(request.text, star, languageFor())
-            sink.onChunk(SpeechChunk(request.clauseId, 0, pcm.samples, pcm.sampleRate))
-        }
-    }
-
-    private suspend fun synthesizeClause(text: String, star: String, language: VoiceLanguage): TtsPcm {
+    override suspend fun bind(gender: TtsGender): BoundSpeech {
         val connection = connections.get(LlmConnectionResolver.ID_GOOGLE)
             ?: throw IOException("Chirp TTS: Google API key not configured")
+        return BoundChirpTts(connection, voiceFor(gender), languageFor())
+    }
+
+    /** One bound whole-message speech of the Cloud Text-to-Speech transport. */
+    private inner class BoundChirpTts(
+        private val connection: LlmConnection,
+        private val star: String,
+        private val language: VoiceLanguage,
+    ) : BoundSpeech {
+        override val backendId: String get() = this@CloudTtsChirpBackend.id
+
+        /**
+         * The full Chirp voice name carries the locale, so a phrase must never replay across
+         * languages or voices: `chirp|texttospeech|<locale>-Chirp3-HD-<Star>|linear16|24000`.
+         */
+        override val identity: String =
+            "chirp|texttospeech|${fullVoiceName(star, language)}|linear16|$PCM_RATE"
+
+        /** Whole-message-per-chunk: one response is one chunk, with the longer unary budget. */
+        override val capabilities: StreamCapabilities =
+            StreamCapabilities(PCM_RATE, wholeMessagePerChunk = true)
+
+        override suspend fun synthesize(text: String): TtsPcm =
+            withContext(Dispatchers.IO) { synthesizeWhole(text, connection, star, language) }
+    }
+
+    private suspend fun synthesizeWhole(
+        text: String,
+        connection: LlmConnection,
+        star: String,
+        language: VoiceLanguage,
+    ): TtsPcm {
         val fullName = fullVoiceName(star, language)
         Log.d(TAG, "synthesize voice=$fullName lang=${language.code} chars=${text.length}")
         val payload = JSONObject().apply {
@@ -100,9 +113,8 @@ class CloudTtsChirpBackend(
         val call = ttsHttp.newCall(request)
         val body = callWithCancelWatcher(call) {
             call.execute().use { resp ->
-                val raw = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) throw httpError(resp.code, raw, connection.apiKey)
-                raw
+                if (!resp.isSuccessful) throw httpError(resp, connection.apiKey)
+                resp.body?.string().orEmpty()
             }
         }
         return normalizeRate(decodeResponse(body))
@@ -143,14 +155,16 @@ class CloudTtsChirpBackend(
     }
 
     /** A Google project-setup rejection becomes a [GoogleSetupException] so the router can tell the
-     *  driver the fix; any other status keeps a bounded, key-redacted message. */
-    private fun httpError(code: Int, raw: String, apiKey: String): IOException {
-        GoogleSetupReason.fromErrorBody(code, raw)?.let { return GoogleSetupException(it, code) }
+     *  driver the fix; any other status keeps a bounded, key-redacted message. The failed response
+     *  is read only up to [MAX_ERROR_BODY_BYTES] so a huge error page is never buffered. */
+    private fun httpError(resp: Response, apiKey: String): IOException {
+        val raw = runCatching { resp.peekBody(MAX_ERROR_BODY_BYTES).string() }.getOrNull().orEmpty()
+        GoogleSetupReason.fromErrorBody(resp.code, raw)?.let { return GoogleSetupException(it, resp.code) }
         // Bounded and redacted like GoogleAiStudioTtsBackend.httpError; the key travels in a
         // header and is masked here in case a gateway ever echoes it in the error body.
         val redacted = if (apiKey.isBlank()) raw else raw.replace(apiKey, "[redacted]")
         val detail = redacted.take(MAX_ERROR_CHARS).trim()
-        return IOException(if (detail.isEmpty()) "Chirp TTS HTTP $code" else "Chirp TTS HTTP $code: $detail")
+        return IOException(if (detail.isEmpty()) "Chirp TTS HTTP ${resp.code}" else "Chirp TTS HTTP ${resp.code}: $detail")
     }
 
     companion object {
@@ -160,6 +174,9 @@ class CloudTtsChirpBackend(
         internal const val PCM_RATE = OnlineProviderCatalog.SAMPLE_RATE
         private const val MIN_AUDIO_BYTES = 256
         private const val MAX_ERROR_CHARS = 2_000
+        // Error bodies are read as a bounded prefix (4 bytes per char covers UTF-8) so a huge
+        // gateway error page is never buffered whole.
+        private const val MAX_ERROR_BODY_BYTES = MAX_ERROR_CHARS * 4L
         private val JSON_MEDIA = "application/json".toMediaType()
 
         /**

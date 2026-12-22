@@ -62,6 +62,11 @@ sealed interface DetachedTurnResult {
  * [startTurn] and [runDetached] send no request and return a failed output with
  * [AssistantFailure.DISABLED]. Online voice languages always run the assistant; the offline
  * command path does not go through this engine and keeps working either way.
+ *
+ * A normal live or detached turn is recorded into the session transcript by [TurnRunner] once it
+ * finishes; the fallback outputs this facade produces itself (the disabled switch, a crash or a
+ * cooperative cancellation before the runner returned) are recorded through
+ * [TurnRunner.recordFallbackTurn], so every turn reaches the transcript exactly once.
  */
 @Singleton
 class AssistantEngine @Inject constructor(
@@ -98,7 +103,7 @@ class AssistantEngine @Inject constructor(
         active?.takeIf { !it.live }?.cancel()
         return turnMutex.withLock {
             if (isDisabled()) {
-                val output = TurnOutput.failed(input.origin, AssistantFailure.DISABLED)
+                val output = recordFallback(runner, input, TurnOutput.failed(input.origin, AssistantFailure.DISABLED))
                 _outputs.tryEmit(output)
                 return@withLock output
             }
@@ -106,7 +111,7 @@ class AssistantEngine @Inject constructor(
             val handle = ActiveTurn(live = true)
             active = handle
             try {
-                val output = runGuarded(handle, input.origin) { runner.run(input, drainPendingEvents()) }
+                val output = runGuarded(handle, input) { runner.run(input, drainPendingEvents()) }
                 _outputs.tryEmit(output)
                 output
             } finally {
@@ -128,12 +133,14 @@ class AssistantEngine @Inject constructor(
     suspend fun runDetached(prompt: String): DetachedTurnResult {
         if (!turnMutex.tryLock()) return DetachedTurnResult.Busy
         try {
+            val input = TurnInput.Automation(prompt)
             if (isDisabled()) {
-                return DetachedTurnResult.Completed(TurnOutput.failed(TurnOrigin.AUTOMATION, AssistantFailure.DISABLED))
+                val failed = recordFallback(runner, input, TurnOutput.failed(TurnOrigin.AUTOMATION, AssistantFailure.DISABLED))
+                return DetachedTurnResult.Completed(failed)
             }
             val handle = ActiveTurn(live = false)
             active = handle
-            val output = runGuarded(handle, TurnOrigin.AUTOMATION) { runner.runDetached(prompt) }
+            val output = runGuarded(handle, input) { runner.runDetached(prompt) }
             return DetachedTurnResult.Completed(output)
         } finally {
             if (active?.live == false) active = null
@@ -212,18 +219,22 @@ class AssistantEngine @Inject constructor(
      * Runs [block] as the active turn so [cancel] can stop it cooperatively while the turn still
      * returns its committed output. The child starts undispatched, so it has suspended (or
      * finished) before [ActiveTurn.attach] runs and a cancel arriving in between still reaches it.
+     * A fallback output produced here (crash or cancellation before the runner returned) is
+     * recorded for [input] through [recordFallback]; a runner output was already recorded by the
+     * runner.
      */
     @Suppress("TooGenericExceptionCaught") // the facade must return a typed output, not crash its caller
-    private suspend fun runGuarded(handle: ActiveTurn, origin: TurnOrigin, block: suspend () -> TurnOutput): TurnOutput {
+    private suspend fun runGuarded(handle: ActiveTurn, input: TurnInput, block: suspend () -> TurnOutput): TurnOutput {
+        val origin = input.origin
         val output = coroutineScope {
             val child = launch(start = CoroutineStart.UNDISPATCHED) {
                 val result = try {
                     block()
                 } catch (ignored: CancellationException) {
-                    TurnOutput.cancelled(origin)
+                    recordFallback(runner, input, TurnOutput.cancelled(origin))
                 } catch (error: Exception) {
                     Log.w(TAG, "Assistant turn crashed", error)
-                    TurnOutput.failed(origin, AssistantFailure.INTERNAL_ERROR)
+                    recordFallback(runner, input, TurnOutput.failed(origin, AssistantFailure.INTERNAL_ERROR))
                 }
                 handle.publish(result)
             }
@@ -231,7 +242,7 @@ class AssistantEngine @Inject constructor(
             child.join()
             handle.output
         }
-        return output ?: TurnOutput.cancelled(origin)
+        return output ?: recordFallback(runner, input, TurnOutput.cancelled(origin))
     }
 
     /** The active turn's job and its published output; [cancel] and [attach] race safely. */
@@ -269,3 +280,7 @@ class AssistantEngine @Inject constructor(
         const val OUTPUT_BUFFER = 8
     }
 }
+
+/** Records a fallback [output] for [input] and returns it with the resolved session/chain ids. */
+private fun recordFallback(runner: TurnRunner, input: TurnInput, output: TurnOutput): TurnOutput =
+    runner.recordFallbackTurn(input, output)

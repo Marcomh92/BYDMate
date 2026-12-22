@@ -7,6 +7,7 @@ import com.bydmate.app.assistant.AssistantEngine
 import com.bydmate.app.assistant.DetachedTurnResult
 import com.bydmate.app.assistant.core.AssistantFailure
 import com.bydmate.app.assistant.core.AssistantSettings
+import com.bydmate.app.assistant.core.SessionTranscriptRecorder
 import com.bydmate.app.assistant.core.TurnOutcome
 import com.bydmate.app.assistant.core.TurnOutput
 import com.bydmate.app.data.automation.DispatchResult
@@ -29,6 +30,10 @@ import javax.inject.Singleton
  * audio focus), and busy arbitration (a live voice session always wins; automation requests
  * are dropped with a journaled reason, never queued — a stale morning summary must not play
  * after a real dialog).
+ *
+ * A spoken `agent_query` answer is also reported to the [SessionTranscriptRecorder] when one is
+ * injected, for the detached turn's chain, so the transcript's TTS line is complete even though
+ * this speech runs outside the Stage.
  */
 @Singleton
 class VoiceAutomationActions @Inject @Suppress("LongParameterList") constructor( // Hilt-injected dependencies
@@ -43,6 +48,7 @@ class VoiceAutomationActions @Inject @Suppress("LongParameterList") constructor(
     private val autoVoiceDuck: AutoVoiceDuck = AutoVoiceDuck.OFF,
     private val echoFilter: SelfEchoFilter = SelfEchoFilter(),
     private val speechStream: SpeechStreamRecord = SpeechStreamRecord(),
+    private val transcript: SessionTranscriptRecorder? = null,
 ) {
     private val ownBusy = AtomicBoolean(false)
     @Volatile private var lastAgentQueryAt = 0L
@@ -196,7 +202,11 @@ class VoiceAutomationActions @Inject @Suppress("LongParameterList") constructor(
             if (reply.isEmpty()) {
                 DispatchResult(false, strings.get(R.string.dispatch_voice_speak_failed))
             } else {
-                speakGuarded(reply)
+                val result = speakGuarded(reply)
+                if (result.success) {
+                    transcript?.onDetachedSpokenLine(output.chainId.ifEmpty { output.sessionId }, reply)
+                }
+                result
             }
         }
         TurnOutcome.FAILED -> {

@@ -309,6 +309,7 @@ class AssistantP5SettingsTest {
             "viewModel.setAssistantCards(",
             "viewModel::setAssistantCardSeconds",
             "viewModel::setAssistantCardTextSize",
+            "viewModel::setAssistantCardPosition",
             "viewModel.setAssistantConfirmAllCalls(",
             "viewModel.setAssistantAnnounceCalls(",
             "viewModel.setCaptureNavigatorText(",

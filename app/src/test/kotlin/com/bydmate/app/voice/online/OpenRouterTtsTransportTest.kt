@@ -6,8 +6,10 @@ import com.bydmate.app.voice.TtsGender
 import com.bydmate.app.voice.VoiceLanguage
 import io.mockk.coEvery
 import io.mockk.mockk
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
@@ -18,6 +20,7 @@ import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
@@ -58,8 +61,8 @@ class OpenRouterTtsTransportTest {
 
     @Test
     fun `voice identity names transport, model, voice and locale`() = runTest {
-        assertEquals("openrouter|google/gemini-3.8-flash-lite-tts|Charon|pcm|nl", backend.voiceIdentity(TtsGender.MALE))
-        assertEquals("openrouter|google/gemini-3.8-flash-lite-tts|Kore|pcm|nl", backend.voiceIdentity(TtsGender.FEMALE))
+        assertEquals("openrouter|google/gemini-3.8-flash-lite-tts|Charon|pcm|nl", backend.bind(TtsGender.MALE).identity)
+        assertEquals("openrouter|google/gemini-3.8-flash-lite-tts|Kore|pcm|nl", backend.bind(TtsGender.FEMALE).identity)
     }
 
     @Test
@@ -78,12 +81,12 @@ class OpenRouterTtsTransportTest {
                 .addHeader("Content-Type", "audio/pcm;rate=24000")
                 .setBody(Buffer().write(rawPcm16())),
         )
-        fast.synthesize("hallo", TtsGender.MALE)
+        fast.bind(TtsGender.MALE).synthesize("hallo")
         val sent = JSONObject(server.takeRequest(5, TimeUnit.SECONDS)!!.body.readUtf8())
         assertEquals("google/gemini-3.8-flash-lite-tts", sent.getString("model"))
         assertEquals(
             "openrouter|google/gemini-3.8-flash-lite-tts|Charon|pcm|nl",
-            fast.voiceIdentity(TtsGender.MALE),
+            fast.bind(TtsGender.MALE).identity,
         )
     }
 
@@ -118,30 +121,57 @@ class OpenRouterTtsTransportTest {
         out.write("data".toByteArray(Charsets.US_ASCII))
         out.write(leInt(data.size)); out.write(data)
         server.enqueue(MockResponse().setBody(Buffer().write(out.toByteArray())))
-        val pcm = backend.synthesize("hallo", TtsGender.MALE)
+        val pcm = backend.bind(TtsGender.MALE).synthesize("hallo")
         assertEquals(16_000, pcm.sampleRate)
         assertEquals(128, pcm.samples.size)
     }
 
     @Test
-    fun `cancelling mid-synthesis aborts the call instead of hanging to the unary budget`() = runTest {
+    fun `cancelling mid-synthesis aborts the call instead of hanging to the unary budget`() = runBlocking {
         server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
-        val job = launch {
-            backend.synthesize("hallo wereld, dit is een test", TtsGender.MALE)
-        }
-        // Let the request reach the server, then cancel: the caller must not hang to the
-        // 35 s unary budget.
-        server.takeRequest(5, TimeUnit.SECONDS)
+        val bound = backend.bind(TtsGender.MALE)
+        val job = launch(Dispatchers.IO) { bound.synthesize("hallo wereld, dit is een test") }
+        // Real dispatcher, so the launched synthesis actually runs: let the request reach
+        // the server, then cancel must abort the blocked call instead of hanging to the
+        // 60 s unary budget.
+        assertNotNull("server never received request", server.takeRequest(5, TimeUnit.SECONDS))
         job.cancelAndJoin()
         assertTrue(job.isCancelled)
     }
 
     @Test
     fun `the openrouter transport is unary, reporting no streaming capability`() = runTest {
-        // A7: OpenRouter stays unary because the catalog/capability check says so — the real
-        // backend reports null, so the router synthesizes whole clauses.
-        assertNull(backend.streamCapabilities())
-        assertNull(backend.streamSampleRate())
+        // OpenRouter stays unary: the bound speech reports null capabilities, so the router
+        // synthesizes the whole message in one unary call.
+        val bound = backend.bind(TtsGender.MALE)
+        assertEquals("gemini", bound.backendId)
+        assertNull(bound.capabilities)
+        assertEquals(TtsTimeouts.UNARY_MS, bound.firstChunkDeadlineMs)
+    }
+
+    @Test
+    fun `a bound speech keeps the model captured at bind when the preference flips`() = runTest {
+        var model = "google/gemini-3.8-flash-tts"
+        val dynamic = OpenRouterTtsBackend(
+            id = "gemini",
+            model = OpenRouterTtsBackend.GEMINI_MODEL,
+            voiceFor = { "Charon" },
+            http = OkHttpClient(),
+            connections = connections,
+            modelFor = { model },
+            languageFor = { VoiceLanguage.NL },
+        )
+        server.enqueue(
+            MockResponse()
+                .addHeader("Content-Type", "audio/pcm;rate=24000")
+                .setBody(Buffer().write(rawPcm16())),
+        )
+        val bound = dynamic.bind(TtsGender.MALE)
+        model = "google/other-model"
+        bound.synthesize("hallo")
+        val sent = JSONObject(server.takeRequest(5, TimeUnit.SECONDS)!!.body.readUtf8())
+        assertEquals("google/gemini-3.8-flash-tts", sent.getString("model"))
+        assertEquals("openrouter|google/gemini-3.8-flash-tts|Charon|pcm|nl", bound.identity)
     }
 
     @Test
@@ -159,25 +189,26 @@ class OpenRouterTtsTransportTest {
                 .addHeader("Content-Type", "audio/pcm;rate=24000")
                 .setBody(Buffer().write(rawPcm16())),
         )
-        seed.synthesize("привет", TtsGender.MALE)
+        seed.bind(TtsGender.MALE).synthesize("privet")
         val req = server.takeRequest(5, TimeUnit.SECONDS)!!
         assertEquals("/api/v1/audio/speech", req.path)
         val sent = JSONObject(req.body.readUtf8())
         assertEquals("bytedance-seed/seed-tts-3-0", sent.getString("model"))
         assertEquals("multi_male_pavel_v3_uranus_bigtts", sent.getString("voice"))
         assertEquals("pcm", sent.getString("response_format"))
-        assertEquals("openrouter|bytedance-seed/seed-tts-3-0|multi_male_pavel_v3_uranus_bigtts|pcm|ru", seed.voiceIdentity(TtsGender.MALE))
+        assertEquals("openrouter|bytedance-seed/seed-tts-3-0|multi_male_pavel_v3_uranus_bigtts|pcm|ru", seed.bind(TtsGender.MALE).identity)
     }
 
     @Test
-    fun `a missing connection reports not configured instead of throwing`() = runTest {
+    fun `a missing connection reports not configured and bind throws IOException`() = runTest {
         coEvery { connections.get(LlmConnectionResolver.ID_OPENROUTER) } returns null
         assertFalse(backend.configured())
         try {
-            backend.synthesize("hallo", TtsGender.MALE)
+            backend.bind(TtsGender.MALE)
             fail("expected IOException")
         } catch (e: java.io.IOException) {
             assertTrue(e.message!!.contains("not configured"))
         }
+        assertEquals(0, server.requestCount)
     }
 }

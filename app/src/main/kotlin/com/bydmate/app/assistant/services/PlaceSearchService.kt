@@ -4,7 +4,6 @@ package com.bydmate.app.assistant.services
 
 import android.util.Log
 import com.bydmate.app.agent.WeatherClient
-import com.bydmate.app.agent.contacts.ContactNormalizer
 import com.bydmate.app.agent.nav.NavigationStateStore
 import com.bydmate.app.agent.nav.parseRouteCoordinates
 import com.bydmate.app.agent.place.CurrentLocationSource
@@ -26,6 +25,7 @@ import com.bydmate.app.agent.poi.RankedPoi
 import com.bydmate.app.agent.poi.RouteAnchor
 import com.bydmate.app.assistant.core.AssistantBudgets
 import com.bydmate.app.assistant.core.AssistantSettings
+import com.bydmate.app.assistant.core.dialString
 import com.bydmate.app.assistant.ports.PlaceDetailsOutcome
 import com.bydmate.app.assistant.ports.PlaceDetailsRequest
 import com.bydmate.app.assistant.ports.PlaceNear
@@ -620,10 +620,13 @@ class PlaceSearchService @Inject constructor(
         return round1(meters / METERS_PER_KM)
     }
 
-    /** A backend phone kept only when it can be dialed (it has at least one digit). */
+    /**
+     * A backend phone kept as the trimmed raw display text only when [dialString] can dial it,
+     * or null otherwise, so a place card shows a Call button only for an actually dialable number.
+     */
     private fun dialablePhone(raw: String?): String? {
         val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-        return trimmed.takeIf { ContactNormalizer.normalizeNumber(it).isNotEmpty() }
+        return trimmed.takeIf { dialString(it) != null }
     }
 
     /** Map: the resolver's stable status tags to the port's typed failures. */

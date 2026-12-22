@@ -3,6 +3,7 @@ package com.bydmate.app.assistant.cards
 import com.bydmate.app.assistant.entities.EntityKind
 import com.bydmate.app.assistant.entities.EntityRef
 import com.bydmate.app.assistant.safety.isRoutedPair
+import com.bydmate.app.assistant.tools.ToolResult
 import java.util.Locale
 
 /** Outcome of [CardValidator.validate]: a normalized card with its warnings, or a structural hint. */
@@ -24,11 +25,18 @@ sealed interface CardValidation {
  * card are dropped first. Structural problems fail with a precise hint: a ref that does not match
  * the entity-card subject, too few or too many items, both metrics and
  * rows, blank titles or labels, or a broken confirmation button template. Entity existence ("refs
- * must exist") is checked by the caller against `EntityStore`. Validation is deterministic and
- * idempotent: validating a card that already passed changes nothing and reports no warnings.
+ * must exist") is checked by the caller against `EntityStore`. An optional `imageRef` on an
+ * [EntityCard] or [InfoCard] must resolve in the [ImageRefStore] passed to [validate]; unknown
+ * or URL-shaped values fail with `image ref not found`, and with no store passed every non-blank
+ * ref fails closed the same way. Given the same store contents, validation is deterministic and
+ * idempotent: validating a card that already passed changes nothing and reports no warnings (a
+ * ref whose entry was evicted or cleared fails on the next validation).
  */
 @Suppress("TooManyFunctions") // shared limits/warnings and the four card validators
 object CardValidator {
+    /** Hint returned when a card's `imageRef` is unknown, malformed or URL-shaped. */
+    const val INVALID_IMAGE_REF_HINT: String = "image ref not found"
+
     /** Maximum title length of every card. */
     const val MAX_TITLE_CHARS: Int = 28
 
@@ -131,18 +139,41 @@ object CardValidator {
         else -> text.dropLast(1) + ELLIPSIS
     }
 
-    /** Validates and normalizes [card], returning the normalized card with warnings or a hint. */
-    fun validate(card: CardSpec): CardValidation = when (card) {
-        is EntityCard -> validateEntity(card)
+    /**
+     * Validates and normalizes [card], returning the normalized card with warnings or a hint.
+     *
+     * [imageRefs] resolves an optional `imageRef` carried by an [EntityCard] or [InfoCard]; an
+     * unknown or URL-shaped ref fails with [INVALID_IMAGE_REF_HINT], and a blank ref normalizes
+     * to null. Without [imageRefs] any non-blank ref fails closed with the same hint.
+     */
+    fun validate(card: CardSpec, imageRefs: ImageRefStore? = null): CardValidation = when (card) {
+        is EntityCard -> validateEntity(card, imageRefs)
         is ListCard -> validateList(card)
-        is InfoCard -> validateInfo(card)
+        is InfoCard -> validateInfo(card, imageRefs)
         is ConfirmationCard -> validateConfirmation(card)
     }
 
-    private fun validateEntity(card: EntityCard): CardValidation {
+    /**
+     * Returns [INVALID_IMAGE_REF_HINT] when [raw] is a non-blank value that is not a ref
+     * registered in [imageRefs] (URL-shaped values and unknown refs fail, as does any non-blank
+     * ref with no store), or null when [raw] is blank or valid. Tools use it to fail fast before
+     * building or upgrading the rest of a card.
+     */
+    fun imageRefError(raw: String?, imageRefs: ImageRefStore?): String? =
+        when (checkImageRef(raw, imageRefs)) {
+            ImageRefCheck.Rejected -> INVALID_IMAGE_REF_HINT
+            is ImageRefCheck.Accepted -> null
+        }
+
+    private fun validateEntity(card: EntityCard, imageRefs: ImageRefStore?): CardValidation {
+        val imageRef = when (val check = checkImageRef(card.imageRef, imageRefs)) {
+            ImageRefCheck.Rejected -> return CardValidation.Invalid(INVALID_IMAGE_REF_HINT)
+            is ImageRefCheck.Accepted -> check.ref
+        }
         val cleaned = card.copy(
             primaryLine = card.primaryLine?.takeIf { it.isNotBlank() },
             secondaryLines = card.secondaryLines.filter { it.isNotBlank() },
+            imageRef = imageRef,
         )
         val structural = entityStructureError(cleaned)
         if (structural != null) return CardValidation.Invalid(structural)
@@ -176,7 +207,11 @@ object CardValidator {
         return CardValidation.Valid(card.copy(title = title, rows = rows), warnings.toList())
     }
 
-    private fun validateInfo(card: InfoCard): CardValidation {
+    private fun validateInfo(card: InfoCard, imageRefs: ImageRefStore?): CardValidation {
+        val imageRef = when (val check = checkImageRef(card.imageRef, imageRefs)) {
+            ImageRefCheck.Rejected -> return CardValidation.Invalid(INVALID_IMAGE_REF_HINT)
+            is ImageRefCheck.Accepted -> check.ref
+        }
         val structural = infoStructureError(card)
         if (structural != null) return CardValidation.Invalid(structural)
         val warnings = linkedSetOf<String>()
@@ -201,7 +236,13 @@ object CardValidator {
                 say = fit(button.say, MAX_BUTTON_SAY_CHARS, warnings, WARNING_BUTTON_SAY),
             )
         }
-        val normalized = card.copy(title = title, metrics = metrics, rows = rows, buttons = buttons)
+        val normalized = card.copy(
+            title = title,
+            metrics = metrics,
+            rows = rows,
+            buttons = buttons,
+            imageRef = imageRef,
+        )
         return CardValidation.Valid(normalized, warnings.toList())
     }
 
@@ -223,6 +264,55 @@ object CardValidator {
             }
         }
         return CardValidation.Valid(card.copy(title = title, targetLine = targetLine, buttons = buttons), warnings.toList())
+    }
+
+    /**
+     * Checks a card's optional `imageRef`: blank normalizes to null, while a non-blank value
+     * must be an opaque ref registered in [imageRefs]. URL-shaped values and unknown refs (or
+     * any non-blank ref without a store) are rejected.
+     */
+    private fun checkImageRef(raw: String?, imageRefs: ImageRefStore?): ImageRefCheck {
+        val ref = raw?.trim().orEmpty()
+        if (ref.isEmpty()) return ImageRefCheck.Accepted(null)
+        if (ref.contains("://") || ref.startsWith("data:", ignoreCase = true)) return ImageRefCheck.Rejected
+        val entry = imageRefs?.resolve(ref) ?: return ImageRefCheck.Rejected
+        return ImageRefCheck.Accepted(entry.ref)
+    }
+}
+
+private sealed interface ImageRefCheck {
+    data class Accepted(val ref: String?) : ImageRefCheck
+
+    data object Rejected : ImageRefCheck
+}
+
+/**
+ * Validates [card] against [imageRefs], stages the normalized card on [stager] and builds the
+ * `staged` tool result (`{"ok":true,"status":"staged","card":"k<n>","warnings":[...],"hint"?}`),
+ * exactly like [stageCard] but resolving the card's optional `imageRef` through [imageRefs].
+ * An invalid card fails with `invalid_args` and the validator's hint; [extraWarnings] (emitted
+ * when a tool restored text the argument validator cut) come first, then the validator's
+ * warnings, duplicates removed; [hint] is attached only to a success result.
+ */
+@Suppress("LongParameterList") // mirrors stageCard plus the image store the ref resolves against
+internal fun stageCardWithImageRefs(
+    card: CardSpec,
+    stager: CardStager,
+    status: Enum<*>,
+    imageRefs: ImageRefStore,
+    extraWarnings: List<String> = emptyList(),
+    hint: String? = null,
+): ToolResult = when (val validation = CardValidator.validate(card, imageRefs)) {
+    is CardValidation.Invalid -> ToolResult.invalidArgs(validation.hint)
+    is CardValidation.Valid -> {
+        stager.stage(validation.card)
+        val warnings = (extraWarnings + validation.warnings).distinct()
+        ToolResult.ok(
+            status,
+            "card" to validation.card.id,
+            "warnings" to warnings.takeIf { it.isNotEmpty() },
+            hint = hint,
+        )
     }
 }
 

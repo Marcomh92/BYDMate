@@ -59,7 +59,10 @@ class GoogleAiStudioTtsBackendTest {
     private fun ttsResponse(audio: ByteArray): MockResponse =
         ttsResponseWithData(java.util.Base64.getEncoder().encodeToString(audio))
 
-    private fun ttsResponseWithData(encoded: String): MockResponse {
+    private fun ttsResponseWithData(
+        encoded: String,
+        mimeType: String = "audio/L16;rate=24000",
+    ): MockResponse {
         val body = JSONObject()
             .put(
                 "candidates",
@@ -71,7 +74,7 @@ class GoogleAiStudioTtsBackendTest {
                             JSONArray().put(
                                 JSONObject().put(
                                     "inlineData",
-                                    JSONObject().put("data", encoded).put("mimeType", "audio/L16;rate=24000"),
+                                    JSONObject().put("data", encoded).put("mimeType", mimeType),
                                 ),
                             ),
                         ),
@@ -155,7 +158,7 @@ class GoogleAiStudioTtsBackendTest {
         stubConnection(apiKey = "g-key")
         server.enqueue(ttsResponse(rawPcm16()))
 
-        val pcm = backend.synthesize("hallo", TtsGender.MALE)
+        val pcm = backend.bind(TtsGender.MALE).synthesize("hallo")
 
         val req = server.takeRequest()
         assertEquals("/v1beta/models/gemini-3.8-flash-lite-tts:generateContent", req.path)
@@ -179,7 +182,7 @@ class GoogleAiStudioTtsBackendTest {
     fun `synthesize uses the female voice for FEMALE gender`() = runTest {
         stubConnection()
         server.enqueue(ttsResponse(rawPcm16()))
-        backend.synthesize("hallo", TtsGender.FEMALE)
+        backend.bind(TtsGender.FEMALE).synthesize("hallo")
         val sent = JSONObject(server.takeRequest().body.readUtf8())
         val speechConfig = sent.getJSONObject("generationConfig").getJSONObject("speechConfig")
         assertEquals(
@@ -196,9 +199,14 @@ class GoogleAiStudioTtsBackendTest {
     // The identity carries the real stream format token (A9): the phrase cache keys
     // off it, so a format change retires stale entries through PHRASE_FORMAT.
     @Test
-    fun `voiceIdentity carries transport, model, voice, and locale`() = runTest {
-        assertEquals("google|gemini-3.8-flash-lite-tts|Charon|nl-NL|pcm24000", backend.voiceIdentity(TtsGender.MALE))
-        assertEquals("google|gemini-3.8-flash-lite-tts|Kore|nl-NL|pcm24000", backend.voiceIdentity(TtsGender.FEMALE))
+    fun `bound identity carries transport, model, voice, and locale, with streaming capabilities`() = runTest {
+        stubConnection()
+        val bound = backend.bind(TtsGender.MALE)
+        assertEquals(OnlineVoiceCatalog.GEMINI, bound.backendId)
+        assertEquals(StreamCapabilities(24_000, wholeMessagePerChunk = false), bound.capabilities)
+        assertEquals(TtsTimeouts.FIRST_CHUNK_MS, bound.firstChunkDeadlineMs)
+        assertEquals("google|gemini-3.8-flash-lite-tts|Charon|nl-NL|pcm24000", backend.bind(TtsGender.MALE).identity)
+        assertEquals("google|gemini-3.8-flash-lite-tts|Kore|nl-NL|pcm24000", backend.bind(TtsGender.FEMALE).identity)
     }
 
     @Test
@@ -213,7 +221,7 @@ class GoogleAiStudioTtsBackendTest {
         )
         server.enqueue(ttsResponse(rawPcm16()))
 
-        qualityBackend.synthesize("hallo", TtsGender.MALE)
+        qualityBackend.bind(TtsGender.MALE).synthesize("hallo")
 
         assertEquals(
             "/v1beta/models/gemini-3.8-flash-tts:generateContent",
@@ -221,7 +229,7 @@ class GoogleAiStudioTtsBackendTest {
         )
         assertEquals(
             "google|gemini-3.8-flash-tts|Charon|nl-NL|pcm24000",
-            qualityBackend.voiceIdentity(TtsGender.MALE),
+            qualityBackend.bind(TtsGender.MALE).identity,
         )
     }
 
@@ -234,11 +242,11 @@ class GoogleAiStudioTtsBackendTest {
     }
 
     @Test
-    fun `synthesize throws without a network call when the Google key is not configured`() = runTest {
+    fun `bind throws without a network call when the Google key is not configured`() = runTest {
         coEvery { connections.get(LlmConnectionResolver.ID_GOOGLE) } returns null
         try {
-            backend.synthesize("hallo", TtsGender.MALE)
-            fail("expected synthesize to throw")
+            backend.bind(TtsGender.MALE)
+            fail("expected bind to throw")
         } catch (e: IOException) {
             assertTrue(e.message!!.contains("not configured"))
         }
@@ -246,11 +254,82 @@ class GoogleAiStudioTtsBackendTest {
     }
 
     @Test
+    fun `bound speech keeps the voice captured at bind when voiceFor flips afterwards`() = runTest {
+        stubConnection()
+        var male = "Charon"
+        val dynamic = GoogleAiStudioTtsBackend(
+            voiceFor = { if (it == TtsGender.MALE) male else "Kore" },
+            languageFor = { VoiceLanguage.NL },
+            http = OkHttpClient(),
+            connections = connections,
+        )
+        val bound = dynamic.bind(TtsGender.MALE)
+        male = "Puck"
+        server.enqueue(ttsResponse(rawPcm16()))
+        bound.synthesize("hallo")
+        val sent = JSONObject(server.takeRequest().body.readUtf8())
+        val speechConfig = sent.getJSONObject("generationConfig").getJSONObject("speechConfig")
+        assertEquals(
+            "Charon",
+            speechConfig.getJSONObject("voiceConfig").getJSONObject("prebuiltVoiceConfig").getString("voiceName"),
+        )
+        assertTrue(bound.identity!!.contains("|Charon|"))
+    }
+
+    @Test
+    fun `a 403 google setup rejection maps to a typed setup exception without the key`() = runTest {
+        stubConnection(apiKey = "g-secret-key")
+        server.enqueue(
+            MockResponse().setResponseCode(403).setBody(
+                """{"error":{"code":403,"message":"echo g-secret-key","details":[{"reason":"SERVICE_DISABLED"}]}}""",
+            ),
+        )
+        try {
+            backend.bind(TtsGender.MALE).synthesize("hallo")
+            fail("expected synthesize to throw")
+        } catch (e: GoogleSetupException) {
+            assertEquals(GoogleSetupReason.SERVICE_DISABLED, e.reason)
+            assertFalse(e.message!!.contains("g-secret-key"))
+        }
+    }
+
+    @Test
+    fun `a 500 error is bounded and redacts the api key`() = runTest {
+        stubConnection(apiKey = "g-secret-key")
+        server.enqueue(MockResponse().setResponseCode(500).setBody("boom g-secret-key " + "x".repeat(3_000)))
+        try {
+            backend.bind(TtsGender.MALE).synthesize("hallo")
+            fail("expected synthesize to throw")
+        } catch (e: IOException) {
+            assertFalse(e.message!!.contains("g-secret-key"))
+            assertTrue(e.message!!.contains("[redacted]"))
+            assertTrue("message was ${e.message!!.length} chars", e.message!!.length <= 2_100)
+        }
+    }
+
+    @Test
+    fun `raw pcm without a rate in the mime type is rejected instead of guessed`() = runTest {
+        stubConnection()
+        server.enqueue(
+            ttsResponseWithData(
+                java.util.Base64.getEncoder().encodeToString(rawPcm16()),
+                mimeType = "audio/L16",
+            ),
+        )
+        try {
+            backend.bind(TtsGender.MALE).synthesize("hallo")
+            fail("expected synthesize to throw")
+        } catch (e: IOException) {
+            assertTrue(e.message!!.contains("no sample rate"))
+        }
+    }
+
+    @Test
     fun `synthesize throws when the response carries no audio`() = runTest {
         stubConnection()
         server.enqueue(MockResponse().setBody("{}"))
         try {
-            backend.synthesize("hallo", TtsGender.MALE)
+            backend.bind(TtsGender.MALE).synthesize("hallo")
             fail("expected synthesize to throw")
         } catch (e: IOException) {
             assertTrue("message should mention missing audio, got: ${e.message}", e.message!!.contains("no audio"))
@@ -262,7 +341,7 @@ class GoogleAiStudioTtsBackendTest {
         stubConnection()
         server.enqueue(MockResponse().setResponseCode(404).setBody("""{"error":{"message":"not found"}}"""))
         try {
-            backend.synthesize("hallo", TtsGender.MALE)
+            backend.bind(TtsGender.MALE).synthesize("hallo")
             fail("expected synthesize to throw")
         } catch (e: IOException) {
             assertTrue("message should contain 404, got: ${e.message}", e.message!!.contains("Gemini TTS HTTP 404"))
@@ -275,7 +354,7 @@ class GoogleAiStudioTtsBackendTest {
         stubConnection()
         server.enqueue(ttsResponseWithData("!!!not-base64!!!"))
         try {
-            backend.synthesize("hallo", TtsGender.MALE)
+            backend.bind(TtsGender.MALE).synthesize("hallo")
             fail("expected synthesize to throw")
         } catch (e: IOException) {
             assertTrue(
@@ -291,7 +370,7 @@ class GoogleAiStudioTtsBackendTest {
     fun `synthesize decodes a WAV container using the header sample rate`() = runTest {
         stubConnection()
         server.enqueue(ttsResponse(wavOf(numSamples = 200, rate = 16_000)))
-        val pcm = backend.synthesize("hallo", TtsGender.MALE)
+        val pcm = backend.bind(TtsGender.MALE).synthesize("hallo")
         assertEquals(16_000, pcm.sampleRate)
         assertEquals(200, pcm.samples.size)
     }

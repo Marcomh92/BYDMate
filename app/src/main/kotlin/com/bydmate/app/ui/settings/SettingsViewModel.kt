@@ -18,6 +18,7 @@ import com.bydmate.app.agent.LlmConnectionCheck
 import com.bydmate.app.agent.LlmConnectionResolver
 import com.bydmate.app.agent.OpenCodeGoModels
 import com.bydmate.app.assistant.AssistantEngine
+import com.bydmate.app.assistant.core.AssistantCardPosition
 import com.bydmate.app.assistant.core.AssistantFailure
 import com.bydmate.app.assistant.core.AssistantSettings
 import com.bydmate.app.assistant.core.CardTextSize
@@ -425,6 +426,8 @@ data class SettingsUiState(
     /** Base card time in seconds (10/15/20/30); lists and confirmations stay 10 s longer. */
     val assistantCardSeconds: Int = AssistantSettings.DEFAULT_CARD_SECONDS,
     val assistantCardTextSize: CardTextSize = CardTextSize.STANDARD,
+    /** Preferred side of the chat where cards open; falls back to the best free side when there is no room. */
+    val assistantCardPosition: AssistantCardPosition = AssistantCardPosition.BELOW,
     val assistantConfirmAllCalls: Boolean = false,
     val assistantAnnounceCalls: Boolean = true,
     /** Place backend for `place_details` (on-route searches included) and the place fallback of
@@ -855,6 +858,7 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
             val assistantCards = assistantSettings.cardsEnabled()
             val assistantCardSeconds = assistantSettings.cardSeconds()
             val assistantCardTextSize = assistantSettings.cardTextSize()
+            val assistantCardPosition = assistantSettings.cardPosition()
             val assistantConfirmAllCalls = assistantSettings.confirmAllCalls()
             val assistantAnnounceCalls = assistantSettings.announceCalls()
 
@@ -924,6 +928,7 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
                     assistantCards = assistantCards,
                     assistantCardSeconds = assistantCardSeconds,
                     assistantCardTextSize = assistantCardTextSize,
+                    assistantCardPosition = assistantCardPosition,
                     assistantConfirmAllCalls = assistantConfirmAllCalls,
                     assistantAnnounceCalls = assistantAnnounceCalls,
                     poiSource = poiSource,
@@ -1899,6 +1904,12 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
     fun setAssistantCardTextSize(size: CardTextSize) {
         assistantSettings.setCardTextSize(size)
         _uiState.update { it.copy(assistantCardTextSize = size) }
+    }
+
+    /** Stores `assistant_card_position`; applies to the next card shown and is not model-facing. */
+    fun setAssistantCardPosition(position: AssistantCardPosition) {
+        assistantSettings.setCardPosition(position)
+        _uiState.update { it.copy(assistantCardPosition = position) }
     }
 
     /** Stores `assistant_confirm_all_calls`. */

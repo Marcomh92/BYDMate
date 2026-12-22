@@ -9,6 +9,7 @@ import io.mockk.mockk
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -358,4 +359,183 @@ class AssistantSettingsTest {
         assertEquals("assistant_idle_minutes", AssistantSettings.KEY_IDLE_MINUTES)
         assertEquals("assistant_follow_up_sec", AssistantSettings.KEY_FOLLOW_UP_SEC)
     }
+
+    // --- U4-A: card position preference and pill position ---
+
+    @Test
+    fun `card position wire values and pref keys are pinned`() {
+        assertEquals("below", AssistantCardPosition.BELOW.wire)
+        assertEquals("above", AssistantCardPosition.ABOVE.wire)
+        assertEquals("left", AssistantCardPosition.LEFT.wire)
+        assertEquals("right", AssistantCardPosition.RIGHT.wire)
+        assertEquals(
+            listOf(
+                AssistantCardPosition.BELOW,
+                AssistantCardPosition.ABOVE,
+                AssistantCardPosition.LEFT,
+                AssistantCardPosition.RIGHT,
+            ),
+            AssistantCardPosition.entries,
+        )
+        assertEquals("assistant_card_position", AssistantSettings.KEY_CARD_POSITION)
+        assertEquals("orb_x_abs", AssistantSettings.KEY_ORB_X_ABS)
+        assertEquals("orb_y", AssistantSettings.KEY_ORB_Y)
+    }
+
+    @Test
+    fun `card position fromWire maps known values and falls back to below`() {
+        val cases = mapOf(
+            "below" to AssistantCardPosition.BELOW,
+            "above" to AssistantCardPosition.ABOVE,
+            "left" to AssistantCardPosition.LEFT,
+            "right" to AssistantCardPosition.RIGHT,
+            " ABOVE " to AssistantCardPosition.ABOVE,
+            "Right" to AssistantCardPosition.RIGHT,
+            "" to AssistantCardPosition.BELOW,
+            "   " to AssistantCardPosition.BELOW,
+            "underneath" to AssistantCardPosition.BELOW,
+            "below-pill" to AssistantCardPosition.BELOW,
+        )
+        for ((wire, expected) in cases) {
+            assertEquals("wire '$wire'", expected, AssistantCardPosition.fromWire(wire))
+        }
+        assertEquals("null wire falls back to below", AssistantCardPosition.BELOW, AssistantCardPosition.fromWire(null))
+    }
+
+    @Test
+    fun `card position defaults to below when unset`() {
+        assertEquals(AssistantCardPosition.BELOW, AssistantSettings(FakeSharedPreferences()).cardPosition())
+    }
+
+    @Test
+    fun `card position round-trips every value under its wire key`() {
+        val prefs = FakeSharedPreferences()
+        val settings = AssistantSettings(prefs)
+        for (position in AssistantCardPosition.entries) {
+            settings.setCardPosition(position)
+            assertEquals(position, settings.cardPosition())
+            assertEquals(position.wire, prefs.getString(AssistantSettings.KEY_CARD_POSITION, null))
+        }
+    }
+
+    @Test
+    fun `card position reads seeded wire values and ignores unknown ones`() {
+        val seeded = AssistantSettings(FakeSharedPreferences().seed(AssistantSettings.KEY_CARD_POSITION, "left"))
+        assertEquals(AssistantCardPosition.LEFT, seeded.cardPosition())
+
+        val unknown = AssistantSettings(FakeSharedPreferences().seed(AssistantSettings.KEY_CARD_POSITION, "diagonal"))
+        assertEquals(AssistantCardPosition.BELOW, unknown.cardPosition())
+    }
+
+    @Test
+    fun `pill position is null for both coordinates when unset`() {
+        val settings = AssistantSettings(FakeSharedPreferences())
+        assertNull(settings.pillX())
+        assertNull(settings.pillY())
+    }
+
+    @Test
+    fun `pill position treats the legacy sentinels as unset`() {
+        val xSentinel = AssistantSettings(FakeSharedPreferences().seed(AssistantSettings.KEY_ORB_X_ABS, AssistantSettings.ORB_X_UNSET))
+        assertNull(xSentinel.pillX())
+
+        val ySentinel = AssistantSettings(FakeSharedPreferences().seed(AssistantSettings.KEY_ORB_Y, AssistantSettings.ORB_Y_UNSET))
+        assertNull(ySentinel.pillY())
+    }
+
+    @Test
+    fun `pill coordinates are independent when only one was saved`() {
+        // ListeningOverlay restores only when both coordinates are present; the settings
+        // accessors themselves must not invent the missing partner.
+        val onlyX = AssistantSettings(FakeSharedPreferences().seed(AssistantSettings.KEY_ORB_X_ABS, 100))
+        assertEquals(100, onlyX.pillX())
+        assertNull(onlyX.pillY())
+
+        val onlyY = AssistantSettings(FakeSharedPreferences().seed(AssistantSettings.KEY_ORB_Y, 200))
+        assertNull(onlyY.pillX())
+        assertEquals(200, onlyY.pillY())
+    }
+
+    @Test
+    fun `pill position round-trips and overwrites under the legacy keys`() {
+        val prefs = FakeSharedPreferences()
+        val settings = AssistantSettings(prefs)
+
+        settings.setPillPosition(310, 412)
+        assertEquals(310, settings.pillX())
+        assertEquals(412, settings.pillY())
+        assertEquals(310, prefs.getInt(AssistantSettings.KEY_ORB_X_ABS, -99))
+        assertEquals(412, prefs.getInt(AssistantSettings.KEY_ORB_Y, -99))
+
+        settings.setPillPosition(12, 34)
+        assertEquals(12, settings.pillX())
+        assertEquals(34, settings.pillY())
+    }
+
+    @Test
+    fun `pill position at the origin is a saved position not an unset sentinel`() {
+        // y=0 is a legitimate top edge (the y sentinel is -1), and x=0 is not the x sentinel.
+        val settings = AssistantSettings(FakeSharedPreferences())
+            .also { it.setPillPosition(0, 0) }
+
+        assertEquals(0, settings.pillX())
+        assertEquals(0, settings.pillY())
+    }
+
+    @Test
+    fun `pill position accepts the string form of a stored coordinate`() {
+        val settings = AssistantSettings(FakeSharedPreferences().seed(AssistantSettings.KEY_ORB_X_ABS, "123"))
+
+        assertEquals(123, settings.pillX())
+    }
+
+    @Test
+    fun `card and pill accessors reject wrong-typed stored values`() {
+        // A non-String card position cannot be parsed as a wire value and falls back to BELOW.
+        val wrongType = AssistantSettings(FakeSharedPreferences().seed(AssistantSettings.KEY_CARD_POSITION, 3))
+        assertEquals(AssistantCardPosition.BELOW, wrongType.cardPosition())
+
+        // Sentinels arriving in string form parse to the sentinel and still read as unset.
+        val stringSentinels = AssistantSettings(
+            FakeSharedPreferences()
+                .seed(AssistantSettings.KEY_ORB_X_ABS, "-2147483648")
+                .seed(AssistantSettings.KEY_ORB_Y, "-1"),
+        )
+        assertNull(stringSentinels.pillX())
+        assertNull(stringSentinels.pillY())
+
+        // A non-numeric string coordinate falls back to the unset sentinel.
+        val garbage = AssistantSettings(FakeSharedPreferences().seed(AssistantSettings.KEY_ORB_X_ABS, "abc"))
+        assertNull(garbage.pillX())
+    }
+
+    @Test
+    fun `card position and pill position are not model facing`() {
+        val settings = AssistantSettings(FakeSharedPreferences())
+        for (key in listOf(
+            AssistantSettings.KEY_CARD_POSITION,
+            AssistantSettings.KEY_ORB_X_ABS,
+            AssistantSettings.KEY_ORB_Y,
+        )) {
+            assertFalse("$key must not be model-facing", settings.isModelFacingKey(key))
+            assertFalse("$key must not be in MODEL_FACING_KEYS", AssistantSettings.MODEL_FACING_KEYS.contains(key))
+        }
+
+        val before = settings.modelFacingSignature()
+        settings.setCardPosition(AssistantCardPosition.RIGHT)
+        settings.setPillPosition(310, 412)
+        assertEquals(before, settings.modelFacingSignature())
+    }
 }
+
+/*
+ * Logic Verified (U4-A additions): AssistantCardPosition wire values/keys pinned, fromWire
+ * known/case/whitespace/blank/unknown/null mapping to BELOW; cardPosition default BELOW,
+ * round-trip of every value under assistant_card_position, seeded-wire reads; pillX/pillY
+ * unset-null, legacy sentinels, independent coordinates, setPillPosition round-trip/overwrite
+ * under orb_x_abs/orb_y incl. the legitimate (0,0) origin and the string-typed stored form;
+ * card position and pill keys excluded from MODEL_FACING_KEYS and from the model-facing
+ * signature. Bugs Documented: none (no production defect found).
+ * Fakes Updated: none (existing FakeSharedPreferences reused).
+ * Review Status: not yet reviewed.
+ */

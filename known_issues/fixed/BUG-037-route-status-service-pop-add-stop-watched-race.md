@@ -1,6 +1,6 @@
 # BUG-037 - RouteStatusService pop racing add_stop leaves watched route stale (spurious cancelled event)
 
-- **Status:** OPEN (recorded 2026-12-21 during review round 2 on top of commit `4172d39d`; pre-existing round-1 race, deferred)
+- **Status:** FIXED (2026-12-22)
 - **Found by:** plan-author review of the round-1 review follow-up
 - **Date:** 2026-12-21
 
@@ -27,3 +27,7 @@ Low: pre-existing race requiring a pop and a concurrent `add_stop` abort in the 
 ## Reproduction
 
 Deterministic reproduction needs a watcher tick in which `NativeStopProgress` pops an intermediate stop while an `add_stop` abort lands concurrently; re-check `RouteStatusService` pop/`sameRoute` handling when touching that code.
+
+## Resolution
+
+FIXED 2026-12-22 in `RouteStatusService.kt`: after a native pop, `progressNativeStops` re-bases `watched` to the popped route under `planLock`; the same re-base now also covers LEGS advance (append and relaunch shapes via `reBaseAfterAdvance`/`isAdvancedContinuation`, identity compared by routing text + label) so a concurrent add_stop is recognized as the continuing route. Covered by `RoutePlanWatcherNativePopAddStopTest` and `RouteStackIntegrationTest` (append + relaunch interleavings pass in the full suite: 11,917 tests, only the 21 documented Windows baseline failures).

@@ -3,6 +3,7 @@ package com.bydmate.app.ui.settings
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import com.bydmate.app.assistant.AssistantEngine
+import com.bydmate.app.assistant.core.AssistantCardPosition
 import com.bydmate.app.assistant.core.AssistantSettings
 import com.bydmate.app.assistant.core.CardTextSize
 import com.bydmate.app.assistant.core.ReasoningEffort
@@ -38,6 +39,13 @@ import com.bydmate.app.data.remote.OpenRouterClient
 import com.bydmate.app.data.remote.OpenRouterModel
 import com.bydmate.app.data.repository.SettingsRepository
 import com.bydmate.app.data.repository.TripRepository
+import com.bydmate.app.data.setup.SetupEnvironment
+import com.bydmate.app.data.setup.SetupField
+import com.bydmate.app.data.setup.SetupPreset
+import com.bydmate.app.data.setup.SetupPresetApplier
+import com.bydmate.app.data.setup.SetupPresetCodec
+import com.bydmate.app.data.setup.SetupPresetRuntime
+import com.bydmate.app.data.setup.SetupValue
 import com.bydmate.app.data.vehicle.HelperBootstrap
 import com.bydmate.app.data.vehicle.HelperClient
 import com.bydmate.app.data.vehicle.SeatChannelStore
@@ -69,10 +77,13 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import java.io.File
 
 /**
  * Wave J: connection state, selectors and the "Проверить" (test connection) action on
@@ -82,6 +93,9 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [29])
 class SettingsViewModelConnectionsTest {
+
+    @get:Rule
+    val tmp = TemporaryFolder()
 
     private val testDispatcher = StandardTestDispatcher()
     private val seatChannelStore: SeatChannelStore = mockk(relaxed = true)
@@ -1233,6 +1247,112 @@ class SettingsViewModelConnectionsTest {
         assertEquals(ReasoningEffort.MEDIUM, reread.reasoningEffortSetting())
         assertEquals(ReplyStyle.NORMAL, reread.replyStyle())
         assertEquals(CardTextSize.LARGE, reread.cardTextSize())
+    }
+
+    @Test fun `settings ui state defaults the assistant card position to below`() {
+        assertEquals(AssistantCardPosition.BELOW, SettingsUiState().assistantCardPosition)
+    }
+
+    @Test fun `loadSettings restores the stored assistant card position`() = runTest {
+        val voicePrefs = clearedVoicePrefs()
+        voicePrefs.edit()
+            .putString(AssistantSettings.KEY_CARD_POSITION, "left")
+            .commit()
+
+        val vm = buildViewModel()
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        assertEquals(AssistantCardPosition.LEFT, vm.uiState.value.assistantCardPosition)
+    }
+
+    @Test fun `loadSettings falls back to below for an unknown stored card position`() = runTest {
+        val voicePrefs = clearedVoicePrefs()
+        voicePrefs.edit()
+            .putString(AssistantSettings.KEY_CARD_POSITION, "diagonal")
+            .commit()
+
+        val vm = buildViewModel()
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        assertEquals(AssistantCardPosition.BELOW, vm.uiState.value.assistantCardPosition)
+    }
+
+    @Test fun `setAssistantCardPosition persists every position and updates state`() = runTest {
+        val voicePrefs = clearedVoicePrefs()
+        val vm = buildViewModel()
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        for (position in AssistantCardPosition.entries) {
+            vm.setAssistantCardPosition(position)
+
+            assertEquals(position, vm.uiState.value.assistantCardPosition)
+            assertEquals(position.wire, voicePrefs.getString(AssistantSettings.KEY_CARD_POSITION, null))
+            assertEquals(position, AssistantSettings(voicePrefs).cardPosition())
+        }
+    }
+
+    @Test fun `setAssistantCardPosition leaves sibling assistant settings untouched`() = runTest {
+        val voicePrefs = clearedVoicePrefs()
+        val vm = buildViewModel()
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        vm.setAssistantCardTextSize(CardTextSize.LARGE)
+        vm.setAssistantReplyStyle(ReplyStyle.NORMAL)
+        vm.setAssistantWaitCue(false)
+        val before = vm.uiState.value
+
+        // Repeatedly setting the same position must stay a pure copy of that one field.
+        vm.setAssistantCardPosition(AssistantCardPosition.RIGHT)
+        vm.setAssistantCardPosition(AssistantCardPosition.RIGHT)
+
+        assertEquals(
+            before.copy(assistantCardPosition = AssistantCardPosition.RIGHT),
+            vm.uiState.value,
+        )
+        // Persistence purity too: the stored sibling keys must survive the card setter.
+        assertEquals("large", voicePrefs.getString(AssistantSettings.KEY_CARD_TEXT_SIZE, null))
+        assertEquals("normal", voicePrefs.getString(AssistantSettings.KEY_REPLY_STYLE, null))
+        assertFalse(voicePrefs.getBoolean(AssistantSettings.KEY_WAIT_CUE, true))
+        assertEquals("right", voicePrefs.getString(AssistantSettings.KEY_CARD_POSITION, null))
+        val reread = AssistantSettings(voicePrefs)
+        assertEquals(CardTextSize.LARGE, reread.cardTextSize())
+        assertEquals(ReplyStyle.NORMAL, reread.replyStyle())
+    }
+
+    @Test fun `applySetupPreset reload reflects a changed stored card position`() = runTest {
+        val voicePrefs = clearedVoicePrefs()
+        val downloadDir = tmp.newFolder("preset-reload")
+        val presetFile = File(downloadDir, "bydmate_setup_miles.json").apply {
+            writeText(
+                SetupPresetCodec.exportJson(
+                    SetupPreset(name = "Miles", values = mapOf(SetupField.APP_UNITS to SetupValue.Str("miles"))),
+                    "4.6.0",
+                ),
+            )
+        }
+        val runtime = mockk<SetupPresetRuntime>(relaxed = true) {
+            every { readEnvironment() } returns SetupEnvironment()
+        }
+        coEvery { runtime.readSnapshot() } returns mapOf(SetupField.APP_UNITS to SetupValue.Str("km"))
+        val vm = buildViewModel().apply {
+            ioDispatcher = testDispatcher
+            presetDownloadDir = downloadDir
+            presetApplierFactory = { SetupPresetApplier(runtime) }
+        }
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertEquals(AssistantCardPosition.BELOW, vm.uiState.value.assistantCardPosition)
+
+        // The preset apply path re-runs loadSettings(); a stored position changed behind the
+        // ViewModel's back (as a real preset voice-prefs write would) must surface afterwards.
+        voicePrefs.edit().putString(AssistantSettings.KEY_CARD_POSITION, "above").commit()
+        vm.pickPresetFile(presetFile)
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertTrue("preset preview must be ready before apply", vm.uiState.value.presetPreview != null)
+
+        vm.applySetupPreset()
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        assertEquals(AssistantCardPosition.ABOVE, vm.uiState.value.assistantCardPosition)
     }
 
     @Test fun `assistant numeric setters clamp and normalize through AssistantSettings`() = runTest {

@@ -170,9 +170,12 @@ class SherpaTtsEnginePumpStreamTest {
     }
 
     @Test
-    fun `the stall limit outlasts a unary request and the whole reconnect budget, but not the hang rescue`() {
-        assertTrue(SherpaTtsEngine.STREAM_STALL_MS > TtsTimeouts.UNARY_MS)
-        // Three heard-clause reconnects: a first-chunk deadline plus the longest backoff each.
+    fun `the stall limit equals the unary bound exactly, but outlasts the reconnect budget and not the hang rescue`() {
+        // STREAM_STALL_MS and UNARY_MS are both 60 s: a whole-message unary/chunk bind can lose
+        // the race and see the pump stall first. That zero-delivery result is classified by the
+        // router as a retryable attempt failure, never as a playback refusal.
+        assertEquals(SherpaTtsEngine.STREAM_STALL_MS, TtsTimeouts.UNARY_MS)
+        // Three first-chunk deadlines with the longest backoff each.
         assertTrue(SherpaTtsEngine.STREAM_STALL_MS > 3 * (TtsTimeouts.FIRST_CHUNK_MS + 600L))
         assertTrue(SherpaTtsEngine.STREAM_STALL_MS < SherpaTtsEngine.STREAM_WAIT_BOUND_MS)
     }

@@ -63,7 +63,10 @@ import kotlin.math.roundToInt
  *   `legs` plan with pending stops is advanced leg by leg by [RouteLegAdvancer] first (a
  *   [RouteLegAdvancer.Action.HOLD] suppresses the destination-radius, arrival-maneuver and
  *   notification-removal end gates for that tick while the ceiling and parked gates still
- *   apply), and a restored plan whose
+ *   apply; a leg whose launch retries are exhausted yields [RouteLegAdvancer.Action.NONE] so
+ *   those gates end the route (an arrival maneuver at an intermediate stop then reports the
+ *   final destination as `arrived` while stops remain — accepted residual of the NONE return),
+ *   and a restored plan whose
  *   navigator's guidance is never confirmed within [AssistantBudgets.RESTORED_ROUTE_CONFIRM_MS]
  *   or a native preview plan that sees no guidance by its preview deadline is cleared silently;
  *   guidance confirmation counts notification-only route facts as well as active guidance
@@ -362,8 +365,11 @@ class RouteStatusService(
      * maneuver; its arrival hold, or intermediate stops still pending on a native plan, keep the
      * arrival end gate from ending the route). A `legs` plan with stops left
      * is then handed to [advancer]: a next leg being launched
-     * ([RouteLegAdvancer.Action.ADVANCED]) ends this tick without end gates, a driver
-     * cancellation far from the stop ([RouteLegAdvancer.Action.END_PLAN]) ends the plan as
+     * ([RouteLegAdvancer.Action.ADVANCED]) ends this tick without end gates and re-bases
+     * [watched] under [planLock] to the committed advanced plan (or the `add_stop`
+     * append/relaunch that already extended it), restarting the route timers when the launch
+     * stamp moved; a driver cancellation far from the stop
+     * ([RouteLegAdvancer.Action.END_PLAN]) ends the plan as
      * cancelled, and [RouteLegAdvancer.Action.HOLD] suppresses the destination-radius,
      * arrival-maneuver and notification-removal end gates for this tick while the ceiling and
      * parked gates still apply.
@@ -373,9 +379,11 @@ class RouteStatusService(
      * expiry clear ([confirmTrackedPlan]), the passed-stop update ([progressNativeStops]), the
      * leg-advance decision and commit ([RouteLegAdvancer]), the `END_PLAN` end and the end
      * gates. A tick whose snapshot was cleared or replaced while it waited for the lock (a
-     * concurrent `add_stop`, or a manual start that replaced it) aborts without touching
-     * [watched], without emitting an end event and without running the end gates on the stale
-     * plan, and the next tick reads the new plan.
+     * concurrent `add_stop`, or a manual start that replaced it) aborts without emitting an end
+     * event and without running the end gates on the stale plan; [watched] keeps the last state
+     * committed under the lock (the snapshot itself, the route a passed-stop pop re-based it
+     * to, or the advanced plan an ADVANCED tick re-based it to) and the next tick reads the new
+     * plan.
      *
      * @return the tracked route still being followed, or null when there is none, the route was
      * replaced or ended, or the snapshot was superseded while waiting for [planLock].
@@ -408,8 +416,7 @@ class RouteStatusService(
         val action = advancer?.onWatcherTick(now, current, hub, hubFamily) ?: RouteLegAdvancer.Action.NONE
         when (action) {
             RouteLegAdvancer.Action.ADVANCED -> {
-                // Keep the pre-advance snapshot watched: the advanced plan is a continuation of it.
-                watched = current
+                reBaseAfterAdvance(current)
                 return null
             }
             RouteLegAdvancer.Action.END_PLAN -> {
@@ -451,8 +458,36 @@ class RouteStatusService(
     )
 
     /**
+     * Re-bases [watched] under [planLock] to the plan [RouteLegAdvancer] committed on an
+     * ADVANCED tick, or to an `add_stop` append/relaunch that already extended that plan; a
+     * concurrent `add_stop` after the advance then reads as the same continuing route on the
+     * next tick instead of a replaced route with a spurious cancelled event (the BUG-037
+     * native-pop re-base shape). The route timers restart when the advanced launch stamp moved,
+     * as the next tick's stamp check would have done. A store cleared or replaced concurrently
+     * is left to the next tick: the existing clear or replacement end handling when [watched]
+     * is already set, or a fresh registration without a cancelled event on the route's first
+     * tick ([watched] still null).
+     */
+    private suspend fun reBaseAfterAdvance(route: NavigationStateStore.Route) {
+        planLock.mutex.withLock {
+            val stored = state.current() ?: return@withLock
+            if (!isAdvancedContinuation(route, stored)) return@withLock
+            if (watched?.startedAtMs != stored.startedAtMs) {
+                trackedSinceMs = stored.startedAtMs
+                resetParkedTracking()
+            }
+            watched = stored
+        }
+    }
+
+    /**
      * Drops one intermediate stop a `native` plan already passed from the tracked route (F2),
      * under [planLock] so the read-modify-write is serialized with `add_stop`.
+     *
+     * A pop re-bases the watcher's followed route [watched] to the popped plan under the same
+     * lock, so a concurrent `add_stop` append landing after the pop (which makes a later step of
+     * this tick abort) still reads as the same continuing route on the next tick instead of a
+     * replaced route (BUG-037).
      *
      * @return this tick's [NativeStopProgress.Result] (the route to follow and whether its
      * arrival hold suppresses the arrival end gate), or null when the stored plan is gone or was
@@ -470,6 +505,10 @@ class RouteStatusService(
             val result = nativeProgress.onTick(stored, hub, hubFamily)
             if (result.route == stored) return@withLock result
             state.set(result.route)
+            // The pop commit and the re-base are one lock section, so a concurrent add_stop
+            // builds on the popped plan and the next tick compares against the popped route
+            // instead of the pre-pop one (BUG-037).
+            watched = result.route
             Log.i(TAG, "native plan: passed an intermediate stop, the next stop is now current")
             result
         }
@@ -607,7 +646,10 @@ class RouteStatusService(
     /**
      * True when the hub is actively guiding [route]'s own navigator family at an arrival maneuver
      * that was read after the route started, so the previous trip's arrival (the hub keeps a
-     * maneuver for 30 s) cannot end a freshly started route.
+     * maneuver for 30 s) cannot end a freshly started route. Applies to a `legs` plan with stops
+     * left only after an exhausted next-leg launch returned [RouteLegAdvancer.Action.NONE]
+     * (accepted residual: the end event then names the final destination while intermediate
+     * stops remain).
      */
     private fun isArrivalManeuverOf(
         route: NavigationStateStore.Route,
@@ -686,6 +728,45 @@ class RouteStatusService(
                 isPlanContinuation(route, other)
         }
         return isStopReissue(route, other) || isPlanContinuation(route, other)
+    }
+
+    /**
+     * True when [other] is the plan an ADVANCED tick committed for [route] (the next planned
+     * stop is now [other]'s current target and the queue moved on by one), possibly extended by
+     * a concurrent `add_stop`: stops appended before the same final destination, or, when the
+     * advance drove onto the final destination, a relaunch to a new stop that keeps the final
+     * destination as the last remaining stop. Stops are compared by routing text and label (the
+     * [isLegAdvance] identity), so a next stop the advance re-anchored with coordinates still
+     * matches.
+     */
+    private fun isAdvancedContinuation(
+        route: NavigationStateStore.Route,
+        other: NavigationStateStore.Route,
+    ): Boolean {
+        if (other.providerId != route.providerId || !sameDestination(route, other)) return false
+        val next = route.remainingStops.firstOrNull() ?: return false
+        val afterNext = route.remainingStops.drop(1)
+        val target = other.currentTarget ?: return false
+        if (target.routingText == next.routingText && target.label == next.label) {
+            return isAdvancedQueue(afterNext, other.remainingStops)
+        }
+        val last = other.remainingStops.lastOrNull() ?: return false
+        return afterNext.isEmpty() &&
+            last.routingText == next.routingText && last.label == next.label
+    }
+
+    /**
+     * True when [remaining] is the queue [afterNext] the advance left, or that queue with more
+     * stops inserted before the same final destination (`appendGoogleStop` keeps the final
+     * destination last and the earlier stops in order).
+     */
+    private fun isAdvancedQueue(
+        afterNext: List<NavigationStateStore.RouteTarget>,
+        remaining: List<NavigationStateStore.RouteTarget>,
+    ): Boolean {
+        if (afterNext.isEmpty()) return remaining.isEmpty()
+        if (remaining.lastOrNull() != afterNext.last()) return false
+        return remaining.take(afterNext.size - 1) == afterNext.dropLast(1)
     }
 
     /**
@@ -946,9 +1027,6 @@ class RouteStatusService(
         private const val GEAR_PARK = 1
         private const val TAG = "RouteStatusService"
         private const val MAX_ROUNDABOUT_EXIT = 10
-
-        /** Tolerance when comparing a parsed coordinate routing text with stored coordinates. */
-        private const val COORDINATE_EPSILON = 1e-5
         private val ETA_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm", Locale.ROOT)
 
         // English instructions for the GAODE maneuver codes. The v1 phrase table was Russian

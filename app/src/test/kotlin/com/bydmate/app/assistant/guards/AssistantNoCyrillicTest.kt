@@ -98,7 +98,6 @@ class AssistantNoCyrillicTest {
         "voice/VoicePhrase.kt",
         "voice/VoiceText.kt",
         "voice/online/MiniMaxTtsBackend.kt",
-        "voice/online/SpeechSegmenter.kt",
         "ui/settings/SettingsSearchIndex.kt",
     )
 

@@ -166,6 +166,7 @@ class PlaceDetailsResolverTest {
         assertEquals(null, query.captured.uiLang)
         assertEquals("ru", query.captured.searchLang)
         assertEquals("ALL", query.captured.country)
+        assertTrue("named search keeps bucket fallback", query.captured.includeBuckets)
     }
 
     @Test
@@ -228,7 +229,7 @@ class PlaceDetailsResolverTest {
     @Test
     fun `bravePhone returns the trimmed backend phone by provider id`() = runTest {
         source("brave", braveKey = "b-key")
-        coEvery { brave.placeById("b-key", "brave:abc") } returns bravePlace { phone = "  06 12345678  " }
+        coEvery { brave.placeById("b-key", "brave:abc") } returns bravePlace { id = "abc"; phone = "  06 12345678  " }
 
         // A Dutch national number survives trimmed only: no country code is added or replaced.
         assertEquals("06 12345678", resolver.bravePhone("brave:abc"))
@@ -247,7 +248,7 @@ class PlaceDetailsResolverTest {
     fun `bravePhone propagates a missing entry and a blank phone as null`() = runTest {
         source("brave", braveKey = "b-key")
         coEvery { brave.placeById("b-key", "brave:none") } returns null
-        coEvery { brave.placeById("b-key", "brave:blank") } returns bravePlace { phone = "   " }
+        coEvery { brave.placeById("b-key", "brave:blank") } returns bravePlace { id = "blank"; phone = "   " }
 
         assertNull(resolver.bravePhone("brave:none"))
         assertNull(resolver.bravePhone("brave:blank"))
@@ -292,7 +293,7 @@ class PlaceDetailsResolverTest {
     @Test
     fun `braveRefDetails accepts the brave_place_search alias source`() = runTest {
         source("brave_place_search", braveKey = "b-key")
-        coEvery { brave.placeById("b-key", "brave:abc") } returns bravePlace()
+        coEvery { brave.placeById("b-key", "brave:abc") } returns bravePlace { id = "abc" }
 
         val details = resolver.braveRefDetails("brave:abc")
 
@@ -307,7 +308,7 @@ class PlaceDetailsResolverTest {
         source("brave", braveKey = "  b-key  ")
         // The stub only matches the trimmed key and normalized id, so any untrimmed
         // passthrough to the client fails here instead of silently reaching the network.
-        coEvery { brave.placeById("b-key", "brave:abc") } returns bravePlace()
+        coEvery { brave.placeById("b-key", "brave:abc") } returns bravePlace { id = "abc" }
 
         val details = resolver.braveRefDetails("  brave:  abc  ")
 
@@ -319,6 +320,7 @@ class PlaceDetailsResolverTest {
     fun `braveRefDetails maps id name address phone coordinates and hours`() = runTest {
         source("brave", braveKey = "b-key")
         coEvery { brave.placeById("b-key", "brave:abc") } returns bravePlace {
+            id = "abc"
             name = "  Cafe  "
             lat = 52.0
             lon = 5.01
@@ -329,8 +331,8 @@ class PlaceDetailsResolverTest {
 
         val details = resolver.braveRefDetails("brave:abc")
 
-        // The requested id replaces the client's ephemeral one; fields are trimmed like a
-        // search match, and a Dutch national number is never rewritten.
+        // The returned place id matches the requested id, so its details are accepted as-is;
+        // fields are trimmed like a search match, and a Dutch national number is never rewritten.
         assertEquals("brave:abc", details?.id)
         assertEquals("Cafe", details?.name)
         assertEquals("Street 1", details?.address)
@@ -352,13 +354,28 @@ class PlaceDetailsResolverTest {
         coVerify(exactly = 1) { brave.placeById("b-key", "brave:gone") }
     }
 
+    // BUG-038 item 6: the resolver must not rewrite an unverified id onto returned details.
+    @Test
+    fun `braveRefDetails returns null when the returned place id does not match the requested id`() = runTest {
+        source("brave", braveKey = "b-key")
+        coEvery { brave.placeById("b-key", "brave:abc") } returns bravePlace { id = "ephemeral-1" }
+        coEvery { brave.placeById("b-key", "brave:other") } returns bravePlace { id = "52.0|5.0|Cafe" }
+
+        assertNull(resolver.braveRefDetails("brave:abc"))
+        assertNull(resolver.braveRefDetails("brave:other"))
+        coVerify(exactly = 1) { brave.placeById("b-key", "brave:abc") }
+        coVerify(exactly = 1) { brave.placeById("b-key", "brave:other") }
+    }
+
     @Test
     fun `braveRefDetails returns null for a place without usable coordinates`() = runTest {
         source("brave", braveKey = "b-key")
-        coEvery { brave.placeById("b-key", "brave:no-fix") } returns bravePlace { lat = null }
-        coEvery { brave.placeById("b-key", "brave:nan") } returns bravePlace { lat = Double.NaN }
-        coEvery { brave.placeById("b-key", "brave:no-lon") } returns bravePlace { lon = null }
-        coEvery { brave.placeById("b-key", "brave:inf-lon") } returns bravePlace { lon = Double.POSITIVE_INFINITY }
+        // Each fixture id matches its requested id, so the nulls below come from the
+        // unusable coordinates, not from the id-equality gate.
+        coEvery { brave.placeById("b-key", "brave:no-fix") } returns bravePlace { id = "no-fix"; lat = null }
+        coEvery { brave.placeById("b-key", "brave:nan") } returns bravePlace { id = "nan"; lat = Double.NaN }
+        coEvery { brave.placeById("b-key", "brave:no-lon") } returns bravePlace { id = "no-lon"; lon = null }
+        coEvery { brave.placeById("b-key", "brave:inf-lon") } returns bravePlace { id = "inf-lon"; lon = Double.POSITIVE_INFINITY }
 
         assertNull(resolver.braveRefDetails("brave:no-fix"))
         assertNull(resolver.braveRefDetails("brave:nan"))
@@ -371,7 +388,7 @@ class PlaceDetailsResolverTest {
         source("brave", braveKey = "b-key")
         coEvery { brave.placeById("b-key", "brave:abc") } coAnswers {
             delay(Long.MAX_VALUE)
-            bravePlace()
+            bravePlace { id = "abc" }
         }
 
         val job = launch { resolver.braveRefDetails("brave:abc") }
@@ -567,6 +584,7 @@ class PlaceDetailsResolverTest {
 
     /** Mutable spec for [bravePlace]; body vars keep it clear of LongParameterList. */
     private class BravePlaceFixture {
+        var id: String = "ephemeral-1"
         var name: String = "Аптека 36.6"
         var lat: Double? = 55.751
         var lon: Double? = 37.618
@@ -580,7 +598,7 @@ class PlaceDetailsResolverTest {
     ): com.bydmate.app.agent.poi.BravePlace {
         val fixture = BravePlaceFixture().apply(block)
         return com.bydmate.app.agent.poi.BravePlace(
-            id = "ephemeral-1",
+            id = fixture.id,
             name = fixture.name,
             address = fixture.address,
             latitude = fixture.lat,

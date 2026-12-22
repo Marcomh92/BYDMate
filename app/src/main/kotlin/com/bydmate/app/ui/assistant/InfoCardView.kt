@@ -16,9 +16,11 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.State
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.bydmate.app.assistant.cards.InfoCard
 import com.bydmate.app.assistant.cards.InfoCardButton
@@ -28,8 +30,11 @@ import com.bydmate.app.ui.theme.BydTheme
 
 /**
  * Info card template: the title, then up to three metric tiles or up to two label/value panels,
- * then up to three secondary buttons (Section 4.11). A card with neither metrics nor rows shows
- * the title and its buttons only. Buttons report the tapped button; the view never reads `say`.
+ * then the optional image slot, then up to three secondary buttons (Section 4.11). A card with
+ * neither metrics nor rows shows the title and its buttons only. The image slot renders only
+ * when the card carries an image ref and [imageSlotHeight] is positive, after the metrics/rows
+ * and before the buttons; [imageState] is passed straight to the slot, never loaded here.
+ * Buttons report the tapped button; the view never reads `say`.
  */
 @Composable
 internal fun InfoCardView(
@@ -40,9 +45,14 @@ internal fun InfoCardView(
     onButtonTap: (InfoCardButton) -> Unit,
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
+    imageState: State<CardImageState?>? = null,
+    imageSlotHeight: Dp = 0.dp,
 ) {
     val hasMetrics = card.metrics.isNotEmpty()
     val hasRows = card.rows.isNotEmpty()
+    val hasBody = hasMetrics || hasRows
+    val imageRef = card.imageRef
+    val hasImage = imageRef != null && imageRef.isNotBlank() && imageSlotHeight > 0.dp
     CardFrame(
         title = card.title,
         titleMaxLines = titleMaxLines,
@@ -61,8 +71,16 @@ internal fun InfoCardView(
                 card.rows.forEach { row -> InfoRowPanel(row) }
             }
         }
+        if (hasImage) {
+            Spacer(Modifier.height(if (hasBody) CardDimens.SectionGap else CardDimens.TitleBodyGap))
+            CardImageSlot(
+                imageState = imageState,
+                slotHeight = imageSlotHeight,
+                title = card.title,
+            )
+        }
         if (card.buttons.isNotEmpty()) {
-            Spacer(Modifier.height(if (hasMetrics || hasRows) CardDimens.SectionGap else CardDimens.TitleBodyGap))
+            Spacer(Modifier.height(if (hasBody || hasImage) CardDimens.SectionGap else CardDimens.TitleBodyGap))
             CardButtonGrid(
                 buttons = card.buttons.map { button ->
                     CardButtonItem(label = button.label, primary = false, onClick = { onButtonTap(button) })

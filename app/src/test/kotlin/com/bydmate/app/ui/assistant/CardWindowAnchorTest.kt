@@ -9,17 +9,22 @@ import com.bydmate.app.assistant.cards.CardAction
 import com.bydmate.app.assistant.cards.EntityCard
 import com.bydmate.app.assistant.cards.EntityCardButton
 import com.bydmate.app.assistant.cards.EntityCardSubject
+import com.bydmate.app.assistant.core.AssistantCardPosition
+import com.bydmate.app.assistant.core.AssistantSettings
 import com.bydmate.app.assistant.entities.EntityKind
 import com.bydmate.app.assistant.entities.EntityRef
 import com.bydmate.app.assistant.stage.CardCountdown
 import com.bydmate.app.assistant.stage.CardHideReason
 import com.bydmate.app.assistant.stage.CardSurfaceEvent
 import com.bydmate.app.ui.overlay.OverlayGeometry
+import com.bydmate.app.ui.overlay.OverlayRect
+import java.lang.reflect.Field
 import java.lang.reflect.InvocationHandler
 import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Proxy
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -54,6 +59,12 @@ class CardWindowAnchorTest {
     private val addViewCalls = AtomicInteger(0)
     private val throwOnAddView = AtomicBoolean(false)
 
+    /**
+     * Layout params of the last `addView`; the same params instance is mutated by later
+     * window updates, so its x/y always read the current placement.
+     */
+    private val capturedParams = AtomicReference<WindowManager.LayoutParams?>(null)
+
     /** Every surface event delivered to a `showCard` callback in the current test, in order. */
     private val surfaceEvents: MutableList<CardSurfaceEvent> = ArrayList()
 
@@ -66,6 +77,7 @@ class CardWindowAnchorTest {
             val handler = InvocationHandler { _, method, args ->
                 if (method.name == "addView") {
                     addViewCalls.incrementAndGet()
+                    capturedParams.set(args?.getOrNull(1) as? WindowManager.LayoutParams)
                     if (throwOnAddView.get()) throw UnsupportedOperationException("addView boom")
                     null
                 } else {
@@ -90,11 +102,14 @@ class CardWindowAnchorTest {
         addViewCalls.set(0)
         throwOnAddView.set(false)
         surfaceEvents.clear()
+        capturedParams.set(null)
         context = recordingWindowContext(ApplicationProvider.getApplicationContext())
+        AssistantSettings.from(context.applicationContext).setCardPosition(AssistantCardPosition.BELOW)
     }
 
     @After
     fun tearDown() {
+        AssistantSettings.from(context.applicationContext).setCardPosition(AssistantCardPosition.BELOW)
         ShadowSettings.setCanDrawOverlays(false)
     }
 
@@ -112,6 +127,21 @@ class CardWindowAnchorTest {
 
     /** Roomy anchor: pill and dialog end at 320 px of a 1280 px screen. */
     private val roomy = OverlayGeometry(x = 16, pillBottomY = 200, dialogBottomY = 320, screenHeightPx = 1_280)
+
+    /**
+     * Measured anchor on a fully published 1000x1280 density-1 frame: pill (16,400,200,50).
+     * Above it a card lands at (16,16) 480 px wide; below it at (16,458) — independent of the
+     * Robolectric display metrics, which only fill the profile fallback.
+     */
+    private val measuredAnchor = OverlayGeometry(
+        x = 16,
+        pillBottomY = 450,
+        dialogBottomY = 450,
+        screenHeightPx = 1_280,
+        screenWidthPx = 1_000,
+        density = 1f,
+        pillRect = OverlayRect(16, 400, 200, 50),
+    )
 
     @Test
     fun `showCard without any anchor returns false and attaches nothing`() {
@@ -258,6 +288,102 @@ class CardWindowAnchorTest {
         assertFalse(window.showCard(entityCard(), countdown()) {})
         assertEquals(0, addViewCalls.get())
     }
+
+    @Test
+    fun `showCard places the card at the preferred above position from settings`() {
+        AssistantSettings.from(context.applicationContext).setCardPosition(AssistantCardPosition.ABOVE)
+        val window = CardWindow(context)
+        window.onAnchor(measuredAnchor)
+
+        assertTrue(window.showCard(entityCard("k1"), countdown()) {})
+
+        val params = capturedParams.get()
+        assertEquals(16, params?.x)
+        assertEquals(16, params?.y)
+        assertEquals(480, params?.width)
+    }
+
+    @Test
+    fun `anchor update rereads the preferred position from settings`() {
+        val window = CardWindow(context)
+        window.onAnchor(measuredAnchor)
+        assertTrue(window.showCard(entityCard("k1"), countdown()) {})
+        assertEquals(458, capturedParams.get()?.y)
+
+        AssistantSettings.from(context.applicationContext).setCardPosition(AssistantCardPosition.ABOVE)
+        window.onAnchor(measuredAnchor)
+
+        assertEquals("the new preference moves the visible card above the anchor", 16, capturedParams.get()?.y)
+    }
+
+    @Test
+    fun `show, anchor update and hide leave the stored card and pill positions untouched`() {
+        val settings = AssistantSettings.from(context.applicationContext)
+        settings.setCardPosition(AssistantCardPosition.ABOVE)
+        settings.setPillPosition(123, 456)
+        val window = CardWindow(context)
+        window.onAnchor(measuredAnchor)
+        assertTrue(window.showCard(entityCard("k1"), countdown()) {})
+        window.onAnchor(measuredAnchor)
+        window.hideCard("k1", CardHideReason.CLOSED)
+
+        assertEquals(AssistantCardPosition.ABOVE, settings.cardPosition())
+        assertEquals(123, settings.pillX())
+        assertEquals(456, settings.pillY())
+    }
+
+    /**
+     * Seeds the private in-memory drag offset the way the Compose `cardDrag` gesture would
+     * (reflection only, no production visibility change), so the reset/preserve wiring in
+     * `onAnchor`/`showLocked`/`dismiss` is observable through the captured window params.
+     */
+    private fun seedDragOffset(window: CardWindow, xPx: Float, yPx: Float) {
+        dragField("dragOffsetXPx").setFloat(window, xPx)
+        dragField("dragOffsetYPx").setFloat(window, yPx)
+    }
+
+    private fun dragOffsetX(window: CardWindow): Float = dragField("dragOffsetXPx").getFloat(window)
+
+    private fun dragOffsetY(window: CardWindow): Float = dragField("dragOffsetYPx").getFloat(window)
+
+    private fun dragField(name: String): Field =
+        CardWindow::class.java.getDeclaredField(name).apply { isAccessible = true }
+
+    @Test
+    fun `drag offset is preserved across anchor updates and reset on show and dismiss`() {
+        val window = CardWindow(context)
+        window.onAnchor(measuredAnchor)
+        assertTrue(window.showCard(entityCard("k1"), countdown()) {})
+        assertEquals(16, capturedParams.get()?.x)
+        assertEquals(458, capturedParams.get()?.y)
+
+        // A seeded drag offset survives an anchor update: onAnchor reapplies it to the
+        // (unchanged) base and writes the renormalized offset back.
+        seedDragOffset(window, 40f, 20f)
+        window.onAnchor(measuredAnchor)
+        assertEquals(56, capturedParams.get()?.x)
+        assertEquals(478, capturedParams.get()?.y)
+        assertEquals(40f, dragOffsetX(window), 0.001f)
+        assertEquals(20f, dragOffsetY(window), 0.001f)
+
+        // Showing a new card resets the offset: the window returns to the base placement.
+        assertTrue(window.showCard(entityCard("k2"), countdown()) {})
+        assertEquals(16, capturedParams.get()?.x)
+        assertEquals(458, capturedParams.get()?.y)
+        assertEquals(0f, dragOffsetX(window), 0.001f)
+        assertEquals(0f, dragOffsetY(window), 0.001f)
+
+        // Dismissing through a no-room anchor also clears the offset before the next show.
+        seedDragOffset(window, 40f, 20f)
+        window.onAnchor(noRoom)
+        assertEquals(0f, dragOffsetX(window), 0.001f)
+        assertEquals(0f, dragOffsetY(window), 0.001f)
+
+        window.onAnchor(measuredAnchor)
+        assertTrue(window.showCard(entityCard("k3"), countdown()) {})
+        assertEquals(16, capturedParams.get()?.x)
+        assertEquals(458, capturedParams.get()?.y)
+    }
 }
 
 /*
@@ -269,7 +395,15 @@ class CardWindowAnchorTest {
  * failure, reports AttachFailed for a posted attach failure, Dismissed only for a
  * still-visible card destroyed by a no-room anchor, and is released per card id by
  * hideCard (a replaced card's hide never drops its replacement's callback).
+ * Placement: showCard reads the preferred side from AssistantSettings.cardPosition (an
+ * ABOVE preference attaches above the measured anchor), an anchor update re-reads it (a
+ * settings change moves the visible card), and show/anchor/hide never overwrite the stored
+ * card position or a pre-seeded pill position. Drag wiring: a reflection-seeded drag
+ * offset is preserved/reapplied across onAnchor, reset by a new showCard, and cleared by
+ * the no-room dismissal — the gesture itself needs a live composition and its math is
+ * covered at the pure placeCardLayout seam (CardPlaceLayoutTest); no existing assertion
+ * changed.
  * Bugs Documented: none (no production defect found while writing these tests).
  * Fakes Updated: none shared (recording WindowManager proxy local to this file).
- * Review Status: not yet reviewed.
+ * Review Status: reviewed round 1; findings fixed in the fix round.
  */

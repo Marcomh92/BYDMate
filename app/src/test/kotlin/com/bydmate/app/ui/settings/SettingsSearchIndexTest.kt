@@ -243,6 +243,7 @@ class SettingsSearchIndexTest {
             "assistant_cards",
             "assistant_card_seconds",
             "assistant_card_text_size",
+            "assistant_card_position",
             "assistant_confirm_all_calls",
             "assistant_announce_calls",
             "assistant_capture_navigator_text",
@@ -264,9 +265,63 @@ class SettingsSearchIndexTest {
         assertSearchFinds("Always confirm calls", "assistant_confirm_all_calls")
         assertSearchFinds("Earlier today", "assistant_earlier_today")
         assertSearchFinds("Card text size", "assistant_card_text_size")
+        assertSearchFinds("Card position", "assistant_card_position")
         assertSearchFinds("announce calls", "assistant_announce_calls")
         assertSearchFinds("Capture navigation texts", "assistant_capture_navigator_text")
         assertSearchFinds("dump", "assistant_capture_navigator_text")
+    }
+
+    @Test
+    fun `assistant card position entry lands on the assistant root page like card text size`() {
+        val entry = entryById("assistant_card_position")
+        val root = SettingsDestination(SettingsSection.ASSISTANT)
+        assertEquals(root, entry.destination)
+        assertNull("subpage of assistant_card_position", entry.destination.subpage)
+        assertEquals(entryById("assistant_card_text_size").destination, entry.destination)
+        assertEquals("Card position", entry.titleEn)
+        assertEquals(
+            "\u041f\u043e\u043b\u043e\u0436\u0435\u043d\u0438\u0435 \u043a\u0430\u0440\u0442\u043e\u0447\u043a\u0438",
+            entry.titleRu,
+        )
+        assertTrue(
+            "keywords of assistant_card_position: ${entry.keywords}",
+            entry.keywords.containsAll(listOf("position", "placement", "below", "above", "left", "right")),
+        )
+        assertTrue(
+            "russian keywords of assistant_card_position: ${entry.keywords}",
+            entry.keywords.containsAll(
+                listOf(
+                    "\u043f\u043e\u043b\u043e\u0436\u0435\u043d\u0438\u0435",
+                    "\u043f\u043e\u0437\u0438\u0446\u0438\u044f",
+                    "\u0440\u0430\u0441\u043f\u043e\u043b\u043e\u0436\u0435\u043d\u0438\u0435",
+                    "\u043a\u0430\u0440\u0442\u043e\u0447\u043a\u0430",
+                    "\u0441\u043d\u0438\u0437\u0443",
+                    "\u0441\u0432\u0435\u0440\u0445\u0443",
+                    "\u0441\u043b\u0435\u0432\u0430",
+                    "\u0441\u043f\u0440\u0430\u0432\u0430",
+                ),
+            ),
+        )
+    }
+
+    @Test
+    fun `card position is findable by english titles keywords and option names`() {
+        // The exact "Card position" title query already lives in the P5 findability list above.
+        listOf("card position", "position", "placement", "below", "above", "left", "right").forEach {
+            assertSearchFinds(it, "assistant_card_position")
+        }
+    }
+
+    @Test
+    fun `card position is findable by russian title and option keywords`() {
+        assertSearchFinds(
+            "\u043f\u043e\u043b\u043e\u0436\u0435\u043d\u0438\u0435 \u043a\u0430\u0440\u0442\u043e\u0447\u043a\u0438",
+            "assistant_card_position",
+        )
+        assertSearchFinds("\u0441\u043d\u0438\u0437\u0443", "assistant_card_position")
+        assertSearchFinds("\u0441\u0432\u0435\u0440\u0445\u0443", "assistant_card_position")
+        assertSearchFinds("\u0441\u043b\u0435\u0432\u0430", "assistant_card_position")
+        assertSearchFinds("\u0441\u043f\u0440\u0430\u0432\u0430", "assistant_card_position")
     }
 
     @Test

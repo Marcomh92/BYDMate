@@ -20,6 +20,12 @@ object ContactNormalizer {
     private val NON_DIGITS = Regex("\\D+")
 
     /**
+     * Trunk-zero group `(0)` of an international number; duplicated in `PhoneNumbers` so
+     * `agent/contacts` stays free of an `assistant/core` dependency.
+     */
+    private val TRUNK_ZERO_GROUP = Regex("\\(\\s*0\\s*\\)")
+
+    /**
      * Endings stripped (once, longest first) to build a stem candidate. The leftover must keep at
      * least [MIN_STEM] letters, otherwise the word has no stem candidate beyond itself.
      */
@@ -43,14 +49,24 @@ object ContactNormalizer {
 
     /**
      * Matching/deduplication key of [number]: only digits survive; a 10-digit Russian number and
-     * an 11-digit one starting with 8 both become `+7…`. Anything else keeps its digits with a
-     * `+` prefix, or is empty when there are no digits at all.
+     * an 11-digit one starting with 8 both become `+7…`. An international number (trimmed input
+     * starting with `+` or `00`) first loses its trunk-zero group `(0)`, and a leading `00` turns
+     * into `+`, so `+31 (0)6 12345678`, `0031 (0)6 12345678` and `+31612345678` all key as
+     * `+31612345678`, matching the digits `PhoneNumbers.dialString` dials; domestic forms such as
+     * `8 (916) 123-45-67` are untouched. Anything else keeps its digits with a `+` prefix, or is
+     * empty when there are no digits at all.
      *
      * This key is for comparisons only and is never dialed: the dialed string comes from
      * `PhoneNumbers.dialString`, which never adds or replaces a country code.
      */
     fun normalizeNumber(number: String): String {
-        val digits = number.replace(NON_DIGITS, "")
+        val trimmed = number.trim()
+        val withoutTrunk = when {
+            trimmed.startsWith("+") -> trimmed.replace(TRUNK_ZERO_GROUP, "")
+            trimmed.startsWith("00") -> "+" + trimmed.drop(2).replace(TRUNK_ZERO_GROUP, "")
+            else -> trimmed
+        }
+        val digits = withoutTrunk.replace(NON_DIGITS, "")
         if (digits.isEmpty()) return ""
         return when {
             digits.length == 10 -> "+7$digits"

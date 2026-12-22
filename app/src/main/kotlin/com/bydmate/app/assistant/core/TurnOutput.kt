@@ -149,6 +149,18 @@ data class TurnOutput(
     val capabilityScope: CapabilityScope?,
     /** Diagnostics for this turn (Section 4.18); the Stage adds its own events. */
     val trace: TurnTrace,
+    /**
+     * Conversation id whose LLM rounds belong to this turn (the session transcript session id);
+     * empty only when no conversation identity was known when the output was built (for example
+     * a companion `cancelled`/`failed` factory output before any live conversation exists).
+     */
+    val sessionId: String = "",
+    /**
+     * Session transcript chain of this turn: the conversation context sent to the LLM API, which
+     * a compaction successor inherits and which is replaced by the idle timeout and model-facing
+     * setting changes. Empty means the recorder uses [sessionId] (or the active chain).
+     */
+    val chainId: String = "",
 ) {
     companion object {
         /** Defensive output for a turn cancelled before the runner produced its own. */

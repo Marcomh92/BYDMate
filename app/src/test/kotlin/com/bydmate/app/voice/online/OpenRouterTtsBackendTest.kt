@@ -15,6 +15,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Before
@@ -61,28 +62,6 @@ class OpenRouterTtsBackendTest {
         return buf.array()
     }
 
-    /** Minimal valid mono PCM16 WAV (16kHz, 2 samples) -- just enough for WavCodec.decodeWav. */
-    private fun minimalWav(): ByteArray {
-        val data = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN)
-            .putShort(1000).putShort(-1000).array()
-        val out = ByteArrayOutputStream()
-        out.write("RIFF".toByteArray(Charsets.US_ASCII))
-        out.write(leInt(4 + (8 + 16) + (8 + data.size)))
-        out.write("WAVE".toByteArray(Charsets.US_ASCII))
-        out.write("fmt ".toByteArray(Charsets.US_ASCII))
-        out.write(leInt(16))
-        out.write(leShort(1)) // PCM
-        out.write(leShort(1)) // mono
-        out.write(leInt(16_000))
-        out.write(leInt(16_000 * 2))
-        out.write(leShort(2))
-        out.write(leShort(16))
-        out.write("data".toByteArray(Charsets.US_ASCII))
-        out.write(leInt(data.size))
-        out.write(data)
-        return out.toByteArray()
-    }
-
     @Test
     fun `configured is true when OpenRouter connection is resolved`() = runTest {
         stubConnection()
@@ -125,13 +104,13 @@ class OpenRouterTtsBackendTest {
         server.enqueue(MockResponse()
             .addHeader("Content-Type", "audio/pcm;rate=24000;channels=1")
             .setBody(Buffer().write(rawPcm16())))
-        backend.synthesize("привет", TtsGender.MALE)
+        backend.bind(TtsGender.MALE).synthesize("privet")
         val req = server.takeRequest()
         assertEquals("/api/v1/audio/speech", req.path)
         assertEquals("Bearer sk-abc", req.getHeader("Authorization"))
         val sent = JSONObject(req.body.readUtf8())
         assertEquals("google/gemini-3.8-flash-tts", sent.getString("model"))
-        assertEquals("привет", sent.getString("input"))
+        assertEquals("privet", sent.getString("input"))
         assertEquals("Charon", sent.getString("voice"))
         assertEquals("pcm", sent.getString("response_format"))
     }
@@ -142,7 +121,7 @@ class OpenRouterTtsBackendTest {
         server.enqueue(MockResponse()
             .addHeader("Content-Type", "audio/pcm;rate=24000;channels=1")
             .setBody(Buffer().write(rawPcm16())))
-        backend.synthesize("привет", TtsGender.FEMALE)
+        backend.bind(TtsGender.FEMALE).synthesize("privet")
         val sent = JSONObject(server.takeRequest().body.readUtf8())
         assertEquals("Kore", sent.getString("voice"))
     }
@@ -153,7 +132,7 @@ class OpenRouterTtsBackendTest {
         server.enqueue(MockResponse()
             .addHeader("Content-Type", "audio/pcm;rate=22050;channels=1")
             .setBody(Buffer().write(rawPcm16(200))))
-        val pcm = backend.synthesize("привет", TtsGender.MALE)
+        val pcm = backend.bind(TtsGender.MALE).synthesize("privet")
         assertEquals(22_050, pcm.sampleRate)
         assertEquals(200, pcm.samples.size)
     }
@@ -187,7 +166,7 @@ class OpenRouterTtsBackendTest {
         server.enqueue(MockResponse()
             .addHeader("Content-Type", "audio/wav")
             .setBody(Buffer().write(wavOf(numSamples = 200, rate = 22_050))))
-        val pcm = backend.synthesize("привет", TtsGender.MALE)
+        val pcm = backend.bind(TtsGender.MALE).synthesize("privet")
         assertEquals(22_050, pcm.sampleRate)
         assertEquals(200, pcm.samples.size)
     }
@@ -199,7 +178,7 @@ class OpenRouterTtsBackendTest {
             .setResponseCode(400)
             .setBody("""{"error":{"message":"ZodError: invalid response_format"}}"""))
         try {
-            backend.synthesize("привет", TtsGender.MALE)
+            backend.bind(TtsGender.MALE).synthesize("privet")
             fail("expected synthesize to throw")
         } catch (e: IOException) {
             assertTrue("message should contain 400", e.message!!.contains("400"))
@@ -214,7 +193,7 @@ class OpenRouterTtsBackendTest {
         val body = "x".repeat(1_200) + "TAIL_MARKER"
         server.enqueue(MockResponse().setResponseCode(404).setBody(body))
         try {
-            backend.synthesize("привет", TtsGender.MALE)
+            backend.bind(TtsGender.MALE).synthesize("privet")
             fail("expected synthesize to throw")
         } catch (e: IOException) {
             assertTrue("message should contain 404", e.message!!.contains("404"))
@@ -223,13 +202,13 @@ class OpenRouterTtsBackendTest {
     }
 
     @Test
-    fun `synthesize throws without a network call when OpenRouter is not configured`() = runTest {
+    fun `bind throws without a network call when OpenRouter is not configured`() = runTest {
         coEvery { connections.get(LlmConnectionResolver.ID_OPENROUTER) } returns null
         try {
-            backend.synthesize("привет", TtsGender.MALE)
-            fail("expected synthesize to throw")
+            backend.bind(TtsGender.MALE)
+            fail("expected bind to throw")
         } catch (e: IOException) {
-            // expected
+            assertTrue(e.message!!.contains("connection not configured"))
         }
         assertEquals(0, server.requestCount)
     }
@@ -242,7 +221,7 @@ class OpenRouterTtsBackendTest {
         server.enqueue(MockResponse()
             .addHeader("Content-Type", "audio/pcm;rate=22050;channels=1")
             .setBody(Buffer().write(rawPcm16())))
-        val pcm = backend.synthesize("тест", TtsGender.MALE)
+        val pcm = backend.bind(TtsGender.MALE).synthesize("test")
         assertEquals(22_050, pcm.sampleRate)
     }
 
@@ -252,7 +231,7 @@ class OpenRouterTtsBackendTest {
         server.enqueue(MockResponse()
             .addHeader("Content-Type", "audio/pcm; rate = 22050; channels=1")
             .setBody(Buffer().write(rawPcm16())))
-        val pcm = backend.synthesize("тест", TtsGender.MALE)
+        val pcm = backend.bind(TtsGender.MALE).synthesize("test")
         assertEquals(22_050, pcm.sampleRate)
     }
 
@@ -262,7 +241,7 @@ class OpenRouterTtsBackendTest {
         server.enqueue(MockResponse()
             .addHeader("Content-Type", "application/octet-stream")
             .setBody(Buffer().write(rawPcm16())))
-        val pcm = backend.synthesize("тест", TtsGender.MALE)
+        val pcm = backend.bind(TtsGender.MALE).synthesize("test")
         assertEquals(24_000, pcm.sampleRate)
     }
 
@@ -274,16 +253,17 @@ class OpenRouterTtsBackendTest {
             .addHeader("Content-Type", "audio/pcm;rate=24000;channels=1")
             .setBody(Buffer().write(tiny)))
         try {
-            backend.synthesize("тест", TtsGender.MALE)
+            backend.bind(TtsGender.MALE).synthesize("test")
             fail("expected IOException for audio smaller than MIN_AUDIO_BYTES")
         } catch (e: IOException) {
             assertTrue("message should mention 'empty audio'", e.message!!.contains("empty audio"))
         }
     }
 
-    // Switching the voice in settings must apply to the very next spoken sentence without rebuilding the backend.
+    // Bind captures the voice once: flipping the source after bind must not change the bound
+    // request, while a fresh bind picks the new voice up.
     @Test
-    fun `synthesize reads voiceFor on every call so voice changes apply immediately`() = runTest {
+    fun `bound speech keeps the voice captured at bind when voiceFor flips afterwards`() = runTest {
         stubConnection()
         var male = "Charon"
         val dynamicBackend = OpenRouterTtsBackend(
@@ -300,19 +280,22 @@ class OpenRouterTtsBackendTest {
             .addHeader("Content-Type", "audio/pcm;rate=24000;channels=1")
             .setBody(Buffer().write(rawPcm16())))
 
-        dynamicBackend.synthesize("раз", TtsGender.MALE)
+        val bound = dynamicBackend.bind(TtsGender.MALE)
+        male = "Puck"
+        bound.synthesize("one")
         val firstSent = JSONObject(server.takeRequest().body.readUtf8())
         assertEquals("Charon", firstSent.getString("voice"))
 
-        male = "Puck"
-        dynamicBackend.synthesize("два", TtsGender.MALE)
+        dynamicBackend.bind(TtsGender.MALE).synthesize("two")
         val secondSent = JSONObject(server.takeRequest().body.readUtf8())
         assertEquals("Puck", secondSent.getString("voice"))
     }
 
-    // Stale voiceIdentity would make the phrase cache replay audio synthesized with the previous voice.
+    // The bound identity is the snapshot the phrase cache keys on: it must not drift when the
+    // voice preference changes after bind, and a fresh bind must name the new voice.
     @Test
-    fun `voiceIdentity tracks current voiceFor result and contains the model`() = runTest {
+    fun `bound identity is captured at bind and contains the model`() = runTest {
+        stubConnection()
         var male = "Charon"
         val model = "google/gemini-3.8-flash-tts"
         val dynamicBackend = OpenRouterTtsBackend(
@@ -323,13 +306,52 @@ class OpenRouterTtsBackendTest {
             connections = connections,
         )
 
-        val before = dynamicBackend.voiceIdentity(TtsGender.MALE)
+        val bound = dynamicBackend.bind(TtsGender.MALE)
         male = "Puck"
-        val after = dynamicBackend.voiceIdentity(TtsGender.MALE)
+        val after = dynamicBackend.bind(TtsGender.MALE).identity
 
-        assertNotEquals(before, after)
-        assertTrue(before.contains(model))
-        assertTrue(after.contains(model))
+        assertNotEquals(bound.identity, after)
+        assertTrue(bound.identity!!.contains(model))
+        assertTrue(bound.identity!!.contains("|Charon|"))
+        assertTrue(after!!.contains("|Puck|"))
+    }
+
+    @Test
+    fun `synthesize throws on a non-numeric rate in the content type`() = runTest {
+        stubConnection()
+        server.enqueue(MockResponse()
+            .addHeader("Content-Type", "audio/pcm;rate=abc;channels=1")
+            .setBody(Buffer().write(rawPcm16())))
+        try {
+            backend.bind(TtsGender.MALE).synthesize("test")
+            fail("expected IOException for an invalid sample rate")
+        } catch (e: IOException) {
+            assertTrue(e.message!!.contains("invalid sample rate"))
+        }
+    }
+
+    @Test
+    fun `http errors are bounded at 2000 chars and redact the api key`() = runTest {
+        stubConnection(apiKey = "sk-secret-key")
+        server.enqueue(MockResponse().setResponseCode(500).setBody("echo sk-secret-key " + "x".repeat(3_000)))
+        try {
+            backend.bind(TtsGender.MALE).synthesize("test")
+            fail("expected synthesize to throw")
+        } catch (e: IOException) {
+            assertFalse(e.message!!.contains("sk-secret-key"))
+            assertTrue(e.message!!.contains("[redacted]"))
+            assertTrue("message was ${e.message!!.length} chars", e.message!!.length <= 2_100)
+        }
+    }
+
+    @Test
+    fun `bound speech is unary with the openrouter identity and the unary deadline`() = runTest {
+        stubConnection()
+        val bound = backend.bind(TtsGender.MALE)
+        assertEquals("gemini", bound.backendId)
+        assertEquals("openrouter|google/gemini-3.8-flash-tts|Charon|pcm|ru", bound.identity)
+        assertNull(bound.capabilities)
+        assertEquals(TtsTimeouts.UNARY_MS, bound.firstChunkDeadlineMs)
     }
 
     // Seed uses the OpenRouter speech endpoint and returns 24 kHz headerless PCM that must play at the right pitch.
@@ -348,7 +370,7 @@ class OpenRouterTtsBackendTest {
             .addHeader("Content-Type", "audio/pcm;rate=24000;channels=1")
             .setBody(Buffer().write(rawPcm16(200))))
 
-        val pcm = seedBackend.synthesize("привет", TtsGender.MALE)
+        val pcm = seedBackend.bind(TtsGender.MALE).synthesize("privet")
 
         val req = server.takeRequest()
         assertEquals("/api/v1/audio/speech", req.path)

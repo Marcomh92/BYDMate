@@ -100,7 +100,7 @@ class CloudTtsChirpBackendTest {
         server.enqueue(wavResponse())
         val backend = backend(language = VoiceLanguage.AR)
 
-        val pcm = backend.synthesize("hello", TtsGender.FEMALE)
+        val pcm = backend.bind(TtsGender.FEMALE).synthesize("hello")
 
         val req = server.takeRequest(5, TimeUnit.SECONDS)!!
         assertEquals(fakeKey, req.getHeader("x-goog-api-key"))
@@ -145,7 +145,7 @@ class CloudTtsChirpBackendTest {
     fun `wav at a mismatched rate is resampled to 24k`() = runTest {
         server.enqueue(wavResponse(samples = FloatArray(160) { 0.25f }, rate = 16_000))
 
-        val pcm = backend().synthesize("hello", TtsGender.MALE)
+        val pcm = backend().bind(TtsGender.MALE).synthesize("hello")
 
         assertEquals(24_000, pcm.sampleRate)
         // 16k -> 24k upsampling of 160 frames lands near 240 frames; the resampler may trim
@@ -164,7 +164,7 @@ class CloudTtsChirpBackendTest {
         )
 
         val error = try {
-            backend().synthesize("hello", TtsGender.MALE)
+            backend().bind(TtsGender.MALE).synthesize("hello")
             error("expected IOException")
         } catch (e: IOException) {
             e
@@ -185,7 +185,7 @@ class CloudTtsChirpBackendTest {
                     ),
                 )
                 val error = try {
-                    backend().synthesize("hello", TtsGender.MALE)
+                    backend().bind(TtsGender.MALE).synthesize("hello")
                     error("expected failure")
                 } catch (e: GoogleSetupException) {
                     e
@@ -200,7 +200,7 @@ class CloudTtsChirpBackendTest {
     fun `plain-text 403 naming a reason still maps, a 500 with the same text stays generic`() = runTest {
         server.enqueue(MockResponse().setResponseCode(403).setBody("Forbidden: API_KEY_SERVICE_BLOCKED"))
         val setup = try {
-            backend().synthesize("hello", TtsGender.MALE)
+            backend().bind(TtsGender.MALE).synthesize("hello")
             error("expected failure")
         } catch (e: GoogleSetupException) {
             e
@@ -209,7 +209,7 @@ class CloudTtsChirpBackendTest {
 
         server.enqueue(MockResponse().setResponseCode(500).setBody("API_KEY_SERVICE_BLOCKED"))
         val generic = try {
-            backend().synthesize("hello", TtsGender.MALE)
+            backend().bind(TtsGender.MALE).synthesize("hello")
             error("expected failure")
         } catch (e: IOException) {
             e
@@ -219,10 +219,12 @@ class CloudTtsChirpBackendTest {
     }
 
     @Test
-    fun `chirp reports whole-clause chunks so the router grants the longer first-chunk budget`() = runTest {
-        val caps = backend().streamCapabilities()!!
-        assertTrue(caps.wholeClausePerChunk)
+    fun `chirp reports whole-message chunks so the router grants the longer first-chunk budget`() = runTest {
+        val bound = backend().bind(TtsGender.MALE)
+        val caps = bound.capabilities!!
+        assertTrue(caps.wholeMessagePerChunk)
         assertEquals(24_000, caps.sampleRate)
+        assertEquals(TtsTimeouts.UNARY_MS, bound.firstChunkDeadlineMs)
     }
 
     @Test
@@ -230,7 +232,7 @@ class CloudTtsChirpBackendTest {
         server.enqueue(MockResponse().setResponseCode(500).setBody("boom $fakeKey ${"x".repeat(3_000)}"))
 
         val error = try {
-            backend().synthesize("hello", TtsGender.MALE)
+            backend().bind(TtsGender.MALE).synthesize("hello")
             error("expected IOException")
         } catch (e: IOException) {
             e
@@ -239,58 +241,56 @@ class CloudTtsChirpBackendTest {
         assertTrue(error.message!!.startsWith("Chirp TTS HTTP 500"))
         assertFalse("error must never carry the key", error.message!!.contains(fakeKey))
         assertTrue(error.message!!.contains("[redacted]"))
+        assertTrue("message was ${error.message!!.length} chars", error.message!!.length <= 2_100)
     }
 
     @Test
-    fun `synthesizeStream delivers exactly one chunk for the clause`() = runTest {
+    fun `synthesizeStream delivers exactly one chunk for the whole message`() = runTest {
         server.enqueue(wavResponse())
         val chunks = Collections.synchronizedList(mutableListOf<SpeechChunk>())
 
-        backend().synthesizeStream(
-            SpeechRequest(
-                text = "hello clause",
-                clauseId = 7,
-                gender = TtsGender.MALE,
-                locale = null,
-                model = "",
-                voice = "",
-            ),
-        ) { chunk -> chunks += chunk }
+        backend().bind(TtsGender.MALE).synthesizeStream(
+            SpeechRequest(text = "hello clause", messageId = 7),
+            SpeechChunkSink { chunk -> chunks += chunk },
+        )
 
         assertEquals(1, chunks.size)
-        assertEquals(7, chunks[0].clauseId)
+        assertEquals(7, chunks[0].messageId)
         assertEquals(0, chunks[0].chunkIndex)
         assertEquals(24_000, chunks[0].sampleRate)
         assertEquals(200, chunks[0].samples.size)
+        assertTrue(chunks[0].samples.isNotEmpty())
     }
 
+    // The request carries no voice: the bound speech's captured voice decides, even if the
+    // voice preference flips after bind.
     @Test
-    fun `synthesizeStream uses the explicit request voice over the gender default`() = runTest {
+    fun `bound speech keeps the voice captured at bind when voiceFor flips afterwards`() = runTest {
         server.enqueue(wavResponse())
         val chunks = Collections.synchronizedList(mutableListOf<SpeechChunk>())
+        var female = "Kore"
+        val backend = backend(voiceFor = { if (it == TtsGender.MALE) "Charon" else female })
+        val bound = backend.bind(TtsGender.FEMALE)
+        female = "Puck"
 
-        backend().synthesizeStream(
-            SpeechRequest(
-                text = "hello clause",
-                clauseId = 3,
-                gender = TtsGender.FEMALE,
-                locale = null,
-                model = "",
-                voice = "Charon",
-            ),
-        ) { chunk -> chunks += chunk }
+        bound.synthesizeStream(
+            SpeechRequest(text = "hello clause", messageId = 3),
+            SpeechChunkSink { chunk -> chunks += chunk },
+        )
 
         val req = server.takeRequest(5, TimeUnit.SECONDS)!!
         val sent = JSONObject(req.body.readUtf8())
-        assertEquals("en-US-Chirp3-HD-Charon", sent.getJSONObject("voice").getString("name"))
+        assertEquals("en-US-Chirp3-HD-Kore", sent.getJSONObject("voice").getString("name"))
+        assertEquals("chirp|texttospeech|en-US-Chirp3-HD-Kore|linear16|24000", bound.identity)
         assertEquals(1, chunks.size)
     }
 
     @Test
-    fun `streaming capability advertises 24k without word alignment for prefetch`() = runTest {
-        val caps = backend().streamCapabilities()
+    fun `bound capability advertises 24k whole-message-per-chunk for prefetch`() = runTest {
+        val bound = backend().bind(TtsGender.MALE)
 
-        assertEquals(StreamCapabilities(24_000, wordAlignment = false, wholeClausePerChunk = true), caps)
+        assertEquals(OnlineProviderCatalog.CHIRP, bound.backendId)
+        assertEquals(StreamCapabilities(24_000, wholeMessagePerChunk = true), bound.capabilities)
     }
 
     @Test
@@ -300,9 +300,9 @@ class CloudTtsChirpBackendTest {
     }
 
     @Test
-    fun `synthesize without a google connection fails before any request`() = runTest {
+    fun `bind without a google connection fails before any request`() = runTest {
         val error = try {
-            backend(withKey = false).synthesize("hello", TtsGender.MALE)
+            backend(withKey = false).bind(TtsGender.MALE)
             error("expected IOException")
         } catch (e: IOException) {
             e
@@ -313,10 +313,10 @@ class CloudTtsChirpBackendTest {
     }
 
     @Test
-    fun `voiceIdentity carries the full voice name and changes with voice and language`() = runTest {
-        val enMale = backend(language = VoiceLanguage.EN).voiceIdentity(TtsGender.MALE)
-        val enFemale = backend(language = VoiceLanguage.EN).voiceIdentity(TtsGender.FEMALE)
-        val ruMale = backend(language = VoiceLanguage.RU).voiceIdentity(TtsGender.MALE)
+    fun `bound identity carries the full voice name and changes with voice and language`() = runTest {
+        val enMale = backend(language = VoiceLanguage.EN).bind(TtsGender.MALE).identity
+        val enFemale = backend(language = VoiceLanguage.EN).bind(TtsGender.FEMALE).identity
+        val ruMale = backend(language = VoiceLanguage.RU).bind(TtsGender.MALE).identity
 
         assertEquals("chirp|texttospeech|en-US-Chirp3-HD-Charon|linear16|24000", enMale)
         assertEquals("chirp|texttospeech|en-US-Chirp3-HD-Kore|linear16|24000", enFemale)
@@ -330,7 +330,7 @@ class CloudTtsChirpBackendTest {
     fun `malformed response and missing audio fail with chirp errors`() = runTest {
         server.enqueue(MockResponse().setBody("not json"))
         val first = try {
-            backend().synthesize("hello", TtsGender.MALE)
+            backend().bind(TtsGender.MALE).synthesize("hello")
             error("expected IOException")
         } catch (e: IOException) {
             e
@@ -339,7 +339,7 @@ class CloudTtsChirpBackendTest {
 
         server.enqueue(MockResponse().setBody("""{"audioContent":""}"""))
         val second = try {
-            backend().synthesize("hello", TtsGender.MALE)
+            backend().bind(TtsGender.MALE).synthesize("hello")
             error("expected IOException")
         } catch (e: IOException) {
             e
@@ -375,7 +375,7 @@ class CloudTtsChirpBackendTest {
             .build()
         val chirp = backend(http = http)
 
-        val job = launch(Dispatchers.IO) { chirp.synthesize("hello", TtsGender.MALE) }
+        val job = launch(Dispatchers.IO) { chirp.bind(TtsGender.MALE).synthesize("hello") }
         assertTrue("server never received request", server.takeRequest(5, TimeUnit.SECONDS) != null)
         delay(200)
         job.cancel()

@@ -125,6 +125,9 @@ private const val ROUTE_INAPP_CHANGELOG = "inapp_changelog"
 private const val ROUTE_INAPP_GUIDE = "inapp_guide"
 private const val ROUTE_YEAR_IN_REVIEW = "year_in_review_2026"
 
+/** Route of the debug screen listing the last assistant session transcript chains. */
+internal const val ROUTE_SESSION_TRANSCRIPTS = "session_transcripts"
+
 enum class Screen(val route: String, val labelRes: Int, val icon: ImageVector) {
     Dashboard("dashboard", R.string.nav_tab_dashboard, Icons.Outlined.Home),
     Tech("tech_panel", R.string.tech_title, Icons.Outlined.DirectionsCar),
@@ -626,6 +629,9 @@ private fun AppNavHost(
             SettingsScreen(
                 onNavigateToAgentChat = { navController.navigate("agent_chat") },
                 onNavigateToVoiceJournal = { navController.navigate("voice_journal") },
+                onNavigateToSessionTranscripts = {
+                    navController.navigate(ROUTE_SESSION_TRANSCRIPTS) { launchSingleTop = true }
+                },
                 onNavigateToTariffPeriods = { navController.navigate("tariff_periods") },
                 onNavigateToSwitcherApps = {
                     navController.navigate(ROUTE_SPLIT_SWITCHER) { launchSingleTop = true }
@@ -723,6 +729,9 @@ private fun AppNavHost(
         }
         composable("voice_journal") {
             com.bydmate.app.ui.debug.VoiceJournalScreen(onBack = { navController.popBackStack() })
+        }
+        composable(ROUTE_SESSION_TRANSCRIPTS) {
+            com.bydmate.app.ui.debug.SessionTranscriptsScreen(onBack = { navController.popBackStack() })
         }
     }
 }

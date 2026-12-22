@@ -336,6 +336,16 @@ class BravePlacePoiClientTest {
         assertEquals(listOf("Address Cafe"), raw.map { it.name })
     }
 
+    // BUG-038 item 9: a corridor search must not fall back to the named-search buckets,
+    // even when their coordinates lie inside the corridor box (they would otherwise be kept).
+    @Test fun `corridor search ignores address and street buckets when results are empty`() = runTest {
+        server.enqueue(MockResponse().setBody(
+            """{"results":[],""" +
+                """"addresses":[{"pois":[{"id":"a1","title":"Address Cafe","coordinates":[55.05,37.05]}]}],""" +
+                """"streets":[{"pois":[{"id":"s1","title":"Street Bakery","coordinates":[55.06,37.06]}]}]}"""))
+        assertTrue(client.search(request(), "key", "ru").getOrThrow().isEmpty())
+    }
+
     // --- pois enrichment by id (D5.2) ---
 
     @Test fun `pois by id strips the brave prefix and returns the trimmed phone`() = runTest {
@@ -358,6 +368,19 @@ class BravePlacePoiClientTest {
         assertEquals("+31 20 555 0103", client.placeById("key", "abc")?.phone)
     }
 
+    @Test fun `pois by id trims the requested id and the returned id before matching`() = runTest {
+        server.enqueue(MockResponse().setBody(
+            """{"results":[{"id":" abc ","title":"Cafe","coordinates":[55.05,37.05],""" +
+                """"contact":{"telephone":"+31 20 555 0106"}}]}"""))
+        val place = client.placeById("key", "  brave: abc  ")
+        assertEquals("abc", place?.id)
+        assertEquals("+31 20 555 0106", place?.phone)
+        val req = server.takeRequest(5, TimeUnit.SECONDS)
+        assertNotNull(req)
+        assertEquals("abc", req!!.requestUrl!!.queryParameter("ids"))
+        assertEquals(1, server.requestCount)
+    }
+
     @Test fun `pois by id positional null entry yields null`() = runTest {
         server.enqueue(MockResponse().setBody("""{"results":[null]}"""))
         assertNull(client.placeById("key", "abc"))
@@ -368,6 +391,62 @@ class BravePlacePoiClientTest {
             """{"results":[null,{"id":"abc","title":"Cafe","coordinates":[55.05,37.05],""" +
                 """"contact":{"telephone":"+31 20 555 0104"}}]}"""))
         assertEquals("+31 20 555 0104", client.placeById("key", "abc")?.phone)
+    }
+
+    // BUG-038 item 6: only an entry whose returned id equals the requested id resolves.
+    @Test fun `pois by id returns null when the results entry id does not match the requested id`() = runTest {
+        server.enqueue(MockResponse().setBody(
+            """{"results":[{"id":"xyz","title":"Other Cafe","coordinates":[55.05,37.05],""" +
+                """"contact":{"telephone":"+31 20 555 0199"}}]}"""))
+        assertNull(client.placeById("key", "abc"))
+        assertEquals(1, server.requestCount)
+    }
+
+    @Test fun `pois by id returns null when the pois entry id does not match the requested id`() = runTest {
+        server.enqueue(MockResponse().setBody(
+            """{"pois":[{"id":"xyz","title":"Other Cafe","coordinates":[55.05,37.05],""" +
+                """"contact":{"telephone":"+31 20 555 0199"}}]}"""))
+        assertNull(client.placeById("key", "abc"))
+        assertEquals(1, server.requestCount)
+    }
+
+    @Test fun `pois by id returns null when the returned entry has no id in either shape`() = runTest {
+        // A missing id becomes the synthetic coordinates|name fallback, which never equals "abc".
+        server.enqueue(MockResponse().setBody(
+            """{"results":[{"title":"Cafe","coordinates":[55.05,37.05],""" +
+                """"contact":{"telephone":"+31 20 555 0198"}}]}"""))
+        assertNull(client.placeById("key", "abc"))
+        server.enqueue(MockResponse().setBody(
+            """{"pois":[{"title":"Cafe","coordinates":[55.05,37.05],""" +
+                """"contact":{"telephone":"+31 20 555 0198"}}]}"""))
+        assertNull(client.placeById("key", "abc"))
+        assertEquals(2, server.requestCount)
+    }
+
+    @Test fun `pois by id skips a mismatched results entry and returns the matching pois entry`() = runTest {
+        server.enqueue(MockResponse().setBody(
+            """{"results":[{"id":"xyz","title":"Other Cafe","coordinates":[55.05,37.05],""" +
+                """"contact":{"telephone":"+31 20 555 0199"}}],""" +
+                """"pois":[{"id":"abc","title":"Cafe","coordinates":[55.05,37.05],""" +
+                """"contact":{"telephone":"+31 20 555 0105"}}]}"""))
+        val place = client.placeById("key", "abc")
+        assertEquals("abc", place?.id)
+        assertEquals("+31 20 555 0105", place?.phone)
+        assertEquals(1, server.requestCount)
+    }
+
+    @Test fun `pois by id skips a synthetic results entry and returns the matching pois entry`() = runTest {
+        // The results entry has no id, so it carries the synthetic fallback id and must
+        // not shadow the matching real id in pois[].
+        server.enqueue(MockResponse().setBody(
+            """{"results":[{"title":"Other Cafe","coordinates":[55.05,37.05],""" +
+                """"contact":{"telephone":"+31 20 555 0199"}}],""" +
+                """"pois":[{"id":"abc","title":"Cafe","coordinates":[55.05,37.05],""" +
+                """"contact":{"telephone":"+31 20 555 0107"}}]}"""))
+        val place = client.placeById("key", "abc")
+        assertEquals("abc", place?.id)
+        assertEquals("+31 20 555 0107", place?.phone)
+        assertEquals(1, server.requestCount)
     }
 
     @Test fun `pois by id never sends a blank key or a synthetic id`() = runTest {

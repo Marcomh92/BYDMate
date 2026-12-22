@@ -26,6 +26,7 @@ import com.bydmate.app.voice.online.GoogleSetupReason
 import com.bydmate.app.voice.online.OnlineProviderCatalog
 import com.bydmate.app.voice.online.OnlineTtsFailure
 import com.bydmate.app.voice.online.OnlineTtsFailureNotifier
+import com.bydmate.app.voice.online.OnlineTtsFailureOutcome
 import com.bydmate.app.voice.online.OnlineVoiceCatalog
 import com.bydmate.app.voice.online.TtsLatencyStats
 import io.mockk.coEvery
@@ -253,14 +254,20 @@ class DiagnosticDumpWriterTtsSectionTest {
         assertTrue("dump was: $empty", empty.contains("ttfa identity=(none) count=0"))
     }
 
-    @Test fun `the dump prints the last online voice failure reason and no key`() {
+    @Test fun `the dump prints the last online voice failure reason, outcome and no key`() {
         OnlineTtsFailureNotifier { _, _ -> }.onFailure(
-            OnlineTtsFailure("chirp", GoogleSetupException(GoogleSetupReason.API_KEY_SERVICE_BLOCKED, 403), spokenOffline = true),
+            OnlineTtsFailure(
+                "chirp",
+                GoogleSetupException(GoogleSetupReason.API_KEY_SERVICE_BLOCKED, 403),
+                OnlineTtsFailureOutcome.PARTIAL,
+            ),
         )
         val dump = dumpText(googleKeyPresent = true, ttsSource = "gemini")
         val line = dump.lineSequence().first { it.startsWith("tts last failure:") }
         assertTrue(line, line.contains("backend=chirp"))
         assertTrue(line, line.contains("reason=API_KEY_SERVICE_BLOCKED"))
+        assertTrue(line, line.contains("spoken_offline=false"))
+        assertTrue(line, line.contains("outcome=partial"))
         assertTrue(line, Regex("""at=\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$""").containsMatchIn(line))
         assertFalse(dump.contains(googleSecret))
     }

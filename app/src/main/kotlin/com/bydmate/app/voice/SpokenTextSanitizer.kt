@@ -1,9 +1,10 @@
 package com.bydmate.app.voice
 
 /**
- * Prepares LLM replies for TTS playback: strips Markdown formatting, links, URLs, and emoji,
- * and optionally expands Russian automotive units/abbreviations for offline voices that spell
- * them out clumsily. Pure Kotlin, zero Android dependencies.
+ * Prepares LLM replies for TTS playback: strips Markdown formatting (including fenced-code
+ * delimiter lines), links, URLs, and emoji, and optionally expands Russian automotive
+ * units/abbreviations for offline voices that spell them out clumsily. Pure Kotlin, zero
+ * Android dependencies.
  */
 object SpokenTextSanitizer {
 
@@ -11,6 +12,7 @@ object SpokenTextSanitizer {
     private val BARE_URL = Regex("""https?://\S+""")
     private val HEADING_PREFIX = Regex("""(?m)^\s*#{1,6}\s+""")
     private val LIST_BULLET = Regex("""(?m)^\s*[-*•]\s+""")
+    private val FENCED_CODE_LINE = Regex("""(?m)^[ \t]*`{3,}[^`\r\n]*\r?$""")
     private val INLINE_CODE = Regex("""`([^`]*)`""")
     private val BOLD_DOUBLE_STAR = Regex("""\*\*([^*]+)\*\*""")
     private val BOLD_DOUBLE_UNDER = Regex("""__([^_]+)__""")
@@ -37,17 +39,17 @@ object SpokenTextSanitizer {
         expandUnits: Boolean = true,
     ): String {
         if (text.isBlank()) return ""
-        var out = text
+        var out = stripEmoji(text)
             .replace(MARKDOWN_LINK, "$1")
             .replace(BARE_URL, "")
             .replace(HEADING_PREFIX, "")
             .replace(LIST_BULLET, "")
+            .replace(FENCED_CODE_LINE, "")
             .replace(INLINE_CODE, "$1")
             .replace(BOLD_DOUBLE_STAR, "$1")
             .replace(BOLD_DOUBLE_UNDER, "$1")
             .replace(ITALIC_STAR, "$1")
             .replace(LEFTOVER_MD, "")
-        out = stripEmoji(out)
         if (expandUnits && language == VoiceLanguage.RU) {
             for ((pattern, replacement) in RU_UNIT_REPLACEMENTS) {
                 out = out.replace(pattern, replacement)

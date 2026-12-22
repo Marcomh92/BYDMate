@@ -18,6 +18,7 @@ import com.bydmate.app.assistant.core.SystemConfirmationSurfaces
 import com.bydmate.app.assistant.core.TurnOrigin
 import com.bydmate.app.assistant.core.TurnOutcome
 import com.bydmate.app.assistant.core.TurnOutput
+import com.bydmate.app.assistant.core.TurnTrace
 import com.bydmate.app.assistant.core.VisibleCard
 import com.bydmate.app.assistant.core.VisibleCardKind
 import com.bydmate.app.assistant.ports.DialOutcome
@@ -58,6 +59,15 @@ import com.bydmate.app.voice.VoiceLanguage
  * The Stage never waits on the main thread; a surface callback re-enters the lock briefly
  * (reentrantly when a main-thread `showCard` reports [CardSurfaceEvent.Attached] synchronously).
  *
+ * Optional transcript hooks (item 1): [onReplySpoken] receives each turn-output
+ * reply message's TTS text as its audio starts (only turn-bound TURN batches, not wait cues or
+ * app phrases; the [TranscriptSink] keeps receiving the displayed line), [onReplyDisplayed]
+ * receives the displayed text of the same turn-bound messages (at audio start, or at display
+ * time on the typed / TTS-off path, never for wait cues or app phrases), and [onStageTrace]
+ * receives the turn's session id and `TurnTrace` when the turn drains or finishes (or is
+ * abandoned or interrupted), so the transcript can store its Stage events and audio timings.
+ * All default to no-ops and run isolated from the timeline.
+ *
  * Ordering contract for the bridge: [onTurnStarted] returns a token identifying the turn; pass it
  * to [onTurnOutput]. An output whose token matches no awaiting turn (interrupted, superseded by a
  * newer [onTurnStarted], or of a dead session) is ignored for every outcome instead of disturbing
@@ -79,12 +89,16 @@ class Stage(
     private val clock: () -> Long = { System.nanoTime() / 1_000_000L },
     private val wallClock: () -> Long = { System.currentTimeMillis() },
     private val onReplyPresented: (ReplyPresentation) -> Unit = {},
+    private val onReplySpoken: (String) -> Unit = {},
+    private val onStageTrace: (String, TurnTrace) -> Unit = { _, _ -> },
+    private val onReplyDisplayed: (String) -> Unit = {},
 ) : ScreenState {
     private val lock = Any()
     private val speechPolicy = SpeechPolicy(phrases)
     private val listeningPolicy = ListeningPolicy()
     private val progressPolicy = ProgressPolicy()
     private val pendingEvents = ArrayDeque<ConversationEvent>()
+    private val turnSessions = LinkedHashMap<Long, String>()
 
     private var turnSequence = 0L
     private var activeTurn: TurnTimeline? = null
@@ -186,6 +200,9 @@ class Stage(
     ): Boolean {
         synchronized(lock) {
             val turn = resolveTurn(output, turnToken) ?: return false
+            turnSessions[turn.token] = output.sessionId
+            if (turnSessions.size > MAX_TURN_SESSIONS) turnSessions.remove(turnSessions.keys.first())
+            turn.trace = output.trace
             turn.awaitingOutput = false
             turn.isTyped = output.origin == TurnOrigin.TYPED
             cancelWaitCue(turn)
@@ -243,7 +260,6 @@ class Stage(
         messages: MutableList<SpokenMessage>,
     ): SpeechRole? {
         turn.turnId = output.turnId
-        turn.trace = output.trace
         turn.listeningHint = output.listening
         turn.closeAfterSpeech = output.endConversation || output.startedCall
         val language = settings.voiceLanguage()
@@ -301,6 +317,7 @@ class Stage(
                 dropStaged(turn, turn.staged.toList(), SurfaceDropReason.INTERRUPTED)
                 turn.done = true
                 if (activeTurn === turn) activeTurn = null
+                emitStageTrace(turn)
             }
             startVisibleCountdown()
             if (cutModelOutput) queueEvent(ConversationEvents.replyInterrupted(heard))
@@ -612,6 +629,7 @@ class Stage(
         activeSpeech?.takeIf { it.turn === turn }?.let(::stopActiveSpeech)
         turn.done = true
         if (activeTurn === turn) activeTurn = null
+        emitStageTrace(turn)
     }
 
     /**
@@ -627,6 +645,7 @@ class Stage(
     ) {
         messages.forEach { message ->
             isolated("transcript sink") { transcript.onReplyLine(message.displayed) }
+            isolated("transcript sink") { onReplyDisplayed(message.displayed) }
             if (message.role == SpeechRole.REPLY) publishReplyPresented(turn, message.displayed)
         }
         fireStaged(turn, turn.staged.toList(), countdownAtShow = true)
@@ -644,6 +663,7 @@ class Stage(
         cancelTurnTimers(turn)
         if (activeTurn === turn) activeTurn = null
         if (activeSpeech?.turn === turn) activeSpeech = null
+        emitStageTrace(turn)
     }
 
     private fun abandonTurn(turn: TurnTimeline, reason: SurfaceDropReason) {
@@ -651,6 +671,18 @@ class Stage(
         dropStaged(turn, turn.staged.toList(), reason)
         turn.done = true
         if (activeTurn === turn) activeTurn = null
+        emitStageTrace(turn)
+    }
+
+    /**
+     * Reports the finished turn's Stage timeline to [onStageTrace]: the pending session id
+     * (removed once reported) and the turn's `TurnTrace` when the output set one. Runs isolated
+     * so a transcript hook failure never breaks the Stage timeline.
+     */
+    private fun emitStageTrace(turn: TurnTimeline) {
+        val sessionId = turnSessions.remove(turn.token).orEmpty()
+        val trace = turn.trace ?: return
+        isolated("transcript sink") { onStageTrace(sessionId, trace) }
     }
 
     private fun cancelWaitCue(turn: TurnTimeline) {
@@ -749,21 +781,29 @@ class Stage(
             val message = batch.messages[index]
             batch.turn?.trace?.messageAudioStarted(messageId(index), now)
             isolated("transcript sink") { transcript.onReplyLine(message.displayed) }
-            val turn = batch.turn
-            if (batch.role == BatchRole.TURN && turn != null && message.role == SpeechRole.REPLY) {
-                publishReplyPresented(turn, message.spoken)
+            val turn = batch.turn.takeIf { batch.role == BatchRole.TURN }
+            if (turn != null) {
+                isolated("transcript sink") { onReplySpoken(message.spoken) }
+                isolated("transcript sink") { onReplyDisplayed(message.displayed) }
+                if (message.role == SpeechRole.REPLY) publishReplyPresented(turn, message.spoken)
             }
-            val pending = pendingCall
-            if (pending != null && pending.batch === batch && pending.announcementIndex == index) {
-                pending.announcementStarted = true
-                pending.enqueueDeadline?.cancel()
-                pending.enqueueDeadline = null
-                armAudioDeadline(pending)
-            }
-            if (batch.role == BatchRole.TURN && turn != null && turn.replyMessageIndex == index) {
+            startingAnnouncement(batch, index)?.let(::markAnnouncementStarted)
+            if (turn != null && turn.replyMessageIndex == index) {
                 fireStaged(turn, turn.staged.filter { it.anchor != SurfaceAnchor.TURN_END }, countdownAtShow = false)
             }
         }
+    }
+
+    /** The [pendingCall] whose announcement message [index] of [batch] is starting, or null. */
+    private fun startingAnnouncement(batch: SpeechBatch, index: Int): PendingCall? =
+        pendingCall?.takeIf { it.batch === batch && it.announcementIndex == index }
+
+    /** Marks [pending]'s announcement audio as started and replaces its enqueue deadline with the audio deadline. */
+    private fun markAnnouncementStarted(pending: PendingCall) {
+        pending.announcementStarted = true
+        pending.enqueueDeadline?.cancel()
+        pending.enqueueDeadline = null
+        armAudioDeadline(pending)
     }
 
     private fun handleAudioEnd(batch: SpeechBatch, index: Int) {
@@ -1166,6 +1206,7 @@ class Stage(
     private companion object {
         const val TAG = "AssistantStage"
         const val MAX_SPOKEN_OPTIONS = 3
+        const val MAX_TURN_SESSIONS = 16
         const val REASON_AUDIO_DID_NOT_START = "audio did not start"
         const val REASON_PERMISSION_DENIED = "permission denied"
         const val REASON_DIAL_FAILED = "dial failed"

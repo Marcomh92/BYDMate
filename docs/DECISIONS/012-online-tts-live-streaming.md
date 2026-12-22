@@ -1,12 +1,12 @@
 ---
 description: Why online TTS streams live clauses with bounded same-provider resume and local-only fallback.
 keywords: [tts, streaming, resume, elevenlabs, gemini-transport]
-status: Accepted
-related: [010-dutch-assistant-language.md, ../features/TTS.md, ../features/ASSISTANT.md, 017-opencode-go-and-chirp-tts.md]
+status: Superseded
+related: [019-single-request-online-tts.md, 010-dutch-assistant-language.md, ../features/TTS.md, ../features/ASSISTANT.md, 017-opencode-go-and-chirp-tts.md]
 ---
 # ADR-012 Online TTS live streaming with bounded same-provider resume
 
-Status: Accepted
+Status: Superseded by ADR-019 (single-request online TTS). Kept for history; the clause-streaming, resume-bound and `PHRASE_FORMAT = 4` decisions below no longer describe the code.
 
 ## Context
 

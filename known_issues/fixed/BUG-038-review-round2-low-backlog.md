@@ -1,6 +1,6 @@
 # BUG-038 - Review round-2 Low backlog (plan-author triage, none fixed)
 
-- **Status:** OPEN (recorded 2026-12-21 during review round 2 on top of commit `4172d39d`; triage only — no item below is claimed fixed)
+- **Status:** FIXED (2026-12-22) — items 1–2 and 4–12 fixed (item 3 no-op)
 - **Found by:** plan-author review of review round 2
 - **Date:** 2026-12-21
 
@@ -51,3 +51,7 @@ Low per item: robustness/efficiency edges and honest-reporting gaps, none blocki
 ## Reproduction
 
 Per item: item 5 via `DestinationResolver`/`PortTypes` house-number cases for `2511 Den Haag`, `38bis`, `Kerkstraat 1234 Haarlem` and a 6-digit postcode; items 1–2 via `RouteLegAdvancerTest`/`RoutePlanWatcherTest` scenarios; item 7 by dialling a spaced number through the v1 automation dial action.
+
+## Resolution
+
+FIXED 2026-12-22 (T5): item 1 (next-leg launch cap → NONE), item 2 (`NavigationStateStore.replaceIf` atomic commit), item 4 (vendor-absent prewarm latch), items 5–6 (house-number regex/bucket/corridor fixes, by-id verification), item 7 (`telUri(dialString(phone) ?: phone)`), items 8–11 (`dialString` trunk `(0)`, corridor excludes buckets, dialability alignment, `NavigatorTextCapture` gate), item 12 (`RouteDestinationResolutionParityTest`) are fixed and reviewed; item 3 was a no-op carry-over. Verified by item-5 unit/e2e tests and the full suite (11,917 tests, only the 21 documented Windows baseline failures).

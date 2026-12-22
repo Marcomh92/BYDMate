@@ -35,9 +35,10 @@ interface TtsEngine {
      *  Default delegates to [speak] so plain engines are unaffected. */
     fun speakOffline(text: String): Boolean = speak(text)
 
-    /** Speaks a settings preview of the currently selected voice. An online engine streams it
-     *  clause by clause like an agent reply when its backend can; the default is plain [speak].
-     *  A preview supersedes any earlier preview, so only the latest one is heard. */
+    /** Speaks a settings preview of the currently selected voice. An online engine synthesizes it
+     *  as one whole-message request like an agent reply (progressive streaming when its backend
+     *  does); the default is plain [speak]. A preview supersedes any earlier preview, single speech
+     *  and any reply queue, so only the latest one is heard. */
     fun speakPreview(text: String): Boolean = speak(text)
 
     /** Stop current playback immediately (barge-in). */
@@ -96,10 +97,10 @@ interface TtsEngine {
     /** Streaming playback with progress reporting: [progress] receives the cumulative written
      *  frame count while the stream plays and a single [StreamProgress.onPlaybackSettled] call
      *  with the frames actually rendered for this stream call once the track drained, stopped or
-     *  failed. That settled count is what a router uses to resume a dropped stream without
-     *  skipping words. Implementations block the caller until the stream settled (drain or
-     *  failure), invoke the progress callbacks on their playback thread, and publish the return
-     *  value only after `onPlaybackSettled` ran. The default implementation cannot report written
+     *  failed; that count reports how much audio the engine rendered for this call. Implementations
+     *  block the caller until the stream settled (drain or failure), invoke the progress callbacks
+     *  on their playback thread, and publish the return value only after `onPlaybackSettled` ran.
+     *  The default implementation cannot report written
      *  frames; it delegates to [playPcmStream]'s two-argument form and calls
      *  [StreamProgress.onPlaybackSettled] with `0` (unknown) so the callback contract still holds.
      *  Engines with real progress override it. */

@@ -66,6 +66,7 @@ import androidx.core.content.ContextCompat
 import com.bydmate.app.R
 import com.bydmate.app.agent.CheckStatus
 import com.bydmate.app.agent.LlmConnectionResolver
+import com.bydmate.app.assistant.core.AssistantCardPosition
 import com.bydmate.app.assistant.core.AssistantSettings
 import com.bydmate.app.assistant.core.CardTextSize
 import com.bydmate.app.assistant.core.ReplyStyle
@@ -127,6 +128,7 @@ internal fun VoiceSettingsContent(
     state: SettingsUiState,
     viewModel: SettingsViewModel,
     onNavigateToVoiceJournal: () -> Unit,
+    onNavigateToSessionTranscripts: () -> Unit,
     onNavigateToAgentChat: () -> Unit,
     activeSubpage: String?,
     onSelectSubpage: (String?) -> Unit,
@@ -248,6 +250,7 @@ internal fun VoiceSettingsContent(
             viewModel = viewModel,
             onBack = { openPage(AssistantPage.MAIN) },
             onNavigateToVoiceJournal = onNavigateToVoiceJournal,
+            onNavigateToSessionTranscripts = onNavigateToSessionTranscripts,
             onNavigateToAgentChat = onNavigateToAgentChat,
         )
     }
@@ -720,7 +723,7 @@ private fun AssistantConversationCard(state: SettingsUiState, viewModel: Setting
     }
 }
 
-/** Card rows: the show-cards switch, card time on screen and card text size. */
+/** Card rows: the show-cards switch, card time on screen, card text size and preferred card position. */
 @Composable
 private fun AssistantCardsCard(state: SettingsUiState, viewModel: SettingsViewModel) {
     val colors = BydTheme.colors
@@ -770,8 +773,35 @@ private fun AssistantCardsCard(state: SettingsUiState, viewModel: SettingsViewMo
                     CardTextSize.entries.getOrNull(index)?.let(viewModel::setAssistantCardTextSize)
                 },
             )
+            SettingDivider()
+            CardPositionRow(
+                selected = state.assistantCardPosition,
+                onSelect = viewModel::setAssistantCardPosition,
+            )
         }
     }
+}
+
+/**
+ * Preferred card position row: one chip per [AssistantCardPosition] entry, in enum order
+ * (Below / Above / Left / Right). [onSelect] receives the position for the tapped chip.
+ */
+@Composable
+private fun CardPositionRow(selected: AssistantCardPosition, onSelect: (AssistantCardPosition) -> Unit) {
+    SettingChipRow(
+        title = stringResource(R.string.settings_assistant_card_position_label),
+        description = stringResource(R.string.settings_assistant_card_position_hint),
+        options = listOf(
+            stringResource(R.string.settings_assistant_card_position_below),
+            stringResource(R.string.settings_assistant_card_position_above),
+            stringResource(R.string.settings_assistant_card_position_left),
+            stringResource(R.string.settings_assistant_card_position_right),
+        ),
+        selectedIndex = AssistantCardPosition.entries.indexOf(selected).coerceAtLeast(0),
+        onSelect = { index ->
+            AssistantCardPosition.entries.getOrNull(index)?.let(onSelect)
+        },
+    )
 }
 
 /** Call rows: always ask before dialing and speak the announcement before dialing. */

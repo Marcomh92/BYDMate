@@ -1289,6 +1289,81 @@
     <string name="voice_journal_reason_no_speech" tools:ignore="MissingTranslation">speech could not be isolated from noise</string>
     <string name="voice_journal_reason_echo" tools:ignore="MissingTranslation">echo of own speech</string>
 
+    <!-- Session transcripts debug screen (item 1): last 10 assistant conversation chains -->
+    <string name="settings_session_transcripts_entry_title" tools:ignore="MissingTranslation">Session transcripts</string>
+    <string name="settings_session_transcripts_entry_description" tools:ignore="MissingTranslation">Last 10 assistant conversations (debug)</string>
+    <string name="session_transcripts_title" tools:ignore="MissingTranslation">Session transcripts</string>
+    <string name="session_transcripts_empty" tools:ignore="MissingTranslation">No transcripts recorded yet. After the first assistant turn, the last 10 conversation chains appear here.</string>
+    <string name="session_transcripts_export" tools:ignore="MissingTranslation">Export JSON</string>
+    <string name="session_transcripts_exporting" tools:ignore="MissingTranslation">Exporting…</string>
+    <string name="session_transcripts_export_done" tools:ignore="MissingTranslation">Exported: %1$s · bytes: %2$d</string>
+    <string name="session_transcripts_export_failed" tools:ignore="MissingTranslation">Export failed: %1$s</string>
+    <string name="session_transcripts_dismiss" tools:ignore="MissingTranslation">Dismiss</string>
+    <string name="session_transcripts_expand" tools:ignore="MissingTranslation">Expand</string>
+    <string name="session_transcripts_collapse" tools:ignore="MissingTranslation">Collapse</string>
+    <string name="session_transcripts_finalized" tools:ignore="MissingTranslation">Finalized</string>
+    <string name="session_transcripts_active" tools:ignore="MissingTranslation">Active</string>
+    <string name="session_transcripts_none" tools:ignore="MissingTranslation">—</string>
+    <string name="session_transcripts_turns_count" tools:ignore="MissingTranslation">Turns: %1$d</string>
+    <string name="session_transcripts_ms" tools:ignore="MissingTranslation">%1$d ms</string>
+    <string name="session_transcripts_redacted" tools:ignore="MissingTranslation">Personal data masked</string>
+    <string name="session_transcripts_metadata" tools:ignore="MissingTranslation">Metadata</string>
+    <string name="session_transcripts_chain_id" tools:ignore="MissingTranslation">Chain ID</string>
+    <string name="session_transcripts_status" tools:ignore="MissingTranslation">Status</string>
+    <string name="session_transcripts_origin" tools:ignore="MissingTranslation">Origin</string>
+    <string name="session_transcripts_route" tools:ignore="MissingTranslation">Route</string>
+    <string name="session_transcripts_model" tools:ignore="MissingTranslation">Model</string>
+    <string name="session_transcripts_upstream" tools:ignore="MissingTranslation">Upstream</string>
+    <string name="session_transcripts_started" tools:ignore="MissingTranslation">Started</string>
+    <string name="session_transcripts_ended" tools:ignore="MissingTranslation">Ended</string>
+    <string name="session_transcripts_sessions" tools:ignore="MissingTranslation">Sessions</string>
+    <string name="session_transcripts_compactions" tools:ignore="MissingTranslation">Compactions</string>
+    <string name="session_transcripts_turns" tools:ignore="MissingTranslation">Turns</string>
+    <string name="session_transcripts_no_turns" tools:ignore="MissingTranslation">No turns recorded</string>
+    <string name="session_transcripts_turn_header" tools:ignore="MissingTranslation">Turn %1$d · %2$s</string>
+    <string name="session_transcripts_turn_time" tools:ignore="MissingTranslation">%1$s – %2$s</string>
+    <string name="session_transcripts_outcome_value" tools:ignore="MissingTranslation">Outcome: %1$s</string>
+    <string name="session_transcripts_turn_id" tools:ignore="MissingTranslation">Turn ID: %1$s</string>
+    <string name="session_transcripts_failure" tools:ignore="MissingTranslation">Failure</string>
+    <string name="session_transcripts_input" tools:ignore="MissingTranslation">Input</string>
+    <string name="session_transcripts_input_source" tools:ignore="MissingTranslation">Input source</string>
+    <string name="session_transcripts_input_kind" tools:ignore="MissingTranslation">Input kind</string>
+    <string name="session_transcripts_llm_output" tools:ignore="MissingTranslation">LLM output</string>
+    <string name="session_transcripts_unspoken" tools:ignore="MissingTranslation">Unspoken</string>
+    <string name="session_transcripts_reasoning" tools:ignore="MissingTranslation">Reasoning</string>
+    <string name="session_transcripts_tts" tools:ignore="MissingTranslation">TTS</string>
+    <string name="session_transcripts_spoken" tools:ignore="MissingTranslation">Spoken</string>
+    <string name="session_transcripts_displayed" tools:ignore="MissingTranslation">Displayed</string>
+    <string name="session_transcripts_rounds" tools:ignore="MissingTranslation">LLM rounds</string>
+    <string name="session_transcripts_round_summary" tools:ignore="MissingTranslation">Round %1$d · %2$d ms</string>
+    <string name="session_transcripts_round_ttft" tools:ignore="MissingTranslation">TTFT: %1$d ms</string>
+    <string name="session_transcripts_round_tokens" tools:ignore="MissingTranslation">Tokens — prompt: %1$d, completion: %2$d, cached: %3$d · metadata bytes: %4$d</string>
+    <string name="session_transcripts_round_finish" tools:ignore="MissingTranslation">Finish reason: %1$s</string>
+    <string name="session_transcripts_round_failure" tools:ignore="MissingTranslation">Round failure: %1$s</string>
+    <string name="session_transcripts_round_http_body" tools:ignore="MissingTranslation">Response body: %1$s</string>
+    <string name="session_transcripts_tools" tools:ignore="MissingTranslation">Tool calls</string>
+    <string name="session_transcripts_call_id" tools:ignore="MissingTranslation">Call ID</string>
+    <string name="session_transcripts_tool_arguments" tools:ignore="MissingTranslation">Arguments</string>
+    <string name="session_transcripts_tool_result" tools:ignore="MissingTranslation">Result</string>
+    <string name="session_transcripts_tool_ends_turn" tools:ignore="MissingTranslation">ends turn</string>
+    <string name="session_transcripts_tool_ok" tools:ignore="MissingTranslation">Tool succeeded</string>
+    <string name="session_transcripts_tool_error" tools:ignore="MissingTranslation">Tool failed</string>
+    <string name="session_transcripts_error_kind" tools:ignore="MissingTranslation">Error kind</string>
+    <string name="session_transcripts_duration" tools:ignore="MissingTranslation">Duration</string>
+    <string name="session_transcripts_stage_events" tools:ignore="MissingTranslation">Stage events</string>
+    <string name="session_transcripts_stage_event" tools:ignore="MissingTranslation">%1$s at %2$d ms</string>
+    <string name="session_transcripts_enqueue_to_audio" tools:ignore="MissingTranslation">enqueue → audio: %1$d ms</string>
+    <string name="session_transcripts_card" tools:ignore="MissingTranslation">card: %1$s</string>
+    <string name="session_transcripts_kind" tools:ignore="MissingTranslation">kind: %1$s</string>
+    <string name="session_transcripts_safety" tools:ignore="MissingTranslation">Safety decisions</string>
+    <string name="session_transcripts_errors" tools:ignore="MissingTranslation">Errors</string>
+    <string name="session_transcripts_durations" tools:ignore="MissingTranslation">Durations</string>
+    <string name="session_transcripts_input_to_text" tools:ignore="MissingTranslation">Input → first text</string>
+    <string name="session_transcripts_first_audio" tools:ignore="MissingTranslation">Text → first audio</string>
+    <string name="session_transcripts_tool_ms" tools:ignore="MissingTranslation">Tools</string>
+    <string name="session_transcripts_total_ms" tools:ignore="MissingTranslation">Total</string>
+    <string name="session_transcripts_first_audio_latency" tools:ignore="MissingTranslation">Start → first audio</string>
+
     <!-- TTS: offline synthesis of agent replies (Phase 2) -->
     <string name="settings_tts_toggle">Speak agent replies aloud</string>
     <string name="settings_tts_subtitle">The agent answers aloud, works without the internet.</string>
@@ -1319,6 +1394,7 @@
     <string name="tts_online_failed_other">The online voice did not answer.</string>
     <string name="tts_online_failed_spoken_local">Answering with the local voice.</string>
     <string name="tts_online_failed_silent">The local voice is unavailable, the answer is on screen only.</string>
+    <string name="tts_online_failed_partial" tools:ignore="MissingTranslation">The online voice stopped mid-answer. The rest of the answer is on screen.</string>
 
     <!-- TTS: keys for online voices (Wave N) -->
     <string name="settings_tts_keys_openrouter_hint">Online Gemini and Seed voices need an OpenRouter key. Set it on the Connection page.</string>
@@ -1334,10 +1410,10 @@
     <string name="settings_tts_model_gemini_flash_lite" tools:ignore="MissingTranslation">Gemini 3.8 Flash-Lite TTS · fast</string>
     <string name="settings_tts_model_gemini_flash" tools:ignore="MissingTranslation">Gemini 3.8 Flash TTS · quality</string>
     <string name="setup_voice_chirp_meta" tools:ignore="MissingTranslation">Google key</string>
-    <string name="tts_online_failed_google_api_disabled" tools:ignore="MissingTranslation">Google text-to-speech is unavailable: enable the Cloud Text-to-Speech API and billing on that key\'s Google Cloud project.</string>
+    <string name="tts_online_failed_google_api_disabled" tools:ignore="MissingTranslation">Google text-to-speech is unavailable: enable the Gemini API (Generative Language API) on that key\'s Google Cloud project.</string>
     <string name="tts_online_failed_google_billing_disabled" tools:ignore="MissingTranslation">Google text-to-speech is unavailable: billing is not enabled on that key\'s Google Cloud project.</string>
-    <string name="tts_online_failed_google_key_restricted" tools:ignore="MissingTranslation">Google text-to-speech is unavailable: add Cloud Text-to-Speech to that key\'s API restrictions.</string>
-    <string name="tts_online_failed_google_key_type" tools:ignore="MissingTranslation">Google text-to-speech is unavailable: Cloud Text-to-Speech does not accept this type of key.</string>
+    <string name="tts_online_failed_google_key_restricted" tools:ignore="MissingTranslation">Google text-to-speech is unavailable: add the Gemini API to that key\'s API restrictions.</string>
+    <string name="tts_online_failed_google_key_type" tools:ignore="MissingTranslation">Google text-to-speech is unavailable: the Gemini API does not accept this type of key.</string>
     <string name="settings_tts_chirp_google_key_hint" tools:ignore="MissingTranslation,UnusedResources">Chirp 3: HD uses your Google key; enable the Cloud Text-to-Speech API for that key\'s Google Cloud project.</string>
     <string name="settings_tts_google_free_tier_hint" tools:ignore="MissingTranslation">Free-tier Google keys let Google use spoken text to improve its products; use a key with billing enabled.</string>
     <string name="settings_voice_language_row" tools:ignore="MissingTranslation">Language: %1$s</string>
@@ -1492,6 +1568,12 @@
     <string name="settings_assistant_card_text_size_hint" tools:ignore="MissingTranslation">Large text is easier to read while driving. Used when Show cards is on.</string>
     <string name="settings_assistant_card_text_size_standard" tools:ignore="MissingTranslation">Standard</string>
     <string name="settings_assistant_card_text_size_large" tools:ignore="MissingTranslation">Large</string>
+    <string name="settings_assistant_card_position_label" tools:ignore="MissingTranslation">Card position</string>
+    <string name="settings_assistant_card_position_hint" tools:ignore="MissingTranslation">Where a card appears relative to the chat window. When there is no room, the assistant picks the best free side. Used when Show cards is on.</string>
+    <string name="settings_assistant_card_position_below" tools:ignore="MissingTranslation">Below</string>
+    <string name="settings_assistant_card_position_above" tools:ignore="MissingTranslation">Above</string>
+    <string name="settings_assistant_card_position_left" tools:ignore="MissingTranslation">Left</string>
+    <string name="settings_assistant_card_position_right" tools:ignore="MissingTranslation">Right</string>
     <string name="settings_assistant_confirm_all_calls_label" tools:ignore="MissingTranslation">Always confirm calls</string>
     <string name="settings_assistant_confirm_all_calls_hint" tools:ignore="MissingTranslation">The assistant asks before every call, even when the number is already known.</string>
     <string name="settings_assistant_announce_calls_label" tools:ignore="MissingTranslation">Announce calls</string>
