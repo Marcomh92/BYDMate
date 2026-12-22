@@ -22,17 +22,19 @@ import java.util.concurrent.TimeUnit
 class OpenRouterSttClient(
     http: OkHttpClient,
     private val connections: LlmConnectionResolver,
-) {
+) : OnlineSttClient {
     // Dedicated client with a per-utterance wall-clock cap so one slow/stalled upload never
     // hangs the continuous voice session.
     private val sttHttp = http.newBuilder().callTimeout(CALL_TIMEOUT_SEC, TimeUnit.SECONDS).build()
 
+    override val providerId: String = SttProviderCatalog.ID_OPENROUTER
+
     /** Non-blocking availability cache read by the cloud ASR engine's [cloudReady] gate. */
     @Volatile
-    var lastKnownConfigured: Boolean = true
+    override var lastKnownConfigured: Boolean = true
         private set
 
-    suspend fun configured(): Boolean =
+    override suspend fun configured(): Boolean =
         (connections.get(LlmConnectionResolver.ID_OPENROUTER) != null).also {
             lastKnownConfigured = it
         }
@@ -44,10 +46,16 @@ class OpenRouterSttClient(
         }
     }
 
-    suspend fun transcribe(
+    /**
+     * Transcribes [samples] with [model] (an OpenRouter STT slug; null, blank, or the catalog's
+     * `auto` pseudo-model resolve to [modelFor] for [language]). [language] is sent as an
+     * ISO-639-1 hint.
+     */
+    override suspend fun transcribe(
         samples: FloatArray,
         sampleRate: Int,
         language: VoiceLanguage,
+        model: String?,
     ): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             val connection = connections.get(LlmConnectionResolver.ID_OPENROUTER)
@@ -57,8 +65,11 @@ class OpenRouterSttClient(
             }
             lastKnownConfigured = true
             val wav = WavCodec.encodeWav(samples, sampleRate)
+            val selected = model?.takeIf {
+                it.isNotBlank() && it != SttProviderCatalog.MODEL_AUTO
+            } ?: modelFor(language)
             val payload = JSONObject().apply {
-                put("model", modelFor(language))
+                put("model", selected)
                 put(
                     "input_audio",
                     JSONObject().apply {
@@ -81,18 +92,26 @@ class OpenRouterSttClient(
     }
 
     companion object {
-        const val STT_MODEL = "google/gemini-3.5-transcribe"
-        internal const val FAST_STT_MODEL = "openai/gpt-4o-mini-transcribe"
+        const val STT_MODEL = SttProviderCatalog.OR_GEMINI_TRANSCRIBE_MODEL
+        internal const val FAST_STT_MODEL = SttProviderCatalog.OR_GPT4O_MINI_MODEL
         internal const val CALL_TIMEOUT_SEC = 10L
 
         // Live check 2026-11-29: the fast model answers in ~1.6 s against ~3 s and is as exact on
         // these languages; on uk it garbles words, on kk it is far worse, and it rejects "uz".
+        // Upstream deprecated it (shutdown 2027-02-26); kept as the legacy automatic default.
         private val FAST_LANGUAGES = setOf(
             VoiceLanguage.PL, VoiceLanguage.RO, VoiceLanguage.DE, VoiceLanguage.TR, VoiceLanguage.AR,
         )
 
-        internal fun modelFor(language: VoiceLanguage): String =
-            if (language in FAST_LANGUAGES) FAST_STT_MODEL else STT_MODEL
+        /**
+         * Automatic model for [language]: Whisper turbo for Dutch (cheapest accurate option with a
+         * forced `nl` hint), the legacy fast model for [FAST_LANGUAGES], otherwise the default.
+         */
+        internal fun modelFor(language: VoiceLanguage): String = when {
+            language == VoiceLanguage.NL -> SttProviderCatalog.OR_WHISPER_TURBO_MODEL
+            language in FAST_LANGUAGES -> FAST_STT_MODEL
+            else -> STT_MODEL
+        }
         private val JSON_MEDIA = "application/json".toMediaType()
     }
 }

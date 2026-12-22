@@ -88,6 +88,10 @@ object ListeningOverlay {
 
     private val textState = MutableStateFlow("")
     private val heardState = MutableStateFlow<String?>(null)   // "Ты: …" row text (no label)
+    // Interim "Ты: …" text shown while the driver is still speaking; rendered in the heard row
+    // in place of [heardState] until the final utterance replaces or clears it. Kept apart from
+    // [heardState] so clearing an interim partial never drops the previous final phrase.
+    private val partialState = MutableStateFlow<String?>(null)
     // Last "Агент: …" row text; kept in sync with [messagesState] for single-answer callers.
     private val answerState = MutableStateFlow<String?>(null)
     private val messagesState = MutableStateFlow<List<String>>(emptyList()) // "Агент:" rows in order
@@ -97,6 +101,7 @@ object ListeningOverlay {
     // Test-visible reads of the dialog state; the flows themselves stay private so only the
     // mutators below can change them.
     internal val heardText: String? get() = heardState.value
+    internal val partialText: String? get() = partialState.value
     internal val answerText: String? get() = answerState.value
     internal val messages: List<String> get() = messagesState.value
     internal val dialogLabels: Pair<String, String> get() = labelsState.value
@@ -130,7 +135,17 @@ object ListeningOverlay {
     fun showHeard(text: String) {
         answerState.value = null
         messagesState.value = emptyList()
+        partialState.value = null
         heardState.value = text
+    }
+
+    /**
+     * Shows the interim recognized phrase while the driver is still speaking, or clears it with
+     * null. Only the heard row changes: answer rows and the previous final phrase stay untouched.
+     * Blank text is treated as null. No-op-safe when not shown.
+     */
+    fun showPartial(text: String?) {
+        partialState.value = text?.takeIf { it.isNotBlank() }
     }
 
     /** Shows the agent's answer under the last heard phrase. No-op-safe when not shown. */
@@ -150,6 +165,7 @@ object ListeningOverlay {
     /** Clears both dialog rows (the block collapses to nothing). No-op-safe when not shown. */
     fun clearDialog() {
         heardState.value = null
+        partialState.value = null
         answerState.value = null
         messagesState.value = emptyList()
     }
@@ -266,6 +282,9 @@ object ListeningOverlay {
      *  the deferred destroy() below only ever touches the captured local [handle], never the
      *  [active] field, so it can never tear down that newer window. */
     fun hide() {
+        // The interim phrase belongs to the listening session: a cancelled session must not
+        // leave it to resurface in the next session's dialog.
+        partialState.value = null
         val handle = synchronized(geometryLock) {
             val current = active
             active = null
@@ -693,8 +712,12 @@ object ListeningOverlay {
         val colors = BydTheme.colors
         val (youLabel, agentLabel) = labelsState.collectAsState().value
         val heard by heardState.collectAsState()
+        val partial by partialState.collectAsState()
         val rows by messagesState.collectAsState()
-        if (heard != null || rows.isNotEmpty()) {
+        // The interim phrase occupies the heard row while the driver is still speaking; the
+        // previous final phrase underneath reappears if the interim text is cleared.
+        val shownHeard = partial ?: heard
+        if (shownHeard != null || rows.isNotEmpty()) {
             // The dialog window is WRAP_CONTENT and NOT_TOUCHABLE, so the block grows with the
             // agent's output messages (one row each) until it would cover half the screen; past
             // that bound it scrolls programmatically to the newest row.
@@ -713,15 +736,24 @@ object ListeningOverlay {
                     .padding(horizontal = 12.dp, vertical = 8.dp)
                     .verticalScroll(scroll),
             ) {
-                heard?.let { DialogRow(label = youLabel, labelColor = colors.textMuted, text = it) }
-                rows.forEach { DialogRow(label = agentLabel, labelColor = colors.accentGreen, text = it) }
+                shownHeard?.let {
+                    DialogRow(
+                        label = youLabel,
+                        labelColor = colors.textMuted,
+                        text = it,
+                        // Muted body marks the interim phrase as not yet final.
+                        textColor = if (partial != null) colors.textSecondary else colors.textPrimary,
+                    )
+                }
+                rows.forEach {
+                    DialogRow(label = agentLabel, labelColor = colors.accentGreen, text = it, textColor = colors.textPrimary)
+                }
             }
         }
     }
 
     @Composable
-    private fun DialogRow(label: String, labelColor: Color, text: String) {
-        val colors = BydTheme.colors
+    private fun DialogRow(label: String, labelColor: Color, text: String, textColor: Color) {
         Row(verticalAlignment = Alignment.Top) {
             Text(text = label, fontSize = 13.sp, fontWeight = FontWeight.Bold, color = labelColor)
             Spacer(Modifier.width(6.dp))
@@ -730,7 +762,7 @@ object ListeningOverlay {
             Text(
                 text = text,
                 fontSize = 13.sp,
-                color = colors.textPrimary,
+                color = textColor,
                 overflow = TextOverflow.Ellipsis,
             )
         }

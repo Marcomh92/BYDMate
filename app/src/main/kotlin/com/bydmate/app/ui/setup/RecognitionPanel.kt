@@ -24,12 +24,14 @@ import com.bydmate.app.diagnostics.TraceArea
 import com.bydmate.app.ui.settings.SettingsUiState
 import com.bydmate.app.ui.settings.SettingsViewModel
 import com.bydmate.app.ui.settings.SpaceShortfall
+import com.bydmate.app.ui.settings.isLargeSttDownload
+import com.bydmate.app.ui.settings.sttOfflineTargetFor
 import com.bydmate.app.ui.theme.BydTheme
 import com.bydmate.app.voice.AsrModelSpec
 import com.bydmate.app.voice.GigaAmModelManager
 import com.bydmate.app.voice.VoiceLanguage
 
-/** Routes the wizard's recognition step to the language's offline ASR model or VAD-only for online languages. */
+/** Routes the wizard's recognition step to the language's offline target (explicit choice or Auto baseline) or VAD-only for cloud-only languages or a forced-Cloud selection. */
 @Composable
 fun LanguageRecognitionPanel(
     language: VoiceLanguage,
@@ -37,17 +39,34 @@ fun LanguageRecognitionPanel(
     settingsVm: SettingsViewModel,
     modifier: Modifier = Modifier,
 ) {
-    val spec = AsrModelSpec.runnableForLanguage(language) { it.id in settings.asrReady }
+    val spec = sttOfflineTargetFor(language, settings)
     if (spec != null) {
-        val descRes = if (spec == AsrModelSpec.CANARY_ES) R.string.setup_asr_desc_es else R.string.setup_asr_desc
+        val ready = spec.id in settings.asrReady
+        val sizeLabel = stringResource(R.string.settings_asr_size_mb, spec.sizeMb)
+        val description = when (spec.id) {
+            AsrModelSpec.CANARY_ES.id -> stringResource(R.string.setup_asr_desc_es)
+            AsrModelSpec.GIGAAM_V4_RU_EN.id, AsrModelSpec.GIGAAM_V3_RU.id ->
+                stringResource(R.string.setup_asr_desc)
+            else -> stringResource(
+                R.string.setup_asr_desc_model,
+                stringResource(spec.labelRes),
+                sizeLabel,
+            )
+        }
+        val warningText = if (isLargeSttDownload(spec, ready)) {
+            stringResource(R.string.settings_stt_large_download_warning, sizeLabel)
+        } else {
+            null
+        }
         RecognitionPanel(
-            ready = spec.id in settings.asrReady,
+            ready = ready,
             downloadProgress = settings.asrDownloadProgress[spec.id] ?: -1,
             downloadPhase = settings.asrDownloadPhase[spec.id],
             downloadFailed = spec.id in settings.asrDownloadFailed,
             spaceShortfall = settings.asrSpaceShortfall[spec.id],
             onRetry = { settingsVm.downloadAsrModel(spec) },
-            description = stringResource(descRes),
+            description = description,
+            warningText = warningText,
             modifier = modifier,
         )
     } else {
@@ -80,6 +99,7 @@ fun RecognitionPanel(
     onRetry: () -> Unit,
     description: String,
     modifier: Modifier = Modifier,
+    warningText: String? = null,
     readySubtitle: String = stringResource(R.string.settings_asr_gigaam_ready),
     genericErrorText: String = stringResource(R.string.settings_asr_gigaam_download_failed),
 ) {
@@ -96,6 +116,13 @@ fun RecognitionPanel(
             fontSize = 17.sp,
             lineHeight = 24.sp,
         )
+        if (warningText != null) {
+            SetupStatusBanner(
+                icon = Icons.Outlined.Info,
+                title = warningText,
+                tone = SetupBannerTone.Neutral,
+            )
+        }
 
         when {
             downloading -> {

@@ -260,6 +260,7 @@ class AssistantP5SettingsTest {
             "BUTTON(SettingsSearchIndex.SUBPAGE_ASSISTANT_BUTTON)",
             "MEMORY(SettingsSearchIndex.SUBPAGE_ASSISTANT_MEMORY)",
             "MORE(SettingsSearchIndex.SUBPAGE_ASSISTANT_MORE)",
+            "STT(SettingsSearchIndex.SUBPAGE_ASSISTANT_STT)",
         )) {
             assertTrue("AssistantPage must literally declare $line", assistant.contains(line))
         }
@@ -280,6 +281,11 @@ class AssistantP5SettingsTest {
         assertFalse(viewModel.contains("fun setSessionResumeWindowSec"))
         assertFalse(viewModel.contains("val closeAfterCommand"))
         assertFalse(viewModel.contains("val sessionResumeWindowSec"))
+        // U5 removed the language-derived ASR download/delete API; the selector passes specs explicitly.
+        assertFalse(viewModel.contains("fun downloadLanguageAsrModel"))
+        assertFalse(viewModel.contains("fun deleteLanguageAsrModel"))
+        assertTrue(viewModel.contains("fun downloadAsrModel(spec: AsrModelSpec)"))
+        assertTrue(viewModel.contains("fun deleteAsrModel(spec: AsrModelSpec)"))
     }
 
     @Test
@@ -316,5 +322,135 @@ class AssistantP5SettingsTest {
         )) {
             assertTrue("SettingsAssistant.kt must bind $callback", assistant.contains(callback))
         }
+    }
+
+    @Test
+    fun `STT page is reachable from the assistant page and voice and more subpages`() {
+        val assistant = File(sourceRoot, "SettingsAssistant.kt").readText()
+        assertTrue("AssistantPage.STT arm must render AssistantSttPage", assistant.contains("AssistantPage.STT -> AssistantSttPage("))
+        assertEquals(2, assistant.split("onOpenStt = { openPage(AssistantPage.STT) }").size - 1)
+
+        val subpages = File(sourceRoot, "SettingsAssistantSubpages.kt").readText()
+        assertEquals(2, subpages.split("onOpenStt: () -> Unit").size - 1)
+        assertFalse("the old language-model card must be gone", subpages.contains("GigaAmModelCard"))
+        assertFalse(assistant.contains("GigaAmModelCard"))
+    }
+
+    @Test
+    fun `STT chooser wires offline and online choices to view model setters`() {
+        val chooser = File(sourceRoot, "SttChooser.kt").readText()
+        for (callback in listOf(
+            "viewModel.setSttOfflineChoice(",
+            "viewModel::setSttSource",
+            "viewModel::setSttOnlineModel",
+            "viewModel::setSttLocalFallbackEnabled",
+            "viewModel.downloadAsrModel(spec)",
+            "viewModel.deleteAsrModel(spec)",
+        )) {
+            assertTrue("SttChooser.kt must wire $callback", chooser.contains(callback))
+        }
+    }
+
+    @Test
+    fun `every STT string is non-blank in RU and EN with the missing-translation ignore`() {
+        // Derive the key set from the RU file so a newly added key is covered without
+        // editing this test; the size floor prevents an empty scan passing vacuously.
+        fun entries(dir: String): Map<String, Pair<String, String>> {
+            val text = localeFile(dir).readText()
+            val pattern = Regex(
+                """<string name="(settings_stt_[^"]+|setup_asr_desc_model)"([^>]*)>(.*?)</string>""",
+                RegexOption.DOT_MATCHES_ALL,
+            )
+            return pattern.findAll(text).associate { it.groupValues[1] to (it.groupValues[2] to it.groupValues[3]) }
+        }
+
+        val ru = entries("values")
+        val en = entries("values-en")
+        // The review-fix keys ride along with the derived key set.
+        for (key in listOf(
+            "settings_stt_partials_supported",
+            "settings_stt_partials_unsupported",
+        )) {
+            assertTrue("RU must define $key", ru.containsKey(key))
+            assertTrue("EN must define $key", en.containsKey(key))
+        }
+        assertTrue("expected the full STT key set, got ${ru.size}: ${ru.keys}", ru.size >= 45)
+        assertEquals("RU/EN STT key parity", ru.keys, en.keys)
+        for ((key, ruEntry) in ru) {
+            val (ruAttrs, ruBody) = ruEntry
+            assertTrue("$key must carry tools:ignore in values", ruAttrs.contains("""tools:ignore="MissingTranslation""""))
+            assertTrue("$key must be non-blank in values", ruBody.isNotBlank())
+            val (enAttrs, enBody) = en.getValue(key)
+            assertTrue("$key must carry tools:ignore in values-en", enAttrs.contains("""tools:ignore="MissingTranslation""""))
+            assertTrue("$key must be non-blank in values-en", enBody.isNotBlank())
+        }
+    }
+
+    @Test
+    fun `STT chooser shows a third mode chip for an explicit spec and per-card partial hints`() {
+        val chooser = File(sourceRoot, "SttChooser.kt").readText()
+        // Third chip: the explicit model's catalog label, selected at index 2.
+        assertTrue(chooser.contains("val explicitSpec = (selected as? SttOfflineSelection.Spec)?.id?.let(AsrModelSpec::byId)"))
+        assertTrue(chooser.contains("stringResource(explicitSpec.labelRes)"))
+        assertTrue(chooser.contains("explicitSpec != null -> 2"))
+        // Per-card partials hint branches on the spec's own capability.
+        assertTrue(chooser.contains("if (spec.partialsCapable) R.string.settings_stt_partials_supported"))
+        assertTrue(chooser.contains("else R.string.settings_stt_partials_unsupported"))
+        // Delete lock reads the locked union (explicit + ready Auto baselines).
+        assertTrue(chooser.contains("val locked = spec.id in state.sttLockedSpecIds"))
+        assertTrue(chooser.contains("enabled = !locked"))
+        // Catalog-owned labels: no per-provider title branches remain.
+        assertTrue(chooser.contains("stringResource(provider.labelRes)"))
+        assertTrue(chooser.contains("stringResource(provider.hintRes)"))
+        assertTrue(chooser.contains("stringResource(option.labelRes)"))
+        assertTrue(chooser.contains("state.sttProviderReady(provider.id)"))
+    }
+
+    @Test
+    fun `live transcription hint switches to the unavailable copy unless the route is a ready partials spec`() {
+        val assistant = File(sourceRoot, "SettingsAssistant.kt").readText()
+        assertTrue(assistant.contains("val liveRoute = sttRouteFor(VoiceLanguage.fromCode(state.voiceLanguage), state)"))
+        assertTrue(assistant.contains("?.takeIf { it.ready }?.spec?.partialsCapable == true"))
+        assertTrue(assistant.contains("if (livePartialsAvailable) R.string.settings_assistant_live_transcription_hint"))
+        assertTrue(assistant.contains("else R.string.settings_assistant_live_transcription_unavailable_hint"))
+    }
+
+    @Test
+    fun `live transcription hint and unavailable hint are non-blank in RU and EN`() {
+        // Both keys plus the delete-lock hint: RU+EN only, so each entry must carry the
+        // missing-translation ignore (AGENTS.md rule for new RU+EN-only strings).
+        val keys = listOf(
+            "settings_assistant_live_transcription_hint",
+            "settings_assistant_live_transcription_unavailable_hint",
+            "settings_stt_delete_locked_hint",
+        )
+        val bodies = mutableMapOf<Pair<String, String>, String>()
+        for (key in keys) {
+            for (dir in listOf("values", "values-en")) {
+                val text = localeFile(dir).readText()
+                val match = Regex("""<string name="$key"([^>]*)>(.*?)</string>""", RegexOption.DOT_MATCHES_ALL)
+                    .find(text)
+                assertTrue("$key must exist in $dir", match != null)
+                assertTrue(
+                    "$key must carry tools:ignore in $dir",
+                    match!!.groupValues[1].contains("""tools:ignore="MissingTranslation""""),
+                )
+                assertTrue("$key must be non-blank in $dir", match.groupValues[2].isNotBlank())
+                bodies[key to dir] = match.groupValues[2]
+            }
+        }
+        // AC-6 wording: the available hint names the GigaAM-only scope in both locales,
+        // and the unavailable copy is a different string that says so.
+        for (dir in listOf("values", "values-en")) {
+            val available = bodies.getValue("settings_assistant_live_transcription_hint" to dir)
+            val unavailable = bodies.getValue("settings_assistant_live_transcription_unavailable_hint" to dir)
+            assertTrue("available hint must name GigaAM in $dir: $available", available.contains("GigaAM"))
+            assertFalse("unavailable hint must differ from available hint in $dir", available == unavailable)
+        }
+        assertTrue(bodies.getValue("settings_assistant_live_transcription_unavailable_hint" to "values-en").contains("unavailable"))
+        assertTrue(bodies.getValue("settings_assistant_live_transcription_unavailable_hint" to "values").contains("недоступна"))
+        // AC-2 wording: the locked-delete hint explains the model is in use.
+        assertTrue(bodies.getValue("settings_stt_delete_locked_hint" to "values-en").contains("in use"))
+        assertTrue(bodies.getValue("settings_stt_delete_locked_hint" to "values").contains("используется"))
     }
 }

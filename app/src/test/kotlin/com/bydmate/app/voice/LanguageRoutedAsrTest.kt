@@ -54,15 +54,35 @@ class LanguageRoutedAsrTest {
         }
     }
 
+    /** Offline key for [spec], or the no-fallback cloud key when null. */
+    private fun key(spec: AsrModelSpec?): SttEngineKey =
+        if (spec == null) SttEngineKey.Cloud(null) else SttEngineKey.Offline(spec)
+
+    private fun label(key: SttEngineKey): String = when (key) {
+        is SttEngineKey.Offline -> key.spec.id
+        is SttEngineKey.Cloud -> "cloud"
+    }
+
+    /** RU/EN -> v4 offline; everything else -> cloud. boundKey is the language code. */
+    private fun baselineRouter(
+        currentLanguage: () -> VoiceLanguage,
+        engines: MutableMap<SttEngineKey, RecordingAsr>,
+    ): LanguageRoutedAsr = LanguageRoutedAsr(
+        language = currentLanguage,
+        runnable = { lang ->
+            if (lang == VoiceLanguage.RU || lang == VoiceLanguage.EN) key(AsrModelSpec.GIGAAM_V4_RU_EN) else key(null)
+        },
+        engineFor = { k ->
+            engines.getOrPut(k) { RecordingAsr(event = ContinuousAsrEvent.Utterance("from-${label(k)}")) }
+        },
+        boundKey = { it.code },
+    )
+
     @Test
     fun `routes isReady, isWarm, warmUp and transcribe to engine for current language spec`() = runTest {
         var currentLanguage = VoiceLanguage.RU
-        val engines = mutableMapOf<AsrModelSpec?, RecordingAsr>()
-        val router = LanguageRoutedAsr({ currentLanguage }) { spec ->
-            engines.getOrPut(spec) {
-                RecordingAsr(event = ContinuousAsrEvent.Utterance("from-${spec?.id ?: "cloud"}"))
-            }
-        }
+        val engines = mutableMapOf<SttEngineKey, RecordingAsr>()
+        val router = baselineRouter({ currentLanguage }, engines)
 
         suspend fun exercise(): List<ContinuousAsrEvent> {
             assertTrue(router.isReady())
@@ -72,7 +92,7 @@ class LanguageRoutedAsrTest {
         }
 
         assertEquals(listOf(ContinuousAsrEvent.Utterance("from-gigaam-v4-ru-en")), exercise())
-        val ruEn = engines.getValue(AsrModelSpec.GIGAAM_V4_RU_EN)
+        val ruEn = engines.getValue(key(AsrModelSpec.GIGAAM_V4_RU_EN))
         assertEquals(1, ruEn.isReadyCalls)
         assertEquals(1, ruEn.isWarmCalls)
         assertEquals(1, ruEn.warmUpCalls)
@@ -88,7 +108,7 @@ class LanguageRoutedAsrTest {
         listOf(VoiceLanguage.DE, VoiceLanguage.KK, VoiceLanguage.AR).forEachIndexed { idx, lang ->
             currentLanguage = lang
             assertEquals(listOf(ContinuousAsrEvent.Utterance("from-cloud")), exercise())
-            val cloud = engines.getValue(null)
+            val cloud = engines.getValue(key(null))
             assertEquals(idx + 1, cloud.isReadyCalls)
             assertEquals(idx + 1, cloud.isWarmCalls)
             assertEquals(idx + 1, cloud.warmUpCalls)
@@ -99,34 +119,41 @@ class LanguageRoutedAsrTest {
     @Test
     fun `caches engines per spec and releases previous engine exactly once on language switch`() = runTest {
         var currentLanguage = VoiceLanguage.RU
-        val factoryCounts = mutableMapOf<AsrModelSpec?, Int>()
-        val engines = mutableMapOf<AsrModelSpec?, RecordingAsr>()
-        val router = LanguageRoutedAsr({ currentLanguage }) { spec ->
-            factoryCounts[spec] = (factoryCounts[spec] ?: 0) + 1
-            engines.getOrPut(spec) { RecordingAsr() }
-        }
+        val factoryCounts = mutableMapOf<SttEngineKey, Int>()
+        val engines = mutableMapOf<SttEngineKey, RecordingAsr>()
+        val router = LanguageRoutedAsr(
+            language = { currentLanguage },
+            runnable = { lang ->
+                if (lang == VoiceLanguage.RU || lang == VoiceLanguage.EN) key(AsrModelSpec.GIGAAM_V4_RU_EN) else key(null)
+            },
+            engineFor = { k ->
+                factoryCounts[k] = (factoryCounts[k] ?: 0) + 1
+                engines.getOrPut(k) { RecordingAsr() }
+            },
+            boundKey = { it.code },
+        )
 
         // RU, EN share GIGAAM_V4_RU_EN
         router.warmUp()
         router.transcribe(flowOf(ShortArray(160))).toList()
-        val v4 = engines.getValue(AsrModelSpec.GIGAAM_V4_RU_EN)
-        assertEquals(1, factoryCounts[AsrModelSpec.GIGAAM_V4_RU_EN])
+        val v4 = engines.getValue(key(AsrModelSpec.GIGAAM_V4_RU_EN))
+        assertEquals(1, factoryCounts[key(AsrModelSpec.GIGAAM_V4_RU_EN)])
         assertEquals(0, v4.releaseCalls)
 
         currentLanguage = VoiceLanguage.EN
         router.warmUp()
-        assertEquals(1, factoryCounts[AsrModelSpec.GIGAAM_V4_RU_EN])
+        assertEquals(1, factoryCounts[key(AsrModelSpec.GIGAAM_V4_RU_EN)])
         assertEquals(0, v4.releaseCalls)
 
-        // Switch to online-only PL (null): releases v4 once and creates cloud once
+        // Switch to online-only PL (cloud): releases v4 once and creates cloud once
         currentLanguage = VoiceLanguage.PL
         router.warmUp()
         assertEquals(1, v4.releaseCalls)
 
         router.transcribe(flowOf(ShortArray(160))).toList()
         router.isReady()
-        val cloud = engines.getValue(null)
-        assertEquals(1, factoryCounts[null])
+        val cloud = engines.getValue(key(null))
+        assertEquals(1, factoryCounts[key(null)])
         assertEquals(1, v4.releaseCalls)
         assertEquals(0, cloud.releaseCalls)
     }
@@ -148,13 +175,18 @@ class LanguageRoutedAsrTest {
             }
         }
         val engineB = RecordingAsr()
-        val router = LanguageRoutedAsr({ currentLanguage }) { spec ->
-            when (spec) {
-                AsrModelSpec.GIGAAM_V4_RU_EN -> engineA
-                null -> engineB
-                else -> error("unexpected spec $spec")
-            }
-        }
+        val router = LanguageRoutedAsr(
+            language = { currentLanguage },
+            runnable = { lang -> if (lang == VoiceLanguage.RU) key(AsrModelSpec.GIGAAM_V4_RU_EN) else key(null) },
+            engineFor = { k ->
+                when (k) {
+                    key(AsrModelSpec.GIGAAM_V4_RU_EN) -> engineA
+                    key(null) -> engineB
+                    else -> error("unexpected key $k")
+                }
+            },
+            boundKey = { it.code },
+        )
 
         val pcm = Channel<ShortArray>(Channel.UNLIMITED)
         val collectJob = launch(UnconfinedTestDispatcher(testScheduler)) {
@@ -189,9 +221,12 @@ class LanguageRoutedAsrTest {
             }
         }
         val ruEngine = RecordingAsr()
-        val router = LanguageRoutedAsr({ currentLanguage }) { spec ->
-            if (spec == null) cloudEngine else ruEngine
-        }
+        val router = LanguageRoutedAsr(
+            language = { currentLanguage },
+            runnable = { lang -> if (lang == VoiceLanguage.PL) key(null) else key(AsrModelSpec.GIGAAM_V4_RU_EN) },
+            engineFor = { k -> if (k == key(null)) cloudEngine else ruEngine },
+            boundKey = { it.code },
+        )
 
         val pcm = MutableSharedFlow<ShortArray>(extraBufferCapacity = 8)
         val collectJob = launch(UnconfinedTestDispatcher(testScheduler)) {
@@ -217,14 +252,15 @@ class LanguageRoutedAsrTest {
         val v4Engine = RecordingAsr(event = ContinuousAsrEvent.Utterance("from-v4"))
         val router = LanguageRoutedAsr(
             language = { VoiceLanguage.RU },
-            runnable = { AsrModelSpec.GIGAAM_V3_RU },
-            engineFor = { spec ->
-                when (spec) {
-                    AsrModelSpec.GIGAAM_V3_RU -> v3Engine
-                    AsrModelSpec.GIGAAM_V4_RU_EN -> v4Engine
-                    else -> error("unexpected spec $spec")
+            runnable = { key(AsrModelSpec.GIGAAM_V3_RU) },
+            engineFor = { k ->
+                when (k) {
+                    key(AsrModelSpec.GIGAAM_V3_RU) -> v3Engine
+                    key(AsrModelSpec.GIGAAM_V4_RU_EN) -> v4Engine
+                    else -> error("unexpected key $k")
                 }
             },
+            boundKey = { it.code },
         )
 
         val events = router.transcribe(flowOf(ShortArray(160))).toList()
@@ -236,8 +272,8 @@ class LanguageRoutedAsrTest {
 
     @OptIn(ExperimentalCoroutinesApi::class)
     @Test
-    fun `mid-session runnable switch from v3 to v4 keeps open RU session alive, uses v4 next, and releases v3`() = runTest {
-        var currentRunnable: AsrModelSpec? = AsrModelSpec.GIGAAM_V3_RU
+    fun `readiness-only runnable switch keeps open session alive because boundKey is unchanged`() = runTest {
+        var currentKey: SttEngineKey = key(AsrModelSpec.GIGAAM_V3_RU)
         val v3Subscribed = CompletableDeferred<Unit>()
         val receivedFrames = mutableListOf<ShortArray>()
         val v3Engine = object : ContinuousAsr {
@@ -254,14 +290,16 @@ class LanguageRoutedAsrTest {
         val v4Engine = RecordingAsr(event = ContinuousAsrEvent.Utterance("from-v4"))
         val router = LanguageRoutedAsr(
             language = { VoiceLanguage.RU },
-            runnable = { currentRunnable },
-            engineFor = { spec ->
-                when (spec) {
-                    AsrModelSpec.GIGAAM_V3_RU -> v3Engine
-                    AsrModelSpec.GIGAAM_V4_RU_EN -> v4Engine
-                    else -> error("unexpected spec $spec")
+            runnable = { currentKey },
+            engineFor = { k ->
+                when (k) {
+                    key(AsrModelSpec.GIGAAM_V3_RU) -> v3Engine
+                    key(AsrModelSpec.GIGAAM_V4_RU_EN) -> v4Engine
+                    else -> error("unexpected key $k")
                 }
             },
+            // Readiness-independent: a download finishing (runnable change only) must not cut.
+            boundKey = { "ru|auto" },
         )
 
         val pcm = Channel<ShortArray>(Channel.UNLIMITED)
@@ -275,7 +313,7 @@ class LanguageRoutedAsrTest {
         assertEquals(2, receivedFrames.size)
 
         // v4 finishes downloading mid-session: open v3 session must continue receiving frames until pcm ends.
-        currentRunnable = AsrModelSpec.GIGAAM_V4_RU_EN
+        currentKey = key(AsrModelSpec.GIGAAM_V4_RU_EN)
         pcm.send(shortArrayOf(3))
         pcm.send(shortArrayOf(4))
         assertEquals(4, receivedFrames.size)
@@ -289,6 +327,101 @@ class LanguageRoutedAsrTest {
         assertEquals(listOf(ContinuousAsrEvent.Utterance("from-v4")), nextEvents)
         assertEquals(1, v4Engine.transcribeCalls)
         assertEquals(1, v3Engine.releaseCalls)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `boundKey change alone cuts open session even when engine key is unchanged`() = runTest {
+        var bound = "sel-1"
+        val subscribed = CompletableDeferred<Unit>()
+        val received = mutableListOf<ShortArray>()
+        val engine = object : ContinuousAsr {
+            override fun isReady(): Boolean = true
+            override fun transcribe(pcm: Flow<ShortArray>): Flow<ContinuousAsrEvent> = flow {
+                subscribed.complete(Unit)
+                pcm.collect { received += it }
+            }
+        }
+        val router = LanguageRoutedAsr(
+            language = { VoiceLanguage.RU },
+            runnable = { key(AsrModelSpec.GIGAAM_V4_RU_EN) },
+            engineFor = { engine },
+            boundKey = { bound },
+        )
+        val pcm = MutableSharedFlow<ShortArray>(extraBufferCapacity = 8)
+        val job = launch(UnconfinedTestDispatcher(testScheduler)) { router.transcribe(pcm).toList() }
+        subscribed.await()
+        pcm.emit(shortArrayOf(1))
+        assertEquals(1, received.size)
+        bound = "sel-2"
+        pcm.emit(shortArrayOf(2))
+        pcm.emit(shortArrayOf(3))
+        withTimeout(2_000L) { job.join() }
+        assertEquals(1, received.size)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `re-selecting engine before deferred release cancels that release`() = runTest {
+        var currentKey: SttEngineKey = key(AsrModelSpec.GIGAAM_V3_RU)
+        val v3Subscribed = CompletableDeferred<Unit>()
+        val v3Engine = object : ContinuousAsr {
+            var releaseCalls = 0
+            override fun isReady(): Boolean = true
+            override fun transcribe(pcm: Flow<ShortArray>): Flow<ContinuousAsrEvent> = flow {
+                v3Subscribed.complete(Unit)
+                pcm.collect { }
+            }
+            override fun release() {
+                releaseCalls++
+            }
+        }
+        val v4Engine = RecordingAsr()
+        val router = LanguageRoutedAsr(
+            language = { VoiceLanguage.RU },
+            runnable = { currentKey },
+            engineFor = { k -> if (k == key(AsrModelSpec.GIGAAM_V3_RU)) v3Engine else v4Engine },
+            boundKey = { "ru|auto" },
+        )
+        val pcm = Channel<ShortArray>(Channel.UNLIMITED)
+        val oldJob = launch(UnconfinedTestDispatcher(testScheduler)) {
+            router.transcribe(pcm.receiveAsFlow()).toList()
+        }
+        v3Subscribed.await()
+        // Switch away while v3 session is in flight -> release deferred.
+        currentKey = key(AsrModelSpec.GIGAAM_V4_RU_EN)
+        router.warmUp()
+        assertEquals(0, v3Engine.releaseCalls)
+        // Re-select v3 and start a new session before the old one finishes.
+        currentKey = key(AsrModelSpec.GIGAAM_V3_RU)
+        val reopened = Channel<ShortArray>(Channel.UNLIMITED)
+        val newJob = launch(UnconfinedTestDispatcher(testScheduler)) {
+            router.transcribe(reopened.receiveAsFlow()).toList()
+        }
+        // Old session ends: in-flight count drops 2 -> 1, so pending release must not fire.
+        pcm.close()
+        oldJob.join()
+        assertEquals(0, v3Engine.releaseCalls)
+        reopened.close()
+        newJob.join()
+        // Pending release was cancelled on re-select: the engine stays cached and alive.
+        assertEquals(0, v3Engine.releaseCalls)
+    }
+
+    @Test
+    fun `release releases cached engine and is safe when nothing was acquired`() = runTest {
+        val engines = mutableMapOf<SttEngineKey, RecordingAsr>()
+        val router = baselineRouter({ VoiceLanguage.RU }, engines)
+        router.release()
+        router.warmUp()
+        val v4 = engines.getValue(key(AsrModelSpec.GIGAAM_V4_RU_EN))
+        router.release()
+        assertEquals(1, v4.releaseCalls)
+        // A second release() must not throw. It re-invokes release on the still-cached
+        // engine (the cache is not cleared); downstream engine release is idempotent,
+        // so only the absence of a crash - not a frozen call count - is pinned here.
+        router.release()
+        assertTrue(v4.releaseCalls >= 1)
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)
@@ -307,8 +440,9 @@ class LanguageRoutedAsrTest {
         val cloudEngine = RecordingAsr()
         val router = LanguageRoutedAsr(
             language = { currentLanguage },
-            runnable = { lang: VoiceLanguage -> if (lang == VoiceLanguage.RU) AsrModelSpec.GIGAAM_V3_RU else null },
-            engineFor = { spec -> if (spec == null) cloudEngine else v3Engine },
+            runnable = { lang: VoiceLanguage -> if (lang == VoiceLanguage.RU) key(AsrModelSpec.GIGAAM_V3_RU) else key(null) },
+            engineFor = { k -> if (k == key(null)) cloudEngine else v3Engine },
+            boundKey = { it.code },
         )
 
         val pcm = MutableSharedFlow<ShortArray>(extraBufferCapacity = 8)

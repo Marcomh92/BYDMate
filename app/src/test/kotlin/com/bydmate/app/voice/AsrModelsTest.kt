@@ -72,22 +72,28 @@ class AsrModelsTest {
     }
 
     @Test
-    fun `runnableSpec for NL returns Whisper only once installed, else null for cloud transcription`() {
+    fun `runnableSpec for NL prefers Parakeet, falls back to Whisper tiny, else null`() {
         val whisper = mockk<GigaAmModelManager>(relaxed = true)
+        val parakeet = mockk<GigaAmModelManager>(relaxed = true)
         val v3 = mockk<GigaAmModelManager>(relaxed = true)
         val v4 = mockk<GigaAmModelManager>(relaxed = true)
         val models = AsrModels { spec ->
             when (spec) {
                 AsrModelSpec.WHISPER_TINY -> whisper
+                AsrModelSpec.PARAKEET_TDT_V3 -> parakeet
                 AsrModelSpec.GIGAAM_V4_RU_EN -> v4
                 else -> v3
             }
         }
 
+        every { parakeet.isReady() } returns false
         every { whisper.isReady() } returns false
         assertNull(models.runnableSpec(VoiceLanguage.NL))
 
         every { whisper.isReady() } returns true
         assertEquals(AsrModelSpec.WHISPER_TINY, models.runnableSpec(VoiceLanguage.NL))
+
+        every { parakeet.isReady() } returns true
+        assertEquals(AsrModelSpec.PARAKEET_TDT_V3, models.runnableSpec(VoiceLanguage.NL))
     }
 }

@@ -77,17 +77,22 @@ class GigaAmModelManager(
     /** Marker for VAD-only recovery (online languages with no offline recognition model). */
     private fun vadUnverifiedMarker() = File(context.filesDir, "asr/.unverified_kept-vad")
 
-    fun modelPath(): String = File(baseDir(), MODEL_FILE).absolutePath
+    fun modelPath(): String = File(baseDir(), requireFile(spec.files.model, "single model file")).absolutePath
 
-    fun encoderPath(): String = File(baseDir(), encoderFile()).absolutePath
+    fun encoderPath(): String = File(baseDir(), requireFile(spec.files.encoder, "encoder")).absolutePath
 
-    fun decoderPath(): String = File(baseDir(), decoderFile()).absolutePath
+    fun decoderPath(): String = File(baseDir(), requireFile(spec.files.decoder, "decoder")).absolutePath
 
-    fun tokensPath(): String = File(baseDir(), tokensFile()).absolutePath
+    /** NeMo transducer joiner; only callable for a [AsrModelFamily.NEMO_TRANSDUCER] spec. */
+    fun joinerPath(): String = File(baseDir(), requireFile(spec.files.joiner, "transducer joiner")).absolutePath
+
+    fun tokensPath(): String = File(baseDir(), spec.files.tokens).absolutePath
 
     fun isCanary(): Boolean = spec.isCanary
 
     fun isWhisper(): Boolean = spec.isWhisper
+
+    fun isTransducer(): Boolean = spec.isTransducer
 
     /**
      * Language a Whisper spec decodes into. Whisper would silently fall back to auto-detection on
@@ -97,19 +102,26 @@ class GigaAmModelManager(
         "Whisper spec ${spec.id} must name its decode language"
     }
 
+    /**
+     * Language a Canary spec decodes into: fed as both source and target language so the model
+     * transcribes verbatim instead of silently translating into another language.
+     */
+    fun canaryLanguage(): String = requireNotNull(spec.decodeLanguage) {
+        "Canary spec ${spec.id} must name its decode language"
+    }
+
+    /** sherpa-onnx `modelType` a transducer spec must set (e.g. `nemo_transducer`). */
+    fun transducerModelType(): String = requireNotNull(spec.modelType) {
+        "Transducer spec ${spec.id} must name its sherpa modelType"
+    }
+
     fun vadPath(): String = vadFile().absolutePath
 
-    private fun encoderFile(): String = if (spec.isWhisper) WHISPER_ENCODER_FILE else ENCODER_FILE
-
-    private fun decoderFile(): String = if (spec.isWhisper) WHISPER_DECODER_FILE else DECODER_FILE
-
-    private fun tokensFile(): String = if (spec.isWhisper) WHISPER_TOKENS_FILE else TOKENS_FILE
-
-    private fun requiredModelFiles(): List<String> = when {
-        spec.isWhisper -> listOf(WHISPER_ENCODER_FILE, WHISPER_DECODER_FILE, WHISPER_TOKENS_FILE)
-        spec.isCanary -> listOf(ENCODER_FILE, DECODER_FILE, TOKENS_FILE)
-        else -> listOf(MODEL_FILE, TOKENS_FILE)
+    private fun requireFile(name: String?, role: String): String = requireNotNull(name) {
+        "AsrModelSpec ${spec.id} has no $role"
     }
+
+    private fun requiredModelFiles(): List<String> = spec.files.required()
 
     private fun isModelComplete(dir: File): Boolean =
         requiredModelFiles().all { name ->
@@ -525,13 +537,11 @@ class GigaAmModelManager(
 
     companion object {
         private val sharedDiskMutex = Mutex()
-        private const val MODEL_FILE = "model.int8.onnx"
-        private const val ENCODER_FILE = "encoder.int8.onnx"
-        private const val DECODER_FILE = "decoder.int8.onnx"
-        private const val TOKENS_FILE = "tokens.txt"
-        private const val WHISPER_ENCODER_FILE = "tiny-encoder.int8.onnx"
-        private const val WHISPER_DECODER_FILE = "tiny-decoder.int8.onnx"
-        private const val WHISPER_TOKENS_FILE = "tiny-tokens.txt"
+        internal const val MODEL_FILE = "model.int8.onnx"
+        internal const val ENCODER_FILE = "encoder.int8.onnx"
+        internal const val DECODER_FILE = "decoder.int8.onnx"
+        internal const val JOINER_FILE = "joiner.int8.onnx"
+        internal const val TOKENS_FILE = "tokens.txt"
         private const val VAD_KEY = "silero_vad.onnx"
         private const val MODEL_MANIFEST = "sha256.txt"
         private const val LOADED_OK_MARKER = ".loaded_ok"

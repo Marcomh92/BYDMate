@@ -352,6 +352,7 @@ class SettingsSearchIndexTest {
             SettingsSearchIndex.SUBPAGE_ASSISTANT_BUTTON,
             SettingsSearchIndex.SUBPAGE_ASSISTANT_MEMORY,
             SettingsSearchIndex.SUBPAGE_ASSISTANT_MORE,
+            SettingsSearchIndex.SUBPAGE_ASSISTANT_STT,
         )
         val assistantEntries = SettingsSearchIndex.entries.filter {
             it.destination.section == SettingsSection.ASSISTANT
@@ -370,11 +371,27 @@ class SettingsSearchIndexTest {
             SettingsSearchIndex.SUBPAGE_ASSISTANT_CONNECTION,
             SettingsSearchIndex.SUBPAGE_ASSISTANT_VOICE,
             SettingsSearchIndex.SUBPAGE_ASSISTANT_MEMORY,
+            SettingsSearchIndex.SUBPAGE_ASSISTANT_STT,
         ).forEach { subpage ->
             assertTrue(
                 "no entry reaches subpage $subpage",
                 assistantEntries.any { it.destination.subpage == subpage },
             )
         }
+    }
+
+    @Test
+    fun `STT offline and online entries lead to the assistant_stt subpage`() {
+        for (id in listOf("assistant_stt_offline", "assistant_stt_online")) {
+            assertEquals(
+                SettingsDestination(
+                    SettingsSection.ASSISTANT,
+                    SettingsSearchIndex.SUBPAGE_ASSISTANT_STT,
+                ),
+                entryById(id).destination,
+            )
+        }
+        assertTrue(SettingsSearchIndex.search("stt").any { it.id == "assistant_stt_offline" })
+        assertTrue(SettingsSearchIndex.search("whisper").isNotEmpty())
     }
 }

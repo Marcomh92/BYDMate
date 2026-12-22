@@ -165,6 +165,37 @@ class OpenRouterSttClientTest {
         val gemini = listOf(VoiceLanguage.UK, VoiceLanguage.KK, VoiceLanguage.UZ)
         fast.forEach { assertEquals(it.code, OpenRouterSttClient.FAST_STT_MODEL, OpenRouterSttClient.modelFor(it)) }
         gemini.forEach { assertEquals(it.code, OpenRouterSttClient.STT_MODEL, OpenRouterSttClient.modelFor(it)) }
+        // Dutch first-class: the automatic default is Whisper large-v3-turbo with the nl hint.
+        assertEquals("openai/whisper-large-v3-turbo", OpenRouterSttClient.modelFor(VoiceLanguage.NL))
+    }
+
+    @Test
+    fun `transcribe sends an explicit model verbatim and maps blank or auto to the per-language default`() = runTest {
+        stubConnection()
+        val models = mutableListOf<String>()
+        val (client, _) = clientWith { chain ->
+            val buf = Buffer()
+            chain.request().body!!.writeTo(buf)
+            models += JSONObject(buf.readUtf8()).getString("model")
+            jsonResponse(chain, 200, """{"text":"ok"}""")
+        }
+
+        client.transcribe(sampleUtterance, 16_000, VoiceLanguage.NL, model = "microsoft/mai-transcribe-2")
+        client.transcribe(sampleUtterance, 16_000, VoiceLanguage.NL, model = "")
+        client.transcribe(sampleUtterance, 16_000, VoiceLanguage.NL, model = "auto")
+        client.transcribe(sampleUtterance, 16_000, VoiceLanguage.DE, model = "auto")
+        client.transcribe(sampleUtterance, 16_000, VoiceLanguage.UK)
+
+        assertEquals(
+            listOf(
+                "microsoft/mai-transcribe-2",
+                "openai/whisper-large-v3-turbo",
+                "openai/whisper-large-v3-turbo",
+                OpenRouterSttClient.FAST_STT_MODEL,
+                OpenRouterSttClient.STT_MODEL,
+            ),
+            models,
+        )
     }
 
     @Test

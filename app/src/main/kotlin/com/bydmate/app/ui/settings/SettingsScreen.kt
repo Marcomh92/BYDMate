@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -61,6 +62,7 @@ import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
@@ -915,6 +917,10 @@ internal fun SectionHeader(text: String, onHelp: (() -> Unit)? = null) {
     }
 }
 
+/**
+ * Outlined text field; with a non-null [onImeAction] the keyboard shows the Done action and
+ * invokes it (the caller owns any focus clearing).
+ */
 @Composable
 internal fun SettingsTextField(
     label: String,
@@ -924,17 +930,24 @@ internal fun SettingsTextField(
     secret: Boolean = false,
     singleLine: Boolean = true,
     modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    onImeAction: (() -> Unit)? = null,
 ) {
     val colors = BydTheme.colors
     var revealed by remember { mutableStateOf(false) }
     OutlinedTextField(
         value = value,
         onValueChange = onValueChange,
+        enabled = enabled,
         label = { Text(label) },
         singleLine = singleLine,
         minLines = if (singleLine) 1 else 2,
         visualTransformation = if (secret && !revealed) PasswordVisualTransformation() else VisualTransformation.None,
-        keyboardOptions = KeyboardOptions(keyboardType = keyboardType),
+        keyboardOptions = KeyboardOptions(
+            keyboardType = keyboardType,
+            imeAction = if (onImeAction != null) ImeAction.Done else ImeAction.Default,
+        ),
+        keyboardActions = if (onImeAction != null) KeyboardActions(onDone = { onImeAction() }) else KeyboardActions.Default,
         trailingIcon = if (secret) {
             {
                 IconButton(onClick = { revealed = !revealed }) {

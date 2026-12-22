@@ -8,35 +8,40 @@ import java.util.Collections
 import java.util.IdentityHashMap
 
 /**
- * Routes [ContinuousAsr] calls to the engine matching the active [VoiceLanguage]'s runnable
- * [AsrModelSpec] (or the shared cloud engine when [runnable] returns null). Caches one engine per
- * spec and releases the previous engine once whenever the resolved spec changes, deferring release
- * while any [transcribe] session is still collecting on that engine.
+ * Routes [ContinuousAsr] calls to the engine identified by the active language's [SttEngineKey]
+ * (local spec or cloud route, as resolved by [SttRouteResolver]). Caches one engine per key and
+ * releases the previous engine once whenever the resolved key changes, deferring release while any
+ * [transcribe] session is still collecting on that engine.
+ *
+ * [boundKey] is a readiness-independent identity of the live STT selection for a language: the
+ * PCM flow is cut when it changes mid-session so the next press uses the new selection, while a
+ * model download finishing never interrupts an active session.
  */
 class LanguageRoutedAsr(
     private val language: () -> VoiceLanguage,
-    private val runnable: (VoiceLanguage) -> AsrModelSpec? = AsrModelSpec::forLanguage,
-    private val engineFor: (AsrModelSpec?) -> ContinuousAsr,
+    private val runnable: (VoiceLanguage) -> SttEngineKey,
+    private val engineFor: (SttEngineKey) -> ContinuousAsr,
+    private val boundKey: (VoiceLanguage) -> String,
 ) : ContinuousAsr {
 
     private val lock = Any()
-    private val engines = mutableMapOf<AsrModelSpec?, ContinuousAsr>()
+    private val engines = mutableMapOf<SttEngineKey, ContinuousAsr>()
     private val inFlight = IdentityHashMap<ContinuousAsr, Int>()
     private val pendingRelease: MutableSet<ContinuousAsr> = Collections.newSetFromMap(IdentityHashMap())
-    private var activeSpec: AsrModelSpec? = null
+    private var activeKey: SttEngineKey? = null
     private var hasActive = false
 
-    private fun acquireCurrent(retainSession: Boolean = false): Pair<AsrModelSpec?, ContinuousAsr> {
+    private fun acquireCurrent(retainSession: Boolean = false): Pair<String, ContinuousAsr> {
         val lang = language()
-        val spec = runnable(lang)
-        val targetSpec = AsrModelSpec.forLanguage(lang)
+        val key = runnable(lang)
+        val bound = boundKey(lang)
         var releaseNow: ContinuousAsr? = null
         val next = synchronized(lock) {
-            val nextEngine = engines.getOrPut(spec) { engineFor(spec) }
+            val nextEngine = engines.getOrPut(key) { engineFor(key) }
             // Re-selecting an engine before its deferred release cancels that release.
             pendingRelease.remove(nextEngine)
-            if (hasActive && activeSpec != spec) {
-                val prevEngine = engines[activeSpec]
+            if (hasActive && activeKey != key) {
+                val prevEngine = engines[activeKey]
                 if (prevEngine != null && prevEngine !== nextEngine) {
                     if ((inFlight[prevEngine] ?: 0) > 0) {
                         pendingRelease += prevEngine
@@ -45,7 +50,7 @@ class LanguageRoutedAsr(
                     }
                 }
             }
-            activeSpec = spec
+            activeKey = key
             hasActive = true
             if (retainSession) {
                 inFlight[nextEngine] = (inFlight[nextEngine] ?: 0) + 1
@@ -53,7 +58,7 @@ class LanguageRoutedAsr(
             nextEngine
         }
         releaseNow?.release()
-        return targetSpec to next
+        return bound to next
     }
 
     private fun finishSession(engine: ContinuousAsr) {
@@ -81,9 +86,9 @@ class LanguageRoutedAsr(
     override fun warmUp() = current().warmUp()
 
     override fun transcribe(pcm: Flow<ShortArray>): Flow<ContinuousAsrEvent> = flow {
-        val (boundSpec, engine) = acquireCurrent(retainSession = true)
+        val (bound, engine) = acquireCurrent(retainSession = true)
         try {
-            val gatedPcm = pcm.takeWhile { AsrModelSpec.forLanguage(language()) == boundSpec }
+            val gatedPcm = pcm.takeWhile { boundKey(language()) == bound }
             emitAll(engine.transcribe(gatedPcm))
         } finally {
             finishSession(engine)
@@ -94,7 +99,7 @@ class LanguageRoutedAsr(
         val releaseNow = mutableListOf<ContinuousAsr>()
         synchronized(lock) {
             hasActive = false
-            activeSpec = null
+            activeKey = null
             for (engine in engines.values) {
                 if ((inFlight[engine] ?: 0) > 0) {
                     pendingRelease += engine

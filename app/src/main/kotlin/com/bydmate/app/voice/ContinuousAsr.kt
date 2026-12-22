@@ -3,11 +3,16 @@ package com.bydmate.app.voice
 import kotlinx.coroutines.flow.Flow
 
 /** Segment-level ASR for the continuous session. Emits one Utterance per
- *  VAD-detected phrase; SilenceTick lets the session loop track auto-stop. */
+ *  VAD-detected phrase; SilenceTick lets the session loop track auto-stop; Partial carries
+ *  interim text re-decoded from the phrase in progress (display only, never routed);
+ *  PartialCleared drops that interim text when a phrase ends without an Utterance (display
+ *  only, never routed). */
 sealed interface ContinuousAsrEvent {
     data class Utterance(val text: String) : ContinuousAsrEvent
     object SpeechStart : ContinuousAsrEvent
     data class SilenceTick(val silentMs: Long) : ContinuousAsrEvent
+    data class Partial(val text: String) : ContinuousAsrEvent
+    object PartialCleared : ContinuousAsrEvent
     data class DecodeFailed(val reason: String) : ContinuousAsrEvent
 }
 

@@ -52,7 +52,9 @@ class VoiceModuleSpeechPreRollTest {
         // Trigger LanguageRoutedAsr engine resolution for the null-spec cloud branch.
         routed.requiresWarmBeforeListening()
         val engines = routed.javaClass.getDeclaredField("engines").apply { isAccessible = true }.get(routed) as Map<*, *>
-        val cloudEngine = engines[null] as GigaAmAsrEngine
+        // Engines are keyed by SttEngineKey now (Cloud(null) for PL); the single cached
+        // engine created for this language is the cloud engine.
+        val cloudEngine = engines.values.single() as GigaAmAsrEngine
         val preRollMs = cloudEngine.javaClass.getDeclaredField("preRollMs").apply { isAccessible = true }.getInt(cloudEngine)
         assertEquals(400, preRollMs)
     }

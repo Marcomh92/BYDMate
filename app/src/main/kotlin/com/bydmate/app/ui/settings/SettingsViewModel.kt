@@ -134,8 +134,10 @@ import com.bydmate.app.voice.VoiceLanguage
 import com.bydmate.app.voice.VoiceModelDownloads
 import com.bydmate.app.voice.VoiceOverlayText
 import com.bydmate.app.voice.VoiceSamples
+import com.bydmate.app.voice.SttRouteResolver
 import com.bydmate.app.voice.online.OnlineProviderCatalog
 import com.bydmate.app.voice.online.OnlineVoiceCatalog
+import com.bydmate.app.voice.online.SttProviderCatalog
 import com.bydmate.app.voice.online.TtsRouter
 import com.bydmate.app.voice.online.visibleTtsSource
 import java.io.File
@@ -417,6 +419,20 @@ data class SettingsUiState(
     val assistantIdleMinutes: Int = AssistantSettings.DEFAULT_IDLE_MINUTES,
     /** Seconds the mic stays open after a statement (0/5/8/15); 0 closes right away. */
     val assistantFollowUpSec: Int = AssistantSettings.DEFAULT_FOLLOW_UP_SEC,
+    /** Milliseconds of trailing silence that ends the phrase (300..10000); applies from the next listening session. */
+    val assistantSilenceThresholdMs: Int = AssistantSettings.DEFAULT_SILENCE_THRESHOLD_MS,
+    /** Show interim recognized text while the driver speaks (local GigaAM models only). */
+    val assistantLiveTranscription: Boolean = AssistantSettings.DEFAULT_LIVE_TRANSCRIPTION,
+    /** Offline STT choice for the active assistant language: `auto`, `cloud` or a model id. */
+    val sttOfflineChoice: String = SttRouteResolver.OFFLINE_AUTO,
+    /** Online STT provider choice: `auto` or a visible provider id. */
+    val sttSource: String = SttProviderCatalog.SOURCE_AUTO,
+    /** Selected online STT model per provider id, resolved through [SttProviderCatalog]. */
+    val sttOnlineModels: Map<String, String> = emptyMap(),
+    /** Fall back to the ready local model when cloud transcription fails. */
+    val sttLocalFallback: Boolean = AssistantSettings.DEFAULT_STT_LOCAL_FALLBACK,
+    /** Offline model ids locked from deletion: explicit selections and ready Auto baselines. */
+    val sttLockedSpecIds: Set<String> = emptySet(),
     val assistantWaitCue: Boolean = true,
     /** Brief or normal replies; model-facing, applies from the next conversation. */
     val assistantReplyStyle: ReplyStyle = ReplyStyle.BRIEF,
@@ -651,6 +667,7 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
                         asrSpaceShortfall = downloads.asrFailure.mapNotNull { (id, err) ->
                             SpaceShortfall.from(err)?.let { s -> id to s }
                         }.toMap(),
+                        sttLockedSpecIds = lockedSttSpecIds(downloads.asrReady),
                     )
                 }
             }
@@ -851,6 +868,14 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
             val assistantReasoningEffort = assistantSettings.reasoningEffortSetting()
             val assistantIdleMinutes = assistantSettings.idleMinutes()
             val assistantFollowUpSec = assistantSettings.followUpSeconds()
+            val assistantSilenceThresholdMs = assistantSettings.silenceThresholdMs()
+            val assistantLiveTranscription = assistantSettings.liveTranscriptionEnabled()
+            val sttLanguage = VoiceLanguage.fromCode(voiceLanguage)
+            val sttOfflineChoice = assistantSettings.sttOfflineChoice(sttLanguage)
+            val sttSource = assistantSettings.sttSource()
+            val sttOnlineModels = SttProviderCatalog.ALL.associate { it.id to assistantSettings.sttModel(it.id) }
+            val sttLocalFallback = assistantSettings.sttLocalFallbackEnabled()
+            val sttLockedSpecIds = lockedSttSpecIds(voiceModelDownloads.state.value.asrReady)
             val assistantWaitCue = assistantSettings.waitCueEnabled()
             val captureNavigatorText = loadCaptureNavigatorText()
             val assistantReplyStyle = assistantSettings.replyStyle()
@@ -921,6 +946,13 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
                     assistantReasoningEffort = assistantReasoningEffort,
                     assistantIdleMinutes = assistantIdleMinutes,
                     assistantFollowUpSec = assistantFollowUpSec,
+                    assistantSilenceThresholdMs = assistantSilenceThresholdMs,
+                    assistantLiveTranscription = assistantLiveTranscription,
+                    sttOfflineChoice = sttOfflineChoice,
+                    sttSource = sttSource,
+                    sttOnlineModels = sttOnlineModels,
+                    sttLocalFallback = sttLocalFallback,
+                    sttLockedSpecIds = sttLockedSpecIds,
                     assistantWaitCue = assistantWaitCue,
                     captureNavigatorText = captureNavigatorText,
                     assistantReplyStyle = assistantReplyStyle,
@@ -1860,6 +1892,55 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
         _uiState.update { it.copy(assistantFollowUpSec = stored) }
     }
 
+    /** Stores `assistant_silence_threshold_ms`; the stored value is clamped to 300–10000 and shown back. */
+    fun setAssistantSilenceThresholdMs(milliseconds: Int) {
+        val stored = assistantSettings.setSilenceThresholdMs(milliseconds)
+        _uiState.update { it.copy(assistantSilenceThresholdMs = stored) }
+    }
+
+    /** Stores `assistant_live_transcription`. */
+    fun setAssistantLiveTranscription(enabled: Boolean) {
+        assistantSettings.setLiveTranscriptionEnabled(enabled)
+        _uiState.update { it.copy(assistantLiveTranscription = enabled) }
+    }
+
+    // --- Speech recognition (STT) model selection ---
+
+    /** Stores the active language's offline STT choice; unknown choices store `auto`. */
+    fun setSttOfflineChoice(choice: String) {
+        val language = VoiceLanguage.fromCode(_uiState.value.voiceLanguage)
+        val stored = assistantSettings.setSttOfflineChoice(language, choice)
+        _uiState.update {
+            it.copy(sttOfflineChoice = stored, sttLockedSpecIds = lockedSttSpecIds(it.asrReady))
+        }
+    }
+
+    /** Stores `stt_source`: `auto` or a visible provider id; unknown ids store `auto`. */
+    fun setSttSource(source: String) {
+        val stored = assistantSettings.setSttSource(source)
+        _uiState.update { it.copy(sttSource = stored) }
+    }
+
+    /** Stores `stt_model_<providerId>`; unknown models store the provider default. */
+    fun setSttOnlineModel(providerId: String, modelId: String) {
+        val stored = assistantSettings.setSttModel(providerId, modelId)
+        if (stored.isNotEmpty()) {
+            _uiState.update { it.copy(sttOnlineModels = it.sttOnlineModels + (providerId to stored)) }
+        }
+    }
+
+    /** Stores `stt_local_fallback`. */
+    fun setSttLocalFallbackEnabled(enabled: Boolean) {
+        assistantSettings.setSttLocalFallbackEnabled(enabled)
+        _uiState.update { it.copy(sttLocalFallback = enabled) }
+    }
+
+    /** Offline model ids locked from deletion, read from the voice prefs and ready models. */
+    private fun lockedSttSpecIds(asrReady: Set<String>): Set<String> =
+        AssistantSettings.lockedSttSpecIds(
+            appContext.getSharedPreferences(AssistantSettings.PREFS_NAME, Context.MODE_PRIVATE),
+        ) { spec -> spec.id in asrReady }
+
     /** Stores `assistant_wait_cue`. */
     fun setAssistantWaitCue(enabled: Boolean) {
         assistantSettings.setWaitCueEnabled(enabled)
@@ -2262,21 +2343,12 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
         _uiState.update { it.copy(onlineTtsModels = it.onlineTtsModels + (providerId to resolved)) }
     }
 
-    // --- GigaAM ASR (offline speech recognition) ---
+    // --- Speech recognition (offline/online STT model selection) ---
 
     fun downloadAsrModel(spec: AsrModelSpec) = voiceModelDownloads.downloadAsr(spec)
 
-    fun downloadLanguageAsrModel() {
-        val spec = AsrModelSpec.forLanguage(VoiceLanguage.fromCode(_uiState.value.voiceLanguage)) ?: return
-        voiceModelDownloads.downloadAsr(spec)
-    }
-
-    fun deleteLanguageAsrModel() {
-        val state = _uiState.value
-        val lang = VoiceLanguage.fromCode(state.voiceLanguage)
-        val spec = AsrModelSpec.runnableForLanguage(lang) { it.id in state.asrReady } ?: return
-        voiceModelDownloads.deleteAsr(spec)
-    }
+    /** Deletes an installed offline STT model; refused while any language selects it. */
+    fun deleteAsrModel(spec: AsrModelSpec) = voiceModelDownloads.deleteAsr(spec)
 
     fun downloadVad() = voiceModelDownloads.downloadVad()
 
@@ -2403,7 +2475,13 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
             prefs.edit().putBoolean(PREF_AGENT_ON_FOR_LANGUAGE, true).apply()
             return true
         }
-        _uiState.update { it.copy(voiceLanguage = target.code) }
+        _uiState.update {
+            it.copy(
+                voiceLanguage = target.code,
+                sttOfflineChoice = assistantSettings.sttOfflineChoice(target),
+                sttLockedSpecIds = lockedSttSpecIds(it.asrReady),
+            )
+        }
         val agentToPersist = when {
             turningOnForLanguage -> {
                 _uiState.update { it.copy(agentEnabled = true) }

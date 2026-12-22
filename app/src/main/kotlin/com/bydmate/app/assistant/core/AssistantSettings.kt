@@ -10,11 +10,16 @@ import com.bydmate.app.data.charging.ChargeConnector
 import com.bydmate.app.data.repository.SettingsRepository
 import com.bydmate.app.voice.AgentIdentity
 import com.bydmate.app.voice.AgentPersona
+import com.bydmate.app.voice.AsrModelSpec
 import com.bydmate.app.voice.AssistantOutputRoute
 import com.bydmate.app.voice.MediaAction
+import com.bydmate.app.voice.SttOfflineSelection
+import com.bydmate.app.voice.SttRouteResolver
+import com.bydmate.app.voice.SttSelection
 import com.bydmate.app.voice.TtsGender
 import com.bydmate.app.voice.VoiceAudioPrefs
 import com.bydmate.app.voice.VoiceLanguage
+import com.bydmate.app.voice.online.SttProviderCatalog
 import java.util.Locale
 
 /** Reasoning effort sent as provider extras (`assistant_reasoning_effort`, Section 4.20). */
@@ -137,6 +142,72 @@ class AssistantSettings(
         val value = normalizeFollowUpSeconds(seconds)
         putInt(KEY_FOLLOW_UP_SEC, value)
         return value
+    }
+
+    /**
+     * `assistant_silence_threshold_ms`: trailing silence that ends the driver's phrase and sends it
+     * for recognition, clamped to [MIN_SILENCE_THRESHOLD_MS]..[MAX_SILENCE_THRESHOLD_MS].
+     */
+    fun silenceThresholdMs(): Int =
+        runCatching { readInt(KEY_SILENCE_THRESHOLD_MS, DEFAULT_SILENCE_THRESHOLD_MS) }
+            .getOrDefault(DEFAULT_SILENCE_THRESHOLD_MS)
+            .coerceIn(MIN_SILENCE_THRESHOLD_MS, MAX_SILENCE_THRESHOLD_MS)
+
+    /** Stores the silence threshold in milliseconds, clamped; returns the stored value. */
+    fun setSilenceThresholdMs(milliseconds: Int): Int {
+        val value = milliseconds.coerceIn(MIN_SILENCE_THRESHOLD_MS, MAX_SILENCE_THRESHOLD_MS)
+        putInt(KEY_SILENCE_THRESHOLD_MS, value)
+        return value
+    }
+
+    /** `assistant_live_transcription`: show interim recognized text while the driver speaks. */
+    fun liveTranscriptionEnabled(): Boolean =
+        runCatching { readBoolean(KEY_LIVE_TRANSCRIPTION, DEFAULT_LIVE_TRANSCRIPTION) }
+            .getOrDefault(DEFAULT_LIVE_TRANSCRIPTION)
+
+    /** Stores the live-transcription toggle. */
+    fun setLiveTranscriptionEnabled(enabled: Boolean) {
+        putBoolean(KEY_LIVE_TRANSCRIPTION, enabled)
+    }
+
+    // --- Speech-to-text model selection ---
+
+    /** `stt_offline_model_<lang>`: offline choice for [language] (`auto`, `cloud` or a model id). */
+    fun sttOfflineChoice(language: VoiceLanguage): String = sttOfflineChoiceFromPrefs(prefs, language)
+
+    /** Stores the offline choice for [language]; unknown choices store `auto`; returns stored. */
+    fun setSttOfflineChoice(language: VoiceLanguage, choice: String): String {
+        val value = normalizeSttOfflineChoice(language, choice)
+        putString(sttOfflineModelKey(language), value)
+        return value
+    }
+
+    /** `stt_source`: online STT provider id (`openrouter`, `google`) or [SttProviderCatalog.SOURCE_AUTO]. */
+    fun sttSource(): String = sttSourceFromPrefs(prefs)
+
+    /** Stores the online STT provider choice; unknown ids store `auto`; returns stored. */
+    fun setSttSource(source: String): String {
+        val value = SttProviderCatalog.resolveSource(source)
+        putString(KEY_STT_SOURCE, value)
+        return value
+    }
+
+    /** `stt_model_<provider>`: validated online model id for [providerId] (default when unknown). */
+    fun sttModel(providerId: String): String = sttModelFromPrefs(prefs, providerId)
+
+    /** Stores the online model for [providerId]; unknown models store the provider default. */
+    fun setSttModel(providerId: String, modelId: String): String {
+        val value = SttProviderCatalog.resolveModel(providerId, modelId)
+        if (value.isNotEmpty()) putString(SttProviderCatalog.modelPref(providerId), value)
+        return value
+    }
+
+    /** `stt_local_fallback`: fall back to the ready local model when cloud transcription fails. */
+    fun sttLocalFallbackEnabled(): Boolean = sttLocalFallbackFromPrefs(prefs)
+
+    /** Stores the local-fallback toggle. */
+    fun setSttLocalFallbackEnabled(enabled: Boolean) {
+        putBoolean(KEY_STT_LOCAL_FALLBACK, enabled)
     }
 
     /** `assistant_wait_cue`: whether the Stage plays its one short wait phrase after [AssistantBudgets.WAIT_CUE_MS]. */
@@ -546,6 +617,8 @@ class AssistantSettings(
         const val KEY_REASONING_EFFORT = "assistant_reasoning_effort"
         const val KEY_IDLE_MINUTES = "assistant_idle_minutes"
         const val KEY_FOLLOW_UP_SEC = "assistant_follow_up_sec"
+        const val KEY_SILENCE_THRESHOLD_MS = "assistant_silence_threshold_ms"
+        const val KEY_LIVE_TRANSCRIPTION = "assistant_live_transcription"
         const val KEY_WAIT_CUE = "assistant_wait_cue"
         const val KEY_REPLY_STYLE = "assistant_reply_style"
         const val KEY_EARLIER_TODAY = "assistant_earlier_today"
@@ -557,6 +630,11 @@ class AssistantSettings(
         const val KEY_ANNOUNCE_CALLS = "assistant_announce_calls"
         const val KEY_PROACTIVE_MEMORY = "assistant_proactive_memory"
         const val KEY_CAPTURE_NAVIGATOR_TEXT = "capture_navigator_text"
+        const val KEY_STT_SOURCE = "stt_source"
+        const val KEY_STT_LOCAL_FALLBACK = "stt_local_fallback"
+
+        /** Prefix of `stt_offline_model_<lang>`: one offline STT choice per language code. */
+        const val KEY_STT_OFFLINE_PREFIX = "stt_offline_model_"
 
         /** `assistant_memory_v3`: JSON store of memory v3 in the `voice` prefs, owned by P3-U1. */
         const val KEY_MEMORY_V3 = "assistant_memory_v3"
@@ -602,6 +680,11 @@ class AssistantSettings(
         const val MIN_IDLE_MINUTES = 2
         const val MAX_IDLE_MINUTES = 60
         const val DEFAULT_FOLLOW_UP_SEC = 8
+        const val DEFAULT_SILENCE_THRESHOLD_MS = 800
+        const val MIN_SILENCE_THRESHOLD_MS = 300
+        const val MAX_SILENCE_THRESHOLD_MS = 10_000
+        const val DEFAULT_LIVE_TRANSCRIPTION = true
+        const val DEFAULT_STT_LOCAL_FALLBACK = true
         const val DEFAULT_CARD_SECONDS = 15
         const val DEFAULT_MEMORY_MAX_FACTS = 30
         const val MIN_MEMORY_MAX_FACTS = 5
@@ -661,6 +744,152 @@ class AssistantSettings(
             }
             return legacyFollowUpSeconds(all[KEY_LEGACY_CLOSE_AFTER_COMMAND]) ?: DEFAULT_FOLLOW_UP_SEC
         }
+
+        /**
+         * Reads the silence threshold in milliseconds from [prefs], clamped to
+         * [MIN_SILENCE_THRESHOLD_MS]..[MAX_SILENCE_THRESHOLD_MS]; absent, unreadable or junk
+         * values fall back to [DEFAULT_SILENCE_THRESHOLD_MS]. Shared by the voice gate and the ASR
+         * wiring so both decode the stored value the same way.
+         */
+        fun silenceThresholdMsFromPrefs(prefs: SharedPreferences): Int {
+            val all = runCatching { prefs.all }.getOrNull().orEmpty()
+            // Clamp in Long space so an out-of-range Long (e.g. Long.MAX_VALUE) cannot wrap
+            // through Int truncation before the clamp.
+            val stored: Long? = when (val raw = all[KEY_SILENCE_THRESHOLD_MS]) {
+                is Int -> raw.toLong()
+                is Long -> raw
+                is String -> raw.trim().toLongOrNull()
+                else -> null
+            }
+            return (stored ?: DEFAULT_SILENCE_THRESHOLD_MS.toLong())
+                .coerceIn(MIN_SILENCE_THRESHOLD_MS.toLong(), MAX_SILENCE_THRESHOLD_MS.toLong())
+                .toInt()
+        }
+
+        /**
+         * Reads the live-transcription toggle from [prefs]; absent or unreadable values mean on
+         * ([DEFAULT_LIVE_TRANSCRIPTION]), matching [liveTranscriptionEnabled].
+         */
+        fun liveTranscriptionEnabledFromPrefs(prefs: SharedPreferences): Boolean =
+            liveTranscriptionFrom(snapshot(prefs))
+
+        private fun liveTranscriptionFrom(all: Map<String, *>): Boolean =
+            when (val raw = all[KEY_LIVE_TRANSCRIPTION]) {
+                is Boolean -> raw
+                is String -> when (raw.trim().lowercase(Locale.ROOT)) {
+                    "true" -> true
+                    "false" -> false
+                    else -> DEFAULT_LIVE_TRANSCRIPTION
+                }
+                else -> DEFAULT_LIVE_TRANSCRIPTION
+            }
+
+        private fun snapshot(prefs: SharedPreferences): Map<String, *> =
+            runCatching { prefs.all }.getOrNull().orEmpty()
+
+        /** Pref key holding [language]'s offline STT choice (`stt_offline_model_<code>`). */
+        fun sttOfflineModelKey(language: VoiceLanguage): String = "$KEY_STT_OFFLINE_PREFIX${language.code}"
+
+        /**
+         * Valid offline choice values for [language]: `auto`, `cloud`, or the id of one of its
+         * selectable models ([AsrModelSpec.candidatesFor]).
+         */
+        private fun validSttOfflineChoices(language: VoiceLanguage): Set<String> =
+            setOf(SttRouteResolver.OFFLINE_AUTO, SttRouteResolver.OFFLINE_CLOUD) +
+                AsrModelSpec.candidatesFor(language).map { it.id }
+
+        /** Maps a raw stored offline choice to a valid value for [language], else `auto`. */
+        internal fun normalizeSttOfflineChoice(language: VoiceLanguage, raw: String?): String {
+            val value = raw?.trim().orEmpty()
+            return if (value in validSttOfflineChoices(language)) value else SttRouteResolver.OFFLINE_AUTO
+        }
+
+        /**
+         * Reads [language]'s offline STT choice from [prefs]; absent, junk or unreadable values
+         * fall back to `auto`. Shared by the settings UI and the voice routing.
+         */
+        fun sttOfflineChoiceFromPrefs(prefs: SharedPreferences, language: VoiceLanguage): String =
+            normalizeSttOfflineChoice(language, snapshot(prefs)[sttOfflineModelKey(language)] as? String)
+
+        /** Reads `stt_source` from [prefs]: a known provider id, else `auto`. */
+        fun sttSourceFromPrefs(prefs: SharedPreferences): String =
+            SttProviderCatalog.resolveSource(snapshot(prefs)[KEY_STT_SOURCE] as? String)
+
+        /** Reads [providerId]'s stored online model from [prefs], validated (else provider default). */
+        fun sttModelFromPrefs(prefs: SharedPreferences, providerId: String): String =
+            sttModelFrom(snapshot(prefs), providerId)
+
+        private fun sttModelFrom(all: Map<String, *>, providerId: String): String =
+            SttProviderCatalog.resolveModel(providerId, all[SttProviderCatalog.modelPref(providerId)] as? String)
+
+        /** Reads `stt_local_fallback` from [prefs]; absent or unreadable values mean on. */
+        fun sttLocalFallbackFromPrefs(prefs: SharedPreferences): Boolean =
+            sttLocalFallbackFrom(snapshot(prefs))
+
+        private fun sttLocalFallbackFrom(all: Map<String, *>): Boolean =
+            when (val raw = all[KEY_STT_LOCAL_FALLBACK]) {
+                is Boolean -> raw
+                is String -> when (raw.trim().lowercase(Locale.ROOT)) {
+                    "true" -> true
+                    "false" -> false
+                    else -> DEFAULT_STT_LOCAL_FALLBACK
+                }
+                else -> DEFAULT_STT_LOCAL_FALLBACK
+            }
+
+        /**
+         * Today's STT preferences for [language] as one snapshot. The cloud client wiring calls
+         * this per resolution, so a changed setting applies at the next listening session.
+         */
+        fun sttSelectionFromPrefs(prefs: SharedPreferences, language: VoiceLanguage): SttSelection =
+            sttSelectionFrom(snapshot(prefs), language)
+
+        /**
+         * Readiness-independent selection identity for [language], read from one prefs snapshot.
+         * Copies the voice prefs map, so hot callers (the per-PCM-chunk audio gate) must cache
+         * the result and invalidate it on preference changes instead of calling this directly.
+         */
+        fun sttBoundKeyFromPrefs(prefs: SharedPreferences, language: VoiceLanguage): String =
+            SttRouteResolver.boundKey(language, sttSelectionFrom(snapshot(prefs), language))
+
+        private fun sttSelectionFrom(all: Map<String, *>, language: VoiceLanguage): SttSelection = SttSelection(
+            offline = SttOfflineSelection.fromChoice(
+                normalizeSttOfflineChoice(language, all[sttOfflineModelKey(language)] as? String),
+            ),
+            source = SttProviderCatalog.resolveSource(all[KEY_STT_SOURCE] as? String),
+            modelForProvider = { providerId -> sttModelFrom(all, providerId) },
+            localFallback = sttLocalFallbackFrom(all),
+            liveTranscription = liveTranscriptionFrom(all),
+        )
+
+        /**
+         * Model ids explicitly named in an offline selection pref across all languages; model
+         * deletion guards must keep these on disk even when another language's migration or a
+         * delete request targets them.
+         */
+        fun selectedSttSpecIds(prefs: SharedPreferences): Set<String> =
+            selectedSttSpecIdsFrom(snapshot(prefs))
+
+        /**
+         * Model ids deletion must keep: explicit selections across every language plus each Auto
+         * language's ready local baseline. A not-yet-ready baseline is not locked (nothing on
+         * disk to protect); callers pass readiness from the model managers.
+         */
+        fun lockedSttSpecIds(prefs: SharedPreferences, isReady: (AsrModelSpec) -> Boolean): Set<String> {
+            val all = snapshot(prefs)
+            val autoBaselines = VoiceLanguage.entries.mapNotNull { language ->
+                val choice = normalizeSttOfflineChoice(language, all[sttOfflineModelKey(language)] as? String)
+                if (choice != SttRouteResolver.OFFLINE_AUTO) return@mapNotNull null
+                AsrModelSpec.runnableForLanguage(language, isReady)?.takeIf(isReady)?.id
+            }
+            return selectedSttSpecIdsFrom(all) + autoBaselines
+        }
+
+        private fun selectedSttSpecIdsFrom(all: Map<String, *>): Set<String> =
+            all.entries.mapNotNull { (key, value) ->
+                if (!key.startsWith(KEY_STT_OFFLINE_PREFIX)) return@mapNotNull null
+                AsrModelSpec.byId((value as? String)?.trim())?.id
+            }.toSet()
 
         /** Maps a legacy `close_after_command` value (true → 0 s, false → 8 s); null when absent or unknown. */
         private fun legacyFollowUpSeconds(legacy: Any?): Int? = when (legacy) {

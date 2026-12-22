@@ -118,7 +118,7 @@ fork, do not present the suite as green):
   the 4 network-request tests fail fast (~5 s each, pre-existing Windows loopback
   issue; bounded request wait plus a 60 s JUnit timeout — the class no longer
   hangs) and the 3 non-network tests pass. See `docs/TESTING.md` for the full
-  baseline counts (23 failures / 11,334 tests ran, 2026-12-18).
+  baseline counts (latest full run: 19 failures / 12,115 tests, 2026-12-22).
 
 Compare post-sync failures against that baseline: only **new** failures block the
 push to `origin`.

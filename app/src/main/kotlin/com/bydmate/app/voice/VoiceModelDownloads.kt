@@ -1,6 +1,9 @@
 package com.bydmate.app.voice
 
+import android.content.Context
 import android.util.Log
+import com.bydmate.app.assistant.core.AssistantSettings
+import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -28,9 +31,11 @@ class VoiceModelDownloads @Suppress("LongParameterList") internal constructor(
     private val continuousAsr: ContinuousAsr,
     private val scope: CoroutineScope,
     private val asrManager: (AsrModelSpec) -> GigaAmModelManager = { gigaAm },
+    private val lockedSpecIds: () -> Set<String> = { emptySet() },
 ) {
     @Inject
     constructor(
+        @ApplicationContext context: Context,
         tts: TtsModelManager,
         gigaAm: GigaAmModelManager,
         asrModels: AsrModels,
@@ -43,6 +48,13 @@ class VoiceModelDownloads @Suppress("LongParameterList") internal constructor(
         continuousAsr = continuousAsr,
         scope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
         asrManager = asrModels::manager,
+        lockedSpecIds = {
+            val prefs = context.applicationContext.getSharedPreferences(
+                AssistantSettings.PREFS_NAME,
+                Context.MODE_PRIVATE,
+            )
+            AssistantSettings.lockedSttSpecIds(prefs) { spec -> asrModels.manager(spec).isReady() }
+        },
     )
 
     @Suppress("LongParameterList")
@@ -287,8 +299,12 @@ class VoiceModelDownloads @Suppress("LongParameterList") internal constructor(
                     when {
                         v4.isReady() -> when {
                             v4.hasLoadedOk() && v3.hasFilesOnDisk() -> {
-                                Log.i(TAG, "migrate ru asr: v4 loaded ok, deleting leftover v3")
-                                deleteAsr(AsrModelSpec.GIGAAM_V3_RU)
+                                if (AsrModelSpec.GIGAAM_V3_RU.id in lockedSpecIds()) {
+                                    Log.i(TAG, "migrate ru asr: v3 explicitly selected, keeping v3")
+                                } else {
+                                    Log.i(TAG, "migrate ru asr: v4 loaded ok, deleting leftover v3")
+                                    deleteAsr(AsrModelSpec.GIGAAM_V3_RU)
+                                }
                             }
                             v3.hasFilesOnDisk() ->
                                 Log.i(TAG, "migrate ru asr: v4 ready but not loaded ok yet, keeping v3")
@@ -356,8 +372,16 @@ class VoiceModelDownloads @Suppress("LongParameterList") internal constructor(
         }
     }
 
-    /** Cancels any in-flight download for [spec] and removes its model files from disk (keeping shared VAD). */
+    /**
+     * Cancels any in-flight download for [spec] and removes its model files from disk (keeping
+     * shared VAD). Refuses when [spec] is explicitly selected by any language's STT preference
+     * or is the ready Auto baseline of any language.
+     */
     fun deleteAsr(spec: AsrModelSpec) {
+        if (spec.id in lockedSpecIds()) {
+            Log.i(TAG, "delete: asr/${spec.id} refused (in use)")
+            return
+        }
         Log.i(TAG, "delete: asr/${spec.id}")
         synchronized(jobsLock) {
             asrJobs.remove(spec.id)?.cancel()
@@ -371,8 +395,12 @@ class VoiceModelDownloads @Suppress("LongParameterList") internal constructor(
                 )
             }
         }
-        // Suspend delete: serialized against download's commit section inside the manager.
-        scope.launch { asrManager(spec).delete() }
+        // Suspend delete: release cached engines first, then delete serialized against the
+        // manager's download commit section.
+        scope.launch {
+            runCatching { continuousAsr.release() }
+            asrManager(spec).delete()
+        }
     }
 
     companion object {

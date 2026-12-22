@@ -1,10 +1,12 @@
 package com.bydmate.app.assistant.core
 
+import android.content.SharedPreferences
 import com.bydmate.app.assistant.fakes.FakeSharedPreferences
 import com.bydmate.app.data.repository.SettingsRepository
 import com.bydmate.app.voice.AgentPersona
 import com.bydmate.app.voice.VoiceLanguage
 import io.mockk.coEvery
+import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -22,11 +24,17 @@ class AssistantSettingsTest {
         return repo
     }
 
+    private fun brokenPrefs(): SharedPreferences = mockk {
+        every { getAll() } throws RuntimeException("prefs snapshot unavailable")
+    }
+
     @Test
     fun `defaults match the settings table`() {
         val settings = AssistantSettings(FakeSharedPreferences())
         assertEquals(10, settings.idleMinutes())
         assertEquals(8, settings.followUpSeconds())
+        assertEquals(800, settings.silenceThresholdMs())
+        assertTrue(settings.liveTranscriptionEnabled())
         assertEquals(15, settings.cardSeconds())
         assertEquals(30, settings.memoryMaxFacts())
         assertTrue(settings.waitCueEnabled())
@@ -250,6 +258,8 @@ class AssistantSettingsTest {
             AssistantSettings.KEY_WAIT_CUE,
             AssistantSettings.KEY_CONFIRM_ALL_CALLS,
             AssistantSettings.KEY_CAPTURE_NAVIGATOR_TEXT,
+            AssistantSettings.KEY_SILENCE_THRESHOLD_MS,
+            AssistantSettings.KEY_LIVE_TRANSCRIPTION,
         )) {
             assertFalse("$key must apply immediately, not from the next conversation", settings.isModelFacingKey(key))
         }
@@ -526,6 +536,140 @@ class AssistantSettingsTest {
         settings.setPillPosition(310, 412)
         assertEquals(before, settings.modelFacingSignature())
     }
+
+    // --- Voice-speed U1: silence threshold and live-transcription preferences ---
+
+    @Test
+    fun `silence threshold defaults to 800 and the setter clamps and returns the stored value`() {
+        assertEquals("assistant_silence_threshold_ms", AssistantSettings.KEY_SILENCE_THRESHOLD_MS)
+        val prefs = FakeSharedPreferences()
+        val settings = AssistantSettings(prefs)
+        assertEquals(800, settings.silenceThresholdMs())
+
+        assertEquals(300, settings.setSilenceThresholdMs(-1))
+        assertEquals(300, settings.setSilenceThresholdMs(299))
+        assertEquals(300, settings.setSilenceThresholdMs(300))
+        assertEquals(1200, settings.setSilenceThresholdMs(1200))
+        assertEquals(1200, prefs.getInt(AssistantSettings.KEY_SILENCE_THRESHOLD_MS, -1))
+        assertEquals(1200, settings.silenceThresholdMs())
+        assertEquals(10_000, settings.setSilenceThresholdMs(10_000))
+        assertEquals(10_000, settings.setSilenceThresholdMs(10_001))
+        assertEquals(10_000, settings.setSilenceThresholdMs(Int.MAX_VALUE))
+    }
+
+    @Test
+    fun `silence threshold clamps stored values and tolerates corrupt ones on read`() {
+        val cases = mapOf<Any, Int>(
+            1 to 300,
+            800 to 800,
+            99_999 to 10_000,
+            "1500" to 1500,
+            " 1500 " to 1500,
+            "800" to 800,
+            1500L to 1500,
+            2500L to 2500,
+            "junk" to 800,
+            true to 800,
+            1.5f to 800,
+        )
+        for ((stored, expected) in cases) {
+            val settings = AssistantSettings(
+                FakeSharedPreferences().seed(AssistantSettings.KEY_SILENCE_THRESHOLD_MS, stored),
+            )
+            assertEquals("stored <$stored>", expected, settings.silenceThresholdMs())
+        }
+    }
+
+    @Test
+    fun `silenceThresholdMsFromPrefs decodes Int Long and String forms with clamping`() {
+        assertEquals(800, AssistantSettings.silenceThresholdMsFromPrefs(FakeSharedPreferences()))
+        val cases = mapOf<Any, Int>(
+            500 to 500,
+            100 to 300,
+            20_000 to 10_000,
+            1500L to 1500,
+            50L to 300,
+            // Clamped in Long space before Int conversion: out-of-range Longs must not
+            // wrap through toInt() into the sensitive end of the range.
+            Long.MAX_VALUE to 10_000,
+            Long.MIN_VALUE to 300,
+            "999999999999" to 10_000,
+            "800" to 800,
+            "2000" to 2000,
+            " 900 " to 900,
+            "junk" to 800,
+            true to 800,
+            2.5f to 800,
+        )
+        for ((stored, expected) in cases) {
+            val prefs = FakeSharedPreferences().seed(AssistantSettings.KEY_SILENCE_THRESHOLD_MS, stored)
+            assertEquals("stored <$stored>", expected, AssistantSettings.silenceThresholdMsFromPrefs(prefs))
+        }
+    }
+
+    @Test
+    fun `silence threshold readers fall back to 800 when the prefs snapshot is unreadable`() {
+        assertEquals(800, AssistantSettings(brokenPrefs()).silenceThresholdMs())
+        assertEquals(800, AssistantSettings.silenceThresholdMsFromPrefs(brokenPrefs()))
+    }
+
+    @Test
+    fun `live transcription defaults on and round-trips through its setter`() {
+        assertEquals("assistant_live_transcription", AssistantSettings.KEY_LIVE_TRANSCRIPTION)
+        val prefs = FakeSharedPreferences()
+        val settings = AssistantSettings(prefs)
+        assertTrue(settings.liveTranscriptionEnabled())
+
+        settings.setLiveTranscriptionEnabled(false)
+        assertFalse(settings.liveTranscriptionEnabled())
+        assertFalse(prefs.getBoolean(AssistantSettings.KEY_LIVE_TRANSCRIPTION, true))
+
+        settings.setLiveTranscriptionEnabled(true)
+        assertTrue(settings.liveTranscriptionEnabled())
+        assertTrue(prefs.getBoolean(AssistantSettings.KEY_LIVE_TRANSCRIPTION, false))
+    }
+
+    @Test
+    fun `live transcription tolerates junk and wrong-typed stored values`() {
+        fun seeded(value: Any?) = AssistantSettings(
+            FakeSharedPreferences().seed(AssistantSettings.KEY_LIVE_TRANSCRIPTION, value),
+        ).liveTranscriptionEnabled()
+
+        assertFalse(seeded(false))
+        assertFalse(seeded("false"))
+        assertFalse(seeded(" FALSE "))
+        assertTrue(seeded(true))
+        assertTrue(seeded("true"))
+        assertTrue("junk string falls back to the on default", seeded("junk"))
+        assertTrue("integer 0 is not a boolean pref; default (on) applies", seeded(0))
+        assertTrue(seeded(null))
+    }
+
+    @Test
+    fun `liveTranscriptionEnabledFromPrefs decodes Boolean and String forms and tolerates junk`() {
+        fun decoded(value: Any?): Boolean = AssistantSettings.liveTranscriptionEnabledFromPrefs(
+            FakeSharedPreferences().seed(AssistantSettings.KEY_LIVE_TRANSCRIPTION, value),
+        )
+
+        assertTrue(AssistantSettings.liveTranscriptionEnabledFromPrefs(FakeSharedPreferences()))
+        assertTrue(decoded(true))
+        assertFalse(decoded(false))
+        assertFalse(decoded("false"))
+        assertTrue(decoded(" TRUE "))
+        assertTrue("junk string falls back to the on default", decoded("junk"))
+        assertTrue("integer 0 is not a boolean pref; default (on) applies", decoded(0))
+        assertTrue(decoded(null))
+        assertTrue(AssistantSettings.liveTranscriptionEnabledFromPrefs(brokenPrefs()))
+    }
+
+    @Test
+    fun `silence threshold and live transcription never change the model facing signature`() {
+        val settings = AssistantSettings(FakeSharedPreferences())
+        val before = settings.modelFacingSignature()
+        settings.setSilenceThresholdMs(2500)
+        settings.setLiveTranscriptionEnabled(false)
+        assertEquals(before, settings.modelFacingSignature())
+    }
 }
 
 /*
@@ -536,6 +680,15 @@ class AssistantSettingsTest {
  * under orb_x_abs/orb_y incl. the legitimate (0,0) origin and the string-typed stored form;
  * card position and pill keys excluded from MODEL_FACING_KEYS and from the model-facing
  * signature. Bugs Documented: none (no production defect found).
+ * Voice-speed U1 additions: silence threshold key/default 800, setter clamps and returns
+ * the stored value in 300..10000; stored Int/Long/String forms clamp on read incl.
+ * Long-space extremes (Long.MAX_VALUE -> 10000, Long.MIN_VALUE -> 300, oversized numeric
+ * string "999999999999" -> 10000, normal Long 1500 -> 1500, "800" -> 800) with junk,
+ * wrong-typed and unreadable-snapshot fallbacks to 800 on both the instance reader and
+ * silenceThresholdMsFromPrefs; live transcription default on, setter round-trip, Boolean/
+ * String/junk/wrong-type decoding on both readers; silence-threshold and live-transcription
+ * keys excluded from MODEL_FACING_KEYS and from the model-facing signature.
  * Fakes Updated: none (existing FakeSharedPreferences reused).
- * Review Status: not yet reviewed.
+ * Review Status: U4-A additions not yet reviewed; voice-speed U1 round-1 review findings
+ * addressed in round 2, pending re-review.
  */

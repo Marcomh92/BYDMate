@@ -1,5 +1,6 @@
 package com.bydmate.app.ui.settings
 
+import com.bydmate.app.voice.AsrModelSpec
 import com.bydmate.app.voice.VoiceLanguage
 import com.bydmate.app.voice.online.OnlineVoiceCatalog
 import com.bydmate.app.voice.online.TtsRouter
@@ -24,7 +25,7 @@ class LanguageNeedsOnlineKeysTest {
         language = language,
         openRouterKeySet = openRouterKeySet,
         googleKeySet = googleKeySet,
-        asrReady = setOf("gigaam-v4"),
+        asrReady = setOf(AsrModelSpec.GIGAAM_V4_RU_EN.id),
         vadReady = true,
         ttsSource = ttsSource,
         ttsVoice = "dmitri",
@@ -110,7 +111,7 @@ class LanguageNeedsOnlineKeysTest {
         val missing = languageNeeds(
             language = VoiceLanguage.NL,
             openRouterKeySet = false,
-            asrReady = setOf("gigaam-v4"),
+            asrReady = setOf(AsrModelSpec.GIGAAM_V4_RU_EN.id),
             vadReady = true,
             ttsSource = TtsRouter.OFFLINE,
             ttsVoice = "rdh",

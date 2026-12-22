@@ -51,7 +51,10 @@ class GigaAmPreRollTest {
         override fun close() = Unit
     }
 
-    private fun manager() = mockk<GigaAmModelManager> { every { isReady() } returns true }
+    private fun manager() = mockk<GigaAmModelManager> {
+        every { isReady() } returns true
+        every { spec } returns AsrModelSpec.GIGAAM_V4_RU_EN
+    }
     private fun pcm(chunks: Int) = flow {
         repeat(chunks) { chunk -> emit(ShortArray(1600) { (chunk * 1600 + it).toShort() }) }
     }

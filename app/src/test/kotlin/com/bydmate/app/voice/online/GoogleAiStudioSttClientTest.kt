@@ -115,6 +115,33 @@ class GoogleAiStudioSttClientTest {
     }
 
     @Test
+    fun `explicit model wins while null blank and chat keep the connection model`() = runTest {
+        stubConnection(model = "connection-model")
+        server.enqueue(MockResponse().setBody("""{"choices":[{"message":{"content":"a"}}]}"""))
+        server.enqueue(MockResponse().setBody("""{"choices":[{"message":{"content":"b"}}]}"""))
+        server.enqueue(MockResponse().setBody("""{"choices":[{"message":{"content":"c"}}]}"""))
+        server.enqueue(MockResponse().setBody("""{"choices":[{"message":{"content":"d"}}]}"""))
+
+        client.transcribe(sampleUtterance, 16_000, VoiceLanguage.NL, model = "explicit-model")
+        client.transcribe(sampleUtterance, 16_000, VoiceLanguage.NL, model = null)
+        client.transcribe(sampleUtterance, 16_000, VoiceLanguage.NL, model = "")
+        client.transcribe(sampleUtterance, 16_000, VoiceLanguage.NL, model = "chat")
+
+        val models = (1..4).map { JSONObject(server.takeRequest().body.readUtf8()).getString("model") }
+        assertEquals(listOf("explicit-model", "connection-model", "connection-model", "connection-model"), models)
+    }
+
+    @Test
+    fun `resolvedModel falls back to the flash-lite default when connection model is blank`() {
+        assertEquals("explicit", GoogleAiStudioSttClient.resolvedModel("conn", "explicit"))
+        assertEquals("conn", GoogleAiStudioSttClient.resolvedModel("conn", null))
+        assertEquals("conn", GoogleAiStudioSttClient.resolvedModel("conn", ""))
+        assertEquals("conn", GoogleAiStudioSttClient.resolvedModel("conn", "chat"))
+        assertEquals("gemini-3.5-flash-lite", GoogleAiStudioSttClient.resolvedModel("", null))
+        assertEquals("gemini-3.5-flash-lite", GoogleAiStudioSttClient.resolvedModel("", "chat"))
+    }
+
+    @Test
     fun `configured reflects the Google connection and updates the cached flag`() = runTest {
         stubConnection()
         assertTrue(client.configured())

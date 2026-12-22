@@ -118,9 +118,9 @@ class GigaAmModelManagerTest {
         val filesDir = tmp.newFolder("files2")
         val m = manager(filesDir)
 
-        assertTrue(m.modelPath().endsWith("asr/gigaam-v3-ru/model.int8.onnx"))
-        assertTrue(m.tokensPath().endsWith("asr/gigaam-v3-ru/tokens.txt"))
-        assertTrue(m.vadPath().endsWith("asr/silero_vad.onnx"))
+        assertTrue(m.modelPath().replace('\\', '/').endsWith("asr/gigaam-v3-ru/model.int8.onnx"))
+        assertTrue(m.tokensPath().replace('\\', '/').endsWith("asr/gigaam-v3-ru/tokens.txt"))
+        assertTrue(m.vadPath().replace('\\', '/').endsWith("asr/silero_vad.onnx"))
         // Stable across repeated calls.
         assertEquals(m.modelPath(), m.modelPath())
         assertEquals(m.tokensPath(), m.tokensPath())
@@ -612,8 +612,8 @@ class GigaAmModelManagerTest {
         assertTrue(result.isSuccess)
         assertTrue(m.isModelReady())
         assertTrue(m.isReady())
-        assertTrue(m.modelPath().endsWith("asr/gigaam-v4-ru-en/model.int8.onnx"))
-        assertTrue(m.tokensPath().endsWith("asr/gigaam-v4-ru-en/tokens.txt"))
+        assertTrue(m.modelPath().replace('\\', '/').endsWith("asr/gigaam-v4-ru-en/model.int8.onnx"))
+        assertTrue(m.tokensPath().replace('\\', '/').endsWith("asr/gigaam-v4-ru-en/tokens.txt"))
         assertEquals("onnx-v4", File(m.modelPath()).readText())
         assertEquals("tokens-v4", File(m.tokensPath()).readText())
         assertEquals("existing-v3", File(v3Dir, "model.int8.onnx").readText())

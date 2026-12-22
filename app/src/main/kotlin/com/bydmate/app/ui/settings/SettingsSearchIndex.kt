@@ -64,6 +64,7 @@ object SettingsSearchIndex {
     const val SUBPAGE_ASSISTANT_LANGUAGE = "assistant_language"
     const val SUBPAGE_ASSISTANT_CONNECTION = "assistant_connection"
     const val SUBPAGE_ASSISTANT_VOICE = "assistant_voice"
+    const val SUBPAGE_ASSISTANT_STT = "assistant_stt"
     const val SUBPAGE_ASSISTANT_BUTTON = "assistant_button"
     const val SUBPAGE_ASSISTANT_MEMORY = "assistant_memory"
     const val SUBPAGE_ASSISTANT_MORE = "assistant_more"
@@ -372,6 +373,47 @@ private val SEARCH_ENTRIES: List<SettingsSearchEntry> = listOf(
         ),
     ),
     SettingsSearchEntry(
+        id = "assistant_stt_offline",
+        destination = SettingsDestination(SettingsSection.ASSISTANT, SettingsSearchIndex.SUBPAGE_ASSISTANT_STT),
+        titleRu = "Офлайн-распознавание речи (модели)",
+        titleEn = "Offline speech recognition models",
+        keywords = listOf(
+            "распознавание",
+            "речь",
+            "модель",
+            "офлайн",
+            "gigaam",
+            "parakeet",
+            "whisper",
+            "canary",
+            "stt",
+            "asr",
+            "offline",
+            "speech",
+        ),
+    ),
+    SettingsSearchEntry(
+        id = "assistant_stt_online",
+        destination = SettingsDestination(SettingsSection.ASSISTANT, SettingsSearchIndex.SUBPAGE_ASSISTANT_STT),
+        titleRu = "Онлайн-распознавание речи (сервис и модель)",
+        titleEn = "Online speech recognition (service & model)",
+        keywords = listOf(
+            "распознавание",
+            "речь",
+            "онлайн",
+            "openrouter",
+            "google",
+            "whisper",
+            "gemini",
+            "parakeet",
+            "stt",
+            "asr",
+            "online",
+            "speech",
+            "fallback",
+        ),
+    ),
+    SettingsSearchEntry(
         id = "assistant_volume",
         destination = SettingsDestination(SettingsSection.ASSISTANT),
         titleRu = "Громкость ассистента",
@@ -529,6 +571,43 @@ private val SEARCH_ENTRIES: List<SettingsSearchEntry> = listOf(
             "microphone",
             "seconds",
             "close after command",
+        ),
+    ),
+    SettingsSearchEntry(
+        id = "assistant_silence_threshold_ms",
+        destination = SettingsDestination(SettingsSection.ASSISTANT),
+        titleRu = "Порог тишины (мс)",
+        titleEn = "Silence threshold (ms)",
+        keywords = listOf(
+            "тишина",
+            "порог",
+            "мс",
+            "миллисекунды",
+            "распознавание",
+            "speech",
+            "silence",
+            "threshold",
+            "ms",
+            "milliseconds",
+            "recognition",
+            "vad",
+        ),
+    ),
+    SettingsSearchEntry(
+        id = "assistant_live_transcription",
+        destination = SettingsDestination(SettingsSection.ASSISTANT),
+        titleRu = "Живая расшифровка",
+        titleEn = "Live transcription",
+        keywords = listOf(
+            "расшифровка",
+            "живая",
+            "текст",
+            "распознавание",
+            "live",
+            "transcription",
+            "transcript",
+            "partial",
+            "speech",
         ),
     ),
     SettingsSearchEntry(

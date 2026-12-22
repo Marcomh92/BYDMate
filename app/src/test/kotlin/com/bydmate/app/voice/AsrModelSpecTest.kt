@@ -1,5 +1,6 @@
 package com.bydmate.app.voice
 
+import com.bydmate.app.R
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -57,19 +58,143 @@ class AsrModelSpecTest {
     }
 
     @Test
-    fun `ALL lists the four specs in download order`() {
+    fun `ALL lists the six specs in download order`() {
         assertEquals(
-            listOf(AsrModelSpec.GIGAAM_V3_RU, AsrModelSpec.GIGAAM_V4_RU_EN, AsrModelSpec.CANARY_ES, AsrModelSpec.WHISPER_TINY),
+            listOf(
+                AsrModelSpec.GIGAAM_V3_RU,
+                AsrModelSpec.GIGAAM_V4_RU_EN,
+                AsrModelSpec.CANARY_ES,
+                AsrModelSpec.PARAKEET_TDT_V3,
+                AsrModelSpec.WHISPER_LARGE_V3_TURBO,
+                AsrModelSpec.WHISPER_TINY,
+            ),
             AsrModelSpec.ALL,
         )
     }
 
     @Test
-    fun `forLanguage maps RU and EN to v4, ES to CANARY_ES, NL to WHISPER_TINY, and the rest to null`() {
+    fun `PARAKEET_TDT_V3 matches pinned metadata, transducer files and languages`() {
+        val p = AsrModelSpec.PARAKEET_TDT_V3
+        assertEquals("parakeet-tdt-v3", p.id)
+        assertEquals("parakeet-tdt-v3", p.dirName)
+        assertEquals(
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/" +
+                "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8.tar.bz2",
+            p.url,
+        )
+        assertEquals(488_251_891L, p.archiveBytes)
+        assertEquals("a2bc508667e1016024d4a335627c1f3d866a0b9e70a2279fed299b18e756e3d1", p.archiveSha256)
+        assertEquals(466, p.sizeMb)
+        assertEquals(1_400_000_000L, p.requiredFreeBytes)
+        assertEquals(AsrModelFamily.NEMO_TRANSDUCER, p.family)
+        assertTrue(p.isTransducer)
+        assertFalse(p.isWhisper)
+        assertFalse(p.isCanary)
+        assertEquals("nemo_transducer", p.modelType)
+        assertEquals("CC-BY-4.0", p.licence)
+        assertEquals(
+            listOf("encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt"),
+            p.files.required(),
+        )
+        assertEquals(setOf("ru", "en", "es", "pl", "ro", "uk", "de", "nl"), p.languages)
+        assertNull(p.whisperLang)
+    }
+
+    @Test
+    fun `WHISPER_LARGE_V3_TURBO matches pinned metadata and Dutch whisper flags`() {
+        val t = AsrModelSpec.WHISPER_LARGE_V3_TURBO
+        assertEquals("whisper-turbo", t.id)
+        assertEquals("whisper-turbo", t.dirName)
+        assertEquals(
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/" +
+                "sherpa-onnx-whisper-turbo.tar.bz2",
+            t.url,
+        )
+        assertEquals(563_790_207L, t.archiveBytes)
+        assertEquals("b11acbbcd660b44a8e0df33724feb5aaa709cf65668f2823d59f656312544f22", t.archiveSha256)
+        assertEquals(538, t.sizeMb)
+        assertEquals(1_930_000_000L, t.requiredFreeBytes)
+        assertEquals(AsrModelFamily.WHISPER, t.family)
+        assertTrue(t.isWhisper)
+        assertEquals("nl", t.whisperLang)
+        assertEquals(setOf("nl"), t.languages)
+        assertEquals(
+            listOf("turbo-encoder.int8.onnx", "turbo-decoder.int8.onnx", "turbo-tokens.txt"),
+            t.files.required(),
+        )
+    }
+
+    @Test
+    fun `every spec carries a distinct non-zero labelRes from the catalog`() {
+        AsrModelSpec.ALL.forEach { spec ->
+            assertTrue("${spec.id} labelRes must be set", spec.labelRes != 0)
+        }
+        assertEquals(
+            AsrModelSpec.ALL.size,
+            AsrModelSpec.ALL.map { it.labelRes }.distinct().size,
+        )
+        assertEquals(
+            R.string.settings_stt_model_gigaam_v4,
+            AsrModelSpec.GIGAAM_V4_RU_EN.labelRes,
+        )
+        assertEquals(
+            R.string.settings_stt_model_parakeet,
+            AsrModelSpec.PARAKEET_TDT_V3.labelRes,
+        )
+    }
+
+    @Test
+    fun `partialsCapable is true only for the CTC family`() {
+        assertTrue(AsrModelSpec.GIGAAM_V3_RU.partialsCapable)
+        assertTrue(AsrModelSpec.GIGAAM_V4_RU_EN.partialsCapable)
+        assertFalse(AsrModelSpec.CANARY_ES.partialsCapable)
+        assertFalse(AsrModelSpec.PARAKEET_TDT_V3.partialsCapable)
+        assertFalse(AsrModelSpec.WHISPER_LARGE_V3_TURBO.partialsCapable)
+        assertFalse(AsrModelSpec.WHISPER_TINY.partialsCapable)
+    }
+
+    @Test
+    fun `byId resolves every catalog id and rejects unknown or null`() {
+        AsrModelSpec.ALL.forEach { spec -> assertEquals(spec, AsrModelSpec.byId(spec.id)) }
+        assertNull(AsrModelSpec.byId("no-such-model"))
+        assertNull(AsrModelSpec.byId(null))
+        assertNull(AsrModelSpec.byId(""))
+    }
+
+    @Test
+    fun `candidatesFor excludes legacy v3 and puts the automatic baseline first`() {
+        // RU: v4 baseline first, Parakeet also selectable; legacy v3 never offered.
+        assertEquals(
+            listOf(AsrModelSpec.GIGAAM_V4_RU_EN, AsrModelSpec.PARAKEET_TDT_V3),
+            AsrModelSpec.candidatesFor(VoiceLanguage.RU),
+        )
+        assertEquals(
+            listOf(AsrModelSpec.GIGAAM_V4_RU_EN, AsrModelSpec.PARAKEET_TDT_V3),
+            AsrModelSpec.candidatesFor(VoiceLanguage.EN),
+        )
+        assertEquals(
+            listOf(AsrModelSpec.CANARY_ES, AsrModelSpec.PARAKEET_TDT_V3),
+            AsrModelSpec.candidatesFor(VoiceLanguage.ES),
+        )
+        // NL: Parakeet baseline first, then Whisper turbo, then legacy tiny stopgap.
+        assertEquals(
+            listOf(AsrModelSpec.PARAKEET_TDT_V3, AsrModelSpec.WHISPER_LARGE_V3_TURBO, AsrModelSpec.WHISPER_TINY),
+            AsrModelSpec.candidatesFor(VoiceLanguage.NL),
+        )
+        // PL/DE: Parakeet is the only offline candidate.
+        assertEquals(listOf(AsrModelSpec.PARAKEET_TDT_V3), AsrModelSpec.candidatesFor(VoiceLanguage.PL))
+        assertEquals(listOf(AsrModelSpec.PARAKEET_TDT_V3), AsrModelSpec.candidatesFor(VoiceLanguage.DE))
+        // KK/UZ/TR/AR: no offline candidate at all.
+        assertTrue(AsrModelSpec.candidatesFor(VoiceLanguage.KK).isEmpty())
+        assertTrue(AsrModelSpec.candidatesFor(VoiceLanguage.TR).isEmpty())
+    }
+
+    @Test
+    fun `forLanguage maps RU and EN to v4, ES to CANARY_ES, NL to PARAKEET_TDT_V3, and the rest to null`() {
         assertEquals(AsrModelSpec.GIGAAM_V4_RU_EN, AsrModelSpec.forLanguage(VoiceLanguage.RU))
         assertEquals(AsrModelSpec.GIGAAM_V4_RU_EN, AsrModelSpec.forLanguage(VoiceLanguage.EN))
         assertEquals(AsrModelSpec.CANARY_ES, AsrModelSpec.forLanguage(VoiceLanguage.ES))
-        assertEquals(AsrModelSpec.WHISPER_TINY, AsrModelSpec.forLanguage(VoiceLanguage.NL))
+        assertEquals(AsrModelSpec.PARAKEET_TDT_V3, AsrModelSpec.forLanguage(VoiceLanguage.NL))
         listOf(
             VoiceLanguage.PL,
             VoiceLanguage.RO,
@@ -104,14 +229,19 @@ class AsrModelSpecTest {
     }
 
     @Test
-    fun `runnableForLanguage keeps cloud transcription for Dutch until Whisper is installed`() {
+    fun `runnableForLanguage for Dutch prefers Parakeet, falls back to Whisper tiny, else null`() {
+        assertEquals(
+            AsrModelSpec.PARAKEET_TDT_V3,
+            AsrModelSpec.runnableForLanguage(VoiceLanguage.NL) { true },
+        )
         assertEquals(
             AsrModelSpec.WHISPER_TINY,
             AsrModelSpec.runnableForLanguage(VoiceLanguage.NL) { it == AsrModelSpec.WHISPER_TINY },
         )
         assertNull(
-            "Dutch without its Whisper archive must use cloud transcription, not a half-ready recognizer",
-            AsrModelSpec.runnableForLanguage(VoiceLanguage.NL) { false },
+            "Dutch with neither Parakeet nor Whisper tiny installed must use cloud, not a half-ready recognizer",
+            AsrModelSpec.runnableForLanguage(VoiceLanguage.NL) { it == AsrModelSpec.WHISPER_LARGE_V3_TURBO },
         )
+        assertNull(AsrModelSpec.runnableForLanguage(VoiceLanguage.NL) { false })
     }
 }

@@ -1074,7 +1074,7 @@ class SettingsViewModelTest {
         testDispatcher.scheduler.advanceUntilIdle()
 
         vm.downloadTtsVoice("alena")
-        vm.downloadLanguageAsrModel()
+        vm.downloadAsrModel(com.bydmate.app.voice.AsrModelSpec.GIGAAM_V4_RU_EN)
         testDispatcher.scheduler.advanceUntilIdle()
 
         val v4Id = com.bydmate.app.voice.AsrModelSpec.GIGAAM_V4_RU_EN.id
@@ -1083,7 +1083,7 @@ class SettingsViewModelTest {
         assertEquals(SpaceShortfall(requiredMb = 300, availableMb = 100), vm.uiState.value.asrSpaceShortfall[v4Id])
     }
 
-    @Test fun `downloadLanguageAsrModel survives ViewModel clear`() = runTest {
+    @Test fun `downloadAsrModel survives ViewModel clear`() = runTest {
         voicePrefs().edit().clear().putString(VoiceLanguage.PREF_KEY, "ru").commit()
         val gate = CompletableDeferred<Unit>()
         var ready = false
@@ -1108,7 +1108,7 @@ class SettingsViewModelTest {
         testDispatcher.scheduler.advanceUntilIdle()
 
         val v4Id = com.bydmate.app.voice.AsrModelSpec.GIGAAM_V4_RU_EN.id
-        vm.downloadLanguageAsrModel()
+        vm.downloadAsrModel(com.bydmate.app.voice.AsrModelSpec.GIGAAM_V4_RU_EN)
         testDispatcher.scheduler.advanceUntilIdle()
         assertTrue((holder.state.value.asrProgress[v4Id] ?: -1) >= 0)
 
@@ -3512,7 +3512,7 @@ class SettingsViewModelTest {
     }
 
     @Test
-    fun `downloadLanguageAsrModel and deleteLanguageAsrModel act on active language spec`() = runTest {
+    fun `downloadAsrModel and deleteAsrModel act on the given spec`() = runTest {
         val prefs = voicePrefs()
 
         fun buildWithSpy(langCode: String): Pair<SettingsViewModel, com.bydmate.app.voice.VoiceModelDownloads> {
@@ -3525,93 +3525,108 @@ class SettingsViewModelTest {
             return vm to downloads
         }
 
-        // EN -> GIGAAM_V4_RU_EN
+        // EN -> caller passes GIGAAM_V4_RU_EN explicitly (no language-derived download/delete API remains)
         val (enVm, enDownloads) = buildWithSpy("en")
-        enVm.downloadLanguageAsrModel()
+        enVm.downloadAsrModel(com.bydmate.app.voice.AsrModelSpec.GIGAAM_V4_RU_EN)
         testDispatcher.scheduler.advanceUntilIdle()
         verify(exactly = 1) { enDownloads.downloadAsr(com.bydmate.app.voice.AsrModelSpec.GIGAAM_V4_RU_EN) }
 
-        enVm.deleteLanguageAsrModel()
+        enVm.deleteAsrModel(com.bydmate.app.voice.AsrModelSpec.GIGAAM_V4_RU_EN)
         testDispatcher.scheduler.advanceUntilIdle()
         verify(exactly = 1) { enDownloads.deleteAsr(com.bydmate.app.voice.AsrModelSpec.GIGAAM_V4_RU_EN) }
 
-        // RU -> GIGAAM_V4_RU_EN
+        // RU -> same explicit spec (the selector, not the VM, chooses the model)
         val (ruVm, ruDownloads) = buildWithSpy("ru")
-        ruVm.downloadLanguageAsrModel()
+        ruVm.downloadAsrModel(com.bydmate.app.voice.AsrModelSpec.GIGAAM_V4_RU_EN)
         testDispatcher.scheduler.advanceUntilIdle()
         verify(exactly = 1) { ruDownloads.downloadAsr(com.bydmate.app.voice.AsrModelSpec.GIGAAM_V4_RU_EN) }
 
-        ruVm.deleteLanguageAsrModel()
+        ruVm.deleteAsrModel(com.bydmate.app.voice.AsrModelSpec.GIGAAM_V4_RU_EN)
         testDispatcher.scheduler.advanceUntilIdle()
         verify(exactly = 1) { ruDownloads.deleteAsr(com.bydmate.app.voice.AsrModelSpec.GIGAAM_V4_RU_EN) }
-
-        // PL (online-only) -> neither download nor delete
-        val (plVm, plDownloads) = buildWithSpy("pl")
-        plVm.downloadLanguageAsrModel()
-        plVm.deleteLanguageAsrModel()
-        testDispatcher.scheduler.advanceUntilIdle()
-        verify(exactly = 0) { plDownloads.downloadAsr(any()) }
-        verify(exactly = 0) { plDownloads.deleteAsr(any()) }
-        verify(exactly = 0) { plDownloads.downloadVad() }
     }
 
     @Test
-    fun `Russian deleteLanguageAsrModel deletes the running model and downloadLanguageAsrModel always targets v4`() = runTest {
+    fun `STT selectors store validated choices and refresh state`() = runTest {
         val prefs = voicePrefs()
-
-        fun buildRuWithReady(
-            v3Ready: Boolean,
-            v4Ready: Boolean,
-        ): Pair<SettingsViewModel, com.bydmate.app.voice.VoiceModelDownloads> {
-            prefs.edit().clear().putString(VoiceLanguage.PREF_KEY, "ru").commit()
-            val v3 = mockk<com.bydmate.app.voice.GigaAmModelManager>(relaxed = true).also {
-                every { it.isReady() } returns v3Ready
-            }
-            val v4 = mockk<com.bydmate.app.voice.GigaAmModelManager>(relaxed = true).also {
-                every { it.isReady() } returns v4Ready
-                coEvery { it.download(any()) } returns Result.success(Unit)
-            }
-            val downloads = io.mockk.spyk(
-                buildVoiceModelDownloads(
-                    gigaAm = v3,
-                    asrManager = { spec ->
-                        when (spec) {
-                            com.bydmate.app.voice.AsrModelSpec.GIGAAM_V4_RU_EN -> v4
-                            com.bydmate.app.voice.AsrModelSpec.GIGAAM_V3_RU -> v3
-                            else -> mockk(relaxed = true)
-                        }
-                    },
-                ),
-            )
-            val vm = buildViewModel(voiceModelDownloads = downloads)
-            testDispatcher.scheduler.advanceUntilIdle()
-            return vm to downloads
-        }
-
-        // Only v3 ready -> delete removes v3, download still targets v4
-        val (v3OnlyVm, v3OnlyDownloads) = buildRuWithReady(v3Ready = true, v4Ready = false)
-        assertEquals(setOf(com.bydmate.app.voice.AsrModelSpec.GIGAAM_V3_RU.id), v3OnlyVm.uiState.value.asrReady)
-        v3OnlyVm.deleteLanguageAsrModel()
+        prefs.edit().clear().putString(VoiceLanguage.PREF_KEY, "nl").commit()
+        val vm = buildViewModel()
         testDispatcher.scheduler.advanceUntilIdle()
-        verify(exactly = 1) { v3OnlyDownloads.deleteAsr(com.bydmate.app.voice.AsrModelSpec.GIGAAM_V3_RU) }
-        verify(exactly = 0) { v3OnlyDownloads.deleteAsr(com.bydmate.app.voice.AsrModelSpec.GIGAAM_V4_RU_EN) }
-        v3OnlyVm.downloadLanguageAsrModel()
-        testDispatcher.scheduler.advanceUntilIdle()
-        verify(exactly = 1) { v3OnlyDownloads.downloadAsr(com.bydmate.app.voice.AsrModelSpec.GIGAAM_V4_RU_EN) }
+        // defaults
+        assertEquals("auto", vm.uiState.value.sttOfflineChoice)
+        assertEquals("auto", vm.uiState.value.sttSource)
+        assertEquals(true, vm.uiState.value.sttLocalFallback)
+        assertEquals(emptySet<String>(), vm.uiState.value.sttLockedSpecIds)
 
-        // Both v3 and v4 ready -> delete removes v4
-        val (bothVm, bothDownloads) = buildRuWithReady(v3Ready = true, v4Ready = true)
-        bothVm.deleteLanguageAsrModel()
+        vm.setSttOfflineChoice("parakeet-tdt-v3")
         testDispatcher.scheduler.advanceUntilIdle()
-        verify(exactly = 1) { bothDownloads.deleteAsr(com.bydmate.app.voice.AsrModelSpec.GIGAAM_V4_RU_EN) }
-        verify(exactly = 0) { bothDownloads.deleteAsr(com.bydmate.app.voice.AsrModelSpec.GIGAAM_V3_RU) }
+        assertEquals("parakeet-tdt-v3", vm.uiState.value.sttOfflineChoice)
+        assertEquals(setOf("parakeet-tdt-v3"), vm.uiState.value.sttLockedSpecIds)
 
-        // Only v4 ready -> delete removes v4
-        val (v4OnlyVm, v4OnlyDownloads) = buildRuWithReady(v3Ready = false, v4Ready = true)
-        v4OnlyVm.deleteLanguageAsrModel()
+        // invalid id for NL fails closed to auto and drops the selection
+        vm.setSttOfflineChoice("gigaam-v3-ru")
         testDispatcher.scheduler.advanceUntilIdle()
-        verify(exactly = 1) { v4OnlyDownloads.deleteAsr(com.bydmate.app.voice.AsrModelSpec.GIGAAM_V4_RU_EN) }
-        verify(exactly = 0) { v4OnlyDownloads.deleteAsr(com.bydmate.app.voice.AsrModelSpec.GIGAAM_V3_RU) }
+        assertEquals("auto", vm.uiState.value.sttOfflineChoice)
+        assertEquals(emptySet<String>(), vm.uiState.value.sttLockedSpecIds)
+
+        vm.setSttSource("google")
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertEquals("google", vm.uiState.value.sttSource)
+        vm.setSttSource("bogus")
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertEquals("auto", vm.uiState.value.sttSource)
+
+        vm.setSttOnlineModel("openrouter", "openai/whisper-large-v3-turbo")
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertEquals("openai/whisper-large-v3-turbo", vm.uiState.value.sttOnlineModels["openrouter"])
+        vm.setSttOnlineModel("openrouter", "bogus/model")
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertEquals("auto", vm.uiState.value.sttOnlineModels["openrouter"])
+
+        vm.setSttLocalFallbackEnabled(false)
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertEquals(false, vm.uiState.value.sttLocalFallback)
+        // persisted
+        assertEquals(false, com.bydmate.app.assistant.core.AssistantSettings.sttLocalFallbackFromPrefs(prefs))
+    }
+
+    @Test
+    fun `sttLockedSpecIds locks ready Auto baselines across languages without any explicit choice`() = runTest {
+        val prefs = voicePrefs()
+        prefs.edit().clear().putString(VoiceLanguage.PREF_KEY, "ru").commit()
+        // Every spec reports ready, so downloads.asrReady holds all six ids.
+        val gigaAm = mockk<com.bydmate.app.voice.GigaAmModelManager>(relaxed = true)
+        every { gigaAm.isReady() } returns true
+        val downloads = buildVoiceModelDownloads(gigaAm = gigaAm)
+        val vm = buildViewModel(voiceModelDownloads = downloads)
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        // Exactly the RU/EN, ES and NL ready Auto baselines are locked; the non-baseline
+        // ready models (whisper-turbo, whisper-tiny, legacy v3) stay deletable.
+        assertEquals(
+            setOf("gigaam-v4-ru-en", "canary-es", "parakeet-tdt-v3"),
+            vm.uiState.value.sttLockedSpecIds,
+        )
+    }
+
+    @Test
+    fun `applyVoiceLanguageCore updates stt choice and selected ids for target language`() = runTest {
+        val prefs = voicePrefs()
+        prefs.edit().clear()
+            .putString(VoiceLanguage.PREF_KEY, "ru")
+            .putString("stt_offline_model_ru", "gigaam-v4-ru-en")
+            .putString("stt_offline_model_nl", "parakeet-tdt-v3")
+            .commit()
+        val vm = buildViewModel()
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertEquals("gigaam-v4-ru-en", vm.uiState.value.sttOfflineChoice)
+        assertEquals(setOf("gigaam-v4-ru-en", "parakeet-tdt-v3"), vm.uiState.value.sttLockedSpecIds)
+
+        vm.setVoiceLanguage("nl")
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertEquals("parakeet-tdt-v3", vm.uiState.value.sttOfflineChoice)
+        // selected ids are global across languages
+        assertEquals(setOf("gigaam-v4-ru-en", "parakeet-tdt-v3"), vm.uiState.value.sttLockedSpecIds)
     }
 
     @Test

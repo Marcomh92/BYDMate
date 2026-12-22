@@ -62,6 +62,73 @@ class GigaAmModelManagerWhisperTest {
         )
     }
 
+    private fun managerFor(spec: AsrModelSpec, filesDir: File): GigaAmModelManager {
+        val ctx = mockk<Context>()
+        every { ctx.filesDir } returns filesDir
+        every { ctx.cacheDir } returns filesDir
+        return GigaAmModelManager(ctx, OkHttpClient(), usableSpace = { Long.MAX_VALUE }, spec = spec)
+    }
+
+    @Test
+    fun `whisper turbo paths resolve to the turbo pair and Dutch language`() {
+        val manager = managerFor(AsrModelSpec.WHISPER_LARGE_V3_TURBO, tmp.newFolder())
+
+        assertEquals("turbo-encoder.int8.onnx", File(manager.encoderPath()).name)
+        assertEquals("turbo-decoder.int8.onnx", File(manager.decoderPath()).name)
+        assertEquals("turbo-tokens.txt", File(manager.tokensPath()).name)
+        assertEquals("whisper-turbo", requireNotNull(File(manager.encoderPath()).parentFile).name)
+        assertTrue(manager.isWhisper())
+        assertFalse(manager.isTransducer())
+        assertEquals("nl", manager.whisperLanguage())
+    }
+
+    @Test
+    fun `whisper turbo model is ready only once the exact turbo trio is on disk`() {
+        val manager = managerFor(AsrModelSpec.WHISPER_LARGE_V3_TURBO, tmp.newFolder())
+        assertFalse(manager.isModelReady())
+
+        val dir = requireNotNull(File(manager.encoderPath()).parentFile)
+        dir.mkdirs()
+        File(dir, "tiny-encoder.int8.onnx").writeBytes(ByteArray(16))
+        File(dir, "tiny-decoder.int8.onnx").writeBytes(ByteArray(16))
+        File(dir, "tiny-tokens.txt").writeBytes(ByteArray(16))
+        assertFalse("tiny file names must not satisfy a turbo install", manager.isModelReady())
+
+        File(dir, "turbo-encoder.int8.onnx").writeBytes(ByteArray(16))
+        File(dir, "turbo-decoder.int8.onnx").writeBytes(ByteArray(16))
+        File(dir, "turbo-tokens.txt").writeBytes(ByteArray(16))
+        assertTrue(manager.isModelReady())
+    }
+
+    @Test
+    fun `parakeet paths resolve to encoder decoder joiner tokens and nemo_transducer type`() {
+        val manager = managerFor(AsrModelSpec.PARAKEET_TDT_V3, tmp.newFolder())
+
+        assertEquals("encoder.int8.onnx", File(manager.encoderPath()).name)
+        assertEquals("decoder.int8.onnx", File(manager.decoderPath()).name)
+        assertEquals("joiner.int8.onnx", File(manager.joinerPath()).name)
+        assertEquals("tokens.txt", File(manager.tokensPath()).name)
+        assertEquals("parakeet-tdt-v3", requireNotNull(File(manager.joinerPath()).parentFile).name)
+        assertTrue(manager.isTransducer())
+        assertFalse(manager.isWhisper())
+        assertFalse(manager.isCanary())
+        assertEquals("nemo_transducer", manager.transducerModelType())
+    }
+
+    @Test
+    fun `parakeet model is ready only once the exact quartet including joiner is on disk`() {
+        val manager = managerFor(AsrModelSpec.PARAKEET_TDT_V3, tmp.newFolder())
+        val dir = requireNotNull(File(manager.joinerPath()).parentFile)
+        dir.mkdirs()
+        File(dir, "encoder.int8.onnx").writeBytes(ByteArray(16))
+        File(dir, "decoder.int8.onnx").writeBytes(ByteArray(16))
+        File(dir, "tokens.txt").writeBytes(ByteArray(16))
+        assertFalse("a transducer without its joiner must never read as complete", manager.isModelReady())
+
+        File(dir, "joiner.int8.onnx").writeBytes(ByteArray(16))
+        assertTrue(manager.isModelReady())
+    }
+
     @Test
     fun `whisper model stays not-ready when the gigaam file names sit in its dir instead`() {
         val manager = whisperManager(tmp.newFolder())

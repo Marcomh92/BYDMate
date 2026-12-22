@@ -79,6 +79,7 @@ import com.bydmate.app.ui.components.bydSwitchColors
 import com.bydmate.app.ui.setup.SetupSecondaryButton
 import com.bydmate.app.ui.theme.BydTheme
 import com.bydmate.app.voice.AgentPersona
+import com.bydmate.app.voice.SttRoute
 import com.bydmate.app.voice.TtsGender
 import com.bydmate.app.voice.TtsVoiceCatalog
 import com.bydmate.app.voice.VoiceLanguage
@@ -91,6 +92,7 @@ private enum class AssistantPage(val subpage: String?) {
     LANGUAGE(SettingsSearchIndex.SUBPAGE_ASSISTANT_LANGUAGE),
     CONNECTION(SettingsSearchIndex.SUBPAGE_ASSISTANT_CONNECTION),
     VOICE(SettingsSearchIndex.SUBPAGE_ASSISTANT_VOICE),
+    STT(SettingsSearchIndex.SUBPAGE_ASSISTANT_STT),
     BUTTON(SettingsSearchIndex.SUBPAGE_ASSISTANT_BUTTON),
     MEMORY(SettingsSearchIndex.SUBPAGE_ASSISTANT_MEMORY),
     MORE(SettingsSearchIndex.SUBPAGE_ASSISTANT_MORE),
@@ -234,6 +236,14 @@ internal fun VoiceSettingsContent(
             onBack = { openPage(AssistantPage.MAIN) },
             onOpenConnection = { openPage(AssistantPage.CONNECTION) },
             onOpenLanguage = { openPage(AssistantPage.LANGUAGE) },
+            onOpenStt = { openPage(AssistantPage.STT) },
+        )
+        AssistantPage.STT -> AssistantSttPage(
+            state = state,
+            viewModel = viewModel,
+            onBack = { openPage(AssistantPage.MAIN) },
+            onOpenConnection = { openPage(AssistantPage.CONNECTION) },
+            onOpenLanguage = { openPage(AssistantPage.LANGUAGE) },
         )
         AssistantPage.BUTTON -> AssistantButtonPage(
             state = state,
@@ -249,6 +259,7 @@ internal fun VoiceSettingsContent(
             state = state,
             viewModel = viewModel,
             onBack = { openPage(AssistantPage.MAIN) },
+            onOpenStt = { openPage(AssistantPage.STT) },
             onNavigateToVoiceJournal = onNavigateToVoiceJournal,
             onNavigateToSessionTranscripts = onNavigateToSessionTranscripts,
             onNavigateToAgentChat = onNavigateToAgentChat,
@@ -648,7 +659,10 @@ private fun AssistantTile(
     }
 }
 
-/** Conversation rows: idle minutes, follow-up listening, wait cue, reply style, earlier today. */
+/**
+ * Conversation rows: idle minutes, follow-up listening, silence threshold, live transcription,
+ * wait cue, reply style, earlier today.
+ */
 @Composable
 private fun AssistantConversationCard(state: SettingsUiState, viewModel: SettingsViewModel) {
     val colors = BydTheme.colors
@@ -689,6 +703,38 @@ private fun AssistantConversationCard(state: SettingsUiState, viewModel: Setting
                     AssistantSettings.FOLLOW_UP_SECONDS.getOrNull(index)
                         ?.let(viewModel::setAssistantFollowUpSec)
                 },
+            )
+            SettingDivider()
+            SettingSliderWithFieldRow(
+                title = stringResource(R.string.settings_assistant_silence_threshold_label),
+                description = stringResource(R.string.settings_assistant_silence_threshold_hint),
+                value = state.assistantSilenceThresholdMs,
+                onCommit = viewModel::setAssistantSilenceThresholdMs,
+                valueRange = AssistantSettings.MIN_SILENCE_THRESHOLD_MS..AssistantSettings.MAX_SILENCE_THRESHOLD_MS,
+                valueLabel = { ms -> stringResource(R.string.settings_assistant_silence_threshold_value, ms) },
+                steps = (AssistantSettings.MAX_SILENCE_THRESHOLD_MS - AssistantSettings.MIN_SILENCE_THRESHOLD_MS) /
+                    SILENCE_THRESHOLD_SLIDER_STEP_MS - 1,
+                fieldLabel = stringResource(R.string.settings_assistant_silence_threshold_field_label),
+                rangeError = stringResource(
+                    R.string.settings_assistant_silence_threshold_range_error,
+                    AssistantSettings.MIN_SILENCE_THRESHOLD_MS,
+                    AssistantSettings.MAX_SILENCE_THRESHOLD_MS,
+                ),
+            )
+            SettingDivider()
+            val liveRoute = sttRouteFor(VoiceLanguage.fromCode(state.voiceLanguage), state)
+            // route.partials folds in the toggle itself, so check readiness + capability instead.
+            val livePartialsAvailable = (liveRoute as? SttRoute.Offline)
+                ?.takeIf { it.ready }?.spec?.partialsCapable == true
+            SettingToggleRow(
+                title = stringResource(R.string.settings_assistant_live_transcription_label),
+                description = stringResource(
+                    if (livePartialsAvailable) R.string.settings_assistant_live_transcription_hint
+                    else R.string.settings_assistant_live_transcription_unavailable_hint,
+                ),
+                checked = state.assistantLiveTranscription,
+                onCheckedChange = { viewModel.setAssistantLiveTranscription(it) },
+                traceId = "assistant_live_transcription",
             )
             SettingDivider()
             SettingToggleRow(
@@ -1016,6 +1062,9 @@ private fun AssistantNavRow(title: String, hint: String, icon: ImageVector, onCl
         }
     }
 }
+
+/** Slider granularity of the silence threshold in milliseconds; the text field accepts any value. */
+private const val SILENCE_THRESHOLD_SLIDER_STEP_MS = 100
 
 /** `poi_source` picker values; "auto" is stored blank, matching the resolver's contract. */
 private const val POI_SOURCE_AUTO = "auto"

@@ -86,4 +86,60 @@ class AsrForLanguageTest {
         coVerify(exactly = 0) { v3.download(any()) }
         coVerify(exactly = 0) { v4.download(any()) }
     }
+
+    @Test
+    fun `dutch is ready via parakeet or whitelisted tiny only and downloads parakeet only`() = runTest {
+        val parakeet = mockk<GigaAmModelManager>(relaxed = true)
+        val tiny = mockk<GigaAmModelManager>(relaxed = true)
+        val vad = mockk<GigaAmModelManager>(relaxed = true)
+        coEvery { parakeet.download(any()) } returns Result.success(Unit)
+        val models = AsrModels { spec ->
+            when (spec) {
+                AsrModelSpec.PARAKEET_TDT_V3 -> parakeet
+                AsrModelSpec.WHISPER_TINY -> tiny
+                else -> vad
+            }
+        }
+
+        // Parakeet ready: the NL auto baseline, VAD readiness is irrelevant.
+        every { parakeet.isReady() } returns true
+        every { vad.isVadReady() } returns false
+        assertTrue(recognitionReadyFor(VoiceLanguage.NL, models))
+        verify(exactly = 0) { tiny.isReady() }
+        verify(exactly = 0) { vad.isVadReady() }
+
+        // Tiny only: a legacy Whisper tiny install still counts as ready.
+        every { parakeet.isReady() } returns false
+        every { tiny.isReady() } returns true
+        assertTrue(recognitionReadyFor(VoiceLanguage.NL, models))
+        verify(exactly = 0) { vad.isVadReady() }
+
+        val result = downloadRecognitionFor(VoiceLanguage.NL, models) { _: GigaAmModelManager.Phase, _: Int -> }
+
+        assertTrue(result.isSuccess)
+        coVerify(exactly = 1) { parakeet.download(any()) }
+        coVerify(exactly = 0) { tiny.download(any()) }
+        coVerify(exactly = 0) { vad.download(any()) }
+        coVerify(exactly = 0) { vad.downloadVad(any()) }
+    }
+
+    @Test
+    fun `dutch falls back to vad readiness when neither parakeet nor tiny is ready`() = runTest {
+        val parakeet = mockk<GigaAmModelManager>(relaxed = true)
+        val tiny = mockk<GigaAmModelManager>(relaxed = true)
+        val vad = mockk<GigaAmModelManager>(relaxed = true)
+        every { parakeet.isReady() } returns false
+        every { tiny.isReady() } returns false
+        every { vad.isVadReady() } returnsMany listOf(false, true)
+        val models = AsrModels { spec ->
+            when (spec) {
+                AsrModelSpec.PARAKEET_TDT_V3 -> parakeet
+                AsrModelSpec.WHISPER_TINY -> tiny
+                else -> vad
+            }
+        }
+
+        assertFalse(recognitionReadyFor(VoiceLanguage.NL, models))
+        assertTrue(recognitionReadyFor(VoiceLanguage.NL, models))
+    }
 }

@@ -2,7 +2,7 @@
 description: Layer responsibilities, entry points, and data flow of the BYDMate Android app.
 keywords: [dilink, foreground-service]
 status: Current
-related: [DESIGN_PRINCIPLES.md, TESTING.md, MASTER.md, features/SPLIT_SCREEN.md, features/ASSISTANT.md, features/TTS.md, 011-assistant-session-continuity.md, 014-pending-surface-two-step-calling.md, 016-assistant-v2-harness.md, 017-opencode-go-and-chirp-tts.md, 018-google-maps-multistop-and-business-phones.md, 019-single-request-online-tts.md]
+related: [DESIGN_PRINCIPLES.md, TESTING.md, MASTER.md, features/SPLIT_SCREEN.md, features/ASSISTANT.md, features/TTS.md, 011-assistant-session-continuity.md, 014-pending-surface-two-step-calling.md, 016-assistant-v2-harness.md, 017-opencode-go-and-chirp-tts.md, 018-google-maps-multistop-and-business-phones.md, 019-single-request-online-tts.md, 020-stt-model-selection-and-routing.md]
 ---
 # Architecture
 
@@ -42,7 +42,7 @@ Single-module Android app (`:app`) plus `:bydauto-stubs` (BYD framework stubs, c
 | `split/` | Split-screen sessions: `SplitSessionManager` state machine (`Idle`/`Active`/`Dormant`, single user gesture `toggleByUser`), overlay controller (pill + restore affordance), stage activity, popup-menu builders in `split/SplitPillMenu.kt` (extracted from `SplitPillView.kt` so the file stays under the detekt file-level `TooManyFunctions` signature). Full contract in `docs/features/SPLIT_SCREEN.md` |
 | `ui/` | Compose screens per feature (`dashboard/`, `trips/`, `charges/`, `settings/`, `setup/` …), `navigation/` (adaptive rail at `VERTICAL_RAIL_MIN_WIDTH_DP = 720`, Settings graph over `SettingsSection`/`SettingsDestination`), `widget/`, `theme/` (`BydColors`/`BydTheme.colors`, `BYDMateTheme`, `BYDMateOverlayTheme`, Day/Night switching via `ThemeModeController`) |
 | `util/` | Small helpers: locale, strings, GCJ-02 coords, crash log, autostart screen |
-| `voice/` | Offline speech stack (controller, continuous ASR, NLU, Sherpa/GigaAM TTS/ASR) plus `voice/online/` cloud streaming: single-request router with unheard/heard failure policy (`TtsRouter`, `PcmChunkQueue`; ADR-019 — no clause splitting, no resume), catalog-driven providers (Gemini Google-direct/OpenRouter, Chirp 3: HD over Cloud Text-to-Speech REST, Seed, MiniMax, ElevenLabs in `OnlineProviderCatalog`) plus on-device TTFA stats (`TtsLatencyStats`, ADR-017); assistant output/media policy: `VoiceAudioPrefs`, `AssistantMediaCoordinator`, `MediaSessionPauser` (contracts in `docs/features/TTS.md`, `docs/features/ASSISTANT.md`) |
+| `voice/` | Offline speech stack (controller, continuous ASR, NLU, Sherpa TTS/ASR) plus `voice/online/` cloud streaming: single-request router with unheard/heard failure policy (`TtsRouter`, `PcmChunkQueue`; ADR-019 — no clause splitting, no resume), catalog-driven providers (Gemini Google-direct/OpenRouter, Chirp 3: HD over Cloud Text-to-Speech REST, Seed, MiniMax, ElevenLabs in `OnlineProviderCatalog`) plus on-device TTFA stats (`TtsLatencyStats`, ADR-017); assistant output/media policy: `VoiceAudioPrefs`, `AssistantMediaCoordinator`, `MediaSessionPauser` (contracts in `docs/features/TTS.md`, `docs/features/ASSISTANT.md`). Speech recognition resolves through one pure resolver and per-language offline/online catalogs (`SttRouteResolver` in `voice/SttRoute.kt`, `voice/AsrModelSpec.kt`, `voice/online/SttProviderCatalog.kt`; ADR-020), with a configurable VAD silence endpoint and live pseudo-streaming partials for local CTC models (`voice/LivePartialDecoder.kt`) |
 
 ## Data layer
 

@@ -96,7 +96,7 @@ The limits are the same for automation, the voice agent and quick voice commands
 | **HUD** | Windshield projection | Maneuvers, distance, and the speed limit sign from Yandex Navigator on the factory head-up display |
 | **Split** | Split screen | Two apps at once: BYDMate windows in a 1/3 and 2/3 layout, or the firmware's own split |
 | **Cam** | Blind-spot cameras | The camera of the matching side while the turn signal is on: on the cluster or in a small window on the screen |
-| **Voice** | Voice agent | Assistant in twelve languages, offline in Russian, English, and Spanish: on-device speech recognition, AI agent (over 35 tools: vehicle control, media player, strictly read-only car health, theme switch, app status, offline user guide search), neural TTS |
+| **Voice** | Voice agent | Assistant in twelve languages, offline in Russian, English, and Spanish (Dutch too, with the downloadable Parakeet model): on-device speech recognition, AI agent (over 35 tools: vehicle control, media player, strictly read-only car health, theme switch, app status, offline user guide search), neural TTS |
 | **Widget** | Floating widget | 7 fields over other apps: SOC, range, consumption + trend, time, cabin t°, battery t°, 12V; on a hybrid the fuel range and tank level replace consumption. Three visibility modes: Everywhere, Hide in selected (blacklist), or Only in selected (whitelist) |
 | **Theme** | Theme & visual backdrop | Light and Dark themes with automatic Day/Night switching from car display settings and headlights; adaptive left navigation rail; 18 monochrome BYD silhouettes with auto-detect or a custom car photo on Home |
 | **Status** | Status & Monitor | 7-section Settings with search, service readiness traffic light, strictly read-only head-unit resource monitor (CPU/RAM/t°/top processes), QR transfer for keys and recorded logs, built-in What's New and offline User Guide |
@@ -378,7 +378,7 @@ Enable it in **Settings → Screens & Widget**, "Blind spots" section (off by de
 
 ## Voice AI Agent
 
-A voice assistant built into BYDMate that speaks twelve languages. In Russian, English, and Spanish, speech is recognized right on the head unit with no internet (GigaAM v4 for Russian and English, Canary 180M for Spanish). In the other nine languages, speech is recognized in the cloud with an OpenRouter or Google direct key. Simple commands run instantly through local parsing, and the AI agent handles everything else: a language model with over 35 tools that reads vehicle data and read-only diagnostics, controls body functions and media playback, builds routes, runs automations, searches the built-in guide, and answers by voice.
+A voice assistant built into BYDMate that speaks twelve languages. In Russian, English, and Spanish, speech is recognized right on the head unit with no internet (GigaAM v4 for Russian and English, Canary 180M for Spanish). In Dutch, speech can also be recognized on the head unit with the downloadable Parakeet model (**Settings → Assistant → Speech recognition**); until it is downloaded, Dutch uses the cloud. In the other languages, speech is recognized in the cloud with an OpenRouter or Google direct key. Which model recognizes your speech — on-device or cloud, and which one — is chosen on the same Speech recognition page, like the voice choice. Simple commands run instantly through local parsing, and the AI agent handles everything else: a language model with over 35 tools that reads vehicle data and read-only diagnostics, controls body functions and media playback, builds routes, runs automations, searches the built-in guide, and answers by voice.
 
 ### Languages
 
@@ -387,11 +387,12 @@ The assistant language is picked in the first wizard step or with the "Language"
 | Language | Offline | Where speech is recognized | Wait for recognition |
 |----------|---------|----------------------------|----------------------|
 | Русский, English | yes | in the car, one model for both languages, 153 MB | no network needed |
-| Polski, Română, Deutsch, Türkçe, العربية, Nederlands | no | in the cloud, with an OpenRouter or Google direct key | about 1.5 seconds |
+| Nederlands | yes, downloadable | in the car with the Parakeet model (466 MB) once downloaded; in the cloud until then | no network needed offline; about 1.5 seconds in the cloud |
+| Polski, Română, Deutsch, Türkçe, العربية | no | in the cloud, with an OpenRouter or Google direct key | about 1.5 seconds |
 | Українська, Қазақша, Oʻzbekcha | no | in the cloud, with an OpenRouter or Google direct key | about 3 seconds |
 
 - In Russian and English frequent car commands run offline, from a phrase list of their own for each language (see [Quick Commands](#quick-commands-without-the-agent-and-without-internet)). Everything else goes to the agent.
-- The nine online languages have no phrase list: the recognized phrase goes straight to the agent. Ukrainian, Kazakh and Uzbek are recognized by a slower model: in these languages it makes far fewer mistakes than the fast one.
+- The other languages have no phrase list: the recognized phrase goes straight to the agent. Ukrainian, Kazakh and Uzbek are recognized by a slower model: in these languages it makes far fewer mistakes than the fast one.
 - If the cloud could not recognize a phrase, an error tone plays and the conversation goes on: just say it again.
 - In Uzbek the cloud sometimes mixes up similar words, for example "yoq" (turn on) and "yoʻq" (no). If a command did the wrong thing, say it in other words.
 - The agent answers in the assistant language. The voice lists show only voices that speak it (see [Voices](#voices)).
@@ -402,7 +403,8 @@ The assistant language is picked in the first wizard step or with the "Language"
 |------------------------|---------------|
 | Russian or English, car commands only: windows, climate, heating, music | Nothing but the recognition model (153 MB, downloaded once). No key, no internet |
 | Russian or English, smart assistant: any questions, routes, chargers, weather | Internet and one key: OpenRouter (recommended), Google direct, OpenCode Go or a custom connection |
-| Any of the other nine languages | Internet and a cloud key: OpenRouter, or Google direct with the Gemini voice. Without a matching key the assistant does not work in that language: cloud speech is recognized only through a configured key |
+| Dutch, on-device | Nothing but the recognition model: Parakeet (466 MB download, once) in **Settings → Assistant → Speech recognition**. No key, no internet |
+| Any of the other languages (cloud recognition, incl. Dutch before the Parakeet download) | Internet and a cloud key: OpenRouter, or Google direct with the Gemini voice. Without a matching key the assistant does not work in that language: cloud speech is recognized only through a configured key |
 
 ### Getting an OpenRouter Key
 
@@ -438,7 +440,7 @@ The wizard walks you step by step to a working assistant. The list of steps is o
 
    <img src="docs/screenshots/assistant-setup-voice-en.jpg" alt="Voice step: offline voices on the left, online voices on the right, each with a sample button" width="800">
 
-7. **Recognition.** Russian and English download a 153 MB model, Wi-Fi is better. Other languages download only the 2 MB speech detector: it hears where a phrase starts and ends. Dutch can also download an optional 111 MB on-device recognizer; until it is installed, Dutch uses cloud recognition. You can move on, the download continues by itself.
+7. **Recognition.** Russian and English download a 153 MB model, Wi-Fi is better. Other languages download only the 2 MB speech detector: it hears where a phrase starts and ends. Dutch can also download the on-device Parakeet model (466 MB; a larger, more accurate Whisper model is selectable too); until it is downloaded, Dutch uses cloud recognition. You can move on, the download continues by itself.
 8. **Button.** Allow the microphone and press the wheel button you will use to call the assistant. On Leopard 3 the voice button is already assigned.
 9. **Test.** Press the wheel button and say the test phrase, the wizard shows it in the assistant language. In English it is "What is the battery charge?". *What should happen:* the screen shows what the assistant heard and its answer.
 
@@ -1199,6 +1201,7 @@ autoservice (command writes) ←  AutomationEngine   ←  Rules (Room DB)
 | Place details without a key (agent) | Overpass (overpass-api.de, overpass.openstreetmap.fr) | place query, GPS coordinates | the agent called the tool |
 | Place details via Brave (assistant) | Brave Search | place query, GPS coordinates when available | only with a Brave key entered and the `brave` POI source selected |
 | Online TTS voices | MiniMax / fal.ai / Replicate / OpenRouter / Google AI Studio / ElevenLabs | text of the spoken reply | only if an online voice is chosen |
+| Cloud speech recognition | OpenRouter (audio transcriptions) / Google AI Studio | the audio of your spoken phrase | only if a cloud recognition source is selected or the automatic choice falls back to the cloud; no new key beyond the existing OpenRouter / Google AI Studio keys |
 | Map in trip details | OpenStreetMap tile servers (or Amap, if chosen in Settings) | coordinates of the visible map area | when the trip map or the places editor is opened |
 | Update check | GitHub API | nothing about you or the car: a request for the release list, versions are compared on the device. The update file is downloaded from GitHub only with the "Download and install" button | when the app is opened, at most once every 10 minutes; turned off with the "Check for updates" toggle in Settings → Help & About |
 | Internet check | Yandex and Quad9 DNS servers (77.88.8.8, 77.88.8.1, 9.9.9.9, port 53) | nothing, only a connection attempt | when the car gets a network; needed for the "internet available" automation trigger and for Telegram reports that waited for the network |

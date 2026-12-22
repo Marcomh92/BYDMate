@@ -50,5 +50,44 @@ class GigaAmAsrEngineConfigTest {
         assertEquals("tokens.txt", File(config.tokens).name)
         assertTrue("the whisper branch must stay unselected", config.whisper.encoder.isEmpty())
         assertTrue("the canary branch must stay unselected", config.canary.encoder.isEmpty())
+        assertTrue("the transducer branch must stay unselected", config.transducer.encoder.isEmpty())
+    }
+
+    @Test
+    fun `parakeet branch selects the transducer trio with nemo_transducer model type`() {
+        val config = sherpaModelConfig(manager(AsrModelSpec.PARAKEET_TDT_V3))
+
+        assertEquals("encoder.int8.onnx", File(config.transducer.encoder).name)
+        assertEquals("decoder.int8.onnx", File(config.transducer.decoder).name)
+        assertEquals("joiner.int8.onnx", File(config.transducer.joiner).name)
+        assertEquals("nemo_transducer", config.modelType)
+        assertEquals("tokens.txt", File(config.tokens).name)
+        assertTrue("the whisper branch must stay unselected", config.whisper.encoder.isEmpty())
+        assertTrue("the canary branch must stay unselected", config.canary.encoder.isEmpty())
+        assertTrue("the nemo branch must stay unselected", config.nemo.model.isEmpty())
+    }
+
+    @Test
+    fun `whisper turbo branch selects the turbo pair with Dutch language`() {
+        val config = sherpaModelConfig(manager(AsrModelSpec.WHISPER_LARGE_V3_TURBO))
+
+        assertEquals("turbo-encoder.int8.onnx", File(config.whisper.encoder).name)
+        assertEquals("turbo-decoder.int8.onnx", File(config.whisper.decoder).name)
+        assertEquals("nl", config.whisper.language)
+        assertEquals("transcribe", config.whisper.task)
+        assertEquals("turbo-tokens.txt", File(config.tokens).name)
+        assertTrue("the transducer branch must stay unselected", config.transducer.encoder.isEmpty())
+    }
+
+    @Test
+    fun `canary branch selects encoder decoder with Spanish src and tgt`() {
+        val config = sherpaModelConfig(manager(AsrModelSpec.CANARY_ES))
+
+        assertEquals("encoder.int8.onnx", File(config.canary.encoder).name)
+        assertEquals("decoder.int8.onnx", File(config.canary.decoder).name)
+        assertEquals("es", config.canary.srcLang)
+        assertEquals("es", config.canary.tgtLang)
+        assertEquals("tokens.txt", File(config.tokens).name)
+        assertTrue("the transducer branch must stay unselected", config.transducer.encoder.isEmpty())
     }
 }

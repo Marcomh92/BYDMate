@@ -355,7 +355,10 @@ class YuanPlusPr518ReviewR1FixTest {
             override fun decode(samples: FloatArray): String = "ок"
             override fun close() = Unit
         }
-        val manager = mockk<GigaAmModelManager> { every { isReady() } returns true }
+        val manager = mockk<GigaAmModelManager> {
+            every { isReady() } returns true
+            every { spec } returns com.bydmate.app.voice.AsrModelSpec.GIGAAM_V4_RU_EN
+        }
 
         val pcm = flow {
             repeat(12) { emit(pcmFrame(280)) } // noisy cabin floor

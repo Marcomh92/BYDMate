@@ -1,5 +1,6 @@
 package com.bydmate.app.ui.settings
 
+import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -50,8 +51,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.res.stringResource
@@ -63,6 +68,7 @@ import com.bydmate.app.diagnostics.Trace
 import com.bydmate.app.diagnostics.TraceArea
 import com.bydmate.app.ui.components.bydSwitchColors
 import com.bydmate.app.ui.theme.BydTheme
+import kotlin.math.roundToInt
 
 /** Button styles for [SettingActionRow]. */
 enum class SettingButtonStyle { Primary, Secondary, Warning }
@@ -208,6 +214,89 @@ fun SettingSliderRow(
                 SliderValueLabel(text = valueLabel, enabled = enabled)
             }
         }
+    }
+}
+
+/**
+ * Row "title + hint + slider with a manual-entry value field".
+ *
+ * Draws [SettingSliderRow] and a digits-only [SettingsTextField] underneath, sharing one value:
+ * dragging the slider, pressing the keyboard Done action or leaving the field commits through
+ * [onCommit] when the committed value differs from [value]. Number text outside [valueRange]
+ * shows [rangeError] and snaps to the clamped value; empty or unparseable text silently restores
+ * the current value. [steps] is Compose `Slider`'s interior-value count (intervals − 1) and
+ * [valueRange] must be non-empty with [value] inside it. [valueLabel] is composable so callers
+ * can format it with string resources.
+ */
+@Composable
+fun SettingSliderWithFieldRow(
+    title: String,
+    description: String? = null,
+    value: Int,
+    onCommit: (Int) -> Unit,
+    valueRange: IntRange,
+    valueLabel: @Composable (Int) -> String,
+    steps: Int,
+    fieldLabel: String,
+    rangeError: String,
+    enabled: Boolean = true,
+) {
+    val context = LocalContext.current
+    val focusManager = LocalFocusManager.current
+    var draft by remember(value) { mutableStateOf(value) }
+    var fieldText by remember(value) { mutableStateOf(value.toString()) }
+    var fieldFocused by remember { mutableStateOf(false) }
+    val commitField = {
+        val parsed = fieldText.trim().toIntOrNull()
+        if (parsed == null) {
+            // Empty or over-long input is not a range violation: restore the current value.
+            fieldText = value.toString()
+            draft = value
+        } else {
+            val clamped = parsed.coerceIn(valueRange.first, valueRange.last)
+            if (parsed != clamped) {
+                Toast.makeText(context, rangeError, Toast.LENGTH_SHORT).show()
+            }
+            fieldText = clamped.toString()
+            draft = clamped
+            if (clamped != value) onCommit(clamped)
+        }
+    }
+    Column(modifier = Modifier.fillMaxWidth()) {
+        SettingSliderRow(
+            title = title,
+            description = description,
+            value = draft.toFloat(),
+            onValueChange = {
+                val next = it.roundToInt().coerceIn(valueRange.first, valueRange.last)
+                draft = next
+                fieldText = next.toString()
+            },
+            valueRange = valueRange.first.toFloat()..valueRange.last.toFloat(),
+            valueLabel = valueLabel(draft),
+            steps = steps,
+            enabled = enabled,
+            onValueChangeFinished = { if (draft != value) onCommit(draft) },
+        )
+        SettingsTextField(
+            label = fieldLabel,
+            value = fieldText,
+            onValueChange = { fieldText = it.filter(Char::isDigit) },
+            keyboardType = KeyboardType.Number,
+            enabled = enabled,
+            onImeAction = {
+                commitField()
+                // Done already committed; clear the flag so the blur handler does not commit twice.
+                fieldFocused = false
+                focusManager.clearFocus()
+            },
+            modifier = Modifier
+                .padding(bottom = 10.dp)
+                .onFocusChanged { state ->
+                    if (fieldFocused && !state.isFocused) commitField()
+                    fieldFocused = state.isFocused
+                },
+        )
     }
 }
 

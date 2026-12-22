@@ -1274,6 +1274,54 @@
     <string name="settings_asr_gigaam_download_failed">Failed to download the model</string>
     <string name="settings_asr_gigaam_no_space">Not enough space: %1$d MB needed, %2$d MB free</string>
 
+    <!-- Speech recognition model selection (offline models + online providers) -->
+    <string name="settings_stt_title" tools:ignore="MissingTranslation">Speech recognition</string>
+    <string name="settings_stt_entry_title" tools:ignore="MissingTranslation">Recognition model &amp; service</string>
+    <string name="settings_stt_entry_hint" tools:ignore="MissingTranslation">Offline models and online speech recognition services</string>
+    <string name="settings_stt_language_hint" tools:ignore="MissingTranslation">The models and services below apply to this assistant language.</string>
+    <string name="settings_stt_offline_section" tools:ignore="MissingTranslation">Offline recognition</string>
+    <string name="settings_stt_offline_hint" tools:ignore="MissingTranslation">Local models work without internet. Pick a model for the current assistant language.</string>
+    <string name="settings_stt_mode_title" tools:ignore="MissingTranslation">Mode</string>
+    <string name="settings_stt_mode_hint" tools:ignore="MissingTranslation">Auto uses the local model when ready, otherwise cloud. Cloud only always uses online recognition.</string>
+    <string name="settings_stt_mode_auto" tools:ignore="MissingTranslation">Auto</string>
+    <string name="settings_stt_mode_cloud" tools:ignore="MissingTranslation">Cloud only</string>
+    <string name="settings_stt_no_offline_models" tools:ignore="MissingTranslation">No offline models exist for %1$s — cloud recognition is used.</string>
+    <string name="settings_stt_spec_meta" tools:ignore="MissingTranslation">%1$s · Languages: %2$s · Licence: %3$s</string>
+    <string name="settings_stt_large_download_warning" tools:ignore="MissingTranslation">Large download (%1$s). Make sure the device has enough free space.</string>
+    <string name="settings_stt_download_title" tools:ignore="MissingTranslation">Download model</string>
+    <string name="settings_stt_device_storage" tools:ignore="MissingTranslation">Device storage</string>
+    <string name="settings_stt_select" tools:ignore="MissingTranslation">Select</string>
+    <string name="settings_stt_selected" tools:ignore="MissingTranslation">Selected</string>
+    <string name="settings_stt_in_use" tools:ignore="MissingTranslation">In use</string>
+    <string name="settings_stt_delete_locked_hint" tools:ignore="MissingTranslation">This model is in use by the current recognition settings — choose another mode or model first.</string>
+    <string name="settings_stt_partials_supported" tools:ignore="MissingTranslation">Live transcription while speaking</string>
+    <string name="settings_stt_partials_unsupported" tools:ignore="MissingTranslation">Text appears after you finish speaking (no live transcription)</string>
+    <string name="settings_stt_online_section" tools:ignore="MissingTranslation">Online recognition</string>
+    <string name="settings_stt_online_hint" tools:ignore="MissingTranslation">Used when no offline model is selected or ready. Needs an OpenRouter or Google AI Studio key. Online recognition shows text after you finish speaking.</string>
+    <string name="settings_stt_source_auto_title" tools:ignore="MissingTranslation">Auto</string>
+    <string name="settings_stt_source_auto_hint" tools:ignore="MissingTranslation">OpenRouter when configured, otherwise Google AI Studio</string>
+    <string name="settings_stt_provider_openrouter" tools:ignore="MissingTranslation">OpenRouter</string>
+    <string name="settings_stt_provider_openrouter_hint" tools:ignore="MissingTranslation">Whisper large-v3-turbo, Parakeet, GPT Transcribe, Gemini, MAI</string>
+    <string name="settings_stt_provider_google" tools:ignore="MissingTranslation">Google AI Studio</string>
+    <string name="settings_stt_provider_google_hint" tools:ignore="MissingTranslation">Transcription through your Google AI Studio connection model</string>
+    <string name="settings_stt_provider_key_missing_hint" tools:ignore="MissingTranslation">Add a %1$s key on the Connection page.</string>
+    <string name="settings_stt_model_label" tools:ignore="MissingTranslation">Model</string>
+    <string name="settings_stt_online_model_auto" tools:ignore="MissingTranslation">Auto (per language)</string>
+    <string name="settings_stt_online_model_whisper_turbo" tools:ignore="MissingTranslation">Whisper large-v3-turbo</string>
+    <string name="settings_stt_online_model_parakeet" tools:ignore="MissingTranslation">Parakeet TDT 0.6B v3</string>
+    <string name="settings_stt_online_model_gpt_transcribe" tools:ignore="MissingTranslation">GPT Transcribe</string>
+    <string name="settings_stt_online_model_gemini_transcribe" tools:ignore="MissingTranslation">Gemini 3.5 Transcribe</string>
+    <string name="settings_stt_online_model_mai" tools:ignore="MissingTranslation">MAI Transcribe 2</string>
+    <string name="settings_stt_online_model_chat" tools:ignore="MissingTranslation">Connection model</string>
+    <string name="settings_stt_fallback_title" tools:ignore="MissingTranslation">Local fallback when cloud fails</string>
+    <string name="settings_stt_fallback_hint" tools:ignore="MissingTranslation">If online recognition fails, the phrase is decoded with the ready local model.</string>
+    <string name="settings_stt_model_gigaam_v3" tools:ignore="MissingTranslation">GigaAM v3</string>
+    <string name="settings_stt_model_gigaam_v4" tools:ignore="MissingTranslation">GigaAM v4</string>
+    <string name="settings_stt_model_canary" tools:ignore="MissingTranslation">Canary 180M Flash</string>
+    <string name="settings_stt_model_parakeet" tools:ignore="MissingTranslation">Parakeet TDT 0.6B v3</string>
+    <string name="settings_stt_model_whisper_turbo" tools:ignore="MissingTranslation">Whisper large-v3-turbo</string>
+    <string name="settings_stt_model_whisper_tiny" tools:ignore="MissingTranslation">Whisper Tiny</string>
+
     <string name="settings_voice_a11y_hint">Steering-wheel trigger requires the accessibility service (auto-enabled in the Display section).</string>
 
     <!-- Voice journal: debug screen with the last voice sessions -->
@@ -1551,6 +1599,14 @@
     <string name="settings_assistant_follow_up_hint" tools:ignore="MissingTranslation">How many seconds the microphone stays open after you speak so you can continue without pressing the button. Off closes it right away.</string>
     <string name="settings_assistant_follow_up_off" tools:ignore="MissingTranslation">Off</string>
     <string name="settings_assistant_follow_up_value" tools:ignore="MissingTranslation">%1$d s</string>
+    <string name="settings_assistant_silence_threshold_label" tools:ignore="MissingTranslation">Silence threshold</string>
+    <string name="settings_assistant_silence_threshold_hint" tools:ignore="MissingTranslation">How many milliseconds of silence to wait after speech before the phrase is finished and sent to the assistant. Lower gives faster answers, but a pause mid-sentence may split the phrase. Applies from the next press of the voice button.</string>
+    <string name="settings_assistant_silence_threshold_value" tools:ignore="MissingTranslation">%1$d ms</string>
+    <string name="settings_assistant_silence_threshold_field_label" tools:ignore="MissingTranslation">Value, ms</string>
+    <string name="settings_assistant_silence_threshold_range_error" tools:ignore="MissingTranslation">Allowed range is %1$d to %2$d ms</string>
+    <string name="settings_assistant_live_transcription_label" tools:ignore="MissingTranslation">Live transcription</string>
+    <string name="settings_assistant_live_transcription_hint" tools:ignore="MissingTranslation">Show the recognized text on screen while you speak. Works with on-device GigaAM models; other models show the text after you finish speaking.</string>
+    <string name="settings_assistant_live_transcription_unavailable_hint" tools:ignore="MissingTranslation">Live transcription is unavailable for the current recognition mode; the transcript appears after you finish speaking.</string>
     <string name="settings_assistant_wait_cue_label" tools:ignore="MissingTranslation">Wait cue</string>
     <string name="settings_assistant_wait_cue_hint" tools:ignore="MissingTranslation">When the reply takes more than a couple of seconds, the assistant says a short phrase like “One moment”.</string>
     <string name="settings_assistant_reply_style_label" tools:ignore="MissingTranslation">Reply style</string>
@@ -2738,6 +2794,7 @@
     <string name="tts_seed_voice_natasha">Natasha</string>
     <string name="setup_asr_desc">Russian and English speech recognition model, 153 MB. Downloaded once.</string>
     <string name="setup_asr_desc_es">Spanish speech recognition model Canary 180M, 147 MB. Downloaded once.</string>
+    <string name="setup_asr_desc_model" tools:ignore="MissingTranslation">Speech recognition model %1$s, %2$s. Downloaded once.</string>
     <string name="setup_asr_background_hint">You can continue: the download finishes in the background.</string>
     <string name="setup_asr_done">Ready</string>
     <string name="setup_asr_retry">Retry</string>

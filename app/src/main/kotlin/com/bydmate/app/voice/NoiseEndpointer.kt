@@ -28,7 +28,9 @@ internal class NoiseEndpointer(
     /** A frame below this many times the floor is the noise alone. */
     private val quietRatio: Double = 1.15,
     private val minLoudMs: Long = 400,
-    /** Same as the VAD's own minimum silence, so a natural pause inside a phrase does not split it. */
+    /** Quiet tail before a noisy-cabin flush: the configured silence threshold, capped by the
+     *  engine at 2000 ms so a long threshold cannot disable this flush; the default matches the
+     *  800 ms field-tested threshold. */
     private val quietTailMs: Long = 800,
 ) {
     enum class Decision { NONE, FLUSH }

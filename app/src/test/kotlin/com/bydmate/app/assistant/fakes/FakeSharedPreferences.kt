@@ -41,13 +41,26 @@ class FakeSharedPreferences(
 
     override fun edit(): SharedPreferences.Editor = FakeEditor()
 
+    private val listeners = mutableSetOf<SharedPreferences.OnSharedPreferenceChangeListener>()
+
     override fun registerOnSharedPreferenceChangeListener(
         listener: SharedPreferences.OnSharedPreferenceChangeListener?,
-    ) = Unit
+    ) {
+        if (listener != null) listeners += listener
+    }
 
     override fun unregisterOnSharedPreferenceChangeListener(
         listener: SharedPreferences.OnSharedPreferenceChangeListener?,
-    ) = Unit
+    ) {
+        if (listener != null) listeners -= listener
+    }
+
+    /** Notifies registered listeners for each key changed by an editor flush (platform contract). */
+    private fun notifyChanged(keys: Collection<String>) {
+        if (listeners.isEmpty()) return
+        val snapshot = listeners.toList()
+        keys.forEach { key -> snapshot.forEach { it.onSharedPreferenceChanged(this, key) } }
+    }
 
     private inner class FakeEditor : SharedPreferences.Editor {
         private val pending = LinkedHashMap<String, Any?>()
@@ -87,12 +100,33 @@ class FakeSharedPreferences(
         }
 
         private fun flush() {
+            // Platform contract (commitToMemory): a key is reported changed only when its
+            // stored value actually changes. Same-value puts, removals of absent keys, and
+            // null-valued puts of absent keys notify nobody; a null-valued put is a removal.
+            val changed = LinkedHashSet<String>()
             if (cleared) {
+                changed += backing.keys
                 backing.clear()
                 cleared = false
             }
-            backing.keys.removeAll(removals)
-            backing.putAll(pending)
+            removals.forEach { key ->
+                if (key in backing) {
+                    backing.remove(key)
+                    changed += key
+                }
+            }
+            pending.forEach { (key, value) ->
+                if (value == null) {
+                    if (key in backing) {
+                        backing.remove(key)
+                        changed += key
+                    }
+                } else if (backing[key] != value) {
+                    changed += key
+                    backing[key] = value
+                }
+            }
+            if (changed.isNotEmpty()) notifyChanged(changed)
         }
     }
 }

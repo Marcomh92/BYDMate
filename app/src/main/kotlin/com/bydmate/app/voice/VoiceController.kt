@@ -5,6 +5,7 @@ import android.util.Log
 import com.bydmate.app.R
 import com.bydmate.app.agent.LlmConnectionPrewarmer
 import com.bydmate.app.assistant.AssistantEngine
+import com.bydmate.app.assistant.core.AssistantSettings
 import com.bydmate.app.assistant.core.TurnTrace
 import com.bydmate.app.assistant.memory.MemoryStore
 import com.bydmate.app.assistant.ports.NavigatorAppsPort
@@ -327,6 +328,10 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
     internal var showAnswerHook: (String) -> Unit = { text -> ListeningOverlay.showAnswer(text) }
     internal var clearDialogHook: () -> Unit = { ListeningOverlay.clearDialog() }
 
+    // Test seam — interim ("live") transcript of the phrase in progress shown in the "You:" row
+    // while the driver speaks; null clears it. No-op-safe when the orb is not shown.
+    internal var showPartialHook: (String?) -> Unit = { text -> ListeningOverlay.showPartial(text) }
+
     /** Speak a short phrase for every session outcome (not only agent answers).
      *  Overlay text stays detailed; the spoken phrase is terse for the road. */
     private suspend fun announce(overlay: String, spoken: String, done: Boolean = false) {
@@ -560,6 +565,9 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
         llmConnectionPrewarmer?.let { prewarmer -> scope.launch { prewarmer.prewarm() } }
         // Warm a cold Bluetooth phonebook when the session starts listening (D1.5).
         contactsPrewarmer?.onSessionListening()
+        // Session-scoped: the configured endpoint silence decides when a suspended Stage window
+        // resumes (see WINDOW_RESUME_SILENCE_MS); read once per session like the VAD config.
+        val resumeSilenceMs = windowResumeSilenceMs(silenceThresholdMs())
         val entered = AtomicBoolean(false)
         val launchedJob = scope.launch(start = CoroutineStart.LAZY) {
             entered.set(true)
@@ -667,7 +675,14 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
                             // close until the utterance is routed and the Stage reports its next
                             // window (the window's mode stays for routing the answer).
                             suspendListeningWindow()
+                            // A new phrase starts: drop the previous phrase's interim text.
+                            runCatching { showPartialHook(null) }
                         }
+                        // Display-only interim text: never touches timers, state, the journal or
+                        // the utterance flow; the final Utterance (or PartialCleared for a blank
+                        // or empty phrase) clears it.
+                        is ContinuousAsrEvent.Partial -> runCatching { showPartialHook(ev.text) }
+                        is ContinuousAsrEvent.PartialCleared -> runCatching { showPartialHook(null) }
                         is ContinuousAsrEvent.SilenceTick -> {
                             lastEventMs = System.currentTimeMillis()
                             _driverSpeaking.value = false
@@ -686,7 +701,7 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
                             if (agentTurn) {
                                 inAgentTurn = true
                             } else {
-                                if (ev.silentMs >= WINDOW_RESUME_SILENCE_MS) resumeSuspendedListeningWindow()
+                                if (ev.silentMs >= resumeSilenceMs) resumeSuspendedListeningWindow()
                                 if (inAgentTurn) {
                                     inAgentTurn = false
                                     silentMs = 0L
@@ -716,6 +731,8 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
                         is ContinuousAsrEvent.Utterance -> {
                             utterances++
                             _driverSpeaking.value = false
+                            // The final transcript replaces the interim text on screen.
+                            runCatching { showPartialHook(null) }
                             if (ev.text.isNotBlank()) silentMs = 0L
                             val decodeMs = System.currentTimeMillis() - lastEventMs
                             val capturedAtMs = lastForwardedCapturedAtMs
@@ -790,6 +807,7 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
                 _state.value = VoiceUiState.Idle
                 // Distinct off-cue so the driver can tell session start (ok) and stop apart by ear.
                 earcon.off()
+                runCatching { showPartialHook(null) }
                 runCatching { hideListeningOverlay() }
                 sessionJob = null
                 // Before busy is released: a new session resets the reason.
@@ -816,6 +834,7 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
                 clearListenWindowAndArm()
                 _state.value = VoiceUiState.Idle
                 earcon.off()
+                runCatching { showPartialHook(null) }
                 runCatching { hideListeningOverlay() }
                 if (sessionJob === launchedJob) sessionJob = null
                 Trace.event(TraceArea.VOICE, "session-stop", "reason" to (stopReason ?: "cancel"), by = traceId)
@@ -1000,7 +1019,8 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
      * close is invalidated, but the mode and pending silence reset stay so the utterance is still
      * routed as the answer to an open agent question. [routeUtterance] then clears the window;
      * when no utterance follows (a noise segment), [resumeSuspendedListeningWindow] restarts it
-     * once a silence tick shows [WINDOW_RESUME_SILENCE_MS] of real silence.
+     * once a silence tick shows the configured window-resume silence ([windowResumeSilenceMs])
+     * of real silence.
      */
     private fun suspendListeningWindow() {
         synchronized(listenLock) {
@@ -1241,6 +1261,11 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
     private fun cancelScheduledClear() {
         clearJob?.cancel()
     }
+
+    /** Configured end-of-phrase silence threshold in ms; guarded so strict test mocks without a
+     *  stub fall back to the default 800 ms, like [followUpAfterCommand]'s follow-up setting. */
+    private fun silenceThresholdMs(): Int =
+        runCatching { gate.silenceThresholdMs() }.getOrDefault(AssistantSettings.DEFAULT_SILENCE_THRESHOLD_MS)
 
     /**
      * Applies the follow-up listening setting (`assistant_follow_up_sec`) after a done local
@@ -1644,8 +1669,17 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
 
         // Cumulative silence that tells post-speech silence from the closing tick the ASR emits
         // just before it decodes a segment: that tick carries about the VAD's minimum silence
-        // (GigaAmAsrEngine.VAD_MIN_SILENCE_SEC, 0.8 s) plus one frame, so stay well above it.
+        // (assistant_silence_threshold_ms, 0.8 s by default) plus one frame, so stay well above
+        // the configured threshold ([windowResumeSilenceMs] raises this floor when needed).
         private const val WINDOW_RESUME_SILENCE_MS = 1_500L
+
+        // Margin above the configured VAD min-silence: one 32 ms VAD frame plus scheduling slack.
+        private const val WINDOW_RESUME_MARGIN_MS = 200L
+
+        /** Silence after which a suspended Stage window resumes: the 1.5 s floor, raised above the
+         *  configured VAD min-silence plus one frame so a long threshold never resumes mid-endpoint. */
+        internal fun windowResumeSilenceMs(silenceThresholdMs: Int): Long =
+            maxOf(WINDOW_RESUME_SILENCE_MS, silenceThresholdMs + WINDOW_RESUME_MARGIN_MS)
 
         // One second in milliseconds; converts the follow-up listening setting to a window.
         private const val SECOND_MS = 1_000L

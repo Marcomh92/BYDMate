@@ -1,5 +1,7 @@
 package com.bydmate.app.voice
 
+import com.bydmate.app.assistant.core.AssistantSettings
+import com.bydmate.app.assistant.fakes.FakeSharedPreferences
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
@@ -1078,5 +1080,129 @@ class VoiceModelDownloadsTest {
 
         coVerify(exactly = 0) { v4Manager.download(any()) }
         coVerify(exactly = 0) { v3Manager.delete() }
+    }
+
+    // --- U5 selected-spec delete guard -------------------------------------------
+
+    private fun TestScope.buildGuardedHolder(
+        gigaAm: GigaAmModelManager,
+        continuousAsr: ContinuousAsr,
+        lockedSpecIds: () -> Set<String>,
+        asrManager: (AsrModelSpec) -> GigaAmModelManager,
+    ): VoiceModelDownloads = VoiceModelDownloads(
+        tts = mockk(relaxed = true),
+        gigaAm = gigaAm,
+        ruStressMarker = mockk(relaxed = true),
+        continuousAsr = continuousAsr,
+        scope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler)),
+        asrManager = asrManager,
+        lockedSpecIds = lockedSpecIds,
+    )
+
+    @Test
+    fun `deleteAsr refuses a spec the user explicitly selected and never releases the engine`() = runTest {
+        val v4Manager = mockk<GigaAmModelManager>(relaxed = true)
+        every { v4Manager.isReady() } returns true
+        val continuousAsr = mockk<ContinuousAsr>(relaxed = true)
+        val holder = buildGuardedHolder(
+            gigaAm = v4Manager,
+            continuousAsr = continuousAsr,
+            lockedSpecIds = { setOf(AsrModelSpec.GIGAAM_V4_RU_EN.id) },
+            asrManager = { v4Manager },
+        )
+        advanceUntilIdle()
+
+        holder.deleteAsr(AsrModelSpec.GIGAAM_V4_RU_EN)
+        advanceUntilIdle()
+
+        coVerify(exactly = 0) { v4Manager.delete() }
+        verify(exactly = 0) { continuousAsr.release() }
+        assertTrue(AsrModelSpec.GIGAAM_V4_RU_EN.id in holder.state.value.asrReady)
+    }
+
+    @Test
+    fun `deleteAsr refuses the ready Auto baseline spec locked by the settings union`() = runTest {
+        // End-to-end: the production lockedSpecIds wiring (AssistantSettings.lockedSttSpecIds
+        // over empty prefs = every language Auto) locks v4 purely as the ready RU/EN baseline,
+        // with no explicit selection anywhere.
+        val prefs = FakeSharedPreferences()
+        val v4Manager = mockk<GigaAmModelManager>(relaxed = true)
+        every { v4Manager.isReady() } returns true
+        val continuousAsr = mockk<ContinuousAsr>(relaxed = true)
+        val holder = buildGuardedHolder(
+            gigaAm = v4Manager,
+            continuousAsr = continuousAsr,
+            lockedSpecIds = {
+                AssistantSettings.lockedSttSpecIds(prefs) { it == AsrModelSpec.GIGAAM_V4_RU_EN }
+            },
+            asrManager = { v4Manager },
+        )
+        advanceUntilIdle()
+
+        holder.deleteAsr(AsrModelSpec.GIGAAM_V4_RU_EN)
+        advanceUntilIdle()
+
+        coVerify(exactly = 0) { v4Manager.delete() }
+        verify(exactly = 0) { continuousAsr.release() }
+        assertTrue(AsrModelSpec.GIGAAM_V4_RU_EN.id in holder.state.value.asrReady)
+    }
+
+    @Test
+    fun `deleteAsr releases the continuous engine before deleting an unselected spec`() = runTest {
+        val order = mutableListOf<String>()
+        val v4Manager = mockk<GigaAmModelManager>(relaxed = true)
+        every { v4Manager.isReady() } returns true
+        coEvery { v4Manager.delete() } coAnswers { order += "delete" }
+        val continuousAsr = mockk<ContinuousAsr>(relaxed = true)
+        every { continuousAsr.release() } answers { order += "release" }
+        val holder = buildGuardedHolder(
+            gigaAm = v4Manager,
+            continuousAsr = continuousAsr,
+            lockedSpecIds = { emptySet() },
+            asrManager = { v4Manager },
+        )
+        advanceUntilIdle()
+
+        holder.deleteAsr(AsrModelSpec.GIGAAM_V4_RU_EN)
+        advanceUntilIdle()
+
+        assertEquals(listOf("release", "delete"), order)
+        assertFalse(AsrModelSpec.GIGAAM_V4_RU_EN.id in holder.state.value.asrReady)
+    }
+
+    @Test
+    fun `migrateRussianAsr keeps an explicitly selected v3 even when v4 is ready and loaded`() = runTest {
+        val v3Manager = mockk<GigaAmModelManager>(relaxed = true)
+        val v4Manager = mockk<GigaAmModelManager>(relaxed = true)
+        every { v3Manager.spec } returns AsrModelSpec.GIGAAM_V3_RU
+        every { v4Manager.spec } returns AsrModelSpec.GIGAAM_V4_RU_EN
+        every { v3Manager.isModelReady() } returns true
+        every { v3Manager.hasFilesOnDisk() } returns true
+        every { v3Manager.isVadReady() } returns true
+        every { v3Manager.isReady() } returns true
+        every { v4Manager.isModelReady() } returns true
+        every { v4Manager.isVadReady() } returns true
+        every { v4Manager.isReady() } returns true
+        every { v4Manager.hasLoadedOk() } returns true
+
+        val holder = buildGuardedHolder(
+            gigaAm = v3Manager,
+            continuousAsr = mockk(relaxed = true),
+            lockedSpecIds = { setOf(AsrModelSpec.GIGAAM_V3_RU.id) },
+            asrManager = { spec ->
+                when (spec) {
+                    AsrModelSpec.GIGAAM_V4_RU_EN -> v4Manager
+                    AsrModelSpec.GIGAAM_V3_RU -> v3Manager
+                    else -> mockk(relaxed = true)
+                }
+            },
+        )
+        advanceUntilIdle()
+
+        holder.migrateRussianAsr()
+        advanceUntilIdle()
+
+        coVerify(exactly = 0) { v3Manager.delete() }
+        coVerify(exactly = 0) { v4Manager.download(any()) }
     }
 }

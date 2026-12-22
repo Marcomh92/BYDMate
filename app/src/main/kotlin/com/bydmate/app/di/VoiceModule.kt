@@ -28,6 +28,8 @@ import com.bydmate.app.voice.online.OnlineTtsFailureOutcome
 import com.bydmate.app.voice.online.OnlineVoiceCatalog
 import com.bydmate.app.voice.online.OpenRouterSttClient
 import com.bydmate.app.voice.online.OpenRouterTtsBackend
+import com.bydmate.app.voice.online.SttProviderCatalog
+import com.bydmate.app.voice.online.SttProviderRuntime
 import com.bydmate.app.voice.online.TtsLatencyStats
 import com.bydmate.app.voice.online.TtsRouter
 import com.bydmate.app.voice.online.effectiveTtsSource
@@ -120,12 +122,19 @@ object VoiceModule {
     private const val SPEECH_PRE_ROLL_MS = 400
 
     /** Direct offline-engine builder, kept as a non-Hilt entry point for the Android 10 head-unit tests. */
-    fun provideContinuousAsr(mm: GigaAmModelManager, guard: AsrLoadGuard): ContinuousAsr =
+    fun provideContinuousAsr(
+        mm: GigaAmModelManager,
+        guard: AsrLoadGuard,
+        silenceThresholdMs: () -> Int = { AssistantSettings.DEFAULT_SILENCE_THRESHOLD_MS },
+        partialsEnabled: () -> Boolean = { false },
+    ): ContinuousAsr =
         GigaAmAsrEngine(
             mm,
             loadGuard = guard,
             warmVad = LegacyHeadUnit.isAndroid10,
             preRollMs = SPEECH_PRE_ROLL_MS,
+            silenceThresholdMs = silenceThresholdMs,
+            partialsEnabled = partialsEnabled,
         )
 
     @Provides @Singleton
@@ -138,31 +147,58 @@ object VoiceModule {
     ): ContinuousAsr {
         val prefs = { ctx.getSharedPreferences("voice", Context.MODE_PRIVATE) }
         val language = { VoiceLanguage.fromCode(prefs().getString(VoiceLanguage.PREF_KEY, null)) }
+        // Live reads: engines are cached per SttEngineKey, so every lambda is read per session or
+        // per utterance and a settings change applies without rebuilding the cached engine.
+        val selection = { AssistantSettings.sttSelectionFromPrefs(prefs(), language()) }
+        val silenceThresholdMs = { AssistantSettings.silenceThresholdMsFromPrefs(prefs()) }
+        val liveTranscription = { AssistantSettings.liveTranscriptionEnabledFromPrefs(prefs()) }
+        val isReady = { spec: AsrModelSpec -> models.manager(spec).isReady() }
+        val providers = SttProviderRuntime(listOf(stt, googleStt))
+        val providerConfigured: suspend (String) -> Boolean = providers::configured
+        val transcribeCloud: suspend (String, String, FloatArray, VoiceLanguage) -> Result<String> =
+            { providerId, model, samples, lang ->
+                providers.transcribe(providerId, model, samples, GigaAmAsrEngine.SAMPLE_RATE, lang)
+            }
+        val boundKeys = SttBoundKeyCache(prefs())
         return LanguageRoutedAsr(
             language = language,
-            runnable = models::runnableSpec,
-            engineFor = { spec ->
-                if (spec != null) {
-                    provideContinuousAsr(models.manager(spec), guard)
-                } else {
-                    GigaAmAsrEngine(
-                        modelManager = models.vadManager(),
-                        loadGuard = guard,
-                        warmVad = LegacyHeadUnit.isAndroid10,
-                        preRollMs = SPEECH_PRE_ROLL_MS,
-                        // Two cloud providers for the same job: OpenRouter keeps the route for
-                        // installs that already have its key, Google AI Studio answers otherwise.
-                        // The live check (not the observed flag) decides per utterance, so a cold
-                        // start never sends the first sentence to a provider without a key.
-                        cloudDecode = { samples ->
-                            if (stt.configured()) {
-                                stt.transcribe(samples, GigaAmAsrEngine.SAMPLE_RATE, language())
-                            } else {
-                                googleStt.transcribe(samples, GigaAmAsrEngine.SAMPLE_RATE, language())
-                            }
-                        },
-                        cloudReady = { stt.lastKnownConfigured || googleStt.lastKnownConfigured },
-                    )
+            runnable = { lang ->
+                SttRouteResolver.resolve(
+                    language = lang,
+                    selection = selection(),
+                    isReady = isReady,
+                    providerReady = providers::ready,
+                ).key
+            },
+            boundKey = boundKeys::key,
+            engineFor = { key ->
+                when (key) {
+                    is SttEngineKey.Offline ->
+                        provideContinuousAsr(models.manager(key.spec), guard, silenceThresholdMs, liveTranscription)
+                    is SttEngineKey.Cloud -> {
+                        val fallbackDecoder = LocalFallbackDecoder(models::manager, guard) { RealRecognizerHandle(it) }
+                        val policy = SttDecodePolicy(
+                            language = language,
+                            selection = selection,
+                            isLocalReady = isReady,
+                            providerConfigured = providerConfigured,
+                            transcribeCloud = transcribeCloud,
+                            decodeLocal = fallbackDecoder::decode,
+                        )
+                        GigaAmAsrEngine(
+                            modelManager = models.vadManager(),
+                            loadGuard = guard,
+                            warmVad = LegacyHeadUnit.isAndroid10,
+                            preRollMs = SPEECH_PRE_ROLL_MS,
+                            // Per-utterance cloud decode: the policy re-resolves the provider and
+                            // model live and falls back to the ready local model on a failure.
+                            cloudDecode = { samples -> policy.decode(samples) },
+                            cloudReady = { SttProviderCatalog.ALL.any { provider -> providers.ready(provider.id) } },
+                            silenceThresholdMs = silenceThresholdMs,
+                            // Partials are local-CTC only, so the cloud engine never runs them.
+                            onRelease = fallbackDecoder::release,
+                        )
+                    }
                 }
             },
         )
@@ -431,6 +467,8 @@ object VoiceModule {
                 .getBoolean("tts_enabled", false)
         override fun followUpSeconds(): Int =
             AssistantSettings.followUpSecondsFromPrefs(ctx.getSharedPreferences("voice", Context.MODE_PRIVATE))
+        override fun silenceThresholdMs(): Int =
+            AssistantSettings.silenceThresholdMsFromPrefs(ctx.getSharedPreferences("voice", Context.MODE_PRIVATE))
     }
 
     @Provides @Singleton

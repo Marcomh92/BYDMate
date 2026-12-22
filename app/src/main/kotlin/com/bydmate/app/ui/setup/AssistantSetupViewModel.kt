@@ -5,11 +5,13 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.bydmate.app.agent.LlmConnectionResolver
 import com.bydmate.app.ui.settings.SettingsUiState
-import com.bydmate.app.voice.AsrModelSpec
+import com.bydmate.app.ui.settings.toSttSelection
+import com.bydmate.app.voice.SttRouteResolver
 import com.bydmate.app.voice.VoiceJournal
 import com.bydmate.app.voice.VoiceJournalEntry
 import com.bydmate.app.voice.VoiceLanguage
 import com.bydmate.app.voice.VoiceModelDownloads
+import com.bydmate.app.voice.defaultSttSelection
 import com.bydmate.app.voice.online.TtsRouter
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.Job
@@ -198,7 +200,7 @@ class AssistantSetupViewModel internal constructor(
         var clearTest = false
 
         when (target) {
-            SetupStep.RECOGNITION -> startRecognitionDownload(downloads, prev.language)
+            SetupStep.RECOGNITION -> startRecognitionDownload(downloads, prev.language, port?.settings?.value)
             SetupStep.BUTTON -> {
                 if (mic.granted()) {
                     micNeeded = false
@@ -243,14 +245,19 @@ class AssistantSetupViewModel internal constructor(
     }
 }
 
-private fun startRecognitionDownload(downloads: VoiceModelDownloads, languageCode: String) {
+private fun startRecognitionDownload(
+    downloads: VoiceModelDownloads,
+    languageCode: String,
+    settings: SettingsUiState?,
+) {
     val lang = VoiceLanguage.fromCode(languageCode)
     val snap = downloads.state.value
-    val spec = AsrModelSpec.runnableForLanguage(lang) { it.id in snap.asrReady }
+    val selection = settings?.toSttSelection() ?: defaultSttSelection()
+    val target = SttRouteResolver.offlineTarget(lang, selection) { it.id in snap.asrReady }
     when {
-        spec != null -> if (spec.id !in snap.asrReady) {
-            Log.i("AssistantSetupVM", "start asr download spec=${spec.id}")
-            downloads.downloadAsr(spec)
+        target != null && target.id !in snap.asrReady -> {
+            Log.i("AssistantSetupVM", "start asr download spec=${target.id}")
+            downloads.downloadAsr(target)
         }
         !snap.vadReady -> {
             Log.i("AssistantSetupVM", "start vad download lang=${lang.code}")

@@ -26,17 +26,19 @@ import java.util.concurrent.TimeUnit
 class GoogleAiStudioSttClient(
     http: OkHttpClient,
     private val connections: LlmConnectionResolver,
-) {
+) : OnlineSttClient {
     // Same per-utterance wall-clock cap as the OpenRouter client so one stalled upload cannot
     // hang the continuous voice session.
     private val sttHttp = http.newBuilder().callTimeout(CALL_TIMEOUT_SEC, TimeUnit.SECONDS).build()
 
+    override val providerId: String = SttProviderCatalog.ID_GOOGLE
+
     /** Non-blocking availability cache read by the cloud ASR engine's readiness gate. */
     @Volatile
-    var lastKnownConfigured: Boolean = true
+    override var lastKnownConfigured: Boolean = true
         private set
 
-    suspend fun configured(): Boolean =
+    override suspend fun configured(): Boolean =
         (connections.get(LlmConnectionResolver.ID_GOOGLE) != null).also {
             lastKnownConfigured = it
         }
@@ -48,10 +50,15 @@ class GoogleAiStudioSttClient(
         }
     }
 
-    suspend fun transcribe(
+    /**
+     * Transcribes [samples] with [model] when given (null, blank or [SttProviderCatalog.MODEL_CHAT]
+     * keeps the Google connection's own chat model), instructing the speaker's language.
+     */
+    override suspend fun transcribe(
         samples: FloatArray,
         sampleRate: Int,
         language: VoiceLanguage,
+        model: String?,
     ): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             val connection = connections.get(LlmConnectionResolver.ID_GOOGLE)
@@ -62,7 +69,7 @@ class GoogleAiStudioSttClient(
             lastKnownConfigured = true
             val wav = WavCodec.encodeWav(samples, sampleRate)
             val payload = JSONObject().apply {
-                put("model", connection.model.ifBlank { DEFAULT_MODEL })
+                put("model", resolvedModel(connection.model, model))
                 put(
                     "messages",
                     JSONArray().put(
@@ -113,6 +120,17 @@ class GoogleAiStudioSttClient(
         internal const val CALL_TIMEOUT_SEC = 10L
         private const val DEFAULT_MODEL = "gemini-3.5-flash-lite"
         private val JSON_MEDIA = "application/json".toMediaType()
+
+        /**
+         * Concrete Gemini model for a request: an explicit [selected] model wins, while null,
+         * blank and the `chat` pseudo-model keep [connectionModel] (or the default when blank).
+         */
+        internal fun resolvedModel(connectionModel: String, selected: String?): String {
+            val override = selected?.trim()?.takeIf {
+                it.isNotEmpty() && it != SttProviderCatalog.MODEL_CHAT
+            }
+            return override ?: connectionModel.ifBlank { DEFAULT_MODEL }
+        }
 
         /** Naming the language keeps short Dutch utterances from drifting into English. */
         internal fun instruction(language: VoiceLanguage): String =

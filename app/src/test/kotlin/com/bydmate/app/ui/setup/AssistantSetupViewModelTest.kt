@@ -494,9 +494,11 @@ class AssistantSetupViewModelTest {
         // Already ready: no download started
         val v3Ready = mockk<GigaAmModelManager>(relaxed = true).also {
             every { it.isReady() } returns false
+            every { it.isVadReady() } returns true
         }
         val v4Ready = mockk<GigaAmModelManager>(relaxed = true).also {
             every { it.isReady() } returns true
+            every { it.isVadReady() } returns true
         }
         val vmReady = buildViewModel(
             downloads = buildDownloads(
@@ -1111,9 +1113,11 @@ class AssistantSetupViewModelTest {
 
             val v3Ready = mockk<GigaAmModelManager>(relaxed = true).also {
                 every { it.isReady() } returns false
+                every { it.isVadReady() } returns true
             }
             val v4Ready = mockk<GigaAmModelManager>(relaxed = true).also {
                 every { it.isReady() } returns true
+                every { it.isVadReady() } returns true
             }
             val downloadsReady = buildDownloads(
                 gigaAm = v3Ready,
@@ -1194,5 +1198,218 @@ class AssistantSetupViewModelTest {
             coVerify(exactly = 0) { v3ReadyVad.downloadVad(any()) }
             coVerify(exactly = 0) { v3ReadyVad.download(any()) }
             coVerify(exactly = 0) { v4ReadyUnused.download(any()) }
+        }
+
+    @Test
+    fun `entering RECOGNITION for Dutch with legacy Whisper tiny ready downloads nothing`() =
+        runTest(testDispatcher) {
+            // Auto baseline for NL: Parakeet ready -> else Whisper tiny ready -> Offline(tiny, ready).
+            val vadManager = mockk<GigaAmModelManager>(relaxed = true).also {
+                every { it.isReady() } returns false
+                every { it.isVadReady() } returns true
+            }
+            val parakeet = mockk<GigaAmModelManager>(relaxed = true).also {
+                every { it.isReady() } returns false
+                coEvery { it.download(any()) } returns Result.success(Unit)
+            }
+            val tiny = mockk<GigaAmModelManager>(relaxed = true).also {
+                every { it.isReady() } returns true
+                coEvery { it.download(any()) } returns Result.success(Unit)
+            }
+            val downloads = buildDownloads(
+                gigaAm = vadManager,
+                asrManager = { spec ->
+                    when (spec) {
+                        AsrModelSpec.PARAKEET_TDT_V3 -> parakeet
+                        AsrModelSpec.WHISPER_TINY -> tiny
+                        else -> vadManager
+                    }
+                },
+            )
+            val vm = buildViewModel(downloads = downloads)
+            vm.attach(
+                FakeSettingsPort(
+                    SettingsUiState(
+                        loaded = true,
+                        openRouterApiKey = "sk",
+                        openRouterModel = "m",
+                        ttsSource = "offline",
+                        ttsVoice = "mark",
+                    ),
+                ),
+            )
+            advanceUntilIdle()
+            vm.chooseLanguage("nl")
+            vm.next()
+            vm.chooseMode(SetupMode.OFFLINE)
+            advanceSteps(vm, 4) // MODE -> CONNECTION -> KEY -> VOICE -> RECOGNITION (NL is an online language)
+            assertEquals(SetupStep.RECOGNITION, vm.state.value.step)
+            coVerify(exactly = 0) { parakeet.download(any()) }
+            coVerify(exactly = 0) { tiny.download(any()) }
+            coVerify(exactly = 0) { vadManager.downloadVad(any()) }
+        }
+
+    @Test
+    fun `entering RECOGNITION downloads explicitly selected Whisper turbo for Dutch`() =
+        runTest(testDispatcher) {
+            val vadManager = mockk<GigaAmModelManager>(relaxed = true).also {
+                every { it.isReady() } returns false
+                every { it.isVadReady() } returns false
+            }
+            val turbo = mockk<GigaAmModelManager>(relaxed = true).also {
+                every { it.isReady() } returns false
+                coEvery { it.download(any()) } returns Result.success(Unit)
+            }
+            val parakeet = mockk<GigaAmModelManager>(relaxed = true).also {
+                every { it.isReady() } returns false
+                coEvery { it.download(any()) } returns Result.success(Unit)
+            }
+            val downloads = buildDownloads(
+                gigaAm = vadManager,
+                asrManager = { spec ->
+                    when (spec) {
+                        AsrModelSpec.WHISPER_LARGE_V3_TURBO -> turbo
+                        AsrModelSpec.PARAKEET_TDT_V3 -> parakeet
+                        else -> vadManager
+                    }
+                },
+            )
+            val vm = buildViewModel(downloads = downloads)
+            vm.attach(
+                FakeSettingsPort(
+                    SettingsUiState(
+                        loaded = true,
+                        openRouterApiKey = "sk",
+                        openRouterModel = "m",
+                        ttsSource = "offline",
+                        ttsVoice = "mark",
+                        sttOfflineChoice = "whisper-turbo",
+                    ),
+                ),
+            )
+            advanceUntilIdle()
+            vm.chooseLanguage("nl")
+            vm.next()
+            vm.chooseMode(SetupMode.OFFLINE)
+            advanceSteps(vm, 4) // MODE -> CONNECTION -> KEY -> VOICE -> RECOGNITION (NL is an online language)
+            assertEquals(SetupStep.RECOGNITION, vm.state.value.step)
+            coVerify(exactly = 1) { turbo.download(any()) }
+            coVerify(exactly = 0) { parakeet.download(any()) }
+        }
+
+    @Test
+    fun `entering RECOGNITION for cloud-selected language downloads VAD only when missing`() =
+        runTest(testDispatcher) {
+            val vadManager = mockk<GigaAmModelManager>(relaxed = true).also {
+                every { it.isReady() } returns false
+                every { it.isVadReady() } returns false
+                coEvery { it.downloadVad(any()) } returns Result.success(Unit)
+            }
+            val downloads = buildDownloads(gigaAm = vadManager)
+            val vm = buildViewModel(downloads = downloads)
+            vm.attach(
+                FakeSettingsPort(
+                    SettingsUiState(
+                        loaded = true,
+                        openRouterApiKey = "sk",
+                        openRouterModel = "m",
+                        ttsSource = "offline",
+                        ttsVoice = "mark",
+                        sttOfflineChoice = "cloud",
+                    ),
+                ),
+            )
+            advanceUntilIdle()
+            vm.chooseLanguage("en")
+            vm.next()
+            vm.chooseMode(SetupMode.OFFLINE)
+            advanceSteps(vm, 2)
+            assertEquals(SetupStep.RECOGNITION, vm.state.value.step)
+            coVerify(exactly = 1) { vadManager.downloadVad(any()) }
+            coVerify(exactly = 0) { vadManager.download(any()) }
+        }
+
+    @Test
+    fun `entering RECOGNITION for Auto with a cloud key still downloads the offline target`() =
+        runTest(testDispatcher) {
+            // Runtime Auto may transcribe via cloud, but setup is offline-first: the missing
+            // baseline model download wins over the VAD-only path.
+            val vadManager = mockk<GigaAmModelManager>(relaxed = true).also {
+                every { it.isReady() } returns false
+                every { it.isVadReady() } returns false
+                coEvery { it.downloadVad(any()) } returns Result.success(Unit)
+            }
+            val v4 = mockk<GigaAmModelManager>(relaxed = true).also {
+                every { it.isReady() } returns false
+                coEvery { it.download(any()) } returns Result.success(Unit)
+            }
+            val downloads = buildDownloads(
+                gigaAm = vadManager,
+                asrManager = { spec ->
+                    if (spec == AsrModelSpec.GIGAAM_V4_RU_EN) v4 else vadManager
+                },
+            )
+            val vm = buildViewModel(downloads = downloads)
+            vm.attach(
+                FakeSettingsPort(
+                    SettingsUiState(
+                        loaded = true,
+                        openRouterApiKey = "sk",
+                        openRouterModel = "m",
+                        ttsSource = "offline",
+                        ttsVoice = "mark",
+                        sttOfflineChoice = "auto",
+                    ),
+                ),
+            )
+            advanceUntilIdle()
+            vm.chooseLanguage("en")
+            vm.next()
+            vm.chooseMode(SetupMode.OFFLINE)
+            advanceSteps(vm, 2)
+            assertEquals(SetupStep.RECOGNITION, vm.state.value.step)
+            coVerify(exactly = 1) { v4.download(any()) }
+            coVerify(exactly = 0) { vadManager.downloadVad(any()) }
+        }
+
+    @Test
+    fun `entering RECOGNITION with the offline model ready but VAD missing downloads VAD only`() =
+        runTest(testDispatcher) {
+            val vadManager = mockk<GigaAmModelManager>(relaxed = true).also {
+                every { it.isReady() } returns false
+                every { it.isVadReady() } returns false
+                coEvery { it.downloadVad(any()) } returns Result.success(Unit)
+            }
+            val v4 = mockk<GigaAmModelManager>(relaxed = true).also {
+                every { it.isReady() } returns true
+                coEvery { it.download(any()) } returns Result.success(Unit)
+            }
+            val downloads = buildDownloads(
+                gigaAm = vadManager,
+                asrManager = { spec ->
+                    if (spec == AsrModelSpec.GIGAAM_V4_RU_EN) v4 else vadManager
+                },
+            )
+            val vm = buildViewModel(downloads = downloads)
+            vm.attach(
+                FakeSettingsPort(
+                    SettingsUiState(
+                        loaded = true,
+                        openRouterApiKey = "sk",
+                        openRouterModel = "m",
+                        ttsSource = "offline",
+                        ttsVoice = "mark",
+                    ),
+                ),
+            )
+            advanceUntilIdle()
+            vm.chooseLanguage("en")
+            vm.next()
+            vm.chooseMode(SetupMode.OFFLINE)
+            advanceSteps(vm, 2)
+            assertEquals(SetupStep.RECOGNITION, vm.state.value.step)
+            coVerify(exactly = 1) { vadManager.downloadVad(any()) }
+            coVerify(exactly = 0) { v4.download(any()) }
+            coVerify(exactly = 0) { vadManager.download(any()) }
         }
 }

@@ -8,6 +8,7 @@ import android.view.accessibility.AccessibilityManager
 import androidx.test.core.app.ApplicationProvider
 import com.bydmate.app.data.autoservice.AndroidAdbRestoreSystem
 import com.bydmate.app.helper.HelperBinderProtocol
+import com.bydmate.app.voice.AsrModelSpec
 import com.bydmate.app.voice.ContinuousAsrEvent
 import com.bydmate.app.voice.GigaAmAsrEngine
 import com.bydmate.app.voice.GigaAmModelManager
@@ -48,7 +49,13 @@ class YuanPlusFieldBugsTest {
         ).apply { rebindPause = {} }
 
     private fun readyManager(): GigaAmModelManager =
-        mockk { every { isReady() } returns true }
+        mockk {
+            every { isReady() } returns true
+            // U3 partialDecodeFor reads manager.spec; these tests keep partials off
+            // (the engine's partialsEnabled supplier defaults to false), so the spec
+            // only needs to be readable, not non-capable.
+            every { spec } returns AsrModelSpec.GIGAAM_V4_RU_EN
+        }
 
     private fun pcmFrame(rms: Short, size: Int = 1600): ShortArray =
         ShortArray(size) { if (it % 2 == 0) rms else (-rms).toShort() }
@@ -275,7 +282,7 @@ class YuanPlusFieldBugsTest {
             Regex("""preRoll\??\.reset\(\)""").containsMatchIn(afterFlush),
         )
 
-        val realClassStart = source.indexOf("private class RealRecognizerHandle")
+        val realClassStart = source.indexOf("class RealRecognizerHandle")
         assertTrue("Expected RealRecognizerHandle in GigaAmAsrEngine.kt", realClassStart >= 0)
         val realClass = source.substring(realClassStart, source.indexOf("private class RealVadHandle"))
         val decodeStart = realClass.indexOf("override fun decode(samples: FloatArray): String")

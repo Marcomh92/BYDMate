@@ -1421,6 +1421,54 @@
     <string name="settings_asr_gigaam_download_failed">Не удалось скачать модель</string>
     <string name="settings_asr_gigaam_no_space">Недостаточно места: нужно %1$d МБ, свободно %2$d МБ</string>
 
+    <!-- Speech recognition model selection (offline models + online providers) -->
+    <string name="settings_stt_title" tools:ignore="MissingTranslation">Распознавание речи</string>
+    <string name="settings_stt_entry_title" tools:ignore="MissingTranslation">Модель и сервис распознавания</string>
+    <string name="settings_stt_entry_hint" tools:ignore="MissingTranslation">Офлайн-модели и онлайн-сервисы распознавания речи</string>
+    <string name="settings_stt_language_hint" tools:ignore="MissingTranslation">Модели и сервисы ниже применяются к этому языку ассистента.</string>
+    <string name="settings_stt_offline_section" tools:ignore="MissingTranslation">Офлайн-распознавание</string>
+    <string name="settings_stt_offline_hint" tools:ignore="MissingTranslation">Локальные модели работают без интернета. Выберите модель для текущего языка ассистента.</string>
+    <string name="settings_stt_mode_title" tools:ignore="MissingTranslation">Режим</string>
+    <string name="settings_stt_mode_hint" tools:ignore="MissingTranslation">«Авто» — локальная модель, когда она готова, иначе облако. «Только облако» — всегда облачное распознавание.</string>
+    <string name="settings_stt_mode_auto" tools:ignore="MissingTranslation">Авто</string>
+    <string name="settings_stt_mode_cloud" tools:ignore="MissingTranslation">Только облако</string>
+    <string name="settings_stt_no_offline_models" tools:ignore="MissingTranslation">Для языка «%1$s» нет офлайн-моделей — используется облачное распознавание.</string>
+    <string name="settings_stt_spec_meta" tools:ignore="MissingTranslation">%1$s · Языки: %2$s · Лицензия: %3$s</string>
+    <string name="settings_stt_large_download_warning" tools:ignore="MissingTranslation">Большая загрузка (%1$s). Убедитесь, что на устройстве достаточно свободного места.</string>
+    <string name="settings_stt_download_title" tools:ignore="MissingTranslation">Скачать модель</string>
+    <string name="settings_stt_device_storage" tools:ignore="MissingTranslation">Память устройства</string>
+    <string name="settings_stt_select" tools:ignore="MissingTranslation">Выбрать</string>
+    <string name="settings_stt_selected" tools:ignore="MissingTranslation">Выбрано</string>
+    <string name="settings_stt_in_use" tools:ignore="MissingTranslation">Используется</string>
+    <string name="settings_stt_delete_locked_hint" tools:ignore="MissingTranslation">Модель используется в текущих настройках распознавания — сначала выберите другой режим или модель.</string>
+    <string name="settings_stt_partials_supported" tools:ignore="MissingTranslation">Живая расшифровка во время речи</string>
+    <string name="settings_stt_partials_unsupported" tools:ignore="MissingTranslation">Текст появится после окончания речи (без живой расшифровки)</string>
+    <string name="settings_stt_online_section" tools:ignore="MissingTranslation">Онлайн-распознавание</string>
+    <string name="settings_stt_online_hint" tools:ignore="MissingTranslation">Используется, когда офлайн-модель не выбрана или не готова. Нужен ключ OpenRouter или Google AI Studio. Онлайн-распознавание показывает текст после окончания речи.</string>
+    <string name="settings_stt_source_auto_title" tools:ignore="MissingTranslation">Авто</string>
+    <string name="settings_stt_source_auto_hint" tools:ignore="MissingTranslation">OpenRouter, если ключ задан, иначе Google AI Studio</string>
+    <string name="settings_stt_provider_openrouter" tools:ignore="MissingTranslation">OpenRouter</string>
+    <string name="settings_stt_provider_openrouter_hint" tools:ignore="MissingTranslation">Whisper large-v3-turbo, Parakeet, GPT Transcribe, Gemini, MAI</string>
+    <string name="settings_stt_provider_google" tools:ignore="MissingTranslation">Google AI Studio</string>
+    <string name="settings_stt_provider_google_hint" tools:ignore="MissingTranslation">Расшифровка через модель подключения Google AI Studio</string>
+    <string name="settings_stt_provider_key_missing_hint" tools:ignore="MissingTranslation">Добавьте ключ %1$s на странице «Подключение».</string>
+    <string name="settings_stt_model_label" tools:ignore="MissingTranslation">Модель</string>
+    <string name="settings_stt_online_model_auto" tools:ignore="MissingTranslation">Авто (по языку)</string>
+    <string name="settings_stt_online_model_whisper_turbo" tools:ignore="MissingTranslation">Whisper large-v3-turbo</string>
+    <string name="settings_stt_online_model_parakeet" tools:ignore="MissingTranslation">Parakeet TDT 0.6B v3</string>
+    <string name="settings_stt_online_model_gpt_transcribe" tools:ignore="MissingTranslation">GPT Transcribe</string>
+    <string name="settings_stt_online_model_gemini_transcribe" tools:ignore="MissingTranslation">Gemini 3.5 Transcribe</string>
+    <string name="settings_stt_online_model_mai" tools:ignore="MissingTranslation">MAI Transcribe 2</string>
+    <string name="settings_stt_online_model_chat" tools:ignore="MissingTranslation">Модель подключения</string>
+    <string name="settings_stt_fallback_title" tools:ignore="MissingTranslation">Локальный резерв при сбое облака</string>
+    <string name="settings_stt_fallback_hint" tools:ignore="MissingTranslation">Если онлайн-распознавание не ответило, фраза расшифровывается готовой локальной моделью.</string>
+    <string name="settings_stt_model_gigaam_v3" tools:ignore="MissingTranslation">GigaAM v3</string>
+    <string name="settings_stt_model_gigaam_v4" tools:ignore="MissingTranslation">GigaAM v4</string>
+    <string name="settings_stt_model_canary" tools:ignore="MissingTranslation">Canary 180M Flash</string>
+    <string name="settings_stt_model_parakeet" tools:ignore="MissingTranslation">Parakeet TDT 0.6B v3</string>
+    <string name="settings_stt_model_whisper_turbo" tools:ignore="MissingTranslation">Whisper large-v3-turbo</string>
+    <string name="settings_stt_model_whisper_tiny" tools:ignore="MissingTranslation">Whisper Tiny</string>
+
     <string name="settings_voice_a11y_hint">Запуск кнопкой руля требует службы специальных возможностей (включается автоматически в разделе Дисплей).</string>
 
     <!-- Voice journal: debug screen with the last voice sessions -->
@@ -1698,6 +1746,14 @@
     <string name="settings_assistant_follow_up_hint" tools:ignore="MissingTranslation">Сколько секунд микрофон остаётся открыт после вашей фразы, чтобы можно было продолжить без кнопки. «Выкл.» — закрывать сразу.</string>
     <string name="settings_assistant_follow_up_off" tools:ignore="MissingTranslation">Выкл.</string>
     <string name="settings_assistant_follow_up_value" tools:ignore="MissingTranslation">%1$d с</string>
+    <string name="settings_assistant_silence_threshold_label" tools:ignore="MissingTranslation">Порог тишины</string>
+    <string name="settings_assistant_silence_threshold_hint" tools:ignore="MissingTranslation">Сколько миллисекунд тишины ждать после речи, прежде чем считать фразу законченной и отправить её ассистенту. Меньше — быстрее ответ, но пауза в середине фразы может её разделить. Применяется со следующего нажатия кнопки голоса.</string>
+    <string name="settings_assistant_silence_threshold_value" tools:ignore="MissingTranslation">%1$d мс</string>
+    <string name="settings_assistant_silence_threshold_field_label" tools:ignore="MissingTranslation">Значение, мс</string>
+    <string name="settings_assistant_silence_threshold_range_error" tools:ignore="MissingTranslation">Допустимо от %1$d до %2$d мс</string>
+    <string name="settings_assistant_live_transcription_label" tools:ignore="MissingTranslation">Живая расшифровка</string>
+    <string name="settings_assistant_live_transcription_hint" tools:ignore="MissingTranslation">Показывать текст на экране, пока вы говорите. Работает с локальными моделями GigaAM; остальные модели показывают текст после окончания речи.</string>
+    <string name="settings_assistant_live_transcription_unavailable_hint" tools:ignore="MissingTranslation">Живая расшифровка недоступна для текущего режима распознавания; текст появится после окончания речи.</string>
     <string name="settings_assistant_wait_cue_label" tools:ignore="MissingTranslation">Фраза ожидания</string>
     <string name="settings_assistant_wait_cue_hint" tools:ignore="MissingTranslation">Если ответ готовится дольше пары секунд, ассистент говорит короткую фразу вроде «Одну секунду».</string>
     <string name="settings_assistant_reply_style_label" tools:ignore="MissingTranslation">Стиль ответа</string>
@@ -2909,6 +2965,7 @@
     <string name="tts_seed_voice_natasha">Наташа</string>
     <string name="setup_asr_desc">Модель распознавания русской и английской речи, 153 МБ. Скачивается один раз.</string>
     <string name="setup_asr_desc_es">Модель распознавания испанской речи Canary 180M, 147 МБ. Скачивается один раз.</string>
+    <string name="setup_asr_desc_model" tools:ignore="MissingTranslation">Модель распознавания речи %1$s, %2$s. Скачивается один раз.</string>
     <string name="setup_asr_background_hint">Можно идти дальше: загрузка продолжится сама.</string>
     <string name="setup_asr_done">Готово</string>
     <string name="setup_asr_retry">Повторить</string>

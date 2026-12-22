@@ -22,7 +22,6 @@ import androidx.compose.material.icons.outlined.QrCode2
 import androidx.compose.material.icons.outlined.RadioButtonChecked
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
@@ -58,7 +57,6 @@ import com.bydmate.app.ui.setup.SetupStatusBanner
 import com.bydmate.app.ui.setup.VoiceChooser
 import com.bydmate.app.ui.setup.VoiceLanguageGrid
 import com.bydmate.app.ui.theme.BydTheme
-import com.bydmate.app.voice.AsrModelSpec
 import com.bydmate.app.voice.AssistantOutputRoute
 import com.bydmate.app.voice.GigaAmModelManager
 import com.bydmate.app.voice.MediaAction
@@ -81,8 +79,8 @@ internal fun AssistantLanguagePage(
     val effectiveGender = if (state.agentGender == "f") TtsGender.FEMALE else TtsGender.MALE
     val needs = languageNeeds(
         language = selectedLang,
-        openRouterKeySet = state.openRouterApiKey.isNotBlank(),
-        googleKeySet = state.googleApiKey.isNotBlank(),
+        openRouterKeySet = state.openRouterConfigured,
+        googleKeySet = state.googleConfigured,
         asrReady = state.asrReady,
         vadReady = state.vadReady,
         ttsSource = effectiveTtsSource(state.ttsSource, effectiveGender, selectedLang),
@@ -90,6 +88,7 @@ internal fun AssistantLanguagePage(
         ttsReady = state.ttsReadyVoices,
         elevenLabsKeySet = state.elevenLabsKeySet,
         minimaxKeySet = state.minimaxKeySet,
+        stt = state.toSttSelection(),
     )
 
     AssistantBackRow(onBack = onBack)
@@ -137,7 +136,7 @@ private fun LanguageNeedRow(
 ) {
     when (need) {
         LanguageNeed.RECOGNITION_MODEL -> {
-            val spec = AsrModelSpec.forLanguage(language) ?: return
+            val spec = sttOfflineTargetFor(language, state) ?: return
             val progress = state.asrDownloadProgress[spec.id] ?: -1
             val phase = state.asrDownloadPhase[spec.id]
             val failed = spec.id in state.asrDownloadFailed
@@ -288,6 +287,7 @@ internal fun AssistantVoicePage(
     onBack: () -> Unit,
     onOpenConnection: () -> Unit,
     onOpenLanguage: () -> Unit,
+    onOpenStt: () -> Unit,
     keyEntryVm: KeyEntryViewModel = hiltViewModel(),
 ) {
     val colors = BydTheme.colors
@@ -427,6 +427,23 @@ internal fun AssistantVoicePage(
         onStored = { viewModel.reloadConnections() },
         onCloseKeyPanel = { openKeyPanel = null },
     )
+
+    SectionHeader(text = stringResource(R.string.settings_stt_title))
+    Card(
+        shape = RoundedCornerShape(12.dp),
+        colors = CardDefaults.cardColors(containerColor = colors.cardSurfaceElevated),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 12.dp)) {
+            SettingActionRow(
+                title = stringResource(R.string.settings_stt_entry_title),
+                description = stringResource(R.string.settings_stt_entry_hint),
+                buttonLabel = stringResource(R.string.settings_conn_configure),
+                onClick = onOpenStt,
+                style = SettingButtonStyle.Secondary,
+            )
+        }
+    }
 }
 
 @Composable
@@ -829,6 +846,7 @@ internal fun AssistantMorePage(
     state: SettingsUiState,
     viewModel: SettingsViewModel,
     onBack: () -> Unit,
+    onOpenStt: () -> Unit,
     onNavigateToVoiceJournal: () -> Unit,
     onNavigateToSessionTranscripts: () -> Unit,
     onNavigateToAgentChat: () -> Unit,
@@ -837,14 +855,21 @@ internal fun AssistantMorePage(
     AssistantBackRow(onBack = onBack)
     SectionHeader(text = stringResource(R.string.settings_assistant_more_title))
 
-    val language = VoiceLanguage.fromCode(state.voiceLanguage)
-    // Falls back to the language's target archive so an optional on-device model (Dutch Whisper)
-    // stays downloadable and deletable on this page while the language runs on cloud recognition.
-    val asrSpec = AsrModelSpec.runnableForLanguage(language) { it.id in state.asrReady }
-        ?: AsrModelSpec.forLanguage(language)
-    if (asrSpec != null) {
-        SectionHeader(text = stringResource(R.string.settings_asr_gigaam_title))
-        GigaAmModelCard(spec = asrSpec, state = state, viewModel = viewModel)
+    SectionHeader(text = stringResource(R.string.settings_stt_title))
+    Card(
+        shape = RoundedCornerShape(12.dp),
+        colors = CardDefaults.cardColors(containerColor = colors.cardSurfaceElevated),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 12.dp)) {
+            SettingActionRow(
+                title = stringResource(R.string.settings_stt_entry_title),
+                description = stringResource(R.string.settings_stt_entry_hint),
+                buttonLabel = stringResource(R.string.settings_conn_configure),
+                onClick = onOpenStt,
+                style = SettingButtonStyle.Secondary,
+            )
+        }
     }
 
     Card(
@@ -892,84 +917,6 @@ internal fun AssistantMorePage(
 
     SectionHeader(text = stringResource(R.string.settings_voice_native_assistant_header))
     NativeAssistantCard(state = state, viewModel = viewModel)
-}
-
-@Composable
-private fun GigaAmModelCard(spec: AsrModelSpec, state: SettingsUiState, viewModel: SettingsViewModel) {
-    val colors = BydTheme.colors
-    val ready = spec.id in state.asrReady
-    val progress = state.asrDownloadProgress[spec.id] ?: -1
-    val phase = state.asrDownloadPhase[spec.id]
-    val failed = spec.id in state.asrDownloadFailed
-    val shortfall = state.asrSpaceShortfall[spec.id]
-    val title = when (spec) {
-        AsrModelSpec.GIGAAM_V3_RU -> "GigaAM v3"
-        AsrModelSpec.CANARY_ES -> "Canary 180M"
-        AsrModelSpec.WHISPER_TINY -> "Whisper Tiny"
-        else -> "GigaAM v4"
-    }
-    val sizeLabel = stringResource(R.string.settings_asr_size_mb, spec.sizeMb)
-    Card(
-        shape = RoundedCornerShape(12.dp),
-        colors = CardDefaults.cardColors(containerColor = colors.cardSurfaceElevated),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Column(modifier = Modifier.padding(horizontal = 12.dp)) {
-            if (progress >= 0) {
-                val phaseLabel = when (phase) {
-                    GigaAmModelManager.Phase.UNPACK -> R.string.settings_voice_model_unpacking
-                    else -> R.string.settings_voice_model_downloading
-                }
-                Text(
-                    stringResource(phaseLabel, progress),
-                    color = colors.textSecondary,
-                    fontSize = 12.sp,
-                    modifier = Modifier.padding(vertical = 8.dp),
-                )
-                CircularProgressIndicator(
-                    modifier = Modifier.size(20.dp),
-                    color = colors.accentGreen,
-                )
-            } else {
-                SettingStatusRow(
-                    title = title,
-                    ok = ready,
-                )
-                SettingDivider()
-                if (ready) {
-                    SettingActionRow(
-                        title = stringResource(R.string.settings_asr_gigaam_ready),
-                        buttonLabel = stringResource(R.string.settings_asr_gigaam_delete),
-                        onClick = { viewModel.deleteLanguageAsrModel() },
-                        style = SettingButtonStyle.Warning,
-                    )
-                } else {
-                    if (failed) {
-                        Text(
-                            if (shortfall != null) {
-                                stringResource(
-                                    R.string.settings_asr_gigaam_no_space,
-                                    shortfall.requiredMb,
-                                    shortfall.availableMb,
-                                )
-                            } else {
-                                stringResource(R.string.settings_asr_gigaam_download_failed)
-                            },
-                            color = colors.socRed,
-                            fontSize = 12.sp,
-                            modifier = Modifier.padding(vertical = 4.dp),
-                        )
-                    }
-                    SettingActionRow(
-                        title = title,
-                        buttonLabel = stringResource(R.string.settings_asr_gigaam_download, sizeLabel),
-                        onClick = { viewModel.downloadLanguageAsrModel() },
-                        style = SettingButtonStyle.Primary,
-                    )
-                }
-            }
-        }
-    }
 }
 
 @Composable

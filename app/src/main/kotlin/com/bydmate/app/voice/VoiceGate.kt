@@ -28,6 +28,14 @@ interface VoiceGate {
      */
     fun followUpSeconds(): Int = 8
 
+    /**
+     * Milliseconds of trailing silence that ends the driver's phrase
+     * (`assistant_silence_threshold_ms`). The voice controller derives its suspended-window
+     * resume silence from it. Defaults to 800 ms, matching
+     * `AssistantSettings.DEFAULT_SILENCE_THRESHOLD_MS`.
+     */
+    fun silenceThresholdMs(): Int = 800
+
     /** True when the session closes itself after a done command or a final agent answer; 0 s follow-up. */
     fun closeAfterCommand(): Boolean = followUpSeconds() <= 0
 }
