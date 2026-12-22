@@ -122,6 +122,8 @@ open class SettingsRepository @Inject constructor(
         const val KEY_OPENCODE_GO_API_KEY = "opencode_go_api_key"
         /** Chosen OpenCode Go model id; blank = `LlmConnectionResolver.DEFAULT_OPENCODE_GO_MODEL`. */
         const val KEY_OPENCODE_GO_MODEL = "opencode_go_model"
+        /** Wire protocol of the chosen OpenCode Go model (catalog wire name); blank = chat-completions. */
+        const val KEY_OPENCODE_GO_MODEL_PROTOCOL = "opencode_go_model_protocol"
         const val KEY_CUSTOM_NAME = "custom_llm_name"
         const val KEY_CUSTOM_BASE_URL = "custom_llm_base_url"
         const val KEY_CUSTOM_API_KEY = "custom_llm_api_key"

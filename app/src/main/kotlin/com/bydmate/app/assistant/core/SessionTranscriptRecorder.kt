@@ -50,7 +50,8 @@ interface TurnTranscriptSink {
  * @property errorMessageRedacted True when the transport error message had personal data masked.
  * @property httpBody Redacted provider response body of an HTTP failure, or null.
  * @property text Reply text the round streamed (unbounded; the recorder caps it when storing).
- * @property reasoning Sanitized reasoning text extracted from Finish metadata `reasoning_details`;
+ * @property reasoning Sanitized reasoning text extracted from Finish metadata (`reasoning_details`
+ *   and the native OpenCode Go `_responses_reasoning`/`_messages_thinking`/`_gemini_parts` shapes);
  *   empty when absent (an absent reasoning is not distinguished from reasoning filtered to blank).
  * @property reasoningRedacted True when masking changed the reasoning text.
  * @property route Route that answered the round, or null when unreported.

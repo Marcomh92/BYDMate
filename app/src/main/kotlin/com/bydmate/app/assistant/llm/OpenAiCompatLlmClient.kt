@@ -8,9 +8,9 @@ import com.bydmate.app.data.remote.LlmHttpException
 import com.bydmate.app.data.remote.LlmStreamTimeoutException
 import com.bydmate.app.data.remote.LlmStreamTimeoutStage
 import com.bydmate.app.data.remote.OpenRouterClient
-import com.bydmate.app.data.remote.RawChatRequest
-import com.bydmate.app.data.remote.RawChatStreamResult
-import com.bydmate.app.data.remote.chatStreamRaw
+import com.bydmate.app.data.remote.WireHttpRequestSpec
+import com.bydmate.app.data.remote.WireTimeouts
+import com.bydmate.app.data.remote.streamWireRaw
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
 import org.json.JSONException
@@ -36,8 +36,9 @@ import java.util.concurrent.atomic.AtomicBoolean
  * Construct through [create] (production wiring) or the internal constructor with an
  * explicit [LlmSettingsProvider] and [LlmStripPolicy]; there is deliberately no `@Inject`
  * constructor, so DI cannot bind the placeholder [LlmSettingsProvider.Default] by accident.
- * The strip policy defaults to [LlmStripPolicy.Default]: OpenRouter and OpenCode Go routes
- * strip committed metadata, Google direct and custom keep it.
+ * The strip policy defaults to [LlmStripPolicy.Default]: OpenRouter and OpenCode Go chat,
+ * responses and messages routes strip committed metadata; Google direct, custom and Gemini
+ * generate-content keep it.
  */
 class OpenAiCompatLlmClient internal constructor(
     private val client: OpenRouterClient,
@@ -144,9 +145,9 @@ class OpenAiCompatLlmClient internal constructor(
 
         if ((failure.error as? LlmError.Http)?.code != 400) return null
         val effort = settings.reasoningEffort().ifBlank { LlmSettingsProvider.DEFAULT_REASONING_EFFORT }
-        val extras = LlmWire.providerExtras(conn, effort, withTools = request.tools.isNotEmpty())
+        val hasExtras = LlmWireCodecs.forConnection(conn).hasExtras(conn, effort, withTools = request.tools.isNotEmpty())
         var current = failure
-        if (extras != null) {
+        if (hasExtras) {
             Log.w(TAG, "provider ${conn.id} rejected request extras (HTTP 400), retrying plain")
             val plain = runAttempt(conn, request, emit, AttemptShape(withExtras = false))
             if (plain !is AttemptResult.Failure) return plain
@@ -190,11 +191,12 @@ class OpenAiCompatLlmClient internal constructor(
     }
 
     /**
-     * Streams one round over [conn] and emits its events, shaped by [shape]. With
-     * [AttemptShape.withExtras] false the request carries no provider extras and no cache
-     * breakpoint (plain retry after HTTP 400); replayed metadata is matched to
-     * [LlmRequest.preferredUpstream] unless [AttemptShape.dropReplayMetadata]; `tool_choice` is
-     * omitted when [AttemptShape.dropToolChoice]. Text deltas arrive as received;
+     * Streams one round over [conn] and emits its events, shaped by [shape]. The wire codec
+     * for [LlmConnection.protocol] builds the body and sink. With [AttemptShape.withExtras]
+     * false the request carries no provider extras and no cache breakpoint (plain retry after
+     * HTTP 400); replayed metadata is matched to [LlmRequest.preferredUpstream] unless
+     * [AttemptShape.dropReplayMetadata]; `tool_choice` is omitted when
+     * [AttemptShape.dropToolChoice]. Text deltas arrive as received;
      * [LlmEvent.ToolCallsComplete], [LlmEvent.Usage] and [LlmEvent.Finish] follow once the
      * stream completed with any text or tool calls.
      */
@@ -205,35 +207,29 @@ class OpenAiCompatLlmClient internal constructor(
         emit: suspend (LlmEvent) -> Unit,
     ) {
         val route = routeOf(conn)
-        val hasTools = request.tools.isNotEmpty()
-        val extras = if (shape.withExtras) {
-            val effort = settings.reasoningEffort().ifBlank { LlmSettingsProvider.DEFAULT_REASONING_EFFORT }
-            LlmWire.providerExtras(conn, effort, withTools = hasTools)
-        } else {
-            null
-        }
-        val rawRequest = RawChatRequest(
-            modelId = conn.model,
-            messages = LlmWire.wireMessages(
-                request.messages,
-                route,
-                cacheStaticPrefix = shape.withExtras && cachesStaticPrefix(conn),
-                upstream = request.preferredUpstream,
+        val codec = LlmWireCodecs.forConnection(conn)
+        val effort = settings.reasoningEffort().ifBlank { LlmSettingsProvider.DEFAULT_REASONING_EFFORT }
+        val input = WireRoundInput(
+            conn = conn,
+            request = request,
+            route = route,
+            effort = effort,
+            options = WireAttemptOptions(
+                withExtras = shape.withExtras,
                 replayMetadata = !shape.dropReplayMetadata,
+                toolChoice = !shape.dropToolChoice,
             ),
-            tools = LlmWire.wireTools(request.tools).takeIf { hasTools },
-            extras = extras,
-            toolChoice = if (shape.dropToolChoice) null else request.toolChoice.wire.takeIf { hasTools },
-            sessionId = request.sessionId
-                ?.takeIf { conn.id == LlmConnectionResolver.ID_OPENROUTER }
-                ?.take(SESSION_ID_MAX_LENGTH),
-            firstByteTimeoutMs = budgets.firstByteTimeoutMs,
-            idleTimeoutMs = budgets.idleTimeoutMs,
-            totalTimeoutMs = budgets.totalTimeoutMs,
-            headers = LlmRequestHeaders.forConnection(conn, request.sessionId),
         )
-        val raw = try {
-            client.chatStreamRaw(conn.baseUrl, conn.apiKey, rawRequest) { piece ->
+        val spec = WireHttpRequestSpec(
+            baseUrl = conn.baseUrl,
+            apiKey = conn.apiKey,
+            path = codec.path(conn, conn.model, stream = true),
+            payload = codec.payload(input, stream = true),
+            headers = LlmRequestHeaders.forConnection(conn, request.sessionId),
+            timeouts = WireTimeouts(budgets.firstByteTimeoutMs, budgets.idleTimeoutMs, budgets.totalTimeoutMs),
+        )
+        val result = try {
+            client.streamWireRaw(spec, codec.streamSink(route)) { piece ->
                 emit(LlmEvent.TextDelta(piece))
             }
         } catch (e: IOException) {
@@ -241,24 +237,20 @@ class OpenAiCompatLlmClient internal constructor(
         } catch (e: JSONException) {
             throw LlmError.Network(e)
         }
-        emitResponse(raw, route, emit)
+        emitResponse(result, route, emit)
     }
 
     /** Emits the completed-round events; a missing or blank completion fails with [LlmError.Empty]. */
     private suspend fun emitResponse(
-        raw: RawChatStreamResult,
+        result: WireRoundResult,
         route: LlmRoute,
         emit: suspend (LlmEvent) -> Unit,
     ) {
-        val parsed = LlmWire.parseRawResponse(raw.message, route, raw.provider)
-        if (parsed.content.isNullOrBlank() && parsed.toolCalls.isEmpty()) throw LlmError.Empty()
-        if (parsed.toolCalls.isNotEmpty()) emit(LlmEvent.ToolCallsComplete(parsed.toolCalls))
-        raw.usage?.let { usage -> emit(LlmEvent.Usage(LlmWire.parseUsage(usage))) }
-        emit(LlmEvent.Finish(raw.finishReason, parsed.metadata, route, parsed.upstream))
+        if (result.content.isNullOrBlank() && result.toolCalls.isEmpty()) throw LlmError.Empty()
+        if (result.toolCalls.isNotEmpty()) emit(LlmEvent.ToolCallsComplete(result.toolCalls))
+        result.usage?.let { usage -> emit(LlmEvent.Usage(usage)) }
+        emit(LlmEvent.Finish(result.finishReason, result.metadata, route, result.upstream))
     }
-
-    private fun cachesStaticPrefix(conn: LlmConnection): Boolean =
-        conn.id == LlmConnectionResolver.ID_OPENROUTER && !conn.model.startsWith(GEMINI_MODEL_PREFIX)
 
     /** Request-shaping flags of one attempt: the extra/plain rung and what a 400 retry drops. */
     private data class AttemptShape(
@@ -273,8 +265,6 @@ class OpenAiCompatLlmClient internal constructor(
     }
 
     companion object {
-        private const val SESSION_ID_MAX_LENGTH = 256
-        private const val GEMINI_MODEL_PREFIX = "google/gemini"
         private const val TAG = "LlmClient"
 
         /**
@@ -292,7 +282,8 @@ class OpenAiCompatLlmClient internal constructor(
     }
 }
 
-private fun routeOf(connection: LlmConnection): LlmRoute = LlmRoute(connection.id, connection.model)
+private fun routeOf(connection: LlmConnection): LlmRoute =
+    LlmRoute(connection.id, connection.model, connection.protocol)
 
 private fun mapTransportFailure(error: IOException): LlmError = when (error) {
     is LlmStreamTimeoutException -> LlmError.Timeout(

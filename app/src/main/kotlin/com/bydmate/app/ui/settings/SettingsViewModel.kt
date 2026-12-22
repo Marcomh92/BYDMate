@@ -16,6 +16,8 @@ import android.os.SystemClock
 import com.bydmate.app.agent.CheckStatus
 import com.bydmate.app.agent.LlmConnectionCheck
 import com.bydmate.app.agent.LlmConnectionResolver
+import com.bydmate.app.agent.LlmWireProtocol
+import com.bydmate.app.agent.OpenCodeGoModel
 import com.bydmate.app.agent.OpenCodeGoModels
 import com.bydmate.app.assistant.AssistantEngine
 import com.bydmate.app.assistant.core.AssistantCardPosition
@@ -459,7 +461,7 @@ data class SettingsUiState(
     val googleModel: String = "",
     val openCodeGoApiKey: String = "",
     val openCodeGoModel: String = "",
-    val openCodeGoModels: List<String> = emptyList(),
+    val openCodeGoModels: List<OpenCodeGoModel> = emptyList(),
     val openCodeGoModelsLoading: Boolean = false,
     val showOpenCodeGoModelPicker: Boolean = false,
     val customName: String = "",
@@ -1433,9 +1435,13 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
         _uiState.update { it.copy(showOpenCodeGoModelPicker = false) }
     }
 
-    /** Persists the picked OpenCode Go model; the connection check is invalidated until the next test. */
+    /** Persists the picked OpenCode Go model and its wire protocol; the connection check is invalidated until the next test. */
     fun selectOpenCodeGoModel(model: String) {
         val connId = LlmConnectionResolver.ID_OPENCODE_GO
+        val protocol = (
+            _uiState.value.openCodeGoModels.firstOrNull { it.id == model }
+                ?: OpenCodeGoModels.PINNED_MODELS.firstOrNull { it.id == model }
+            )?.protocol ?: LlmWireProtocol.CHAT_COMPLETIONS
         _uiState.update {
             it.copy(
                 openCodeGoModel = model,
@@ -1444,7 +1450,12 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
             )
         }
         viewModelScope.launch {
-            settingsRepository.setString(SettingsRepository.KEY_OPENCODE_GO_MODEL, model)
+            settingsRepository.setStrings(
+                mapOf(
+                    SettingsRepository.KEY_OPENCODE_GO_MODEL to model,
+                    SettingsRepository.KEY_OPENCODE_GO_MODEL_PROTOCOL to protocol.wireName,
+                ),
+            )
             val status = llmConnectionCheck.status(connId)
             _uiState.update { it.copy(connChecks = it.connChecks + (connId to status)) }
         }

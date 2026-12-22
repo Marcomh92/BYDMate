@@ -3,12 +3,6 @@ package com.bydmate.app.data.remote
 import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.awaitCancellation
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import okhttp3.Call
@@ -18,13 +12,9 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
-import okio.BufferedSource
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
-import java.net.SocketTimeoutException
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.coroutines.resume
@@ -119,38 +109,31 @@ class OpenRouterClient @Inject constructor(
     /** Test seam: overrides the OpenRouter base URL. Production leaves it null. */
     internal var baseUrlForTest: String? = null
 
-    /** Shared request body for [chatRaw] and [chatStreamRaw] (the raw path passes its
-     *  [extras] itself through `buildRawPayload`). [extras] carries provider-specific fields
-     *  (reasoning/thinking switches, stream_options) and is applied last, so a provider can
-     *  override a base field too. */
+    /** Raw chat-completions request body for [chatRaw] and test seams. The streaming path builds
+     *  through `chatCompletionsPayload` / `chatCompletionsBody` in `WireStreamTransport.kt`.
+     *  [extras] carries provider-specific fields (reasoning/thinking switches, stream_options)
+     *  and is applied last, so a provider can override a base field too. */
     internal fun buildPayload(
         modelId: String,
         messages: JSONArray,
         tools: JSONArray?,
         stream: Boolean,
         extras: JSONObject?,
-    ): JSONObject = JSONObject().apply {
-        put("model", modelId)
-        put("messages", messages)
-        if (tools != null && tools.length() > 0) put("tools", tools)
-        put("temperature", 0.2)
-        put("max_tokens", 1024)
-        if (stream) put("stream", true)
-        extras?.keys()?.forEach { put(it, extras.get(it)) }
-    }
+    ): JSONObject = chatCompletionsBody(modelId, messages, tools, stream, extras)
 
-    /** POST [payload] to [baseUrl]/chat/completions with the OpenRouter headers; shared by
-     *  [chatRaw] and [chatStreamRaw]. [headers] is applied last with [Request.Builder.header],
-     *  replacing any existing header of that name (e.g. the OkHttp default User-Agent). */
+    /** POST [payload] to [baseUrl]/[path] with the OpenRouter headers; shared by the chat and
+     *  one-shot transports. [headers] is applied last with [Request.Builder.header], replacing
+     *  any existing header of that name (e.g. the OkHttp default User-Agent). */
     internal fun buildRequest(
         baseUrl: String,
         apiKey: String,
         payload: JSONObject,
         headers: Map<String, String> = emptyMap(),
+        path: String = CHAT_COMPLETIONS_PATH,
     ): Request {
-        val base = baseUrlForTest ?: baseUrl
+        val base = (baseUrlForTest ?: baseUrl).trimEnd('/')
         val builder = Request.Builder()
-            .url("$base/chat/completions")
+            .url("$base/$path")
             .addHeader("Authorization", "Bearer $apiKey")
             .addHeader("HTTP-Referer", "https://github.com/AndyShaman/BYDMate")
             .addHeader("X-Title", "BYDMate")
@@ -263,15 +246,17 @@ internal data class RawChatStreamResult(
     val provider: String? = null,
 )
 
-private const val SSE_DONE = "[DONE]"
 private const val REASONING_DETAILS = "reasoning_details"
+
 private val DELTA_HANDLED_KEYS = setOf("role", "content", "tool_calls", REASONING_DETAILS)
 private val MESSAGE_STANDARD_KEYS = setOf("role", "content", "tool_calls")
 private val CALL_STANDARD_KEYS = setOf("id", "type", "function", "index")
 private val REASONING_TEXT_FIELDS = setOf("text", "summary", "data")
 
 /**
- * Streaming chat-completions call for the v2 assistant that keeps the provider's raw shape:
+ * Test seam for the streaming chat-completions call, kept for the chat byte-identity tests:
+ * production assistant turns stream through [streamWireRaw] with a codec sink. It keeps the
+ * provider's raw shape:
  * - every content delta reaches [onContentDelta], also after tool-call fragments;
  * - unknown provider fields are kept per message and per tool call: string-typed delta
  *   fields (`reasoning`, `reasoning_content`, `refusal`, ...) are concatenated in arrival
@@ -295,145 +280,35 @@ internal suspend fun OpenRouterClient.chatStreamRaw(
     apiKey: String,
     request: RawChatRequest,
     onContentDelta: suspend (String) -> Unit = {},
-): RawChatStreamResult = withContext(Dispatchers.IO) {
-    coroutineScope {
-        val payload = buildRawPayload(request)
-        val http = httpClient.newBuilder()
-            .connectTimeout(request.firstByteTimeoutMs, TimeUnit.MILLISECONDS)
-            .writeTimeout(request.firstByteTimeoutMs, TimeUnit.MILLISECONDS)
-            .readTimeout(request.idleTimeoutMs, TimeUnit.MILLISECONDS)
-            .callTimeout(request.totalTimeoutMs, TimeUnit.MILLISECONDS)
-            .build()
-        val call = http.newCall(buildRequest(baseUrl, apiKey, payload, request.headers))
-        val sawFirstChunk = AtomicBoolean(false)
-        val firstByteExpired = AtomicBoolean(false)
-        val stopWatcher = launch {
-            try {
-                awaitCancellation()
-            } finally {
-                call.cancel()
-            }
-        }
-        val firstByteTimer = launch {
-            delay(request.firstByteTimeoutMs)
-            if (!sawFirstChunk.get()) {
-                firstByteExpired.set(true)
-                call.cancel()
-            }
-        }
-        val startedAtNs = System.nanoTime()
-        try {
-            executeRawCall(call, sawFirstChunk, onContentDelta)
-        } catch (e: IOException) {
-            currentCoroutineContext().ensureActive()
-            val elapsedMs = (System.nanoTime() - startedAtNs) / 1_000_000
-            throw streamFailure(e, firstByteExpired.get(), sawFirstChunk.get(), elapsedMs, request)
-        } finally {
-            firstByteTimer.cancel()
-            stopWatcher.cancel()
-        }
-    }
-}
+): RawChatStreamResult = streamWireRaw(
+    spec = WireHttpRequestSpec(
+        baseUrl = baseUrl,
+        apiKey = apiKey,
+        path = CHAT_COMPLETIONS_PATH,
+        payload = buildRawPayload(request),
+        headers = request.headers,
+        timeouts = WireTimeouts(
+            firstByteMs = request.firstByteTimeoutMs,
+            idleMs = request.idleTimeoutMs,
+            totalMs = request.totalTimeoutMs,
+        ),
+    ),
+    sink = ChatStreamSink(),
+    onContentDelta = onContentDelta,
+)
 
 private fun OpenRouterClient.buildRawPayload(request: RawChatRequest): JSONObject =
-    buildPayload(request.modelId, request.messages, request.tools, stream = true, extras = null).apply {
-        request.toolChoice?.let { put("tool_choice", it) }
-        request.sessionId?.let { put("session_id", it) }
-        val extras = request.extras
-        if (extras != null) {
-            extras.keys().forEach { key -> put(key, extras.get(key)) }
-        }
-    }
-
-/** Upper bound on bytes read from a non-2xx response body; callers redact and truncate further. */
-private const val MAX_ERROR_BODY_BYTES = 4096L
-
-/**
- * Reads at most [MAX_ERROR_BODY_BYTES] bytes of a non-2xx response body.
- * The error text reaches [LlmHttpException], whose callers redact and truncate it.
- */
-private fun readBoundedErrorBody(response: Response): String? {
-    val source = response.body?.source() ?: return null
-    return runCatching {
-        source.request(MAX_ERROR_BODY_BYTES)
-        val available = minOf(source.buffer.size, MAX_ERROR_BODY_BYTES)
-        source.buffer.readUtf8(available)
-    }.getOrNull()
-}
-
-private suspend fun executeRawCall(
-    call: Call,
-    sawFirstChunk: AtomicBoolean,
-    onContentDelta: suspend (String) -> Unit,
-): RawChatStreamResult = call.execute().use { response ->
-    if (!response.isSuccessful) {
-        val errorBody = readBoundedErrorBody(response)
-        throw LlmHttpException(response.code, errorBody)
-    }
-    val body = response.body ?: throw IOException("LLM: empty body")
-    val isSse = body.contentType()?.subtype.orEmpty().contains("event-stream")
-    if (isSse) {
-        readSseRaw(body.source(), sawFirstChunk, onContentDelta)
-    } else {
-        sawFirstChunk.set(true)
-        readCompletionRaw(body.string(), onContentDelta)
-    }
-}
-
-private suspend fun readSseRaw(
-    source: BufferedSource,
-    sawFirstChunk: AtomicBoolean,
-    onContentDelta: suspend (String) -> Unit,
-): RawChatStreamResult {
-    val assembler = RawChatMessageAssembler()
-    var payload = readNextSseData(source)
-    while (payload != null && payload != SSE_DONE) {
-        sawFirstChunk.set(true)
-        assembler.consumeChunk(payload, onContentDelta)
-        payload = readNextSseData(source)
-    }
-    return assembler.toResult()
-}
-
-private suspend fun readCompletionRaw(body: String, onContentDelta: suspend (String) -> Unit): RawChatStreamResult {
-    val assembler = RawChatMessageAssembler()
-    if (!assembler.consumeCompletion(body, onContentDelta)) throw IOException("LLM: malformed body")
-    return assembler.toResult()
-}
-
-/** Reads SSE lines until the next `data:` payload arrives; null at end of stream. */
-private fun readNextSseData(source: BufferedSource): String? {
-    var payload: String? = null
-    var done = false
-    while (!done) {
-        val line = source.readUtf8Line()
-        if (line == null) {
-            done = true
-        } else {
-            val isData = line.isNotBlank() && !line.startsWith(":") && line.startsWith("data:")
-            if (isData) payload = line.removePrefix("data:").trim()
-            done = payload != null
-        }
-    }
-    return payload
-}
-
-private fun streamFailure(
-    error: IOException,
-    firstByteExpired: Boolean,
-    sawFirstChunk: Boolean,
-    elapsedMs: Long,
-    request: RawChatRequest,
-): IOException {
-    if (error is LlmHttpException) return error
-    val stage = when {
-        firstByteExpired -> LlmStreamTimeoutStage.FIRST_BYTE
-        error is SocketTimeoutException -> if (sawFirstChunk) LlmStreamTimeoutStage.IDLE else LlmStreamTimeoutStage.FIRST_BYTE
-        elapsedMs >= request.totalTimeoutMs -> LlmStreamTimeoutStage.TOTAL
-        else -> null
-    }
-    return if (stage != null) LlmStreamTimeoutException(stage) else error
-}
+    chatCompletionsPayload(
+        modelId = request.modelId,
+        messages = request.messages,
+        tools = request.tools,
+        stream = true,
+        tail = ChatRequestTail(
+            toolChoice = request.toolChoice,
+            sessionId = request.sessionId,
+            extras = request.extras,
+        ),
+    )
 
 private fun deepCopyJson(value: Any?): Any? = when (value) {
     is JSONObject -> JSONObject().also { copy ->
@@ -475,7 +350,7 @@ private fun toolCallSlotKey(
  * fields and `reasoning_details` deltas are concatenated in order; tool-call fields are
  * never concatenated.
  */
-private class RawChatMessageAssembler {
+internal class RawChatMessageAssembler {
     private val content = StringBuilder()
     private val toolCalls = LinkedHashMap<Int, JSONObject>()
     private val messageFields = JSONObject()

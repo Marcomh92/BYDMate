@@ -31,6 +31,32 @@ class LlmRequestHeadersTest {
     }
 
     @Test
+    fun `opencode go carries the same headers on every wire protocol`() {
+        for (protocol in LlmWireProtocol.entries) {
+            val conn = LlmConnection(
+                id = LlmConnectionResolver.ID_OPENCODE_GO,
+                label = "OpenCode Go",
+                baseUrl = "https://opencode.ai/inference/go/openai/v1",
+                apiKey = "fake-key",
+                model = "m-$protocol",
+                protocol = protocol,
+            )
+            val headers = LlmRequestHeaders.forConnection(conn, "conv-1")
+            assertEquals(protocol.name, 2, headers.size)
+            assertEquals(
+                protocol.name,
+                "ses_conv1",
+                headers[LlmRequestHeaders.OPENCODE_GO_SESSION],
+            )
+            assertEquals(
+                protocol.name,
+                "BYDMate/${BuildConfig.VERSION_NAME} (Android; voice-assistant)",
+                headers[LlmRequestHeaders.USER_AGENT],
+            )
+        }
+    }
+
+    @Test
     fun `every other slot gets an empty map so requests stay byte identical`() {
         for (id in listOf(
             LlmConnectionResolver.ID_OPENROUTER,

@@ -5,6 +5,7 @@ import com.bydmate.app.agent.CheckStatus
 import com.bydmate.app.agent.LlmConnection
 import com.bydmate.app.agent.LlmConnectionCheck
 import com.bydmate.app.agent.LlmConnectionResolver
+import com.bydmate.app.agent.LlmWireProtocol
 import com.bydmate.app.util.AppStrings
 import com.bydmate.app.data.local.LocalePreferences
 import com.bydmate.app.data.local.dao.FakeSettingsDao
@@ -164,6 +165,47 @@ class KeyIntakeTest {
             client.chatRaw(
                 LlmConnectionResolver.OPENCODE_GO_BASE_URL, "oc-key", "kimi-k3", any(), any(), any(), any(),
             )
+        }
+    }
+
+    @Test
+    fun `opencode go candidate carries the stored protocol and its matching base url`() = runTest {
+        val cases = listOf(
+            Triple("responses", LlmWireProtocol.RESPONSES, LlmConnectionResolver.OPENCODE_GO_BASE_URL),
+            Triple("messages", LlmWireProtocol.MESSAGES, LlmConnectionResolver.OPENCODE_GO_ANTHROPIC_BASE_URL),
+            Triple(
+                "generate-content",
+                LlmWireProtocol.GENERATE_CONTENT,
+                LlmConnectionResolver.OPENCODE_GO_GEMINI_BASE_URL,
+            ),
+            Triple("chat-completions", LlmWireProtocol.CHAT_COMPLETIONS, LlmConnectionResolver.OPENCODE_GO_BASE_URL),
+            Triple("bogus-wire", LlmWireProtocol.CHAT_COMPLETIONS, LlmConnectionResolver.OPENCODE_GO_BASE_URL),
+        )
+        for ((stored, protocol, baseUrl) in cases) {
+            val localDao = FakeSettingsDao()
+            val localSettings = SettingsRepository(localDao, mockk<LocalePreferences>(relaxed = true))
+            localDao.map[SettingsRepository.KEY_OPENCODE_GO_MODEL] = "catalog-model"
+            localDao.map[SettingsRepository.KEY_OPENCODE_GO_MODEL_PROTOCOL] = stored
+            val probed = mutableListOf<LlmConnection>()
+            val capturingCheck = mockk<LlmConnectionCheck>(relaxed = true)
+            coEvery { capturingCheck.probe(any()) } coAnswers {
+                probed += firstArg<LlmConnection>()
+                Result.success(Unit)
+            }
+            val localIntake = KeyIntake(localSettings, capturingCheck)
+
+            val outcome = localIntake.submit(KeySlot.OPENCODE_GO, KeySubmission(key = "oc-candidate"))
+
+            assertEquals("stored $stored", KeyOutcome.Working, outcome)
+            val candidate = probed.single()
+            assertEquals("stored $stored", protocol, candidate.protocol)
+            assertEquals("stored $stored", baseUrl, candidate.baseUrl)
+            assertEquals("catalog-model", candidate.model)
+            assertEquals("oc-candidate", candidate.apiKey)
+            // Intake stores only the new key; the stored model and protocol are untouched.
+            assertEquals("oc-candidate", localDao.map[SettingsRepository.KEY_OPENCODE_GO_API_KEY])
+            assertEquals("catalog-model", localDao.map[SettingsRepository.KEY_OPENCODE_GO_MODEL])
+            assertEquals(stored, localDao.map[SettingsRepository.KEY_OPENCODE_GO_MODEL_PROTOCOL])
         }
     }
 

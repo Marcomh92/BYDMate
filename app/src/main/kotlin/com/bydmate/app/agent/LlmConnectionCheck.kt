@@ -1,11 +1,13 @@
 package com.bydmate.app.agent
 
 import com.bydmate.app.data.remote.OpenRouterClient
+import com.bydmate.app.data.remote.postJsonWire
 import com.bydmate.app.data.repository.SettingsRepository
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.IOException
 import java.security.MessageDigest
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -19,8 +21,9 @@ sealed interface CheckStatus {
 
 /**
  * Verifies a configured LLM connection with a minimal prompt and persists the outcome per
- * connection id against a SHA-256 fingerprint of its credentials/endpoint, so any edit to
- * the key, URL, or model automatically invalidates the stored status back to [CheckStatus.Unchecked].
+ * connection id against a SHA-256 fingerprint of its credentials, endpoint, model and wire
+ * protocol, so any edit to the key, URL, model or protocol automatically invalidates the stored
+ * status back to [CheckStatus.Unchecked].
  */
 @Singleton
 class LlmConnectionCheck internal constructor(
@@ -41,19 +44,34 @@ class LlmConnectionCheck internal constructor(
     /** Signals [check] was called for a slot that is not configured (no network call was made). */
     class NotConfiguredException : IllegalStateException("Connection is not configured")
 
-    /** Sends the probe prompt to [conn] without recording any status. */
+    /**
+     * Sends the probe prompt to [conn] without recording any status. Chat-completions
+     * connections keep the raw chat probe; other wires post their minimal non-streaming probe
+     * body to [LlmProbeWire.path] and validate the success shape.
+     */
     suspend fun probe(conn: LlmConnection): Result<Unit> {
-        val messages = JSONArray().put(
-            JSONObject().put("role", "user").put("content", PROBE_PROMPT)
-        )
-        return client.chatRaw(
-            conn.baseUrl,
-            conn.apiKey,
-            conn.model,
-            messages,
-            null,
-            headers = LlmRequestHeaders.forConnection(conn, null),
-        ).map { Unit }
+        val headers = LlmRequestHeaders.forConnection(conn, null)
+        if (conn.protocol == LlmWireProtocol.CHAT_COMPLETIONS) {
+            val messages = JSONArray().put(
+                JSONObject().put("role", "user").put("content", PROBE_PROMPT)
+            )
+            return client.chatRaw(
+                conn.baseUrl,
+                conn.apiKey,
+                conn.model,
+                messages,
+                null,
+                headers = headers,
+            ).map { Unit }
+        }
+        val path = LlmProbeWire.path(conn.protocol, conn.model, stream = false)
+        val payload = LlmProbeWire.probePayload(conn, PROBE_PROMPT)
+        return client.postJsonWire(conn.baseUrl, conn.apiKey, path, payload, headers).mapCatching { body ->
+            if (!LlmProbeWire.isProbeResponseValid(conn.protocol, body)) {
+                throw IOException("LLM: malformed body")
+            }
+            Unit
+        }
     }
 
     /** Records [ok] against the exact [conn] that was probed. */
@@ -107,7 +125,7 @@ class LlmConnectionCheck internal constructor(
         else runCatching { JSONObject(raw) }.getOrElse { JSONObject() }
 
     private fun fingerprint(conn: LlmConnection): String {
-        val input = "${conn.id}|${conn.baseUrl}|${conn.apiKey}|${conn.model}"
+        val input = "${conn.id}|${conn.baseUrl}|${conn.apiKey}|${conn.model}|${conn.protocol.wireName}"
         val digest = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
         return digest.joinToString("") { "%02x".format(it) }
     }

@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -35,6 +36,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -309,9 +312,22 @@ internal fun ModelIdPickerDialog(
     loading: Boolean,
     selectedId: String,
     onSelect: (String) -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    /** Optional display label per model id; the id is shown when absent. */
+    labels: Map<String, String> = emptyMap(),
+    /** Optional secondary note per model id (e.g. a region restriction hint). */
+    notes: Map<String, String> = emptyMap(),
+    /** Fraction of the width available to the dialog card (after [maxWidth], when set). */
+    widthFraction: Float = 0.6f,
+    /** Optional cap on the width available to [widthFraction]; null keeps the plain fraction of the window. */
+    maxWidth: Dp? = null,
 ) {
     val colors = BydTheme.colors
+    val cardModifier = Modifier
+        .let { if (maxWidth != null) it.widthIn(max = maxWidth) else it }
+        .fillMaxWidth(widthFraction)
+        .heightIn(max = 500.dp)
+        .padding(16.dp)
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
@@ -320,10 +336,7 @@ internal fun ModelIdPickerDialog(
             Card(
                 shape = RoundedCornerShape(16.dp),
                 colors = CardDefaults.cardColors(containerColor = colors.cardSurface),
-                modifier = Modifier
-                    .fillMaxWidth(0.6f)
-                    .heightIn(max = 500.dp)
-                    .padding(16.dp)
+                modifier = cardModifier
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
                     BydModalHeader(
@@ -342,25 +355,38 @@ internal fun ModelIdPickerDialog(
                             modifier = Modifier.weight(1f, fill = false)
                         ) {
                             items(models) { id ->
+                                val selected = id == selectedId
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .heightIn(min = 48.dp)
                                         .clickable { onSelect(id) }
                                         .background(
-                                            if (id == selectedId) colors.accentGreen.copy(alpha = 0.15f)
+                                            if (selected) colors.accentGreen.copy(alpha = 0.15f)
                                             else Color.Transparent,
                                             RoundedCornerShape(8.dp)
                                         )
                                         .padding(horizontal = 12.dp, vertical = 8.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
-                                    Text(
-                                        id,
-                                        color = if (id == selectedId) colors.accentGreen else colors.textPrimary,
-                                        fontSize = 13.sp,
-                                        maxLines = 1
-                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            labels[id] ?: id,
+                                            color = if (selected) colors.accentGreen else colors.textPrimary,
+                                            fontSize = 13.sp,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        notes[id]?.let { note ->
+                                            Text(
+                                                note,
+                                                color = colors.textSecondary,
+                                                fontSize = 11.sp,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }

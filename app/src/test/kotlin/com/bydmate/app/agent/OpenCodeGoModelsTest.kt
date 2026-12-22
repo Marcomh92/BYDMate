@@ -12,7 +12,7 @@ import org.junit.Before
 import org.junit.Test
 import java.util.concurrent.TimeUnit
 
-/** Pins the tolerant OpenCode Go models parser: eligibility signals, exclusions, ordering, fallback. */
+/** Pins the tolerant OpenCode Go models parser: eligibility signals, protocol selection, ordering, fallback. */
 class OpenCodeGoModelsTest {
 
     private lateinit var server: MockWebServer
@@ -48,6 +48,8 @@ class OpenCodeGoModelsTest {
 
     private fun body(vararg entries: String) = """{"data":[${entries.joinToString(",")}]}"""
 
+    private fun List<OpenCodeGoModel>.ids(): List<String> = map { it.id }
+
     @Test
     fun `fetch sends bearer key and app user agent, default first then alphabetical`() = runTest {
         server.enqueue(
@@ -64,7 +66,15 @@ class OpenCodeGoModelsTest {
 
         assertEquals(
             listOf(LlmConnectionResolver.DEFAULT_OPENCODE_GO_MODEL, "glm-5.3", "kimi-k3"),
-            result,
+            result.ids(),
+        )
+        assertEquals(
+            OpenCodeGoModel(
+                LlmConnectionResolver.DEFAULT_OPENCODE_GO_MODEL,
+                LlmConnectionResolver.DEFAULT_OPENCODE_GO_MODEL,
+                LlmWireProtocol.CHAT_COMPLETIONS,
+            ),
+            result.first(),
         )
         val req = server.takeRequest(5, TimeUnit.SECONDS)!!
         assertEquals("/v1/models", req.path)
@@ -95,28 +105,73 @@ class OpenCodeGoModelsTest {
             ),
         )
 
-        assertEquals(listOf("bool-tools", "obj-tools"), parsed)
+        assertEquals(listOf("bool-tools", "obj-tools"), parsed.ids())
     }
 
-    @Test
-    fun `both chat-native signals qualify and other native apis are excluded`() {
-        val parsed = OpenCodeGoModels.parseModels(
-            body(
-                entry("by-recommended"),
-                entry(
-                    "by-api-key",
-                    mapOf(
-                        "recommended_api" to "responses",
-                        "api" to """{"chat-completions":"https://example.test/v1"}""",
-                    ),
-                ),
-                entry("responses-only", mapOf("recommended_api" to "responses")),
-                entry("messages-only", mapOf("recommended_api" to "messages")),
-                entry("no-signal", mapOf("recommended_api" to "")),
+    private fun protocolSelectionBody() = body(
+        entry("by-recommended"),
+        entry("responses-only", mapOf("recommended_api" to "responses")),
+        entry("messages-only", mapOf("recommended_api" to "messages")),
+        entry("gemini-only", mapOf("recommended_api" to "generate-content")),
+        entry(
+            "recommended-wins",
+            mapOf(
+                "recommended_api" to "responses",
+                "api" to """{"chat-completions":"https://example.test/v1"}""",
             ),
-        )
+        ),
+        entry(
+            "fallback-to-api-chat",
+            mapOf(
+                "recommended_api" to "interactions",
+                "api" to """{"messages":"m","chat-completions":"c"}""",
+            ),
+        ),
+        entry(
+            "fallback-to-api-responses",
+            mapOf(
+                "recommended_api" to "interactions",
+                "api" to """{"messages":"m","responses":"r"}""",
+            ),
+        ),
+        entry(
+            "unsupported-only",
+            mapOf(
+                "recommended_api" to "interactions",
+                "api" to """{"interactions":"i"}""",
+            ),
+        ),
+        entry("no-signal", mapOf("recommended_api" to "")),
+    )
 
-        assertEquals(listOf("by-api-key", "by-recommended"), parsed)
+    @Test
+    fun `protocol comes from recommended api when supported otherwise api priority order`() {
+        val parsed = OpenCodeGoModels.parseModels(protocolSelectionBody())
+
+        assertEquals(
+            listOf(
+                "by-recommended",
+                "fallback-to-api-chat",
+                "fallback-to-api-responses",
+                "gemini-only",
+                "messages-only",
+                "recommended-wins",
+                "responses-only",
+            ),
+            parsed.ids(),
+        )
+        assertEquals(
+            mapOf(
+                "by-recommended" to LlmWireProtocol.CHAT_COMPLETIONS,
+                "fallback-to-api-chat" to LlmWireProtocol.CHAT_COMPLETIONS,
+                "fallback-to-api-responses" to LlmWireProtocol.RESPONSES,
+                "gemini-only" to LlmWireProtocol.GENERATE_CONTENT,
+                "messages-only" to LlmWireProtocol.MESSAGES,
+                "recommended-wins" to LlmWireProtocol.RESPONSES,
+                "responses-only" to LlmWireProtocol.RESPONSES,
+            ),
+            parsed.associate { it.id to it.protocol },
+        )
     }
 
     @Test
@@ -131,32 +186,42 @@ class OpenCodeGoModelsTest {
             ),
         )
 
-        assertEquals(listOf("chatty", "no-type"), parsed)
+        assertEquals(listOf("chatty", "no-type"), parsed.ids())
     }
 
     @Test
-    fun `training, region limits, free suffix and contributor ids are excluded`() {
+    fun `training models free suffix and contributor ids are excluded, region limits only flag the model`() {
         val parsed = OpenCodeGoModels.parseModels(
             body(
                 entry("clean"),
                 entry("trains", mapOf("go" to """{"training":true}""")),
+                entry("no-training", mapOf("go" to """{"training":false}""")),
                 entry("regioned", mapOf("go" to """{"limited_regions":["us"]}""")),
                 entry("open-regions", mapOf("go" to """{"limited_regions":[]}""")),
-                entry("some-free"),
+                entry("glm-free"),
                 entry("community-contributor-x"),
             ),
         )
 
-        assertEquals(listOf("clean", "open-regions"), parsed)
+        assertEquals(listOf("clean", "no-training", "open-regions", "regioned"), parsed.ids())
+        assertEquals(
+            mapOf(
+                "clean" to false,
+                "no-training" to false,
+                "open-regions" to false,
+                "regioned" to true,
+            ),
+            parsed.associate { it.id to it.regionLimited },
+        )
     }
 
     @Test
     fun `duplicate ids collapse and blank ids are dropped`() {
         val parsed = OpenCodeGoModels.parseModels(
-            body(entry("dup"), entry("dup"), entry(""), """{"capabilities":{"tools":true}}"""),
+            body(entry("dup"), entry("dup"), entry(""), entry("  "), """{"capabilities":{"tools":true}}"""),
         )
 
-        assertEquals(listOf("dup"), parsed)
+        assertEquals(listOf("dup"), parsed.ids())
     }
 
     @Test
@@ -164,10 +229,27 @@ class OpenCodeGoModelsTest {
         val jsonNullId =
             """{"id":null,"type":"chat","capabilities":{"tools":true},"recommended_api":"chat-completions"}"""
 
-        val parsed = OpenCodeGoModels.parseModels(body(jsonNullId, entry("null"), entry("glm-5.3")))
+        val parsed = OpenCodeGoModels.parseModels(
+            body(jsonNullId, entry("null"), entry("NULL"), entry("glm-5.3")),
+        )
 
-        assertEquals(listOf("glm-5.3"), parsed)
-        assertFalse(parsed.contains("null"))
+        assertEquals(listOf("glm-5.3"), parsed.ids())
+        assertFalse(parsed.ids().contains("null"))
+    }
+
+    @Test
+    fun `display name is kept and ordering follows the name not the id`() {
+        val parsed = OpenCodeGoModels.parseModels(
+            body(
+                entry("zzz-id", mapOf("name" to "Alpha")),
+                entry("aaa-id", mapOf("name" to "Zulu")),
+                entry("plain", mapOf("name" to "  ")),
+            ),
+        )
+
+        assertEquals(listOf("zzz-id", "plain", "aaa-id"), parsed.ids())
+        assertEquals("Alpha", parsed.first { it.id == "zzz-id" }.name)
+        assertEquals("plain", parsed.first { it.id == "plain" }.name)
     }
 
     @Test
@@ -177,28 +259,66 @@ class OpenCodeGoModelsTest {
         assertTrue(OpenCodeGoModels.parseModels("").isEmpty())
     }
 
-    @Test
-    fun `pinned fallback list is the fourteen chat native models from the plan`() {
-        assertEquals(
-            listOf(
-                "glm-5.3",
-                "glm-5.3-flash",
-                "glm-5.3-fast",
-                "glm-5.4",
-                "kimi-k3",
-                "kimi-k3.1-pro",
-                "kimi-k3.1-pro-fast",
-                "mimo-v2.6-flash",
-                "mimo-v2.6-pro",
-                "minimax-m3.1-flash",
-                "minimax-m4",
-                "hy4",
-                "hy4-flash",
-                "step-5",
-            ),
-            OpenCodeGoModels.PINNED_MODELS,
+    private fun pinnedTable(): List<Triple<String, String, LlmWireProtocol>> {
+        val chat = LlmWireProtocol.CHAT_COMPLETIONS
+        val responses = LlmWireProtocol.RESPONSES
+        val messages = LlmWireProtocol.MESSAGES
+        val gemini = LlmWireProtocol.GENERATE_CONTENT
+        return listOf(
+            Triple("glm-5.3-flash", "GLM-5.3-Flash", chat),
+            Triple("claude-haiku-5-5", "Claude Haiku 5.5", messages),
+            Triple("deepseek-v4-pro", "DeepSeek V4 Pro", chat),
+            Triple("deepseek-v4.1-flash", "DeepSeek V4.1 Flash 1214", chat),
+            Triple("deepseek-v4.1-flash-fast", "DeepSeek V4.1 Flash 1214 Fast", chat),
+            Triple("gemini-4-argon", "Gemini 4 Argon", gemini),
+            Triple("glm-5.3", "GLM-5.3", chat),
+            Triple("glm-5.3-fast", "GLM-5.3 Fast", chat),
+            Triple("glm-5.4", "GLM-5.4", chat),
+            Triple("gpt-5.6-luna", "GPT-5.6 Luna", responses),
+            Triple("gpt-6-luna", "GPT-6 Luna", responses),
+            Triple("grok-4.7", "Grok 4.7", responses),
+            Triple("hy4", "Hy4", chat),
+            Triple("hy4-flash", "Hy4 flash", chat),
+            Triple("kimi-k3", "Kimi K3", chat),
+            Triple("kimi-k3.1-pro", "Kimi K3.1 Pro", chat),
+            Triple("kimi-k3.1-pro-fast", "Kimi K3.1 Pro Fast", chat),
+            Triple("longcat-2.5", "LongCat-2.5", chat),
+            Triple("mimo-v2.6-flash", "MiMo-V2.6-Flash", chat),
+            Triple("mimo-v2.6-pro", "MiMo-V2.6-Pro", chat),
+            Triple("minimax-m3.1-flash", "MiniMax M3.1 Flash", chat),
+            Triple("minimax-m4", "MiniMax M4", chat),
+            Triple("minimax-m3", "MiniMax-M3", messages),
+            Triple("muse-ember-1.1", "Muse Ember 1.1", responses),
+            Triple("qwen3.7-plus", "Qwen3.7 Plus", messages),
+            Triple("qwen3.8-flash", "Qwen3.8 Flash", messages),
+            Triple("qwen3.8-max", "Qwen3.8 Max", messages),
+            Triple("qwen4-max", "Qwen4 Max", messages),
+            Triple("step-5", "Step 5", chat),
         )
-        assertEquals(14, OpenCodeGoModels.PINNED_MODELS.size)
+    }
+
+    @Test
+    fun `pinned fallback is the 29 model catalog with native protocols and region flags`() {
+        val pinned = OpenCodeGoModels.PINNED_MODELS
+
+        assertEquals(29, pinned.size)
+        assertEquals(29, pinned.map { it.id }.distinct().size)
+        assertEquals(LlmConnectionResolver.DEFAULT_OPENCODE_GO_MODEL, pinned.first().id)
+        assertEquals("glm-5.3-flash", pinned.first().id)
+        assertEquals(18, pinned.count { it.protocol == LlmWireProtocol.CHAT_COMPLETIONS })
+        assertEquals(4, pinned.count { it.protocol == LlmWireProtocol.RESPONSES })
+        assertEquals(6, pinned.count { it.protocol == LlmWireProtocol.MESSAGES })
+        assertEquals(1, pinned.count { it.protocol == LlmWireProtocol.GENERATE_CONTENT })
+        assertEquals(
+            pinnedTable(),
+            pinned.map { Triple(it.id, it.name, it.protocol) },
+        )
+        assertEquals(
+            setOf("grok-4.7", "muse-ember-1.1"),
+            pinned.filter { it.regionLimited }.map { it.id }.toSet(),
+        )
+        assertTrue(pinned.none { it.id.endsWith("-free", ignoreCase = true) })
+        assertTrue(pinned.none { it.id.contains("contributor", ignoreCase = true) })
     }
 
     @Test
@@ -208,7 +328,8 @@ class OpenCodeGoModelsTest {
         assertEquals(OpenCodeGoModels.PINNED_MODELS, models.fetch("fake-opencode-key"))
         assertTrue(
             "pinned list must contain the default model",
-            OpenCodeGoModels.PINNED_MODELS.contains(LlmConnectionResolver.DEFAULT_OPENCODE_GO_MODEL),
+            OpenCodeGoModels.PINNED_MODELS.ids()
+                .contains(LlmConnectionResolver.DEFAULT_OPENCODE_GO_MODEL),
         )
     }
 

@@ -101,6 +101,86 @@ class LlmConnectionResolverTest {
     }
 
     @Test
+    fun `opencode go maps each stored protocol to its wire base url`() = runTest {
+        val cases = listOf(
+            Triple("chat-completions", LlmWireProtocol.CHAT_COMPLETIONS, LlmConnectionResolver.OPENCODE_GO_BASE_URL),
+            Triple("responses", LlmWireProtocol.RESPONSES, LlmConnectionResolver.OPENCODE_GO_BASE_URL),
+            Triple("messages", LlmWireProtocol.MESSAGES, LlmConnectionResolver.OPENCODE_GO_ANTHROPIC_BASE_URL),
+            Triple(
+                "generate-content",
+                LlmWireProtocol.GENERATE_CONTENT,
+                LlmConnectionResolver.OPENCODE_GO_GEMINI_BASE_URL,
+            ),
+        )
+        for ((stored, protocol, baseUrl) in cases) {
+            stub(
+                SettingsRepository.KEY_OPENCODE_GO_API_KEY to "oc-key",
+                SettingsRepository.KEY_OPENCODE_GO_MODEL to "catalog-model",
+                SettingsRepository.KEY_OPENCODE_GO_MODEL_PROTOCOL to stored,
+            )
+            val c = resolver.get(LlmConnectionResolver.ID_OPENCODE_GO)!!
+            assertEquals("stored $stored", protocol, c.protocol)
+            assertEquals("stored $stored", baseUrl, c.baseUrl)
+            assertEquals("catalog-model", c.model)
+        }
+        assertEquals(
+            "https://opencode.ai/inference/go/anthropic/v1",
+            LlmConnectionResolver.OPENCODE_GO_ANTHROPIC_BASE_URL,
+        )
+        assertEquals(
+            "https://opencode.ai/inference/go/google/v1beta",
+            LlmConnectionResolver.OPENCODE_GO_GEMINI_BASE_URL,
+        )
+    }
+
+    @Test
+    fun `opencode go blank or unknown stored protocol falls back to chat completions`() = runTest {
+        for (stored in listOf("", "interactions", "   ")) {
+            stub(
+                SettingsRepository.KEY_OPENCODE_GO_API_KEY to "oc-key",
+                SettingsRepository.KEY_OPENCODE_GO_MODEL_PROTOCOL to stored,
+            )
+            val c = resolver.get(LlmConnectionResolver.ID_OPENCODE_GO)!!
+            assertEquals("stored '$stored'", LlmWireProtocol.CHAT_COMPLETIONS, c.protocol)
+            assertEquals("stored '$stored'", LlmConnectionResolver.OPENCODE_GO_BASE_URL, c.baseUrl)
+        }
+        // Wire names are case-insensitive and trimmed before matching.
+        stub(
+            SettingsRepository.KEY_OPENCODE_GO_API_KEY to "oc-key",
+            SettingsRepository.KEY_OPENCODE_GO_MODEL_PROTOCOL to " Responses ",
+        )
+        assertEquals(
+            LlmWireProtocol.RESPONSES,
+            resolver.get(LlmConnectionResolver.ID_OPENCODE_GO)!!.protocol,
+        )
+    }
+
+    @Test
+    fun `non opencode slots always resolve to the chat completions protocol`() = runTest {
+        stub(
+            SettingsRepository.KEY_OPENROUTER_API_KEY to "sk",
+            SettingsRepository.KEY_OPENROUTER_MODEL to "m",
+            SettingsRepository.KEY_GOOGLE_API_KEY to "g",
+            SettingsRepository.KEY_CUSTOM_BASE_URL to "https://x/v1",
+            SettingsRepository.KEY_CUSTOM_API_KEY to "ck",
+            SettingsRepository.KEY_CUSTOM_MODEL to "cm",
+            SettingsRepository.KEY_OPENCODE_GO_MODEL_PROTOCOL to "messages",
+        )
+        assertEquals(
+            LlmWireProtocol.CHAT_COMPLETIONS,
+            resolver.get(LlmConnectionResolver.ID_OPENROUTER)!!.protocol,
+        )
+        assertEquals(
+            LlmWireProtocol.CHAT_COMPLETIONS,
+            resolver.get(LlmConnectionResolver.ID_GOOGLE)!!.protocol,
+        )
+        assertEquals(
+            LlmWireProtocol.CHAT_COMPLETIONS,
+            resolver.get(LlmConnectionResolver.ID_CUSTOM)!!.protocol,
+        )
+    }
+
+    @Test
     fun `opencode go without a key is not configured even with a model`() = runTest {
         stub(SettingsRepository.KEY_OPENCODE_GO_MODEL to "kimi-k3")
         assertNull(resolver.get(LlmConnectionResolver.ID_OPENCODE_GO))

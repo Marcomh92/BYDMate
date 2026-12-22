@@ -2,6 +2,7 @@ package com.bydmate.app.assistant.llm
 
 import com.bydmate.app.agent.LlmConnection
 import com.bydmate.app.agent.LlmConnectionResolver
+import com.bydmate.app.agent.LlmWireProtocol
 import com.bydmate.app.assistant.core.AssistantBudgets
 import com.bydmate.app.data.remote.OpenRouterClient
 import io.mockk.coEvery
@@ -25,13 +26,19 @@ import java.util.concurrent.TimeUnit
 @Suppress("LargeClass") // one suite per wire contract, sharing the MockWebServer/resolver wiring
 class OpenAiCompatLlmClientTest {
 
-    private fun connection(id: String, server: MockWebServer, model: String = "test-model"): LlmConnection =
+    private fun connection(
+        id: String,
+        server: MockWebServer,
+        model: String = "test-model",
+        protocol: LlmWireProtocol = LlmWireProtocol.CHAT_COMPLETIONS,
+    ): LlmConnection =
         LlmConnection(
             id = id,
             label = id,
             baseUrl = server.url("/").toString().trimEnd('/'),
             apiKey = "test-key",
             model = model,
+            protocol = protocol,
         )
 
     private fun resolver(primary: LlmConnection?, fallback: LlmConnection?): LlmConnectionResolver {
@@ -960,5 +967,210 @@ class OpenAiCompatLlmClientTest {
         // Google keeps its reasoning knob; the boundary is the slot, not the effort setting.
         val google = LlmWire.providerExtras(conn(LlmConnectionResolver.ID_GOOGLE), "high", withTools = true)!!
         assertEquals("high", google.getString("reasoning_effort"))
+    }
+
+    // --- OpenCode Go native wires ---------------------------------------------------
+
+    @Test
+    fun `responses model streams over the responses endpoint with session headers`() = runBlocking {
+        MockWebServer().use { server ->
+            server.enqueue(
+                MockResponse()
+                    .setHeader("Content-Type", "text/event-stream")
+                    .setBody(
+                        "event: response.output_text.delta\n" +
+                            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hel\"}\n\n" +
+                            "event: response.output_text.delta\n" +
+                            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"lo\"}\n\n" +
+                            "event: response.completed\n" +
+                            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":9,\"output_tokens\":2}}}\n\n",
+                    ),
+            )
+            val conn = connection(
+                LlmConnectionResolver.ID_OPENCODE_GO,
+                server,
+                model = "muse-ember-1.1",
+                protocol = LlmWireProtocol.RESPONSES,
+            )
+            val client = client(resolver(conn, null))
+
+            val events = client.stream(baseRequest(sessionId = "conv-1")).toList()
+
+            assertEquals(listOf("Hel", "lo"), events.filterIsInstance<LlmEvent.TextDelta>().map { it.text })
+            val finish = events.filterIsInstance<LlmEvent.Finish>().single()
+            assertEquals("stop", finish.finishReason)
+            assertEquals(LlmWireProtocol.RESPONSES, finish.route!!.protocol)
+            assertEquals("muse-ember-1.1", finish.route.model)
+            assertEquals(9, events.filterIsInstance<LlmEvent.Usage>().single().usage.promptTokens)
+
+            val req = server.takeRequest(5, TimeUnit.SECONDS)!!
+            assertEquals("/responses", req.path)
+            assertEquals("ses_conv1", req.getHeader("x-opencode-session"))
+            assertTrue(req.getHeader("User-Agent")!!.startsWith("BYDMate/"))
+            val body = JSONObject(req.body.readUtf8())
+            assertEquals("muse-ember-1.1", body.getString("model"))
+            assertFalse(body.getBoolean("store"))
+            assertTrue(body.getBoolean("stream"))
+            assertTrue(body.has("include"))
+            assertFalse(body.has("session_id"))
+            assertFalse(body.has("temperature"))
+        }
+    }
+
+    private fun responsesRecoveryRequest(): LlmRequest {
+        val tools = listOf(LlmTool("get_weather", "Weather", JSONObject("""{"type":"object","properties":{}}""")))
+        val reasoningMetadata = LlmProviderMetadata(
+            route = LlmRoute(
+                LlmConnectionResolver.ID_OPENCODE_GO,
+                "muse-ember-1.1",
+                LlmWireProtocol.RESPONSES,
+            ),
+            messageFields = JSONObject().put(
+                ResponsesCodec.KEY_REASONING,
+                org.json.JSONArray().put(
+                    JSONObject().put("type", "reasoning").put("encrypted_content", "enc-1"),
+                ),
+            ),
+        )
+        return baseRequest(
+            messages = listOf(
+                LlmMessage.Assistant(
+                    content = null,
+                    toolCalls = listOf(LlmToolCall("call_1", "get_weather", """{"city":"Oslo"}""")),
+                    metadata = reasoningMetadata,
+                ),
+                LlmMessage.Tool("call_1", """{"temp":3}"""),
+            ),
+            tools = tools,
+        )
+    }
+
+    @Test
+    fun `responses http 400 rungs drop the include then replay metadata and tool choice`() = runBlocking {
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setResponseCode(400).setBody("bad request"))
+            server.enqueue(MockResponse().setResponseCode(400).setBody("still bad"))
+            server.enqueue(
+                MockResponse()
+                    .setHeader("Content-Type", "text/event-stream")
+                    .setBody(
+                        "event: response.output_text.delta\n" +
+                            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Recovered\"}\n\n" +
+                            "event: response.completed\n" +
+                            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n",
+                    ),
+            )
+            val conn = connection(
+                LlmConnectionResolver.ID_OPENCODE_GO,
+                server,
+                model = "muse-ember-1.1",
+                protocol = LlmWireProtocol.RESPONSES,
+            )
+            val client = client(resolver(conn, null))
+            val request = responsesRecoveryRequest()
+
+            val events = client.stream(request).toList()
+
+            assertTrue(events.filterIsInstance<LlmEvent.TextDelta>().any { it.text == "Recovered" })
+            assertEquals("initial attempt plus two recovery rungs", 3, server.requestCount)
+            val firstBody = server.takeRequest(5, TimeUnit.SECONDS)!!.body.readUtf8()
+            assertTrue(firstBody.contains("reasoning.encrypted_content"))
+            assertTrue(firstBody.contains("enc-1"))
+            assertTrue(firstBody.contains("\"tool_choice\":\"auto\""))
+            val secondBody = server.takeRequest(5, TimeUnit.SECONDS)!!.body.readUtf8()
+            assertFalse("plain rung drops the include", secondBody.contains("reasoning.encrypted_content"))
+            assertTrue("plain rung still replays reasoning", secondBody.contains("enc-1"))
+            assertTrue(secondBody.contains("\"tool_choice\":\"auto\""))
+            val thirdBody = server.takeRequest(5, TimeUnit.SECONDS)!!.body.readUtf8()
+            assertFalse(thirdBody.contains("enc-1"))
+            assertFalse(thirdBody.contains("tool_choice"))
+            assertTrue("the tools array itself survives", thirdBody.contains("get_weather"))
+        }
+    }
+
+    @Test
+    fun `messages model streams over the messages endpoint`() = runBlocking {
+        MockWebServer().use { server ->
+            server.enqueue(
+                MockResponse()
+                    .setHeader("Content-Type", "text/event-stream")
+                    .setBody(
+                        "event: message_start\n" +
+                            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":12}}}\n\n" +
+                            "event: content_block_start\n" +
+                            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" +
+                            "event: content_block_delta\n" +
+                            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Done\"}}\n\n" +
+                            "event: message_delta\n" +
+                            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":3}}\n\n" +
+                            "event: message_stop\n" +
+                            "data: {\"type\":\"message_stop\"}\n\n",
+                    ),
+            )
+            val conn = connection(
+                LlmConnectionResolver.ID_OPENCODE_GO,
+                server,
+                model = "claude-haiku-5-5",
+                protocol = LlmWireProtocol.MESSAGES,
+            )
+            val client = client(resolver(conn, null))
+
+            val events = client.stream(baseRequest()).toList()
+
+            assertEquals(listOf("Done"), events.filterIsInstance<LlmEvent.TextDelta>().map { it.text })
+            val finish = events.filterIsInstance<LlmEvent.Finish>().single()
+            assertEquals("stop", finish.finishReason)
+            assertEquals(LlmWireProtocol.MESSAGES, finish.route!!.protocol)
+            assertEquals(12, events.filterIsInstance<LlmEvent.Usage>().single().usage.promptTokens)
+
+            val req = server.takeRequest(5, TimeUnit.SECONDS)!!
+            assertEquals("/messages", req.path)
+            val body = JSONObject(req.body.readUtf8())
+            assertEquals("claude-haiku-5-5", body.getString("model"))
+            assertEquals(1024, body.getInt("max_tokens"))
+            assertTrue(body.getBoolean("stream"))
+        }
+    }
+
+    @Test
+    fun `gemini model streams over the generate content endpoint with thought parts hidden`() = runBlocking {
+        MockWebServer().use { server ->
+            server.enqueue(
+                MockResponse()
+                    .setHeader("Content-Type", "text/event-stream")
+                    .setBody(
+                        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"thought\":true,\"text\":\"secret\"},{\"text\":\"Hel\"}]}}]}\n\n" +
+                            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"get_weather\",\"args\":{\"city\":\"Oslo\"}}}]}}]}\n\n" +
+                            "data: {\"candidates\":[{\"content\":{\"parts\":[]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":8,\"candidatesTokenCount\":4}}\n\n",
+                    ),
+            )
+            val conn = connection(
+                LlmConnectionResolver.ID_OPENCODE_GO,
+                server,
+                model = "gemini-4-argon",
+                protocol = LlmWireProtocol.GENERATE_CONTENT,
+            )
+            val client = client(resolver(conn, null))
+
+            val events = client.stream(baseRequest()).toList()
+
+            assertEquals(
+                listOf("Hel"),
+                events.filterIsInstance<LlmEvent.TextDelta>().map { it.text },
+            )
+            val calls = events.filterIsInstance<LlmEvent.ToolCallsComplete>().single().toolCalls
+            assertEquals(listOf("call_g0"), calls.map { it.id })
+            val finish = events.filterIsInstance<LlmEvent.Finish>().single()
+            assertEquals("stop", finish.finishReason)
+            assertEquals(LlmWireProtocol.GENERATE_CONTENT, finish.route!!.protocol)
+            val parts = finish.metadata!!.messageFields!!.getJSONArray(GeminiCodec.KEY_PARTS)
+            assertEquals(3, parts.length())
+
+            val req = server.takeRequest(5, TimeUnit.SECONDS)!!
+            assertEquals("/models/gemini-4-argon:streamGenerateContent?alt=sse", req.path)
+            val body = JSONObject(req.body.readUtf8())
+            assertTrue(body.getJSONObject("generationConfig").has("maxOutputTokens"))
+            assertFalse(body.has("model"))
+        }
     }
 }

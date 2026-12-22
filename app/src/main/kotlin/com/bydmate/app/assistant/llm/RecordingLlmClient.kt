@@ -20,11 +20,12 @@ import kotlinx.coroutines.flow.onEach
  * unchanged, and the delegate's retries, fallbacks and cancellation run exactly as without the
  * decorator. The decorator only observes: it accumulates [LlmEvent.TextDelta] text, takes token
  * counts from [LlmEvent.Usage], and on [LlmEvent.Finish] captures the finish reason, route,
- * upstream and the reasoning text extracted from `metadata.messageFields.reasoning_details` (via
- * [SessionTranscriptSanitizer.extractReasoningDetailed], sanitized and capped; an empty list when
- * absent, which is not distinguished from reasoning that was blank or filtered out, plus the
- * `reasoningRedacted` flag) and the provider metadata size in bytes. No raw metadata blob, header
- * or API key is kept.
+ * upstream and the readable reasoning text extracted from the provider metadata
+ * (`reasoning_details`, plus the native OpenCode Go keys `_responses_reasoning`,
+ * `_messages_thinking` and `_gemini_parts`; via [SessionTranscriptSanitizer.extractReasoningDetailed],
+ * sanitized and capped; an empty list when absent, which is not distinguished from reasoning that
+ * was blank or filtered out, plus the `reasoningRedacted` flag) and the provider metadata size in
+ * bytes. No raw metadata blob, header or API key is kept.
  *
  * A failed round (any thrown error except cancellation, e.g. [LlmError.Http]) is reported as one
  * capture with the mapped [AssistantFailure], sanitized error message, its `errorMessageRedacted`

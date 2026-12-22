@@ -1,9 +1,14 @@
 package com.bydmate.app.assistant.llm
 
+import com.bydmate.app.agent.LlmWireProtocol
 import org.json.JSONObject
 
-/** Connection slot plus model that identifies one provider route for metadata replay. */
-data class LlmRoute(val connectionId: String, val model: String)
+/** Connection slot, model and wire protocol that identify one provider route for metadata replay. */
+data class LlmRoute(
+    val connectionId: String,
+    val model: String,
+    val protocol: LlmWireProtocol = LlmWireProtocol.CHAT_COMPLETIONS,
+)
 
 /** One tool call requested by the model; [arguments] is the raw JSON argument string. */
 data class LlmToolCall(val id: String, val name: String, val arguments: String)
@@ -15,8 +20,12 @@ data class LlmToolCall(val id: String, val name: String, val arguments: String)
  * other connection, model or upstream (for example after a fallback).
  *
  * @property messageFields Assistant-message fields as received except `role`, `content` and
- *   `tool_calls`. For OpenRouter this holds `reasoning_details` with the stream deltas
- *   concatenated in order. Null when the provider sent no extra message fields.
+ *   `tool_calls`. For OpenRouter chat-completions this holds `reasoning_details` with the
+ *   stream deltas concatenated in order; OpenCode Go native codecs keep replayable reasoning
+ *   under `_responses_reasoning` (Responses), `_messages_thinking` (Messages) and
+ *   `_gemini_parts` (Gemini generate-content). Null when the provider sent no extra message
+ *   fields. Whether these fields survive commit and are replayed is gated by the route/upstream
+ *   rule and [LlmStripPolicy].
  * @property toolCallFields Extra fields per tool call id as received except `id`, `type` and
  *   `function`. For Google direct this holds `extra_content.google.thought_signature` on the
  *   call that carried it. Calls without extra fields are absent.

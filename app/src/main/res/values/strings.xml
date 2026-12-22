@@ -1822,6 +1822,7 @@
     <string name="settings_opencode_go_model_pick" tools:ignore="MissingTranslation">Выбрать модель</string>
     <string name="settings_opencode_go_model_selected" tools:ignore="MissingTranslation">Модель: %1$s</string>
     <string name="settings_opencode_go_model_hint" tools:ignore="MissingTranslation">По умолчанию %1$s.</string>
+    <string name="settings_opencode_go_model_region_note" tools:ignore="MissingTranslation">В некоторых регионах модель может быть недоступна.</string>
     <string name="settings_conn_check">Проверить</string>
     <string name="settings_conn_checking">Проверяю…</string>
     <string name="settings_custom_hint">Любой OpenAI-совместимый API. Пресет подставляет адрес и модель, ключ свой.</string>
@@ -2905,7 +2906,7 @@
     <string name="setup_conn_google_desc">Бесплатный дневной лимит от Google.</string>
     <string name="setup_conn_google_warn">Работает не во всех странах: где Google закрыл доступ, ключ не подключится.</string>
     <string name="setup_conn_opencode_go_title" tools:ignore="MissingTranslation">OpenCode Go</string>
-    <string name="setup_conn_opencode_go_desc" tools:ignore="MissingTranslation">Модели GLM, Kimi, MiniMax, HY и Step по подписке OpenCode Go.</string>
+    <string name="setup_conn_opencode_go_desc" tools:ignore="MissingTranslation">Модели GLM, Kimi, MiniMax, HY, Step, Muse, Claude, GPT, Grok и Gemini по подписке OpenCode Go.</string>
     <string name="setup_conn_opencode_go_no_key_prompt" tools:ignore="MissingTranslation">Нет ключа? Нажмите, на экране появится код: телефон откроет сайт OpenCode, где войдите и создайте ключ Go.</string>
     <string name="setup_conn_opencode_go_no_key_qr_hint" tools:ignore="MissingTranslation">Наведите камеру телефона: откроется сайт OpenCode для входа и создания ключа Go</string>
     <string name="setup_conn_custom_title">Своё подключение</string>

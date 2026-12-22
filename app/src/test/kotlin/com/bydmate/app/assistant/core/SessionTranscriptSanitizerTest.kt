@@ -1,7 +1,10 @@
 package com.bydmate.app.assistant.core
 
+import com.bydmate.app.assistant.llm.GeminiCodec
 import com.bydmate.app.assistant.llm.LlmProviderMetadata
 import com.bydmate.app.assistant.llm.LlmRoute
+import com.bydmate.app.assistant.llm.MessagesCodec
+import com.bydmate.app.assistant.llm.ResponsesCodec
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -217,5 +220,327 @@ class SessionTranscriptSanitizerTest {
         assertEquals("entry 0", capped.entries.first())
         assertEquals("entry 15", capped.entries.last())
         assertFalse(capped.redacted)
+    }
+
+    @Test
+    fun `extractReasoningDetailed reads responses summary entries`() {
+        val items = JSONArray()
+            .put(JSONObject().put("summary", JSONArray().put("plain responses summary")))
+            .put(
+                JSONObject()
+                    .put(
+                        "summary",
+                        JSONArray()
+                            .put(JSONObject().put("text", "responses text").put("encrypted_content", "ENCRYPTEDSECRET"))
+                            .put(JSONObject().put("text", "").put("summary", "responses summary fallback"))
+                            .put(JSONObject().put("text", "  ").put("content", "responses content fallback")),
+                    )
+                    .put("encrypted_content", "ITEMSECRET"),
+            )
+            .put(
+                JSONObject().put(
+                    "summary",
+                    JSONArray()
+                        .put(42)
+                        .put(true)
+                        .put(JSONArray().put("nested"))
+                        .put(JSONObject().put("text", 123).put("summary", "responses after wrong-type text"))
+                        .put(
+                            JSONObject().put("text", JSONObject().put("nested", "x"))
+                                .put("content", "responses after object text"),
+                        )
+                        .put("   ")
+                        .put(JSONObject().put("text", true)),
+                ),
+            )
+        val extracted = SessionTranscriptSanitizer.extractReasoningDetailed(
+            LlmProviderMetadata(
+                route = LlmRoute("conn-a", "model-a"),
+                messageFields = JSONObject().put(ResponsesCodec.KEY_REASONING, items),
+            ),
+        )
+        assertEquals(
+            listOf(
+                "plain responses summary",
+                "responses text",
+                "responses summary fallback",
+                "responses content fallback",
+                "responses after wrong-type text",
+                "responses after object text",
+            ),
+            extracted.entries,
+        )
+        assertFalse(extracted.redacted)
+        assertFalse(extracted.entries.joinToString(" ").contains("SECRET"))
+    }
+
+    @Test
+    fun `extractReasoningDetailed never reads encrypted content or item level text from responses items`() {
+        val items = JSONArray()
+            .put(JSONObject().put("summary", "not an array"))
+            .put(JSONObject().put("encrypted_content", "only encrypted"))
+            .put(JSONObject().put("summary", JSONArray()).put("encrypted_content", "EMPTYSECRET"))
+            .put(JSONObject().put("summary", JSONObject.NULL).put("encrypted_content", "NULLSECRET"))
+            .put(
+                JSONObject().put("type", "reasoning").put("text", "item level text")
+                    .put("content", "item level content").put("summary", JSONArray()),
+            )
+            .put("non-object item")
+            .put(42)
+            .put(JSONObject.NULL)
+            .put(
+                JSONObject().put(
+                    "summary",
+                    JSONArray()
+                        .put(42)
+                        .put(true)
+                        .put(JSONArray().put("nested"))
+                        .put("   ")
+                        .put(JSONObject().put("text", true)),
+                ),
+            )
+        val extracted = SessionTranscriptSanitizer.extractReasoningDetailed(
+            LlmProviderMetadata(
+                route = LlmRoute("conn-a", "model-a"),
+                messageFields = JSONObject().put(ResponsesCodec.KEY_REASONING, items),
+            ),
+        )
+        assertEquals(ExtractedReasoning(emptyList(), false), extracted)
+    }
+
+    @Test
+    fun `extractReasoningDetailed reads only thinking blocks and never reads redacted signature or data`() {
+        val blocks = JSONArray()
+            .put(
+                JSONObject().put("type", "thinking").put("thinking", "messages thinking")
+                    .put("signature", "SIGSECRET"),
+            )
+            .put(
+                JSONObject().put("type", "redacted_thinking").put("thinking", "redacted block text")
+                    .put("data", "DATASECRET"),
+            )
+            .put(JSONObject().put("type", "text").put("thinking", "text block thinking"))
+            .put(JSONObject().put("thinking", "missing type thinking"))
+            .put(JSONObject().put("type", 42).put("thinking", "numeric type thinking"))
+            .put(JSONObject().put("type", "thinking").put("thinking", "   "))
+            .put(JSONObject().put("type", "thinking").put("thinking", 42))
+            .put(JSONObject().put("type", "thinking").put("thinking", JSONObject().put("nested", "x")))
+            .put(JSONObject().put("type", "thinking").put("thinking", JSONArray().put("nested")))
+            .put(JSONObject().put("type", "thinking").put("thinking", true))
+            .put("non-object block")
+            .put(42)
+            .put(JSONObject.NULL)
+            .put(
+                JSONObject().put("type", "thinking").put("signature", "SIGONLY")
+                    .put("data", "DATAONLY"),
+            )
+            .put(JSONObject().put("type", "thinking").put("thinking", "second messages thinking"))
+        val extracted = SessionTranscriptSanitizer.extractReasoningDetailed(
+            LlmProviderMetadata(
+                route = LlmRoute("conn-a", "model-a"),
+                messageFields = JSONObject().put(MessagesCodec.KEY_THINKING, blocks),
+            ),
+        )
+        assertEquals(listOf("messages thinking", "second messages thinking"), extracted.entries)
+        assertFalse(extracted.redacted)
+        val joined = extracted.entries.joinToString(" ")
+        assertFalse(joined.contains("SECRET"))
+        assertFalse(joined.contains("redacted block text"))
+        assertFalse(joined.contains("ONLY"))
+    }
+
+    @Test
+    fun `extractReasoningDetailed reads only thought gemini parts without functionCall and ignores signatures`() {
+        val parts = JSONArray()
+            .put(
+                JSONObject().put("thought", true).put("text", "gemini thought")
+                    .put("thoughtSignature", "SIGSECRET"),
+            )
+            .put(JSONObject().put("thought", true).put("text", "   "))
+            .put(JSONObject().put("text", "normal answer text"))
+            .put(JSONObject().put("thought", false).put("text", "unthought text"))
+            .put(
+                JSONObject().put("thought", true).put("text", "tool thought text")
+                    .put("functionCall", JSONObject().put("name", "weather")),
+            )
+            .put(JSONObject().put("thought", true).put("thoughtSignature", "SIGONLY"))
+            .put(JSONObject().put("thought", true).put("text", 42))
+            .put(JSONObject().put("thought", true).put("text", JSONObject().put("nested", "x")))
+            .put(JSONObject().put("thought", true).put("text", JSONArray().put("nested")))
+            .put(JSONObject().put("thought", true).put("text", true))
+            .put("non-object part")
+            .put(42)
+            .put(JSONObject.NULL)
+            .put(JSONObject().put("thought", true).put("text", "second gemini thought"))
+        val extracted = SessionTranscriptSanitizer.extractReasoningDetailed(
+            LlmProviderMetadata(
+                route = LlmRoute("conn-a", "model-a"),
+                messageFields = JSONObject().put(GeminiCodec.KEY_PARTS, parts),
+            ),
+        )
+        assertEquals(listOf("gemini thought", "second gemini thought"), extracted.entries)
+        assertFalse(extracted.redacted)
+        val joined = extracted.entries.joinToString(" ")
+        assertFalse(joined.contains("SECRET"))
+        assertFalse(joined.contains("normal answer"))
+        assertFalse(joined.contains("tool thought"))
+    }
+
+    @Test
+    fun `extractReasoningDetailed skips wrong-type reasoning_details text fields and falls back`() {
+        val details = JSONArray()
+            .put(JSONObject().put("text", 42).put("summary", "details summary after numeric text"))
+            .put(JSONObject().put("text", JSONArray().put("nested")).put("content", "details content after array text"))
+            .put(JSONObject().put("text", JSONObject().put("nested", "x")).put("summary", 7).put("content", true))
+            .put(JSONObject().put("text", true))
+            .put(JSONObject().put("summary", JSONObject().put("nested", "x")))
+            .put("plain details entry")
+        val extracted = SessionTranscriptSanitizer.extractReasoningDetailed(
+            LlmProviderMetadata(
+                route = LlmRoute("conn-a", "model-a"),
+                messageFields = JSONObject().put("reasoning_details", details),
+            ),
+        )
+        assertEquals(
+            listOf("details summary after numeric text", "details content after array text", "plain details entry"),
+            extracted.entries,
+        )
+        assertFalse(extracted.redacted)
+    }
+
+    @Test
+    fun `extractReasoningDetailed returns empty for empty fields empty arrays and wrong-type top-level fields`() {
+        val empty = ExtractedReasoning(emptyList(), false)
+        assertEquals(
+            empty,
+            SessionTranscriptSanitizer.extractReasoningDetailed(
+                LlmProviderMetadata(LlmRoute("conn-a", "model-a"), JSONObject()),
+            ),
+        )
+        assertEquals(
+            empty,
+            SessionTranscriptSanitizer.extractReasoningDetailed(
+                LlmProviderMetadata(
+                    route = LlmRoute("conn-a", "model-a"),
+                    messageFields = JSONObject()
+                        .put("reasoning_details", JSONArray())
+                        .put(ResponsesCodec.KEY_REASONING, JSONArray())
+                        .put(MessagesCodec.KEY_THINKING, JSONArray())
+                        .put(GeminiCodec.KEY_PARTS, JSONArray()),
+                ),
+            ),
+        )
+        assertEquals(
+            empty,
+            SessionTranscriptSanitizer.extractReasoningDetailed(
+                LlmProviderMetadata(
+                    route = LlmRoute("conn-a", "model-a"),
+                    messageFields = JSONObject()
+                        .put("reasoning_details", "not an array")
+                        .put(ResponsesCodec.KEY_REASONING, JSONObject())
+                        .put(MessagesCodec.KEY_THINKING, 42)
+                        .put(GeminiCodec.KEY_PARTS, true),
+                ),
+            ),
+        )
+    }
+
+    @Test
+    fun `extractReasoningDetailed preserves deterministic order across all four sources`() {
+        val fields = JSONObject()
+            .put(GeminiCodec.KEY_PARTS, JSONArray().put(JSONObject().put("thought", true).put("text", "gemini entry")))
+            .put(
+                MessagesCodec.KEY_THINKING,
+                JSONArray().put(JSONObject().put("type", "thinking").put("thinking", "messages entry")),
+            )
+            .put(
+                ResponsesCodec.KEY_REASONING,
+                JSONArray().put(JSONObject().put("summary", JSONArray().put("responses entry"))),
+            )
+            .put("reasoning_details", JSONArray().put("details entry"))
+        val metadata = LlmProviderMetadata(route = LlmRoute("conn-a", "model-a"), messageFields = fields)
+        val extracted = SessionTranscriptSanitizer.extractReasoningDetailed(metadata)
+        assertEquals(
+            listOf("details entry", "responses entry", "messages entry", "gemini entry"),
+            extracted.entries,
+        )
+        assertFalse(extracted.redacted)
+        assertEquals(extracted.entries, SessionTranscriptSanitizer.extractReasoning(metadata))
+    }
+
+    @Test
+    fun `extractReasoningDetailed enforces the shared entry cap across all four sources`() {
+        val details = JSONArray()
+        repeat(10) { index -> details.put("detail $index") }
+        val responses = JSONArray()
+        repeat(4) { index ->
+            responses.put(JSONObject().put("summary", JSONArray().put("responses $index")))
+        }
+        val messages = JSONArray()
+        repeat(4) { index ->
+            messages.put(JSONObject().put("type", "thinking").put("thinking", "messages $index"))
+        }
+        val gemini = JSONArray()
+        repeat(4) { index ->
+            gemini.put(JSONObject().put("thought", true).put("text", "gemini $index"))
+        }
+        val extracted = SessionTranscriptSanitizer.extractReasoningDetailed(
+            LlmProviderMetadata(
+                route = LlmRoute("conn-a", "model-a"),
+                messageFields = JSONObject()
+                    .put("reasoning_details", details)
+                    .put(ResponsesCodec.KEY_REASONING, responses)
+                    .put(MessagesCodec.KEY_THINKING, messages)
+                    .put(GeminiCodec.KEY_PARTS, gemini),
+            ),
+        )
+        assertEquals(16, extracted.entries.size)
+        assertEquals("detail 0", extracted.entries.first())
+        assertEquals("detail 9", extracted.entries[9])
+        assertEquals("responses 0", extracted.entries[10])
+        assertEquals("responses 3", extracted.entries[13])
+        assertEquals("messages 0", extracted.entries[14])
+        assertEquals("messages 1", extracted.entries.last())
+        assertFalse(extracted.entries.any { entry -> entry.startsWith("gemini") })
+    }
+
+    @Test
+    fun `extractReasoningDetailed masks and caps native reasoning text and propagates redacted`() {
+        val fields = JSONObject()
+            .put(
+                ResponsesCodec.KEY_REASONING,
+                JSONArray().put(
+                    JSONObject().put(
+                        "summary",
+                        JSONArray().put(JSONObject().put("text", "call 06 12345678 " + "x".repeat(3000))),
+                    ),
+                ),
+            )
+            .put(
+                MessagesCodec.KEY_THINKING,
+                JSONArray().put(JSONObject().put("type", "thinking").put("thinking", "bel 06 12345678 na")),
+            )
+            .put(
+                GeminiCodec.KEY_PARTS,
+                JSONArray().put(JSONObject().put("thought", true).put("text", "gemini bel 06 12345678 na")),
+            )
+        val metadata = LlmProviderMetadata(route = LlmRoute("conn-a", "model-a"), messageFields = fields)
+        val extracted = SessionTranscriptSanitizer.extractReasoningDetailed(metadata)
+        assertEquals(3, extracted.entries.size)
+        assertEquals(2000, extracted.entries.first().length)
+        assertTrue(extracted.entries.first().endsWith("..."))
+        assertTrue(extracted.entries.first().contains("<phone>"))
+        assertFalse(extracted.entries.first().contains("12345678"))
+        assertEquals("bel <phone> na", extracted.entries[1])
+        assertEquals("gemini bel <phone> na", extracted.entries[2])
+        assertTrue(extracted.redacted)
+        assertEquals(extracted.entries, SessionTranscriptSanitizer.extractReasoning(metadata))
+    }
+
+    @Test
+    fun `native reasoning metadata key literals match codec constants`() {
+        assertEquals("_responses_reasoning", ResponsesCodec.KEY_REASONING)
+        assertEquals("_messages_thinking", MessagesCodec.KEY_THINKING)
+        assertEquals("_gemini_parts", GeminiCodec.KEY_PARTS)
     }
 }

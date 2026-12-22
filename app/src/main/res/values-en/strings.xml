@@ -1675,6 +1675,7 @@
     <string name="settings_opencode_go_model_pick" tools:ignore="MissingTranslation">Pick a model</string>
     <string name="settings_opencode_go_model_selected" tools:ignore="MissingTranslation">Model: %1$s</string>
     <string name="settings_opencode_go_model_hint" tools:ignore="MissingTranslation">Default is %1$s.</string>
+    <string name="settings_opencode_go_model_region_note" tools:ignore="MissingTranslation">Some regions may refuse this model.</string>
     <string name="settings_conn_check">Check</string>
     <string name="settings_conn_checking">Checking…</string>
     <string name="settings_custom_hint">Any OpenAI-compatible API. A preset fills in the URL and model, bring your own key.</string>
@@ -2734,7 +2735,7 @@
     <string name="setup_conn_google_desc">Free daily quota from Google.</string>
     <string name="setup_conn_google_warn">Not available in all countries: where Google blocks access, the key will not connect.</string>
     <string name="setup_conn_opencode_go_title" tools:ignore="MissingTranslation">OpenCode Go</string>
-    <string name="setup_conn_opencode_go_desc" tools:ignore="MissingTranslation">GLM, Kimi, MiniMax, HY and Step models through an OpenCode Go subscription.</string>
+    <string name="setup_conn_opencode_go_desc" tools:ignore="MissingTranslation">GLM, Kimi, MiniMax, HY, Step, Muse, Claude, GPT, Grok and Gemini models through an OpenCode Go subscription.</string>
     <string name="setup_conn_opencode_go_no_key_prompt" tools:ignore="MissingTranslation">No key yet? Tap to show a code that opens the OpenCode site; sign in there to create a Go key.</string>
     <string name="setup_conn_opencode_go_no_key_qr_hint" tools:ignore="MissingTranslation">Point your phone camera: the OpenCode site opens for signing in and creating a Go key</string>
     <string name="setup_conn_custom_title">Custom connection</string>

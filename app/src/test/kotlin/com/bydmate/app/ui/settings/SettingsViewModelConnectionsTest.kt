@@ -14,6 +14,8 @@ import com.bydmate.app.agent.CheckStatus
 import com.bydmate.app.agent.LlmConnection
 import com.bydmate.app.agent.LlmConnectionCheck
 import com.bydmate.app.agent.LlmConnectionResolver
+import com.bydmate.app.agent.LlmWireProtocol
+import com.bydmate.app.agent.OpenCodeGoModel
 import com.bydmate.app.agent.OpenCodeGoModels
 import com.bydmate.app.data.backup.BackupManager
 import com.bydmate.app.data.local.EnergyDataReader
@@ -1690,6 +1692,10 @@ class SettingsViewModelConnectionsTest {
 
         assertEquals("mimo-v2.6-pro", vm.uiState.value.openCodeGoModel)
         assertEquals("mimo-v2.6-pro", settingsDao.map[SettingsRepository.KEY_OPENCODE_GO_MODEL])
+        assertEquals(
+            "chat-completions",
+            settingsDao.map[SettingsRepository.KEY_OPENCODE_GO_MODEL_PROTOCOL],
+        )
         assertFalse(vm.uiState.value.showOpenCodeGoModelPicker)
         assertFalse(
             vm.uiState.value.connTestResults.containsKey(LlmConnectionResolver.ID_OPENCODE_GO),
@@ -1701,9 +1707,69 @@ class SettingsViewModelConnectionsTest {
         )
     }
 
+    @Test fun `selectOpenCodeGoModel resolves the protocol from loaded models over the pinned list`() = runTest {
+        val models = mockk<OpenCodeGoModels>(relaxed = true)
+        // The loaded protocol (RESPONSES) deliberately differs from the pinned protocol for the
+        // same id (CHAT_COMPLETIONS), so this test fails if the loaded list is ever ignored.
+        val loaded = listOf(
+            OpenCodeGoModel("glm-5.3-flash", "GLM-5.3-Flash", LlmWireProtocol.RESPONSES),
+        )
+        coEvery { models.fetch("oc-key") } returns loaded
+        val vm = buildViewModel(useRealResolver = true, openCodeGoModels = models)
+        settingsDao.map[SettingsRepository.KEY_OPENCODE_GO_API_KEY] = "oc-key"
+        testDispatcher.scheduler.advanceUntilIdle()
+        vm.reloadConnections()
+        testDispatcher.scheduler.advanceUntilIdle()
+        vm.showOpenCodeGoModelPicker()
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertEquals(loaded, vm.uiState.value.openCodeGoModels)
+
+        vm.selectOpenCodeGoModel("glm-5.3-flash")
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        assertEquals("glm-5.3-flash", settingsDao.map[SettingsRepository.KEY_OPENCODE_GO_MODEL])
+        assertEquals(
+            "responses",
+            settingsDao.map[SettingsRepository.KEY_OPENCODE_GO_MODEL_PROTOCOL],
+        )
+    }
+
+    @Test fun `selectOpenCodeGoModel falls back to the pinned protocol then to chat default`() = runTest {
+        val vm = buildViewModel(useRealResolver = true)
+        settingsDao.map[SettingsRepository.KEY_OPENCODE_GO_API_KEY] = "oc-key"
+        testDispatcher.scheduler.advanceUntilIdle()
+        vm.reloadConnections()
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        // Not in the (never loaded) picker list: the pinned catalog supplies the protocol.
+        vm.selectOpenCodeGoModel("gemini-4-argon")
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertEquals("gemini-4-argon", settingsDao.map[SettingsRepository.KEY_OPENCODE_GO_MODEL])
+        assertEquals(
+            "generate-content",
+            settingsDao.map[SettingsRepository.KEY_OPENCODE_GO_MODEL_PROTOCOL],
+        )
+
+        // Unknown anywhere: the stored protocol is the chat-completions default.
+        vm.selectOpenCodeGoModel("totally-unknown-model")
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertEquals(
+            "totally-unknown-model",
+            settingsDao.map[SettingsRepository.KEY_OPENCODE_GO_MODEL],
+        )
+        assertEquals(
+            "chat-completions",
+            settingsDao.map[SettingsRepository.KEY_OPENCODE_GO_MODEL_PROTOCOL],
+        )
+    }
+
     @Test fun `showOpenCodeGoModelPicker fetches models with the stored key`() = runTest {
         val models = mockk<OpenCodeGoModels>(relaxed = true)
-        coEvery { models.fetch("oc-key") } returns listOf("glm-5.3-flash", "kimi-k3")
+        val fetched = listOf(
+            OpenCodeGoModel("glm-5.3-flash", "GLM-5.3-Flash", LlmWireProtocol.CHAT_COMPLETIONS),
+            OpenCodeGoModel("kimi-k3", "Kimi K3", LlmWireProtocol.CHAT_COMPLETIONS),
+        )
+        coEvery { models.fetch("oc-key") } returns fetched
         val vm = buildViewModel(useRealResolver = true, openCodeGoModels = models)
         settingsDao.map[SettingsRepository.KEY_OPENCODE_GO_API_KEY] = "oc-key"
         testDispatcher.scheduler.advanceUntilIdle()
@@ -1713,7 +1779,7 @@ class SettingsViewModelConnectionsTest {
         vm.showOpenCodeGoModelPicker()
         testDispatcher.scheduler.advanceUntilIdle()
 
-        assertEquals(listOf("glm-5.3-flash", "kimi-k3"), vm.uiState.value.openCodeGoModels)
+        assertEquals(fetched, vm.uiState.value.openCodeGoModels)
         assertFalse(vm.uiState.value.openCodeGoModelsLoading)
         coVerify(exactly = 1) { models.fetch("oc-key") }
     }

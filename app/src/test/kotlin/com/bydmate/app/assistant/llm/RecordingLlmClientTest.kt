@@ -215,6 +215,42 @@ class RecordingLlmClientTest {
     }
 
     @Test
+    fun `stream captures native reasoning shapes masked and never records opaque blobs`() = runTest {
+        val thinking = JSONArray()
+            .put(
+                JSONObject().put("type", "thinking").put("thinking", "native 06 12345678")
+                    .put("signature", "SIGSECRET"),
+            )
+            .put(JSONObject().put("type", "redacted_thinking").put("data", "DATASECRET"))
+        val parts = JSONArray()
+            .put(JSONObject().put("thought", true).put("text", "gemini thought"))
+            .put(JSONObject().put("thoughtSignature", "GSIGSECRET").put("text", "normal answer"))
+        val metadata = LlmProviderMetadata(
+            route = LlmRoute("conn-a", "model-a"),
+            messageFields = JSONObject()
+                .put(MessagesCodec.KEY_THINKING, thinking)
+                .put(GeminiCodec.KEY_PARTS, parts),
+        )
+        val expected = listOf<LlmEvent>(
+            LlmEvent.TextDelta("answer"),
+            LlmEvent.Finish(finishReason = "stop", metadata = metadata),
+        )
+        val captures = mutableListOf<LlmRoundCapture>()
+        val client = recording(flowOf(*expected.toTypedArray()), LlmRoundSink { captures += it })
+
+        val events = client.stream(request("s1")).toList()
+
+        assertEquals(expected, events)
+        val capture = captures.single()
+        assertEquals(listOf("native <phone>", "gemini thought"), capture.reasoning)
+        assertTrue(capture.reasoningRedacted)
+        val joined = capture.reasoning.joinToString(" ")
+        assertFalse(joined.contains("12345678"))
+        assertFalse(joined.contains("SECRET"))
+        assertFalse(joined.contains("normal answer"))
+    }
+
+    @Test
     fun `a stream without finish still reports the observed round`() = runTest {
         val captures = mutableListOf<LlmRoundCapture>()
         val client = recording(flowOf(LlmEvent.TextDelta("only")), LlmRoundSink { captures += it })

@@ -10,7 +10,7 @@ import kotlinx.coroutines.ensureActive
 import javax.inject.Inject
 import javax.inject.Singleton
 
-/** One OpenAI-compatible LLM connection resolved from Settings. */
+/** One LLM connection resolved from Settings; [protocol] selects the wire family it is called on. */
 data class LlmConnection(
     val id: String,
     val label: String,
@@ -19,6 +19,8 @@ data class LlmConnection(
     val model: String,
     /** Raw JSON object merged into every request body; only the custom slot fills it (#167). */
     val extraJson: String = "",
+    /** Wire protocol the request is sent on; only OpenCode Go models use a non-chat wire. */
+    val protocol: LlmWireProtocol = LlmWireProtocol.CHAT_COMPLETIONS,
 )
 
 /**
@@ -61,13 +63,17 @@ class LlmConnectionResolver @Inject constructor(
         ID_OPENCODE_GO -> {
             val key = str(SettingsRepository.KEY_OPENCODE_GO_API_KEY)
             if (key.isBlank()) null
-            else LlmConnection(
-                ID_OPENCODE_GO,
-                "OpenCode Go",
-                OPENCODE_GO_BASE_URL,
-                key,
-                str(SettingsRepository.KEY_OPENCODE_GO_MODEL).ifBlank { DEFAULT_OPENCODE_GO_MODEL },
-            )
+            else {
+                val protocol = openCodeGoProtocol(settingsRepository)
+                LlmConnection(
+                    ID_OPENCODE_GO,
+                    "OpenCode Go",
+                    openCodeGoBaseUrl(protocol),
+                    key,
+                    str(SettingsRepository.KEY_OPENCODE_GO_MODEL).ifBlank { DEFAULT_OPENCODE_GO_MODEL },
+                    protocol = protocol,
+                )
+            }
         }
         ID_CUSTOM -> {
             val url = str(SettingsRepository.KEY_CUSTOM_BASE_URL).trim().trimEnd('/')
@@ -123,8 +129,28 @@ class LlmConnectionResolver @Inject constructor(
         const val OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
         const val GOOGLE_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
 
-        /** OpenCode Go chat-completions base; its model list lives at `/inference/go/v1/models`. */
+        /** OpenCode Go chat-completions and Responses base; messages live at `/anthropic/v1`. */
         const val OPENCODE_GO_BASE_URL = "https://opencode.ai/inference/go/openai/v1"
+        const val OPENCODE_GO_ANTHROPIC_BASE_URL = "https://opencode.ai/inference/go/anthropic/v1"
+        const val OPENCODE_GO_GEMINI_BASE_URL = "https://opencode.ai/inference/go/google/v1beta"
+
+        /** The wire base URL for an OpenCode Go model's [protocol]. */
+        fun openCodeGoBaseUrl(protocol: LlmWireProtocol): String = when (protocol) {
+            LlmWireProtocol.CHAT_COMPLETIONS,
+            LlmWireProtocol.RESPONSES,
+            -> OPENCODE_GO_BASE_URL
+            LlmWireProtocol.MESSAGES -> OPENCODE_GO_ANTHROPIC_BASE_URL
+            LlmWireProtocol.GENERATE_CONTENT -> OPENCODE_GO_GEMINI_BASE_URL
+        }
+
+        /**
+         * The stored OpenCode Go protocol; blank, unknown or absent values mean the chat
+         * completions wire (existing installs and the default model keep working unchanged).
+         */
+        suspend fun openCodeGoProtocol(settingsRepository: SettingsRepository): LlmWireProtocol =
+            LlmWireProtocol.fromWire(
+                settingsRepository.getString(SettingsRepository.KEY_OPENCODE_GO_MODEL_PROTOCOL, ""),
+            ) ?: LlmWireProtocol.CHAT_COMPLETIONS
 
         /** Default for new users only: the Lite tier, cheapest and fastest of the current line,
          *  which is what the voice path is tuned for. */

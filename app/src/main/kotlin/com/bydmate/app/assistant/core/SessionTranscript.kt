@@ -309,8 +309,6 @@ object SessionTranscriptSanitizer {
      */
     val REDACTED_ARG_TOOLS: Set<String> = setOf("contact_details", "call")
 
-    private const val KEY_REASONING_DETAILS = "reasoning_details"
-    private const val MAX_REASONING_ENTRIES = 16
     private const val CUT_MARK = "..."
     private const val REDACTED_MARK = "<redacted>"
     private const val PHONE_MARK = "<phone>"
@@ -404,41 +402,30 @@ object SessionTranscriptSanitizer {
     fun extractReasoning(metadata: LlmProviderMetadata?): List<String> = extractReasoningDetailed(metadata).entries
 
     /**
-     * Extracts the sanitized reasoning text from a round's provider metadata: only
-     * `messageFields.reasoning_details` is read, and only its first non-blank text-like field
-     * (`text`, then `summary`, then `content` of an object entry, or a plain string entry).
-     * Encrypted blobs (`data`) and every other provider field are ignored, so no metadata blob is
-     * ever stored. The entries are sanitized and empty when the provider sent no reasoning
-     * details; [ExtractedReasoning.redacted] is true when masking changed any entry.
+     * Extracts the sanitized reasoning text from a round's provider metadata. Readable text is
+     * read from four metadata shapes, in this order:
+     * - `messageFields.reasoning_details`: plain strings or objects, first non-blank of `text`,
+     *   `summary`, `content`;
+     * - `messageFields._responses_reasoning`: each reasoning item's `summary` array entries
+     *   (plain string or object `text`/`summary`/`content`); `encrypted_content` is never read;
+     * - `messageFields._messages_thinking`: `thinking` of `type == "thinking"` blocks;
+     *   `redacted_thinking`, `signature` and `data` are never read;
+     * - `messageFields._gemini_parts`: `text` of `thought == true` parts without a
+     *   `functionCall`; `thoughtSignature`, normal answer text and tool calls are skipped.
+     *
+     * Only these text fields are read, so no metadata blob is ever stored; entries share a
+     * 16-entry cap and are sanitized, and blank/malformed entries are skipped. The entries are
+     * empty when none of the shapes carries readable reasoning; [ExtractedReasoning.redacted] is
+     * true when masking changed any entry.
      */
     fun extractReasoningDetailed(metadata: LlmProviderMetadata?): ExtractedReasoning {
-        val details = metadata?.messageFields?.optJSONArray(KEY_REASONING_DETAILS)
-            ?: return ExtractedReasoning(emptyList(), redacted = false)
-        val entries = ArrayList<String>(details.length().coerceAtMost(MAX_REASONING_ENTRIES))
-        var redacted = false
-        var index = 0
-        while (entries.size < MAX_REASONING_ENTRIES && index < details.length()) {
-            val raw = reasoningTextOf(details.opt(index))
-            index += 1
-            val sanitized = raw?.let(::sanitizeText) ?: continue
-            if (sanitized.text.isNotBlank()) {
-                entries += sanitized.text
-                redacted = redacted || sanitized.redacted
-            }
-        }
-        return ExtractedReasoning(entries, redacted)
-    }
-
-    /**
-     * The first non-blank text-like field of one `reasoning_details` entry: a plain string entry
-     * as is, or `text`, then `summary`, then `content` of an object entry; null for anything else.
-     */
-    private fun reasoningTextOf(entry: Any?): String? = when (entry) {
-        is String -> entry.takeIf { it.isNotBlank() }
-        is JSONObject -> entry.stringFieldOrNull("text")?.takeIf { it.isNotBlank() }
-            ?: entry.stringFieldOrNull("summary")?.takeIf { it.isNotBlank() }
-            ?: entry.stringFieldOrNull("content")?.takeIf { it.isNotBlank() }
-        else -> null
+        val fields = metadata?.messageFields ?: return ExtractedReasoning(emptyList(), redacted = false)
+        val collector = ReasoningCollector()
+        collector.addAll(reasoningDetailsTexts(fields))
+        collector.addAll(responsesReasoningTexts(fields))
+        collector.addAll(messagesThinkingTexts(fields))
+        collector.addAll(geminiThoughtTexts(fields))
+        return collector.build()
     }
 
     private fun maskAddressField(match: MatchResult): String {
@@ -457,8 +444,6 @@ object SessionTranscriptSanitizer {
         return PHONE_LONG_DIGITS.replace(masked, PHONE_MARK)
     }
 
-    private fun JSONObject.stringFieldOrNull(key: String): String? = if (!has(key) || isNull(key)) null else optString(key)
-
     private fun cap(text: String, maxChars: Int): String {
         if (text.length <= maxChars) return text
         val withMark = maxChars > CUT_MARK.length
@@ -467,6 +452,133 @@ object SessionTranscriptSanitizer {
         val prefix = text.substring(0, safe)
         return if (withMark) prefix.trimEnd() + CUT_MARK else prefix
     }
+}
+
+// Reasoning metadata keys: `reasoning_details` (OpenRouter chat-completions) and the native
+// OpenCode Go codec keys (see ResponsesCodec, MessagesCodec and GeminiCodec); kept as literals
+// here so the transcript layer does not depend on the wire codecs.
+private const val KEY_REASONING_DETAILS = "reasoning_details"
+private const val KEY_RESPONSES_REASONING = "_responses_reasoning"
+private const val KEY_MESSAGES_THINKING = "_messages_thinking"
+private const val KEY_GEMINI_PARTS = "_gemini_parts"
+private const val MAX_REASONING_ENTRIES = SessionTranscriptLimits.MAX_LINES
+
+/** Collects sanitized reasoning entries up to [MAX_REASONING_ENTRIES] across all metadata shapes. */
+private class ReasoningCollector {
+    private val entries = ArrayList<String>(MAX_REASONING_ENTRIES)
+    private var redacted = false
+
+    /** Adds [candidates] in order; [add] enforces the shared entry cap. */
+    fun addAll(candidates: List<String>) {
+        for (raw in candidates) add(raw)
+    }
+
+    private fun add(raw: String?) {
+        if (entries.size >= MAX_REASONING_ENTRIES || raw.isNullOrBlank()) return
+        val sanitized = SessionTranscriptSanitizer.sanitizeText(raw)
+        if (sanitized.text.isNotBlank()) {
+            entries += sanitized.text
+            redacted = redacted || sanitized.redacted
+        }
+    }
+
+    fun build(): ExtractedReasoning = ExtractedReasoning(entries, redacted)
+}
+
+/** Readable `reasoning_details` strings: plain string entries or object text-like fields. */
+private fun reasoningDetailsTexts(fields: JSONObject): List<String> {
+    val details = fields.optJSONArray(KEY_REASONING_DETAILS) ?: return emptyList()
+    val texts = ArrayList<String>()
+    var index = 0
+    while (index < details.length() && texts.size < MAX_REASONING_ENTRIES) {
+        val text = reasoningTextOf(details.opt(index))
+        if (text != null) texts += text
+        index += 1
+    }
+    return texts
+}
+
+/**
+ * The first non-blank text-like field of one `reasoning_details` or Responses summary entry: a
+ * plain string entry as is, or `text`, then `summary`, then `content` of an object entry; null
+ * for anything else.
+ */
+private fun reasoningTextOf(entry: Any?): String? = when (entry) {
+    is String -> entry.takeIf { it.isNotBlank() }
+    is JSONObject -> entry.stringFieldOrNull("text")?.takeIf { it.isNotBlank() }
+        ?: entry.stringFieldOrNull("summary")?.takeIf { it.isNotBlank() }
+        ?: entry.stringFieldOrNull("content")?.takeIf { it.isNotBlank() }
+    else -> null
+}
+
+private fun JSONObject.stringFieldOrNull(key: String): String? = opt(key) as? String
+
+/**
+ * Readable reasoning text from Responses `_responses_reasoning` items: each item's `summary`
+ * array entries (object `text`/`summary`/`content` or plain string). `encrypted_content` is never
+ * read.
+ */
+private fun responsesReasoningTexts(fields: JSONObject): List<String> {
+    val items = fields.optJSONArray(KEY_RESPONSES_REASONING) ?: return emptyList()
+    val texts = ArrayList<String>()
+    var index = 0
+    while (index < items.length() && texts.size < MAX_REASONING_ENTRIES) {
+        val item = items.optJSONObject(index)
+        index += 1
+        if (item != null) addResponsesSummaryTexts(item, texts)
+    }
+    return texts
+}
+
+/** Appends the readable `summary` array entries of one Responses reasoning item to [texts]. */
+private fun addResponsesSummaryTexts(item: JSONObject, texts: MutableList<String>) {
+    val summary = item.optJSONArray("summary") ?: return
+    var index = 0
+    while (index < summary.length() && texts.size < MAX_REASONING_ENTRIES) {
+        val text = reasoningTextOf(summary.opt(index))
+        if (text != null) texts += text
+        index += 1
+    }
+}
+
+/**
+ * Readable reasoning text from Messages `_messages_thinking` blocks: the non-blank `thinking`
+ * field of `type == "thinking"` blocks only. `redacted_thinking`, `signature` and `data` are
+ * never read.
+ */
+private fun messagesThinkingTexts(fields: JSONObject): List<String> {
+    val blocks = fields.optJSONArray(KEY_MESSAGES_THINKING) ?: return emptyList()
+    val texts = ArrayList<String>()
+    var index = 0
+    while (index < blocks.length() && texts.size < MAX_REASONING_ENTRIES) {
+        val block = blocks.optJSONObject(index)
+        if (block != null && block.stringFieldOrNull("type") == "thinking") {
+            val thinking = block.stringFieldOrNull("thinking")
+            if (!thinking.isNullOrBlank()) texts += thinking
+        }
+        index += 1
+    }
+    return texts
+}
+
+/**
+ * Readable reasoning text from Gemini `_gemini_parts`: non-blank `text` of parts marked
+ * `thought == true` and carrying no `functionCall`. `thoughtSignature`, normal answer text and
+ * tool calls are never read.
+ */
+private fun geminiThoughtTexts(fields: JSONObject): List<String> {
+    val parts = fields.optJSONArray(KEY_GEMINI_PARTS) ?: return emptyList()
+    val texts = ArrayList<String>()
+    var index = 0
+    while (index < parts.length() && texts.size < MAX_REASONING_ENTRIES) {
+        val part = parts.optJSONObject(index)
+        if (part != null && part.optBoolean("thought", false) && part.opt("functionCall") == null) {
+            val text = part.stringFieldOrNull("text")
+            if (!text.isNullOrBlank()) texts += text
+        }
+        index += 1
+    }
+    return texts
 }
 
 /**

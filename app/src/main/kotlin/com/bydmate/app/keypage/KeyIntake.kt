@@ -5,6 +5,7 @@ import com.bydmate.app.R
 import com.bydmate.app.agent.LlmConnection
 import com.bydmate.app.agent.LlmConnectionCheck
 import com.bydmate.app.agent.LlmConnectionResolver
+import com.bydmate.app.agent.LlmWireProtocol
 import com.bydmate.app.data.backup.TelegramBackupSink
 import com.bydmate.app.data.backup.TelegramError
 import com.bydmate.app.data.backup.TelegramSinkException
@@ -150,12 +151,14 @@ class KeyIntake @Inject constructor(
         KeySlot.OPENCODE_GO -> {
             val model = settings.getString(SettingsRepository.KEY_OPENCODE_GO_MODEL, "")
                 .ifBlank { LlmConnectionResolver.DEFAULT_OPENCODE_GO_MODEL }
+            val protocol = LlmConnectionResolver.openCodeGoProtocol(settings)
             val conn = llmConnection(
                 id = LlmConnectionResolver.ID_OPENCODE_GO,
                 label = "OpenCode Go",
-                baseUrl = LlmConnectionResolver.OPENCODE_GO_BASE_URL,
+                baseUrl = LlmConnectionResolver.openCodeGoBaseUrl(protocol),
                 apiKey = submission.key,
                 model = model,
+                protocol = protocol,
             )
             conn to mapOf(SettingsRepository.KEY_OPENCODE_GO_API_KEY to submission.key)
         }
@@ -170,13 +173,22 @@ class KeyIntake @Inject constructor(
         -> error("Non-LLM slot $slot")
     }
 
+    @Suppress("LongParameterList") // connection slot fields, all required by LlmConnection
     private fun llmConnection(
         id: String,
         label: String,
         baseUrl: String,
         apiKey: String,
         model: String,
-    ) = LlmConnection(id = id, label = label, baseUrl = baseUrl, apiKey = apiKey, model = model)
+        protocol: LlmWireProtocol = LlmWireProtocol.CHAT_COMPLETIONS,
+    ) = LlmConnection(
+        id = id,
+        label = label,
+        baseUrl = baseUrl,
+        apiKey = apiKey,
+        model = model,
+        protocol = protocol,
+    )
 
     private suspend fun storeValues(values: Map<String, String>) {
         if (values.size == 1) {

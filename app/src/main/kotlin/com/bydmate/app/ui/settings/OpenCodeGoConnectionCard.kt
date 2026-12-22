@@ -3,10 +3,13 @@ package com.bydmate.app.ui.settings
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.QrCode2
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
 import com.bydmate.app.R
 import com.bydmate.app.agent.LlmConnectionResolver
+import com.bydmate.app.agent.OpenCodeGoModel
 import com.bydmate.app.ui.setup.maskApiKey
 import com.bydmate.app.ui.theme.BydTheme
 
@@ -76,11 +79,25 @@ internal fun OpenCodeGoModelRow(
 /** Model picker for the OpenCode Go slot; models come from [com.bydmate.app.agent.OpenCodeGoModels.fetch]. */
 @Composable
 internal fun OpenCodeGoModelPickerDialog(
-    models: List<String>,
+    models: List<OpenCodeGoModel>,
     loading: Boolean,
     selectedId: String,
     onSelect: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    ModelIdPickerDialog(models, loading, selectedId, onSelect, onDismiss)
+    val regionNote = stringResource(R.string.settings_opencode_go_model_region_note)
+    val ids = remember(models) { models.map { it.id } }
+    val labels = remember(models) { models.associate { it.id to it.name } }
+    val notes = remember(models, regionNote) { models.filter { it.regionLimited }.associate { it.id to regionNote } }
+    ModelIdPickerDialog(
+        models = ids,
+        loading = loading,
+        selectedId = selectedId,
+        onSelect = onSelect,
+        onDismiss = onDismiss,
+        labels = labels,
+        notes = notes,
+        widthFraction = 0.9f,
+        maxWidth = 520.dp,
+    )
 }
