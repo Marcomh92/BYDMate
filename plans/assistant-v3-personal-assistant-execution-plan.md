@@ -48,7 +48,7 @@ Units that edit v2 files may start on the committed baseline. "v2 G4" in Section
 - Codebase facts, with file:line references: `.opencode/temp/reports/assistant-v3-codebase-facts.md`.
 - Review of revision 1: `.opencode/temp/reports/assistant-v3-plan-review-1.md` (Section 12).
 - The v2 plan and its reports, notably the in-car UX research: `.opencode/temp/reports/agent-redesign-research-incar-ux.md`.
-- The phone side: BYDMate Link, a separate project with its own plan (`plans/bydmate-link-companion-plan.md`). This plan depends only on the contract in Appendix C; the companion plan is mentioned for orientation only.
+- The phone side: BYDMate Link, a separate project with its own plan (`Plans/bydmate-link-companion-plan.md` in the sibling repository `BYDMate-Phone-Companion`). This plan depends only on the contract in Appendix C; the companion plan is mentioned for orientation only.
 
 ---
 
