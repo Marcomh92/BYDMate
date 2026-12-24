@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <!-- Assistant v3 drive-start briefing card (Section 4.9.1). EN in values-en/, RU in values/. -->
+    <string name="assistant_v3_briefing_title" tools:ignore="MissingTranslation">Briefing</string>
+    <string name="assistant_v3_briefing_temperature" tools:ignore="MissingTranslation">Temperature</string>
+    <string name="assistant_v3_briefing_next_event" tools:ignore="MissingTranslation">Next event</string>
+    <string name="assistant_v3_briefing_battery" tools:ignore="MissingTranslation">Battery</string>
+    <string name="assistant_v3_briefing_navigate_say" tools:ignore="MissingTranslation">Navigate to</string>
+    <string name="assistant_v3_briefing_not_now" tools:ignore="MissingTranslation">Not now</string>
+</resources>

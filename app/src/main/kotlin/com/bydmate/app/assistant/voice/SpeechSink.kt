@@ -38,13 +38,22 @@ class SpeechSink(
     private val lock = Any()
     private var handle: SinkHandle? = null
 
-    override fun start(listener: SpeechEventListener): SpeechQueueHandle? {
+    override fun start(listener: SpeechEventListener): SpeechQueueHandle? =
+        startWith(listener) { tts.startQueue() }
+
+    override fun startReadOut(listener: SpeechEventListener, local: Boolean): SpeechQueueHandle? =
+        startWith(listener) { tts.startReadOutQueue(local) }
+
+    private fun startWith(
+        listener: SpeechEventListener,
+        openQueue: () -> TtsEngine.SpeechQueue?,
+    ): SpeechQueueHandle? {
         if (!ttsEnabled()) {
             // The toggle is off: no queue starts, so the Stage treats the output as displayed.
             stop()
             return null
         }
-        val queue = runCatching { tts.startQueue() }.getOrElse { error ->
+        val queue = runCatching { openQueue() }.getOrElse { error ->
             Log.w(TAG, "speech queue unavailable", error)
             null
         } ?: return null

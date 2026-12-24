@@ -51,6 +51,11 @@ class FakeTool(
     /** Optional availability override; consulted after [availableNow]. */
     var availabilityOverride: ((AvailabilityContext) -> Boolean)? = availability
 
+    /** Optional per-action policy override (P8 mixed-action tools); null keeps [policy]. */
+    var policyForOverride: ((ValidatedArgs) -> ToolPolicy)? = null
+
+    override fun policyFor(args: ValidatedArgs): ToolPolicy = policyForOverride?.invoke(args) ?: policy
+
     /**
      * Scripted behavior. Set it directly in a test, or use [returns]/[failsWith].
      * Throwing from the handler models a crashing tool (the executor reports `internal_error`);

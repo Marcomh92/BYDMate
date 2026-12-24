@@ -2,7 +2,7 @@
 description: Entry point for BYDMate documentation: overview, stack, structure, glossary, and reading path.
 keywords: []
 status: Current
-related: [ARCHITECTURE.md, VOICE_COMMANDS.md, features/SPLIT_SCREEN.md, features/ASSISTANT.md, features/TTS.md, DECISIONS/019-single-request-online-tts.md]
+related: [ARCHITECTURE.md, VOICE_COMMANDS.md, LINK_PROTOCOL.md, features/SPLIT_SCREEN.md, features/ASSISTANT.md, features/PHONE_LINK.md, features/TTS.md, DECISIONS/019-single-request-online-tts.md, DECISIONS/021-phone-link.md, DECISIONS/022-assistant-v3-harness.md, DECISIONS/023-proposals-and-reminders.md]
 ---
 # MASTER.md
 
@@ -14,7 +14,7 @@ Kotlin, Jetpack Compose (Material3), Android 10+. Gradle build. Vehicle data is 
 
 ## Structure
 
-- `app/src/main/kotlin/com/bydmate/app/` — source: `split/` (split screen), `cluster/` (instrument cluster), `assistant/` (assistant v2 harness; `agent/` retains survivor helpers only), `data/` (vehicle, trips, charging), `ui/` (screens and settings, assistant cards in `ui/assistant/`)
+- `app/src/main/kotlin/com/bydmate/app/` — source: `split/` (split screen), `cluster/` (instrument cluster), `assistant/` (assistant v3 harness; `agent/` retains survivor helpers only), `phonelink/` (phone-link car role of the BYDMate Link Protocol, `docs/LINK_PROTOCOL.md`), `data/` (vehicle, trips, charging, reminders), `ui/` (screens and settings, assistant cards in `ui/assistant/`, notification strip in `ui/assistant/strip/`)
 - `app/src/main/res/values*/` — strings; Russian and English are complete, other languages are partial (untranslated text falls back to Russian)
 - `docs/` — project docs (`ARCHITECTURE.md`, `DESIGN_PRINCIPLES.md`, `PATTERNS.md`, `TESTING.md`, `PERFORMANCE.md`), `DECISIONS/` (ADRs), `features/` (subsystem contracts), plus `FORK_SYNC.md` and `VOICE_COMMANDS.md`
 - Root `README.md` (English, primary), `README.en.md`, `README.zh.md`; `CHANGELOG.md` — version history
@@ -32,7 +32,11 @@ Kotlin, Jetpack Compose (Material3), Android 10+. Gradle build. Vehicle data is 
 - **Snapshot** — the latest vehicle-data sample held by the service; a missing or stale snapshot blocks gated actions (DPP-003)
 - **Turn** — one assistant exchange (up to 8 model rounds) ending in the single spoken final reply (`assistant/core/TurnRunner.kt`); only the final reply and app catalog phrases are spoken (AV-14)
 - **Stage** — the speech/screen timeline (`assistant/stage/`): a card becomes visible at the first audio of its anchor message, or at display when TTS is off, and only once the card surface confirms attach (AV-01)
-- **Entity ref** — a per-conversation handle (`p`/`c`/`a`/`w` + counter, `assistant/entities/EntityRef.kt`) returned instead of raw data; tools take refs, contact numbers stay masked model-side (AV-05; backend-verified business place phones are the one detail-view exception, ADR-018)
+- **Entity ref** — a per-conversation handle (`p`/`c`/`a`/`w`/`e`/`r`/`t` + counter, `assistant/entities/EntityRef.kt`) returned instead of raw data; tools take refs, contact numbers stay masked model-side (AV-05; backend-verified business place phones are the one detail-view exception, ADR-018)
+- **Phone link** — the car role of the BYDMate Link Protocol v1.0 (`docs/LINK_PROTOCOL.md`, ADR-021): RFCOMM to the paired phone app BYDMate Link (separate project), capability state persisted for session-start availability (AV-22); link content (messages, calendar details, call logs) is memory-only and cleared per AV-16, never in backups/digests/transcripts
+- **SYSTEM turn** — an app-initiated assistant turn (`<system_trigger>`, `assistant/initiative/`): briefing, reminder, read-out or call announcement the driver did not ask for; SYSTEM turns cannot confirm proposals, run sensitive tools, write memory or draw default cards (AV-20)
+- **Proposal (`x<n>`)** — a staged write to the driver's data (calendar change, reminder create, outgoing message) shown/spoken for a yes; executed only by `confirm` on the driver's untainted yes to the latest question or by card tap, idempotent via `op_key` (AV-17, ADR-023). Calls/car actions keep v2's "after yes repeat same call"
+- **Notification strip** — the second, small overlay surface (`ui/assistant/strip/`): message (Play/Dismiss) and missed-call (Call back) strips with sender only, never message text; owned by the notifier (AV-02 amendment)
 - **Info card** — a native-template card in the single `ui/assistant` card window (entity/list/confirmation/info), shown by card tools, the default-card policy, or the sensitive-action gate; visible time is the "Card time" setting (default 15 s, +10 s for lists/confirmations); cards never scroll and never take focus (AV-02, AV-12)
 - **Route facts** — live Google Maps destination/remaining time/remaining distance/arrival reported to the assistant (`navdata/NavRouteFacts.kt`, language words table-driven EN/RU/NL in `navdata/NavLanguageWords.kt`); facts expire after 90 s (`ROUTE_FACTS_TIMEOUT_MS`), distinct from the tracked route's 4 h freshness (`NavigationStateStore.MAX_ROUTE_AGE_MS`); unknown fields are omitted, never fabricated (INV-308) — `route_status` and `<context route>` share one destination resolver (`assistant/services/RouteDestinationResolution.kt`): plan → live fact → omitted, with `destination_known:false` + reason when nothing is known
 - **Navigator text capture** — opt-in, off-by-default 15-minute in-memory capture of Google Maps navigation texts (`navdata/NavigatorTextCapture.kt`, ≤200 entries) for the local diagnostic dump only; never persisted or sent; exists to learn what the navigator exposes (incl. real NL strings)

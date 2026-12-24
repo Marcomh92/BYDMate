@@ -1,0 +1,88 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources xmlns:tools="http://schemas.android.com/tools">
+
+    <string name="settings_phonelink_title" tools:ignore="MissingTranslation">Связь с телефоном</string>
+    <string name="settings_phonelink_status_header" tools:ignore="MissingTranslation">Состояние связи</string>
+    <string name="settings_phonelink_state_unpaired" tools:ignore="MissingTranslation">Телефон не привязан</string>
+    <string name="settings_phonelink_state_disconnected" tools:ignore="MissingTranslation">Нет соединения</string>
+    <string name="settings_phonelink_state_connecting" tools:ignore="MissingTranslation">Подключение…</string>
+    <string name="settings_phonelink_state_connected" tools:ignore="MissingTranslation">Подключено</string>
+    <string name="settings_phonelink_state_error" tools:ignore="MissingTranslation">Ошибка связи</string>
+    <string name="settings_phonelink_phone_label" tools:ignore="MissingTranslation">Привязанный телефон</string>
+    <string name="settings_phonelink_error_pair_again" tools:ignore="MissingTranslation">Телефон больше не знает этот автомобиль. Привяжите телефон заново</string>
+    <string name="settings_phonelink_error_update_phone" tools:ignore="MissingTranslation">Обновите BYDMate Link на телефоне</string>
+    <string name="settings_phonelink_error_keystore" tools:ignore="MissingTranslation">Защищённое хранилище на этом устройстве недоступно. Привязка невозможна</string>
+    <string name="settings_phonelink_setup_auto_start" tools:ignore="MissingTranslation">Откройте BYDMate Link на телефоне и завершите настройку</string>
+    <string name="settings_phonelink_setup_notification" tools:ignore="MissingTranslation">Разрешите доступ к уведомлениям в BYDMate Link, чтобы получать сообщения</string>
+    <string name="settings_phonelink_reconnect" tools:ignore="MissingTranslation">Подключить</string>
+
+    <string name="settings_phonelink_capability_header" tools:ignore="MissingTranslation">Возможности телефона</string>
+    <string name="settings_phonelink_cap_messages" tools:ignore="MissingTranslation">Сообщения</string>
+    <string name="settings_phonelink_cap_calendar" tools:ignore="MissingTranslation">Календарь</string>
+    <string name="settings_phonelink_cap_contacts" tools:ignore="MissingTranslation">Контакты</string>
+    <string name="settings_phonelink_cap_sms" tools:ignore="MissingTranslation">СМС</string>
+    <string name="settings_phonelink_cap_calls" tools:ignore="MissingTranslation">Звонки</string>
+    <string name="settings_phonelink_cap_call_log" tools:ignore="MissingTranslation">Журнал звонков</string>
+    <string name="settings_phonelink_cap_call_control" tools:ignore="MissingTranslation">Управление звонками</string>
+    <string name="settings_phonelink_cap_ready" tools:ignore="MissingTranslation">Готово</string>
+    <string name="settings_phonelink_cap_needs_permission" tools:ignore="MissingTranslation">Нужно разрешение: %1$s</string>
+    <string name="settings_phonelink_cap_disabled" tools:ignore="MissingTranslation">Отключено на телефоне</string>
+    <string name="settings_phonelink_cap_unsupported" tools:ignore="MissingTranslation">Не поддерживается</string>
+    <string name="settings_phonelink_perm_notification_access" tools:ignore="MissingTranslation">доступ к уведомлениям</string>
+    <string name="settings_phonelink_perm_calendar" tools:ignore="MissingTranslation">календарь</string>
+    <string name="settings_phonelink_perm_contacts" tools:ignore="MissingTranslation">контакты</string>
+    <string name="settings_phonelink_perm_sms" tools:ignore="MissingTranslation">СМС</string>
+    <string name="settings_phonelink_perm_call_log" tools:ignore="MissingTranslation">журнал звонков</string>
+    <string name="settings_phonelink_perm_phone_state" tools:ignore="MissingTranslation">состояние телефона</string>
+    <string name="settings_phonelink_perm_answer_calls" tools:ignore="MissingTranslation">ответ на звонки</string>
+
+    <string name="settings_phonelink_pair_header" tools:ignore="MissingTranslation">Привязка телефона</string>
+    <string name="settings_phonelink_pair_hint" tools:ignore="MissingTranslation">Сначала подключите телефон к автомобилю через Bluetooth, затем выберите его здесь. Откройте BYDMate Link на телефоне и запустите привязку.</string>
+    <string name="settings_phonelink_pair_button" tools:ignore="MissingTranslation">Привязать</string>
+    <string name="settings_phonelink_pair_refresh" tools:ignore="MissingTranslation">Обновить список</string>
+    <string name="settings_phonelink_pair_list_title" tools:ignore="MissingTranslation">Список телефонов</string>
+    <string name="settings_phonelink_pair_no_devices" tools:ignore="MissingTranslation">Сопряжённые телефоны не найдены</string>
+    <string name="settings_phonelink_pair_code_title" tools:ignore="MissingTranslation">Сравните коды</string>
+    <string name="settings_phonelink_pair_code_hint" tools:ignore="MissingTranslation">Нажмите «Коды совпадают», когда на телефоне показан тот же код</string>
+    <string name="settings_phonelink_pair_confirm" tools:ignore="MissingTranslation">Коды совпадают</string>
+    <string name="settings_phonelink_pair_cancel" tools:ignore="MissingTranslation">Отмена</string>
+    <string name="settings_phonelink_pair_connecting" tools:ignore="MissingTranslation">Подключение к %1$s…</string>
+    <string name="settings_phonelink_pair_fail_not_in_mode" tools:ignore="MissingTranslation">Откройте BYDMate Link на телефоне и нажмите «Привязать к автомобилю»</string>
+    <string name="settings_phonelink_pair_fail_cancelled" tools:ignore="MissingTranslation">Привязка отменена</string>
+    <string name="settings_phonelink_pair_fail_failed" tools:ignore="MissingTranslation">Не удалось привязать. Повторите попытку</string>
+    <string name="settings_phonelink_pair_fail_version" tools:ignore="MissingTranslation">Обновите BYDMate Link на телефоне</string>
+    <string name="settings_phonelink_pair_again" tools:ignore="MissingTranslation">Повторить</string>
+
+    <string name="settings_phonelink_calendar_header" tools:ignore="MissingTranslation">Календарь для новых событий</string>
+    <string name="settings_phonelink_calendar_hint" tools:ignore="MissingTranslation">Выберите календарь, в который попадают новые события. Его можно выбрать и при первом событии.</string>
+    <string name="settings_phonelink_calendar_selected" tools:ignore="MissingTranslation">Выбран</string>
+    <string name="settings_phonelink_calendar_unavailable" tools:ignore="MissingTranslation">Подключите телефон, чтобы увидеть его календари</string>
+
+    <string name="settings_phonelink_unpair_header" tools:ignore="MissingTranslation">Отключение</string>
+    <string name="settings_phonelink_unpair_title" tools:ignore="MissingTranslation">Отключить телефон</string>
+    <string name="settings_phonelink_unpair_description" tools:ignore="MissingTranslation">Удаляет ключ привязки на автомобиле</string>
+    <string name="settings_phonelink_unpair_button" tools:ignore="MissingTranslation">Отключить</string>
+    <string name="settings_phonelink_unpair_hint_local" tools:ignore="MissingTranslation">Также удалите автомобиль в BYDMate Link на телефоне</string>
+    <string name="settings_phonelink_unpair_hint_done" tools:ignore="MissingTranslation">Телефон отключён</string>
+
+    <string name="settings_phonelink_debug_header" tools:ignore="MissingTranslation">Отладка</string>
+    <string name="settings_phonelink_debug_tcp" tools:ignore="MissingTranslation">Отладочное TCP-соединение (127.0.0.1:47820)</string>
+    <string name="settings_phonelink_debug_tcp_description" tools:ignore="MissingTranslation">Только для отладочной сборки. Переподключитесь после переключения</string>
+    <string name="settings_phonelink_debug_fake" tools:ignore="MissingTranslation">Использовать фейковый телефон</string>
+    <string name="settings_phonelink_debug_fake_description" tools:ignore="MissingTranslation">Отвечает без телефона: данные задаются в отладочном чате</string>
+
+    <string name="agent_chat_fake_phone" tools:ignore="MissingTranslation">Фейковый телефон</string>
+    <string name="agent_chat_fake_show" tools:ignore="MissingTranslation">Показать</string>
+    <string name="agent_chat_fake_hide" tools:ignore="MissingTranslation">Скрыть</string>
+    <string name="agent_chat_fake_message_text" tools:ignore="MissingTranslation">Текст сообщения</string>
+    <string name="agent_chat_fake_message_send" tools:ignore="MissingTranslation">Отправить сообщение</string>
+    <string name="agent_chat_fake_ring" tools:ignore="MissingTranslation">Входящий звонок</string>
+    <string name="agent_chat_fake_idle" tools:ignore="MissingTranslation">Звонок завершён</string>
+    <string name="agent_chat_fake_missed" tools:ignore="MissingTranslation">Пропущенный звонок</string>
+    <string name="agent_chat_fake_event" tools:ignore="MissingTranslation">Событие календаря</string>
+    <string name="agent_chat_fake_clear" tools:ignore="MissingTranslation">Очистить данные</string>
+    <string name="agent_chat_fake_trace" tools:ignore="MissingTranslation">Журнал связи</string>
+    <string name="agent_chat_fake_trace_refresh" tools:ignore="MissingTranslation">Обновить журнал</string>
+    <string name="agent_chat_fake_trace_empty" tools:ignore="MissingTranslation">Обмена данными ещё не было</string>
+    <string name="agent_chat_fake_trace_entry" tools:ignore="MissingTranslation">%1$s %2$s %3$d Б %4$s</string>
+</resources>

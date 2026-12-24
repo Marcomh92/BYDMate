@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <!-- Assistant v3 card templates and rows (Section 4.12). RU in values/, EN in values-en/. -->
+    <string name="assistant_v3_card_call_name" tools:ignore="MissingTranslation">Позвонить %1$s</string>
+    <string name="assistant_v3_card_event_when" tools:ignore="MissingTranslation">%1$s · %2$s</string>
+    <string name="assistant_v3_card_event_all_day" tools:ignore="MissingTranslation">%1$s · весь день</string>
+    <string name="assistant_v3_card_online" tools:ignore="MissingTranslation">Онлайн</string>
+    <string name="assistant_v3_card_leave_line" tools:ignore="MissingTranslation">Выехать %1$s · %2$s</string>
+    <string name="assistant_v3_card_leave" tools:ignore="MissingTranslation">Выехать %1$s</string>
+    <string name="assistant_v3_card_leave_short" tools:ignore="MissingTranslation">выехать %1$s</string>
+    <string name="assistant_v3_card_event_row_name" tools:ignore="MissingTranslation">%1$s %2$s</string>
+    <string name="assistant_v3_card_reminder_title" tools:ignore="MissingTranslation">Напоминание</string>
+    <string name="assistant_v3_card_reminder_done" tools:ignore="MissingTranslation">Готово</string>
+    <string name="assistant_v3_card_reminder_later" tools:ignore="MissingTranslation">Позже</string>
+    <string name="assistant_v3_card_reminder_delete" tools:ignore="MissingTranslation">Удалить</string>
+    <string name="assistant_v3_card_message_row_name" tools:ignore="MissingTranslation">%1$s · %2$s</string>
+    <plurals name="assistant_v3_card_messages_new" tools:ignore="MissingTranslation">
+        <item quantity="one">%1$d новое · %2$s</item>
+        <item quantity="few">%1$d новых · %2$s</item>
+        <item quantity="many">%1$d новых · %2$s</item>
+        <item quantity="other">%1$d новых · %2$s</item>
+    </plurals>
+    <string name="assistant_v3_card_message_app_label" tools:ignore="MissingTranslation">Приложение</string>
+    <string name="assistant_v3_card_message_new_label" tools:ignore="MissingTranslation">Новых</string>
+    <string name="assistant_v3_card_message_play" tools:ignore="MissingTranslation">Прослушать</string>
+    <string name="assistant_v3_card_message_play_say" tools:ignore="MissingTranslation">Прослушать сообщение от %1$s</string>
+    <string name="assistant_v3_card_message_reply" tools:ignore="MissingTranslation">Ответить</string>
+    <string name="assistant_v3_card_message_reply_say" tools:ignore="MissingTranslation">Ответить %1$s</string>
+    <string name="assistant_v3_card_agenda_title" tools:ignore="MissingTranslation">Расписание</string>
+    <string name="assistant_v3_card_calls_title" tools:ignore="MissingTranslation">Последние звонки</string>
+    <string name="assistant_v3_card_messages_title" tools:ignore="MissingTranslation">Сообщения</string>
+    <string name="assistant_v3_card_reminders_title" tools:ignore="MissingTranslation">Напоминания</string>
+    <string name="assistant_v3_card_call_type_missed" tools:ignore="MissingTranslation">Пропущенный</string>
+    <string name="assistant_v3_card_call_type_incoming" tools:ignore="MissingTranslation">Входящий</string>
+    <string name="assistant_v3_card_call_type_outgoing" tools:ignore="MissingTranslation">Исходящий</string>
+    <string name="assistant_v3_card_call_count" tools:ignore="MissingTranslation">×%1$s</string>
+</resources>

@@ -170,7 +170,8 @@ class CallTool @Inject constructor(
             } else {
                 callPlace(entity, scope, ctx)
             }
-            else -> ToolResult.fail(CallStatus.UNKNOWN_REF, hint = UNKNOWN_REF_HINT)
+            is Entity.Address, is Entity.Weather, is Entity.Event, is Entity.Reminder, is Entity.Thread, null ->
+                ToolResult.fail(CallStatus.UNKNOWN_REF, hint = UNKNOWN_REF_HINT)
         }
     }
 

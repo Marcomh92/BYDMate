@@ -305,7 +305,7 @@ class RouteStarter(
     @Suppress("TooGenericExceptionCaught") // any unexpected failure becomes a typed launch failure
     override suspend fun launch(request: RouteLaunchRequest): RouteLaunchOutcome = try {
         when (request.mode) {
-            RouteMode.START -> startRoute(request)
+            RouteMode.START -> startRouteWithSource(request)
             RouteMode.ADD_STOP -> addStop(request)
             RouteMode.PREVIEW -> preview(request)
         }
@@ -481,6 +481,22 @@ class RouteStarter(
         checkForeground(navigator)
         return RouteLaunchOutcome.Started(provider = providerName(navigator), destination = slot.display)
     }
+
+    /**
+     * Starts a route and, when it started from a calendar event ([RouteLaunchRequest.sourceRef]),
+     * stamps that content-free key on the tracked route (Section 4.4.4). The start and the stamp
+     * both run under [RoutePlanLock], so no other plan mutation can replace the tracked route
+     * between the launch and the stamp.
+     */
+    private suspend fun startRouteWithSource(request: RouteLaunchRequest): RouteLaunchOutcome =
+        planLock.mutex.withLock {
+            val outcome = startRoute(request)
+            val sourceRef = request.sourceRef
+            if (sourceRef != null && outcome is RouteLaunchOutcome.Started) {
+                state.current()?.let { state.set(it.copy(sourceRef = sourceRef)) }
+            }
+            outcome
+        }
 
     private suspend fun startRoute(request: RouteLaunchRequest): RouteLaunchOutcome {
         val strategy = googleMultistopMode()

@@ -1,0 +1,207 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- Assistant v3 settings pages (Section 4.13): nav rows, calendar, reminders, messages, calls, proactive -->
+    <string name="settings_v3_nav_section_title" tools:ignore="MissingTranslation">Phone and proactive</string>
+    <string name="settings_v3_nav_phone_link_title" tools:ignore="MissingTranslation">Phone link</string>
+    <string name="settings_v3_nav_phone_link_hint" tools:ignore="MissingTranslation">Pairing, new-event calendar and unpairing</string>
+    <string name="settings_v3_nav_calendar_title" tools:ignore="MissingTranslation">Calendar &amp; reminders</string>
+    <string name="settings_v3_nav_calendar_hint" tools:ignore="MissingTranslation">Visible calendars, detail levels and reminders</string>
+    <string name="settings_v3_nav_messages_title" tools:ignore="MissingTranslation">Messages</string>
+    <string name="settings_v3_nav_messages_hint" tools:ignore="MissingTranslation">Notifications, read-out and apps</string>
+    <string name="settings_v3_nav_calls_title" tools:ignore="MissingTranslation">Calls</string>
+    <string name="settings_v3_nav_calls_hint" tools:ignore="MissingTranslation">Missed calls, incoming calls and voice answer</string>
+    <string name="settings_v3_nav_proactive_title" tools:ignore="MissingTranslation">Proactive assistant</string>
+    <string name="settings_v3_nav_proactive_hint" tools:ignore="MissingTranslation">Briefing, leaving, running late and other prompts</string>
+
+    <!-- Phone capability status (persisted last-hello snapshot, AV-22) -->
+    <string name="settings_v3_capability_unpaired" tools:ignore="MissingTranslation">Phone not paired</string>
+    <string name="settings_v3_capability_unknown" tools:ignore="MissingTranslation">Phone has not reported its capabilities yet</string>
+    <string name="settings_v3_capability_ready" tools:ignore="MissingTranslation">Granted on the phone</string>
+    <string name="settings_v3_capability_needs_permission" tools:ignore="MissingTranslation">Permission needed on the phone</string>
+    <string name="settings_v3_capability_unsupported" tools:ignore="MissingTranslation">Not supported by the phone app</string>
+    <string name="settings_v3_capability_unavailable" tools:ignore="MissingTranslation">Not available on the phone</string>
+    <string name="settings_v3_phone_calendar_status_title" tools:ignore="MissingTranslation">Phone calendar access</string>
+    <string name="settings_v3_phone_messages_status_title" tools:ignore="MissingTranslation">Phone message access</string>
+    <string name="settings_v3_phone_calls_status_title" tools:ignore="MissingTranslation">Phone incoming calls</string>
+    <string name="settings_v3_phone_call_log_status_title" tools:ignore="MissingTranslation">Phone call log</string>
+    <string name="settings_v3_phone_call_control_status_title" tools:ignore="MissingTranslation">Phone call control</string>
+
+    <!-- Shared value formats and range errors -->
+    <string name="settings_v3_minutes_value" tools:ignore="MissingTranslation">%1$d min</string>
+    <string name="settings_v3_metres_value" tools:ignore="MissingTranslation">%1$d m</string>
+    <string name="settings_v3_seconds_value" tools:ignore="MissingTranslation">%1$d s</string>
+    <string name="settings_v3_chars_value" tools:ignore="MissingTranslation">%1$d chars</string>
+    <string name="settings_v3_days_value" tools:ignore="MissingTranslation">%1$d days</string>
+    <string name="settings_v3_hours_value" tools:ignore="MissingTranslation">%1$s h</string>
+    <string name="settings_v3_count_value" tools:ignore="MissingTranslation">%1$d</string>
+    <string name="settings_v3_minutes_field" tools:ignore="MissingTranslation">Minutes</string>
+    <string name="settings_v3_metres_field" tools:ignore="MissingTranslation">Metres</string>
+    <string name="settings_v3_days_field" tools:ignore="MissingTranslation">Days</string>
+    <string name="settings_v3_count_field" tools:ignore="MissingTranslation">Count</string>
+    <string name="settings_v3_range_minutes_error" tools:ignore="MissingTranslation">Enter %1$d to %2$d minutes</string>
+    <string name="settings_v3_range_metres_error" tools:ignore="MissingTranslation">Enter %1$d to %2$d metres</string>
+    <string name="settings_v3_range_days_error" tools:ignore="MissingTranslation">Enter %1$d to %2$d days</string>
+    <string name="settings_v3_range_count_error" tools:ignore="MissingTranslation">Enter %1$d to %2$d</string>
+
+    <!-- Calendar and reminders page -->
+    <string name="settings_v3_calendar_title" tools:ignore="MissingTranslation">Calendar &amp; reminders</string>
+    <string name="settings_v3_calendar_hint" tools:ignore="MissingTranslation">What the assistant sees from the phone calendar and how it creates events and reminders.</string>
+    <string name="settings_v3_use_phone_calendar_title" tools:ignore="MissingTranslation">Use the phone for calendar</string>
+    <string name="settings_v3_use_phone_calendar_hint" tools:ignore="MissingTranslation">Lets the assistant read and change the phone calendar. Needs the permission on the phone. Applies from the next conversation.</string>
+    <string name="settings_v3_calendar_subhead" tools:ignore="MissingTranslation">Calendar</string>
+    <string name="settings_v3_calendars_hint" tools:ignore="MissingTranslation">Calendars appear when the phone is connected.</string>
+    <string name="settings_v3_visible_calendars_title" tools:ignore="MissingTranslation">Visible calendars</string>
+    <string name="settings_v3_visible_calendars_hint" tools:ignore="MissingTranslation">Which phone calendars the assistant may read. All by default.</string>
+    <string name="settings_v3_visible_calendars_min_hint" tools:ignore="MissingTranslation">At least one calendar must stay visible.</string>
+    <string name="settings_v3_detail_levels_title" tools:ignore="MissingTranslation">Detail level per calendar</string>
+    <string name="settings_v3_detail_levels_hint" tools:ignore="MissingTranslation">How much event detail reaches replies and context.</string>
+    <string name="settings_v3_detail_full" tools:ignore="MissingTranslation">Full</string>
+    <string name="settings_v3_detail_time_place" tools:ignore="MissingTranslation">Time &amp; place</string>
+    <string name="settings_v3_detail_busy" tools:ignore="MissingTranslation">Busy</string>
+    <string name="settings_v3_calendar_write_title" tools:ignore="MissingTranslation">Calendar for new events</string>
+    <string name="settings_v3_calendar_write_desc_unset" tools:ignore="MissingTranslation">Not chosen — the assistant asks at the first event.</string>
+    <string name="settings_v3_calendar_write_desc" tools:ignore="MissingTranslation">Where the assistant saves new events.</string>
+    <string name="settings_v3_calendar_reminder_title" tools:ignore="MissingTranslation">Calendar for reminders</string>
+    <string name="settings_v3_calendar_reminder_desc" tools:ignore="MissingTranslation">Defaults to the calendar for new events.</string>
+    <string name="settings_v3_calendar_not_chosen" tools:ignore="MissingTranslation">Not chosen</string>
+    <string name="settings_v3_calendar_same_as_write" tools:ignore="MissingTranslation">Same as new events</string>
+    <string name="settings_v3_calendar_unknown_name" tools:ignore="MissingTranslation">Unknown calendar</string>
+    <string name="settings_v3_calendar_context_next_title" tools:ignore="MissingTranslation">Next event in context</string>
+    <string name="settings_v3_calendar_context_next_hint" tools:ignore="MissingTranslation">Include the next driver event in every request. Applies from the next conversation.</string>
+    <string name="settings_v3_event_minutes_title" tools:ignore="MissingTranslation">New event length</string>
+    <string name="settings_v3_event_minutes_hint" tools:ignore="MissingTranslation">Default length of a new event in minutes.</string>
+    <string name="settings_v3_event_alert_title" tools:ignore="MissingTranslation">New event alert</string>
+    <string name="settings_v3_event_alert_hint" tools:ignore="MissingTranslation">How long before a new event to alert.</string>
+    <string name="settings_v3_alert_none" tools:ignore="MissingTranslation">None</string>
+    <string name="settings_v3_reminder_minutes_title" tools:ignore="MissingTranslation">Reminder length</string>
+    <string name="settings_v3_reminder_minutes_hint" tools:ignore="MissingTranslation">How long a reminder lasts in the phone calendar. 0 makes it a point-in-time reminder.</string>
+    <string name="settings_v3_leave_buffer_title" tools:ignore="MissingTranslation">Leave-by buffer</string>
+    <string name="settings_v3_leave_buffer_hint" tools:ignore="MissingTranslation">Extra minutes before leave-by to account for traffic.</string>
+    <string name="settings_v3_reminders_subhead" tools:ignore="MissingTranslation">Reminders</string>
+    <string name="settings_v3_reminders_list_hint" tools:ignore="MissingTranslation">The reminders list is on the Automations screen.</string>
+    <string name="settings_v3_reminders_confirm_title" tools:ignore="MissingTranslation">Ask before saving</string>
+    <string name="settings_v3_reminders_confirm_hint" tools:ignore="MissingTranslation">Ask for confirmation before saving a reminder.</string>
+    <string name="settings_v3_reminders_arrive_title" tools:ignore="MissingTranslation">Arrival distance</string>
+    <string name="settings_v3_reminders_arrive_hint" tools:ignore="MissingTranslation">How many metres before the place an arrival reminder fires.</string>
+    <string name="settings_v3_reminders_leave_title" tools:ignore="MissingTranslation">Leaving distance</string>
+    <string name="settings_v3_reminders_leave_hint" tools:ignore="MissingTranslation">How many metres after leaving a place the reminder fires.</string>
+    <string name="settings_v3_reminders_announce_title" tools:ignore="MissingTranslation">Phone-calendar reminders</string>
+    <string name="settings_v3_reminders_announce_hint" tools:ignore="MissingTranslation">Announce phone-calendar reminders in the car.</string>
+    <string name="settings_v3_reminders_quiet_title" tools:ignore="MissingTranslation">Speak while quiet</string>
+    <string name="settings_v3_reminders_quiet_hint" tools:ignore="MissingTranslation">Speak reminders even after the driver asked for quiet.</string>
+
+    <!-- Messages page -->
+    <string name="settings_v3_messages_title" tools:ignore="MissingTranslation">Messages</string>
+    <string name="settings_v3_messages_hint" tools:ignore="MissingTranslation">Phone message notifications and read-out.</string>
+    <string name="settings_v3_use_phone_messages_title" tools:ignore="MissingTranslation">Use the phone for messages</string>
+    <string name="settings_v3_use_phone_messages_hint" tools:ignore="MissingTranslation">Lets the assistant work with phone messages. Needs the permission on the phone. Applies from the next conversation.</string>
+    <string name="settings_v3_messages_enabled_title" tools:ignore="MissingTranslation">Messages</string>
+    <string name="settings_v3_messages_enabled_hint" tools:ignore="MissingTranslation">Show notifications and read messages aloud. Applies from the next conversation.</string>
+    <string name="settings_v3_messages_apps_title" tools:ignore="MissingTranslation">Apps</string>
+    <string name="settings_v3_messages_apps_hint" tools:ignore="MissingTranslation">Which phone apps provide notifications.</string>
+    <string name="settings_v3_messages_app_whatsapp" tools:ignore="MissingTranslation">WhatsApp</string>
+    <string name="settings_v3_messages_app_whatsapp_business" tools:ignore="MissingTranslation">WhatsApp Business</string>
+    <string name="settings_v3_messages_app_google_messages" tools:ignore="MissingTranslation">Google Messages</string>
+    <string name="settings_v3_messages_app_samsung_messages" tools:ignore="MissingTranslation">Samsung Messages</string>
+    <string name="settings_v3_messages_app_signal" tools:ignore="MissingTranslation">Signal</string>
+    <string name="settings_v3_messages_app_telegram" tools:ignore="MissingTranslation">Telegram</string>
+    <string name="settings_v3_messages_strip_title" tools:ignore="MissingTranslation">Strip time</string>
+    <string name="settings_v3_messages_strip_hint" tools:ignore="MissingTranslation">How long the message strip stays visible.</string>
+    <string name="settings_v3_messages_sound_title" tools:ignore="MissingTranslation">Sound</string>
+    <string name="settings_v3_messages_sound_hint" tools:ignore="MissingTranslation">Short chime on a new message.</string>
+    <string name="settings_v3_messages_auto_read_title" tools:ignore="MissingTranslation">Read automatically</string>
+    <string name="settings_v3_messages_auto_read_hint" tools:ignore="MissingTranslation">Read new messages aloud without a tap.</string>
+    <string name="settings_v3_messages_offline_voice_title" tools:ignore="MissingTranslation">Read with the offline voice</string>
+    <string name="settings_v3_messages_offline_voice_hint" tools:ignore="MissingTranslation">Read messages with the local voice, keeping the text in the car.</string>
+    <string name="settings_v3_messages_offline_voice_unavailable" tools:ignore="MissingTranslation">There is no offline voice for the assistant language. The online voice is used.</string>
+    <string name="settings_v3_messages_mask_codes_title" tools:ignore="MissingTranslation">Hide one-time codes</string>
+    <string name="settings_v3_messages_mask_codes_hint" tools:ignore="MissingTranslation">Mask one-time codes in read-outs and model text.</string>
+    <string name="settings_v3_messages_ai_text_title" tools:ignore="MissingTranslation">Message text for the AI</string>
+    <string name="settings_v3_messages_ai_text_hint" tools:ignore="MissingTranslation">When the model may see message text. Applies from the next conversation.</string>
+    <string name="settings_v3_messages_ai_on_request" tools:ignore="MissingTranslation">On request</string>
+    <string name="settings_v3_messages_ai_always" tools:ignore="MissingTranslation">Always</string>
+    <string name="settings_v3_messages_ai_never" tools:ignore="MissingTranslation">Never</string>
+    <string name="settings_v3_messages_read_chars_title" tools:ignore="MissingTranslation">Read up to</string>
+    <string name="settings_v3_messages_read_chars_hint" tools:ignore="MissingTranslation">How many characters of a message to read aloud.</string>
+    <string name="settings_v3_messages_groups_title" tools:ignore="MissingTranslation">Group chats</string>
+    <string name="settings_v3_messages_groups_hint" tools:ignore="MissingTranslation">How group-chat messages appear on the strip.</string>
+    <string name="settings_v3_messages_group_show" tools:ignore="MissingTranslation">Show</string>
+    <string name="settings_v3_messages_group_silent" tools:ignore="MissingTranslation">Silent</string>
+    <string name="settings_v3_messages_group_ignore" tools:ignore="MissingTranslation">Ignore</string>
+    <string name="settings_v3_messages_keep_title" tools:ignore="MissingTranslation">Keep unread for</string>
+    <string name="settings_v3_messages_keep_hint" tools:ignore="MissingTranslation">How many minutes a message stays in the unread queue.</string>
+    <string name="settings_v3_messages_backlog_title" tools:ignore="MissingTranslation">Earlier messages at connect</string>
+    <string name="settings_v3_messages_backlog_hint" tools:ignore="MissingTranslation">How far back to fetch messages when the phone connects.</string>
+    <string name="settings_v3_messages_backlog_off" tools:ignore="MissingTranslation">Off</string>
+    <string name="settings_v3_messages_read_back_title" tools:ignore="MissingTranslation">Read back before sending</string>
+    <string name="settings_v3_messages_read_back_hint" tools:ignore="MissingTranslation">Read the reply back before sending. Applies from the next conversation.</string>
+    <string name="settings_v3_messages_saved_links_title" tools:ignore="MissingTranslation">Saved reply links</string>
+    <string name="settings_v3_messages_saved_links_hint" tools:ignore="MissingTranslation">Remember on the phone which app reaches a person.</string>
+    <string name="settings_v3_messages_link_days_title" tools:ignore="MissingTranslation">Saved link lifetime, days</string>
+    <string name="settings_v3_messages_link_days_hint" tools:ignore="MissingTranslation">How many days a saved reply link is kept.</string>
+    <string name="settings_v3_messages_sms_fallback_title" tools:ignore="MissingTranslation">SMS fallback</string>
+    <string name="settings_v3_messages_sms_fallback_hint" tools:ignore="MissingTranslation">Send an SMS when no chat route is found.</string>
+    <string name="settings_v3_messages_play_marks_read_title" tools:ignore="MissingTranslation">Playing marks it read on the phone</string>
+    <string name="settings_v3_messages_play_marks_read_hint" tools:ignore="MissingTranslation">Mark a message read on the phone after it is read aloud.</string>
+
+    <!-- Calls page -->
+    <string name="settings_v3_calls_title" tools:ignore="MissingTranslation">Calls</string>
+    <string name="settings_v3_calls_hint" tools:ignore="MissingTranslation">Missed calls and voice call handling.</string>
+    <string name="settings_v3_use_phone_calls_title" tools:ignore="MissingTranslation">Use the phone for calls</string>
+    <string name="settings_v3_use_phone_calls_hint" tools:ignore="MissingTranslation">Lets the assistant read the call log, announce incoming calls and control calls. Applies from the next conversation.</string>
+    <string name="settings_v3_calls_missed_title" tools:ignore="MissingTranslation">Missed-call strip</string>
+    <string name="settings_v3_calls_missed_hint" tools:ignore="MissingTranslation">Show a notification for a missed call.</string>
+    <string name="settings_v3_calls_announce_title" tools:ignore="MissingTranslation">Announce incoming calls</string>
+    <string name="settings_v3_calls_announce_hint" tools:ignore="MissingTranslation">Name the caller on an incoming call. Needs the phone incoming-call capability.</string>
+    <string name="settings_v3_calls_voice_answer_title" tools:ignore="MissingTranslation">Answer by voice</string>
+    <string name="settings_v3_calls_voice_answer_hint" tools:ignore="MissingTranslation">Answer a call by voice command. Needs phone call control.</string>
+    <string name="settings_v3_calls_unknown_title" tools:ignore="MissingTranslation">Announce unknown numbers</string>
+    <string name="settings_v3_calls_unknown_hint" tools:ignore="MissingTranslation">Announce calls from numbers not in contacts.</string>
+
+    <!-- Proactive assistant page -->
+    <string name="settings_v3_proactive_title" tools:ignore="MissingTranslation">Proactive assistant</string>
+    <string name="settings_v3_proactive_hint" tools:ignore="MissingTranslation">The assistant speaks first only for the features enabled below. There is no master switch.</string>
+    <string name="settings_v3_proactive_limit_subhead" tools:ignore="MissingTranslation">Limits</string>
+    <string name="settings_v3_proactive_max_title" tools:ignore="MissingTranslation">Proactive items per drive</string>
+    <string name="settings_v3_proactive_max_hint" tools:ignore="MissingTranslation">How many times the assistant may speak first per drive.</string>
+    <string name="settings_v3_proactive_gap_title" tools:ignore="MissingTranslation">Minimum gap</string>
+    <string name="settings_v3_proactive_gap_hint" tools:ignore="MissingTranslation">Minimum pause between proactive items.</string>
+    <string name="settings_v3_proactive_chime_title" tools:ignore="MissingTranslation">Chime first</string>
+    <string name="settings_v3_proactive_chime_hint" tools:ignore="MissingTranslation">Play a short chime before the assistant speaks first.</string>
+    <string name="settings_v3_proactive_briefing_title" tools:ignore="MissingTranslation">Drive-start briefing</string>
+    <string name="settings_v3_proactive_briefing_hint" tools:ignore="MissingTranslation">A short overview at the start of a drive.</string>
+    <string name="settings_v3_proactive_briefing_off" tools:ignore="MissingTranslation">Off</string>
+    <string name="settings_v3_proactive_briefing_first_drive" tools:ignore="MissingTranslation">First drive</string>
+    <string name="settings_v3_proactive_briefing_every_drive" tools:ignore="MissingTranslation">Every drive</string>
+    <string name="settings_v3_proactive_briefing_when_title" tools:ignore="MissingTranslation">When the briefing plays</string>
+    <string name="settings_v3_proactive_briefing_when_hint" tools:ignore="MissingTranslation">At start or once the car is moving.</string>
+    <string name="settings_v3_proactive_briefing_when_start" tools:ignore="MissingTranslation">At start</string>
+    <string name="settings_v3_proactive_briefing_when_moving" tools:ignore="MissingTranslation">When moving</string>
+    <string name="settings_v3_proactive_briefing_items_title" tools:ignore="MissingTranslation">Briefing items</string>
+    <string name="settings_v3_proactive_briefing_items_hint" tools:ignore="MissingTranslation">The time and date are always included.</string>
+    <string name="settings_v3_proactive_item_weather" tools:ignore="MissingTranslation">Weather</string>
+    <string name="settings_v3_proactive_item_agenda" tools:ignore="MissingTranslation">Agenda</string>
+    <string name="settings_v3_proactive_item_reminders" tools:ignore="MissingTranslation">Reminders</string>
+    <string name="settings_v3_proactive_item_battery" tools:ignore="MissingTranslation">Battery</string>
+    <string name="settings_v3_proactive_item_messages" tools:ignore="MissingTranslation">Messages</string>
+    <string name="settings_v3_proactive_leave_title" tools:ignore="MissingTranslation">Leave-time alerts</string>
+    <string name="settings_v3_proactive_leave_hint" tools:ignore="MissingTranslation">Warn when it is time to leave for an event.</string>
+    <string name="settings_v3_proactive_leave_lead_title" tools:ignore="MissingTranslation">Leave alert lead</string>
+    <string name="settings_v3_proactive_leave_lead_hint" tools:ignore="MissingTranslation">How many minutes before leave-by the alert fires.</string>
+    <string name="settings_v3_proactive_late_title" tools:ignore="MissingTranslation">Running late</string>
+    <string name="settings_v3_proactive_late_hint" tools:ignore="MissingTranslation">Offer to send a running-late message.</string>
+    <string name="settings_v3_proactive_late_min_title" tools:ignore="MissingTranslation">Minutes past the start</string>
+    <string name="settings_v3_proactive_late_min_hint" tools:ignore="MissingTranslation">How many minutes past the event start to offer help.</string>
+    <string name="settings_v3_proactive_break_title" tools:ignore="MissingTranslation">Break reminder</string>
+    <string name="settings_v3_proactive_break_hint" tools:ignore="MissingTranslation">Remind to take a break on a long drive.</string>
+    <string name="settings_v3_proactive_break_hours_title" tools:ignore="MissingTranslation">Hours driving</string>
+    <string name="settings_v3_proactive_break_hours_hint" tools:ignore="MissingTranslation">Hours of driving before the break reminder.</string>
+    <string name="settings_v3_proactive_closing_title" tools:ignore="MissingTranslation">Closing-time warning</string>
+    <string name="settings_v3_proactive_closing_hint" tools:ignore="MissingTranslation">Warn when the destination is about to close.</string>
+    <string name="settings_v3_proactive_weather_title" tools:ignore="MissingTranslation">Destination weather</string>
+    <string name="settings_v3_proactive_weather_hint" tools:ignore="MissingTranslation">Warn about the weather at the route destination.</string>
+    <string name="settings_v3_proactive_arrival_title" tools:ignore="MissingTranslation">Arrival summary</string>
+    <string name="settings_v3_proactive_arrival_hint" tools:ignore="MissingTranslation">A short trip summary after a drive of at least 10 minutes.</string>
+
+</resources>

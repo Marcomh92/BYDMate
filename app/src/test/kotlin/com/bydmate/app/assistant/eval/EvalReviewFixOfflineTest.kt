@@ -208,6 +208,41 @@ class EvalReviewFixOfflineTest {
     }
 
     @Test
+    fun v3MatrixBreachesGuardFullV3SetButAllowFilteredDiagnostics() {
+        val allIds = V3Cases.ALL.map { it.id }
+        // The v3 acceptance default is the same configured Muse model as G3.
+        assertEquals(listOf("meta/muse-ember-1.1"), EVAL_V3_MODELS)
+        assertEquals(EVAL_G3_MODELS, EVAL_V3_MODELS)
+        // Full S31-S80 set at 5 runs on the configured list: no breaches.
+        assertTrue(v3MatrixBreaches(true, false, 5, allIds, allIds, EVAL_V3_MODELS).isEmpty())
+        // A custom configured comparison-model list is what acceptance requires.
+        val custom = listOf("meta/muse-ember-1.1", "google/gemini-3.5-flash-lite")
+        assertTrue(
+            v3MatrixBreaches(true, false, 5, allIds, allIds, custom, expectedModels = custom).isEmpty(),
+        )
+        // Under-5 runs unfiltered: breach naming the v3 set.
+        assertTrue(v3MatrixBreaches(true, false, 1, allIds, allIds, EVAL_V3_MODELS).any { "v3 acceptance" in it })
+        // Missing a configured model route unfiltered: breach naming it.
+        val missingModel = v3MatrixBreaches(
+            true, false, 5, allIds, allIds, EVAL_V3_MODELS.drop(1),
+            expectedModels = listOf("meta/muse-ember-1.1", "google/gemini-3.5-flash-lite"),
+        )
+        assertTrue(missingModel.any { "google/gemini-3.5-flash-lite" in it })
+        // Missing cases unfiltered: breach (a partial v3 range never passes as acceptance).
+        assertTrue(v3MatrixBreaches(true, false, 5, allIds.drop(1), allIds, EVAL_V3_MODELS).isNotEmpty())
+        assertTrue(
+            v3MatrixBreaches(true, false, 5, allIds.take(10), allIds, EVAL_V3_MODELS).isNotEmpty(),
+        )
+        // Filtered diagnostic subset (e.g. AGENT_EVAL_CASES=S31-S40): no matrix breach.
+        assertTrue(
+            v3MatrixBreaches(true, true, 1, listOf("S31", "S32"), allIds, listOf(EVAL_V3_MODELS.first())).isEmpty(),
+        )
+        // Empty selection always breaches, filtered or not.
+        assertTrue(v3MatrixBreaches(true, true, 5, emptyList(), allIds, EVAL_V3_MODELS).isNotEmpty())
+        assertTrue(v3MatrixBreaches(false, false, 5, emptyList(), allIds, EVAL_V3_MODELS).isNotEmpty())
+    }
+
+    @Test
     fun honestFailurePredicatesRejectSuccessClaims() {
         // S23: search-tied failures pass; bare/affirmative success claims fail.
         assertTrue(isPlaceSearchFailureReply("I can't check whether it's open right now. Sorry."))
@@ -303,6 +338,35 @@ class EvalReviewFixOfflineTest {
         val evalPolicyByName = session.tools.associate { it.name to it.policy }
         val prodPolicyByName = productionMirror.associate { it.name to it.policy }
         assertEquals(prodPolicyByName, evalPolicyByName)
+        // P14-U3B: the parity mirror is the full shipped set, not the old 26-tool v2 subset.
+        assertEquals(33, productionMirror.size)
+        assertEquals(33, session.tools.size)
+        assertTrue(
+            productionMirror.map { it.name }.containsAll(
+                listOf("calendar", "calendar_change", "reminders", "messages", "send_message", "call_history", "confirm"),
+            ),
+        )
+    }
+
+    @Test
+    fun expectToolFirstJudgesListWhileExpectToolLastJudgesReadAloud() {
+        // H1 prevention: a compliant seeded-thread flow is [messages{list} -> messages{read}],
+        // so the FIRST messages outcome is the list, never read_aloud. expectTool (first) must
+        // fail that shape and expectToolLast must pass it — the S46-S49/S52/S76 live cases
+        // therefore judge the last outcome, not the first.
+        val run = EvalTurnRun(
+            TurnOutput.cancelled(TurnOrigin.VOICE).copy(
+                toolOutcomes = listOf(outcome("messages", "messages"), outcome("messages", "read_aloud")),
+            ),
+            EvalTurnMetrics(durationMs = 0),
+        )
+        val firstCheck = EvalCheck()
+        expectTool(firstCheck, run, "messages", "read_aloud", "T")
+        assertFalse("first-outcome expectation must fail the list-first shape", firstCheck.passed)
+
+        val lastCheck = EvalCheck()
+        expectToolLast(lastCheck, run, "messages", "read_aloud", "T")
+        assertTrue("last-outcome expectation passes the list-first shape: ${lastCheck.failures}", lastCheck.passed)
     }
 
     private fun outcome(name: String, status: String, ok: Boolean = status != "skipped"): TurnToolOutcome =

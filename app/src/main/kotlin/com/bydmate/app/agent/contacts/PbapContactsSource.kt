@@ -11,6 +11,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.os.SystemClock
 import android.util.Log
+import com.bydmate.app.phonelink.BtChannelArbiter
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.io.IOException
 import java.util.Locale
@@ -55,6 +56,7 @@ class PbapContactsSource @Inject constructor(
     @ApplicationContext context: Context,
     @Named("io") io: CoroutineDispatcher,
     @Named("contacts") private val appScope: CoroutineScope = CoroutineScope(SupervisorJob() + io),
+    private val channelArbiter: BtChannelArbiter = BtChannelArbiter(),
 ) {
 
     internal var adapterProvider: () -> BluetoothAdapter? = { BluetoothAdapter.getDefaultAdapter() }
@@ -392,7 +394,9 @@ class PbapContactsSource @Inject constructor(
     }
 
     private fun blockingFetch(socket: BluetoothSocket): List<Contact>? {
-        socket.connect()
+        // Channel setup is serialized with the phone link's RFCOMM setup (plan section 4.3.2);
+        // once connected, the PBAP channel and the link channel may coexist.
+        channelArbiter.acquirePbapSetup().use { socket.connect() }
         val client = obexClientFactory()
         val bytes = client.fetchPhonebook(socket.inputStream, socket.outputStream) ?: return null
         val contacts = vCardParser(bytes)

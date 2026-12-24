@@ -23,6 +23,9 @@ data class EarlierTodayEntry(val atMs: Long, val driver: String, val answer: Str
  * (BackupManager, P4-U1). Recording is decided by the caller ([ConversationStore]) through
  * `assistant_earlier_today`; [promptBlock] renders the entries that are still in the window.
  * "Forget everything" calls [clear].
+ *
+ * Link content never reaches this store: an exchange that touched phone content arrives from
+ * the compactor already replaced by [PhoneContentPolicy.OMITTED] (Section 4.10, items 16 and 18).
  */
 class EarlierTodayStore(
     private val prefs: SharedPreferences?,
@@ -33,8 +36,10 @@ class EarlierTodayStore(
         DateTimeFormatter.ofPattern("HH:mm", Locale.ENGLISH).withZone(ZoneId.of(timeZone.id))
 
     /**
-     * Records [entry] (clipped to [MAX_TEXT_CHARS]); entries older than [WINDOW_MS] before it
-     * are dropped and only the newest [MAX_ENTRIES] are kept. No-op when prefs are unavailable.
+     * Records [entry] (clipped to [MAX_TEXT_CHARS]): a link-content exchange carries the
+     * content-free [PhoneContentPolicy.OMITTED] marker in both fields. Entries older than
+     * [WINDOW_MS] before it are dropped and only the newest [MAX_ENTRIES] are kept. No-op when
+     * prefs are unavailable.
      */
     fun remember(entry: EarlierTodayEntry) {
         if (prefs == null) return

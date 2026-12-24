@@ -14,11 +14,14 @@ enum class SensitiveActionKind(val wire: String) {
     /** Erase every stored fact (`forget{all}`). */
     FORGET_ALL("forget_all"),
 
-    /** Reserved for a future calendar create, update or delete. */
+    /** A calendar create, update or delete (AV-17): confirmed with `confirm{proposal}` or a tap. */
     CALENDAR_WRITE("calendar_write"),
 
-    /** Reserved for a future reminder or message write. */
+    /** An outgoing message write (AV-17): confirmed with `confirm{proposal}` or a tap. */
     MESSAGE_WRITE("message_write"),
+
+    /** A reminder write, phone-calendar or car/place (AV-17): confirmed with `confirm{proposal}` or a tap. */
+    REMINDER_WRITE("reminder_write"),
 }
 
 /** Origin of the turn an action runs in; mirrors the turn origin of Section 4.3. */
@@ -49,11 +52,14 @@ sealed interface ActionTarget {
     /** Forgetting every fact stored in memory. */
     data object ForgetAll : ActionTarget
 
-    /** A future calendar write, identified by a stable [key]. */
+    /** A calendar write, identified by a stable [key]. */
     data class CalendarWrite(val key: String) : ActionTarget
 
-    /** A future reminder or message write, identified by a stable [key]. */
+    /** An outgoing message write, identified by a stable [key]. */
     data class MessageWrite(val key: String) : ActionTarget
+
+    /** A reminder write, identified by a stable [key]. */
+    data class ReminderWrite(val key: String) : ActionTarget
 }
 
 /** The action and target a tapped harness card carries; a tap on it confirms that pair. */
@@ -70,4 +76,31 @@ fun isRoutedPair(action: SensitiveActionKind, target: ActionTarget): Boolean = w
     SensitiveActionKind.FORGET_ALL -> target is ActionTarget.ForgetAll
     SensitiveActionKind.CALENDAR_WRITE -> target is ActionTarget.CalendarWrite
     SensitiveActionKind.MESSAGE_WRITE -> target is ActionTarget.MessageWrite
+    SensitiveActionKind.REMINDER_WRITE -> target is ActionTarget.ReminderWrite
 }
+
+/**
+ * True for the v3 write kinds (AV-17): calendar, message and reminder writes run as proposals
+ * with a model-facing ref `x<n>`, are confirmed with `confirm{proposal}` or a card tap, and
+ * never pass the v2 presentation rule.
+ */
+val SensitiveActionKind.isV3Write: Boolean
+    get() = this == SensitiveActionKind.CALENDAR_WRITE ||
+        this == SensitiveActionKind.MESSAGE_WRITE ||
+        this == SensitiveActionKind.REMINDER_WRITE
+
+/**
+ * True when a turn of this origin may create a v3 write proposal (AV-17): driver turns only
+ * (voice, typed or a confirmation-card action). App code that delivers an initiative's proposal
+ * (the running-late offer, Section 4.8.5) uses [ActionOrigin.CARD_ACTION] as well. AUTOMATION and
+ * SYSTEM turns never create or confirm proposals.
+ */
+val ActionOrigin.canCreateProposal: Boolean
+    get() = this == ActionOrigin.VOICE || this == ActionOrigin.TYPED || this == ActionOrigin.CARD_ACTION
+
+/**
+ * True when a turn of this origin may confirm a v3 write proposal with `confirm` (AV-17 (a)):
+ * only a driver's voice or typed turn.
+ */
+val ActionOrigin.canConfirmProposal: Boolean
+    get() = this == ActionOrigin.VOICE || this == ActionOrigin.TYPED

@@ -58,10 +58,32 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.bydmate.app.data.local.entity.RuleEntity
 import com.bydmate.app.ui.theme.BydTheme
 
-@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
 fun AutomationScreen(
     viewModel: AutomationViewModel = hiltViewModel()
+) {
+    val colors = BydTheme.colors
+    var tab by rememberSaveable { mutableStateOf(AutomationTab.RULES) }
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Brush.verticalGradient(listOf(colors.navyDark, colors.navyDeep)))
+            .padding(horizontal = 16.dp, vertical = 12.dp)
+    ) {
+        AutomationTabBar(selected = tab, onSelect = { tab = it })
+        Spacer(Modifier.height(12.dp))
+        when (tab) {
+            AutomationTab.RULES -> AutomationRulesTab(viewModel, Modifier.fillMaxSize())
+            AutomationTab.REMINDERS -> RemindersTab(Modifier.fillMaxSize())
+        }
+    }
+}
+
+@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+@Composable
+private fun AutomationRulesTab(
+    viewModel: AutomationViewModel,
+    modifier: Modifier = Modifier,
 ) {
     val colors = BydTheme.colors
     val state by viewModel.uiState.collectAsStateWithLifecycle()
@@ -82,12 +104,10 @@ fun AutomationScreen(
         }
     }
 
-    Box(Modifier.fillMaxSize()) {
+    Box(modifier) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .background(Brush.verticalGradient(listOf(colors.navyDark, colors.navyDeep)))
-                .padding(horizontal = 16.dp, vertical = 12.dp)
         ) {
             // Header: title and filters on the left; «Места» / «Журнал», a divider, then «Импорт» /
             // «+ Создать» and the list/grid toggle on the right. When both groups do not fit one

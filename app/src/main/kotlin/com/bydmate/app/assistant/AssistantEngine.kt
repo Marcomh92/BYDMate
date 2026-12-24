@@ -94,7 +94,9 @@ class AssistantEngine @Inject constructor(
      * or was cancelled through [cancel]. While the smart-assistant switch is off for an offline
      * voice language ([isDisabled]) the turn makes no request and returns
      * `TurnOutput.failed(input.origin, AssistantFailure.DISABLED)`, which is also emitted on
-     * [outputs] like any other live turn's result.
+     * [outputs] like any other live turn's result; a template SYSTEM turn (no model call) still
+     * runs so reminders and other spoken triggers are not blocked by the switch, and a composed
+     * SYSTEM turn falls back to its template branch when one is present (Section 4.8.5).
      *
      * @throws IllegalArgumentException when [input] is an automation prompt; use [runDetached].
      */
@@ -102,7 +104,17 @@ class AssistantEngine @Inject constructor(
         require(input.origin != TurnOrigin.AUTOMATION) { "Automation prompts run through runDetached." }
         active?.takeIf { !it.live }?.cancel()
         return turnMutex.withLock {
-            if (isDisabled()) {
+            val effectiveInput = if (isDisabled()) {
+                when {
+                    input is TurnInput.SystemTrigger && !input.composed -> input
+                    input is TurnInput.SystemTrigger && input.composed &&
+                        !input.spokenTemplate.isNullOrBlank() -> input.copy(composed = false)
+                    else -> null
+                }
+            } else {
+                input
+            }
+            if (effectiveInput == null) {
                 val output = recordFallback(runner, input, TurnOutput.failed(input.origin, AssistantFailure.DISABLED))
                 _outputs.tryEmit(output)
                 return@withLock output
@@ -111,7 +123,7 @@ class AssistantEngine @Inject constructor(
             val handle = ActiveTurn(live = true)
             active = handle
             try {
-                val output = runGuarded(handle, input) { runner.run(input, drainPendingEvents()) }
+                val output = runGuarded(handle, effectiveInput) { runner.run(effectiveInput, drainPendingEvents()) }
                 _outputs.tryEmit(output)
                 output
             } finally {

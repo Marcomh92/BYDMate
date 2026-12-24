@@ -45,6 +45,7 @@ import com.bydmate.app.assistant.cards.PortDetailUpgrader
 import com.bydmate.app.assistant.cards.ShowCardTool
 import com.bydmate.app.assistant.cards.ShowInfoTool
 import com.bydmate.app.assistant.cards.ShowListTool
+import com.bydmate.app.assistant.core.ActiveCallSource
 import com.bydmate.app.assistant.core.AssistantBudgets
 import com.bydmate.app.assistant.core.AssistantSettings
 import com.bydmate.app.assistant.core.Compactor
@@ -56,6 +57,8 @@ import com.bydmate.app.assistant.core.Powertrain
 import com.bydmate.app.assistant.core.ScreenState
 import com.bydmate.app.assistant.core.SessionTranscriptRecorder
 import com.bydmate.app.assistant.core.TurnRunner
+import com.bydmate.app.assistant.core.UnreadThreadsSource
+import com.bydmate.app.assistant.core.UpcomingEventsSource
 import com.bydmate.app.assistant.llm.LlmClient
 import com.bydmate.app.assistant.llm.LlmStripPolicy
 import com.bydmate.app.assistant.llm.OpenAiCompatLlmClient
@@ -69,7 +72,9 @@ import com.bydmate.app.assistant.ports.DialOutcome
 import com.bydmate.app.assistant.ports.DialerPort
 import com.bydmate.app.assistant.ports.MemoryPort
 import com.bydmate.app.assistant.ports.PlaceSearchPort
+import com.bydmate.app.assistant.ports.PhoneLinkStatePort
 import com.bydmate.app.assistant.ports.RouteStatusPort
+import com.bydmate.app.assistant.services.CapabilityAvailabilityResolver
 import com.bydmate.app.assistant.services.DeviceLiveContextProvider
 import com.bydmate.app.assistant.stage.CallDialer
 import com.bydmate.app.assistant.stage.CardSurface
@@ -80,6 +85,7 @@ import com.bydmate.app.assistant.stage.ListeningOutputSink
 import com.bydmate.app.assistant.stage.Stage
 import com.bydmate.app.assistant.stage.StageSpeech
 import com.bydmate.app.assistant.stage.TranscriptSink
+import com.bydmate.app.assistant.tools.CapabilityAvailability
 import com.bydmate.app.assistant.tools.Tool
 import com.bydmate.app.assistant.tools.ToolExecutor
 import com.bydmate.app.assistant.tools.ToolRegistry
@@ -158,7 +164,12 @@ object AssistantModule {
     /**
      * System[1] pulls the driver memory block from the shared [MemoryStore] singleton. The
      * powertrain variant reads [VehicleKindMonitor] at session start and treats an unconfirmed
-     * car as electric, like the vehicle tools do.
+     * car as electric, like the vehicle tools do. The `<context>` seams (`next`, `unread`,
+     * `phone`, `call`) come from [AssistantV3ContextModule]. System[0]'s per-capability lines
+     * (Section 4.10 item 8) use the frozen snapshot that [ConversationStore] resolves once per
+     * new conversation and shares with the tool registry; [availability] stays the fallback for
+     * direct assembler calls. The parameter is optional only so wiring tests can build the
+     * assembler without a resolver, while Hilt always injects the singleton resolver.
      */
     @Provides
     @Singleton
@@ -170,6 +181,11 @@ object AssistantModule {
         screenState: ScreenState,
         carPassportStore: CarPassportStore,
         vehicleKind: VehicleKindMonitor,
+        upcomingEvents: UpcomingEventsSource,
+        unreadThreads: UnreadThreadsSource,
+        phoneLink: PhoneLinkStatePort,
+        activeCall: ActiveCallSource,
+        availability: CapabilityAvailabilityResolver? = null,
     ): ContextAssembler = ContextAssembler(
         settings = settings,
         memory = memory,
@@ -179,13 +195,27 @@ object AssistantModule {
             if (vehicleKind.kind.value == VehicleKind.HYBRID) Powertrain.HYBRID else Powertrain.ELECTRIC
         },
         carPassportProvider = { carPassportStore.current() },
+        upcomingEvents = upcomingEvents,
+        unreadThreads = unreadThreads,
+        phoneLink = phoneLink,
+        activeCall = activeCall,
+        capabilitiesProvider = { availability?.snapshot() ?: CapabilityAvailability() },
     )
 
     @Provides
     @Singleton
     fun provideCompactor(): Compactor = Compactor()
 
-    /** The live conversation store; [transcript] records each conversation's transcript chain lifecycle. */
+    /**
+     * The live conversation store; [transcript] records each conversation's transcript chain
+     * lifecycle. A new conversation resolves the persisted capability snapshot once from
+     * [availability] and hands that same snapshot to the tool registry and System[0], so the
+     * offered tool set and the Appendix D capability lines agree and stay fixed for the session
+     * (Section 4.10 items 7 and 8, AV-08/AV-22); compaction successors keep their predecessor's
+     * snapshot. The two wiring inputs are optional only so wiring tests can call this provider
+     * without a registry and resolver; Hilt always injects the singleton [ToolRegistry] provider
+     * and [CapabilityAvailabilityResolver].
+     */
     @Provides
     @Singleton
     @Suppress("LongParameterList") // one parameter per collaborator the store composes
@@ -196,6 +226,8 @@ object AssistantModule {
         earlierToday: EarlierTodayStore,
         compactor: Compactor,
         transcript: SessionTranscriptRecorder,
+        toolRegistry: Provider<ToolRegistry>? = null,
+        availability: CapabilityAvailabilityResolver? = null,
     ): ConversationStore = ConversationStore(
         settings = settings,
         screenState = screenState,
@@ -203,6 +235,12 @@ object AssistantModule {
         earlierToday = earlierToday,
         compactor = compactor,
         transcript = transcript,
+        resolveCapabilities = { availability?.snapshot() ?: CapabilityAvailability() },
+        onSessionStart = { snapshot ->
+            if (toolRegistry != null && availability != null) {
+                toolRegistry.get().updateAvailability(snapshot)
+            }
+        },
     )
 
     /**

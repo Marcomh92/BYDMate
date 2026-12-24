@@ -59,7 +59,7 @@ class TravelTimeTool @Inject constructor(
     override val description: String =
         "Driving time and distance from here to a place without starting a route, and whether the " +
             "battery is enough. Use when the driver asks how long or how far it is to somewhere. " +
-            "to: same forms as navigate."
+            "to: same forms as navigate, including an event ref."
 
     override val schema: ToolSchema = ToolSchema {
         string("to", maxLength = 160)

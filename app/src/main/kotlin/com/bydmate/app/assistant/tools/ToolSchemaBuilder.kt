@@ -99,6 +99,15 @@ class ToolSchemaBuilder internal constructor() : PropertyScope() {
         rules += ToolValidationRule.OnlyWith(field, other)
     }
 
+    /**
+     * Requires [field] when [whenField] holds one of [values] (for example
+     * `requiredWhen("title", "action", "create")`); [field] stays optional for other values.
+     */
+    fun requiredWhen(field: String, whenField: String, vararg values: String) {
+        require(values.isNotEmpty()) { "requiredWhen needs at least one value for \"$whenField\"" }
+        rules += ToolValidationRule.RequiredWhen(field, whenField, values.toList())
+    }
+
     internal fun build(): ToolSchema {
         for (name in requiredFields) {
             require(properties.containsKey(name)) { "required() names an unknown parameter: $name" }
@@ -134,6 +143,24 @@ class ToolSchemaBuilder internal constructor() : PropertyScope() {
                 require(properties.containsKey(rule.field)) { "onlyWith names an unknown parameter: ${rule.field}" }
                 require(properties.containsKey(rule.other)) { "onlyWith names an unknown parameter: ${rule.other}" }
             }
+            is ToolValidationRule.RequiredWhen -> validateRequiredWhen(rule)
+        }
+    }
+
+    private fun validateRequiredWhen(rule: ToolValidationRule.RequiredWhen) {
+        require(rule.field != rule.whenField) { "requiredWhen must name two different parameters" }
+        require(properties.containsKey(rule.field)) { "requiredWhen names an unknown parameter: ${rule.field}" }
+        val whenNode = requireNotNull(properties[rule.whenField]) {
+            "requiredWhen names an unknown parameter: ${rule.whenField}"
+        }
+        require(whenNode is StringNode) { "requiredWhen needs a string or enum parameter: ${rule.whenField}" }
+        require(rule.values.distinct().size == rule.values.size) {
+            "requiredWhen repeats a value for \"${rule.whenField}\": ${rule.values}"
+        }
+        val allowed = whenNode.enum
+        if (allowed != null) {
+            val unknown = rule.values.filter { it !in allowed }
+            require(unknown.isEmpty()) { "requiredWhen values are not in the enum of \"${rule.whenField}\": $unknown" }
         }
     }
 }

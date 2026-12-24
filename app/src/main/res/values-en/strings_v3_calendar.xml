@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <!-- Assistant v3 calendar (Section 4.4). EN counterpart of values/strings_v3_calendar.xml.
+         No user-facing strings of its own; see the RU file for where the visible text lives. -->
+</resources>

@@ -60,6 +60,8 @@ class NavigationStateStore @Inject constructor(
      * @param restoredAtMs epoch milliseconds when this route was restored from persistence; null
      *   for a route issued in this process. A restored route is kept only when guidance confirms
      *   within the restore window (D4.1).
+     * @param sourceRef content-free instance key of the calendar event the route leads to
+     *   (Section 4.4.4); null for routes not started from an event.
      */
     data class Route(
         val providerId: String,
@@ -74,6 +76,7 @@ class NavigationStateStore @Inject constructor(
         val strategy: GoogleMultistopMode = GoogleMultistopMode.LEGS,
         val previewDeadlineMs: Long? = null,
         val restoredAtMs: Long? = null,
+        val sourceRef: String? = null,
     ) {
         /** The text to geocode or re-issue the destination from: [routingQuery], else [destination]. */
         val destinationQuery: String get() = routingQuery ?: destination

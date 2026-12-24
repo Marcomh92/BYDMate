@@ -1,0 +1,375 @@
+package com.bydmate.app.ui.assistant.strip
+
+import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.util.Log
+import com.bydmate.app.assistant.core.VisibleStripKind
+import com.bydmate.app.assistant.stage.CardCountdown
+import com.bydmate.app.assistant.stage.Stage
+import com.bydmate.app.assistant.stage.StageScheduler
+import com.bydmate.app.assistant.stage.StageTimer
+import com.bydmate.app.assistant.stage.StripGate
+import com.bydmate.app.assistant.stage.StripSurfaces
+import com.bydmate.app.ui.assistant.CardWindow
+import com.bydmate.app.voice.VoiceEarcon
+import dagger.hilt.android.qualifiers.ApplicationContext
+import javax.inject.Inject
+import javax.inject.Singleton
+
+/**
+ * Drives the single notification strip (Sections 4.6.3, 4.7.2, 4.12).
+ *
+ * [show] is the only entry point later units (messages, calls, the backlog at connect) use; they
+ * never edit the strip UI. One notification is on the strip at a time:
+ * - a newer spec with the same thread key ([StripSpec.key]: the same `ref`) updates the shown
+ *   strip and restarts its countdown;
+ * - a spec of another thread replaces the shown strip and adds "+N" to it (`+1` for the first
+ *   replaced notification, `+2` for the second, and so on; reset when the strip disappears);
+ * - while the Stage reports a list or confirmation card on screen ([StripGate.isWaitingForDialogue])
+ *   the notification waits behind it, re-checked every [STRIP_WAIT_RETRY_MS] and shown at the
+ *   latest [STRIP_MAX_WAIT_MS] after it was queued; a shown strip is taken down into that queue
+ *   by the next notification, so no spec bypasses the hold;
+ * - the screen entry ([StripSurfaces]), the countdown and the chime start only once the window
+ *   reports that it attached ([StripHost.show]); when it cannot attach (overlay permission
+ *   missing or attach failed) the notification is dropped without an entry, chime or expiry;
+ * - the chime plays through the injected [chime] unless the spec turns it off or the Stage
+ *   reports speech or a call ([StripGate.isChimeHeld]);
+ * - it counts down [StripSpec.countdownSeconds] from presentation (a late window attach only arms
+ *   the remaining time) and hides when the count runs out (the close ring sits on ✕); reaching 0
+ *   calls [StripSpec.onExpire];
+ * - Play is disabled while [StripGate.isPlayDisabled] (a call is active or TTS is off),
+ *   re-checked every [STRIP_REFRESH_MS] while shown and again on a tap;
+ * - taps hide the strip before their handler runs: Play calls [StripSpec.onPlay], Call back
+ *   [StripSpec.onCallBack], ✕ [StripSpec.onDismiss].
+ *
+ * What is shown is published to the Stage as a [com.bydmate.app.assistant.core.VisibleStrip]
+ * entry (`StripSurfaces`) so `<context screen>` reports it (Section 4.10 item 10); it carries the
+ * sender and the ref only, never message text (AV-18).
+ *
+ * Thread-safe: [show] and the taps may come from any thread. State changes are guarded by one
+ * lock and every host operation is enqueued through [StripHost.dispatch] while that lock is
+ * held, so the window executes shows, updates and hides in the same total order as the state
+ * transitions, whichever thread called in; spec handlers and the chime run after the lock is
+ * released.
+ *
+ * @param host Window that draws the strip ([NotificationStripWindow]) or a recording fake.
+ * @param gate Dialogue holds of the Stage ([Stage.stripGate]).
+ * @param scheduler Timer seam for the countdown, the dialogue wait and the refresh ticker
+ *   ([StageScheduler], virtual time in tests).
+ * @param chime Plays the strip chime on the assistant output route and gain (ADR-013).
+ * @param clock Monotonic milliseconds, used for the wait cap and the remaining time at attach.
+ */
+@Singleton
+@Suppress("TooManyFunctions") // one small method per strip transition; the state machine is one purpose
+class Notifier internal constructor(
+    private val host: StripHost,
+    private val gate: StripGate,
+    private val scheduler: StageScheduler,
+    private val chime: () -> Unit,
+    private val clock: () -> Long,
+) : StripTapListener {
+
+    @Inject
+    constructor(
+        @ApplicationContext context: Context,
+        stage: Stage,
+        cardWindow: CardWindow,
+        earcon: VoiceEarcon,
+    ) : this(
+        host = NotificationStripWindow(context.applicationContext, cardWindow),
+        gate = stage.stripGate,
+        scheduler = MainThreadScheduler(),
+        chime = earcon::chime,
+        clock = SystemClock::elapsedRealtime,
+    )
+
+    private val lock = Any()
+    private var shown: ShownStrip? = null
+    private var queued: QueuedStrip? = null
+    private var extra = 0
+    private var presentationId = 0L
+    private var expiryTimer: StageTimer? = null
+    private var refreshTimer: StageTimer? = null
+    private var retryTimer: StageTimer? = null
+    private var deadlineTimer: StageTimer? = null
+
+    init {
+        host.listener = this
+    }
+
+    /**
+     * Submits [spec] to the notification strip (Sections 4.6.3, 4.12). Safe to call from any
+     * thread. A spec for the thread already shown (same [StripSpec.key]) updates it; a spec of
+     * another thread replaces it and adds "+N"; while a list or confirmation card is visible the
+     * newest spec waits behind it with the accumulated "+N".
+     */
+    fun show(spec: StripSpec) {
+        val normalized = spec.sanitized()
+        synchronized(lock) { showLocked(normalized) }
+    }
+
+    override fun onPlayTapped() {
+        var handler: (() -> Unit)? = null
+        synchronized(lock) {
+            val current = shown ?: return
+            if (!current.view.hasPlay) return
+            if (gate.isPlayDisabled()) {
+                refreshLocked(current)?.let(::pushViewLocked)
+            } else {
+                handler = current.spec.onPlay
+                hideLocked()
+            }
+        }
+        handler?.let { action -> runHandler("strip play handler", action) }
+    }
+
+    override fun onCallBackTapped() {
+        var handler: (() -> Unit)? = null
+        synchronized(lock) {
+            val current = shown ?: return
+            if (!current.view.hasCallBack) return
+            handler = current.spec.onCallBack
+            hideLocked()
+        }
+        handler?.let { action -> runHandler("strip call back handler", action) }
+    }
+
+    override fun onCloseTapped() {
+        var handler: (() -> Unit)? = null
+        synchronized(lock) {
+            val current = shown ?: return
+            handler = current.spec.onDismiss
+            hideLocked()
+        }
+        handler?.let { action -> runHandler("strip dismiss handler", action) }
+    }
+
+    /** Applies a new spec to the shown, queued or idle strip; host operations are enqueued here. */
+    private fun showLocked(spec: StripSpec) {
+        val waiting = queued
+        if (gate.isWaitingForDialogue()) {
+            queueLocked(spec, waiting)
+            return
+        }
+        val current = shown
+        if (current != null) {
+            if (current.key != spec.key) extra += 1
+            presentLocked(spec)
+            return
+        }
+        if (waiting != null && waiting.spec.key != spec.key) extra += 1
+        presentLocked(spec)
+    }
+
+    /** Queues [spec] behind a visible dialogue card, taking a shown strip down first. */
+    private fun queueLocked(spec: StripSpec, waiting: QueuedStrip?) {
+        if (waiting != null && waiting.spec.key != spec.key) extra += 1
+        val current = shown
+        if (current != null) {
+            if (current.key != spec.key) extra += 1
+            clearShownLocked()
+        }
+        queued = QueuedStrip(spec, waiting?.sinceMs ?: clock())
+        armWaitTimersLocked()
+    }
+
+    /**
+     * Shows [spec] now in place of whatever was shown (a same-thread update or an other-thread
+     * replacement) and asks the host to draw it; the attached callback starts the countdown,
+     * the screen entry and the chime.
+     */
+    private fun presentLocked(spec: StripSpec) {
+        queued = null
+        cancelWaitTimersLocked()
+        cancelShownTimersLocked()
+        val id = ++presentationId
+        val view = buildViewLocked(spec, id)
+        shown = ShownStrip(spec, spec.key, view)
+        pushViewLocked(view)
+    }
+
+    /** Enqueues a window show/update on the host's ordered main-thread queue. */
+    private fun pushViewLocked(view: StripView) {
+        val id = view.presentationId
+        host.dispatch(Runnable { host.show(view) { attached -> onAttached(id, attached) } })
+    }
+
+    /**
+     * The window's answer to [pushViewLocked]: once it attached, starts the countdown timer, the
+     * Play refresh ticker, the screen entry and the chime; when it could not attach, drops the
+     * notification silently (no entry, chime, expiry or handler).
+     */
+    private fun onAttached(id: Long, attached: Boolean) {
+        var playChime = false
+        synchronized(lock) {
+            val current = shown ?: return
+            if (current.view.presentationId != id || current.attached) return
+            if (!attached) {
+                Log.w(TAG, "strip window did not attach; notification dropped")
+                hideLocked()
+                return
+            }
+            current.attached = true
+            val totalMs = current.view.countdown.totalMs
+            val remainingMs = (totalMs - (clock() - current.view.startedAtMs)).coerceIn(0L, totalMs)
+            expiryTimer = if (totalMs > 0L) scheduler.schedule(remainingMs) { onExpired(id) } else null
+            armRefreshLocked(id)
+            StripSurfaces.publish(current.spec.visibleEntry())
+            playChime = current.spec.chime && !gate.isChimeHeld()
+        }
+        if (playChime) runHandler("strip chime", chime)
+    }
+
+    private fun buildViewLocked(spec: StripSpec, id: Long): StripView {
+        val countdownMs = spec.countdownSeconds * MILLIS_PER_SECOND
+        val hasPlay = spec.kind != VisibleStripKind.MISSED_CALL && spec.canPlay && spec.onPlay != null
+        val hasCallBack = spec.kind == VisibleStripKind.MISSED_CALL && spec.canCallBack && spec.onCallBack != null
+        return StripView(
+            kind = spec.kind,
+            sender = spec.sender,
+            app = spec.app,
+            count = spec.count,
+            extra = extra,
+            time = spec.time,
+            hasPlay = hasPlay,
+            playEnabled = hasPlay && !gate.isPlayDisabled(),
+            hasCallBack = hasCallBack,
+            countdown = CardCountdown(
+                totalMs = countdownMs,
+                remainingMs = countdownMs,
+                paused = false,
+                counting = countdownMs > 0L,
+            ),
+            presentationId = id,
+            startedAtMs = clock(),
+            icon = spec.icon,
+        )
+    }
+
+    private fun armRefreshLocked(id: Long) {
+        refreshTimer?.cancel()
+        refreshTimer = scheduler.schedule(STRIP_REFRESH_MS) { onRefreshTick(id) }
+    }
+
+    /** Re-checks the Play hold of the attached strip; pushes a new view only when it changed. */
+    private fun onRefreshTick(id: Long) {
+        synchronized(lock) {
+            val current = shown ?: return
+            if (current.view.presentationId != id || !current.attached) return
+            refreshLocked(current)?.let(::pushViewLocked)
+            armRefreshLocked(id)
+        }
+    }
+
+    /** Applies the current Play hold to [current]'s view; returns the new view when it changed. */
+    private fun refreshLocked(current: ShownStrip): StripView? {
+        val previous = current.view
+        val playEnabled = previous.hasPlay && !gate.isPlayDisabled()
+        if (playEnabled == previous.playEnabled) return null
+        val next = previous.copy(playEnabled = playEnabled)
+        current.view = next
+        return next
+    }
+
+    private fun onExpired(id: Long) {
+        var expired: StripSpec? = null
+        synchronized(lock) {
+            val current = shown ?: return
+            if (current.view.presentationId != id) return
+            expired = current.spec
+            hideLocked()
+        }
+        expired?.let { spec -> spec.onExpire?.let { action -> runHandler("strip expire handler", action) } }
+    }
+
+    /** Clears the shown strip, its timers and the screen entry; the "+N" count resets. */
+    private fun hideLocked() {
+        clearShownLocked()
+        extra = 0
+    }
+
+    /** Drops the shown strip and its timers, clears the screen entry and enqueues the window hide. */
+    private fun clearShownLocked() {
+        shown = null
+        cancelShownTimersLocked()
+        StripSurfaces.publish(null)
+        host.dispatch(Runnable { host.hide() })
+    }
+
+    private fun armWaitTimersLocked() {
+        cancelWaitTimersLocked()
+        retryTimer = scheduler.schedule(STRIP_WAIT_RETRY_MS) { onWaitTick() }
+        deadlineTimer = scheduler.schedule(STRIP_MAX_WAIT_MS) { onWaitTick() }
+    }
+
+    /** Re-checks the dialogue hold of a queued notification and shows it once free or at the 30 s cap. */
+    private fun onWaitTick() {
+        synchronized(lock) {
+            val waiting = queued ?: return
+            if (clock() - waiting.sinceMs < STRIP_MAX_WAIT_MS && gate.isWaitingForDialogue()) {
+                retryTimer = scheduler.schedule(STRIP_WAIT_RETRY_MS) { onWaitTick() }
+                return
+            }
+            presentLocked(waiting.spec)
+        }
+    }
+
+    private fun cancelWaitTimersLocked() {
+        retryTimer?.cancel()
+        retryTimer = null
+        deadlineTimer?.cancel()
+        deadlineTimer = null
+    }
+
+    private fun cancelShownTimersLocked() {
+        expiryTimer?.cancel()
+        expiryTimer = null
+        refreshTimer?.cancel()
+        refreshTimer = null
+    }
+
+    /**
+     * The shown notification: its spec, thread key and last view pushed to the host
+     * ([attached] once the window confirmed the presentation).
+     */
+    private class ShownStrip(
+        val spec: StripSpec,
+        val key: String,
+        var view: StripView,
+    ) {
+        var attached: Boolean = false
+    }
+
+    /** A notification waiting behind a list or confirmation card; [sinceMs] is when it started waiting. */
+    private class QueuedStrip(val spec: StripSpec, val sinceMs: Long)
+}
+
+/** How long a strip waits behind a list or confirmation card before it shows anyway (Section 4.8.3). */
+internal const val STRIP_MAX_WAIT_MS = 30_000L
+
+/** How often the dialogue hold of a waiting strip is re-checked (Section 4.8.3: every 500 ms). */
+internal const val STRIP_WAIT_RETRY_MS = 500L
+
+/** How often the Play hold is re-checked while the strip is shown. */
+internal const val STRIP_REFRESH_MS = 500L
+
+private const val TAG = "NotificationStrip"
+private const val MILLIS_PER_SECOND = 1_000L
+
+/** Runs a spec handler or the chime, logging a failure instead of letting it break the strip. */
+private fun runHandler(what: String, action: () -> Unit) {
+    runCatching(action).onFailure { error -> Log.w(TAG, "$what failed", error) }
+}
+
+/** Production strip timer over the main looper; cancelling removes the pending callback. */
+private class MainThreadScheduler : StageScheduler {
+    private val handler = Handler(Looper.getMainLooper())
+
+    override fun schedule(delayMs: Long, task: () -> Unit): StageTimer {
+        val runnable = Runnable { runHandler("strip timer", task) }
+        handler.postDelayed(runnable, delayMs.coerceAtLeast(0L))
+        return StageTimer { handler.removeCallbacks(runnable) }
+    }
+}

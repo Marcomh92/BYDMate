@@ -1,0 +1,89 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <!-- Debug-only head-unit spike (plan Section 6.2 P8-S2). English values. -->
+    <string name="spike_title" tools:ignore="MissingTranslation">Head-unit spike (P8-S2)</string>
+    <string name="spike_entry_button" tools:ignore="MissingTranslation">Spike</string>
+    <string name="spike_results_title" tools:ignore="MissingTranslation">Recorded results (plan Section 11)</string>
+    <string name="spike_results_copy" tools:ignore="MissingTranslation">Copy all</string>
+    <string name="spike_results_clear" tools:ignore="MissingTranslation">Clear</string>
+    <string name="spike_results_status" tools:ignore="MissingTranslation">Status: %1$s</string>
+    <string name="spike_status_copied" tools:ignore="MissingTranslation">Copied %1$d result lines to clipboard</string>
+    <string name="spike_status_cleared" tools:ignore="MissingTranslation">Results cleared</string>
+    <string name="spike_results_empty" tools:ignore="MissingTranslation">No results yet. Every record button below appends one line here.</string>
+    <string name="spike_result_label" tools:ignore="MissingTranslation">Result</string>
+
+    <string name="spike_tts_title" tools:ignore="MissingTranslation">1, 12 - TTS audibility, own TTS vs Maps guidance</string>
+    <string name="spike_tts_speak" tools:ignore="MissingTranslation">Speak test phrase</string>
+    <string name="spike_tts_heard" tools:ignore="MissingTranslation">Heard it</string>
+    <string name="spike_tts_not_heard" tools:ignore="MissingTranslation">Not heard</string>
+    <string name="spike_tts_state_label" tools:ignore="MissingTranslation">TTS state</string>
+    <string name="spike_tts_probe_label" tools:ignore="MissingTranslation">Own vs guidance (12)</string>
+    <string name="spike_tts_note" tools:ignore="MissingTranslation">Tap Speak test phrase while the phone rings and again during an active call, then tap Heard it or Not heard. For check 12, start a Google Maps direction while the phrase plays so both configurations are sampled in the same window; the verdict needs the audio session of the app to differ from the guidance sessions (entries of the own UID never count as guidance).</string>
+
+    <string name="spike_mic_title" tools:ignore="MissingTranslation">2 - Mic level and Dutch recognizer</string>
+    <string name="spike_mic_measure" tools:ignore="MissingTranslation">Measure mic 3 s</string>
+    <string name="spike_mic_recognize" tools:ignore="MissingTranslation">Capture 5 s + recognize</string>
+    <string name="spike_mic_live_label" tools:ignore="MissingTranslation">Live mic</string>
+    <string name="spike_mic_not_measured" tools:ignore="MissingTranslation">not measured</string>
+    <string name="spike_mic_route_label" tools:ignore="MissingTranslation">STT route</string>
+    <string name="spike_mic_last_label" tools:ignore="MissingTranslation">Last mic measure</string>
+    <string name="spike_mic_stt_label" tools:ignore="MissingTranslation">Last recognizer round</string>
+    <string name="spike_mic_note" tools:ignore="MissingTranslation">Set the voice language to Dutch first. Speak the Dutch answer, decline, hang-up and be-quiet phrases (P8-U6 catalog; English equivalents: answer, yes, pick up / decline, no, not now / hang up / be quiet). Repeat while the phone rings and during a call.</string>
+
+    <string name="spike_audio_title" tools:ignore="MissingTranslation">3, 4 - Audio mode and playback configurations</string>
+    <string name="spike_audio_record_configs" tools:ignore="MissingTranslation">Record playback configs (3)</string>
+    <string name="spike_audio_record_mode" tools:ignore="MissingTranslation">Record audio mode (4)</string>
+    <string name="spike_audio_manager_label" tools:ignore="MissingTranslation">AudioManager</string>
+    <string name="spike_audio_configs_label" tools:ignore="MissingTranslation">Active playback configs</string>
+    <string name="spike_audio_configs_error" tools:ignore="MissingTranslation">error=%1$s</string>
+    <string name="spike_audio_configs_none" tools:ignore="MissingTranslation">none active</string>
+    <string name="spike_audio_config_label" tools:ignore="MissingTranslation">Active playback config</string>
+    <string name="spike_audio_nav_tag" tools:ignore="MissingTranslation">[NAV_GUIDANCE]</string>
+    <string name="spike_audio_note" tools:ignore="MissingTranslation">Record the playback configurations while Google Maps speaks a direction (expect USAGE_ASSISTANCE_NAVIGATION_GUIDANCE) and while the app speaks. Record the audio mode while the phone rings and during an HFP call.</string>
+
+    <string name="spike_timeline_title" tools:ignore="MissingTranslation">5 - Start timeline (5 starts)</string>
+    <string name="spike_timeline_record" tools:ignore="MissingTranslation">Record timeline summary</string>
+    <string name="spike_timeline_clear" tools:ignore="MissingTranslation">Clear timeline</string>
+    <string name="spike_timeline_live_label" tools:ignore="MissingTranslation">Live state</string>
+    <string name="spike_timeline_none" tools:ignore="MissingTranslation">none</string>
+    <string name="spike_timeline_events_label" tools:ignore="MissingTranslation">Timeline events</string>
+    <string name="spike_timeline_events_count" tools:ignore="MissingTranslation">%1$d recorded (newest first)</string>
+    <string name="spike_timeline_note" tools:ignore="MissingTranslation">Keep the screen open across 5 car starts. powerState, TripRecorder ignition, TTS-ready and the first GPS fix are recorded as transitions; quickboot BOOT_COMPLETED comes from the boot_log preferences written by BootReceiver. The timeline summary and Copy all include the newest events. Run on EV, and on DM-i if available.</string>
+
+    <string name="spike_keystore_title" tools:ignore="MissingTranslation">6 - Android Keystore AES-256-GCM key</string>
+    <string name="spike_keystore_run" tools:ignore="MissingTranslation">Run Keystore probe</string>
+    <string name="spike_keystore_note" tools:ignore="MissingTranslation">Generates a non-exportable AES-256-GCM key in AndroidKeyStore, encrypts and decrypts a probe payload, deletes the probe alias, and reports the key size, security level and hardware flag.</string>
+
+    <string name="spike_clock_title" tools:ignore="MissingTranslation">7 - Clock and time zone</string>
+    <string name="spike_clock_record" tools:ignore="MissingTranslation">Record clock</string>
+    <string name="spike_clock_now_label" tools:ignore="MissingTranslation">Now</string>
+    <string name="spike_clock_tz_label" tools:ignore="MissingTranslation">Time zone</string>
+    <string name="spike_clock_boot_label" tools:ignore="MissingTranslation">Boot wall time</string>
+    <string name="spike_clock_since_boot_label" tools:ignore="MissingTranslation">Since boot</string>
+    <string name="spike_clock_note" tools:ignore="MissingTranslation">Record right after a quickboot, before the clock has had time to sync.</string>
+
+    <string name="spike_pbap_title" tools:ignore="MissingTranslation">8 - PBAP call history (mch, ich, och)</string>
+    <string name="spike_pbap_pull" tools:ignore="MissingTranslation">Pull call history</string>
+    <string name="spike_pbap_phone_label" tools:ignore="MissingTranslation">Phone connected (PBAP)</string>
+    <string name="spike_pbap_empty" tools:ignore="MissingTranslation">No pull yet.</string>
+    <string name="spike_pbap_note" tools:ignore="MissingTranslation">Pulls telecom/mch.vcf, ich.vcf and och.vcf through the existing PbapObexClient packet methods; the production fetchPhonebook still hard-codes telecom/pb.vcf and P12-U2 adds the path parameter. Reports counts, property names, raw X-IRMC-CALL-DATETIME values, missed flags and the wire response code on failure only.</string>
+
+    <string name="spike_seatbelt_title" tools:ignore="MissingTranslation">9 - Driver seat belt (seatbeltFL)</string>
+    <string name="spike_seatbelt_buckled" tools:ignore="MissingTranslation">Record belt buckled</string>
+    <string name="spike_seatbelt_unbuckled" tools:ignore="MissingTranslation">Record belt unbuckled</string>
+    <string name="spike_seatbelt_live_label" tools:ignore="MissingTranslation">Live</string>
+    <string name="spike_seatbelt_note" tools:ignore="MissingTranslation">seatbeltFL is FID 1007/692060184 (Instrument.INSTRUMENT_DD_MAIN_SAFETYBELT_STATE). Only seatbeltFR is documented (0=unbuckled, 1=buckled): record seatbeltFL once with the belt buckled and once unbuckled, with the car on.</string>
+
+    <string name="spike_sleep_title" tools:ignore="MissingTranslation">10 - Sleep while the car is off</string>
+    <string name="spike_sleep_record" tools:ignore="MissingTranslation">Record sleep observation</string>
+    <string name="spike_sleep_observation_label" tools:ignore="MissingTranslation">Observation</string>
+    <string name="spike_sleep_empty" tools:ignore="MissingTranslation">No previous observation yet.</string>
+    <string name="spike_sleep_note" tools:ignore="MissingTranslation">Open this screen once, turn the car off for 10+ minutes, then reopen it. If elapsedRealtime kept running while uptimeMillis did not, the unit slept (sleepMs above zero). The process anchor is the first spike access, not the real app start.</string>
+
+    <string name="spike_rfcomm_title" tools:ignore="MissingTranslation">11 - Second RFCOMM channel next to PBAP</string>
+    <string name="spike_rfcomm_run" tools:ignore="MissingTranslation">Run RFCOMM coexistence probe</string>
+    <string name="spike_rfcomm_note" tools:ignore="MissingTranslation">Opens a second RFCOMM channel while a PBAP connection to the same phone is open and pulls on both. The real link channel is the P9-U3 link and needs a contract v1.0 phone app; without one this check moves to G6. The 30 s contacts prewarm runs on its own after the phone connects.</string>
+
+    <string name="spike_guide_title" tools:ignore="MissingTranslation">Run order</string>
+    <string name="spike_guide_note" tools:ignore="MissingTranslation">1. On the car: run checks 6 and 7 first (Keystore and clock, before driving). 2. Run checks 3, 4 and 12 with Google Maps and the phone ringing / on a call. 3. Run checks 1 and 2 while ringing and during a call. 4. Keep the screen open over 5 starts for check 5, and reopen after the car was off for check 10. 5. Run checks 8, 9 and 11 with the phone connected. 6. Tap Copy all and paste the block into plan Section 11. v2 open on-car checks (G2/G4 in ADR-016, Section 6.0) run in the same car session.</string>
+</resources>

@@ -1,0 +1,88 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources xmlns:tools="http://schemas.android.com/tools">
+
+    <string name="settings_phonelink_title" tools:ignore="MissingTranslation">Phone link</string>
+    <string name="settings_phonelink_status_header" tools:ignore="MissingTranslation">Link status</string>
+    <string name="settings_phonelink_state_unpaired" tools:ignore="MissingTranslation">Phone not paired</string>
+    <string name="settings_phonelink_state_disconnected" tools:ignore="MissingTranslation">Not connected</string>
+    <string name="settings_phonelink_state_connecting" tools:ignore="MissingTranslation">Connecting…</string>
+    <string name="settings_phonelink_state_connected" tools:ignore="MissingTranslation">Connected</string>
+    <string name="settings_phonelink_state_error" tools:ignore="MissingTranslation">Link error</string>
+    <string name="settings_phonelink_phone_label" tools:ignore="MissingTranslation">Paired phone</string>
+    <string name="settings_phonelink_error_pair_again" tools:ignore="MissingTranslation">Your phone no longer knows this car. Pair again</string>
+    <string name="settings_phonelink_error_update_phone" tools:ignore="MissingTranslation">Update BYDMate Link on your phone</string>
+    <string name="settings_phonelink_error_keystore" tools:ignore="MissingTranslation">Secure storage is unavailable on this unit. Pairing is not possible</string>
+    <string name="settings_phonelink_setup_auto_start" tools:ignore="MissingTranslation">Open BYDMate Link on your phone and finish its setup</string>
+    <string name="settings_phonelink_setup_notification" tools:ignore="MissingTranslation">Allow notification access in BYDMate Link to receive messages</string>
+    <string name="settings_phonelink_reconnect" tools:ignore="MissingTranslation">Reconnect</string>
+
+    <string name="settings_phonelink_capability_header" tools:ignore="MissingTranslation">Phone capabilities</string>
+    <string name="settings_phonelink_cap_messages" tools:ignore="MissingTranslation">Messages</string>
+    <string name="settings_phonelink_cap_calendar" tools:ignore="MissingTranslation">Calendar</string>
+    <string name="settings_phonelink_cap_contacts" tools:ignore="MissingTranslation">Contacts</string>
+    <string name="settings_phonelink_cap_sms" tools:ignore="MissingTranslation">SMS</string>
+    <string name="settings_phonelink_cap_calls" tools:ignore="MissingTranslation">Calls</string>
+    <string name="settings_phonelink_cap_call_log" tools:ignore="MissingTranslation">Call log</string>
+    <string name="settings_phonelink_cap_call_control" tools:ignore="MissingTranslation">Call control</string>
+    <string name="settings_phonelink_cap_ready" tools:ignore="MissingTranslation">Ready</string>
+    <string name="settings_phonelink_cap_needs_permission" tools:ignore="MissingTranslation">Needs permission: %1$s</string>
+    <string name="settings_phonelink_cap_disabled" tools:ignore="MissingTranslation">Disabled on the phone</string>
+    <string name="settings_phonelink_cap_unsupported" tools:ignore="MissingTranslation">Not supported</string>
+    <string name="settings_phonelink_perm_notification_access" tools:ignore="MissingTranslation">notification access</string>
+    <string name="settings_phonelink_perm_calendar" tools:ignore="MissingTranslation">calendar</string>
+    <string name="settings_phonelink_perm_contacts" tools:ignore="MissingTranslation">contacts</string>
+    <string name="settings_phonelink_perm_sms" tools:ignore="MissingTranslation">SMS</string>
+    <string name="settings_phonelink_perm_call_log" tools:ignore="MissingTranslation">call log</string>
+    <string name="settings_phonelink_perm_phone_state" tools:ignore="MissingTranslation">phone state</string>
+    <string name="settings_phonelink_perm_answer_calls" tools:ignore="MissingTranslation">answering calls</string>
+
+    <string name="settings_phonelink_pair_header" tools:ignore="MissingTranslation">Pair phone</string>
+    <string name="settings_phonelink_pair_hint" tools:ignore="MissingTranslation">Pair your phone with the car in Bluetooth settings first, then pick it here. Open BYDMate Link on your phone and start pairing.</string>
+    <string name="settings_phonelink_pair_button" tools:ignore="MissingTranslation">Pair</string>
+    <string name="settings_phonelink_pair_refresh" tools:ignore="MissingTranslation">Refresh list</string>
+    <string name="settings_phonelink_pair_list_title" tools:ignore="MissingTranslation">Phone list</string>
+    <string name="settings_phonelink_pair_no_devices" tools:ignore="MissingTranslation">No bonded phones found</string>
+    <string name="settings_phonelink_pair_code_title" tools:ignore="MissingTranslation">Compare the codes</string>
+    <string name="settings_phonelink_pair_code_hint" tools:ignore="MissingTranslation">Tap “Codes match” when your phone shows the same code</string>
+    <string name="settings_phonelink_pair_confirm" tools:ignore="MissingTranslation">Codes match</string>
+    <string name="settings_phonelink_pair_cancel" tools:ignore="MissingTranslation">Cancel</string>
+    <string name="settings_phonelink_pair_connecting" tools:ignore="MissingTranslation">Connecting to %1$s…</string>
+    <string name="settings_phonelink_pair_fail_not_in_mode" tools:ignore="MissingTranslation">Open BYDMate Link on your phone and tap Pair with car</string>
+    <string name="settings_phonelink_pair_fail_cancelled" tools:ignore="MissingTranslation">Pairing was cancelled</string>
+    <string name="settings_phonelink_pair_fail_failed" tools:ignore="MissingTranslation">Pairing failed. Try again</string>
+    <string name="settings_phonelink_pair_fail_version" tools:ignore="MissingTranslation">Update BYDMate Link on your phone</string>
+    <string name="settings_phonelink_pair_again" tools:ignore="MissingTranslation">Try again</string>
+
+    <string name="settings_phonelink_calendar_header" tools:ignore="MissingTranslation">Calendar for new events</string>
+    <string name="settings_phonelink_calendar_hint" tools:ignore="MissingTranslation">Pick the calendar that gets new events. You can also choose it at the first event.</string>
+    <string name="settings_phonelink_calendar_selected" tools:ignore="MissingTranslation">Selected</string>
+    <string name="settings_phonelink_calendar_unavailable" tools:ignore="MissingTranslation">Connect your phone to see its calendars</string>
+
+    <string name="settings_phonelink_unpair_header" tools:ignore="MissingTranslation">Unpair</string>
+    <string name="settings_phonelink_unpair_title" tools:ignore="MissingTranslation">Unpair phone</string>
+    <string name="settings_phonelink_unpair_description" tools:ignore="MissingTranslation">Deletes the pairing key on the car</string>
+    <string name="settings_phonelink_unpair_button" tools:ignore="MissingTranslation">Unpair</string>
+    <string name="settings_phonelink_unpair_hint_local" tools:ignore="MissingTranslation">Also remove the car in BYDMate Link on your phone</string>
+    <string name="settings_phonelink_unpair_hint_done" tools:ignore="MissingTranslation">Phone unpaired</string>
+
+    <string name="settings_phonelink_debug_header" tools:ignore="MissingTranslation">Debug</string>
+    <string name="settings_phonelink_debug_tcp" tools:ignore="MissingTranslation">Debug TCP link (127.0.0.1:47820)</string>
+    <string name="settings_phonelink_debug_tcp_description" tools:ignore="MissingTranslation">Debug builds only. Reconnect after switching</string>
+    <string name="settings_phonelink_debug_fake" tools:ignore="MissingTranslation">Use fake phone</string>
+    <string name="settings_phonelink_debug_fake_description" tools:ignore="MissingTranslation">Answers without a phone; data comes from the debug chat</string>
+
+    <string name="agent_chat_fake_phone" tools:ignore="MissingTranslation">Fake phone</string>
+    <string name="agent_chat_fake_show" tools:ignore="MissingTranslation">Show</string>
+    <string name="agent_chat_fake_hide" tools:ignore="MissingTranslation">Hide</string>
+    <string name="agent_chat_fake_message_text" tools:ignore="MissingTranslation">Message text</string>
+    <string name="agent_chat_fake_message_send" tools:ignore="MissingTranslation">Send message</string>
+    <string name="agent_chat_fake_ring" tools:ignore="MissingTranslation">Incoming call</string>
+    <string name="agent_chat_fake_idle" tools:ignore="MissingTranslation">Call ended</string>
+    <string name="agent_chat_fake_missed" tools:ignore="MissingTranslation">Missed call</string>
+    <string name="agent_chat_fake_event" tools:ignore="MissingTranslation">Calendar event</string>
+    <string name="agent_chat_fake_clear" tools:ignore="MissingTranslation">Clear fake data</string>
+    <string name="agent_chat_fake_trace" tools:ignore="MissingTranslation">Link trace</string>
+    <string name="agent_chat_fake_trace_refresh" tools:ignore="MissingTranslation">Refresh trace</string>
+    <string name="agent_chat_fake_trace_empty" tools:ignore="MissingTranslation">No link traffic yet</string>
+    <string name="agent_chat_fake_trace_entry" tools:ignore="MissingTranslation">%1$s %2$s %3$d B %4$s</string>
+</resources>

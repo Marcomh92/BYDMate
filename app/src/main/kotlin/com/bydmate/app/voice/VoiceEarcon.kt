@@ -25,6 +25,13 @@ class VoiceEarcon(
     /** Session-stop cue: distinct from ok() so switching the agent on and off are
      *  tellable apart by ear. */
     fun off() = beep(ToneGenerator.TONE_PROP_BEEP, 150)
+    /**
+     * Short notification chime of the message and missed-call strip (Sections 4.6.3, 4.12;
+     * ADR-013): a prompt tone on the assistant's output stream and gain, not an audio asset and
+     * not the system notification sound. Callers hold it while the assistant speaks or a call is
+     * active (`assistant/stage/StripGate.isChimeHeld`).
+     */
+    fun chime() = beep(ToneGenerator.TONE_PROP_PROMPT, CHIME_MS)
     private fun beep(tone: Int, ms: Int) {
         runCatching {
             val tg = toneGenerator()
@@ -47,3 +54,4 @@ class VoiceEarcon(
 }
 
 private const val DEFAULT_EARCON_VOLUME_PERCENT = 70
+private const val CHIME_MS = 220

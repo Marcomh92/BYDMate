@@ -1,5 +1,6 @@
 package com.bydmate.app.ui.assistant
 
+import android.content.Context
 import com.bydmate.app.assistant.core.AssistantCardPosition
 import com.bydmate.app.assistant.core.VisibleCardKind
 import com.bydmate.app.ui.overlay.OverlayClamp
@@ -18,6 +19,46 @@ internal data class CardDisplayProfile(
 
     /** Display height in dp (`heightPx / density`). */
     val heightDp: Float get() = heightPx / density
+}
+
+/** Screen configuration a [CardDisplayProfile] depends on: usable dp size and density. */
+internal data class DisplayProfileKey(val widthDp: Int, val heightDp: Int, val densityDpi: Int) {
+    companion object {
+        /** Key of [context]'s current screen configuration (the fields [CardDisplayProfile] depends on). */
+        fun of(context: Context): DisplayProfileKey {
+            val configuration = context.resources.configuration
+            return DisplayProfileKey(
+                widthDp = configuration.screenWidthDp,
+                heightDp = configuration.screenHeightDp,
+                densityDpi = configuration.densityDpi,
+            )
+        }
+    }
+}
+
+/**
+ * Single-entry cache of a [CardDisplayProfile] keyed by [DisplayProfileKey]. Reading the profile
+ * asks the display service for a fresh `DisplayMetrics`; it only changes with the screen
+ * configuration, so repeated readers (the strip polling `CardWindow.lastMetrics()`) share one
+ * read per configuration. Thread-safe.
+ */
+internal class DisplayProfileCache {
+    private var key: DisplayProfileKey? = null
+    private var profile: CardDisplayProfile? = null
+
+    /** Returns the profile for [key], calling [read] only when the cached key differs. */
+    fun of(key: DisplayProfileKey, read: () -> CardDisplayProfile): CardDisplayProfile =
+        synchronized(this) {
+            val cached = profile
+            if (cached != null && key == this.key) {
+                cached
+            } else {
+                read().also { fresh ->
+                    this.key = key
+                    profile = fresh
+                }
+            }
+        }
 }
 
 /** Title line budget of a display profile: two lines on a tall screen, one line below 1000 dp. */
@@ -65,6 +106,19 @@ private const val FALLBACK_DENSITY = 1f
 // moved by the clamp; both read the same constants.
 private val CARD_MARGIN_DP = OverlayClamp.MARGIN_DP.toFloat()
 private val CARD_GAP_DP = OverlayClamp.GAP_DP.toFloat()
+
+/**
+ * True when this rectangle and [other] overlap on both axes; a rectangle without a pixel size
+ * (width or height zero, e.g. an unmeasured overlay) never overlaps anything. Shared by the card
+ * anchor check and the notification strip's live obstacle checks (Section 4.12).
+ */
+internal fun OverlayRect.overlaps(other: OverlayRect): Boolean {
+    if (!(width > 0 && height > 0)) return false
+    if (!(other.width > 0 && other.height > 0)) return false
+    val horizontal = x < other.right && x + width > other.x
+    val vertical = y < other.bottom && y + height > other.y
+    return horizontal && vertical
+}
 
 /**
  * Inputs of one card placement: the published overlay [geometry], the measured display [profile],
@@ -353,12 +407,6 @@ private class CardFrame(
 
 /** True when [layout] intersects a measured pill or dialog rectangle of [geometry]. */
 private fun overlapsAnchor(layout: CardWindowLayout, geometry: OverlayGeometry): Boolean {
-    val rects = listOf(geometry.pillRect, geometry.dialogRect)
-    return rects.any { rect -> rect.width > 0 && rect.height > 0 && intersects(layout, rect) }
-}
-
-private fun intersects(layout: CardWindowLayout, rect: OverlayRect): Boolean {
-    val horizontal = layout.xPx < rect.right && layout.xPx + layout.widthPx > rect.x
-    val vertical = layout.yPx < rect.bottom && layout.yPx + layout.maxHeightPx > rect.y
-    return horizontal && vertical
+    val rect = OverlayRect(layout.xPx, layout.yPx, layout.widthPx, layout.maxHeightPx)
+    return geometry.pillRect.overlaps(rect) || geometry.dialogRect.overlaps(rect)
 }

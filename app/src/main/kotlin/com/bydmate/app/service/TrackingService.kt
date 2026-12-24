@@ -110,6 +110,9 @@ class TrackingService : Service(), LocationListener {
     @Inject lateinit var lastSessionRepository: com.bydmate.app.data.repository.LastSessionRepository
     @Inject lateinit var odometerMarks: com.bydmate.app.data.repository.OdometerMarks
     @Inject lateinit var sharedAdaptiveLoop: com.bydmate.app.data.loop.SharedAdaptiveLoop
+    // Single additive signal hook (Section 4.8.6): the feed subscribes to sharedAdaptiveLoop
+    // itself and takes only the GPS fix from onLocationChanged.
+    @Inject lateinit var carSignalsFeed: com.bydmate.app.assistant.signals.CarSignalsFeed
     @Inject lateinit var tripRecorder: com.bydmate.app.data.trips.TripRecorder
     @Inject lateinit var tripCounterResets: com.bydmate.app.data.trips.TripCounterResets
     @Inject lateinit var helperBootstrap: com.bydmate.app.data.vehicle.HelperBootstrap
@@ -1475,6 +1478,7 @@ class TrackingService : Service(), LocationListener {
     }
 
     override fun onLocationChanged(location: Location) {
+        carSignalsFeed.onLocation(location)
         lastLocationFix = LocationFix(location, isLive = true)
         _lastLocation.value = location
         val speedKmh = if (location.hasSpeed()) location.speed * 3.6 else null

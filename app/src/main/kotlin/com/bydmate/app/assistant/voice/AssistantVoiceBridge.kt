@@ -12,6 +12,7 @@ import com.bydmate.app.assistant.core.AssistantFailure
 import com.bydmate.app.assistant.core.AssistantSettings
 import com.bydmate.app.assistant.core.ConversationEvents
 import com.bydmate.app.assistant.core.ConversationStore
+import com.bydmate.app.assistant.core.PhoneContentPolicy
 import com.bydmate.app.assistant.core.SurfaceAnchor
 import com.bydmate.app.assistant.core.SurfaceRequest
 import com.bydmate.app.assistant.core.TurnInput
@@ -29,7 +30,9 @@ import com.bydmate.app.assistant.stage.ReplyPresentation
 import com.bydmate.app.assistant.stage.Stage
 import com.bydmate.app.assistant.stage.SurfaceDropReason
 import com.bydmate.app.assistant.stage.SurfaceEvent
+import com.bydmate.app.assistant.safety.isV3Write
 import com.bydmate.app.di.AssistantApplicationScope
+import com.bydmate.app.voice.VoiceJournal
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -71,6 +74,18 @@ import javax.inject.Singleton
  * The voice layer is attached later with [attachSession]: the production wiring calls it with
  * the `VoiceController` (P4-U2), P2-T1 with a fake port, so the Hilt graph does not depend on
  * the voice implementation.
+ *
+ * Call answers (Section 4.7.3): every final utterance is checked against [AnswerMatcher] for
+ * the driver's language before a turn starts; a matched intent is offered to the installed
+ * [CallAnswerHandler] (incoming-call answer/decline while the ringing window is open, hang up
+ * during a call, "be quiet"), and only when it is not consumed locally does the utterance
+ * become a normal VOICE turn. Ringing cancels speech and the running turn through
+ * [interruptForCall]. The ringing answer window is applied outside the Stage with
+ * [openDirectWindow]: it stays current only until a newer listening output, a turn start or
+ * interruption, a session close or the session end replaces it, at which point its owner is
+ * told through the revoke callback so it cancels its own timer; [closeDirectWindow] closes the
+ * session only while that window is still current, so a turn started during ringing is never
+ * cancelled by the ringing timer.
  */
 @Suppress("TooManyFunctions", "LongParameterList") // bridge inputs, turn lifecycle, surface observer and confirmation binding helpers; ports are the constructor
 @Singleton
@@ -81,6 +96,7 @@ class AssistantVoiceBridge @Inject constructor(
     private val confirmationCards: ConfirmationCardFactory,
     private val settings: AssistantSettings,
     @AssistantApplicationScope private val scope: CoroutineScope,
+    private val journal: VoiceJournal = VoiceJournal(),
 ) {
 
     private val turnLock = Any()
@@ -91,6 +107,42 @@ class AssistantVoiceBridge @Inject constructor(
     private var port: VoiceSessionPort? = null
     private var portJobs: List<Job> = emptyList()
     private val confirmations = HashMap<String, ConfirmationBinding>()
+
+    private val systemAnchorLock = Any()
+
+    /**
+     * Pending speech-end anchor of a v3 write proposal delivered as an app-created SYSTEM turn
+     * (Section 4.8.5, AV-17 (d)): set by the SYSTEM deliverer before its turn output is forwarded
+     * and consumed by the Stage's speech-end listening output.
+     */
+    private var pendingSystemAnchor: PendingSystemAnchor? = null
+
+    /** Closed-vocabulary matcher of call answers and "be quiet" (Section 4.7.3). */
+    private val answerMatcher = AnswerMatcher()
+
+    /** Local call-answer handler consulted before a final utterance becomes a turn. */
+    @Volatile
+    private var callAnswerHandler: CallAnswerHandler = CallAnswerHandler.None
+
+    private val directWindowLock = Any()
+
+    /** Direct (non-Stage) listening window currently owning the microphone (Section 4.7.3). */
+    private var directWindow: DirectWindow? = null
+
+    /**
+     * Local handling of a matched [AnswerMatcher] intent before it becomes a turn (Section
+     * 4.7.3, Section 4.8.4). Returning true means the utterance was consumed locally and no
+     * turn starts; false lets the normal VOICE turn run (for example a "yes" meant for a
+     * confirmation question).
+     */
+    fun interface CallAnswerHandler {
+        fun handle(intent: AnswerIntent): Boolean
+
+        companion object {
+            /** No local handling: every utterance becomes a turn. */
+            val None: CallAnswerHandler = CallAnswerHandler { false }
+        }
+    }
 
     /**
      * Presentation log of the conversation whose last turn ran; captured outside the Stage lock
@@ -139,6 +191,10 @@ class AssistantVoiceBridge @Inject constructor(
      */
     private val listeningOutputCount = AtomicLong()
 
+    init {
+        stage.addQuestionUnavailableListener(::onQuestionWindowUnavailable)
+    }
+
     /** Gate, entity store, subject names and confirmed flag of one confirmation card on screen. */
     class ConfirmationBinding internal constructor(
         val card: ConfirmationCard,
@@ -155,11 +211,30 @@ class AssistantVoiceBridge @Inject constructor(
         internal var confirmed: Boolean = false
     }
 
-    private class ActiveTurn(val token: Long, val voiceGate: SensitiveActionGate?) {
+    private class ActiveTurn(
+        val token: Long,
+        val voiceGate: SensitiveActionGate?,
+        val startedAtMs: Long = System.currentTimeMillis(),
+    ) {
         @Volatile
         var discardOutput: Boolean = false
         var job: Job? = null
     }
+
+    /** A direct (non-Stage) listening window and the callback that revokes it (Section 4.7.3). */
+    private class DirectWindow(val owner: Any, val onRevoked: () -> Unit)
+
+    /**
+     * The v3 write proposal [ref] delivered as a SYSTEM turn [presentedTurnId] whose question
+     * listening window is awaited. [windowAnchored] turns true when the Stage's speech-end
+     * `Listen` extends the window; until then a new turn or interruption abandons the proposal.
+     */
+    private class PendingSystemAnchor(
+        val gate: SensitiveActionGate,
+        val ref: String,
+        val presentedTurnId: Long,
+        var windowAnchored: Boolean = false,
+    )
 
     private class RegisteredBindings(
         val surfaces: List<SurfaceRequest>,
@@ -174,6 +249,7 @@ class AssistantVoiceBridge @Inject constructor(
      * starts.
      */
     fun attachSession(port: VoiceSessionPort) {
+        revokeDirectWindow()
         val previous: List<Job>
         synchronized(portLock) {
             previous = portJobs
@@ -193,6 +269,7 @@ class AssistantVoiceBridge @Inject constructor(
 
     /** Stops collecting the attached port; turns already started keep running. */
     fun detachSession() {
+        revokeDirectWindow()
         val previous = synchronized(portLock) {
             port = null
             portJobs.also { portJobs = emptyList() }
@@ -220,9 +297,15 @@ class AssistantVoiceBridge @Inject constructor(
      * Closes the voice session after a started call was announced and dialed (Section 4.9).
      * Skips the close when the session's last listening report was already [ListeningOutput.Close],
      * so one call never closes the port twice; the flag is reset when a session is attached and
-     * when one ends ([onSessionEnded]), so the next session's close is never skipped.
+     * when one ends ([onSessionEnded]), so the next session's close is never skipped. A direct
+     * listening window ([openDirectWindow]) is revoked first, since closing the session ends it.
      */
     fun closeVoiceSession() {
+        revokeDirectWindow()
+        closeVoiceSessionNow()
+    }
+
+    private fun closeVoiceSessionNow() {
         val session = synchronized(portLock) { port } ?: return
         synchronized(portLock) {
             if (listeningOpen == false) return
@@ -233,6 +316,59 @@ class AssistantVoiceBridge @Inject constructor(
     }
 
     /**
+     * Applies a listening window opened outside the Stage — the ringing answer window
+     * (Section 4.7.3) — owned by the caller's opaque [owner] token and registers [onRevoked].
+     * The window counts as the latest listening output only until a newer output is applied
+     * through [applyListening], the session is closed ([closeVoiceSession]), the Stage is
+     * interrupted or a turn starts ([submitTurn], [interruptForCall], [interruptForTap], a
+     * barge-in), or the session ends. The bridge then drops the window and calls [onRevoked]
+     * once, so the owner cancels its own timer and stops treating answers as the call's. A
+     * previously open direct window is revoked first. Close it normally with [closeDirectWindow]
+     * and the same [owner].
+     */
+    fun openDirectWindow(owner: Any, output: ListeningOutput.Listen, onRevoked: () -> Unit) {
+        val window = DirectWindow(owner, onRevoked)
+        val previous = synchronized(directWindowLock) {
+            val old = directWindow
+            directWindow = window
+            old
+        }
+        previous?.let { invokeDirectWindowRevoker(it.onRevoked) }
+        applyListeningOutput(output)
+    }
+
+    /**
+     * Closes the voice session when the direct window opened for [owner] is still the current
+     * one. Returns false when the window was revoked or replaced (or never opened), leaving the
+     * session and any newer window alone, so a ringing timeout never closes the microphone under
+     * a turn.
+     */
+    fun closeDirectWindow(owner: Any): Boolean {
+        val closed = synchronized(directWindowLock) {
+            if (directWindow?.owner !== owner) return false
+            directWindow = null
+            true
+        }
+        closeVoiceSessionNow()
+        return closed
+    }
+
+    /** Drops the current direct window (if any) and tells its owner; never touches the session. */
+    private fun revokeDirectWindow() {
+        val window = synchronized(directWindowLock) {
+            val old = directWindow
+            directWindow = null
+            old
+        }
+        if (window != null) invokeDirectWindowRevoker(window.onRevoked)
+    }
+
+    private fun invokeDirectWindowRevoker(onRevoked: () -> Unit) {
+        runCatching { onRevoked() }
+            .onFailure { error -> Log.w(TAG, "direct window revoke failed", error) }
+    }
+
+    /**
      * Applies the Stage's microphone guidance (Section 4.10) to the attached voice session;
      * ignored while no session is attached. Called on the Stage's thread under its lock, so
      * the port must not block. [ListeningOutput.Cancel] is forwarded like the others but leaves
@@ -240,12 +376,45 @@ class AssistantVoiceBridge @Inject constructor(
      * session. A [ListeningOutput.Close] while no session is open does not mark the flag, so it
      * cannot make the next session's [closeVoiceSession] skip.
      *
+     * A [ListeningOutput.Listen] first anchors any v3 write proposal shown on screen to the
+     * planned microphone window ([anchorShownProposalWindow]) and extends the window of a
+     * proposal delivered as a SYSTEM turn ([anchorSystemProposalWindow]), whatever its listening
+     * mode. Any other output abandons a delivered SYSTEM proposal whose question window never
+     * opened ([onListeningNotOpen]).
+     *
      * A [ListeningOutput.Listen] while no voice session is open (a card tap after the session
      * closed) goes through [openAnswerSession] instead; [listeningOpen] then stays null unless a
      * session was opened.
+     *
+     * When no port is attached at all, a QUESTION or CARD `Listen` still drops the Stage's
+     * window so a question window does not stay open without a microphone and `no_listen` is
+     * recorded (Section 4.8.5).
+     *
+     * A direct (call) listening window ([openDirectWindow]) is revoked first: this output
+     * becomes the latest listening window.
      */
     fun applyListening(output: ListeningOutput) {
-        val session = synchronized(portLock) { port } ?: return
+        revokeDirectWindow()
+        applyListeningOutput(output)
+    }
+
+    /** Applies [output] to the attached voice session without revoking a direct window. */
+    private fun applyListeningOutput(output: ListeningOutput) {
+        if (output is ListeningOutput.Listen) {
+            anchorShownProposalWindow(output)
+            anchorSystemProposalWindow(output)
+        } else {
+            onListeningNotOpen()
+        }
+        val session = synchronized(portLock) { port }
+        if (session == null) {
+            if (output is ListeningOutput.Listen &&
+                (output.mode == ListeningMode.QUESTION || output.mode == ListeningMode.CARD)
+            ) {
+                stage.dropListeningWindow()
+            }
+            return
+        }
         val outputNumber = listeningOutputCount.incrementAndGet()
         if (output is ListeningOutput.Listen && !session.isSessionOpen) {
             openAnswerSession(session, output, outputNumber)
@@ -265,19 +434,24 @@ class AssistantVoiceBridge @Inject constructor(
     /**
      * Opens a session for the answer to a question a card tap raised after the voice session
      * closed. Only a question ([ListeningMode.QUESTION] or [ListeningMode.CARD]) of a turn that
-     * [ListeningOutput.Listen.canOpenSession] opens the microphone, for the Stage window
-     * [ListeningOutput.Listen.windowMs] so the session lasts as long as the card it serves (the
-     * controller caps it); a follow-up setting of 0 seconds keeps the microphone closed. A
-     * statement or a typed turn never opens it. The port opens the session on the bridge scope so
-     * the Stage thread never blocks; when no session ends up open, the Stage's window is dropped
-     * (unless a newer listening output, [outputNumber], replaced it) so it does not stay "open"
-     * without a microphone.
+     * [ListeningOutput.Listen.canOpenSession] opens the microphone: a CARD window for the Stage
+     * window [ListeningOutput.Listen.windowMs] follows the follow-up setting (0 seconds keeps the
+     * microphone closed), while a QUESTION window is the app-question window of Section 4.8.5
+     * and opens for its window regardless of the follow-up setting. A statement or a typed turn
+     * never opens it. The port opens the session on the bridge scope so the Stage thread never
+     * blocks; when no session ends up open, the Stage's window is dropped (unless a newer
+     * listening output, [outputNumber], replaced it) so it does not stay "open" without a
+     * microphone; the Stage reports the dropped question as `no_listen`.
      */
     private fun openAnswerSession(session: VoiceSessionPort, listen: ListeningOutput.Listen, outputNumber: Long) {
         synchronized(portLock) { listeningOpen = null }
         val isQuestion = listen.mode == ListeningMode.QUESTION || listen.mode == ListeningMode.CARD
         val followUpMs = settings.followUpSeconds() * MILLIS_PER_SECOND
-        val mayOpen = listen.canOpenSession && isQuestion && followUpMs > 0L
+        // A CARD window (a card tap) waits for the follow-up setting; a QUESTION window is the
+        // app-question window of Section 4.8.5 and opens for its full windowMs regardless,
+        // including with follow-up 0 (the Stage supplies QUESTION_LISTEN_MS / RING_ANSWER_LISTEN_MS).
+        val mayOpen = listen.canOpenSession && isQuestion &&
+            (listen.mode == ListeningMode.QUESTION || followUpMs > 0L)
         scope.launch {
             val opened = mayOpen && runCatching { session.openSession(listen.mode, listen.windowMs) }
                 .onFailure { error -> Log.w(TAG, "open answer session failed", error) }
@@ -313,6 +487,120 @@ class AssistantVoiceBridge @Inject constructor(
     }
 
     /**
+     * Anchors the listening window of every v3 write proposal shown on screen to the microphone
+     * window the Stage planned at speech end (AV-17 (d)): the Stage reports its window when the
+     * speech drains, later than the card's show callback, so the deadline set there alone would
+     * end before the microphone window does. The Stage plans [ListeningMode.CARD] while a
+     * confirmation card is visible, [ListeningMode.QUESTION] after a question and
+     * [ListeningMode.FOLLOW_UP] after a statement, so every [Listen] anchors: the gate only
+     * extends an already shown v3 proposal's deadline and never creates one. Never blocks and
+     * never touches [ConversationStore] (called on the Stage thread under its lock).
+     */
+    private fun anchorShownProposalWindow(listen: ListeningOutput.Listen) {
+        val bindings = synchronized(surfaceLock) { confirmations.values.toList() }
+        bindings.forEach { binding ->
+            val card = binding.card
+            if (!card.action.isV3Write) return@forEach
+            binding.gate.anchorListeningWindow(card.action, card.target, binding.gate.nowMs() + listen.windowMs)
+        }
+    }
+
+    /**
+     * Arms the speech-end anchor of the v3 write proposal [ref] that the SYSTEM turn
+     * [presentedTurnId] delivers (Section 4.8.5, AV-17 (d)): the deliverer calls this after
+     * anchoring the proposal to the delivered turn and before forwarding the turn output, so the
+     * Stage's speech-end [ListeningOutput.Listen] extends the proposal's listening window to the
+     * planned microphone window. A previous pending anchor that never received its window is
+     * abandoned first, because its speech was replaced without a question window.
+     */
+    fun awaitSystemProposalWindow(gate: SensitiveActionGate, ref: String, presentedTurnId: Long) {
+        val previous = synchronized(systemAnchorLock) {
+            val old = pendingSystemAnchor
+            pendingSystemAnchor = PendingSystemAnchor(gate, ref, presentedTurnId)
+            old
+        }
+        if (previous != null && !previous.windowAnchored) previous.gate.registry.abandonShown(previous.ref)
+    }
+
+    /**
+     * Releases the pending SYSTEM proposal anchor because a new SYSTEM turn replaced the speech
+     * that carried it: a proposal whose question window never opened is abandoned (AV-17 (d)).
+     */
+    fun onSystemTurnStarting() {
+        releaseSystemProposalAnchor()
+    }
+
+    /**
+     * Drops the pending anchor of [ref] and abandons its proposal when the Stage refused the
+     * delivered turn output, so no listening window opens and a later `confirm` cannot pass
+     * (AV-17 (d)). Called by the SYSTEM deliverer.
+     */
+    fun discardSystemProposal(gate: SensitiveActionGate, ref: String) {
+        synchronized(systemAnchorLock) {
+            val current = pendingSystemAnchor
+            if (current != null && current.gate === gate && current.ref == ref) pendingSystemAnchor = null
+        }
+        gate.registry.abandonShown(ref)
+    }
+
+    /**
+     * Extends the listening window of the app-created proposal delivered as a SYSTEM turn to the
+     * microphone window the Stage planned at speech end (AV-17 (d)): the proposal is anchored at
+     * delivery with its presentation recorded (max-extending the provisional window to the
+     * delivery instant), and this speech-end [Listen] extends it by the planned microphone
+     * window. A repeated [Listen] leaves the anchored window unchanged. Never blocks and never
+     * touches [ConversationStore] (called on the Stage thread under its lock).
+     */
+    private fun anchorSystemProposalWindow(listen: ListeningOutput.Listen) {
+        val pending = synchronized(systemAnchorLock) {
+            val current = pendingSystemAnchor ?: return
+            if (current.windowAnchored) return
+            current.windowAnchored = true
+            current
+        }
+        val atMs = pending.gate.nowMs()
+        pending.gate.anchorSystemProposal(pending.ref, pending.presentedTurnId, atMs + listen.windowMs, atMs)
+    }
+
+    /**
+     * The Stage reported an output that opens no listening window (or cancelled the window): a
+     * pending SYSTEM proposal whose question window never opened is abandoned so a later
+     * `confirm` cannot pass (AV-17 (d)); an already anchored proposal keeps its window.
+     */
+    private fun onListeningNotOpen() {
+        val pending = synchronized(systemAnchorLock) {
+            pendingSystemAnchor.also { pendingSystemAnchor = null }
+        } ?: return
+        if (!pending.windowAnchored) pending.gate.registry.abandonShown(pending.ref)
+    }
+
+    /**
+     * Drops the pending SYSTEM proposal anchor when its turn is replaced, interrupted or the
+     * session ends: an unanchored proposal is abandoned (its question window never opened). Only
+     * the proposal registry is touched; never called on the Stage thread under its lock.
+     */
+    private fun releaseSystemProposalAnchor() {
+        val pending = synchronized(systemAnchorLock) {
+            pendingSystemAnchor.also { pendingSystemAnchor = null }
+        } ?: return
+        if (!pending.windowAnchored) pending.gate.registry.abandonShown(pending.ref)
+    }
+
+    /**
+     * The Stage dropped a QUESTION listening window because the voice layer could not open a
+     * session (`no_listen`, Section 4.8.5): the app-created proposal delivered with it can no
+     * longer be answered, so it is abandoned and a later `confirm` fails with `cancelled`
+     * (AV-17 (d)). Called on the Stage thread under its lock; never touches the Stage or
+     * [ConversationStore].
+     */
+    private fun onQuestionWindowUnavailable() {
+        val pending = synchronized(systemAnchorLock) {
+            pendingSystemAnchor.also { pendingSystemAnchor = null }
+        } ?: return
+        pending.gate.registry.abandonShown(pending.ref)
+    }
+
+    /**
      * The Stage's turn reply reached the driver: its audio started, or the turn was displayed
      * only (TTS off or a typed turn; Section 4.8, AV-04). Records each `found` lookup of that turn
      * whose name [ReplyPresentation.text] mentions as `SPOKEN_SINGLE`, and — with cards off — each
@@ -337,10 +625,20 @@ class AssistantVoiceBridge @Inject constructor(
     fun confirmationBinding(cardId: String): ConfirmationBinding? =
         synchronized(surfaceLock) { confirmations[cardId] }
 
-    /** One voice utterance: interrupts speech or a running turn and starts a VOICE turn. */
+    /** Installs the local call-answer handler consulted on final utterances (Section 4.7.3). */
+    fun setCallAnswerHandler(handler: CallAnswerHandler) {
+        callAnswerHandler = handler
+    }
+
+    /**
+     * One voice utterance: the call-answer handler gets the first refusal (Section 4.7.3);
+     * otherwise interrupts speech or a running turn and starts a VOICE turn.
+     */
     private fun onUtterance(text: String) {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return
+        val intent = answerMatcher.match(settings.voiceLanguage(), trimmed)
+        if (intent != null && callAnswerHandler.handle(intent)) return
         val voiceGate = armedVoiceGate()
         submitTurn(TurnInput.voice(trimmed), userLine = trimmed, voiceConfirmationGate = voiceGate)
     }
@@ -372,6 +670,14 @@ class AssistantVoiceBridge @Inject constructor(
     }
 
     /**
+     * Ringing stops assistant speech and cancels a running turn the way a barge-in does
+     * (Section 4.7.4); starts no turn and cancels any open listening window.
+     */
+    fun interruptForCall() {
+        interruptStage()
+    }
+
+    /**
      * Cancels the bridge's active turn — discarding its output, cancelling its job and the
      * engine turn and disarming its voice confirmation — then interrupts the Stage timeline.
      * [retainListening] keeps an open Stage listening window (a card tap; see [interruptForTap]);
@@ -379,7 +685,9 @@ class AssistantVoiceBridge @Inject constructor(
      */
     private fun interruptStage(retainListening: Boolean = false) {
         synchronized(turnLock) {
+            revokeDirectWindow()
             cancelActiveTurn()
+            releaseSystemProposalAnchor()
             stage.interrupt(retainListening = retainListening)
             replyLookups = null
         }
@@ -401,8 +709,10 @@ class AssistantVoiceBridge @Inject constructor(
      * lets the Stage close its cards and cancel its listening window.
      */
     private fun onSessionEnded() {
+        revokeDirectWindow()
         synchronized(turnLock) {
             cancelActiveTurn()
+            releaseSystemProposalAnchor()
             lastForwardedTurnId = null
             synchronized(portLock) { listeningOpen = null }
             stage.onSessionEnded()
@@ -457,6 +767,7 @@ class AssistantVoiceBridge @Inject constructor(
             Log.w(TAG, "turn failed unexpectedly", error)
             TurnOutput.failed(input.origin, AssistantFailure.INTERNAL_ERROR)
         }
+        omitJournalLinkContent(input, output, turn.startedAtMs)
         // No Stage lock is held here; the observers read these references instead of the store.
         val conversation = store.current()
         conversation?.presentationLog?.let { presentationLog = it }
@@ -485,6 +796,18 @@ class AssistantVoiceBridge @Inject constructor(
             turn.voiceGate?.armVoiceConfirmation(false)
             if (activeTurn === turn) activeTurn = null
         }
+    }
+
+    /**
+     * A turn that touched link content replaces the agent's voice-journal entry text with the
+     * content-free marker (Section 4.10, item 18, AV-16). The entry was stamped when the voice
+     * layer handed the utterance to the assistant, just before the turn started, so a short
+     * slack covers the hand-off.
+     */
+    private fun omitJournalLinkContent(input: TurnInput, output: TurnOutput, startedAtMs: Long) {
+        if (!PhoneContentPolicy.turnTouchedLinkContent(input, output)) return
+        runCatching { journal.omitLinkContent(startedAtMs - JOURNAL_HANDOFF_SLACK_MS) }
+            .onFailure { error -> Log.w(TAG, "voice journal link-content omission failed", error) }
     }
 
     /** Records the ref of a tapped list row in the pick's own `CARD_TAP` turn. */
@@ -642,7 +965,13 @@ class AssistantVoiceBridge @Inject constructor(
         }
     }
 
+    /**
+     * Records the legacy v2 `confirmation for … cancelled|expired` line. A v3 write proposal is
+     * skipped: the gate's proposal event sink emits its own Appendix B line
+     * (`proposal xN (<summary>) …`), so the conversation never carries both.
+     */
     private fun emitConfirmation(binding: ConfirmationBinding, expired: Boolean) {
+        if (binding.card.action.isV3Write) return
         val line = ConversationEvents.confirmationClosed(binding.actionLabel, binding.name, expired)
         engine.recordEvent(line)
     }
@@ -665,6 +994,9 @@ class AssistantVoiceBridge @Inject constructor(
     private companion object {
         const val TAG = "AssistantVoiceBridge"
         const val MILLIS_PER_SECOND = 1_000L
+
+        /** Slack before a turn's start that still matches its voice-journal entry (hand-off time). */
+        const val JOURNAL_HANDOFF_SLACK_MS = 5_000L
         val EMPTY_BINDINGS = RegisteredBindings(emptyList(), emptyList())
     }
 }

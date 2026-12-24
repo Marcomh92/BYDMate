@@ -287,16 +287,23 @@ class ConfirmationCardFactoryTest {
         assertEquals("FORGET?", forget.title)
         assertEquals(listOf("FERASE", cancel), forget.buttons.map { it.label })
 
-        val generic = factory.card(
-            "k3",
-            Proposal(
-                id = "p4", action = SensitiveActionKind.CALENDAR_WRITE,
-                target = ActionTarget.CalendarWrite(key = "Dentist"), turnId = 1L, stagedAtMs = 0L,
-            ),
-            EntityStore(),
-        )!!
-        assertEquals("GEN:Dentist?", generic.title)
+        // P8-U4: a CALENDAR_WRITE target now routes to the v3 card template, which needs
+        // normalized arguments (or a summary); the generic template is still reached for a
+        // place without a dialable phone, so that fixture keeps pinning the provider strings.
+        val lidl = place(name = "Lidl Noord", phone = null)
+        val generic = factory.card("k3", callProposal(lidl.ref), storeOf(lidl))!!
+        assertEquals("GEN:Lidl Noord?", generic.title)
         assertEquals(listOf("CONF", cancel), generic.buttons.map { it.label })
+    }
+
+    @Test
+    fun `v3 write without normalized arguments or summary yields no card`() {
+        val proposal = Proposal(
+            id = "p4", action = SensitiveActionKind.CALENDAR_WRITE,
+            target = ActionTarget.CalendarWrite(key = "Dentist"), turnId = 1L, stagedAtMs = 0L,
+        )
+
+        assertNull(ConfirmationCardFactory().card("k3", proposal, EntityStore()))
     }
 
     @Test

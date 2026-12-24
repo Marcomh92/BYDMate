@@ -31,7 +31,20 @@ class BootReceiver : BroadcastReceiver() {
         private const val TAG = "BootReceiver"
         const val PREFS_NAME = "boot_log"
         const val KEY_LAST_BOOT_TS = "last_boot_ts"
+        /**
+         * Boot-only timestamp: written only for real boot / quickboot wakes
+         * (`BOOT_COMPLETED`, `QUICKBOOT_POWERON`, `LOCKED_BOOT_COMPLETED`), never for
+         * `USER_PRESENT`, recovery starts or package replacement; `IgnitionSource` uses it as
+         * the cold-start wake provenance.
+         */
+        const val KEY_LAST_REAL_BOOT_TS = "last_real_boot_ts"
         const val KEY_LAST_BOOT_METHOD = "last_boot_method"
+
+        private val REAL_BOOT_ACTIONS = setOf(
+            Intent.ACTION_BOOT_COMPLETED,
+            "android.intent.action.QUICKBOOT_POWERON",
+            Intent.ACTION_LOCKED_BOOT_COMPLETED,
+        )
         const val KEY_CHAIN_LOG = "chain_log"
         /** Explicit restart request from the helper daemon after the Android 10 a11y recovery. */
         const val ACTION_RECOVER_START = "com.bydmate.app.action.RECOVER_START"
@@ -87,6 +100,7 @@ class BootReceiver : BroadcastReceiver() {
         }
 
         logBootEvent(context)
+        if (intent.action in REAL_BOOT_ACTIONS) logRealBootEvent(context)
 
         // Use WorkManager — guaranteed execution (like BydConnect)
         try {
@@ -145,6 +159,17 @@ class BootReceiver : BroadcastReceiver() {
                 .apply()
         } catch (e: Exception) {
             Log.w(TAG, "Failed to log boot event: ${e.message}")
+        }
+    }
+
+    /** Writes the boot-only timestamp for real boot and quickboot wake actions. */
+    private fun logRealBootEvent(context: Context) {
+        try {
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+                .putLong(KEY_LAST_REAL_BOOT_TS, System.currentTimeMillis())
+                .apply()
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to log real boot event: ${e.message}")
         }
     }
 

@@ -41,8 +41,16 @@ object BackupParts {
         "battery_snapshots", "idle_drains",
     )
 
-    /** Tariff periods travel with the flat tariff keys they mirror, which are settings. */
-    val SETTINGS_TABLES = listOf("automation_rules", "places", "tariff_periods")
+    /**
+     * Tariff periods travel with the flat tariff keys they mirror, which are settings.
+     *
+     * `reminders` (Section 4.5.7) is the driver's own data: car and place reminders are restored
+     * as they are; time-reminder rows keep their `calendar_event_id` and are verified against the
+     * phone calendar at the next link connection (`calendar.event`), and a row whose event
+     * answers `not_found` is dropped, never re-pushed. Rows with `pending_calendar` are pushed
+     * with their idempotency key when the link connects.
+     */
+    val SETTINGS_TABLES = listOf("automation_rules", "places", "tariff_periods", "reminders")
 
     /** Live state of this head unit: emptied in every archive, kept as is by a merge. */
     val RUNTIME_TABLES = listOf("automation_log", "vehicle_write_log", "odometer_samples", "last_state")

@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <!-- Assistant v3 card templates and rows (Section 4.12). EN counterpart of values/strings_v3_cards.xml. -->
+    <string name="assistant_v3_card_call_name" tools:ignore="MissingTranslation">Call %1$s</string>
+    <string name="assistant_v3_card_event_when" tools:ignore="MissingTranslation">%1$s · %2$s</string>
+    <string name="assistant_v3_card_event_all_day" tools:ignore="MissingTranslation">%1$s · all day</string>
+    <string name="assistant_v3_card_online" tools:ignore="MissingTranslation">Online</string>
+    <string name="assistant_v3_card_leave_line" tools:ignore="MissingTranslation">Leave %1$s · %2$s</string>
+    <string name="assistant_v3_card_leave" tools:ignore="MissingTranslation">Leave %1$s</string>
+    <string name="assistant_v3_card_leave_short" tools:ignore="MissingTranslation">leave %1$s</string>
+    <string name="assistant_v3_card_event_row_name" tools:ignore="MissingTranslation">%1$s %2$s</string>
+    <string name="assistant_v3_card_reminder_title" tools:ignore="MissingTranslation">Reminder</string>
+    <string name="assistant_v3_card_reminder_done" tools:ignore="MissingTranslation">Done</string>
+    <string name="assistant_v3_card_reminder_later" tools:ignore="MissingTranslation">Later</string>
+    <string name="assistant_v3_card_reminder_delete" tools:ignore="MissingTranslation">Delete</string>
+    <string name="assistant_v3_card_message_row_name" tools:ignore="MissingTranslation">%1$s · %2$s</string>
+    <plurals name="assistant_v3_card_messages_new" tools:ignore="MissingTranslation">
+        <item quantity="one">%1$d new · %2$s</item>
+        <item quantity="other">%1$d new · %2$s</item>
+    </plurals>
+    <string name="assistant_v3_card_message_app_label" tools:ignore="MissingTranslation">App</string>
+    <string name="assistant_v3_card_message_new_label" tools:ignore="MissingTranslation">New</string>
+    <string name="assistant_v3_card_message_play" tools:ignore="MissingTranslation">Play</string>
+    <string name="assistant_v3_card_message_play_say" tools:ignore="MissingTranslation">Play the message from %1$s</string>
+    <string name="assistant_v3_card_message_reply" tools:ignore="MissingTranslation">Reply</string>
+    <string name="assistant_v3_card_message_reply_say" tools:ignore="MissingTranslation">Reply to %1$s</string>
+    <string name="assistant_v3_card_agenda_title" tools:ignore="MissingTranslation">Agenda</string>
+    <string name="assistant_v3_card_calls_title" tools:ignore="MissingTranslation">Recent calls</string>
+    <string name="assistant_v3_card_messages_title" tools:ignore="MissingTranslation">Messages</string>
+    <string name="assistant_v3_card_reminders_title" tools:ignore="MissingTranslation">Reminders</string>
+    <string name="assistant_v3_card_call_type_missed" tools:ignore="MissingTranslation">Missed</string>
+    <string name="assistant_v3_card_call_type_incoming" tools:ignore="MissingTranslation">Incoming</string>
+    <string name="assistant_v3_card_call_type_outgoing" tools:ignore="MissingTranslation">Outgoing</string>
+    <string name="assistant_v3_card_call_count" tools:ignore="MissingTranslation">×%1$s</string>
+</resources>

@@ -27,7 +27,9 @@ enum class ShowListStatus {
  *
  * Exactly one of `refs` (2-4 refs that must exist in the conversation's entity store; the app
  * writes each row: a place row `name` with `distance · open status`, a contact row `name` with its
- * number labels, an address row its formatted address) or `options` (2-4 short texts) is accepted.
+ * number labels, an address row its formatted address, an event row `09:30 Dentist` with its place
+ * and leave-by, a reminder row its text with the trigger line, a message thread row
+ * `Anna · WhatsApp` with `2 new · 14:05`) or `options` (2-4 short texts) is accepted.
  * Structural problems fail with `invalid_args` and a precise hint: both or neither of `refs` and
  * `options`, an unknown ref, or the wrong number of items. A title over 28 characters and an
  * option over 28 characters are shortened with an ellipsis and reported in the result's `warnings`
@@ -46,9 +48,10 @@ class ShowListTool(
 
     override val description: String =
         "Show 2-4 numbered options with the question you ask aloud, in the same response as this call. refs: " +
-            "matches from a result (the app writes each row). options: short texts for other choices, not phone " +
-            "numbers for a call (the call confirmation card already shows the numbers; ask aloud, don't use " +
-            "show_list for numbers). The driver answers by name or number, or taps."
+            "matches from a result, or event (e), reminder (r) or message thread (t) refs (the app writes each " +
+            "row). options: short texts for other choices, not phone numbers for a call (the call confirmation " +
+            "card already shows the numbers; ask aloud, don't use show_list for numbers). The driver answers " +
+            "by name or number, or taps."
 
     override val schema: ToolSchema = ToolSchema {
         string("title", description = "Short question, e.g. \"Which Albert Heijn?\"", maxLength = 28, truncate = true)

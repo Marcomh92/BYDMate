@@ -7,6 +7,7 @@ import com.bydmate.app.assistant.fakes.RunnerFixture
 import com.bydmate.app.assistant.fakes.realTools
 import com.bydmate.app.assistant.llm.LlmError
 import com.bydmate.app.assistant.llm.LlmMessage
+import com.bydmate.app.assistant.llm.LlmToolChoice
 import kotlinx.coroutines.async
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -19,6 +20,12 @@ import org.junit.Test
  * History validity guard (plan AV-07, P1-T1): every committed assistant message with tool
  * calls is followed by exactly one tool result per call, in call order — after completed,
  * failed and cancelled turns alike. History never lies about what ran.
+ *
+ * P14-U3C (plan Section 7, "history validity, including SYSTEM turns") adds the SYSTEM
+ * angles: a template SYSTEM turn, a composed SYSTEM turn and a failing template SYSTEM
+ * turn interleaved after a completed tool round must leave the earlier pairing intact —
+ * the `<system_trigger>` user message never becomes a stray tool result, and no SYSTEM
+ * assistant reply ever carries unexecuted tool calls.
  */
 class HistoryValidityTest {
 
@@ -131,6 +138,101 @@ class HistoryValidityTest {
         assertTrue(
             "Unexecuted call must be committed as cancelled: $results",
             results.single().content.contains("\"status\":\"cancelled\""),
+        )
+    }
+
+    /** One completed voice tool round whose pairing every SYSTEM angle below must preserve. */
+    private suspend fun completedToolRound(fixture: RunnerFixture) {
+        fixture.llm.enqueue {
+            toolCall("place_details", """{"query":"Albert Heijn"}""")
+        }
+        fixture.llm.enqueueText("Centraal is the nearest.")
+        val output = fixture.runner.run(TurnInput.voice("Any Albert Heijn open?"))
+        assertEquals(TurnOutcome.COMPLETED, output.outcome)
+        assertHistoryValid(fixture.store.current()!!.history, "seed tool round")
+        assertEquals(1, fixture.store.current()!!.history.filterIsInstance<LlmMessage.Tool>().size)
+    }
+
+    @Test
+    fun `template system turn after a tool round keeps history validly paired`() = runTest {
+        val fixture = RunnerFixture(realTools(FakePorts()))
+        completedToolRound(fixture)
+
+        val output = fixture.runner.run(
+            TurnInput.SystemTrigger(
+                text = "Leave now for the dentist",
+                kind = "leave_time",
+                attributes = mapOf("event" to "e1"),
+                spokenTemplate = "Leave now for the dentist",
+            ),
+        )
+
+        assertEquals(TurnOutcome.COMPLETED, output.outcome)
+        val history = fixture.store.current()!!.history
+        assertHistoryValid(history, "template SYSTEM after tool round")
+        assertEquals("SYSTEM turn executes no tools", 1, history.filterIsInstance<LlmMessage.Tool>().size)
+        val triggerIndex = history.indexOfFirst {
+            it is LlmMessage.User && it.content.contains("<system_trigger kind=\"leave_time\" event=\"e1\">")
+        }
+        assertTrue("the <system_trigger> user message is committed", triggerIndex >= 0)
+        val spoken = history.getOrNull(triggerIndex + 1) as? LlmMessage.Assistant
+        assertEquals("template reply follows the trigger", "Leave now for the dentist", spoken?.content)
+        assertTrue("template reply is recorded spoken", spoken?.spoken == true)
+        assertTrue("SYSTEM assistant carries no tool calls", spoken?.toolCalls?.isEmpty() == true)
+    }
+
+    @Test
+    fun `composed system turn after a tool round keeps history validly paired`() = runTest {
+        val ports = FakePorts()
+        val fixture = RunnerFixture(realTools(ports))
+        completedToolRound(fixture)
+        fixture.llm.enqueueText("Composed reminder wording.")
+
+        val output = fixture.runner.run(
+            TurnInput.SystemTrigger(
+                text = "Your reminder is due",
+                kind = "reminder",
+                spokenTemplate = "Reminder: call the plumber",
+                composed = true,
+            ),
+        )
+
+        assertEquals(TurnOutcome.COMPLETED, output.outcome)
+        assertEquals("Composed reminder wording.", output.finalReply)
+        assertTrue("composed round offers no tools", fixture.llm.lastRequest().toolNames.isEmpty())
+        assertEquals(
+            "composed round forces tool_choice none (plan Section 4.10 item 1)",
+            LlmToolChoice.None,
+            fixture.llm.lastRequest().toolChoice,
+        )
+        val history = fixture.store.current()!!.history
+        assertHistoryValid(history, "composed SYSTEM after tool round")
+        assertEquals("composed SYSTEM executes no tools", 1, history.filterIsInstance<LlmMessage.Tool>().size)
+        val assistant = history.filterIsInstance<LlmMessage.Assistant>().last()
+        assertEquals("Composed reminder wording.", assistant.content)
+        assertTrue("composed reply carries no tool calls", assistant.toolCalls.isEmpty())
+    }
+
+    @Test
+    fun `failing template system turn after a tool round keeps the earlier pairing intact`() = runTest {
+        val fixture = RunnerFixture(realTools(FakePorts()))
+        completedToolRound(fixture)
+
+        val output = fixture.runner.run(
+            TurnInput.SystemTrigger(text = "due reminder", kind = "reminder"),
+        )
+
+        assertEquals(TurnOutcome.FAILED, output.outcome)
+        val history = fixture.store.current()!!.history
+        assertHistoryValid(history, "failing SYSTEM after tool round")
+        assertEquals("the seed tool result is the only one", 1, history.filterIsInstance<LlmMessage.Tool>().size)
+        assertTrue(
+            "the failed trigger is still recorded",
+            history.filterIsInstance<LlmMessage.User>().any { it.content.contains("<system_trigger") },
+        )
+        assertTrue(
+            "a failed template records no spoken SYSTEM reply",
+            history.filterIsInstance<LlmMessage.Assistant>().none { it.spoken && it.content == "due reminder" },
         )
     }
 }

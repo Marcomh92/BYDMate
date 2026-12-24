@@ -30,6 +30,12 @@ data class RouteLaunchRequest(
      * skipped once it has passed. Null uses the service's own 2 s budgets.
      */
     val postLaunchDeadlineMs: Long? = null,
+    /**
+     * Content-free instance key of the calendar event a started route leads to (`calendar` event
+     * ref, Section 4.4.4); recorded on the tracked route so later features know the event behind
+     * the route. Ignored for modes other than [RouteMode.START].
+     */
+    val sourceRef: String? = null,
 )
 
 /** Why a route action failed. */

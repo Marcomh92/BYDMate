@@ -1,5 +1,7 @@
 package com.bydmate.app.assistant.core
 
+import com.bydmate.app.assistant.entities.EntityRef
+
 /**
  * One harness event queued for the model's `<events>` block (Appendix B).
  *
@@ -66,7 +68,68 @@ object ConversationEvents {
 
     /** `call with <name> ended after <m:ss>`. */
     fun callEnded(name: String, durationSeconds: Long): String =
-        "call with ${oneLine(name)} ended after ${minutesSeconds(durationSeconds)}"
+        "call with ${sanitizedName(name)} ended after ${minutesSeconds(durationSeconds)}"
+
+    /** `new message <ref> from <sender> on <app>, not played` (Section 4.6.5). */
+    fun newMessage(ref: EntityRef, sender: String, app: String): String =
+        "new message ${ref.value} from ${sanitizedName(sender)} on ${sanitizedName(app)}, not played"
+
+    /** `message <ref> played`. */
+    fun messagePlayed(ref: EntityRef): String = "message ${ref.value} played"
+
+    /** `message <ref> dismissed by the driver`. */
+    fun messageDismissed(ref: EntityRef): String = "message ${ref.value} dismissed by the driver"
+
+    /** `message <ref> read on the phone`. */
+    fun messageReadOnPhone(ref: EntityRef): String = "message ${ref.value} read on the phone"
+
+    /** `reply to <ref> sent`. */
+    fun replySent(ref: EntityRef): String = "reply to ${ref.value} sent"
+
+    /** `message to <name> sent (<route>)`. */
+    fun messageSent(name: String, route: String): String =
+        "message to ${sanitizedName(name)} sent (${oneLine(route)})"
+
+    /** `while the phone was disconnected: <count> messages (<senders>)`; [senders] is a comma-separated list. */
+    fun backlogMessages(count: Int, senders: String): String =
+        "while the phone was disconnected: $count messages (${sanitizedSenders(senders)})"
+
+    /** `missed call from <name> (<ref>)` (Section 4.7.1). */
+    fun missedCall(name: String, ref: EntityRef): String =
+        "missed call from ${sanitizedName(name)} (${ref.value})"
+
+    /** `call with <name> started`. */
+    fun callStarted(name: String): String = "call with ${sanitizedName(name)} started"
+
+    /** `incoming call from <name> answered`. */
+    fun incomingCallAnswered(name: String): String = "incoming call from ${sanitizedName(name)} answered"
+
+    /** `incoming call from <name> declined by voice`. */
+    fun incomingCallDeclinedByVoice(name: String): String =
+        "incoming call from ${sanitizedName(name)} declined by voice"
+
+    /** `reminder <ref> "<text>" fired (<trigger>)` (Section 4.5.6). */
+    fun reminderFired(ref: EntityRef, text: String, trigger: String): String =
+        "reminder ${ref.value} \"${oneLine(ContextSanitizer.title(text))}\" fired " +
+            "(${oneLine(ContextSanitizer.name(trigger))})"
+
+    /** `reminder <ref> done by the driver`. */
+    fun reminderDone(ref: EntityRef): String = "reminder ${ref.value} done by the driver"
+
+    /** `reminder <ref> postponed`. */
+    fun reminderPostponed(ref: EntityRef): String = "reminder ${ref.value} postponed"
+
+    /** `reminder <ref> delivered late (car was off)`. */
+    fun reminderDeliveredLate(ref: EntityRef): String = "reminder ${ref.value} delivered late (car was off)"
+
+    /** `calendar changed on the phone`: the phone pushed a calendar change. */
+    const val calendarChangedOnPhone: String = "calendar changed on the phone"
+
+    /** `phone connected`: the link to the paired phone came up. */
+    const val phoneConnected: String = "phone connected"
+
+    /** `phone disconnected`: the link to the paired phone went down. */
+    const val phoneDisconnected: String = "phone disconnected"
 
     /** Renders a duration as `m:ss`, e.g. 92 -> `1:32`. */
     fun minutesSeconds(seconds: Long): String {
@@ -75,6 +138,11 @@ object ConversationEvents {
     }
 
     private fun oneLine(text: String): String = text.replace(WHITESPACE, " ").replace('"', '\'').trim()
+
+    private fun sanitizedName(name: String): String = oneLine(ContextSanitizer.name(name))
+
+    private fun sanitizedSenders(senders: String): String =
+        senders.split(',').map { sanitizedName(it) }.filter { it.isNotEmpty() }.joinToString(", ")
 
     private val WHITESPACE = Regex("\\s+")
 }

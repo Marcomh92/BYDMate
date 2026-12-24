@@ -7,6 +7,7 @@ import com.bydmate.app.assistant.safety.ActionTarget
 import com.bydmate.app.assistant.safety.GateDecision
 import com.bydmate.app.assistant.safety.MemoryWriteDecision
 import com.bydmate.app.assistant.safety.SensitiveActionKind
+import org.json.JSONObject
 
 /** One LLM round of a turn (Section 4.18). */
 data class RoundTrace(
@@ -88,14 +89,99 @@ sealed interface StageTraceEvent {
     data class CardHidden(override val atMs: Long, val cardId: String, val reason: String) : StageTraceEvent
 }
 
+/** Lifecycle point of one initiative recorded in the trace (Section 4.8.5). */
+enum class InitiativeTraceKind(val wire: String) {
+    CREATED("created"),
+    HELD("held"),
+    DROPPED("dropped"),
+    DELIVERED("delivered"),
+    DELIVERED_LATE("delivered late"),
+}
+
+/**
+ * One initiative event: [id] identifies the initiative (never content), [reason] carries the
+ * hold or drop reason, and [heldMs] the hold duration.
+ */
+data class InitiativeTraceEvent(
+    val id: String,
+    val kind: InitiativeTraceKind,
+    val reason: String? = null,
+    val heldMs: Long? = null,
+)
+
+/** Lifecycle point of one proposal recorded in the trace (Appendix B). */
+enum class ProposalTraceKind(val wire: String) {
+    CREATED("created"),
+    CONFIRMED("confirmed"),
+    CONFIRMED_BY_TAP("confirmed by tap"),
+    CANCELLED("cancelled"),
+    EXPIRED("expired"),
+    SUPERSEDED("superseded"),
+    FAILED("failed"),
+}
+
+/** One proposal event of a turn: the model-facing ref `x<n>`, its kind and an optional non-content action label. */
+data class ProposalTraceEvent(val ref: String, val kind: ProposalTraceKind, val action: String? = null)
+
+/** Point of the notification strip lifecycle recorded in the trace (Section 4.6.3). */
+enum class StripTraceKind(val wire: String) {
+    QUEUED("queued"),
+    SHOWN("shown"),
+    WAITED("waited"),
+    PLAYED("played"),
+    DISMISSED("dismissed"),
+    EXPIRED("expired"),
+    REPLACED("replaced"),
+}
+
+/**
+ * One notification-strip event: [strip] is the strip kind (`message`, `earlier_messages`,
+ * `missed_call`), [ref] the thread or contact ref, and [reason] an optional wait or dismiss reason.
+ */
+data class StripTraceEvent(
+    val atMs: Long,
+    val kind: StripTraceKind,
+    val strip: String,
+    val ref: String? = null,
+    val reason: String? = null,
+)
+
+/** One link RPC timing: the contract op name, its latency and payload sizes, never content. */
+data class LinkRpcTraceEvent(
+    val op: String,
+    val latencyMs: Long,
+    val requestBytes: Int = 0,
+    val responseBytes: Int = 0,
+    val ok: Boolean = true,
+    val error: String? = null,
+)
+
+/**
+ * One redaction of tool arguments in a trace (Section 4.10 item 17): [tool] and the redacted
+ * [field] with the [chars] length that replaced its text. [WHOLE_ARGUMENTS] marks arguments
+ * replaced as a whole.
+ */
+data class RedactionTraceEvent(val tool: String, val field: String, val chars: Int) {
+    companion object {
+        /** Field name used when the whole argument object was replaced by its length. */
+        const val WHOLE_ARGUMENTS = "*"
+    }
+}
+
+/** A redacted argument string and the redaction events it produced. */
+private data class RedactedArguments(val text: String, val redactions: List<RedactionTraceEvent>)
+
 /**
  * Diagnostic trace of one assistant turn (Section 4.18).
  *
  * Records the origin, per-round TTFT/duration/tokens/cached tokens/provider-metadata bytes, tool
  * calls with redacted arguments (INV-311), gate and guard decisions, unspoken text and length
- * trims, Stage events (message enqueue-to-audio latency, card show/hide) and the first-audio
- * latency. [lines] and [dump] render it as English text for the voice journal and the debug
- * chat. All times come from [clock] (monotonic milliseconds).
+ * trims, Stage events (message enqueue-to-audio latency, card show/hide), notification strip
+ * lifecycle events ([stripEvents], recorded through [strip]), initiative events ([initiatives]),
+ * proposal events ([proposals]), link RPC timings ([linkRpcs]), argument redactions
+ * ([redactions]) and the first-audio latency. Logs ops, sizes, timings and refs, never content
+ * (Section 4.14). [lines] and [dump] render it as English text for the voice journal and the
+ * debug chat. All times come from [clock] (monotonic milliseconds).
  *
  * Safe to call from the turn coroutine and from Stage callbacks on the main thread.
  */
@@ -111,6 +197,11 @@ class TurnTrace(
     private val unspokenList = mutableListOf<UnspokenTextTrace>()
     private val trimList = mutableListOf<LengthTrimTrace>()
     private val stageList = mutableListOf<StageTraceEvent>()
+    private val stripList = mutableListOf<StripTraceEvent>()
+    private val initiativeList = mutableListOf<InitiativeTraceEvent>()
+    private val proposalList = mutableListOf<ProposalTraceEvent>()
+    private val linkRpcList = mutableListOf<LinkRpcTraceEvent>()
+    private val redactionList = mutableListOf<RedactionTraceEvent>()
     private val enqueuedAtMs = LinkedHashMap<String, Long>()
 
     private var startedAtMs: Long? = null
@@ -145,6 +236,26 @@ class TurnTrace(
     /** Snapshot of the Stage events. */
     val stageEvents: List<StageTraceEvent>
         @Synchronized get() = stageList.toList()
+
+    /** Snapshot of the initiative events, in order. */
+    val initiatives: List<InitiativeTraceEvent>
+        @Synchronized get() = initiativeList.toList()
+
+    /** Snapshot of the proposal events, in order. */
+    val proposals: List<ProposalTraceEvent>
+        @Synchronized get() = proposalList.toList()
+
+    /** Snapshot of the notification-strip events, in order. */
+    val stripEvents: List<StripTraceEvent>
+        @Synchronized get() = stripList.toList()
+
+    /** Snapshot of the link RPC timings, in order. */
+    val linkRpcs: List<LinkRpcTraceEvent>
+        @Synchronized get() = linkRpcList.toList()
+
+    /** Snapshot of the argument redaction events, in order. */
+    val redactions: List<RedactionTraceEvent>
+        @Synchronized get() = redactionList.toList()
 
     /** The monotonic clock of this trace, for callers that time a tool call themselves. */
     fun now(): Long = clock()
@@ -249,9 +360,11 @@ class TurnTrace(
         startedAtMs: Long,
         atMs: Long = clock(),
     ) {
+        val redacted = redact(name, arguments)
+        redactionList += redacted.redactions
         toolList += ToolCallTrace(
             name = name,
-            args = redactArguments(name, arguments),
+            args = redacted.text,
             durationMs = (atMs - startedAtMs).coerceAtLeast(0L),
             status = status,
             ok = ok,
@@ -328,6 +441,70 @@ class TurnTrace(
         stageList += StageTraceEvent.CardHidden(atMs, cardId, reason)
     }
 
+    /**
+     * Records one initiative lifecycle event (Section 4.8.5): created, held (with [reason] and
+     * [heldMs]), dropped (expired, rate-limited or setting off) or delivered (late).
+     */
+    @Synchronized
+    fun initiative(id: String, kind: InitiativeTraceKind, reason: String? = null, heldMs: Long? = null) {
+        initiativeList += InitiativeTraceEvent(
+            id = clean(id),
+            kind = kind,
+            reason = reason?.let(::clean),
+            heldMs = heldMs,
+        )
+    }
+
+    /** Records one proposal lifecycle event (Appendix B): created, confirmed, cancelled, expired or superseded. */
+    @Synchronized
+    fun proposal(ref: String, kind: ProposalTraceKind, action: String? = null) {
+        proposalList += ProposalTraceEvent(ref = clean(ref), kind = kind, action = action?.let(::clean))
+    }
+
+    /** Records one notification-strip lifecycle event (Section 4.6.3); never carries message text. */
+    @Synchronized
+    fun strip(
+        stripKind: String,
+        kind: StripTraceKind,
+        ref: String? = null,
+        reason: String? = null,
+        atMs: Long = clock(),
+    ) {
+        stripList += StripTraceEvent(
+            atMs = atMs,
+            kind = kind,
+            strip = clean(stripKind),
+            ref = ref?.let(::clean),
+            reason = reason?.let(::clean),
+        )
+    }
+
+    /** Records one link RPC timing (Section 4.16): op, latency and sizes only, never content. */
+    @Synchronized
+    fun linkRpc(
+        op: String,
+        latencyMs: Long,
+        requestBytes: Int = 0,
+        responseBytes: Int = 0,
+        ok: Boolean = true,
+        error: String? = null,
+    ) {
+        linkRpcList += LinkRpcTraceEvent(
+            op = clean(op),
+            latencyMs = latencyMs,
+            requestBytes = requestBytes,
+            responseBytes = responseBytes,
+            ok = ok,
+            error = error?.let(::clean),
+        )
+    }
+
+    /** Records one argument redaction (Section 4.10 item 17): tool and field with the length that replaced the text. */
+    @Synchronized
+    fun redaction(tool: String, field: String, chars: Int) {
+        redactionList += RedactionTraceEvent(clean(tool), clean(field), chars)
+    }
+
     /** Renders the trace as English text lines for the voice journal and the debug chat. */
     @Synchronized
     fun lines(): List<String> {
@@ -339,6 +516,11 @@ class TurnTrace(
         unspokenList.forEach { item -> result += "unspoken \"${item.text}\" (${item.reason})" }
         trimList.forEach { item -> result += "trim ${item.originalChars} -> ${item.keptChars} chars (${item.reason})" }
         stageList.forEach { event -> result += stageLine(event) }
+        stripList.forEach { event -> result += stripLine(event) }
+        initiativeList.forEach { event -> result += initiativeLine(event) }
+        proposalList.forEach { event -> result += proposalLine(event) }
+        linkRpcList.forEach { event -> result += linkRpcLine(event) }
+        redactionList.forEach { event -> result += redactionLine(event) }
         return result
     }
 
@@ -394,6 +576,34 @@ class TurnTrace(
         is StageTraceEvent.CardHidden -> "stage card ${event.cardId} hidden: ${event.reason}"
     }
 
+    private fun stripLine(event: StripTraceEvent): String = buildString {
+        append("strip ").append(event.strip).append(' ').append(event.kind.wire)
+        event.ref?.let { append(" ref=").append(it) }
+        event.reason?.let { append(" reason=").append(it) }
+    }
+
+    private fun initiativeLine(event: InitiativeTraceEvent): String = buildString {
+        append("initiative ").append(event.id).append(' ').append(event.kind.wire)
+        event.reason?.let { append(" reason=").append(it) }
+        event.heldMs?.let { append(" held=").append(it).append("ms") }
+    }
+
+    private fun proposalLine(event: ProposalTraceEvent): String = buildString {
+        append("proposal ").append(event.ref).append(' ').append(event.kind.wire)
+        event.action?.let { append(" action=").append(it) }
+    }
+
+    private fun linkRpcLine(event: LinkRpcTraceEvent): String = buildString {
+        append("link ").append(event.op).append(' ').append(event.latencyMs).append("ms")
+        append(" req=").append(event.requestBytes).append('B')
+        append(" resp=").append(event.responseBytes).append('B')
+        append(if (event.ok) " ok" else " fail")
+        event.error?.let { append(" error=").append(it) }
+    }
+
+    private fun redactionLine(event: RedactionTraceEvent): String =
+        "redacted ${event.tool}.${event.field} ${event.chars} chars"
+
     private fun describeTarget(target: ActionTarget): String = when (target) {
         is ActionTarget.Entity -> target.ref.value
         is ActionTarget.VehicleCommand ->
@@ -401,24 +611,78 @@ class TurnTrace(
         ActionTarget.ForgetAll -> "all"
         is ActionTarget.CalendarWrite -> target.key
         is ActionTarget.MessageWrite -> target.key
+        is ActionTarget.ReminderWrite -> target.key
     }
 
     companion object {
         /** Maximum characters of free text or tool arguments in a trace line. */
         const val TRACE_TEXT_CHARS = 200
 
+        private val FULL_REDACTED_ARG_TOOLS: Set<String> = setOf("contact_details", "call", "reminders", "confirm")
+
+        private const val SEND_MESSAGE_TOOL = "send_message"
+        private const val CALENDAR_CHANGE_TOOL = "calendar_change"
+
+        private val FIELD_REDACTED_ARG_FIELDS: Map<String, List<String>> = mapOf(
+            SEND_MESSAGE_TOOL to listOf("text"),
+            CALENDAR_CHANGE_TOOL to listOf("title", "location"),
+        )
+
         /**
-         * Tools whose arguments never reach a trace (INV-311: contacts stay on the device, and a
-         * call carries phone numbers): their arguments are recorded as `<N chars, redacted>`.
+         * Tools whose arguments never reach a trace in clear text: their arguments are recorded
+         * with lengths instead (INV-311 and Section 4.10 item 17). `contact_details`, `call`,
+         * `reminders` and `confirm` are replaced by `<N chars, redacted>`; for `send_message`
+         * the `text` field is replaced by `<N chars>`, and for `calendar_change` the `title`
+         * and `location` fields are, keeping the other arguments readable.
          */
-        val REDACTED_ARG_TOOLS: Set<String> = setOf("contact_details", "call")
+        val REDACTED_ARG_TOOLS: Set<String> = FULL_REDACTED_ARG_TOOLS + FIELD_REDACTED_ARG_FIELDS.keys
 
         private const val MAX_IDENTIFIER_CHARS = 60
         private val WHITESPACE = Regex("\\s+")
 
         /** Redacts tool arguments for traces: always for [REDACTED_ARG_TOOLS], otherwise clipped free text. */
-        fun redactArguments(name: String, arguments: String): String =
-            if (name in REDACTED_ARG_TOOLS) "<${arguments.length} chars, redacted>" else sanitize(arguments)
+        fun redactArguments(name: String, arguments: String): String = redact(name, arguments).text
+
+        /**
+         * Redacts tool arguments for [name] and returns the string plus the redaction events it
+         * produced. Field-level redaction edits the parsed top-level members, so a nested key of
+         * the same name cannot steer it; a listed field is replaced whatever its JSON value type;
+         * unparseable arguments fall back to the whole-argument marker.
+         */
+        private fun redact(name: String, arguments: String): RedactedArguments = when {
+            name in FULL_REDACTED_ARG_TOOLS -> wholeArgumentRedaction(name, arguments)
+            name in FIELD_REDACTED_ARG_FIELDS -> redactFields(name, arguments, FIELD_REDACTED_ARG_FIELDS.getValue(name))
+            else -> RedactedArguments(sanitize(arguments), emptyList())
+        }
+
+        private fun redactFields(tool: String, arguments: String, fields: List<String>): RedactedArguments {
+            val json = runCatching { JSONObject(arguments) }.getOrNull()
+                ?: return wholeArgumentRedaction(tool, arguments)
+            val lengths = LinkedHashMap<String, Int>()
+            for (field in fields) {
+                val value = if (json.has(field)) json.opt(field) else null
+                // Any JSON value type is replaced, so text cannot hide in a wrong-typed value.
+                if (value != null) lengths[field] = value.toString().length
+            }
+            if (lengths.isEmpty()) return RedactedArguments(sanitize(arguments), emptyList())
+            val redactions = ArrayList<RedactionTraceEvent>(lengths.size)
+            for ((field, chars) in lengths) {
+                json.put(field, "<$chars chars>")
+                redactions += RedactionTraceEvent(tool, field, chars)
+            }
+            return RedactedArguments(sanitize(json.toString()), redactions)
+        }
+
+        private fun wholeArgumentRedaction(tool: String, arguments: String): RedactedArguments =
+            RedactedArguments(
+                fullRedactionMarker(arguments.length),
+                listOf(RedactionTraceEvent(tool, RedactionTraceEvent.WHOLE_ARGUMENTS, arguments.length)),
+            )
+
+        private fun fullRedactionMarker(chars: Int): String = "<$chars chars, redacted>"
+
+        /** Collapses whitespace and clips a trace identifier or label to [MAX_IDENTIFIER_CHARS]. */
+        private fun clean(value: String): String = sanitize(value, MAX_IDENTIFIER_CHARS)
 
         /** Collapses whitespace and clips the text to [maxChars] (default [TRACE_TEXT_CHARS]) with a trailing `...`. */
         fun sanitize(text: String, maxChars: Int = TRACE_TEXT_CHARS): String {

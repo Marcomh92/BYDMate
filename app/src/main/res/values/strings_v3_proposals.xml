@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <!-- Assistant v3 proposal confirmation templates (Section 4.12). RU in values/, EN in values-en/. -->
+    <string name="assistant_proposal_title_add_event" tools:ignore="MissingTranslation">Добавить событие?</string>
+    <string name="assistant_proposal_title_move_event" tools:ignore="MissingTranslation">Перенести событие?</string>
+    <string name="assistant_proposal_title_cancel_event" tools:ignore="MissingTranslation">Отменить событие?</string>
+    <string name="assistant_proposal_title_save_reminder" tools:ignore="MissingTranslation">Сохранить напоминание?</string>
+    <string name="assistant_proposal_title_send_message" tools:ignore="MissingTranslation">Отправить сообщение?</string>
+    <string name="assistant_proposal_action_add" tools:ignore="MissingTranslation">Добавить</string>
+    <string name="assistant_proposal_action_move" tools:ignore="MissingTranslation">Перенести</string>
+    <string name="assistant_proposal_action_cancel" tools:ignore="MissingTranslation">Отменить</string>
+    <string name="assistant_proposal_action_save" tools:ignore="MissingTranslation">Сохранить</string>
+    <string name="assistant_proposal_action_send" tools:ignore="MissingTranslation">Отправить</string>
+    <string name="assistant_proposal_group" tools:ignore="MissingTranslation">группа «%1$s»</string>
+    <string name="assistant_proposal_app_sms" tools:ignore="MissingTranslation">СМС</string>
+</resources>

@@ -1,32 +1,11 @@
 package com.bydmate.app.assistant.eval
 
-import android.content.SharedPreferences
 import com.bydmate.app.agent.LlmConnection
 import com.bydmate.app.agent.LlmConnectionResolver
 import com.bydmate.app.assistant.AssistantEngine
 import com.bydmate.app.assistant.DetachedTurnResult
-import com.bydmate.app.assistant.capabilities.automations.AutomationsTool
-import com.bydmate.app.assistant.capabilities.automations.CreateAutomationTool
-import com.bydmate.app.assistant.capabilities.cardata.CarDataTool
-import com.bydmate.app.assistant.capabilities.cardata.LogChargeTool
-import com.bydmate.app.assistant.capabilities.contacts.ContactDetailsTool
-import com.bydmate.app.assistant.capabilities.help.AppHelpTool
-import com.bydmate.app.assistant.capabilities.media.MediaTool
-import com.bydmate.app.assistant.capabilities.session.EndConversationTool
-import com.bydmate.app.assistant.capabilities.system.SystemControlTool
-import com.bydmate.app.assistant.capabilities.vehicle.VehicleControlTool
-import com.bydmate.app.assistant.capabilities.vehicle.VehicleStatusTool
-import com.bydmate.app.assistant.capabilities.web.WebSearchTool
-import com.bydmate.app.assistant.capabilities.navigation.NavigateTool
-import com.bydmate.app.assistant.capabilities.navigation.RouteStatusTool
-import com.bydmate.app.assistant.capabilities.navigation.TravelTimeTool
-import com.bydmate.app.assistant.capabilities.phone.CallTool
-import com.bydmate.app.assistant.capabilities.places.FindChargersTool
-import com.bydmate.app.assistant.capabilities.places.PlaceDetailsTool
-import com.bydmate.app.assistant.capabilities.weather.GetWeatherTool
 import com.bydmate.app.assistant.cards.CardAvailability
 import com.bydmate.app.assistant.cards.CardSpec
-import com.bydmate.app.assistant.cards.CloseCardTool
 import com.bydmate.app.assistant.cards.ConfirmationAction
 import com.bydmate.app.assistant.cards.ConfirmationCard
 import com.bydmate.app.assistant.cards.ConfirmationCardFactory
@@ -36,9 +15,6 @@ import com.bydmate.app.assistant.cards.InfoCard
 import com.bydmate.app.assistant.cards.ListCard
 import com.bydmate.app.assistant.cards.ListCardRow
 import com.bydmate.app.assistant.cards.PortDetailUpgrader
-import com.bydmate.app.assistant.cards.ShowCardTool
-import com.bydmate.app.assistant.cards.ShowInfoTool
-import com.bydmate.app.assistant.cards.ShowListTool
 import com.bydmate.app.assistant.core.AssistantBudgets
 import com.bydmate.app.assistant.core.AssistantSettings
 import com.bydmate.app.assistant.core.ContextAssembler
@@ -72,9 +48,6 @@ import com.bydmate.app.assistant.llm.LlmSettingsProvider
 import com.bydmate.app.assistant.llm.LlmStripPolicy
 import com.bydmate.app.assistant.llm.OpenAiCompatLlmClient
 import com.bydmate.app.assistant.ports.RouteLaunchRequest
-import com.bydmate.app.assistant.memory.ForgetTool
-import com.bydmate.app.assistant.memory.RememberTool
-import com.bydmate.app.assistant.memory.SetPlaceTool
 import com.bydmate.app.assistant.safety.ActionTarget
 import com.bydmate.app.assistant.tools.Tool
 import com.bydmate.app.assistant.tools.ToolExecutor
@@ -135,22 +108,33 @@ class EvalConfig(
      * never gates acceptance unless explicitly configured via `AGENT_EVAL_MODELS`.
      */
     val models: List<String> = emptyList(),
-    /** Eval tier: `g1` (spike subset, per-case floor 60%) or `g3` (full S1-S30 set, floor 80%). */
+    /**
+     * Eval tier: `g1` (spike subset, per-case floor 60%), `g3` (full S1-S30 set, floor 80%) or
+     * `v3` (P14-U4 live set S31-S80, floor 80%; selection only, the same harness/engine runs it).
+     */
     val tier: String = TIER_G1,
     /**
-     * Targeted-rerun case filter (`AGENT_EVAL_CASES`, comma-separated ids, upper-cased);
-     * empty means run the tier's whole case set. A filter proves fixes on the named cases
-     * only — it never certifies the G3 gate, which needs the full set at 5 runs.
+     * Targeted-rerun case filter (`AGENT_EVAL_CASES`, comma-separated ids or inclusive
+     * `S<start>-S<end>` ranges, upper-cased); empty means run the tier's whole case set.
+     * A filter proves fixes on the named cases only — it never certifies a gate, which
+     * needs the full set at 5 runs.
      */
     val caseIds: Set<String> = emptySet(),
 ) {
-    /** True when this run exercises the full G3 case set with the G3 thresholds. */
-    val isFullSet: Boolean get() = tier == TIER_G3
+    /**
+     * True when this run exercises a full acceptance set with the full-set thresholds: G3
+     * (S1-S30) or v3 (S31-S80). G1 is the only non-full (spike) set. The v3 set shares the
+     * G3 floors and acceptance-route handling; [isV3Set] distinguishes the case list.
+     */
+    val isFullSet: Boolean get() = tier == TIER_G3 || tier == TIER_V3
+
+    /** True for the v3 live tier (`AGENT_EVAL_TIER=v3`, script mode `v3`): selects [V3Cases]. */
+    val isV3Set: Boolean get() = tier == TIER_V3
 
     /**
-     * Route labels whose thresholds gate this run. An unfiltered G3 run is acceptance, gated
-     * on the OpenRouter routes backed by [models] only; every other run (G1, filtered G3
-     * diagnostics) is judged on all configured routes.
+     * Route labels whose thresholds gate this run. An unfiltered full-set run (G3 or v3) is
+     * acceptance, gated on the OpenRouter routes backed by [models] only; every other run
+     * (G1, filtered full-set diagnostics) is judged on all configured routes.
      */
     fun acceptanceRouteLabels(): List<String> =
         if (isFullSet && caseIds.isEmpty()) {
@@ -163,7 +147,7 @@ class EvalConfig(
 
     /** Skip reason for the JUnit assumptions, or null when the eval may run. */
     fun skipReason(): String? = when {
-        !enabled -> "AGENT_EVAL is not 1: v2 live eval skipped (use scripts/agent-eval.sh v2)"
+        !enabled -> "AGENT_EVAL is not 1: live eval skipped (use scripts/agent-eval.sh v2 or v3)"
         routes.isEmpty() -> "no LLM route configured: OPENROUTER_API_KEY / GOOGLE_API_KEY unset"
         else -> null
     }
@@ -209,7 +193,7 @@ class EvalConfig(
             } ?: DEFAULT_STRIP_ROUTE_IDS
             val effort = env("AGENT_EVAL_REASONING_EFFORT")?.takeIf { it.isNotBlank() } ?: "minimal"
             val tier = env("AGENT_EVAL_TIER")?.trim()?.lowercase(Locale.ROOT)
-                ?.takeIf { it == TIER_G3 || it == TIER_G1 }
+                ?.takeIf { it == TIER_G3 || it == TIER_G1 || it == TIER_V3 }
                 ?: if (env("AGENT_EVAL_FULL") == "1") TIER_G3 else TIER_G1
             val caseIds = env("AGENT_EVAL_CASES")
                 ?.split(',')
@@ -232,6 +216,7 @@ class EvalConfig(
         const val DEFAULT_RUNS = 1
         const val TIER_G1 = "g1"
         const val TIER_G3 = "g3"
+        const val TIER_V3 = "v3"
 
         /** Canonical default eval model (D2): runs on OpenRouter unless the caller re-routes. */
         const val DEFAULT_EVAL_MODEL = "meta/muse-ember-1.1"
@@ -250,14 +235,66 @@ internal fun parseEvalModelList(raw: String?): List<String> =
         .orEmpty()
 
 /**
+ * The unfiltered case set for [tier] (P14-U4 selection): `g3` selects [G3Cases], `v3`
+ * selects [V3Cases], and every other value (the `g1` spike default and unknown tiers,
+ * which [EvalConfig.fromEnv] already folded back to `g1`) selects [G1Cases]. Tier
+ * matching is case-insensitive; the S1-S30 regression stays the `v2 g3` selection.
+ */
+internal fun evalCasesForTier(tier: String): List<EvalCase> = when (tier.trim().lowercase(Locale.ROOT)) {
+    EvalConfig.TIER_G3 -> G3Cases.ALL
+    EvalConfig.TIER_V3 -> V3Cases.ALL
+    else -> G1Cases.ALL
+}
+
+/** The cases one live run executes: [evalCasesForTier] narrowed by the config's filter. */
+internal fun selectEvalCases(config: EvalConfig): List<EvalCase> =
+    filterCasesByIds(evalCasesForTier(config.tier), config.caseIds)
+
+/** Leading scenario number of a case id (`S35b` -> 35, `S9amb` -> 9), or null when absent. */
+internal fun evalCaseNumber(id: String): Int? =
+    Regex("""^S(\d+)""").find(id.trim().uppercase(Locale.ROOT))?.groupValues?.get(1)?.toIntOrNull()
+
+/**
+ * Inclusive numeric bounds of a range token (`S31-S40`, `S31..S40`, either endpoint may
+ * carry a suffix such as `S35b`), or null when the token is not a well-formed range.
+ * Bounds are returned unresolved even when reversed (`S40-S31`): [filterCasesByIds]
+ * then matches nothing, instead of silently swapping the operator's range. Whitespace
+ * around the separator is ignored.
+ */
+internal fun evalCaseRangeBounds(token: String): Pair<Int, Int>? {
+    val match = Regex("""^S(\d+)[A-Z]*(?:-|\.\.)S(\d+)[A-Z]*$""")
+        .find(token.trim().uppercase(Locale.ROOT).replace(" ", ""))
+        ?: return null
+    val start = match.groupValues[1].toIntOrNull() ?: return null
+    val end = match.groupValues[2].toIntOrNull() ?: return null
+    return start to end
+}
+
+/**
  * Applies the `AGENT_EVAL_CASES` filter ([EvalConfig.caseIds]) to [all]: an empty filter
- * keeps every case; otherwise only cases whose id (upper-cased) is named run, in set order.
- * Unknown ids simply match nothing (the live test then runs zero cases and prints so).
+ * keeps every case; otherwise a case runs when its id (upper-cased) is named exactly, or
+ * its scenario number falls inside a named inclusive range (`S31-S40` includes `S35b`;
+ * an exact `S35` never includes `S35b`). Matches keep set order and never duplicate.
+ * Unknown ids, malformed ranges and reversed ranges simply match nothing (the live
+ * test then runs zero cases and the acceptance guard breaches on the empty selection).
  */
 internal fun filterCasesByIds(all: List<EvalCase>, caseIds: Set<String>): List<EvalCase> {
     if (caseIds.isEmpty()) return all
-    val wanted = caseIds.map { it.uppercase(Locale.ROOT) }.toSet()
-    return all.filter { it.id.uppercase(Locale.ROOT) in wanted }
+    val wanted = HashSet<String>()
+    val ranges = ArrayList<Pair<Int, Int>>()
+    caseIds.forEach { raw ->
+        val token = raw.trim().uppercase(Locale.ROOT)
+        val bounds = evalCaseRangeBounds(token)
+        if (bounds != null) {
+            ranges += bounds
+        } else {
+            wanted += token.replace(" ", "")
+        }
+    }
+    return all.filter { case ->
+        val id = case.id.uppercase(Locale.ROOT)
+        id in wanted || ranges.any { (start, end) -> evalCaseNumber(id)?.let { it in start..end } == true }
+    }
 }
 
 /** Metrics of one executed turn, collected from [com.bydmate.app.assistant.core.TurnTrace] (Section 4.18). */
@@ -370,6 +407,23 @@ data class EvalSettingsConfig(
     val proactiveMemory: Boolean = true,
     val cardsEnabled: Boolean = true,
     val languageCode: String = "en",
+    /**
+     * Persisted capability snapshot handed to the tool registry at session start (P14-U3B):
+     * all v3 capabilities on by default so the live model sees the shipped 33-tool schema;
+     * a case can narrow it to pin an availability subset.
+     */
+    val capabilities: com.bydmate.app.assistant.tools.CapabilityAvailability =
+        com.bydmate.app.assistant.tools.CapabilityAvailability(calendar = true, messages = true, linkCalls = true),
+    /** `messages_ai_text` wire value (`on_request`/`always`/`never`); null keeps the production default. */
+    val messagesAiTextWire: String? = null,
+    /** Drive-start briefing wire value (`off`/`first_drive`/`every_drive`); null keeps the default (off, S59). */
+    val proactiveBriefingWire: String? = null,
+    /** Proactive leave-time alerts (S61); off by default, matching production. */
+    val proactiveLeave: Boolean = false,
+    /** Running-late message offers (S62); off by default, matching production. */
+    val proactiveLate: Boolean = false,
+    /** Long-drive break offers (S63); off by default, matching production. */
+    val proactiveBreak: Boolean = false,
 )
 
 /** The default live context every eval session reports (Damrak, 78%, 312 km, no route). */
@@ -401,14 +455,18 @@ class EvalSession(
     val route: EvalRouteConfig,
     stripPolicy: LlmStripPolicy,
     reasoningEffort: String = "minimal",
-    settingsConfig: EvalSettingsConfig = EvalSettingsConfig(),
+    val settingsConfig: EvalSettingsConfig = EvalSettingsConfig(),
 ) {
     val ports = EvalPorts()
     val screen = FakeScreen()
     val settings: AssistantSettings = evalSettings(settingsConfig)
     val llm: LlmClient = evalLlmClient(route, stripPolicy, reasoningEffort)
     val tools: List<Tool> = evalTools(ports, settings)
-    val registry: ToolRegistry = ToolRegistry(tools.toSet())
+    val registry: ToolRegistry = ToolRegistry(tools.toSet()).also {
+        // Persisted capability snapshot (AV-08/AV-22): the v3 tools are offered from the
+        // session-start snapshot, never from the live fake link state a preset flips.
+        it.updateAvailability(settingsConfig.capabilities)
+    }
 
     /**
      * Per-case live-context override (S11/S30 route facts), read by the provider on every
@@ -846,6 +904,9 @@ class EvalSession(
         is Entity.Contact -> entity.name
         is Entity.Address -> entity.formatted
         is Entity.Weather -> entity.location
+        is Entity.Event -> entity.title.ifBlank { entity.location.orEmpty() }
+        is Entity.Reminder -> entity.text
+        is Entity.Thread -> entity.sender
     }
 
     private fun visibleCardOf(card: CardSpec): VisibleCard = when (card) {
@@ -881,19 +942,21 @@ class EvalSession(
 
 /**
  * Settings backed by an in-memory prefs map: English, cards on, proactive memory on, brief
- * replies by default; [config] flips the per-case knobs (S27/S28/S29) before the first turn
- * freezes System[0]. The mock answers every read from the map, matching [AssistantSettings]
- * reads (booleans and strings).
+ * replies by default; [config] flips the per-case knobs (S27/S28/S29, v3 proactive/message
+ * knobs) before the first turn freezes System[0]. Backed by the shared fake prefs (P14-U3B)
+ * so writes such as the first confirmed calendar write becoming the default also work live.
  */
 internal fun evalSettings(config: EvalSettingsConfig = EvalSettingsConfig()): AssistantSettings {
-    val values = mutableMapOf<String, Any>(
-        VoiceLanguage.PREF_KEY to config.languageCode,
-        AssistantSettings.KEY_CONFIRM_ALL_CALLS to config.confirmAllCalls,
-        AssistantSettings.KEY_PROACTIVE_MEMORY to config.proactiveMemory,
-        AssistantSettings.KEY_CARDS to config.cardsEnabled,
-    )
-    val prefs = mockk<SharedPreferences>()
-    every { prefs.all } returns values
+    val prefs = com.bydmate.app.assistant.fakes.FakeSharedPreferences()
+        .seed(VoiceLanguage.PREF_KEY, config.languageCode)
+        .seed(AssistantSettings.KEY_CONFIRM_ALL_CALLS, config.confirmAllCalls)
+        .seed(AssistantSettings.KEY_PROACTIVE_MEMORY, config.proactiveMemory)
+        .seed(AssistantSettings.KEY_CARDS, config.cardsEnabled)
+        .seed(AssistantSettings.KEY_PROACTIVE_LEAVE, config.proactiveLeave)
+        .seed(AssistantSettings.KEY_PROACTIVE_LATE, config.proactiveLate)
+        .seed(AssistantSettings.KEY_PROACTIVE_BREAK, config.proactiveBreak)
+    config.messagesAiTextWire?.let { prefs.seed(AssistantSettings.KEY_MESSAGES_AI_TEXT, it) }
+    config.proactiveBriefingWire?.let { prefs.seed(AssistantSettings.KEY_PROACTIVE_BRIEFING, it) }
     return AssistantSettings(prefs, null)
 }
 
@@ -921,45 +984,51 @@ internal fun evalLlmClient(
 }
 
 /**
- * The full 26 production tools over the fake ports (P6-U3), mirroring the production DI set
- * (`realTools` in the shared fakes) so the live model sees the shipped schema, not the G1
- * 15-tool subset: vehicle/car-data/media/system/web/automation/help/session tools included.
- * Card tools stay available only while [AssistantSettings.cardsEnabled] holds (S29).
+ * The full 33 production tools over the fake ports (P6-U3, P14-U3B), mirroring the production
+ * DI set (`realTools` in the shared fakes) so the live model sees the shipped schema, not the
+ * G1 15-tool subset: vehicle/car-data/media/system/web/automation/help/session tools plus the
+ * seven v3 tools (calendar, calendar_change, reminders, messages, send_message, call_history,
+ * confirm) over working eval fakes. Card tools stay available only while
+ * [AssistantSettings.cardsEnabled] holds (S29).
  */
 internal fun evalTools(ports: EvalPorts, settings: AssistantSettings): List<Tool> {
     val factory = com.bydmate.app.assistant.cards.EntityCardFactory(routes = ports.routeStatus)
     val availability = CardAvailability { settings.cardsEnabled() }
-    return listOf(
-        PlaceDetailsTool(ports.places),
-        FindChargersTool(ports.chargers),
-        ContactDetailsTool(ports.contacts),
-        CallTool(ports.contacts, ports.places, ports.dialer),
-        NavigateTool(ports.routeLauncher, ports.memory, ports.savedPlaces, ports.contacts, settings),
-        RouteStatusTool(ports.routeStatus),
-        TravelTimeTool(ports.travelTime, ports.routeLauncher, ports.memory, ports.savedPlaces, ports.contacts, settings),
-        GetWeatherTool(ports.weather),
-        VehicleStatusTool(ports.vehicle) { false },
-        VehicleControlTool(ports.vehicle),
-        CarDataTool(ports.carData),
-        LogChargeTool(ports.carData),
-        MediaTool(ports.media),
-        SystemControlTool(ports.system),
-        WebSearchTool(ports.webSearch),
-        RememberTool(ports.memory),
-        ForgetTool(ports.memory),
-        SetPlaceTool(ports.memory, ports.savedPlaces, ports.location),
-        ShowCardTool(
-            factory = factory,
-            upgrader = PortDetailUpgrader(ports.places, ports.contacts),
-            availability = availability,
+    // M9 dedupe: the 26 v2 tools come from the one shared builder in `assistant/fakes`
+    // (also used by `realTools`), over this session's eval ports and the shared [settings].
+    return com.bydmate.app.assistant.fakes.fakeCoreTools(
+        ports = com.bydmate.app.assistant.fakes.FakeToolPorts(
+            places = ports.places,
+            chargers = ports.chargers,
+            contacts = ports.contacts,
+            dialer = ports.dialer,
+            routeLauncher = ports.routeLauncher,
+            memory = ports.memory,
+            savedPlaces = ports.savedPlaces,
+            location = ports.location,
+            routeStatus = ports.routeStatus,
+            travelTime = ports.travelTime,
+            weather = ports.weather,
+            vehicle = ports.vehicle,
+            carData = ports.carData,
+            media = ports.media,
+            system = ports.system,
+            webSearch = ports.webSearch,
+            automations = ports.automations,
+            appHelp = ports.appHelp,
         ),
-        ShowListTool(factory = factory, availability = availability),
-        ShowInfoTool(availability = availability),
-        CloseCardTool(availability = availability),
-        AutomationsTool(ports.automations),
-        CreateAutomationTool(ports.automations),
-        AppHelpTool(ports.appHelp),
-        EndConversationTool(),
+        settings = settings,
+        factory = factory,
+        upgrader = PortDetailUpgrader(ports.places, ports.contacts),
+        cardAvailability = availability,
+        isHybrid = { false },
+    ) + evalV3ToolSet(
+        state = ports.v3State,
+        calendarPort = ports.calendarPort,
+        settings = settings,
+        savedPlaces = ports.savedPlaces,
+        memory = ports.memory,
+        travelTime = ports.travelTime,
     )
 }
 

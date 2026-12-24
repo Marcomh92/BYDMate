@@ -1,0 +1,207 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- Assistant v3 settings pages (Section 4.13): nav rows, calendar, reminders, messages, calls, proactive -->
+    <string name="settings_v3_nav_section_title" tools:ignore="MissingTranslation">Телефон и инициативы</string>
+    <string name="settings_v3_nav_phone_link_title" tools:ignore="MissingTranslation">Привязка телефона</string>
+    <string name="settings_v3_nav_phone_link_hint" tools:ignore="MissingTranslation">Сопряжение, календарь для новых событий и отвязка</string>
+    <string name="settings_v3_nav_calendar_title" tools:ignore="MissingTranslation">Календарь и напоминания</string>
+    <string name="settings_v3_nav_calendar_hint" tools:ignore="MissingTranslation">Видимые календари, детализация и напоминания</string>
+    <string name="settings_v3_nav_messages_title" tools:ignore="MissingTranslation">Сообщения</string>
+    <string name="settings_v3_nav_messages_hint" tools:ignore="MissingTranslation">Уведомления, чтение вслух и приложения</string>
+    <string name="settings_v3_nav_calls_title" tools:ignore="MissingTranslation">Звонки</string>
+    <string name="settings_v3_nav_calls_hint" tools:ignore="MissingTranslation">Пропущенные, входящие и ответ голосом</string>
+    <string name="settings_v3_nav_proactive_title" tools:ignore="MissingTranslation">Инициативный помощник</string>
+    <string name="settings_v3_nav_proactive_hint" tools:ignore="MissingTranslation">Брифинг, выезд, опоздание и другие подсказки</string>
+
+    <!-- Phone capability status (persisted last-hello snapshot, AV-22) -->
+    <string name="settings_v3_capability_unpaired" tools:ignore="MissingTranslation">Телефон не привязан</string>
+    <string name="settings_v3_capability_unknown" tools:ignore="MissingTranslation">Телефон ещё не сообщил возможности</string>
+    <string name="settings_v3_capability_ready" tools:ignore="MissingTranslation">Получено на телефоне</string>
+    <string name="settings_v3_capability_needs_permission" tools:ignore="MissingTranslation">Нужно разрешение на телефоне</string>
+    <string name="settings_v3_capability_unsupported" tools:ignore="MissingTranslation">Не поддерживается приложением на телефоне</string>
+    <string name="settings_v3_capability_unavailable" tools:ignore="MissingTranslation">Недоступно на телефоне</string>
+    <string name="settings_v3_phone_calendar_status_title" tools:ignore="MissingTranslation">Доступ к календарю телефона</string>
+    <string name="settings_v3_phone_messages_status_title" tools:ignore="MissingTranslation">Доступ к сообщениям телефона</string>
+    <string name="settings_v3_phone_calls_status_title" tools:ignore="MissingTranslation">Входящие звонки телефона</string>
+    <string name="settings_v3_phone_call_log_status_title" tools:ignore="MissingTranslation">Журнал звонков телефона</string>
+    <string name="settings_v3_phone_call_control_status_title" tools:ignore="MissingTranslation">Управление звонками телефона</string>
+
+    <!-- Shared value formats and range errors -->
+    <string name="settings_v3_minutes_value" tools:ignore="MissingTranslation">%1$d мин</string>
+    <string name="settings_v3_metres_value" tools:ignore="MissingTranslation">%1$d м</string>
+    <string name="settings_v3_seconds_value" tools:ignore="MissingTranslation">%1$d с</string>
+    <string name="settings_v3_chars_value" tools:ignore="MissingTranslation">%1$d симв.</string>
+    <string name="settings_v3_days_value" tools:ignore="MissingTranslation">%1$d дн.</string>
+    <string name="settings_v3_hours_value" tools:ignore="MissingTranslation">%1$s ч</string>
+    <string name="settings_v3_count_value" tools:ignore="MissingTranslation">%1$d</string>
+    <string name="settings_v3_minutes_field" tools:ignore="MissingTranslation">Минуты</string>
+    <string name="settings_v3_metres_field" tools:ignore="MissingTranslation">Метры</string>
+    <string name="settings_v3_days_field" tools:ignore="MissingTranslation">Дни</string>
+    <string name="settings_v3_count_field" tools:ignore="MissingTranslation">Количество</string>
+    <string name="settings_v3_range_minutes_error" tools:ignore="MissingTranslation">Введите от %1$d до %2$d минут</string>
+    <string name="settings_v3_range_metres_error" tools:ignore="MissingTranslation">Введите от %1$d до %2$d метров</string>
+    <string name="settings_v3_range_days_error" tools:ignore="MissingTranslation">Введите от %1$d до %2$d дней</string>
+    <string name="settings_v3_range_count_error" tools:ignore="MissingTranslation">Введите от %1$d до %2$d</string>
+
+    <!-- Calendar and reminders page -->
+    <string name="settings_v3_calendar_title" tools:ignore="MissingTranslation">Календарь и напоминания</string>
+    <string name="settings_v3_calendar_hint" tools:ignore="MissingTranslation">Что помощник видит в календаре телефона и как создаёт события и напоминания.</string>
+    <string name="settings_v3_use_phone_calendar_title" tools:ignore="MissingTranslation">Использовать телефон для календаря</string>
+    <string name="settings_v3_use_phone_calendar_hint" tools:ignore="MissingTranslation">Разрешает помощнику читать и изменять календарь телефона. Нужно разрешение на телефоне. Применяется со следующего разговора.</string>
+    <string name="settings_v3_calendar_subhead" tools:ignore="MissingTranslation">Календарь</string>
+    <string name="settings_v3_calendars_hint" tools:ignore="MissingTranslation">Календари появятся после подключения телефона.</string>
+    <string name="settings_v3_visible_calendars_title" tools:ignore="MissingTranslation">Видимые календари</string>
+    <string name="settings_v3_visible_calendars_hint" tools:ignore="MissingTranslation">Какие календари телефона помощник может просматривать. По умолчанию все.</string>
+    <string name="settings_v3_visible_calendars_min_hint" tools:ignore="MissingTranslation">Хотя бы один календарь должен оставаться видимым.</string>
+    <string name="settings_v3_detail_levels_title" tools:ignore="MissingTranslation">Детализация по календарям</string>
+    <string name="settings_v3_detail_levels_hint" tools:ignore="MissingTranslation">Насколько подробно события попадают в ответы и контекст.</string>
+    <string name="settings_v3_detail_full" tools:ignore="MissingTranslation">Полностью</string>
+    <string name="settings_v3_detail_time_place" tools:ignore="MissingTranslation">Время и место</string>
+    <string name="settings_v3_detail_busy" tools:ignore="MissingTranslation">Занято</string>
+    <string name="settings_v3_calendar_write_title" tools:ignore="MissingTranslation">Календарь для новых событий</string>
+    <string name="settings_v3_calendar_write_desc_unset" tools:ignore="MissingTranslation">Не выбран — помощник спросит при первом событии.</string>
+    <string name="settings_v3_calendar_write_desc" tools:ignore="MissingTranslation">Куда помощник сохраняет новые события.</string>
+    <string name="settings_v3_calendar_reminder_title" tools:ignore="MissingTranslation">Календарь для напоминаний</string>
+    <string name="settings_v3_calendar_reminder_desc" tools:ignore="MissingTranslation">По умолчанию совпадает с календарём для новых событий.</string>
+    <string name="settings_v3_calendar_not_chosen" tools:ignore="MissingTranslation">Не выбран</string>
+    <string name="settings_v3_calendar_same_as_write" tools:ignore="MissingTranslation">Как для новых событий</string>
+    <string name="settings_v3_calendar_unknown_name" tools:ignore="MissingTranslation">Неизвестный календарь</string>
+    <string name="settings_v3_calendar_context_next_title" tools:ignore="MissingTranslation">Следующее событие в контексте</string>
+    <string name="settings_v3_calendar_context_next_hint" tools:ignore="MissingTranslation">Добавлять следующее событие водителя в каждый запрос. Применяется со следующего разговора.</string>
+    <string name="settings_v3_event_minutes_title" tools:ignore="MissingTranslation">Длина нового события</string>
+    <string name="settings_v3_event_minutes_hint" tools:ignore="MissingTranslation">Сколько минут по умолчанию длится новое событие.</string>
+    <string name="settings_v3_event_alert_title" tools:ignore="MissingTranslation">Напоминание о новом событии</string>
+    <string name="settings_v3_event_alert_hint" tools:ignore="MissingTranslation">За сколько предупредить о новом событии.</string>
+    <string name="settings_v3_alert_none" tools:ignore="MissingTranslation">Нет</string>
+    <string name="settings_v3_reminder_minutes_title" tools:ignore="MissingTranslation">Длина напоминания</string>
+    <string name="settings_v3_reminder_minutes_hint" tools:ignore="MissingTranslation">Сколько длится напоминание в календаре телефона. При 0 — напоминание на момент времени.</string>
+    <string name="settings_v3_leave_buffer_title" tools:ignore="MissingTranslation">Запас на выезд</string>
+    <string name="settings_v3_leave_buffer_hint" tools:ignore="MissingTranslation">Запас минут к времени выезда с учётом пробок.</string>
+    <string name="settings_v3_reminders_subhead" tools:ignore="MissingTranslation">Напоминания</string>
+    <string name="settings_v3_reminders_list_hint" tools:ignore="MissingTranslation">Список напоминаний находится на экране «Автоматизация».</string>
+    <string name="settings_v3_reminders_confirm_title" tools:ignore="MissingTranslation">Спрашивать перед сохранением</string>
+    <string name="settings_v3_reminders_confirm_hint" tools:ignore="MissingTranslation">Показывать подтверждение перед сохранением напоминания.</string>
+    <string name="settings_v3_reminders_arrive_title" tools:ignore="MissingTranslation">Расстояние прибытия</string>
+    <string name="settings_v3_reminders_arrive_hint" tools:ignore="MissingTranslation">За сколько метров до места сработать напоминанию о прибытии.</string>
+    <string name="settings_v3_reminders_leave_title" tools:ignore="MissingTranslation">Расстояние выезда</string>
+    <string name="settings_v3_reminders_leave_hint" tools:ignore="MissingTranslation">Через сколько метров после выезда сработать напоминанию.</string>
+    <string name="settings_v3_reminders_announce_title" tools:ignore="MissingTranslation">Напоминания из календаря телефона</string>
+    <string name="settings_v3_reminders_announce_hint" tools:ignore="MissingTranslation">Озвучивать в машине напоминания из календаря телефона.</string>
+    <string name="settings_v3_reminders_quiet_title" tools:ignore="MissingTranslation">Говорить в режиме тишины</string>
+    <string name="settings_v3_reminders_quiet_hint" tools:ignore="MissingTranslation">Не заглушать напоминания после команды «будь тише».</string>
+
+    <!-- Messages page -->
+    <string name="settings_v3_messages_title" tools:ignore="MissingTranslation">Сообщения</string>
+    <string name="settings_v3_messages_hint" tools:ignore="MissingTranslation">Уведомления и чтение сообщений с телефона.</string>
+    <string name="settings_v3_use_phone_messages_title" tools:ignore="MissingTranslation">Использовать телефон для сообщений</string>
+    <string name="settings_v3_use_phone_messages_hint" tools:ignore="MissingTranslation">Разрешает помощнику работать с сообщениями телефона. Нужно разрешение на телефоне. Применяется со следующего разговора.</string>
+    <string name="settings_v3_messages_enabled_title" tools:ignore="MissingTranslation">Сообщения</string>
+    <string name="settings_v3_messages_enabled_hint" tools:ignore="MissingTranslation">Показывать уведомления и читать сообщения вслух. Применяется со следующего разговора.</string>
+    <string name="settings_v3_messages_apps_title" tools:ignore="MissingTranslation">Приложения</string>
+    <string name="settings_v3_messages_apps_hint" tools:ignore="MissingTranslation">Из каких приложений телефона брать уведомления.</string>
+    <string name="settings_v3_messages_app_whatsapp" tools:ignore="MissingTranslation">WhatsApp</string>
+    <string name="settings_v3_messages_app_whatsapp_business" tools:ignore="MissingTranslation">WhatsApp Business</string>
+    <string name="settings_v3_messages_app_google_messages" tools:ignore="MissingTranslation">Google Messages</string>
+    <string name="settings_v3_messages_app_samsung_messages" tools:ignore="MissingTranslation">Samsung Messages</string>
+    <string name="settings_v3_messages_app_signal" tools:ignore="MissingTranslation">Signal</string>
+    <string name="settings_v3_messages_app_telegram" tools:ignore="MissingTranslation">Telegram</string>
+    <string name="settings_v3_messages_strip_title" tools:ignore="MissingTranslation">Время показа на полосе</string>
+    <string name="settings_v3_messages_strip_hint" tools:ignore="MissingTranslation">Сколько секунд держать уведомление о сообщении.</string>
+    <string name="settings_v3_messages_sound_title" tools:ignore="MissingTranslation">Звук</string>
+    <string name="settings_v3_messages_sound_hint" tools:ignore="MissingTranslation">Короткий сигнал при новом сообщении.</string>
+    <string name="settings_v3_messages_auto_read_title" tools:ignore="MissingTranslation">Читать автоматически</string>
+    <string name="settings_v3_messages_auto_read_hint" tools:ignore="MissingTranslation">Озвучивать новые сообщения без нажатия.</string>
+    <string name="settings_v3_messages_offline_voice_title" tools:ignore="MissingTranslation">Офлайн-голос для чтения</string>
+    <string name="settings_v3_messages_offline_voice_hint" tools:ignore="MissingTranslation">Читать сообщения локальным голосом, не отправляя текст в облако.</string>
+    <string name="settings_v3_messages_offline_voice_unavailable" tools:ignore="MissingTranslation">Для выбранного языка помощника нет офлайн-голоса. Используется онлайн-голос.</string>
+    <string name="settings_v3_messages_mask_codes_title" tools:ignore="MissingTranslation">Скрывать одноразовые коды</string>
+    <string name="settings_v3_messages_mask_codes_hint" tools:ignore="MissingTranslation">Заменять коды подтверждения при чтении и в тексте для ИИ.</string>
+    <string name="settings_v3_messages_ai_text_title" tools:ignore="MissingTranslation">Текст сообщений для ИИ</string>
+    <string name="settings_v3_messages_ai_text_hint" tools:ignore="MissingTranslation">Когда модель может видеть текст сообщения. Применяется со следующего разговора.</string>
+    <string name="settings_v3_messages_ai_on_request" tools:ignore="MissingTranslation">По запросу</string>
+    <string name="settings_v3_messages_ai_always" tools:ignore="MissingTranslation">Всегда</string>
+    <string name="settings_v3_messages_ai_never" tools:ignore="MissingTranslation">Никогда</string>
+    <string name="settings_v3_messages_read_chars_title" tools:ignore="MissingTranslation">Читать до</string>
+    <string name="settings_v3_messages_read_chars_hint" tools:ignore="MissingTranslation">Сколько символов сообщения озвучивать.</string>
+    <string name="settings_v3_messages_groups_title" tools:ignore="MissingTranslation">Групповые чаты</string>
+    <string name="settings_v3_messages_groups_hint" tools:ignore="MissingTranslation">Как показывать сообщения из групповых чатов.</string>
+    <string name="settings_v3_messages_group_show" tools:ignore="MissingTranslation">Показывать</string>
+    <string name="settings_v3_messages_group_silent" tools:ignore="MissingTranslation">Без звука</string>
+    <string name="settings_v3_messages_group_ignore" tools:ignore="MissingTranslation">Игнорировать</string>
+    <string name="settings_v3_messages_keep_title" tools:ignore="MissingTranslation">Хранить непрочитанные</string>
+    <string name="settings_v3_messages_keep_hint" tools:ignore="MissingTranslation">Сколько минут держать сообщение в очереди непрочитанных.</string>
+    <string name="settings_v3_messages_backlog_title" tools:ignore="MissingTranslation">Старые сообщения при подключении</string>
+    <string name="settings_v3_messages_backlog_hint" tools:ignore="MissingTranslation">За сколько минут до подключения запрашивать старые сообщения.</string>
+    <string name="settings_v3_messages_backlog_off" tools:ignore="MissingTranslation">Выключено</string>
+    <string name="settings_v3_messages_read_back_title" tools:ignore="MissingTranslation">Перечитывать перед отправкой</string>
+    <string name="settings_v3_messages_read_back_hint" tools:ignore="MissingTranslation">Проговаривать ответ перед отправкой. Применяется со следующего разговора.</string>
+    <string name="settings_v3_messages_saved_links_title" tools:ignore="MissingTranslation">Сохранённые связи ответа</string>
+    <string name="settings_v3_messages_saved_links_hint" tools:ignore="MissingTranslation">Запоминать на телефоне, через какое приложение отвечать человеку.</string>
+    <string name="settings_v3_messages_link_days_title" tools:ignore="MissingTranslation">Срок хранения связей, дней</string>
+    <string name="settings_v3_messages_link_days_hint" tools:ignore="MissingTranslation">Сколько дней хранить сохранённые связи ответа.</string>
+    <string name="settings_v3_messages_sms_fallback_title" tools:ignore="MissingTranslation">Запасной вариант через SMS</string>
+    <string name="settings_v3_messages_sms_fallback_hint" tools:ignore="MissingTranslation">Отправлять SMS, если в приложении не найдено чата.</string>
+    <string name="settings_v3_messages_play_marks_read_title" tools:ignore="MissingTranslation">Воспроизведение отмечает прочитанным</string>
+    <string name="settings_v3_messages_play_marks_read_hint" tools:ignore="MissingTranslation">Отмечать сообщение прочитанным на телефоне после озвучивания.</string>
+
+    <!-- Calls page -->
+    <string name="settings_v3_calls_title" tools:ignore="MissingTranslation">Звонки</string>
+    <string name="settings_v3_calls_hint" tools:ignore="MissingTranslation">Пропущенные звонки и голосовые ответы.</string>
+    <string name="settings_v3_use_phone_calls_title" tools:ignore="MissingTranslation">Использовать телефон для звонков</string>
+    <string name="settings_v3_use_phone_calls_hint" tools:ignore="MissingTranslation">Разрешает помощнику читать журнал звонков, объявлять входящие и управлять звонками. Применяется со следующего разговора.</string>
+    <string name="settings_v3_calls_missed_title" tools:ignore="MissingTranslation">Полоса пропущенных звонков</string>
+    <string name="settings_v3_calls_missed_hint" tools:ignore="MissingTranslation">Показывать уведомление о пропущенном звонке.</string>
+    <string name="settings_v3_calls_announce_title" tools:ignore="MissingTranslation">Объявлять входящие звонки</string>
+    <string name="settings_v3_calls_announce_hint" tools:ignore="MissingTranslation">Называть звонящего при входящем звонке. Нужна возможность входящих звонков на телефоне.</string>
+    <string name="settings_v3_calls_voice_answer_title" tools:ignore="MissingTranslation">Ответ голосом</string>
+    <string name="settings_v3_calls_voice_answer_hint" tools:ignore="MissingTranslation">Отвечать на звонок голосовой командой. Нужно управление звонками на телефоне.</string>
+    <string name="settings_v3_calls_unknown_title" tools:ignore="MissingTranslation">Объявлять неизвестные номера</string>
+    <string name="settings_v3_calls_unknown_hint" tools:ignore="MissingTranslation">Объявлять звонки с номеров не из контактов.</string>
+
+    <!-- Proactive assistant page -->
+    <string name="settings_v3_proactive_title" tools:ignore="MissingTranslation">Инициативный помощник</string>
+    <string name="settings_v3_proactive_hint" tools:ignore="MissingTranslation">Помощник говорит первым только по включённым ниже поводам. Общего выключателя нет.</string>
+    <string name="settings_v3_proactive_limit_subhead" tools:ignore="MissingTranslation">Ограничения</string>
+    <string name="settings_v3_proactive_max_title" tools:ignore="MissingTranslation">Инициатив за поездку</string>
+    <string name="settings_v3_proactive_max_hint" tools:ignore="MissingTranslation">Сколько раз помощник может заговорить первым за одну поездку.</string>
+    <string name="settings_v3_proactive_gap_title" tools:ignore="MissingTranslation">Минимальный интервал</string>
+    <string name="settings_v3_proactive_gap_hint" tools:ignore="MissingTranslation">Минимальная пауза между инициативами.</string>
+    <string name="settings_v3_proactive_chime_title" tools:ignore="MissingTranslation">Сигнал перед инициативой</string>
+    <string name="settings_v3_proactive_chime_hint" tools:ignore="MissingTranslation">Короткий сигнал перед тем, как помощник заговорит первым.</string>
+    <string name="settings_v3_proactive_briefing_title" tools:ignore="MissingTranslation">Брифинг при начале поездки</string>
+    <string name="settings_v3_proactive_briefing_hint" tools:ignore="MissingTranslation">Короткий обзор перед поездкой.</string>
+    <string name="settings_v3_proactive_briefing_off" tools:ignore="MissingTranslation">Выключен</string>
+    <string name="settings_v3_proactive_briefing_first_drive" tools:ignore="MissingTranslation">Первая поездка</string>
+    <string name="settings_v3_proactive_briefing_every_drive" tools:ignore="MissingTranslation">Каждая поездка</string>
+    <string name="settings_v3_proactive_briefing_when_title" tools:ignore="MissingTranslation">Когда играет брифинг</string>
+    <string name="settings_v3_proactive_briefing_when_hint" tools:ignore="MissingTranslation">Сразу после запуска или когда машина тронулась.</string>
+    <string name="settings_v3_proactive_briefing_when_start" tools:ignore="MissingTranslation">При запуске</string>
+    <string name="settings_v3_proactive_briefing_when_moving" tools:ignore="MissingTranslation">При движении</string>
+    <string name="settings_v3_proactive_briefing_items_title" tools:ignore="MissingTranslation">Что включить в брифинг</string>
+    <string name="settings_v3_proactive_briefing_items_hint" tools:ignore="MissingTranslation">Время и дата всегда включаются.</string>
+    <string name="settings_v3_proactive_item_weather" tools:ignore="MissingTranslation">Погода</string>
+    <string name="settings_v3_proactive_item_agenda" tools:ignore="MissingTranslation">Повестка</string>
+    <string name="settings_v3_proactive_item_reminders" tools:ignore="MissingTranslation">Напоминания</string>
+    <string name="settings_v3_proactive_item_battery" tools:ignore="MissingTranslation">Батарея</string>
+    <string name="settings_v3_proactive_item_messages" tools:ignore="MissingTranslation">Сообщения</string>
+    <string name="settings_v3_proactive_leave_title" tools:ignore="MissingTranslation">Время выезда</string>
+    <string name="settings_v3_proactive_leave_hint" tools:ignore="MissingTranslation">Предупреждать, когда пора выезжать на событие.</string>
+    <string name="settings_v3_proactive_leave_lead_title" tools:ignore="MissingTranslation">За сколько предупреждать</string>
+    <string name="settings_v3_proactive_leave_lead_hint" tools:ignore="MissingTranslation">За сколько минут до времени выезда сработать.</string>
+    <string name="settings_v3_proactive_late_title" tools:ignore="MissingTranslation">Опаздываете</string>
+    <string name="settings_v3_proactive_late_hint" tools:ignore="MissingTranslation">Предлагать написать, что вы опаздываете.</string>
+    <string name="settings_v3_proactive_late_min_title" tools:ignore="MissingTranslation">Через сколько минут после начала</string>
+    <string name="settings_v3_proactive_late_min_hint" tools:ignore="MissingTranslation">Через сколько минут после начала события предложить помощь.</string>
+    <string name="settings_v3_proactive_break_title" tools:ignore="MissingTranslation">Перерыв в долгой поездке</string>
+    <string name="settings_v3_proactive_break_hint" tools:ignore="MissingTranslation">Напоминать отдохнуть после долгой дороги.</string>
+    <string name="settings_v3_proactive_break_hours_title" tools:ignore="MissingTranslation">Часов за рулём</string>
+    <string name="settings_v3_proactive_break_hours_hint" tools:ignore="MissingTranslation">Сколько часов в пути до напоминания о перерыве.</string>
+    <string name="settings_v3_proactive_closing_title" tools:ignore="MissingTranslation">Предупреждение о закрытии</string>
+    <string name="settings_v3_proactive_closing_hint" tools:ignore="MissingTranslation">Предупреждать, если пункт назначения скоро закрывается.</string>
+    <string name="settings_v3_proactive_weather_title" tools:ignore="MissingTranslation">Погода в пункте назначения</string>
+    <string name="settings_v3_proactive_weather_hint" tools:ignore="MissingTranslation">Предупреждать о погоде в точке маршрута.</string>
+    <string name="settings_v3_proactive_arrival_title" tools:ignore="MissingTranslation">Итоги поездки по прибытии</string>
+    <string name="settings_v3_proactive_arrival_hint" tools:ignore="MissingTranslation">Короткая сводка после поездки от 10 минут.</string>
+
+</resources>

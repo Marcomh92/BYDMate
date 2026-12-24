@@ -12,6 +12,7 @@ import com.bydmate.app.assistant.ports.RouteStatusOutcome
 import com.bydmate.app.assistant.ports.RouteStatusPort
 import com.bydmate.app.assistant.ports.SavedPlaceOutcome
 import com.bydmate.app.assistant.ports.SavedPlacesPort
+import com.bydmate.app.assistant.ports.WeatherHour
 import com.bydmate.app.assistant.ports.WeatherOutcome
 import com.bydmate.app.assistant.ports.WeatherPort
 import com.bydmate.app.assistant.ports.WeatherReport
@@ -55,7 +56,7 @@ data class WeatherSources @Inject constructor(
  * route it fails with [PortFailure.NO_ROUTE]. A location with no saved Place around it is named
  * `here` rather than left blank. `when` narrows the returned forecast to the asked day; an unknown
  * day or unrecognised `when` text fails with [PortFailure.NOT_FOUND] instead of returning another
- * day's weather.
+ * day's weather. The hourly series is passed through unfiltered on [WeatherReport.hourly].
  */
 @Singleton
 class WeatherService @Inject constructor(
@@ -90,7 +91,13 @@ class WeatherService @Inject constructor(
             ?: return WeatherOutcome.Failure(PortFailure.NOT_FOUND)
         val locationName = target.name.ifBlank { placeNameAt(target.lat, target.lon) ?: DEFAULT_LOCATION }
         return WeatherOutcome.Found(
-            WeatherReport(location = locationName, now = parsed.now, forecast = forecast, backend = BACKEND),
+            WeatherReport(
+                location = locationName,
+                now = parsed.now,
+                forecast = forecast,
+                backend = BACKEND,
+                hourly = parsed.hourly,
+            ),
         )
     }
 
@@ -193,13 +200,18 @@ private object WeatherErrors {
 
 /** Turns the forecast JSON produced by [WeatherClient.forecast] into entity weather values. */
 private object WeatherJson {
-    data class Parsed(val now: Entity.WeatherNow, val days: List<Entity.WeatherDay>)
+    data class Parsed(
+        val now: Entity.WeatherNow,
+        val days: List<Entity.WeatherDay>,
+        val hourly: List<WeatherHour>,
+    )
 
     fun parse(json: String): Parsed? {
         val root = safeCallCancellable { JSONObject(json) }.getOrNull() ?: return null
         val nowNode = root.optJSONObject("now") ?: return null
         val tempC = double(nowNode, "temp_c") ?: return null
         val days = parseDays(root.optJSONArray("days"))
+        val hourly = parseHours(root.optJSONArray("hourly"))
         val now = Entity.WeatherNow(
             tempC = tempC,
             text = nowNode.optString("text"),
@@ -208,7 +220,7 @@ private object WeatherJson {
             humidityPct = int(nowNode, "humidity"),
             precipChancePct = int(nowNode, "precip_prob") ?: days.firstOrNull()?.precipChancePct,
         )
-        return Parsed(now, days)
+        return Parsed(now, days, hourly)
     }
 
     private fun parseDays(array: JSONArray?): List<Entity.WeatherDay> {
@@ -228,6 +240,29 @@ private object WeatherJson {
         )
     }
 
+    private fun parseHours(array: JSONArray?): List<WeatherHour> {
+        if (array == null) return emptyList()
+        return (0 until array.length()).mapNotNull { index -> parseHour(array.optJSONObject(index)) }
+    }
+
+    /** An hour without a parsed local time or UTC instant cannot be matched to an arrival time. */
+    private fun parseHour(node: JSONObject?): WeatherHour? {
+        if (node == null) return null
+        val time = node.optString("time").takeIf { it.isNotBlank() } ?: return null
+        if (!node.has("epoch_ms") || node.isNull("epoch_ms")) return null
+        val epochMs = node.optLong("epoch_ms").takeIf { it > 0L } ?: return null
+        return WeatherHour(
+            time = time,
+            epochMs = epochMs,
+            tempC = double(node, "temp_c"),
+            precipitationMm = double(node, "precip_mm"),
+            precipitationChancePct = int(node, "precip_prob"),
+            weatherCode = int(node, "weather_code"),
+            text = node.optString("text"),
+            gustMs = double(node, "gust_ms"),
+        )
+    }
+
     private fun double(node: JSONObject, key: String): Double? {
         if (!node.has(key) || node.isNull(key)) return null
         return node.optDouble(key).takeIf { it.isFinite() }
@@ -235,7 +270,7 @@ private object WeatherJson {
 
     private fun int(node: JSONObject, key: String): Int? {
         if (!node.has(key) || node.isNull(key)) return null
-        return node.optInt(key)
+        return (node.opt(key) as? Number)?.toInt()
     }
 }
 

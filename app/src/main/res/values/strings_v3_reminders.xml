@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <!-- Assistant v3 reminders labels (Section 4.5.9). RU in values/, EN in values-en/. -->
+    <string name="assistant_v3_reminders_kind_time" tools:ignore="MissingTranslation">Время</string>
+    <string name="assistant_v3_reminders_kind_arrive" tools:ignore="MissingTranslation">Приезд</string>
+    <string name="assistant_v3_reminders_kind_leave" tools:ignore="MissingTranslation">Выезд</string>
+    <string name="assistant_v3_reminders_kind_car_start" tools:ignore="MissingTranslation">Запуск двигателя</string>
+    <string name="assistant_v3_reminders_kind_park" tools:ignore="MissingTranslation">Парковка</string>
+    <string name="assistant_v3_reminders_kind_battery_below" tools:ignore="MissingTranslation">Низкий заряд</string>
+    <string name="assistant_v3_reminders_kind_odometer" tools:ignore="MissingTranslation">Пробег</string>
+    <string name="assistant_v3_reminders_repeat_once" tools:ignore="MissingTranslation">Один раз</string>
+    <string name="assistant_v3_reminders_repeat_every_time" tools:ignore="MissingTranslation">Каждый раз</string>
+    <string name="assistant_v3_reminders_repeat_daily" tools:ignore="MissingTranslation">Ежедневно</string>
+    <string name="assistant_v3_reminders_repeat_weekdays" tools:ignore="MissingTranslation">По будням</string>
+    <string name="assistant_v3_reminders_repeat_weekly" tools:ignore="MissingTranslation">Еженедельно</string>
+    <string name="assistant_v3_reminders_repeat_monthly" tools:ignore="MissingTranslation">Ежемесячно</string>
+    <string name="assistant_v3_reminders_repeat_yearly" tools:ignore="MissingTranslation">Ежегодно</string>
+    <string name="assistant_v3_reminders_weekday_mon" tools:ignore="MissingTranslation">Пн</string>
+    <string name="assistant_v3_reminders_weekday_tue" tools:ignore="MissingTranslation">Вт</string>
+    <string name="assistant_v3_reminders_weekday_wed" tools:ignore="MissingTranslation">Ср</string>
+    <string name="assistant_v3_reminders_weekday_thu" tools:ignore="MissingTranslation">Чт</string>
+    <string name="assistant_v3_reminders_weekday_fri" tools:ignore="MissingTranslation">Пт</string>
+    <string name="assistant_v3_reminders_weekday_sat" tools:ignore="MissingTranslation">Сб</string>
+    <string name="assistant_v3_reminders_weekday_sun" tools:ignore="MissingTranslation">Вс</string>
+    <string name="assistant_v3_reminders_where_phone_calendar" tools:ignore="MissingTranslation">Календарь телефона</string>
+    <string name="assistant_v3_reminders_where_car_only" tools:ignore="MissingTranslation">Только в машине</string>
+    <string name="assistant_v3_reminders_state_pending_calendar" tools:ignore="MissingTranslation">Ждёт телефон</string>
+</resources>

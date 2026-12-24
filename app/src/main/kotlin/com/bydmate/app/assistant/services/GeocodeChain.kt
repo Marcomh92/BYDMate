@@ -89,6 +89,24 @@ class GeocodeChain @Inject constructor(
     }
 
     /**
+     * A point for [query] only when the chain is confident (Section 4.4.4): exactly one candidate,
+     * matched at house or street precision and not approximate. Several candidates, a looser
+     * match and a failure all return null; unlike [anchor] it never picks one of several
+     * candidates.
+     */
+    suspend fun resolveConfident(query: String): AddressCandidate? {
+        val outcome = resolve(query) as? AddressResolveOutcome.Resolved ?: return null
+        val coordinates = outcome.destination as? RouteDestination.Coordinates ?: return null
+        if (outcome.approximate || outcome.precision !in CONFIDENT_PRECISIONS) return null
+        return AddressCandidate(
+            formatted = coordinates.label.takeIf { it.isNotBlank() } ?: query.trim(),
+            lat = coordinates.lat,
+            lon = coordinates.lon,
+            precision = outcome.precision,
+        )
+    }
+
+    /**
      * One point for [query], used to anchor route-relative searches and the arrival check of a
      * text destination: the coordinates of a resolved destination, or of the first candidate
      * that carries them, with the match's [AddressPrecision]. Null when the chain found nothing
@@ -391,6 +409,9 @@ class GeocodeChain @Inject constructor(
 
         /** Differently worded hits this close, with the same primary name, are the same place. */
         private const val SAME_MATCH_RADIUS_METERS: Double = 200.0
+
+        /** Map kinds accepted as a confident leave-by match (Section 4.4.4): house or street. */
+        private val CONFIDENT_PRECISIONS = setOf(AddressPrecision.HOUSE, AddressPrecision.STREET)
 
         /** Google `places.types` that name a house-level location (D3.1). */
         private val GOOGLE_HOUSE_TYPES = setOf("street_address", "premise", "subpremise")

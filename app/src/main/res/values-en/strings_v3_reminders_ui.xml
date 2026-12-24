@@ -1,0 +1,89 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <!-- Assistant v3 Reminders tab strings (Section 4.5.9). EN counterpart of values/strings_v3_reminders_ui.xml. -->
+    <string name="assistant_v3_reminders_ui_tab_rules" tools:ignore="MissingTranslation">Rules</string>
+    <string name="assistant_v3_reminders_ui_tab_reminders" tools:ignore="MissingTranslation">Reminders</string>
+
+    <string name="assistant_v3_reminders_ui_phone_connected" tools:ignore="MissingTranslation">Phone connected — the list refreshes from its calendar.</string>
+    <string name="assistant_v3_reminders_ui_phone_disconnected" tools:ignore="MissingTranslation">Phone not connected — showing the reminders stored in the car.</string>
+    <string name="assistant_v3_reminders_ui_refresh" tools:ignore="MissingTranslation">Refresh</string>
+    <string name="assistant_v3_reminders_ui_refreshing" tools:ignore="MissingTranslation">Refreshing…</string>
+    <string name="assistant_v3_reminders_ui_loading" tools:ignore="MissingTranslation">Loading reminders…</string>
+
+    <string name="assistant_v3_reminders_ui_section_time" tools:ignore="MissingTranslation">Upcoming time reminders</string>
+    <string name="assistant_v3_reminders_ui_section_car_place" tools:ignore="MissingTranslation">Car and place reminders</string>
+    <string name="assistant_v3_reminders_ui_section_done" tools:ignore="MissingTranslation">Done in the last 7 days</string>
+    <string name="assistant_v3_reminders_ui_empty_time" tools:ignore="MissingTranslation">No upcoming time reminders.</string>
+    <string name="assistant_v3_reminders_ui_empty_car_place" tools:ignore="MissingTranslation">No car or place reminders.</string>
+    <string name="assistant_v3_reminders_ui_empty_done" tools:ignore="MissingTranslation">No reminders were done in the last 7 days.</string>
+
+    <string name="assistant_v3_reminders_ui_edit" tools:ignore="MissingTranslation">Edit</string>
+    <string name="assistant_v3_reminders_ui_delete" tools:ignore="MissingTranslation">Delete</string>
+    <string name="assistant_v3_reminders_ui_deleting" tools:ignore="MissingTranslation">Deleting…</string>
+    <string name="assistant_v3_reminders_ui_cancel" tools:ignore="MissingTranslation">Cancel</string>
+
+    <string name="assistant_v3_reminders_ui_delete_title" tools:ignore="MissingTranslation">Delete reminder?</string>
+    <string name="assistant_v3_reminders_ui_delete_text" tools:ignore="MissingTranslation">The reminder “%1$s” will be deleted.</string>
+    <string name="assistant_v3_reminders_ui_delete_time_text" tools:ignore="MissingTranslation">The reminder “%1$s” will be deleted from the phone calendar and from the car.</string>
+
+    <string name="assistant_v3_reminders_ui_saved" tools:ignore="MissingTranslation">Reminder saved.</string>
+    <string name="assistant_v3_reminders_ui_deleted" tools:ignore="MissingTranslation">Reminder deleted.</string>
+    <string name="assistant_v3_reminders_ui_error_not_found" tools:ignore="MissingTranslation">That reminder was already deleted.</string>
+    <string name="assistant_v3_reminders_ui_error_load_failed" tools:ignore="MissingTranslation">Reminders couldn’t be loaded.</string>
+
+    <string name="assistant_v3_reminders_ui_error_text_required" tools:ignore="MissingTranslation">Enter the reminder text.</string>
+    <string name="assistant_v3_reminders_ui_error_text_too_long" tools:ignore="MissingTranslation">The reminder text can be at most %1$d characters.</string>
+    <string name="assistant_v3_reminders_ui_error_time_format" tools:ignore="MissingTranslation">Enter the date as YYYY-MM-DD and the time as HH:MM.</string>
+    <string name="assistant_v3_reminders_ui_error_time_past" tools:ignore="MissingTranslation">That time has already passed — choose a future time.</string>
+    <string name="assistant_v3_reminders_ui_error_weekdays_start" tools:ignore="MissingTranslation">A weekdays reminder runs Monday to Friday — choose a weekday.</string>
+    <string name="assistant_v3_reminders_ui_error_place_required" tools:ignore="MissingTranslation">Choose a place for the reminder.</string>
+    <string name="assistant_v3_reminders_ui_error_radius_range" tools:ignore="MissingTranslation">Distance must be %1$d to %2$d m.</string>
+    <string name="assistant_v3_reminders_ui_error_value_range" tools:ignore="MissingTranslation">Enter a value from %1$d to %2$d.</string>
+
+    <string name="assistant_v3_reminders_ui_error_phone_unavailable" tools:ignore="MissingTranslation">The phone isn’t connected — the change wasn’t saved.</string>
+    <string name="assistant_v3_reminders_ui_error_permission_missing" tools:ignore="MissingTranslation">The app doesn’t have access to the phone calendar.</string>
+    <string name="assistant_v3_reminders_ui_error_calendar_unavailable" tools:ignore="MissingTranslation">The reminder calendar on the phone isn’t available.</string>
+    <string name="assistant_v3_reminders_ui_error_clock_mismatch" tools:ignore="MissingTranslation">The car and phone clocks differ by more than 5 minutes — the change wasn’t saved.</string>
+    <string name="assistant_v3_reminders_ui_error_outcome_unknown" tools:ignore="MissingTranslation">The phone didn’t answer — check the reminder on the phone.</string>
+    <string name="assistant_v3_reminders_ui_error_save_failed" tools:ignore="MissingTranslation">The reminder couldn’t be saved.</string>
+    <string name="assistant_v3_reminders_ui_error_delete_phone_unavailable" tools:ignore="MissingTranslation">The phone isn’t connected — the phone calendar reminder can’t be removed right now.</string>
+    <string name="assistant_v3_reminders_ui_error_delete_permission_missing" tools:ignore="MissingTranslation">No phone calendar access — the reminder wasn’t deleted.</string>
+    <string name="assistant_v3_reminders_ui_error_delete_outcome_unknown" tools:ignore="MissingTranslation">The phone didn’t answer — the reminder may still be on the phone.</string>
+    <string name="assistant_v3_reminders_ui_error_delete_failed" tools:ignore="MissingTranslation">The reminder couldn’t be deleted.</string>
+
+    <string name="assistant_v3_reminders_ui_error_place_not_found" tools:ignore="MissingTranslation">The address wasn’t found — enter it more precisely.</string>
+    <string name="assistant_v3_reminders_ui_error_place_ambiguous" tools:ignore="MissingTranslation">Several addresses match — enter a more precise address.</string>
+    <string name="assistant_v3_reminders_ui_error_place_lookup_failed" tools:ignore="MissingTranslation">The address couldn’t be found. Check the connection and try again.</string>
+
+    <string name="assistant_v3_reminders_ui_edit_title" tools:ignore="MissingTranslation">Edit reminder</string>
+    <string name="assistant_v3_reminders_ui_edit_text_label" tools:ignore="MissingTranslation">Text</string>
+    <string name="assistant_v3_reminders_ui_edit_date_label" tools:ignore="MissingTranslation">Date</string>
+    <string name="assistant_v3_reminders_ui_edit_date_hint" tools:ignore="MissingTranslation">YYYY-MM-DD</string>
+    <string name="assistant_v3_reminders_ui_edit_time_label" tools:ignore="MissingTranslation">Time</string>
+    <string name="assistant_v3_reminders_ui_edit_time_hint" tools:ignore="MissingTranslation">HH:MM</string>
+    <string name="assistant_v3_reminders_ui_edit_place_label" tools:ignore="MissingTranslation">Place</string>
+    <string name="assistant_v3_reminders_ui_edit_place_none" tools:ignore="MissingTranslation">not chosen</string>
+    <string name="assistant_v3_reminders_ui_edit_place_search_label" tools:ignore="MissingTranslation">Address</string>
+    <string name="assistant_v3_reminders_ui_edit_place_search" tools:ignore="MissingTranslation">Find</string>
+    <string name="assistant_v3_reminders_ui_edit_place_searching" tools:ignore="MissingTranslation">Searching…</string>
+    <string name="assistant_v3_reminders_ui_edit_place_empty" tools:ignore="MissingTranslation">No saved places — enter an address.</string>
+    <string name="assistant_v3_reminders_ui_edit_radius_label" tools:ignore="MissingTranslation">Distance, m</string>
+    <string name="assistant_v3_reminders_ui_edit_radius_hint" tools:ignore="MissingTranslation">Default</string>
+    <string name="assistant_v3_reminders_ui_edit_value_battery_label" formatted="false" tools:ignore="MissingTranslation">Battery below, %</string>
+    <string name="assistant_v3_reminders_ui_edit_value_odometer_label" tools:ignore="MissingTranslation">Odometer, km</string>
+    <string name="assistant_v3_reminders_ui_edit_repeat_label" tools:ignore="MissingTranslation">Repeat</string>
+    <string name="assistant_v3_reminders_ui_edit_weekdays_label" tools:ignore="MissingTranslation">Days</string>
+    <string name="assistant_v3_reminders_ui_edit_weekdays_every_day" tools:ignore="MissingTranslation">Every day</string>
+    <string name="assistant_v3_reminders_ui_edit_save" tools:ignore="MissingTranslation">Save</string>
+    <string name="assistant_v3_reminders_ui_edit_saving" tools:ignore="MissingTranslation">Saving…</string>
+
+    <string name="assistant_v3_reminders_ui_place_home" tools:ignore="MissingTranslation">Home</string>
+    <string name="assistant_v3_reminders_ui_place_work" tools:ignore="MissingTranslation">Work</string>
+
+    <string name="assistant_v3_reminders_ui_summary_battery_below" tools:ignore="MissingTranslation">Battery below %1$d%%</string>
+    <string name="assistant_v3_reminders_ui_summary_odometer" tools:ignore="MissingTranslation">Odometer from %1$d km</string>
+    <string name="assistant_v3_reminders_ui_summary_distance" tools:ignore="MissingTranslation">%1$d m</string>
+    <string name="assistant_v3_reminders_ui_summary_monthly" tools:ignore="MissingTranslation">Monthly on day %1$d at %2$s</string>
+    <string name="assistant_v3_reminders_ui_summary_yearly" tools:ignore="MissingTranslation">Yearly on %1$s at %2$s</string>
+    <string name="assistant_v3_reminders_ui_summary_done" tools:ignore="MissingTranslation">Done: %1$s</string>
+</resources>

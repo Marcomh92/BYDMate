@@ -4,11 +4,16 @@ import com.bydmate.app.assistant.entities.Entity
 import com.bydmate.app.assistant.entities.EntityRef
 import com.bydmate.app.assistant.entities.EntityStore
 import com.bydmate.app.assistant.llm.LlmMessage
+import com.bydmate.app.assistant.llm.LlmToolCall
 import com.bydmate.app.assistant.safety.ActionTarget
 import org.json.JSONObject
 
-/** One committed exchange of a conversation: the driver's words and the reply that answered them. */
-data class Exchange(val driver: String, val answer: String)
+/**
+ * One committed exchange of a conversation: the driver's words and the reply that answered them.
+ * [phoneContent] is true when the exchange touched link content (Section 4.10, item 16); its
+ * [driver] and [answer] then both hold [PhoneContentPolicy.OMITTED] instead of the real text.
+ */
+data class Exchange(val driver: String, val answer: String, val phoneContent: Boolean = false)
 
 /**
  * Deterministic compaction digest of a conversation (Section 4.14).
@@ -19,6 +24,7 @@ data class Exchange(val driver: String, val answer: String)
  * relevant, the open items (pending confirmation, visible card) and this conversation's memory
  * changes. The same inputs always produce the same text: no clock or randomness is read.
  */
+@Suppress("TooManyFunctions") // history assembly, digest rendering and link-content filtering
 class Compactor {
     /** True when [conversation] history passed either compaction limit (Section 4.14). */
     fun shouldCompact(conversation: Conversation): Boolean =
@@ -77,16 +83,19 @@ class Compactor {
      * text committed unspoken after a failed or cancelled turn, never becomes the answer.
      * Exchanges whose turn is tainted by untrusted output (a `web_search` call or an
      * `untrusted:true` result) are skipped so "earlier today" never carries text shaped by
-     * untrusted content.
+     * untrusted content. An exchange that touched link content ([PhoneContentPolicy.isLinkContentExchange]
+     * or a SYSTEM read-out) is replaced by [PhoneContentPolicy.OMITTED] (Section 4.10, item 16).
      */
     fun exchanges(history: List<LlmMessage>): List<Exchange> = ExchangeCollector().collect(history)
 
     /** Single-pass scanner that accumulates the committed exchanges of one history. */
     private inner class ExchangeCollector {
         private val exchanges = mutableListOf<Exchange>()
+        private val calls = mutableMapOf<String, LlmToolCall>()
         private var pendingDriver: String? = null
         private var lastAnswer = ""
         private var tainted = false
+        private var phoneContent = false
 
         fun collect(history: List<LlmMessage>): List<Exchange> {
             history.forEachIndexed { index, message -> onMessage(history, index, message) }
@@ -98,7 +107,7 @@ class Compactor {
             when (message) {
                 is LlmMessage.User -> onUser(message.content)
                 is LlmMessage.Assistant -> onAssistant(history, index, message)
-                is LlmMessage.Tool -> onTool(message.content)
+                is LlmMessage.Tool -> onTool(message)
                 else -> Unit
             }
         }
@@ -107,10 +116,15 @@ class Compactor {
             val driver = driverText(content) ?: return
             flush()
             pendingDriver = driver
+            phoneContent = systemTriggerIsLinkContent(content)
         }
 
         private fun onAssistant(history: List<LlmMessage>, index: Int, message: LlmMessage.Assistant) {
             if (message.toolCalls.any { it.name in UNTRUSTED_TOOLS }) tainted = true
+            message.toolCalls.forEach { call ->
+                calls[call.id] = call
+                if (PhoneContentPolicy.isLinkContentExchange(call.name, call.arguments, null)) phoneContent = true
+            }
             val content = message.content?.trim().orEmpty()
             if (pendingDriver == null || content.isEmpty()) return
             val spoken = message.spoken &&
@@ -118,17 +132,37 @@ class Compactor {
             if (spoken) lastAnswer = content
         }
 
-        private fun onTool(content: String) {
+        private fun onTool(message: LlmMessage.Tool) {
+            val content = message.content
+            val call = calls[message.toolCallId]
+            if (call != null && PhoneContentPolicy.isLinkContentExchange(call.name, call.arguments, content)) {
+                phoneContent = true
+            }
             if (pendingDriver != null && isUntrustedToolResult(content)) tainted = true
         }
 
         private fun flush() {
             val driver = pendingDriver
-            if (driver != null && !tainted) exchanges += Exchange(driver, lastAnswer)
+            if (driver != null && !tainted) {
+                exchanges += if (phoneContent) {
+                    Exchange(PhoneContentPolicy.OMITTED, PhoneContentPolicy.OMITTED, phoneContent = true)
+                } else {
+                    Exchange(driver, lastAnswer)
+                }
+            }
             pendingDriver = null
             lastAnswer = ""
             tainted = false
+            phoneContent = false
+            calls.clear()
         }
+    }
+
+    /** True when [content] is a SYSTEM trigger that is a read-out or carries untrusted third-party text. */
+    private fun systemTriggerIsLinkContent(content: String): Boolean {
+        val attributes = TRIGGER_OPEN_TAG.find(content)?.groupValues?.get(1) ?: return false
+        val kind = ACTION_ATTR.findAll(attributes).firstOrNull { it.groupValues[1] == "kind" }?.groupValues?.get(2)
+        return PhoneContentPolicy.isLinkContentTrigger(kind, UNTRUSTED_TAG.containsMatchIn(content))
     }
 
     /** True when an assistant message with tool calls was a spoken final-when-ok reply. */
@@ -233,7 +267,7 @@ class Compactor {
         /** Maximum characters of an entity name in the digest. */
         const val MAX_NAME_CHARS = 60
 
-        private val REF_PATTERN = Regex("\\b[pcaw][1-9]\\d*\\b")
+        private val REF_PATTERN = Regex("\\b[pcawert][1-9]\\d*\\b")
         private val UNTRUSTED_RESULT_PATTERN = Regex("""["']?untrusted["']?\s*:\s*true""")
         private val WHITESPACE = Regex("\\s+")
         private val FINAL_WHEN_OK_TOOLS = setOf(
@@ -267,6 +301,7 @@ class Compactor {
                 ActionTarget.ForgetAll -> "$action all memory"
                 is ActionTarget.CalendarWrite -> "$action ${target.key}"
                 is ActionTarget.MessageWrite -> "$action ${target.key}"
+                is ActionTarget.ReminderWrite -> "$action ${target.key}"
             }
 
         private fun describeRef(conversation: Conversation, ref: EntityRef): String? {
@@ -281,6 +316,9 @@ class Compactor {
                 is Entity.Contact -> entity.name
                 is Entity.Address -> entity.formatted
                 is Entity.Weather -> entity.location
+                // Link-content entities carry phone text (third-party titles, senders, reminder
+                // text): never name them in a digest (Section 4.10, item 16).
+                is Entity.Event, is Entity.Reminder, is Entity.Thread -> return null
             }
             val name = clip(oneLine(raw), MAX_NAME_CHARS)
             return name.ifEmpty { null }
@@ -296,6 +334,8 @@ class Compactor {
 private val DRIVER_TAG = Regex("""<driver(?:\s[^>]*)?>(.*?)</driver>""", RegexOption.DOT_MATCHES_ALL)
 private val PICK_TAG = Regex("""<driver_pick(?:\s[^>]*)?>(.*?)</driver_pick>""", RegexOption.DOT_MATCHES_ALL)
 private val TRIGGER_TAG = Regex("""<system_trigger(?:\s[^>]*)?>(.*?)</system_trigger>""", RegexOption.DOT_MATCHES_ALL)
+private val TRIGGER_OPEN_TAG = Regex("""<system_trigger\b([^>]*)>""")
+private val UNTRUSTED_TAG = Regex("""<untrusted>""")
 private val ACTION_TAG = Regex("""<driver_action\b([^>]*)/>""", RegexOption.DOT_MATCHES_ALL)
 private val ACTION_ATTR = Regex("([A-Za-z_][A-Za-z0-9_-]*)=\"([^\"]*)\"")
 

@@ -18,10 +18,13 @@ import com.bydmate.app.assistant.core.SystemConfirmationSurfaces
 import com.bydmate.app.assistant.core.TurnOrigin
 import com.bydmate.app.assistant.core.TurnOutcome
 import com.bydmate.app.assistant.core.TurnOutput
+import com.bydmate.app.assistant.signals.CallActivityProbe
 import com.bydmate.app.assistant.core.TurnTrace
 import com.bydmate.app.assistant.core.VisibleCard
 import com.bydmate.app.assistant.core.VisibleCardKind
+import com.bydmate.app.assistant.core.VisibleStrip
 import com.bydmate.app.assistant.ports.DialOutcome
+import com.bydmate.app.voice.TtsVoiceCatalog
 import com.bydmate.app.voice.VoiceLanguage
 
 /**
@@ -92,6 +95,13 @@ class Stage(
     private val onReplySpoken: (String) -> Unit = {},
     private val onStageTrace: (String, TurnTrace) -> Unit = { _, _ -> },
     private val onReplyDisplayed: (String) -> Unit = {},
+    // Notification-strip seam (Section 4.12): true while a call is active (ringing or in a call),
+    // which holds the strip chime and disables Play. Defaults to the process-wide call probe
+    // (updated by CallStatePort from app launch) or the strip's own signal; a test or a call
+    // state port can override it.
+    private val callActive: () -> Boolean = {
+        CallActivityProbe.active() || StripCallSignals.isCallActive()
+    },
 ) : ScreenState {
     private val lock = Any()
     private val speechPolicy = SpeechPolicy(phrases)
@@ -103,9 +113,13 @@ class Stage(
     private var turnSequence = 0L
     private var activeTurn: TurnTimeline? = null
     private var activeSpeech: SpeechBatch? = null
+    private var deferredTurnAfterReadOut: TurnTimeline? = null
     private var visible: VisibleEntry? = null
     private var pendingShow: PendingShow? = null
     private var showSequence = 0L
+    private val questionUnavailableListeners = mutableListOf<() -> Unit>()
+    private val questionWindowClosedListeners = mutableListOf<() -> Unit>()
+
     private var listening: ListeningWindow? = null
     private var pendingCall: PendingCall? = null
     private var driverSpeaking = false
@@ -119,9 +133,34 @@ class Stage(
      * reports it and [ScreenState.isIdleExpirySuspended] keeps the conversation alive while it is
      * visible. Merging here (rather than in a wrapper) keeps the contract when the Stage itself is
      * bound as the production `ScreenState` at P2-U4/P4-U2.
+     *
+     * The notification strip is never reported here: it is reported separately through
+     * [visibleStrip], so strip content cannot reach the compaction digest or the persisted
+     * session transcript that read this card (AV-16, Section 4.10 items 16 and 18).
      */
     override fun visibleCard(): VisibleCard? = synchronized(lock) {
         SystemConfirmationSurfaces.visibleCard() ?: visible?.visible
+    }
+
+    /**
+     * The notification strip entry on screen (Section 4.10 item 10), or null when no strip is
+     * shown. Kept apart from [visibleCard]; `ContextAssembler` renders it beside the card
+     * (P8-U4), with the sender and the ref only.
+     */
+    override fun visibleStrip(): VisibleStrip? = StripSurfaces.visibleStrip()
+
+    /**
+     * Dialogue holds the notification strip consults (Sections 4.6.3, 4.12):
+     * - it waits while a list or confirmation card is on screen (Stage card, pending candidate or
+     *   system confirmation surface);
+     * - the chime is held while the assistant speaks or a call is active ([callActive] or a call
+     *   being announced/dialled);
+     * - Play is disabled while a call is active or TTS is off.
+     */
+    val stripGate: StripGate = object : StripGate {
+        override fun isWaitingForDialogue(): Boolean = synchronized(lock) { dialogueSurfaceVisible() }
+        override fun isChimeHeld(): Boolean = synchronized(lock) { activeSpeech != null || callInProgress() }
+        override fun isPlayDisabled(): Boolean = synchronized(lock) { callInProgress() || !settings.ttsEnabled() }
     }
 
     override fun drainEvents(): List<ConversationEvent> = synchronized(lock) {
@@ -160,7 +199,13 @@ class Stage(
             startVisibleCountdown()
             val turn = TurnTimeline(++turnSequence)
             activeTurn = turn
-            val delay = progressPolicy.waitCueDelay(origin, settings.waitCueEnabled())
+            // Proactive SYSTEM speech gets no "One moment" wait cue (Section 4.8.5): it is spoken
+            // as the driver hears it, and a wait cue would contradict a template pause.
+            val delay = if (origin == TurnOrigin.SYSTEM) {
+                null
+            } else {
+                progressPolicy.waitCueDelay(origin, settings.waitCueEnabled())
+            }
             if (delay != null) turn.waitCueTimer = scheduler.schedule(delay) { onWaitCueDue(turn) }
             return turn.token
         }
@@ -246,8 +291,57 @@ class Stage(
      * open a session for the window.
      */
     fun dropListeningWindow() {
-        synchronized(lock) { cancelListening(report = false) }
+        synchronized(lock) {
+            val dropped = listening
+            cancelListening(report = false)
+            if (dropped != null && !dropped.closeOnly && dropped.mode == ListeningMode.QUESTION) {
+                questionUnavailableListeners.toList().forEach { listener ->
+                    isolated("question unavailable listener") { listener() }
+                }
+            }
+        }
     }
+
+    /**
+     * Registers [listener] for a QUESTION listening window dropped because the voice layer could
+     * not open a session (`VoiceSessionPort.openSession` returned false, Section 4.8.5), so the
+     * initiative can record `no_listen`. Called under the Stage lock: the listener must return
+     * quickly and must not call back into the Stage.
+     */
+    fun addQuestionUnavailableListener(listener: () -> Unit) {
+        synchronized(lock) { questionUnavailableListeners += listener }
+    }
+
+    /** Removes a listener registered with [addQuestionUnavailableListener]. */
+    fun removeQuestionUnavailableListener(listener: () -> Unit) {
+        synchronized(lock) { questionUnavailableListeners -= listener }
+    }
+
+    /**
+     * Registers [listener] for a QUESTION listening window closed normally (timer, barge-in or a
+     * new turn), so the initiative engine clears its open question. Not called when the window is
+     * replaced by another turn plan or dropped because no voice session could be opened (that
+     * path reports to [addQuestionUnavailableListener] instead). Called under the Stage lock:
+     * the listener must return quickly and must not call back into the Stage.
+     */
+    fun addQuestionWindowClosedListener(listener: () -> Unit) {
+        synchronized(lock) { questionWindowClosedListeners += listener }
+    }
+
+    /** Removes a listener registered with [addQuestionWindowClosedListener]. */
+    fun removeQuestionWindowClosedListener(listener: () -> Unit) {
+        synchronized(lock) { questionWindowClosedListeners -= listener }
+    }
+
+    /** True while a speech batch (announcement, reply or card read-out) still has audio queued. */
+    fun isSpeaking(): Boolean = synchronized(lock) { activeSpeech != null }
+
+    /**
+     * True while the conversation idle timer must not expire: a visible list/confirmation card,
+     * a call in progress (ringing or active, Section 4.10 item 12), or the Stage's own rule.
+     */
+    override fun isIdleExpirySuspended(): Boolean =
+        super<ScreenState>.isIdleExpirySuspended() || synchronized(lock) { callInProgress() }
 
     /**
      * Records [output] on [turn], plans its speech into [messages] and stages its surfaces plus
@@ -317,6 +411,7 @@ class Stage(
                 dropStaged(turn, turn.staged.toList(), SurfaceDropReason.INTERRUPTED)
                 turn.done = true
                 if (activeTurn === turn) activeTurn = null
+                if (deferredTurnAfterReadOut === turn) deferredTurnAfterReadOut = null
                 emitStageTrace(turn)
             }
             startVisibleCountdown()
@@ -488,6 +583,108 @@ class Stage(
     }
 
     /**
+     * Shows [card] silently while an initiative is held (Sections 4.5.6 and 4.8.3): a held P1
+     * reminder's card is visible while the hold lasts and its speech follows when the hold ends.
+     * No turn, speech or listening window starts, and the card's countdown waits for the
+     * delivery turn ([onTurnStarted]). Returns true when the surface accepted the show or the
+     * card is already visible.
+     */
+    fun showHeldCard(card: CardSpec, trace: TurnTrace? = null): Boolean {
+        synchronized(lock) {
+            if (!settings.cardsEnabled()) return false
+            if (visible?.card?.id == card.id || pendingShow?.card?.id == card.id) return true
+            val turn = TurnTimeline(++turnSequence)
+            turn.trace = trace
+            present(
+                turn = turn,
+                surface = StagedSurface.Show(
+                    card = card,
+                    anchor = SurfaceAnchor.TURN_END,
+                    isDefault = false,
+                    order = 0,
+                ),
+                countdownAtShow = false,
+            )
+            return pendingShow?.card?.id == card.id || visible?.card?.id == card.id
+        }
+    }
+
+    /**
+     * Starts the countdown of a held card ([showHeldCard]) that is delivered without speech
+     * (a P1 reminder while "be quiet" is on and "Speak reminders while quiet" is off).
+     * Returns false when the card is neither visible nor pending.
+     */
+    fun startHeldCardCountdown(cardId: String): Boolean {
+        synchronized(lock) {
+            if (visible?.card?.id != cardId && pendingShow?.card?.id != cardId) return false
+            startVisibleCountdown()
+            return true
+        }
+    }
+
+    /**
+     * Speaks an app phrase outside a turn, optionally followed by a listening window
+     * (Section 4.8.5). [listeningHint] `QUESTION` opens a [ListeningMode.QUESTION] window of
+     * [AssistantBudgets.QUESTION_LISTEN_MS] once the phrase drained (the answer is a normal VOICE
+     * turn); the voice layer opens a session when closed or the window is dropped (`no_listen`).
+     * Returns true when the phrase was queued for speech; false when speech is unavailable, in
+     * which case the phrase is displayed and the window is still planned.
+     */
+    fun announceAppPhrase(text: String, listeningHint: ListeningHint? = null): Boolean {
+        synchronized(lock) {
+            if (text.isBlank()) return false
+            val message = SpokenMessage(SpeechRole.APP_PHRASE, text, text)
+            val batch = startBatch(
+                BatchRole.APP_PHRASE,
+                null,
+                listOf(message),
+                listeningHint = listeningHint,
+            )
+            if (batch != null) return true
+            isolated("transcript sink") { transcript.onReplyLine(text) }
+            if (listeningHint != null) planListening(listeningHint, text.length)
+            return false
+        }
+    }
+
+    /**
+     * Speaks a word-for-word message read-out as an app phrase (Sections 4.6.4, AV-18): [spoken]
+     * is the phrase to read (sender, app and message text), while the dialog and transcript
+     * show only [displayed] (for example `Anna · WhatsApp`), so message text never appears on
+     * screen. With "Read messages with the offline voice" on and a local voice for the assistant
+     * language, the read-out is forced onto the local engine; it always bypasses the phrase
+     * cache. Returns true when the phrase was queued for speech; false when speech is
+     * unavailable, in which case only [displayed] is written to the transcript and [listeningHint]
+     * is planned.
+     */
+    fun announceMessageReadOut(
+        spoken: String,
+        displayed: String,
+        listeningHint: ListeningHint? = null,
+    ): Boolean {
+        synchronized(lock) {
+            if (spoken.isBlank() || displayed.isBlank()) return false
+            val message = SpokenMessage(SpeechRole.APP_PHRASE, spoken, displayed)
+            val batch = startBatch(
+                BatchRole.APP_PHRASE,
+                null,
+                listOf(message),
+                listeningHint = listeningHint,
+                readOutLocal = readOutLocalVoice(),
+                readOut = true,
+            )
+            if (batch != null) return true
+            isolated("transcript sink") { transcript.onReplyLine(displayed) }
+            if (listeningHint != null) planListening(listeningHint, displayed.length)
+            return false
+        }
+    }
+
+    /** True when a read-out is forced onto the local engine: the setting is on and the assistant language has a local voice. */
+    private fun readOutLocalVoice(): Boolean =
+        settings.messagesOfflineVoice() && TtsVoiceCatalog.ALL.any { it.speaks(settings.voiceLanguage()) }
+
+    /**
      * Announces and places a call that started outside a turn (Section 4.9): P2-U4's
      * CardActionRunner calls this for a Call card button. With "Announce calls" on and an
      * [announcement], the Stage speaks `Calling {name}` and dials when the phrase ends or within
@@ -629,6 +826,7 @@ class Stage(
         activeSpeech?.takeIf { it.turn === turn }?.let(::stopActiveSpeech)
         turn.done = true
         if (activeTurn === turn) activeTurn = null
+        if (deferredTurnAfterReadOut === turn) deferredTurnAfterReadOut = null
         emitStageTrace(turn)
     }
 
@@ -653,6 +851,13 @@ class Stage(
         // call dials at once and no `call announcement failed` line is queued (that event is
         // reserved for a queued announcement whose audio stalls).
         pending?.let(::dialNow)
+        if (activeSpeech?.readOut == true) {
+            // A message read-out is still speaking for this turn (messages{read} ended the turn
+            // with an app phrase): keep listening closed until that read-out drains, then close
+            // the session (no turn follow-up window) and finish the turn.
+            deferredTurnAfterReadOut = turn
+            return
+        }
         val readingChars = if (readOnly) messages.sumOf { it.displayed.length } else 0
         openListening(turn, readingChars)
         finishTurn(turn)
@@ -663,6 +868,7 @@ class Stage(
         cancelTurnTimers(turn)
         if (activeTurn === turn) activeTurn = null
         if (activeSpeech?.turn === turn) activeSpeech = null
+        if (deferredTurnAfterReadOut === turn) deferredTurnAfterReadOut = null
         emitStageTrace(turn)
     }
 
@@ -671,6 +877,7 @@ class Stage(
         dropStaged(turn, turn.staged.toList(), reason)
         turn.done = true
         if (activeTurn === turn) activeTurn = null
+        if (deferredTurnAfterReadOut === turn) deferredTurnAfterReadOut = null
         emitStageTrace(turn)
     }
 
@@ -731,6 +938,9 @@ class Stage(
         messages: List<SpokenMessage>,
         pending: PendingCall? = null,
         endsInteraction: Boolean = false,
+        listeningHint: ListeningHint? = null,
+        readOutLocal: Boolean? = null,
+        readOut: Boolean = false,
     ): SpeechBatch? {
         if (messages.isEmpty()) return null
         // Speech starting supersedes the listening window of the previous reply or question: the
@@ -740,13 +950,21 @@ class Stage(
         activeSpeech = null
         val batch = SpeechBatch(role, turn, messages)
         batch.endsInteraction = endsInteraction
+        batch.listeningHint = listeningHint
+        batch.readOut = readOut
         // The pending call is bound before speech.start: a listener may report a callback synchronously.
         pending?.let { call ->
             call.batch = batch
             call.announcementIndex = messages.indexOfFirst { message -> message.role == SpeechRole.CALL_ANNOUNCEMENT }
         }
         activeSpeech = batch
-        val handle = isolated("speech start") { speech.start(listenerFor(batch)) }
+        val handle = isolated("speech start") {
+            if (readOutLocal == null) {
+                speech.start(listenerFor(batch))
+            } else {
+                speech.startReadOut(listenerFor(batch), readOutLocal)
+            }
+        }
         if (handle == null) {
             activeSpeech = null
             pending?.let { call ->
@@ -824,24 +1042,56 @@ class Stage(
             if (activeSpeech !== batch || batch.drained) return
             batch.drained = true
             activeSpeech = null
-            val pending = pendingCall?.takeIf { it.batch === batch }
-            if (pending != null && !pending.dialed) {
-                if (!pending.announcementStarted) {
-                    queueEvent(StageEvents.callAnnouncementFailed(announcementName(pending), REASON_AUDIO_DID_NOT_START))
-                }
-                dialNow(pending)
-            }
-            if (batch.endsInteraction) planListening(ListeningHint.CLOSE_AFTER_SPEECH)
-            // Any other app-phrase batch has no turn: no listening output is derived from it (the
-            // caller closes the session after a card-button call).
-            val turn = batch.turn
-            if (batch.role != BatchRole.TURN || turn == null || turn.done) return
-            fireStaged(turn, turn.staged.toList(), countdownAtShow = true)
-            // A card whose anchor audio started must have its ring running once the queue drained.
-            startVisibleCountdown()
-            openListening(turn)
-            finishTurn(turn)
+            finishPendingCall(batch)
+            handleAppPhraseDrained(batch)
+            finishDrainedTurn(batch)
         }
+    }
+
+    private fun finishPendingCall(batch: SpeechBatch) {
+        val pending = pendingCall?.takeIf { it.batch === batch } ?: return
+        if (pending.dialed) return
+        if (!pending.announcementStarted) {
+            queueEvent(StageEvents.callAnnouncementFailed(announcementName(pending), REASON_AUDIO_DID_NOT_START))
+        }
+        dialNow(pending)
+    }
+
+    private fun handleAppPhraseDrained(batch: SpeechBatch) {
+        if (batch.endsInteraction) {
+            planListening(ListeningHint.CLOSE_AFTER_SPEECH)
+            return
+        }
+        if (batch.role != BatchRole.APP_PHRASE) return
+        // An app phrase that asks something opens its listening window once the phrase drained
+        // (Section 4.8.5); other app-phrase batches derive no listening output.
+        batch.listeningHint?.let { planListening(it) }
+        val deferred = deferredTurnAfterReadOut?.takeIf { it === activeTurn && !it.done }
+        if (deferred != null) {
+            // The read-out that speaks for an ended turn drained: close after speech, so the
+            // read-out does not open an 8 s follow-up window and the queued "Reply?" question
+            // (a P1 initiative) follows right after, then finish the turn.
+            deferredTurnAfterReadOut = null
+            planListening(ListeningHint.CLOSE_AFTER_SPEECH)
+            finishTurn(deferred)
+            return
+        }
+        if (batch.readOut && batch.listeningHint == null) {
+            // A read-out outside any turn (strip Play): close a voice session that was still
+            // open (for example a follow-up window cancelled by the read-out), so the "Reply?"
+            // question after it is not held by the open session.
+            planListening(ListeningHint.CLOSE_AFTER_SPEECH)
+        }
+    }
+
+    private fun finishDrainedTurn(batch: SpeechBatch) {
+        val turn = batch.turn
+        if (batch.role != BatchRole.TURN || turn == null || turn.done) return
+        fireStaged(turn, turn.staged.toList(), countdownAtShow = true)
+        // A card whose anchor audio started must have its ring running once the queue drained.
+        startVisibleCountdown()
+        openListening(turn)
+        finishTurn(turn)
     }
 
     private fun stopActiveSpeech(batch: SpeechBatch) {
@@ -1139,6 +1389,7 @@ class Stage(
         window.timer?.cancel()
         window.timer = null
         reportListening(ListeningOutput.Close)
+        notifyQuestionWindowClosed(window)
     }
 
     /**
@@ -1154,7 +1405,17 @@ class Stage(
         window.timer?.cancel()
         window.timer = null
         listening = null
-        if (report && !window.closeOnly) reportListening(ListeningOutput.Cancel)
+        if (report && !window.closeOnly) {
+            reportListening(ListeningOutput.Cancel)
+            notifyQuestionWindowClosed(window)
+        }
+    }
+
+    private fun notifyQuestionWindowClosed(window: ListeningWindow) {
+        if (window.closeOnly || window.mode != ListeningMode.QUESTION) return
+        questionWindowClosedListeners.toList().forEach { listener ->
+            isolated("question window closed listener") { listener() }
+        }
     }
 
     private fun reportListening(output: ListeningOutput) {
@@ -1202,6 +1463,27 @@ class Stage(
 
     private fun isListOrConfirmation(kind: VisibleCardKind): Boolean =
         kind == VisibleCardKind.LIST || kind == VisibleCardKind.CONFIRMATION
+
+    /**
+     * True while a list or confirmation card is on screen: a Stage card, a pending candidate about
+     * to attach or a system confirmation surface. The strip waits behind it (Section 4.12).
+     */
+    private fun dialogueSurfaceVisible(): Boolean {
+        val kinds = listOfNotNull(
+            SystemConfirmationSurfaces.visibleCard()?.kind,
+            visible?.visible?.kind,
+            pendingShow?.card?.kind,
+        )
+        return kinds.any(::isListOrConfirmation)
+    }
+
+    /**
+     * True while a call is being announced or dialled, or the injected call state reports an
+     * active call. A failing call-state probe counts as a call (fail-closed), so the strip chime
+     * is held and Play stays disabled rather than chiming into a call.
+     */
+    private fun callInProgress(): Boolean =
+        pendingCall != null || (isolated("call state") { callActive() } ?: true)
 
     private companion object {
         const val TAG = "AssistantStage"

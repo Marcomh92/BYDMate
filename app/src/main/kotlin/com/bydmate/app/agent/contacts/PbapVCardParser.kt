@@ -3,8 +3,28 @@ package com.bydmate.app.agent.contacts
 import android.provider.ContactsContract.CommonDataKinds.Phone
 import java.io.ByteArrayOutputStream
 import java.nio.charset.Charset
+import java.time.LocalDateTime
+import java.time.OffsetDateTime
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Base64
 import java.util.Locale
+
+/** Call direction recorded on a PBAP call-history vCard (Section 4.7.1). */
+enum class PbapCallType { MISSED, INCOMING, OUTGOING, REJECTED, UNKNOWN }
+
+/**
+ * One call-history entry parsed from a PBAP call listing (`telecom/ich.vcf`, `och.vcf`, `mch.vcf`).
+ * [calledAtMs] is the epoch-ms time from `X-IRMC-CALL-DATETIME`: local time unless the value ends
+ * in `Z` or carries an explicit offset. Entries without a valid timestamp, or with neither a
+ * number nor a caller name, are skipped by [PbapVCardParser.parseCallHistory].
+ */
+data class PbapCallEntry(
+    val number: String?,
+    val name: String?,
+    val calledAtMs: Long,
+    val type: PbapCallType,
+)
 
 /**
  * Parser for the vCard 2.1/3.0 stream returned by a PBAP PullPhoneBook request.
@@ -14,6 +34,10 @@ import java.util.Locale
  * properties and the owner-card-first convention of `telecom/pb.vcf` when [parse] is called with
  * `skipFirstOwner = true`. Output [Contact]s use placeholder id 0; the composite provider assigns
  * stable synthetic ids. Contact data stays on-device and is never logged.
+ *
+ * Call-history listings (`telecom/ich.vcf`, `och.vcf`, `mch.vcf`) carry one call per card with
+ * `X-IRMC-CALL-DATETIME` (date, time and a `TYPE` parameter such as `MISSED`) and no owner card:
+ * [parseCallHistory] keeps every card and reads that property. Contact parsing is unchanged.
  */
 @Suppress("TooManyFunctions") // one cohesive vCard decoder: line unfolding, params, QP, fields
 object PbapVCardParser {
@@ -60,6 +84,47 @@ object PbapVCardParser {
     fun parseBytes(bytes: ByteArray, skipFirstOwner: Boolean = false): List<Contact> {
         val text = String(bytes, Charsets.UTF_8).removePrefix("\uFEFF")
         return parse(text, skipFirstOwner)
+    }
+
+    /**
+     * Parses a PBAP call listing into [PbapCallEntry] items. Unlike [parse] it never drops the
+     * first card: call listings have no owner card, so dropping it would lose the newest call.
+     */
+    fun parseCallHistory(raw: String): List<PbapCallEntry> {
+        val text = raw.removePrefix("\uFEFF")
+        val entries = ArrayList<PbapCallEntry>()
+        var cardLines: MutableList<String>? = null
+        for (line in unfoldLines(text)) {
+            when (line.trim().uppercase(Locale.ROOT)) {
+                "BEGIN:VCARD" -> cardLines = ArrayList()
+                "END:VCARD" -> {
+                    finishCallCard(cardLines, entries)
+                    cardLines = null
+                }
+                else -> cardLines?.add(line)
+            }
+        }
+        return entries
+    }
+
+    /** Adds the card collected in [cardLines] to [entries] when it yields a call entry. */
+    private fun finishCallCard(cardLines: List<String>?, entries: MutableList<PbapCallEntry>) {
+        val lines = cardLines ?: return
+        val entry = parseCallCard(lines) ?: return
+        entries += entry
+    }
+
+    /** Parses raw UTF-8 PBAP call-listing bytes; see [parseCallHistory]. */
+    fun parseCallHistoryBytes(bytes: ByteArray): List<PbapCallEntry> =
+        parseCallHistory(String(bytes, Charsets.UTF_8))
+
+    private fun parseCallCard(lines: List<String>): PbapCallEntry? {
+        val fields = CardFields()
+        for (line in lines) {
+            val parsed = parseLine(line) ?: continue
+            applyProperty(fields, parsed)
+        }
+        return fields.toCallEntry()
     }
 
     private fun unfoldLines(raw: String): List<String> {
@@ -112,6 +177,8 @@ object PbapVCardParser {
         val emails = ArrayList<String>()
         var note: String? = null
         var photoUri: String? = null
+        var callDateTime: String? = null
+        var callType: String? = null
 
         fun toContact(): Contact? {
             val name = fullName.ifBlank { structuredName }.ifBlank { orgName }.trim()
@@ -126,6 +193,14 @@ object PbapVCardParser {
                 note = note,
                 photoUri = photoUri,
             )
+        }
+
+        fun toCallEntry(): PbapCallEntry? {
+            val calledAtMs = PbapVCardParser.parseCallDateTime(callDateTime) ?: return null
+            val number = phones.firstOrNull()?.number?.trim()?.takeIf { it.isNotEmpty() }
+            val name = fullName.ifBlank { structuredName }.ifBlank { orgName }.trim().takeIf { it.isNotEmpty() }
+            if (number == null && name == null) return null
+            return PbapCallEntry(number = number, name = name, calledAtMs = calledAtMs, type = PbapVCardParser.callTypeOf(callType))
         }
     }
 
@@ -166,7 +241,46 @@ object PbapVCardParser {
             "ADR" -> addAddress(fields.addresses, line.decoded)
             "NOTE" -> fields.note = fields.note ?: unescape(line.decoded).trim().takeIf { it.isNotBlank() }
             "PHOTO" -> fields.photoUri = fields.photoUri ?: photoUriOf(line.rawValue, line.decoded, line.params)
+            "X-IRMC-CALL-DATETIME" -> {
+                fields.callDateTime = fields.callDateTime ?: line.decoded.trim().takeIf { it.isNotEmpty() }
+                fields.callType = fields.callType ?: paramValue(line.params, "TYPE").takeIf { it.isNotEmpty() }
+            }
         }
+    }
+
+    private val CALL_DATE_TIME_LOCAL: DateTimeFormatter =
+        DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss", Locale.ROOT)
+    private val CALL_DATE_TIME_ZONED: DateTimeFormatter =
+        DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmssXX", Locale.ROOT)
+    private val CALL_DATE_TIME_ZONED_COLON: DateTimeFormatter =
+        DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmssXXX", Locale.ROOT)
+
+    /**
+     * Reads `yyyyMMdd'T'HHmmss` as local time (device zone) unless the value ends in `Z` or carries
+     * an explicit offset (`+0200`, `+02:00`), which [X-IRMC-CALL-DATETIME] uses for UTC times.
+     */
+    private fun parseCallDateTime(raw: String?): Long? {
+        val text = raw?.trim()?.uppercase(Locale.ROOT)?.takeIf { it.isNotEmpty() } ?: return null
+        val hasZone = text.last() == 'Z' || text.indexOf('+') > 0 || text.indexOf('-') > 0
+        if (hasZone) {
+            return runCatching { OffsetDateTime.parse(text, CALL_DATE_TIME_ZONED).toInstant().toEpochMilli() }
+                .recoverCatching { OffsetDateTime.parse(text, CALL_DATE_TIME_ZONED_COLON).toInstant().toEpochMilli() }
+                .getOrNull()
+        }
+        return runCatching {
+            LocalDateTime.parse(text, CALL_DATE_TIME_LOCAL)
+                .atZone(ZoneId.systemDefault())
+                .toInstant()
+                .toEpochMilli()
+        }.getOrNull()
+    }
+
+    private fun callTypeOf(raw: String?): PbapCallType = when (raw?.trim()?.uppercase(Locale.ROOT)) {
+        "MISSED" -> PbapCallType.MISSED
+        "RECEIVED", "INCOMING" -> PbapCallType.INCOMING
+        "DIALED", "OUTGOING", "SENT" -> PbapCallType.OUTGOING
+        "REJECTED", "DECLINED" -> PbapCallType.REJECTED
+        else -> PbapCallType.UNKNOWN
     }
 
     private fun displayNameFromN(decoded: String): String {

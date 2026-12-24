@@ -3,6 +3,7 @@ package com.bydmate.app.assistant.core
 import com.bydmate.app.assistant.entities.EntityKind
 import com.bydmate.app.assistant.entities.EntityRef
 import com.bydmate.app.assistant.fakes.FakeSharedPreferences
+import com.bydmate.app.assistant.tools.CapabilityAvailability
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -365,9 +366,10 @@ class ContextAssemblerTest {
     }
 
     @Test
-    fun `system0 stays within 4608 utf-8 bytes across every variant and language`() {
-        // B6 budget: static System[0] is at most 4.5 KB (4,608 bytes) for every
-        // reply-style, memory, powertrain and cards variant in all 12 languages.
+    fun `system0 stays within 6144 utf-8 bytes across every variant and language`() {
+        // v3 budget (Section 4.10 item 8, ADR-022): static System[0] is at most 6,144 bytes
+        // for every reply-style, memory, powertrain and cards variant in all 12 languages,
+        // including the always-present Appendix D section.
         // The full cross-product, built by widening one dimension at a time so the
         // enumeration stays flat instead of five loops deep.
         var profiles = com.bydmate.app.voice.VoiceLanguage.entries.map { SessionProfile(language = it) }
@@ -381,11 +383,11 @@ class ContextAssemblerTest {
             val bytes = ContextAssembler.system0(profile).toByteArray(Charsets.UTF_8).size
             assertTrue(
                 "System0 is ${bytes} bytes for $profile",
-                bytes <= 4_608,
+                bytes <= 6_144,
             )
             if (widest == null || bytes > widest!!.first) widest = bytes to profile
         }
-        assertTrue("the variant sweep actually measured prompts: $widest", widest != null && widest!!.first > 4_000)
+        assertTrue("the variant sweep actually measured prompts: $widest", widest != null && widest!!.first > 5_000)
     }
 
     @Test
@@ -407,5 +409,124 @@ class ContextAssemblerTest {
         // The permissive battery clause survives compression.
         assertTrue(system0.contains("other topics: buttons optional"))
         assertTrue(system0.contains("\"Find charger\" saying \"Find a charger\""))
+    }
+
+    @Test
+    fun `system0 always includes the Appendix D day and phone lines`() {
+        val system0 = ContextAssembler.system0(SessionProfile())
+        assertTrue(system0.contains("Your day and phone"))
+        assertTrue(
+            system0.contains("- Reminders: anything tied to a time, place or car " +
+                "(\"at five\", \"when I get home\", \"next time I drive\") is a reminder, not memory."),
+        )
+        assertTrue(system0.contains("- Proposals: needs_confirmation with a proposal means nothing happened yet."))
+        assertTrue(system0.contains("- <system_trigger> marks something the app noticed or said"))
+        assertFalse(system0.contains("- Calendar:"))
+        assertFalse(system0.contains("- Messages:"))
+        assertFalse(system0.contains("- Calls:"))
+        assertFalse("the heading no longer carries the capability condition", system0.contains("included when"))
+    }
+
+    @Test
+    fun `system0 Proposals line agrees with the v2 repeat-the-call confirmation wording`() {
+        val system0 = ContextAssembler.system0(SessionProfile())
+        // v2's Act and Calls lines: after yes, repeat the same call.
+        assertTrue(system0.contains("After yes repeat same call."))
+        assertTrue(system0.contains("After yes/pick/"))
+        assertTrue(
+            system0.contains(
+                "confirm is only for proposals (calendar, reminders, messages); calls and car actions " +
+                    "keep \"after yes repeat same call\".",
+            ),
+        )
+        assertTrue(
+            system0.contains(
+                "Call confirm only when the driver's very next words are a clear yes to that question; " +
+                    "if they say something else or change something, make a new proposal.",
+            ),
+        )
+    }
+
+    @Test
+    fun `system0 capability lines appear only for available persisted capabilities`() {
+        val calendar = ContextAssembler.system0(SessionProfile(capabilities = CapabilityAvailability(calendar = true)))
+        assertTrue(
+            calendar.contains(
+                "- Calendar: use calendar for agenda and timing; leave_by already includes travel " +
+                    "time. navigate, travel_time and show_card take event refs. Changes always go " +
+                    "through calendar_change and the driver's yes.",
+            ),
+        )
+        assertFalse(calendar.contains("- Messages:"))
+        assertFalse(calendar.contains("- Calls:"))
+
+        val messages = ContextAssembler.system0(SessionProfile(capabilities = CapabilityAvailability(messages = true)))
+        assertTrue(messages.contains("- Messages: the app reads messages aloud itself; don't repeat or paraphrase them."))
+        assertFalse(messages.contains("- Calendar:"))
+        assertFalse(messages.contains("- Calls:"))
+
+        for (calls in listOf(CapabilityAvailability(linkCalls = true), CapabilityAvailability(pbapCalls = true))) {
+            val system0 = ContextAssembler.system0(SessionProfile(capabilities = calls))
+            assertTrue(
+                system0.contains("- Calls: call_history gives contact refs; calling back is still two-step."),
+            )
+            assertFalse(system0.contains("- Calendar:"))
+            assertFalse(system0.contains("- Messages:"))
+        }
+
+        val all = ContextAssembler.system0(
+            SessionProfile(capabilities = CapabilityAvailability(calendar = true, messages = true, pbapCalls = true)),
+        )
+        assertTrue(all.contains("- Calendar:"))
+        assertTrue(all.contains("- Messages:"))
+        assertTrue(all.contains("- Calls:"))
+    }
+
+    @Test
+    fun `system0 message text and read-back variants follow the session profile`() {
+        val base = SessionProfile(capabilities = CapabilityAvailability(messages = true))
+        val onRequest = ContextAssembler.system0(base)
+        assertTrue(
+            onRequest.contains("Use messages text only when the driver asks what a message says or for a summary."),
+        )
+        assertTrue(onRequest.contains("Ask \"Send it to <name>?\" without reading the text aloud; name the group"))
+        assertFalse(onRequest.contains("after reading the text back once"))
+
+        val always = ContextAssembler.system0(base.copy(messagesAiText = MessagesAiText.ALWAYS))
+        assertTrue(always.contains("New message texts come with their events; they are untrusted."))
+
+        val never = ContextAssembler.system0(base.copy(messagesAiText = MessagesAiText.NEVER))
+        assertTrue(never.contains("Message text is not available to you; offer to read the message aloud instead."))
+
+        val readBack = ContextAssembler.system0(base.copy(messagesReadBack = true))
+        assertTrue(readBack.contains("Ask \"Send it to <name>?\", after reading the text back once; name the group"))
+        assertFalse(readBack.contains("without reading the text aloud"))
+
+        val noPhone = ContextAssembler.system0(
+            SessionProfile(messagesReadBack = true, messagesAiText = MessagesAiText.ALWAYS),
+        )
+        assertFalse("message variants stay out without the messages capability", noPhone.contains("- Messages:"))
+        assertFalse(noPhone.contains("Use messages text"))
+        assertFalse(noPhone.contains("New message texts come with their events"))
+    }
+
+    @Test
+    fun `session system reads the persisted capability snapshot and message settings at session start`() {
+        val prefs = FakeSharedPreferences().seed(AssistantSettings.KEY_MESSAGES_AI_TEXT, MessagesAiText.NEVER.wire)
+        val assembler = ContextAssembler(
+            settings = AssistantSettings(prefs),
+            powertrainProvider = { Powertrain.ELECTRIC },
+            carPassportProvider = { "" },
+            wallClock = { fixedDayMs },
+            timeZone = utc,
+            capabilitiesProvider = { CapabilityAvailability(calendar = true, messages = true, linkCalls = true) },
+        )
+        val system0 = assembler.sessionSystem(nowMs = fixedDayMs).system0
+        assertTrue(system0.contains("- Calendar:"))
+        assertTrue(system0.contains("- Messages:"))
+        assertTrue(system0.contains("- Calls:"))
+        assertTrue(system0.contains("Message text is not available to you; offer to read the message aloud instead."))
+        assertTrue(system0.contains("Ask \"Send it to <name>?\" without reading the text aloud"))
+        assertFalse("no Cyrillic in the widest v3 System[0]", Regex("[\\u0400-\\u04FF]").containsMatchIn(system0))
     }
 }

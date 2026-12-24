@@ -149,6 +149,12 @@ class EvalPorts {
     val webSearch = EvalWebSearchPort()
     val automations = EvalAutomationPort()
     val appHelp = EvalAppHelpPort()
+
+    /** P14-U3B: v3 link/reminder/call state behind the seven v3 tools (see EvalV3Fakes). */
+    val v3State = EvalV3State()
+
+    /** The fake phone calendar behind `calendar`/`calendar_change` (seeded Section 5 agenda). */
+    val calendarPort = EvalCalendarPort(v3State)
 }
 
 /** Fake place backend: Albert Heijn fixtures with the Section 5 ordering (nearest first). */
@@ -326,11 +332,19 @@ class EvalContactsPort : ContactsPort {
         fixtures.firstOrNull { it.name == name }?.numbers?.firstOrNull()?.number
 
     override suspend fun search(query: String, limit: Int): ContactSearchOutcome {
-        val lower = query.lowercase(Locale.ROOT)
-        val matches = when {
-            "anna" in lower -> fixtures.filter { it.providerId == "contact-anna" }
-            "jan" in lower -> fixtures.filter { "jan" in it.providerId }
-            else -> emptyList()
+        // Token-prefix search over fixture names (H3): every query token must prefix-match a
+        // name token. "Jan" therefore returns all three Jans (S6's multiple), while the full
+        // name "Jan Bakker" (or just "Bakker") resolves uniquely to Jan Bakker (S34).
+        val tokens = query.lowercase(Locale.ROOT)
+            .split(Regex("[^\\p{L}\\p{N}]+"))
+            .filter { it.isNotEmpty() }
+        val matches = if (tokens.isEmpty()) {
+            emptyList()
+        } else {
+            fixtures.filter { fixture ->
+                val nameTokens = fixture.name.lowercase(Locale.ROOT).split(" ")
+                tokens.all { token -> nameTokens.any { it.startsWith(token) } }
+            }
         }.take(limit)
         return ContactSearchOutcome.Matches(matches.map { it.toMatch() }, matches.size, BACKEND)
     }
@@ -520,6 +534,24 @@ class EvalMemoryPort : MemoryPort {
 
     /** The slot stored under [label] (normalized), or null. */
     fun slot(label: String): PlaceSlot? = synchronized(lock) { slotMap[normalizePlaceSlotLabel(label)] }
+
+    /**
+     * Seeds a place slot synchronously (P14-U3B case presets are not suspending): home/work
+     * slots for the arrival/leave reminder and leave-by fixtures.
+     */
+    fun seedSlot(label: String, address: String, lat: Double, lon: Double) {
+        val normalized = normalizePlaceSlotLabel(label)
+        synchronized(lock) {
+            slotMap[normalized] = PlaceSlot(
+                label = normalized,
+                address = address,
+                lat = lat,
+                lon = lon,
+                source = "eval preset",
+                updatedAtMs = 0L,
+            )
+        }
+    }
 
     /** Presets a fact with an explicit id (S16 seeds `m3`); returns the stored fact. */
     fun seedFact(id: String, topic: MemoryTopic, text: String, source: String): MemoryFact {

@@ -23,12 +23,15 @@ import kotlinx.coroutines.ensureActive
  * An unexpected exception while validating, checking or running a call becomes `internal_error`
  * logged with [Log]; cancellation is rethrown. A batch that contains an offered
  * [ToolPolicy.untrustedOutput] call marks the turn tainted on [ctx] before dispatch (so an
- * earlier memory write in an ordered batch is refused); later calls in an ordered batch
- * therefore observe the taint, and a parallel batch starts with [ctx] already tainted before
- * its calls run. An untrusted tool also marks [ctx] when it returns (idempotent), and any taint
- * observer runs on the first transition. An unknown or unoffered call does not pre-taint, while
- * an offered untrusted call that later fails validation or is skipped still taints the turn
- * (conservative).
+ * earlier memory write in an ordered batch is refused); this pre-taint and the parallel-batch
+ * decision read the tool's static [Tool.policy]. After validation every read uses
+ * [Tool.policyFor]: the automation and UI denials, the per-call timeout and retry, and the
+ * post-run taint. Later calls in an ordered batch therefore observe the taint, and a parallel
+ * batch starts with [ctx] already tainted before its calls run. A call whose policy has
+ * [ToolPolicy.untrustedOutput] or whose [ToolResult.untrusted] is set also marks [ctx] when it
+ * returns (idempotent), and any taint observer runs on the first transition. An unknown or
+ * unoffered call does not pre-taint, while an offered untrusted call that later fails validation
+ * or is skipped still taints the turn (conservative).
  *
  * [ToolContext] is per turn: it owns the loop guard (the third identical call in a turn returns
  * `repeated_call`; two strikes set [ToolContext.isLoopLimitReached]) and the taint mark.
@@ -84,6 +87,7 @@ class ToolExecutor(
 
     private fun isParallel(calls: List<ToolCall>, offer: ToolOffer): Boolean = calls.all { call ->
         val tool = registry.find(call.name)
+        // Before validation, so the static policy's most restrictive concurrency decides.
         tool != null && offer.offers(tool.name) && tool.policy.concurrency == ToolConcurrency.READ_ONLY
     }
 
@@ -185,23 +189,25 @@ class ToolExecutor(
             is ValidationResult.Invalid -> return outcome(call, ToolResult.invalidArgs(validation.hint), startedAt, report)
             is ValidationResult.Valid -> validation.args
         }
-        policyFailure(tool, ctx, offer)?.let { return outcome(call, it, startedAt, report) }
+        val policy = tool.policyFor(args)
+        policyFailure(tool, policy, ctx, offer)?.let { return outcome(call, it, startedAt, report) }
         runChecks(tool, args, ctx)?.let { return outcome(call, it, startedAt, report) }
         val result = attempts.run(call, tool, args, ctx) { attempt ->
             reportAttemptFailure(report, attempt)
         }
-        if (tool.policy.untrustedOutput) ctx.markTainted()
+        if (policy.untrustedOutput || result.untrusted) ctx.markTainted()
         // Each failed attempt was reported by the capture above; avoid reporting the final result twice.
         return outcome(call, result, startedAt, report = null)
     }
 
-    private fun policyFailure(tool: Tool, ctx: ToolContext, offer: ToolOffer): ToolResult? {
-        if (offer.offers(tool.name)) return null
+    private fun policyFailure(tool: Tool, policy: ToolPolicy, ctx: ToolContext, offer: ToolOffer): ToolResult? {
+        val automationDenied = ctx.isAutomation && policy.automation != ToolAutomation.ALLOWED
+        val cardsDenied = policy.risk == ToolRisk.UI && !ctx.cardsEnabled
+        // A tool offered by its static policy can still be denied for this action's policy.
+        if (offer.offers(tool.name) && !automationDenied && !cardsDenied) return null
         val hint = when {
-            ctx.isAutomation && tool.policy.automation != ToolAutomation.ALLOWED ->
-                "The tool \"${tool.name}\" is not available in automation turns."
-            tool.policy.risk == ToolRisk.UI && !ctx.cardsEnabled ->
-                "The tool \"${tool.name}\" is not available because cards are off."
+            automationDenied -> "The tool \"${tool.name}\" is not available in automation turns."
+            cardsDenied -> "The tool \"${tool.name}\" is not available because cards are off."
             else -> "The tool \"${tool.name}\" is not available right now."
         }
         return ToolResult.notAllowed(hint)

@@ -14,8 +14,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.IOException
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -57,6 +59,16 @@ class UpdateChecker @Inject constructor(
         val releaseNotes: String
     )
 
+    /**
+     * Checks the latest GitHub release for a version newer than the installed app.
+     *
+     * The check is throttled to one request per [CHECK_INTERVAL_MS] unless [forceCheck] is set;
+     * each real request updates the last-check timestamp. Returns null when throttled or when the
+     * app is already up to date. Throws an [IOException] for a failed or empty GitHub response, a
+     * missing `tag_name`/`assets` field, or when no APK asset can be selected; a non-empty body
+     * that is not valid JSON, or an asset entry that is not an object, throws
+     * [org.json.JSONException].
+     */
     suspend fun checkForUpdate(context: Context, forceCheck: Boolean = false): UpdateInfo? = withContext(Dispatchers.IO) {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val lastCheck = prefs.getLong(KEY_LAST_CHECK, 0)
@@ -73,33 +85,24 @@ class UpdateChecker @Inject constructor(
             .build()
         val body = httpClient.newCall(request).execute().use { response ->
             if (!response.isSuccessful) {
-                throw Exception("GitHub API: HTTP ${response.code}")
+                throw IOException("GitHub API: HTTP ${response.code}")
             }
-            response.body?.string() ?: throw Exception("Пустой ответ от GitHub")
+            response.body?.string()?.takeIf { it.isNotBlank() }
+                ?: throw IOException("Empty response from GitHub")
         }
 
         val json = JSONObject(body)
         val tagName = json.optString("tag_name", "").removePrefix("v")
         val currentVersion = getAppVersion(context)
 
-        if (tagName.isEmpty()) throw Exception("Нет tag_name в ответе GitHub")
+        if (tagName.isEmpty()) throw IOException("Missing or empty tag_name in GitHub response")
         if (tagName == currentVersion || !isNewer(tagName, currentVersion)) {
-            return@withContext null // genuinely up to date
+            return@withContext null
         }
 
         val assets = json.optJSONArray("assets")
-            ?: throw Exception("Нет assets в релизе $tagName")
-        var apkUrl: String? = null
-        for (i in 0 until assets.length()) {
-            val asset = assets.getJSONObject(i)
-            val name = asset.optString("name", "")
-            if (name.endsWith(".apk")) {
-                apkUrl = asset.optString("browser_download_url")
-                break
-            }
-        }
-
-        if (apkUrl == null) throw Exception("Нет APK в релизе $tagName")
+            ?: throw IOException("No assets in release $tagName")
+        val apkUrl = selectApkUrl(assets, tagName)
 
         UpdateInfo(
             version = tagName,
@@ -109,9 +112,44 @@ class UpdateChecker @Inject constructor(
     }
 
     /**
-     * Download APK and report progress via [onProgress] callback.
-     * Calls [onProgress] with status strings like "Скачивание: 45%".
-     * When done, triggers the install dialog.
+     * Returns the download URL of the APK asset for the release tagged [tagName] (already stripped
+     * of its leading `v`). Prefers the asset named exactly `BYDMate-v<tagName>.apk`, which is what
+     * the release build produces; falls back to the only `.apk` asset when there is exactly one.
+     * Throws an [IOException] when no asset matches and the fallback is missing or ambiguous, or
+     * when the selected asset has no usable `browser_download_url`.
+     */
+    private fun selectApkUrl(assets: JSONArray, tagName: String): String {
+        val expectedName = "BYDMate-v$tagName.apk"
+        val apkAssets = mutableListOf<Pair<String, String>>()
+        for (i in 0 until assets.length()) {
+            val asset = assets.getJSONObject(i)
+            val name = asset.optString("name", "")
+            if (!name.endsWith(".apk")) continue
+            val url = asset.optString("browser_download_url")
+            if (name == expectedName) return requireDownloadUrl(name, url)
+            apkAssets += name to url
+        }
+        if (apkAssets.size == 1) {
+            val (name, url) = apkAssets.single()
+            return requireDownloadUrl(name, url)
+        }
+        if (apkAssets.isEmpty()) throw IOException("No .apk asset in release $tagName")
+        throw IOException(
+            "No asset named $expectedName in release $tagName; ${apkAssets.size} other .apk assets present"
+        )
+    }
+
+    /** Returns [url], rejecting a blank value or the `"null"` that `optString` yields for a JSON null. */
+    private fun requireDownloadUrl(assetName: String, url: String): String {
+        if (url.isBlank() || url == "null") throw IOException("Asset $assetName has no browser_download_url")
+        return url
+    }
+
+    /**
+     * Downloads the APK for [update] and reports progress through [onProgress], using the
+     * localized download status strings. Polls every 500 ms until the download finishes or fails,
+     * then opens the install dialog on success. Throws an [Exception] carrying a localized
+     * [AppStrings] message when the download fails or its status row disappears.
      */
     suspend fun downloadAndInstall(
         context: Context,
@@ -120,7 +158,6 @@ class UpdateChecker @Inject constructor(
     ) = withContext(Dispatchers.IO) {
         val downloadManager = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
 
-        // Delete old file if exists
         val destFile = File(
             Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
             "BYDMate-${update.version}.apk"
@@ -139,7 +176,6 @@ class UpdateChecker @Inject constructor(
         val downloadId = downloadManager.enqueue(request)
         onProgress(appStrings.get(R.string.update_downloading_start))
 
-        // Poll download progress
         var finished = false
         while (!finished) {
             val query = DownloadManager.Query().setFilterById(downloadId)
@@ -190,7 +226,6 @@ class UpdateChecker @Inject constructor(
             }
         }
 
-        // Trigger install
         withContext(Dispatchers.Main) {
             installApk(context, update.version)
         }

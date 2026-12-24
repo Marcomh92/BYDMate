@@ -131,6 +131,9 @@ class CardWindow @Inject constructor(
     /** Display profile the current card was laid out against, reused while dragging; main thread only. */
     private var activeProfile: CardDisplayProfile? = null
 
+    /** Memoizes [displayProfileOf] for [lastMetrics] reads keyed by the screen configuration. */
+    private val displayProfiles = DisplayProfileCache()
+
     /**
      * In-memory drag offset in pixels from [baseLayout], applied on top of the anchor placement
      * and clamped to the safe screen bounds. Never persisted; reset when a new card is shown and
@@ -244,7 +247,7 @@ class CardWindow @Inject constructor(
         val current = state.value ?: return null
         val currentLayout = windowLayout ?: return null
         val content = measured?.takeIf { it.cardId == current.card.id } ?: return null
-        val profile = displayProfileOf(context)
+        val profile = displayProfiles.of(DisplayProfileKey.of(context)) { displayProfileOf(context) }
         return CardWindowMetrics(
             cardId = current.card.id,
             screenWidthPx = profile.widthPx,

@@ -1,5 +1,9 @@
 package com.bydmate.app.assistant.guards
 
+import com.bydmate.app.assistant.ports.AssistantContract
+import com.bydmate.app.phonelink.protocol.ContractNames
+import com.bydmate.app.phonelink.protocol.Limits
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -8,8 +12,21 @@ import java.io.File
  * Architecture guard (plan Appendix C, P1-T1):
  * - the assistant sources never import the v1 delete set;
  * - capabilities never import the ui layer or the services layer;
- * - every type in the ports package is an interface declaration in its file, with no
- *   port implementation class hiding there.
+ * - every listed domain port is declared as an interface in the ports package, with no
+ *   port implementation class hiding there (the ports package also legitimately holds
+ *   data/enum/sealed types, which this guard does not forbid).
+ *
+ * P14-U3C (plan Section 7) extends the guard to the phonelink package tree:
+ * - the phonelink/protocol package (the pure contract car role) carries no
+ *   `android.*`/`androidx.*` imports;
+ * - the assistant package tree does not import phonelink/protocol internals — the
+ *   assistant uses ports, not protocol internals. Currently zero such imports exist
+ *   (the guard passes); the protocol constants the assistant still needs live in
+ *   `assistant/ports/AssistantContract.kt`, pinned value-for-value against
+ *   `ContractNames`/`Limits` by the drift test below so the ban cannot silently
+ *   become wire drift. The ban covers only the protocol slice: concrete
+ *   `phonelink.*` imports remain in the `assistant/capabilities` tree and
+ *   the `assistant/ports` tree (a declared deviation, a wider migration tracked separately).
  */
 class AssistantArchitectureTest {
 
@@ -82,6 +99,70 @@ class AssistantArchitectureTest {
     }
 
     @Test
+    fun `phonelink protocol sources carry no android imports`() {
+        // Plan Section 7: phonelink/protocol is the pure JVM contract role (framing,
+        // crypto, envelope) shared by construction with the phone side — an android.*
+        // or androidx.* import would break that and the LP.14 vector tests on the JVM.
+        val protocolFiles = kotlinFiles("phonelink/protocol")
+        assertTrue("Expected phonelink/protocol sources, found ${protocolFiles.size}", protocolFiles.size >= 20)
+        val allPhonelink = kotlinFiles("phonelink")
+        assertTrue("Expected phonelink sources, found ${allPhonelink.size}", allPhonelink.size >= 50)
+        val violations = mutableListOf<String>()
+        for (file in protocolFiles) {
+            for (imported in importsOf(file)) {
+                if (imported.startsWith("android.") || imported.startsWith("androidx.")) {
+                    violations += "${file.path}: imports Android $imported"
+                }
+            }
+        }
+        assertTrue(
+            "Android imports in phonelink/protocol/**:\n${violations.joinToString("\n")}",
+            violations.isEmpty(),
+        )
+    }
+
+    @Test
+    fun `assistant sources do not import phonelink protocol internals`() {
+        // Plan Section 7: the assistant package tree uses ports, not phonelink internals. The
+        // protocol package is the narrowest, unambiguous slice of that rule (limits and
+        // contract names are contract constants, not assistant-facing port types), and it
+        // currently holds: zero matching imports in the assistant tree. The mirrored constants
+        // live in assistant/ports/AssistantContract.kt instead. Concrete phonelink.* types
+        // still leak into the capabilities and ports trees (e.g. calendar
+        // and messages tools importing concrete phonelink types, ports importing them for
+        // their signatures) — that wider remainder is the declared deviation tracked
+        // separately; this guard enforces only the protocol-internals slice.
+        val files = kotlinFiles("assistant")
+        assertTrue("Expected assistant sources, found ${files.size}", files.size >= 20)
+        val violations = mutableListOf<String>()
+        for (file in files) {
+            for (imported in importsOf(file)) {
+                if (imported.startsWith("com.bydmate.app.phonelink.protocol.")) {
+                    violations += "${file.path}: imports protocol internal $imported"
+                }
+            }
+        }
+        assertTrue(
+            "Phonelink protocol imports in assistant/** (use ports):\n${violations.joinToString("\n")}",
+            violations.isEmpty(),
+        )
+    }
+
+    @Test
+    fun `AssistantContract constants equal the protocol contract constants`() {
+        // AssistantContract.kt declares its values "must stay equal" to the protocol
+        // ContractNames/Limits. The import ban above removed compile-time coupling, so
+        // this pin is the only thing standing between the mirror and silent wire drift.
+        assertEquals(ContractNames.CAP_MESSAGES, AssistantContract.CAP_MESSAGES)
+        assertEquals(ContractNames.CAP_CALENDAR, AssistantContract.CAP_CALENDAR)
+        assertEquals(ContractNames.CAP_CALLS, AssistantContract.CAP_CALLS)
+        assertEquals(ContractNames.CAP_CALL_LOG, AssistantContract.CAP_CALL_LOG)
+        assertEquals(Limits.CALENDAR_EVENTS_LIMIT_DEFAULT, AssistantContract.CALENDAR_EVENTS_LIMIT_DEFAULT)
+        assertEquals(Limits.CALENDAR_EVENTS_LIMIT_MAX, AssistantContract.CALENDAR_EVENTS_LIMIT_MAX)
+        assertEquals(Limits.CALENDAR_WINDOW_MAX_MS, AssistantContract.CALENDAR_WINDOW_MAX_MS)
+    }
+
+    @Test
     fun `every domain port is declared as an interface`() {
         val files = kotlinFiles("assistant/ports")
         assertEqualsFiles(files)
@@ -146,6 +227,10 @@ class AssistantArchitectureTest {
             "NavigatorAppsPort", "RouteStatusPort", "TravelTimePort", "LocationPort", "WeatherPort",
             "VehiclePort", "CarDataPort", "MediaPort", "SystemPort", "WebSearchPort",
             "AutomationPort", "AppHelpPort", "MemoryPort", "SavedPlacesPort",
+            // v3 ports (P14-U3C): the phone calendar port and the link-state pull seam.
+            "CalendarPort", "PhoneLinkStatePort",
+            // v3 capability ports (P14-U3): clean read/action seams between capabilities and services.
+            "CalendarReadPort", "MessagesPort", "ReminderPort", "CallHistoryPort",
         )
     }
 }

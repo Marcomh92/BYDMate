@@ -113,7 +113,7 @@ class PhaseBSettingsPromptIntegrationTest {
     }
 
     @Test
-    fun `the sent System0 holds the B6 size budget`() = runTest {
+    fun `the sent System0 holds the v3 size budget`() = runTest {
         val fixture = RunnerFixture(tools = realTools(FakePorts()))
         fixture.llm.enqueueText("Done.")
         fixture.runner.run(TurnInput.voice("hi"))
@@ -121,8 +121,8 @@ class PhaseBSettingsPromptIntegrationTest {
         val system0 = systemAt(fixture, requestIndex = 0, systemIndex = 0)
         val bytes = system0.toByteArray(Charsets.UTF_8).size
         assertTrue(
-            "System[0] must stay within the documented 4,608-byte budget, was $bytes bytes",
-            bytes <= 4_608,
+            "System[0] must stay within the documented 6,144-byte budget (ADR-022), was $bytes bytes",
+            bytes <= 6_144,
         )
     }
 
@@ -146,6 +146,16 @@ class PhaseBSettingsPromptIntegrationTest {
             ),
         )
         assertFalse("no competing worded-time rule in the sent prompt", system0.contains("fourteen"))
+        assertTrue(
+            "the Appendix D day-and-phone section reaches the model: $system0",
+            system0.contains("Your day and phone"),
+        )
+        assertTrue(
+            "the Proposals line carries the v2 repeat-the-call boundary: $system0",
+            system0.contains(
+                "confirm is only for proposals (calendar, reminders, messages); calls and car actions keep \"after yes repeat same call\".",
+            ),
+        )
     }
 
     @Test

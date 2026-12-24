@@ -12,7 +12,16 @@ enum class EntityKind(val prefix: Char) {
     ADDRESS('a'),
 
     /** A weather report. */
-    WEATHER('w');
+    WEATHER('w'),
+
+    /** A calendar event instance (Section 4.4.2). */
+    EVENT('e'),
+
+    /** A reminder (Section 4.5). */
+    REMINDER('r'),
+
+    /** A message thread (Section 4.6). */
+    THREAD('t');
 
     companion object {
         /** The kind whose ref prefix is [prefix], or null for an unknown prefix. */

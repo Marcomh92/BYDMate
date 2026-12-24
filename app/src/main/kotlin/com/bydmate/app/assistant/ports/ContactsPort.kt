@@ -1,6 +1,10 @@
 package com.bydmate.app.assistant.ports
 
+import com.bydmate.app.agent.contacts.ContactNormalizer
+import com.bydmate.app.assistant.core.dialString
 import com.bydmate.app.assistant.entities.Entity
+import com.bydmate.app.phonelink.PhoneContactNumber
+import com.bydmate.app.phonelink.PhoneNumberKind
 
 /**
  * One contact match from a search.
@@ -90,3 +94,29 @@ interface ContactsPort {
     /** Fetches the full numbers and addresses of one contact identified by [providerId]. */
     suspend fun details(providerId: String): ContactDetailsOutcome
 }
+
+/**
+ * One link contact number as the phone stores it (never rewritten, ADR-018), labelled with the
+ * stable English name of its [PhoneNumberKind]: `mobile`, `home`, `work`, or no label for other.
+ * Numbers without a digit are dropped. The link's `e164` is not kept on the entity: duplicates
+ * across sources compare through [messageNumberKey] while the link contact is being resolved.
+ */
+internal fun linkNumber(number: PhoneContactNumber): Entity.ContactNumber? {
+    val raw = number.number.trim()
+    if (dialString(raw) == null) return null
+    val label = when (number.kind) {
+        PhoneNumberKind.MOBILE -> "mobile"
+        PhoneNumberKind.HOME -> "home"
+        PhoneNumberKind.WORK -> "work"
+        PhoneNumberKind.OTHER -> null
+    }
+    return Entity.ContactNumber(label = label, number = raw)
+}
+
+/**
+ * Dedupe key for one phone number across contact sources (Section 4.3.5): the contract's `e164`
+ * when present, otherwise [ContactNormalizer.normalizeNumber]. A Dutch `06…` and `+316…`
+ * therefore match only through the `e164` the phone supplies (BUG-029, open).
+ */
+fun messageNumberKey(e164: String?, number: String): String =
+    e164?.trim()?.takeIf { it.isNotEmpty() } ?: ContactNormalizer.normalizeNumber(number)

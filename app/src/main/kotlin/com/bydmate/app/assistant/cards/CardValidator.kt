@@ -3,6 +3,7 @@ package com.bydmate.app.assistant.cards
 import com.bydmate.app.assistant.entities.EntityKind
 import com.bydmate.app.assistant.entities.EntityRef
 import com.bydmate.app.assistant.safety.isRoutedPair
+import com.bydmate.app.assistant.safety.isV3Write
 import com.bydmate.app.assistant.tools.ToolResult
 import java.util.Locale
 
@@ -42,6 +43,13 @@ object CardValidator {
 
     /** Maximum text length of a non-list card: title plus body lines/fields, excluding buttons. */
     const val MAX_NON_LIST_TEXT_CHARS: Int = 120
+
+    /**
+     * Maximum length of the structured target line of a v3 write confirmation card (Section 4.12):
+     * a title token, a newline-delimited recipient/app/text or primary/detail lines. The view
+     * shows the message text in at most three lines, so the line may run past the usual budget.
+     */
+    const val MAX_V3_TARGET_LINE_CHARS: Int = 360
 
     /** Maximum secondary lines of an entity card (one primary line is allowed in addition). */
     const val MAX_SECONDARY_LINES: Int = 2
@@ -255,7 +263,10 @@ object CardValidator {
             button.copy(label = fit(button.label, MAX_BUTTON_LABEL_CHARS, warnings, WARNING_BUTTON_LABEL))
         }
         val targetLine = card.targetLine?.let { line ->
-            val budget = MAX_NON_LIST_TEXT_CHARS - title.length
+            // A v3 write card's target line is structured (newline-delimited protocol lines for the
+            // Section 4.12 templates) and has its own budget; a v2 line fits title + target in one
+            // non-list text budget.
+            val budget = if (card.action.isV3Write) MAX_V3_TARGET_LINE_CHARS else MAX_NON_LIST_TEXT_CHARS - title.length
             if (line.length <= budget) {
                 line
             } else {
@@ -331,6 +342,8 @@ private fun refMatchesSubject(subject: EntityCardSubject, ref: EntityRef): Boole
     EntityCardSubject.CONTACT -> ref.kind == EntityKind.CONTACT
     EntityCardSubject.WEATHER -> ref.kind == EntityKind.WEATHER
     EntityCardSubject.ROUTE -> ref.isRoute
+    EntityCardSubject.EVENT -> ref.kind == EntityKind.EVENT
+    EntityCardSubject.REMINDER -> ref.kind == EntityKind.REMINDER
 }
 
 private fun entityStructureError(card: EntityCard): String? {

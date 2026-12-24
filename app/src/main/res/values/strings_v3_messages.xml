@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <!-- Assistant v3 head-unit messages (Section 4.6). RU in values/, EN in values-en/.
+         No user-facing strings of its own: model-facing hints stay in English in code,
+         the read-out phrases come from the phrase catalogs (P8-U6), the message strip
+         labels come from strings_v3_strip.xml and the confirmation templates from
+         strings_v3_proposals.xml / strings_v3_cards.xml. -->
+</resources>

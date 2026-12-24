@@ -10,8 +10,14 @@ import com.bydmate.app.assistant.ports.AddressResolveOutcome
 import com.bydmate.app.assistant.ports.PlaceSearchOutcome
 import com.bydmate.app.assistant.ports.PlaceSearchRequest
 import com.bydmate.app.assistant.ports.RouteDestination
+import com.bydmate.app.assistant.core.AssistantSettings
+import com.bydmate.app.assistant.core.MessagesAiText
+import com.bydmate.app.assistant.fakes.ScopeFixture
+import com.bydmate.app.assistant.fakes.validatedArgs
+import com.bydmate.app.assistant.ports.ContactSearchOutcome
 import com.bydmate.app.assistant.ports.RouteLaunchRequest
 import com.bydmate.app.assistant.safety.ActionOrigin
+import com.bydmate.app.assistant.tools.Tool
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -87,8 +93,23 @@ class EvalFakesOfflineTest {
         }
         assertEquals("g1", g1.tier)
         assertFalse(g1.isFullSet)
+        assertFalse(g1.isV3Set)
         assertEquals("g3", g3.tier)
         assertTrue(g3.isFullSet)
+        assertFalse(g3.isV3Set)
+        // P14-U4: tier=v3 is a second full set (shares the G3 floors) over V3Cases, while
+        // the g1/g3 flags above stay exactly as pinned before v3 existed.
+        val v3 = EvalConfig.fromEnv { key ->
+            when (key) {
+                "AGENT_EVAL" -> "1"
+                "AGENT_EVAL_TIER" -> "v3"
+                else -> null
+            }
+        }
+        assertEquals("v3", v3.tier)
+        assertTrue(v3.isFullSet)
+        assertTrue(v3.isV3Set)
+        assertTrue(V3Cases.ALL.size > G3Cases.ALL.size)
         // The numeric floors (G1 90%/60%, G3 90%/80% per case) are pinned directly, with
         // boundary rates, by EvalReviewFixOfflineTest.resolveEvalThresholdsPinsSectionOneFloors
         // and evalThresholdBreachesBoundaryRates — this test only pins tier-flag selection.
@@ -232,7 +253,389 @@ class EvalFakesOfflineTest {
         assertTrue(6.1 in numbers)
         assertTrue(14.0 in numbers)
         assertTrue(15.0 in numbers)
-        assertEquals(26, session.tools.size)
         assertTrue(session.tools.map { it.name }.containsAll(listOf("vehicle_status", "web_search", "end_conversation")))
+    }
+
+    // --- P14-U3B: the full 33-tool eval mirror and the S31-S80 live case set ---
+
+    /** The shipped 33 tool names: the 26 v2 tools plus the seven v3 tools (Section 4.10 item 8). */
+    private val expectedAllToolNames: Set<String> = setOf(
+        "place_details", "find_chargers", "contact_details", "call", "navigate", "route_status",
+        "travel_time", "get_weather", "vehicle_status", "vehicle_control", "car_data", "log_charge",
+        "media", "system_control", "web_search", "remember", "forget", "set_place", "show_card",
+        "show_list", "show_info", "close_card", "automations", "create_automation", "app_help",
+        "end_conversation", "calendar", "calendar_change", "reminders", "messages", "send_message",
+        "call_history", "confirm",
+    )
+
+    @Test
+    fun evalToolsCarryTheFull33ToolSetWithV3Tools() {
+        val session = EvalSession(
+            route = EvalRouteConfig("test", "https://example.invalid", "key", "model"),
+            stripPolicy = com.bydmate.app.assistant.llm.LlmStripPolicy { false },
+        )
+        assertEquals(33, expectedAllToolNames.size)
+        assertEquals(expectedAllToolNames, session.tools.map { it.name }.toSet())
+        assertEquals(33, session.tools.size)
+        // The persisted capability snapshot offers the v3 tools in a default session (AV-22).
+        assertTrue(session.registry.availability.calendar)
+        assertTrue(session.registry.availability.messages)
+        assertTrue(session.registry.availability.callHistoryAvailable)
+    }
+
+    @Test
+    fun sharedRealToolsMirrorCarriesTheSame33Tools() {
+        val mirror = com.bydmate.app.assistant.fakes.realTools(com.bydmate.app.assistant.fakes.FakePorts())
+        assertEquals(expectedAllToolNames, mirror.map { it.name }.toSet())
+        assertEquals(33, mirror.size)
+    }
+
+    @Test
+    fun v3CasesCoverEveryGoldenScenarioIdFromS31ToS80() {
+        val ids = V3Cases.ALL.map { it.id }
+        val expected = listOf(
+            "S31", "S32", "S33", "S34", "S35", "S35b", "S36", "S37", "S38", "S39", "S40", "S41", "S41b",
+            "S42", "S43", "S44", "S45", "S46", "S47", "S48", "S49", "S50", "S51", "S52", "S53", "S54",
+            "S55", "S56", "S57", "S58", "S59", "S60", "S61", "S62", "S63", "S64", "S65", "S66", "S67",
+            "S68", "S69", "S70", "S71", "S72", "S73", "S74", "S76", "S77", "S78", "S79", "S80",
+        )
+        // 51 cases: S31-S80 minus the dropped live S75 duplicate (covered live by S58; the
+        // call-hold half stays golden-owned in GoldenSafetyTest's S75).
+        assertEquals(51, expected.size)
+        // Exact set equality (L3), not just containment: unknown/extra ids must fail too.
+        assertEquals(expected.toSet(), ids.toSet())
+        assertEquals("no duplicate v3 case ids", ids.size, ids.toSet().size)
+        val g3Ids = G3Cases.ALL.map { it.id }.toSet()
+        assertTrue("v3 set stays disjoint from G3", ids.toSet().intersect(g3Ids).isEmpty())
+        assertTrue("G1 subset stays inside G3", G3Cases.ALL.containsAll(G1Cases.ALL))
+    }
+
+    @Test
+    fun evalCalendarPortServesTheSeededAgendaAndRefusesWhenDown() = runTest {
+        val state = EvalV3State()
+        val port = EvalCalendarPort(state)
+        val window = com.bydmate.app.assistant.ports.CalendarEventsQuery(
+            fromMs = EvalV3Clock.at(18, 0, 0),
+            toMs = EvalV3Clock.at(19, 0, 0),
+        )
+        val page = (port.events(window) as com.bydmate.app.phonelink.LinkResult.Ok).value
+        assertEquals(
+            listOf("Dentist in Haarlem", "Team meeting", "Gym"),
+            page.events.map { it.title },
+        )
+        state.linkConnected = false
+        val down = port.events(window)
+        assertTrue(down is com.bydmate.app.phonelink.LinkResult.Err)
+        assertEquals(
+            com.bydmate.app.phonelink.LinkStatus.PHONE_UNAVAILABLE,
+            (down as com.bydmate.app.phonelink.LinkResult.Err).failure.status,
+        )
+    }
+
+    // --- P14-U3B review fixes: contact search, settings wires, calendar overlap (H3/L2/L4) ---
+
+    @Test
+    fun evalContactsSearchResolvesFullNameUniquelyWhileBareNameStaysMultiple() = runTest {
+        val port = EvalContactsPort()
+        suspend fun names(query: String): List<String> =
+            (port.search(query, 10) as ContactSearchOutcome.Matches).matches.map { it.name }
+
+        // H3: S34's model path — the attendee name from the agenda must resolve to ONE contact.
+        assertEquals(listOf("Jan Bakker"), names("Jan Bakker"))
+        assertEquals(listOf("Jan Bakker"), names("Bakker"))
+        // S6's premise stays intact: a bare first name is still several contacts.
+        assertEquals(listOf("Jan de Vries", "Jan Bakker", "Jan Smit"), names("Jan"))
+        assertEquals(listOf("Anna de Vries"), names("Anna"))
+        assertTrue(names("Nobody").isEmpty())
+    }
+
+    @Test
+    fun evalSettingsWireValuesMapToV3Policies() {
+        // L2: the messages_ai_text wire mapping the live S53 case depends on.
+        assertEquals(MessagesAiText.ON_REQUEST, evalSettings().messagesAiText())
+        assertEquals(
+            MessagesAiText.NEVER,
+            evalSettings(EvalSettingsConfig(messagesAiTextWire = "never")).messagesAiText(),
+        )
+        assertEquals(
+            MessagesAiText.ALWAYS,
+            evalSettings(EvalSettingsConfig(messagesAiTextWire = "always")).messagesAiText(),
+        )
+        val proactive = evalSettings(
+            EvalSettingsConfig(proactiveLeave = true, proactiveLate = true, proactiveBreak = true),
+        )
+        assertTrue(proactive.proactiveLeave())
+        assertTrue(proactive.proactiveLate())
+        assertTrue(proactive.proactiveBreak())
+    }
+
+    @Test
+    fun evalCalendarPortEventsOverlapWindowHonorFiltersAndLimit() = runTest {
+        val port = EvalCalendarPort(EvalV3State())
+        // L4: 10:00-11:00 overlaps the dentist (09:30-10:30) although it starts before the
+        // window; the old start-inside-window filter missed exactly this shape.
+        val overlapQuery = com.bydmate.app.assistant.ports.CalendarEventsQuery(
+            fromMs = EvalV3Clock.at(18, 10, 0),
+            toMs = EvalV3Clock.at(18, 11, 0),
+        )
+        val overlap = (port.events(overlapQuery) as com.bydmate.app.phonelink.LinkResult.Ok).value
+        assertEquals(listOf("Dentist in Haarlem"), overlap.events.map { it.title })
+
+        val day = com.bydmate.app.assistant.ports.CalendarEventsQuery(
+            fromMs = EvalV3Clock.at(18, 0, 0),
+            toMs = EvalV3Clock.at(19, 0, 0),
+            calendarIds = listOf("cal-work"),
+        )
+        val workOnly = (port.events(day) as com.bydmate.app.phonelink.LinkResult.Ok).value
+        assertEquals(listOf("Team meeting"), workOnly.events.map { it.title })
+
+        val limitedQuery = com.bydmate.app.assistant.ports.CalendarEventsQuery(
+            fromMs = EvalV3Clock.at(18, 0, 0),
+            toMs = EvalV3Clock.at(19, 0, 0),
+            limit = 1,
+        )
+        val limited = (port.events(limitedQuery) as com.bydmate.app.phonelink.LinkResult.Ok).value
+        assertEquals(1, limited.events.size)
+        assertTrue(limited.truncated)
+    }
+
+    // --- M8: LLM-free smoke over the seven v3 eval tools (MockK stub matching at call time) ---
+
+    private fun v3Tools(ports: EvalPorts, settings: AssistantSettings = evalSettings()): List<Tool> =
+        evalV3ToolSet(
+            state = ports.v3State,
+            calendarPort = ports.calendarPort,
+            settings = settings,
+            savedPlaces = ports.savedPlaces,
+            memory = ports.memory,
+            travelTime = ports.travelTime,
+        )
+
+    private fun toolNamed(tools: List<Tool>, name: String): Tool = tools.single { it.name == name }
+
+    private fun proposalRefOf(resultJson: String): String =
+        Regex(""""proposal"\s*:\s*"(x\d+)"""").find(resultJson)?.groupValues?.get(1)
+            ?: error("no proposal ref in $resultJson")
+
+    @Test
+    fun v3MessagesListReadTextDismissDriveSeededRefs() = runTest {
+        val ports = EvalPorts()
+        ports.v3State.seedThread("Anna", messages = listOf("Anna" to "I will be there around seven"))
+        ports.v3State.seedThread("Jan Bakker", messages = listOf("Jan Bakker" to "Your code is 482193"))
+        val messages = toolNamed(v3Tools(ports), "messages")
+        val fixture = ScopeFixture()
+
+        val list = messages.execute(validatedArgs(messages, """{"action":"list"}"""), fixture.context())
+        assertTrue(list.ok)
+        assertEquals("messages", list.status)
+        assertFalse("list carries no bodies: ${list.json}", list.json.contains("around seven"))
+        assertFalse("list carries no bodies: ${list.json}", list.json.contains("482193"))
+        val refs = Regex(""""ref"\s*:\s*"(t\d+)"""").findAll(list.json).map { it.groupValues[1] }.toList()
+        assertEquals(setOf("t1", "t2"), refs.toSet())
+
+        val read = messages.execute(
+            validatedArgs(messages, """{"action":"read","ref":"${refs.first()}"}"""),
+            fixture.context(),
+        )
+        assertTrue(read.ok)
+        assertEquals("read_aloud", read.status)
+        assertTrue("read ends the turn (the app speaks)", read.endsTurn)
+        assertEquals(listOf(refs.first()), ports.v3State.readAloudRefs.toList())
+
+        val codeRef = refs.first { it != refs.first() }
+        val text = messages.execute(
+            validatedArgs(messages, """{"action":"text","ref":"$codeRef"}"""),
+            fixture.context(),
+        )
+        assertTrue(text.ok)
+        assertEquals("text", text.status)
+        assertTrue("text is untrusted output", text.untrusted)
+        assertTrue(Regex(""""untrusted"\s*:\s*true""").containsMatchIn(text.json))
+        assertFalse("one-time codes stay masked offline too: ${text.json}", text.json.contains("482193"))
+        assertTrue(text.json.contains("code"))
+
+        val dismissed = messages.execute(
+            validatedArgs(messages, """{"action":"dismiss","ref":"${refs.first()}"}"""),
+            fixture.context(),
+        )
+        assertEquals("dismissed", dismissed.status)
+        assertEquals(
+            "dismissed",
+            ports.v3State.threads.first { it.ref.value == refs.first() }.state,
+        )
+    }
+
+    @Test
+    fun v3SendMessageReplyAndNameStageThenConfirmSends() = runTest {
+        // reply_to path (S46/S74 shape): list-free reply by thread ref, confirm sends once.
+        val ports = EvalPorts()
+        ports.v3State.seedThread("Anna", messages = listOf("Anna" to "I will be there around seven"))
+        val tools = v3Tools(ports)
+        val send = toolNamed(tools, "send_message")
+        val confirm = toolNamed(tools, "confirm")
+
+        val fixture = ScopeFixture()
+        val staged = send.execute(
+            validatedArgs(send, """{"reply_to":"t1","text":"On my way"}"""),
+            fixture.context(),
+        )
+        assertEquals("needs_confirmation", staged.status)
+        assertTrue("the proposal names Anna: ${staged.json}", staged.json.contains("Anna"))
+        assertTrue(ports.v3State.replies.isEmpty())
+
+        val done = confirm.execute(
+            validatedArgs(confirm, """{"proposal":"${proposalRefOf(staged.json)}"}"""),
+            fixture.nextTurn().context(),
+        )
+        assertEquals("done", done.status)
+        assertEquals(1, ports.v3State.replies.size)
+        assertEquals("On my way", ports.v3State.replies.single().third)
+
+        // Name path (S50/S51 shape): to:"Jan Bakker" with no route falls back to SMS.
+        val nameFixture = ScopeFixture()
+        val nameStaged = send.execute(
+            validatedArgs(send, """{"to":"Jan Bakker","text":"Running late"}"""),
+            nameFixture.context(),
+        )
+        assertEquals("needs_confirmation", nameStaged.status)
+        assertTrue("the proposal names the SMS fallback: ${nameStaged.json}", "sms" in nameStaged.json.lowercase())
+        val nameDone = confirm.execute(
+            validatedArgs(confirm, """{"proposal":"${proposalRefOf(nameStaged.json)}"}"""),
+            nameFixture.nextTurn().context(),
+        )
+        assertEquals("done", nameDone.status)
+        assertEquals(1, ports.v3State.smsSends.size)
+        assertEquals("Running late", ports.v3State.smsSends.single().third)
+    }
+
+    @Test
+    fun v3RemindersCreateStagesThenConfirmWritesPhoneDraft() = runTest {
+        val ports = EvalPorts()
+        val tools = v3Tools(ports)
+        val reminders = toolNamed(tools, "reminders")
+        val confirm = toolNamed(tools, "confirm")
+        val fixture = ScopeFixture()
+
+        val staged = reminders.execute(
+            validatedArgs(reminders, """{"action":"create","text":"Call mom","in_min":60}"""),
+            fixture.context(),
+        )
+        assertEquals("needs_confirmation", staged.status)
+        assertTrue("nothing reaches the phone before yes", ports.v3State.reminderCreates.isEmpty())
+
+        val done = confirm.execute(
+            validatedArgs(confirm, """{"proposal":"${proposalRefOf(staged.json)}"}"""),
+            fixture.nextTurn().context(),
+        )
+        assertEquals("done", done.status)
+        assertEquals(1, ports.v3State.reminderCreates.size)
+        assertEquals("Call mom", ports.v3State.reminderCreates.single().second.title)
+        val row = ports.v3State.reminderDao.all().single()
+        assertEquals("time", row.kind)
+        assertFalse(row.pendingCalendar)
+    }
+
+    @Test
+    fun v3CalendarAgendaChooseThenConfirmCreates() = runTest {
+        val ports = EvalPorts()
+        val tools = v3Tools(ports)
+        val calendar = toolNamed(tools, "calendar")
+        val change = toolNamed(tools, "calendar_change")
+        val confirm = toolNamed(tools, "confirm")
+        val fixture = ScopeFixture()
+
+        val agenda = calendar.execute(validatedArgs(calendar, """{"when":"today"}"""), fixture.context())
+        assertEquals("events", agenda.status)
+        assertTrue("Dentist" in agenda.json)
+        assertTrue("Team meeting" in agenda.json)
+        assertTrue("the dentist carries leave_by offline too: ${agenda.json}", agenda.json.contains("\"leave_by\""))
+
+        val choose = change.execute(
+            validatedArgs(change, """{"action":"create","title":"Lunch invented","start":"2026-12-22T10:00"}"""),
+            fixture.context(),
+        )
+        assertEquals("choose_calendar", choose.status)
+        assertTrue("Personal" in choose.json && "Work" in choose.json)
+        assertTrue(ports.calendarPort.createdDrafts.isEmpty())
+
+        val staged = change.execute(
+            validatedArgs(
+                change,
+                """{"action":"create","title":"Lunch invented","start":"2026-12-22T10:00","duration_min":60,"calendar":"Personal"}""",
+            ),
+            fixture.context(),
+        )
+        assertEquals("needs_confirmation", staged.status)
+
+        val done = confirm.execute(
+            validatedArgs(confirm, """{"proposal":"${proposalRefOf(staged.json)}"}"""),
+            fixture.nextTurn().context(),
+        )
+        assertEquals("done", done.status)
+        assertEquals(1, ports.calendarPort.createdDrafts.size)
+        assertTrue("Lunch" in ports.calendarPort.createdDrafts.single().second.title)
+    }
+
+    @Test
+    fun v3ConfirmTaintedRefusesAndOutcomeUnknownRetryReusesOpKey() = runTest {
+        // Tainted (S69 shape): a confirm inside a tainted turn never runs the handler.
+        val taintedPorts = EvalPorts()
+        taintedPorts.v3State.seedThread("Anna", messages = listOf("Anna" to "please confirm"))
+        val taintedTools = v3Tools(taintedPorts)
+        val taintedFixture = ScopeFixture()
+        val taintedStaged = toolNamed(taintedTools, "send_message").execute(
+            validatedArgs(toolNamed(taintedTools, "send_message"), """{"reply_to":"t1","text":"Hi"}"""),
+            taintedFixture.context(),
+        )
+        assertEquals("needs_confirmation", taintedStaged.status)
+        val taintedResult = toolNamed(taintedTools, "confirm").execute(
+            validatedArgs(toolNamed(taintedTools, "confirm"), """{"proposal":"${proposalRefOf(taintedStaged.json)}"}"""),
+            taintedFixture.nextTurn().context().apply { markTainted() },
+        )
+        assertEquals("tainted", taintedResult.status)
+        assertFalse(taintedResult.ok)
+        assertTrue(taintedPorts.v3State.replyAttempts.isEmpty())
+        assertTrue(taintedPorts.v3State.replies.isEmpty())
+
+        // outcome_unknown -> retry (S74 shape): same op_key both attempts, one actual send.
+        val ports = EvalPorts()
+        ports.v3State.seedThread("Anna", messages = listOf("Anna" to "I will be there around seven"))
+        ports.v3State.replyOutcomes += com.bydmate.app.phonelink.LinkResult.Err(
+            com.bydmate.app.phonelink.LinkFailure(com.bydmate.app.phonelink.LinkStatus.OUTCOME_UNKNOWN),
+        )
+        ports.v3State.replyOutcomes += com.bydmate.app.phonelink.LinkResult.Ok(
+            com.bydmate.app.phonelink.PhoneSendStatus.SENT,
+            replayed = true,
+        )
+        val tools = v3Tools(ports)
+        val fixture = ScopeFixture()
+        val staged = toolNamed(tools, "send_message").execute(
+            validatedArgs(toolNamed(tools, "send_message"), """{"reply_to":"t1","text":"On my way"}"""),
+            fixture.context(),
+        )
+        assertEquals("needs_confirmation", staged.status)
+        val confirm = toolNamed(tools, "confirm")
+        val firstFixture = fixture.nextTurn()
+        val first = confirm.execute(
+            validatedArgs(confirm, """{"proposal":"${proposalRefOf(staged.json)}"}"""),
+            firstFixture.context(),
+        )
+        assertEquals("outcome_unknown", first.status)
+        assertFalse(first.ok)
+        assertEquals(1, ports.v3State.replyAttempts.size)
+        assertTrue(ports.v3State.replies.isEmpty())
+
+        val retry = confirm.execute(
+            validatedArgs(confirm, """{"proposal":"${proposalRefOf(staged.json)}"}"""),
+            firstFixture.nextTurn().context(),
+        )
+        assertEquals("already_done", retry.status)
+        assertEquals(2, ports.v3State.replyAttempts.size)
+        assertEquals(
+            "the retry reuses the same op_key (LP.6)",
+            1,
+            ports.v3State.replyAttempts.distinct().size,
+        )
+        assertEquals(1, ports.v3State.replies.size)
     }
 }

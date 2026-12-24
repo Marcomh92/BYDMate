@@ -5,6 +5,7 @@ import com.bydmate.app.assistant.entities.PresentationLog
 import com.bydmate.app.assistant.llm.LlmMessage
 import com.bydmate.app.assistant.safety.MemoryWriteGuard
 import com.bydmate.app.assistant.safety.SensitiveActionGate
+import com.bydmate.app.assistant.tools.CapabilityAvailability
 
 /**
  * One live assistant conversation (Sections 4.2, 4.8, 4.14).
@@ -20,7 +21,9 @@ import com.bydmate.app.assistant.safety.SensitiveActionGate
  * setting changed (AV-15), or when its history was compacted. Compaction hands the entity
  * store, presentation log, gate, memory guard, event queue, turn counter and memory changes
  * to the successor conversation (Section 4.14: the entity store survives compaction); idle
- * expiry drops them with the conversation.
+ * expiry drops them with the conversation. A compaction successor also keeps its
+ * predecessor's persisted [capabilities] snapshot so System[0]'s capability lines keep
+ * matching the tool registry's offered set (Section 4.10 items 7 and 8, AV-08/AV-22).
  *
  * [chainId] is the session transcript chain this conversation belongs to: the conversation
  * context sent to the LLM API. A conversation that opens a context starts a fresh chain (its
@@ -34,6 +37,11 @@ class Conversation internal constructor(
     val createdAtMs: Long,
     /** The two frozen system messages of this session, System[0] then System[1] (Section 4.5, AV-08). */
     val systemMessages: List<LlmMessage.System>,
+    /**
+     * Persisted capability snapshot fixed when the session started (Section 4.10 item 8, AV-22);
+     * a compaction successor inherits its predecessor's so System[0] matches the offered tools.
+     */
+    val capabilities: CapabilityAvailability,
     /** Entities of this conversation; survives compaction, dies with the conversation (Section 4.8). */
     val entityStore: EntityStore,
     /** Presentations of this conversation; survives compaction, dies with the conversation (Section 4.8). */
@@ -100,6 +108,20 @@ class Conversation internal constructor(
 
     /** Appends one committed message to the history and marks activity. */
     fun append(message: LlmMessage) = append(listOf(message))
+
+    /**
+     * Appends committed messages without marking driver activity (Section 4.8.5): SYSTEM turns
+     * are things the app noticed or said, so the idle timeout keeps counting from the last real
+     * driver turn.
+     */
+    @Synchronized
+    fun appendWithoutActivity(messages: List<LlmMessage>) {
+        if (messages.isEmpty()) return
+        historyList.addAll(messages)
+    }
+
+    /** Appends one committed message without marking driver activity. */
+    fun appendWithoutActivity(message: LlmMessage) = appendWithoutActivity(listOf(message))
 
     /** Queues a harness event line stamped at [atMs] (wall-clock milliseconds) for the next turn's `<events>`. */
     @Synchronized

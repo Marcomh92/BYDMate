@@ -87,8 +87,44 @@ object AssistantBudgets {
     /** Listening after a question stays open until its card closes or this long without a card. */
     const val QUESTION_LISTEN_MS = 15_000L
 
+    /** Listening after an incoming call's answer prompt (the ringing window, Section 4.7.3). */
+    const val RING_ANSWER_LISTEN_MS = 20_000L
+
     /** Upper bound of one listening window (the ASR auto-stop). */
     const val MAX_LISTEN_MS = 30_000L
+
+    /** Initiative delivery: hold rules are re-checked at this interval (Section 4.8.3). */
+    const val INITIATIVE_TICK_MS = 500L
+
+    /** Composed SYSTEM round: without a reply by now the template is used (Section 4.8.5). */
+    const val COMPOSED_SYSTEM_TIMEOUT_MS = 5_000L
+
+    /** Hold after a voice session ends before an initiative may speak (Section 4.8.3). */
+    const val INITIATIVE_VOICE_HOLD_MS = 2_000L
+
+    /** Hold after a call ends before an initiative may speak (Section 4.8.3). */
+    const val INITIATIVE_CALL_HOLD_MS = 3_000L
+
+    /** Hold after navigation guidance audio ends (Section 4.8.3). */
+    const val INITIATIVE_NAV_HOLD_MS = 1_000L
+
+    /** Total cap of the navigation-guidance hold for arrive and park reminders (Sections 4.5.6, 4.8.3). */
+    const val INITIATIVE_NAV_HOLD_CAP_MS = 20_000L
+
+    /** After the cap, an arrive/park reminder waits only for a prompt that is playing, plus this tail. */
+    const val INITIATIVE_NAV_PROMPT_TAIL_MS = 500L
+
+    /** Cap of the visible list or confirmation-card hold (Section 4.8.3). */
+    const val INITIATIVE_CARD_HOLD_CAP_MS = 30_000L
+
+    /** Maneuver distance below which P2 initiatives wait (Section 4.8.3). */
+    const val INITIATIVE_MANEUVER_HOLD_METERS = 200
+
+    /** Running-late repeats only once the delay grew by at least this much (Section 4.8.4). */
+    const val INITIATIVE_LATE_REPEAT_GROWTH_MS = 10 * 60_000L
+
+    /** Cooldown before a failed initiative delivery is retried, so a broken turn does not loop every tick. */
+    const val INITIATIVE_DELIVERY_RETRY_MS = 5_000L
 
     /** Call announcement: the dialer opens at most this long after the announcement starts. */
     const val CALL_DIAL_DEADLINE_MS = 3_000L

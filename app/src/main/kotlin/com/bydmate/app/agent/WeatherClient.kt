@@ -10,6 +10,9 @@ import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
+import java.time.DateTimeException
+import java.time.LocalDateTime
+import java.time.ZoneOffset
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -30,7 +33,11 @@ class WeatherClient @Inject constructor(private val http: OkHttpClient) {
     /** A geocoded location: coordinates plus the resolved place name, voiced back by the tool. */
     data class GeoPoint(val lat: Double, val lon: Double, val name: String)
 
-    /** Current conditions + 3-day forecast, compacted into the JSON the LLM tool returns. */
+    /**
+     * Current conditions, the 3-day daily forecast and the additive hourly series, compacted into
+     * the JSON `WeatherService` parses into a `WeatherReport`. `hourly` is empty when the response
+     * has none; `now` and `days` keep their existing shape.
+     */
     suspend fun forecast(
         lat: Double,
         lon: Double,
@@ -45,9 +52,10 @@ class WeatherClient @Inject constructor(private val http: OkHttpClient) {
                     "temperature_2m,apparent_temperature,weather_code,wind_speed_10m,relative_humidity_2m")
                 .addQueryParameter("daily",
                     "temperature_2m_max,temperature_2m_min,weather_code,precipitation_probability_max")
+                .addQueryParameter("hourly", HOURLY_VARIABLES)
                 .addQueryParameter("timezone", "auto")
                 .addQueryParameter("forecast_days", "3")
-                // Open-Meteo defaults to km/h; the tool JSON field is wind_ms.
+                // Open-Meteo defaults to km/h; the JSON wind fields are wind_ms and gust_ms.
                 .addQueryParameter("wind_speed_unit", "ms")
                 .build()
             http.newCall(Request.Builder().url(url).build()).execute().use { resp ->
@@ -80,9 +88,71 @@ class WeatherClient @Inject constructor(private val http: OkHttpClient) {
                         })
                     }
                 }
-                JSONObject().put("now", now).put("days", days).toString()
+                JSONObject().put("now", now).put("days", days).put("hourly", hourlySeries(json, language)).toString()
             }
         }.also { traced(FORECAST_URL, startMs, it) }
+    }
+
+    /**
+     * The additive hourly series: local `time`, UTC `epoch_ms` and the fields around an arrival
+     * hour (`temp_c`, `precip_mm`, `precip_prob`, `weather_code`, `text`, `gust_ms`). Missing
+     * arrays or per-hour nulls are left out instead of failing the forecast.
+     */
+    private fun hourlySeries(json: JSONObject, language: VoiceLanguage): JSONArray {
+        val hourly = json.optJSONObject("hourly") ?: return JSONArray()
+        val times = hourly.optJSONArray("time") ?: return JSONArray()
+        // Without a finite response offset the local hours cannot be placed on a UTC timeline.
+        val offsetSeconds = json.opt("utc_offset_seconds") as? Number ?: return JSONArray()
+        if (!offsetSeconds.toDouble().isFinite()) return JSONArray()
+        val offsetMs = try {
+            Math.multiplyExact(offsetSeconds.toLong(), 1000L)
+        } catch (_: ArithmeticException) {
+            return JSONArray()
+        }
+        val temperatures = hourly.optJSONArray("temperature_2m")
+        val precipitation = hourly.optJSONArray("precipitation")
+        val probabilities = hourly.optJSONArray("precipitation_probability")
+        val codes = hourly.optJSONArray("weather_code")
+        val gusts = hourly.optJSONArray("wind_gusts_10m")
+        val series = JSONArray()
+        for (index in 0 until times.length()) {
+            val time = times.optString(index)
+            val epochMs = localHourEpochMs(time, offsetMs) ?: continue
+            val entry = JSONObject()
+            entry.put("time", time)
+            entry.put("epoch_ms", epochMs)
+            doubleAt(temperatures, index)?.let { entry.put("temp_c", it) }
+            doubleAt(precipitation, index)?.let { entry.put("precip_mm", it) }
+            intAt(probabilities, index)?.let { entry.put("precip_prob", it) }
+            val code = intAt(codes, index)
+            if (code != null) {
+                entry.put("weather_code", code)
+                entry.put("text", wmoText(code, language))
+            }
+            doubleAt(gusts, index)?.let { entry.put("gust_ms", it) }
+            series.put(entry)
+        }
+        return series
+    }
+
+    /** UTC epoch of Open-Meteo's local `yyyy-MM-ddTHH:mm` hour, or null when unparseable. */
+    private fun localHourEpochMs(time: String, offsetMs: Long): Long? = try {
+        val localSeconds = LocalDateTime.parse(time).toEpochSecond(ZoneOffset.UTC)
+        Math.subtractExact(Math.multiplyExact(localSeconds, 1000L), offsetMs)
+    } catch (_: DateTimeException) {
+        null
+    } catch (_: ArithmeticException) {
+        null
+    }
+
+    private fun doubleAt(array: JSONArray?, index: Int): Double? {
+        if (array == null || index >= array.length() || array.isNull(index)) return null
+        return array.optDouble(index).takeIf { it.isFinite() }
+    }
+
+    private fun intAt(array: JSONArray?, index: Int): Int? {
+        if (array == null || index >= array.length()) return null
+        return (array.opt(index) as? Number)?.toInt()
     }
 
     /** Open-Meteo geocoding: first match for a free-text city name. */
@@ -120,6 +190,8 @@ class WeatherClient @Inject constructor(private val http: OkHttpClient) {
         private const val NANOS_PER_MS = 1_000_000L
         private const val FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
         private const val GEOCODE_URL = "https://geocoding-api.open-meteo.com/v1/search"
+        private const val HOURLY_VARIABLES =
+            "temperature_2m,precipitation,precipitation_probability,weather_code,wind_gusts_10m"
 
         private val WMO_RU = mapOf(
             0 to "ясно",

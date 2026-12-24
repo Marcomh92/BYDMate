@@ -625,6 +625,9 @@ private fun SettingsDetailCard(
     modifier: Modifier = Modifier,
 ) {
     val colors = BydTheme.colors
+    // The embedded phone-link page owns its vertical scroll; nesting scrolls crashes Compose.
+    val hostsPhoneLink = selected == SettingsSection.ASSISTANT &&
+        activeSubpage == SettingsSearchIndex.SUBPAGE_ASSISTANT_PHONE_LINK
     Card(
         shape = RoundedCornerShape(16.dp),
         colors = CardDefaults.cardColors(containerColor = colors.cardSurface),
@@ -633,7 +636,7 @@ private fun SettingsDetailCard(
         Column(
             modifier = Modifier
                 .padding(horizontal = 18.dp, vertical = 14.dp)
-                .verticalScroll(paneScrollState),
+                .then(if (hostsPhoneLink) Modifier else Modifier.verticalScroll(paneScrollState)),
             verticalArrangement = Arrangement.spacedBy(11.dp),
         ) {
             when (selected) {

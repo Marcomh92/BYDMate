@@ -145,6 +145,73 @@ class AndroidCardTextProvider(private val context: Context) : CardTextProvider {
 
     override fun batteryFindChargerSay(): String = text(R.string.assistant_card_battery_find_charger_say)
 
+    override fun callNamedButton(name: String): String = text(R.string.assistant_v3_card_call_name, name.trim())
+
+    override fun eventWhenLine(day: String, timeRange: String): String =
+        text(R.string.assistant_v3_card_event_when, day, timeRange)
+
+    override fun eventAllDayLine(day: String): String = text(R.string.assistant_v3_card_event_all_day, day)
+
+    override fun onlineLabel(): String = text(R.string.assistant_v3_card_online)
+
+    override fun leaveLine(leaveTime: String, travel: String?): String {
+        val duration = travel?.trim().orEmpty()
+        return if (duration.isEmpty()) {
+            text(R.string.assistant_v3_card_leave, leaveTime)
+        } else {
+            text(R.string.assistant_v3_card_leave_line, leaveTime, duration)
+        }
+    }
+
+    override fun leaveShort(leaveTime: String): String = text(R.string.assistant_v3_card_leave_short, leaveTime)
+
+    override fun eventRowName(time: String, title: String): String =
+        text(R.string.assistant_v3_card_event_row_name, time, title)
+
+    override fun reminderTitle(): String = text(R.string.assistant_v3_card_reminder_title)
+
+    override fun reminderDoneButton(): String = text(R.string.assistant_v3_card_reminder_done)
+
+    override fun reminderLaterButton(): String = text(R.string.assistant_v3_card_reminder_later)
+
+    override fun reminderDeleteButton(): String = text(R.string.assistant_v3_card_reminder_delete)
+
+    override fun messageRowName(sender: String, app: String): String =
+        text(R.string.assistant_v3_card_message_row_name, sender, app)
+
+    override fun messageRowSecondary(count: Int, time: String): String =
+        resources().getQuantityString(R.plurals.assistant_v3_card_messages_new, count, count, time)
+
+    override fun messageAppLabel(): String = text(R.string.assistant_v3_card_message_app_label)
+
+    override fun messageNewLabel(): String = text(R.string.assistant_v3_card_message_new_label)
+
+    override fun messagePlayButton(): String = text(R.string.assistant_v3_card_message_play)
+
+    override fun messagePlaySay(sender: String): String =
+        text(R.string.assistant_v3_card_message_play_say, sender.trim())
+
+    override fun messageReplyButton(): String = text(R.string.assistant_v3_card_message_reply)
+
+    override fun messageReplySay(sender: String): String =
+        text(R.string.assistant_v3_card_message_reply_say, sender.trim())
+
+    override fun agendaTitle(): String = text(R.string.assistant_v3_card_agenda_title)
+
+    override fun callsTitle(): String = text(R.string.assistant_v3_card_calls_title)
+
+    override fun messagesTitle(): String = text(R.string.assistant_v3_card_messages_title)
+
+    override fun remindersTitle(): String = text(R.string.assistant_v3_card_reminders_title)
+
+    override fun callTypeMissed(): String = text(R.string.assistant_v3_card_call_type_missed)
+
+    override fun callTypeIncoming(): String = text(R.string.assistant_v3_card_call_type_incoming)
+
+    override fun callTypeOutgoing(): String = text(R.string.assistant_v3_card_call_type_outgoing)
+
+    override fun callCount(count: Int): String = text(R.string.assistant_v3_card_call_count, count.toString())
+
     /** Language tag and its localized resources, kept together so a reader never sees them torn. */
     private class Localized(val tag: String, val resources: Resources)
 

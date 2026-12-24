@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <!-- Assistant v3 notification strip (Sections 4.6.3, 4.7.2, 4.12). RU in values/, EN in values-en/. -->
+    <string name="assistant_strip_play" tools:ignore="MissingTranslation">Прослушать</string>
+    <string name="assistant_strip_call_back" tools:ignore="MissingTranslation">Перезвонить</string>
+    <string name="assistant_strip_close" tools:ignore="MissingTranslation">Закрыть</string>
+    <string name="assistant_strip_missed_call" tools:ignore="MissingTranslation">Пропущенный звонок</string>
+    <string name="assistant_strip_more" tools:ignore="MissingTranslation">+%1$d</string>
+    <string name="assistant_strip_unknown_sender" tools:ignore="MissingTranslation">Неизвестный отправитель</string>
+    <plurals name="assistant_strip_new_count" tools:ignore="MissingTranslation">
+        <item quantity="one">%1$d новое сообщение</item>
+        <item quantity="few">%1$d новых сообщения</item>
+        <item quantity="many">%1$d новых сообщений</item>
+        <item quantity="other">%1$d новых сообщений</item>
+    </plurals>
+    <plurals name="assistant_strip_earlier_messages" tools:ignore="MissingTranslation">
+        <item quantity="one">%1$d раннее сообщение</item>
+        <item quantity="few">%1$d ранних сообщения</item>
+        <item quantity="many">%1$d ранних сообщений</item>
+        <item quantity="other">%1$d ранних сообщений</item>
+    </plurals>
+</resources>

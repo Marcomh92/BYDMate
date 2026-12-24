@@ -14,4 +14,10 @@ internal sealed class ToolValidationRule {
 
     /** [field] may only be provided together with [other]. */
     data class OnlyWith(val field: String, val other: String) : ToolValidationRule()
+
+    /**
+     * [field] is required whenever [whenField] holds one of [values] (Section 4.10 item 14).
+     * When [whenField] is absent or holds another value, [field] stays optional.
+     */
+    data class RequiredWhen(val field: String, val whenField: String, val values: List<String>) : ToolValidationRule()
 }

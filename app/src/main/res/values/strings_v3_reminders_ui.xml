@@ -1,0 +1,89 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <!-- Assistant v3 Reminders tab strings (Section 4.5.9). RU in values/, EN in values-en/. -->
+    <string name="assistant_v3_reminders_ui_tab_rules" tools:ignore="MissingTranslation">Правила</string>
+    <string name="assistant_v3_reminders_ui_tab_reminders" tools:ignore="MissingTranslation">Напоминания</string>
+
+    <string name="assistant_v3_reminders_ui_phone_connected" tools:ignore="MissingTranslation">Телефон подключён — список обновляется из его календаря.</string>
+    <string name="assistant_v3_reminders_ui_phone_disconnected" tools:ignore="MissingTranslation">Телефон не подключён — показаны напоминания, сохранённые в машине.</string>
+    <string name="assistant_v3_reminders_ui_refresh" tools:ignore="MissingTranslation">Обновить</string>
+    <string name="assistant_v3_reminders_ui_refreshing" tools:ignore="MissingTranslation">Обновление…</string>
+    <string name="assistant_v3_reminders_ui_loading" tools:ignore="MissingTranslation">Загрузка напоминаний…</string>
+
+    <string name="assistant_v3_reminders_ui_section_time" tools:ignore="MissingTranslation">Предстоящие напоминания по времени</string>
+    <string name="assistant_v3_reminders_ui_section_car_place" tools:ignore="MissingTranslation">Напоминания по месту и машине</string>
+    <string name="assistant_v3_reminders_ui_section_done" tools:ignore="MissingTranslation">Выполненные за 7 дней</string>
+    <string name="assistant_v3_reminders_ui_empty_time" tools:ignore="MissingTranslation">Нет предстоящих напоминаний по времени.</string>
+    <string name="assistant_v3_reminders_ui_empty_car_place" tools:ignore="MissingTranslation">Нет напоминаний по месту и машине.</string>
+    <string name="assistant_v3_reminders_ui_empty_done" tools:ignore="MissingTranslation">За последние 7 дней выполненных напоминаний нет.</string>
+
+    <string name="assistant_v3_reminders_ui_edit" tools:ignore="MissingTranslation">Изменить</string>
+    <string name="assistant_v3_reminders_ui_delete" tools:ignore="MissingTranslation">Удалить</string>
+    <string name="assistant_v3_reminders_ui_deleting" tools:ignore="MissingTranslation">Удаление…</string>
+    <string name="assistant_v3_reminders_ui_cancel" tools:ignore="MissingTranslation">Отмена</string>
+
+    <string name="assistant_v3_reminders_ui_delete_title" tools:ignore="MissingTranslation">Удалить напоминание?</string>
+    <string name="assistant_v3_reminders_ui_delete_text" tools:ignore="MissingTranslation">Напоминание «%1$s» будет удалено.</string>
+    <string name="assistant_v3_reminders_ui_delete_time_text" tools:ignore="MissingTranslation">Напоминание «%1$s» будет удалено из календаря телефона и из машины.</string>
+
+    <string name="assistant_v3_reminders_ui_saved" tools:ignore="MissingTranslation">Напоминание сохранено.</string>
+    <string name="assistant_v3_reminders_ui_deleted" tools:ignore="MissingTranslation">Напоминание удалено.</string>
+    <string name="assistant_v3_reminders_ui_error_not_found" tools:ignore="MissingTranslation">Это напоминание уже удалено.</string>
+    <string name="assistant_v3_reminders_ui_error_load_failed" tools:ignore="MissingTranslation">Не удалось загрузить напоминания.</string>
+
+    <string name="assistant_v3_reminders_ui_error_text_required" tools:ignore="MissingTranslation">Введите текст напоминания.</string>
+    <string name="assistant_v3_reminders_ui_error_text_too_long" tools:ignore="MissingTranslation">Текст напоминания — не больше %1$d символов.</string>
+    <string name="assistant_v3_reminders_ui_error_time_format" tools:ignore="MissingTranslation">Укажите дату в виде ГГГГ-ММ-ДД и время в виде ЧЧ:ММ.</string>
+    <string name="assistant_v3_reminders_ui_error_time_past" tools:ignore="MissingTranslation">Это время уже прошло — укажите будущее время.</string>
+    <string name="assistant_v3_reminders_ui_error_weekdays_start" tools:ignore="MissingTranslation">Напоминание по будням начинается с понедельника по пятницу — укажите будний день.</string>
+    <string name="assistant_v3_reminders_ui_error_place_required" tools:ignore="MissingTranslation">Выберите место для напоминания.</string>
+    <string name="assistant_v3_reminders_ui_error_radius_range" tools:ignore="MissingTranslation">Дистанция — от %1$d до %2$d м.</string>
+    <string name="assistant_v3_reminders_ui_error_value_range" tools:ignore="MissingTranslation">Укажите значение от %1$d до %2$d.</string>
+
+    <string name="assistant_v3_reminders_ui_error_phone_unavailable" tools:ignore="MissingTranslation">Телефон не подключён — изменение не сохранено.</string>
+    <string name="assistant_v3_reminders_ui_error_permission_missing" tools:ignore="MissingTranslation">У приложения нет доступа к календарю телефона.</string>
+    <string name="assistant_v3_reminders_ui_error_calendar_unavailable" tools:ignore="MissingTranslation">Календарь для напоминаний на телефоне недоступен.</string>
+    <string name="assistant_v3_reminders_ui_error_clock_mismatch" tools:ignore="MissingTranslation">Часы машины и телефона расходятся больше чем на 5 минут — изменение не сохранено.</string>
+    <string name="assistant_v3_reminders_ui_error_outcome_unknown" tools:ignore="MissingTranslation">Телефон не ответил — проверьте напоминание на телефоне.</string>
+    <string name="assistant_v3_reminders_ui_error_save_failed" tools:ignore="MissingTranslation">Не удалось сохранить напоминание.</string>
+    <string name="assistant_v3_reminders_ui_error_delete_phone_unavailable" tools:ignore="MissingTranslation">Телефон не подключён — напоминание в календаре телефона сейчас не удалить.</string>
+    <string name="assistant_v3_reminders_ui_error_delete_permission_missing" tools:ignore="MissingTranslation">Нет доступа к календарю телефона — напоминание не удалено.</string>
+    <string name="assistant_v3_reminders_ui_error_delete_outcome_unknown" tools:ignore="MissingTranslation">Телефон не ответил — напоминание может остаться на телефоне.</string>
+    <string name="assistant_v3_reminders_ui_error_delete_failed" tools:ignore="MissingTranslation">Не удалось удалить напоминание.</string>
+
+    <string name="assistant_v3_reminders_ui_error_place_not_found" tools:ignore="MissingTranslation">Адрес не найден — укажите его точнее.</string>
+    <string name="assistant_v3_reminders_ui_error_place_ambiguous" tools:ignore="MissingTranslation">Найдено несколько адресов — укажите адрес точнее.</string>
+    <string name="assistant_v3_reminders_ui_error_place_lookup_failed" tools:ignore="MissingTranslation">Не удалось найти адрес. Проверьте подключение и попробуйте снова.</string>
+
+    <string name="assistant_v3_reminders_ui_edit_title" tools:ignore="MissingTranslation">Изменить напоминание</string>
+    <string name="assistant_v3_reminders_ui_edit_text_label" tools:ignore="MissingTranslation">Текст</string>
+    <string name="assistant_v3_reminders_ui_edit_date_label" tools:ignore="MissingTranslation">Дата</string>
+    <string name="assistant_v3_reminders_ui_edit_date_hint" tools:ignore="MissingTranslation">ГГГГ-ММ-ДД</string>
+    <string name="assistant_v3_reminders_ui_edit_time_label" tools:ignore="MissingTranslation">Время</string>
+    <string name="assistant_v3_reminders_ui_edit_time_hint" tools:ignore="MissingTranslation">ЧЧ:ММ</string>
+    <string name="assistant_v3_reminders_ui_edit_place_label" tools:ignore="MissingTranslation">Место</string>
+    <string name="assistant_v3_reminders_ui_edit_place_none" tools:ignore="MissingTranslation">не выбрано</string>
+    <string name="assistant_v3_reminders_ui_edit_place_search_label" tools:ignore="MissingTranslation">Адрес</string>
+    <string name="assistant_v3_reminders_ui_edit_place_search" tools:ignore="MissingTranslation">Найти</string>
+    <string name="assistant_v3_reminders_ui_edit_place_searching" tools:ignore="MissingTranslation">Поиск…</string>
+    <string name="assistant_v3_reminders_ui_edit_place_empty" tools:ignore="MissingTranslation">Сохранённых мест нет — введите адрес.</string>
+    <string name="assistant_v3_reminders_ui_edit_radius_label" tools:ignore="MissingTranslation">Дистанция, м</string>
+    <string name="assistant_v3_reminders_ui_edit_radius_hint" tools:ignore="MissingTranslation">По умолчанию</string>
+    <string name="assistant_v3_reminders_ui_edit_value_battery_label" formatted="false" tools:ignore="MissingTranslation">Заряд ниже, %</string>
+    <string name="assistant_v3_reminders_ui_edit_value_odometer_label" tools:ignore="MissingTranslation">Пробег, км</string>
+    <string name="assistant_v3_reminders_ui_edit_repeat_label" tools:ignore="MissingTranslation">Повтор</string>
+    <string name="assistant_v3_reminders_ui_edit_weekdays_label" tools:ignore="MissingTranslation">Дни недели</string>
+    <string name="assistant_v3_reminders_ui_edit_weekdays_every_day" tools:ignore="MissingTranslation">Каждый день</string>
+    <string name="assistant_v3_reminders_ui_edit_save" tools:ignore="MissingTranslation">Сохранить</string>
+    <string name="assistant_v3_reminders_ui_edit_saving" tools:ignore="MissingTranslation">Сохранение…</string>
+
+    <string name="assistant_v3_reminders_ui_place_home" tools:ignore="MissingTranslation">Дом</string>
+    <string name="assistant_v3_reminders_ui_place_work" tools:ignore="MissingTranslation">Работа</string>
+
+    <string name="assistant_v3_reminders_ui_summary_battery_below" tools:ignore="MissingTranslation">Заряд ниже %1$d%%</string>
+    <string name="assistant_v3_reminders_ui_summary_odometer" tools:ignore="MissingTranslation">Пробег от %1$d км</string>
+    <string name="assistant_v3_reminders_ui_summary_distance" tools:ignore="MissingTranslation">%1$d м</string>
+    <string name="assistant_v3_reminders_ui_summary_monthly" tools:ignore="MissingTranslation">Ежемесячно, %1$d числа, %2$s</string>
+    <string name="assistant_v3_reminders_ui_summary_yearly" tools:ignore="MissingTranslation">Ежегодно, %1$s, %2$s</string>
+    <string name="assistant_v3_reminders_ui_summary_done" tools:ignore="MissingTranslation">Выполнено: %1$s</string>
+</resources>

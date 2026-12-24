@@ -14,6 +14,10 @@ import com.bydmate.app.assistant.ports.ContactMatch
 import com.bydmate.app.assistant.ports.ContactSearchOutcome
 import com.bydmate.app.assistant.ports.ContactsPort
 import com.bydmate.app.assistant.ports.PortFailure
+import com.bydmate.app.assistant.ports.linkNumber
+import com.bydmate.app.phonelink.LinkContactKeys
+import com.bydmate.app.phonelink.LinkContactsSource
+import com.bydmate.app.phonelink.PhoneContact
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.CancellationException
@@ -30,11 +34,28 @@ import kotlinx.coroutines.CancellationException
  * tool layer, which masks numbers for the model through `ModelViews`. A missing `READ_CONTACTS`
  * grant maps to [PortFailure.PERMISSION_DENIED], every other provider failure to
  * [PortFailure.FAILED]; logs carry counts and exception class names only.
+ *
+ * Link contacts (Section 4.3.5) are routed here by their `link:<contact_id>` lookup key:
+ * [details] answers those keys from [LinkContactsSource]'s in-memory lookup results, while all
+ * other keys keep the device layers. Link contacts serve the message features only and never
+ * join `CompositeContactsProvider`, so calls by name keep today's layers.
  */
 @Singleton
 class ContactsService @Inject constructor(
     private val provider: ContactsProvider,
 ) : ContactsPort {
+
+    @Volatile
+    private var linkContacts: LinkContactsSource? = null
+
+    /**
+     * Attaches the phone link's contact source for `link:` detail lookups (method injection, so
+     * direct constructors in existing tests still build without the link).
+     */
+    @Inject
+    fun attachLinkContacts(source: LinkContactsSource) {
+        linkContacts = source
+    }
 
     override suspend fun search(query: String, limit: Int): ContactSearchOutcome =
         search(query, limit, Long.MAX_VALUE)
@@ -77,7 +98,9 @@ class ContactsService @Inject constructor(
 
     @Suppress("TooGenericExceptionCaught") // a misbehaving provider must become a typed failure, never crash the tool
     override suspend fun details(providerId: String): ContactDetailsOutcome {
-        val contactId = providerId.trim().toLongOrNull()
+        val key = providerId.trim()
+        if (LinkContactKeys.isLinkKey(key)) return linkDetails(key)
+        val contactId = key.toLongOrNull()
             ?: return ContactDetailsOutcome.Failure(PortFailure.NOT_FOUND)
         val loaded = try {
             provider.details(contactId)
@@ -90,6 +113,26 @@ class ContactsService @Inject constructor(
             onSuccess = { contact -> foundDetails(contact) },
             onFailure = { error -> ContactDetailsOutcome.Failure(failureOf(DETAILS_FAILURE, error)) },
         )
+    }
+
+    /**
+     * Answers a `link:<contact_id>` key from the in-memory lookup results of [LinkContactsSource]
+     * (the link has no lookup-by-id operation). Unknown, expired or cleared contacts are
+     * [PortFailure.NOT_FOUND]; a link contact never carries postal addresses (LP.9).
+     */
+    private fun linkDetails(key: String): ContactDetailsOutcome {
+        val contactId = LinkContactKeys.contactIdOf(key)
+            ?: return ContactDetailsOutcome.Failure(PortFailure.NOT_FOUND)
+        val contact = linkContacts?.rememberedContact(contactId)
+            ?: return ContactDetailsOutcome.Failure(PortFailure.NOT_FOUND)
+        val record = ContactDetailsRecord(
+            providerId = key,
+            name = contact.name,
+            numbers = contact.numbers.mapNotNull(::linkNumber),
+            addresses = emptyList(),
+            photoUri = null,
+        )
+        return ContactDetailsOutcome.Found(record, LINK_BACKEND)
     }
 
     /**
@@ -127,6 +170,9 @@ class ContactsService @Inject constructor(
     internal companion object {
         /** Provenance backend for contacts read from the device phone book. */
         const val BACKEND: String = "device_contacts"
+
+        /** Provenance backend for a contact remembered from a phone link lookup. */
+        const val LINK_BACKEND: String = "link_contacts"
 
         private const val TAG = "ContactsService"
         private const val SEARCH_FAILURE = "contact search"

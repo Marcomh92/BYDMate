@@ -52,6 +52,13 @@ interface StageSpeech {
      */
     fun start(listener: SpeechEventListener): SpeechQueueHandle?
 
+    /**
+     * Starts a queue for a word-for-word message read-out (Section 4.6.4), with [local] true
+     * forcing the local voice; the read-out bypasses the phrase cache. Defaults to [start].
+     */
+    fun startReadOut(listener: SpeechEventListener, local: Boolean = false): SpeechQueueHandle? =
+        start(listener)
+
     /** Stops current playback immediately (interruption); no further events reach the old listener. */
     fun stop()
 }

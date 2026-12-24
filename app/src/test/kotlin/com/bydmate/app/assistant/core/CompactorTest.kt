@@ -296,13 +296,17 @@ class CompactorTest {
         val finalWhenOk = tools.filter { it.policy.finalWhenOk }.map { it.name }.toSet()
         val untrusted = tools.filter { it.policy.untrustedOutput }.map { it.name }.toSet()
 
-        // The exact sets Compactor hard-codes (it has no registry): if a tool policy
-        // changes, this test forces the compactor list to change with it.
+        // finalWhenOk is the exact set Compactor hard-codes (it has no registry): if that
+        // tool policy changes, this test forces the compactor list to change with it.
         assertEquals(
             setOf("show_card", "show_list", "show_info", "close_card", "remember", "forget", "end_conversation"),
             finalWhenOk,
         )
-        assertEquals(setOf("web_search"), untrusted)
+        // The static untrustedOutput set is NOT Compactor's skip set: the mixed tools
+        // calendar/messages are statically untrusted (most-restrictive for pre-taint),
+        // while Compactor.UNTRUSTED_TOOLS stays {web_search} only — link content in their
+        // results is handled by result-level untrusted:true + PhoneContentPolicy.
+        assertEquals(setOf("web_search", "calendar", "messages"), untrusted)
 
         // Behavioural side: every final-when-ok tool counts as a spoken final reply on a
         // terminal ok result, and no other tool does.
@@ -314,6 +318,15 @@ class CompactorTest {
             val exchanges = Compactor().exchanges(spokenFinalHistory(tool.name))
             if (tool.name == "web_search") {
                 assertTrue("web_search taints its whole exchange", exchanges.isEmpty())
+            } else if (tool.name in setOf("send_message", "calendar_change", "call_history", "confirm")) {
+                // Unconditional link-content exchanges (PhoneContentPolicy.isLinkContentExchange):
+                // the exchange is replaced by the marker, never the spoken text. The synthetic
+                // calendar/messages calls above carry no details/read-text action, so they stay "".
+                assertEquals(
+                    "${tool.name} is not a spoken final tool",
+                    PhoneContentPolicy.OMITTED,
+                    exchanges.single().answer,
+                )
             } else {
                 assertEquals("${tool.name} is not a spoken final tool", "", exchanges.single().answer)
             }

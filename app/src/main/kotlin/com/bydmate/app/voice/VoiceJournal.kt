@@ -2,6 +2,7 @@ package com.bydmate.app.voice
 
 import android.content.Context
 import android.util.Log
+import com.bydmate.app.assistant.core.PhoneContentPolicy
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -80,6 +81,26 @@ class VoiceJournal(private val file: File? = null, executor: Executor? = null) {
         scheduleWrite()
     }
 
+    /**
+     * Replaces the content of every agent entry stamped at [sinceMs] (wall-clock ms) or later
+     * with the content-free [PhoneContentPolicy.OMITTED] marker (Section 4.10, item 18): called
+     * after a turn that touched link content. The transcript, detail and answer are replaced;
+     * route, outcome, tools and timings stay. Returns true when an entry changed.
+     */
+    fun omitLinkContent(sinceMs: Long): Boolean {
+        var changed = false
+        synchronized(lock) {
+            val updated = _entries.value.map { entry ->
+                if (entry.route != VoiceJournalEntry.Route.AGENT || entry.timestampMs < sinceMs) return@map entry
+                changed = true
+                entry.copy(transcript = OMITTED, detail = OMITTED, answer = entry.answer?.let { OMITTED })
+            }
+            if (changed) _entries.value = updated
+        }
+        if (changed) scheduleWrite()
+        return changed
+    }
+
     /** Queues the one read of the file ahead of every write, so a write never replaces
      *  sessions it has not seen. Sessions added meanwhile are newer and stay first. */
     private fun ensureLoaded() {
@@ -150,6 +171,7 @@ class VoiceJournal(private val file: File? = null, executor: Executor? = null) {
     companion object {
         const val MAX = 50
         const val FILE_NAME = "voice_journal.json"
+        private const val OMITTED = PhoneContentPolicy.OMITTED
         private const val TAG = "VoiceJournal"
 
         /** A larger file is not this journal's (50 bounded sessions, at most ~5.5K chars of text

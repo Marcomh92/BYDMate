@@ -27,6 +27,7 @@ import com.bydmate.app.assistant.safety.GateDecision
 import com.bydmate.app.assistant.safety.MemoryWriteDecision
 import com.bydmate.app.assistant.safety.MemoryWriteGuard
 import com.bydmate.app.assistant.safety.Proposal
+import com.bydmate.app.assistant.safety.ProposalState
 import com.bydmate.app.assistant.safety.SensitiveActionGate
 import com.bydmate.app.assistant.tools.ToolCall
 import com.bydmate.app.assistant.tools.ToolCallOutcome
@@ -140,7 +141,8 @@ class TurnRunner(
     suspend fun run(input: TurnInput, pendingEvents: List<ConversationEvent> = emptyList()): TurnOutput {
         require(input.origin != TurnOrigin.AUTOMATION) { "Automation prompts run through runDetached." }
         val startedAt = clock()
-        val conversation = store.acquire(startedAt)
+        val system = input is TurnInput.SystemTrigger
+        val conversation = store.acquire(startedAt, markActivity = !system)
         // Reset the guard's current-turn taint before the turn's ToolContext observer is wired.
         conversation.memoryGuard.onTurnStart()
         dropStaleMemoryChanges(conversation)
@@ -176,6 +178,7 @@ class TurnRunner(
             chainId = conversation.chainId,
         )
         if (pendingEvents.isNotEmpty()) conversation.recordEvents(pendingEvents)
+        if (system) state.systemQuestion = (input as? TurnInput.SystemTrigger)?.asksQuestion == true
         // Stable sort: engine-queued events are recorded after the store drained the screen's ones.
         val events = conversation.drainEvents().sortedBy { it.atMs }
         state.events = events
@@ -185,10 +188,86 @@ class TurnRunner(
                 live = liveContext.current(),
                 events = events,
                 nowMs = wallClock(),
+                entities = conversation.entityStore,
             ),
         )
-        runRounds(state, conversation.systemMessages, conversation.history, conversation.id)
+        if (system) {
+            runSystemTurn(state, conversation, input as TurnInput.SystemTrigger)
+        } else {
+            runRounds(state, conversation.systemMessages, conversation.history, conversation.id)
+        }
         return commitLive(conversation, state, input)
+    }
+
+    /**
+     * Runs one SYSTEM turn (Section 4.8.5):
+     * - a template turn appends the trigger and appends `LlmMessage.Assistant(spokenTemplate)`
+     *   to the turn buffer, so history records trigger + spoken text without a model call;
+     * - a composed turn runs one LLM round with no tools and `tool_choice = none`; when no reply
+     *   arrives within [AssistantBudgets.COMPOSED_SYSTEM_TIMEOUT_MS] the template is appended
+     *   and used.
+     * No tool call is ever executed and no proposal or default card is created.
+     */
+    private suspend fun runSystemTurn(state: TurnState, conversation: Conversation, trigger: TurnInput.SystemTrigger) {
+        val fallback = trigger.spokenTemplate?.takeIf { it.isNotBlank() }
+        if (!trigger.composed) {
+            if (fallback == null) {
+                fail(state, AssistantFailure.EMPTY_REPLY, partialText = null)
+            } else {
+                state.turnBuffer += LlmMessage.Assistant(content = fallback, spoken = true)
+                completeSystemReply(state, fallback)
+            }
+            return
+        }
+        state.roundIndex = 1
+        val request = LlmRequest(
+            messages = conversation.systemMessages + conversation.history + state.turnBuffer,
+            tools = emptyList(),
+            toolChoice = LlmToolChoice.None,
+            sessionId = conversation.id,
+        )
+        val response = withTimeoutOrNull(AssistantBudgets.COMPOSED_SYSTEM_TIMEOUT_MS) {
+            streamRound(state, request)
+        }
+        if (response == null) {
+            state.streamingText = null
+            state.trace.roundFailed(AssistantFailure.TIMEOUT, textBytes = 0)
+            completeSystemFallback(state, fallback)
+            return
+        }
+        when (response) {
+            is RoundResponse.Failed -> if (fallback != null) {
+                completeSystemFallback(state, fallback)
+            } else {
+                fail(state, response.failure, response.partialText)
+            }
+            is RoundResponse.Completed -> {
+                val text = response.text?.takeIf { it.isNotBlank() }
+                if (text != null) {
+                    state.turnBuffer += LlmMessage.Assistant(content = text, metadata = response.metadata)
+                    completeSystemReply(state, text)
+                } else {
+                    completeSystemFallback(state, fallback)
+                }
+            }
+        }
+    }
+
+    /** Uses [fallback] as the composed turn's reply when the round produced none, or fails without one. */
+    private fun completeSystemFallback(state: TurnState, fallback: String?) {
+        if (fallback != null) {
+            state.turnBuffer += LlmMessage.Assistant(content = fallback, spoken = true)
+            completeSystemReply(state, fallback)
+        } else {
+            fail(state, AssistantFailure.EMPTY_REPLY, partialText = null)
+        }
+    }
+
+    /** Commits the SYSTEM reply [text] as the completed final reply; the caller appended its message. */
+    private fun completeSystemReply(state: TurnState, text: String) {
+        state.finalReply = text
+        state.finalReplyRound = state.roundIndex
+        state.outcome = TurnOutcome.COMPLETED
     }
 
     /**
@@ -197,9 +276,11 @@ class TurnRunner(
      * The turn is isolated from the live conversation: no history, no driver memory block, no
      * earlier-today digests, no car passport, no compaction digest and no surfaces. Its system
      * messages are the System[0] variant with cards and proactive memory off plus the persona
-     * block; its per-turn message is a fresh `<context>` (time and the live car facts of
-     * [liveContext]; the assembler's visible-card fallback may still name the card on screen),
-     * no `<events>`, and [prompt] inside `<driver>`. Only tools whose policy is
+     * block; System[0]'s capability lines use the tool registry's frozen session snapshot
+     * ([ToolRegistry.availability]), so they match the offered automation tools (Section 4.10
+     * items 7 and 8, AV-08/AV-22). Its per-turn message is a fresh `<context>` (time and the
+     * live car facts of [liveContext]; the assembler's visible-card fallback may still name the
+     * card on screen), no `<events>`, and [prompt] inside `<driver>`. Only tools whose policy is
      * [com.bydmate.app.assistant.tools.ToolAutomation.ALLOWED] are offered; the gate and the
      * memory guard deny sensitive actions and memory writes; the live conversation, its guard
      * state, its card stager and its history are untouched. When [transcript] is set the finished
@@ -232,7 +313,7 @@ class TurnRunner(
             sessionId = detachedSessionId,
             chainId = detachedSessionId,
         )
-        val profile = assembler.sessionProfile().copy(
+        val profile = assembler.sessionProfile(capabilities = registry.availability).copy(
             cardsEnabled = false,
             proactiveMemory = false,
             earlierTodayEnabled = false,
@@ -243,6 +324,7 @@ class TurnRunner(
                 live = liveContext.current(),
                 events = emptyList(),
                 nowMs = wallClock(),
+                entities = entities,
             ),
         )
         // One fresh session id per detached run, stable across its rounds: OpenRouter sticky
@@ -628,6 +710,7 @@ class TurnRunner(
      */
     private suspend fun runToolBatch(state: TurnState, calls: List<ToolCall>): List<TurnToolOutcome>? {
         val proposalIdsBefore = state.gate?.proposals()?.mapTo(HashSet()) { it.id }.orEmpty()
+        val proposalStatesBefore = state.gate?.proposals()?.associate { it.id to it.state }.orEmpty()
         state.batchCalls = calls
         state.batchOutcomes.clear()
         state.batchActive = true
@@ -666,7 +749,37 @@ class TurnRunner(
         val newProposals = state.gate?.proposals()?.filter { it.id !in proposalIdsBefore }.orEmpty()
         state.stagedProposals += newProposals
         traceSafetyDecisions(state, batch, newProposals)
+        traceProposalTransitions(state, proposalStatesBefore, newProposals)
         return if (finished == null) null else batch
+    }
+
+    /**
+     * Records `CONFIRMED`/`CANCELLED`/`EXPIRED`/`SUPERSEDED` for proposals that existed before the
+     * batch and left `STAGED`/`SHOWN` during it; new proposals are traced as created by
+     * [traceSafetyDecisions]. Only a ref'd proposal has a trace identity.
+     */
+    private fun traceProposalTransitions(
+        state: TurnState,
+        statesBefore: Map<String, ProposalState>,
+        newProposals: List<Proposal>,
+    ) {
+        val trace = state.trace
+        val newIds = newProposals.mapTo(HashSet()) { it.id }
+        state.gate?.proposals()?.forEach { proposal ->
+            val ref = proposal.ref ?: return@forEach
+            val before = statesBefore[proposal.id] ?: return@forEach
+            if (proposal.id in newIds || (before != ProposalState.STAGED && before != ProposalState.SHOWN)) {
+                return@forEach
+            }
+            val kind = when (proposal.state) {
+                ProposalState.CONFIRMED, ProposalState.DONE, ProposalState.UNKNOWN -> ProposalTraceKind.CONFIRMED
+                ProposalState.CANCELLED -> ProposalTraceKind.CANCELLED
+                ProposalState.EXPIRED -> ProposalTraceKind.EXPIRED
+                ProposalState.SUPERSEDED -> ProposalTraceKind.SUPERSEDED
+                ProposalState.STAGED, ProposalState.SHOWN -> null
+            } ?: return@forEach
+            trace.proposal(ref, kind, proposal.action.wire)
+        }
     }
 
     /**
@@ -724,6 +837,11 @@ class TurnRunner(
             newProposals.forEach { proposal ->
                 val status = if (choseNumber) ConfirmationStatus.CHOOSE_NUMBER else ConfirmationStatus.NEEDS_CONFIRMATION
                 trace.gateDecision(proposal.action, proposal.target, GateDecision.ConfirmationRequired(proposal, status))
+                // P8-U2 registers a v3 write proposal with its `x<n>` ref at staging time; v2
+                // proposals have no ref and no proposal trace line.
+                proposal.ref?.let { ref ->
+                    trace.proposal(ref, ProposalTraceKind.CREATED, proposal.action.wire)
+                }
             }
         }
         batch.forEach { outcome ->
@@ -790,7 +908,11 @@ class TurnRunner(
             val committed = state.turnBuffer.map { message ->
                 if (message is LlmMessage.Assistant) llm.stripOnCommit(message) else message
             }
-            conversation.append(committed)
+            if (state.origin == TurnOrigin.SYSTEM) {
+                conversation.appendWithoutActivity(committed)
+            } else {
+                conversation.append(committed)
+            }
             conversation.memoryGuard.onTurnComplete()
             if (state.outcome == TurnOutcome.FAILED) {
                 state.failure?.let { failure ->
@@ -799,7 +921,11 @@ class TurnRunner(
                     state.suggestedEvents += event
                 }
             }
-            val defaultCard = if (state.outcome == TurnOutcome.COMPLETED) defaultCardFor(conversation, state) else null
+            val defaultCard = if (state.outcome == TurnOutcome.COMPLETED && state.origin != TurnOrigin.SYSTEM) {
+                defaultCardFor(conversation, state)
+            } else {
+                null
+            }
             val surfaces = buildSurfaces(state, defaultCard)
             state.trace.turnEnded(outcomeLabel(state.outcome), clock())
             recordMemoryChanges(conversation)
@@ -981,7 +1107,7 @@ private fun buildOutput(state: TurnState, surfaces: List<SurfaceRequest>): TurnO
     val completed = state.outcome == TurnOutcome.COMPLETED
     val listening = when {
         state.startedCall || state.endConversation -> ListeningHint.CLOSE_AFTER_SPEECH
-        finalReply != null && finalReply.trimEnd().endsWith("?") -> ListeningHint.QUESTION
+        state.systemQuestion || finalReply != null && finalReply.trimEnd().endsWith("?") -> ListeningHint.QUESTION
         else -> ListeningHint.STATEMENT
     }
     return TurnOutput(
@@ -991,15 +1117,19 @@ private fun buildOutput(state: TurnState, surfaces: List<SurfaceRequest>): TurnO
         finalReply = finalReply,
         failure = state.failure,
         surfaces = surfaces,
-        cardStager = if (state.automation) null else state.stager,
-        confirmationProposals = if (completed && !state.automation) state.stagedProposals.toList() else emptyList(),
+        cardStager = if (state.automation || state.origin == TurnOrigin.SYSTEM) null else state.stager,
+        confirmationProposals = if (completed && !state.automation && state.origin != TurnOrigin.SYSTEM) {
+            state.stagedProposals.toList()
+        } else {
+            emptyList()
+        },
         toolOutcomes = state.outcomes.toList(),
         events = state.events,
         suggestedEvents = state.suggestedEvents.toList(),
         endsTurn = state.endsTurn,
         startedCall = state.startedCall,
         callAnnouncement = state.callAnnouncement,
-        pendingDial = if (completed) state.capabilityScope?.pendingDial() else null,
+        pendingDial = if (completed && state.origin != TurnOrigin.SYSTEM) state.capabilityScope?.pendingDial() else null,
         endConversation = state.endConversation,
         listening = listening,
         capabilityScope = state.capabilityScope,
@@ -1035,6 +1165,8 @@ private class TurnState(
     var outcome: TurnOutcome = TurnOutcome.COMPLETED
     var finalReply: String? = null
     var finalReplyRound: Int? = null
+    /** True for a SYSTEM trigger that asks the driver something (explicit question hint). */
+    var systemQuestion: Boolean = false
     var failure: AssistantFailure? = null
     var endsTurn = false
     var startedCall = false

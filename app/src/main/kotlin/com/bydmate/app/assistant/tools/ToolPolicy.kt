@@ -13,7 +13,8 @@ enum class ToolConcurrency { READ_ONLY, EXCLUSIVE }
 enum class ToolAutomation { ALLOWED, DENIED }
 
 /**
- * Static execution policy of a [Tool] (Section 4.6).
+ * Static execution policy of a [Tool] (Section 4.6); a mixed-action tool returns a per-action
+ * policy from [Tool.policyFor] and keeps its most restrictive action here.
  *
  * @property risk tool class; [ToolRisk.READ] defaults to [ToolConcurrency.READ_ONLY], any other
  *   risk to [ToolConcurrency.EXCLUSIVE].
@@ -23,7 +24,9 @@ enum class ToolAutomation { ALLOWED, DENIED }
  * @property automation whether automation turns may be offered the tool.
  * @property finalWhenOk a successful result may end the turn without another model round.
  * @property untrustedOutput the tool returns untrusted external content; the executor taints the
- *   turn after it runs (AV-13). The tool puts `untrusted:true` in its own payload.
+ *   turn after it runs (AV-13). The tool puts `untrusted:true` in its own payload, or sets
+ *   [ToolResult.untrusted] so the framework writes it. On the static policy it pre-taints the
+ *   batch before dispatch; on [Tool.policyFor] it taints the turn when the call returns.
  * @property retryOnTimeout retry once on a transient failure (framework or inner timeout, or an
  *   exception) while at least 3 s of [timeoutMs] remain; defaults to true for READ tools.
  */

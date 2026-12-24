@@ -1,10 +1,9 @@
 package com.bydmate.app.assistant.capabilities.web
 
-import com.bydmate.app.assistant.fakes.FakePorts
 import com.bydmate.app.assistant.fakes.FakeWebSearchPort
 import com.bydmate.app.assistant.fakes.ScopeFixture
-import com.bydmate.app.assistant.fakes.realTools
 import com.bydmate.app.assistant.fakes.validatedArgs
+import com.bydmate.app.assistant.guards.allProductionTools
 import com.bydmate.app.assistant.ports.PortFailure
 import com.bydmate.app.assistant.ports.WebSearchItem
 import com.bydmate.app.assistant.ports.WebSearchKind
@@ -20,7 +19,7 @@ import org.junit.Test
  * The model-facing surface of the `web_search` image kind (D4): kind `"image"` reaches the
  * port as [WebSearchKind.IMAGE], items emit the snake_case `image_ref` key (never the
  * camelCase `imageRef`, never a raw URL), results stay `untrusted`, a missing Brave key
- * surfaces as an honest `unavailable`, and the tool set stays at 26 tools.
+ * surfaces as an honest `unavailable`, and the tool set stays at 33 tools (P14-U2).
  */
 class WebSearchImageToolTest {
 
@@ -90,7 +89,7 @@ class WebSearchImageToolTest {
     }
 
     @Test
-    fun `web_search schema offers the image kind and the tool set stays at 26`() {
+    fun `web_search schema offers the image kind and the tool set stays at 33`() {
         val tool = WebSearchTool(FakeWebSearchPort())
         val schema = JSONObject(tool.schema.json)
         val kind = schema.getJSONObject("properties").getJSONObject("kind")
@@ -98,6 +97,6 @@ class WebSearchImageToolTest {
             "kind enum must include image: ${kind.getJSONArray("enum")}",
             (0 until kind.getJSONArray("enum").length()).any { kind.getJSONArray("enum").getString(it) == "image" },
         )
-        assertEquals("D4 adds no 27th tool", 26, realTools(FakePorts()).size)
+        assertEquals("web_search adds no tool beyond the 33 production tools", 33, allProductionTools().size)
     }
 }

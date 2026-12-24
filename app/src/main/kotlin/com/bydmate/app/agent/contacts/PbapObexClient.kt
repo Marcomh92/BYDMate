@@ -15,10 +15,11 @@ data class ObexHeader(val id: Int, val value: ByteArray)
  * Minimal PBAP PullPhoneBook client over a raw RFCOMM OBEX byte stream.
  *
  * The client speaks OBEX 1.0 directly over an already-connected stream pair: CONNECT with the
- * PBAP Target UUID, GET `telecom/pb.vcf`, continuation GETs for every `0x90 Continue`, and
- * DISCONNECT on success. Packet reads are framed strictly by the 2-byte OBEX length because
- * RFCOMM `InputStream.read` may return partial data. Malformed/oversized frames fail closed and
- * never expose payload bytes in logs.
+ * PBAP Target UUID, GET [path] (default [PBAP_PATH], `telecom/pb.vcf`; call-history listings use
+ * the `PBAP_CALL_*_PATH` constants), continuation GETs for every `0x90 Continue`, and DISCONNECT
+ * on success. Packet reads are framed strictly by the 2-byte OBEX length because RFCOMM
+ * `InputStream.read` may return partial data. Malformed/oversized frames fail closed and never
+ * expose payload bytes in logs.
  */
 @Suppress("TooManyFunctions") // packet builders/readers kept together as one wire codec
 class PbapObexClient(
@@ -63,13 +64,19 @@ class PbapObexClient(
         frame(OPCODE_ABORT, connectionIdHeader(connectionId))
 
     /**
-     * Performs CONNECT → GET → continuation loop → DISCONNECT on [input]/[output] and returns the
-     * concatenated phonebook bytes, or null when the server rejects/breaks the exchange.
+     * Performs CONNECT → GET [path] → continuation loop → DISCONNECT on [input]/[output] and
+     * returns the concatenated listing bytes, or null when the server rejects/breaks the exchange.
+     * [path] defaults to the phonebook (`telecom/pb.vcf`); pass one of [PBAP_CALL_INCOMING_PATH],
+     * [PBAP_CALL_OUTGOING_PATH] or [PBAP_CALL_MISSED_PATH] for a call listing.
      */
-    fun fetchPhonebook(input: InputStream, output: OutputStream): ByteArray? = try {
+    fun fetchPhonebook(
+        input: InputStream,
+        output: OutputStream,
+        path: String = PBAP_PATH,
+    ): ByteArray? = try {
         val connection = connect(input, output) ?: return null
         val connectionId = connection.connectionId
-        output.write(getPacket(connectionId))
+        output.write(getPacket(connectionId, path = path))
         output.flush()
         val bytes = readAll(input, output, connectionId) ?: return null
         runCatching { output.write(disconnectPacket(connectionId)); output.flush() }
@@ -196,6 +203,11 @@ class PbapObexClient(
         const val PBAP_TARGET_UUID = "796135f0-f0c5-11d8-0966-0800200c9a66"
         const val PBAP_PATH = "telecom/pb.vcf"
         const val PBAP_TYPE = "x-bt/phonebook"
+
+        /** PBAP call-history listings (LP calls history; plan Section 4.7.1). */
+        const val PBAP_CALL_INCOMING_PATH = "telecom/ich.vcf"
+        const val PBAP_CALL_OUTGOING_PATH = "telecom/och.vcf"
+        const val PBAP_CALL_MISSED_PATH = "telecom/mch.vcf"
 
         const val OPCODE_CONNECT = 0x80
         const val OPCODE_DISCONNECT = 0x81

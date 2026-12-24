@@ -15,6 +15,8 @@ import com.bydmate.app.assistant.ports.TravelTimeOutcome
 import com.bydmate.app.assistant.ports.TravelTimePort
 import com.bydmate.app.assistant.ports.TravelTimeRequest
 import com.bydmate.app.data.automation.PlaceGeometry
+import java.time.LocalDate
+import java.time.ZoneId
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.CancellationException
@@ -32,8 +34,11 @@ import kotlin.math.roundToInt
  * resolve it to one point (none or several candidates) the outcome is [PortFailure.NOT_FOUND],
  * because [TravelTimeOutcome] carries no candidate list (`navigate` lets the driver pick).
  *
- * `depart_at` is accepted for the tool contract, but the measured traffic is the current one:
- * the shared Routes client has no departure-time request, so a future departure is not modelled.
+ * A departure time is honoured when the request carries one (Section 4.4.4): an explicit
+ * [TravelTimeRequest.departureEpochMs] from the calendar leave-by, or `depart_at` (`HH:MM` today,
+ * local time) resolved to today's instant. Routes then estimates traffic at that departure; when
+ * the backend rejects it, or no departure was requested, the estimate is for the current traffic
+ * and [TravelTimeEstimate.trafficNow] is true.
  */
 @Singleton
 class TravelTimeService @Inject constructor(
@@ -64,6 +69,7 @@ class TravelTimeService @Inject constructor(
             origin = RouteAnchor(origin.lat, origin.lon),
             destination = RouteAnchor(target.lat, target.lon),
             mapsApiKey = mapsApiKey(),
+            departureEpochMs = departureEpochMs(request),
         )
         val straightKm = PlaceGeometry.distanceMeters(origin.lat, origin.lon, target.lat, target.lon) / 1000.0
         val trafficAware = measured.basis.wire == WIRE_TRAFFIC_AWARE
@@ -78,8 +84,26 @@ class TravelTimeService @Inject constructor(
                 km = round1(km),
                 rangeOk = verdict?.enough,
                 arrivalBatteryPct = verdict?.arrivalBatteryPct,
+                trafficNow = measured.trafficNow,
             ),
         )
+    }
+
+    /**
+     * The departure instant of [request] in epoch milliseconds: an explicit
+     * [TravelTimeRequest.departureEpochMs], else `HH:MM` today in the car's local time zone;
+     * null when neither is given or `depart_at` is malformed.
+     */
+    private fun departureEpochMs(request: TravelTimeRequest): Long? {
+        request.departureEpochMs?.let { return it }
+        val text = request.departAt?.trim().orEmpty()
+        if (text.isEmpty()) return null
+        val match = DEPART_AT.matchEntire(text) ?: return null
+        val hour = match.groupValues[1].toIntOrNull() ?: return null
+        val minute = match.groupValues[2].toIntOrNull() ?: return null
+        if (hour !in 0..23 || minute !in 0..59) return null
+        val zone = ZoneId.systemDefault()
+        return LocalDate.now(zone).atTime(hour, minute).atZone(zone).toInstant().toEpochMilli()
     }
 
     /** Coordinates of [destination]; text destinations go through the geocode chain first. */
@@ -115,5 +139,7 @@ class TravelTimeService @Inject constructor(
          * `agent.place` enum.
          */
         const val WIRE_TRAFFIC_AWARE = "traffic_aware"
+
+        val DEPART_AT = Regex("""(\d{1,2}):(\d{2})""")
     }
 }

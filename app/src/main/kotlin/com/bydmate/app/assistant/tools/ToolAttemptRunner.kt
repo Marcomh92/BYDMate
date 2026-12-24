@@ -28,8 +28,9 @@ internal class ToolAttemptRunner(private val clock: ToolClock) {
     /**
      * Executes [call] of [tool] with [args]; on a transient failure it retries once when
      * [ToolPolicy.retryOnTimeout] is set and at least 3 s of [ToolPolicy.timeoutMs] remain after
-     * the first attempt. [onAttempt] receives each attempt's [ToolAttemptCapture] and must not
-     * block or alter the result; a throwing observer is logged and ignored.
+     * the first attempt. The policy of this call comes from [Tool.policyFor] with [args].
+     * [onAttempt] receives each attempt's [ToolAttemptCapture] and must not block or alter the
+     * result; a throwing observer is logged and ignored.
      */
     suspend fun run(
         call: ToolCall,
@@ -39,10 +40,11 @@ internal class ToolAttemptRunner(private val clock: ToolClock) {
         onAttempt: (ToolAttemptCapture) -> Unit = {},
     ): ToolResult {
         val startedAt = clock.nowMs()
-        val first = measuredAttempt(call, FIRST_ATTEMPT, onAttempt) { attempt(tool, args, ctx, tool.policy.timeoutMs) }
-        if (!shouldRetry(tool, first)) return first.result
+        val policy = tool.policyFor(args)
+        val first = measuredAttempt(call, FIRST_ATTEMPT, onAttempt) { attempt(tool, args, ctx, policy.timeoutMs) }
+        if (!shouldRetry(policy, first)) return first.result
         val elapsedMs = clock.nowMs() - startedAt
-        val remainingMs = tool.policy.timeoutMs - elapsedMs
+        val remainingMs = policy.timeoutMs - elapsedMs
         if (remainingMs < MIN_RETRY_REMAINING_MS) return first.result
         return measuredAttempt(call, RETRY_ATTEMPT, onAttempt) { attempt(tool, args, ctx, remainingMs) }.result
     }
@@ -78,8 +80,8 @@ internal class ToolAttemptRunner(private val clock: ToolClock) {
         }
     }
 
-    private fun shouldRetry(tool: Tool, attempt: Attempt): Boolean {
-        if (!tool.policy.retryOnTimeout) return false
+    private fun shouldRetry(policy: ToolPolicy, attempt: Attempt): Boolean {
+        if (!policy.retryOnTimeout) return false
         return when (attempt) {
             Attempt.TimedOut, is Attempt.Failed -> true
             is Attempt.Completed -> !attempt.result.ok && attempt.result.status == TRANSIENT_TIMEOUT

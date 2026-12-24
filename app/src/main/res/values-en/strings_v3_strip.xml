@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <!-- Assistant v3 notification strip (Sections 4.6.3, 4.7.2, 4.12). EN counterpart of values/strings_v3_strip.xml. -->
+    <string name="assistant_strip_play" tools:ignore="MissingTranslation">Play</string>
+    <string name="assistant_strip_call_back" tools:ignore="MissingTranslation">Call back</string>
+    <string name="assistant_strip_close" tools:ignore="MissingTranslation">Close</string>
+    <string name="assistant_strip_missed_call" tools:ignore="MissingTranslation">Missed call</string>
+    <string name="assistant_strip_more" tools:ignore="MissingTranslation">+%1$d</string>
+    <string name="assistant_strip_unknown_sender" tools:ignore="MissingTranslation">Unknown sender</string>
+    <plurals name="assistant_strip_new_count" tools:ignore="MissingTranslation">
+        <item quantity="one">%1$d new</item>
+        <item quantity="other">%1$d new</item>
+    </plurals>
+    <plurals name="assistant_strip_earlier_messages" tools:ignore="MissingTranslation">
+        <item quantity="one">%1$d earlier message</item>
+        <item quantity="other">%1$d earlier messages</item>
+    </plurals>
+</resources>

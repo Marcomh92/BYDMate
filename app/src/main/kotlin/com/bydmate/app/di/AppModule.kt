@@ -422,6 +422,50 @@ object AppModule {
         }
     }
 
+    /**
+     * The `reminders` table of the assistant's reminders (Section 4.5.7): both the time-reminder
+     * index rows over phone calendar items and the car and place reminders. The column order and
+     * types match `ReminderEntity`.
+     */
+    internal val MIGRATION_25_26 = object : Migration(25, 26) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+            db.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS `reminders` (
+                    `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                    `text` TEXT NOT NULL,
+                    `source` TEXT NOT NULL,
+                    `kind` TEXT NOT NULL,
+                    `place_id` INTEGER,
+                    `lat` REAL,
+                    `lon` REAL,
+                    `label` TEXT,
+                    `radius_m` INTEGER,
+                    `value` INTEGER,
+                    `at_ms` INTEGER,
+                    `rrule` TEXT,
+                    `days_mask` INTEGER NOT NULL,
+                    `repeat` TEXT NOT NULL,
+                    `state` TEXT NOT NULL,
+                    `armed` INTEGER NOT NULL,
+                    `pending_delivery` INTEGER NOT NULL,
+                    `created_at` INTEGER NOT NULL,
+                    `updated_at` INTEGER NOT NULL,
+                    `last_fired_at` INTEGER,
+                    `fired_count` INTEGER NOT NULL,
+                    `calendar_event_id` TEXT,
+                    `pending_calendar` INTEGER NOT NULL,
+                    `snooze_until_ms` INTEGER,
+                    `pending_op_key` TEXT
+                )
+                """.trimIndent()
+            )
+            db.execSQL("CREATE INDEX IF NOT EXISTS index_reminders_state ON reminders(state)")
+            db.execSQL("CREATE INDEX IF NOT EXISTS index_reminders_kind ON reminders(kind)")
+            db.execSQL("CREATE INDEX IF NOT EXISTS index_reminders_calendar_event_id ON reminders(calendar_event_id)")
+        }
+    }
+
     @Provides
     @Singleton
     fun provideDatabase(@ApplicationContext context: Context): AppDatabase {
@@ -437,7 +481,7 @@ object AppModule {
 
     /** Every production migration: the app database and a restored archive of an older schema share them. */
     fun withMigrations(builder: RoomDatabase.Builder<AppDatabase>): RoomDatabase.Builder<AppDatabase> =
-        builder.addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13, MIGRATION_13_14, MIGRATION_14_15, MIGRATION_15_16, MIGRATION_16_17, MIGRATION_17_18, MIGRATION_18_19, MIGRATION_19_20, MIGRATION_20_21, MIGRATION_21_22, MIGRATION_22_23, MIGRATION_23_24, MIGRATION_24_25)
+        builder.addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13, MIGRATION_13_14, MIGRATION_14_15, MIGRATION_15_16, MIGRATION_16_17, MIGRATION_17_18, MIGRATION_18_19, MIGRATION_19_20, MIGRATION_20_21, MIGRATION_21_22, MIGRATION_22_23, MIGRATION_23_24, MIGRATION_24_25, MIGRATION_25_26)
 
     @Provides fun provideTripDao(db: AppDatabase): TripDao = db.tripDao()
     @Provides fun provideTripPointDao(db: AppDatabase): TripPointDao = db.tripPointDao()
@@ -468,6 +512,9 @@ object AppModule {
     @Provides
     fun provideCounterSnapshotDao(db: AppDatabase): com.bydmate.app.data.local.dao.CounterSnapshotDao =
         db.counterSnapshotDao()
+
+    @Provides
+    fun provideReminderDao(db: AppDatabase): com.bydmate.app.data.local.dao.ReminderDao = db.reminderDao()
 
     @Provides
     @Singleton

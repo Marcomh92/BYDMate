@@ -77,12 +77,15 @@ private fun matchesOf(outcome: TurnToolOutcome, entities: EntityStore): List<Loo
     }
 }
 
-/** The name a reply uses for [entity]: the place or contact name, the address text or the weather location. */
+/** The name a reply uses for [entity]: its displayed title, name, address text or weather location. */
 private fun entityReplyName(entity: Entity): String = when (entity) {
     is Entity.Place -> entity.name
     is Entity.Contact -> entity.name
     is Entity.Address -> entity.formatted
     is Entity.Weather -> entity.location
+    is Entity.Event -> entity.title.ifBlank { entity.location.orEmpty() }
+    is Entity.Reminder -> entity.text
+    is Entity.Thread -> entity.sender
 }
 
 private const val STATUS_FOUND = "found"

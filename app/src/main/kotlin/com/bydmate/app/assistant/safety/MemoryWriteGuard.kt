@@ -8,7 +8,7 @@ enum class MemoryWriteDecision(val wire: String) {
     /** The current or the previous turn received an untrusted tool result; refuse the write. */
     BLOCKED_UNTRUSTED("blocked_untrusted"),
 
-    /** Memory writes never run in automation turns. */
+    /** Memory writes never run in automation or system turns; both reuse this status (`not_in_automation`). */
     DENIED_AUTOMATION("not_in_automation"),
 }
 
@@ -16,7 +16,9 @@ enum class MemoryWriteDecision(val wire: String) {
  * The AV-09 write guard for `remember`, `forget` and `set_place` (Section 4.12).
  *
  * A write is refused when the current live turn or the turn before it received an untrusted tool
- * result (for example `web_search`), and denied outright in automation turns.
+ * result (for example `web_search`), and denied outright in automation and system turns
+ * (Section 4.10 item 1: system turns never write memory). Both denied origins share
+ * [MemoryWriteDecision.DENIED_AUTOMATION], so the tool status and wire value stay unchanged.
  *
  * The caller drives the live turn lifecycle: [onTurnStart] when a turn begins, [markTainted] for
  * every untrusted tool result in that turn, and [onTurnComplete] when the turn ends (committed,
@@ -48,12 +50,14 @@ class MemoryWriteGuard {
     }
 
     /**
-     * Decides a memory write in a turn with [origin]. Automation turns are denied; otherwise the
-     * write is blocked while the current or the previous turn is tainted.
+     * Decides a memory write in a turn with [origin]. Automation and system turns are denied;
+     * otherwise the write is blocked while the current or the previous turn is tainted.
      */
     @Synchronized
     fun check(origin: ActionOrigin): MemoryWriteDecision {
-        if (origin == ActionOrigin.AUTOMATION) return MemoryWriteDecision.DENIED_AUTOMATION
+        if (origin == ActionOrigin.AUTOMATION || origin == ActionOrigin.SYSTEM) {
+            return MemoryWriteDecision.DENIED_AUTOMATION
+        }
         return if (currentTurnTainted || previousTurnTainted) {
             MemoryWriteDecision.BLOCKED_UNTRUSTED
         } else {

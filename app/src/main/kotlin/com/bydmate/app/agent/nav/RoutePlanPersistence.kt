@@ -82,6 +82,7 @@ private object RoutePlanCodec {
         put("strategy", route.strategy.wire)
         putNullable("previewDeadlineMs", route.previewDeadlineMs)
         putNullable("restoredAtMs", route.restoredAtMs)
+        putNullable("sourceRef", route.sourceRef)
     }
 
     fun decode(root: JSONObject): NavigationStateStore.Route = NavigationStateStore.Route(
@@ -97,6 +98,7 @@ private object RoutePlanCodec {
         strategy = GoogleMultistopMode.fromWire(root.optString("strategy")),
         previewDeadlineMs = root.nullableLong("previewDeadlineMs"),
         restoredAtMs = root.nullableLong("restoredAtMs"),
+        sourceRef = root.nullableString("sourceRef"),
     )
 
     private fun encodeTarget(target: NavigationStateStore.RouteTarget): JSONObject = JSONObject().apply {

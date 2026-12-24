@@ -6,6 +6,8 @@ import com.bydmate.app.data.charging.MapBadAnswer
 import com.bydmate.app.data.charging.awaitRead
 import com.bydmate.app.data.charging.mapOutcome
 import java.io.IOException
+import java.time.Instant
+import java.time.format.DateTimeFormatter
 import java.util.concurrent.TimeUnit
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -22,9 +24,17 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 
-/** One measured drive between two points: the direct leg and the via-candidate leg differ only by
- *  whether the candidate is passed as an intermediate. */
-data class MeasuredLeg(val seconds: Int, val meters: Int, val encodedPolyline: String?)
+/**
+ * One measured drive between two points: the direct leg and the via-candidate leg differ only by
+ * whether the candidate is passed as an intermediate. [trafficNow] is true when the duration
+ * reflects traffic at the current time (no departure time was requested, or Routes rejected it).
+ */
+data class MeasuredLeg(
+    val seconds: Int,
+    val meters: Int,
+    val encodedPolyline: String?,
+    val trafficNow: Boolean = true,
+)
 
 /**
  * Routes API `computeRoutes` with live traffic — the measurement behind a traffic-aware detour.
@@ -50,24 +60,52 @@ class GoogleRoutesDetourClient @Inject constructor(private val http: OkHttpClien
      *
      * A successful result carrying `null` means Routes answered with **no route** — a valid answer
      * (a point across water, a closed road), not a failure. A failure is the [Result]'s exception.
+     *
+     * A non-null [departureEpochMs] (Section 4.4.4) asks Routes for a traffic-aware estimate at
+     * that departure time. When the backend rejects it (an HTTP error or an unusable answer,
+     * [MapBadAnswer]) the request is retried once without a departure time and the leg reports
+     * [MeasuredLeg.trafficNow]; a leg measured with the accepted departure time reports false. A
+     * network failure is returned as is and is not retried here, so the caller's budget is not
+     * doubled by a dead connection.
      */
     suspend fun measure(
         origin: RouteAnchor,
         destination: RouteAnchor,
         via: RouteAnchor?,
         apiKey: String,
+        departureEpochMs: Long? = null,
     ): Result<MeasuredLeg?> = withContext(Dispatchers.IO) {
         if (apiKey.isBlank()) return@withContext Result.failure(IOException("Maps Platform key required in settings"))
-        try {
-            val routesHttp = http.newBuilder().callTimeout(callTimeoutMs, TimeUnit.MILLISECONDS).build()
-            val leg = routesHttp.newCall(requestOf(origin, destination, via, apiKey))
-                .awaitRead { resp -> parse(resp.body?.string().orEmpty()) }
-            Result.success(leg)
-        } catch (e: IOException) {
-            currentCoroutineContext().ensureActive()
-            Log.w(TAG, "routes: ${mapOutcome(e)}")
-            Result.failure(e)
+        if (departureEpochMs == null) return@withContext measureOnce(origin, destination, via, apiKey, null)
+        val requested = measureOnce(origin, destination, via, apiKey, departureEpochMs)
+        if (requested.isSuccess || requested.exceptionOrNull() !is MapBadAnswer) {
+            requested
+        } else {
+            measureOnce(origin, destination, via, apiKey, null)
         }
+    }
+
+    @Suppress("TooGenericExceptionCaught") // any failure of the timed request falls back to current traffic
+    private suspend fun measureOnce(
+        origin: RouteAnchor,
+        destination: RouteAnchor,
+        via: RouteAnchor?,
+        apiKey: String,
+        departureEpochMs: Long?,
+    ): Result<MeasuredLeg?> = try {
+        val routesHttp = http.newBuilder().callTimeout(callTimeoutMs, TimeUnit.MILLISECONDS).build()
+        val leg = routesHttp.newCall(requestOf(origin, destination, via, apiKey, departureEpochMs))
+            .awaitRead { resp -> parse(resp.body?.string().orEmpty()) }
+        Result.success(leg?.copy(trafficNow = departureEpochMs == null))
+    } catch (cancel: CancellationException) {
+        throw cancel
+    } catch (e: IOException) {
+        currentCoroutineContext().ensureActive()
+        Log.w(TAG, "routes: ${mapOutcome(e)}")
+        Result.failure(e)
+    } catch (e: Exception) {
+        Log.w(TAG, "routes: ${e.javaClass.simpleName}")
+        Result.failure(e)
     }
 
     private fun requestOf(
@@ -75,12 +113,16 @@ class GoogleRoutesDetourClient @Inject constructor(private val http: OkHttpClien
         destination: RouteAnchor,
         via: RouteAnchor?,
         apiKey: String,
+        departureEpochMs: Long?,
     ): Request {
         val body = JSONObject()
             .put("origin", waypointOf(origin))
             .put("destination", waypointOf(destination))
             .put("travelMode", "DRIVE")
             .put("routingPreference", "TRAFFIC_AWARE")
+        if (departureEpochMs != null) {
+            body.put("departureTime", DateTimeFormatter.ISO_INSTANT.format(Instant.ofEpochMilli(departureEpochMs)))
+        }
         // "via" makes the point a pass-through on the way: without it Routes prices a stopover.
         if (via != null) body.put("intermediates", JSONArray().put(waypointOf(via).put("via", true)))
         return Request.Builder()

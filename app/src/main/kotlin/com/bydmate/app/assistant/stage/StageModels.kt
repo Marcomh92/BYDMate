@@ -8,8 +8,11 @@ import com.bydmate.app.assistant.core.SurfaceAnchor
 import com.bydmate.app.assistant.core.TurnTrace
 import com.bydmate.app.assistant.core.VisibleCard
 
-/** Role of one spoken message the Stage queues (Section 4.10, AV-14). */
-internal enum class SpeechRole { REPLY, FAILURE, CALL_ANNOUNCEMENT, WAIT_CUE, SPOKEN_LIST, BUTTON_CONFIRMATION }
+/**
+ * Role of one spoken message the Stage queues (Section 4.10, AV-14). [APP_PHRASE] is an app
+ * utterance outside a turn, such as an initiative question (Section 4.8.5).
+ */
+internal enum class SpeechRole { REPLY, FAILURE, CALL_ANNOUNCEMENT, WAIT_CUE, SPOKEN_LIST, BUTTON_CONFIRMATION, APP_PHRASE }
 
 /** One message queued to speech: [spoken] goes to TTS, [displayed] appears in the transcript at audio start. */
 internal data class SpokenMessage(val role: SpeechRole, val spoken: String, val displayed: String)
@@ -36,8 +39,18 @@ internal class SpeechBatch(
     val ended = BooleanArray(messages.size)
     var drained: Boolean = false
 
+    /** True for a word-for-word message read-out batch (Section 4.6.4); see [readOut]. */
+    var readOut: Boolean = false
+
     /** True for the phrase of a terminal button result: the normal close rules apply once it drained. */
     var endsInteraction: Boolean = false
+
+    /**
+     * Listening hint an app-phrase batch opens once its audio drained (Section 4.8.5): a
+     * [ListeningHint.QUESTION] phrase opens a [ListeningMode.QUESTION] window of
+     * `QUESTION_LISTEN_MS`. Turn batches carry their hint on the turn timeline instead.
+     */
+    var listeningHint: ListeningHint? = null
 }
 
 /** One surface request of a turn, staged until its anchor fires. */

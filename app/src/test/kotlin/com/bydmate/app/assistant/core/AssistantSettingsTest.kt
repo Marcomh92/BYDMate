@@ -245,6 +245,15 @@ class AssistantSettingsTest {
             AssistantSettings.KEY_AGENT_PERSONA,
             AssistantSettings.KEY_AGENT_GENDER,
             AssistantSettings.KEY_EARLIER_TODAY,
+            AssistantSettings.KEY_LINK_CAPS,
+            AssistantSettings.KEY_LINK_PERMISSIONS,
+            AssistantSettings.KEY_LINK_USE_CALENDAR,
+            AssistantSettings.KEY_LINK_USE_MESSAGES,
+            AssistantSettings.KEY_LINK_USE_CALLS,
+            AssistantSettings.KEY_CALENDAR_CONTEXT_NEXT,
+            AssistantSettings.KEY_MESSAGES_ENABLED,
+            AssistantSettings.KEY_MESSAGES_AI_TEXT,
+            AssistantSettings.KEY_MESSAGES_READ_BACK,
         )) {
             assertTrue("$key must be model-facing", settings.isModelFacingKey(key))
         }
@@ -263,7 +272,7 @@ class AssistantSettingsTest {
         )) {
             assertFalse("$key must apply immediately, not from the next conversation", settings.isModelFacingKey(key))
         }
-        assertEquals(8, AssistantSettings.MODEL_FACING_KEYS.size)
+        assertEquals(17, AssistantSettings.MODEL_FACING_KEYS.size)
     }
 
     @Test

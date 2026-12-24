@@ -1,9 +1,12 @@
 package com.bydmate.app.assistant.capabilities.navigation
 
 import com.bydmate.app.assistant.capabilities.CapabilityScope
+import com.bydmate.app.assistant.capabilities.calendar.eventInstanceKey
 import com.bydmate.app.assistant.capabilities.capabilityScope
 import com.bydmate.app.assistant.capabilities.toPayload
 import com.bydmate.app.assistant.core.AssistantSettings
+import com.bydmate.app.assistant.entities.EntityKind
+import com.bydmate.app.assistant.entities.EntityRef
 import com.bydmate.app.assistant.entities.ModelViews
 import com.bydmate.app.assistant.ports.ContactsPort
 import com.bydmate.app.assistant.ports.MemoryPort
@@ -81,7 +84,7 @@ class NavigateTool @Inject constructor(
 
     override val description: String =
         "Start route guidance in the driver's navigation app, add a stop to the active route, or " +
-            "show a place on the map. to: a place, address or contact ref, \"home\", \"work\", a " +
+            "show a place on the map. to: a place, address, contact or event ref, \"home\", \"work\", a " +
             "saved place name, an address as said, or \"lat,lon\"; for a person call " +
             "contact_details, for a business place_details, never pass their name as to. app: " +
             "only when the driver names a navigation app. Returns started (approximate:true + " +
@@ -92,9 +95,9 @@ class NavigateTool @Inject constructor(
     override val schema: ToolSchema = ToolSchema {
         string(
             "to",
-            "A place, address or contact ref, \"home\", \"work\", a saved place name, a spoken " +
+            "A place, address, contact or event ref, \"home\", \"work\", a saved place name, a spoken " +
                 "address, or \"lat,lon\"; for a person, the ref from contact_details, never their " +
-                "name; for a business, the ref from place_details",
+                "name; for a business, the ref from place_details; an event ref routes to its place",
             maxLength = 160,
         )
         enumString(
@@ -143,6 +146,7 @@ class NavigateTool @Inject constructor(
         }
         via.candidates?.let { return multipleResult(it, scope) }
         via.failure?.let { return failure(it) }
+        val sourceRef = if (mode == RouteMode.START) eventSourceRef(rawTo, scope) else null
         val request = RouteLaunchRequest(
             destination = destination,
             mode = mode,
@@ -150,20 +154,29 @@ class NavigateTool @Inject constructor(
             app = args.string("app")?.trim()?.takeIf { it.isNotEmpty() },
             approximate = destinationApproximate || via.approximate,
             postLaunchDeadlineMs = startedAtMs + TOOL_TIMEOUT_MS - POST_LAUNCH_SAFETY_MS,
+            sourceRef = sourceRef,
         )
-        return when (val outcome = routeLauncher.launch(request)) {
-            is RouteLaunchOutcome.Started -> startedResult(outcome, destination, destinationApproximate, via)
-            is RouteLaunchOutcome.StopAdded -> stopAddedResult(outcome)
-            is RouteLaunchOutcome.PreviewShown -> ToolResult.ok(
-                NavigateStatus.PREVIEW_SHOWN,
-                "destination" to outcome.destination,
-                "provider" to outcome.provider,
-                "stop_count" to outcome.stopCount.takeIf { outcome.mode != null },
-                "mode" to outcome.mode,
-                hint = PREVIEW_SHOWN_HINT,
-            )
-            is RouteLaunchOutcome.Failure -> launchFailure(outcome.reason, stopRef, destination.label)
-        }
+        return launchResult(routeLauncher.launch(request), destination, destinationApproximate, via, stopRef)
+    }
+
+    private fun launchResult(
+        outcome: RouteLaunchOutcome,
+        destination: RouteDestination,
+        destinationApproximate: Boolean,
+        via: ViaResult,
+        stopRef: String?,
+    ): ToolResult = when (outcome) {
+        is RouteLaunchOutcome.Started -> startedResult(outcome, destination, destinationApproximate, via)
+        is RouteLaunchOutcome.StopAdded -> stopAddedResult(outcome)
+        is RouteLaunchOutcome.PreviewShown -> ToolResult.ok(
+            NavigateStatus.PREVIEW_SHOWN,
+            "destination" to outcome.destination,
+            "provider" to outcome.provider,
+            "stop_count" to outcome.stopCount.takeIf { outcome.mode != null },
+            "mode" to outcome.mode,
+            hint = PREVIEW_SHOWN_HINT,
+        )
+        is RouteLaunchOutcome.Failure -> launchFailure(outcome.reason, stopRef, destination.label)
     }
 
     private suspend fun resolveVia(rawVia: List<String>, resolver: DestinationResolver): ViaResult {
@@ -196,6 +209,16 @@ class NavigateTool @Inject constructor(
             "matches" to entities.map { ModelViews.addressView(it).toPayload() },
             "total_found" to entities.size,
         )
+    }
+
+    /**
+     * The content-free instance key of the calendar event [rawTo] names, recorded as the started
+     * route's `sourceRef` (Section 4.4.4); null when `to` is not a known event ref.
+     */
+    private fun eventSourceRef(rawTo: String, scope: CapabilityScope): String? {
+        val ref = EntityRef.parseOrNull(rawTo) ?: return null
+        if (ref.kind != EntityKind.EVENT) return null
+        return scope.entities.event(ref)?.let(::eventInstanceKey)
     }
 
     /**
@@ -252,40 +275,6 @@ class NavigateTool @Inject constructor(
             "relaunched" to outcome.relaunched.takeIf { outcome.mode != null },
             hint = hints.takeIf { it.isNotEmpty() }?.joinToString(" "),
         )
-    }
-
-    /** Explains what approximate destination or stop was handed to the navigator; null when exact. */
-    private fun approximateHint(
-        outcomeDestination: String,
-        destination: RouteDestination,
-        destinationApproximate: Boolean,
-        via: ViaResult,
-        approximate: Boolean,
-    ): String? {
-        if (!approximate) return null
-        val destinationIsApproximate = destinationApproximate || destination is RouteDestination.Text
-        val used = mutableListOf<String>()
-        if (destinationIsApproximate) {
-            used += when {
-                destination is RouteDestination.Text -> "the address \"${destination.query}\""
-                destinationApproximate -> "the match \"${destination.label}\""
-                else -> "the destination \"$outcomeDestination\""
-            }
-        }
-        val stopIndex = via.approximateStopIndex
-            ?: via.destinations.indexOfFirst { it is RouteDestination.Text }.takeIf { it >= 0 }
-        if (stopIndex != null) {
-            val stop = via.destinations.getOrNull(stopIndex)
-            used += "the stop \"${stop?.label.orEmpty()}\""
-        }
-        if (used.isEmpty()) used += "the destination \"$outcomeDestination\""
-        val kind = when {
-            destinationIsApproximate && stopIndex != null -> "destination and stop"
-            stopIndex != null -> "stop"
-            else -> "destination"
-        }
-        return "Navigation started with an approximate $kind (${used.joinToString("; ")}). " +
-            "Tell the driver what was used."
     }
 
     private fun stopAddedResult(outcome: RouteLaunchOutcome.StopAdded): ToolResult = ToolResult.ok(
@@ -366,20 +355,6 @@ class NavigateTool @Inject constructor(
         DestinationFailure.FAILED -> ToolResult.fail(NavigateStatus.FAILED)
     }
 
-    private fun parseMode(value: String?): RouteMode = when (value) {
-        "add_stop" -> RouteMode.ADD_STOP
-        "preview" -> RouteMode.PREVIEW
-        else -> RouteMode.START
-    }
-
-    private data class ViaResult(
-        val destinations: List<RouteDestination> = emptyList(),
-        val approximate: Boolean = false,
-        val approximateStopIndex: Int? = null,
-        val failure: DestinationFailure? = null,
-        val candidates: DestinationResolution.Candidates? = null,
-    )
-
     private companion object {
         /** The tool timeout enforced by the executor; also bounds post-launch enrichment. */
         const val TOOL_TIMEOUT_MS = 10_000L
@@ -400,4 +375,52 @@ class NavigateTool @Inject constructor(
         const val LEGS_MODE_HINT =
             "Google Maps guides one stop at a time; the next leg starts automatically when you arrive."
     }
+}
+
+private fun parseMode(value: String?): RouteMode = when (value) {
+    "add_stop" -> RouteMode.ADD_STOP
+    "preview" -> RouteMode.PREVIEW
+    else -> RouteMode.START
+}
+
+private data class ViaResult(
+    val destinations: List<RouteDestination> = emptyList(),
+    val approximate: Boolean = false,
+    val approximateStopIndex: Int? = null,
+    val failure: DestinationFailure? = null,
+    val candidates: DestinationResolution.Candidates? = null,
+)
+
+/** Explains what approximate destination or stop was handed to the navigator; null when exact. */
+private fun approximateHint(
+    outcomeDestination: String,
+    destination: RouteDestination,
+    destinationApproximate: Boolean,
+    via: ViaResult,
+    approximate: Boolean,
+): String? {
+    if (!approximate) return null
+    val destinationIsApproximate = destinationApproximate || destination is RouteDestination.Text
+    val used = mutableListOf<String>()
+    if (destinationIsApproximate) {
+        used += when {
+            destination is RouteDestination.Text -> "the address \"${destination.query}\""
+            destinationApproximate -> "the match \"${destination.label}\""
+            else -> "the destination \"$outcomeDestination\""
+        }
+    }
+    val stopIndex = via.approximateStopIndex
+        ?: via.destinations.indexOfFirst { it is RouteDestination.Text }.takeIf { it >= 0 }
+    if (stopIndex != null) {
+        val stop = via.destinations.getOrNull(stopIndex)
+        used += "the stop \"${stop?.label.orEmpty()}\""
+    }
+    if (used.isEmpty()) used += "the destination \"$outcomeDestination\""
+    val kind = when {
+        destinationIsApproximate && stopIndex != null -> "destination and stop"
+        stopIndex != null -> "stop"
+        else -> "destination"
+    }
+    return "Navigation started with an approximate $kind (${used.joinToString("; ")}). " +
+        "Tell the driver what was used."
 }

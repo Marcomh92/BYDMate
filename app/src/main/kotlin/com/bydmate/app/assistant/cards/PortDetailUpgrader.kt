@@ -23,7 +23,7 @@ class PortDetailUpgrader(
     override suspend fun upgrade(entity: Entity): Entity? = when (entity) {
         is Entity.Place -> upgradePlace(entity)
         is Entity.Contact -> upgradeContact(entity)
-        is Entity.Address, is Entity.Weather -> null
+        is Entity.Address, is Entity.Weather, is Entity.Event, is Entity.Reminder, is Entity.Thread -> null
     }
 
     private suspend fun upgradePlace(place: Entity.Place): Entity? {

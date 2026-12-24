@@ -1,9 +1,12 @@
 package com.bydmate.app.assistant.core
 
+import android.util.Log
 import com.bydmate.app.assistant.entities.EntityStore
 import com.bydmate.app.assistant.entities.PresentationLog
 import com.bydmate.app.assistant.safety.MemoryWriteGuard
 import com.bydmate.app.assistant.safety.SensitiveActionGate
+import com.bydmate.app.assistant.signals.CallActivityProbe
+import com.bydmate.app.assistant.tools.CapabilityAvailability
 import java.util.UUID
 
 /**
@@ -22,7 +25,10 @@ import java.util.UUID
  * successor carries the entity store, presentation log, gate, memory guard, queued events,
  * turn counter and memory changes of the conversation it replaces, and the compaction digest
  * becomes part of the new session's System[1] (Section 4.14: the entity store survives
- * compaction; refs stay valid).
+ * compaction; refs stay valid). A genuinely new conversation resolves the persisted capability
+ * snapshot once ([resolveCapabilities]) and shares it between System[0] and [onSessionStart];
+ * a compaction successor keeps its predecessor's snapshot so System[0]'s capability lines
+ * still name only the offered tools (Section 4.10 items 7 and 8, AV-08/AV-22).
  *
  * All methods are safe to call from the main thread and the turn coroutine: the state is
  * guarded by the store's monitor. [acquire] reads settings and the System[1] pull seams (driver
@@ -46,6 +52,26 @@ class ConversationStore(
     private val wallClock: () -> Long = { System.currentTimeMillis() },
     private val idGenerator: () -> String = { UUID.randomUUID().toString() },
     private val transcript: SessionTranscriptRecorder? = null,
+    /**
+     * True while a call is active or ringing: suspends the conversation idle timer (Section 4.10
+     * item 12). Defaults to the [CallActivityProbe] kept by the call-state port.
+     */
+    private val isCallActive: () -> Boolean = { CallActivityProbe.active() },
+    /**
+     * Resolves the persisted capability snapshot once when [acquire] starts a new conversation
+     * (Section 4.10 items 7 and 8, AV-08/AV-22). The same snapshot feeds [onSessionStart] and
+     * System[0], and compaction successors reuse their predecessor's snapshot instead of
+     * resolving again. Defaults to the no-phone snapshot.
+     */
+    private val resolveCapabilities: () -> CapabilityAvailability = { CapabilityAvailability() },
+    /**
+     * Called with the new conversation's frozen capability snapshot when [acquire] starts a new
+     * conversation (the first one, an idle expiry or a model-facing settings change), never for
+     * a compaction successor. The tool registry refreshes its persisted capability snapshot here
+     * so the offered tool set is fixed per session and matches System[0]'s capability lines
+     * (Section 4.10 items 7 and 8, AV-08/AV-22).
+     */
+    private val onSessionStart: (CapabilityAvailability) -> Unit = {},
 ) {
     private var live: Conversation? = null
 
@@ -60,9 +86,12 @@ class ConversationStore(
      * returns the live conversation without touching its activity time, so the idle window keeps
      * counting from the last real activity. A new conversation (idle expiry or a model-facing
      * settings change) starts a fresh transcript chain; a compaction successor inherits the chain.
+     *
+     * [markActivity] false is for SYSTEM turns (Section 4.8.5): reusing the live conversation
+     * leaves its activity time untouched, so a proactive turn never resets the idle timer.
      */
     @Synchronized
-    fun acquire(now: Long = clock()): Conversation {
+    fun acquire(now: Long = clock(), markActivity: Boolean = true): Conversation {
         val existing = live
         if (existing != null) {
             existing.recordEvents(screenState.drainEvents())
@@ -77,13 +106,15 @@ class ConversationStore(
             } else if (compactor.shouldCompact(existing)) {
                 return compactLocked(existing, now)
             } else {
-                existing.touchAt(now, wallClock())
+                if (markActivity) existing.touchAt(now, wallClock())
                 return existing
             }
         }
         // Stale screen events of the ended conversation never reach the new one.
         screenState.drainEvents()
-        val created = bindConversation(buildConversation(now))
+        val capabilities = resolveCapabilities()
+        notifySessionStart(capabilities)
+        val created = bindConversation(buildConversation(now, capabilities))
         live = created
         return created
     }
@@ -107,6 +138,7 @@ class ConversationStore(
         val successor = bindConversation(
             buildConversation(
                 now = now,
+                capabilities = conversation.capabilities,
                 predecessor = conversation,
                 digest = digest,
                 inheritedChainId = conversation.chainId,
@@ -129,7 +161,20 @@ class ConversationStore(
     }
 
     private fun expirySuspended(conversation: Conversation, now: Long): Boolean =
-        screenState.isIdleExpirySuspended() || conversation.gate.hasVisibleConfirmation(now)
+        screenState.isIdleExpirySuspended() || conversation.gate.hasVisibleConfirmation(now) ||
+            isCallActiveSafely()
+
+    /**
+     * Runs the session-start hook with the new conversation's frozen [capabilities]; a failure
+     * is logged by class name and never blocks the new conversation.
+     */
+    private fun notifySessionStart(capabilities: CapabilityAvailability) {
+        runCatching { onSessionStart(capabilities) }.onFailure { error ->
+            Log.w(TAG, "session start hook failed: ${error.javaClass.simpleName}")
+        }
+    }
+
+    private fun isCallActiveSafely(): Boolean = runCatching(isCallActive).getOrDefault(false)
 
     private fun isIdleExpired(conversation: Conversation, now: Long): Boolean {
         val idleMs = now - conversation.lastActivityAtMs
@@ -153,8 +198,14 @@ class ConversationStore(
         )
     }
 
+    /**
+     * Builds the conversation starting at monotonic [now] with [capabilities] as its frozen
+     * persisted capability snapshot, shared with [onSessionStart] and System[0] (Section 4.10
+     * items 7 and 8, AV-08/AV-22).
+     */
     private fun buildConversation(
         now: Long,
+        capabilities: CapabilityAvailability,
         predecessor: Conversation? = null,
         digest: String = "",
         inheritedChainId: String? = null,
@@ -166,7 +217,12 @@ class ConversationStore(
         return Conversation(
             id = id,
             createdAtMs = now,
-            systemMessages = assembler.sessionSystem(nowMs = wall, digest = digest).toMessages(),
+            systemMessages = assembler.sessionSystem(
+                nowMs = wall,
+                digest = digest,
+                capabilities = capabilities,
+            ).toMessages(),
+            capabilities = capabilities,
             entityStore = predecessor?.entityStore ?: EntityStore(),
             presentationLog = presentationLog,
             gate = gate,
@@ -181,10 +237,14 @@ class ConversationStore(
             clock = clock,
             wallClock = wallClock,
             chainId = inheritedChainId ?: id,
-        )
+        ).also { created ->
+            // Appendix B proposal lines of this conversation (P8-U2 gate emits them through the sink).
+            gate.setProposalEventSink { line -> created.recordEvent(line) }
+        }
     }
 
     companion object {
         private const val MINUTE_MS = 60_000L
+        private const val TAG = "ConversationStore"
     }
 }

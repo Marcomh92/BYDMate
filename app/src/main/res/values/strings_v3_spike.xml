@@ -1,0 +1,89 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <!-- Debug-only head-unit spike (plan Section 6.2 P8-S2). Russian is the default locale. -->
+    <string name="spike_title" tools:ignore="MissingTranslation">Спайк головного устройства (P8-S2)</string>
+    <string name="spike_entry_button" tools:ignore="MissingTranslation">Спайк</string>
+    <string name="spike_results_title" tools:ignore="MissingTranslation">Записанные результаты (раздел 11 плана)</string>
+    <string name="spike_results_copy" tools:ignore="MissingTranslation">Копировать всё</string>
+    <string name="spike_results_clear" tools:ignore="MissingTranslation">Очистить</string>
+    <string name="spike_results_status" tools:ignore="MissingTranslation">Статус: %1$s</string>
+    <string name="spike_status_copied" tools:ignore="MissingTranslation">Скопировано строк: %1$d (буфер обмена)</string>
+    <string name="spike_status_cleared" tools:ignore="MissingTranslation">Результаты очищены</string>
+    <string name="spike_results_empty" tools:ignore="MissingTranslation">Результатов пока нет. Каждая кнопка записи ниже добавляет сюда одну строку.</string>
+    <string name="spike_result_label" tools:ignore="MissingTranslation">Результат</string>
+
+    <string name="spike_tts_title" tools:ignore="MissingTranslation">1, 12 - Слышимость TTS, свой TTS против подсказок Карт</string>
+    <string name="spike_tts_speak" tools:ignore="MissingTranslation">Произнести тестовую фразу</string>
+    <string name="spike_tts_heard" tools:ignore="MissingTranslation">Услышал</string>
+    <string name="spike_tts_not_heard" tools:ignore="MissingTranslation">Не услышал</string>
+    <string name="spike_tts_state_label" tools:ignore="MissingTranslation">Состояние TTS</string>
+    <string name="spike_tts_probe_label" tools:ignore="MissingTranslation">Свой TTS против подсказок (12)</string>
+    <string name="spike_tts_note" tools:ignore="MissingTranslation">Нажмите «Произнести тестовую фразу» во время звонка и ещё раз во время активного вызова, затем нажмите «Услышал» или «Не услышал». Для проверки 12 запустите подсказку Google Карт, пока звучит фраза, чтобы обе конфигурации попали в одно окно; вердикт требует, чтобы аудиосессия приложения отличалась от аудиосессии подсказок (записи своего UID в подсказки не попадают).</string>
+
+    <string name="spike_mic_title" tools:ignore="MissingTranslation">2 - Уровень микрофона и нидерландский распознаватель</string>
+    <string name="spike_mic_measure" tools:ignore="MissingTranslation">Замерить микрофон 3 с</string>
+    <string name="spike_mic_recognize" tools:ignore="MissingTranslation">Записать 5 с и распознать</string>
+    <string name="spike_mic_live_label" tools:ignore="MissingTranslation">Микрофон сейчас</string>
+    <string name="spike_mic_not_measured" tools:ignore="MissingTranslation">не измерялся</string>
+    <string name="spike_mic_route_label" tools:ignore="MissingTranslation">Маршрут распознавания</string>
+    <string name="spike_mic_last_label" tools:ignore="MissingTranslation">Последний замер микрофона</string>
+    <string name="spike_mic_stt_label" tools:ignore="MissingTranslation">Последний проход распознавателя</string>
+    <string name="spike_mic_note" tools:ignore="MissingTranslation">Сначала выберите нидерландский язык голоса. Произнесите нидерландские фразы ответа, отказа, завершения вызова и «помолчи» (каталог P8-U6; английские эквиваленты: answer, yes, pick up / decline, no, not now / hang up / be quiet). Повторите во время звонка и во время вызова.</string>
+
+    <string name="spike_audio_title" tools:ignore="MissingTranslation">3, 4 - Режим аудио и активные воспроизведения</string>
+    <string name="spike_audio_record_configs" tools:ignore="MissingTranslation">Записать конфигурации (3)</string>
+    <string name="spike_audio_record_mode" tools:ignore="MissingTranslation">Записать режим аудио (4)</string>
+    <string name="spike_audio_manager_label" tools:ignore="MissingTranslation">AudioManager</string>
+    <string name="spike_audio_configs_label" tools:ignore="MissingTranslation">Активные конфигурации</string>
+    <string name="spike_audio_configs_error" tools:ignore="MissingTranslation">ошибка=%1$s</string>
+    <string name="spike_audio_configs_none" tools:ignore="MissingTranslation">нет активных</string>
+    <string name="spike_audio_config_label" tools:ignore="MissingTranslation">Активная конфигурация</string>
+    <string name="spike_audio_nav_tag" tools:ignore="MissingTranslation">[NAV_GUIDANCE]</string>
+    <string name="spike_audio_note" tools:ignore="MissingTranslation">Запишите конфигурации, когда Google Карты произносят подсказку (ожидается USAGE_ASSISTANCE_NAVIGATION_GUIDANCE) и когда говорит приложение. Запишите режим аудио во время звонка и во время вызова HFP.</string>
+
+    <string name="spike_timeline_title" tools:ignore="MissingTranslation">5 - Таймлайн запусков (5 запусков)</string>
+    <string name="spike_timeline_record" tools:ignore="MissingTranslation">Записать сводку таймлайна</string>
+    <string name="spike_timeline_clear" tools:ignore="MissingTranslation">Очистить таймлайн</string>
+    <string name="spike_timeline_live_label" tools:ignore="MissingTranslation">Текущее состояние</string>
+    <string name="spike_timeline_none" tools:ignore="MissingTranslation">нет</string>
+    <string name="spike_timeline_events_label" tools:ignore="MissingTranslation">События таймлайна</string>
+    <string name="spike_timeline_events_count" tools:ignore="MissingTranslation">записано: %1$d (сначала новые)</string>
+    <string name="spike_timeline_note" tools:ignore="MissingTranslation">Держите экран открытым на протяжении 5 запусков автомобиля. powerState, зажигание TripRecorder, готовность TTS и первая GPS-фиксация записываются как переходы; BOOT_COMPLETED после quickboot берётся из настроек boot_log, которые пишет BootReceiver. Сводка таймлайна и «Копировать всё» включают последние события. Проверьте на EV и, если доступно, на DM-i.</string>
+
+    <string name="spike_keystore_title" tools:ignore="MissingTranslation">6 - Ключ AES-256-GCM в Android Keystore</string>
+    <string name="spike_keystore_run" tools:ignore="MissingTranslation">Запустить проверку Keystore</string>
+    <string name="spike_keystore_note" tools:ignore="MissingTranslation">Создаёт неизвлекаемый ключ AES-256-GCM в AndroidKeyStore, шифрует и расшифровывает тестовые данные, удаляет тестовый алиас и сообщает размер ключа, уровень безопасности и аппаратный признак.</string>
+
+    <string name="spike_clock_title" tools:ignore="MissingTranslation">7 - Часы и часовой пояс</string>
+    <string name="spike_clock_record" tools:ignore="MissingTranslation">Записать часы</string>
+    <string name="spike_clock_now_label" tools:ignore="MissingTranslation">Сейчас</string>
+    <string name="spike_clock_tz_label" tools:ignore="MissingTranslation">Часовой пояс</string>
+    <string name="spike_clock_boot_label" tools:ignore="MissingTranslation">Время загрузки</string>
+    <string name="spike_clock_since_boot_label" tools:ignore="MissingTranslation">С момента загрузки</string>
+    <string name="spike_clock_note" tools:ignore="MissingTranslation">Запишите сразу после quickboot, пока часы не успели синхронизироваться.</string>
+
+    <string name="spike_pbap_title" tools:ignore="MissingTranslation">8 - История вызовов PBAP (mch, ich, och)</string>
+    <string name="spike_pbap_pull" tools:ignore="MissingTranslation">Загрузить историю вызовов</string>
+    <string name="spike_pbap_phone_label" tools:ignore="MissingTranslation">Телефон подключён (PBAP)</string>
+    <string name="spike_pbap_empty" tools:ignore="MissingTranslation">Загрузки ещё не было.</string>
+    <string name="spike_pbap_note" tools:ignore="MissingTranslation">Загружает telecom/mch.vcf, ich.vcf и och.vcf через существующие методы пакетов PbapObexClient; production-метод fetchPhonebook всё ещё жёстко задаёт telecom/pb.vcf, а параметр пути добавит P12-U2. Сообщает только счётчики, имена свойств, исходные значения X-IRMC-CALL-DATETIME, флаги пропущенных и код ответа при ошибке.</string>
+
+    <string name="spike_seatbelt_title" tools:ignore="MissingTranslation">9 - Ремень водителя (seatbeltFL)</string>
+    <string name="spike_seatbelt_buckled" tools:ignore="MissingTranslation">Записать: ремень пристёгнут</string>
+    <string name="spike_seatbelt_unbuckled" tools:ignore="MissingTranslation">Записать: ремень отстёгнут</string>
+    <string name="spike_seatbelt_live_label" tools:ignore="MissingTranslation">Сейчас</string>
+    <string name="spike_seatbelt_note" tools:ignore="MissingTranslation">seatbeltFL - это FID 1007/692060184 (Instrument.INSTRUMENT_DD_MAIN_SAFETYBELT_STATE). Документирован только seatbeltFR (0=отстёгнут, 1=пристёгнут): запишите seatbeltFL один раз с пристёгнутым ремнём и один раз с отстёгнутым при включённом автомобиле.</string>
+
+    <string name="spike_sleep_title" tools:ignore="MissingTranslation">10 - Сон при выключенном автомобиле</string>
+    <string name="spike_sleep_record" tools:ignore="MissingTranslation">Записать наблюдение сна</string>
+    <string name="spike_sleep_observation_label" tools:ignore="MissingTranslation">Наблюдение</string>
+    <string name="spike_sleep_empty" tools:ignore="MissingTranslation">Предыдущих наблюдений пока нет.</string>
+    <string name="spike_sleep_note" tools:ignore="MissingTranslation">Откройте этот экран один раз, выключите автомобиль на 10+ минут и откройте экран снова. Если elapsedRealtime продолжал идти, а uptimeMillis нет, устройство спало (sleepMs больше нуля). Точка процесса - первое обращение к спайку, а не настоящий запуск приложения.</string>
+
+    <string name="spike_rfcomm_title" tools:ignore="MissingTranslation">11 - Второй канал RFCOMM рядом с PBAP</string>
+    <string name="spike_rfcomm_run" tools:ignore="MissingTranslation">Запустить проверку RFCOMM</string>
+    <string name="spike_rfcomm_note" tools:ignore="MissingTranslation">Открывает второй канал RFCOMM, пока открыто PBAP-соединение с тем же телефоном, и загружает данные по обоим. Настоящий канал связи - это линк P9-U3, и ему нужно приложение телефона с контрактом v1.0; без него проверка переносится на G6. Прогрев контактов через 30 с запускается сам после подключения телефона.</string>
+
+    <string name="spike_guide_title" tools:ignore="MissingTranslation">Порядок проверки</string>
+    <string name="spike_guide_note" tools:ignore="MissingTranslation">1. В автомобиле: сначала выполните проверки 6 и 7 (Keystore и часы, до поездки). 2. Выполните проверки 3, 4 и 12 с Google Картами и звонком / вызовом на телефоне. 3. Выполните проверки 1 и 2 во время звонка и во время вызова. 4. Держите экран открытым на 5 запусков для проверки 5 и откройте его снова после выключения автомобиля для проверки 10. 5. Выполните проверки 8, 9 и 11 с подключённым телефоном. 6. Нажмите «Копировать всё» и вставьте блок в раздел 11 плана. Открытые автомобильные проверки v2 (G2/G4 в ADR-016, раздел 6.0) выполняются в ту же сессию.</string>
+</resources>

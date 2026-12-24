@@ -1,3 +1,5 @@
+@file:Suppress("TooManyFunctions") // one destination resolver per entity kind plus the shared place/address helpers
+
 package com.bydmate.app.assistant.capabilities.navigation
 
 import android.util.Log
@@ -141,8 +143,24 @@ internal class DestinationResolver(
             is Entity.Place -> placeDestination(entity)
             is Entity.Address -> addressDestination(entity)
             is Entity.Contact -> contactDestination(entity)
-            is Entity.Weather, null -> DestinationResolution.Failure(DestinationFailure.NOT_FOUND)
+            is Entity.Event -> eventDestination(entity)
+            is Entity.Weather, is Entity.Reminder, is Entity.Thread, null ->
+                DestinationResolution.Failure(DestinationFailure.NOT_FOUND)
         }
+    }
+
+    /**
+     * An event ref routes to the event's resolved place (Section 4.4.4): coordinates when
+     * geocoded, otherwise its location text (approximate). An online meeting returns
+     * [DestinationFailure.NO_LOCATION].
+     */
+    private fun eventDestination(event: Entity.Event): DestinationResolution {
+        if (event.online) return DestinationResolution.Failure(DestinationFailure.NO_LOCATION)
+        val location = event.location?.trim()?.takeIf { it.isNotEmpty() }
+        val label = event.title.trim().ifEmpty { location.orEmpty() }
+        if (event.lat != null && event.lon != null) return resolvedCoordinates(event.lat, event.lon, label)
+        if (location == null) return DestinationResolution.Failure(DestinationFailure.NO_LOCATION)
+        return textOnly(location, label)
     }
 
     private fun placeDestination(place: Entity.Place): DestinationResolution {

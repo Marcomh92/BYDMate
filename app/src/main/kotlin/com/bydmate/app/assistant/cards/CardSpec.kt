@@ -7,13 +7,19 @@ import com.bydmate.app.assistant.safety.SensitiveActionKind
 import com.bydmate.app.assistant.tools.ToolJson
 import java.util.Locale
 
-/** Which entity kind an [EntityCard] renders (Section 4.11). */
+/** Which entity kind an [EntityCard] renders (Section 4.11, Section 4.12). */
 enum class EntityCardSubject {
     PLACE,
     CHARGER,
     CONTACT,
     WEATHER,
     ROUTE,
+
+    /** A calendar event instance (`e<n>`): title, date and time, place or Online, leave-by. */
+    EVENT,
+
+    /** A reminder (`r<n>`): "Reminder", its text and its trigger line. */
+    REMINDER,
 }
 
 /** Tone of an [InfoMetric] tile (Appendix A `show_info.metrics[].tone`). */
@@ -72,6 +78,34 @@ sealed interface CardAction {
         override val sensitiveAction: SensitiveActionKind? = SensitiveActionKind.CALL
         override val target: ActionTarget? = ActionTarget.Entity(ref)
     }
+
+    /**
+     * `reminders`: the reminder card's action on a fired reminder ([ReminderAction.DONE],
+     * [ReminderAction.LATER]) or a listed one ([ReminderAction.CANCEL]) (Section 4.12). The
+     * reminders tool runs it with origin `CARD_ACTION` and `{"action":"done|later|cancel",
+     * "ref":"r1"}`; it is not a sensitive action. The tool contract (P10-U3) accepts these
+     * card-origin actions with their `ref` in addition to its model-facing `create`/`list`/
+     * `cancel` actions and returns an `ok` result whose `status` names the outcome.
+     */
+    data class Reminder(val ref: EntityRef, val action: ReminderAction) : CardAction {
+        override val toolName: String = "reminders"
+        override val argumentsJson: String =
+            ToolJson.encode(ToolJson.obj("action" to action.wire, "ref" to ref.value))
+        override val sensitiveAction: SensitiveActionKind? = null
+        override val target: ActionTarget? = null
+    }
+}
+
+/** What a reminder-card button does through the `reminders` tool (Section 4.12). */
+enum class ReminderAction(val wire: String) {
+    /** Marks a fired reminder done. */
+    DONE("done"),
+
+    /** Postpones a fired reminder ("Later"). */
+    LATER("later"),
+
+    /** Removes a reminder from its list. */
+    CANCEL("cancel"),
 }
 
 private const val ADD_STOP_MODE = "add_stop"

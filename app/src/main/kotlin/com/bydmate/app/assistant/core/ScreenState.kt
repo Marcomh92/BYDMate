@@ -21,6 +21,48 @@ enum class VisibleCardKind(val wire: String) {
 /** One row of a visible list card, or one button of a confirmation card: its 1-based [ordinal], [label] and optional entity [ref]. */
 data class VisibleOption(val ordinal: Int, val label: String, val ref: EntityRef? = null)
 
+/** Kind of the notification strip entry reported beside [VisibleCard] (Sections 4.6.3, 4.7.2, 4.12). */
+enum class VisibleStripKind(val wire: String) {
+    /** A new message, or newer messages in the same thread: Play and close. */
+    MESSAGE("message"),
+
+    /** The "earlier messages" summary shown at connect: Play and close. */
+    EARLIER_MESSAGES("earlier messages"),
+
+    /** A missed call: Call back (when the caller has a dialable number) and close. */
+    MISSED_CALL("missed call"),
+}
+
+/**
+ * The notification strip entry currently on screen (Section 4.10 item 10, 4.12), reported beside
+ * [VisibleCard]. It never carries message text (AV-18): only the [kind], the model-facing [ref]
+ * and the [sender] reach `<context screen>`.
+ *
+ * @property kind Which strip template is shown.
+ * @property ref Model-facing ref the strip stands for (`t<n>` thread, `c<n>` caller); null when
+ *   the entry names none (e.g. a backlog summary without one thread).
+ * @property sender Sender name or number shown on the strip; never message text.
+ */
+data class VisibleStrip(
+    val kind: VisibleStripKind,
+    val ref: String? = null,
+    val sender: String = "",
+) {
+    /**
+     * The `<context screen>` value: `strip <ref> (<kind>) <sender>`, e.g. `strip t2 (message) Anna`.
+     * The ref is omitted when absent; the sender is stripped of control and format characters,
+     * collapsed to one line and capped at 40 characters (Section 4.10 item 15).
+     */
+    fun toScreenText(): String = buildString {
+        append("strip")
+        val cleanRef = ref?.let { sanitizeText(it, STRIP_REF_MAX_CHARS) }?.takeIf { it.isNotEmpty() }
+        if (cleanRef != null) append(' ').append(cleanRef)
+        append(" (").append(kind.wire).append(')')
+        val cleanSender = sanitizeText(sender, STRIP_SENDER_MAX_CHARS)
+        if (cleanSender.isNotEmpty()) append(' ').append(cleanSender)
+    }
+}
+
 /**
  * The single card currently visible on screen (Sections 4.5, 4.10; AV-03).
  *
@@ -99,8 +141,20 @@ data class VisibleCard(
  * (`assistant/stage`, P2-U2) and by `FakeScreen` in the test kit.
  */
 interface ScreenState {
-    /** The single card currently visible, or null when the screen is clear. */
+    /**
+     * The single card currently visible, or null when the screen is clear. Never reports the
+     * notification strip: the strip is reported by [visibleStrip] so strip content stays out of
+     * the compaction digest and the session transcript that read this card (AV-16, Section 4.10
+     * items 16 and 18).
+     */
     fun visibleCard(): VisibleCard?
+
+    /**
+     * The notification strip entry on screen (Section 4.10 item 10), or null when no strip is
+     * shown; independent of [visibleCard]. Render it beside the card as `<context screen>`
+     * (`screen="strip t2 (message) Anna"` from [VisibleStrip.toScreenText]), sender and ref only.
+     */
+    fun visibleStrip(): VisibleStrip? = null
 
     /**
      * Returns and clears the model-facing events produced by surface transitions since the last
@@ -126,9 +180,21 @@ internal fun entityKindWire(kind: EntityKind?): String = when (kind) {
     EntityKind.CONTACT -> "contact"
     EntityKind.ADDRESS -> "address"
     EntityKind.WEATHER -> "weather"
+    EntityKind.EVENT -> "event"
+    EntityKind.REMINDER -> "reminder"
+    EntityKind.THREAD -> "thread"
     null -> "route"
 }
 
 private val WHITESPACE = Regex("\\s+")
+private val CONTROL_AND_FORMAT = Regex("[\\p{Cc}\\p{Cf}]")
 
 private fun oneLine(text: String): String = text.replace(WHITESPACE, " ").trim()
+
+/** Strips control and format characters (bidi, zero-width), collapses to one line and caps at [maxChars]. */
+private fun sanitizeText(text: String, maxChars: Int): String =
+    text.replace(CONTROL_AND_FORMAT, " ").replace(WHITESPACE, " ").trim().take(maxChars).trim()
+
+/** Cap of a sender name or number in `<context screen>` (Section 4.10 item 15). */
+private const val STRIP_SENDER_MAX_CHARS = 40
+private const val STRIP_REF_MAX_CHARS = 16

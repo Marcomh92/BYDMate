@@ -10,11 +10,6 @@ enum class ToolOrigin {
     SYSTEM,
 }
 
-/** Turn facts a tool may use to decide whether it is offered right now. */
-data class AvailabilityContext(
-    val origin: ToolOrigin,
-)
-
 /**
  * One model-facing tool (Section 4.6, AV-06).
  *
@@ -35,6 +30,19 @@ interface Tool {
 
     /** Static execution policy enforced by the registry and the executor. */
     val policy: ToolPolicy
+
+    /**
+     * Policy for one validated call; defaults to the static [policy].
+     *
+     * A tool whose actions differ in risk, concurrency, timeout, automation or untrusted output
+     * overrides this and reads the action from [args] (Section 4.10 items 11 and 14). Reads that
+     * happen before validation — the executor's pre-taint, its parallel-batch decision, and the
+     * registry's automation and UI filtering — stay on the static [policy], which must therefore
+     * describe the tool's most restrictive action. Every policy read after validation (the
+     * executor's automation and UI denials, its post-run taint, and the attempt runner's timeout
+     * and retry) uses this method.
+     */
+    fun policyFor(args: ValidatedArgs): ToolPolicy = policy
 
     /** Returns false to hide the tool for this turn; by default the tool is offered whenever its policy allows it. */
     suspend fun available(ctx: AvailabilityContext): Boolean = true

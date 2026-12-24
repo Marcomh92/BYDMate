@@ -2,6 +2,7 @@
 
 package com.bydmate.app.ui.debug
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -50,6 +51,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.bydmate.app.BuildConfig
 import com.bydmate.app.R
 import com.bydmate.app.assistant.core.SessionTranscript
 import com.bydmate.app.assistant.core.TranscriptCompaction
@@ -77,6 +79,9 @@ import java.util.Locale
  *
  * Export state and the chain list come from [SessionTranscriptsViewModel]; the screen performs
  * no file IO itself, so recomposition only re-renders the published export result.
+ *
+ * In debug builds (`BuildConfig.DEBUG`) a Spike button in the header opens [HeadUnitSpikeScreen],
+ * the debug-only head-unit spike of plan Section 6.2 P8-S2; release builds omit the entry.
  */
 @Composable
 fun SessionTranscriptsScreen(
@@ -87,9 +92,17 @@ fun SessionTranscriptsScreen(
     val chains by viewModel.chains.collectAsStateWithLifecycle()
     val exportState by viewModel.exportState.collectAsStateWithLifecycle()
     var expandedChains by rememberSaveable { mutableStateOf(emptySet<String>()) }
+    var showSpike by rememberSaveable { mutableStateOf(false) }
     // Fixed numeric patterns, independent of the system locale, so timestamps never need re-remembering.
     val timeFormat = remember { SimpleDateFormat("dd.MM HH:mm:ss", Locale.US) }
     val fullTimeFormat = remember { SimpleDateFormat("dd.MM.yyyy HH:mm:ss.SSS", Locale.US) }
+
+    // System back closes the spike screen instead of popping the transcripts destination.
+    BackHandler(enabled = BuildConfig.DEBUG && showSpike) { showSpike = false }
+    if (BuildConfig.DEBUG && showSpike) {
+        HeadUnitSpikeScreen(onBack = { showSpike = false })
+        return
+    }
 
     Column(
         modifier = Modifier
@@ -106,6 +119,16 @@ fun SessionTranscriptsScreen(
                 style = MaterialTheme.typography.headlineLarge,
                 modifier = Modifier.weight(1f),
             )
+            // Debug-only entry to the P8-S2 head-unit spike; release builds strip it with BuildConfig.DEBUG.
+            if (BuildConfig.DEBUG) {
+                TextButton(onClick = { showSpike = true }, modifier = Modifier.heightIn(min = 48.dp)) {
+                    Text(
+                        text = stringResource(R.string.spike_entry_button),
+                        color = colors.accentGreen,
+                        fontSize = 13.sp,
+                    )
+                }
+            }
         }
         Spacer(Modifier.height(8.dp))
         HorizontalDivider(color = colors.divider)

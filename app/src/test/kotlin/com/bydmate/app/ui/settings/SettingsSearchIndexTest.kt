@@ -353,6 +353,11 @@ class SettingsSearchIndexTest {
             SettingsSearchIndex.SUBPAGE_ASSISTANT_MEMORY,
             SettingsSearchIndex.SUBPAGE_ASSISTANT_MORE,
             SettingsSearchIndex.SUBPAGE_ASSISTANT_STT,
+            SettingsSearchIndex.SUBPAGE_ASSISTANT_PHONE_LINK,
+            SettingsSearchIndex.SUBPAGE_ASSISTANT_CALENDAR,
+            SettingsSearchIndex.SUBPAGE_ASSISTANT_MESSAGES,
+            SettingsSearchIndex.SUBPAGE_ASSISTANT_CALLS,
+            SettingsSearchIndex.SUBPAGE_ASSISTANT_PROACTIVE,
         )
         val assistantEntries = SettingsSearchIndex.entries.filter {
             it.destination.section == SettingsSection.ASSISTANT
@@ -372,6 +377,11 @@ class SettingsSearchIndexTest {
             SettingsSearchIndex.SUBPAGE_ASSISTANT_VOICE,
             SettingsSearchIndex.SUBPAGE_ASSISTANT_MEMORY,
             SettingsSearchIndex.SUBPAGE_ASSISTANT_STT,
+            SettingsSearchIndex.SUBPAGE_ASSISTANT_PHONE_LINK,
+            SettingsSearchIndex.SUBPAGE_ASSISTANT_CALENDAR,
+            SettingsSearchIndex.SUBPAGE_ASSISTANT_MESSAGES,
+            SettingsSearchIndex.SUBPAGE_ASSISTANT_CALLS,
+            SettingsSearchIndex.SUBPAGE_ASSISTANT_PROACTIVE,
         ).forEach { subpage ->
             assertTrue(
                 "no entry reaches subpage $subpage",
@@ -393,5 +403,67 @@ class SettingsSearchIndexTest {
         }
         assertTrue(SettingsSearchIndex.search("stt").any { it.id == "assistant_stt_offline" })
         assertTrue(SettingsSearchIndex.search("whisper").isNotEmpty())
+    }
+
+    // --- P14-U1 (Assistant v3, Section 4.13): phone link, calendar, messages, calls, proactive ---
+
+    @Test
+    fun `v3 root entries deep-link to their assistant subpages`() {
+        val expected = mapOf(
+            "assistant_phone_link" to SettingsSearchIndex.SUBPAGE_ASSISTANT_PHONE_LINK,
+            "assistant_calendar" to SettingsSearchIndex.SUBPAGE_ASSISTANT_CALENDAR,
+            "assistant_messages" to SettingsSearchIndex.SUBPAGE_ASSISTANT_MESSAGES,
+            "assistant_calls" to SettingsSearchIndex.SUBPAGE_ASSISTANT_CALLS,
+            "assistant_proactive" to SettingsSearchIndex.SUBPAGE_ASSISTANT_PROACTIVE,
+        )
+        expected.forEach { (id, subpage) ->
+            assertEquals(
+                "destination of $id",
+                SettingsDestination(SettingsSection.ASSISTANT, subpage),
+                entryById(id).destination,
+            )
+        }
+    }
+
+    @Test
+    fun `v3 rows are findable by their english titles`() {
+        assertSearchFinds("phone link", "assistant_phone_link")
+        assertSearchFinds("pair phone", "assistant_phone_link_pair")
+        assertSearchFinds("unpair phone", "assistant_phone_link_unpair")
+        assertSearchFinds("Calendar & reminders", "assistant_calendar")
+        assertSearchFinds("Visible calendars", "assistant_calendar_visible")
+        assertSearchFinds("Reminder lead time", "assistant_calendar_reminder_minutes")
+        assertSearchFinds("Messages", "assistant_messages")
+        assertSearchFinds("Message apps", "assistant_messages_apps")
+        assertSearchFinds("Hide one-time codes", "assistant_messages_mask_codes")
+        assertSearchFinds("Calls", "assistant_calls")
+        assertSearchFinds("Missed-call strip", "assistant_calls_missed_strip")
+        assertSearchFinds("Answer calls by voice", "assistant_calls_voice_answer")
+        assertSearchFinds("Proactive assistant", "assistant_proactive")
+        assertSearchFinds("Running late", "assistant_proactive_late")
+        assertSearchFinds("Arrival summary", "assistant_proactive_arrival_summary")
+    }
+
+    @Test
+    fun `v3 root entries are findable by their russian titles`() {
+        // "Privyazka telefona (phone link)"
+        assertSearchFinds(
+            "\u041f\u0440\u0438\u0432\u044f\u0437\u043a\u0430 \u0442\u0435\u043b\u0435\u0444\u043e\u043d\u0430",
+            "assistant_phone_link",
+        )
+        // "Kalendar i napominaniya (calendar and reminders)"
+        assertSearchFinds(
+            "\u041a\u0430\u043b\u0435\u043d\u0434\u0430\u0440\u044c \u0438 \u043d\u0430\u043f\u043e\u043c\u0438\u043d\u0430\u043d\u0438\u044f",
+            "assistant_calendar",
+        )
+        // "Soobshcheniya (messages)"
+        assertSearchFinds("\u0441\u043e\u043e\u0431\u0449\u0435\u043d\u0438\u044f", "assistant_messages")
+        // "Zvonki (calls)"
+        assertSearchFinds("\u0437\u0432\u043e\u043d\u043a\u0438", "assistant_calls")
+        // "Initsiativnyy pomoshchnik (proactive assistant)"
+        assertSearchFinds(
+            "\u0418\u043d\u0438\u0446\u0438\u0430\u0442\u0438\u0432\u043d\u044b\u0439 \u043f\u043e\u043c\u043e\u0449\u043d\u0438\u043a",
+            "assistant_proactive",
+        )
     }
 }

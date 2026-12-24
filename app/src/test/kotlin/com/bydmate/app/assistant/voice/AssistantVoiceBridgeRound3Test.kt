@@ -97,13 +97,29 @@ class AssistantVoiceBridgeRound3Test {
     }
 
     @Test
-    fun `QUESTION listen with follow-up 0 does not open a session`() {
+    fun `QUESTION listen with follow-up 0 still opens a session for the Stage window`() {
+        // Section 4.8.5: a QUESTION window is the app-question window and opens for its full
+        // windowMs regardless of the follow-up setting.
         harness.settings.setFollowUpSeconds(0)
         harness.port.sessionOpen = false
 
         harness.bridge.applyListening(ListeningOutput.Listen(ListeningMode.QUESTION, 15_000L))
 
-        assertTrue("follow-up 0 keeps the microphone closed", harness.port.openSessionCalls.isEmpty())
+        assertEquals(
+            listOf(ListeningMode.QUESTION to 15_000L),
+            harness.port.openSessionCalls.toList(),
+        )
+        assertTrue(harness.port.sessionOpen)
+    }
+
+    @Test
+    fun `CARD listen with follow-up 0 does not open a session`() {
+        harness.settings.setFollowUpSeconds(0)
+        harness.port.sessionOpen = false
+
+        harness.bridge.applyListening(ListeningOutput.Listen(ListeningMode.CARD, 30_000L))
+
+        assertTrue("follow-up 0 keeps the microphone closed for a card tap", harness.port.openSessionCalls.isEmpty())
         assertFalse(harness.port.sessionOpen)
     }
 

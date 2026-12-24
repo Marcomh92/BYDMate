@@ -9,6 +9,7 @@ import com.bydmate.app.data.local.dao.CounterSnapshotDao
 import com.bydmate.app.data.local.dao.IdleDrainDao
 import com.bydmate.app.data.local.dao.OdometerSampleDao
 import com.bydmate.app.data.local.dao.PlaceDao
+import com.bydmate.app.data.local.dao.ReminderDao
 import com.bydmate.app.data.local.dao.RuleDao
 import com.bydmate.app.data.local.dao.RuleLogDao
 import com.bydmate.app.data.local.dao.SettingsDao
@@ -26,6 +27,7 @@ import com.bydmate.app.data.local.entity.CounterSnapshotEntity
 import com.bydmate.app.data.local.entity.IdleDrainEntity
 import com.bydmate.app.data.local.entity.OdometerSampleEntity
 import com.bydmate.app.data.local.entity.PlaceEntity
+import com.bydmate.app.data.local.entity.ReminderEntity
 import com.bydmate.app.data.local.entity.RuleEntity
 import com.bydmate.app.data.local.entity.RuleLogEntity
 import com.bydmate.app.data.local.entity.SettingEntity
@@ -52,16 +54,17 @@ import com.bydmate.app.data.local.entity.VehicleWriteLogEntity
         VehicleWriteLogEntity::class,
         TripTombstoneEntity::class,
         TariffPeriodEntity::class,
-        CounterSnapshotEntity::class
+        CounterSnapshotEntity::class,
+        ReminderEntity::class
     ],
-    version = 25,
+    version = 26,
     exportSchema = true
 )
 abstract class AppDatabase : RoomDatabase() {
 
     companion object {
         /** Current Room schema version. Must match the @Database(version = ...) annotation above. */
-        const val SCHEMA_VERSION = 25
+        const val SCHEMA_VERSION = 26
 
         /** Room database file name in the app database directory. */
         const val FILE_NAME = "bydmate.db"
@@ -83,4 +86,5 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun tripTombstoneDao(): TripTombstoneDao
     abstract fun tariffPeriodDao(): TariffPeriodDao
     abstract fun counterSnapshotDao(): CounterSnapshotDao
+    abstract fun reminderDao(): ReminderDao
 }

@@ -133,11 +133,27 @@ sealed interface TurnInput {
         override fun driverSource(): String = prompt
     }
 
-    /** A proactive trigger (`SYSTEM`; reserved for future use). */
-    data class SystemTrigger(val text: String) : TurnInput {
+    /**
+     * A proactive trigger (`SYSTEM`, Section 4.8.5). [kind] and [attributes] become the Appendix B
+     * `<system_trigger>` attributes (for example `kind="leave_time" event="e1"`), [spokenTemplate]
+     * is the phrase recorded without a model call or the fallback of a composed round, and
+     * [composed] selects one LLM round without tools over that template.
+     */
+    data class SystemTrigger(
+        val text: String,
+        val kind: String? = null,
+        val attributes: Map<String, String> = emptyMap(),
+        val spokenTemplate: String? = null,
+        val composed: Boolean = false,
+        /** True when the phrase asks the driver something and opens the post-audio QUESTION window. */
+        val asksQuestion: Boolean = false,
+        /** Untrusted data blocks rendered as escaped `<untrusted>…</untrusted>` blocks after the body. */
+        val untrustedBlocks: List<String> = emptyList(),
+    ) : TurnInput {
         override val origin: TurnOrigin get() = TurnOrigin.SYSTEM
 
-        override fun driverInput(): TurnDriverInput = TurnDriverInput.SystemTrigger(text)
+        override fun driverInput(): TurnDriverInput =
+            TurnDriverInput.SystemTrigger(text, kind, attributes, untrustedBlocks)
 
         override fun driverSource(): String = text
     }
@@ -163,7 +179,24 @@ sealed interface TurnInput {
         /** A detached automation prompt. */
         fun automation(prompt: String): TurnInput = Automation(prompt)
 
-        /** A reserved proactive trigger. */
-        fun system(text: String): TurnInput = SystemTrigger(text)
+        /** A proactive trigger; see [SystemTrigger]. */
+        @Suppress("LongParameterList") // mirrors the Appendix B trigger fields on SystemTrigger
+        fun system(
+            text: String,
+            kind: String? = null,
+            attributes: Map<String, String> = emptyMap(),
+            spokenTemplate: String? = null,
+            composed: Boolean = false,
+            asksQuestion: Boolean = false,
+            untrustedBlocks: List<String> = emptyList(),
+        ): TurnInput = SystemTrigger(
+            text = text,
+            kind = kind,
+            attributes = attributes,
+            spokenTemplate = spokenTemplate,
+            composed = composed,
+            asksQuestion = asksQuestion,
+            untrustedBlocks = untrustedBlocks,
+        )
     }
 }

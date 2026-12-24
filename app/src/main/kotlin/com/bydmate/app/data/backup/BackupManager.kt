@@ -150,7 +150,9 @@ class BackupManager(
             // Same for the firmware voice duck marker, its last status (#353), today's ephemeral
             // day-memory exchanges (kept until that data is gone) and the earlier-today
             // conversation digests (Section 4.12). The v3 memory store in this file IS backed up.
-            "voice" to setOf(
+            // Device-bound v3 keys (link pairing and capability facts, calendar choices and the
+            // last car-off time, Section 4.13) come from AssistantSettings.BACKUP_EXCLUDED_KEYS.
+            "voice" to (setOf(
                 AudioCapture.KEY_PRE_DUCK_VOLUME,
                 AutoVoiceDuck.KEY_MARKER,
                 AutoVoiceDuck.KEY_LAST,
@@ -161,7 +163,7 @@ class BackupManager(
                 // Raw copy of an unreadable memory store: personal data that "Forget everything"
                 // removes, so it must not travel in an export.
                 MemoryStore.KEY_MEMORY_V3_CORRUPT,
-            ),
+            ) + AssistantSettings.BACKUP_EXCLUDED_KEYS),
         )
 
         internal fun isExcluded(patterns: Set<String>, key: String): Boolean =

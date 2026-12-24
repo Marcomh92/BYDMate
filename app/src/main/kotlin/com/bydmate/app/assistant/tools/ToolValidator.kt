@@ -198,6 +198,7 @@ internal object RuleValidator {
                 is ToolValidationRule.ExactlyOneOf -> checkExactlyOne(rule, raw)
                 is ToolValidationRule.AtMostOneOf -> checkAtMostOne(rule, raw)
                 is ToolValidationRule.OnlyWith -> checkOnlyWith(rule, raw)
+                is ToolValidationRule.RequiredWhen -> checkRequiredWhen(rule, raw)
             }
         }
     }
@@ -223,6 +224,18 @@ internal object RuleValidator {
             invalid("Parameter \"${rule.field}\" can only be used together with \"${rule.other}\".")
         }
     }
+
+    private fun checkRequiredWhen(rule: ToolValidationRule.RequiredWhen, raw: JSONObject) {
+        if (!isPresent(rule.whenField, raw)) return
+        val whenValue = raw.opt(rule.whenField)
+        if (whenValue !is String || whenValue !in rule.values) return
+        if (!isPresent(rule.field, raw)) {
+            invalid("Parameter \"${rule.field}\" is required when \"${rule.whenField}\" is ${describeValues(rule.values)}.")
+        }
+    }
+
+    private fun describeValues(values: List<String>): String =
+        if (values.size == 1) "\"${values.single()}\"" else "one of: ${values.joinToString(", ")}"
 
     private fun isSatisfied(alternative: ToolValidationRule.Alternative, raw: JSONObject): Boolean =
         if (alternative.mustBeTrue) raw.opt(alternative.field) == true else isPresent(alternative.field, raw)

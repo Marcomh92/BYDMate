@@ -302,9 +302,10 @@ class SessionTranscriptRecorder internal constructor(
         if (result.ok) return@guarded
         val name = SessionTranscriptSanitizer.sanitizeText(call.name, SessionTranscriptLimits.MAX_ID_CHARS)
         val callId = SessionTranscriptSanitizer.sanitizeText(call.id, SessionTranscriptLimits.MAX_ID_CHARS)
-        val args = SessionTranscriptSanitizer.redactArguments(call.name, call.argumentsJson)
+        val linkContent = PhoneContentPolicy.isLinkContentTool(call.name, call.argumentsJson, result.json)
+        val args = transcriptArguments(call.name, call.argumentsJson, linkContent)
         val status = SessionTranscriptSanitizer.sanitizeText(result.status, SessionTranscriptLimits.MAX_ID_CHARS)
-        val resultText = SessionTranscriptSanitizer.sanitizeText(result.json)
+        val resultText = transcriptResult(result.json, linkContent)
         val idRedacted = callId.redacted || name.redacted
         val contentRedacted = args.redacted || resultText.redacted || status.redacted
         val tool = TranscriptTool(
@@ -607,9 +608,10 @@ class SessionTranscriptRecorder internal constructor(
 
     private fun buildTurn(input: TurnInput, output: TurnOutput, pending: PendingForTurn, now: Long): TranscriptTurn {
         val trace = output.trace
-        val inputBlock = buildInput(input, pending.userLine, pending.userLineRedacted)
-        val llmOutput = buildLlmOutput(output, pending.rounds)
         val tools = mergeTools(output, pending.tools)
+        val linkContent = PhoneContentPolicy.turnTouchedLinkContent(input, output) || tools.any(::isLinkContentToolRecord)
+        val inputBlock = redactIfLinkContent(buildInput(input, pending.userLine, pending.userLineRedacted), linkContent)
+        val llmOutput = redactIfLinkContent(buildLlmOutput(output, pending.rounds), linkContent)
         val errors = buildErrors(output, pending.rounds, pending.errors, now)
         val safety = trace.safetyDecisions.map(::toSafetyDecision).takeLast(SessionTranscriptLimits.MAX_SAFETY_DECISIONS)
         val bodyRedacted = llmOutput.redacted || tools.any { it.redacted } || errors.any { it.redacted }
@@ -727,9 +729,10 @@ class SessionTranscriptRecorder internal constructor(
     private fun toTranscriptTool(outcome: TurnToolOutcome): TranscriptTool {
         val name = SessionTranscriptSanitizer.sanitizeText(outcome.name, SessionTranscriptLimits.MAX_ID_CHARS)
         val callId = SessionTranscriptSanitizer.sanitizeText(outcome.callId, SessionTranscriptLimits.MAX_ID_CHARS)
-        val args = SessionTranscriptSanitizer.redactArguments(outcome.name, outcome.argumentsJson)
+        val linkContent = PhoneContentPolicy.isLinkContentTool(outcome.name, outcome.argumentsJson, outcome.resultJson)
+        val args = transcriptArguments(outcome.name, outcome.argumentsJson, linkContent)
         val status = SessionTranscriptSanitizer.sanitizeText(outcome.status, SessionTranscriptLimits.MAX_ID_CHARS)
-        val result = SessionTranscriptSanitizer.sanitizeText(outcome.resultJson)
+        val result = transcriptResult(outcome.resultJson, linkContent)
         val idRedacted = callId.redacted || name.redacted
         val contentRedacted = args.redacted || result.redacted || status.redacted
         return TranscriptTool(
@@ -750,8 +753,9 @@ class SessionTranscriptRecorder internal constructor(
     private fun toTraceTool(call: ToolCallTrace): TranscriptTool {
         val name = SessionTranscriptSanitizer.sanitizeText(call.name, SessionTranscriptLimits.MAX_ID_CHARS)
         val status = SessionTranscriptSanitizer.sanitizeText(call.status, SessionTranscriptLimits.MAX_ID_CHARS)
-        val args = SessionTranscriptSanitizer.sanitizeText(call.args)
-        val redactedArgs = call.name.lowercase(Locale.ROOT) in SessionTranscriptSanitizer.REDACTED_ARG_TOOLS
+        val linkContent = PhoneContentPolicy.isLinkContentTool(call.name, call.args, null)
+        val args = transcriptArguments(call.name, call.args, linkContent)
+        val redactedArgs = call.name.lowercase(Locale.ROOT) in SessionTranscriptSanitizer.REDACTED_ARG_TOOLS || linkContent
         val redactedText = args.redacted || name.redacted || status.redacted
         return TranscriptTool(
             name = name.text,
@@ -856,26 +860,72 @@ class SessionTranscriptRecorder internal constructor(
         }
     }
 
-    /** Appends [sanitized] to the latest turn's TTS lines (audio or displayed) of [chain]. */
+    /**
+     * Appends [sanitized] to the latest turn's TTS lines (audio or displayed) of [chain]. A line
+     * spoken for a turn that touched link content (a read-out) is stored as the content-free
+     * [PhoneContentPolicy.OMITTED] marker instead (Section 4.10, item 18).
+     */
     private fun appendReplyLineLocked(chain: SessionTranscript, sanitized: SanitizedText, spoken: Boolean) {
         val index = chain.turns.lastIndex
         if (index < 0) return
         val turn = chain.turns[index]
+        val line = if (isLinkContentTurn(turn)) SanitizedText(PhoneContentPolicy.OMITTED, redacted = true) else sanitized
         val tts = if (spoken) {
             turn.tts.copy(
-                spoken = (turn.tts.spoken + sanitized.text).takeLast(SessionTranscriptLimits.MAX_LINES),
-                redacted = turn.tts.redacted || sanitized.redacted,
+                spoken = (turn.tts.spoken + line.text).takeLast(SessionTranscriptLimits.MAX_LINES),
+                redacted = turn.tts.redacted || line.redacted,
             )
         } else {
             turn.tts.copy(
-                displayed = (turn.tts.displayed + sanitized.text).takeLast(SessionTranscriptLimits.MAX_LINES),
-                redacted = turn.tts.redacted || sanitized.redacted,
+                displayed = (turn.tts.displayed + line.text).takeLast(SessionTranscriptLimits.MAX_LINES),
+                redacted = turn.tts.redacted || line.redacted,
             )
         }
-        val updatedTurn = turn.copy(tts = tts, redacted = turn.redacted || sanitized.redacted)
+        val updatedTurn = turn.copy(tts = tts, redacted = turn.redacted || line.redacted)
         val turns = chain.turns.toMutableList().also { it[index] = updatedTurn }
         store.publish(chain.copy(turns = turns))
     }
+
+    /** Tool arguments for the transcript: a link-content call stores only the marker with its length. */
+    private fun transcriptArguments(name: String, argumentsJson: String, linkContent: Boolean): SanitizedText =
+        if (linkContent) {
+            SanitizedText(PhoneContentPolicy.omittedWithLength(argumentsJson), redacted = true)
+        } else {
+            SessionTranscriptSanitizer.redactArguments(name, argumentsJson)
+        }
+
+    /** Tool result for the transcript: a link-content call stores only the marker with its length. */
+    private fun transcriptResult(resultJson: String, linkContent: Boolean): SanitizedText =
+        if (linkContent) {
+            SanitizedText(PhoneContentPolicy.omittedWithLength(resultJson), redacted = true)
+        } else {
+            SessionTranscriptSanitizer.sanitizeText(resultJson)
+        }
+
+    /** True when a stored tool record was a link-content call (its arguments or result hold the marker). */
+    private fun isLinkContentToolRecord(tool: TranscriptTool): Boolean =
+        tool.argumentsJson.startsWith(PhoneContentPolicy.OMITTED) || tool.resultJson.startsWith(PhoneContentPolicy.OMITTED)
+
+    /** True when the turn touched link content and its text fields were replaced by the marker. */
+    private fun isLinkContentTurn(turn: TranscriptTurn): Boolean =
+        turn.input.text == PhoneContentPolicy.OMITTED || turn.tools.any(::isLinkContentToolRecord)
+
+    /** For a link-content turn the input text is stored as the content-free marker (Section 4.10, item 18). */
+    private fun redactIfLinkContent(block: TranscriptInput, linkContent: Boolean): TranscriptInput =
+        if (linkContent) block.copy(text = PhoneContentPolicy.OMITTED, redacted = true) else block
+
+    /** For a link-content turn the reply, unspoken texts and reasoning are stored as the marker. */
+    private fun redactIfLinkContent(block: TranscriptLlmOutput, linkContent: Boolean): TranscriptLlmOutput =
+        if (linkContent) {
+            block.copy(
+                text = PhoneContentPolicy.OMITTED,
+                unspoken = block.unspoken.map { PhoneContentPolicy.OMITTED },
+                reasoning = block.reasoning.map { PhoneContentPolicy.OMITTED },
+                redacted = true,
+            )
+        } else {
+            block
+        }
 
     /** Index of the turn with [turnId]; the newest turn when detached (null), -1 when unknown. */
     private fun turnIndexFor(chain: SessionTranscript, turnId: Long?): Int {

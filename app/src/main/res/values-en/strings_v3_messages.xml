@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <!-- Assistant v3 head-unit messages (Section 4.6). EN counterpart of
+         values/strings_v3_messages.xml. No user-facing strings of its own; see the RU
+         file for where the visible text lives. -->
+</resources>

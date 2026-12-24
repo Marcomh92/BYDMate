@@ -25,20 +25,30 @@ class PlaceTravelTime @Inject constructor(
     /** Test seam for cache timestamps. */
     internal var nowMs: () -> Long = { System.currentTimeMillis() }
 
-    /** Travel estimate from [origin] to [destination]; [mapsApiKey] is read live by the caller. */
+    /**
+     * Travel estimate from [origin] to [destination]; [mapsApiKey] is read live by the caller.
+     *
+     * A non-null [departureEpochMs] (Section 4.4.4) asks Routes for a traffic-aware estimate at
+     * that departure time; the result then bypasses the cache and reports
+     * [TravelEstimate.trafficNow] when the backend instead answered for the current time.
+     */
     internal suspend fun estimate(
         origin: RouteAnchor?,
         destination: RouteAnchor,
         mapsApiKey: String,
+        departureEpochMs: Long? = null,
     ): TravelEstimate {
         if (origin == null) return TravelEstimate(basis = TravelBasis.DISTANCE_UNKNOWN)
         val hasKey = mapsApiKey.isNotBlank()
+        if (departureEpochMs != null && hasKey) {
+            return departureEstimate(origin, destination, mapsApiKey, departureEpochMs)
+        }
         val key = cacheKey(origin, destination, hasKey)
         cache.getTravel(key, nowMs())?.let { return it }
         val estimate = if (hasKey) {
             val leg = routes.measure(origin, destination, via = null, apiKey = mapsApiKey).getOrNull()
             if (leg != null) {
-                TravelEstimate(leg.seconds, leg.meters, TravelBasis.TRAFFIC_AWARE)
+                TravelEstimate(leg.seconds, leg.meters, TravelBasis.TRAFFIC_AWARE, trafficNow = leg.trafficNow)
             } else {
                 straightLine(origin, destination)
             }
@@ -47,6 +57,31 @@ class PlaceTravelTime @Inject constructor(
         }
         cache.putTravel(key, nowMs(), estimate)
         return estimate
+    }
+
+    private suspend fun departureEstimate(
+        origin: RouteAnchor,
+        destination: RouteAnchor,
+        mapsApiKey: String,
+        departureEpochMs: Long,
+    ): TravelEstimate {
+        val leg = routes.measure(
+            origin,
+            destination,
+            via = null,
+            apiKey = mapsApiKey,
+            departureEpochMs = departureEpochMs,
+        ).getOrNull()
+        return if (leg != null) {
+            TravelEstimate(
+                seconds = leg.seconds,
+                meters = leg.meters,
+                basis = TravelBasis.TRAFFIC_AWARE,
+                trafficNow = leg.trafficNow,
+            )
+        } else {
+            straightLine(origin, destination)
+        }
     }
 
     private fun straightLine(origin: RouteAnchor, destination: RouteAnchor): TravelEstimate {

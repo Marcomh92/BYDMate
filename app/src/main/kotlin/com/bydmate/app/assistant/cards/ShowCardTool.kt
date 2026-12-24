@@ -46,7 +46,8 @@ enum class ShowCardStatus {
 
 /**
  * `show_card{ref, image_ref?}`: stages the entity card for a place, charger, contact, weather
- * report, or the active route with `"route"` (Sections 4.7 and 4.11; Appendix A).
+ * report, calendar event (`e`), reminder (`r`), message card for a thread (`t`), or the active
+ * route with `"route"` (Sections 4.7, 4.11 and 4.12; Appendix A).
  *
  * The optional `image_ref` is an opaque ref returned by `web_search` with `kind:"image"`; it is
  * attached to [EntityCard.imageRef] on the staged card and resolved through [ImageRefStore]
@@ -86,10 +87,11 @@ class ShowCardTool(
     override val name: String = "show_card"
 
     override val description: String =
-        "Show the card for something you found: a place, charger, contact or weather ref, or \"route\" for the " +
-            "active route. Include your spoken reply in the same response as this call; a card call without it " +
-            "wastes a round. Its buttons (Navigate, Call, Add stop) work on their own. Optionally pass " +
-            "image_ref from web_search kind image to show one image on the card."
+        "Show the card for something you found: a place, charger, contact or weather ref, an event (e), reminder " +
+            "(r) or message thread (t) ref, or \"route\" for the active route. Include your spoken reply in the " +
+            "same response as this call; a card call without it wastes a round. Its buttons (Navigate, Call, " +
+            "Add stop) work on their own. Optionally pass image_ref from web_search kind image to show one image " +
+            "on the card."
 
     override val schema: ToolSchema = ToolSchema {
         string("ref")
@@ -124,9 +126,14 @@ class ShowCardTool(
         val stored = store.get(ref) ?: return ToolResult.invalidArgs(unknownRefHint(ref.value))
         if (stored is Entity.Address) return ToolResult.invalidArgs(addressRefHint(ref.value))
         val entity = upgradeIfSummary(stored, store)
-        val card = factory.card(stager.nextCardId(), entity) ?: return ToolResult.invalidArgs(addressRefHint(ref.value))
+        val cardId = stager.nextCardId()
+        val card: CardSpec = when (entity) {
+            is Entity.Thread -> factory.messageCard(cardId, entity).copy(imageRef = imageRef)
+            else -> factory.card(cardId, entity)?.copy(imageRef = imageRef)
+                ?: return ToolResult.invalidArgs(addressRefHint(ref.value))
+        }
         return stageCardWithImageRefs(
-            card = card.copy(imageRef = imageRef),
+            card = card,
             stager = stager,
             status = ShowCardStatus.STAGED,
             imageRefs = imageStore,
@@ -213,7 +220,8 @@ private const val NO_ROUTE_HINT = "No route is active; there is no route card to
 private const val ROUTE_UNKNOWN_HINT =
     "The active route state is unavailable right now; do not claim whether a route is active."
 private const val VALID_REFS_HINT =
-    "show_card takes a place ref (p), charger ref (p), contact ref (c), weather ref (w), or \"route\"."
+    "show_card takes a place ref (p), charger ref (p), contact ref (c), weather ref (w), event ref (e), " +
+        "reminder ref (r), message thread ref (t), or \"route\"."
 
 private fun malformedRefHint(raw: String): String =
     "\"${raw.take(MAX_ECHOED_REF_CHARS)}\" is not a valid ref. $VALID_REFS_HINT"

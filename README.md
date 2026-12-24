@@ -1189,7 +1189,9 @@ autoservice (command writes) ←  AutomationEngine   ←  Rules (Room DB)
 
 | Feature | Destination | What is sent | When active |
 |---|---|---|---|
-| Voice agent (LLM) | OpenRouter / Google / OpenCode Go (`opencode.ai`) / your own server | command text, vehicle state (SOC, climate, etc.), GPS coordinates for navigation requests | only after setting up a provider |
+| Voice agent (LLM) | OpenRouter / Google / OpenCode Go (`opencode.ai`) / your own server | command text, vehicle state (SOC, climate, etc.), GPS coordinates for navigation requests; with a paired phone: calendar event titles/places (and, per the "Message text for the AI" setting, message text only when you ask what a message says) | only after setting up a provider; phone content only with the phone paired and the matching capability allowed in Settings → Assistant → Phone link |
+| Phone link (BYDMate Link app on your phone) | your paired phone over Bluetooth (no internet) | calendar, message routing, call history/control requests; the phone sends back only what the link protocol defines | only with BYDMate Link paired on the phone; message/calendar/call-log content stays in the car's memory and is never written to backups or stored files (see Settings → Assistant → Phone link) |
+| Reading messages aloud with an online voice | your chosen online voice provider | the exact message text being read aloud | only if an online assistant voice is chosen **and** "Read messages with the offline voice" is off (Settings → Assistant → Messages); with it on, message text never leaves the car |
 | Agent web search | Brave / Exa / OpenRouter | search query text | a key is entered and the agent called the tool |
 | Weather (agent) | Open-Meteo | GPS coordinates or a place name (geocoding) | the agent called the tool |
 | Charging stations (agent) | Overpass (overpass-api.de, overpass.openstreetmap.fr); for Belarus also beta.by and Malanka | GPS coordinates go to Overpass; from beta.by and Malanka the common station list is downloaded, coordinates do not go there | the agent called the tool |

@@ -30,11 +30,16 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
+import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.Bookmarks
+import androidx.compose.material.icons.outlined.CalendarMonth
+import androidx.compose.material.icons.outlined.Call
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.CloudOff
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.Message
+import androidx.compose.material.icons.outlined.PhoneAndroid
 import androidx.compose.material.icons.outlined.RestartAlt
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.Card
@@ -96,6 +101,11 @@ private enum class AssistantPage(val subpage: String?) {
     BUTTON(SettingsSearchIndex.SUBPAGE_ASSISTANT_BUTTON),
     MEMORY(SettingsSearchIndex.SUBPAGE_ASSISTANT_MEMORY),
     MORE(SettingsSearchIndex.SUBPAGE_ASSISTANT_MORE),
+    PHONE_LINK(SettingsSearchIndex.SUBPAGE_ASSISTANT_PHONE_LINK),
+    CALENDAR(SettingsSearchIndex.SUBPAGE_ASSISTANT_CALENDAR),
+    MESSAGES(SettingsSearchIndex.SUBPAGE_ASSISTANT_MESSAGES),
+    CALLS(SettingsSearchIndex.SUBPAGE_ASSISTANT_CALLS),
+    PROACTIVE(SettingsSearchIndex.SUBPAGE_ASSISTANT_PROACTIVE),
     ;
 
     companion object {
@@ -218,6 +228,37 @@ internal fun VoiceSettingsContent(
                 icon = Icons.Outlined.Tune,
                 onClick = { openPage(AssistantPage.MORE) },
             )
+            SectionHeader(text = stringResource(R.string.settings_v3_nav_section_title))
+            AssistantNavRow(
+                title = stringResource(R.string.settings_v3_nav_phone_link_title),
+                hint = stringResource(R.string.settings_v3_nav_phone_link_hint),
+                icon = Icons.Outlined.PhoneAndroid,
+                onClick = { openPage(AssistantPage.PHONE_LINK) },
+            )
+            AssistantNavRow(
+                title = stringResource(R.string.settings_v3_nav_calendar_title),
+                hint = stringResource(R.string.settings_v3_nav_calendar_hint),
+                icon = Icons.Outlined.CalendarMonth,
+                onClick = { openPage(AssistantPage.CALENDAR) },
+            )
+            AssistantNavRow(
+                title = stringResource(R.string.settings_v3_nav_messages_title),
+                hint = stringResource(R.string.settings_v3_nav_messages_hint),
+                icon = Icons.Outlined.Message,
+                onClick = { openPage(AssistantPage.MESSAGES) },
+            )
+            AssistantNavRow(
+                title = stringResource(R.string.settings_v3_nav_calls_title),
+                hint = stringResource(R.string.settings_v3_nav_calls_hint),
+                icon = Icons.Outlined.Call,
+                onClick = { openPage(AssistantPage.CALLS) },
+            )
+            AssistantNavRow(
+                title = stringResource(R.string.settings_v3_nav_proactive_title),
+                hint = stringResource(R.string.settings_v3_nav_proactive_hint),
+                icon = Icons.Outlined.AutoAwesome,
+                onClick = { openPage(AssistantPage.PROACTIVE) },
+            )
         }
         AssistantPage.LANGUAGE -> AssistantLanguagePage(
             state = state,
@@ -263,6 +304,29 @@ internal fun VoiceSettingsContent(
             onNavigateToVoiceJournal = onNavigateToVoiceJournal,
             onNavigateToSessionTranscripts = onNavigateToSessionTranscripts,
             onNavigateToAgentChat = onNavigateToAgentChat,
+        )
+        AssistantPage.PHONE_LINK -> SettingsPhoneLinkPage(
+            onBack = { openPage(AssistantPage.MAIN) },
+        )
+        AssistantPage.CALENDAR -> AssistantCalendarPage(
+            state = state,
+            viewModel = viewModel,
+            onBack = { openPage(AssistantPage.MAIN) },
+        )
+        AssistantPage.MESSAGES -> AssistantMessagesPage(
+            state = state,
+            viewModel = viewModel,
+            onBack = { openPage(AssistantPage.MAIN) },
+        )
+        AssistantPage.CALLS -> AssistantCallsPage(
+            state = state,
+            viewModel = viewModel,
+            onBack = { openPage(AssistantPage.MAIN) },
+        )
+        AssistantPage.PROACTIVE -> AssistantProactivePage(
+            state = state,
+            viewModel = viewModel,
+            onBack = { openPage(AssistantPage.MAIN) },
         )
     }
 }

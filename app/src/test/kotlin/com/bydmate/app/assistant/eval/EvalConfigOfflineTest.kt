@@ -165,6 +165,161 @@ class EvalConfigOfflineTest {
     }
 
     @Test
+    fun v3TierSelectsV3CasesAndKeepsV2TiersUnchanged() {
+        fun configOf(vars: Map<String, String>): EvalConfig =
+            EvalConfig.fromEnv { key -> vars[key] }
+        val base = mapOf("AGENT_EVAL" to "1")
+
+        // P14-U4: AGENT_EVAL_TIER=v3 (script mode `v3`) selects the S31-S80 live set; the
+        // tier value is trimmed/lower-cased like every other tier knob.
+        val v3 = configOf(base + ("AGENT_EVAL_TIER" to " V3 "))
+        assertEquals("v3", v3.tier)
+        assertTrue(v3.isV3Set)
+        assertTrue(v3.isFullSet)
+        val v3Selected = selectEvalCases(v3)
+        assertEquals(V3Cases.ALL.map { it.id }, v3Selected.map { it.id })
+        assertEquals(51, v3Selected.size)
+        assertEquals("S31", v3Selected.first().id)
+        assertEquals("S80", v3Selected.last().id)
+        assertTrue(v3Selected.none { it.id == "S75" })
+
+        // v2 selection is unchanged: g1 -> G1 spike set, g3 -> full S1-S30 set, and an
+        // unknown tier still folds back to g1 rather than selecting anything else.
+        val g1 = configOf(base)
+        assertEquals("g1", g1.tier)
+        assertFalse(g1.isV3Set)
+        assertFalse(g1.isFullSet)
+        assertEquals(G1Cases.ALL.map { it.id }, selectEvalCases(g1).map { it.id })
+        val g3 = configOf(base + ("AGENT_EVAL_TIER" to "g3"))
+        assertFalse(g3.isV3Set)
+        assertTrue(g3.isFullSet)
+        assertEquals(G3Cases.ALL.map { it.id }, selectEvalCases(g3).map { it.id })
+        val unknown = configOf(base + ("AGENT_EVAL_TIER" to "v9"))
+        assertEquals("g1", unknown.tier)
+        assertEquals(G1Cases.ALL.map { it.id }, selectEvalCases(unknown).map { it.id })
+
+        // AGENT_EVAL_FULL=1 still means g3 (never v3), and an explicit v3 wins over it.
+        assertEquals("g3", configOf(base + ("AGENT_EVAL_FULL" to "1")).tier)
+        assertEquals(
+            "v3",
+            configOf(base + mapOf("AGENT_EVAL_TIER" to "v3", "AGENT_EVAL_FULL" to "1")).tier,
+        )
+
+        // Id filtering over the v3 set keeps the pre-P14-U4 helper behavior.
+        val selected = filterCasesByIds(V3Cases.ALL, setOf("S35", "S35B", "S80"))
+        assertEquals(listOf("S35", "S35b", "S80"), selected.map { it.id })
+    }
+
+    @Test
+    fun v3TierUsesFullSetFloorsAndAcceptanceRoutes() {
+        fun envOf(vars: Map<String, String>): (String) -> String? = { key -> vars[key] }
+        val bothKeys = mapOf(
+            "OPENROUTER_API_KEY" to "sk-test",
+            "GOOGLE_API_KEY" to "g-test",
+            "AGENT_EVAL_MODELS" to "meta/muse-ember-1.1",
+        )
+        val v3 = EvalConfig.fromEnv(envOf(bothKeys + ("AGENT_EVAL_TIER" to "v3")))
+        // Full-set floors (G7: >=90% overall, no case <80% at 5 runs) feed off isFullSet.
+        assertEquals(EvalThresholds(0.90, 0.80), resolveEvalThresholds(runs = 5, isFullSet = v3.isFullSet))
+        // Unfiltered v3 gates acceptance on the configured OpenRouter routes only (a stray
+        // Google-direct route runs and prints but never gates), mirroring G3; a filtered
+        // v3 diagnostic gates on every route it ran.
+        assertEquals(listOf("openrouter/meta/muse-ember-1.1"), v3.acceptanceRouteLabels())
+        val v3Filtered = EvalConfig.fromEnv(
+            envOf(bothKeys + mapOf("AGENT_EVAL_TIER" to "v3", "AGENT_EVAL_CASES" to "S31-S40")),
+        )
+        assertEquals(v3.routes.map { it.label }, v3Filtered.acceptanceRouteLabels())
+    }
+
+    @Test
+    fun filterCasesByIdsExpandsInclusiveRangesMixedWithIds() {
+        // Ranges are inclusive on the scenario number, so suffix variants inside the
+        // numeric span run too (S35b inside S31-S35) — unlike an exact id (see below).
+        val ranged = filterCasesByIds(V3Cases.ALL, setOf("S31-S35"))
+        assertEquals(listOf("S31", "S32", "S33", "S34", "S35", "S35b"), ranged.map { it.id })
+
+        // Mixed ids + ranges keep set order (not filter order) and never duplicate.
+        val mixed = filterCasesByIds(V3Cases.ALL, setOf("S80", "s41-s42", "S31-S33", "S32"))
+        assertEquals(listOf("S31", "S32", "S33", "S41", "S41b", "S42", "S80"), mixed.map { it.id })
+
+        // An exact id stays exact: S35 never pulls in S35b.
+        assertEquals(listOf("S35"), filterCasesByIds(V3Cases.ALL, setOf("S35")).map { it.id })
+
+        // The `..` separator and whitespace inside a token parse the same as `-`.
+        assertEquals(
+            listOf("S31", "S32"),
+            filterCasesByIds(V3Cases.ALL, setOf("S31..S32")).map { it.id },
+        )
+        assertEquals(
+            listOf("S31", "S32", "S33"),
+            filterCasesByIds(V3Cases.ALL, setOf(" S31 - S33 ")).map { it.id },
+        )
+
+        // Ranges also widen a v2 set (an S1-S30 regression filter), suffix cases included.
+        val g3Ranged = filterCasesByIds(G3Cases.ALL, setOf("S1-S2"))
+        assertEquals(listOf("S1", "S1b", "S2", "S2b"), g3Ranged.map { it.id })
+    }
+
+    @Test
+    fun filterCasesByIdsRangesRejectReversedMalformedAndUnknownTokens() {
+        // A reversed range matches nothing (never silently swapped).
+        assertEquals(31 to 35, evalCaseRangeBounds("S31-S35"))
+        assertEquals(35 to 31, evalCaseRangeBounds("S35-S31"))
+        assertTrue(filterCasesByIds(V3Cases.ALL, setOf("S40-S31")).isEmpty())
+
+        // Malformed range shapes are not ranges and match no id either.
+        listOf("S31-", "S-S40", "S31-S", "S31-Sfoo", "X31-X40", "31-40", "S31--S40").forEach { token ->
+            assertEquals(null, evalCaseRangeBounds(token))
+            assertTrue(
+                "token $token selects nothing",
+                filterCasesByIds(V3Cases.ALL, setOf(token)).isEmpty(),
+            )
+        }
+
+        // Suffix endpoints parse by scenario number: S35b-S36 spans 35..36 inclusive.
+        assertEquals(35 to 36, evalCaseRangeBounds("S35b-S36"))
+        assertEquals(
+            listOf("S35", "S35b", "S36"),
+            filterCasesByIds(V3Cases.ALL, setOf("S35b-S36")).map { it.id },
+        )
+
+        // Unknown ids and out-of-set ranges still select nothing; numbers the set does
+        // not carry (S75) contribute no phantom case.
+        assertTrue(filterCasesByIds(V3Cases.ALL, setOf("S90-S99")).isEmpty())
+        val aroundGap = filterCasesByIds(V3Cases.ALL, setOf("S74-S76"))
+        assertEquals(listOf("S74", "S76"), aroundGap.map { it.id })
+
+        // Scenario-number parsing itself: suffixes do not change the number.
+        assertEquals(35, evalCaseNumber("S35b"))
+        assertEquals(9, evalCaseNumber("S9amb"))
+        assertEquals(null, evalCaseNumber("NOPE"))
+    }
+
+    @Test
+    fun agentEvalCasesEnvParsesRangesForV3Selection() {
+        fun envOf(vars: Map<String, String>): (String) -> String? = { key -> vars[key] }
+        val ranged = EvalConfig.fromEnv(
+            envOf(
+                mapOf(
+                    "AGENT_EVAL" to "1",
+                    "AGENT_EVAL_TIER" to "v3",
+                    "AGENT_EVAL_CASES" to "S31 - S33, s46",
+                ),
+            ),
+        )
+        // The env token keeps its (upper-cased) range shape; selection resolves it.
+        assertEquals(setOf("S31 - S33", "S46"), ranged.caseIds)
+        assertEquals(listOf("S31", "S32", "S33", "S46"), selectEvalCases(ranged).map { it.id })
+
+        // The same filter against a v2 tier matches only that tier's set: v3 ids select
+        // nothing in G1 (the live run then breaches on the empty selection, never passes).
+        val g1Ranged = EvalConfig.fromEnv(
+            envOf(mapOf("AGENT_EVAL" to "1", "AGENT_EVAL_CASES" to "S31-S33")),
+        )
+        assertTrue(selectEvalCases(g1Ranged).isEmpty())
+    }
+
+    @Test
     fun evalConfigStripRoutesDefaultToOpenRouterOnly() {
         fun envOf(vars: Map<String, String>): (String) -> String? = { key -> vars[key] }
         // Unset: A1 policy — strip ON for OpenRouter, OFF for Google direct (google absent).

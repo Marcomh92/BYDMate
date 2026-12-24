@@ -21,6 +21,8 @@ import com.bydmate.app.voice.VoiceAudioPrefs
 import com.bydmate.app.voice.VoiceLanguage
 import com.bydmate.app.voice.online.SttProviderCatalog
 import java.util.Locale
+import kotlin.math.abs
+import org.json.JSONObject
 
 /** Reasoning effort sent as provider extras (`assistant_reasoning_effort`, Section 4.20). */
 enum class ReasoningEffort(val wire: String) {
@@ -76,8 +78,84 @@ enum class AssistantCardPosition(val wire: String) {
     }
 }
 
+/** Detail level of one calendar's events in model views (`assistant_calendar_detail_levels`). */
+enum class CalendarDetailLevel(val wire: String) {
+    FULL("full"),
+    TIME_PLACE("time_place"),
+    BUSY("busy");
+
+    companion object {
+        /** Maps a stored wire value to a level; blank or unknown values fall back to [FULL]. */
+        fun fromWire(value: String?): CalendarDetailLevel =
+            entries.firstOrNull { it.wire == value?.trim()?.lowercase(Locale.ROOT) } ?: FULL
+    }
+}
+
+/** What message text reaches the model (`assistant_messages_ai_text`, AV-18). */
+enum class MessagesAiText(val wire: String) {
+    ON_REQUEST("on_request"),
+    ALWAYS("always"),
+    NEVER("never");
+
+    companion object {
+        /** Maps a stored wire value to a policy; blank or unknown values fall back to [ON_REQUEST]. */
+        fun fromWire(value: String?): MessagesAiText =
+            entries.firstOrNull { it.wire == value?.trim()?.lowercase(Locale.ROOT) } ?: ON_REQUEST
+    }
+}
+
+/** How group chats appear on the notification strip (`assistant_messages_groups`). */
+enum class MessagesGroups(val wire: String) {
+    SHOW("show"),
+    SILENT("silent"),
+    IGNORE("ignore");
+
+    companion object {
+        /** Maps a stored wire value to a mode; blank or unknown values fall back to [SHOW]. */
+        fun fromWire(value: String?): MessagesGroups =
+            entries.firstOrNull { it.wire == value?.trim()?.lowercase(Locale.ROOT) } ?: SHOW
+    }
+}
+
 /**
- * Typed access to the assistant settings (Section 4.20).
+ * When the proactive drive-start briefing runs (`assistant_proactive_briefing`); every proactive
+ * feature is off by default.
+ */
+enum class ProactiveBriefing(val wire: String) {
+    OFF("off"),
+    FIRST_DRIVE("first_drive"),
+    EVERY_DRIVE("every_drive");
+
+    companion object {
+        /** Maps a stored wire value to a mode; blank or unknown values fall back to [OFF]. */
+        fun fromWire(value: String?): ProactiveBriefing =
+            entries.firstOrNull { it.wire == value?.trim()?.lowercase(Locale.ROOT) } ?: OFF
+    }
+}
+
+/** When the drive-start briefing plays (`assistant_proactive_briefing_when`). */
+enum class BriefingWhen(val wire: String) {
+    AT_START("at_start"),
+    WHEN_MOVING("when_moving");
+
+    companion object {
+        /** Maps a stored wire value to a moment; blank or unknown values fall back to [AT_START]. */
+        fun fromWire(value: String?): BriefingWhen =
+            entries.firstOrNull { it.wire == value?.trim()?.lowercase(Locale.ROOT) } ?: AT_START
+    }
+}
+
+/** One item of the drive-start briefing (`assistant_proactive_briefing_items`); the time is always included. */
+enum class BriefingItem(val wire: String) {
+    WEATHER("weather"),
+    AGENDA("agenda"),
+    REMINDERS("reminders"),
+    BATTERY("battery"),
+    MESSAGES("messages"),
+}
+
+/**
+ * Typed access to the assistant settings (Section 4.20 and Section 4.13).
  *
  * All new keys live in the `voice` SharedPreferences file; kept keys that already lived in the
  * Room settings table (`google_model`, `poi_source`, API keys, LLM connection slots, connector,
@@ -90,11 +168,12 @@ enum class AssistantCardPosition(val wire: String) {
  *
  * Model-facing settings (AV-15): [modelFacingSignature] snapshots every setting that shapes the
  * session's system messages (reply style, proactive memory, cards on/off, language, persona
- * name/character/gender and "Earlier today"). [ConversationStore] compares it on every turn and
- * starts a new conversation when it changed, so those settings apply from the next conversation
- * while every other setting applies immediately.
+ * name/character/gender, "Earlier today" and the v3 capability, text-policy and read-back
+ * settings). [ConversationStore] compares it on every turn and starts a new conversation when
+ * it changed, so those settings apply from the next conversation while every other setting
+ * applies immediately.
  */
-@Suppress("TooManyFunctions") // typed getters and setters for every Section 4.20 key
+@Suppress("TooManyFunctions", "LargeClass") // typed getters and setters for every Section 4.20 and 4.13 key
 class AssistantSettings(
     private val prefs: SharedPreferences,
     private val settingsRepository: SettingsRepository? = null,
@@ -269,6 +348,16 @@ class AssistantSettings(
         append(";persona=").append(agentPersona().id)
         append(";gender=").append(if (agentGender() == TtsGender.FEMALE) "f" else "m")
         append(";earlier=").append(if (earlierTodayEnabled()) "on" else "off")
+        // Section 4.10 item 19: v3 settings that change the offered tools, System[0] or <context>.
+        append(";linkcaps=").append(linkCapabilities())
+        append(";linkperm=").append(linkPermissions())
+        append(";usecal=").append(flag(linkUseCalendar()))
+        append(";usemsg=").append(flag(linkUseMessages()))
+        append(";usecall=").append(flag(linkUseCalls()))
+        append(";next=").append(flag(calendarContextNext()))
+        append(";msgen=").append(flag(messagesEnabled()))
+        append(";aitext=").append(messagesAiText().wire)
+        append(";readback=").append(flag(messagesReadBack()))
         append(";name=").append(agentName())
     }
 
@@ -512,6 +601,528 @@ class AssistantSettings(
     suspend fun agentEnabled(): Boolean =
         settingsRepository?.isAgentEnabled() ?: readBoolean(SettingsRepository.KEY_AGENT_ENABLED, false)
 
+    // --- Assistant v3: phone link, calendar, reminders, messages, calls and proactive (Section 4.13) ---
+    // `assistant_link_device_address` and `assistant_link_device_name` live in the separate
+    // `phonelink_secure` preferences (never the `voice` file); P9-U3 owns their accessors.
+
+    /**
+     * `assistant_link_caps`: JSON snapshot of the phone's persisted capability facts from the
+     * last `session.hello`, or blank when none was stored. Tolerant: non-string values read blank.
+     */
+    fun linkCapabilities(): String = readString(KEY_LINK_CAPS, "").trim()
+
+    /** Stores the persisted capability snapshot (`assistant_link_caps`) that gates tool availability (AV-22). */
+    fun setLinkCapabilities(json: String) {
+        putString(KEY_LINK_CAPS, json.trim())
+    }
+
+    /** `assistant_link_permissions`: JSON snapshot of the phone's granted permissions from the last `session.hello`, or blank. */
+    fun linkPermissions(): String = readString(KEY_LINK_PERMISSIONS, "").trim()
+
+    /** Stores the persisted permission snapshot (`assistant_link_permissions`) that gates tool availability (AV-22). */
+    fun setLinkPermissions(json: String) {
+        putString(KEY_LINK_PERMISSIONS, json.trim())
+    }
+
+    /** `assistant_link_use_calendar`: the driver uses the phone for calendar (default on). */
+    fun linkUseCalendar(): Boolean = readBoolean(KEY_LINK_USE_CALENDAR, DEFAULT_LINK_USE_CALENDAR)
+
+    /** Stores the "use the phone for calendar" toggle (model-facing: applies from the next conversation). */
+    fun setLinkUseCalendar(enabled: Boolean) {
+        putBoolean(KEY_LINK_USE_CALENDAR, enabled)
+    }
+
+    /** `assistant_link_use_messages`: the driver uses the phone for messages (default on). */
+    fun linkUseMessages(): Boolean = readBoolean(KEY_LINK_USE_MESSAGES, DEFAULT_LINK_USE_MESSAGES)
+
+    /** Stores the "use the phone for messages" toggle (model-facing: applies from the next conversation). */
+    fun setLinkUseMessages(enabled: Boolean) {
+        putBoolean(KEY_LINK_USE_MESSAGES, enabled)
+    }
+
+    /** `assistant_link_use_calls`: the driver uses the phone for calls (default on). */
+    fun linkUseCalls(): Boolean = readBoolean(KEY_LINK_USE_CALLS, DEFAULT_LINK_USE_CALLS)
+
+    /** Stores the "use the phone for calls" toggle (model-facing: applies from the next conversation). */
+    fun setLinkUseCalls(enabled: Boolean) {
+        putBoolean(KEY_LINK_USE_CALLS, enabled)
+    }
+
+    /**
+     * `assistant_calendar_visible_ids`: ids of the phone calendars offered; an empty set (the
+     * default) means all calendars visible on the phone.
+     */
+    fun calendarVisibleIds(): Set<String> = readStringSet(KEY_CALENDAR_VISIBLE_IDS) ?: emptySet()
+
+    /** Stores the visible calendar ids; an empty set means all visible on the phone. */
+    fun setCalendarVisibleIds(ids: Set<String>) {
+        putStringSet(KEY_CALENDAR_VISIBLE_IDS, ids.map { it.trim() }.filter { it.isNotEmpty() }.toSet())
+    }
+
+    /**
+     * `assistant_calendar_detail_levels`: per-calendar detail level as a JSON object of calendar
+     * id to wire value. Calendars absent from the map use [CalendarDetailLevel.FULL].
+     */
+    fun calendarDetailLevels(): Map<String, CalendarDetailLevel> {
+        val raw = readStringOrNull(KEY_CALENDAR_DETAIL_LEVELS)?.trim().orEmpty()
+        if (raw.isEmpty()) return emptyMap()
+        val json = runCatching { JSONObject(raw) }.getOrNull() ?: return emptyMap()
+        val levels = LinkedHashMap<String, CalendarDetailLevel>()
+        for (key in json.keys()) {
+            val calendarId = key.trim()
+            val wire = json.opt(key) as? String ?: continue
+            if (calendarId.isNotEmpty()) levels[calendarId] = CalendarDetailLevel.fromWire(wire)
+        }
+        return levels
+    }
+
+    /** Stores the per-calendar detail levels as a JSON object of calendar id to wire value. */
+    fun setCalendarDetailLevels(levels: Map<String, CalendarDetailLevel>) {
+        val json = JSONObject()
+        for ((calendarId, level) in levels) {
+            val key = calendarId.trim()
+            if (key.isNotEmpty()) json.put(key, level.wire)
+        }
+        putString(KEY_CALENDAR_DETAIL_LEVELS, json.toString())
+    }
+
+    /** `assistant_calendar_write_id`: the calendar for new events, or null until chosen in setup or at the first write. */
+    fun calendarWriteId(): String? =
+        readString(KEY_CALENDAR_WRITE_ID, "").trim().takeIf { it.isNotEmpty() }
+
+    /** Stores the calendar for new events (`assistant_calendar_write_id`); null clears the choice. */
+    fun setCalendarWriteId(calendarId: String?) {
+        putString(KEY_CALENDAR_WRITE_ID, calendarId?.trim().orEmpty())
+    }
+
+    /**
+     * `assistant_calendar_reminder_id`: the calendar for time reminders; falls back to
+     * [calendarWriteId] while unset, or null when neither is chosen.
+     */
+    fun calendarReminderId(): String? =
+        readString(KEY_CALENDAR_REMINDER_ID, "").trim().takeIf { it.isNotEmpty() } ?: calendarWriteId()
+
+    /** Stores the calendar for time reminders (`assistant_calendar_reminder_id`); null falls back to [calendarWriteId]. */
+    fun setCalendarReminderId(calendarId: String?) {
+        putString(KEY_CALENDAR_REMINDER_ID, calendarId?.trim().orEmpty())
+    }
+
+    /** `assistant_calendar_context_next`: include the driver's next event in `<context next>` (default on; model-facing). */
+    fun calendarContextNext(): Boolean = readBoolean(KEY_CALENDAR_CONTEXT_NEXT, DEFAULT_CALENDAR_CONTEXT_NEXT)
+
+    /** Stores the `<context next>` toggle (model-facing: applies from the next conversation). */
+    fun setCalendarContextNext(enabled: Boolean) {
+        putBoolean(KEY_CALENDAR_CONTEXT_NEXT, enabled)
+    }
+
+    /** `assistant_calendar_event_minutes`: default length of a new event, clamped to 15..240 (default 60). */
+    fun calendarEventMinutes(): Int = readInt(KEY_CALENDAR_EVENT_MINUTES, DEFAULT_CALENDAR_EVENT_MINUTES)
+        .coerceIn(MIN_CALENDAR_EVENT_MINUTES, MAX_CALENDAR_EVENT_MINUTES)
+
+    /** Stores the new-event length in minutes, clamped to 15..240; returns the stored value. */
+    fun setCalendarEventMinutes(minutes: Int): Int =
+        putClampedInt(KEY_CALENDAR_EVENT_MINUTES, minutes, MIN_CALENDAR_EVENT_MINUTES, MAX_CALENDAR_EVENT_MINUTES)
+
+    /**
+     * `assistant_calendar_event_alert_min`: alert before a new event, in minutes; one of
+     * [CALENDAR_EVENT_ALERT_MINUTES] where [CALENDAR_EVENT_ALERT_NONE] means no alert (default 15).
+     */
+    fun calendarEventAlertMin(): Int =
+        readChoiceInt(KEY_CALENDAR_EVENT_ALERT_MIN, DEFAULT_CALENDAR_EVENT_ALERT_MIN, CALENDAR_EVENT_ALERT_MINUTES)
+
+    /** Stores the new-event alert; values outside [CALENDAR_EVENT_ALERT_MINUTES] store the default 15. */
+    fun setCalendarEventAlertMin(minutes: Int): Int =
+        putChoiceInt(KEY_CALENDAR_EVENT_ALERT_MIN, minutes, CALENDAR_EVENT_ALERT_MINUTES, DEFAULT_CALENDAR_EVENT_ALERT_MIN)
+
+    /** `assistant_calendar_reminder_minutes`: length of a time reminder item in the phone calendar, one of [CALENDAR_REMINDER_MINUTES] (default 0 = point-in-time). */
+    fun calendarReminderMinutes(): Int =
+        readChoiceInt(KEY_CALENDAR_REMINDER_MINUTES, DEFAULT_CALENDAR_REMINDER_MINUTES, CALENDAR_REMINDER_MINUTES)
+
+    /** Stores the time-reminder item length; values outside [CALENDAR_REMINDER_MINUTES] store the default 0. */
+    fun setCalendarReminderMinutes(minutes: Int): Int =
+        putChoiceInt(KEY_CALENDAR_REMINDER_MINUTES, minutes, CALENDAR_REMINDER_MINUTES, DEFAULT_CALENDAR_REMINDER_MINUTES)
+
+    /** `assistant_calendar_leave_buffer_min`: leave-by safety buffer, clamped to 0..30 minutes (default 5). */
+    fun calendarLeaveBufferMin(): Int = readInt(KEY_CALENDAR_LEAVE_BUFFER_MIN, DEFAULT_CALENDAR_LEAVE_BUFFER_MIN)
+        .coerceIn(MIN_CALENDAR_LEAVE_BUFFER_MIN, MAX_CALENDAR_LEAVE_BUFFER_MIN)
+
+    /** Stores the leave-by buffer in minutes, clamped to 0..30; returns the stored value. */
+    fun setCalendarLeaveBufferMin(minutes: Int): Int =
+        putClampedInt(KEY_CALENDAR_LEAVE_BUFFER_MIN, minutes, MIN_CALENDAR_LEAVE_BUFFER_MIN, MAX_CALENDAR_LEAVE_BUFFER_MIN)
+
+    /** `assistant_reminders_confirm`: ask before saving a reminder (default on; AV-17). */
+    fun remindersConfirm(): Boolean = readBoolean(KEY_REMINDERS_CONFIRM, DEFAULT_REMINDERS_CONFIRM)
+
+    /** Stores the "ask before saving reminders" toggle. */
+    fun setRemindersConfirm(enabled: Boolean) {
+        putBoolean(KEY_REMINDERS_CONFIRM, enabled)
+    }
+
+    /** `assistant_reminders_arrive_m`: approach radius for arriving reminders, clamped to 100..2000 m (default 400). */
+    fun remindersArriveM(): Int = readInt(KEY_REMINDERS_ARRIVE_M, DEFAULT_REMINDERS_ARRIVE_M)
+        .coerceIn(MIN_REMINDERS_ARRIVE_M, MAX_REMINDERS_ARRIVE_M)
+
+    /** Stores the arrival distance in metres, clamped to 100..2000; returns the stored value. */
+    fun setRemindersArriveM(meters: Int): Int =
+        putClampedInt(KEY_REMINDERS_ARRIVE_M, meters, MIN_REMINDERS_ARRIVE_M, MAX_REMINDERS_ARRIVE_M)
+
+    /** `assistant_reminders_leave_m`: distance beyond which leaving a place fires the reminder, clamped to 100..1000 m (default 200). */
+    fun remindersLeaveM(): Int = readInt(KEY_REMINDERS_LEAVE_M, DEFAULT_REMINDERS_LEAVE_M)
+        .coerceIn(MIN_REMINDERS_LEAVE_M, MAX_REMINDERS_LEAVE_M)
+
+    /** Stores the leaving distance in metres, clamped to 100..1000; returns the stored value. */
+    fun setRemindersLeaveM(meters: Int): Int =
+        putClampedInt(KEY_REMINDERS_LEAVE_M, meters, MIN_REMINDERS_LEAVE_M, MAX_REMINDERS_LEAVE_M)
+
+    /** `assistant_reminders_announce_in_car`: announce phone-calendar reminder items in the car (default on). */
+    fun remindersAnnounceInCar(): Boolean = readBoolean(KEY_REMINDERS_ANNOUNCE_IN_CAR, DEFAULT_REMINDERS_ANNOUNCE_IN_CAR)
+
+    /** Stores the "announce phone-calendar reminders in the car" toggle. */
+    fun setRemindersAnnounceInCar(enabled: Boolean) {
+        putBoolean(KEY_REMINDERS_ANNOUNCE_IN_CAR, enabled)
+    }
+
+    /** `assistant_reminders_speak_when_quiet`: speak reminders while the driver asked for quiet (default on). */
+    fun remindersSpeakWhenQuiet(): Boolean = readBoolean(KEY_REMINDERS_SPEAK_WHEN_QUIET, DEFAULT_REMINDERS_SPEAK_WHEN_QUIET)
+
+    /** Stores the "speak reminders while quiet" toggle. */
+    fun setRemindersSpeakWhenQuiet(enabled: Boolean) {
+        putBoolean(KEY_REMINDERS_SPEAK_WHEN_QUIET, enabled)
+    }
+
+    /** `assistant_messages_enabled`: the driver uses the phone for messages (default on when granted; model-facing). */
+    fun messagesEnabled(): Boolean = readBoolean(KEY_MESSAGES_ENABLED, DEFAULT_MESSAGES_ENABLED)
+
+    /** Stores the messages capability toggle (model-facing: applies from the next conversation). */
+    fun setMessagesEnabled(enabled: Boolean) {
+        putBoolean(KEY_MESSAGES_ENABLED, enabled)
+    }
+
+    /**
+     * `assistant_messages_apps`: package names of the apps whose notifications the phone
+     * captures; defaults to [DEFAULT_MESSAGES_APPS] (the six apps of LP.10).
+     */
+    fun messagesApps(): Set<String> = readStringSet(KEY_MESSAGES_APPS) ?: DEFAULT_MESSAGES_APPS
+
+    /** Stores the message-app allowlist package names, trimmed. */
+    fun setMessagesApps(apps: Set<String>) {
+        putStringSet(KEY_MESSAGES_APPS, apps.map { it.trim() }.filter { it.isNotEmpty() }.toSet())
+    }
+
+    /** `assistant_messages_strip_sec`: visible time of the message strip, one of [MESSAGES_STRIP_SECONDS] (default 20 s). */
+    fun messagesStripSec(): Int = readChoiceInt(KEY_MESSAGES_STRIP_SEC, DEFAULT_MESSAGES_STRIP_SEC, MESSAGES_STRIP_SECONDS)
+
+    /** Stores the strip time; values outside [MESSAGES_STRIP_SECONDS] store the default 20 s. */
+    fun setMessagesStripSec(seconds: Int): Int =
+        putChoiceInt(KEY_MESSAGES_STRIP_SEC, seconds, MESSAGES_STRIP_SECONDS, DEFAULT_MESSAGES_STRIP_SEC)
+
+    /** `assistant_messages_sound`: short chime on a new message (default on). */
+    fun messagesSound(): Boolean = readBoolean(KEY_MESSAGES_SOUND, DEFAULT_MESSAGES_SOUND)
+
+    /** Stores the message chime toggle. */
+    fun setMessagesSound(enabled: Boolean) {
+        putBoolean(KEY_MESSAGES_SOUND, enabled)
+    }
+
+    /** `assistant_messages_auto_read`: read new messages automatically (default off). */
+    fun messagesAutoRead(): Boolean = readBoolean(KEY_MESSAGES_AUTO_READ, DEFAULT_MESSAGES_AUTO_READ)
+
+    /** Stores the automatic read-out toggle. */
+    fun setMessagesAutoRead(enabled: Boolean) {
+        putBoolean(KEY_MESSAGES_AUTO_READ, enabled)
+    }
+
+    /** `assistant_messages_offline_voice`: read messages with the offline voice (default off: assistant voice). */
+    fun messagesOfflineVoice(): Boolean = readBoolean(KEY_MESSAGES_OFFLINE_VOICE, DEFAULT_MESSAGES_OFFLINE_VOICE)
+
+    /** Stores the offline read-out voice toggle. */
+    fun setMessagesOfflineVoice(enabled: Boolean) {
+        putBoolean(KEY_MESSAGES_OFFLINE_VOICE, enabled)
+    }
+
+    /** `assistant_messages_mask_codes`: hide one-time codes in read-out and model text (default on). */
+    fun messagesMaskCodes(): Boolean = readBoolean(KEY_MESSAGES_MASK_CODES, DEFAULT_MESSAGES_MASK_CODES)
+
+    /** Stores the one-time-code masking toggle. */
+    fun setMessagesMaskCodes(enabled: Boolean) {
+        putBoolean(KEY_MESSAGES_MASK_CODES, enabled)
+    }
+
+    /** `assistant_messages_ai_text`: what message text reaches the model (default [MessagesAiText.ON_REQUEST]; model-facing). */
+    fun messagesAiText(): MessagesAiText = MessagesAiText.fromWire(readStringOrNull(KEY_MESSAGES_AI_TEXT))
+
+    /** Stores the message-text policy (model-facing: applies from the next conversation). */
+    fun setMessagesAiText(policy: MessagesAiText) {
+        putString(KEY_MESSAGES_AI_TEXT, policy.wire)
+    }
+
+    /** `assistant_messages_read_chars`: read-out length cap, one of [MESSAGES_READ_CHARS] (default 400). */
+    fun messagesReadChars(): Int = readChoiceInt(KEY_MESSAGES_READ_CHARS, DEFAULT_MESSAGES_READ_CHARS, MESSAGES_READ_CHARS)
+
+    /** Stores the read-out length cap; values outside [MESSAGES_READ_CHARS] store the default 400. */
+    fun setMessagesReadChars(chars: Int): Int =
+        putChoiceInt(KEY_MESSAGES_READ_CHARS, chars, MESSAGES_READ_CHARS, DEFAULT_MESSAGES_READ_CHARS)
+
+    /** `assistant_messages_groups`: group chat handling on the strip (default [MessagesGroups.SHOW]). */
+    fun messagesGroups(): MessagesGroups = MessagesGroups.fromWire(readStringOrNull(KEY_MESSAGES_GROUPS))
+
+    /** Stores the group-chat mode. */
+    fun setMessagesGroups(mode: MessagesGroups) {
+        putString(KEY_MESSAGES_GROUPS, mode.wire)
+    }
+
+    /** `assistant_messages_keep_min`: minutes a thread is kept, one of [MESSAGES_KEEP_MINUTES] (default 60). */
+    fun messagesKeepMin(): Int = readChoiceInt(KEY_MESSAGES_KEEP_MIN, DEFAULT_MESSAGES_KEEP_MIN, MESSAGES_KEEP_MINUTES)
+
+    /** Stores the thread keep time; values outside [MESSAGES_KEEP_MINUTES] store the default 60. */
+    fun setMessagesKeepMin(minutes: Int): Int =
+        putChoiceInt(KEY_MESSAGES_KEEP_MIN, minutes, MESSAGES_KEEP_MINUTES, DEFAULT_MESSAGES_KEEP_MIN)
+
+    /** `assistant_messages_backlog_min`: age of earlier messages fetched at connect, one of [MESSAGES_BACKLOG_MINUTES] (default 15; 0 disables). */
+    fun messagesBacklogMin(): Int = readChoiceInt(KEY_MESSAGES_BACKLOG_MIN, DEFAULT_MESSAGES_BACKLOG_MIN, MESSAGES_BACKLOG_MINUTES)
+
+    /** Stores the backlog age; values outside [MESSAGES_BACKLOG_MINUTES] store the default 15. */
+    fun setMessagesBacklogMin(minutes: Int): Int =
+        putChoiceInt(KEY_MESSAGES_BACKLOG_MIN, minutes, MESSAGES_BACKLOG_MINUTES, DEFAULT_MESSAGES_BACKLOG_MIN)
+
+    /** `assistant_messages_read_back`: the agent reads a reply back before asking (default off; model-facing). */
+    fun messagesReadBack(): Boolean = readBoolean(KEY_MESSAGES_READ_BACK, DEFAULT_MESSAGES_READ_BACK)
+
+    /** Stores the read-back toggle (model-facing: applies from the next conversation). */
+    fun setMessagesReadBack(enabled: Boolean) {
+        putBoolean(KEY_MESSAGES_READ_BACK, enabled)
+    }
+
+    /** `assistant_messages_saved_links`: keep saved reply links on the phone (default on). */
+    fun messagesSavedLinks(): Boolean = readBoolean(KEY_MESSAGES_SAVED_LINKS, DEFAULT_MESSAGES_SAVED_LINKS)
+
+    /** Stores the saved-reply-links toggle. */
+    fun setMessagesSavedLinks(enabled: Boolean) {
+        putBoolean(KEY_MESSAGES_SAVED_LINKS, enabled)
+    }
+
+    /** `assistant_messages_link_days`: how long a saved reply link is kept, clamped to 1..30 days (default 7). */
+    fun messagesLinkDays(): Int = readInt(KEY_MESSAGES_LINK_DAYS, DEFAULT_MESSAGES_LINK_DAYS)
+        .coerceIn(MIN_MESSAGES_LINK_DAYS, MAX_MESSAGES_LINK_DAYS)
+
+    /** Stores the saved-link lifetime in days, clamped to 1..30; returns the stored value. */
+    fun setMessagesLinkDays(days: Int): Int =
+        putClampedInt(KEY_MESSAGES_LINK_DAYS, days, MIN_MESSAGES_LINK_DAYS, MAX_MESSAGES_LINK_DAYS)
+
+    /** `assistant_messages_sms_fallback`: route a new message through SMS when no chat route exists (default on). */
+    fun messagesSmsFallback(): Boolean = readBoolean(KEY_MESSAGES_SMS_FALLBACK, DEFAULT_MESSAGES_SMS_FALLBACK)
+
+    /** Stores the SMS fallback toggle. */
+    fun setMessagesSmsFallback(enabled: Boolean) {
+        putBoolean(KEY_MESSAGES_SMS_FALLBACK, enabled)
+    }
+
+    /** `assistant_messages_play_marks_read`: playing a message also marks it read on the phone (default off). */
+    fun messagesPlayMarksRead(): Boolean = readBoolean(KEY_MESSAGES_PLAY_MARKS_READ, DEFAULT_MESSAGES_PLAY_MARKS_READ)
+
+    /** Stores the "playing marks it read on the phone" toggle. */
+    fun setMessagesPlayMarksRead(enabled: Boolean) {
+        putBoolean(KEY_MESSAGES_PLAY_MARKS_READ, enabled)
+    }
+
+    /** `assistant_calls_missed_strip`: show the missed-call strip (default on). */
+    fun callsMissedStrip(): Boolean = readBoolean(KEY_CALLS_MISSED_STRIP, DEFAULT_CALLS_MISSED_STRIP)
+
+    /** Stores the missed-call strip toggle. */
+    fun setCallsMissedStrip(enabled: Boolean) {
+        putBoolean(KEY_CALLS_MISSED_STRIP, enabled)
+    }
+
+    /** `assistant_calls_announce_incoming`: announce incoming calls when the `calls` capability is granted (default on). */
+    fun callsAnnounceIncoming(): Boolean = readBoolean(KEY_CALLS_ANNOUNCE_INCOMING, DEFAULT_CALLS_ANNOUNCE_INCOMING)
+
+    /** Stores the incoming-call announcement toggle. */
+    fun setCallsAnnounceIncoming(enabled: Boolean) {
+        putBoolean(KEY_CALLS_ANNOUNCE_INCOMING, enabled)
+    }
+
+    /** `assistant_calls_voice_answer`: answer and decline calls by voice when call control is ready (default on). */
+    fun callsVoiceAnswer(): Boolean = readBoolean(KEY_CALLS_VOICE_ANSWER, DEFAULT_CALLS_VOICE_ANSWER)
+
+    /** Stores the voice-answer toggle. */
+    fun setCallsVoiceAnswer(enabled: Boolean) {
+        putBoolean(KEY_CALLS_VOICE_ANSWER, enabled)
+    }
+
+    /** `assistant_calls_announce_unknown`: announce unknown caller numbers (default on). */
+    fun callsAnnounceUnknown(): Boolean = readBoolean(KEY_CALLS_ANNOUNCE_UNKNOWN, DEFAULT_CALLS_ANNOUNCE_UNKNOWN)
+
+    /** Stores the unknown-caller announcement toggle. */
+    fun setCallsAnnounceUnknown(enabled: Boolean) {
+        putBoolean(KEY_CALLS_ANNOUNCE_UNKNOWN, enabled)
+    }
+
+    /** `assistant_proactive_max_per_drive`: at most this many spoken proactive items per drive, clamped to 1..10 (default 3). */
+    fun proactiveMaxPerDrive(): Int = readInt(KEY_PROACTIVE_MAX_PER_DRIVE, DEFAULT_PROACTIVE_MAX_PER_DRIVE)
+        .coerceIn(MIN_PROACTIVE_MAX_PER_DRIVE, MAX_PROACTIVE_MAX_PER_DRIVE)
+
+    /** Stores the per-drive limit, clamped to 1..10; returns the stored value. */
+    fun setProactiveMaxPerDrive(count: Int): Int =
+        putClampedInt(KEY_PROACTIVE_MAX_PER_DRIVE, count, MIN_PROACTIVE_MAX_PER_DRIVE, MAX_PROACTIVE_MAX_PER_DRIVE)
+
+    /** `assistant_proactive_gap_min`: minimum gap between spoken proactive items, one of [PROACTIVE_GAP_MINUTES] (default 10 min). */
+    fun proactiveGapMin(): Int = readChoiceInt(KEY_PROACTIVE_GAP_MIN, DEFAULT_PROACTIVE_GAP_MIN, PROACTIVE_GAP_MINUTES)
+
+    /** Stores the minimum gap; values outside [PROACTIVE_GAP_MINUTES] store the default 10 min. */
+    fun setProactiveGapMin(minutes: Int): Int =
+        putChoiceInt(KEY_PROACTIVE_GAP_MIN, minutes, PROACTIVE_GAP_MINUTES, DEFAULT_PROACTIVE_GAP_MIN)
+
+    /** `assistant_proactive_chime`: play a chime before a spoken proactive item (default on). */
+    fun proactiveChime(): Boolean = readBoolean(KEY_PROACTIVE_CHIME, DEFAULT_PROACTIVE_CHIME)
+
+    /** Stores the proactive chime toggle. */
+    fun setProactiveChime(enabled: Boolean) {
+        putBoolean(KEY_PROACTIVE_CHIME, enabled)
+    }
+
+    /** `assistant_proactive_briefing`: drive-start briefing mode (default [ProactiveBriefing.OFF]). */
+    fun proactiveBriefing(): ProactiveBriefing = ProactiveBriefing.fromWire(readStringOrNull(KEY_PROACTIVE_BRIEFING))
+
+    /** Stores the drive-start briefing mode. */
+    fun setProactiveBriefing(mode: ProactiveBriefing) {
+        putString(KEY_PROACTIVE_BRIEFING, mode.wire)
+    }
+
+    /** `assistant_proactive_briefing_when`: whether the briefing plays at start or when the car first moves (default [BriefingWhen.AT_START]). */
+    fun proactiveBriefingWhen(): BriefingWhen = BriefingWhen.fromWire(readStringOrNull(KEY_PROACTIVE_BRIEFING_WHEN))
+
+    /** Stores when the briefing plays. */
+    fun setProactiveBriefingWhen(whenMode: BriefingWhen) {
+        putString(KEY_PROACTIVE_BRIEFING_WHEN, whenMode.wire)
+    }
+
+    /** `assistant_proactive_briefing_items`: briefing items included; defaults to every [BriefingItem]. */
+    fun proactiveBriefingItems(): Set<BriefingItem> {
+        val stored = readStringSet(KEY_PROACTIVE_BRIEFING_ITEMS) ?: return DEFAULT_BRIEFING_ITEMS
+        val items = BriefingItem.entries.filter { it.wire in stored }.toSet()
+        return if (items.isEmpty() && stored.isNotEmpty()) DEFAULT_BRIEFING_ITEMS else items
+    }
+
+    /** Stores the briefing items as their wire names. */
+    fun setProactiveBriefingItems(items: Set<BriefingItem>) {
+        putStringSet(KEY_PROACTIVE_BRIEFING_ITEMS, items.map { it.wire }.toSet())
+    }
+
+    /** `assistant_proactive_leave`: leave-time alerts (default off). */
+    fun proactiveLeave(): Boolean = readBoolean(KEY_PROACTIVE_LEAVE, false)
+
+    /** Stores the leave-time alerts toggle. */
+    fun setProactiveLeave(enabled: Boolean) {
+        putBoolean(KEY_PROACTIVE_LEAVE, enabled)
+    }
+
+    /** `assistant_proactive_leave_lead_min`: minutes before leave-by that the alert fires, one of [PROACTIVE_LEAVE_LEAD_MINUTES] (default 10). */
+    fun proactiveLeaveLeadMin(): Int =
+        readChoiceInt(KEY_PROACTIVE_LEAVE_LEAD_MIN, DEFAULT_PROACTIVE_LEAVE_LEAD_MIN, PROACTIVE_LEAVE_LEAD_MINUTES)
+
+    /** Stores the leave-time lead; values outside [PROACTIVE_LEAVE_LEAD_MINUTES] store the default 10 min. */
+    fun setProactiveLeaveLeadMin(minutes: Int): Int =
+        putChoiceInt(KEY_PROACTIVE_LEAVE_LEAD_MIN, minutes, PROACTIVE_LEAVE_LEAD_MINUTES, DEFAULT_PROACTIVE_LEAVE_LEAD_MIN)
+
+    /** `assistant_proactive_late`: running-late offers while navigating to an event (default off). */
+    fun proactiveLate(): Boolean = readBoolean(KEY_PROACTIVE_LATE, false)
+
+    /** Stores the running-late offers toggle. */
+    fun setProactiveLate(enabled: Boolean) {
+        putBoolean(KEY_PROACTIVE_LATE, enabled)
+    }
+
+    /** `assistant_proactive_late_min`: minutes past the start before the running-late alert fires, one of [PROACTIVE_LATE_MINUTES] (default 5). */
+    fun proactiveLateMin(): Int = readChoiceInt(KEY_PROACTIVE_LATE_MIN, DEFAULT_PROACTIVE_LATE_MIN, PROACTIVE_LATE_MINUTES)
+
+    /** Stores the running-late threshold; values outside [PROACTIVE_LATE_MINUTES] store the default 5 min. */
+    fun setProactiveLateMin(minutes: Int): Int =
+        putChoiceInt(KEY_PROACTIVE_LATE_MIN, minutes, PROACTIVE_LATE_MINUTES, DEFAULT_PROACTIVE_LATE_MIN)
+
+    /** `assistant_proactive_break`: break reminder after a long drive (default off). */
+    fun proactiveBreak(): Boolean = readBoolean(KEY_PROACTIVE_BREAK, false)
+
+    /** Stores the break reminder toggle. */
+    fun setProactiveBreak(enabled: Boolean) {
+        putBoolean(KEY_PROACTIVE_BREAK, enabled)
+    }
+
+    /** `assistant_proactive_break_hours`: drive hours before the break reminder, one of [PROACTIVE_BREAK_HOURS] (default 2 h). */
+    fun proactiveBreakHours(): Float = readChoiceFloat(KEY_PROACTIVE_BREAK_HOURS, DEFAULT_PROACTIVE_BREAK_HOURS, PROACTIVE_BREAK_HOURS)
+
+    /** Stores the break threshold; values outside [PROACTIVE_BREAK_HOURS] store the default 2 h. */
+    fun setProactiveBreakHours(hours: Float): Float =
+        putChoiceFloat(KEY_PROACTIVE_BREAK_HOURS, hours, PROACTIVE_BREAK_HOURS, DEFAULT_PROACTIVE_BREAK_HOURS)
+
+    /** `assistant_proactive_closing`: closing-time warning for an assistant-started route (default off). */
+    fun proactiveClosing(): Boolean = readBoolean(KEY_PROACTIVE_CLOSING, false)
+
+    /** Stores the closing-time warning toggle. */
+    fun setProactiveClosing(enabled: Boolean) {
+        putBoolean(KEY_PROACTIVE_CLOSING, enabled)
+    }
+
+    /** `assistant_proactive_weather`: destination weather warning for an assistant-started route (default off). */
+    fun proactiveWeather(): Boolean = readBoolean(KEY_PROACTIVE_WEATHER, false)
+
+    /** Stores the destination weather warning toggle. */
+    fun setProactiveWeather(enabled: Boolean) {
+        putBoolean(KEY_PROACTIVE_WEATHER, enabled)
+    }
+
+    /** `assistant_proactive_arrival_summary`: arrival summary at park after a drive of at least 10 minutes (default off). */
+    fun proactiveArrivalSummary(): Boolean = readBoolean(KEY_PROACTIVE_ARRIVAL_SUMMARY, false)
+
+    /** Stores the arrival summary toggle. */
+    fun setProactiveArrivalSummary(enabled: Boolean) {
+        putBoolean(KEY_PROACTIVE_ARRIVAL_SUMMARY, enabled)
+    }
+
+    /**
+     * `assistant_last_off_at_ms`: epoch milliseconds when the head unit last saw the car power
+     * off (`powered` fell), or null when none is recorded. Device-bound content-free timestamp.
+     */
+    fun lastOffAtMs(): Long? = when (val raw = prefs.all[KEY_LAST_OFF_AT_MS]) {
+        is Long -> raw.takeIf { it > 0L }
+        is Int -> raw.toLong().takeIf { it > 0L }
+        is String -> raw.trim().toLongOrNull()?.takeIf { it > 0L }
+        else -> null
+    }
+
+    /** Stores the last car-off time in epoch milliseconds (`assistant_last_off_at_ms`). */
+    fun setLastOffAtMs(atMs: Long) {
+        prefs.edit().putLong(KEY_LAST_OFF_AT_MS, atMs).apply()
+    }
+
+    /**
+     * `assistant_last_on_at_ms`: epoch milliseconds when the car was last on (`driveReady` or
+     * `powered`, refreshed while on), or null when none is recorded. Device-bound, content-free;
+     * the cold-start rule compares it with the persisted last-off and boot time (Section 4.8.6).
+     */
+    fun lastOnAtMs(): Long? = when (val raw = prefs.all[KEY_LAST_ON_AT_MS]) {
+        is Long -> raw.takeIf { it > 0L }
+        is Int -> raw.toLong().takeIf { it > 0L }
+        is String -> raw.trim().toLongOrNull()?.takeIf { it > 0L }
+        else -> null
+    }
+
+    /** Stores the last-on time in epoch milliseconds (`assistant_last_on_at_ms`). */
+    fun setLastOnAtMs(atMs: Long) {
+        prefs.edit().putLong(KEY_LAST_ON_AT_MS, atMs).apply()
+    }
+
+    /**
+     * `assistant_first_drive_date`: ISO local service day (`YYYY-MM-DD`) of the first drive
+     * already reported by `CarSignalsTracker`, or null before the first start; device-bound and
+     * content-free so a process restart does not repeat the first-drive briefing (Section 4.8.6).
+     */
+    fun firstDriveDate(): String? = readStringOrNull(KEY_FIRST_DRIVE_DATE)?.takeIf { it.isNotBlank() }
+
+    /** Stores the first-drive service day (`assistant_first_drive_date`). */
+    fun setFirstDriveDate(date: String) {
+        prefs.edit().putString(KEY_FIRST_DRIVE_DATE, date).apply()
+    }
+
     // --- Migrations ---
 
     /**
@@ -563,6 +1174,44 @@ class AssistantSettings(
     }
 
     // --- Preference helpers ---
+
+    private fun readStringSet(key: String): Set<String>? = when (val raw = prefs.all[key]) {
+        is Set<*> -> raw.mapNotNull { (it as? String)?.trim() }.filter { it.isNotEmpty() }.toSet()
+        is String -> raw.split(',').map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+        else -> null
+    }
+
+    private fun putStringSet(key: String, value: Set<String>) {
+        prefs.edit().putStringSet(key, LinkedHashSet(value)).apply()
+    }
+
+    private fun readChoiceInt(key: String, fallback: Int, allowed: List<Int>): Int =
+        readInt(key, fallback).takeIf { it in allowed } ?: fallback
+
+    private fun putChoiceInt(key: String, value: Int, allowed: List<Int>, fallback: Int): Int {
+        val normalized = if (value in allowed) value else fallback
+        putInt(key, normalized)
+        return normalized
+    }
+
+    private fun putClampedInt(key: String, value: Int, min: Int, max: Int): Int {
+        val clamped = value.coerceIn(min, max)
+        putInt(key, clamped)
+        return clamped
+    }
+
+    private fun readChoiceFloat(key: String, fallback: Float, allowed: List<Float>): Float {
+        val stored = readFloat(key, fallback)
+        return allowed.firstOrNull { abs(it - stored) < FLOAT_EPSILON } ?: fallback
+    }
+
+    private fun putChoiceFloat(key: String, value: Float, allowed: List<Float>, fallback: Float): Float {
+        val normalized = allowed.firstOrNull { abs(it - value) < FLOAT_EPSILON } ?: fallback
+        prefs.edit().putFloat(key, normalized).apply()
+        return normalized
+    }
+
+    private fun flag(value: Boolean): String = if (value) "on" else "off"
 
     private suspend fun roomString(key: String): String {
         val repository = settingsRepository ?: return ""
@@ -648,6 +1297,306 @@ class AssistantSettings(
         /** `agent_memory_max_facts`: fact limit, kept key with the v2 default and range. */
         const val KEY_MEMORY_MAX_FACTS = "agent_memory_max_facts"
 
+        // Assistant v3 keys (Section 4.13); all carry the `assistant_` prefix in the `voice` prefs.
+
+        /** `link_device_address` (stored in `phonelink_secure`; device-bound, never restored). */
+        const val KEY_LINK_DEVICE_ADDRESS = "assistant_link_device_address"
+
+        /** `link_device_name` (stored in `phonelink_secure`; device-bound, never restored). */
+        const val KEY_LINK_DEVICE_NAME = "assistant_link_device_name"
+
+        /** Persisted capability snapshot from the last `session.hello` (AV-22). */
+        const val KEY_LINK_CAPS = "assistant_link_caps"
+
+        /** Persisted permission snapshot from the last `session.hello` (AV-22). */
+        const val KEY_LINK_PERMISSIONS = "assistant_link_permissions"
+
+        /** `link_use_calendar`: use the phone for calendar. */
+        const val KEY_LINK_USE_CALENDAR = "assistant_link_use_calendar"
+
+        /** `link_use_messages`: use the phone for messages. */
+        const val KEY_LINK_USE_MESSAGES = "assistant_link_use_messages"
+
+        /** `link_use_calls`: use the phone for calls. */
+        const val KEY_LINK_USE_CALLS = "assistant_link_use_calls"
+
+        /** `calendar_visible_ids`: phone calendar ids offered; empty means all visible. */
+        const val KEY_CALENDAR_VISIBLE_IDS = "assistant_calendar_visible_ids"
+
+        /** `calendar_detail_levels`: JSON object of calendar id to detail level. */
+        const val KEY_CALENDAR_DETAIL_LEVELS = "assistant_calendar_detail_levels"
+
+        /** `calendar_write_id`: calendar for new events. */
+        const val KEY_CALENDAR_WRITE_ID = "assistant_calendar_write_id"
+
+        /** `calendar_reminder_id`: calendar for time reminders. */
+        const val KEY_CALENDAR_REMINDER_ID = "assistant_calendar_reminder_id"
+
+        /** `calendar_context_next`: include the next event in `<context>`. */
+        const val KEY_CALENDAR_CONTEXT_NEXT = "assistant_calendar_context_next"
+
+        /** `calendar_event_minutes`: new-event length. */
+        const val KEY_CALENDAR_EVENT_MINUTES = "assistant_calendar_event_minutes"
+
+        /** `calendar_event_alert_min`: new-event alert lead; -1 means no alert. */
+        const val KEY_CALENDAR_EVENT_ALERT_MIN = "assistant_calendar_event_alert_min"
+
+        /** `calendar_reminder_minutes`: length of a time reminder item in the phone calendar (0 = point-in-time). */
+        const val KEY_CALENDAR_REMINDER_MINUTES = "assistant_calendar_reminder_minutes"
+
+        /** `calendar_leave_buffer_min`: leave-by buffer. */
+        const val KEY_CALENDAR_LEAVE_BUFFER_MIN = "assistant_calendar_leave_buffer_min"
+
+        /** `reminders_confirm`: ask before saving a reminder. */
+        const val KEY_REMINDERS_CONFIRM = "assistant_reminders_confirm"
+
+        /** `reminders_arrive_m`: arrival distance in metres. */
+        const val KEY_REMINDERS_ARRIVE_M = "assistant_reminders_arrive_m"
+
+        /** `reminders_leave_m`: leaving distance in metres. */
+        const val KEY_REMINDERS_LEAVE_M = "assistant_reminders_leave_m"
+
+        /** `reminders_announce_in_car`: announce phone-calendar reminders in the car. */
+        const val KEY_REMINDERS_ANNOUNCE_IN_CAR = "assistant_reminders_announce_in_car"
+
+        /** `reminders_speak_when_quiet`: speak reminders while the driver asked for quiet. */
+        const val KEY_REMINDERS_SPEAK_WHEN_QUIET = "assistant_reminders_speak_when_quiet"
+
+        /** `messages_enabled`: use the phone for messages. */
+        const val KEY_MESSAGES_ENABLED = "assistant_messages_enabled"
+
+        /** `messages_apps`: message-app allowlist package names. */
+        const val KEY_MESSAGES_APPS = "assistant_messages_apps"
+
+        /** `messages_strip_sec`: message strip visible time in seconds. */
+        const val KEY_MESSAGES_STRIP_SEC = "assistant_messages_strip_sec"
+
+        /** `messages_sound`: chime on a new message. */
+        const val KEY_MESSAGES_SOUND = "assistant_messages_sound"
+
+        /** `messages_auto_read`: read new messages automatically. */
+        const val KEY_MESSAGES_AUTO_READ = "assistant_messages_auto_read"
+
+        /** `messages_offline_voice`: read messages with the offline voice. */
+        const val KEY_MESSAGES_OFFLINE_VOICE = "assistant_messages_offline_voice"
+
+        /** `messages_mask_codes`: hide one-time codes. */
+        const val KEY_MESSAGES_MASK_CODES = "assistant_messages_mask_codes"
+
+        /** `messages_ai_text`: what message text reaches the model. */
+        const val KEY_MESSAGES_AI_TEXT = "assistant_messages_ai_text"
+
+        /** `messages_read_chars`: read-out length cap. */
+        const val KEY_MESSAGES_READ_CHARS = "assistant_messages_read_chars"
+
+        /** `messages_groups`: group-chat handling on the strip. */
+        const val KEY_MESSAGES_GROUPS = "assistant_messages_groups"
+
+        /** `messages_keep_min`: thread keep time in minutes. */
+        const val KEY_MESSAGES_KEEP_MIN = "assistant_messages_keep_min"
+
+        /** `messages_backlog_min`: earlier messages fetched at connect, in minutes. */
+        const val KEY_MESSAGES_BACKLOG_MIN = "assistant_messages_backlog_min"
+
+        /** `messages_read_back`: read a reply back before asking. */
+        const val KEY_MESSAGES_READ_BACK = "assistant_messages_read_back"
+
+        /** `messages_saved_links`: keep saved reply links on the phone. */
+        const val KEY_MESSAGES_SAVED_LINKS = "assistant_messages_saved_links"
+
+        /** `messages_link_days`: saved reply link lifetime in days. */
+        const val KEY_MESSAGES_LINK_DAYS = "assistant_messages_link_days"
+
+        /** `messages_sms_fallback`: route a new message through SMS when no chat route exists. */
+        const val KEY_MESSAGES_SMS_FALLBACK = "assistant_messages_sms_fallback"
+
+        /** `messages_play_marks_read`: playing a message marks it read on the phone. */
+        const val KEY_MESSAGES_PLAY_MARKS_READ = "assistant_messages_play_marks_read"
+
+        /** `calls_missed_strip`: show the missed-call strip. */
+        const val KEY_CALLS_MISSED_STRIP = "assistant_calls_missed_strip"
+
+        /** `calls_announce_incoming`: announce incoming calls. */
+        const val KEY_CALLS_ANNOUNCE_INCOMING = "assistant_calls_announce_incoming"
+
+        /** `calls_voice_answer`: answer and decline calls by voice. */
+        const val KEY_CALLS_VOICE_ANSWER = "assistant_calls_voice_answer"
+
+        /** `calls_announce_unknown`: announce unknown caller numbers. */
+        const val KEY_CALLS_ANNOUNCE_UNKNOWN = "assistant_calls_announce_unknown"
+
+        /** `proactive_max_per_drive`: spoken proactive items per drive. */
+        const val KEY_PROACTIVE_MAX_PER_DRIVE = "assistant_proactive_max_per_drive"
+
+        /** `proactive_gap_min`: minimum gap between spoken proactive items, in minutes. */
+        const val KEY_PROACTIVE_GAP_MIN = "assistant_proactive_gap_min"
+
+        /** `proactive_chime`: chime before a spoken proactive item. */
+        const val KEY_PROACTIVE_CHIME = "assistant_proactive_chime"
+
+        /** `proactive_briefing`: drive-start briefing mode. */
+        const val KEY_PROACTIVE_BRIEFING = "assistant_proactive_briefing"
+
+        /** `proactive_briefing_when`: when the briefing plays. */
+        const val KEY_PROACTIVE_BRIEFING_WHEN = "assistant_proactive_briefing_when"
+
+        /** `proactive_briefing_items`: briefing items included. */
+        const val KEY_PROACTIVE_BRIEFING_ITEMS = "assistant_proactive_briefing_items"
+
+        /** `proactive_leave`: leave-time alerts. */
+        const val KEY_PROACTIVE_LEAVE = "assistant_proactive_leave"
+
+        /** `proactive_leave_lead_min`: minutes before leave-by that the alert fires. */
+        const val KEY_PROACTIVE_LEAVE_LEAD_MIN = "assistant_proactive_leave_lead_min"
+
+        /** `proactive_late`: running-late offers. */
+        const val KEY_PROACTIVE_LATE = "assistant_proactive_late"
+
+        /** `proactive_late_min`: minutes past the start before the running-late alert fires. */
+        const val KEY_PROACTIVE_LATE_MIN = "assistant_proactive_late_min"
+
+        /** `proactive_break`: break reminder. */
+        const val KEY_PROACTIVE_BREAK = "assistant_proactive_break"
+
+        /** `proactive_break_hours`: drive hours before the break reminder. */
+        const val KEY_PROACTIVE_BREAK_HOURS = "assistant_proactive_break_hours"
+
+        /** `proactive_closing`: closing-time warning. */
+        const val KEY_PROACTIVE_CLOSING = "assistant_proactive_closing"
+
+        /** `proactive_weather`: destination weather warning. */
+        const val KEY_PROACTIVE_WEATHER = "assistant_proactive_weather"
+
+        /** `proactive_arrival_summary`: arrival summary at park. */
+        const val KEY_PROACTIVE_ARRIVAL_SUMMARY = "assistant_proactive_arrival_summary"
+
+        /** Last car-off time (epoch ms) kept by `IgnitionSource`; content-free, device-bound. */
+        const val KEY_LAST_OFF_AT_MS = "assistant_last_off_at_ms"
+
+        /** Last car-on time (epoch ms) kept by `IgnitionSource`; content-free, device-bound. */
+        const val KEY_LAST_ON_AT_MS = "assistant_last_on_at_ms"
+
+        /** First-drive service day (`YYYY-MM-DD`) kept by `CarSignalsTracker`; content-free, device-bound. */
+        const val KEY_FIRST_DRIVE_DATE = "assistant_first_drive_date"
+
+        // Assistant v3 defaults and allowed values (Section 4.13)
+        const val DEFAULT_LINK_USE_CALENDAR = true
+        const val DEFAULT_LINK_USE_MESSAGES = true
+        const val DEFAULT_LINK_USE_CALLS = true
+        const val DEFAULT_CALENDAR_CONTEXT_NEXT = true
+        const val DEFAULT_CALENDAR_EVENT_MINUTES = 60
+        const val MIN_CALENDAR_EVENT_MINUTES = 15
+        const val MAX_CALENDAR_EVENT_MINUTES = 240
+
+        /** `calendar_event_alert_min` value meaning "no alert". */
+        const val CALENDAR_EVENT_ALERT_NONE = -1
+        const val DEFAULT_CALENDAR_EVENT_ALERT_MIN = 15
+
+        /** Allowed `assistant_calendar_event_alert_min` values; [CALENDAR_EVENT_ALERT_NONE] means no alert. */
+        val CALENDAR_EVENT_ALERT_MINUTES: List<Int> = listOf(CALENDAR_EVENT_ALERT_NONE, 0, 5, 10, 15, 30, 60)
+        const val DEFAULT_CALENDAR_REMINDER_MINUTES = 0
+
+        /** Allowed `assistant_calendar_reminder_minutes` values. */
+        val CALENDAR_REMINDER_MINUTES: List<Int> = listOf(0, 5, 15)
+        const val DEFAULT_CALENDAR_LEAVE_BUFFER_MIN = 5
+        const val MIN_CALENDAR_LEAVE_BUFFER_MIN = 0
+        const val MAX_CALENDAR_LEAVE_BUFFER_MIN = 30
+        const val DEFAULT_REMINDERS_CONFIRM = true
+        const val DEFAULT_REMINDERS_ARRIVE_M = 400
+        const val MIN_REMINDERS_ARRIVE_M = 100
+        const val MAX_REMINDERS_ARRIVE_M = 2_000
+        const val DEFAULT_REMINDERS_LEAVE_M = 200
+        const val MIN_REMINDERS_LEAVE_M = 100
+        const val MAX_REMINDERS_LEAVE_M = 1_000
+        const val DEFAULT_REMINDERS_ANNOUNCE_IN_CAR = true
+        const val DEFAULT_REMINDERS_SPEAK_WHEN_QUIET = true
+        const val DEFAULT_MESSAGES_ENABLED = true
+
+        /** Default message-app allowlist: the six packages of LP.10. */
+        val DEFAULT_MESSAGES_APPS: Set<String> = setOf(
+            "com.whatsapp",
+            "com.whatsapp.w4b",
+            "com.google.android.apps.messaging",
+            "com.samsung.android.messaging",
+            "org.thoughtcrime.securesms",
+            "org.telegram.messenger",
+        )
+
+        const val DEFAULT_MESSAGES_STRIP_SEC = 20
+
+        /** Allowed `assistant_messages_strip_sec` values. */
+        val MESSAGES_STRIP_SECONDS: List<Int> = listOf(10, 20, 30, 60)
+        const val DEFAULT_MESSAGES_SOUND = true
+        const val DEFAULT_MESSAGES_AUTO_READ = false
+        const val DEFAULT_MESSAGES_OFFLINE_VOICE = false
+        const val DEFAULT_MESSAGES_MASK_CODES = true
+        const val DEFAULT_MESSAGES_READ_CHARS = 400
+
+        /** Allowed `assistant_messages_read_chars` values. */
+        val MESSAGES_READ_CHARS: List<Int> = listOf(200, 400, 800)
+        const val DEFAULT_MESSAGES_KEEP_MIN = 60
+
+        /** Allowed `assistant_messages_keep_min` values. */
+        val MESSAGES_KEEP_MINUTES: List<Int> = listOf(15, 30, 60, 120)
+        const val DEFAULT_MESSAGES_BACKLOG_MIN = 15
+
+        /** Allowed `assistant_messages_backlog_min` values; 0 turns the backlog call off. */
+        val MESSAGES_BACKLOG_MINUTES: List<Int> = listOf(0, 5, 15, 30)
+        const val DEFAULT_MESSAGES_READ_BACK = false
+        const val DEFAULT_MESSAGES_SAVED_LINKS = true
+        const val DEFAULT_MESSAGES_LINK_DAYS = 7
+        const val MIN_MESSAGES_LINK_DAYS = 1
+        const val MAX_MESSAGES_LINK_DAYS = 30
+        const val DEFAULT_MESSAGES_SMS_FALLBACK = true
+        const val DEFAULT_MESSAGES_PLAY_MARKS_READ = false
+        const val DEFAULT_CALLS_MISSED_STRIP = true
+        const val DEFAULT_CALLS_ANNOUNCE_INCOMING = true
+        const val DEFAULT_CALLS_VOICE_ANSWER = true
+        const val DEFAULT_CALLS_ANNOUNCE_UNKNOWN = true
+        const val DEFAULT_PROACTIVE_MAX_PER_DRIVE = 3
+        const val MIN_PROACTIVE_MAX_PER_DRIVE = 1
+        const val MAX_PROACTIVE_MAX_PER_DRIVE = 10
+        const val DEFAULT_PROACTIVE_GAP_MIN = 10
+
+        /** Allowed `assistant_proactive_gap_min` values. */
+        val PROACTIVE_GAP_MINUTES: List<Int> = listOf(5, 10, 20, 30)
+        const val DEFAULT_PROACTIVE_CHIME = true
+
+        /** Default briefing items: every [BriefingItem] (the time is always included). */
+        val DEFAULT_BRIEFING_ITEMS: Set<BriefingItem> = BriefingItem.entries.toSet()
+        const val DEFAULT_PROACTIVE_LEAVE_LEAD_MIN = 10
+
+        /** Allowed `assistant_proactive_leave_lead_min` values. */
+        val PROACTIVE_LEAVE_LEAD_MINUTES: List<Int> = listOf(5, 10, 15, 20)
+        const val DEFAULT_PROACTIVE_LATE_MIN = 5
+
+        /** Allowed `assistant_proactive_late_min` values. */
+        val PROACTIVE_LATE_MINUTES: List<Int> = listOf(3, 5, 10)
+        const val DEFAULT_PROACTIVE_BREAK_HOURS = 2f
+
+        /** Allowed `assistant_proactive_break_hours` values. */
+        val PROACTIVE_BREAK_HOURS: List<Float> = listOf(1.5f, 2f, 2.5f, 3f)
+        private const val FLOAT_EPSILON = 1e-4f
+
+        /**
+         * Device-bound v3 keys excluded from every backup (Section 4.13): another head unit or
+         * phone asks for pairing, capability facts and calendar choices again. Added to
+         * `BackupManager.EXCLUDED_PREFS_KEYS["voice"]`.
+         */
+        val BACKUP_EXCLUDED_KEYS: Set<String> = setOf(
+            KEY_LINK_DEVICE_ADDRESS,
+            KEY_LINK_DEVICE_NAME,
+            KEY_LINK_CAPS,
+            KEY_LINK_PERMISSIONS,
+            KEY_CALENDAR_VISIBLE_IDS,
+            KEY_CALENDAR_DETAIL_LEVELS,
+            KEY_CALENDAR_WRITE_ID,
+            KEY_CALENDAR_REMINDER_ID,
+            KEY_LAST_OFF_AT_MS,
+            KEY_LAST_ON_AT_MS,
+            KEY_FIRST_DRIVE_DATE,
+        )
+
         // Legacy key read by the follow-up migration only; deleted once that migration ran or by
         // "Forget everything" (MemoryStore.forgetAll).
         const val KEY_LEGACY_CLOSE_AFTER_COMMAND = "close_after_command"
@@ -701,7 +1650,13 @@ class AssistantSettings(
         /** Allowed `assistant_card_seconds` values (seconds). */
         val CARD_SECONDS: List<Int> = listOf(10, 15, 20, 30)
 
-        /** Settings whose change starts a new conversation at the next turn (AV-15). */
+        /**
+         * Settings whose change starts a new conversation at the next turn (AV-15). The v3
+         * additions (Section 4.10 item 19) are the ones that change the offered tools, System[0]
+         * or `<context>`: the link capability facts and toggles, `<context next>`, the messages
+         * capability, the message-text policy and the read-back prompt variant. Speech, strip,
+         * timing and per-calendar view settings apply immediately and are not listed.
+         */
         val MODEL_FACING_KEYS: Set<String> = setOf(
             KEY_REPLY_STYLE,
             KEY_PROACTIVE_MEMORY,
@@ -711,6 +1666,15 @@ class AssistantSettings(
             KEY_AGENT_PERSONA,
             KEY_AGENT_GENDER,
             KEY_EARLIER_TODAY,
+            KEY_LINK_CAPS,
+            KEY_LINK_PERMISSIONS,
+            KEY_LINK_USE_CALENDAR,
+            KEY_LINK_USE_MESSAGES,
+            KEY_LINK_USE_CALLS,
+            KEY_CALENDAR_CONTEXT_NEXT,
+            KEY_MESSAGES_ENABLED,
+            KEY_MESSAGES_AI_TEXT,
+            KEY_MESSAGES_READ_BACK,
         )
 
         /** The Google direct connection's default model, shared with the LLM connections. */

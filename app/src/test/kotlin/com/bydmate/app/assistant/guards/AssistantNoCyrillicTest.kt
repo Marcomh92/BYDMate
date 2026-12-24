@@ -1,9 +1,16 @@
 package com.bydmate.app.assistant.guards
 
+import com.bydmate.app.assistant.capabilities.CapabilityScope
+import com.bydmate.app.assistant.cards.CardAttachments
+import com.bydmate.app.assistant.cards.CardStager
 import com.bydmate.app.assistant.core.ContextAssembler
 import com.bydmate.app.assistant.core.Powertrain
 import com.bydmate.app.assistant.core.ReplyStyle
 import com.bydmate.app.assistant.core.SessionProfile
+import com.bydmate.app.assistant.entities.EntityStore
+import com.bydmate.app.assistant.entities.PresentationLog
+import com.bydmate.app.assistant.safety.MemoryWriteGuard
+import com.bydmate.app.assistant.safety.SensitiveActionGate
 import com.bydmate.app.assistant.fakes.FakePorts
 import com.bydmate.app.assistant.fakes.realTools
 import com.bydmate.app.assistant.tools.ToolCall
@@ -30,6 +37,15 @@ import java.io.File
  * [localizationDataFiles] (phrase catalogs, language tables, script handling); comments never
  * carry Cyrillic anywhere in the guarded packages. Deliberately not scanned: the res tree,
  * where Cyrillic display text legitimately lives in string resources.
+ *
+ * P14-U3C (plan Section 4.15) extends the scan to the phonelink package tree (including
+ * the phonelink/protocol package), the data/reminders package and the
+ * data/automation/triggers package; the ui/assistant/strip package is already covered
+ * recursively by the ui/assistant scan
+ * (and pinned non-vacuously below). No allowlist entry is needed for the new roots;
+ * the new voice phrase catalog `voice/AssistantPhraseText.kt` joined
+ * [localizationDataFiles] in this change. A future catalog file in those roots must
+ * join the allowlist or this guard fails.
  */
 class AssistantNoCyrillicTest {
 
@@ -85,6 +101,7 @@ class AssistantNoCyrillicTest {
         "agent/place/OverpassPlaceDetailsClient.kt",
         "voice/AgentOverlayText.kt",
         "voice/AgentPersona.kt",
+        "voice/AssistantPhraseText.kt",
         "voice/DriverPreferenceResolver.kt",
         "voice/HomeWorkPlaceKeywords.kt",
         "voice/RuStressMarker.kt",
@@ -168,11 +185,13 @@ class AssistantNoCyrillicTest {
 
     @Test
     fun `ui assistant sources contain no Cyrillic literals when present`() {
-        // ui/assistant lands in P2-U3; absent today, scanned automatically once it exists.
+        // The recursive walk also covers ui/assistant/strip (P14-U3C): pin both
+        // unconditionally so a rename/move/deletion can never silently drop them
+        // out of the scan.
         val files = kotlinFiles("ui/assistant")
-        if (File(sourceRoot, "ui/assistant").isDirectory) {
-            assertTrue("Expected ui/assistant sources once the package exists, found ${files.size}", files.isNotEmpty())
-        }
+        assertTrue("Expected ui/assistant sources, found ${files.size}", files.isNotEmpty())
+        val stripFiles = kotlinFiles("ui/assistant/strip")
+        assertTrue("Expected ui/assistant/strip sources, found ${stripFiles.size}", stripFiles.size >= 5)
         val violations = files.flatMap { file ->
             violationsIn(file.path, file.readText(Charsets.UTF_8))
         }
@@ -271,6 +290,9 @@ class AssistantNoCyrillicTest {
     fun `extended packages carry Cyrillic only as declared localization data`() {
         // C3 scan across every guarded package. Non-data files are raw-scanned (comments
         // included); declared data files may carry Cyrillic in code but never in comments.
+        // P14-U3C adds phonelink (incl. phonelink/protocol), data/reminders and
+        // data/automation/triggers (plan Section 4.15). ui/assistant/strip rides the
+        // recursive ui/assistant walk above.
         val packages = listOf(
             "assistant" to 20,
             "ui/assistant" to 1,
@@ -279,6 +301,9 @@ class AssistantNoCyrillicTest {
             "agent" to 10,
             "voice" to 10,
             "ui/settings" to 10,
+            "phonelink" to 50,
+            "data/reminders" to 5,
+            "data/automation/triggers" to 5,
         )
         val violations = mutableListOf<String>()
         val dataFilesFound = mutableSetOf<String>()
@@ -398,49 +423,96 @@ class AssistantNoCyrillicTest {
     fun `tool results produced in tests contain no Cyrillic`() = runTest {
         val ports = FakePorts()
         ports.seedHome()
-        val registry = ToolRegistry(realTools(ports).toSet())
-        val executor = ToolExecutor(registry)
-        val ctx = ToolContext(ToolOrigin.VOICE, turnId = "no-cyrillic", cardsEnabled = true)
-        val calls = listOf(
-            ToolCall("1", "place_details", """{"query":"Albert Heijn"}"""),
-            ToolCall("2", "find_chargers", """{}"""),
-            ToolCall("3", "contact_details", """{"query":"Anna"}"""),
-            ToolCall("4", "call", """{"name":"Anna"}"""),
-            ToolCall("5", "navigate", """{"to":"home"}"""),
-            ToolCall("6", "route_status", """{}"""),
-            ToolCall("7", "travel_time", """{"to":"home"}"""),
-            ToolCall("8", "get_weather", """{}"""),
-            ToolCall("9", "remember", """{"text":"Wife: Anna","topic":"person"}"""),
-            ToolCall("10", "set_place", """{"name":"gym","address":"Basic-Fit Haarlem"}"""),
-            ToolCall("11", "show_card", """{"ref":"p1"}"""),
-            ToolCall("12", "show_list", """{"title":"Which one?","options":["One","Two"]}"""),
-            ToolCall("13", "show_info", """{"title":"Battery","metrics":[{"label":"Charge","value":"78","unit":"%"}]}"""),
-            ToolCall("14", "close_card", """{}"""),
-            ToolCall("15", "forget", """{"id":"m1"}"""),
-            ToolCall("16", "vehicle_status", """{"topics":["battery","charging"]}"""),
-            ToolCall("17", "vehicle_control", """{"command":"ac_set_temp","value":"22"}"""),
-            ToolCall("18", "car_data", """{"query":"recent_trips"}"""),
-            ToolCall("19", "log_charge", """{"kwh":12.5}"""),
-            ToolCall("20", "media", """{"action":"play"}"""),
-            ToolCall("21", "system_control", """{"action":"home"}"""),
-            ToolCall("22", "web_search", """{"query":"roadworks A10"}"""),
-            ToolCall("23", "automations", """{"action":"list"}"""),
-            ToolCall("24", "create_automation", """{}"""),
-            ToolCall("25", "app_help", """{"topic":"status"}"""),
-            ToolCall("26", "end_conversation", """{}"""),
-        )
+        val executor = ToolExecutor(ToolRegistry(realTools(ports).toSet()))
+        val ctx = toolResultContext()
+        val calls = toolResultCalls()
         assertEquals(
             "scan must cover every production tool",
             realTools(FakePorts()).map { it.name }.toSet(),
             calls.map { it.name }.toSet(),
         )
+        val violations = executeToolCalls(executor, ctx, calls)
+        assertTrue("Cyrillic in tool results:\n${violations.joinToString("\n")}", violations.isEmpty())
+    }
+
+    // Real capability scope, wired exactly as TurnRunner.liveToolContext does:
+    // without it every scoped tool (all seven v3 tools included) short-circuits
+    // to internal_error and the scan would only ever scan that payload.
+    private fun toolResultContext(): ToolContext {
+        val entities = EntityStore()
+        val scope = CapabilityScope(
+            turnId = 1L,
+            entities = entities,
+            gate = SensitiveActionGate(PresentationLog(), { 0L }),
+            memoryGuard = MemoryWriteGuard(),
+            driverSource = "Wife: Anna, call Anna and remind me",
+        )
+        return ToolContext(
+            ToolOrigin.VOICE,
+            turnId = "no-cyrillic",
+            cardsEnabled = true,
+            attachments = mapOf(
+                CapabilityScope.ATTACHMENT_KEY to scope,
+                CardAttachments.ENTITIES to entities,
+                CardAttachments.CARDS to CardStager(),
+            ),
+            onTainted = { scope.memoryGuard.markTainted() },
+        )
+    }
+
+    private fun toolResultCalls(): List<ToolCall> = listOf(
+        ToolCall("1", "place_details", """{"query":"Albert Heijn"}"""),
+        ToolCall("2", "find_chargers", """{}"""),
+        ToolCall("3", "contact_details", """{"query":"Anna"}"""),
+        ToolCall("4", "call", """{"name":"Anna"}"""),
+        ToolCall("5", "navigate", """{"to":"home"}"""),
+        ToolCall("6", "route_status", """{}"""),
+        ToolCall("7", "travel_time", """{"to":"home"}"""),
+        ToolCall("8", "get_weather", """{}"""),
+        ToolCall("9", "remember", """{"text":"Wife: Anna","topic":"person"}"""),
+        ToolCall("10", "set_place", """{"name":"gym","address":"Basic-Fit Haarlem"}"""),
+        ToolCall("11", "show_card", """{"ref":"p1"}"""),
+        ToolCall("12", "show_list", """{"title":"Which one?","options":["One","Two"]}"""),
+        ToolCall("13", "show_info", """{"title":"Battery","metrics":[{"label":"Charge","value":"78","unit":"%"}]}"""),
+        ToolCall("14", "close_card", """{}"""),
+        ToolCall("15", "forget", """{"id":"m1"}"""),
+        ToolCall("16", "vehicle_status", """{"topics":["battery","charging"]}"""),
+        ToolCall("17", "vehicle_control", """{"command":"ac_set_temp","value":"22"}"""),
+        ToolCall("18", "car_data", """{"query":"recent_trips"}"""),
+        ToolCall("19", "log_charge", """{"kwh":12.5}"""),
+        ToolCall("20", "media", """{"action":"play"}"""),
+        ToolCall("21", "system_control", """{"action":"home"}"""),
+        ToolCall("22", "web_search", """{"query":"roadworks A10"}"""),
+        ToolCall("23", "automations", """{"action":"list"}"""),
+        ToolCall("24", "create_automation", """{}"""),
+        ToolCall("25", "app_help", """{"topic":"status"}"""),
+        ToolCall("26", "end_conversation", """{}"""),
+        ToolCall("27", "calendar", """{"when":"today"}"""),
+        ToolCall("28", "calendar_change", """{"action":"create","title":"Invented lunch","start":"2026-12-22T12:00","duration_min":60,"calendar":"Personal"}"""),
+        ToolCall("29", "reminders", """{"action":"list"}"""),
+        ToolCall("30", "messages", """{"action":"list"}"""),
+        ToolCall("31", "send_message", """{"to":"Anna","text":"Invented hello"}"""),
+        ToolCall("32", "call_history", """{"filter":"all","limit":5}"""),
+        ToolCall("33", "confirm", """{"proposal":"x1"}"""),
+    )
+
+    private suspend fun executeToolCalls(
+        executor: ToolExecutor,
+        ctx: ToolContext,
+        calls: List<ToolCall>,
+    ): List<String> {
         // Sequential batches keep each lookup's refs deterministic.
         val violations = mutableListOf<String>()
         for (call in calls) {
             val outcomes = executor.execute(listOf(call), ctx)
-            violations += violationsIn(call.name, outcomes.single().result.json)
+            val json = outcomes.single().result.json
+            assertFalse(
+                "tool result for ${call.name} is internal_error (scope/wiring missing): $json",
+                json.contains("internal_error"),
+            )
+            violations += violationsIn(call.name, json)
         }
-        assertTrue("Cyrillic in tool results:\n${violations.joinToString("\n")}", violations.isEmpty())
+        return violations
     }
 }
 

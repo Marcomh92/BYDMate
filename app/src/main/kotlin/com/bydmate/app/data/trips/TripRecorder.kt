@@ -16,6 +16,7 @@ import kotlin.math.abs
 import kotlin.math.roundToLong
 
 @Singleton
+@Suppress("TooManyFunctions") // ignition, end-edge, state and the read-only driveReady mirror in one recorder
 class TripRecorder @Inject @Suppress("LongParameterList") constructor( // injected dependencies + test clocks
     private val tripDao: TripDao,
     private val lastStateDao: LastStateDao,
@@ -46,20 +47,98 @@ class TripRecorder @Inject @Suppress("LongParameterList") constructor( // inject
     private val endEdge = ReadableOnTick()
 
     private var nullPowerStreak = 0
+
+    private data class Observed(val data: DiParsData, val on: Boolean)
+
+    @Volatile
+    private var lastObserved: Observed? = null
+
+    private var lastAccessorData: DiParsData? = null
+    private var accessorNullPowerStreak: Int = 0
+    private var accessorLastMileage: Double? = null
+    private var accessorLastMileageAtWallMs: Long? = null
+
+    @Volatile
+    private var observedMileage: Double? = null
+
+    @Volatile
+    private var observedMileageAtWallMs: Long = 0L
+
     private suspend fun ignitionOn(data: DiParsData): Boolean {
-        if (kind() == VehicleKind.HYBRID) {
-            val nowMs = now()
-            val on = hybridEdge.update(data, nowMs)
-            if (endEdge.update(data, nowMs, isOnTick = on && hybridEdge.lastOnMs == nowMs)) {
-                // Kept in last_state too, where the next cold start finds the trip's end edge.
-                lastStateDao.setLastOn(nowMs, endEdge.fuelTotalL, endEdge.mileageHevKm, endEdge.odometerKm)
+        val on = when {
+            kind() == VehicleKind.HYBRID -> {
+                val nowMs = now()
+                val edgeOn = hybridEdge.update(data, nowMs)
+                if (endEdge.update(data, nowMs, isOnTick = edgeOn && hybridEdge.lastOnMs == nowMs)) {
+                    // Kept in last_state too, where the next cold start finds the trip's end edge.
+                    lastStateDao.setLastOn(nowMs, endEdge.fuelTotalL, endEdge.mileageHevKm, endEdge.odometerKm)
+                }
+                data.mileage?.let {
+                    observedMileage = it
+                    observedMileageAtWallMs = nowMs
+                }
+                edgeOn
             }
-            return on
+            data.powerState != null -> {
+                nullPowerStreak = 0
+                data.powerState == 2
+            }
+            else -> {
+                nullPowerStreak++
+                nullPowerStreak >= 5 && (data.gear == 4 || (data.speed ?: 0) > 0)
+            }
         }
-        if (data.powerState != null) { nullPowerStreak = 0; return data.powerState == 2 }
-        nullPowerStreak++
-        val fallback = nullPowerStreak >= 5
-        return fallback && (data.gear == 4 || ((data.speed ?: 0) > 0))
+        lastObserved = Observed(data, on)
+        return on
+    }
+
+    /**
+     * Read-only trip-semantics ignition for one snapshot (Section 4.8.6), used by
+     * `IgnitionSource.driveReady`: EV `powerState == 2`, the DM-i [HybridIgnitionEdge], or the
+     * null fallback. For the snapshot [consume] evaluated it returns that result; for any other
+     * snapshot it mirrors the trip rule (with its own null-power streak) without changing what
+     * [consume] records, so trip behavior is unchanged. The DM-i preview also counts recent
+     * odometer growth from the last [HybridIgnitionEdge.ODOMETER_WINDOW_MS] read-only evidence.
+     */
+    @Synchronized
+    @Suppress("CyclomaticComplexMethod") // read-only mirror of the trip ignition rules
+    fun driveReady(data: DiParsData): Boolean {
+        val observed = lastObserved
+        if (observed != null && observed.data === data) return observed.on
+        if (kind() == VehicleKind.HYBRID) {
+            // Read-only preview of the DM-i edge: direct signs and recent odometer growth count
+            // immediately; the last consume result stays on through its 90 s silence window.
+            val nowMs = now()
+            val mileage = data.mileage
+            val previous = listOfNotNull(
+                accessorLastMileage?.let { m ->
+                    accessorLastMileageAtWallMs?.let { t -> t to m }
+                },
+                observedMileage?.let { m ->
+                    observedMileageAtWallMs.takeIf { it > 0L }?.let { t -> t to m }
+                },
+            ).maxByOrNull { it.first }
+            val grew = mileage != null && previous != null &&
+                nowMs - previous.first <= HybridIgnitionEdge.ODOMETER_WINDOW_MS &&
+                mileage > previous.second
+            if (mileage != null) {
+                accessorLastMileage = mileage
+                accessorLastMileageAtWallMs = nowMs
+            }
+            val rpm = data.engineRpm
+            return data.powerState == 2 || (rpm != null && rpm > 0) || grew ||
+                observed?.on == true
+        }
+        if (data.powerState != null) {
+            accessorNullPowerStreak = 0
+            return data.powerState == 2
+        }
+        if (data !== lastAccessorData) {
+            lastAccessorData = data
+            accessorNullPowerStreak = nullPowerStreak
+        }
+        accessorNullPowerStreak++
+        return accessorNullPowerStreak >= 5 && (data.gear == 4 || (data.speed ?: 0) > 0)
     }
 
     suspend fun consume(data: DiParsData) {

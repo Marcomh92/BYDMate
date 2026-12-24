@@ -85,6 +85,15 @@ class EntityStore {
     /** Returns the weather report stored at [ref], or null when it is absent or another kind. */
     fun weather(ref: EntityRef): Entity.Weather? = get(ref) as? Entity.Weather
 
+    /** Returns the calendar event stored at [ref], or null when it is absent or another kind. */
+    fun event(ref: EntityRef): Entity.Event? = get(ref) as? Entity.Event
+
+    /** Returns the reminder stored at [ref], or null when it is absent or another kind. */
+    fun reminder(ref: EntityRef): Entity.Reminder? = get(ref) as? Entity.Reminder
+
+    /** Returns the message thread stored at [ref], or null when it is absent or another kind. */
+    fun thread(ref: EntityRef): Entity.Thread? = get(ref) as? Entity.Thread
+
     /**
      * Stores [detail] as the detail version of the entity at its ref, at [EntityLevel.DETAIL],
      * and returns the stored entity.
@@ -118,11 +127,15 @@ class EntityStore {
     }
 }
 
+@Suppress("CyclomaticComplexMethod") // one merge branch per entity kind
 private fun mergeEntity(existing: Entity?, detail: Entity): Entity = when (detail) {
     is Entity.Place -> if (existing is Entity.Place) mergePlace(existing, detail) else detail
     is Entity.Contact -> if (existing is Entity.Contact) mergeContact(existing, detail) else detail
     is Entity.Address -> if (existing is Entity.Address) mergeAddress(existing, detail) else detail
     is Entity.Weather -> if (existing is Entity.Weather) mergeWeather(existing, detail) else detail
+    is Entity.Event -> if (existing is Entity.Event) mergeEvent(existing, detail) else detail
+    is Entity.Reminder -> if (existing is Entity.Reminder) mergeReminder(existing, detail) else detail
+    is Entity.Thread -> if (existing is Entity.Thread) mergeThread(existing, detail) else detail
 }
 
 /** The detail value when known, else the summary value that fills the gap. */
@@ -165,4 +178,46 @@ private fun mergeAddress(summary: Entity.Address, detail: Entity.Address): Entit
 private fun mergeWeather(summary: Entity.Weather, detail: Entity.Weather): Entity.Weather = detail.copy(
     location = detail.location.ifBlank { summary.location },
     forecast = detail.forecast.ifEmpty { summary.forecast },
+)
+
+private fun mergeEvent(summary: Entity.Event, detail: Entity.Event): Entity.Event {
+    val attendees = detail.attendees.ifEmpty { summary.attendees }
+    return detail.copy(
+        eventId = preferDetail(detail.eventId, summary.eventId),
+        calendarId = preferDetail(detail.calendarId, summary.calendarId),
+        calendar = preferDetail(detail.calendar, summary.calendar),
+        title = detail.title.ifBlank { summary.title },
+        endMs = preferDetail(detail.endMs, summary.endMs),
+        location = preferDetail(detail.location, summary.location),
+        lat = preferDetail(detail.lat, summary.lat),
+        lon = preferDetail(detail.lon, summary.lon),
+        online = detail.online || summary.online,
+        organizerName = preferDetail(detail.organizerName, summary.organizerName),
+        organizerIsDriver = detail.organizerIsDriver || summary.organizerIsDriver,
+        organizerContactRef = preferDetail(detail.organizerContactRef, summary.organizerContactRef),
+        attendees = attendees,
+        attendeeCount = maxOf(detail.attendeeCount, summary.attendeeCount, attendees.size),
+        recurring = detail.recurring || summary.recurring,
+        alertMin = preferDetail(detail.alertMin, summary.alertMin),
+        notes = preferDetail(detail.notes, summary.notes),
+        leaveByMs = preferDetail(detail.leaveByMs, summary.leaveByMs),
+        travelMin = preferDetail(detail.travelMin, summary.travelMin),
+    )
+}
+
+private fun mergeReminder(summary: Entity.Reminder, detail: Entity.Reminder): Entity.Reminder = detail.copy(
+    text = detail.text.ifBlank { summary.text },
+    trigger = detail.trigger.ifBlank { summary.trigger },
+    where = preferDetail(detail.where, summary.where),
+)
+
+private fun mergeThread(summary: Entity.Thread, detail: Entity.Thread): Entity.Thread = detail.copy(
+    sender = detail.sender.ifBlank { summary.sender },
+    app = detail.app.ifBlank { summary.app },
+    isGroup = detail.isGroup || summary.isGroup,
+    groupTitle = preferDetail(detail.groupTitle, summary.groupTitle),
+    unreadCount = if (detail.unreadCount > 0) detail.unreadCount else summary.unreadCount,
+    lastAtMs = preferDetail(detail.lastAtMs, summary.lastAtMs),
+    state = preferDetail(detail.state, summary.state),
+    messages = detail.messages.ifEmpty { summary.messages },
 )

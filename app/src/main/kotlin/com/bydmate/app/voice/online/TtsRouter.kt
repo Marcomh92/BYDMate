@@ -332,6 +332,23 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
         return queue
     }
 
+    /**
+     * For a message read-out (Section 4.6.4): [local] forces the local engine; otherwise the
+     * selected online source speaks it like a reply queue. Read-out audio never reads from or
+     * writes to the phrase cache ([OnlineSpeechQueue.persistPhrases] false, AV-16).
+     */
+    override fun startReadOutQueue(local: Boolean): TtsEngine.SpeechQueue? {
+        val backend = if (local) null else onlineBackend()
+        Log.i(TAG, "route: source=${backend?.id ?: OFFLINE} readOut=true")
+        if (backend == null) {
+            replaceInFlight(add = null) { true }
+            return delegate.startQueue()
+        }
+        val queue = OnlineSpeechQueue(backend, QueueMode.REPLY, persistPhrases = false)
+        replaceInFlight(InFlight(isQueue = true) { queue.cancel() }) { true }
+        return queue
+    }
+
     private fun onlineBackend(): OnlineTtsBackend? {
         val source = selectedSource()
         if (source == OFFLINE) return null
@@ -456,6 +473,7 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
         private val backend: OnlineTtsBackend,
         private val mode: QueueMode,
         onAudioStarted: (() -> Unit)? = null,
+        private val persistPhrases: Boolean = true,
     ) : TtsEngine.SpeechQueue {
         private val queueJob = SupervisorJob(scope.coroutineContext[Job])
         private val queueScope = CoroutineScope(scope.coroutineContext + queueJob)
@@ -1169,7 +1187,7 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
         }
 
         private fun cacheStreamed(session: MessageSession, bound: BoundSpeech, gender: TtsGender, message: QueuedMessage) {
-            if (session.failure.get() != null || message.text.length > PHRASE_CACHE_MAX_CHARS) return
+            if (!persistPhrases || session.failure.get() != null || message.text.length > PHRASE_CACHE_MAX_CHARS) return
             val kept = session.keep?.toList()?.takeIf { it.isNotEmpty() } ?: return
             val merged = mergeChunks(kept)
             if (merged.isEmpty()) return
@@ -1177,12 +1195,12 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
         }
 
         private fun cachePhraseIfEligible(bound: BoundSpeech, gender: TtsGender, text: String, pcm: TtsPcm) {
-            if (text.length > PHRASE_CACHE_MAX_CHARS || pcm.samples.isEmpty()) return
+            if (!persistPhrases || text.length > PHRASE_CACHE_MAX_CHARS || pcm.samples.isEmpty()) return
             cachePhrase(phraseKey(bound, gender, text), pcm)
         }
 
         private fun resolveMessage(bound: BoundSpeech, gender: TtsGender, message: QueuedMessage): Prefetched {
-            val cached = cachedPcm(phraseKey(bound, gender, message.text))
+            val cached = if (persistPhrases) cachedPcm(phraseKey(bound, gender, message.text)) else null
             if (cached != null) {
                 Log.i(TAG, "online message cached: backend=${bound.backendId} chars=${message.text.length} tier=${cached.tier}")
                 return Prefetched(message, null, cached.pcm)

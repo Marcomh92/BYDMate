@@ -23,7 +23,13 @@ import com.bydmate.app.assistant.AssistantEngine
 import com.bydmate.app.assistant.core.AssistantCardPosition
 import com.bydmate.app.assistant.core.AssistantFailure
 import com.bydmate.app.assistant.core.AssistantSettings
+import com.bydmate.app.assistant.core.BriefingItem
+import com.bydmate.app.assistant.core.BriefingWhen
+import com.bydmate.app.assistant.core.CalendarDetailLevel
 import com.bydmate.app.assistant.core.CardTextSize
+import com.bydmate.app.assistant.core.MessagesAiText
+import com.bydmate.app.assistant.core.MessagesGroups
+import com.bydmate.app.assistant.core.ProactiveBriefing
 import com.bydmate.app.assistant.core.ReasoningEffort
 import com.bydmate.app.assistant.core.ReplyStyle
 import com.bydmate.app.assistant.core.TurnInput
@@ -43,6 +49,7 @@ import com.bydmate.app.assistant.ports.keepsSlotCoordinates
 import com.bydmate.app.assistant.ports.normalizeCoordPrecision
 import com.bydmate.app.assistant.services.MemoryService
 import com.bydmate.app.assistant.services.SavedPlacesService
+import com.bydmate.app.phonelink.LinkFirstExchange
 import com.bydmate.app.cluster.ClusterEntryPoint
 import com.bydmate.app.navdata.NavigatorTextCapture
 import com.bydmate.app.data.backup.AutoBackupPeriod
@@ -456,6 +463,65 @@ data class SettingsUiState(
     val googleMapsApiKey: String = "",
     /** Settings → Assistant → Memory page state (MemoryStore v3). */
     val memory: MemoryUiState = MemoryUiState(),
+    // Assistant v3 phone link, calendar, reminders, messages, calls and proactive settings (Section 4.13)
+    /** `assistant_link_use_*`: capability gating toggles, on by default. */
+    val linkUseCalendar: Boolean = AssistantSettings.DEFAULT_LINK_USE_CALENDAR,
+    val linkUseMessages: Boolean = AssistantSettings.DEFAULT_LINK_USE_MESSAGES,
+    val linkUseCalls: Boolean = AssistantSettings.DEFAULT_LINK_USE_CALLS,
+    /** Visible phone calendar ids; empty means every phone calendar is visible. */
+    val calendarVisibleIds: Set<String> = emptySet(),
+    /** Per-calendar detail level; a missing calendar is [CalendarDetailLevel.FULL]. */
+    val calendarDetailLevels: Map<String, CalendarDetailLevel> = emptyMap(),
+    val calendarWriteId: String? = null,
+    /** Effective reminder calendar: the stored choice, else [calendarWriteId]. */
+    val calendarReminderId: String? = null,
+    val calendarContextNext: Boolean = AssistantSettings.DEFAULT_CALENDAR_CONTEXT_NEXT,
+    val calendarEventMinutes: Int = AssistantSettings.DEFAULT_CALENDAR_EVENT_MINUTES,
+    val calendarEventAlertMin: Int = AssistantSettings.DEFAULT_CALENDAR_EVENT_ALERT_MIN,
+    val calendarReminderMinutes: Int = AssistantSettings.DEFAULT_CALENDAR_REMINDER_MINUTES,
+    val calendarLeaveBufferMin: Int = AssistantSettings.DEFAULT_CALENDAR_LEAVE_BUFFER_MIN,
+    val remindersConfirm: Boolean = AssistantSettings.DEFAULT_REMINDERS_CONFIRM,
+    val remindersArriveM: Int = AssistantSettings.DEFAULT_REMINDERS_ARRIVE_M,
+    val remindersLeaveM: Int = AssistantSettings.DEFAULT_REMINDERS_LEAVE_M,
+    val remindersAnnounceInCar: Boolean = AssistantSettings.DEFAULT_REMINDERS_ANNOUNCE_IN_CAR,
+    val remindersSpeakWhenQuiet: Boolean = AssistantSettings.DEFAULT_REMINDERS_SPEAK_WHEN_QUIET,
+    val messagesEnabled: Boolean = AssistantSettings.DEFAULT_MESSAGES_ENABLED,
+    /** Package names captured by the phone; empty is stored explicitly. */
+    val messagesApps: Set<String> = AssistantSettings.DEFAULT_MESSAGES_APPS,
+    val messagesStripSec: Int = AssistantSettings.DEFAULT_MESSAGES_STRIP_SEC,
+    val messagesSound: Boolean = AssistantSettings.DEFAULT_MESSAGES_SOUND,
+    val messagesAutoRead: Boolean = AssistantSettings.DEFAULT_MESSAGES_AUTO_READ,
+    val messagesOfflineVoice: Boolean = AssistantSettings.DEFAULT_MESSAGES_OFFLINE_VOICE,
+    val messagesMaskCodes: Boolean = AssistantSettings.DEFAULT_MESSAGES_MASK_CODES,
+    val messagesAiText: MessagesAiText = MessagesAiText.ON_REQUEST,
+    val messagesReadChars: Int = AssistantSettings.DEFAULT_MESSAGES_READ_CHARS,
+    val messagesGroups: MessagesGroups = MessagesGroups.SHOW,
+    val messagesKeepMin: Int = AssistantSettings.DEFAULT_MESSAGES_KEEP_MIN,
+    val messagesBacklogMin: Int = AssistantSettings.DEFAULT_MESSAGES_BACKLOG_MIN,
+    val messagesReadBack: Boolean = AssistantSettings.DEFAULT_MESSAGES_READ_BACK,
+    val messagesSavedLinks: Boolean = AssistantSettings.DEFAULT_MESSAGES_SAVED_LINKS,
+    val messagesLinkDays: Int = AssistantSettings.DEFAULT_MESSAGES_LINK_DAYS,
+    val messagesSmsFallback: Boolean = AssistantSettings.DEFAULT_MESSAGES_SMS_FALLBACK,
+    val messagesPlayMarksRead: Boolean = AssistantSettings.DEFAULT_MESSAGES_PLAY_MARKS_READ,
+    val callsMissedStrip: Boolean = AssistantSettings.DEFAULT_CALLS_MISSED_STRIP,
+    val callsAnnounceIncoming: Boolean = AssistantSettings.DEFAULT_CALLS_ANNOUNCE_INCOMING,
+    val callsVoiceAnswer: Boolean = AssistantSettings.DEFAULT_CALLS_VOICE_ANSWER,
+    val callsAnnounceUnknown: Boolean = AssistantSettings.DEFAULT_CALLS_ANNOUNCE_UNKNOWN,
+    val proactiveMaxPerDrive: Int = AssistantSettings.DEFAULT_PROACTIVE_MAX_PER_DRIVE,
+    val proactiveGapMin: Int = AssistantSettings.DEFAULT_PROACTIVE_GAP_MIN,
+    val proactiveChime: Boolean = AssistantSettings.DEFAULT_PROACTIVE_CHIME,
+    val proactiveBriefing: ProactiveBriefing = ProactiveBriefing.OFF,
+    val proactiveBriefingWhen: BriefingWhen = BriefingWhen.AT_START,
+    val proactiveBriefingItems: Set<BriefingItem> = AssistantSettings.DEFAULT_BRIEFING_ITEMS,
+    val proactiveLeave: Boolean = false,
+    val proactiveLeaveLeadMin: Int = AssistantSettings.DEFAULT_PROACTIVE_LEAVE_LEAD_MIN,
+    val proactiveLate: Boolean = false,
+    val proactiveLateMin: Int = AssistantSettings.DEFAULT_PROACTIVE_LATE_MIN,
+    val proactiveBreak: Boolean = false,
+    val proactiveBreakHours: Float = AssistantSettings.DEFAULT_PROACTIVE_BREAK_HOURS,
+    val proactiveClosing: Boolean = false,
+    val proactiveWeather: Boolean = false,
+    val proactiveArrivalSummary: Boolean = false,
     // Multi-provider LLM connections (OpenRouter / Google / custom)
     val googleApiKey: String = "",
     val googleModel: String = "",
@@ -544,6 +610,14 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
     private val llmConnectionCheck: LlmConnectionCheck,
     private val openCodeGoModels: OpenCodeGoModels,
 ) : ViewModel(), AssistantSettingsPort {
+
+    /** Capture-settings push hook; resolved lazily because direct-construction tests do not build the Hilt graph. */
+    private val linkFirstExchange: LinkFirstExchange? by lazy {
+        runCatching {
+            EntryPointAccessors.fromApplication(appContext, AssistantV3LinkPushEntryPoint::class.java)
+                .linkFirstExchange()
+        }.getOrNull()
+    }
 
     /** ADB control-channel verdict for the line under the ADB-restore toggle. */
     val adbVerdict: StateFlow<com.bydmate.app.data.autoservice.AdbVerdict?> = adbVerdictMonitor.verdict
@@ -971,11 +1045,104 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
                     loaded = true,
                 ).withConnections(connections)
             }
+            refreshAssistantV3Settings()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 android.util.Log.w("SettingsViewModel", "loadSettings failed: ${e.message}")
             }
+        }
+    }
+
+    /**
+     * Re-reads the v3 phone-link, calendar, reminders, messages, calls and proactive settings from
+     * [AssistantSettings], so unpairing or pairing shows its effect on the settings pages at once.
+     */
+    fun refreshAssistantV3Settings() {
+        refreshAssistantV3CalendarSettings()
+        refreshAssistantV3MessagesSettings()
+        refreshAssistantV3CallsSettings()
+        refreshAssistantV3ProactiveSettings()
+    }
+
+    private fun refreshAssistantV3CalendarSettings() {
+        _uiState.update {
+            it.copy(
+                linkUseCalendar = assistantSettings.linkUseCalendar(),
+                linkUseMessages = assistantSettings.linkUseMessages(),
+                linkUseCalls = assistantSettings.linkUseCalls(),
+                calendarVisibleIds = assistantSettings.calendarVisibleIds(),
+                calendarDetailLevels = assistantSettings.calendarDetailLevels(),
+                calendarWriteId = assistantSettings.calendarWriteId(),
+                calendarReminderId = assistantSettings.calendarReminderId(),
+                calendarContextNext = assistantSettings.calendarContextNext(),
+                calendarEventMinutes = assistantSettings.calendarEventMinutes(),
+                calendarEventAlertMin = assistantSettings.calendarEventAlertMin(),
+                calendarReminderMinutes = assistantSettings.calendarReminderMinutes(),
+                calendarLeaveBufferMin = assistantSettings.calendarLeaveBufferMin(),
+                remindersConfirm = assistantSettings.remindersConfirm(),
+                remindersArriveM = assistantSettings.remindersArriveM(),
+                remindersLeaveM = assistantSettings.remindersLeaveM(),
+                remindersAnnounceInCar = assistantSettings.remindersAnnounceInCar(),
+                remindersSpeakWhenQuiet = assistantSettings.remindersSpeakWhenQuiet(),
+            )
+        }
+    }
+
+    private fun refreshAssistantV3MessagesSettings() {
+        _uiState.update {
+            it.copy(
+                messagesEnabled = assistantSettings.messagesEnabled(),
+                messagesApps = assistantSettings.messagesApps(),
+                messagesStripSec = assistantSettings.messagesStripSec(),
+                messagesSound = assistantSettings.messagesSound(),
+                messagesAutoRead = assistantSettings.messagesAutoRead(),
+                messagesOfflineVoice = assistantSettings.messagesOfflineVoice(),
+                messagesMaskCodes = assistantSettings.messagesMaskCodes(),
+                messagesAiText = assistantSettings.messagesAiText(),
+                messagesReadChars = assistantSettings.messagesReadChars(),
+                messagesGroups = assistantSettings.messagesGroups(),
+                messagesKeepMin = assistantSettings.messagesKeepMin(),
+                messagesBacklogMin = assistantSettings.messagesBacklogMin(),
+                messagesReadBack = assistantSettings.messagesReadBack(),
+                messagesSavedLinks = assistantSettings.messagesSavedLinks(),
+                messagesLinkDays = assistantSettings.messagesLinkDays(),
+                messagesSmsFallback = assistantSettings.messagesSmsFallback(),
+                messagesPlayMarksRead = assistantSettings.messagesPlayMarksRead(),
+            )
+        }
+    }
+
+    private fun refreshAssistantV3CallsSettings() {
+        _uiState.update {
+            it.copy(
+                callsMissedStrip = assistantSettings.callsMissedStrip(),
+                callsAnnounceIncoming = assistantSettings.callsAnnounceIncoming(),
+                callsVoiceAnswer = assistantSettings.callsVoiceAnswer(),
+                callsAnnounceUnknown = assistantSettings.callsAnnounceUnknown(),
+            )
+        }
+    }
+
+    private fun refreshAssistantV3ProactiveSettings() {
+        _uiState.update {
+            it.copy(
+                proactiveMaxPerDrive = assistantSettings.proactiveMaxPerDrive(),
+                proactiveGapMin = assistantSettings.proactiveGapMin(),
+                proactiveChime = assistantSettings.proactiveChime(),
+                proactiveBriefing = assistantSettings.proactiveBriefing(),
+                proactiveBriefingWhen = assistantSettings.proactiveBriefingWhen(),
+                proactiveBriefingItems = assistantSettings.proactiveBriefingItems(),
+                proactiveLeave = assistantSettings.proactiveLeave(),
+                proactiveLeaveLeadMin = assistantSettings.proactiveLeaveLeadMin(),
+                proactiveLate = assistantSettings.proactiveLate(),
+                proactiveLateMin = assistantSettings.proactiveLateMin(),
+                proactiveBreak = assistantSettings.proactiveBreak(),
+                proactiveBreakHours = assistantSettings.proactiveBreakHours(),
+                proactiveClosing = assistantSettings.proactiveClosing(),
+                proactiveWeather = assistantSettings.proactiveWeather(),
+                proactiveArrivalSummary = assistantSettings.proactiveArrivalSummary(),
+            )
         }
     }
 
@@ -2014,6 +2181,351 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
     fun setAssistantAnnounceCalls(enabled: Boolean) {
         assistantSettings.setAnnounceCalls(enabled)
         _uiState.update { it.copy(assistantAnnounceCalls = enabled) }
+    }
+
+    // --- Assistant v3: phone link, calendar, reminders, messages, calls and proactive (Section 4.13) ---
+
+    /** Stores `assistant_link_use_calendar` (model-facing: applies from the next conversation). */
+    fun setLinkUseCalendar(enabled: Boolean) {
+        assistantSettings.setLinkUseCalendar(enabled)
+        _uiState.update { it.copy(linkUseCalendar = enabled) }
+    }
+
+    /** Stores `assistant_link_use_messages` (model-facing: applies from the next conversation). */
+    fun setLinkUseMessages(enabled: Boolean) {
+        assistantSettings.setLinkUseMessages(enabled)
+        _uiState.update { it.copy(linkUseMessages = enabled) }
+    }
+
+    /** Stores `assistant_link_use_calls` (model-facing: applies from the next conversation). */
+    fun setLinkUseCalls(enabled: Boolean) {
+        assistantSettings.setLinkUseCalls(enabled)
+        _uiState.update { it.copy(linkUseCalls = enabled) }
+    }
+
+    /** Stores `assistant_calendar_visible_ids`; an empty set means every phone calendar is visible. */
+    fun setCalendarVisibleIds(ids: Set<String>) {
+        assistantSettings.setCalendarVisibleIds(ids)
+        _uiState.update { it.copy(calendarVisibleIds = assistantSettings.calendarVisibleIds()) }
+    }
+
+    /** Stores [level] for [calendarId] in `assistant_calendar_detail_levels`; [CalendarDetailLevel.FULL] removes the entry. */
+    fun setCalendarDetailLevel(calendarId: String, level: CalendarDetailLevel) {
+        val next = assistantSettings.calendarDetailLevels().toMutableMap()
+        if (level == CalendarDetailLevel.FULL) {
+            next.remove(calendarId)
+        } else {
+            next[calendarId] = level
+        }
+        assistantSettings.setCalendarDetailLevels(next)
+        _uiState.update { it.copy(calendarDetailLevels = assistantSettings.calendarDetailLevels()) }
+    }
+
+    /** Stores `assistant_calendar_write_id` (null clears it) and re-reads the reminder-calendar fallback. */
+    fun setCalendarWriteId(calendarId: String?) {
+        assistantSettings.setCalendarWriteId(calendarId)
+        _uiState.update {
+            it.copy(
+                calendarWriteId = assistantSettings.calendarWriteId(),
+                calendarReminderId = assistantSettings.calendarReminderId(),
+            )
+        }
+    }
+
+    /** Stores `assistant_calendar_reminder_id` (null falls back to the write calendar). */
+    fun setCalendarReminderId(calendarId: String?) {
+        assistantSettings.setCalendarReminderId(calendarId)
+        _uiState.update { it.copy(calendarReminderId = assistantSettings.calendarReminderId()) }
+    }
+
+    /** Stores `assistant_calendar_context_next` (model-facing: applies from the next conversation). */
+    fun setCalendarContextNext(enabled: Boolean) {
+        assistantSettings.setCalendarContextNext(enabled)
+        _uiState.update { it.copy(calendarContextNext = enabled) }
+    }
+
+    /** Stores `assistant_calendar_event_minutes`, clamped to 15..240. */
+    fun setCalendarEventMinutes(minutes: Int) {
+        val stored = assistantSettings.setCalendarEventMinutes(minutes)
+        _uiState.update { it.copy(calendarEventMinutes = stored) }
+    }
+
+    /** Stores `assistant_calendar_event_alert_min`; values outside its choices store the default 15. */
+    fun setCalendarEventAlertMin(minutes: Int) {
+        val stored = assistantSettings.setCalendarEventAlertMin(minutes)
+        _uiState.update { it.copy(calendarEventAlertMin = stored) }
+    }
+
+    /** Stores `assistant_calendar_reminder_minutes`; values outside its choices store the default 0. */
+    fun setCalendarReminderMinutes(minutes: Int) {
+        val stored = assistantSettings.setCalendarReminderMinutes(minutes)
+        _uiState.update { it.copy(calendarReminderMinutes = stored) }
+    }
+
+    /** Stores `assistant_calendar_leave_buffer_min`, clamped to 0..30. */
+    fun setCalendarLeaveBufferMin(minutes: Int) {
+        val stored = assistantSettings.setCalendarLeaveBufferMin(minutes)
+        _uiState.update { it.copy(calendarLeaveBufferMin = stored) }
+    }
+
+    /** Stores `assistant_reminders_confirm`. */
+    fun setRemindersConfirm(enabled: Boolean) {
+        assistantSettings.setRemindersConfirm(enabled)
+        _uiState.update { it.copy(remindersConfirm = enabled) }
+    }
+
+    /** Stores `assistant_reminders_arrive_m`, clamped to 100..2000 m. */
+    fun setRemindersArriveM(meters: Int) {
+        val stored = assistantSettings.setRemindersArriveM(meters)
+        _uiState.update { it.copy(remindersArriveM = stored) }
+    }
+
+    /** Stores `assistant_reminders_leave_m`, clamped to 100..1000 m. */
+    fun setRemindersLeaveM(meters: Int) {
+        val stored = assistantSettings.setRemindersLeaveM(meters)
+        _uiState.update { it.copy(remindersLeaveM = stored) }
+    }
+
+    /** Stores `assistant_reminders_announce_in_car`. */
+    fun setRemindersAnnounceInCar(enabled: Boolean) {
+        assistantSettings.setRemindersAnnounceInCar(enabled)
+        _uiState.update { it.copy(remindersAnnounceInCar = enabled) }
+    }
+
+    /** Stores `assistant_reminders_speak_when_quiet`. */
+    fun setRemindersSpeakWhenQuiet(enabled: Boolean) {
+        assistantSettings.setRemindersSpeakWhenQuiet(enabled)
+        _uiState.update { it.copy(remindersSpeakWhenQuiet = enabled) }
+    }
+
+    /** Stores `assistant_messages_enabled` (model-facing: applies from the next conversation). */
+    fun setMessagesEnabled(enabled: Boolean) {
+        assistantSettings.setMessagesEnabled(enabled)
+        _uiState.update { it.copy(messagesEnabled = enabled) }
+    }
+
+    /**
+     * Stores the package allowlist `assistant_messages_apps` and pushes it as `messages.apps`
+     * when the phone is connected.
+     */
+    fun setMessagesApps(apps: Set<String>) {
+        assistantSettings.setMessagesApps(apps)
+        _uiState.update { it.copy(messagesApps = assistantSettings.messagesApps()) }
+        linkFirstExchange?.requestCaptureSettingsPush()
+    }
+
+    /** Stores `assistant_messages_strip_sec`; values outside its choices store the default 20 s. */
+    fun setMessagesStripSec(seconds: Int) {
+        val stored = assistantSettings.setMessagesStripSec(seconds)
+        _uiState.update { it.copy(messagesStripSec = stored) }
+    }
+
+    /** Stores `assistant_messages_sound`. */
+    fun setMessagesSound(enabled: Boolean) {
+        assistantSettings.setMessagesSound(enabled)
+        _uiState.update { it.copy(messagesSound = enabled) }
+    }
+
+    /** Stores `assistant_messages_auto_read`. */
+    fun setMessagesAutoRead(enabled: Boolean) {
+        assistantSettings.setMessagesAutoRead(enabled)
+        _uiState.update { it.copy(messagesAutoRead = enabled) }
+    }
+
+    /** Stores `assistant_messages_offline_voice`. */
+    fun setMessagesOfflineVoice(enabled: Boolean) {
+        assistantSettings.setMessagesOfflineVoice(enabled)
+        _uiState.update { it.copy(messagesOfflineVoice = enabled) }
+    }
+
+    /** Stores `assistant_messages_mask_codes`. */
+    fun setMessagesMaskCodes(enabled: Boolean) {
+        assistantSettings.setMessagesMaskCodes(enabled)
+        _uiState.update { it.copy(messagesMaskCodes = enabled) }
+    }
+
+    /** Stores `assistant_messages_ai_text` (model-facing: applies from the next conversation). */
+    fun setMessagesAiText(policy: MessagesAiText) {
+        assistantSettings.setMessagesAiText(policy)
+        _uiState.update { it.copy(messagesAiText = assistantSettings.messagesAiText()) }
+    }
+
+    /** Stores `assistant_messages_read_chars`; values outside its choices store the default 400. */
+    fun setMessagesReadChars(chars: Int) {
+        val stored = assistantSettings.setMessagesReadChars(chars)
+        _uiState.update { it.copy(messagesReadChars = stored) }
+    }
+
+    /** Stores `assistant_messages_groups`. */
+    fun setMessagesGroups(mode: MessagesGroups) {
+        assistantSettings.setMessagesGroups(mode)
+        _uiState.update { it.copy(messagesGroups = assistantSettings.messagesGroups()) }
+    }
+
+    /** Stores `assistant_messages_keep_min`; values outside its choices store the default 60. */
+    fun setMessagesKeepMin(minutes: Int) {
+        val stored = assistantSettings.setMessagesKeepMin(minutes)
+        _uiState.update { it.copy(messagesKeepMin = stored) }
+    }
+
+    /** Stores `assistant_messages_backlog_min`; values outside its choices store the default 15 (0 is off). */
+    fun setMessagesBacklogMin(minutes: Int) {
+        val stored = assistantSettings.setMessagesBacklogMin(minutes)
+        _uiState.update { it.copy(messagesBacklogMin = stored) }
+    }
+
+    /** Stores `assistant_messages_read_back` (model-facing: applies from the next conversation). */
+    fun setMessagesReadBack(enabled: Boolean) {
+        assistantSettings.setMessagesReadBack(enabled)
+        _uiState.update { it.copy(messagesReadBack = enabled) }
+    }
+
+    /**
+     * Stores `assistant_messages_saved_links` and pushes it as `messages.saved_links` when the
+     * phone is connected.
+     */
+    fun setMessagesSavedLinks(enabled: Boolean) {
+        assistantSettings.setMessagesSavedLinks(enabled)
+        _uiState.update { it.copy(messagesSavedLinks = enabled) }
+        linkFirstExchange?.requestCaptureSettingsPush()
+    }
+
+    /**
+     * Stores `assistant_messages_link_days` (clamped to 1..30) and pushes it as
+     * `messages.saved_link_days` when the phone is connected.
+     */
+    fun setMessagesLinkDays(days: Int) {
+        val stored = assistantSettings.setMessagesLinkDays(days)
+        _uiState.update { it.copy(messagesLinkDays = stored) }
+        linkFirstExchange?.requestCaptureSettingsPush()
+    }
+
+    /** Stores `assistant_messages_sms_fallback`. */
+    fun setMessagesSmsFallback(enabled: Boolean) {
+        assistantSettings.setMessagesSmsFallback(enabled)
+        _uiState.update { it.copy(messagesSmsFallback = enabled) }
+    }
+
+    /** Stores `assistant_messages_play_marks_read`. */
+    fun setMessagesPlayMarksRead(enabled: Boolean) {
+        assistantSettings.setMessagesPlayMarksRead(enabled)
+        _uiState.update { it.copy(messagesPlayMarksRead = enabled) }
+    }
+
+    /** Stores `assistant_calls_missed_strip`. */
+    fun setCallsMissedStrip(enabled: Boolean) {
+        assistantSettings.setCallsMissedStrip(enabled)
+        _uiState.update { it.copy(callsMissedStrip = enabled) }
+    }
+
+    /** Stores `assistant_calls_announce_incoming`. */
+    fun setCallsAnnounceIncoming(enabled: Boolean) {
+        assistantSettings.setCallsAnnounceIncoming(enabled)
+        _uiState.update { it.copy(callsAnnounceIncoming = enabled) }
+    }
+
+    /** Stores `assistant_calls_voice_answer`. */
+    fun setCallsVoiceAnswer(enabled: Boolean) {
+        assistantSettings.setCallsVoiceAnswer(enabled)
+        _uiState.update { it.copy(callsVoiceAnswer = enabled) }
+    }
+
+    /** Stores `assistant_calls_announce_unknown`. */
+    fun setCallsAnnounceUnknown(enabled: Boolean) {
+        assistantSettings.setCallsAnnounceUnknown(enabled)
+        _uiState.update { it.copy(callsAnnounceUnknown = enabled) }
+    }
+
+    /** Stores `assistant_proactive_max_per_drive`, clamped to 1..10. */
+    fun setProactiveMaxPerDrive(count: Int) {
+        val stored = assistantSettings.setProactiveMaxPerDrive(count)
+        _uiState.update { it.copy(proactiveMaxPerDrive = stored) }
+    }
+
+    /** Stores `assistant_proactive_gap_min`; values outside its choices store the default 10 min. */
+    fun setProactiveGapMin(minutes: Int) {
+        val stored = assistantSettings.setProactiveGapMin(minutes)
+        _uiState.update { it.copy(proactiveGapMin = stored) }
+    }
+
+    /** Stores `assistant_proactive_chime`. */
+    fun setProactiveChime(enabled: Boolean) {
+        assistantSettings.setProactiveChime(enabled)
+        _uiState.update { it.copy(proactiveChime = enabled) }
+    }
+
+    /** Stores `assistant_proactive_briefing`. */
+    fun setProactiveBriefing(mode: ProactiveBriefing) {
+        assistantSettings.setProactiveBriefing(mode)
+        _uiState.update { it.copy(proactiveBriefing = assistantSettings.proactiveBriefing()) }
+    }
+
+    /** Stores `assistant_proactive_briefing_when`. */
+    fun setProactiveBriefingWhen(mode: BriefingWhen) {
+        assistantSettings.setProactiveBriefingWhen(mode)
+        _uiState.update { it.copy(proactiveBriefingWhen = assistantSettings.proactiveBriefingWhen()) }
+    }
+
+    /** Adds or removes [item] in `assistant_proactive_briefing_items`. */
+    fun toggleProactiveBriefingItem(item: BriefingItem) {
+        val current = assistantSettings.proactiveBriefingItems()
+        val next = if (item in current) current - item else current + item
+        assistantSettings.setProactiveBriefingItems(next)
+        _uiState.update { it.copy(proactiveBriefingItems = assistantSettings.proactiveBriefingItems()) }
+    }
+
+    /** Stores `assistant_proactive_leave`. */
+    fun setProactiveLeave(enabled: Boolean) {
+        assistantSettings.setProactiveLeave(enabled)
+        _uiState.update { it.copy(proactiveLeave = enabled) }
+    }
+
+    /** Stores `assistant_proactive_leave_lead_min`; values outside its choices store the default 10 min. */
+    fun setProactiveLeaveLeadMin(minutes: Int) {
+        val stored = assistantSettings.setProactiveLeaveLeadMin(minutes)
+        _uiState.update { it.copy(proactiveLeaveLeadMin = stored) }
+    }
+
+    /** Stores `assistant_proactive_late`. */
+    fun setProactiveLate(enabled: Boolean) {
+        assistantSettings.setProactiveLate(enabled)
+        _uiState.update { it.copy(proactiveLate = enabled) }
+    }
+
+    /** Stores `assistant_proactive_late_min`; values outside its choices store the default 5 min. */
+    fun setProactiveLateMin(minutes: Int) {
+        val stored = assistantSettings.setProactiveLateMin(minutes)
+        _uiState.update { it.copy(proactiveLateMin = stored) }
+    }
+
+    /** Stores `assistant_proactive_break`. */
+    fun setProactiveBreak(enabled: Boolean) {
+        assistantSettings.setProactiveBreak(enabled)
+        _uiState.update { it.copy(proactiveBreak = enabled) }
+    }
+
+    /** Stores `assistant_proactive_break_hours`; values outside its choices store the default 2 h. */
+    fun setProactiveBreakHours(hours: Float) {
+        val stored = assistantSettings.setProactiveBreakHours(hours)
+        _uiState.update { it.copy(proactiveBreakHours = stored) }
+    }
+
+    /** Stores `assistant_proactive_closing`. */
+    fun setProactiveClosing(enabled: Boolean) {
+        assistantSettings.setProactiveClosing(enabled)
+        _uiState.update { it.copy(proactiveClosing = enabled) }
+    }
+
+    /** Stores `assistant_proactive_weather`. */
+    fun setProactiveWeather(enabled: Boolean) {
+        assistantSettings.setProactiveWeather(enabled)
+        _uiState.update { it.copy(proactiveWeather = enabled) }
+    }
+
+    /** Stores `assistant_proactive_arrival_summary`. */
+    fun setProactiveArrivalSummary(enabled: Boolean) {
+        assistantSettings.setProactiveArrivalSummary(enabled)
+        _uiState.update { it.copy(proactiveArrivalSummary = enabled) }
     }
 
     // --- Split screen: steering key ---

@@ -16,6 +16,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.bydmate.app.BuildConfig
 import com.bydmate.app.R
 import com.bydmate.app.ui.components.BydBackButton
 import com.bydmate.app.ui.theme.BydTheme
@@ -54,6 +55,9 @@ fun AgentChatScreen(
                 Spacer(Modifier.width(12.dp))
                 CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = colors.accentGreen)
             }
+        }
+        if (BuildConfig.DEBUG) {
+            FakePhoneInjectorSection()
         }
         Spacer(Modifier.height(8.dp))
         LazyColumn(

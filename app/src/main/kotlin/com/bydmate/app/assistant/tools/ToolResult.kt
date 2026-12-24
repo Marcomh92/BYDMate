@@ -1,20 +1,24 @@
 package com.bydmate.app.assistant.tools
 
 /**
- * Immutable model-facing result of a tool call: `{"ok":bool,"status":"<code>", ...payload..., "hint"?}`
- * (Section 4.6). Failures use `ok=false` and a status code; there is no `error` key, and results
- * never carry localized UI strings. [endsTurn] is a harness signal and is not serialized; after an
- * ordered batch result with it set, the executor returns `skipped` for the remaining calls.
+ * Immutable model-facing result of a tool call: `{"ok":bool,"status":"<code>", ...payload...,
+ * "untrusted"?, "hint"?}` (Section 4.6). Failures use `ok=false` and a status code; there is no
+ * `error` key, and results never carry localized UI strings. [endsTurn] is a harness signal and
+ * is not serialized; after an ordered batch result with it set, the executor returns `skipped`
+ * for the remaining calls. [untrusted] taints the turn when the call returns (AV-13); a set flag
+ * is also written as `"untrusted":true` so the model sees the payload marker.
  *
  * Build results with [ok] or [fail] and the framework helpers in the companion object. Payload
  * fields are written in the given order; null payload values are omitted; `ok`, `status`, `hint`
- * and `error` are reserved envelope keys. [hint] appears only when non-blank and is written last.
+ * and `error` are reserved envelope keys. [untrusted] is written after the payload and [hint]
+ * appears only when non-blank and is written last.
  */
 class ToolResult private constructor(
     val ok: Boolean,
     val status: String,
     val hint: String?,
     val endsTurn: Boolean,
+    val untrusted: Boolean,
     val json: String,
 ) {
     /** True for `ok=false` results. */
@@ -23,13 +27,17 @@ class ToolResult private constructor(
     override fun toString(): String = json
 
     companion object {
-        /** Successful result; [status] is converted to its snake_case wire name. */
+        /**
+         * Successful result; [status] is converted to its snake_case wire name. [untrusted] marks
+         * the result as untrusted content and taints the turn when the executor sees it.
+         */
         fun ok(
             status: Enum<*>,
             vararg payload: Pair<String, Any?>,
             hint: String? = null,
             endsTurn: Boolean = false,
-        ): ToolResult = create(true, ToolJson.wireName(status), hint, payload, endsTurn)
+            untrusted: Boolean = false,
+        ): ToolResult = create(true, ToolJson.wireName(status), Envelope(hint, endsTurn, untrusted), payload)
 
         /** Failure result (`ok=false`); [status] is converted to its snake_case wire name. */
         fun fail(
@@ -37,7 +45,8 @@ class ToolResult private constructor(
             vararg payload: Pair<String, Any?>,
             hint: String? = null,
             endsTurn: Boolean = false,
-        ): ToolResult = create(false, ToolJson.wireName(status), hint, payload, endsTurn)
+            untrusted: Boolean = false,
+        ): ToolResult = create(false, ToolJson.wireName(status), Envelope(hint, endsTurn, untrusted), payload)
 
         /** Rejects malformed or out-of-range arguments; [hint] names the problem. */
         fun invalidArgs(hint: String): ToolResult = fail(ToolFrameworkStatus.INVALID_ARGS, hint = hint)
@@ -76,12 +85,14 @@ class ToolResult private constructor(
             hint = "The tool hit an internal error. Do not claim success; tell the driver or try another available approach.",
         )
 
+        /** Non-payload result fields: [hint], [endsTurn] and [untrusted] travel together to [create]. */
+        private data class Envelope(val hint: String?, val endsTurn: Boolean, val untrusted: Boolean)
+
         private fun create(
             ok: Boolean,
             status: String,
-            hint: String?,
+            envelope: Envelope,
             payload: Array<out Pair<String, Any?>>,
-            endsTurn: Boolean,
         ): ToolResult {
             val fields = LinkedHashMap<String, Any?>()
             fields["ok"] = ok
@@ -90,9 +101,10 @@ class ToolResult private constructor(
                 require(key !in RESERVED_KEYS) { "Payload key is reserved by the envelope: $key" }
                 if (value != null) fields[key] = value
             }
-            val cleanHint = hint?.takeIf { it.isNotBlank() }
+            if (envelope.untrusted) fields["untrusted"] = true
+            val cleanHint = envelope.hint?.takeIf { it.isNotBlank() }
             if (cleanHint != null) fields["hint"] = cleanHint
-            return ToolResult(ok, status, cleanHint, endsTurn, ToolJson.encode(fields))
+            return ToolResult(ok, status, cleanHint, envelope.endsTurn, envelope.untrusted, ToolJson.encode(fields))
         }
 
         private val RESERVED_KEYS = setOf("ok", "status", "hint", "error")

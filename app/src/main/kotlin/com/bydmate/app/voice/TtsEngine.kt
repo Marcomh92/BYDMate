@@ -192,6 +192,15 @@ interface TtsEngine {
     /** Starts a speech queue, superseding any current speech. Null when the engine is not
      *  ready (model missing) or the implementation does not support queued speech. */
     fun startQueue(): SpeechQueue? = null
+
+    /**
+     * Starts a speech queue for a word-for-word message read-out (Section 4.6.4), superseding
+     * any current speech. With [local] true (and always when the selected source is offline)
+     * the read-out is spoken by the local voice, regardless of the selected online source.
+     * Read-out audio bypasses the phrase cache, so message text never reaches the phrase disk
+     * cache (AV-16). Null when the engine is not ready.
+     */
+    fun startReadOutQueue(local: Boolean): SpeechQueue? = startQueue()
 }
 
 /**
@@ -269,7 +278,7 @@ internal class SpeechMessageEvents {
  * [TtsEngine] decorator exposing the reply-level speech lifecycle as [replyActive] for the
  * media coordinator's DI seam.
  *
- * [replyActive] becomes true when [startQueue] opens a reply queue and turns false when the
+ * [replyActive] becomes true when [startQueue] or [startReadOutQueue] opens a reply queue and turns false when the
  * queue reports [TtsEngine.SpeechQueue.MessageListener.onDrained] to an installed message
  * listener, or when a call that supersedes or stops that speech ([stop], [speak],
  * [speakOffline], [speakPreview], [playPcm], [playPcmStream], [reload]) arrives. The raw [TtsEngine.speaking]
@@ -294,6 +303,16 @@ class ReplyTrackedTtsEngine(private val delegate: TtsEngine) : TtsEngine by dele
 
     override fun startQueue(): TtsEngine.SpeechQueue? {
         val queue = delegate.startQueue() ?: return null
+        val reply = ReplyQueue(queue)
+        synchronized(lock) {
+            activeReply = reply
+            _replyActive.value = true
+        }
+        return reply
+    }
+
+    override fun startReadOutQueue(local: Boolean): TtsEngine.SpeechQueue? {
+        val queue = delegate.startReadOutQueue(local) ?: return null
         val reply = ReplyQueue(queue)
         synchronized(lock) {
             activeReply = reply

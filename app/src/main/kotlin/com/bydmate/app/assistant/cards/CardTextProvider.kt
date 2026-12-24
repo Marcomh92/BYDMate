@@ -150,6 +150,88 @@ interface CardTextProvider {
 
     /** Say text sent to the model when the Find charger button is tapped. */
     fun batteryFindChargerSay(): String = "Find a charger"
+
+    /** Label of a call button that names the person on an event card: `Call Anna` (Section 4.12). */
+    fun callNamedButton(name: String): String = "Call ${name.trim()}"
+
+    /** Event card and confirmation date and time line: e.g. `Tue 22 Dec · 09:30–10:00`. */
+    fun eventWhenLine(day: String, timeRange: String): String = "$day · $timeRange"
+
+    /** Event card date line of an all-day event: e.g. `Tue 22 Dec · all day`. */
+    fun eventAllDayLine(day: String): String = "$day · all day"
+
+    /** Event card place line of an online meeting. */
+    fun onlineLabel(): String = "Online"
+
+    /** Event card leave line: `Leave 09:05 · 24 min`, or `Leave 09:05` when [travel] is null. */
+    fun leaveLine(leaveTime: String, travel: String?): String =
+        if (travel.isNullOrBlank()) "Leave $leaveTime" else "Leave $leaveTime · $travel"
+
+    /** Event list row secondary part: `leave 09:05`. */
+    fun leaveShort(leaveTime: String): String = "leave $leaveTime"
+
+    /** Event list row name: the start time and the event title, e.g. `09:30 Dentist`. */
+    fun eventRowName(time: String, title: String): String = "$time $title"
+
+    /** Reminder card title (Section 4.12). */
+    fun reminderTitle(): String = "Reminder"
+
+    /** Label of the Done button of a fired reminder card. */
+    fun reminderDoneButton(): String = "Done"
+
+    /** Label of the Later button of a fired reminder card. */
+    fun reminderLaterButton(): String = "Later"
+
+    /** Label of the Delete button of a listed reminder card. */
+    fun reminderDeleteButton(): String = "Delete"
+
+    /** Message list row name: `Anna · WhatsApp`. */
+    fun messageRowName(sender: String, app: String): String = "$sender · $app"
+
+    /** Message list row secondary line: `2 new · 14:05`. */
+    fun messageRowSecondary(count: Int, time: String): String = "$count new · $time"
+
+    /** Label of the app row of the message card. */
+    fun messageAppLabel(): String = "App"
+
+    /** Label of the new-count row of the message card. */
+    fun messageNewLabel(): String = "New"
+
+    /** Label of the Play button of the message card. */
+    fun messagePlayButton(): String = "Play"
+
+    /** Say text sent to the model when the Play button of the message card is tapped. */
+    fun messagePlaySay(sender: String): String = "Play the message from ${sender.trim()}"
+
+    /** Label of the Reply button of the message card. */
+    fun messageReplyButton(): String = "Reply"
+
+    /** Say text sent to the model when the Reply button of the message card is tapped. */
+    fun messageReplySay(sender: String): String = "Reply to ${sender.trim()}"
+
+    /** Title of the list card of calendar events. */
+    fun agendaTitle(): String = "Agenda"
+
+    /** Title of the list card of recent calls. */
+    fun callsTitle(): String = "Recent calls"
+
+    /** Title of the list card of message threads. */
+    fun messagesTitle(): String = "Messages"
+
+    /** Title of the list card of reminders. */
+    fun remindersTitle(): String = "Reminders"
+
+    /** Call-log row part for a missed call: `Missed`. */
+    fun callTypeMissed(): String = "Missed"
+
+    /** Call-log row part for an incoming call: `Incoming`. */
+    fun callTypeIncoming(): String = "Incoming"
+
+    /** Call-log row part for an outgoing call: `Outgoing`. */
+    fun callTypeOutgoing(): String = "Outgoing"
+
+    /** Call-log row part for a grouped call count: `×2`. */
+    fun callCount(count: Int): String = "×$count"
 }
 
 /** The English template text used until P2-U3 binds a resource-backed [CardTextProvider]. */

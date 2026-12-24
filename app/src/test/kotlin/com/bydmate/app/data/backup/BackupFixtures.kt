@@ -67,6 +67,12 @@ internal object BackupFixtures {
         db.execSQL("INSERT INTO vehicle_write_log (ts, actionName, dev, fid, requested, status) VALUES (1, '$tag', 1, 1, 1, 0)")
         db.execSQL("INSERT INTO odometer_samples (mileage_km, timestamp) VALUES (100.0, 1)")
         db.execSQL("INSERT INTO last_state (id, ts, energydata_available, open_trip_id) VALUES (1, 5, 1, $id)")
+        db.execSQL(
+            "INSERT INTO reminders (text, source, kind, at_ms, days_mask, repeat, state, " +
+                "armed, pending_delivery, fired_count, " +
+                "created_at, updated_at, pending_calendar, pending_op_key) VALUES " +
+                "('$tag reminder', '$tag', 'time', 1798000000000, 0, 'once', 'active', 0, 0, 0, 1, 1, 0, '$tag-op')"
+        )
         setSetting(db, "currency", tag)
         setSetting(db, "trip1_reset_ts", tag)
         setSetting(db, "tg_backup_token", token)

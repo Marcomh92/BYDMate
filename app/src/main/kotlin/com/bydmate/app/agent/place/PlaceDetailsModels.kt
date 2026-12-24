@@ -75,6 +75,11 @@ internal data class TravelEstimate(
     val seconds: Int? = null,
     val meters: Int? = null,
     val basis: TravelBasis,
+    /**
+     * True when [seconds] reflects traffic at the current time: no departure was requested, or
+     * the Routes backend rejected the requested departure time (Section 4.4.4).
+     */
+    val trafficNow: Boolean = true,
 )
 
 /** Outcome of one place lookup. An empty [Found.places] is the caller's "not found" case. */
