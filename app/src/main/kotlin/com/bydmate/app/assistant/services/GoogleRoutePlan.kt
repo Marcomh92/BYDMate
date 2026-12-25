@@ -10,6 +10,7 @@ import com.bydmate.app.agent.nav.parseRouteCoordinates
 import com.bydmate.app.agent.place.AddressPrecision
 import com.bydmate.app.agent.poi.RouteAnchor
 import com.bydmate.app.assistant.core.AssistantBudgets
+import com.bydmate.app.assistant.core.ContentOrigin
 import com.bydmate.app.assistant.ports.RouteAssessment
 import com.bydmate.app.assistant.ports.RouteDestination
 import com.bydmate.app.assistant.ports.RouteLaunchFailure
@@ -82,6 +83,8 @@ internal class GoogleRoutePlan(
             plans.planCommit(
                 provider.id, destination, stops,
                 startedAtMs = plans.launchedAtMs(provider.id, routing),
+                sourceRef = request.sourceRef,
+                contentOrigin = request.contentOrigin,
             ),
             deadlineMs,
         )
@@ -132,6 +135,8 @@ internal class GoogleRoutePlan(
             plans.planCommit(
                 provider.id, destination, stops,
                 startedAtMs = plans.launchedAtMs(provider.id, firstTarget.routingText),
+                sourceRef = request.sourceRef,
+                contentOrigin = request.contentOrigin,
             ),
             deadlineMs,
         )
@@ -163,6 +168,8 @@ internal class GoogleRoutePlan(
             destination,
             GooglePlanCommit.StopPlan(firstTarget, remaining, GoogleMultistopMode.NATIVE),
             startedAtMs = 0L,
+            sourceRef = request.sourceRef,
+            contentOrigin = request.contentOrigin,
         )
         val preview = launchNativePreview(
             destinationRouting = routingText(destination),
@@ -313,6 +320,8 @@ internal class GoogleRoutePlan(
             remainingStops = listOf(finalTarget),
             strategy = GoogleMultistopMode.LEGS,
             startedAtMs = 0L,
+            sourceRef = request.sourceRef ?: route.sourceRef,
+            contentOrigin = request.contentOrigin.merge(route.origin),
         )
         return host.splitLaunch(go = request.autoGo) {
             when (val result = provider.execute(
@@ -401,6 +410,8 @@ internal class GoogleRoutePlan(
             remainingStops = remaining,
             strategy = GoogleMultistopMode.NATIVE,
             startedAtMs = 0L,
+            sourceRef = request.sourceRef ?: route.sourceRef,
+            contentOrigin = request.contentOrigin.merge(route.origin),
         )
         return when (preview) {
             is NativePreview.Failed -> preview.outcome
@@ -533,15 +544,22 @@ private class GooglePlanCommit(
         val previewDeadlineMs: Long? = null,
         /** A text final destination to re-geocode while the plan anchors no coordinates yet. */
         val anchorDestination: RouteDestination? = null,
+        /** Content-free calendar-event key (Section 4.4.4); marks the persisted plan for O-3 scrubbing. */
+        val sourceRef: String? = null,
+        /** Provenance of the destination data (D-9); non-CAR plans are scrubbed before persistence. */
+        val contentOrigin: ContentOrigin = ContentOrigin.CAR,
     )
 
     /** A plan commit from a resolved destination plus its target and stop lists. */
+    @Suppress("LongParameterList") // one parameter per PlanCommit field: plan builder mirror
     fun planCommit(
         providerId: String,
         destination: RouteDestination,
         stops: StopPlan,
         startedAtMs: Long = 0L,
         previewDeadlineMs: Long? = null,
+        sourceRef: String? = null,
+        contentOrigin: ContentOrigin = ContentOrigin.CAR,
     ): PlanCommit {
         val routing = routingText(destination)
         val coords = coordinatesOf(destination)
@@ -557,6 +575,8 @@ private class GooglePlanCommit(
             startedAtMs = startedAtMs,
             previewDeadlineMs = previewDeadlineMs,
             anchorDestination = destination.takeIf { it is RouteDestination.Text },
+            sourceRef = sourceRef,
+            contentOrigin = contentOrigin,
         )
     }
 
@@ -584,6 +604,8 @@ private class GooglePlanCommit(
             remainingStops = plan.remainingStops,
             strategy = plan.strategy,
             previewDeadlineMs = plan.previewDeadlineMs,
+            sourceRef = plan.sourceRef,
+            origin = plan.contentOrigin,
         )
         state.set(tracked)
         if (plan.destinationLat != null && plan.destinationLon != null) return

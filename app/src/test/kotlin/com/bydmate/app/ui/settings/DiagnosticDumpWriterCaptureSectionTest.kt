@@ -40,8 +40,9 @@ import org.robolectric.annotation.Config
 
 /**
  * D4.4 dump emission: the capture section appears only while the ring holds entries, sits
- * immediately before `--- trace ---`, and the capture setting never shows as a settings line.
- * With the ring empty the header is unchanged (the frozen golden pin stays green).
+ * before the LNK-8 `--- link ---` section (with `--- trace ---` still last), and the capture
+ * setting never shows as a settings line. With the ring empty the header is unchanged
+ * (the frozen golden pin stays green).
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
@@ -143,12 +144,16 @@ class DiagnosticDumpWriterCaptureSectionTest {
         val dumpLines = dump.lines()
         val traceLine = dumpLines.indexOf("--- trace ---")
         val sectionLine = dumpLines.indexOf("--- navigator text capture ---")
+        val linkLine = dumpLines.indexOf("--- link ---")
         assertTrue("capture section present: $dump", sectionLine >= 0)
-        assertTrue("section sits before the trace block", sectionLine < traceLine)
-        // Immediately before the trace header: the last capture line, nothing in between.
+        // LNK-8: the link section sits between the capture section and the trace (trace last).
+        assertTrue("link section present: $dump", linkLine >= 0)
+        assertTrue("section sits before the link block", sectionLine < linkLine)
+        assertTrue("link block sits before the trace block", linkLine < traceLine)
+        // Immediately before the link header: the last capture line, nothing in between.
         assertEquals(
             "  android.title=Damrak 12, Amsterdam",
-            dumpLines[traceLine - 1].trimEnd(),
+            dumpLines[linkLine - 1].trimEnd(),
         )
         assertTraceIsLastSection(dump)
         assertTrue(dump.contains("] notification_extras"))

@@ -80,6 +80,13 @@ import com.bydmate.app.assistant.ports.MemoryPort
 import com.bydmate.app.assistant.ports.SavedPlacesPort
 import com.bydmate.app.assistant.ports.TravelTimePort
 import com.bydmate.app.assistant.safety.ProposalHandlers
+import com.bydmate.app.assistant.safety.WriteRunner
+import com.bydmate.app.assistant.voice.AssistantVoiceBridge
+import dagger.Lazy
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import com.bydmate.app.assistant.services.CalendarService
 import com.bydmate.app.assistant.services.CallHistoryService
 import com.bydmate.app.assistant.services.LinkCallLogGateway
@@ -254,16 +261,25 @@ fun fakeCoreTools(
  * tools from [fakeCoreTools] plus the seven v3 tools (calendar, calendar_change, reminders,
  * messages, send_message, call_history, confirm) over the shared v3 fakes in this file, so this
  * mirror carries working behavior and not schema-only doubles. One [AssistantSettings] instance
- * is shared by every tool in the returned list (M9).
+ * is shared by every tool in the returned list (M9): the caller-supplied [settings] when given
+ * (a harness whose Stage/bridge/store already own one, mirroring production's single settings
+ * instance), otherwise a fresh one over fake prefs.
  */
+@Suppress("LongParameterList") // builder: ports bundle plus settings/card/write wiring are all load-bearing
 fun realTools(
     ports: FakePorts,
+    settings: AssistantSettings = AssistantSettings(FakeSharedPreferences()),
     factory: EntityCardFactory = EntityCardFactory(routes = ports.routeStatus),
     upgrader: EntityDetailUpgrader = EntityDetailUpgrader.None,
     cardAvailability: CardAvailability = CardAvailability.AlwaysOn,
     isHybrid: () -> Boolean = { false },
+    stage: Stage = mockk(relaxed = true),
+    engineLazy: Lazy<AssistantEngine> = Lazy { mockk(relaxed = true) },
+    bridgeLazy: Lazy<AssistantVoiceBridge> = Lazy { mockk(relaxed = true) },
+    writeScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
+    writeIo: CoroutineDispatcher = Dispatchers.Unconfined,
+    onWriteRunner: (WriteRunner) -> Unit = {},
 ): List<Tool> {
-    val settings = AssistantSettings(FakeSharedPreferences())
     return fakeCoreTools(
         ports = FakeToolPorts(
             places = ports.places,
@@ -297,6 +313,12 @@ fun realTools(
         savedPlaces = ports.savedPlaces,
         memory = ports.memory,
         travelTime = ports.travelTime,
+        stage = stage,
+        engineLazy = engineLazy,
+        bridgeLazy = bridgeLazy,
+        writeScope = writeScope,
+        writeIo = writeIo,
+        onWriteRunner = onWriteRunner,
     )
 }
 
@@ -655,6 +677,12 @@ fun fakeV3ToolSet(
     savedPlaces: SavedPlacesPort,
     memory: MemoryPort,
     travelTime: TravelTimePort,
+    stage: Stage = mockk(relaxed = true),
+    engineLazy: Lazy<AssistantEngine> = Lazy { mockk(relaxed = true) },
+    bridgeLazy: Lazy<AssistantVoiceBridge> = Lazy { mockk(relaxed = true) },
+    writeScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
+    writeIo: CoroutineDispatcher = Dispatchers.Unconfined,
+    onWriteRunner: (WriteRunner) -> Unit = {},
 ): List<Tool> {
     val clockSync = LinkClockSync(wallClock = { EvalV3Clock.T0 }, logWarn = {}).apply {
         onPhoneTime(EvalV3Clock.T0, EvalV3Clock.ZONE)
@@ -685,10 +713,9 @@ fun fakeV3ToolSet(
         port = calendarPort,
         cache = cache,
         settings = settings,
-        clockSync = clockSync,
+        phoneTime = com.bydmate.app.assistant.testkit.FakePhoneTimeSource.overLinkClockSync(clockSync),
         contentGate = mockk<LinkContentGate>(relaxed = true),
         leaveBy = leaveBy,
-        wallClock = { EvalV3Clock.T0 },
     )
     val calendarWriteStore = CalendarWriteStore { EvalV3Clock.T0 }
 
@@ -714,7 +741,6 @@ fun fakeV3ToolSet(
     val linkContacts = evalLinkContacts(state)
     val linkSms = evalLinkSms(state)
 
-    val stage = mockk<Stage>(relaxed = true)
     val handlers = ProposalHandlers(
         setOf(
             CalendarWriteHandler(
@@ -747,7 +773,10 @@ fun fakeV3ToolSet(
     )
 
     return listOf(
-        CalendarTool(service = calendarService, clockSync = clockSync),
+        CalendarTool(
+            service = calendarService,
+            phoneTime = com.bydmate.app.assistant.testkit.FakePhoneTimeSource.overLinkClockSync(clockSync),
+        ),
         CalendarChangeTool(
             port = calendarPort,
             settings = settings,
@@ -769,7 +798,17 @@ fun fakeV3ToolSet(
             settings = settings,
         ),
         CallHistoryTool(service = callHistoryService),
-        ConfirmTool(handlers = handlers),
+        ConfirmTool(
+            fakeWriteRunner(
+                handlers,
+                settings = settings,
+                stage = stage,
+                engine = engineLazy,
+                bridge = bridgeLazy,
+                scope = writeScope,
+                io = writeIo,
+            ).also(onWriteRunner),
+        ),
     )
 }
 
@@ -963,9 +1002,14 @@ private fun evalLinkContacts(state: EvalV3State): LinkContactsSource = mockk {
         if (!state.linkConnected) {
             LinkResult.Err(LinkFailure(LinkStatus.PHONE_UNAVAILABLE))
         } else {
-            val query = firstArg<String>().lowercase()
-            val token = query.split(Regex("\\s+")).firstOrNull().orEmpty()
-            LinkResult.Ok(state.linkContacts.filter { token.isEmpty() || token in it.name.lowercase() })
+            // Every query word must start a name word, so "Jan Bakker" is not also "Jan de Vries".
+            val tokens = firstArg<String>().lowercase().split(Regex("\\s+")).filter { it.isNotEmpty() }
+            LinkResult.Ok(
+                state.linkContacts.filter { contact ->
+                    val words = contact.name.lowercase().split(Regex("\\s+"))
+                    tokens.all { token -> words.any { it.startsWith(token) } }
+                },
+            )
         }
     }
     every { rememberedContact(any()) } returns null

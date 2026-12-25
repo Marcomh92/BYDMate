@@ -154,7 +154,8 @@ class AgentEvalV2LiveTest {
         var usedDefaultCard = false
         try {
             case.preset(session)
-            case.run(session, check)
+            case.run?.invoke(session, check)
+                ?: check.fail("case ${case.id} has no run lambda (offline-only); refusing to pass it")
         } catch (error: CancellationException) {
             throw error
         } catch (error: AssertionError) {
@@ -218,12 +219,17 @@ class AgentEvalV2LiveTest {
         fun mean(values: List<Long>): String =
             if (values.isEmpty()) "-" else formatRate(values.average()).removeSuffix(".0")
         val p50 = if (ttfts.isEmpty()) "-" else ttfts[ttfts.size / 2].toString()
+        // W-19 TST-11: per-route token TOTALS (not only means) so a paid run's cost per
+        // route is printed even when a later model times out and only its own line is lost.
+        val totals = evalRouteTokenTotals(turns)
         println(
             "agent eval v2: route=$routeLabel aggregates turns=${turns.size} " +
                 "ttftMeanMs=${mean(ttfts)} ttftP50Ms=$p50 " +
                 "roundsMean=${formatRate(turns.map { it.rounds }.averageIntOrZero())} " +
                 "promptTokensMean=${formatRate(turns.map { it.promptTokens }.averageIntOrZero())} " +
                 "completionTokensMean=${formatRate(turns.map { it.completionTokens }.averageIntOrZero())} " +
+                "promptTokensTotal=${totals.prompt} completionTokensTotal=${totals.completion} " +
+                "cachedTokensTotal=${totals.cached} " +
                 "unspokenTotal=${turns.sumOf { it.unspokenCount }} trimsTotal=${turns.sumOf { it.trimCount }} " +
                 "wallMeanMs=${formatRate(turns.map { it.durationMs }.averageLongOrZero())}",
         )
@@ -588,6 +594,16 @@ internal fun evalThresholdBreaches(
     }
     return breaches
 }
+
+/** Per-route token totals of one live run (W-19 TST-11), printed next to the means. */
+internal data class EvalTokenTotals(val prompt: Long, val completion: Long, val cached: Long)
+
+/** Sums prompt/completion/cached tokens over [turns]; pure, offline-pinned. */
+internal fun evalRouteTokenTotals(turns: List<EvalTurnMetrics>): EvalTokenTotals = EvalTokenTotals(
+    prompt = turns.sumOf { it.promptTokens.toLong() },
+    completion = turns.sumOf { it.completionTokens.toLong() },
+    cached = turns.sumOf { it.cachedTokens.toLong() },
+)
 
 /** Outcome of the strip-on-commit probe for one route (Section 4.4, G1 step 3). */
 internal enum class StripVerdictKind {

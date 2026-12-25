@@ -17,6 +17,7 @@ import com.bydmate.app.agent.nav.NavigationUriLauncher
 import com.bydmate.app.agent.nav.guidanceFamily
 import com.bydmate.app.agent.nav.parseRouteCoordinates
 import com.bydmate.app.agent.poi.RouteAnchor
+import com.bydmate.app.assistant.core.ContentOrigin
 import com.bydmate.app.assistant.core.ConversationEvent
 import com.bydmate.app.assistant.core.ConversationEvents
 import com.bydmate.app.assistant.ports.AddressResolveOutcome
@@ -151,7 +152,7 @@ import kotlinx.coroutines.withTimeoutOrNull
  * [routeLaunchWait], [splitActivePair], [splitExit] and [splitRestore] are seams for
  * deterministic tests.
  */
-@Suppress("LongParameterList", "TooManyFunctions") // DI dependencies and one helper per resolution step, strategy and navigator family
+@Suppress("LongParameterList", "TooManyFunctions", "LargeClass") // DI dependencies and one helper per resolution step, strategy and navigator family
 class RouteStarter(
     private val context: Context,
     private val resolver: NavigationProviderResolver,
@@ -484,19 +485,27 @@ class RouteStarter(
 
     /**
      * Starts a route and, when it started from a calendar event ([RouteLaunchRequest.sourceRef]),
-     * stamps that content-free key on the tracked route (Section 4.4.4). The start and the stamp
-     * both run under [RoutePlanLock], so no other plan mutation can replace the tracked route
-     * between the launch and the stamp.
+     * stamps that content-free key on the tracked route (Section 4.4.4). Only an event route
+     * takes [RoutePlanLock] around its launch and stamp, so no other plan mutation can replace
+     * the tracked route between the two; a plain route start runs without the lock (CAL-20).
      */
-    private suspend fun startRouteWithSource(request: RouteLaunchRequest): RouteLaunchOutcome =
-        planLock.mutex.withLock {
+    private suspend fun startRouteWithSource(request: RouteLaunchRequest): RouteLaunchOutcome {
+        val sourceRef = request.sourceRef ?: return startRoute(request)
+        return planLock.mutex.withLock {
             val outcome = startRoute(request)
-            val sourceRef = request.sourceRef
-            if (sourceRef != null && outcome is RouteLaunchOutcome.Started) {
-                state.current()?.let { state.set(it.copy(sourceRef = sourceRef)) }
+            if (outcome is RouteLaunchOutcome.Started) {
+                state.current()?.let {
+                    state.set(
+                        it.copy(
+                            sourceRef = sourceRef,
+                            origin = ContentOrigin.PHONE.merge(it.origin),
+                        ),
+                    )
+                }
             }
             outcome
         }
+    }
 
     private suspend fun startRoute(request: RouteLaunchRequest): RouteLaunchOutcome {
         val strategy = googleMultistopMode()
@@ -536,7 +545,7 @@ class RouteStarter(
         }
         if (outcome !is RouteLaunchOutcome.Started) return outcome
         val deadlineMs = request.postLaunchDeadlineMs
-        commitTrackedDestination(provider.id, request.destination, deadlineMs)
+        commitTrackedDestination(provider.id, request.destination, deadlineMs, request.contentOrigin)
         return outcome.copy(assessment = assessWithinBudget(request.destination, deadlineMs))
     }
 
@@ -751,12 +760,13 @@ class RouteStarter(
         providerId: String,
         destination: RouteDestination,
         deadlineMs: Long? = null,
+        contentOrigin: ContentOrigin = ContentOrigin.CAR,
     ) {
         val human = destination.label.trim()
         if (human.isEmpty()) return
         val tracked = state.current() ?: return
         if (tracked.providerId != providerId) return
-        if (tracked.destination != human) state.set(tracked.relabeled(human))
+        relabelTracked(tracked, human, contentOrigin)
         if (tracked.destinationLat != null && tracked.destinationLon != null) return
         val anchor = destinationAnchor(destination, deadlineMs) ?: return
         if (!anchor.isPreciseAnchor()) return
@@ -764,6 +774,13 @@ class RouteStarter(
         if (latest.providerId != providerId || latest.destination != human) return
         if (latest.destinationLat != null && latest.destinationLon != null) return
         state.set(latest.copy(destinationLat = anchor.lat, destinationLon = anchor.lon))
+    }
+
+    private fun relabelTracked(tracked: NavigationStateStore.Route, human: String, contentOrigin: ContentOrigin) {
+        val mergedOrigin = tracked.origin.merge(contentOrigin)
+        if (tracked.destination != human || tracked.origin != mergedOrigin) {
+            state.set(tracked.relabeled(human, mergedOrigin))
+        }
     }
 
     /**
@@ -823,12 +840,19 @@ class RouteStarter(
         if (human.isEmpty()) return
         val tracked = state.current() ?: return
         if (tracked.providerId != providerId || tracked.destination == human) return
-        state.set(tracked.relabeled(human))
+        state.set(tracked.relabeled(human, tracked.origin))
     }
 
     /** [human] as the displayed destination; the text the route was issued with moves to the routing query. */
-    private fun NavigationStateStore.Route.relabeled(human: String): NavigationStateStore.Route =
-        copy(destination = human, routingQuery = routingQuery ?: destination)
+    private fun NavigationStateStore.Route.relabeled(
+        human: String,
+        contentOrigin: ContentOrigin = origin,
+    ): NavigationStateStore.Route =
+        copy(
+            destination = human,
+            routingQuery = routingQuery ?: destination,
+            origin = origin.merge(contentOrigin),
+        )
 
     /**
      * The tracked route for `add_stop`: the app-started route as the status readers see it

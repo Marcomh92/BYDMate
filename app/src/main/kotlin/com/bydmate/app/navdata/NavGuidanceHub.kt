@@ -237,7 +237,8 @@ object NavGuidanceHub {
     @Synchronized
     fun reportedRoute(nowMs: Long = System.currentTimeMillis()): ReportedRoute? {
         val s = snapshot(nowMs)
-        if (s.active || s.routeFacts.hasData) {
+        val liveSeenMs = maxOf(if (s.active) s.lastUpdateMs else 0L, s.routeFacts.updatedAtMs)
+        if ((s.active || s.routeFacts.hasData) && liveSeenMs > routeForgottenMs) {
             return ReportedRoute(s.routeFacts, family ?: lastRouteFamily, isStale = false)
         }
         if (lastRouteSeenMs <= 0L || nowMs - lastRouteSeenMs > STALE_ROUTE_MS) return null

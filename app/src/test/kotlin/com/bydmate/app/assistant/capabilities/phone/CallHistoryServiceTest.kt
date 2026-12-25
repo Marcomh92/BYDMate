@@ -40,7 +40,7 @@ import org.junit.Test
 
 /**
  * P12-T1 (plan Section 4.7.1): `call_history` reads the link call log first, falls back to
- * PBAP with an "as of" time on any link error or when calls are switched off, groups
+ * PBAP with an "as of" time on any link error (calls switched off gates every source, SET-03), groups
  * consecutive calls from one caller, registers contact entities (hidden callers get a ref
  * without a number), and never leaks a raw number into the model-facing name.
  */
@@ -156,16 +156,18 @@ class CallHistoryServiceTest {
     }
 
     @Test
-    fun `link switched off reads PBAP even when the capability is ready`() = runTest {
+    fun `calls switched off gates every source and answers Unavailable`() = runTest {
+        // SET-03/D-1: with calls off, neither the link log nor the PBAP fallback may be
+        // read (no name or number reaches the model while calls are off).
         val link = FakeLinkGateway(LinkResult.Ok(emptyList()))
         val pbap = FakePbapSource(PbapCallHistoryRead.Loaded(emptyList(), asOfMs = 42L))
 
         val result = service(link, pbap, linkUseCalls = false)
-            .query(CallHistoryFilter.ALL, 10, EntityStore(), turnId = 1L) as CallHistoryQueryResult.Loaded
+            .query(CallHistoryFilter.ALL, 10, EntityStore(), turnId = 1L)
 
-        assertEquals(42L, result.asOfMs)
-        assertTrue(link.queries.isEmpty())
-        assertEquals(CallHistoryFilter.ALL.callTypes(), pbap.reads.single().first)
+        assertEquals(CallHistoryQueryResult.Unavailable, result)
+        assertTrue("the link log must not be queried while calls are off", link.queries.isEmpty())
+        assertTrue("the PBAP read path is gated too while calls are off", pbap.reads.isEmpty())
     }
 
     @Test

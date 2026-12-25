@@ -39,6 +39,9 @@ internal class SpeechBatch(
     val ended = BooleanArray(messages.size)
     var drained: Boolean = false
 
+    /** When the batch was queued for speech, on the Stage's monotonic clock. */
+    var queuedAtMs: Long = 0L
+
     /** True for a word-for-word message read-out batch (Section 4.6.4); see [readOut]. */
     var readOut: Boolean = false
 
@@ -51,7 +54,23 @@ internal class SpeechBatch(
      * `QUESTION_LISTEN_MS`. Turn batches carry their hint on the turn timeline instead.
      */
     var listeningHint: ListeningHint? = null
+
+    /**
+     * Callback run once this batch drained (or, for an app phrase displayed without speech, once
+     * it was shown), outside the Stage lock. Used by the ringing-call announcement to open its
+     * answer window only after the announcement finished playing (plan CLL-01).
+     */
+    var onDrained: (() -> Unit)? = null
+
+    /**
+     * Set for an app phrase the app itself must not cut (contract C5): when other speech or a
+     * call takes its place before it drained, the phrase is held and spoken again later.
+     */
+    var protectedPhrase: HeldPhrase? = null
 }
+
+/** An app phrase spoken or waiting to be spoken, with the listening window it asks for. */
+internal class HeldPhrase(val text: String, val listeningHint: ListeningHint?, var heldAtMs: Long)
 
 /** One surface request of a turn, staged until its anchor fires. */
 internal sealed interface StagedSurface {
@@ -89,6 +108,12 @@ internal class TurnTimeline(val token: Long) {
     /** True for a typed turn (debug chat, Settings agent test): its window never opens a microphone session. */
     var isTyped: Boolean = false
     var done: Boolean = false
+
+    /**
+     * True for a turn the driver started: a confirmation card's countdown stands still until the
+     * turn's output arrives, so an answer given in time is not lost to model latency.
+     */
+    var holdsCardClock: Boolean = false
     val staged = mutableListOf<StagedSurface>()
 }
 

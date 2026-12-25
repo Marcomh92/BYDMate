@@ -106,10 +106,11 @@ class SessionTranscriptRecorderTest {
         val tools = checkNotNull(store.getChain("c1")).turns.single().tools
         assertEquals(3, tools.size)
         assertFalse(tools.any { it.callId == "call-ok" })
-        assertEquals("<${pendingCall.argumentsJson.length} chars, redacted>", tools.first { it.callId == "call-9" }.argumentsJson)
+        // D-9: `call` is PHONE-origin, so its arguments store as the omitted marker + length.
+        assertEquals("${PhoneContentPolicy.OMITTED}, ${pendingCall.argumentsJson.length} chars", tools.first { it.callId == "call-9" }.argumentsJson)
         assertEquals("timeout", tools.first { it.callId == "call-9" }.errorKind)
         assertTrue(tools.first { it.callId == "call-9" }.redacted)
-        assertTrue(tools.first { it.callId == "call-2" }.argumentsJson.endsWith("redacted>"))
+        assertTrue(tools.first { it.callId == "call-2" }.argumentsJson.startsWith(PhoneContentPolicy.OMITTED))
         assertNull(tools.first { it.callId == "c3" }.errorKind)
         assertFalse(tools.first { it.callId == "c3" }.resultJson.contains("Kerkstraat"))
         assertEquals(22L, tools.sumOf { it.durationMs })
@@ -120,7 +121,7 @@ class SessionTranscriptRecorderTest {
         trace.toolFinished("call", "{\"phone\":\"06 12345678\"}", "calling", true, startedAtMs = 1000L, atMs = 1100L)
         traceRecorder.onTurn(TurnInput.voice("hi"), output("done", 7L).copy(trace = trace), "s1", "c1")
         val traceTool = checkNotNull(traceStore.getChain("c1")).turns.single().tools.single()
-        assertTrue(traceTool.argumentsJson.endsWith("redacted>"))
+        assertTrue(traceTool.argumentsJson.startsWith(PhoneContentPolicy.OMITTED))
         assertTrue(traceTool.redacted)
         assertNull(traceTool.errorKind)
     }
@@ -142,7 +143,10 @@ class SessionTranscriptRecorderTest {
         val first = checkNotNull(store.getChain("c1")).turns.single()
         assertEquals("streamed text", first.llmOutput.text)
         assertEquals(listOf("thinking about <phone>"), first.llmOutput.reasoning)
-        assertEquals(listOf("draft <phone> text"), first.llmOutput.unspoken)
+        // Unspoken text passes TurnTrace.sanitize, which masks numbers via
+        // ContextSanitizer.maskPhoneNumbers ("number ending <last4>"); captured reasoning
+        // passes the transcript sanitizer instead and keeps the <phone> mark above.
+        assertEquals(listOf("draft number ending 5678 text"), first.llmOutput.unspoken)
         assertTrue(first.llmOutput.redacted)
 
         recorder.onRoundCaptured(capture("s1", text = "other streamed"))

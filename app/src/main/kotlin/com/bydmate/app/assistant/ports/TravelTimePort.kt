@@ -25,6 +25,11 @@ data class TravelTimeEstimate(
      * time was accepted.
      */
     val trafficNow: Boolean = true,
+    /**
+     * True when the backend answered with an HTTP 4xx client error: a terminal failure that
+     * must not be retried until the inputs change (CAL-14).
+     */
+    val clientError: Boolean = false,
 )
 
 /** Outcome of a driving-time estimate. */

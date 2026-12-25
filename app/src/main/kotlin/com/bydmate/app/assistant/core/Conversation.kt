@@ -123,10 +123,17 @@ class Conversation internal constructor(
     /** Appends one committed message without marking driver activity. */
     fun appendWithoutActivity(message: LlmMessage) = appendWithoutActivity(listOf(message))
 
-    /** Queues a harness event line stamped at [atMs] (wall-clock milliseconds) for the next turn's `<events>`. */
+    /**
+     * Queues a harness event line stamped at [atMs] (wall-clock milliseconds) with its content
+     * [origin] (D-9) for the next turn's `<events>`.
+     */
     @Synchronized
-    fun recordEvent(text: String, atMs: Long = wallClock()) {
-        eventList += ConversationEvent(text, atMs)
+    fun recordEvent(
+        text: String,
+        atMs: Long = wallClock(),
+        origin: ContentOrigin = ContentOrigin.CAR,
+    ) {
+        eventList += ConversationEvent(text, atMs, origin)
     }
 
     /** Queues [event] for the next turn's `<events>`. */

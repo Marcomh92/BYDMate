@@ -3,7 +3,10 @@ package com.bydmate.app.assistant.capabilities.session
 import com.bydmate.app.assistant.capabilities.CapabilityScope
 import com.bydmate.app.assistant.entities.EntityStore
 import com.bydmate.app.assistant.entities.PresentationLog
+import com.bydmate.app.assistant.fakes.fakeWriteRunner
 import com.bydmate.app.assistant.safety.ActionOrigin
+import com.bydmate.app.assistant.safety.AnswerEvidence
+import com.bydmate.app.assistant.safety.AnswerOrigin
 import com.bydmate.app.assistant.safety.GateContext
 import com.bydmate.app.assistant.safety.GateDecision
 import com.bydmate.app.assistant.safety.MemoryWriteGuard
@@ -55,7 +58,8 @@ class ConfirmToolTest {
         }
     }
 
-    private fun tool(handlers: ProposalHandlers = ProposalHandlers(setOf(handler))) = ConfirmTool(handlers)
+    private fun tool(handlers: ProposalHandlers = ProposalHandlers(setOf(handler))) =
+        ConfirmTool(fakeWriteRunner(handlers))
 
     /** Stages and registers x1 in turn 1; returns its proposal id. */
     private fun presented(): String {
@@ -66,12 +70,23 @@ class ConfirmToolTest {
         )
         assertTrue(decision is GateDecision.ConfirmationRequired)
         val proposal = (decision as GateDecision.ConfirmationRequired).proposal
-        val registered = gate.registry.register(proposal, "Send to Anna", """{"text":"hi"}""", clock.nowMs())
+        val registered = gate.registry.register(
+            proposal,
+            "Send to Anna",
+            """{"text":"hi"}""",
+            clock.nowMs(),
+            listeningWindowEndMs = clock.nowMs() + 15_000L,
+        )
         assertEquals("x1", registered!!.ref)
         return proposal.id
     }
 
-    private fun context(turnId: Long, tainted: Boolean = false, origin: ToolOrigin = ToolOrigin.VOICE): ToolContext {
+    private fun context(
+        turnId: Long,
+        tainted: Boolean = false,
+        origin: ToolOrigin = ToolOrigin.VOICE,
+        answerStartedAtMs: Long? = null,
+    ): ToolContext {
         val context = ToolContext(
             origin = origin,
             turnId = turnId.toString(),
@@ -81,6 +96,7 @@ class ConfirmToolTest {
                     entities = EntityStore(),
                     gate = gate,
                     memoryGuard = MemoryWriteGuard(),
+                    answer = answerStartedAtMs?.let { AnswerEvidence(AnswerOrigin.VOICE, it) },
                 ),
             ),
         )
@@ -128,8 +144,14 @@ class ConfirmToolTest {
         assertFalse(first.ok)
         assertEquals(ProposalState.UNKNOWN, gate.registry.byRef("x1")!!.state)
 
+        // An answer that started before the outcome was reported was not about the retry.
         handlerResult = ProposalExecutionResult.alreadyDone()
-        val retry = tool().execute(args(), context(turnId = 3L))
+        val early = tool().execute(args(), context(turnId = 3L, answerStartedAtMs = clock.nowMs() - 1L))
+        assertEquals("failed", early.status)
+        assertEquals(1, seenOpKeys.size)
+
+        clock.advance(1_000L)
+        val retry = tool().execute(args(), context(turnId = 3L, answerStartedAtMs = clock.nowMs()))
         assertEquals("already_done", retry.status)
         assertEquals(2, seenOpKeys.size)
         assertEquals("retry must reuse the same op_key", seenOpKeys[0], seenOpKeys[1])
@@ -147,30 +169,45 @@ class ConfirmToolTest {
     }
 
     @Test
-    fun `failed handler settles failed and the proposal can retry while latest`() = runTest {
+    fun `failed handler settles failed and retries only after a fresh answer (D-8)`() = runTest {
         presented()
         handlerResult = ProposalExecutionResult.failed("no route")
         val first = tool().execute(args(), context(turnId = 2L))
         assertEquals("failed", first.status)
         assertTrue(first.json.contains("no route"))
-        assertEquals(ProposalState.CONFIRMED, gate.registry.byRef("x1")!!.state)
+        assertEquals(ProposalState.FAILED, gate.registry.byRef("x1")!!.state)
 
+        // The failed write's own answer cannot replay it; only a fresh answer that
+        // started after the failure was reported may run the handler again.
+        val stale = tool().execute(args(), context(turnId = 3L))
+        assertEquals("failed", stale.status)
+        assertEquals(1, seenOpKeys.size)
+
+        clock.advance(1_000L)
         handlerResult = ProposalExecutionResult.done()
-        val retry = tool().execute(args(), context(turnId = 3L))
+        val retry = tool().execute(
+            args(),
+            context(turnId = 3L, answerStartedAtMs = clock.nowMs()),
+        )
         assertEquals("done", retry.status)
         assertEquals(seenOpKeys[0], seenOpKeys[1])
     }
 
     @Test
-    fun `throwing handler becomes failed and releases the in-flight marker`() = runTest {
+    fun `throwing handler becomes failed and a fresh answer retries it`() = runTest {
         presented()
         handlerError = IllegalStateException("boom")
         val first = tool().execute(args(), context(turnId = 2L))
         assertEquals("failed", first.status)
+        assertEquals(ProposalState.FAILED, gate.registry.byRef("x1")!!.state)
 
+        clock.advance(1_000L)
         handlerError = null
         handlerResult = ProposalExecutionResult.done()
-        val retry = tool().execute(args(), context(turnId = 3L))
+        val retry = tool().execute(
+            args(),
+            context(turnId = 3L, answerStartedAtMs = clock.nowMs()),
+        )
         assertEquals("done", retry.status)
     }
 
@@ -246,41 +283,37 @@ class ConfirmToolTest {
     }
 
     @Test
-    fun `handler cancellation settles unknown rethrows and retries with the same op key`() = runTest {
+    fun `handler's own cancellation settles unknown and never stays sending (D-6)`() = runTest {
         presented()
         handlerError = CancellationException("cancelled")
-        var caught: Throwable? = null
-        try {
-            tool().execute(args(), context(turnId = 2L))
-        } catch (error: CancellationException) {
-            caught = error
-        }
-        assertTrue("cancellation must rethrow, got $caught", caught is CancellationException)
+        // The write runs in its own job (D-6), so a CancellationException can only come from
+        // the handler itself: the write may have reached the phone, so it is outcome_unknown.
+        val first = tool().execute(args(), context(turnId = 2L))
+        assertEquals("outcome_unknown", first.status)
         assertEquals(ProposalState.UNKNOWN, gate.registry.byRef("x1")!!.state)
 
+        // Without a fresh driver answer the same write is not started twice.
         handlerError = null
         handlerResult = ProposalExecutionResult.done()
         val retry = tool().execute(args(), context(turnId = 3L))
-        assertEquals("done", retry.status)
-        assertEquals(seenOpKeys[0], seenOpKeys[1])
+        assertEquals("failed", retry.status)
+        assertEquals(1, seenOpKeys.size)
     }
 
     @Test
-    fun `handler throwable settles unknown and rethrows instead of reporting failed`() = runTest {
+    fun `handler throwable settles unknown and retries with the same op key`() = runTest {
         presented()
         handlerError = AssertionError("boom")
-        var caught: Throwable? = null
-        try {
-            tool().execute(args(), context(turnId = 2L))
-        } catch (error: AssertionError) {
-            caught = error
-        }
-        assertTrue("a non-Exception throwable must rethrow, got $caught", caught is AssertionError)
+        // A crashing (non-Exception) handler becomes outcome_unknown in the runner: the
+        // write may have reached the phone, so a retry reuses the same op_key.
+        val first = tool().execute(args(), context(turnId = 2L))
+        assertEquals("outcome_unknown", first.status)
         assertEquals(ProposalState.UNKNOWN, gate.registry.byRef("x1")!!.state)
 
         handlerError = null
         handlerResult = ProposalExecutionResult.done()
-        val retry = tool().execute(args(), context(turnId = 3L))
+        clock.advance(1_000L)
+        val retry = tool().execute(args(), context(turnId = 3L, answerStartedAtMs = clock.nowMs()))
         assertEquals("done", retry.status)
         assertEquals(seenOpKeys[0], seenOpKeys[1])
     }

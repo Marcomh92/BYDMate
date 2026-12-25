@@ -145,8 +145,18 @@ class GoldenIncomingCallTest {
         init {
             // The phrase is queued for speech (true), exercising the announce-then-listen path.
             every { stage.announceAppPhrase(capture(phrases), any()) } returns true
+            // Voice-answer ringing uses the 3-arg overload: capture the phrase and drain at
+            // once (invoke onDrained) so the answer window opens, as Stage does after speech.
+            every { stage.announceAppPhrase(capture(phrases), any(), any()) } answers {
+                thirdArg<() -> Unit>().invoke(); true
+            }
             every { bridge.openDirectWindow(any(), capture(windows), any()) } just Runs
             every { bridge.closeDirectWindow(any()) } returns true
+            // S57's offerAnswer requires a bridge that can really open the microphone.
+            every { bridge.canOpenMicrophone() } returns true
+            // ...and the voice-answer setting on: its production default is off (O-1), so a
+            // fresh fixture would announce without the "Answer?" prompt and open no window.
+            settings.setCallsVoiceAnswer(true)
             every { notifier.show(capture(stripSlot)) } just Runs
             every { stage.announceCall(any(), capture(dialSlot)) } just Runs
             settings.setVoiceLanguage(VoiceLanguage.EN)
@@ -178,7 +188,7 @@ class GoldenIncomingCallTest {
         val spec = f.stripSlot.captured
         assertEquals(VisibleStripKind.MISSED_CALL, spec.kind)
         assertEquals("Anna de Vries", spec.sender)
-        assertEquals("c1", spec.ref)
+        assertNull("the strip outlives the conversation, so it names no ref", spec.ref)
         // tsMs 3_600_000 is 01:00 UTC = 02:00 Europe/Amsterdam (zone pinned in setUp).
         assertEquals("02:00", spec.time)
         assertTrue(spec.canCallBack)

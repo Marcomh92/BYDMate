@@ -27,7 +27,10 @@ class CompactorTest {
         LlmMessage.User("<context time=\"x\"/>\n<driver>$driverText</driver>")
 
     @Test
-    fun `digest keeps the final answer when show_card text rides with the note`() {
+    fun `digest replaces the show_card exchange with the phone-content marker`() {
+        // D-9: show_card is a PHONE-origin tool (PhoneContentPolicy.toolContentOrigin), so the
+        // whole exchange flushes as the marker and neither the question nor the final reply
+        // text reaches the digest.
         val fixture = fixtureWithConversation()
         val conversation = fixture.store.current()!!
         val ref = conversation.entityStore.allocate(EntityKind.PLACE)
@@ -58,13 +61,10 @@ class CompactorTest {
 
         val digest = Compactor().digest(conversation)
 
-        assertTrue(digest.contains("Is the Albert Heijn on Damrak open?"))
-        assertTrue(
-            "final reply wins over the lead-in text: $digest",
-            digest.contains("six minutes away"),
-        )
-        assertTrue("refs still known lists the stored place: $digest", digest.contains("p1"))
-        assertTrue(digest.contains("Albert Heijn Damrak"))
+        assertTrue("the marker stands in for the whole exchange: $digest", digest.contains(PhoneContentPolicy.OMITTED))
+        assertFalse("the driver question never reaches the digest: $digest", digest.contains("Is the Albert Heijn on Damrak open?"))
+        assertFalse("the final reply text is omitted too: $digest", digest.contains("six minutes away"))
+        assertFalse("the entity name never reaches the persisted digest: $digest", digest.contains("Albert Heijn Damrak"))
         assertFalse("the deadline note never becomes the answer", digest.contains("you: \"Time is up"))
     }
 
@@ -110,6 +110,26 @@ class CompactorTest {
 
         assertTrue(digest.contains("Open items:"))
         assertTrue(digest.contains("confirmation pending for call p1"))
+    }
+
+    // M2: the digest is persisted, and a card's title and rows can quote an invitation or a contact.
+    @Test
+    fun `digest names a visible card by id and kind only`() {
+        val fixture = fixtureWithConversation()
+        val conversation = fixture.store.current()!!
+        conversation.append(listOf(user("when do I leave"), LlmMessage.Assistant("At five.")))
+        val card = VisibleCard(
+            id = "k4",
+            kind = VisibleCardKind.LIST,
+            title = "Leave for Dr. Jansen",
+            options = listOf(VisibleOption(1, "Femke de Boer")),
+        )
+
+        val digest = Compactor().digest(conversation, card)
+
+        assertTrue(digest, digest.contains("visible card k4 list"))
+        assertFalse("card title persisted: $digest", digest.contains("Jansen"))
+        assertFalse("card option persisted: $digest", digest.contains("Femke"))
     }
 
     @Test
@@ -246,9 +266,11 @@ class CompactorTest {
                 ),
                 LlmMessage.Tool("c1", """{"ok":true,"status":"$status"}"""),
             )
+            // D-9: show_card is PHONE-origin, so the exchange flushes as the marker
+            // whatever the result status — the shown text is never the recorded answer.
             assertEquals(
                 "$status must not count as a spoken final reply",
-                listOf(Exchange("call them", "")),
+                listOf(Exchange(PhoneContentPolicy.OMITTED, PhoneContentPolicy.OMITTED, phoneContent = true)),
                 Compactor().exchanges(history),
             )
         }
@@ -266,8 +288,17 @@ class CompactorTest {
             LlmMessage.Tool("c1", """{"ok":true,"status":"staged"}"""),
         )
 
-        assertEquals(listOf(Exchange("show the place", "")), Compactor().exchanges(history))
-        assertEquals(null, Compactor().lastExchange(history))
+        // D-9: show_card is PHONE-origin, so even the unspoken text flushes as the marker;
+        // the marker is non-blank, so it is also the last exchange (EarlierTodayStore drops
+        // OMITTED entries, so nothing reaches the earlier-today digest).
+        assertEquals(
+            listOf(Exchange(PhoneContentPolicy.OMITTED, PhoneContentPolicy.OMITTED, phoneContent = true)),
+            Compactor().exchanges(history),
+        )
+        assertEquals(
+            Exchange(PhoneContentPolicy.OMITTED, PhoneContentPolicy.OMITTED, phoneContent = true),
+            Compactor().lastExchange(history),
+        )
     }
 
     @Test
@@ -303,25 +334,52 @@ class CompactorTest {
             finalWhenOk,
         )
         // The static untrustedOutput set is NOT Compactor's skip set: the mixed tools
-        // calendar/messages are statically untrusted (most-restrictive for pre-taint),
-        // while Compactor.UNTRUSTED_TOOLS stays {web_search} only — link content in their
-        // results is handled by result-level untrusted:true + PhoneContentPolicy.
+        // calendar/messages are statically untrusted (most-restrictive for pre-taint).
+        // Under OPN-3/D-9 Compactor no longer taints by tool name (the old
+        // UNTRUSTED_TOOLS={web_search} is gone): taint follows the result's mark
+        // (untrusted:true ⇒ THIRD_PARTY), which every real web_search success payload
+        // carries — see spokenFinalHistory.
         assertEquals(setOf("web_search", "calendar", "messages"), untrusted)
 
         // Behavioural side: every final-when-ok tool counts as a spoken final reply on a
-        // terminal ok result, and no other tool does.
+        // terminal ok result, and no other tool does. D-9 exception: show_card/show_list/
+        // show_info are PHONE-origin, so their exchange is replaced by the marker.
         for (name in finalWhenOk) {
             val history = spokenFinalHistory(name)
-            assertEquals("$name is a spoken final tool", "Shown.", Compactor().exchanges(history).single().answer)
+            val expected = if (name in setOf("show_card", "show_list", "show_info")) {
+                PhoneContentPolicy.OMITTED
+            } else {
+                "Shown."
+            }
+            assertEquals("$name is a spoken final tool", expected, Compactor().exchanges(history).single().answer)
         }
         for (tool in tools.filter { !it.policy.finalWhenOk }) {
             val exchanges = Compactor().exchanges(spokenFinalHistory(tool.name))
             if (tool.name == "web_search") {
+                // spokenFinalHistory mirrors the real WebSearchTool, whose every success
+                // payload carries untrusted:true — that mark (not the tool name, OPN-3)
+                // taints the whole exchange.
                 assertTrue("web_search taints its whole exchange", exchanges.isEmpty())
-            } else if (tool.name in setOf("send_message", "calendar_change", "call_history", "confirm")) {
-                // Unconditional link-content exchanges (PhoneContentPolicy.isLinkContentExchange):
-                // the exchange is replaced by the marker, never the spoken text. The synthetic
-                // calendar/messages calls above carry no details/read-text action, so they stay "".
+                val unmarked = listOf(
+                    user("do it"),
+                    LlmMessage.Assistant(
+                        content = "Shown.",
+                        toolCalls = listOf(LlmToolCall("c1", "web_search", """{}""")),
+                    ),
+                    LlmMessage.Tool("c1", """{"ok":true,"status":"staged"}"""),
+                )
+                assertEquals(
+                    "an unmarked web_search result does not taint by name (OPN-3)",
+                    listOf(Exchange("do it", "")),
+                    Compactor().exchanges(unmarked),
+                )
+            } else if (tool.name in setOf(
+                    "calendar", "calendar_change", "messages", "send_message", "call_history",
+                    "confirm", "contact_details", "contacts", "call",
+                )) {
+                // D-9: every phone-backed tool origin (PhoneContentPolicy.toolContentOrigin)
+                // replaces the exchange by the marker, never the spoken text — regardless of
+                // action or payload shape.
                 assertEquals(
                     "${tool.name} is not a spoken final tool",
                     PhoneContentPolicy.OMITTED,
@@ -333,12 +391,21 @@ class CompactorTest {
         }
     }
 
-    private fun spokenFinalHistory(toolName: String): List<LlmMessage> = listOf(
-        user("do it"),
-        LlmMessage.Assistant(
-            content = "Shown.",
-            toolCalls = listOf(LlmToolCall("c1", toolName, """{}""")),
-        ),
-        LlmMessage.Tool("c1", """{"ok":true,"status":"staged"}"""),
-    )
+    private fun spokenFinalHistory(toolName: String): List<LlmMessage> {
+        // Mirror the real tools' payloads: WebSearchTool.results() always carries
+        // untrusted:true, and Compactor taints by that result mark (OPN-3), not by name.
+        val result = if (toolName == "web_search") {
+            """{"ok":true,"status":"staged","untrusted":true}"""
+        } else {
+            """{"ok":true,"status":"staged"}"""
+        }
+        return listOf(
+            user("do it"),
+            LlmMessage.Assistant(
+                content = "Shown.",
+                toolCalls = listOf(LlmToolCall("c1", toolName, """{}""")),
+            ),
+            LlmMessage.Tool("c1", result),
+        )
+    }
 }

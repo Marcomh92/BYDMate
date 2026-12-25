@@ -173,7 +173,7 @@ enum class BriefingItem(val wire: String) {
  * it changed, so those settings apply from the next conversation while every other setting
  * applies immediately.
  */
-@Suppress("TooManyFunctions", "LargeClass") // typed getters and setters for every Section 4.20 and 4.13 key
+@Suppress("TooManyFunctions", "LargeClass") // one prefs-backed home for every Section 4.20 and 4.13 key: the size is the typed getter/setter surface
 class AssistantSettings(
     private val prefs: SharedPreferences,
     private val settingsRepository: SettingsRepository? = null,
@@ -649,6 +649,29 @@ class AssistantSettings(
     }
 
     /**
+     * The D-1 phone content permissions as currently stored: calendar = [linkUseCalendar],
+     * messages = [linkUseMessages] and [messagesEnabled], calls = [linkUseCalls].
+     */
+    fun phoneContentPermissions(): PhoneContentPermissions = PhoneContentPermissions(
+        calendar = linkUseCalendar(),
+        messages = linkUseMessages() && messagesEnabled(),
+        calls = linkUseCalls(),
+    )
+
+    /**
+     * Registers [listener] for changes to this settings file, so the D-1 policy object hears
+     * an off switch as soon as it is stored. [PhoneContentAccess] keeps its listener alive.
+     */
+    fun registerPhoneContentListener(listener: SharedPreferences.OnSharedPreferenceChangeListener) {
+        prefs.registerOnSharedPreferenceChangeListener(listener)
+    }
+
+    /** Unregisters [listener] registered with [registerPhoneContentListener]. */
+    fun unregisterPhoneContentListener(listener: SharedPreferences.OnSharedPreferenceChangeListener) {
+        prefs.unregisterOnSharedPreferenceChangeListener(listener)
+    }
+
+    /**
      * `assistant_calendar_visible_ids`: ids of the phone calendars offered; an empty set (the
      * default) means all calendars visible on the phone.
      */
@@ -684,6 +707,32 @@ class AssistantSettings(
             if (key.isNotEmpty()) json.put(key, level.wire)
         }
         putString(KEY_CALENDAR_DETAIL_LEVELS, json.toString())
+    }
+
+    /**
+     * `assistant_calendar_restricted_accounts`: opaque account keys (see
+     * `capabilities/calendar/CalendarWriteLabels.kt`) that have at least one calendar with a
+     * restricted detail level (G6). An unknown calendar id on such an account starts as
+     * [CalendarDetailLevel.BUSY] until the driver chooses a level for it.
+     */
+    fun calendarRestrictedAccounts(): Set<String> =
+        readStringSet(KEY_CALENDAR_RESTRICTED_ACCOUNTS) ?: emptySet()
+
+    /** Stores the account keys that have a restricted calendar detail level. */
+    fun setCalendarRestrictedAccounts(accounts: Set<String>) {
+        putStringSet(KEY_CALENDAR_RESTRICTED_ACCOUNTS, accounts.map { it.trim() }.filter { it.isNotEmpty() }.toSet())
+    }
+
+    /**
+     * `assistant_calendar_write_outstanding`: true while a confirmed calendar write is on the
+     * phone (CAL-20 part 2). Left true when the app stopped mid-write, so the next start says
+     * "check your calendar" once and clears it.
+     */
+    fun calendarWriteOutstanding(): Boolean = readBoolean(KEY_CALENDAR_WRITE_OUTSTANDING, false)
+
+    /** Stores whether a confirmed calendar write is currently on the phone. */
+    fun setCalendarWriteOutstanding(outstanding: Boolean) {
+        putBoolean(KEY_CALENDAR_WRITE_OUTSTANDING, outstanding)
     }
 
     /** `assistant_calendar_write_id`: the calendar for new events, or null until chosen in setup or at the first write. */
@@ -941,7 +990,11 @@ class AssistantSettings(
         putBoolean(KEY_CALLS_ANNOUNCE_INCOMING, enabled)
     }
 
-    /** `assistant_calls_voice_answer`: answer and decline calls by voice when call control is ready (default on). */
+    /**
+     * `assistant_calls_voice_answer`: answer and decline calls by voice when call control is ready.
+     * Default off until gate G5 shows speech is audible over the car's ringtone (plan O-1); a
+     * stored choice is always respected.
+     */
     fun callsVoiceAnswer(): Boolean = readBoolean(KEY_CALLS_VOICE_ANSWER, DEFAULT_CALLS_VOICE_ANSWER)
 
     /** Stores the voice-answer toggle. */
@@ -1095,6 +1148,20 @@ class AssistantSettings(
     }
 
     /**
+     * `assistant_last_off_phone_ms`: the last car-off time on the phone-aligned clock, for comparing
+     * with phone timestamps. Null when no off is recorded or the phone clock was unknown then.
+     * Device-bound, content-free.
+     */
+    fun lastOffPhoneMs(): Long? = (prefs.all[KEY_LAST_OFF_PHONE_MS] as? Long)?.takeIf { it > 0L }
+
+    /** Stores the last car-off time on the phone-aligned clock; null forgets the previous one. */
+    fun setLastOffPhoneMs(atMs: Long?) {
+        val editor = prefs.edit()
+        if (atMs == null) editor.remove(KEY_LAST_OFF_PHONE_MS) else editor.putLong(KEY_LAST_OFF_PHONE_MS, atMs)
+        editor.apply()
+    }
+
+    /**
      * `assistant_last_on_at_ms`: epoch milliseconds when the car was last on (`driveReady` or
      * `powered`, refreshed while on), or null when none is recorded. Device-bound, content-free;
      * the cold-start rule compares it with the persisted last-off and boot time (Section 4.8.6).
@@ -1132,7 +1199,9 @@ class AssistantSettings(
      * - `session_resume_window_sec` (Room, seconds) becomes `assistant_idle_minutes`: seconds to
      *   minutes rounded up, at least 2, at most 60. Only written when `assistant_idle_minutes` is
      *   not set yet; skipped without a marker when no [SettingsRepository] was supplied or the
-     *   Room read fails, so a later instance retries it. The Room key stays for backups.
+     *   Room read fails, so a later instance retries it. Once migrated, the legacy Room value is
+     *   blanked so the retired window is not carried forward (BUG-023 item 7); the key itself is
+     *   excluded from every backup (`BackupParts.RUNTIME_SETTINGS_KEYS`).
      * - `close_after_command` (voice prefs; true = close the mic after a command) becomes
      *   `assistant_follow_up_sec`: true becomes 0, otherwise the default 8. Only written when
      *   `assistant_follow_up_sec` is not set yet; the legacy key is deleted once migrated.
@@ -1144,7 +1213,12 @@ class AssistantSettings(
 
     private suspend fun migrateIdleMinutes() {
         val repository = settingsRepository ?: return
-        if (readBoolean(KEY_IDLE_MINUTES_MIGRATED, false)) return
+        if (readBoolean(KEY_IDLE_MINUTES_MIGRATED, false)) {
+            // A backup from a pre-purge build can carry the marker with the legacy Room value
+            // still present; blank it so the retired window is not carried forward.
+            purgeLegacyIdleWindow(repository)
+            return
+        }
         val hasNewValue = prefs.all.containsKey(KEY_IDLE_MINUTES)
         val legacy = runCatching {
             repository.getString(SettingsRepository.KEY_SESSION_RESUME_WINDOW_SEC, "")
@@ -1154,6 +1228,20 @@ class AssistantSettings(
             if (!hasNewValue && migratedMinutes != null) putInt(KEY_IDLE_MINUTES, migratedMinutes)
             putBoolean(KEY_IDLE_MINUTES_MIGRATED, true)
         }.apply()
+        purgeLegacyIdleWindow(repository)
+    }
+
+    /**
+     * Blanks the retired `session_resume_window_sec` Room value once the idle window has been
+     * migrated (BUG-023 item 7). Best effort: a failed read or write leaves the value for the
+     * next start, where the already-migrated path calls this again.
+     */
+    private suspend fun purgeLegacyIdleWindow(repository: SettingsRepository) {
+        val legacy = runCatching {
+            repository.getString(SettingsRepository.KEY_SESSION_RESUME_WINDOW_SEC, "")
+        }.getOrNull() ?: return
+        if (legacy.isEmpty()) return
+        runCatching { repository.setString(SettingsRepository.KEY_SESSION_RESUME_WINDOW_SEC, "") }
     }
 
     private fun migrateFollowUpSeconds() {
@@ -1329,6 +1417,12 @@ class AssistantSettings(
         /** `calendar_write_id`: calendar for new events. */
         const val KEY_CALENDAR_WRITE_ID = "assistant_calendar_write_id"
 
+        /** `calendar_write_outstanding`: a confirmed calendar write was in flight when the app stopped. */
+        const val KEY_CALENDAR_WRITE_OUTSTANDING = "assistant_calendar_write_outstanding"
+
+        /** `calendar_restricted_accounts`: opaque account keys that had a restricted detail level (G6). */
+        const val KEY_CALENDAR_RESTRICTED_ACCOUNTS = "assistant_calendar_restricted_accounts"
+
         /** `calendar_reminder_id`: calendar for time reminders. */
         const val KEY_CALENDAR_REMINDER_ID = "assistant_calendar_reminder_id"
 
@@ -1473,6 +1567,9 @@ class AssistantSettings(
         /** Last car-off time (epoch ms) kept by `IgnitionSource`; content-free, device-bound. */
         const val KEY_LAST_OFF_AT_MS = "assistant_last_off_at_ms"
 
+        /** Last car-off time on the phone-aligned clock, kept by `IgnitionSource`; device-bound. */
+        const val KEY_LAST_OFF_PHONE_MS = "assistant_last_off_phone_ms"
+
         /** Last car-on time (epoch ms) kept by `IgnitionSource`; content-free, device-bound. */
         const val KEY_LAST_ON_AT_MS = "assistant_last_on_at_ms"
 
@@ -1551,7 +1648,9 @@ class AssistantSettings(
         const val DEFAULT_MESSAGES_PLAY_MARKS_READ = false
         const val DEFAULT_CALLS_MISSED_STRIP = true
         const val DEFAULT_CALLS_ANNOUNCE_INCOMING = true
-        const val DEFAULT_CALLS_VOICE_ANSWER = true
+
+        /** Off until G5 passes; announcing the caller stays on (plan O-1). */
+        const val DEFAULT_CALLS_VOICE_ANSWER = false
         const val DEFAULT_CALLS_ANNOUNCE_UNKNOWN = true
         const val DEFAULT_PROACTIVE_MAX_PER_DRIVE = 3
         const val MIN_PROACTIVE_MAX_PER_DRIVE = 1
@@ -1592,7 +1691,10 @@ class AssistantSettings(
             KEY_CALENDAR_DETAIL_LEVELS,
             KEY_CALENDAR_WRITE_ID,
             KEY_CALENDAR_REMINDER_ID,
+            KEY_CALENDAR_WRITE_OUTSTANDING,
+            KEY_CALENDAR_RESTRICTED_ACCOUNTS,
             KEY_LAST_OFF_AT_MS,
+            KEY_LAST_OFF_PHONE_MS,
             KEY_LAST_ON_AT_MS,
             KEY_FIRST_DRIVE_DATE,
         )
@@ -1628,7 +1730,9 @@ class AssistantSettings(
         const val DEFAULT_IDLE_MINUTES = 10
         const val MIN_IDLE_MINUTES = 2
         const val MAX_IDLE_MINUTES = 60
-        const val DEFAULT_FOLLOW_UP_SEC = 8
+
+        /** Default follow-up listening window in seconds; see [AssistantSettingsChoices]. */
+        const val DEFAULT_FOLLOW_UP_SEC = AssistantSettingsChoices.DEFAULT_FOLLOW_UP_SEC
         const val DEFAULT_SILENCE_THRESHOLD_MS = 800
         const val MIN_SILENCE_THRESHOLD_MS = 300
         const val MAX_SILENCE_THRESHOLD_MS = 10_000
@@ -1644,8 +1748,8 @@ class AssistantSettings(
         const val DEFAULT_TTS_RATE = 1.0f
         const val DEFAULT_TTS_LIVELINESS = 33
 
-        /** Allowed `assistant_follow_up_sec` values (seconds). */
-        val FOLLOW_UP_SECONDS: List<Int> = listOf(0, 5, 8, 15)
+        /** Allowed `assistant_follow_up_sec` values (seconds); shared from [AssistantSettingsChoices]. */
+        val FOLLOW_UP_SECONDS: List<Int> = AssistantSettingsChoices.FOLLOW_UP_SECONDS
 
         /** Allowed `assistant_card_seconds` values (seconds). */
         val CARD_SECONDS: List<Int> = listOf(10, 15, 20, 30)
@@ -1871,4 +1975,17 @@ class AssistantSettings(
         private fun normalizeCardSeconds(seconds: Int): Int =
             if (seconds in CARD_SECONDS) seconds else DEFAULT_CARD_SECONDS
     }
+}
+
+/**
+ * Allowed settings values and defaults shared by [AssistantSettings] and pure-Kotlin consumers
+ * such as the setup preset codec, which must not load Android types. A top-level object so
+ * reading it does not initialise [AssistantSettings].
+ */
+object AssistantSettingsChoices {
+    /** Default follow-up listening window in seconds. */
+    const val DEFAULT_FOLLOW_UP_SEC: Int = 8
+
+    /** Allowed `assistant_follow_up_sec` values (seconds). */
+    val FOLLOW_UP_SECONDS: List<Int> = listOf(0, 5, 8, 15)
 }

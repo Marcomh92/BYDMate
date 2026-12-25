@@ -13,9 +13,12 @@
     <string name="assistant_v3_reminders_ui_section_time" tools:ignore="MissingTranslation">Upcoming time reminders</string>
     <string name="assistant_v3_reminders_ui_section_car_place" tools:ignore="MissingTranslation">Car and place reminders</string>
     <string name="assistant_v3_reminders_ui_section_done" tools:ignore="MissingTranslation">Done in the last 7 days</string>
+    <string name="assistant_v3_reminders_ui_section_waiting" tools:ignore="MissingTranslation">Waiting to be announced</string>
+    <string name="assistant_v3_reminders_ui_state_waiting_announce" tools:ignore="MissingTranslation">Waiting to be announced</string>
     <string name="assistant_v3_reminders_ui_empty_time" tools:ignore="MissingTranslation">No upcoming time reminders.</string>
     <string name="assistant_v3_reminders_ui_empty_car_place" tools:ignore="MissingTranslation">No car or place reminders.</string>
     <string name="assistant_v3_reminders_ui_empty_done" tools:ignore="MissingTranslation">No reminders were done in the last 7 days.</string>
+    <string name="assistant_v3_reminders_ui_empty_voice_hint" tools:ignore="MissingTranslation">To make a reminder by voice, ask the assistant: “Remind me to call mom tomorrow at 9” or “Remind me when I arrive home”.</string>
 
     <string name="assistant_v3_reminders_ui_edit" tools:ignore="MissingTranslation">Edit</string>
     <string name="assistant_v3_reminders_ui_delete" tools:ignore="MissingTranslation">Delete</string>
@@ -33,7 +36,7 @@
 
     <string name="assistant_v3_reminders_ui_error_text_required" tools:ignore="MissingTranslation">Enter the reminder text.</string>
     <string name="assistant_v3_reminders_ui_error_text_too_long" tools:ignore="MissingTranslation">The reminder text can be at most %1$d characters.</string>
-    <string name="assistant_v3_reminders_ui_error_time_format" tools:ignore="MissingTranslation">Enter the date as YYYY-MM-DD and the time as HH:MM.</string>
+    <string name="assistant_v3_reminders_ui_error_time_format" tools:ignore="MissingTranslation">Choose a valid date and time.</string>
     <string name="assistant_v3_reminders_ui_error_time_past" tools:ignore="MissingTranslation">That time has already passed — choose a future time.</string>
     <string name="assistant_v3_reminders_ui_error_weekdays_start" tools:ignore="MissingTranslation">A weekdays reminder runs Monday to Friday — choose a weekday.</string>
     <string name="assistant_v3_reminders_ui_error_place_required" tools:ignore="MissingTranslation">Choose a place for the reminder.</string>
@@ -58,9 +61,14 @@
     <string name="assistant_v3_reminders_ui_edit_title" tools:ignore="MissingTranslation">Edit reminder</string>
     <string name="assistant_v3_reminders_ui_edit_text_label" tools:ignore="MissingTranslation">Text</string>
     <string name="assistant_v3_reminders_ui_edit_date_label" tools:ignore="MissingTranslation">Date</string>
-    <string name="assistant_v3_reminders_ui_edit_date_hint" tools:ignore="MissingTranslation">YYYY-MM-DD</string>
     <string name="assistant_v3_reminders_ui_edit_time_label" tools:ignore="MissingTranslation">Time</string>
-    <string name="assistant_v3_reminders_ui_edit_time_hint" tools:ignore="MissingTranslation">HH:MM</string>
+    <string name="assistant_v3_reminders_ui_edit_date_prev" tools:ignore="MissingTranslation">Previous day</string>
+    <string name="assistant_v3_reminders_ui_edit_date_next" tools:ignore="MissingTranslation">Next day</string>
+    <string name="assistant_v3_reminders_ui_edit_hour_prev" tools:ignore="MissingTranslation">One hour earlier</string>
+    <string name="assistant_v3_reminders_ui_edit_hour_next" tools:ignore="MissingTranslation">One hour later</string>
+    <string name="assistant_v3_reminders_ui_edit_minute_prev" tools:ignore="MissingTranslation">Five minutes earlier</string>
+    <string name="assistant_v3_reminders_ui_edit_minute_next" tools:ignore="MissingTranslation">Five minutes later</string>
+    <string name="assistant_v3_reminders_ui_edit_series_recreate_note" tools:ignore="MissingTranslation">Changing the date of a repeating reminder creates a new series on the phone and removes the old one.</string>
     <string name="assistant_v3_reminders_ui_edit_place_label" tools:ignore="MissingTranslation">Place</string>
     <string name="assistant_v3_reminders_ui_edit_place_none" tools:ignore="MissingTranslation">not chosen</string>
     <string name="assistant_v3_reminders_ui_edit_place_search_label" tools:ignore="MissingTranslation">Address</string>
@@ -79,7 +87,25 @@
 
     <string name="assistant_v3_reminders_ui_place_home" tools:ignore="MissingTranslation">Home</string>
     <string name="assistant_v3_reminders_ui_place_work" tools:ignore="MissingTranslation">Work</string>
+    <string name="assistant_v3_reminders_ui_place_appointment" tools:ignore="MissingTranslation">Appointment</string>
+    <string name="assistant_v3_reminders_ui_place_destination" tools:ignore="MissingTranslation">Destination</string>
+    <string name="assistant_v3_reminders_ui_edit_week_prev" tools:ignore="MissingTranslation">Previous week</string>
+    <string name="assistant_v3_reminders_ui_edit_week_next" tools:ignore="MissingTranslation">Next week</string>
+    <string name="assistant_v3_reminders_ui_delete_series_text" tools:ignore="MissingTranslation">The repeating reminder “%1$s” and all its future repeats will be deleted.</string>
+    <string name="assistant_v3_reminders_ui_delete_series_time_text" tools:ignore="MissingTranslation">The repeating reminder “%1$s” and all its future repeats will be deleted from the phone calendar and from the car.</string>
+    <string name="assistant_v3_reminders_ui_delete_calendar_off_text" tools:ignore="MissingTranslation">The reminder “%1$s” will be deleted from the car only. Phone calendar use is off, so it stays in the phone calendar.</string>
+    <string name="assistant_v3_reminders_ui_error_calendar_off" tools:ignore="MissingTranslation">Phone calendar use is off — turn it on to change this reminder.</string>
+    <string name="assistant_v3_reminders_ui_saved_old_may_remain" tools:ignore="MissingTranslation">Saved. The old repeating reminder may still be in the phone calendar — please check the phone.</string>
+    <string name="assistant_v3_reminders_ui_error_read_only" tools:ignore="MissingTranslation">This calendar is read-only on the phone.</string>
+    <string name="assistant_v3_reminders_ui_error_not_organizer" tools:ignore="MissingTranslation">Someone else organizes this event, so it can’t be changed from the car.</string>
+    <string name="assistant_v3_reminders_ui_error_has_attendees" tools:ignore="MissingTranslation">This event has guests, so it can’t be changed from the car.</string>
+    <string name="assistant_v3_reminders_ui_error_series_not_synced" tools:ignore="MissingTranslation">The phone hasn’t synced this repeating event yet. Open the calendar on the phone and try again.</string>
+    <string name="assistant_v3_reminders_ui_error_series_exceptions" tools:ignore="MissingTranslation">Some repeats were changed on the phone. Edit this event on the phone.</string>
+    <string name="assistant_v3_reminders_ui_error_series_rdate" tools:ignore="MissingTranslation">This repeating event has extra dates on the phone. Edit it on the phone.</string>
+    <string name="assistant_v3_reminders_ui_error_calendar_not_synced" tools:ignore="MissingTranslation">This calendar isn’t synced on the phone. Sync the account and try again.</string>
+    <string name="assistant_v3_reminders_ui_error_rate_limited" tools:ignore="MissingTranslation">The phone is limiting calendar changes. Try again later.</string>
 
+    <string name="assistant_v3_reminders_ui_summary_repeat_lost" tools:ignore="MissingTranslation">Repeats once only in the car: set the repeat again</string>
     <string name="assistant_v3_reminders_ui_summary_battery_below" tools:ignore="MissingTranslation">Battery below %1$d%%</string>
     <string name="assistant_v3_reminders_ui_summary_odometer" tools:ignore="MissingTranslation">Odometer from %1$d km</string>
     <string name="assistant_v3_reminders_ui_summary_distance" tools:ignore="MissingTranslation">%1$d m</string>

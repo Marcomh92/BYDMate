@@ -2,24 +2,27 @@ package com.bydmate.app.assistant.core
 
 import com.bydmate.app.agent.CarPassportBuilder
 import com.bydmate.app.agent.CarPassportInput
+import com.bydmate.app.assistant.capabilities.calendar.effectiveCalendarDetailLevel
+import com.bydmate.app.assistant.entities.CalendarEventProjection
 import com.bydmate.app.assistant.entities.Entity
 import com.bydmate.app.assistant.entities.EntityRef
 import com.bydmate.app.assistant.entities.EntityStore
 import com.bydmate.app.assistant.entities.EventItemKind
 import com.bydmate.app.assistant.entities.EventStatus
+import com.bydmate.app.assistant.entities.ProjectedEvent
 import com.bydmate.app.assistant.llm.LlmMessage
+import com.bydmate.app.assistant.ports.PhoneCalendar
 import com.bydmate.app.assistant.ports.PhoneLinkStatePort
 import com.bydmate.app.assistant.ports.PhoneLinkStatus
+import com.bydmate.app.assistant.ports.PhoneTimeSource
 import com.bydmate.app.assistant.tools.CapabilityAvailability
 import com.bydmate.app.voice.AgentIdentity
 import com.bydmate.app.voice.AgentPersona
 import com.bydmate.app.voice.AgentPersonaPrompt
 import com.bydmate.app.voice.VoiceLanguage
 import java.time.Instant
-import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
-import java.util.TimeZone
 
 /** Powertrain the car reports; selects the `{POWERTRAIN}` variant of System[0]. */
 enum class Powertrain {
@@ -104,6 +107,12 @@ fun interface UpcomingEventsSource {
      * override this; the default returns [upcoming] unchanged.
      */
     fun upcoming(nowMs: Long, store: EntityStore): List<Entity.Event> = upcoming(nowMs)
+
+    /**
+     * The phone's cached calendars, used to resolve the effective detail level (G6) of the
+     * `<context next>` event; empty when the source does not expose them.
+     */
+    fun cachedCalendars(): List<PhoneCalendar> = emptyList()
 
     companion object {
         /** Source with no events. */
@@ -231,8 +240,12 @@ class ContextAssembler(
     private val screenState: ScreenState? = null,
     private val powertrainProvider: () -> Powertrain = { Powertrain.ELECTRIC },
     private val carPassportProvider: () -> String = { CarPassportBuilder.build(CarPassportInput()) },
-    private val wallClock: () -> Long = { System.currentTimeMillis() },
-    private val timeZone: TimeZone = TimeZone.getDefault(),
+    /**
+     * Phone-aligned clock and calendar zone (D-4): every timestamp this assembler stamps or
+     * formats comes from here, so `<context time/next/leave>`, `<events>` and the session clock
+     * agree with the phone's calendar instants.
+     */
+    private val phoneTime: PhoneTimeSource,
     private val upcomingEvents: UpcomingEventsSource = UpcomingEventsSource.None,
     private val unreadThreads: UnreadThreadsSource = UnreadThreadsSource.None,
     private val phoneLink: PhoneLinkStatePort = PhoneLinkStatePort.None,
@@ -245,13 +258,20 @@ class ContextAssembler(
      * no-phone snapshot.
      */
     private val capabilitiesProvider: () -> CapabilityAvailability = { CapabilityAvailability() },
+    /**
+     * Off-switch policy (D-1): when the calendar or messages permission is off, `<context next>`
+     * and `<context unread>` are absent. Null treats both as allowed for direct test calls;
+     * Hilt always injects the singleton.
+     */
+    private val phoneContent: PhoneContentAccess? = null,
 ) {
-    private val timeFormat: DateTimeFormatter =
-        DateTimeFormatter.ofPattern("EEE d MMM HH:mm", Locale.ENGLISH).withZone(ZoneId.of(timeZone.id))
-    private val eventFormat: DateTimeFormatter =
-        DateTimeFormatter.ofPattern("HH:mm:ss", Locale.ENGLISH).withZone(ZoneId.of(timeZone.id))
-    private val clockFormat: DateTimeFormatter =
-        DateTimeFormatter.ofPattern("HH:mm", Locale.ENGLISH).withZone(ZoneId.of(timeZone.id))
+    private val timeFormat: DateTimeFormatter = DateTimeFormatter.ofPattern("EEE d MMM HH:mm", Locale.ENGLISH)
+    private val eventFormat: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm:ss", Locale.ENGLISH)
+    private val clockFormat: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm", Locale.ENGLISH)
+
+    /** Formats [ms] in the phone's current calendar zone (CAL-16); the formatters carry no frozen zone. */
+    private fun formatInPhoneZone(formatter: DateTimeFormatter, ms: Long): String =
+        formatter.format(Instant.ofEpochMilli(ms).atZone(phoneTime.calendarZone()))
 
     /**
      * The profile taken from the current settings and pull seams; frozen into a new session's
@@ -281,7 +301,7 @@ class ContextAssembler(
      * direct call.
      */
     fun sessionSystem(
-        nowMs: Long = wallClock(),
+        nowMs: Long = phoneTime.phoneNowMs(),
         digest: String = "",
         capabilities: CapabilityAvailability? = null,
     ): SessionSystem {
@@ -311,7 +331,9 @@ class ContextAssembler(
      * drained events, oldest first; when there are more than [MAX_EVENT_LINES] the oldest are
      * dropped and the first line is `+N more`. [screen] defaults to the [ScreenState]'s visible
      * card and [strip] to its visible notification strip; both appear in `<context screen>`,
-     * separated by `; `. [nowMs] is the wall-clock time stamped into `<context time>`.
+     * separated by `; `. [nowMs] is the phone-aligned time stamped into `<context time>` and
+     * used to judge `next` and `unread`. [callNowMs] is the time on the clock that stamped the
+     * active call's start (the car's), so the call duration is right when the two clocks differ.
      * [entities] is the conversation's entity store: when given, [upcomingEvents] registers its
      * events there and `<context next>` names a ref from that store, so the ref resolves through
      * `calendar`, `calendar_change`, `navigate`, `travel_time` and `show_card`.
@@ -322,13 +344,15 @@ class ContextAssembler(
         live: LiveContext = LiveContext(),
         events: List<ConversationEvent> = emptyList(),
         screen: VisibleCard? = null,
-        nowMs: Long = wallClock(),
+        nowMs: Long = phoneTime.phoneNowMs(),
         strip: VisibleStrip? = null,
         entities: EntityStore? = null,
+        callNowMs: Long = nowMs,
     ): String = buildString {
         append(
             contextLine(
                 nowMs = nowMs,
+                callNowMs = callNowMs,
                 live = live,
                 screen = screen ?: screenState?.visibleCard(),
                 strip = strip ?: screenState?.visibleStrip(),
@@ -339,15 +363,19 @@ class ContextAssembler(
         append('\n').append(driverBlock(input))
     }
 
+    /** The phone-aligned time this assembler stamps into `<context>` and `<events>`. */
+    fun phoneNowMs(): Long = phoneTime.phoneNowMs()
+
     private fun contextLine(
         nowMs: Long,
+        callNowMs: Long,
         live: LiveContext,
         screen: VisibleCard?,
         strip: VisibleStrip?,
         entities: EntityStore?,
     ): String {
         val attributes = mutableListOf<Pair<String, String>>()
-        attributes += "time" to timeFormat.format(Instant.ofEpochMilli(nowMs))
+        attributes += "time" to formatInPhoneZone(timeFormat, nowMs)
         live.movingKmh?.takeIf { it > 0 }?.let { attributes += "moving" to "$it km/h" }
         live.batteryPercent?.let { attributes += "battery" to "$it%" }
         live.rangeKm?.let { attributes += "range" to "$it km" }
@@ -356,7 +384,7 @@ class ContextAssembler(
         nextEventText(nowMs, entities)?.let { attributes += "next" to it }
         unreadText(nowMs)?.let { attributes += "unread" to it }
         phoneLink.status().takeIf { it != PhoneLinkStatus.UNPAIRED }?.let { attributes += "phone" to it.wire }
-        callText(nowMs)?.let { attributes += "call" to it }
+        callText(callNowMs)?.let { attributes += "call" to it }
         val screenParts = listOfNotNull(screen?.toScreenText(), strip?.toScreenText())
         if (screenParts.isNotEmpty()) attributes += "screen" to screenParts.joinToString("; ")
         val rendered = attributes.joinToString(" ") { (name, value) -> "$name=\"${attribute(value)}\"" }
@@ -365,11 +393,14 @@ class ContextAssembler(
 
     /**
      * `<context next>` (Section 4.4.3): the next located own event within [NEXT_WINDOW_MS], or an
-     * invitation named "a meeting (invitation)" with its leave-by only. Third-party events never
-     * show their title or place here; null when the setting is off or nothing qualifies.
+     * invitation named "a meeting (invitation)" with its leave-by only. Own events render
+     * through [CalendarEventProjection]: `busy` shows only "Busy" and the time, `time and place`
+     * hides the title and keeps the place (D-13). Null when the calendar switch is off or
+     * nothing qualifies.
      */
     private fun nextEventText(nowMs: Long, entities: EntityStore?): String? {
         if (!settings.calendarContextNext()) return null
+        if (phoneContent?.allows(PhoneContentKind.CALENDAR) == false) return null
         val events = if (entities != null) {
             upcomingEvents.upcoming(nowMs, entities)
         } else {
@@ -377,7 +408,9 @@ class ContextAssembler(
         }
         val event = events
             .asSequence()
-            .filter { it.isLocated && it.status != EventStatus.CANCELLED && it.kind != EventItemKind.REMINDER }
+            // An all-day event starts at UTC midnight and has no time to show as "next".
+            .filter { it.isLocated && !it.allDay }
+            .filter { it.status != EventStatus.CANCELLED && it.kind != EventItemKind.REMINDER }
             .filter { it.startMs in nowMs..(nowMs + NEXT_WINDOW_MS) }
             .minByOrNull { it.startMs }
             ?: return null
@@ -386,19 +419,30 @@ class ContextAssembler(
 
     private fun nextEventLine(event: Entity.Event): String {
         val parts = mutableListOf<String>()
-        val time = clockFormat.format(Instant.ofEpochMilli(event.startMs))
-        if (!event.isThirdParty) {
-            parts += "${event.ref.value} $time ${ContextSanitizer.title(event.title)}"
-            event.location?.takeIf { it.isNotBlank() }?.let { parts += ContextSanitizer.name(it) }
+        val level = effectiveCalendarDetailLevel(settings, event.calendarId, upcomingEvents.cachedCalendars())
+        val projected = CalendarEventProjection.project(event, level, phoneTime.calendarZone())
+        val time = formatInPhoneZone(clockFormat, event.startMs)
+        if (!projected.isInvitation) {
+            val title = if (projected.isBusyOnly) {
+                ProjectedEvent.BUSY_LABEL
+            } else {
+                projected.title?.let { ContextSanitizer.title(it) }
+            }
+            parts += listOfNotNull("${event.ref.value} $time", title).joinToString(" ")
+            projected.location?.takeIf { it.isNotBlank() }?.let { parts += ContextSanitizer.name(it) }
         } else {
             parts += "${event.ref.value} $time a meeting (invitation)"
         }
-        event.leaveByMs?.let { parts += "leave ${clockFormat.format(Instant.ofEpochMilli(it))}" }
+        event.leaveByMs?.let { parts += "leave ${formatInPhoneZone(clockFormat, it)}" }
         return parts.joinToString(" \u00b7 ")
     }
 
-    /** `<context unread>` (Section 4.6.5): up to [MAX_UNREAD_THREADS] threads with `ref sender (app, count)`, then `+N`. */
+    /**
+     * `<context unread>` (Section 4.6.5): up to [MAX_UNREAD_THREADS] threads with `ref sender
+     * (app, count)`, then `+N`. Absent while the messages switch is off (D-1).
+     */
     private fun unreadText(nowMs: Long): String? {
+        if (phoneContent?.allows(PhoneContentKind.MESSAGES) == false) return null
         val pending = unreadThreads.unread(nowMs).filter { it.unreadCount > 0 }
         if (pending.isEmpty()) return null
         val shown = pending.take(MAX_UNREAD_THREADS).joinToString(", ") { thread ->
@@ -410,11 +454,14 @@ class ContextAssembler(
         return if (more > 0) "$shown, +$more" else shown
     }
 
-    /** `<context call>`: `active with <name> <m:ss>` (Section 4.10, item 4). */
+    /**
+     * `<context call>`: `active with <name> <m:ss>` (Section 4.10, item 4). When calls are
+     * switched off only the fact that a call is active and its duration is shown: no caller name.
+     */
     private fun callText(nowMs: Long): String? {
         val call = activeCall.active(nowMs) ?: return null
         val duration = ConversationEvents.minutesSeconds((nowMs - call.startedAtMs).coerceAtLeast(0) / 1000)
-        val name = ContextSanitizer.name(call.name)
+        val name = if (phoneContent?.allows(PhoneContentKind.CALLS) == false) "" else ContextSanitizer.name(call.name)
         return if (name.isEmpty()) "active call $duration" else "active with $name $duration"
     }
 
@@ -436,9 +483,15 @@ class ContextAssembler(
             if (overflow) append('\n').append("+$dropped more")
             kept.forEach { event ->
                 append('\n')
-                append(eventFormat.format(Instant.ofEpochMilli(event.atMs)))
+                append(formatInPhoneZone(eventFormat, event.atMs))
                 append(' ')
-                append(content(event.text))
+                // D-9: a third-party event carries external text; it only ever appears inside
+                // an untrusted block, never as trusted context.
+                if (event.origin == ContentOrigin.THIRD_PARTY) {
+                    append("<untrusted>").append(content(event.text)).append("</untrusted>")
+                } else {
+                    append(content(event.text))
+                }
             }
             append('\n').append("</events>")
         }

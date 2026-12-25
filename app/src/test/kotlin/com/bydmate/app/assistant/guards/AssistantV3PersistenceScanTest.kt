@@ -38,6 +38,7 @@ import io.mockk.every
 import io.mockk.mockk
 import javax.inject.Provider
 import com.bydmate.app.voice.VoiceJournal
+import com.bydmate.app.voice.VoiceJournalDump
 import com.bydmate.app.voice.VoiceJournalEntry
 import com.bydmate.app.voice.online.PhraseDiskCache
 import com.bydmate.app.voice.online.TtsPcm
@@ -143,7 +144,7 @@ class AssistantV3PersistenceScanTest {
     )
 
     @Test
-    fun `earlier today digest persisted in the voice prefs holds only the marker`() {
+    fun `earlier today digest drops the phone-content exchange instead of persisting a marker`() {
         // The compactor classifies the real link exchange as phone content...
         val exchange = Compactor().exchanges(linkHistory()).single()
         assertTrue("exchange must be classified as phone content", exchange.phoneContent)
@@ -159,14 +160,13 @@ class AssistantV3PersistenceScanTest {
         fixture.store.acquire(fixture.mono.nowMs())
 
         val earlier = EarlierTodayStore(fixture.prefs, clock = { fixture.wall.nowMs() }, timeZone = RunnerFixture.UTC)
+        // D-9: EarlierTodayStore drops OMITTED exchanges entirely — zero entries persist.
         val entries = earlier.entries(fixture.wall.nowMs())
-        assertEquals("one digest was persisted", 1, entries.size)
-        assertEquals(PhoneContentPolicy.OMITTED, entries.single().driver)
-        assertEquals(PhoneContentPolicy.OMITTED, entries.single().answer)
+        assertEquals("no digest entry was persisted", 0, entries.size)
 
         val storedText = fixture.prefs.values.values.joinToString("\n") { it?.toString().orEmpty() }
         assertNoSentinel("voice preferences", storedText)
-        assertTrue("the marker is what persisted", storedText.contains(PhoneContentPolicy.OMITTED))
+        assertFalse("the marker itself must not persist either", storedText.contains(PhoneContentPolicy.OMITTED))
         assertNoSentinel("earlier-today prompt block", earlier.promptBlock(fixture.wall.nowMs()))
     }
 
@@ -296,11 +296,60 @@ class AssistantV3PersistenceScanTest {
                 answer = "sunny",
             ),
         )
+        // Negative control (TST-8): BEFORE the production omission runs, the raw journal
+        // really does carry the sentinels — so the clean scan below can fail when the
+        // filter (production caller: AssistantVoiceBridge.omitJournalLinkContent) stops
+        // running, instead of passing vacuously against an empty file.
+        val beforeOmit = journalFile.readText()
+        for (sentinel in sentinels) {
+            assertTrue("control: journal must hold $sentinel before omission", beforeOmit.contains(sentinel))
+        }
         assertTrue("link entry was omitted", journal.omitLinkContent(sinceMs = 1_000L))
         val journalText = journalFile.readText()
         assertNoSentinel("voice journal file", journalText)
         assertTrue("journal carries the marker", journalText.contains(PhoneContentPolicy.OMITTED))
         assertTrue("the benign older entry survives", journalText.contains("hello"))
+    }
+
+    /**
+     * Diagnostic-export leg (TST-8): the dump's voice section is exactly
+     * [VoiceJournalDump.lines] over the persisted journal entries
+     * (`DiagnosticDumpWriter` agent section). After the production omission the dump
+     * lines carry only the marker; the control pair proves the same lines DO carry a
+     * sentinel when the omission has not run, so this scan can fail.
+     */
+    @Test
+    fun `diagnostic voice section shows the marker after omission and the sentinel before it`() {
+        val entry = VoiceJournalEntry(
+            timestampMs = 1_000L,
+            transcript = SENTINEL_MESSAGE,
+            route = VoiceJournalEntry.Route.AGENT,
+            detail = "calendar $SENTINEL_CALENDAR",
+            outcome = VoiceJournalEntry.Outcome.OK,
+            answer = SENTINEL_CALL,
+        )
+        val before = VoiceJournalDump.lines(listOf(entry), limit = 20, answerChars = 200)
+            .joinToString("\n")
+        // The dump renders transcript (heard=) and answer only (VoiceJournalDump.kt:25,31);
+        // the journal `detail` field is never printed, so the calendar sentinel carried
+        // there is absent from the dump both before and after omission — pinned as such.
+        for (sentinel in listOf(SENTINEL_MESSAGE, SENTINEL_CALL)) {
+            assertTrue("control: dump lines must show $sentinel before omission", before.contains(sentinel))
+        }
+        assertFalse(
+            "dump never renders the journal detail field",
+            before.contains(SENTINEL_CALENDAR),
+        )
+
+        val omitted = entry.copy(
+            transcript = PhoneContentPolicy.OMITTED,
+            detail = PhoneContentPolicy.OMITTED,
+            answer = PhoneContentPolicy.OMITTED,
+        )
+        val after = VoiceJournalDump.lines(listOf(omitted), limit = 20, answerChars = 200)
+            .joinToString("\n")
+        assertNoSentinel("diagnostic voice section", after)
+        assertTrue("dump lines carry the omission marker", after.contains(PhoneContentPolicy.OMITTED))
     }
 
     /** Phrase disk cache: the phrase text enters only the SHA-256 key, never the bytes. */
@@ -421,6 +470,45 @@ class AssistantV3PersistenceRoomScanTest {
         }
         assertTrue("the scan reads a populated table", persisted.contains("Call the plumber at five"))
         assertTrue("the car reminder text persisted", persisted.contains("Check the boot lights"))
+    }
+
+    /**
+     * Negative control (TST-8): inserting a sentinel into Room as driver-dictated reminder
+     * text DOES surface it to the row scan — so the clean assertion in
+     * [reminder rows written through the real service hold only driver text and no link sentinel]
+     * can fail if a link sentinel ever reaches the table, instead of passing vacuously
+     * against an empty or never-scanned table. (Reminder text is the driver's own data and
+     * is stored verbatim by design; this control deliberately feeds the sentinel in as
+     * dictation to prove detection, not as a link producer.)
+     */
+    @Test
+    fun `control a sentinel inserted into Room is caught by the row scan`() = runBlocking {
+        val repository = ReminderRepository(db.reminderDao())
+        val feed = mockk<CarSignalsFeed> { every { latestLocation() } returns null }
+        val service = ReminderService(
+            repository = repository,
+            refs = ReminderRefs(),
+            gateway = mockk<ReminderCalendarGateway>(relaxed = true),
+            settings = AssistantSettings(FakeSharedPreferences()),
+            feed = feed,
+            signals = FakeCarSignals(CarSignals()),
+            engine = Provider<AssistantEngine> { mockk<AssistantEngine>(relaxed = true) },
+            clock = { NOW_MS },
+        )
+        service.saveTimeReminder(
+            text = "SENTINEL-MSG-4101",
+            source = "remind me about the sentinel control",
+            atMs = NOW_MS + 600_000L,
+            repeat = ReminderRepeat.ONCE,
+            rrule = null,
+            opKey = "s77-control-op",
+            carOnly = true,
+        )
+        val persisted = repository.all().joinToString("\n") { it.toString() }
+        assertTrue(
+            "control: the scan must catch the inserted sentinel in Room",
+            persisted.contains("SENTINEL-MSG-4101"),
+        )
     }
 
     private companion object {

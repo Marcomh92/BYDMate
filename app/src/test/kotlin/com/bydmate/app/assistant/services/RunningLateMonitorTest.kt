@@ -4,11 +4,15 @@ import com.bydmate.app.agent.nav.NavigationStateStore
 import com.bydmate.app.assistant.core.AssistantSettings
 import com.bydmate.app.assistant.entities.Entity
 import com.bydmate.app.assistant.entities.EntityStore
+import com.bydmate.app.assistant.fakes.FakePlaceSearchPort
 import com.bydmate.app.assistant.fakes.FakePorts
 import com.bydmate.app.assistant.fakes.RunnerFixture
 import com.bydmate.app.assistant.fakes.realTools
 import com.bydmate.app.assistant.initiative.InitiativeKind
+import com.bydmate.app.assistant.ports.PlaceRecord
+import com.bydmate.app.assistant.ports.PlaceSearchPort
 import com.bydmate.app.assistant.ports.RouteDestination
+import com.bydmate.app.assistant.signals.CarLocation
 import com.bydmate.app.assistant.signals.CarSignalEvent
 import com.bydmate.app.assistant.signals.NavSignals
 import com.bydmate.app.assistant.stage.PhraseCatalog
@@ -42,6 +46,7 @@ import io.mockk.mockk
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -57,8 +62,10 @@ class RunningLateMonitorTest {
     private class Harness(
         lang: VoiceLanguage = VoiceLanguage.EN,
         cache: LinkCalendarCache? = null,
+        placeSearch: PlaceSearchPort? = null,
     ) {
         var now: Long = P13_T0
+        var hubSnapshot = com.bydmate.app.navdata.NavGuidanceHub.Snapshot()
         val settings: AssistantSettings = p13Settings().apply {
             setVoiceLanguage(lang)
             setProactiveLate(true)
@@ -89,13 +96,23 @@ class RunningLateMonitorTest {
             linkMessages = linkMessages.source,
             linkContacts = linkContacts.source,
             contactsPort = null,
-            placeSearch = null,
+            placeSearch = placeSearch,
             calendarCache = cache,
             clock = { now },
             phrases = PhraseCatalog(),
             zone = { P13_ZONE },
-            navSnapshot = { com.bydmate.app.navdata.NavGuidanceHub.Snapshot() },
+            navSnapshot = { hubSnapshot },
         )
+
+        /** One tick of a destination-less Maps route with the car at [carLat] due north of the event. */
+        suspend fun headingTick(atElapsedMs: Long, carLat: Double, routeMeters: Int) {
+            val fix = CarLocation(latitude = carLat, longitude = 5.13)
+            feed.location = fix
+            signals.update { it.copy(location = fix) }
+            moveClockTo(P13_T0 + atElapsedMs)
+            val nav = NavSignals(guidanceActive = true, etaSeconds = 2400, totalDistanceMeters = routeMeters)
+            tickMonitor(p13Tick(nav = nav).copy(measuredAtElapsedMs = atElapsedMs))
+        }
 
         fun moveClockTo(ms: Long) {
             now = ms
@@ -200,8 +217,10 @@ class RunningLateMonitorTest {
         assertEquals(eventKey(event), initiative.dedupeKey)
         assertEquals(600_000L, initiative.lateByMs)
         assertEquals("x1", initiative.offer?.proposalRef)
+        // D-9: organizer Jan is not the driver, so the event is third-party and the trusted
+        // spoken sentence uses the neutral label; the real title rides in untrusted blocks.
         assertEquals(
-            "You'll be about 10 minutes late for Dentist. " +
+            "You'll be about 10 minutes late for your appointment. " +
                 "Send Jan a message that you're running late?",
             initiative.text,
         )
@@ -269,7 +288,9 @@ class RunningLateMonitorTest {
         h.tickMonitor(h.tick(etaSeconds = 2400))
 
         val initiative = h.delivered().single()
-        assertTrue(initiative.text.contains("Llegarás unos 10 minutos tarde a Dentist."))
+        // Spanish frame from the phrase catalog; the title slot is the D-9 neutral label
+        // (third-party organizer Jan), not the real event title.
+        assertTrue(initiative.text, initiative.text.contains("Llegarás unos 10 minutos tarde a tu cita."))
         assertTrue(initiative.triggerText.contains("\"Llegaré unos 10 minutos tarde.\""))
         assertEquals("x1", initiative.offer?.proposalRef)
     }
@@ -306,8 +327,9 @@ class RunningLateMonitorTest {
 
         val initiative = h.delivered().single()
         assertNull(initiative.offer)
+        // D-9 neutral label again: third-party organizer Jan, never the real title spoken.
         assertEquals(
-            "You'll be about 10 minutes late for Dentist. Want me to call them?",
+            "You'll be about 10 minutes late for your appointment. Want me to call them?",
             initiative.text,
         )
         assertTrue(initiative.triggerText.contains("Offer to call Jan."))
@@ -435,7 +457,10 @@ class RunningLateMonitorTest {
         h.startDrive()
 
         h.tickMonitor(h.tick(etaSeconds = 2400, guiding = false))
-        h.tickMonitor(h.tick(etaSeconds = 2400, destination = ""))
+        // Also not navigating: a blank-destination tick with guidance off. (With guidance on,
+        // O-4 would infer this single plausible appointment from the destination-less route,
+        // which is a different scenario than the not-navigating one pinned here.)
+        h.tickMonitor(h.tick(etaSeconds = 2400, destination = "", guiding = false))
 
         assertTrue(h.delivered().isEmpty())
     }
@@ -509,5 +534,194 @@ class RunningLateMonitorTest {
         accepted.tickMonitor(accepted.tick(etaSeconds = 2400))
         assertEquals(1, accepted.delivered().size)
         assertTrue(accepted.delivered().single().text.contains("late for Dentist"))
+    }
+
+    // --- B1: a destination-less route names an appointment only when the car is heading there ---
+
+    @Test
+    fun `B1 a car closing in on the appointment over two minutes is told it runs late`() = runTest {
+        val h = Harness()
+        h.events = listOf(h.event())
+        h.startDrive()
+
+        h.headingTick(atElapsedMs = 0L, carLat = 52.16, routeMeters = 7_500)
+        assertTrue("one sample is no trend", h.delivered().isEmpty())
+
+        h.headingTick(atElapsedMs = 120_000L, carLat = 52.14, routeMeters = 5_000)
+
+        assertEquals("You'll be about 12 minutes late for Dentist.", h.delivered().single().text)
+    }
+
+    @Test
+    fun `B1 the trend needs two full minutes`() = runTest {
+        val h = Harness()
+        h.events = listOf(h.event())
+        h.startDrive()
+
+        h.headingTick(atElapsedMs = 0L, carLat = 52.16, routeMeters = 7_500)
+        h.headingTick(atElapsedMs = 119_000L, carLat = 52.14, routeMeters = 5_000)
+        assertTrue("119 s is inside the settling time", h.delivered().isEmpty())
+
+        h.headingTick(atElapsedMs = 125_000L, carLat = 52.14, routeMeters = 5_000)
+        assertEquals(1, h.delivered().size)
+    }
+
+    @Test
+    fun `B1 a trip that does not close in on the appointment stays silent`() = runTest {
+        // Car latitude at the start and two minutes later; the appointment is at 52.10.
+        val trips = mapOf(
+            "driving away" to (52.14 to 52.16),
+            "standing still" to (52.14 to 52.14),
+            "only 400 m closer" to (52.14 to 52.1364),
+        )
+        for ((name, lats) in trips) {
+            val h = Harness()
+            h.events = listOf(h.event())
+            h.startDrive()
+
+            h.headingTick(atElapsedMs = 0L, carLat = lats.first, routeMeters = 5_000)
+            h.headingTick(atElapsedMs = 120_000L, carLat = lats.second, routeMeters = 5_000)
+
+            assertTrue("$name: ${h.delivered().map { it.text }}", h.delivered().isEmpty())
+        }
+    }
+
+    @Test
+    fun `B1 a route whose remaining distance does not fit the appointment stays silent`() = runTest {
+        // About 4450 m from the appointment at the second tick.
+        for (routeMeters in listOf(60_000, 2_000)) {
+            val h = Harness()
+            h.events = listOf(h.event())
+            h.startDrive()
+
+            h.headingTick(atElapsedMs = 0L, carLat = 52.16, routeMeters = routeMeters + 2_200)
+            h.headingTick(atElapsedMs = 120_000L, carLat = 52.14, routeMeters = routeMeters)
+
+            assertTrue("a $routeMeters m route goes elsewhere", h.delivered().isEmpty())
+        }
+    }
+
+    @Test
+    fun `B1 a timed block without coordinates is never inferred`() = runTest {
+        val h = Harness()
+        h.events = listOf(
+            p13Event(
+                store = h.store,
+                startMs = p13At(9, 30),
+                endMs = p13At(17, 0),
+                location = null,
+                lat = null,
+                lon = null,
+            ),
+        )
+        h.startDrive()
+
+        h.headingTick(atElapsedMs = 0L, carLat = 52.16, routeMeters = 7_500)
+        h.headingTick(atElapsedMs = 120_000L, carLat = 52.14, routeMeters = 5_000)
+
+        assertTrue(h.delivered().isEmpty())
+    }
+
+    @Test
+    fun `B1 an appointment that started long ago is not inferred`() = runTest {
+        suspend fun alertsFor(startMs: Long): Int {
+            val h = Harness()
+            h.events = listOf(h.event(startMs = startMs, endMs = p13At(17, 0)))
+            h.startDrive()
+            h.headingTick(atElapsedMs = 0L, carLat = 52.16, routeMeters = 7_500)
+            h.headingTick(atElapsedMs = 120_000L, carLat = 52.14, routeMeters = 5_000)
+            return h.delivered().size
+        }
+
+        assertEquals("started 22 minutes ago", 0, alertsFor(p13At(8, 40)))
+        assertEquals("started 12 minutes ago", 1, alertsFor(p13At(8, 50)))
+    }
+
+    // --- M4: the call offer targets the venue, not a neighbour at the same address ---
+
+    @Test
+    fun `M4 a business that only shares the street address is not offered for a call`() = runTest {
+        val h = Harness(
+            placeSearch = FakePlaceSearchPort(
+                records = listOf(
+                    PlaceRecord(name = "Bakery Central", address = "Damrak 1, Amsterdam", phone = "+31209998877"),
+                ),
+            ),
+        )
+        val event = h.event(location = "Damrak 1, Amsterdam")
+        h.events = listOf(event)
+        h.assistantRouteTo(event)
+        h.startDrive()
+
+        h.tickMonitor(h.tick(etaSeconds = 2400))
+
+        val initiative = h.delivered().single()
+        assertEquals("You'll be about 10 minutes late for Dentist.", initiative.text)
+        assertEquals("ETA 09:40, 10 min after the start.", initiative.triggerText)
+    }
+
+    @Test
+    fun `M4 the venue named in the location is registered as a place so yes can call it`() = runTest {
+        val h = Harness(
+            placeSearch = FakePlaceSearchPort(
+                records = listOf(
+                    PlaceRecord(name = "Dentist Janssen", address = "Damrak 1", phone = "+31201234567"),
+                ),
+            ),
+        )
+        val event = h.event(location = "Dentist Janssen, Damrak 1")
+        h.events = listOf(event)
+        h.assistantRouteTo(event)
+        h.startDrive()
+
+        h.tickMonitor(h.tick(etaSeconds = 2400))
+
+        val initiative = h.delivered().single()
+        assertTrue(initiative.text, initiative.text.endsWith("Want me to call them?"))
+        val place = h.conversations.current()!!.entityStore.all().filterIsInstance<Entity.Place>().single()
+        assertEquals("+31201234567", place.phone)
+        assertTrue(
+            "the trigger carries the ref: ${initiative.triggerText}",
+            initiative.triggerText.contains("(${place.ref.value})"),
+        )
+    }
+
+    // --- M5: the previous route's arrival time is not this route's ---
+
+    @Test
+    fun `M5 an eta reported before the route started is replaced by a traffic estimate`() = runTest {
+        suspend fun run(reportedAtMs: Long): Pair<Int, Int> {
+            val h = Harness()
+            val event = h.event()
+            h.events = listOf(event)
+            h.assistantRouteTo(event)
+            h.hubSnapshot = com.bydmate.app.navdata.NavGuidanceHub.Snapshot(
+                active = true,
+                lastUpdateMs = reportedAtMs,
+            )
+            h.travelTime.minutes = 10
+            h.startDrive()
+            h.tickMonitor(h.tick(etaSeconds = 2400))
+            return h.delivered().size to h.travelTime.requests.size
+        }
+
+        assertEquals("stale: estimate says on time", 0 to 1, run(reportedAtMs = P13_T0 - 1))
+        assertEquals("fresh: the live eta says late", 1 to 0, run(reportedAtMs = P13_T0))
+    }
+
+    @Test
+    fun `privacy M7 an invitation is announced in Dutch without its title`() = runTest {
+        val h = Harness(lang = VoiceLanguage.NL)
+        val event = h.event(title = "Tandarts", organizerName = "Jan", organizerIsDriver = false)
+        h.events = listOf(event)
+        h.assistantRouteTo(event)
+        h.startDrive()
+
+        h.tickMonitor(h.tick(etaSeconds = 2400))
+
+        val text = h.delivered().single().text
+        assertTrue(text, text.contains("je afspraak"))
+        assertFalse(text, text.contains("appointment", ignoreCase = true))
+        assertFalse(text, text.contains("Tandarts"))
     }
 }

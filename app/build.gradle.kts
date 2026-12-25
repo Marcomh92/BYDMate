@@ -13,6 +13,11 @@ plugins {
     id("io.gitlab.arturbosch.detekt")
 }
 
+// Test classes that start the real BYDMateApp: its background loops outlive the test and read
+// process-wide state (NavGuidanceHub, for one) on the real clock, which breaks unrelated tests
+// that happen to share the JVM.
+val REAL_APP_TESTS = "**/AssistantV3AppStartupTest*"
+
 // Release signing is loaded from keystore.properties (gitignored, never in VCS).
 // When the file is absent (CI, fresh clone), the release build is left unsigned.
 val keystorePropsFile = rootProject.file("keystore.properties")
@@ -31,8 +36,8 @@ android {
         // on DiLink Android 12 (requestLegacyExternalStorage works).
         // targetSdk 30+ would break listFiles() on /storage/emulated/0/energydata/
         targetSdk = 29
-        versionCode = 538
-        versionName = "5.0.0-fork.1"
+        versionCode = 540
+        versionName = "5.0.0-fork.3"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -108,6 +113,8 @@ android {
                 // future library default change cannot silently drop it). JUnit 4 has no suite-wide
                 // per-test timeout; blocking calls still need explicit bounds.
                 test.systemProperty("kotlinx.coroutines.test.default_timeout", "60s")
+                // Real-app start tests run in testDebugAppStartup, see there.
+                test.exclude(REAL_APP_TESTS)
                 // CI only: a failed test is rerun, but the run stays red even when the rerun
                 // passes. The rerun is there to tell in the log a test that fails at random
                 // (failed, then passed) from a real break (failed all 3 attempts); it no
@@ -168,6 +175,25 @@ androidComponents {
             GenerateInAppDocsTask::outputDir,
         )
     }
+}
+
+// Runs REAL_APP_TESTS in a JVM of their own. testDebugUnitTest triggers it, so the usual command
+// still covers them; to run them alone: ./gradlew :app:testDebugAppStartup
+afterEvaluate {
+    val unitTests = tasks.named<Test>("testDebugUnitTest")
+    val appStartup = tasks.register<Test>("testDebugAppStartup") {
+        group = "verification"
+        description = "Starts the real application under Robolectric, isolated from the unit test JVMs."
+        val base = unitTests.get()
+        dependsOn(base.taskDependencies)
+        testClassesDirs = base.testClassesDirs
+        classpath = base.classpath
+        systemProperties(base.systemProperties)
+        jvmArgs(base.jvmArgs.orEmpty())
+        maxHeapSize = base.maxHeapSize
+        include(REAL_APP_TESTS)
+    }
+    unitTests.configure { finalizedBy(appStartup) }
 }
 
 // AC-12: a publishable release APK must be signed. Debug and CI builds are

@@ -90,6 +90,8 @@ class GoldenMessagesHarness(
     private val state: EvalV3State,
     wallClock: () -> Long,
     engineProvider: Provider<AssistantEngine>,
+    zone: java.time.ZoneId = java.time.ZoneId.systemDefault(),
+    phoneContent: com.bydmate.app.assistant.core.PhoneContentAccess? = null,
 ) {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
     val postedFlow = MutableSharedFlow<PhoneMessageThread>(extraBufferCapacity = 64)
@@ -214,7 +216,8 @@ class GoldenMessagesHarness(
         engine = engineProvider,
         initiatives = Provider { initiatives },
         scope = scope,
-        wallClock = wallClock,
+        phoneTime = com.bydmate.app.assistant.testkit.FakePhoneTimeSource(wallClock, { zone }),
+        phoneContent = phoneContent,
     )
 
     fun thread(
@@ -344,6 +347,11 @@ suspend fun AssistantV3GoldenFixture.burnReminderProposals(count: Int) {
         val proposal = JSONObject(asked.assertStatus("reminders", "needs_confirmation").resultJson)
             .getString("proposal")
         markProposalsShown(asked)
+        // D-5: finish the staged question at the burn instant, mirroring production
+        // AssistantVoiceBridge.finishPendingQuestions (onQuestionPresented via markShown,
+        // then onQuestionFinished at speech drain), so the voice confirm below opens its
+        // answer window instead of refusing not_presented and costing an extra round.
+        store.current()?.gate?.registry?.onQuestionFinished(proposal, mono.nowMs())
         llm.enqueue { toolCall("confirm", """{"proposal":"$proposal"}""") }
         val confirmed = runner.run(TurnInput.voice("yes"))
         confirmed.assertStatus("confirm", "done")

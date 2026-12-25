@@ -1,6 +1,9 @@
 package com.bydmate.app.assistant.core
 
+import android.content.SharedPreferences
 import android.util.Log
+import com.bydmate.app.assistant.entities.Entity
+import com.bydmate.app.assistant.entities.EntityKind
 import com.bydmate.app.assistant.entities.EntityStore
 import com.bydmate.app.assistant.entities.PresentationLog
 import com.bydmate.app.assistant.safety.MemoryWriteGuard
@@ -75,9 +78,98 @@ class ConversationStore(
 ) {
     private var live: Conversation? = null
 
+    /**
+     * Missed calls not yet part of a conversation (plan CLL-13): [acquire] gives each caller a
+     * `c<n>` ref of the conversation it returns and records the event there, so the event and
+     * its ref never end up in different conversations.
+     */
+    private val pendingMissedCalls = ArrayList<PendingMissedCall>()
+
+    private class PendingMissedCall(val contact: Entity.Contact, val atMs: Long, val origin: ContentOrigin)
+
+    /** Phone content permissions last observed for clearing queued events on a switch-off (D-1). */
+    private var phonePermissions: PhoneContentPermissions = settings.phoneContentPermissions()
+
+    private val phoneContentListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == null || key in PHONE_CONTENT_KEYS) onPhoneContentSettingsChanged()
+    }
+
+    init {
+        settings.registerPhoneContentListener(phoneContentListener)
+    }
+
+    /**
+     * D-1 revocation: when a phone content kind switches off, drops queued events of that kind
+     * from the live conversation so cleared calendar, message or call lines never reach the
+     * next turn's `<events>`.
+     */
+    private fun onPhoneContentSettingsChanged() {
+        val next = settings.phoneContentPermissions()
+        val previous = synchronized(this) {
+            val old = phonePermissions
+            phonePermissions = next
+            old
+        }
+        for (kind in PhoneContentKind.entries) {
+            if (previous.allows(kind) && !next.allows(kind)) clearQueuedEvents(kind)
+        }
+    }
+
+    /**
+     * Drops queued events carrying phone content of [kind] from the live conversation (D-1).
+     * Events of other kinds and car events stay in order for the next turn.
+     */
+    @Synchronized
+    fun clearQueuedEvents(kind: PhoneContentKind) {
+        if (kind == PhoneContentKind.CALLS) dropPendingMissedCalls()
+        val conversation = live ?: return
+        val events = conversation.drainEvents()
+        if (events.isEmpty()) return
+        val kept = events.filterNot { event ->
+            PhoneContentPolicy.eventContentKind(event.text, event.origin) == kind
+        }
+        if (kept.size != events.size) conversation.recordEvents(kept)
+    }
+
     /** The live conversation, or null before the first turn. */
     @Synchronized
     fun current(): Conversation? = live
+
+    /**
+     * Queues a missed call of [contact] for the conversation the next [acquire] returns; its
+     * event carries content [origin] (D-9) and the phone clock, as message events do. The ref of [contact] is only a placeholder: the
+     * receiving conversation reuses its ref of the same caller or allocates one.
+     */
+    @Synchronized
+    fun queueMissedCall(contact: Entity.Contact, origin: ContentOrigin) {
+        pendingMissedCalls += PendingMissedCall(contact, assembler.phoneNowMs(), origin)
+        while (pendingMissedCalls.size > MAX_PENDING_MISSED_CALLS) pendingMissedCalls.removeAt(0)
+    }
+
+    /** Drops the queued missed calls (calls switched off or the phone content cleared). */
+    @Synchronized
+    fun dropPendingMissedCalls() {
+        pendingMissedCalls.clear()
+    }
+
+    /** Records every queued missed call in [conversation] and returns it; callers hold the monitor. */
+    private fun deliverPendingMissedCalls(conversation: Conversation): Conversation {
+        if (pendingMissedCalls.isEmpty()) return conversation
+        val store = conversation.entityStore
+        // A caller who called twice is registered with the number of the last call.
+        val latest = pendingMissedCalls.associateBy { it.contact.lookupKey }
+        val events = pendingMissedCalls.map { call ->
+            val key = call.contact.lookupKey
+            val caller = key?.let(store::contactByLookupKey)
+                ?: latest.getValue(key).contact.copy(ref = store.allocate(EntityKind.CONTACT))
+                    .also { store.put(it) }
+            val text = ConversationEvents.missedCall(caller.name, caller.ref)
+            ConversationEvent.of(text, atMs = call.atMs, origin = call.origin)
+        }
+        conversation.recordEvents(events)
+        pendingMissedCalls.clear()
+        return conversation
+    }
 
     /**
      * Returns the conversation for a turn starting at monotonic time [now] (ms): the live one
@@ -95,7 +187,7 @@ class ConversationStore(
         val existing = live
         if (existing != null) {
             existing.recordEvents(screenState.drainEvents())
-            if (expirySuspended(existing, now)) return existing
+            if (expirySuspended(existing, now)) return deliverPendingMissedCalls(existing)
             if (isIdleExpired(existing, now)) {
                 recordEarlierToday(existing)
                 closeChain(existing)
@@ -107,7 +199,7 @@ class ConversationStore(
                 return compactLocked(existing, now)
             } else {
                 if (markActivity) existing.touchAt(now, wallClock())
-                return existing
+                return deliverPendingMissedCalls(existing)
             }
         }
         // Stale screen events of the ended conversation never reach the new one.
@@ -116,7 +208,7 @@ class ConversationStore(
         notifySessionStart(capabilities)
         val created = bindConversation(buildConversation(now, capabilities))
         live = created
-        return created
+        return deliverPendingMissedCalls(created)
     }
 
     /**
@@ -146,7 +238,7 @@ class ConversationStore(
         )
         transcript?.onCompaction(conversation.chainId, digest, wallClock())
         live = successor
-        return successor
+        return deliverPendingMissedCalls(successor)
     }
 
     /** Closes the chain of a conversation that ended (idle expiry or a model-facing settings change). */
@@ -238,13 +330,23 @@ class ConversationStore(
             wallClock = wallClock,
             chainId = inheritedChainId ?: id,
         ).also { created ->
-            // Appendix B proposal lines of this conversation (P8-U2 gate emits them through the sink).
-            gate.setProposalEventSink { line -> created.recordEvent(line) }
+            // Appendix B proposal lines of this conversation (P8-U2 gate emits them through the
+            // sink); phone-content lines keep their D-9 mark on the recorded event.
+            gate.setProposalEventSinkWithOrigin { line, origin -> created.recordEvent(line, origin = origin) }
         }
     }
 
     companion object {
         private const val MINUTE_MS = 60_000L
         private const val TAG = "ConversationStore"
+        private const val MAX_PENDING_MISSED_CALLS = 8
+
+        /** The preferences whose change alters a phone content permission (D-1). */
+        private val PHONE_CONTENT_KEYS = setOf(
+            AssistantSettings.KEY_LINK_USE_CALENDAR,
+            AssistantSettings.KEY_LINK_USE_MESSAGES,
+            AssistantSettings.KEY_LINK_USE_CALLS,
+            AssistantSettings.KEY_MESSAGES_ENABLED,
+        )
     }
 }

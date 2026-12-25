@@ -48,8 +48,7 @@ class TurnRunnerTranscriptTest {
             screenState = screen,
             powertrainProvider = { Powertrain.ELECTRIC },
             carPassportProvider = { "" },
-            wallClock = { wall.nowMs() },
-            timeZone = RunnerFixture.UTC,
+            phoneTime = com.bydmate.app.assistant.testkit.FakePhoneTimeSource.of(wall, RunnerFixture.UTC),
         )
         val store = ConversationStore(
             settings = settings,

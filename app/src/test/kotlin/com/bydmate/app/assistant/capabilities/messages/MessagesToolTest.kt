@@ -82,6 +82,25 @@ class MessagesToolTest {
 
     private fun json(result: com.bydmate.app.assistant.tools.ToolResult) = JSONObject(result.json)
 
+    // L6: the message times the model reads are in the phone's zone, like the chat list's.
+    @Test
+    fun `L6 text message times use the phone zone`() = runTest {
+        val (service, settings) = messagesService(MessagesAiText.ON_REQUEST)
+        val phoneTime = com.bydmate.app.assistant.testkit.FakePhoneTimeSource.of(
+            { 0L },
+            java.time.ZoneId.of("Asia/Kathmandu"),
+        )
+        val messagesTool = MessagesTool(service, settings, phoneTime)
+
+        val result = messagesTool.execute(
+            validatedArgs(messagesTool, """{"action":"text","ref":"t1"}"""),
+            ScopeFixture().context(),
+        )
+
+        // 1_785_000_000_000 ms is 17:20 UTC, which is 23:05 in Kathmandu (+05:45).
+        assertEquals("23:05", json(result).getJSONArray("messages").getJSONObject(0).getString("at"))
+    }
+
     @Test
     fun `list returns the thread refs and states without message text`() = runTest {
         val messagesTool = tool(MessagesAiText.ON_REQUEST)

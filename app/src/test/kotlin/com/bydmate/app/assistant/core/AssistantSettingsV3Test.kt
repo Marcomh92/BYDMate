@@ -65,7 +65,8 @@ class AssistantSettingsV3Test {
 
         assertTrue(s.callsMissedStrip())
         assertTrue(s.callsAnnounceIncoming())
-        assertTrue(s.callsVoiceAnswer())
+        // O-1: voice answering defaults off until the car gate (G5) passes.
+        assertFalse(s.callsVoiceAnswer())
         assertTrue(s.callsAnnounceUnknown())
 
         assertEquals(3, s.proactiveMaxPerDrive())

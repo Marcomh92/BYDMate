@@ -4,9 +4,9 @@
     <!-- Assistant v3 settings pages (Section 4.13): nav rows, calendar, reminders, messages, calls, proactive -->
     <string name="settings_v3_nav_section_title" tools:ignore="MissingTranslation">Phone and proactive</string>
     <string name="settings_v3_nav_phone_link_title" tools:ignore="MissingTranslation">Phone link</string>
-    <string name="settings_v3_nav_phone_link_hint" tools:ignore="MissingTranslation">Pairing, new-event calendar and unpairing</string>
+    <string name="settings_v3_nav_phone_link_hint" tools:ignore="MissingTranslation">Pairing, link status and unpairing</string>
     <string name="settings_v3_nav_calendar_title" tools:ignore="MissingTranslation">Calendar &amp; reminders</string>
-    <string name="settings_v3_nav_calendar_hint" tools:ignore="MissingTranslation">Visible calendars, detail levels and reminders</string>
+    <string name="settings_v3_nav_calendar_hint" tools:ignore="MissingTranslation">Visible calendars, detail levels, new events and reminders</string>
     <string name="settings_v3_nav_messages_title" tools:ignore="MissingTranslation">Messages</string>
     <string name="settings_v3_nav_messages_hint" tools:ignore="MissingTranslation">Notifications, read-out and apps</string>
     <string name="settings_v3_nav_calls_title" tools:ignore="MissingTranslation">Calls</string>
@@ -21,8 +21,6 @@
     <string name="settings_v3_capability_needs_permission" tools:ignore="MissingTranslation">Permission needed on the phone</string>
     <string name="settings_v3_capability_unsupported" tools:ignore="MissingTranslation">Not supported by the phone app</string>
     <string name="settings_v3_capability_unavailable" tools:ignore="MissingTranslation">Not available on the phone</string>
-    <string name="settings_v3_phone_calendar_status_title" tools:ignore="MissingTranslation">Phone calendar access</string>
-    <string name="settings_v3_phone_messages_status_title" tools:ignore="MissingTranslation">Phone message access</string>
     <string name="settings_v3_phone_calls_status_title" tools:ignore="MissingTranslation">Phone incoming calls</string>
     <string name="settings_v3_phone_call_log_status_title" tools:ignore="MissingTranslation">Phone call log</string>
     <string name="settings_v3_phone_call_control_status_title" tools:ignore="MissingTranslation">Phone call control</string>
@@ -51,6 +49,7 @@
     <string name="settings_v3_use_phone_calendar_hint" tools:ignore="MissingTranslation">Lets the assistant read and change the phone calendar. Needs the permission on the phone. Applies from the next conversation.</string>
     <string name="settings_v3_calendar_subhead" tools:ignore="MissingTranslation">Calendar</string>
     <string name="settings_v3_calendars_hint" tools:ignore="MissingTranslation">Calendars appear when the phone is connected.</string>
+    <string name="settings_v3_calendars_none" tools:ignore="MissingTranslation">No calendars found on the phone.</string>
     <string name="settings_v3_visible_calendars_title" tools:ignore="MissingTranslation">Visible calendars</string>
     <string name="settings_v3_visible_calendars_hint" tools:ignore="MissingTranslation">Which phone calendars the assistant may read. All by default.</string>
     <string name="settings_v3_visible_calendars_min_hint" tools:ignore="MissingTranslation">At least one calendar must stay visible.</string>
@@ -59,6 +58,7 @@
     <string name="settings_v3_detail_full" tools:ignore="MissingTranslation">Full</string>
     <string name="settings_v3_detail_time_place" tools:ignore="MissingTranslation">Time &amp; place</string>
     <string name="settings_v3_detail_busy" tools:ignore="MissingTranslation">Busy</string>
+    <string name="settings_v3_detail_unknown_busy" tools:ignore="MissingTranslation">New calendar on an account where you limited another one: shown as Busy until you pick a level.</string>
     <string name="settings_v3_calendar_write_title" tools:ignore="MissingTranslation">Calendar for new events</string>
     <string name="settings_v3_calendar_write_desc_unset" tools:ignore="MissingTranslation">Not chosen — the assistant asks at the first event.</string>
     <string name="settings_v3_calendar_write_desc" tools:ignore="MissingTranslation">Where the assistant saves new events.</string>
@@ -113,8 +113,11 @@
     <string name="settings_v3_messages_auto_read_title" tools:ignore="MissingTranslation">Read automatically</string>
     <string name="settings_v3_messages_auto_read_hint" tools:ignore="MissingTranslation">Read new messages aloud without a tap.</string>
     <string name="settings_v3_messages_offline_voice_title" tools:ignore="MissingTranslation">Read with the offline voice</string>
-    <string name="settings_v3_messages_offline_voice_hint" tools:ignore="MissingTranslation">Read messages with the local voice, keeping the text in the car.</string>
+    <string name="settings_v3_messages_offline_voice_hint" tools:ignore="MissingTranslation">Read messages with the local voice, so the text is not sent to the online voice provider. When you ask about a message, the AI model sees its text and the answer, including quoted text, is spoken by your chosen voice (online if that voice is online).</string>
+    <string name="settings_v3_messages_main_hint" tools:ignore="MissingTranslation">Show notifications and read phone messages aloud. Applies from the next conversation.</string>
     <string name="settings_v3_messages_offline_voice_unavailable" tools:ignore="MissingTranslation">There is no offline voice for the assistant language. The online voice is used.</string>
+    <string name="settings_v3_messages_offline_voice_missing" tools:ignore="MissingTranslation">Offline voice not downloaded</string>
+    <string name="settings_v3_messages_offline_voice_downloading" tools:ignore="MissingTranslation">Downloading: %1$d%%</string>
     <string name="settings_v3_messages_mask_codes_title" tools:ignore="MissingTranslation">Hide one-time codes</string>
     <string name="settings_v3_messages_mask_codes_hint" tools:ignore="MissingTranslation">Mask one-time codes in read-outs and model text.</string>
     <string name="settings_v3_messages_ai_text_title" tools:ignore="MissingTranslation">Message text for the AI</string>
@@ -155,7 +158,7 @@
     <string name="settings_v3_calls_announce_title" tools:ignore="MissingTranslation">Announce incoming calls</string>
     <string name="settings_v3_calls_announce_hint" tools:ignore="MissingTranslation">Name the caller on an incoming call. Needs the phone incoming-call capability.</string>
     <string name="settings_v3_calls_voice_answer_title" tools:ignore="MissingTranslation">Answer by voice</string>
-    <string name="settings_v3_calls_voice_answer_hint" tools:ignore="MissingTranslation">Answer a call by voice command. Needs phone call control.</string>
+    <string name="settings_v3_calls_voice_answer_hint" tools:ignore="MissingTranslation">Answer a call by voice command. Depends on “Announce incoming calls” and phone call control.</string>
     <string name="settings_v3_calls_unknown_title" tools:ignore="MissingTranslation">Announce unknown numbers</string>
     <string name="settings_v3_calls_unknown_hint" tools:ignore="MissingTranslation">Announce calls from numbers not in contacts.</string>
 
@@ -190,7 +193,7 @@
     <string name="settings_v3_proactive_leave_lead_title" tools:ignore="MissingTranslation">Leave alert lead</string>
     <string name="settings_v3_proactive_leave_lead_hint" tools:ignore="MissingTranslation">How many minutes before leave-by the alert fires.</string>
     <string name="settings_v3_proactive_late_title" tools:ignore="MissingTranslation">Running late</string>
-    <string name="settings_v3_proactive_late_hint" tools:ignore="MissingTranslation">Offer to send a running-late message.</string>
+    <string name="settings_v3_proactive_late_hint" tools:ignore="MissingTranslation">Offer to send a running-late message. Also works for routes started in Maps or Android Auto when the car is clearly heading to the event; traffic is checked at most once every 10 minutes.</string>
     <string name="settings_v3_proactive_late_min_title" tools:ignore="MissingTranslation">Minutes past the start</string>
     <string name="settings_v3_proactive_late_min_hint" tools:ignore="MissingTranslation">How many minutes past the event start to offer help.</string>
     <string name="settings_v3_proactive_break_title" tools:ignore="MissingTranslation">Break reminder</string>
@@ -203,5 +206,27 @@
     <string name="settings_v3_proactive_weather_hint" tools:ignore="MissingTranslation">Warn about the weather at the route destination.</string>
     <string name="settings_v3_proactive_arrival_title" tools:ignore="MissingTranslation">Arrival summary</string>
     <string name="settings_v3_proactive_arrival_hint" tools:ignore="MissingTranslation">A short trip summary after a drive of at least 10 minutes.</string>
+
+    <!-- Phone link requirements and capability gate (SET-09) -->
+    <string name="settings_v3_phone_link_about_title" tools:ignore="MissingTranslation">BYDMate Link app</string>
+    <string name="settings_v3_phone_link_about" tools:ignore="MissingTranslation">Phone features work through BYDMate Link, a separate app on your Android phone. Install it on your phone, then pair the phone under Phone link.</string>
+    <string name="settings_v3_phone_link_where" tools:ignore="MissingTranslation">Get the BYDMate Link APK from the BYDMate GitHub releases page: https://github.com/Marcomh92/BYDMate/releases</string>
+    <string name="settings_v3_phone_link_open" tools:ignore="MissingTranslation">Open phone link</string>
+    <string name="settings_v3_phone_link_setup" tools:ignore="MissingTranslation">Set up phone link</string>
+    <string name="settings_v3_capability_disabled" tools:ignore="MissingTranslation">Off on the phone</string>
+    <string name="settings_v3_calendar_requirement_title" tools:ignore="MissingTranslation">Phone calendar access</string>
+    <string name="settings_v3_messages_requirement_title" tools:ignore="MissingTranslation">Phone message access</string>
+    <string name="settings_v3_calls_requirement_title" tools:ignore="MissingTranslation">Phone call access</string>
+    <string name="settings_v3_calls_call_control_requirement" tools:ignore="MissingTranslation">Answering by voice needs phone call control.</string>
+    <string name="settings_v3_proactive_requirement_title" tools:ignore="MissingTranslation">Phone calendar and messages</string>
+    <string name="settings_v3_proactive_requirement_hint" tools:ignore="MissingTranslation">Briefing agenda, leave-time and running-late alerts need a paired phone with calendar access; briefing messages need a paired phone with message access. Car-only proactive features (rate limits, chime, breaks, closing time, weather and arrival summary) stay available without the phone link.</string>
+    <string name="settings_v3_proactive_reason_calendar" tools:ignore="MissingTranslation">Calendar: %1$s</string>
+    <string name="settings_v3_proactive_reason_messages" tools:ignore="MissingTranslation">Messages: %1$s</string>
+    <string name="settings_v3_proactive_item_agenda_unavailable" tools:ignore="MissingTranslation">Agenda: %1$s</string>
+    <string name="settings_v3_proactive_item_messages_unavailable" tools:ignore="MissingTranslation">Messages: %1$s</string>
+    <string name="settings_v3_assistant_requirement_title" tools:ignore="MissingTranslation">Phone features need BYDMate Link</string>
+    <string name="settings_v3_assistant_requirement_hint" tools:ignore="MissingTranslation">Phone calendar, messages and calls are available only with a paired phone running BYDMate Link.</string>
+    <string name="settings_v3_dependency_announce_first" tools:ignore="MissingTranslation">Turn on “Announce incoming calls” first.</string>
+    <string name="settings_v3_dependency_not_ready" tools:ignore="MissingTranslation">Phone capabilities are not granted yet.</string>
 
 </resources>

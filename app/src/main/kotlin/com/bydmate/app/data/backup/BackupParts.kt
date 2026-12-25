@@ -48,7 +48,8 @@ object BackupParts {
      * as they are; time-reminder rows keep their `calendar_event_id` and are verified against the
      * phone calendar at the next link connection (`calendar.event`), and a row whose event
      * answers `not_found` is dropped, never re-pushed. Rows with `pending_calendar` are pushed
-     * with their idempotency key when the link connects.
+     * with their idempotency key when the link connects. A pre-v3 archive has no reminders: the
+     * restore keeps the live table instead of replacing it with nothing (REM-16).
      */
     val SETTINGS_TABLES = listOf("automation_rules", "places", "tariff_periods", "reminders")
 
@@ -82,7 +83,6 @@ object BackupParts {
         SettingsRepository.KEY_OPENCODE_GO_API_KEY,
         SettingsRepository.KEY_GOOGLE_MAPS_API_KEY,
         SettingsRepository.KEY_POI_SOURCE,
-        SettingsRepository.KEY_SESSION_RESUME_WINDOW_SEC,
         SettingsRepository.KEY_CUSTOM_API_KEY,
         SettingsRepository.KEY_ALICE_API_KEY,
         SettingsRepository.KEY_ABRP_API_KEY,
@@ -118,6 +118,9 @@ object BackupParts {
         SettingsRepository.KEY_AUTO_BACKUP_PENDING_UPLOAD,
         SettingsRepository.KEY_TG_REPORT_OUTBOX,
         SettingsRepository.KEY_LLM_CONNECTION_CHECKS,
+        // Retired idle-window key: migrated to the `assistant_idle_minutes` voice pref and
+        // blanked in Room; never carried in an archive and kept as is by a merge (BUG-023 item 7).
+        SettingsRepository.KEY_SESSION_RESUME_WINDOW_SEC,
     )
 
     fun tablesOf(part: BackupPart): List<String> = when (part) {

@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import androidx.room.invalidationTrackerFlow
 import com.bydmate.app.R
 import com.bydmate.app.assistant.core.AssistantSettings
 import com.bydmate.app.assistant.memory.MemoryStore
@@ -17,6 +18,7 @@ import com.bydmate.app.assistant.ports.ReminderFailure
 import com.bydmate.app.assistant.ports.SavedPlacesOutcome
 import com.bydmate.app.assistant.ports.SavedPlacesPort
 import com.bydmate.app.assistant.services.ReminderService
+import com.bydmate.app.data.local.database.AppDatabase
 import com.bydmate.app.data.local.entity.ReminderEntity
 import com.bydmate.app.data.reminders.ReminderCalendarGateway
 import com.bydmate.app.data.reminders.ReminderKind
@@ -63,6 +65,7 @@ data class RemindersUiState(
     val phoneConnected: Boolean = false,
     val zoneId: String = ZoneId.systemDefault().id,
     val upcomingTime: List<ReminderEntity> = emptyList(),
+    val waitingToAnnounce: List<ReminderEntity> = emptyList(),
     val carAndPlace: List<ReminderEntity> = emptyList(),
     val done: List<ReminderEntity> = emptyList(),
     val placeChoices: ReminderPlaceChoices = ReminderPlaceChoices(),
@@ -75,16 +78,18 @@ data class RemindersUiState(
     val deleting: ReminderEntity? = null,
     val deleteBusy: Boolean = false,
     val message: String? = null,
+    val phoneCalendarOn: Boolean = true,
 )
 
 /**
- * State of the Reminders tab on the Automations screen (Section 4.5.9): the three sections from
- * the reminder store, the edit dialog with its validation, delete confirmation and the phone
- * calendar refresh.
+ * State of the Reminders tab on the Automations screen (Section 4.5.9): the sections from the
+ * reminder store (including reminders waiting to be announced), the edit dialog with its
+ * validation, delete confirmation and the phone calendar refresh.
  *
- * The tab calls [refresh] when it opens; a link that connects while the tab is visible refreshes
- * the time index from the phone too. All work runs in [viewModelScope] and the suspended
- * repository, service and link calls, so the view model stays testable without a framework.
+ * The tab calls [refresh] when it opens; a link that connects or a change to the `reminders`
+ * table while the tab is visible reloads the rows without a phone refresh. All work runs in
+ * [viewModelScope] and the suspended repository, service and link calls, so the view model stays
+ * testable without a framework.
  */
 @HiltViewModel
 @Suppress("TooManyFunctions") // one state transition per reminder action
@@ -93,17 +98,21 @@ class RemindersViewModel @Inject @Suppress("LongParameterList") constructor(
     private val service: ReminderService,
     private val gateway: ReminderCalendarGateway,
     calendars: LinkCalendarSource,
-    settings: AssistantSettings,
+    private val settings: AssistantSettings,
     private val memory: MemoryStore,
     private val savedPlaces: SavedPlacesPort,
+    private val database: AppDatabase,
     @ApplicationContext private val context: Context,
 ) : ViewModel() {
-    private val phoneSync = ReminderPhoneSync(gateway, calendars, settings, repository)
+    private val phoneSync = ReminderPhoneSync(gateway, calendars, settings, repository, ReminderReplaceKeys(context))
     private val _uiState = MutableStateFlow(RemindersUiState(phoneConnected = gateway.isConnected()))
     val uiState: StateFlow<RemindersUiState> = _uiState.asStateFlow()
 
-    /** Clock seam, so tests pin «done within 7 days» and the stored timestamps. */
-    internal var clock: () -> Long = System::currentTimeMillis
+    /**
+     * The phone-aligned clock the engine stamps and evaluates reminders with; tests replace it to
+     * pin «done within 7 days» and the stored timestamps.
+     */
+    internal var clock: () -> Long = { gateway.nowMs() }
 
     /** Zone seam, so tests do not need the phone's time zone from the link. */
     internal var currentZone: () -> ZoneId = { gateway.phoneZone() }
@@ -123,9 +132,22 @@ class RemindersViewModel @Inject @Suppress("LongParameterList") constructor(
                 if (connected && !wasConnected) startReload(syncPhone = true)
             }
         }
+        viewModelScope.launch { observeRemindersTable() }
     }
 
-    /** Reloads the three sections, refreshing the time index from the phone first when reachable. */
+    /** Reloads the sections whenever the engine or the phone sync writes the `reminders` table. */
+    @Suppress("TooGenericExceptionCaught") // observer boundary: a failed flow is logged; cancellation is rethrown
+    private suspend fun observeRemindersTable() {
+        try {
+            database.invalidationTrackerFlow("reminders").collect { startReload(syncPhone = false) }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (e: Exception) {
+            Log.w(TAG, "observing the reminders table failed", e)
+        }
+    }
+
+    /** Reloads the sections, refreshing the time index from the phone first when reachable. */
     fun refresh() = startReload(syncPhone = true)
 
     /** Hides the bottom note; the tab calls it when the note has been shown long enough. */
@@ -343,8 +365,10 @@ class RemindersViewModel @Inject @Suppress("LongParameterList") constructor(
             state.copy(
                 loading = false,
                 phoneConnected = gateway.isConnected(),
+                phoneCalendarOn = settings.linkUseCalendar(),
                 zoneId = zone.id,
                 upcomingTime = upcomingTimeRows(rows),
+                waitingToAnnounce = waitingRows(rows),
                 carAndPlace = carAndPlaceRows(rows),
                 done = doneRows(rows, now),
                 editing = if (editingGone) null else editing,
@@ -364,7 +388,10 @@ class RemindersViewModel @Inject @Suppress("LongParameterList") constructor(
             startReload(syncPhone = false)
             return
         }
-        when (val check = validateReminderEdit(draft, currentZone(), clock(), current.atMs)) {
+        val zone = currentZone()
+        val nowMs = clock()
+        val dated = draft.onNextOccurrence(zone, nowMs)
+        when (val check = validateReminderEdit(dated, zone, nowMs, current.atMs)) {
             is ReminderEditCheck.Invalid -> showEditError(check)
             is ReminderEditCheck.Ready -> persistEdit(current, check.plan)
         }
@@ -373,7 +400,7 @@ class RemindersViewModel @Inject @Suppress("LongParameterList") constructor(
     private suspend fun persistEdit(current: ReminderEntity, plan: ReminderEditPlan) {
         if (plan.family == ReminderEditFamily.TIME) {
             when (val sync = phoneSync.saveTimeEdit(current, plan, clock())) {
-                is TimeEditSync.Synced -> finishSave()
+                is TimeEditSync.Synced -> finishSave(savedMessage(sync))
                 is TimeEditSync.Failed -> onSyncFailed(sync.failure)
             }
             return
@@ -383,13 +410,20 @@ class RemindersViewModel @Inject @Suppress("LongParameterList") constructor(
         finishSave()
     }
 
-    private fun finishSave() {
+    private fun savedMessage(sync: TimeEditSync.Synced): Int =
+        if (sync.oldSeriesMayRemain) {
+            R.string.assistant_v3_reminders_ui_saved_old_may_remain
+        } else {
+            R.string.assistant_v3_reminders_ui_saved
+        }
+
+    private fun finishSave(messageRes: Int = R.string.assistant_v3_reminders_ui_saved) {
         _uiState.update {
             it.copy(
                 editing = null,
                 editError = null,
                 placeError = null,
-                message = text(R.string.assistant_v3_reminders_ui_saved),
+                message = text(messageRes),
             )
         }
         startReload(syncPhone = false)
@@ -397,7 +431,7 @@ class RemindersViewModel @Inject @Suppress("LongParameterList") constructor(
 
     private fun onSyncFailed(failure: EditSyncFailure) {
         if (failure != EditSyncFailure.NOT_FOUND) {
-            _uiState.update { it.copy(editError = text(editFailureMessage(failure))) }
+            _uiState.update { it.copy(editError = text(failure.messageRes)) }
             return
         }
         // The phone no longer has the event: close the dialog and let the refresh remove the row.
@@ -446,16 +480,6 @@ class RemindersViewModel @Inject @Suppress("LongParameterList") constructor(
                 lc.getString(R.string.assistant_v3_reminders_ui_error_value_range, invalid.min, invalid.max)
         }
         _uiState.update { it.copy(editError = message) }
-    }
-
-    private fun editFailureMessage(failure: EditSyncFailure): Int = when (failure) {
-        EditSyncFailure.PHONE_UNAVAILABLE -> R.string.assistant_v3_reminders_ui_error_phone_unavailable
-        EditSyncFailure.PERMISSION_MISSING -> R.string.assistant_v3_reminders_ui_error_permission_missing
-        EditSyncFailure.CALENDAR_UNAVAILABLE -> R.string.assistant_v3_reminders_ui_error_calendar_unavailable
-        EditSyncFailure.CLOCK_MISMATCH -> R.string.assistant_v3_reminders_ui_error_clock_mismatch
-        EditSyncFailure.OUTCOME_UNKNOWN -> R.string.assistant_v3_reminders_ui_error_outcome_unknown
-        EditSyncFailure.NOT_FOUND -> R.string.assistant_v3_reminders_ui_error_not_found
-        EditSyncFailure.FAILED -> R.string.assistant_v3_reminders_ui_error_save_failed
     }
 
     private fun deleteFailureMessage(failure: ReminderFailure): Int = when (failure) {

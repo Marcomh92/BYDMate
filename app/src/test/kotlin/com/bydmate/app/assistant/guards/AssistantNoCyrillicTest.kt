@@ -33,7 +33,7 @@ import java.io.File
  *
  * C3 extends the raw source scan to the agent, voice, ui/settings and di packages
  * (in addition to assistant, ui/assistant and ui/debug). The only Cyrillic allowed
- * in those packages is intentional localization data in the 24 files listed in
+ * in those packages is intentional localization data in the 23 files listed in
  * [localizationDataFiles] (phrase catalogs, language tables, script handling); comments never
  * carry Cyrillic anywhere in the guarded packages. Deliberately not scanned: the res tree,
  * where Cyrillic display text legitimately lives in string resources.
@@ -94,7 +94,6 @@ class AssistantNoCyrillicTest {
     private val localizationDataFiles = setOf(
         "agent/AgentCommandCatalog.kt",
         "agent/BraveSearchClient.kt",
-        "agent/WeatherClient.kt",
         "agent/contacts/ContactNormalizer.kt",
         "agent/contacts/PhoneBookQueryReader.kt",
         "agent/place/OpeningHoursParser.kt",
@@ -104,6 +103,7 @@ class AssistantNoCyrillicTest {
         "voice/AssistantPhraseText.kt",
         "voice/DriverPreferenceResolver.kt",
         "voice/HomeWorkPlaceKeywords.kt",
+        "voice/OnlineMeetingWords.kt",
         "voice/RuStressMarker.kt",
         "voice/SpokenTextSanitizer.kt",
         "voice/VehicleQuestion.kt",

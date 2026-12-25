@@ -123,7 +123,12 @@ class ReminderServiceTest {
     fun `arrive reminder created far away starts armed, created near does not`() = runTest {
         val far = Harness()
         // About 2.2 km north of the place: beyond R + 150 m, so creation arms it.
-        far.location = CarLocation(PLACE_LAT + 0.02, PLACE_LON)
+        far.location = CarLocation(
+            latitude = PLACE_LAT + 0.02,
+            longitude = PLACE_LON,
+            accuracyMeters = 10f,
+            atWallMs = T0,
+        )
         val armedRow = far.service.saveCarOrPlace(
             draftRow(ReminderKind.ARRIVE, lat = PLACE_LAT, lon = PLACE_LON, radiusM = 400),
         )
@@ -132,7 +137,12 @@ class ReminderServiceTest {
         assertEquals(T0, armedRow.createdAt)
 
         val near = Harness()
-        near.location = CarLocation(PLACE_LAT + 0.001, PLACE_LON)
+        near.location = CarLocation(
+            latitude = PLACE_LAT + 0.001,
+            longitude = PLACE_LON,
+            accuracyMeters = 10f,
+            atWallMs = T0,
+        )
         val unarmedRow = near.service.saveCarOrPlace(
             draftRow(ReminderKind.ARRIVE, lat = PLACE_LAT, lon = PLACE_LON, radiusM = 400),
         )
@@ -142,7 +152,12 @@ class ReminderServiceTest {
     @Test
     fun `leave reminder created inside the place starts armed, battery and odometer always armed`() = runTest {
         val h = Harness()
-        h.location = CarLocation(PLACE_LAT, PLACE_LON)
+        h.location = CarLocation(
+            latitude = PLACE_LAT,
+            longitude = PLACE_LON,
+            accuracyMeters = 10f,
+            atWallMs = T0,
+        )
         val leave = h.service.saveCarOrPlace(
             draftRow(ReminderKind.LEAVE, lat = PLACE_LAT, lon = PLACE_LON, radiusM = 200),
         )
@@ -153,6 +168,41 @@ class ReminderServiceTest {
         assertTrue(odometer.armed)
         val carStart = h.service.saveCarOrPlace(draftRow(ReminderKind.CAR_START))
         assertFalse(carStart.armed)
+    }
+
+    // Deferred M1: with phone calendar use off nothing is written to the phone, now or later.
+    @Test
+    fun `time reminder with phone calendar use off is stored car only and never calls the phone`() = runTest {
+        val h = Harness()
+        h.settings.setLinkUseCalendar(false)
+
+        val result = h.service.saveTimeReminder(
+            text = "Invented",
+            source = "invented",
+            atMs = T0 + 3_600_000L,
+            repeat = ReminderRepeat.ONCE,
+            rrule = null,
+            opKey = "op-off",
+            carOnly = false,
+        )
+
+        assertTrue(result is ReminderSaveResult.Saved)
+        val row = h.dao.all().single()
+        assertNull(row.calendarEventId)
+        assertFalse(row.pendingCalendar)
+        coVerify(exactly = 0) { h.gateway.create(any(), any()) }
+    }
+
+    @Test
+    fun `cancel with phone calendar use off removes only the car row`() = runTest {
+        val h = Harness()
+        h.settings.setLinkUseCalendar(false)
+        val row = h.dao.seed(reminderRow(kind = ReminderKind.TIME, atMs = T0, calendarEventId = "evt-kept"))
+
+        assertEquals(ReminderCancelResult.Cancelled, h.service.cancel(row))
+
+        assertEquals(0, h.dao.count())
+        coVerify(exactly = 0) { h.gateway.delete(any(), any()) }
     }
 
     @Test

@@ -1,5 +1,6 @@
 package com.bydmate.app.phonelink
 
+import com.bydmate.app.diagnostics.LinkLog
 import java.util.ArrayDeque
 
 /** Direction of a traced link event. */
@@ -34,7 +35,8 @@ data class LinkTraceEntry(
  * In-memory ring of the last [CAPACITY] link diagnostics (plan section 4.16).
  *
  * Safe to call from any thread. Entries are content-free: only operation names, sizes, timings
- * and error codes are recorded.
+ * and error codes are recorded. Every entry is also offered to [LinkLog], the release-build
+ * link log the voice journal, diagnostic export and Phone link page read (plan LNK-8).
  */
 class LinkTrace(private val wallClock: () -> Long = System::currentTimeMillis) {
 
@@ -54,6 +56,7 @@ class LinkTrace(private val wallClock: () -> Long = System::currentTimeMillis) {
             if (entries.size == CAPACITY) entries.removeFirst()
             entries.addLast(entry)
         }
+        LinkLog.record(LinkLog.Entry(entry.atMs, entry.op, entry.direction.wire, entry.bytes, entry.latencyMs, entry.errorCode))
     }
 
     /** The recorded entries, oldest first. */

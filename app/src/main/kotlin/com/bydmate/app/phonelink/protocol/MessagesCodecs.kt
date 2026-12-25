@@ -213,12 +213,38 @@ object MessagesCodecs {
     /** Decodes `messages.mark_read` response; unknown fields are ignored (LP.6). */
     fun decodeMarkReadResponse(obj: JsonValue.Obj): JsonValue.Obj = SessionCodecs.decodeEmptyBody(obj)
 
-    /** Encodes `messages.routes` request. */
+    /**
+     * The `numbers` of a `messages.routes` request built from a contact's [numbers] (plan
+     * IOP-02): each number's `e164` is preferred when it is a valid request number, else the
+     * cleaned `number`; numbers with neither are left out, duplicates are removed, and the list
+     * is capped at [Limits.REQUEST_NUMBER_MAX_ENTRIES].
+     */
+    fun requestNumbers(numbers: List<ContactNumber>): List<String> =
+        numbers.asSequence()
+            .mapNotNull { LinkText.requestNumber(it.number, it.e164) }
+            .distinct()
+            .take(Limits.REQUEST_NUMBER_MAX_ENTRIES)
+            .toList()
+
+    /**
+     * Encodes `messages.routes` request with each number in its cleaned form. A number that is
+     * still not a valid request number after cleaning is left out instead of failing the whole
+     * request (plan IOP-02); the request still requires [MessagesRoutesRequest.name] or at least
+     * one valid number.
+     */
     fun encodeRoutesRequest(request: MessagesRoutesRequest): JsonValue.Obj {
-        validateRoutesRequest(request)
+        val name = request.name
+        val numbers = request.numbers
+            ?.mapNotNull { LinkText.cleanRequestNumber(it) }
+            ?.distinct()
+            ?.take(Limits.REQUEST_NUMBER_MAX_ENTRIES)
+        if (name == null && numbers.isNullOrEmpty()) {
+            failField(ContractNames.F_NAME, "one of name and numbers is required")
+        }
+        if (name != null) requireMaxCodePoints(name, Limits.TEXT_NAME_MAX, ContractNames.F_NAME)
         return jsonObject {
-            putIfPresent(ContractNames.F_NAME, request.name)
-            request.numbers?.let { putStrings(ContractNames.F_NUMBERS, it) }
+            putIfPresent(ContractNames.F_NAME, name)
+            numbers?.takeIf { it.isNotEmpty() }?.let { putStrings(ContractNames.F_NUMBERS, it) }
         }
     }
 

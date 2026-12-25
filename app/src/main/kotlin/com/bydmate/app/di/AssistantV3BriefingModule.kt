@@ -7,9 +7,12 @@ import com.bydmate.app.agent.place.TravelBasis
 import com.bydmate.app.agent.poi.RouteAnchor
 import com.bydmate.app.assistant.core.AssistantSettings
 import com.bydmate.app.assistant.core.ConversationStore
+import com.bydmate.app.assistant.core.PhoneContentAccess
 import com.bydmate.app.assistant.core.UnreadThreadsSource
 import com.bydmate.app.assistant.initiative.Initiative
+import com.bydmate.app.assistant.initiative.InitiativeDecision
 import com.bydmate.app.assistant.initiative.InitiativeEngine
+import com.bydmate.app.assistant.ports.PhoneTimeSource
 import com.bydmate.app.assistant.ports.WeatherPort
 import com.bydmate.app.assistant.services.BriefingAgendaSource
 import com.bydmate.app.assistant.services.BriefingCardStrings
@@ -21,13 +24,18 @@ import com.bydmate.app.assistant.services.BriefingRemindersSource
 import com.bydmate.app.assistant.services.BriefingRoute
 import com.bydmate.app.assistant.services.BriefingRouteDistance
 import com.bydmate.app.assistant.services.BriefingSources
+import com.bydmate.app.assistant.services.CalendarPhoneDataReadiness
 import com.bydmate.app.assistant.services.CalendarService
 import com.bydmate.app.assistant.services.RangeAssessor
 import com.bydmate.app.assistant.services.ReminderService
 import com.bydmate.app.assistant.signals.CarSignalsPort
+import com.bydmate.app.assistant.startup.assistantV3ExceptionHandler
 import com.bydmate.app.data.automation.PlaceGeometry
 import com.bydmate.app.data.reminders.ReminderRepository
+import com.bydmate.app.phonelink.LinkCalendarCache
+import com.bydmate.app.phonelink.LinkClient
 import com.bydmate.app.phonelink.LinkClockSync
+import com.bydmate.app.phonelink.LinkPairingStore
 import com.bydmate.app.util.appLocalizedContext
 import com.bydmate.app.voice.TtsEngine
 import dagger.Module
@@ -44,6 +52,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 
 /** Name of the [CoroutineScope] that collects car start edges for [BriefingComposer]. */
 const val BRIEFING_SCOPE_NAME = "assistantV3BriefingScope"
@@ -64,7 +73,9 @@ object AssistantV3BriefingModule {
     @Provides
     @Singleton
     @Named(BRIEFING_SCOPE_NAME)
-    fun provideBriefingScope(): CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    fun provideBriefingScope(@ApplicationContext context: Context): CoroutineScope = CoroutineScope(
+        SupervisorJob() + Dispatchers.Default + assistantV3ExceptionHandler(context, BRIEFING_SCOPE_NAME),
+    )
 
     @Provides
     fun provideBriefingCardStrings(@ApplicationContext context: Context): BriefingCardStrings {
@@ -158,12 +169,18 @@ object AssistantV3BriefingModule {
 
     @Provides
     @Singleton
+    @Suppress("LongParameterList") // DI provider: each collaborator is its own Hilt binding
     fun provideBriefingComposer(
         settings: AssistantSettings,
         signals: CarSignalsPort,
         conversations: ConversationStore,
         sources: BriefingSources,
         runtime: BriefingRuntime,
+        phoneContent: PhoneContentAccess,
+        calendarCache: LinkCalendarCache,
+        pairingStore: LinkPairingStore,
+        calendarService: CalendarService,
+        linkClient: LinkClient,
     ): BriefingComposer {
         val composer = BriefingComposer(
             settings = settings,
@@ -173,6 +190,9 @@ object AssistantV3BriefingModule {
             submit = runtime.submit,
             options = runtime.options,
             withdraw = runtime.withdraw,
+            phoneContent = phoneContent,
+            phoneData = CalendarPhoneDataReadiness(pairingStore, calendarService, calendarCache, linkClient.state),
+            delivery = runtime.awaitDelivery,
         )
         composer.start(runtime.scope)
         return composer
@@ -181,9 +201,10 @@ object AssistantV3BriefingModule {
 
 /**
  * Initiative submitter/withdrawal, card texts, TTS readiness, clock, zone and collector scope of
- * [BriefingComposer]. The clock is the phone-aligned [LinkClockSync.phoneNowMs] and the zone is
- * the one the phone reported (plan F-21), matching `LeaveTimeMonitor`, `CalendarService` and the
- * initiative engine's own clock, which is the same phone-aligned instant: the briefing's
+ * [BriefingComposer]. The clock is the phone-aligned [PhoneTimeSource.phoneNowMs] and the zone is
+ * the phone-reported [PhoneTimeSource.calendarZone] (plan F-21), matching `LeaveTimeMonitor`,
+ * `CalendarService` and the initiative engine's own clock, which is the same phone-aligned
+ * instant: the briefing's
  * `nowMs`, its contribution window and its `createdAtMs`/`expiresAtMs` expiry therefore all use
  * one reference, so a head-unit wall-clock skew cannot make the engine drop or extend a briefing.
  */
@@ -191,19 +212,35 @@ class BriefingRuntime @Inject constructor(
     initiatives: InitiativeEngine,
     cardText: Provider<BriefingCardStrings>,
     tts: TtsEngine,
-    clockSync: LinkClockSync,
+    phoneTime: PhoneTimeSource,
     @Named(BRIEFING_SCOPE_NAME) val scope: CoroutineScope,
+    @ApplicationContext context: Context,
 ) {
+    private val prefs = context.getSharedPreferences(BRIEFING_PREFS, Context.MODE_PRIVATE)
+
     val submit: (Initiative) -> Boolean = { initiative -> initiatives.submit(initiative) }
     /** Drops a queued briefing when the car turns off before it is delivered. */
     val withdraw: (String) -> Unit = { id -> initiatives.cancel(id, "car_off") }
+
+    /** Waits until the queued briefing [id] leaves the queue; true when it was spoken or shown. */
+    val awaitDelivery: suspend (String) -> Boolean = { id ->
+        while (initiatives.pendingSnapshot().any { it.id == id }) delay(DELIVERY_POLL_MS)
+        initiatives.diagnostics.snapshot().any { it is InitiativeDecision.Delivered && it.id == id }
+    }
+
     val options: BriefingOptions = BriefingOptions(
         cardText = { cardText.get() },
         ttsReady = { tts.isReady() },
-        clock = { clockSync.phoneNowMs() },
-        zone = { phoneZoneOf(clockSync) },
+        clock = { phoneTime.phoneNowMs() },
+        zone = { phoneTime.calendarZone() },
+        owedDay = { prefs.getString(KEY_OWED_DAY, null) },
+        storeOwedDay = { day -> prefs.edit().putString(KEY_OWED_DAY, day).apply() },
     )
 }
+
+private const val BRIEFING_PREFS = "assistant_v3_briefing"
+private const val KEY_OWED_DAY = "owed_day"
+private const val DELIVERY_POLL_MS = 500L
 
 /**
  * The phone's time zone when the link reported one; the head-unit zone otherwise (F-21).

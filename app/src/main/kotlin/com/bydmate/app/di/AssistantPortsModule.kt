@@ -63,6 +63,7 @@ import com.bydmate.app.assistant.services.TravelTimeService
 import com.bydmate.app.assistant.services.VehicleService
 import com.bydmate.app.assistant.services.WeatherService
 import com.bydmate.app.assistant.services.WebSearchService
+import com.bydmate.app.assistant.startup.assistantV3ExceptionHandler
 import com.bydmate.app.data.repository.PlaceRepository
 import com.bydmate.app.split.SplitSessionManager
 import com.bydmate.app.util.AppStrings
@@ -189,8 +190,8 @@ abstract class AssistantPortsModule {
         @Provides
         @Singleton
         @AssistantApplicationScope
-        fun provideAssistantApplicationScope(): CoroutineScope =
-            CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        fun provideAssistantApplicationScope(@ApplicationContext context: Context): CoroutineScope =
+            CoroutineScope(SupervisorJob() + Dispatchers.Default + assistantV3ExceptionHandler(context, "assistant"))
 
         /**
          * Persistence of the tracked route plan (D4.1): an app-private SharedPreferences file
@@ -224,8 +225,10 @@ abstract class AssistantPortsModule {
         @Provides
         @Singleton
         @Named("contacts")
-        fun provideContactsScope(@Named("io") io: CoroutineDispatcher): CoroutineScope =
-            CoroutineScope(SupervisorJob() + io)
+        fun provideContactsScope(
+            @ApplicationContext context: Context,
+            @Named("io") io: CoroutineDispatcher,
+        ): CoroutineScope = CoroutineScope(SupervisorJob() + io + assistantV3ExceptionHandler(context, "contacts"))
 
         /**
          * The one [MemoryStore] singleton: the `assistant_memory_v3` store in the `voice` prefs.

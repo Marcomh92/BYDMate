@@ -1,5 +1,6 @@
 package com.bydmate.app.assistant.services
 
+import com.bydmate.app.assistant.capabilities.calendar.effectiveCalendarDetailLevel
 import com.bydmate.app.assistant.cards.CardSpec
 import com.bydmate.app.assistant.cards.InfoCard
 import com.bydmate.app.assistant.cards.InfoCardButton
@@ -7,7 +8,12 @@ import com.bydmate.app.assistant.cards.InfoMetric
 import com.bydmate.app.assistant.core.AssistantSettings
 import com.bydmate.app.assistant.core.BriefingItem
 import com.bydmate.app.assistant.core.BriefingWhen
+import com.bydmate.app.assistant.core.ContentOrigin
 import com.bydmate.app.assistant.core.ContextSanitizer
+import com.bydmate.app.assistant.core.PhoneContentAccess
+import com.bydmate.app.assistant.core.PhoneContentKind
+import com.bydmate.app.assistant.entities.CalendarEventProjection
+import com.bydmate.app.assistant.entities.ProjectedEvent
 import com.bydmate.app.assistant.core.ConversationStore
 import com.bydmate.app.assistant.core.ProactiveBriefing
 import com.bydmate.app.assistant.core.UnreadThreadsSource
@@ -32,6 +38,8 @@ import com.bydmate.app.assistant.signals.CarSignals
 import com.bydmate.app.assistant.signals.CarSignalsPort
 import com.bydmate.app.assistant.signals.CarSignalsTracker
 import com.bydmate.app.assistant.stage.PhraseCatalog
+import com.bydmate.app.voice.ProactiveWords
+import com.bydmate.app.voice.proactiveWords
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -89,8 +97,8 @@ data class BriefingLeaveStart(
  *    composer must be started before car starts (eager DI injection), otherwise no callbacks
  *    arrive and the source has no alert.
  *
- * A briefing the engine accepted and later drops on its own (rate limit, be quiet, expiry) or
- * that a car-off withdraws after submission is not reported through this seam.
+ * A queued briefing is settled only once it leaves the queue: `accepted` is false when the
+ * engine dropped it unspoken (rate limit, be quiet, expiry) or a car-off withdrew it.
  */
 fun interface BriefingLeaveStartSource {
     suspend fun contribution(nowMs: Long, entities: EntityStore): BriefingLeaveStart?
@@ -98,7 +106,7 @@ fun interface BriefingLeaveStartSource {
     /** Signals that the composer received a start; called for every start before [contribution]. */
     fun onBriefingPending(startAtMs: Long) {}
 
-    /** Reports once per start whether a briefing was accepted; `false` lets the source stand alone. */
+    /** Reports once per start whether a briefing was spoken; `false` lets the source stand alone. */
     fun onBriefingSettled(startAtMs: Long, accepted: Boolean) {}
 
     companion object {
@@ -165,6 +173,7 @@ data class BriefingCardStrings(
 )
 
 /** Text catalog, card labels, clock, zone and TTS-readiness seams of [BriefingComposer]. */
+@Suppress("LongParameterList") // a bag of independent, defaulted seams; grouping them would only nest it
 class BriefingOptions(
     /** Reads the driver-facing card labels at compose time so an app language change applies. */
     val cardText: () -> BriefingCardStrings = { BriefingCardStrings() },
@@ -172,6 +181,12 @@ class BriefingOptions(
     val ttsReady: () -> Boolean = { true },
     val clock: () -> Long = System::currentTimeMillis,
     val zone: () -> ZoneId = ZoneId::systemDefault,
+    /**
+     * Service day (`YYYY-MM-DD`) whose first-drive briefing is still owed, and its writer;
+     * persisted in production. Null means none is owed.
+     */
+    val owedDay: () -> String? = { null },
+    val storeOwedDay: (String?) -> Unit = {},
 )
 
 /**
@@ -188,7 +203,13 @@ class BriefingOptions(
  * briefing submitted for that drive; the submitted initiative also carries a bounded
  * `expiresAtMs` so a held or queued briefing cannot be delivered as a later drive's start.
  * Nothing is built per tick and every proactive setting off means no initiative is produced
- * (S59).
+ * (S59). When the briefing needs phone data and a phone is paired it waits up to 60 s for the
+ * first calendar data (or, with only messages wanted, the connection), then with leave alerts on
+ * up to 20 s for that data's leave times, and proceeds with what is available (D-14). The template fallback speaks the collected facts as phrases of the
+ * voice language, never the model-facing lines, and a start with no fact beyond the time stays
+ * silent (PRO-10). A first-drive briefing that was never spoken stays owed for the rest of the
+ * service day. The battery enough-charge verdict is omitted when an appointment's distance
+ * cannot be known (PRO-19).
  */
 @Suppress("LongParameterList", "TooManyFunctions", "LargeClass") // one cohesive composer with small single-purpose helpers
 class BriefingComposer(
@@ -199,6 +220,23 @@ class BriefingComposer(
     private val submit: (Initiative) -> Boolean,
     private val options: BriefingOptions = BriefingOptions(),
     private val withdraw: (String) -> Unit = {},
+    /**
+     * Off-switch policy (D-1): with the calendar off the briefing has no agenda items, with
+     * messages off no unread line. Null treats both as allowed for direct test calls; Hilt
+     * injects the singleton.
+     */
+    private val phoneContent: PhoneContentAccess? = null,
+    /**
+     * D-14 phone-refresh readiness. When supplied and a phone is paired, the briefing waits up to
+     * 60 s for the first calendar refresh after the link connects before composing. It also
+     * supplies the cached calendars the agenda's detail level resolves against (G6).
+     */
+    private val phoneData: PhoneDataReadiness? = null,
+    /**
+     * Waits for the queued briefing with this id to leave the queue and tells whether it was
+     * delivered; the default counts an accepted briefing as delivered.
+     */
+    private val delivery: suspend (String) -> Boolean = { true },
 ) {
     private val lock = Any()
     private var pending: Job? = null
@@ -275,8 +313,10 @@ class BriefingComposer(
         safely { source.onBriefingPending(start.atMs) }
         var accepted = false
         try {
+            if (start.firstDriveOfDay) safely { options.storeOwedDay(serviceDay(start)) }
             if (!qualifies(start)) return
             accepted = attemptOrNull { runBriefing(start, source) } ?: false
+            if (accepted) safely { options.storeOwedDay(null) }
         } finally {
             safely { source.onBriefingSettled(start.atMs, accepted) }
         }
@@ -286,9 +326,41 @@ class BriefingComposer(
         if (!awaitTiming()) return false
         if (!qualifies(start)) return false
         currentCoroutineContext().ensureActive()
+        awaitPhoneData()
         val nowMs = options.clock()
         val initiative = compose(start, nowMs, leaveSource) ?: return false
-        return submitIfDriveOn(start, initiative)
+        return submitIfDriveOn(start, initiative) && delivery(initiative.id)
+    }
+
+    private fun isOwed(start: CarSignalEvent.Start): Boolean =
+        start.firstDriveOfDay || options.owedDay() == serviceDay(start)
+
+    private fun serviceDay(start: CarSignalEvent.Start): String =
+        Instant.ofEpochMilli(start.atMs - CarSignalsTracker.DAY_START_MS)
+            .atZone(options.zone())
+            .toLocalDate()
+            .toString()
+
+    /**
+     * D-14: waits at most 60 s for the phone when a phone is paired and the briefing needs its
+     * data: the first calendar data (then, for the leave line, at most 20 s for its leave
+     * times), or only the connection when just messages are wanted. A
+     * timeout proceeds with whatever data is available (a short briefing).
+     */
+    private suspend fun awaitPhoneData() {
+        val readiness = phoneData ?: return
+        if (!readiness.isPaired()) return
+        val items = settings.proactiveBriefingItems()
+        val wantsCalendar = phoneContent?.allows(PhoneContentKind.CALENDAR) != false &&
+            (BriefingItem.AGENDA in items || BriefingItem.MESSAGES in items || settings.proactiveLeave())
+        if (wantsCalendar) {
+            val hasData = readiness.awaitCalendarData(BRIEFING_PHONE_WAIT_MS)
+            if (hasData && settings.proactiveLeave()) readiness.awaitLeaveTimes(BRIEFING_LEAVE_TIMES_WAIT_MS)
+            return
+        }
+        val wantsMessages = BriefingItem.MESSAGES in items &&
+            phoneContent?.allows(PhoneContentKind.MESSAGES) != false
+        if (wantsMessages) readiness.awaitMessages(BRIEFING_PHONE_WAIT_MS)
     }
 
     private suspend fun awaitTiming(): Boolean = when (settings.proactiveBriefingWhen()) {
@@ -322,7 +394,7 @@ class BriefingComposer(
 
     private fun qualifies(start: CarSignalEvent.Start): Boolean = when (settings.proactiveBriefing()) {
         ProactiveBriefing.OFF -> false
-        ProactiveBriefing.FIRST_DRIVE -> start.firstDriveOfDay
+        ProactiveBriefing.FIRST_DRIVE -> isOwed(start)
         ProactiveBriefing.EVERY_DRIVE -> {
             val lastOff = settings.lastOffAtMs()
             lastOff == null || start.atMs - lastOff >= EVERY_DRIVE_OFF_GAP_MS
@@ -363,11 +435,17 @@ class BriefingComposer(
         collectReminders(draft, day, entities)
         collectBattery(draft, agenda, car)
         collectUnread(draft)
+        // D-1: a phone content switch turned off while composing voids the draft instead of
+        // speaking calendar or message content the driver just switched off.
+        val usedCalendar = draft.usedCalendar
+        val usedMessages = draft.usedMessages
+        if (!contentAllowed(usedCalendar, usedMessages)) return null
+        val text = fallbackText(draft) ?: return null
         val id = "$INITIATIVE_PREFIX${start.atMs}"
         return Initiative(
             id = id,
             kind = InitiativeKind.BRIEFING,
-            text = fallbackText(draft),
+            text = text,
             delivery = InitiativeDeliveryMode.COMPOSED,
             triggerText = triggerText(draft),
             untrustedBlocks = draft.untrustedBlocks.toList(),
@@ -375,8 +453,23 @@ class BriefingComposer(
             createdAtMs = nowMs,
             expiresAtMs = nowMs + BRIEFING_TTL_MS,
             dedupeKey = id,
+            // D-1: a queued briefing whose data came from a phone switch that is now off is
+            // stale, so a held briefing never speaks cleared calendar or message content.
+            isStillValid = { contentAllowed(usedCalendar, usedMessages) },
+            // D-9: a briefing is built from calendar, reminder and unread-message data; when it
+            // contains third-party text (untrusted blocks) it carries the stronger third-party mark.
+            origin = if (draft.untrustedBlocks.isNotEmpty()) ContentOrigin.THIRD_PARTY else ContentOrigin.PHONE,
         )
     }
+
+    /**
+     * True when every phone content kind the briefing draft used ([usedCalendar],
+     * [usedMessages]) is still allowed (D-1): a briefing with no calendar or message data stays
+     * valid with those switches off.
+     */
+    private fun contentAllowed(usedCalendar: Boolean, usedMessages: Boolean): Boolean =
+        (!usedCalendar || phoneContent?.allows(PhoneContentKind.CALENDAR) != false) &&
+            (!usedMessages || phoneContent?.allows(PhoneContentKind.MESSAGES) != false)
 
     private suspend fun applyLeaveStart(
         draft: BriefingDraft,
@@ -384,15 +477,17 @@ class BriefingComposer(
         source: BriefingLeaveStartSource,
     ) {
         val contribution = fetchOrNull { source.contribution(draft.nowMs, entities) } ?: return
+        draft.usedCalendar = true
         contribution.triggerLine.trim().takeIf { it.isNotEmpty() }?.let { draft.lines += it }
         draft.untrustedBlocks += contribution.untrustedBlocks.filter { it.isNotBlank() }
+        draft.leaveRef = contribution.eventRef
         contribution.eventRef?.let { ref -> draft.navigateRef = ref }
         contribution.spoken.trim().takeIf { it.isNotEmpty() }?.let { draft.leaveSpoken = it }
     }
 
     private fun timeLine(start: CarSignalEvent.Start, nowMs: Long, zone: ZoneId): String {
         val time = DAY_TIME_FORMAT.format(Instant.ofEpochMilli(nowMs).atZone(zone))
-        val suffix = if (start.firstDriveOfDay) FIRST_DRIVE_SUFFIX else ""
+        val suffix = if (isOwed(start)) FIRST_DRIVE_SUFFIX else ""
         return "time: $time$suffix"
     }
 
@@ -404,21 +499,37 @@ class BriefingComposer(
         draft.temperatureC = temperature
         val parts = mutableListOf("$temperature $DEGREE_CELSIUS")
         sanitizeWeatherText(report.now.text)?.let { parts += it }
-        notableChange(report, draft.nowMs, draft.zone)?.let { parts += it }
+        val change = notableChange(report, draft.nowMs, draft.zone)
+        change?.let { parts += "${precipitationKind(it)} from ${formatClock(it.epochMs, draft.zone)}" }
         todayHigh(report, draft.nowMs, draft.zone)?.let { parts += it }
         draft.lines += "weather: ${parts.joinToString("; ")}"
+        speakWeather(draft, temperature, sanitizeWeatherText(report.now.text), change)
     }
 
-    private fun notableChange(report: WeatherReport, nowMs: Long, zone: ZoneId): String? {
+    private fun speakWeather(draft: BriefingDraft, temperature: Int, condition: String?, change: WeatherHour?) {
+        val words = proactiveWords(settings.voiceLanguage())
+        val template = if (condition == null) words.temperature else words.temperatureWithCondition
+        draft.spoken += template
+            .replace("{temp}", temperature.toString())
+            .replace("{condition}", condition.orEmpty())
+        if (change == null) return
+        val changeTemplate = when (precipitationKind(change)) {
+            SNOW -> words.snowFrom
+            THUNDERSTORMS -> words.thunderFrom
+            else -> words.rainFrom
+        }
+        draft.spoken += changeTemplate.replace("{time}", formatClock(change.epochMs, draft.zone))
+    }
+
+    /** The first hour later today with precipitation, or null when it is already wet or stays dry. */
+    private fun notableChange(report: WeatherReport, nowMs: Long, zone: ZoneId): WeatherHour? {
         val hourly = report.hourly
         if (hourly.isEmpty() || isPrecipitatingNow(hourly, nowMs)) return null
         val today = localDate(nowMs, zone)
-        val onset = hourly
+        return hourly
             .filter { it.epochMs > nowMs && localDate(it.epochMs, zone) == today }
             .sortedBy { it.epochMs }
             .firstOrNull { isPrecipitating(it) }
-            ?: return null
-        return "${precipitationKind(onset)} from ${formatClock(onset.epochMs, zone)}"
     }
 
     private fun isPrecipitatingNow(hourly: List<WeatherHour>, nowMs: Long): Boolean {
@@ -467,12 +578,14 @@ class BriefingComposer(
         ContextSanitizer.clean(raw, MAX_WEATHER_TEXT_CHARS).takeIf { it.isNotEmpty() }
 
     private suspend fun collectAgenda(draft: BriefingDraft, day: DayWindow, entities: EntityStore): AgendaData? {
+        if (phoneContent?.allows(PhoneContentKind.CALENDAR) == false) return null
         val includeAgenda = BriefingItem.AGENDA in draft.items
         if (!includeAgenda && BriefingItem.BATTERY !in draft.items) return null
         val outcome = fetchOrNull { sources.agenda.readAgenda(draft.nowMs, day.endMs, entities) }
         val found = outcome as? AgendaOutcome.Events ?: return null
         // readAgenda may expose the unclipped 36 h cache; tomorrow's events are not today's agenda.
         val events = found.events.filter { it.event.startMs < day.endMs }
+        if (events.isNotEmpty()) draft.usedCalendar = true
         val dropped = found.events.size - events.size
         val total = (found.total - dropped).coerceAtLeast(events.size)
         applyAgendaCardTargets(draft, events)
@@ -500,21 +613,52 @@ class BriefingComposer(
         for (read in shown) {
             parts += agendaEntry(read.event, draft.zone)
             if (isInvitation(read.event)) {
-                untrustedEventBlock(read.event)?.let { block -> draft.untrustedBlocks += block }
+                untrustedEventBlock(read.event, draft.zone)?.let { block -> draft.untrustedBlocks += block }
             }
         }
         if (total > shown.size) parts += "+${total - shown.size} more"
         draft.lines += "agenda: ${parts.joinToString("; ")}"
+        speakAgenda(draft, shown, total - shown.size)
+    }
+
+    /** The leave sentence already names its event, so that event is not said twice. */
+    private fun speakAgenda(draft: BriefingDraft, shown: List<ReadEvent>, hidden: Int) {
+        val words = proactiveWords(settings.voiceLanguage())
+        for (read in shown) {
+            val event = read.event
+            if (draft.leaveSpoken != null && event.ref == draft.leaveRef) continue
+            val template = if (event.allDay) words.eventAllDay else words.eventAt
+            draft.spoken += template
+                .replace("{time}", formatClock(event.startMs, draft.zone))
+                .replace("{title}", spokenEventTitle(event, draft.zone, words))
+        }
+        if (hidden > 0) draft.spoken += words.more.replace("{count}", hidden.toString())
+    }
+
+    /** The driver's own visible title; anything else is called an appointment (D-9, D-13). */
+    private fun spokenEventTitle(event: Entity.Event, zone: ZoneId, words: ProactiveWords): String {
+        if (isInvitation(event)) return words.appointmentSubject
+        val projected = project(event, zone)
+        if (projected.isBusyOnly) return words.appointmentSubject
+        return projected.title?.let { sanitizeTitle(it) } ?: words.appointmentSubject
     }
 
     private fun isInvitation(event: Entity.Event): Boolean = event.isThirdParty || !event.isOwnEvent
 
+    /** The one projection of [event] at its effective calendar detail level (D-13, G6) in [zone]. */
+    private fun project(event: Entity.Event, zone: ZoneId): ProjectedEvent {
+        val calendars = phoneData?.cachedCalendars().orEmpty()
+        val level = effectiveCalendarDetailLevel(settings, event.calendarId, calendars)
+        return CalendarEventProjection.project(event, level, zone)
+    }
+
     private fun agendaEntry(event: Entity.Event, zone: ZoneId): String {
         val ref = event.ref.value
+        val projected = project(event, zone)
         return if (isInvitation(event)) {
             invitationEntry(event, ref, zone)
         } else {
-            ownEventEntry(event, ref, zone)
+            ownEventEntry(event, projected, ref, zone)
         }
     }
 
@@ -526,16 +670,27 @@ class BriefingComposer(
         return "$ref $time a meeting (${details.joinToString(", ")})"
     }
 
-    private fun ownEventEntry(event: Entity.Event, ref: String, zone: ZoneId): String {
+    private fun ownEventEntry(event: Entity.Event, projected: ProjectedEvent, ref: String, zone: ZoneId): String {
         val head = "$ref ${eventTimeText(event, zone)}"
         val details = mutableListOf<String>()
-        sanitizeTitle(event.title)?.let { details += it }
-        if (!event.online) sanitizePlace(event.location)?.let { details += it }
-        if (event.online) details += ONLINE_LABEL
+        projectedTextTitle(projected)?.let { details += it }
+        projected.location?.let { place -> sanitizePlace(place) }?.let { details += it }
+        if (projected.online) details += ONLINE_LABEL
         val leave = leaveDetails(event, zone)
         val suffix = if (leave.isEmpty()) "" else " (${leave.joinToString(", ")})"
         return "$head ${details.joinToString(", ")}$suffix".trimEnd()
     }
+
+    /**
+     * Title text of [projected]: the sanitized real title at full detail, "Busy" at `busy`,
+     * and null when `time and place` hides it (D-13).
+     */
+    private fun projectedTextTitle(projected: ProjectedEvent): String? =
+        if (projected.isBusyOnly) {
+            ProjectedEvent.BUSY_LABEL
+        } else {
+            projected.title?.let { sanitizeTitle(it) }
+        }
 
     private fun eventTimeText(event: Entity.Event, zone: ZoneId): String {
         if (event.allDay) return ALL_DAY_LABEL
@@ -552,10 +707,11 @@ class BriefingComposer(
         return details
     }
 
-    private fun untrustedEventBlock(event: Entity.Event): String? {
+    private fun untrustedEventBlock(event: Entity.Event, zone: ZoneId): String? {
+        val projected = project(event, zone)
         val parts = mutableListOf<String>()
-        sanitizeTitle(event.title)?.let { title -> parts += "title: \"$title\"" }
-        if (!event.online) sanitizePlace(event.location)?.let { place -> parts += "place: \"$place\"" }
+        projected.title?.let { title -> sanitizeTitle(title)?.let { parts += "title: \"$it\"" } }
+        projected.location?.let { place -> sanitizePlace(place)?.let { parts += "place: \"$it\"" } }
         if (parts.isEmpty()) return null
         return "${event.ref.value} ${parts.joinToString("; ")}"
     }
@@ -574,6 +730,17 @@ class BriefingComposer(
         if (BriefingItem.REMINDERS !in draft.items) return
         val reminders = fetchOrNull { sources.reminders.dueToday(day.startMs, day.endMs, entities) } ?: return
         remindersLine(reminders, draft.zone)?.let { line -> draft.lines += "reminders: $line" }
+        speakReminders(draft, reminders)
+    }
+
+    private fun speakReminders(draft: BriefingDraft, reminders: List<BriefingReminder>) {
+        val language = settings.voiceLanguage()
+        val texts = reminders.sortedBy { it.atMs }
+            .map { ContextSanitizer.title(it.text) }
+            .filter { it.isNotEmpty() }
+        texts.take(MAX_SPOKEN_REMINDERS).forEach { draft.spoken += options.catalog.reminder(language, it) }
+        val hidden = texts.size - MAX_SPOKEN_REMINDERS
+        if (hidden > 0) draft.spoken += proactiveWords(language).more.replace("{count}", hidden.toString())
     }
 
     private fun remindersLine(reminders: List<BriefingReminder>, zone: ZoneId): String? {
@@ -596,21 +763,41 @@ class BriefingComposer(
     private suspend fun collectBattery(draft: BriefingDraft, agenda: AgendaData?, car: CarSignals) {
         if (BriefingItem.BATTERY !in draft.items) return
         draft.batteryValue = car.socPercent?.toString()
-        val located = agenda?.events.orEmpty()
-            .map { it.event }
-            .filter { it.isBatteryLegDestination() }
-            .sortedBy { it.startMs }
-        val assessment = fetchOrNull { assessBattery(car, located) }
+        val dayEvents = agenda?.events.orEmpty().map { it.event }
+        val assessment = fetchOrNull { assessBattery(car, dayEvents) }
         batteryLine(car.socPercent, assessment?.verdict, assessment?.tripKm)?.let { line ->
             draft.lines += "battery: $line"
         }
+        speakBattery(draft, car.socPercent, assessment)
     }
 
-    private fun Entity.Event.isBatteryLegDestination(): Boolean = !online && lat != null && lon != null
+    private fun speakBattery(draft: BriefingDraft, socPercent: Int?, assessment: BatteryAssessment?) {
+        val words = proactiveWords(settings.voiceLanguage())
+        socPercent?.let { draft.spoken += words.batteryLevel.replace("{percent}", it.toString()) }
+        val verdict = assessment?.verdict ?: return
+        draft.spoken += words.batteryRange.replace("{range}", verdict.rangeKm.toString())
+        if (assessment.tripKm == null) return
+        // A trip that fits with little to spare gets no verdict: the range alone is what is true.
+        if (!verdict.enough) draft.spoken += words.chargeNotEnough
+        if (!verdict.lowReserve) draft.spoken += words.chargeEnough
+    }
 
-    /** One bounded timeout covers every leg plus the range verdict of the battery item. */
-    private suspend fun assessBattery(car: CarSignals, located: List<Entity.Event>): BatteryAssessment {
-        val totalKm = if (located.isEmpty()) null else attemptOrNull { sumLegKm(car.location, located) }
+    /**
+     * One bounded timeout covers every leg plus the range verdict of the battery item. An
+     * appointment whose distance cannot be known (missing coordinates or car fix) suppresses the
+     * enough-charge verdict (PRO-19) while still reporting SOC and range.
+     */
+    private suspend fun assessBattery(car: CarSignals, dayEvents: List<Entity.Event>): BatteryAssessment {
+        // An event without any location calls for no trip; one with a place we cannot locate does.
+        val candidates = dayEvents.filter {
+            isTimedPhysicalEvent(it) && (it.lat != null || it.lon != null || !it.location.isNullOrBlank())
+        }
+        val allLocated = candidates.all { it.lat != null && it.lon != null }
+        val totalKm = if (candidates.isEmpty() || !allLocated) {
+            null
+        } else {
+            attemptOrNull { sumLegKm(car.location, candidates) }
+        }
         val verdict = attemptOrNull { sources.route.range.verdict(totalKm ?: NO_TRIP_KM) }
         val tripKm = totalKm?.let { km -> km.roundToInt().takeIf { it > 0 } }
         return BatteryAssessment(verdict, tripKm)
@@ -652,8 +839,15 @@ class BriefingComposer(
 
     private suspend fun collectUnread(draft: BriefingDraft) {
         if (BriefingItem.MESSAGES !in draft.items) return
+        if (phoneContent?.allows(PhoneContentKind.MESSAGES) == false) return
         val threads = fetchOrNull { sources.unread.unread(draft.nowMs) } ?: return
-        unreadLine(threads)?.let { line -> draft.lines += "unread: $line" }
+        unreadLine(threads)?.let { line ->
+            draft.usedMessages = true
+            draft.lines += "unread: $line"
+            val count = threads.sumOf { it.unreadCount.coerceAtLeast(0) }
+            draft.spoken += proactiveWords(settings.voiceLanguage()).unreadMessages
+                .replace("{count}", count.toString())
+        }
     }
 
     private fun unreadLine(threads: List<Entity.Thread>): String? {
@@ -668,10 +862,19 @@ class BriefingComposer(
         return "$total (${shown.joinToString(", ")}$suffix)"
     }
 
-    private fun fallbackText(draft: BriefingDraft): String {
-        val base = options.catalog.briefingFallback(settings.voiceLanguage())
-        val leave = draft.leaveSpoken ?: return base
-        return "$base $leave"
+    /**
+     * Offline template fallback: phrases of the voice language for the facts actually collected
+     * (PRO-10). Returns null when there is nothing to say beyond the time, so the briefing stays
+     * silent and is not counted.
+     */
+    private fun fallbackText(draft: BriefingDraft): String? {
+        val leave = draft.leaveSpoken
+        if (draft.spoken.isEmpty() && leave == null) return null
+        val parts = ArrayList<String>()
+        parts += options.catalog.briefingFallback(settings.voiceLanguage())
+        parts += draft.spoken
+        leave?.let { parts += it }
+        return parts.joinToString(" ")
     }
 
     private fun triggerText(draft: BriefingDraft): String {
@@ -729,6 +932,7 @@ class BriefingComposer(
         const val TTS_READY_WAIT_MS = 15_000L
         const val TTS_READY_POLL_MS = 100L
         const val DATA_ITEM_TIMEOUT_MS = 3_000L
+        const val MAX_SPOKEN_REMINDERS = 3
         // Bounded lifetime so a held or queued briefing expires before a later drive start.
         const val BRIEFING_TTL_MS = 2 * 60_000L
         const val MAX_AGENDA_EVENTS = 3
@@ -797,10 +1001,19 @@ private class BriefingDraft(
     val zone: ZoneId,
 ) {
     val lines = ArrayList<String>()
+    /** The same facts as [lines], as phrases of the voice language for the offline fallback. */
+    val spoken = ArrayList<String>()
     val untrustedBlocks = ArrayList<String>()
     var leaveSpoken: String? = null
+    var leaveRef: EntityRef? = null
     var temperatureC: Int? = null
     var nextEventStartMs: Long? = null
     var navigateRef: EntityRef? = null
     var batteryValue: String? = null
+
+    /** True once the draft contains phone calendar data (D-1). */
+    var usedCalendar = false
+
+    /** True once the draft contains phone message data (D-1). */
+    var usedMessages = false
 }

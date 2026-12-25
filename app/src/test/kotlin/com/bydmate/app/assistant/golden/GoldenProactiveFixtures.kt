@@ -66,9 +66,12 @@ suspend fun pumpEngine(engine: InitiativeEngine) {
 fun awaitQuestionWindow(harness: P2Harness) {
     harness.speech.lastHandle().fireEnd(0)
     harness.speech.lastHandle().fireDrained()
+    // The answer window opens as QUESTION on the cards-off path, but as CARD while a
+    // confirmation card is visible (ListeningPolicy/Stage): accept either mode here.
     P2Harness.awaitTrue {
         harness.port.listeningOutputs.any {
-            it is ListeningOutput.Listen && it.mode == ListeningMode.QUESTION
+            it is ListeningOutput.Listen &&
+                (it.mode == ListeningMode.QUESTION || it.mode == ListeningMode.CARD)
         }
     }
 }
@@ -215,7 +218,7 @@ class TripHarness {
         clock = { now },
         phrases = PhraseCatalog(),
         liveTrip = { live },
-        zone = P13_ZONE,
+        zone = { P13_ZONE },
     )
 
     fun delivered() = engine.deliverer.delivered.map { it.first }

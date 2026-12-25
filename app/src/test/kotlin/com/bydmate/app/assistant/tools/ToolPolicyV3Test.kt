@@ -132,11 +132,11 @@ class ToolPolicyV3Test {
     }
 
     @Test
-    fun `static untrusted policy pre-taints an act call ordered before the mixed read`() = runTest {
-        // plan: a memory write ordered before messages{text} in one batch is refused, because
-        // the mixed tool's STATIC policy (most restrictive action) pre-taints the batch. The
-        // real MemoryWriteGuard is wired through the context's onTainted observer exactly as
-        // TurnRunner wires it, so the act handler observes the production refusal.
+    fun `per-result taint leaves an act call ordered before the mixed read allowed and untainted`() = runTest {
+        // CAL-20: the mixed tool's STATIC policy no longer pre-taints the batch, and its
+        // per-action read policy carries no untrustedOutput, so the earlier act call runs
+        // with an untainted context and the real MemoryWriteGuard (wired through the
+        // context's onTainted observer exactly as TurnRunner wires it) allows the write.
         val guard = MemoryWriteGuard().apply { onTurnStart() }
         val seenDecisions = mutableListOf<MemoryWriteDecision>()
         val act = fakeTool(
@@ -145,7 +145,7 @@ class ToolPolicyV3Test {
         ) {
             handler = { _, context ->
                 seenDecisions += guard.check(ActionOrigin.VOICE)
-                assertTrue(context.isTainted)
+                assertFalse(context.isTainted)
                 ToolResult.ok(S.DONE)
             }
         }
@@ -164,8 +164,9 @@ class ToolPolicyV3Test {
             context,
         )
 
-        assertEquals(listOf(MemoryWriteDecision.BLOCKED_UNTRUSTED), seenDecisions)
+        assertEquals(listOf(MemoryWriteDecision.ALLOWED), seenDecisions)
         assertTrue(outcomes.all { it.ok })
+        assertFalse("the per-action read return did not taint the turn", context.isTainted)
     }
 
     @Test

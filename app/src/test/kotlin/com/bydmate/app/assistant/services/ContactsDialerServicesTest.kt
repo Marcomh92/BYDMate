@@ -16,13 +16,16 @@ import com.bydmate.app.assistant.ports.ContactSearchOutcome
 import com.bydmate.app.assistant.ports.DialOutcome
 import com.bydmate.app.assistant.ports.DialPreflight
 import com.bydmate.app.assistant.ports.PortFailure
+import com.bydmate.app.assistant.signals.CallActivityProbe
 import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.After
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -38,6 +41,27 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [29])
 class ContactsDialerServicesTest {
+
+    /**
+     * [CallActivityProbe.inCall] is process-wide static state: `AndroidCallStatePort.refresh`
+     * (run by other suites in the same fork) republishes it as a closure over that port's
+     * state, and a leaked `true` makes [DialerService] take the dial-during-call path for
+     * every test here. No test in this file sets the probe; reset it around each test
+     * (save/restore, as in `CallsReadinessW15Test`) so the leak cannot reach this suite.
+     * Production hardening of the port is handled separately.
+     */
+    private var previousInCall: () -> Boolean = { false }
+
+    @Before
+    fun resetCallProbe() {
+        previousInCall = CallActivityProbe.inCall
+        CallActivityProbe.inCall = { false }
+    }
+
+    @After
+    fun restoreCallProbe() {
+        CallActivityProbe.inCall = previousInCall
+    }
 
     private class FakeProvider : ContactsProvider {
         var searchResult: Result<List<Contact>> = Result.success(emptyList())

@@ -43,9 +43,9 @@ enum class LinkStatus(val wire: String) {
  * A failed link operation.
  *
  * [status] is what the tool layer reports; a tool never returns `not_allowed` (plan section
- * 4.3.4). [detailReason] keeps the phone's `detail.reason` when it is a wire value defined by the
- * contract (or the canonical error kind), never arbitrary peer text (LP.12), so a capability unit
- * can branch on a reason that has no status of its own.
+ * 4.3.4). [detailReason] keeps the phone's `detail.reason` as received, a wire value defined by
+ * the contract or an unknown one kept intact (plan CAL-17), so a capability unit can branch on
+ * a reason that has no status of its own.
  */
 data class LinkFailure(
     val status: LinkStatus,

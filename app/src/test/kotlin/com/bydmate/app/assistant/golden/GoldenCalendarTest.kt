@@ -104,7 +104,7 @@ class GoldenCalendarTest {
         output.assertStatus("navigate", "started")
         val launch = fixture.ports.routeLauncher.launches.single()
         assertEquals(
-            RouteDestination.Coordinates(lat = 52.387, lon = 4.646, label = "Dentist"),
+            RouteDestination.Coordinates(lat = 52.387, lon = 4.646, label = "Appointment"),
             launch.destination,
         )
         // Section 4.4.4: a route started from an event records its instance key as sourceRef.

@@ -13,10 +13,10 @@ import com.bydmate.app.assistant.ports.PlaceSearchRequest
 import com.bydmate.app.assistant.ports.PortFailure
 import kotlinx.coroutines.delay
 
-/** True when every whitespace-separated token of [query] occurs in this text (case-insensitive). */
+/** True when every word of [query], punctuation aside, occurs in [text] (case-insensitive). */
 internal fun matchesAllTokens(text: String, query: String): Boolean {
     val haystack = text.lowercase(java.util.Locale.ROOT)
-    return query.lowercase(java.util.Locale.ROOT).split(Regex("\\s+")).filter { it.isNotEmpty() }.all { it in haystack }
+    return query.lowercase(java.util.Locale.ROOT).split(Regex("[\\s,;]+")).filter { it.isNotEmpty() }.all { it in haystack }
 }
 
 /**

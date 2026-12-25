@@ -18,6 +18,7 @@ import com.bydmate.app.assistant.testkit.geminiProviderMetadata
 import com.bydmate.app.assistant.tools.ToolPolicy
 import com.bydmate.app.assistant.tools.ToolResult
 import com.bydmate.app.assistant.tools.ToolRisk
+import com.bydmate.app.assistant.tools.ToolSchema
 import kotlinx.coroutines.async
 import kotlinx.coroutines.test.runTest
 import org.json.JSONObject
@@ -237,7 +238,10 @@ class TurnRunnerTest {
         val ports = FakePorts()
         val mono = com.bydmate.app.assistant.testkit.FakeClock()
         // A place_details stand-in that burns the whole soft budget on the turn clock.
-        val burning = com.bydmate.app.assistant.testkit.fakeTool("place_details") {
+        val burning = com.bydmate.app.assistant.testkit.fakeTool(
+            "place_details",
+            schema = ToolSchema { string("query") },
+        ) {
             handler = { _, _ ->
                 mono.advance(11_000L)
                 com.bydmate.app.assistant.tools.ToolResult.ok(
@@ -275,7 +279,10 @@ class TurnRunnerTest {
         val ports = FakePorts()
         val mono = com.bydmate.app.assistant.testkit.FakeClock()
         // A place_details stand-in that burns past the 20 s hard deadline on the turn clock.
-        val burning = com.bydmate.app.assistant.testkit.fakeTool("place_details") {
+        val burning = com.bydmate.app.assistant.testkit.fakeTool(
+            "place_details",
+            schema = ToolSchema { string("query") },
+        ) {
             handler = { _, _ ->
                 mono.advance(21_000L)
                 com.bydmate.app.assistant.tools.ToolResult.ok(
@@ -437,6 +444,7 @@ class TurnRunnerTest {
         ports.memory.seedFact("m1", "Likes Shell")
         val webSearch = com.bydmate.app.assistant.testkit.fakeTool(
             "web_search",
+            schema = ToolSchema { string("query") },
             policy = com.bydmate.app.assistant.tools.ToolPolicy(
                 com.bydmate.app.assistant.tools.ToolRisk.READ,
                 untrustedOutput = true,
@@ -582,7 +590,10 @@ class TurnRunnerTest {
     fun `forced final round executes no call pairs cancelled results and speaks the text`() = runTest {
         val ports = FakePorts()
         val mono = com.bydmate.app.assistant.testkit.FakeClock()
-        val burning = com.bydmate.app.assistant.testkit.fakeTool("place_details") {
+        val burning = com.bydmate.app.assistant.testkit.fakeTool(
+            "place_details",
+            schema = ToolSchema { string("query") },
+        ) {
             handler = { _, _ ->
                 mono.advance(11_000L)
                 com.bydmate.app.assistant.tools.ToolResult.ok(
@@ -618,7 +629,10 @@ class TurnRunnerTest {
     @Test
     fun `forced final round with blank text fails as timeout and executes no call`() = runTest {
         val mono = com.bydmate.app.assistant.testkit.FakeClock()
-        val burning = com.bydmate.app.assistant.testkit.fakeTool("place_details") {
+        val burning = com.bydmate.app.assistant.testkit.fakeTool(
+            "place_details",
+            schema = ToolSchema { string("query") },
+        ) {
             handler = { _, _ ->
                 mono.advance(11_000L)
                 com.bydmate.app.assistant.tools.ToolResult.ok(

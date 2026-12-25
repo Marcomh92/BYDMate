@@ -359,12 +359,15 @@ class PbapContactsSource @Inject constructor(
         runCatching { adapter.cancelDiscovery() }.onFailure { error ->
             Log.w(TAG, "pbap cancelDiscovery failed: ${error.javaClass.simpleName}")
         }
+        // Take the RFCOMM setup permit before the attempt timer starts (LNK-11): waiting for a
+        // concurrently connecting link must not count against the phonebook's own budget.
+        val setupPermit = channelArbiter.acquirePbapSetup()
         var socket: BluetoothSocket? = null
         return try {
             val active = socketFactory(device, uuid)
             socket = active
             val result = withTimeoutOrNull(timeoutMs) {
-                val exchange = async { blockingFetch(active) }
+                val exchange = async { blockingFetch(active, setupPermit) }
                 try {
                     FetchResult(exchange.await())
                 } catch (error: CancellationException) {
@@ -389,14 +392,16 @@ class PbapContactsSource @Inject constructor(
             Log.w(TAG, "pbap device fetch denied: ${error.javaClass.simpleName}")
             null
         } finally {
+            runCatching { setupPermit.close() }
             runCatching { socket?.close() }
         }
     }
 
-    private fun blockingFetch(socket: BluetoothSocket): List<Contact>? {
+    private fun blockingFetch(socket: BluetoothSocket, setupPermit: AutoCloseable): List<Contact>? {
         // Channel setup is serialized with the phone link's RFCOMM setup (plan section 4.3.2);
-        // once connected, the PBAP channel and the link channel may coexist.
-        channelArbiter.acquirePbapSetup().use { socket.connect() }
+        // once connected, the PBAP channel and the link channel may coexist. The permit was
+        // taken before the attempt timer started (LNK-11) and is released right after connect.
+        setupPermit.use { socket.connect() }
         val client = obexClientFactory()
         val bytes = client.fetchPhonebook(socket.inputStream, socket.outputStream) ?: return null
         val contacts = vCardParser(bytes)

@@ -83,14 +83,18 @@ sealed interface CardAction {
      * `reminders`: the reminder card's action on a fired reminder ([ReminderAction.DONE],
      * [ReminderAction.LATER]) or a listed one ([ReminderAction.CANCEL]) (Section 4.12). The
      * reminders tool runs it with origin `CARD_ACTION` and `{"action":"done|later|cancel",
-     * "ref":"r1"}`; it is not a sensitive action. The tool contract (P10-U3) accepts these
-     * card-origin actions with their `ref` in addition to its model-facing `create`/`list`/
+     * "ref":"r1","row_id":42}`; it is not a sensitive action. [rowId] is the stored row id the
+     * card carries so a tap still reaches its own reminder after the conversation that made the
+     * `ref` has expired (REM-04). The tool contract (P10-U3) accepts these card-origin actions
+     * with their `ref` (and optional `row_id`) in addition to its model-facing `create`/`list`/
      * `cancel` actions and returns an `ok` result whose `status` names the outcome.
      */
-    data class Reminder(val ref: EntityRef, val action: ReminderAction) : CardAction {
+    data class Reminder(val ref: EntityRef, val action: ReminderAction, val rowId: Long? = null) : CardAction {
         override val toolName: String = "reminders"
         override val argumentsJson: String =
-            ToolJson.encode(ToolJson.obj("action" to action.wire, "ref" to ref.value))
+            ToolJson.encode(
+                ToolJson.obj("action" to action.wire, "ref" to ref.value, "row_id" to rowId),
+            )
         override val sensitiveAction: SensitiveActionKind? = null
         override val target: ActionTarget? = null
     }

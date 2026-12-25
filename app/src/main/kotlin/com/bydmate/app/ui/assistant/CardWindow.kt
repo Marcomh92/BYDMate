@@ -91,8 +91,9 @@ import javax.inject.Singleton
  * reports the card dropped instead of shown. Otherwise it returns true and reports the outcome
  * through the `onEvent` callback: [CardSurfaceEvent.Attached] once the window holds the card
  * (before the call returns on the main thread, later on the main thread when the show was
- * posted), [CardSurfaceEvent.AttachFailed] when that posted attach fails, and
- * [CardSurfaceEvent.Dismissed] before an anchor geometry update destroys the still-visible card.
+ * posted), [CardSurfaceEvent.AttachFailed] when that posted attach fails or is cancelled by
+ * [hideCard] (or a newer show) before the main thread runs it, and [CardSurfaceEvent.Dismissed]
+ * before an anchor geometry update destroys the still-visible card.
  * [lastAnchor] keeps the last non-null geometry: a null geometry (the overlay hid when the
  * voice session ended) is ignored and does not dismiss a visible card, so cards live for their
  * Card time after the session ends (Section 4.10). A non-null update moves/resizes the window
@@ -107,13 +108,25 @@ import javax.inject.Singleton
 @Singleton
 class CardWindow @Inject constructor(
     @ApplicationContext private val context: Context,
+    private val settings: AssistantSettings,
 ) : CardSurface {
+    /**
+     * Builds the window against the same `voice` preferences [AssistantSettings] reads, for
+     * harnesses and tests that construct it without the Hilt graph.
+     */
+    constructor(context: Context) : this(context, AssistantSettings.from(context.applicationContext))
+
     /** Receives card taps (P2-U4 bridge); read on the main thread at tap time, so it may be set late. */
     @Volatile
     var listener: CardTapListener? = null
 
     private val main = Handler(Looper.getMainLooper())
     private val state = MutableStateFlow<CardPresentation?>(null)
+
+    // Token of the show currently posted to the main looper, if any. Cancelled synchronously by
+    // hideCard() and superseded by a newer show so a dropped candidate can never attach later.
+    private val postedShowLock = Any()
+    private var pendingPostedShow: PendingPostedShow? = null
 
     /**
      * Last non-null overlay geometry. Kept when the overlay hides ([onAnchor] with null), so a
@@ -162,13 +175,26 @@ class CardWindow @Inject constructor(
             return false
         }
         val profile = displayProfileOf(context)
-        if (cardLayoutFor(context, anchor, profile, card.kind) == null) {
+        if (cardLayoutFor(settings, anchor, profile, card.kind) == null) {
             Log.w(TAG, "showCard(${card.id}): no room for a card around the anchor; card not shown")
             return false
         }
-        if (Looper.myLooper() == Looper.getMainLooper()) return showLocked(card, countdown, profile, onEvent)
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            synchronized(postedShowLock) { pendingPostedShow = null }
+            return showLocked(card, countdown, profile, onEvent)
+        }
+        val posted = synchronized(postedShowLock) {
+            PendingPostedShow(card.id).also { pendingPostedShow = it }
+        }
         main.post {
-            if (!showLocked(card, countdown, profile, onEvent)) onEvent(CardSurfaceEvent.AttachFailed(card.id))
+            val claimed = synchronized(postedShowLock) {
+                val isPending = pendingPostedShow === posted
+                if (isPending) pendingPostedShow = null
+                isPending
+            }
+            if (!claimed || !showLocked(card, countdown, profile, onEvent)) {
+                onEvent(CardSurfaceEvent.AttachFailed(card.id))
+            }
         }
         return true
     }
@@ -180,14 +206,21 @@ class CardWindow @Inject constructor(
         }
     }
 
-    override fun hideCard(cardId: String, reason: CardHideReason) = onMain(main) {
-        // Only the callback of the hidden card is released: hiding the card this one replaced
-        // must not drop the live callback of its replacement.
-        if (surfaceCallback?.cardId == cardId) surfaceCallback = null
-        val current = state.value ?: return@onMain
-        if (current.card.id != cardId || current.hidden) return@onMain
-        Log.d(TAG, "hideCard($cardId, ${reason.wire})")
-        state.value = current.copy(hidden = true)
+    override fun hideCard(cardId: String, reason: CardHideReason) {
+        // Revoke a posted show before its runnable can claim it; done synchronously so a hide
+        // from any thread wins even when its own main-thread work queues behind that show.
+        synchronized(postedShowLock) {
+            if (pendingPostedShow?.cardId == cardId) pendingPostedShow = null
+        }
+        onMain(main) {
+            // Only the callback of the hidden card is released: hiding the card this one replaced
+            // must not drop the live callback of its replacement.
+            if (surfaceCallback?.cardId == cardId) surfaceCallback = null
+            val current = state.value ?: return@onMain
+            if (current.card.id != cardId || current.hidden) return@onMain
+            Log.d(TAG, "hideCard($cardId, ${reason.wire})")
+            state.value = current.copy(hidden = true)
+        }
     }
 
     /**
@@ -216,7 +249,7 @@ class CardWindow @Inject constructor(
         lastAnchor = geometry
         val current = state.value ?: return@onMain
         val profile = displayProfileOf(context)
-        val base = cardLayoutFor(context, geometry, profile, current.card.kind) ?: run {
+        val base = cardLayoutFor(settings, geometry, profile, current.card.kind) ?: run {
             if (!current.hidden) {
                 val callback = surfaceCallback?.takeIf { it.cardId == current.card.id }
                 surfaceCallback = null
@@ -280,7 +313,7 @@ class CardWindow @Inject constructor(
             Log.w(TAG, "showLocked(${card.id}): no anchor known; card stays hidden")
             return false
         }
-        val targetLayout = cardLayoutFor(context, anchor, profile, card.kind) ?: run {
+        val targetLayout = cardLayoutFor(settings, anchor, profile, card.kind) ?: run {
             Log.w(TAG, "showCard(${card.id}): no room for a card around the anchor; card stays hidden")
             return false
         }
@@ -296,7 +329,7 @@ class CardWindow @Inject constructor(
         measured = null
         surfaceCallback = SurfaceCallback(card.id, onEvent)
         val titleMaxLines = CardLayoutProfile.of(profile).titleMaxLines
-        val cardTextSize = readCardTextSize(context)
+        val cardTextSize = readCardTextSize(settings)
         val textScale = CardImageBudget.effectiveTextScale(
             fontScale = context.resources.configuration.fontScale,
             cardTextSize = cardTextSize,
@@ -429,6 +462,12 @@ class CardWindow @Inject constructor(
                 }
             }
             val maxHeightDp = with(LocalDensity.current) { current.maxHeightPx.toDp() }
+            // A confirmation shrinks into the cap to keep its buttons; other cards are clipped by it.
+            val heightMeasure = if (current.card is ConfirmationCard) {
+                Modifier
+            } else {
+                Modifier.wrapContentHeight(unbounded = true, align = Alignment.Top)
+            }
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -439,7 +478,7 @@ class CardWindow @Inject constructor(
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .wrapContentHeight(unbounded = true, align = Alignment.Top)
+                        .then(heightMeasure)
                         .onGloballyPositioned { coordinates ->
                             val shown = state.value
                             if (shown != null && shown.card.id == current.card.id) {
@@ -522,6 +561,9 @@ private data class CardPresentation(
 
 private data class CardContentMeasure(val cardId: String, val widthPx: Int, val heightPx: Int)
 
+/** A show posted to the main thread, kept until its runnable claims it or [CardWindow.hideCard] revokes it. */
+private class PendingPostedShow(val cardId: String)
+
 /** The show callback of one card, kept while that card is attached (main thread only). */
 private class SurfaceCallback(val cardId: String, val onEvent: (CardSurfaceEvent) -> Unit)
 
@@ -563,15 +605,15 @@ private fun realDisplaySizePx(context: Context): Pair<Int, Int>? {
     return if (real.widthPixels > 0 && real.heightPixels > 0) real.widthPixels to real.heightPixels else null
 }
 
-private fun readCardTextSize(context: Context): CardTextSize =
-    AssistantSettings.from(context.applicationContext).cardTextSize()
+/** Reads the user's "Card text size" setting through the injected preferences flow. */
+private fun readCardTextSize(settings: AssistantSettings): CardTextSize = settings.cardTextSize()
 
 /**
  * Computes the card placement for [kind] around [anchor] at the user's preferred side from
  * [AssistantSettings.cardPosition], falling back to the best side that fits.
  */
 private fun cardLayoutFor(
-    context: Context,
+    settings: AssistantSettings,
     anchor: OverlayGeometry,
     profile: CardDisplayProfile,
     kind: VisibleCardKind,
@@ -580,7 +622,7 @@ private fun cardLayoutFor(
         geometry = anchor,
         profile = profile,
         kind = kind,
-        preferred = AssistantSettings.from(context.applicationContext).cardPosition(),
+        preferred = settings.cardPosition(),
     ),
 )
 

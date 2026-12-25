@@ -5,6 +5,7 @@ import com.bydmate.app.assistant.core.AssistantSettings
 import com.bydmate.app.phonelink.protocol.Base64Url
 import com.bydmate.app.phonelink.protocol.Limits
 import com.bydmate.app.phonelink.protocol.LinkCrypto
+import java.util.concurrent.CopyOnWriteArrayList
 
 /** The stored pairing record; it never holds the plain pairing key `K`. */
 data class LinkPairingRecord(
@@ -26,12 +27,26 @@ data class LinkPairingRecord(
  *
  * [loadPairingKey] returns the plain key for one handshake only; the caller wipes the bytes as
  * soon as the handshake has copied them (plan section 4.3.3).
+ *
+ * Listeners added with [addPairingChangedListener] run after every successful [storePairing] or
+ * [deletePairing]; they clear state kept outside this store that belongs to the old pairing
+ * (plan LNK-5, IOP-01).
  */
 @Suppress("TooManyFunctions")
 class LinkPairingStore(
     private val prefs: SharedPreferences,
     private val keyStore: LinkKeyStore,
 ) {
+    private val pairingListeners = CopyOnWriteArrayList<() -> Unit>()
+
+    /**
+     * Adds [listener], run after every successful [storePairing] or [deletePairing]; adding the
+     * same listener twice keeps one.
+     */
+    fun addPairingChangedListener(listener: () -> Unit) {
+        pairingListeners.addIfAbsent(listener)
+    }
+
     /**
      * This installation's random 16-byte `car_id` (LP.4); created on first use and kept across
      * unpairing. A stored value that is not exactly 16 valid bytes is replaced by a fresh id.
@@ -65,6 +80,16 @@ class LinkPairingStore(
     fun deviceAddress(): String? = record()?.deviceAddress
 
     /**
+     * The id of the phone of the most recent pairing, or null when no phone was ever paired. It
+     * survives [deletePairing], so data linked to a phone can tell whether a later pairing is with
+     * the same phone. [storePairing] has already replaced it when the pairing listeners run.
+     */
+    fun lastPhoneId(): ByteArray? {
+        val stored = prefs.getString(KEY_LAST_PHONE_ID, null) ?: prefs.getString(KEY_PHONE_ID, null)
+        return stored?.let { decodeOrNull(it) }
+    }
+
+    /**
      * The decrypted pairing key, or null when no phone is paired or the stored wrapped key is
      * malformed (invalid base64 or not [LinkKeyStore.WRAPPED_KEY_BYTES] bytes). A malformed
      * record means the pairing is broken: callers treat null like an unpaired phone.
@@ -84,6 +109,8 @@ class LinkPairingStore(
 
     /**
      * Encrypts [pairingKey] and stores it with the phone's identity, replacing any earlier pairing.
+     * The stored capture-settings snapshot of the earlier pairing is dropped, so the phone gets
+     * the car's settings again (plan LNK-5, IOP-01), and the pairing listeners run.
      *
      * Returns false when the Keystore cannot wrap the key; nothing is stored then (no fallback).
      */
@@ -100,24 +127,36 @@ class LinkPairingStore(
         } catch (e: LinkKeyStoreException) {
             return false
         }
-        val editor = prefs.edit()
+        prefs.edit()
             .putString(KEY_PAIRING_KEY, Base64Url.encode(wrapped))
             .putString(KEY_PHONE_ID, Base64Url.encode(phoneId))
+            .putString(KEY_LAST_PHONE_ID, Base64Url.encode(phoneId))
             .putString(AssistantSettings.KEY_LINK_DEVICE_NAME, phoneName)
             .putString(AssistantSettings.KEY_LINK_DEVICE_ADDRESS, deviceAddress)
-        editor.apply()
+            .remove(KEY_CAPTURE_SETTINGS)
+            .apply()
+        pairingListeners.forEach { it() }
         return true
     }
 
-    /** Deletes the pairing key and record; the car id stays. */
+    /**
+     * Deletes the pairing key, record and capture-settings snapshot; the car id and
+     * [lastPhoneId] stay. The pairing listeners run so capabilities, cached content and calendar
+     * choices go with it (plan LNK-5, IOP-01).
+     */
     @Synchronized
     fun deletePairing() {
+        // A pairing stored by a version without KEY_LAST_PHONE_ID must still be remembered.
+        val lastPhoneId = lastPhoneId()?.let { Base64Url.encode(it) }
         prefs.edit()
+            .putString(KEY_LAST_PHONE_ID, lastPhoneId)
             .remove(KEY_PAIRING_KEY)
             .remove(KEY_PHONE_ID)
             .remove(AssistantSettings.KEY_LINK_DEVICE_ADDRESS)
             .remove(AssistantSettings.KEY_LINK_DEVICE_NAME)
+            .remove(KEY_CAPTURE_SETTINGS)
             .apply()
+        pairingListeners.forEach { it() }
     }
 
     /** The capture-settings snapshot last sent with `session.settings`, or null. */
@@ -149,6 +188,7 @@ class LinkPairingStore(
 
         const val KEY_PAIRING_KEY = "assistant_link_pairing_key"
         const val KEY_PHONE_ID = "assistant_link_phone_id"
+        const val KEY_LAST_PHONE_ID = "assistant_link_last_phone_id"
         const val KEY_CAR_ID = "assistant_link_car_id"
         const val KEY_CAPTURE_SETTINGS = "assistant_link_capture_settings"
         const val KEY_VERSION_BLOCK = "assistant_link_version_block"

@@ -5,11 +5,16 @@ import com.bydmate.app.assistant.capabilities.calendar.eventInstanceKey
 import com.bydmate.app.assistant.capabilities.capabilityScope
 import com.bydmate.app.assistant.capabilities.toPayload
 import com.bydmate.app.assistant.core.AssistantSettings
+import com.bydmate.app.assistant.core.ContentOrigin
+import com.bydmate.app.assistant.core.ContextSanitizer
+import com.bydmate.app.assistant.entities.Entity
 import com.bydmate.app.assistant.entities.EntityKind
 import com.bydmate.app.assistant.entities.EntityRef
 import com.bydmate.app.assistant.entities.ModelViews
 import com.bydmate.app.assistant.ports.ContactsPort
+import com.bydmate.app.assistant.ports.LinkCalendarCache
 import com.bydmate.app.assistant.ports.MemoryPort
+import com.bydmate.app.assistant.ports.PhoneTimeSource
 import com.bydmate.app.assistant.ports.RouteDestination
 import com.bydmate.app.assistant.ports.RouteLaunchFailure
 import com.bydmate.app.assistant.ports.RouteLaunchOutcome
@@ -28,6 +33,8 @@ import com.bydmate.app.assistant.tools.ToolSchema
 import com.bydmate.app.assistant.tools.ValidatedArgs
 import com.bydmate.app.assistant.tools.stringItem
 import com.bydmate.app.data.automation.GoogleMultistopMode
+import java.time.ZoneId
+import java.util.Locale
 import javax.inject.Inject
 
 /** Wire statuses of `navigate` (Section 4.7, Appendix A). */
@@ -72,13 +79,22 @@ enum class NavigateStatus {
  * failure); `add_stop` against untracked Maps guidance returns `needs_final_destination` plus
  * `stop_ref`/`stop` when the stop resolved to an address candidate, so the model asks for the
  * final destination and reuses the stop as `via` (D2.6).
+ *
+ * An event ref routes to its projected place (D-13): at the `busy` detail level the event has
+ * no place, so the result is `no_location`, and the route label is always the neutral
+ * appointment label (O-3).
  */
+@Suppress("LongParameterList") // injected tool collaborators; the optional calendar projection ports default to null in direct tests
 class NavigateTool @Inject constructor(
     private val routeLauncher: RouteLauncherPort,
     private val memory: MemoryPort,
     private val savedPlaces: SavedPlacesPort,
     private val contacts: ContactsPort,
     private val settings: AssistantSettings,
+    /** Cached phone calendars for an event's effective detail level (D-13); null in direct tests. */
+    private val calendarCache: LinkCalendarCache? = null,
+    /** Phone calendar zone for that projection (D-4); null uses the default zone in direct tests. */
+    private val phoneTime: PhoneTimeSource? = null,
 ) : Tool {
     override val name: String = "navigate"
 
@@ -126,13 +142,17 @@ class NavigateTool @Inject constructor(
             scope, routeLauncher, memory, savedPlaces, contacts,
             language = settings::voiceLanguage,
             navigatorId = settings::routeNavigator,
+            eventDetail = eventDetailLookup(settings, calendarCache),
+            zone = { phoneTime?.calendarZone() ?: ZoneId.systemDefault() },
         )
         val mode = parseMode(args.enumValue("mode"))
         var stopRef: String? = null
         var destinationApproximate = false
+        var destinationOrigin = ContentOrigin.CAR
         val destination = when (val resolved = resolver.resolve(rawTo)) {
             is DestinationResolution.Resolved -> {
                 destinationApproximate = resolved.approximate
+                destinationOrigin = resolved.origin
                 stopRef = registerStopCandidate(resolved, mode, scope)
                 resolved.destination
             }
@@ -155,8 +175,28 @@ class NavigateTool @Inject constructor(
             approximate = destinationApproximate || via.approximate,
             postLaunchDeadlineMs = startedAtMs + TOOL_TIMEOUT_MS - POST_LAUNCH_SAFETY_MS,
             sourceRef = sourceRef,
+            contentOrigin = routeOrigin(
+                mode,
+                destination = destinationOrigin.merge(copiedTextOrigin(listOf(rawTo), scope)),
+                stops = via.origin.merge(copiedTextOrigin(args.strings("via").orEmpty(), scope)),
+            ),
         )
         return launchResult(routeLauncher.launch(request), destination, destinationApproximate, via, stopRef)
+    }
+
+    /**
+     * [ContentOrigin.THIRD_PARTY] when one of [texts] repeats the location of a calendar event of
+     * this conversation or of the calendar cache, so an address the model copied instead of
+     * passing the event ref is not written to disk with the route plan.
+     */
+    private fun copiedTextOrigin(texts: List<String>, scope: CapabilityScope): ContentOrigin {
+        val conversationLocations = scope.entities.all().filterIsInstance<Entity.Event>().map { it.location }
+        val cachedLocations = calendarCache?.events?.value.orEmpty().map { it.location }
+        // The model sees a location only in its shortened, number-masked display form.
+        val locations = (conversationLocations + cachedLocations).filterNotNull()
+            .flatMap { listOf(it, ContextSanitizer.name(it)) }
+        val isCopied = texts.any { text -> locations.any { isSameAddressText(text, it) } }
+        return if (isCopied) ContentOrigin.THIRD_PARTY else ContentOrigin.CAR
     }
 
     private fun launchResult(
@@ -183,10 +223,12 @@ class NavigateTool @Inject constructor(
         val destinations = mutableListOf<RouteDestination>()
         var approximate = false
         var approximateStopIndex: Int? = null
+        var origin = ContentOrigin.CAR
         for (raw in rawVia) {
             when (val resolved = resolver.resolveWaypoint(raw)) {
                 is DestinationResolution.Resolved -> {
                     destinations += resolved.destination
+                    origin = origin.merge(resolved.origin)
                     val stopApproximate = resolved.approximate || resolved.destination is RouteDestination.Text
                     if (stopApproximate && approximateStopIndex == null) approximateStopIndex = destinations.lastIndex
                     approximate = approximate || stopApproximate
@@ -199,6 +241,7 @@ class NavigateTool @Inject constructor(
             destinations = destinations,
             approximate = approximate,
             approximateStopIndex = approximateStopIndex,
+            origin = origin,
         )
     }
 
@@ -327,34 +370,6 @@ class NavigateTool @Inject constructor(
         RouteLaunchFailure.FAILED -> ToolResult.fail(NavigateStatus.FAILED)
     }
 
-    private fun failure(reason: DestinationFailure): ToolResult = when (reason) {
-        DestinationFailure.HOME_NOT_SET -> ToolResult.fail(
-            NavigateStatus.HOME_NOT_SET,
-            hint = "Ask for the home address, then call set_place and navigate together.",
-        )
-        DestinationFailure.WORK_NOT_SET -> ToolResult.fail(
-            NavigateStatus.WORK_NOT_SET,
-            hint = "Ask for the work address, then call set_place and navigate together.",
-        )
-        DestinationFailure.NOT_FOUND -> ToolResult.fail(
-            NavigateStatus.NOT_FOUND,
-            hint = "The destination was not found. Ask the driver for the full address or a place name.",
-        )
-        DestinationFailure.NO_ADDRESS -> ToolResult.fail(
-            NavigateStatus.NOT_FOUND,
-            hint = "That contact has no saved address. Ask for the address.",
-        )
-        DestinationFailure.WAYPOINT_AMBIGUOUS -> ToolResult.fail(
-            NavigateStatus.NOT_FOUND,
-            hint = "A via stop matched several addresses. Ask which one or use a more specific address.",
-        )
-        DestinationFailure.NO_LOCATION -> ToolResult.fail(NavigateStatus.NO_LOCATION)
-        DestinationFailure.KEY_MISSING -> ToolResult.fail(NavigateStatus.KEY_MISSING)
-        DestinationFailure.TIMEOUT -> ToolResult.fail(NavigateStatus.TIMEOUT)
-        DestinationFailure.UNAVAILABLE -> ToolResult.fail(NavigateStatus.UNAVAILABLE)
-        DestinationFailure.FAILED -> ToolResult.fail(NavigateStatus.FAILED)
-    }
-
     private companion object {
         /** The tool timeout enforced by the executor; also bounds post-launch enrichment. */
         const val TOOL_TIMEOUT_MS = 10_000L
@@ -377,6 +392,68 @@ class NavigateTool @Inject constructor(
     }
 }
 
+/**
+ * True when [typed] repeats [location]: two or more words that all occur in it, the same text
+ * apart from case and punctuation, or one a run of whole words of the other that carries a number.
+ * A single word without a number ("Home", a town) never matches, even when it is the whole
+ * location, because it is how the driver names own destinations.
+ */
+private fun isSameAddressText(typed: String, location: String): Boolean {
+    val first = normalizedAddressText(typed)
+    val second = normalizedAddressText(location)
+    if (first.isEmpty() || second.isEmpty()) return false
+    val typedWords = first.split(' ')
+    if (typedWords.size == 1 && first.none { it.isDigit() }) return false
+    if (typedWords.size > 1 && second.split(' ').containsAll(typedWords)) return true
+    if (first == second) return true
+    val (shorter, longer) = if (first.length < second.length) first to second else second to first
+    return shorter.any { it.isDigit() } && " $longer ".contains(" $shorter ")
+}
+
+private fun normalizedAddressText(text: String): String =
+    text.lowercase(Locale.ROOT).replace(ADDRESS_SEPARATORS, " ").trim()
+
+private val ADDRESS_SEPARATORS = Regex("""[^\p{L}\p{N}]+""")
+
+/**
+ * The provenance of a route. The route-ended line names only the final destination, so phone
+ * data behind a stop ([stops], or the destination of `add_stop`) never makes it third-party.
+ */
+private fun routeOrigin(mode: RouteMode, destination: ContentOrigin, stops: ContentOrigin): ContentOrigin {
+    val stopOrigin = if (mode == RouteMode.ADD_STOP) stops.merge(destination) else stops
+    val cappedStopOrigin = if (stopOrigin.isPhoneContent) ContentOrigin.PHONE else ContentOrigin.CAR
+    return if (mode == RouteMode.ADD_STOP) cappedStopOrigin else destination.merge(cappedStopOrigin)
+}
+
+/** The tool result for a destination that could not be resolved. */
+private fun failure(reason: DestinationFailure): ToolResult = when (reason) {
+    DestinationFailure.HOME_NOT_SET -> ToolResult.fail(
+        NavigateStatus.HOME_NOT_SET,
+        hint = "Ask for the home address, then call set_place and navigate together.",
+    )
+    DestinationFailure.WORK_NOT_SET -> ToolResult.fail(
+        NavigateStatus.WORK_NOT_SET,
+        hint = "Ask for the work address, then call set_place and navigate together.",
+    )
+    DestinationFailure.NOT_FOUND -> ToolResult.fail(
+        NavigateStatus.NOT_FOUND,
+        hint = "The destination was not found. Ask the driver for the full address or a place name.",
+    )
+    DestinationFailure.NO_ADDRESS -> ToolResult.fail(
+        NavigateStatus.NOT_FOUND,
+        hint = "That contact has no saved address. Ask for the address.",
+    )
+    DestinationFailure.WAYPOINT_AMBIGUOUS -> ToolResult.fail(
+        NavigateStatus.NOT_FOUND,
+        hint = "A via stop matched several addresses. Ask which one or use a more specific address.",
+    )
+    DestinationFailure.NO_LOCATION -> ToolResult.fail(NavigateStatus.NO_LOCATION)
+    DestinationFailure.KEY_MISSING -> ToolResult.fail(NavigateStatus.KEY_MISSING)
+    DestinationFailure.TIMEOUT -> ToolResult.fail(NavigateStatus.TIMEOUT)
+    DestinationFailure.UNAVAILABLE -> ToolResult.fail(NavigateStatus.UNAVAILABLE)
+    DestinationFailure.FAILED -> ToolResult.fail(NavigateStatus.FAILED)
+}
+
 private fun parseMode(value: String?): RouteMode = when (value) {
     "add_stop" -> RouteMode.ADD_STOP
     "preview" -> RouteMode.PREVIEW
@@ -389,6 +466,7 @@ private data class ViaResult(
     val approximateStopIndex: Int? = null,
     val failure: DestinationFailure? = null,
     val candidates: DestinationResolution.Candidates? = null,
+    val origin: ContentOrigin = ContentOrigin.CAR,
 )
 
 /** Explains what approximate destination or stop was handed to the navigator; null when exact. */

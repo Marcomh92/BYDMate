@@ -30,7 +30,9 @@ import javax.inject.Singleton
  * Only a PLAYING session with a readable token is paused; its package and session token are
  * remembered in memory. [resume] matches that exact package+token (never a null token), plays it
  * once its state is PAUSED, and briefly retries while a just-requested pause is still settling
- * (a short bounded retry, ~5 x 100 ms). Nothing is persisted: after process death a paused player
+ * (a short bounded retry, ~5 x 100 ms). A [pause] that finds the remembered session still
+ * reporting PAUSED after a play() was sent does not trust that stale sample: it sends a fresh
+ * pause instead. Nothing is persisted: after process death a paused player
  * stays paused (the user presses play), matching the fail-closed principle for unknown playback
  * state.
  */
@@ -62,9 +64,15 @@ class MediaSessionPauser @Inject constructor(
     // Bumped by every pause()/resume() request; a retry from an older request aborts before
     // touching the transport controls.
     private var resumeEpoch = 0
+    // True once a play() was sent for the remembered target since the last pause() began: the
+    // player can keep reporting STATE_PAUSED until that asynchronous play lands, so a pause must
+    // not trust that stale state. Guarded by [lock]; reset when a pause starts or the remembered
+    // target is cleared.
+    private var playSentSincePause = false
 
     override fun pause(): Boolean {
         val previous: Pair<String?, MediaSession.Token?>
+        val playInFlight: Boolean
         val epoch: Int
         synchronized(lock) {
             resumeEpoch++
@@ -72,8 +80,10 @@ class MediaSessionPauser @Inject constructor(
             resumeJob?.cancel()
             resumeJob = null
             previous = pausedPackage to pausedToken
+            playInFlight = playSentSincePause
             pausedPackage = null
             pausedToken = null
+            playSentSincePause = false
         }
         val all = runCatching { activeControllers() }.getOrDefault(emptyList())
         val candidates = all.filterNot { isIdleStockSession(it) }
@@ -86,7 +96,7 @@ class MediaSessionPauser @Inject constructor(
             return false
         }
         if (target.playbackState?.state != PlaybackState.STATE_PLAYING) {
-            if (keepAlreadyPaused(previous, all, epoch)) {
+            if (keepAlreadyPaused(previous, all, epoch, playInFlight)) {
                 Log.i(TAG, "pause: ${target.packageName} is already paused, keeping the pause")
                 return true
             }
@@ -107,6 +117,7 @@ class MediaSessionPauser @Inject constructor(
             if (resumeEpoch != epoch) return false
             pausedPackage = target.packageName
             pausedToken = token
+            playSentSincePause = false
             true
         }
         if (!remembered) return false
@@ -149,13 +160,21 @@ class MediaSessionPauser @Inject constructor(
                 // arriving mid-retry cannot be overtaken by this play() call.
                 val resumed = synchronized(lock) {
                     if (!isCurrentLocked(pkg, token, epoch)) return
-                    runCatching { sendResume(target) }.getOrDefault(false)
+                    // Marked before the transport call: a pause() that runs before this play()
+                    // lands (a thread waiting on the lock, or a transport stub re-entering the
+                    // pauser) must see the play as in flight and re-pause rather than accept the
+                    // stale STATE_PAUSED sample.
+                    playSentSincePause = true
+                    val sent = runCatching { sendResume(target) }.getOrDefault(false)
+                    if (!sent && isCurrentLocked(pkg, token, epoch)) playSentSincePause = false
+                    sent
                 }
                 if (resumed) {
-                    if (clearRemembered(pkg, token, epoch)) {
-                        Log.i(TAG, "resume: $pkg resumed=true")
-                        Trace.event(TraceArea.VOICE, "media-resume", "pkg" to pkg, "ok" to true)
-                    }
+                    // Traced whenever play() went out, even when a pause() already superseded
+                    // this epoch so clearRemembered() below refuses to clear its target.
+                    Log.i(TAG, "resume: $pkg resumed=true")
+                    Trace.event(TraceArea.VOICE, "media-resume", "pkg" to pkg, "ok" to true)
+                    clearRemembered(pkg, token, epoch)
                 } else {
                     scheduleRetryOrGiveUp(pkg, token, attempt, epoch, "play-failed")
                 }
@@ -217,10 +236,18 @@ class MediaSessionPauser @Inject constructor(
     private fun isCurrentLocked(pkg: String, token: MediaSession.Token, epoch: Int): Boolean =
         resumeEpoch == epoch && pausedPackage == pkg && pausedToken == token
 
+    /**
+     * True when the target remembered by the previous [pause] should stay remembered: it still
+     * reports STATE_PAUSED and no play() is in flight for it. A play() sent since that pause may
+     * not have reached the player yet (the player still reports STATE_PAUSED), so that stale
+     * sample is not accepted: a fresh pause is sent and verified instead, and the target stays
+     * remembered only when that transport call succeeded under the current [epoch].
+     */
     private fun keepAlreadyPaused(
         previous: Pair<String?, MediaSession.Token?>,
         controllers: List<MediaController>,
         epoch: Int,
+        playInFlight: Boolean,
     ): Boolean {
         val pkg = previous.first ?: return false
         val token = previous.second ?: return false
@@ -229,12 +256,39 @@ class MediaSessionPauser @Inject constructor(
                 runCatching { controller.sessionToken }.getOrNull() == token
         } ?: return false
         if (target.playbackState?.state != PlaybackState.STATE_PAUSED) return false
+        if (playInFlight) return repauseInFlightPlay(target, pkg, token, epoch)
         return synchronized(lock) {
             if (resumeEpoch != epoch) return false
             pausedPackage = pkg
             pausedToken = token
+            playSentSincePause = false
             true
         }
+    }
+
+    /**
+     * Sends a fresh pause to a player whose play() from [resume] is still in flight. Reports true
+     * only when the transport accepted the pause and the pause request [epoch] is still current;
+     * the target is then remembered again so a later resume still plays it.
+     */
+    private fun repauseInFlightPlay(
+        target: MediaController,
+        pkg: String,
+        token: MediaSession.Token,
+        epoch: Int,
+    ): Boolean {
+        if (!sendPause(target)) return false
+        val remembered = synchronized(lock) {
+            if (resumeEpoch != epoch) return false
+            pausedPackage = pkg
+            pausedToken = token
+            playSentSincePause = false
+            true
+        }
+        if (!remembered) return false
+        Log.i(TAG, "pause: re-paused $pkg over an in-flight resume")
+        Trace.event(TraceArea.VOICE, "media-pause", "pkg" to pkg)
+        return true
     }
 
     private fun clearRemembered(pkg: String, token: MediaSession.Token, epoch: Int): Boolean =
@@ -242,6 +296,7 @@ class MediaSessionPauser @Inject constructor(
             if (!isCurrentLocked(pkg, token, epoch)) return false
             pausedPackage = null
             pausedToken = null
+            playSentSincePause = false
             resumeJob?.cancel()
             resumeJob = null
             true

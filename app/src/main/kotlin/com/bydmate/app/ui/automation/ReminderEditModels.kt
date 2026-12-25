@@ -38,6 +38,7 @@ internal const val REMINDER_MAX_ODOMETER_KM = 2_000_000
 internal const val REMINDER_DONE_RETENTION_MS = 7L * 86_400_000L
 
 private const val WEEKDAY_ALL_MASK = 0x7F
+private const val MINUTE_STEP = 5
 
 private val EDIT_DATE_FORMAT: DateTimeFormatter =
     DateTimeFormatter.ofPattern("uuuu-MM-dd").withResolverStyle(ResolverStyle.STRICT)
@@ -93,6 +94,10 @@ internal sealed interface ReminderEditCheck {
  * The editable form of one reminder row, owned by `RemindersViewModel` while the edit dialog is
  * open. Text fields hold what the driver typed; [validateReminderEdit] turns the draft into a
  * [ReminderEditPlan].
+ *
+ * `stored*` fields remember what the row held when the dialog opened, so the save path can tell
+ * an unchanged phone series (`storedRrule`, `storedRepeat`, `storedDateText`) from an edited one
+ * without relying on the regenerated rule text.
  */
 // ReminderEditDraft is public because the public RemindersViewModel exposes it in its state.
 data class ReminderEditDraft(
@@ -110,7 +115,36 @@ data class ReminderEditDraft(
     val placeId: Long?,
     val radiusText: String,
     val valueText: String,
+    val storedDateText: String = dateText,
+    val storedRepeat: ReminderRepeat = repeat,
+    val storedRrule: String? = null,
+    val storedDaysMask: Int = daysMask,
 ) {
+    /** True when the edited row was a repeating series on the phone. */
+    val isStoredSeries: Boolean
+        get() = !storedRrule.isNullOrBlank() && storedRepeat.isTimeRepeat && family == ReminderEditFamily.TIME
+
+    /** True when the wall-clock date differs from the stored one. */
+    val dateChanged: Boolean
+        get() = dateText.trim() != storedDateText.trim()
+
+    /**
+     * True when saving recreates the reminder on the phone: LP.9 cannot move a series to another
+     * local date, so a changed date on a stored series becomes a new series and removes the old one.
+     */
+    val seriesDateChanged: Boolean
+        get() = isStoredSeries && dateChanged
+
+    /**
+     * True when the driver changed the repeat selection or the weekly day set. A text or time edit
+     * keeps the stored rule untouched, so the phone's own rule is never rebuilt from a partial view.
+     */
+    fun repeatSelectionChanged(): Boolean {
+        if (repeat != storedRepeat) return true
+        if (repeat != ReminderRepeat.WEEKLY || family != ReminderEditFamily.TIME) return false
+        return (daysMask and WEEKDAY_ALL_MASK) != (storedDaysMask and WEEKDAY_ALL_MASK)
+    }
+
     /**
      * The weekday mask the dialog shows as selected chips. A car or place reminder with an empty
      * mask runs every day; a weekly time reminder always repeats on its start weekday (its RRULE
@@ -128,6 +162,48 @@ data class ReminderEditDraft(
     fun toggleWeekday(day: DayOfWeek): ReminderEditDraft {
         val bit = RecurrenceEvaluator.weekdayBit(day)
         return copy(daysMask = (displayDaysMask() xor bit) and WEEKDAY_ALL_MASK)
+    }
+
+    /**
+     * A series turned into a one-time reminder without touching the date shows the series start,
+     * which has usually passed: returns this draft on the series' next occurrence after [nowMs].
+     * Any other draft, and a series the car cannot evaluate or that has ended, is returned as is.
+     */
+    fun onNextOccurrence(zone: ZoneId, nowMs: Long): ReminderEditDraft {
+        if (!isStoredSeries || repeat != ReminderRepeat.ONCE || dateChanged) return this
+        if (RecurrenceEvaluator.parse(storedRrule) == null) return this
+        val date = parseDate(dateText.trim()) ?: return this
+        val time = parseTime(timeText.trim()) ?: return this
+        val atMs = date.atTime(time).atZone(zone).toInstant().toEpochMilli()
+        val next = RecurrenceEvaluator.nextFor(atMs, storedRrule, nowMs, zone) ?: return this
+        return copy(dateText = EDIT_DATE_FORMAT.format(Instant.ofEpochMilli(next).atZone(zone)))
+    }
+
+    /** Moves the wall-clock date by [days] days; an unparsable date leaves the draft unchanged. */
+    fun shiftDate(days: Long): ReminderEditDraft {
+        val date = parseDate(dateText.trim()) ?: return this
+        return copy(dateText = EDIT_DATE_FORMAT.format(date.plusDays(days)))
+    }
+
+    /** Moves the wall-clock time by [hours] hours and [minutes] minutes, wrapping at midnight. */
+    fun shiftTime(hours: Long = 0, minutes: Long = 0): ReminderEditDraft {
+        val time = parseTime(timeText.trim()) ?: return this
+        return copy(timeText = EDIT_TIME_FORMAT.format(time.plusHours(hours).plusMinutes(minutes)))
+    }
+
+    /**
+     * Moves the time to the next multiple of five minutes later ([direction] 1) or earlier (-1),
+     * so every round time can be reached from any stored one.
+     */
+    fun stepMinutes(direction: Int): ReminderEditDraft {
+        val time = parseTime(timeText.trim()) ?: return this
+        val past = time.minute % MINUTE_STEP
+        val delta = when {
+            direction > 0 -> MINUTE_STEP - past
+            past == 0 -> -MINUTE_STEP
+            else -> -past
+        }
+        return shiftTime(minutes = delta.toLong())
     }
 
     /** Bit of the start date's weekday, or null when [dateText] is not a valid date yet. */
@@ -149,21 +225,31 @@ data class ReminderEditDraft(
             val storedDays = row.daysMask.takeIf { it != 0 }
                 ?: rule?.byDay?.takeIf { it.isNotEmpty() }?.let { RecurrenceEvaluator.weekdayMask(it) }
                 ?: 0
+            val draftDays = if (family == ReminderEditFamily.CAR_PLACE || repeat == ReminderRepeat.WEEKLY) {
+                storedDays
+            } else {
+                0
+            }
+            val dateText = at?.toLocalDate()?.toString().orEmpty()
             return ReminderEditDraft(
                 rowId = row.id,
                 family = family,
                 kind = if (family == ReminderEditFamily.TIME) ReminderKind.TIME else row.kindEnum() ?: ReminderKind.ARRIVE,
                 text = row.text,
-                dateText = at?.toLocalDate()?.toString().orEmpty(),
+                dateText = dateText,
                 timeText = at?.toLocalTime()?.format(EDIT_TIME_FORMAT).orEmpty(),
                 repeat = repeat,
-                daysMask = if (family == ReminderEditFamily.CAR_PLACE || repeat == ReminderRepeat.WEEKLY) storedDays else 0,
+                daysMask = draftDays,
                 label = row.label.orEmpty(),
                 lat = row.lat,
                 lon = row.lon,
                 placeId = row.placeId,
                 radiusText = row.radiusM?.toString().orEmpty(),
                 valueText = row.value?.toString().orEmpty(),
+                storedDateText = dateText,
+                storedRepeat = repeat,
+                storedRrule = row.rrule,
+                storedDaysMask = draftDays,
             )
         }
     }
@@ -176,9 +262,12 @@ data class ReminderEditDraft(
  * odometer value range.
  *
  * A one-time time reminder must be in the future unless it keeps its stored time
- * ([previousAtMs]); a repeating time reminder keeps its original anchor (which may be in the
- * past after the first occurrence) and must have a later occurrence (`ReminderEditError.TIME_PAST`
- * otherwise). A `weekly` time reminder always includes its start weekday in its day mask.
+ * ([previousAtMs]) and was not a series before; a repeating time reminder keeps its original
+ * anchor (which may be in the past after the first occurrence) and must have a later occurrence
+ * (`ReminderEditError.TIME_PAST` otherwise). A `weekly` time reminder always includes its start
+ * weekday in its day mask. The stored `rrule` is kept while neither the repeat selection nor the
+ * date changed, also when the car cannot evaluate it; a changed date on a stored series rebuilds
+ * the rule for the new date.
  */
 internal fun validateReminderEdit(
     draft: ReminderEditDraft,
@@ -209,24 +298,19 @@ private fun validateTimeDraft(
     val atMs = date.atTime(time).atZone(zone).toInstant().toEpochMilli()
     val repeat = draft.repeat.takeIf { it.isTimeRepeat } ?: ReminderRepeat.ONCE
     val startDay = date.dayOfWeek
-    val weekendStart = startDay == DayOfWeek.SATURDAY || startDay == DayOfWeek.SUNDAY
-    if (repeat == ReminderRepeat.WEEKDAYS && weekendStart) {
+    if (repeat == ReminderRepeat.WEEKDAYS && isWeekend(startDay)) {
         return ReminderEditCheck.Invalid(ReminderEditError.WEEKDAYS_START)
     }
-    // A weekly time reminder always includes its start weekday, matching the RRULE the
-    // evaluator builds and the contract of the `reminders` tool.
-    val daysMask = if (repeat == ReminderRepeat.WEEKLY) {
-        (draft.daysMask or RecurrenceEvaluator.weekdayBit(startDay)) and WEEKDAY_ALL_MASK
-    } else {
-        0
-    }
-    val rrule = RecurrenceEvaluator.rruleFor(repeat, daysMask, atMs, zone)
+    val daysMask = weeklyDaysMask(draft, repeat, startDay)
+    val rrule = timeRule(draft, repeat, daysMask, atMs, zone)
     // A repeating series keeps its original (possibly past) anchor; a one-time reminder and a
     // moved occurrence must be in the future.
-    val movedPastOnce = repeat == ReminderRepeat.ONCE && atMs <= nowMs && atMs != previousAtMs
-    val repeatingExhausted =
-        repeat.isTimeRepeat && RecurrenceEvaluator.nextFor(atMs, rrule, nowMs, zone) == null
-    if (movedPastOnce || repeatingExhausted) {
+    val once = repeat == ReminderRepeat.ONCE && rrule == null
+    val keepsStoredTime = atMs == previousAtMs && !draft.isStoredSeries
+    if (once && atMs <= nowMs && !keepsStoredTime) {
+        return ReminderEditCheck.Invalid(ReminderEditError.TIME_PAST)
+    }
+    if (isRepeatingExhausted(repeat, atMs, rrule, nowMs, zone)) {
         return ReminderEditCheck.Invalid(ReminderEditError.TIME_PAST)
     }
     return ReminderEditCheck.Ready(
@@ -240,6 +324,49 @@ private fun validateTimeDraft(
             rrule = rrule,
         )
     )
+}
+
+private fun isWeekend(day: DayOfWeek): Boolean =
+    day == DayOfWeek.SATURDAY || day == DayOfWeek.SUNDAY
+
+/** A weekly time reminder always includes its start weekday, matching the RRULE the contract builds. */
+private fun weeklyDaysMask(draft: ReminderEditDraft, repeat: ReminderRepeat, startDay: DayOfWeek): Int =
+    if (repeat == ReminderRepeat.WEEKLY) {
+        (draft.daysMask or RecurrenceEvaluator.weekdayBit(startDay)) and WEEKDAY_ALL_MASK
+    } else {
+        0
+    }
+
+/**
+ * Keeps the phone's stored rule while neither the repeat selection nor the date changed, so a
+ * text or time edit never rebuilds (and overwrites) a rule the phone owns. A rule the car cannot
+ * evaluate is kept even when the dialog can only show it as `once`.
+ */
+private fun timeRule(
+    draft: ReminderEditDraft,
+    repeat: ReminderRepeat,
+    daysMask: Int,
+    atMs: Long,
+    zone: ZoneId,
+): String? {
+    val storedRule = draft.storedRrule?.trim()?.takeIf { it.isNotEmpty() }
+    if (storedRule != null && !draft.repeatSelectionChanged() && !draft.dateChanged) {
+        if (repeat.isTimeRepeat || RecurrenceEvaluator.parse(storedRule) == null) return storedRule
+    }
+    if (!repeat.isTimeRepeat) return null
+    return RecurrenceEvaluator.rruleFor(repeat, daysMask, atMs, zone)
+}
+
+private fun isRepeatingExhausted(
+    repeat: ReminderRepeat,
+    atMs: Long,
+    rrule: String?,
+    nowMs: Long,
+    zone: ZoneId,
+): Boolean {
+    // The car cannot tell when a rule it can't evaluate ends.
+    if (!repeat.isTimeRepeat || RecurrenceEvaluator.parse(rrule) == null) return false
+    return RecurrenceEvaluator.nextFor(atMs, rrule, nowMs, zone) == null
 }
 
 @Suppress("CyclomaticComplexMethod") // one branch per car and place trigger kind

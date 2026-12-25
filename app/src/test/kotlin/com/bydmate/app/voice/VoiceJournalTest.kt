@@ -1,5 +1,6 @@
 package com.bydmate.app.voice
 
+import com.bydmate.app.assistant.core.PhoneContentPolicy
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -178,6 +179,90 @@ class VoiceJournalTest {
         queued.forEach { it.run() }
         assertEquals(listOf("c"), journal.entries.value.map { it.transcript })
         assertEquals(listOf("c"), journal(file).entries.value.map { it.transcript })
+    }
+
+    // --- Sessions and link events have separate caps (link H2) ---
+
+    private fun linkEntry(index: Int) = entry("link op$index").copy(
+        route = VoiceJournalEntry.Route.REFUSED,
+        command = "link:op$index",
+    )
+
+    @Test fun `a burst of link events never pushes the voice sessions out`() {
+        val file = File(tmp.root, VoiceJournal.FILE_NAME)
+        val journal = journal(file)
+        repeat(VoiceJournal.MAX) { journal.add(entry("cmd$it")) }
+        repeat(100) { journal.add(linkEntry(it)) }
+
+        for (entries in listOf(journal.entries.value, journal(file).entries.value)) {
+            val (links, sessions) = entries.partition { it.command?.startsWith("link:") == true }
+            assertEquals(VoiceJournal.MAX, sessions.size)
+            assertEquals(VoiceJournal.MAX_LINK, links.size)
+            assertEquals("the newest link events are kept", "link:op99", links.first().command)
+        }
+    }
+
+    @Test fun `omitting a phone turn leaves the content-free link events readable`() {
+        val journal = VoiceJournal()
+        journal.add(entry("send Anna a message"))
+        journal.add(linkEntry(1))
+
+        journal.omitLinkContent(sinceMs = 0L)
+
+        assertEquals(
+            listOf("link op1", PhoneContentPolicy.OMITTED),
+            journal.entries.value.map { it.transcript },
+        )
+    }
+
+    // --- Held assistant entries stay redacted on disk until their turn commits (privacy H3) ---
+
+    private fun held(transcript: String, atMs: Long) = entry(transcript).copy(
+        timestampMs = atMs,
+        route = VoiceJournalEntry.Route.AGENT,
+        held = true,
+    )
+
+    private fun textsOnDisk(file: File): List<String> =
+        org.json.JSONArray(file.readText()).let { array ->
+            (0 until array.length()).map { array.getJSONObject(it).getString("heard") }
+        }
+
+    @Test fun `a held entry is written redacted and only a clean commit writes its words`() {
+        val file = File(tmp.root, VoiceJournal.FILE_NAME)
+        val journal = journal(file)
+
+        journal.add(held("how is the charge", atMs = 100_000L))
+        assertEquals(listOf(PhoneContentPolicy.OMITTED), textsOnDisk(file))
+
+        PhoneContentPolicy.notifyTurnCommitted(100_500L, false)
+        assertEquals(listOf("how is the charge"), textsOnDisk(file))
+    }
+
+    @Test fun `a phone-content commit never writes the words`() {
+        val file = File(tmp.root, VoiceJournal.FILE_NAME)
+        val journal = journal(file)
+        journal.add(held("tell Anna I am late", atMs = 100_000L))
+
+        PhoneContentPolicy.notifyTurnCommitted(100_500L, true)
+
+        assertEquals(listOf(PhoneContentPolicy.OMITTED), textsOnDisk(file))
+        assertEquals(PhoneContentPolicy.OMITTED, journal.entries.value.single().transcript)
+    }
+
+    @Test fun `a turn releases neither a later utterance nor a superseded older one`() {
+        val file = File(tmp.root, VoiceJournal.FILE_NAME)
+        val journal = journal(file)
+        journal.add(held("superseded dictation", atMs = 10_000L))
+        journal.add(held("this turn", atMs = 99_000L))
+        journal.add(held("spoken after the turn began", atMs = 101_000L))
+
+        journal.release(turnStartMs = 100_000L)
+
+        assertEquals(
+            listOf(PhoneContentPolicy.OMITTED, "this turn", PhoneContentPolicy.OMITTED),
+            textsOnDisk(file),
+        )
     }
 
     @Test fun `sessions added before the read finishes stay first`() {

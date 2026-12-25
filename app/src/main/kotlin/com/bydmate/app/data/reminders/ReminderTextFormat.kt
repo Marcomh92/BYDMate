@@ -1,5 +1,6 @@
 package com.bydmate.app.data.reminders
 
+import com.bydmate.app.data.local.entity.ReminderEntity
 import java.time.DayOfWeek
 import java.time.Instant
 import java.time.ZoneId
@@ -58,16 +59,30 @@ object ReminderTextFormat {
         ReminderKind.ODOMETER -> "at ${fields.value ?: 0} km"
     }
 
-    /** The `where` field of a reminder entity: `phone calendar` for a time reminder, else null. */
+    /**
+     * The `where` field of a reminder entity, derived from [row]: `phone calendar` for a time
+     * reminder linked to its phone item, `car only` for a time reminder kept in the car (created
+     * while the phone was unreachable), and null for the other car triggers.
+     */
+    fun where(row: ReminderEntity): String? = when {
+        row.kindEnum() != ReminderKind.TIME -> null
+        row.calendarEventId != null -> "phone calendar"
+        else -> "car only"
+    }
+
+    /**
+     * The kind-only form of [where]: assumes a time reminder is linked to the phone, so it cannot
+     * label a car-only one. Kept for callers that only know the kind; prefer [where] with the row.
+     */
     fun where(kind: ReminderKind): String? = if (kind == ReminderKind.TIME) "phone calendar" else null
 
     /**
      * The `where` value of a proposal's normalized arguments (Section 4.12 `ProposalArguments`):
-     * `phone calendar` for a time reminder, the place label for an arrive or leave reminder, and
-     * null for the other car triggers.
+     * `phone calendar` for a time reminder (`car only` when [carOnly]), the place label for an
+     * arrive or leave reminder, and null for the other car triggers.
      */
-    fun proposalWhere(kind: ReminderKind, label: String?): String? = when (kind) {
-        ReminderKind.TIME -> "phone calendar"
+    fun proposalWhere(kind: ReminderKind, label: String?, carOnly: Boolean = false): String? = when (kind) {
+        ReminderKind.TIME -> if (carOnly) "car only" else "phone calendar"
         ReminderKind.ARRIVE, ReminderKind.LEAVE -> label?.trim()?.takeIf { it.isNotEmpty() }
         else -> null
     }

@@ -18,6 +18,7 @@ import com.bydmate.app.assistant.core.dialString
 import com.bydmate.app.assistant.ports.DialOutcome
 import com.bydmate.app.assistant.ports.DialPreflight
 import com.bydmate.app.assistant.ports.DialerPort
+import com.bydmate.app.assistant.signals.CallActivityProbe
 import dagger.hilt.android.qualifiers.ApplicationContext
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -46,6 +47,10 @@ import kotlinx.coroutines.CancellationException
  * the dialer is unavailable and [preflight] returns [DialPreflight.Failed], so the call fails
  * in the turn instead of announcing a call that cannot happen. Logs carry static messages only;
  * the number never enters a log line.
+ *
+ * While a call is already active ([CallActivityProbe.inCall]), neither [preflight] nor [dial]
+ * reaches a call starter: both open the dial screen only and never auto-dial into the running
+ * call (plan CLL-12).
  */
 @Singleton
 class DialerService @Inject constructor(
@@ -55,6 +60,7 @@ class DialerService @Inject constructor(
 
     override suspend fun preflight(number: String): DialPreflight {
         val dialNumber = dialString(number) ?: return DialPreflight.Failed
+        if (CallActivityProbe.inCall()) return preflightDialScreen(dialNumber)
         return if (starters.resolve() is BydBtCallStarter) {
             preflightByd(dialNumber)
         } else {
@@ -65,6 +71,7 @@ class DialerService @Inject constructor(
     @Suppress("TooGenericExceptionCaught") // a throwing starter must report a failed call, never fake success
     override suspend fun dial(number: String): DialOutcome {
         val dialNumber = dialString(number) ?: return DialOutcome.Failed
+        if (CallActivityProbe.inCall()) return openDialScreen(dialNumber)
         val outcome = try {
             starters.resolve().start(dialNumber)
         } catch (cancelled: CancellationException) {
@@ -115,6 +122,20 @@ class DialerService @Inject constructor(
     private fun preflightDialScreen(dialNumber: String): DialPreflight {
         val dial = Intent(Intent.ACTION_DIAL, telUri(dialNumber))
         return if (context.isResolvable(dial)) DialPreflight.DialScreenOnly else DialPreflight.Failed
+    }
+
+    /** Opens the dial screen only, for a call request while another call is already active (CLL-12). */
+    private fun openDialScreen(dialNumber: String): DialOutcome {
+        val dial = Intent(Intent.ACTION_DIAL, telUri(dialNumber)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val opened = runCatching {
+            context.startActivity(dial)
+            true
+        }.onFailure { error ->
+            Log.w(TAG, "dial screen launch failed: ${error.javaClass.simpleName}")
+        }.getOrDefault(false)
+        if (!opened) return DialOutcome.Failed
+        Log.i(TAG, "dial screen opened during active call")
+        return DialOutcome.DialOpened
     }
 
     /** BYD starter: dial screen must resolve; direct dial adds call-state, idle-line and receiver checks. */

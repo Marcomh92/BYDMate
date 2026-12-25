@@ -100,11 +100,15 @@ enum class UnavailableReason(val wire: String) {
     }
 }
 
-/** LP.9 `failed` reasons (`detail.reason`). */
+/** LP.9 `failed` reasons (`detail.reason`); the calendar edit refusals are plan CAL-17. */
 enum class FailedReason(val wire: String) {
     LINK_REJECTED(ContractNames.REASON_LINK_REJECTED),
     RADIO_ERROR(ContractNames.REASON_RADIO_ERROR),
     TIMEOUT(ContractNames.REASON_TIMEOUT),
+    SERIES_NOT_SYNCED(ContractNames.REASON_SERIES_NOT_SYNCED),
+    SERIES_HAS_EXCEPTIONS(ContractNames.REASON_SERIES_HAS_EXCEPTIONS),
+    SERIES_HAS_RDATE(ContractNames.REASON_SERIES_HAS_RDATE),
+    CALENDAR_NOT_SYNCED(ContractNames.REASON_CALENDAR_NOT_SYNCED),
     ;
 
     companion object {

@@ -1,0 +1,124 @@
+{
+  "note": "Hand-written, invented seed data for the strict FakePhoneServer. It is not evidence of wire compatibility; that is phone-transcript.json.",
+  "seed": {
+    "status": {
+      "phone_app": "BYDMate Link",
+      "phone_version": "1.0.0",
+      "proto_minor": 0,
+      "android_sdk": 36,
+      "now_ms": 1797638400000,
+      "tz": "Europe/Amsterdam",
+      "capabilities": {
+        "messages": { "version": 1, "state": "ready" },
+        "sms": { "version": 1, "state": "ready" },
+        "contacts": { "version": 1, "state": "ready" },
+        "calendar": { "version": 1, "state": "ready" },
+        "calls": { "version": 1, "state": "ready" },
+        "call_log": { "version": 1, "state": "needs_permission", "missing": ["call_log"] },
+        "call_control": { "version": 1, "state": "needs_permission", "missing": ["answer_calls"] }
+      },
+      "setup": { "auto_start": true, "notification_access": true }
+    },
+    "calendars": [
+      { "calendar_id": "cal-1", "name": "Invented", "account_name": "invented@example.invalid", "account_type": "invented", "writable": true, "visible": true, "primary": true },
+      { "calendar_id": "cal-ro", "name": "Invented Read Only", "account_name": "invented@example.invalid", "account_type": "invented", "writable": false, "visible": true, "primary": false }
+    ],
+    "events": [
+      {
+        "event_id": "evt-weekly", "calendar_id": "cal-1", "title": "Invented weekly",
+        "begin_ms": 1797840000000, "end_ms": 1797841800000, "all_day": false, "tz": "Europe/Amsterdam",
+        "online": false, "status": "confirmed", "self_status": "organizer",
+        "organizer": { "self": true },
+        "attendees": [], "attendee_count": 0, "recurring": true, "rrule": "FREQ=WEEKLY;BYDAY=MO",
+        "availability": "busy", "kind": "event", "has_notes": false,
+        "occurrences_ms": [1797840000000, 1798444800000]
+      },
+      {
+        "event_id": "evt-single", "calendar_id": "cal-1", "title": "Invented single",
+        "begin_ms": 1798016400000, "end_ms": 1798020000000, "all_day": false, "tz": "Europe/Amsterdam",
+        "location": "Invented Street 1", "online": false, "status": "confirmed", "self_status": "organizer",
+        "organizer": { "self": true },
+        "attendees": [], "attendee_count": 0, "recurring": false,
+        "availability": "busy", "alert_min": 15, "kind": "event", "has_notes": true, "notes": "Invented notes",
+        "occurrences_ms": [1798016400000]
+      },
+      {
+        "event_id": "evt-notmine", "calendar_id": "cal-1", "title": "Invented invitation",
+        "begin_ms": 1798020000000, "end_ms": 1798021800000, "all_day": false, "tz": "Europe/Amsterdam",
+        "online": false, "status": "confirmed", "self_status": "invited",
+        "organizer": { "self": false, "name": "Invented Other" },
+        "attendees": [], "attendee_count": 0, "recurring": false,
+        "availability": "busy", "kind": "event", "has_notes": false,
+        "occurrences_ms": [1798020000000]
+      },
+      {
+        "event_id": "evt-team", "calendar_id": "cal-1", "title": "Invented team",
+        "begin_ms": 1798023600000, "end_ms": 1798025400000, "all_day": false, "tz": "Europe/Amsterdam",
+        "online": false, "status": "confirmed", "self_status": "organizer",
+        "organizer": { "self": true },
+        "attendees": [{ "name": "Invented Guest", "self": false, "status": "accepted" }],
+        "attendee_count": 1, "recurring": false,
+        "availability": "busy", "kind": "event", "has_notes": false,
+        "occurrences_ms": [1798023600000]
+      },
+      {
+        "event_id": "evt-ro", "calendar_id": "cal-ro", "title": "Invented read only event",
+        "begin_ms": 1798027200000, "end_ms": 1798030800000, "all_day": false, "tz": "Europe/Amsterdam",
+        "online": false, "status": "confirmed", "self_status": "organizer",
+        "organizer": { "self": true },
+        "attendees": [], "attendee_count": 0, "recurring": false,
+        "availability": "busy", "kind": "event", "has_notes": false,
+        "occurrences_ms": [1798027200000]
+      },
+      {
+        "event_id": "evt-allday", "calendar_id": "cal-1", "title": "Invented all day",
+        "begin_ms": 1798070400000, "end_ms": 1798156800000, "all_day": true,
+        "online": false, "status": "confirmed", "self_status": "organizer",
+        "organizer": { "self": true },
+        "attendees": [], "attendee_count": 0, "recurring": false,
+        "availability": "busy", "kind": "event", "has_notes": false,
+        "occurrences_ms": [1798070400000]
+      }
+    ],
+    "threads": [
+      {
+        "thread_id": "t-reply", "app": "com.whatsapp", "app_label": "WhatsApp", "group": false,
+        "title": "Invented Person",
+        "sender": { "name": "Invented Person", "number": "+31612345678", "e164": "+31612345678" },
+        "messages": [{ "ts_ms": 1797638460000, "from": "Invented Person", "text": "Invented hello" }],
+        "can_reply": true, "can_mark_read": true
+      },
+      {
+        "thread_id": "t-noreply", "app": "com.whatsapp", "app_label": "WhatsApp", "group": false,
+        "title": "Invented NoReply",
+        "sender": { "name": "Invented NoReply", "number": "+31201234567", "e164": "+31201234567" },
+        "messages": [{ "ts_ms": 1797638460000, "from": "Invented NoReply", "text": "Invented no reply" }],
+        "can_reply": false, "can_mark_read": false
+      },
+      {
+        "thread_id": "t-group", "app": "com.whatsapp", "app_label": "WhatsApp", "group": true,
+        "title": "Invented Group",
+        "messages": [{ "ts_ms": 1797638460000, "from": "Invented Guest", "text": "Invented group hello" }],
+        "can_reply": true, "can_mark_read": true
+      }
+    ],
+    "contacts": [
+      {
+        "contact_id": "c-1", "name": "Invented Person",
+        "numbers": [{ "number": "+31612345678", "e164": "+31612345678", "type": "mobile", "primary": true }]
+      },
+      {
+        "contact_id": "c-2", "name": "Invented Other",
+        "numbers": [{ "number": "+31201234567", "e164": "+31201234567", "type": "work", "primary": true }]
+      }
+    ],
+    "calls": [
+      { "call_id": "call-1", "type": "missed", "number": "+31612345678", "e164": "+31612345678", "name": "Invented Person", "contact_id": "c-1", "ts_ms": 1797638000000, "duration_s": 0, "new": true },
+      { "call_id": "call-2", "type": "incoming", "number": "+31201234567", "name": "Invented Other", "ts_ms": 1797637000000, "duration_s": 65, "new": false }
+    ],
+    "apps": [
+      { "app": "com.whatsapp", "app_label": "WhatsApp", "installed": true, "allowed": true },
+      { "app": "com.example.invented", "app_label": "Invented", "installed": false, "allowed": false }
+    ]
+  }
+}

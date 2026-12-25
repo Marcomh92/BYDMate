@@ -1,6 +1,7 @@
 package com.bydmate.app.assistant.ports
 
 import com.bydmate.app.agent.place.AddressPrecision
+import com.bydmate.app.assistant.core.ContentOrigin
 
 /** One route action for [RouteLauncherPort.launch]. */
 data class RouteLaunchRequest(
@@ -36,6 +37,8 @@ data class RouteLaunchRequest(
      * the route. Ignored for modes other than [RouteMode.START].
      */
     val sourceRef: String? = null,
+    /** Provenance of the destination data (D-9): phone routes are scrubbed before persistence. */
+    val contentOrigin: ContentOrigin = ContentOrigin.CAR,
 )
 
 /** Why a route action failed. */

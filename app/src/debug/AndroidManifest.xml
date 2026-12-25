@@ -1,11 +1,37 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <application>
-        <!-- Debug-only QA harness for the P2-U3 card templates; never merged into release builds. -->
+        <!-- Debug-only QA harness for the P2-U3 card templates; never merged into release builds.
+             Not exported (BUG-023 item 9): launch it from a rooted adb shell (`adb root`) on a
+             debuggable emulator image. -->
         <activity
             android:name=".ui.assistant.CardFixtureActivity"
-            android:exported="true"
+            android:exported="false"
             android:excludeFromRecents="true"
             android:theme="@style/Theme.BYDMate" />
+        <!-- Debug-only bench control surface (W-01); reachable from adb by broadcasting the
+             com.bydmate.app.bench.CONTROL action with the cmd string extra. DUMP is held by the
+             adb shell and not by ordinary apps, so no installed app can drive the bench. -->
+        <receiver
+            android:name=".bench.BenchControlReceiver"
+            android:exported="true"
+            android:permission="android.permission.DUMP">
+            <intent-filter>
+                <action android:name="com.bydmate.app.bench.CONTROL" />
+            </intent-filter>
+        </receiver>
+        <!-- Debug-only startup hook (W-01) that, while bench mode is armed, installs the scripted
+             speech engine and recognizer into the production voice seams before the app graph is
+             built. -->
+        <provider
+            android:name=".bench.BenchVoiceInstaller"
+            android:authorities="${applicationId}.bench.voice"
+            android:exported="false" />
+        <!-- Debug-only startup hook (W-25) that resumes the head-unit spike wake watch at process
+             start while it is armed, so check 10 sees the first sample after a wake. -->
+        <provider
+            android:name=".bench.SpikeWakeInstaller"
+            android:authorities="${applicationId}.spike.wake"
+            android:exported="false" />
     </application>
 </manifest>

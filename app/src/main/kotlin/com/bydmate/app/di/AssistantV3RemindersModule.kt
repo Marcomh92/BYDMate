@@ -1,5 +1,6 @@
 package com.bydmate.app.di
 
+import android.content.Context
 import com.bydmate.app.agent.nav.NavigationStateStore
 import com.bydmate.app.assistant.AssistantEngine
 import com.bydmate.app.assistant.capabilities.reminders.ReminderProposalHandler
@@ -7,13 +8,17 @@ import com.bydmate.app.assistant.capabilities.reminders.ReminderTool
 import com.bydmate.app.assistant.cards.EntityCardFactory
 import com.bydmate.app.assistant.core.AssistantSettings
 import com.bydmate.app.assistant.core.ConversationStore
+import com.bydmate.app.assistant.core.PhoneContentAccess
 import com.bydmate.app.assistant.initiative.InitiativeEngine
+import com.bydmate.app.assistant.ports.PhoneTimeSource
 import com.bydmate.app.assistant.ports.ReminderPort
 import com.bydmate.app.assistant.safety.ProposalHandler
 import com.bydmate.app.assistant.services.ReminderService
 import com.bydmate.app.assistant.signals.CarSignalsFeed
 import com.bydmate.app.assistant.signals.CarSignalsPort
+import com.bydmate.app.assistant.signals.IgnitionSource
 import com.bydmate.app.assistant.stage.Stage
+import com.bydmate.app.assistant.startup.assistantV3ExceptionHandler
 import com.bydmate.app.assistant.tools.Tool
 import com.bydmate.app.data.reminders.ReminderCalendarGateway
 import com.bydmate.app.data.reminders.ReminderEngine
@@ -21,9 +26,11 @@ import com.bydmate.app.data.reminders.ReminderRefs
 import com.bydmate.app.data.reminders.ReminderRepository
 import com.bydmate.app.phonelink.LinkCalendarSource
 import com.bydmate.app.phonelink.LinkClient
+import com.bydmate.app.phonelink.LinkPairingStore
 import dagger.Module
 import dagger.Provides
 import dagger.hilt.InstallIn
+import dagger.hilt.android.qualifiers.ApplicationContext
 import dagger.hilt.components.SingletonComponent
 import dagger.multibindings.IntoSet
 import javax.inject.Named
@@ -51,7 +58,9 @@ object AssistantV3RemindersModule {
     @Provides
     @Singleton
     @Named(SCOPE_NAME)
-    fun provideRemindersScope(): CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    fun provideRemindersScope(@ApplicationContext context: Context): CoroutineScope = CoroutineScope(
+        SupervisorJob() + Dispatchers.Default + assistantV3ExceptionHandler(context, SCOPE_NAME),
+    )
 
     // ReminderRepository, ReminderRefs and ReminderPlaceResolver are @Singleton @Inject-constructed;
     // Dagger binds them directly, so they must not also be provided here (duplicate bindings fail
@@ -64,10 +73,14 @@ object AssistantV3RemindersModule {
         calendars: LinkCalendarSource,
         linkClient: LinkClient,
         settings: AssistantSettings,
+        phoneTime: PhoneTimeSource,
+        phoneContent: PhoneContentAccess,
     ): ReminderCalendarGateway = ReminderCalendarGateway(
         calendars = calendars,
         linkClient = linkClient,
         settings = settings,
+        phoneTime = phoneTime,
+        phoneContent = phoneContent,
     )
 
     /** Saves, cancels and answers reminders for the tool, the proposal handler and the engine. */
@@ -82,6 +95,7 @@ object AssistantV3RemindersModule {
         feed: CarSignalsFeed,
         signals: CarSignalsPort,
         engine: Provider<AssistantEngine>,
+        pairingStore: LinkPairingStore,
     ): ReminderService = ReminderService(
         repository = repository,
         refs = refs,
@@ -90,6 +104,7 @@ object AssistantV3RemindersModule {
         feed = feed,
         signals = signals,
         engine = engine,
+        isPhonePaired = pairingStore::isPaired,
     )
 
     /** The reminder port the tool and proposal handler see, over the singleton service. */
@@ -116,6 +131,10 @@ object AssistantV3RemindersModule {
         settings: AssistantSettings,
         cardFactory: EntityCardFactory,
         navStore: NavigationStateStore,
+        phoneTime: PhoneTimeSource,
+        phoneContent: PhoneContentAccess,
+        ignition: IgnitionSource,
+        pairingStore: LinkPairingStore,
         @Named(SCOPE_NAME) scope: CoroutineScope,
     ): ReminderEngine {
         val reminderEngine = ReminderEngine(
@@ -130,6 +149,10 @@ object AssistantV3RemindersModule {
             settings = settings,
             cardFactory = cardFactory,
             navStore = navStore,
+            elapsed = { phoneTime.elapsedRealtimeMs() },
+            ignition = ignition,
+            pairingStore = pairingStore,
+            phoneContent = phoneContent,
         )
         reminderEngine.start(scope)
         return reminderEngine

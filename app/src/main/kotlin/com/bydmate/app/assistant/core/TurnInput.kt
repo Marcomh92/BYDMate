@@ -69,8 +69,16 @@ sealed interface TurnInput {
      */
     fun tappedCard(): TappedCardAction? = null
 
-    /** A spoken (`VOICE`) or typed (`TYPED`) utterance. */
-    data class Utterance(override val origin: TurnOrigin, val text: String) : TurnInput {
+    /**
+     * A spoken (`VOICE`) or typed (`TYPED`) utterance. [startedAtElapsedMs] is when the spoken
+     * utterance started on the voice layer's monotonic clock (D-5: the answer window is judged
+     * against when the driver's answer started); null when unknown or typed.
+     */
+    data class Utterance(
+        override val origin: TurnOrigin,
+        val text: String,
+        val startedAtElapsedMs: Long? = null,
+    ) : TurnInput {
         init {
             require(origin == TurnOrigin.VOICE || origin == TurnOrigin.TYPED) {
                 "An utterance turn is VOICE or TYPED, not $origin."
@@ -149,6 +157,12 @@ sealed interface TurnInput {
         val asksQuestion: Boolean = false,
         /** Untrusted data blocks rendered as escaped `<untrusted>…</untrusted>` blocks after the body. */
         val untrustedBlocks: List<String> = emptyList(),
+        /**
+         * Provenance of the trigger's content (D-9): phone calendar/message/call reminders and
+         * proactive items carry [ContentOrigin.PHONE]; third-party text carries
+         * [ContentOrigin.THIRD_PARTY] and is rendered in untrusted blocks only.
+         */
+        val contentOrigin: ContentOrigin = ContentOrigin.CAR,
     ) : TurnInput {
         override val origin: TurnOrigin get() = TurnOrigin.SYSTEM
 
@@ -159,8 +173,12 @@ sealed interface TurnInput {
     }
 
     companion object {
-        /** A spoken utterance. */
-        fun voice(text: String): TurnInput = Utterance(TurnOrigin.VOICE, text)
+        /**
+         * A spoken utterance; [startedAtElapsedMs] is when the speech started on the voice
+         * layer's monotonic clock, or null when unknown (D-5).
+         */
+        fun voice(text: String, startedAtElapsedMs: Long? = null): TurnInput =
+            Utterance(TurnOrigin.VOICE, text, startedAtElapsedMs)
 
         /** A typed utterance. */
         fun typed(text: String): TurnInput = Utterance(TurnOrigin.TYPED, text)
@@ -189,6 +207,7 @@ sealed interface TurnInput {
             composed: Boolean = false,
             asksQuestion: Boolean = false,
             untrustedBlocks: List<String> = emptyList(),
+            contentOrigin: ContentOrigin = ContentOrigin.CAR,
         ): TurnInput = SystemTrigger(
             text = text,
             kind = kind,
@@ -197,6 +216,7 @@ sealed interface TurnInput {
             composed = composed,
             asksQuestion = asksQuestion,
             untrustedBlocks = untrustedBlocks,
+            contentOrigin = contentOrigin,
         )
     }
 }

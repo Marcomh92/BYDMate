@@ -3,12 +3,14 @@
     <!-- Assistant v3 proposal confirmation templates (Section 4.12). EN counterpart of values/strings_v3_proposals.xml. -->
     <string name="assistant_proposal_title_add_event" tools:ignore="MissingTranslation">Add event?</string>
     <string name="assistant_proposal_title_move_event" tools:ignore="MissingTranslation">Move event?</string>
-    <string name="assistant_proposal_title_cancel_event" tools:ignore="MissingTranslation">Cancel event?</string>
+    <string name="assistant_proposal_title_change_event" tools:ignore="MissingTranslation">Change event?</string>
+    <string name="assistant_proposal_action_change" tools:ignore="MissingTranslation">Change</string>
+    <string name="assistant_proposal_title_cancel_event" tools:ignore="MissingTranslation">Delete event?</string>
     <string name="assistant_proposal_title_save_reminder" tools:ignore="MissingTranslation">Save reminder?</string>
     <string name="assistant_proposal_title_send_message" tools:ignore="MissingTranslation">Send message?</string>
     <string name="assistant_proposal_action_add" tools:ignore="MissingTranslation">Add</string>
     <string name="assistant_proposal_action_move" tools:ignore="MissingTranslation">Move</string>
-    <string name="assistant_proposal_action_cancel" tools:ignore="MissingTranslation">Cancel event</string>
+    <string name="assistant_proposal_action_cancel" tools:ignore="MissingTranslation">Delete</string>
     <string name="assistant_proposal_action_save" tools:ignore="MissingTranslation">Save</string>
     <string name="assistant_proposal_action_send" tools:ignore="MissingTranslation">Send</string>
     <string name="assistant_proposal_group" tools:ignore="MissingTranslation">group %1$s</string>

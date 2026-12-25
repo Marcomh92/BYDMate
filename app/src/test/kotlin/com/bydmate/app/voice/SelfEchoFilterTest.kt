@@ -267,4 +267,37 @@ class SelfEchoFilterTest {
         // captured at 1500 ms: 500 ms after the first part ended
         assertTrue(filter.isEcho("закрыты", captureAgeMs = 4_500L))
     }
+
+    // --- H3: the prompt's tail heard back must not answer, by speech start time ---
+
+    /** "Anna belt, neem je op?" finished at 3000 ms; speech started [afterEndMs] later. */
+    private fun tailCase(transcript: String, afterEndMs: Long): Boolean {
+        var time = 1_000L
+        val filter = SelfEchoFilter(now = { time })
+        filter.noteSpoken("Anna belt. Wil je opnemen?")
+        time = 3_000L
+        filter.onPlaybackEnd()
+        time = 3_000L + afterEndMs + 500L
+        return filter.isEcho(transcript, acceptedAnswer = true, speechStartedAgeMs = 500L)
+    }
+
+    @Test
+    fun `tail word in speech starting just after the prompt is echo even as an accepted answer`() {
+        assertTrue(tailCase("opnemen", afterEndMs = 300L))
+    }
+
+    @Test
+    fun `tail word in speech starting before the prompt ended is echo`() {
+        assertTrue(tailCase("opnemen", afterEndMs = -200L))
+    }
+
+    @Test
+    fun `tail word in speech starting well after the prompt is the driver's answer`() {
+        assertFalse(tailCase("opnemen", afterEndMs = 900L))
+    }
+
+    @Test
+    fun `an answer with a word outside the prompt tail is heard right after the prompt`() {
+        assertFalse(tailCase("ja opnemen", afterEndMs = 300L))
+    }
 }

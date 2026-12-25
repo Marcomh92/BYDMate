@@ -8,6 +8,7 @@ import com.bydmate.app.agent.place.GooglePlaceDetailsClient
 import com.bydmate.app.agent.place.PlaceDetails
 import com.bydmate.app.assistant.core.AssistantSettings
 import com.bydmate.app.assistant.fakes.FakeLocationPort
+import com.bydmate.app.assistant.ports.AddressResolveOutcome
 import com.bydmate.app.voice.VoiceLanguage
 import io.mockk.coEvery
 import io.mockk.every
@@ -15,6 +16,9 @@ import io.mockk.mockk
 import io.mockk.mockkConstructor
 import io.mockk.mockkStatic
 import io.mockk.unmockkAll
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -32,6 +36,10 @@ import org.junit.Test
  * Logic verified: `GeocodeChain.resolveConfident` over Google and Android-geocoder outcomes.
  */
 class CalendarGeocodeConfidentTest {
+
+    // Both Geocoder overloads answer from this fixture on a real dispatcher (runBlocking):
+    // prod has no injected dispatcher seam, and virtual time would time out the IO mock.
+    private var androidResult: List<Address> = emptyList()
 
     private class Fixture {
         val settings = mockk<AssistantSettings>()
@@ -71,7 +79,13 @@ class CalendarGeocodeConfidentTest {
         mockkStatic(Geocoder::class)
         every { Geocoder.isPresent() } returns true
         mockkConstructor(Geocoder::class)
-        every { anyConstructed<Geocoder>().getFromLocationName(any<String>(), any<Int>()) } returns emptyList()
+        every { anyConstructed<Geocoder>().getFromLocationName(any<String>(), any<Int>()) } answers { androidResult }
+        every {
+            anyConstructed<Geocoder>().getFromLocationName(any<String>(), any<Int>(), any<Geocoder.GeocodeListener>())
+        } answers {
+            thirdArg<Geocoder.GeocodeListener>().onGeocode(androidResult.toMutableList())
+            Unit
+        }
     }
 
     @After
@@ -95,11 +109,11 @@ class CalendarGeocodeConfidentTest {
     }
 
     private fun androidReturns(addresses: List<Address>) {
-        every { anyConstructed<Geocoder>().getFromLocationName(any<String>(), any<Int>()) } returns addresses
+        androidResult = addresses
     }
 
     @Test
-    fun `single house-level google match for a house-number query is confident`() = runTest {
+    fun `single house-level google match for a house-number query is confident`() = runBlocking {
         val f = Fixture()
         f.apiKey = "key"
         f.googleReturns(
@@ -121,7 +135,7 @@ class CalendarGeocodeConfidentTest {
     }
 
     @Test
-    fun `several google candidates are never confident`() = runTest {
+    fun `several google candidates are never confident`() = runBlocking {
         val f = Fixture()
         f.apiKey = "key"
         f.googleReturns(
@@ -135,7 +149,7 @@ class CalendarGeocodeConfidentTest {
     }
 
     @Test
-    fun `locality match without coordinates precision is not confident`() = runTest {
+    fun `locality match without coordinates precision is not confident`() = runBlocking {
         val f = Fixture()
         f.apiKey = "key"
         f.googleReturns(
@@ -146,7 +160,7 @@ class CalendarGeocodeConfidentTest {
     }
 
     @Test
-    fun `street match for a query without a house number stays approximate and unconfident`() = runTest {
+    fun `street match for a query without a house number stays approximate and unconfident`() = runBlocking {
         val f = Fixture()
         f.apiKey = "key"
         f.googleReturns(
@@ -163,7 +177,7 @@ class CalendarGeocodeConfidentTest {
     }
 
     @Test
-    fun `text-only google destination is not confident`() = runTest {
+    fun `text-only google destination is not confident`() = runBlocking {
         val f = Fixture()
         f.apiKey = "key"
         f.googleReturns(
@@ -181,7 +195,7 @@ class CalendarGeocodeConfidentTest {
     }
 
     @Test
-    fun `house-level android geocoder match for a house-number query is confident`() = runTest {
+    fun `house-level android geocoder match for a house-number query is confident`() = runBlocking {
         val f = Fixture()
         androidReturns(
             listOf(
@@ -200,11 +214,55 @@ class CalendarGeocodeConfidentTest {
     }
 
     @Test
-    fun `no backend hit is not confident`() = runTest {
+    fun `no backend hit is not confident`() = runBlocking {
         val f = Fixture()
         f.apiKey = "key"
         f.googleReturns(emptyList())
 
         assertNull(f.service.resolveConfident("Nowhere Invented 99"))
+    }
+
+    @Test
+    fun `D12 an unspaced Dutch postcode with an English country matches Google's Dutch spelling`() = runBlocking {
+        val f = Fixture()
+        f.apiKey = "key"
+        f.googleReturns(
+            listOf(
+                f.place(
+                    "Kerkstraat 1",
+                    address = "Kerkstraat 1, 1017 GA Amsterdam, Nederland",
+                    types = listOf("street_address"),
+                ),
+            ),
+        )
+
+        val candidate = f.service.resolveConfident("Kerkstraat 1, 1017GA Amsterdam, Netherlands")
+
+        assertEquals("Kerkstraat 1, 1017 GA Amsterdam, Nederland", candidate?.formatted)
+    }
+
+    @Test
+    fun `D8 a platform geocoder that ignores interrupts is timed out below API 33`() = runTest {
+        val release = CountDownLatch(1)
+        val late = listOf(platformAddress(listOf("Invented Street 1"), subValue = "1"))
+        every { anyConstructed<Geocoder>().getFromLocationName(any<String>(), any<Int>()) } answers {
+            // Like the platform Binder call: interrupts don't end it. The bound only stops a hang.
+            var released = false
+            while (!released) {
+                released = try {
+                    release.await(20, TimeUnit.SECONDS)
+                    true
+                } catch (ignored: InterruptedException) {
+                    false
+                }
+            }
+            late
+        }
+        val f = Fixture()
+
+        val outcome = f.service.resolve("Invented Street 1")
+        release.countDown()
+
+        assertEquals(AddressResolveOutcome.Unresolved, outcome)
     }
 }

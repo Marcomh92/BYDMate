@@ -11,9 +11,15 @@ package com.bydmate.app.assistant.cards
  * capped by the card factory before it reaches the newline-delimited target line (Section 4.10
  * item 15): put one value per key, never pre-joined lines.
  * - calendar writes: [ACTION] (`create`, `update` or `delete`), [TITLE], [START_MS] (epoch
- *   milliseconds of the resolved start in the phone's time zone), [END_MS] (required for a timed
- *   event; omitted for all-day), [ALL_DAY], [LOCATION] (place text) and [CALENDAR] (calendar
- *   name);
+ *   milliseconds of the resolved start in the phone's time zone), [END_MS] (exclusive end; a
+ *   UTC midnight for all-day), [ALL_DAY], [LOCATION] (place text), [CALENDAR] (distinct calendar
+ *   label), [REPEAT] (repeat rule label of the series, e.g. `daily`; omitted when it does not
+ *   repeat), [SCOPE] (`this` = only this one, `all` = the whole series), [THIRD_PARTY] (true when
+ *   the changed event carries text written by someone else, D-9) and, for an update,
+ *   [PREVIOUS_TITLE], [PREVIOUS_START_MS], [PREVIOUS_END_MS], [PREVIOUS_ALL_DAY],
+ *   [PREVIOUS_LOCATION] and [PREVIOUS_REPEAT] with the event's values before the change (D-7),
+ *   plus [LOCATION_REMOVED] (true when the update clears the location, even one the calendar's
+ *   detail level hides) and [MAY_CHANGE_PAST_DAYS] (true when a series gets another repeat rule);
  * - reminders: [TEXT], [TRIGGER] (a short phrase such as `Today 17:00` or `arriving home`) and
  *   [WHERE] (`phone calendar`, or the place label for a car or place reminder);
  * - messages: [RECIPIENT] (contact name) or [GROUP] (group chat title), [APP] (the app's display
@@ -29,6 +35,17 @@ object ProposalArguments {
     const val ALL_DAY = "all_day"
     const val LOCATION = "location"
     const val CALENDAR = "calendar"
+    const val REPEAT = "repeat"
+    const val PREVIOUS_REPEAT = "previous_repeat"
+    const val SCOPE = "scope"
+    const val PREVIOUS_TITLE = "previous_title"
+    const val PREVIOUS_START_MS = "previous_start_ms"
+    const val PREVIOUS_END_MS = "previous_end_ms"
+    const val PREVIOUS_ALL_DAY = "previous_all_day"
+    const val PREVIOUS_LOCATION = "previous_location"
+    const val LOCATION_REMOVED = "location_removed"
+    const val MAY_CHANGE_PAST_DAYS = "may_change_past_days"
+    const val THIRD_PARTY = "third_party"
     const val TEXT = "text"
     const val TRIGGER = "trigger"
     const val WHERE = "where"

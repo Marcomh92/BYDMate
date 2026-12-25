@@ -26,10 +26,16 @@ enum class SettingsSection(@StringRes val labelRes: Int, val icon: ImageVector) 
     SMART_HOME(R.string.settings_smart_home_section_title, Icons.Outlined.Home),
 }
 
-/** Target location inside Settings, optionally deep-linking into a subpage. */
+/**
+ * Target location inside Settings, optionally deep-linking into a subpage. When
+ * [openAutomationReminders] is true the navigation opens the Automations screen directly on its
+ * Reminders tab instead of showing a Settings detail page (the reminder list lives there,
+ * OPN-2).
+ */
 data class SettingsDestination(
     val section: SettingsSection,
     val subpage: String? = null,
+    val openAutomationReminders: Boolean = false,
 )
 
 /** One searchable setting entry mapped to its [SettingsDestination]. */
@@ -961,22 +967,6 @@ private val SEARCH_ENTRIES: List<SettingsSearchEntry> = listOf(
         ),
     ),
     SettingsSearchEntry(
-        id = "assistant_phone_link_write_calendar",
-        destination = SettingsDestination(SettingsSection.ASSISTANT, SettingsSearchIndex.SUBPAGE_ASSISTANT_PHONE_LINK),
-        titleRu = "Календарь для новых событий в настройке телефона",
-        titleEn = "New-event calendar in phone setup",
-        keywords = listOf(
-            "календарь",
-            "новые события",
-            "календарь по умолчанию",
-            "выбор календаря",
-            "calendar",
-            "new event",
-            "default calendar",
-            "choose calendar",
-        ),
-    ),
-    SettingsSearchEntry(
         id = "assistant_phone_link_unpair",
         destination = SettingsDestination(SettingsSection.ASSISTANT, SettingsSearchIndex.SUBPAGE_ASSISTANT_PHONE_LINK),
         titleRu = "Отвязать телефон",
@@ -1241,7 +1231,7 @@ private val SEARCH_ENTRIES: List<SettingsSearchEntry> = listOf(
     ),
     SettingsSearchEntry(
         id = "assistant_reminders_list",
-        destination = SettingsDestination(SettingsSection.ASSISTANT, SettingsSearchIndex.SUBPAGE_ASSISTANT_CALENDAR),
+        destination = SettingsDestination(SettingsSection.ASSISTANT, openAutomationReminders = true),
         titleRu = "Настройки напоминаний (список — на экране «Автоматизация»)",
         titleEn = "Reminder settings (list on the Automations screen)",
         keywords = listOf(

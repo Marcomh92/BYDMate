@@ -67,7 +67,9 @@ import kotlin.math.roundToInt
  * updates in place via [textState] instead of tearing the window down and rebuilding it.
  *
  * v2 (Wave D2): the pill sits below the DiLink status bar and is draggable; a second window below
- * it shows the running dialog ("Ты: …" / "Агент: …"). Both windows share one x/y position, which is
+ * it shows the running dialog ("Ты: …" / "Агент: …"). The dialog starts [OverlayClamp.PILL_DIALOG_GAP_DP]
+ * below the pill's measured bottom edge (falling back to [PILL_OFFSET_DP] before the first
+ * measure) so a taller pill never overlaps it. Both windows share one x position, which is
  * persisted across sessions through [AssistantSettings] and clamped inside the safe screen area by
  * [OverlayClamp] on restore, first layout and every drag tick.
  *
@@ -79,8 +81,9 @@ object ListeningOverlay {
     private const val TAG = "ListeningOverlay"
     // Distance from the top edge to the pill; below the DiLink status bar so the pill is not clipped.
     internal const val TOP_MARGIN_DP = 56
-    // Offset from the pill window's top edge to the dialog window's top edge (top-to-top, not the
-    // visual gap); shared with [OverlayClamp.PILL_DIALOG_OFFSET_DP] so layout and clamp stay in step.
+    // Fallback offset from the pill window's top edge to the dialog window's top edge until the
+    // pill has been measured; afterwards the dialog sits [OverlayClamp.PILL_DIALOG_GAP_DP] below
+    // the pill's measured bottom edge.
     internal const val PILL_OFFSET_DP = OverlayClamp.PILL_DIALOG_OFFSET_DP
     // The dialog block grows with the answer up to this share of the screen height; beyond that
     // it would cover the road view behind the overlay.
@@ -324,11 +327,13 @@ object ListeningOverlay {
     private fun overlayType(): Int =
         WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
 
+    @Suppress("CyclomaticComplexMethod", "LongMethod") // one attach wiring: pill/dialog windows, geometry and position lambdas
     private fun realAttach(context: Context, initial: String): OverlayHandle {
         val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
         val density = context.resources.displayMetrics.density
         val settings = AssistantSettings.from(context)
         val pillOffsetPx = (PILL_OFFSET_DP * density).roundToInt()
+        val pillDialogGapPx = (OverlayClamp.PILL_DIALOG_GAP_DP * density).roundToInt()
         val savedPosition = readSavedPosition(settings)
         // Rough centered estimate until the first layout pass reports the real pill width below.
         val rawStartX = savedPosition?.x ?: (realDisplayMetrics(context).widthPixels / 2 - (90 * density).toInt())
@@ -353,8 +358,8 @@ object ListeningOverlay {
             y = start.y
         }
 
-        // Dialog window: NOT_TOUCHABLE so touches pass straight through the text; it just follows the
-        // pill's x and sits the fixed top-to-top offset below the pill's top edge.
+        // Dialog window: NOT_TOUCHABLE so touches pass straight through the text; it follows the
+        // pill's x and sits below the pill's measured bottom plus the visual gap.
         val dialogParams = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -374,23 +379,30 @@ object ListeningOverlay {
         val pillView = ComposeView(context)
         val dialogView = ComposeView(context)
         var selfHandle: OverlayHandle? = null
+        // Offset of the dialog's top edge below the pill's top edge: the pill's measured bottom
+        // plus the visual gap, or the fixed fallback until the pill has been measured.
+        val dialogOffsetFromPillTopPx: () -> Int = {
+            if (pillView.height > 0) pillView.height + pillDialogGapPx else pillOffsetPx
+        }
         // System-bar insets and the display metrics are re-read on every geometry pass, so a
         // resize, rotation or cutout change reaches the clamp with the frame WindowManager now
         // enforces. Builds the geometry snapshot for a pill top-left corner; the dialog shares the
-        // pill's x and sits [pillOffsetPx] below it, so both rects derive from the same corner.
+        // pill's x and sits below the pill's measured bottom plus the gap, so both rects derive
+        // from the same corner.
         val geometryAt: (Int, Int, DisplayMetrics) -> OverlayGeometry = { x, y, metrics ->
             val insets = overlayInsets(context, wm, metrics)
+            val dialogOffset = dialogOffsetFromPillTopPx()
             computeOverlayGeometry(
                 x = x,
                 pillTopY = y,
                 pillHeight = pillView.height,
-                dialogTopY = y + pillOffsetPx,
+                dialogTopY = y + dialogOffset,
                 dialogHeight = dialogView.height,
                 screenHeightPx = metrics.heightPixels,
                 screenWidthPx = metrics.widthPixels,
                 density = density,
                 pillRect = OverlayRect(x, y, pillView.width, pillView.height),
-                dialogRect = OverlayRect(x, y + pillOffsetPx, dialogView.width, dialogView.height),
+                dialogRect = OverlayRect(x, y + dialogOffset, dialogView.width, dialogView.height),
                 insetTopPx = insets.topPx,
                 insetBottomPx = insets.bottomPx,
             )
@@ -401,14 +413,16 @@ object ListeningOverlay {
         val publishGeometryWith: (OverlayGeometry) -> Unit = { geometry ->
             selfHandle?.let { current -> publishGeometry(current, geometry) }
         }
-        // Applies one clamped pill position to both windows (the dialog keeps pill x + fixed
-        // offset) and publishes the geometry snapshot the clamp was computed from, re-anchored at
-        // the new position, so one event reads the display metrics and the bar insets only once.
+        // Applies one clamped pill position to both windows (the dialog keeps the pill's x and
+        // sits below the pill's measured bottom plus the visual gap) and publishes the geometry
+        // snapshot the clamp was computed from, re-anchored at the new position, so one event reads
+        // the display metrics and the bar insets only once.
         val applyPosition: (OverlayPosition, OverlayGeometry) -> Unit = { position, snapshot ->
+            val dialogOffset = dialogOffsetFromPillTopPx()
             pillParams.x = position.x
             pillParams.y = position.y
             dialogParams.x = position.x
-            dialogParams.y = position.y + pillOffsetPx
+            dialogParams.y = position.y + dialogOffset
             try {
                 wm.updateViewLayout(pillView, pillParams)
                 wm.updateViewLayout(dialogView, dialogParams)
@@ -418,9 +432,9 @@ object ListeningOverlay {
             val geometry = snapshot.copy(
                 x = position.x,
                 pillBottomY = position.y + pillView.height,
-                dialogBottomY = position.y + pillOffsetPx + dialogView.height,
+                dialogBottomY = dialogParams.y + dialogView.height,
                 pillRect = OverlayRect(position.x, position.y, pillView.width, pillView.height),
-                dialogRect = OverlayRect(position.x, position.y + pillOffsetPx, dialogView.width, dialogView.height),
+                dialogRect = OverlayRect(position.x, dialogParams.y, dialogView.width, dialogView.height),
             )
             publishGeometryWith(geometry)
         }
@@ -438,27 +452,47 @@ object ListeningOverlay {
                     dialogWidthPx = dialogView.width,
                     dialogHeightPx = dialogView.height,
                     geometry = snapshot,
+                    dialogOffsetPx = dialogOffsetFromPillTopPx(),
                 ),
                 geometry = snapshot,
             )
         }
-        // Re-clamps the pill+dialog block against the current layout: dialog content growth and
-        // the dialog's first measure (the pill window lays out first) reach it through the layout
-        // listeners, and a display size/orientation change reaches it through the display listener
-        // registered below. Applies a new position only when the clamp actually moves the block,
-        // so the updateViewLayout-triggered relayout settles after one pass instead of looping.
+        // Keeps the dialog's top on the pill's current position and measured bottom plus the gap:
+        // a pill that grows taller (long announcement text wrapping) pushes the dialog down even
+        // when the clamp keeps the pill itself in place.
+        val syncDialogPosition: () -> Unit = {
+            val targetX = pillParams.x
+            val targetY = pillParams.y + dialogOffsetFromPillTopPx()
+            if (dialogParams.x != targetX || dialogParams.y != targetY) {
+                dialogParams.x = targetX
+                dialogParams.y = targetY
+                try {
+                    wm.updateViewLayout(dialogView, dialogParams)
+                } catch (e: Exception) {
+                    Log.w(TAG, "overlay dialog position update failed: ${e.message}")
+                }
+            }
+        }
+        // Re-clamps the pill+dialog block against the current layout: pill height growth, dialog
+        // content growth and the dialog's first measure (the pill window lays out first) reach it
+        // through the layout listeners, and a display size/orientation change reaches it through
+        // the display listener registered below. Applies a new position only when the clamp
+        // actually moves the block, so the updateViewLayout-triggered relayout settles after one
+        // pass instead of looping.
         val reclampFromViews: () -> Unit = {
             val clamped = clampWith(pillParams.x, pillParams.y, realDisplayMetrics(context))
             if (clamped.position.x != pillParams.x || clamped.position.y != pillParams.y) {
                 applyPosition(clamped.position, clamped.geometry)
             } else {
+                syncDialogPosition()
                 publishGeometryWith(clamped.geometry)
             }
         }
 
         // One-shot first-layout pass for the pill: centers a fresh pill (no saved position) and
-        // clamps it with the pill's measured size; the dialog may still be unmeasured here, so its
-        // own layout change runs reclampFromViews and tightens the bounds once it has a size.
+        // clamps it with the pill's measured size (moving the dialog below its measured bottom);
+        // the dialog may still be unmeasured here, so its own layout change runs reclampFromViews
+        // and tightens the bounds once it has a size.
         // Registered before the geometry listener so the first publish carries the centered position.
         pillView.addOnLayoutChangeListener(object : View.OnLayoutChangeListener {
             override fun onLayoutChange(
@@ -588,8 +622,9 @@ object ListeningOverlay {
 
     /**
      * Clamps the attach-time pill position before any view is measured: only the screen bounds,
-     * system-bar insets, margins and density are known here. The layout listeners re-clamp with
-     * the measured pill/dialog sizes once the windows have been laid out.
+     * system-bar insets, margins and density are known here (the clamp uses its default
+     * top-to-top dialog offset). The layout listeners re-clamp with the measured pill/dialog
+     * sizes once the windows have been laid out.
      */
     private fun clampPillToScreen(
         context: Context,

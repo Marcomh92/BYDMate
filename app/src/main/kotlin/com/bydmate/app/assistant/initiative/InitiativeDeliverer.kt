@@ -28,10 +28,16 @@ data class InitiativeDeliveryResult(
     val late: Boolean = false,
     /**
      * Non-null when the deliverer skipped the item without speech or follow-up (for example a
-     * read-out whose AV-16 validity guard failed); the engine removes it and traces `dropped`
-     * with this reason instead of `delivered`.
+     * read-out whose AV-16 validity guard failed, or a read-out the Stage could not speak); the
+     * engine removes it and records `dropped` with this reason instead of `delivered`.
      */
     val skippedReason: String? = null,
+    /**
+     * Non-null when a hold re-check right before speaking stopped the delivery (HAR-04): the
+     * engine keeps the item pending, records a hold with this reason and does not count a
+     * failed attempt.
+     */
+    val requeueReason: String? = null,
 )
 
 /**
@@ -63,4 +69,11 @@ fun interface InitiativeDeliverer {
      * Default no-op.
      */
     suspend fun showHeldCard(initiative: Initiative, trace: TurnTrace) {}
+
+    /**
+     * Registers the engine's hold check that the deliverer calls again right before speaking;
+     * a non-null reason returns the item to the queue instead of speaking (HAR-04). Default
+     * no-op for test fakes.
+     */
+    fun attachHoldCheck(check: (Initiative) -> String?) {}
 }

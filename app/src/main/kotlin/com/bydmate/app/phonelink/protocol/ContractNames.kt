@@ -90,6 +90,10 @@ object ContractNames {
     const val REASON_READ_ONLY_CALENDAR = "read_only_calendar"
     const val REASON_NOT_ORGANIZER = "not_organizer"
     const val REASON_HAS_ATTENDEES = "has_attendees"
+    const val REASON_SERIES_NOT_SYNCED = "series_not_synced"
+    const val REASON_SERIES_HAS_EXCEPTIONS = "series_has_exceptions"
+    const val REASON_SERIES_HAS_RDATE = "series_has_rdate"
+    const val REASON_CALENDAR_NOT_SYNCED = "calendar_not_synced"
 
     // LP.7 capability names.
     const val CAP_MESSAGES = "messages"

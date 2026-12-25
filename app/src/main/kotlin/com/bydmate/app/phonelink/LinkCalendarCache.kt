@@ -1,5 +1,7 @@
 package com.bydmate.app.phonelink
 
+import com.bydmate.app.assistant.core.PhoneContentAccess
+import com.bydmate.app.assistant.core.PhoneContentKind
 import com.bydmate.app.phonelink.protocol.Limits
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -22,7 +24,14 @@ import kotlinx.coroutines.sync.withLock
  *   and never more than one runs at a time.
  *
  * The cache is phone content kept in memory only: it registers with [LinkContentGate] and clears
- * per AV-16 (ignition off, 10 minutes down, items older than 2 hours, unpairing).
+ * per AV-16 (ignition off, 10 minutes down, items older than 2 hours, unpairing). Its exposed
+ * flows are guarded by the gate, so their age is judged on elapsed real time before content is
+ * read (plan LNK-10).
+ *
+ * While the driver switches the phone calendar off (D-1, SET-02) nothing is fetched or held:
+ * the ticker, `calendar.changed` pushes and UI refresh requests are gated on the calendar
+ * permission, and a refresh that was already in flight discards its result instead of writing
+ * after the switch-off clear.
  */
 @Suppress("LongParameterList", "TooManyFunctions") // one cache: refresh, throttle ticker, content gate and their helpers
 class LinkCalendarCache internal constructor(
@@ -34,28 +43,35 @@ class LinkCalendarCache internal constructor(
     private val linkState: StateFlow<LinkState>,
     private val monotonicMs: () -> Long = { System.nanoTime() / 1_000_000 },
     private val wallClock: () -> Long = System::currentTimeMillis,
+    private val phoneContent: PhoneContentAccess? = null,
 ) : LinkContentHolder {
 
     private val _calendars = MutableStateFlow<List<PhoneCalendar>>(emptyList())
 
-    /** The phone's calendars from the last refresh. */
-    val calendars: StateFlow<List<PhoneCalendar>> = _calendars.asStateFlow()
+    /** The phone's calendars from the last refresh; guarded by the gate (plan LNK-10). */
+    val calendars: StateFlow<List<PhoneCalendar>> = contentGate.guarded(_calendars.asStateFlow())
 
     private val _events = MutableStateFlow<List<PhoneEvent>>(emptyList())
 
-    /** The next [HORIZON_MS] of events from the last refresh. */
-    val events: StateFlow<List<PhoneEvent>> = _events.asStateFlow()
+    /** The next [HORIZON_MS] of events from the last refresh; guarded by the gate (plan LNK-10). */
+    val events: StateFlow<List<PhoneEvent>> = contentGate.guarded(_events.asStateFlow())
 
     private val _updatedAtMs = MutableStateFlow(0L)
 
-    /** Wall-clock time of the last successful events refresh, or 0 when empty. */
-    val updatedAtMs: StateFlow<Long> = _updatedAtMs.asStateFlow()
+    /**
+     * Wall-clock time of the last successful events refresh, or 0 when empty; guarded by the gate
+     * (plan LNK-10).
+     */
+    val updatedAtMs: StateFlow<Long> = contentGate.guarded(_updatedAtMs.asStateFlow())
 
     private val refreshMutex = Mutex()
+    private val commitLock = Any()
     private val startLock = Any()
     private var started = false
     @Volatile
     private var lastRefreshStartMs = Long.MIN_VALUE
+    @Volatile
+    private var contentGeneration = 0L
     private var tickerJob: Job? = null
     private var pendingRefreshJob: Job? = null
 
@@ -75,19 +91,47 @@ class LinkCalendarCache internal constructor(
             if (started) return
             started = true
         }
-        contentGate.register(this)
+        contentGate.register(this, PhoneContentKind.CALENDAR)
         scope.launch { pushBus.calendarChanged.collect { requestRefreshThrottled() } }
         scope.launch { linkState.collect { onLinkState(it) } }
+        phoneContent?.let { access ->
+            scope.launch {
+                var wasAllowed: Boolean? = null
+                access.permissions.collect { permissions ->
+                    val allowed = permissions.allows(PhoneContentKind.CALENDAR)
+                    if (allowed) {
+                        onLinkState(linkState.value)
+                        // Switch-on mid-session: refetch at once (throttled), the eviction
+                        // cleared what was held while the calendar was off.
+                        if (wasAllowed == false && linkState.value is LinkState.Connected) {
+                            requestRefreshThrottled()
+                        }
+                    } else {
+                        stopTicker()
+                        // Re-clear after the switch-off is published: a refresh that raced the
+                        // eviction cannot leave its result behind.
+                        clearLinkContent()
+                    }
+                    wasAllowed = allowed
+                }
+            }
+        }
     }
 
     /**
      * Fetches calendars and the next 36 hours of events and replaces the cache on success.
      *
-     * Returns true when both requests succeeded. Events are requested from the phone's clock
-     * (`phoneNowMs`), in the phone's time zone once it is known.
+     * Returns true when both requests succeeded and the result was kept. Nothing is requested
+     * while the phone calendar is switched off, and a result that arrives after the switch-off
+     * clear (or another clear) is discarded instead of written (D-1, SET-02).
+     *
+     * Events are requested from the phone's clock (`phoneNowMs`), in the phone's time zone once
+     * it is known.
      */
     suspend fun refresh(): Boolean = refreshMutex.withLock {
+        if (!allowsCalendar()) return@withLock false
         lastRefreshStartMs = monotonicMs()
+        val generation = contentGeneration
         val now = clockSync.phoneNowMs()
         val calendarsResult = source.calendars()
         val eventsResult = source.events(
@@ -96,6 +140,15 @@ class LinkCalendarCache internal constructor(
             tz = clockSync.phoneTz(),
             limit = Limits.CALENDAR_EVENTS_LIMIT_MAX,
         )
+        commitRefresh(generation, calendarsResult, eventsResult)
+    }
+
+    private fun commitRefresh(
+        generation: Long,
+        calendarsResult: LinkResult<List<PhoneCalendar>>,
+        eventsResult: LinkResult<PhoneEventsPage>,
+    ): Boolean = synchronized(commitLock) {
+        if (generation != contentGeneration || !allowsCalendar()) return false
         var ok = true
         when (calendarsResult) {
             is LinkResult.Ok -> _calendars.value = calendarsResult.value
@@ -112,9 +165,12 @@ class LinkCalendarCache internal constructor(
     }
 
     override fun clearLinkContent() {
-        _calendars.value = emptyList()
-        _events.value = emptyList()
-        _updatedAtMs.value = 0L
+        synchronized(commitLock) {
+            contentGeneration++
+            _calendars.value = emptyList()
+            _events.value = emptyList()
+            _updatedAtMs.value = 0L
+        }
     }
 
     override fun pruneLinkContent(nowWallMs: Long, maxAgeMs: Long) {
@@ -122,8 +178,10 @@ class LinkCalendarCache internal constructor(
         if (fetchedAt != 0L && nowWallMs - fetchedAt > maxAgeMs) clearLinkContent()
     }
 
-    private suspend fun onLinkState(state: LinkState) {
-        if (state is LinkState.Connected) startTicker() else stopTicker()
+    private fun allowsCalendar(): Boolean = phoneContent?.allows(PhoneContentKind.CALENDAR) ?: true
+
+    private fun onLinkState(state: LinkState) {
+        if (state is LinkState.Connected && allowsCalendar()) startTicker() else stopTicker()
     }
 
     private fun startTicker() {
@@ -131,6 +189,9 @@ class LinkCalendarCache internal constructor(
         tickerJob = scope.launch {
             while (true) {
                 delay(REFRESH_INTERVAL_MS)
+                // A switch-off stops the ticker; the permissions collector restarts it on
+                // switch-on while the link is still Connected.
+                if (!allowsCalendar()) return@launch
                 requestRefreshThrottled()
             }
         }
@@ -152,6 +213,7 @@ class LinkCalendarCache internal constructor(
      * a follow-up refresh (itself throttled), so a change during the run is not lost.
      */
     private fun requestRefreshThrottled() {
+        if (!allowsCalendar()) return
         synchronized(startLock) {
             if (pendingRefreshJob?.isActive == true) return
             pendingRefreshJob = scope.launch { refreshAfterThrottle() }

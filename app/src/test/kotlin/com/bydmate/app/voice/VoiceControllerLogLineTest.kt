@@ -6,13 +6,13 @@ import org.junit.Test
 
 class VoiceControllerLogLineTest {
 
-    @Test fun `every value stays on one line with quotes escaped`() {
+    @Test fun `what was heard is logged as a length and every value stays on one line`() {
         val e = VoiceJournalEntry(
             transcript = "скажи \"привет\"\nещё", route = VoiceJournalEntry.Route.AUTOMATION, detail = "",
             outcome = VoiceJournalEntry.Outcome.OK, command = "Дом\n\"вечер\"\r\n  ночь", refusal = null,
         )
         assertEquals(
-            "heard=\"скажи 'привет' ещё\" route=automation cmd=Дом 'вечер' ночь reason=-",
+            "heard_len=18 route=automation cmd=Дом 'вечер' ночь reason=-",
             VoiceController.logLine(e),
         )
     }

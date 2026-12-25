@@ -3,6 +3,7 @@ package com.bydmate.app.voice
 import android.content.Context
 import android.util.Log
 import com.bydmate.app.assistant.core.PhoneContentPolicy
+import com.bydmate.app.diagnostics.LinkLog
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -35,6 +36,9 @@ data class VoiceJournalEntry(
     val refusal: String? = null,   // stable code, see VoiceRefusal
     val asrMs: Long? = null,       // decode latency of the utterance
     val dispatchMs: Long? = null,  // from the start of routing to this outcome
+    // True until the assistant turn for this utterance is known to be free of phone content:
+    // the text stays in memory; the file and the dump get the content-free part only. Never serialized.
+    val held: Boolean = false,
 ) {
     enum class Route {
         NLU, AUTOMATION, AGENT, REFUSED;
@@ -44,7 +48,20 @@ data class VoiceJournalEntry(
     enum class Outcome { OK, BLOCKED, NOT_UNDERSTOOD, ERROR }
 }
 
-/** Ring buffer of the last MAX voice sessions, newest first. With a [file] it survives process
+/** This entry with its transcript, detail and answer replaced by [PhoneContentPolicy.OMITTED]. */
+internal fun VoiceJournalEntry.redacted(): VoiceJournalEntry = copy(
+    transcript = PhoneContentPolicy.OMITTED,
+    detail = PhoneContentPolicy.OMITTED,
+    answer = answer?.let { PhoneContentPolicy.OMITTED },
+    held = false,
+)
+
+/** True for an entry of the phone link's own log. */
+private fun isLinkEntry(entry: VoiceJournalEntry): Boolean =
+    entry.command?.startsWith(VoiceJournal.LINK_COMMAND_PREFIX) == true
+
+/** Ring buffer of the last MAX voice sessions, newest first; link events are kept beside them
+ *  under their own cap (MAX_LINK), so they never push a session out. With a [file] it survives process
  *  restarts. File work never runs on the caller's thread: the file is read once (queued on
  *  creation) and rewritten after changes, both on one background thread ([executor], a
  *  dedicated single thread by default) where queued writes coalesce into one write of the
@@ -66,10 +83,46 @@ class VoiceJournal(private val file: File? = null, executor: Executor? = null) {
 
     // First use is creation (the singleton is built when first injected): the read is only
     // queued here, the caller never waits for the disk.
-    init { ensureLoaded() }
+    init {
+        ensureLoaded()
+        LinkLog.setVoiceSink(::addLinkEntry)
+        PhoneContentPolicy.setTurnCommitListener { startedAtMs, phoneContent ->
+            // Bounded at the turn start: an utterance that barged in has its own turn to judge it.
+            if (phoneContent) {
+                omitLinkContent(startedAtMs - HANDOFF_SLACK_MS, untilMs = startedAtMs)
+            } else {
+                release(startedAtMs)
+            }
+        }
+    }
+
+    /**
+     * Records one notable link event (a failure or a link state change) as a content-free entry
+     * (plan LNK-8): the operation, direction, timing and reason code, never phone content.
+     */
+    private fun addLinkEntry(event: LinkLog.Entry) {
+        val detail = listOfNotNull(
+            event.direction,
+            event.latencyMs?.let { "ms=$it" },
+            event.reason?.let { "reason=$it" },
+        ).joinToString(" ")
+        add(
+            VoiceJournalEntry(
+                timestampMs = event.atMs,
+                transcript = "link ${event.op}",
+                route = VoiceJournalEntry.Route.REFUSED,
+                detail = detail,
+                outcome = if (event.isProblem) VoiceJournalEntry.Outcome.ERROR else VoiceJournalEntry.Outcome.OK,
+                reason = event.reason,
+                command = "$LINK_COMMAND_PREFIX${event.op}",
+                refusal = event.reason?.let { "link:$it" },
+                dispatchMs = event.latencyMs,
+            ),
+        )
+    }
 
     fun add(e: VoiceJournalEntry) {
-        synchronized(lock) { _entries.value = (listOf(bounded(e)) + _entries.value).take(MAX) }
+        synchronized(lock) { _entries.value = capped(listOf(bounded(e)) + _entries.value) }
         scheduleWrite()
     }
 
@@ -82,18 +135,38 @@ class VoiceJournal(private val file: File? = null, executor: Executor? = null) {
     }
 
     /**
-     * Replaces the content of every agent entry stamped at [sinceMs] (wall-clock ms) or later
-     * with the content-free [PhoneContentPolicy.OMITTED] marker (Section 4.10, item 18): called
-     * after a turn that touched link content. The transcript, detail and answer are replaced;
-     * route, outcome, tools and timings stay. Returns true when an entry changed.
+     * Lets the newest [VoiceJournalEntry.held] assistant entry reach the file with its text. With
+     * [turnStartMs] (wall-clock ms) only an entry stamped just before that turn start counts, so a
+     * turn never releases a later utterance or an older, superseded one. A held entry that is
+     * never released (turn superseded before it started, process death) stays redacted on disk.
      */
-    fun omitLinkContent(sinceMs: Long): Boolean {
+    fun release(turnStartMs: Long? = null) {
+        synchronized(lock) {
+            val window = turnStartMs?.let { it - HANDOFF_SLACK_MS..it }
+            val index = _entries.value.indexOfFirst { entry ->
+                entry.held && entry.route == VoiceJournalEntry.Route.AGENT &&
+                    (window == null || entry.timestampMs in window)
+            }
+            if (index < 0) return
+            _entries.value = _entries.value.toMutableList().also { it[index] = it[index].copy(held = false) }
+        }
+        scheduleWrite()
+    }
+
+    /**
+     * Replaces the content of every journal entry stamped from [sinceMs] up to [untilMs]
+     * (wall-clock ms) with the content-free [PhoneContentPolicy.OMITTED] marker (Section 4.10, item 18): called
+     * after a turn that touched link content, whatever route recorded it. The transcript, detail
+     * and answer are replaced; route, outcome, tools and timings stay. Link event entries are
+     * content-free already and stay as they are. Returns true when an entry changed.
+     */
+    fun omitLinkContent(sinceMs: Long, untilMs: Long = Long.MAX_VALUE): Boolean {
         var changed = false
         synchronized(lock) {
             val updated = _entries.value.map { entry ->
-                if (entry.route != VoiceJournalEntry.Route.AGENT || entry.timestampMs < sinceMs) return@map entry
+                if (entry.timestampMs !in sinceMs..untilMs || isLinkEntry(entry)) return@map entry
                 changed = true
-                entry.copy(transcript = OMITTED, detail = OMITTED, answer = entry.answer?.let { OMITTED })
+                entry.redacted()
             }
             if (changed) _entries.value = updated
         }
@@ -110,7 +183,7 @@ class VoiceJournal(private val file: File? = null, executor: Executor? = null) {
             io.execute {
                 val stored = load(f)
                 synchronized(lock) {
-                    if (!discardFile) _entries.value = (_entries.value + stored).take(MAX)
+                    if (!discardFile) _entries.value = capped(_entries.value + stored)
                 }
             }
         }.onFailure {
@@ -143,7 +216,7 @@ class VoiceJournal(private val file: File? = null, executor: Executor? = null) {
                 return@runCatching emptyList()
             }
             val arr = JSONArray(f.readText())
-            (0 until arr.length()).mapNotNull { fromJson(arr.getJSONObject(it))?.let(::bounded) }.take(MAX)
+            capped((0 until arr.length()).mapNotNull { fromJson(arr.getJSONObject(it))?.let(::bounded) })
         }.onFailure { Log.w(TAG, "voice journal unreadable, starting empty: ${it.message}") }
             .getOrDefault(emptyList())
 
@@ -153,7 +226,7 @@ class VoiceJournal(private val file: File? = null, executor: Executor? = null) {
      *  and re-serialise until it fits, so a file this journal wrote is never one the loader rejects. */
     private fun persist(f: File, list: List<VoiceJournalEntry>) {
         runCatching {
-            var kept = list
+            var kept = list.map { if (it.held) it.redacted() else it }
             var json = JSONArray(kept.map { toJson(it) }).toString()
             while (json.toByteArray(Charsets.UTF_8).size.toLong() > MAX_FILE_BYTES && kept.size > 1) {
                 kept = kept.dropLast(1)
@@ -168,10 +241,23 @@ class VoiceJournal(private val file: File? = null, executor: Executor? = null) {
         }.onFailure { Log.w(TAG, "voice journal not saved: ${it.message}") }
     }
 
+    /** The newest [MAX] sessions and the newest [MAX_LINK] link events of [list], order kept. */
+    private fun capped(list: List<VoiceJournalEntry>): List<VoiceJournalEntry> {
+        var sessions = 0
+        var linkEvents = 0
+        return list.filter { entry ->
+            if (isLinkEntry(entry)) ++linkEvents <= MAX_LINK else ++sessions <= MAX
+        }
+    }
+
     companion object {
         const val MAX = 50
+        /** Link events kept beside the sessions. */
+        const val MAX_LINK = 10
+        internal const val LINK_COMMAND_PREFIX = "link:"
+        /** A journal entry is stamped just before its assistant turn starts; this covers the hand-off. */
+        private const val HANDOFF_SLACK_MS = 5_000L
         const val FILE_NAME = "voice_journal.json"
-        private const val OMITTED = PhoneContentPolicy.OMITTED
         private const val TAG = "VoiceJournal"
 
         /** A larger file is not this journal's (50 bounded sessions, at most ~5.5K chars of text

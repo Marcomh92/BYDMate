@@ -19,11 +19,10 @@ import io.mockk.OfTypeMatcher
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.mockkConstructor
-import io.mockk.verify
 import io.mockk.mockkStatic
 import io.mockk.unmockkAll
 import java.io.IOException
-import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -39,6 +38,11 @@ import org.junit.Test
  * and the `lookup` mapping used by [SavedPlacesService].
  */
 class GeocodeChainTest {
+
+    // Harness seam (no dispatcher injected in prod GeocodeChain): both Geocoder overloads answer
+    // from this fixture on a real dispatcher (runBlocking below), so the 5 s platform timeout
+    // cannot fire under virtual time before the mocked IO work runs.
+    private var androidResult: List<Address> = emptyList()
 
     private class Fixture {
         val settings = mockk<AssistantSettings>()
@@ -78,7 +82,13 @@ class GeocodeChainTest {
         mockkStatic(Geocoder::class)
         every { Geocoder.isPresent() } returns true
         mockkConstructor(Geocoder::class)
-        every { anyConstructed<Geocoder>().getFromLocationName(any<String>(), any<Int>()) } returns emptyList()
+        every { anyConstructed<Geocoder>().getFromLocationName(any<String>(), any<Int>()) } answers { androidResult }
+        every {
+            anyConstructed<Geocoder>().getFromLocationName(any<String>(), any<Int>(), any<Geocoder.GeocodeListener>())
+        } answers {
+            thirdArg<Geocoder.GeocodeListener>().onGeocode(androidResult.toMutableList())
+            Unit
+        }
     }
 
     @After
@@ -102,11 +112,11 @@ class GeocodeChainTest {
     }
 
     private fun androidReturns(addresses: List<Address>) {
-        every { anyConstructed<Geocoder>().getFromLocationName(any<String>(), any<Int>()) } returns addresses
+        androidResult = addresses
     }
 
     @Test
-    fun `blank query is unresolved and touches no backend`() = runTest {
+    fun `blank query is unresolved and touches no backend`() = runBlocking {
         val f = Fixture()
         f.apiKey = "key"
 
@@ -115,7 +125,7 @@ class GeocodeChainTest {
     }
 
     @Test
-    fun `without a maps key google is skipped and the android geocoder resolves coordinates`() = runTest {
+    fun `without a maps key google is skipped and the android geocoder resolves coordinates`() = runBlocking {
         val f = Fixture()
         androidReturns(listOf(platformAddress(listOf("Main Street 1", "Utrecht"))))
 
@@ -130,45 +140,59 @@ class GeocodeChainTest {
     }
 
     @Test
-    fun `platform geocoder is constructed with the voice language locale`() = runTest {
+    fun `platform geocoder is constructed with the voice language locale`() = runBlocking {
         val f = Fixture()
         every { f.settings.voiceLanguage() } returns VoiceLanguage.DE
         val localeMatcher = EqMatcher(java.util.Locale.GERMAN)
+        var localeGeocoderCalls = 0
+        val localeResult = listOf(platformAddress(listOf("Hauptstrasse 1", "Berlin")))
         every {
             constructedWith<Geocoder>(OfTypeMatcher<Context>(Context::class), localeMatcher)
                 .getFromLocationName(any<String>(), any<Int>())
-        } returns listOf(platformAddress(listOf("Hauptstrasse 1", "Berlin")))
+        } answers { localeGeocoderCalls++; localeResult }
+        every {
+            constructedWith<Geocoder>(OfTypeMatcher<Context>(Context::class), localeMatcher)
+                .getFromLocationName(any<String>(), any<Int>(), any<Geocoder.GeocodeListener>())
+        } answers {
+            localeGeocoderCalls++
+            thirdArg<Geocoder.GeocodeListener>().onGeocode(localeResult.toMutableList())
+            Unit
+        }
 
         val outcome = f.service.resolve("Hauptstrasse 1 Berlin") as AddressResolveOutcome.Resolved
 
         assertEquals(GeocodeChain.BACKEND_GEOCODER, outcome.backend)
-        verify(exactly = 1) {
-            constructedWith<Geocoder>(OfTypeMatcher<Context>(Context::class), localeMatcher)
-                .getFromLocationName(any<String>(), any<Int>())
-        }
+        assertEquals("constructed with the German locale exactly once", 1, localeGeocoderCalls)
     }
 
     @Test
-    fun `platform geocoder locale follows a different voice language`() = runTest {
+    fun `platform geocoder locale follows a different voice language`() = runBlocking {
         val f = Fixture()
         every { f.settings.voiceLanguage() } returns VoiceLanguage.TR
         val localeMatcher = EqMatcher(java.util.Locale.forLanguageTag("tr"))
+        var localeGeocoderCalls = 0
+        val localeResult = listOf(platformAddress(listOf("Ataturk Caddesi 1", "Ankara")))
         every {
             constructedWith<Geocoder>(OfTypeMatcher<Context>(Context::class), localeMatcher)
                 .getFromLocationName(any<String>(), any<Int>())
-        } returns listOf(platformAddress(listOf("Ataturk Caddesi 1", "Ankara")))
+        } answers { localeGeocoderCalls++; localeResult }
+        every {
+            constructedWith<Geocoder>(OfTypeMatcher<Context>(Context::class), localeMatcher)
+                .getFromLocationName(any<String>(), any<Int>(), any<Geocoder.GeocodeListener>())
+        } answers {
+            localeGeocoderCalls++
+            thirdArg<Geocoder.GeocodeListener>().onGeocode(localeResult.toMutableList())
+            Unit
+        }
 
         val outcome = f.service.resolve("Ataturk Caddesi 1 Ankara") as AddressResolveOutcome.Resolved
 
         assertEquals(GeocodeChain.BACKEND_GEOCODER, outcome.backend)
-        verify(exactly = 1) {
-            constructedWith<Geocoder>(OfTypeMatcher<Context>(Context::class), localeMatcher)
-                .getFromLocationName(any<String>(), any<Int>())
-        }
+        assertEquals("constructed with the Turkish locale exactly once", 1, localeGeocoderCalls)
     }
 
     @Test
-    fun `google single match with coordinates becomes a resolved coordinate destination`() = runTest {
+    fun `google single match with coordinates becomes a resolved coordinate destination`() = runBlocking {
         val f = Fixture()
         f.apiKey = "key"
         f.googleReturns(listOf(f.place("Central Station", address = "Stationsplein 1")))
@@ -183,7 +207,7 @@ class GeocodeChainTest {
     }
 
     @Test
-    fun `google single match without valid coordinates stays a text destination`() = runTest {
+    fun `google single match without valid coordinates stays a text destination`() = runBlocking {
         val f = Fixture()
         f.apiKey = "key"
         f.googleReturns(listOf(f.place("Somewhere", address = "Far away 9", lat = 999.0, lon = 5.0)))
@@ -196,7 +220,7 @@ class GeocodeChainTest {
     }
 
     @Test
-    fun `google formatted address drops the place name when the address already contains it`() = runTest {
+    fun `google formatted address drops the place name when the address already contains it`() = runBlocking {
         val f = Fixture()
         f.apiKey = "key"
         f.googleReturns(listOf(f.place("Stationsplein", address = "Stationsplein 1, Amsterdam")))
@@ -208,7 +232,7 @@ class GeocodeChainTest {
     }
 
     @Test
-    fun `google candidates are deduplicated case-insensitively and capped at five`() = runTest {
+    fun `google candidates are deduplicated case-insensitively and capped at five`() = runBlocking {
         val f = Fixture()
         f.apiKey = "key"
         f.googleReturns(
@@ -232,7 +256,7 @@ class GeocodeChainTest {
     }
 
     @Test
-    fun `a failing google search falls through to the android geocoder`() = runTest {
+    fun `a failing google search falls through to the android geocoder`() = runBlocking {
         val f = Fixture()
         f.apiKey = "key"
         androidReturns(listOf(platformAddress(listOf("Main Street 1", "Utrecht"))))
@@ -246,7 +270,7 @@ class GeocodeChainTest {
     }
 
     @Test
-    fun `when the android geocoder is absent and google has no key the result is unresolved`() = runTest {
+    fun `when the android geocoder is absent and google has no key the result is unresolved`() = runBlocking {
         val f = Fixture()
         every { Geocoder.isPresent() } returns false
 
@@ -262,7 +286,7 @@ class GeocodeChainTest {
 
     @Test
     fun `no house number google hit plus a distinct geocoder street becomes candidates with combined backend`() =
-        runTest {
+        runBlocking {
             val f = Fixture()
             f.apiKey = "key"
             f.googleReturns(listOf(f.place("Kerkstraat, Haarlem", lat = 52.38, lon = 4.65)))
@@ -286,7 +310,7 @@ class GeocodeChainTest {
         }
 
     @Test
-    fun `same formatted text 300 metres apart merges into one resolved google hit`() = runTest {
+    fun `same formatted text 300 metres apart merges into one resolved google hit`() = runBlocking {
         val f = Fixture()
         f.apiKey = "key"
         f.googleReturns(listOf(f.place("Kerkstraat, Haarlem", lat = 52.38, lon = 4.65)))
@@ -310,7 +334,7 @@ class GeocodeChainTest {
     }
 
     @Test
-    fun `differently worded subset hits 150 metres apart merge into one resolved`() = runTest {
+    fun `differently worded subset hits 150 metres apart merge into one resolved`() = runBlocking {
         val f = Fixture()
         f.apiKey = "key"
         f.googleReturns(listOf(f.place("Kerkstraat, Amsterdam", lat = 52.37, lon = 4.89)))
@@ -332,7 +356,7 @@ class GeocodeChainTest {
     }
 
     @Test
-    fun `differently worded subset hits 300 metres apart stay candidates`() = runTest {
+    fun `differently worded subset hits 300 metres apart stay candidates`() = runBlocking {
         val f = Fixture()
         f.apiKey = "key"
         f.googleReturns(listOf(f.place("Kerkstraat, Amsterdam", lat = 52.37, lon = 4.89)))
@@ -353,7 +377,7 @@ class GeocodeChainTest {
     }
 
     @Test
-    fun `equal text without coordinates on one side still merges into the google hit`() = runTest {
+    fun `equal text without coordinates on one side still merges into the google hit`() = runBlocking {
         val f = Fixture()
         f.apiKey = "key"
         // Invalid coordinates: the google candidate carries no point, so no distance exists.
@@ -377,7 +401,7 @@ class GeocodeChainTest {
     }
 
     @Test
-    fun `differently worded hits without a distance do not merge`() = runTest {
+    fun `differently worded hits without a distance do not merge`() = runBlocking {
         val f = Fixture()
         f.apiKey = "key"
         f.googleReturns(listOf(f.place("Kerkstraat, Haarlem", lat = 999.0, lon = 4.65)))
@@ -403,7 +427,7 @@ class GeocodeChainTest {
     }
 
     @Test
-    fun `Nieuwe Kerkstraat 150 metres from Kerkstraat stays candidates instead of a silent pick`() = runTest {
+    fun `Nieuwe Kerkstraat 150 metres from Kerkstraat stays candidates instead of a silent pick`() = runBlocking {
         val f = Fixture()
         f.apiKey = "key"
         f.googleReturns(listOf(f.place("Kerkstraat, Haarlem", lat = 52.38, lon = 4.65)))
@@ -427,7 +451,7 @@ class GeocodeChainTest {
     }
 
     @Test
-    fun `same street name in different cities does not merge from a shared locality token`() = runTest {
+    fun `same street name in different cities does not merge from a shared locality token`() = runBlocking {
         val f = Fixture()
         f.apiKey = "key"
         f.googleReturns(listOf(f.place("Kerkstraat, Amsterdam", lat = 52.37, lon = 4.89)))
@@ -447,7 +471,7 @@ class GeocodeChainTest {
     }
 
     @Test
-    fun `geocoder hit sharing no significant query word is dropped even when nearby`() = runTest {
+    fun `geocoder hit sharing no significant query word is dropped even when nearby`() = runBlocking {
         val f = Fixture()
         f.apiKey = "key"
         f.googleReturns(listOf(f.place("Kerkstraat, Amsterdam", lat = 52.37, lon = 4.89)))
@@ -471,7 +495,7 @@ class GeocodeChainTest {
     }
 
     @Test
-    fun `generic article in the geocoder primary name does not stop a merge`() = runTest {
+    fun `generic article in the geocoder primary name does not stop a merge`() = runBlocking {
         val f = Fixture()
         f.apiKey = "key"
         f.googleReturns(listOf(f.place("Kerkstraat, Amsterdam", lat = 52.37, lon = 4.89)))
@@ -494,7 +518,7 @@ class GeocodeChainTest {
     }
 
     @Test
-    fun `country word alone does not make a geocoder hit a query match`() = runTest {
+    fun `country word alone does not make a geocoder hit a query match`() = runBlocking {
         val f = Fixture()
         f.apiKey = "key"
         f.googleReturns(listOf(f.place("Kerkstraat, Haarlem", lat = 52.38, lon = 4.65)))
@@ -518,7 +542,7 @@ class GeocodeChainTest {
     }
 
     @Test
-    fun `geocoder hit sharing no significant query word is dropped as a fuzzy prefix match`() = runTest {
+    fun `geocoder hit sharing no significant query word is dropped as a fuzzy prefix match`() = runBlocking {
         val f = Fixture()
         f.apiKey = "key"
         f.googleReturns(listOf(f.place("Kerkstraat, Haarlem", lat = 52.38, lon = 4.65)))
@@ -539,7 +563,7 @@ class GeocodeChainTest {
     }
 
     @Test
-    fun `geocoder hit with only generic words has no significant token to match the query`() = runTest {
+    fun `geocoder hit with only generic words has no significant token to match the query`() = runBlocking {
         val f = Fixture()
         f.apiKey = "key"
         f.googleReturns(listOf(f.place("Kerkstraat, Haarlem", lat = 52.38, lon = 4.65)))
@@ -560,7 +584,7 @@ class GeocodeChainTest {
     }
 
     @Test
-    fun `house number forms are exact and never become candidates from the geocoder cross check`() = runTest {
+    fun `house number forms are exact and never become candidates from the geocoder cross check`() = runBlocking {
         val houseQueries = listOf(
             "Kerkstraat 12",
             "Kerkstraat 12a",
@@ -605,7 +629,7 @@ class GeocodeChainTest {
     }
 
     @Test
-    fun `ordinals and postcodes are not house numbers so the cross check surfaces candidates`() = runTest {
+    fun `ordinals and postcodes are not house numbers so the cross check surfaces candidates`() = runBlocking {
         val noHouseQueries = listOf(
             "Kerkstraat 2e",
             "Kerkstraat 2E",
@@ -642,7 +666,7 @@ class GeocodeChainTest {
     }
 
     @Test
-    fun `several google hits stay candidates and the geocoder adds none`() = runTest {
+    fun `several google hits stay candidates and the geocoder adds none`() = runBlocking {
         val f = Fixture()
         f.apiKey = "key"
         f.googleReturns(
@@ -671,7 +695,7 @@ class GeocodeChainTest {
     }
 
     @Test
-    fun `android-only multiple hits become candidates with the geocoder backend`() = runTest {
+    fun `android-only multiple hits become candidates with the geocoder backend`() = runBlocking {
         val f = Fixture()
         androidReturns(
             listOf(
@@ -687,7 +711,7 @@ class GeocodeChainTest {
     }
 
     @Test
-    fun `google search receives no location bias when the location port has no fix`() = runTest {
+    fun `google search receives no location bias when the location port has no fix`() = runBlocking {
         val f = Fixture()
         f.apiKey = "key"
         f.location.fix = null
@@ -703,7 +727,7 @@ class GeocodeChainTest {
     }
 
     @Test
-    fun `anchor returns the coordinates of a resolved destination`() = runTest {
+    fun `anchor returns the coordinates of a resolved destination`() = runBlocking {
         val f = Fixture()
         f.apiKey = "key"
         f.googleReturns(listOf(f.place("Central Station", address = "Stationsplein 1")))
@@ -712,7 +736,7 @@ class GeocodeChainTest {
     }
 
     @Test
-    fun `anchor returns the first candidate that carries coordinates`() = runTest {
+    fun `anchor returns the first candidate that carries coordinates`() = runBlocking {
         val f = Fixture()
         f.apiKey = "key"
         f.googleReturns(
@@ -726,7 +750,7 @@ class GeocodeChainTest {
     }
 
     @Test
-    fun `anchor is null for a text-only resolved destination`() = runTest {
+    fun `anchor is null for a text-only resolved destination`() = runBlocking {
         val f = Fixture()
         f.apiKey = "key"
         f.googleReturns(listOf(f.place("Somewhere", address = "Far away 9", lat = 999.0, lon = 5.0)))
@@ -735,7 +759,7 @@ class GeocodeChainTest {
     }
 
     @Test
-    fun `anchor is null when the chain finds nothing and for blank queries`() = runTest {
+    fun `anchor is null when the chain finds nothing and for blank queries`() = runBlocking {
         val f = Fixture()
         f.apiKey = "key"
         f.googleReturns(emptyList())
@@ -745,7 +769,7 @@ class GeocodeChainTest {
     }
 
     @Test
-    fun `lookup maps a resolved destination to a single candidate`() = runTest {
+    fun `lookup maps a resolved destination to a single candidate`() = runBlocking {
         val f = Fixture()
         f.apiKey = "key"
         f.googleReturns(listOf(f.place("Central Station", address = "Stationsplein 1")))
@@ -760,7 +784,7 @@ class GeocodeChainTest {
     }
 
     @Test
-    fun `lookup maps unresolved to empty candidates with a blank backend`() = runTest {
+    fun `lookup maps unresolved to empty candidates with a blank backend`() = runBlocking {
         val f = Fixture()
 
         val outcome = f.service.lookup("Nowhere lane") as AddressLookupOutcome.Candidates

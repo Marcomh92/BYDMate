@@ -2,6 +2,7 @@ package com.bydmate.app.assistant.capabilities
 
 import com.bydmate.app.assistant.entities.EntityStore
 import com.bydmate.app.assistant.safety.ActionOrigin
+import com.bydmate.app.assistant.safety.AnswerEvidence
 import com.bydmate.app.assistant.safety.MemoryWriteGuard
 import com.bydmate.app.assistant.safety.SensitiveActionGate
 import com.bydmate.app.assistant.safety.TappedCardAction
@@ -61,6 +62,9 @@ data class DialRequest(
  *   write's source; the model supplies no quote.
  * @property confirmAllCalls the "Always confirm calls" setting (`assistant_confirm_all_calls`).
  * @property tappedCard the harness card whose button the driver tapped; only for CARD_ACTION turns.
+ * @property answer when this turn carries the driver's answer to a confirmation question (D-5):
+ *   its origin (voice or typed) and the instant the answer started on the gate's clock; null for
+ *   turns that cannot confirm or whose answer time is unknown.
  */
 @Suppress("LongParameterList") // the scope deliberately exposes every turn fact a tool may read
 class CapabilityScope(
@@ -71,6 +75,7 @@ class CapabilityScope(
     val driverSource: String = "",
     val confirmAllCalls: Boolean = false,
     val tappedCard: TappedCardAction? = null,
+    val answer: AnswerEvidence? = null,
 ) {
     private val dialClaimed = AtomicBoolean(false)
 

@@ -15,6 +15,8 @@ import com.bydmate.app.agent.contacts.PbapObexClient
 import com.bydmate.app.agent.contacts.PbapVCardParser
 import com.bydmate.app.assistant.core.AssistantSettings
 import com.bydmate.app.assistant.core.ContextSanitizer
+import com.bydmate.app.assistant.core.PhoneContentAccess
+import com.bydmate.app.assistant.core.PhoneContentKind
 import com.bydmate.app.assistant.core.dialString
 import com.bydmate.app.assistant.entities.Entity
 import com.bydmate.app.assistant.entities.EntityKind
@@ -41,6 +43,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.io.IOException
 import java.util.Locale
 import java.util.UUID
+import java.util.WeakHashMap
 import javax.inject.Named
 
 /** One call-log entry normalised from the link or PBAP source (Section 4.7.1). */
@@ -60,8 +63,15 @@ fun interface LinkCallLogGateway {
 
 /** Result of a PBAP call-history pull (`telecom/ich.vcf`, `och.vcf`, `mch.vcf`). */
 sealed interface PbapCallHistoryRead {
-    /** The pull succeeded; [asOfMs] is the wall-clock time the listing was read. */
-    data class Loaded(val records: List<CallHistoryRecord>, val asOfMs: Long) : PbapCallHistoryRead
+    /**
+     * The pull succeeded; [asOfMs] is the wall-clock time the listing was read. [partial] is true
+     * when at least one requested listing failed or ran out of budget while others answered.
+     */
+    data class Loaded(
+        val records: List<CallHistoryRecord>,
+        val asOfMs: Long,
+        val partial: Boolean = false,
+    ) : PbapCallHistoryRead
 
     /** No Bluetooth device answered or no listing could be read. */
     data object Unavailable : PbapCallHistoryRead
@@ -86,24 +96,41 @@ fun interface PbapCallHistorySource {
  * (Section 4.7.1) — the PBAP fallback reads the incoming, outgoing and missed call listings
  * within the PBAP budgets and reports the time they were read.
  *
- * Consecutive calls from the same caller are grouped (`count`). Every caller is registered in the
- * turn's [EntityStore] as an `Entity.Contact` at [EntityLevel.DETAIL] under a deterministic
- * lookup key, so `call{ref}` resolves it like any contact ref: the stored number is kept only
- * when [dialString] accepts it, so an entry without a number (a hidden caller, LP.9 omits
- * `number`) yields a ref whose `call{ref}` fails with `no_number`. Entity names are sanitized
- * ([ContextSanitizer.name]); a caller without a contact name is shown as `number ending <last4>`
- * or `unknown caller`, so no raw number reaches the model view.
+ * Switching calls off (D-1, SET-03) gates every source, link and PBAP alike: [query] answers
+ * [CallHistoryQueryResult.Unavailable] without reading the phone's call log when the driver does
+ * not allow calls, so no name or number reaches the model while calls are off.
+ *
+ * Consecutive calls from the same caller with the same entry type are grouped (`count`); a missed
+ * call is never merged with an outgoing call to the same person (plan CLL-15). Every caller is
+ * registered in the turn's [EntityStore] as an `Entity.Contact` at [EntityLevel.DETAIL] under a
+ * deterministic lookup key, so `call{ref}` resolves it like any contact ref: the stored number is
+ * kept only when [dialString] accepts it, so an entry without a number (a hidden caller, LP.9
+ * omits `number`) yields a ref whose `call{ref}` fails with `no_number`. Entity names are
+ * sanitized ([ContextSanitizer.name]); a caller without a contact name is shown as
+ * `number ending <last4>` or `unknown caller`, so no raw number reaches the model view.
+ *
+ * [monotonicMs] measures the time a failed link attempt consumed, so the PBAP fallback runs only
+ * with the budget that is left (plan CLL-17).
  */
 class CallHistoryService(
     private val settings: AssistantSettings,
     private val capabilities: () -> LinkCapabilities,
     private val link: LinkCallLogGateway,
     private val pbap: PbapCallHistorySource,
+    private val monotonicMs: () -> Long = SystemClock::elapsedRealtime,
+    /**
+     * Off-switch policy (D-1, SET-03): when calls are off no call-history source is queried.
+     * Null treats calls as allowed for direct test calls; Hilt injects the singleton.
+     */
+    private val phoneContent: PhoneContentAccess? = null,
 ) : CallHistoryPort {
 
     /**
      * Reads up to [limit] grouped entries newest first and registers each caller in [entities]
      * for [turnId]. [budgetMs] bounds the PBAP fallback only.
+     *
+     * Returns [CallHistoryQueryResult.Unavailable] without querying the link or PBAP while calls
+     * are switched off (D-1, SET-03).
      */
     override suspend fun query(
         filter: CallHistoryFilter,
@@ -112,8 +139,10 @@ class CallHistoryService(
         turnId: Long,
         budgetMs: Long,
     ): CallHistoryQueryResult {
+        if (!allowsCalls()) return CallHistoryQueryResult.Unavailable
         val boundedLimit = limit.coerceIn(1, MAX_LIMIT)
         val types = filter.callTypes()
+        val startedAtMs = monotonicMs()
         if (usesLink()) {
             val result = link.query(PhoneCallLogQuery(types = types, limit = MAX_SOURCE_ENTRIES))
             if (result is LinkResult.Ok) {
@@ -121,15 +150,21 @@ class CallHistoryService(
                 return CallHistoryQueryResult.Loaded(buildEntries(records, BACKEND_LINK, entities, turnId, boundedLimit))
             }
         }
-        val read = pbap.read(types, budgetMs)
+        val remainingMs = budgetMs - (monotonicMs() - startedAtMs)
+        if (remainingMs <= 0L) return CallHistoryQueryResult.Unavailable
+        val read = pbap.read(types, remainingMs)
         return when (read) {
             is PbapCallHistoryRead.Loaded -> CallHistoryQueryResult.Loaded(
                 buildEntries(read.records.filter { it.type in types }, BACKEND_PBAP, entities, turnId, boundedLimit),
                 asOfMs = read.asOfMs,
+                partial = read.partial,
             )
             PbapCallHistoryRead.Unavailable -> CallHistoryQueryResult.Unavailable
         }
     }
+
+    /** True while the driver allows phone calls (D-1); direct test calls fall back to the stored switch. */
+    private fun allowsCalls(): Boolean = phoneContent?.allows(PhoneContentKind.CALLS) ?: settings.linkUseCalls()
 
     private fun usesLink(): Boolean =
         settings.linkUseCalls() && capabilities().isReady(LinkCallsSource.CAPABILITY)
@@ -144,8 +179,9 @@ class CallHistoryService(
         val groups = ArrayList<CallGroup>()
         for (record in records.sortedByDescending { it.tsMs }) {
             val key = callerLookupKey(record)
+            val type = entryType(record.type)
             val last = groups.lastOrNull()
-            if (last != null && key != null && last.lookupKey == key) {
+            if (last != null && continuesGroup(last, key, type)) {
                 last.count++
             } else {
                 groups += CallGroup(record, key, 1)
@@ -153,6 +189,9 @@ class CallHistoryService(
         }
         return groups.take(limit).map { group -> toEntry(group, backend, entities, turnId) }
     }
+
+    private fun continuesGroup(group: CallGroup, key: String?, type: String): Boolean =
+        key != null && group.lookupKey == key && entryType(group.first.type) == type
 
     private fun callerLookupKey(record: CallHistoryRecord): String? =
         callContactLookupKey(record.contactId, rawNumber(record), record.name)
@@ -171,14 +210,15 @@ class CallHistoryService(
             .orEmpty()
         val name = displayName(record, number)
         val existing = entities.contactByLookupKey(lookupKey)
-        val entity = existing?.let { mergeCallerContact(it, name, numbers, entities) } ?: registerCaller(
-            entities = entities,
-            backend = backend,
-            turnId = turnId,
-            lookupKey = lookupKey,
-            name = name,
-            numbers = numbers,
-        )
+        val entity = existing?.let { mergeCallerContact(it, name, numbers, entities, record.tsMs) }
+            ?: registerCaller(
+                entities = entities,
+                backend = backend,
+                turnId = turnId,
+                lookupKey = lookupKey,
+                name = name,
+                numbers = numbers,
+            ).also { stampCallerNumbers(entities, lookupKey, record.tsMs) }
         return CallHistoryEntry(
             ref = entity.ref,
             name = entity.name,
@@ -236,10 +276,29 @@ internal fun callContactLookupKey(contactId: String?, rawNumber: String?, name: 
 /** Lookup key of a hidden caller (no id, number or name); unique per call. */
 internal fun callHiddenLookupKey(tsMs: Long): String = "call:hidden:$tsMs"
 
+/** Per store, the time of the call each caller's stored numbers come from, by lookup key. */
+private val callerNumberTimes = WeakHashMap<EntityStore, HashMap<String, Long>>()
+
+/** Records that the numbers of the caller [lookupKey] in [entities] come from the call at [atMs]. */
+internal fun stampCallerNumbers(entities: EntityStore, lookupKey: String, atMs: Long) {
+    synchronized(callerNumberTimes) {
+        val times = callerNumberTimes.getOrPut(entities) { HashMap() }
+        times[lookupKey] = maxOf(atMs, times[lookupKey] ?: atMs)
+    }
+}
+
+/** True when a call at [atMs] is older than the one the stored numbers of [lookupKey] come from. */
+private fun hasNewerNumbers(entities: EntityStore, lookupKey: String, atMs: Long): Boolean =
+    synchronized(callerNumberTimes) {
+        (callerNumberTimes[entities]?.get(lookupKey) ?: Long.MIN_VALUE) > atMs
+    }
+
 /**
- * Fills a placeholder name or missing number on a caller ref reused from an earlier call in the
- * conversation (a `call_history` entry or a missed-call strip): used by both so a caller first
- * seen as `number ending 1234` or `unknown caller` is upgraded once the name or number is known.
+ * Fills a placeholder name on a caller ref reused from an earlier call in the conversation
+ * (a `call_history` entry or a missed-call strip), so a caller first seen as `number ending 1234`
+ * or `unknown caller` is upgraded once the name is known. The dialable [numbers] of the call at
+ * [atMs] replace the stored ones unless those come from a later call, so calling back uses the
+ * number that called last (plan CLL-11).
  * Returns the existing entity unchanged when nothing new is known.
  */
 internal fun mergeCallerContact(
@@ -247,9 +306,13 @@ internal fun mergeCallerContact(
     name: String,
     numbers: List<Entity.ContactNumber>,
     entities: EntityStore,
+    atMs: Long,
 ): Entity.Contact {
     val mergedName = if (isPlaceholderName(existing.name) && !isPlaceholderName(name)) name else existing.name
-    val mergedNumbers = existing.numbers.ifEmpty { numbers }
+    val lookupKey = existing.lookupKey.orEmpty()
+    val isNewer = numbers.isNotEmpty() && !hasNewerNumbers(entities, lookupKey, atMs)
+    if (isNewer) stampCallerNumbers(entities, lookupKey, atMs)
+    val mergedNumbers = if (isNewer || existing.numbers.isEmpty()) numbers else existing.numbers
     if (mergedName == existing.name && mergedNumbers == existing.numbers) return existing
     val updated = existing.copy(name = mergedName, numbers = mergedNumbers)
     entities.put(updated)
@@ -268,7 +331,9 @@ internal fun mergeCallerContact(
  * [PbapVCardParser.parseCallHistoryBytes], which keeps the first card (call listings have no
  * owner card). Only the path and entry count are logged; numbers and names stay in memory only.
  * Device candidates order connected addresses first (like `PbapContactsSource.candidateDevices`)
- * so a non-connected bonded device does not spend the PBAP budget before the phone.
+ * so a non-connected bonded device does not spend the PBAP budget before the phone. A pull where
+ * some listings answered and others failed or ran out of budget is reported
+ * [PbapCallHistoryRead.Loaded.partial] (plan CLL-16).
  */
 class AndroidPbapCallHistorySource(
     @Named("io") private val io: CoroutineDispatcher,
@@ -296,17 +361,23 @@ class AndroidPbapCallHistorySource(
         val deadline = monotonicMs() + totalBudget
         val records = ArrayList<CallHistoryRecord>()
         var succeeded = false
+        var failedPaths = 0
         for ((path, fallbackType) in paths) {
             val remaining = deadline - monotonicMs()
-            if (remaining <= 0L) break
+            if (remaining <= 0L) {
+                failedPaths++
+                continue
+            }
             val entries = fetchPath(adapter, devices, path, remaining)
             if (entries != null) {
                 succeeded = true
                 for (entry in entries) records += toRecord(entry, fallbackType)
+            } else {
+                failedPaths++
             }
         }
         return if (succeeded) {
-            PbapCallHistoryRead.Loaded(records, wallClock())
+            PbapCallHistoryRead.Loaded(records, wallClock(), partial = failedPaths > 0)
         } else {
             PbapCallHistoryRead.Unavailable
         }

@@ -26,6 +26,15 @@ class NavA11yFeedNoGuidanceTraceTest {
 
     private val lines = mutableListOf<String>()
     private val realSink = NavA11yFeed.traceSink
+
+    // Real-now base (fresh per test instance), NOT a fixed epoch offset: enabling the feed
+    // posts a real 5 s timer Handler whose tick calls onTimer(System.currentTimeMillis()).
+    // With the old fixed T0 = 1,000,000 that real-now snapshot saw the armed guidance as
+    // >90 s stale, expired and deactivated it in the hub, and the next direct timer read
+    // was gated off entirely (no streak, no line) — the first-streak losses in the
+    // lost-guidance and flapping tests. All offsets below are relative, so durations and
+    // counts are unchanged; a real-now tick now snapshots a still-active hub.
+    private val t0: Long = System.currentTimeMillis()
     // Every node handed out by an id lookup, so the test can check each one went back.
     private val issued = mutableListOf<AccessibilityNodeInfo>()
 
@@ -36,13 +45,25 @@ class NavA11yFeedNoGuidanceTraceTest {
     private val windowLines get() = lines.filter { it.startsWith("no-guidance window:") }
 
     @Before fun installSink() {
-        NavA11yFeed.enabled = false   // a fresh episode
-        NavA11yFeed.traceSink = { lines.add(it) }
+        lines.clear()
+        // Explicit reset path for the shared static state: drop to disabled, then re-enable
+        // so the enabled setter's false->true transition resets noGuidanceTrace (streak, walk
+        // floor, missing-window edge) even when a leaked enabled=true from another suite
+        // would otherwise make the re-enable a no-op. Hub state resets alongside.
+        NavA11yFeed.enabled = false
         NavGuidanceHub.reset()
+        NavA11yFeed.traceSink = { lines.add(it) }
+        NavA11yFeed.lastProcessMs = 0L
+        // The real timer Handler posted by the enable transition must never feed a read
+        // mid-test: these tests drive onTimer directly with their own service. Null is
+        // safe even if a tick fires (onTimer returns on a null service after its gate).
+        NavA11yFeed.timerService = { null }
+        NavA11yFeed.enabled = true
     }
 
     @After fun tearDown() {
         NavA11yFeed.traceSink = realSink
+        NavA11yFeed.timerService = { SteeringWheelKeyService.instance }
         NavA11yFeed.enabled = false
         NavGuidanceHub.reset()
     }
@@ -50,7 +71,7 @@ class NavA11yFeedNoGuidanceTraceTest {
     @Test fun `a lost guidance logs the window, the counts and one id walk`() {
         armGuidance()
         val root = emptyGuidanceRoot()
-        timerRead(root, T0 + 1_000, windows = listOf(emptyGuidanceRoot(), emptyGuidanceRoot(windowId = 9)))
+        timerRead(root, t0 + 1_000, windows = listOf(emptyGuidanceRoot(), emptyGuidanceRoot(windowId = 9)))
         assertEquals(
             listOf("no-guidance read: src=timer display=? window=7 type=1 active=true focused=false navWindows=2 " +
                 "skipped=0 kept=true ids[maneuver=1 distance=1 metrics=0 nextstreet=0 status=1 eta=1 next=0 nextdist=0 upcoming=0]"),
@@ -68,7 +89,7 @@ class NavA11yFeedNoGuidanceTraceTest {
     @Test @Config(sdk = [32])
     fun `the display is read where the window info has one`() {
         armGuidance()
-        timerRead(emptyGuidanceRoot(displayId = 2), T0 + 1_000)
+        timerRead(emptyGuidanceRoot(displayId = 2), t0 + 1_000)
         assertTrue(readLines.single(), " display=2 window=7 " in readLines.single())
     }
 
@@ -77,18 +98,18 @@ class NavA11yFeedNoGuidanceTraceTest {
         val root = emptyGuidanceRoot()
         every { root.window } returns null
         every { root.windowId } throws IllegalStateException("stale")
-        timerRead(root, T0 + 1_000, windows = null)
+        timerRead(root, t0 + 1_000, windows = null)
         assertTrue(readLines.single(),
             readLines.single().startsWith("no-guidance read: src=timer display=? window=? type=? active=? focused=? navWindows=? "))
     }
 
     @Test fun `a streak logs one line, the read that ends it says after how long`() {
         armGuidance()
-        timerRead(emptyGuidanceRoot(), T0 + 1_000)
-        timerRead(emptyGuidanceRoot(), T0 + 6_000)
+        timerRead(emptyGuidanceRoot(), t0 + 1_000)
+        timerRead(emptyGuidanceRoot(), t0 + 6_000)
         assertEquals(1, readLines.size)
-        timerRead(guidanceRoot(), T0 + 9_500)
-        timerRead(guidanceRoot(), T0 + 14_500)
+        timerRead(guidanceRoot(), t0 + 9_500)
+        timerRead(guidanceRoot(), t0 + 14_500)
         assertEquals(listOf("guidance read again after 8500 ms (src=timer)"), againLines)
     }
 
@@ -102,13 +123,13 @@ class NavA11yFeedNoGuidanceTraceTest {
 
     @Test fun `a new streak logs a line again, its walk waits for 60 s`() {
         armGuidance()
-        timerRead(emptyGuidanceRoot(), T0 + 1_000)
-        timerRead(guidanceRoot(), T0 + 6_000)
-        timerRead(emptyGuidanceRoot(), T0 + 11_000)
+        timerRead(emptyGuidanceRoot(), t0 + 1_000)
+        timerRead(guidanceRoot(), t0 + 6_000)
+        timerRead(emptyGuidanceRoot(), t0 + 11_000)
         assertEquals(2, readLines.size)
         assertEquals(1, walks.size)
-        timerRead(guidanceRoot(), T0 + 16_000)
-        timerRead(emptyGuidanceRoot(), T0 + 61_000)
+        timerRead(guidanceRoot(), t0 + 16_000)
+        timerRead(emptyGuidanceRoot(), t0 + 61_000)
         assertEquals(3, readLines.size)
         assertEquals(2, walks.size)
     }
@@ -126,22 +147,22 @@ class NavA11yFeedNoGuidanceTraceTest {
 
     @Test fun `a missing navigator window on a timer read is said once until a window is found`() {
         armGuidance()
-        timerRead(null, T0 + 1_000)
-        timerRead(null, T0 + 6_000)
+        timerRead(null, t0 + 1_000)
+        timerRead(null, t0 + 6_000)
         assertEquals(1, notFoundLines.size)
-        timerRead(guidanceRoot(), T0 + 11_000)
-        timerRead(null, T0 + 16_000)
+        timerRead(guidanceRoot(), t0 + 11_000)
+        timerRead(null, t0 + 16_000)
         assertEquals(2, notFoundLines.size)
     }
 
     @Test fun `a traced read leaves the hub as it was`() {
         armGuidance()
-        timerRead(noWidgetsRoot(), T0 + 1_000)
+        timerRead(noWidgetsRoot(), t0 + 1_000)
         assertEquals(1, readLines.size)
         assertTrue(readLines.single(), " kept=false " in readLines.single())
-        val s = NavGuidanceHub.snapshot(T0 + 15_000)
+        val s = NavGuidanceHub.snapshot(t0 + 15_000)
         assertTrue(s.active)
-        assertEquals(T0, s.lastUpdateMs)
+        assertEquals(t0, s.lastUpdateMs)
         assertEquals(500, s.distanceMeters)
     }
 
@@ -173,7 +194,7 @@ class NavA11yFeedNoGuidanceTraceTest {
         armGuidance()
         for (k in 1..40) {
             val root = if (k % 2 == 1) emptyGuidanceRoot() else guidanceRoot()
-            timerRead(root, T0 + k * 500L)
+            timerRead(root, t0 + k * 500L)
         }
         assertEquals(4, readLines.size)
         assertEquals(listOf("0", "4", "4", "4"), readLines.map { it.substringAfter(" skipped=").substringBefore(' ') })
@@ -183,10 +204,10 @@ class NavA11yFeedNoGuidanceTraceTest {
 
     @Test fun `the id walk does not run inside its 60 s floor`() {
         armGuidance()
-        timerRead(emptyGuidanceRoot(), T0 + 1_000)
-        timerRead(guidanceRoot(), T0 + 6_000)
+        timerRead(emptyGuidanceRoot(), t0 + 1_000)
+        timerRead(guidanceRoot(), t0 + 6_000)
         val second = emptyGuidanceRoot()
-        timerRead(second, T0 + 11_000)
+        timerRead(second, t0 + 11_000)
         assertEquals(2, readLines.size)
         assertEquals(1, walks.size)
         verify(exactly = 0) { second.getChild(any()) }
@@ -196,7 +217,7 @@ class NavA11yFeedNoGuidanceTraceTest {
         armGuidance()
         val read = emptyGuidanceRoot(windowId = 7)
         val windows = listOf(emptyGuidanceRoot(windowId = 7), widgetsRoot(windowId = 9))
-        timerRead(read, T0 + 1_000, windows = windows)
+        timerRead(read, t0 + 1_000, windows = windows)
         assertTrue(readLines.single(), " navWindows=2 " in readLines.single())
         assertEquals(
             listOf(
@@ -217,14 +238,14 @@ class NavA11yFeedNoGuidanceTraceTest {
 
     @Test fun `one navigator window, one window line`() {
         armGuidance()
-        timerRead(emptyGuidanceRoot(), T0 + 1_000)
+        timerRead(emptyGuidanceRoot(), t0 + 1_000)
         assertEquals(1, windowLines.size)
         assertTrue(windowLines.single(), " read=true " in windowLines.single())
     }
 
     @Test fun `an unreadable window list writes the read line and no window line`() {
         armGuidance()
-        timerRead(emptyGuidanceRoot(), T0 + 1_000, windows = null)
+        timerRead(emptyGuidanceRoot(), t0 + 1_000, windows = null)
         assertEquals(1, readLines.size)
         assertTrue(readLines.single(), " navWindows=? " in readLines.single())
         assertTrue(windowLines.isEmpty())
@@ -233,17 +254,17 @@ class NavA11yFeedNoGuidanceTraceTest {
     @Test fun `at most 6 window lines, every window recycled`() {
         armGuidance()
         val windows = (1..8).map { emptyGuidanceRoot(windowId = 10 + it) }
-        timerRead(emptyGuidanceRoot(), T0 + 1_000, windows = windows)
+        timerRead(emptyGuidanceRoot(), t0 + 1_000, windows = windows)
         assertTrue(readLines.single(), " navWindows=8 " in readLines.single())
         assertEquals(6, windowLines.size)
         windows.forEach { verify(exactly = 1) { it.recycle() } }
     }
 
-    /** Active a11y guidance in the hub (500 m ahead) at [atMs]. */
-    private fun armGuidance(atMs: Long = T0) {
+    /** Active a11y guidance in the hub (500 m ahead) at [atMs], default this test's [t0]. */
+    private fun armGuidance(atMs: Long? = null) {
         NavA11yFeed.enabled = true
         NavGuidanceHub.update(NavGuidance(maneuverGaode = 2, distanceMeters = 500),
-            NavGuidanceHub.Source.A11Y, nowMs = atMs)
+            NavGuidanceHub.Source.A11Y, nowMs = atMs ?: t0)
     }
 
     /** [windows]: the navigator window roots the service lists, null when the list is unreadable. */
@@ -355,6 +376,5 @@ class NavA11yFeedNoGuidanceTraceTest {
 
     private companion object {
         const val PKG = "ru.yandex.yandexnavi"
-        const val T0 = 1_000_000L
     }
 }

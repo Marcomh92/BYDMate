@@ -89,6 +89,36 @@ class LinkPairingStoreTest {
     }
 
     @Test
+    fun `D3 lastPhoneId survives unpairing and already names the new phone when listeners run`() {
+        val store = LinkPairingStore(FakeSharedPreferences(), keyStore())
+        val firstPhone = Lp14Vectors.phoneId
+        val secondPhone = firstPhone.copyOf().also { it[0] = (it[0].toInt() xor 0xFF).toByte() }
+        assertNull("never paired", store.lastPhoneId())
+
+        store.storePairing(Lp14Vectors.pairingKeyK, firstPhone, "Phone One", "AA:BB")
+        store.deletePairing()
+        assertArrayEquals(firstPhone, store.lastPhoneId())
+
+        var seenByListener: ByteArray? = null
+        store.addPairingChangedListener { seenByListener = store.lastPhoneId() }
+        store.storePairing(Lp14Vectors.pairingKeyK, secondPhone, "Phone Two", "CC:DD")
+        assertArrayEquals(secondPhone, seenByListener)
+    }
+
+    @Test
+    fun `D3 a pairing stored by an older version is still remembered after unpairing`() {
+        val prefs = FakeSharedPreferences()
+        prefs.seed(LinkPairingStore.KEY_PAIRING_KEY, Base64Url.encode(ByteArray(LinkKeyStore.WRAPPED_KEY_BYTES)))
+        prefs.seed(LinkPairingStore.KEY_PHONE_ID, Base64Url.encode(Lp14Vectors.phoneId))
+        val store = LinkPairingStore(prefs, keyStore())
+        assertArrayEquals(Lp14Vectors.phoneId, store.lastPhoneId())
+
+        store.deletePairing()
+
+        assertArrayEquals(Lp14Vectors.phoneId, store.lastPhoneId())
+    }
+
+    @Test
     fun `a malformed wrapped key loads as null instead of a key`() {
         val prefs = FakeSharedPreferences()
         prefs.seed(LinkPairingStore.KEY_PAIRING_KEY, Base64Url.encode(ByteArray(4)))

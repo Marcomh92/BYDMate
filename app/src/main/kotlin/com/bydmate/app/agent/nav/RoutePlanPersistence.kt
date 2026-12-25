@@ -2,6 +2,7 @@ package com.bydmate.app.agent.nav
 
 import android.content.Context
 import com.bydmate.app.agent.place.AddressPrecision
+import com.bydmate.app.assistant.core.ContentOrigin
 import com.bydmate.app.data.automation.GoogleMultistopMode
 import javax.inject.Singleton
 import org.json.JSONArray
@@ -67,39 +68,81 @@ class SharedPrefsRoutePlanPersistence(context: Context) : RoutePlanPersistence {
 }
 
 /** JSON codec for the persisted route plan; non-finite coordinates are stored as null. */
+@Suppress("TooManyFunctions") // one JSON codec: encode/decode plus per-field target and text scrubbing helpers
 private object RoutePlanCodec {
 
     fun encode(route: NavigationStateStore.Route): JSONObject = JSONObject().apply {
-        put("providerId", route.providerId)
-        put("destination", route.destination)
-        put("waypoints", JSONArray(route.waypoints))
-        put("startedAtMs", route.startedAtMs)
-        putNullable("destinationLat", route.destinationLat?.takeIf { it.isFinite() })
-        putNullable("destinationLon", route.destinationLon?.takeIf { it.isFinite() })
-        putNullable("routingQuery", route.routingQuery)
-        putNullable("currentTarget", route.currentTarget?.let(::encodeTarget))
-        put("remainingStops", JSONArray().apply { route.remainingStops.forEach { put(encodeTarget(it)) } })
-        put("strategy", route.strategy.wire)
-        putNullable("previewDeadlineMs", route.previewDeadlineMs)
-        putNullable("restoredAtMs", route.restoredAtMs)
-        putNullable("sourceRef", route.sourceRef)
+        val persisted = scrubEventRoute(route)
+        put("providerId", persisted.providerId)
+        put("destination", persisted.destination)
+        put("waypoints", JSONArray(persisted.waypoints))
+        put("startedAtMs", persisted.startedAtMs)
+        putNullable("destinationLat", persisted.destinationLat?.takeIf { it.isFinite() })
+        putNullable("destinationLon", persisted.destinationLon?.takeIf { it.isFinite() })
+        putNullable("routingQuery", persisted.routingQuery)
+        putNullable("currentTarget", persisted.currentTarget?.let(::encodeTarget))
+        put("remainingStops", JSONArray().apply { persisted.remainingStops.forEach { put(encodeTarget(it)) } })
+        put("strategy", persisted.strategy.wire)
+        putNullable("previewDeadlineMs", persisted.previewDeadlineMs)
+        putNullable("restoredAtMs", persisted.restoredAtMs)
+        putNullable("sourceRef", persisted.sourceRef)
+        put("origin", persisted.origin.name)
     }
 
-    fun decode(root: JSONObject): NavigationStateStore.Route = NavigationStateStore.Route(
-        providerId = root.getString("providerId"),
-        destination = root.getString("destination"),
-        waypoints = root.optJSONArray("waypoints").toStringList(),
-        startedAtMs = root.getLong("startedAtMs"),
-        destinationLat = root.nullableDouble("destinationLat"),
-        destinationLon = root.nullableDouble("destinationLon"),
-        routingQuery = root.nullableString("routingQuery"),
-        currentTarget = root.optJSONObject("currentTarget")?.let(::decodeTarget),
-        remainingStops = root.optJSONArray("remainingStops").toTargetList(),
-        strategy = GoogleMultistopMode.fromWire(root.optString("strategy")),
-        previewDeadlineMs = root.nullableLong("previewDeadlineMs"),
-        restoredAtMs = root.nullableLong("restoredAtMs"),
-        sourceRef = root.nullableString("sourceRef"),
+    fun decode(root: JSONObject): NavigationStateStore.Route = scrubEventRoute(
+        NavigationStateStore.Route(
+            providerId = root.getString("providerId"),
+            destination = root.getString("destination"),
+            waypoints = root.optJSONArray("waypoints").toStringList(),
+            startedAtMs = root.getLong("startedAtMs"),
+            destinationLat = root.nullableDouble("destinationLat"),
+            destinationLon = root.nullableDouble("destinationLon"),
+            routingQuery = root.nullableString("routingQuery"),
+            currentTarget = root.optJSONObject("currentTarget")?.let(::decodeTarget),
+            remainingStops = root.optJSONArray("remainingStops").toTargetList(),
+            strategy = GoogleMultistopMode.fromWire(root.optString("strategy")),
+            previewDeadlineMs = root.nullableLong("previewDeadlineMs"),
+            restoredAtMs = root.nullableLong("restoredAtMs"),
+            sourceRef = root.nullableString("sourceRef"),
+            origin = ContentOrigin.entries.firstOrNull { it.name == root.optString("origin") }
+                ?: ContentOrigin.CAR,
+        ),
     )
+
+    /**
+     * O-3 and D-9: a calendar-event route ([NavigationStateStore.Route.sourceRef] set) never
+     * persists the appointment's title or address — only coordinates survive: the destination
+     * becomes the neutral [APPOINTMENT_ROUTE_LABEL]. A phone-originated route ([NavigationStateStore.Route.origin]
+     * non-car) similarly never persists its contact/phone text and gets the neutral
+     * [DESTINATION_ROUTE_LABEL]. The routing query is dropped and every stop target keeps its
+     * coordinates with neutral label/routing text. Applied on both save and restore so an older
+     * build's stored plan is scrubbed on read as well.
+     */
+    private fun scrubEventRoute(route: NavigationStateStore.Route): NavigationStateStore.Route {
+        val isEvent = route.sourceRef != null
+        if (!isEvent && !route.origin.isPhoneContent) return route
+        val label = if (isEvent) APPOINTMENT_ROUTE_LABEL else DESTINATION_ROUTE_LABEL
+        return route.copy(
+            destination = label,
+            waypoints = route.waypoints.map { waypoint ->
+                if (parseRouteCoordinates(waypoint) != null) waypoint else label
+            },
+            routingQuery = null,
+            currentTarget = route.currentTarget?.let { scrubTarget(it, label) },
+            remainingStops = route.remainingStops.map { scrubTarget(it, label) },
+            origin = ContentOrigin.PHONE.merge(route.origin),
+        )
+    }
+
+    private fun scrubTarget(
+        target: NavigationStateStore.RouteTarget,
+        label: String,
+    ): NavigationStateStore.RouteTarget {
+        val coords = target.takeIf { it.lat != null && it.lon != null && it.lat.isFinite() && it.lon.isFinite() }
+            ?.let { "${it.lat},${it.lon}" }
+            .orEmpty()
+        return target.copy(label = label, routingText = coords)
+    }
 
     private fun encodeTarget(target: NavigationStateStore.RouteTarget): JSONObject = JSONObject().apply {
         put("label", target.label)

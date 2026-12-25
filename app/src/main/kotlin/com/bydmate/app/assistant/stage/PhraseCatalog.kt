@@ -3,9 +3,13 @@ package com.bydmate.app.assistant.stage
 import com.bydmate.app.assistant.core.AssistantFailure
 import com.bydmate.app.assistant.core.CallAnnouncement
 import com.bydmate.app.voice.AnswerVocabulary
+import com.bydmate.app.voice.RingingVocabulary
 import com.bydmate.app.voice.VoiceLanguage
 import com.bydmate.app.voice.VoiceOverlayText
 import com.bydmate.app.voice.assistantPhrases
+import com.bydmate.app.voice.decimalSeparator
+import com.bydmate.app.voice.weatherConditionWord
+import com.bydmate.app.voice.weatherWords
 
 /**
  * Adapter over the per-language voice phrase catalogs (Sections 4.10, 4.15, AV-14): the app
@@ -96,8 +100,14 @@ class PhraseCatalog {
     /** `Moved.` after a calendar event was moved (Section 4.4.5). */
     fun calendarMoved(language: VoiceLanguage): String = assistantPhrases(language).moved
 
+    /** `Changed.` after a calendar event was changed without moving its start. */
+    fun calendarChanged(language: VoiceLanguage): String = assistantPhrases(language).changed
+
     /** `Cancelled.` after a calendar event was cancelled (Section 4.4.5). */
     fun calendarCancelled(language: VoiceLanguage): String = assistantPhrases(language).cancelled
+
+    /** `Check your calendar.` when the app restarted with a calendar write outstanding (CAL-20). */
+    fun checkCalendar(language: VoiceLanguage): String = assistantPhrases(language).checkCalendar
 
     /** `<caller> is calling.` announcement of a ringing incoming call (Section 4.7.3). */
     fun incomingCallAnnouncement(language: VoiceLanguage, caller: String): String =
@@ -148,9 +158,23 @@ class PhraseCatalog {
     fun runningLateCallOffer(language: VoiceLanguage): String =
         assistantPhrases(language).runningLateCallOffer
 
-    /** Break reminder after [hours] of driving (Section 4.9.4). */
+    /** Break reminder after [hours] of driving (Section 4.9.4); a fractional [hours] uses the language's decimal separator. */
     fun breakReminder(language: VoiceLanguage, hours: Int): String =
         fill(assistantPhrases(language).breakReminder, HOURS to hours.toString())
+
+    /** Break reminder after a fractional driving time such as 1.5 hours (`1,5 uur` in Dutch). */
+    fun breakReminder(language: VoiceLanguage, hours: Float): String =
+        fill(assistantPhrases(language).breakReminder, HOURS to formatHours(language, hours))
+
+    /** Localized weather condition for WMO [code]; `null` yields the generic unknown-weather word. */
+    fun weatherCondition(language: VoiceLanguage, code: Int?): String =
+        if (code == null) weatherWords(language).unknown else weatherConditionWord(language, code)
+
+    /** Localized "strong wind gusts" condition (plan PRO-07 / SET-06 / OPN-6). */
+    fun gustCondition(language: VoiceLanguage): String = weatherWords(language).gust
+
+    /** Localized "wintry precipitation" condition (plan PRO-07 / SET-06 / OPN-6). */
+    fun icyCondition(language: VoiceLanguage): String = weatherWords(language).ice
 
     /** Closing-time warning: [place] closes at [closesAt] and the ETA is [arrivalAt]. */
     fun closingTime(language: VoiceLanguage, place: String, closesAt: String, arrivalAt: String): String =
@@ -213,6 +237,37 @@ class PhraseCatalog {
 
     /** Closed answer vocabulary of [language] (Section 4.7.3). */
     fun answerVocabulary(language: VoiceLanguage): AnswerVocabulary = assistantPhrases(language).vocabulary
+
+    /** Separate ringing-call answer/decline vocabulary of [language] (plan CLL-08 / SET-15). */
+    fun ringingVocabulary(language: VoiceLanguage): RingingVocabulary =
+        assistantPhrases(language).vocabulary.ringing
+
+    /** D-6: the write is still in flight; don't repeat it, the app will report the result. */
+    fun writePending(language: VoiceLanguage): String = assistantPhrases(language).writePending
+
+    /** D-6: the write failed and nothing was changed. */
+    fun writeFailed(language: VoiceLanguage): String = assistantPhrases(language).writeFailed
+
+    /** D-6: the write's outcome could not be confirmed; check the phone instead of retrying. */
+    fun outcomeUnknown(language: VoiceLanguage): String = assistantPhrases(language).outcomeUnknown
+    /** MSG-15: there is nothing to read aloud; the content is on the phone. */
+    fun nothingToReadAloud(language: VoiceLanguage): String =
+        assistantPhrases(language).nothingToReadAloud
+
+    /** SET-12: the offline voice is not downloaded yet; download it in settings. */
+    fun offlineVoiceMissing(language: VoiceLanguage): String =
+        assistantPhrases(language).offlineVoiceMissing
+
+    /** PRO-18: [place] is closed today. */
+    fun closedToday(language: VoiceLanguage, place: String): String =
+        fill(assistantPhrases(language).closedToday, PLACE to place.trim())
+    /** Formats fractional [hours] with one decimal and the decimal separator of [language]; whole hours stay plain. */
+    private fun formatHours(language: VoiceLanguage, hours: Float): String {
+        val tenths = kotlin.math.round(hours * 10f).toInt()
+        val whole = tenths / 10
+        val fraction = tenths % 10
+        return if (fraction == 0) whole.toString() else "$whole${decimalSeparator(language)}$fraction"
+    }
 
     /** Replaces every placeholder in [values] inside [template] in one pass, so inserted values are never rescanned. */
     private fun fill(template: String, vararg values: Pair<String, String>): String {

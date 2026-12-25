@@ -89,6 +89,32 @@ class LinkContentGateTest {
     }
 
     @Test
+    fun `L1 ten minutes down during deep sleep clears on the next read while delay stood still`() = runTest {
+        var elapsedMs = 1_000L
+        val gate = LinkContentGate(backgroundScope, wallClock = { 9_000_000L }, elapsedClock = { elapsedMs })
+        val holder = RecordingHolder()
+        gate.register(holder)
+        val content = gate.guarded(MutableStateFlow("content"))
+        val connected = MutableStateFlow(true)
+        gate.start(MutableStateFlow(true), connected)
+        runCurrent()
+        connected.value = false
+        runCurrent()
+
+        // Elapsed real time moves (the unit slept), virtual `delay` time does not.
+        elapsedMs += LinkContentGate.LINK_DOWN_CLEAR_MS - 1
+        content.value
+        assertEquals(0, holder.clears)
+
+        elapsedMs += 1
+        content.value
+        assertEquals(1, holder.clears)
+
+        content.value
+        assertEquals("one drop clears once", 1, holder.clears)
+    }
+
+    @Test
     fun `prune passes the wall clock and the two-hour bound to every holder`() = runTest {
         val gate = LinkContentGate(backgroundScope, wallClock = { 42_000L })
         val holder = RecordingHolder()

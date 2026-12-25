@@ -105,14 +105,11 @@ object AssistantBudgets {
     /** Hold after a call ends before an initiative may speak (Section 4.8.3). */
     const val INITIATIVE_CALL_HOLD_MS = 3_000L
 
-    /** Hold after navigation guidance audio ends (Section 4.8.3). */
-    const val INITIATIVE_NAV_HOLD_MS = 1_000L
-
-    /** Total cap of the navigation-guidance hold for arrive and park reminders (Sections 4.5.6, 4.8.3). */
+    /** Universal cap of the navigation-guidance hold for every initiative (D-2, Section 4.8.3). */
     const val INITIATIVE_NAV_HOLD_CAP_MS = 20_000L
 
-    /** After the cap, an arrive/park reminder waits only for a prompt that is playing, plus this tail. */
-    const val INITIATIVE_NAV_PROMPT_TAIL_MS = 500L
+    /** Tail after a navigation prompt ended during which speech still waits (D-2). */
+    const val INITIATIVE_NAV_PROMPT_TAIL_MS = 1_000L
 
     /** Cap of the visible list or confirmation-card hold (Section 4.8.3). */
     const val INITIATIVE_CARD_HOLD_CAP_MS = 30_000L

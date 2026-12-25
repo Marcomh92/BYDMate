@@ -4,9 +4,9 @@
     <!-- Assistant v3 settings pages (Section 4.13): nav rows, calendar, reminders, messages, calls, proactive -->
     <string name="settings_v3_nav_section_title" tools:ignore="MissingTranslation">Телефон и инициативы</string>
     <string name="settings_v3_nav_phone_link_title" tools:ignore="MissingTranslation">Привязка телефона</string>
-    <string name="settings_v3_nav_phone_link_hint" tools:ignore="MissingTranslation">Сопряжение, календарь для новых событий и отвязка</string>
+    <string name="settings_v3_nav_phone_link_hint" tools:ignore="MissingTranslation">Сопряжение, состояние связи и отвязка</string>
     <string name="settings_v3_nav_calendar_title" tools:ignore="MissingTranslation">Календарь и напоминания</string>
-    <string name="settings_v3_nav_calendar_hint" tools:ignore="MissingTranslation">Видимые календари, детализация и напоминания</string>
+    <string name="settings_v3_nav_calendar_hint" tools:ignore="MissingTranslation">Видимые календари, детализация, новые события и напоминания</string>
     <string name="settings_v3_nav_messages_title" tools:ignore="MissingTranslation">Сообщения</string>
     <string name="settings_v3_nav_messages_hint" tools:ignore="MissingTranslation">Уведомления, чтение вслух и приложения</string>
     <string name="settings_v3_nav_calls_title" tools:ignore="MissingTranslation">Звонки</string>
@@ -17,12 +17,10 @@
     <!-- Phone capability status (persisted last-hello snapshot, AV-22) -->
     <string name="settings_v3_capability_unpaired" tools:ignore="MissingTranslation">Телефон не привязан</string>
     <string name="settings_v3_capability_unknown" tools:ignore="MissingTranslation">Телефон ещё не сообщил возможности</string>
-    <string name="settings_v3_capability_ready" tools:ignore="MissingTranslation">Получено на телефоне</string>
+    <string name="settings_v3_capability_ready" tools:ignore="MissingTranslation">Разрешено на телефоне</string>
     <string name="settings_v3_capability_needs_permission" tools:ignore="MissingTranslation">Нужно разрешение на телефоне</string>
     <string name="settings_v3_capability_unsupported" tools:ignore="MissingTranslation">Не поддерживается приложением на телефоне</string>
     <string name="settings_v3_capability_unavailable" tools:ignore="MissingTranslation">Недоступно на телефоне</string>
-    <string name="settings_v3_phone_calendar_status_title" tools:ignore="MissingTranslation">Доступ к календарю телефона</string>
-    <string name="settings_v3_phone_messages_status_title" tools:ignore="MissingTranslation">Доступ к сообщениям телефона</string>
     <string name="settings_v3_phone_calls_status_title" tools:ignore="MissingTranslation">Входящие звонки телефона</string>
     <string name="settings_v3_phone_call_log_status_title" tools:ignore="MissingTranslation">Журнал звонков телефона</string>
     <string name="settings_v3_phone_call_control_status_title" tools:ignore="MissingTranslation">Управление звонками телефона</string>
@@ -51,6 +49,7 @@
     <string name="settings_v3_use_phone_calendar_hint" tools:ignore="MissingTranslation">Разрешает помощнику читать и изменять календарь телефона. Нужно разрешение на телефоне. Применяется со следующего разговора.</string>
     <string name="settings_v3_calendar_subhead" tools:ignore="MissingTranslation">Календарь</string>
     <string name="settings_v3_calendars_hint" tools:ignore="MissingTranslation">Календари появятся после подключения телефона.</string>
+    <string name="settings_v3_calendars_none" tools:ignore="MissingTranslation">На телефоне не найдено календарей.</string>
     <string name="settings_v3_visible_calendars_title" tools:ignore="MissingTranslation">Видимые календари</string>
     <string name="settings_v3_visible_calendars_hint" tools:ignore="MissingTranslation">Какие календари телефона помощник может просматривать. По умолчанию все.</string>
     <string name="settings_v3_visible_calendars_min_hint" tools:ignore="MissingTranslation">Хотя бы один календарь должен оставаться видимым.</string>
@@ -59,6 +58,7 @@
     <string name="settings_v3_detail_full" tools:ignore="MissingTranslation">Полностью</string>
     <string name="settings_v3_detail_time_place" tools:ignore="MissingTranslation">Время и место</string>
     <string name="settings_v3_detail_busy" tools:ignore="MissingTranslation">Занято</string>
+    <string name="settings_v3_detail_unknown_busy" tools:ignore="MissingTranslation">Новый календарь в аккаунте, где вы ограничили другой: показан как «Занято», пока вы не выберете уровень.</string>
     <string name="settings_v3_calendar_write_title" tools:ignore="MissingTranslation">Календарь для новых событий</string>
     <string name="settings_v3_calendar_write_desc_unset" tools:ignore="MissingTranslation">Не выбран — помощник спросит при первом событии.</string>
     <string name="settings_v3_calendar_write_desc" tools:ignore="MissingTranslation">Куда помощник сохраняет новые события.</string>
@@ -113,8 +113,11 @@
     <string name="settings_v3_messages_auto_read_title" tools:ignore="MissingTranslation">Читать автоматически</string>
     <string name="settings_v3_messages_auto_read_hint" tools:ignore="MissingTranslation">Озвучивать новые сообщения без нажатия.</string>
     <string name="settings_v3_messages_offline_voice_title" tools:ignore="MissingTranslation">Офлайн-голос для чтения</string>
-    <string name="settings_v3_messages_offline_voice_hint" tools:ignore="MissingTranslation">Читать сообщения локальным голосом, не отправляя текст в облако.</string>
+    <string name="settings_v3_messages_offline_voice_hint" tools:ignore="MissingTranslation">Читать сообщения локальным голосом: текст не уходит онлайн-голосу. Когда вы спрашиваете о сообщении, ИИ-модель видит его текст, а ответ, включая цитаты, произносит выбранный голос (онлайн, если это онлайн-голос).</string>
+    <string name="settings_v3_messages_main_hint" tools:ignore="MissingTranslation">Показывать уведомления и читать сообщения телефона вслух. Применяется со следующего разговора.</string>
     <string name="settings_v3_messages_offline_voice_unavailable" tools:ignore="MissingTranslation">Для выбранного языка помощника нет офлайн-голоса. Используется онлайн-голос.</string>
+    <string name="settings_v3_messages_offline_voice_missing" tools:ignore="MissingTranslation">Офлайн-голос не скачан</string>
+    <string name="settings_v3_messages_offline_voice_downloading" tools:ignore="MissingTranslation">Скачивание: %1$d%%</string>
     <string name="settings_v3_messages_mask_codes_title" tools:ignore="MissingTranslation">Скрывать одноразовые коды</string>
     <string name="settings_v3_messages_mask_codes_hint" tools:ignore="MissingTranslation">Заменять коды подтверждения при чтении и в тексте для ИИ.</string>
     <string name="settings_v3_messages_ai_text_title" tools:ignore="MissingTranslation">Текст сообщений для ИИ</string>
@@ -155,7 +158,7 @@
     <string name="settings_v3_calls_announce_title" tools:ignore="MissingTranslation">Объявлять входящие звонки</string>
     <string name="settings_v3_calls_announce_hint" tools:ignore="MissingTranslation">Называть звонящего при входящем звонке. Нужна возможность входящих звонков на телефоне.</string>
     <string name="settings_v3_calls_voice_answer_title" tools:ignore="MissingTranslation">Ответ голосом</string>
-    <string name="settings_v3_calls_voice_answer_hint" tools:ignore="MissingTranslation">Отвечать на звонок голосовой командой. Нужно управление звонками на телефоне.</string>
+    <string name="settings_v3_calls_voice_answer_hint" tools:ignore="MissingTranslation">Отвечать на звонок голосовой командой. Зависит от «Объявлять входящие звонки» и управления звонками на телефоне.</string>
     <string name="settings_v3_calls_unknown_title" tools:ignore="MissingTranslation">Объявлять неизвестные номера</string>
     <string name="settings_v3_calls_unknown_hint" tools:ignore="MissingTranslation">Объявлять звонки с номеров не из контактов.</string>
 
@@ -189,8 +192,8 @@
     <string name="settings_v3_proactive_leave_hint" tools:ignore="MissingTranslation">Предупреждать, когда пора выезжать на событие.</string>
     <string name="settings_v3_proactive_leave_lead_title" tools:ignore="MissingTranslation">За сколько предупреждать</string>
     <string name="settings_v3_proactive_leave_lead_hint" tools:ignore="MissingTranslation">За сколько минут до времени выезда сработать.</string>
-    <string name="settings_v3_proactive_late_title" tools:ignore="MissingTranslation">Опаздываете</string>
-    <string name="settings_v3_proactive_late_hint" tools:ignore="MissingTranslation">Предлагать написать, что вы опаздываете.</string>
+    <string name="settings_v3_proactive_late_title" tools:ignore="MissingTranslation">Опоздание</string>
+    <string name="settings_v3_proactive_late_hint" tools:ignore="MissingTranslation">Предлагать написать, что вы опаздываете. Работает и для маршрута из Карт или Android Auto, когда машина явно едет к событию; пробки проверяются не чаще одного раза в 10 минут.</string>
     <string name="settings_v3_proactive_late_min_title" tools:ignore="MissingTranslation">Через сколько минут после начала</string>
     <string name="settings_v3_proactive_late_min_hint" tools:ignore="MissingTranslation">Через сколько минут после начала события предложить помощь.</string>
     <string name="settings_v3_proactive_break_title" tools:ignore="MissingTranslation">Перерыв в долгой поездке</string>
@@ -203,5 +206,27 @@
     <string name="settings_v3_proactive_weather_hint" tools:ignore="MissingTranslation">Предупреждать о погоде в точке маршрута.</string>
     <string name="settings_v3_proactive_arrival_title" tools:ignore="MissingTranslation">Итоги поездки по прибытии</string>
     <string name="settings_v3_proactive_arrival_hint" tools:ignore="MissingTranslation">Короткая сводка после поездки от 10 минут.</string>
+
+    <!-- Phone link requirements and capability gate (SET-09) -->
+    <string name="settings_v3_phone_link_about_title" tools:ignore="MissingTranslation">Приложение BYDMate Link</string>
+    <string name="settings_v3_phone_link_about" tools:ignore="MissingTranslation">Функции телефона работают через отдельное приложение BYDMate Link на вашем Android-телефоне. Установите его на телефон, затем привяжите телефон в разделе «Привязка телефона».</string>
+    <string name="settings_v3_phone_link_where" tools:ignore="MissingTranslation">Скачайте APK BYDMate Link на странице релизов BYDMate на GitHub: https://github.com/Marcomh92/BYDMate/releases</string>
+    <string name="settings_v3_phone_link_open" tools:ignore="MissingTranslation">Открыть привязку</string>
+    <string name="settings_v3_phone_link_setup" tools:ignore="MissingTranslation">Настроить привязку</string>
+    <string name="settings_v3_capability_disabled" tools:ignore="MissingTranslation">Отключено на телефоне</string>
+    <string name="settings_v3_calendar_requirement_title" tools:ignore="MissingTranslation">Доступ к календарю телефона</string>
+    <string name="settings_v3_messages_requirement_title" tools:ignore="MissingTranslation">Доступ к сообщениям телефона</string>
+    <string name="settings_v3_calls_requirement_title" tools:ignore="MissingTranslation">Доступ к звонкам телефона</string>
+    <string name="settings_v3_calls_call_control_requirement" tools:ignore="MissingTranslation">Для ответа голосом нужно управление звонками на телефоне.</string>
+    <string name="settings_v3_proactive_requirement_title" tools:ignore="MissingTranslation">Календарь и сообщения телефона</string>
+    <string name="settings_v3_proactive_requirement_hint" tools:ignore="MissingTranslation">Повестка брифинга, предупреждения о выезде и опоздании требуют привязанного телефона с доступом к календарю; сообщения в брифинге — привязанного телефона с доступом к сообщениям. Проактивные функции автомобиля (лимиты, звук, перерывы, время закрытия, погода и итоги поездки) доступны и без привязки телефона.</string>
+    <string name="settings_v3_proactive_reason_calendar" tools:ignore="MissingTranslation">Календарь: %1$s</string>
+    <string name="settings_v3_proactive_reason_messages" tools:ignore="MissingTranslation">Сообщения: %1$s</string>
+    <string name="settings_v3_proactive_item_agenda_unavailable" tools:ignore="MissingTranslation">Повестка: %1$s</string>
+    <string name="settings_v3_proactive_item_messages_unavailable" tools:ignore="MissingTranslation">Сообщения: %1$s</string>
+    <string name="settings_v3_assistant_requirement_title" tools:ignore="MissingTranslation">Функции телефона требуют BYDMate Link</string>
+    <string name="settings_v3_assistant_requirement_hint" tools:ignore="MissingTranslation">Календарь телефона, сообщения и звонки доступны только на привязанном телефоне с приложением BYDMate Link.</string>
+    <string name="settings_v3_dependency_announce_first" tools:ignore="MissingTranslation">Сначала включите «Объявлять входящие звонки».</string>
+    <string name="settings_v3_dependency_not_ready" tools:ignore="MissingTranslation">Возможности телефона ещё не разрешены.</string>
 
 </resources>

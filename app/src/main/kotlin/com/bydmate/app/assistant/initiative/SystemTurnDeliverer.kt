@@ -3,12 +3,15 @@ package com.bydmate.app.assistant.initiative
 import com.bydmate.app.assistant.AssistantEngine
 import com.bydmate.app.assistant.cards.CardSpec
 import com.bydmate.app.assistant.core.AssistantFailure
+import com.bydmate.app.assistant.core.ListeningHint
+import com.bydmate.app.assistant.core.PhoneContentPolicy
 import com.bydmate.app.assistant.core.SurfaceAnchor
 import com.bydmate.app.assistant.core.SurfaceRequest
 import com.bydmate.app.assistant.core.TurnOrigin
 import com.bydmate.app.assistant.core.TurnOutcome
 import com.bydmate.app.assistant.core.TurnOutput
 import com.bydmate.app.assistant.core.TurnTrace
+import com.bydmate.app.assistant.core.VisibleCardKind
 import com.bydmate.app.assistant.safety.SensitiveActionGate
 import com.bydmate.app.assistant.stage.Stage
 import com.bydmate.app.assistant.voice.AssistantVoiceBridge
@@ -25,11 +28,16 @@ import java.util.concurrent.ConcurrentHashMap
  *   spoken/recorded phrase for a late delivery), recorded as `<system_trigger ...>` followed by
  *   the assistant text exactly as spoken (template or composed round in the TurnRunner);
  * - the optional card is shown through the Stage at the turn end (or silently already when it
- *   was a held P1 reminder);
+ *   was a held P1 reminder), but never over a visible list or confirmation card;
  * - a question opens the Stage's QUESTION listening window after its audio (the turn carries
  *   `asksQuestion` from [Initiative.asksQuestion], and the Stage/bridge opens
  *   `openSession(QUESTION, QUESTION_LISTEN_MS)` or drops the window, which the engine records
  *   as `no_listen`);
+ * - a proposal-less SYSTEM question that the Stage accepts notifies the bridge through
+ *   [AssistantVoiceBridge.onSystemQuestionPresented], so older open confirmations are disarmed
+ *   and older unresolved proposals are superseded before a later answer can settle the wrong
+ *   question (HAR-16); a proposal-bearing question is instead presented by the bridge when its
+ *   speech-end window anchors the app-created proposal;
  * - an app-created write proposal carried by the initiative (the running-late offer, Section
  *   4.9.3) is anchored to the delivered SYSTEM turn in the conversation's gate (AV-17 (d)),
  *   with its listening window closed until the Stage reports the speech-end question window
@@ -42,12 +50,18 @@ import java.util.concurrent.ConcurrentHashMap
  *   and a reachable provisional proposal is abandoned, so the driver is not asked a question
  *   whose `confirm` could never pass;
  * - a turn that does not complete ([TurnOutcome.COMPLETED]) releases any pending question
- *   window anchor and abandons the initiative's provisional proposal before it reaches the Stage.
+ *   window anchor and abandons the initiative's provisional proposal before it reaches the Stage;
+ * - the engine's hold check is re-run right before speaking (after a composed round returns,
+ *   before the chime or Stage hand-off), and a hold that reappeared returns the item to the
+ *   queue with [InitiativeDeliveryResult.requeueReason] instead of speaking it (HAR-04);
+ * - a message read-out the Stage cannot speak is settled with [UNSPEAKABLE_READ_OUT_REASON]
+ *   instead of blocking or retrying forever (HAR-08).
  *
  * A delivery counts only when the turn completed with [TurnOutcome.COMPLETED] and the Stage
  * accepted it; a failed or still-running turn never reaches the Stage (so no failure phrase is
  * spoken per retry) and is retried or dropped by the engine's bounded failure policy.
  */
+@Suppress("TooManyFunctions") // one deliverer: turn forwarding, proposal anchoring and read-outs
 class SystemTurnDeliverer(
     private val engine: AssistantEngine,
     private val stage: Stage,
@@ -58,6 +72,14 @@ class SystemTurnDeliverer(
 
     private val shownHeldCardIds = ConcurrentHashMap.newKeySet<String>()
 
+    @Volatile
+    private var holdCheck: ((Initiative) -> String?)? = null
+
+    override fun attachHoldCheck(check: (Initiative) -> String?) {
+        holdCheck = check
+    }
+
+    @Suppress("CyclomaticComplexMethod") // linear delivery decision chain: stale, hold, read-out, silent card, turn
     override suspend fun deliver(
         initiative: Initiative,
         trace: TurnTrace,
@@ -68,7 +90,14 @@ class SystemTurnDeliverer(
         } else {
             initiative
         }
-        initiative.readOut?.let { readOut -> return deliverReadOut(readOut, options) }
+        if (initiative.isStillValid?.invoke() == false) {
+            return InitiativeDeliveryResult(delivered = true, late = options.late, skippedReason = STALE_ITEM_REASON)
+        }
+        markSpokenPhrases(effective)
+        holdCheck?.invoke(initiative)?.let { reason ->
+            return InitiativeDeliveryResult(delivered = false, late = options.late, requeueReason = reason)
+        }
+        initiative.readOut?.let { readOut -> return deliverReadOut(initiative, readOut, options) }
         if (!options.speak) {
             val card = effective.card
             if (card != null && showSilentCard(effective, card, trace)) {
@@ -79,7 +108,7 @@ class SystemTurnDeliverer(
         val input = effective.toTurnInput()
         val card = initiative.card
         val cardAlreadyShown = card != null && shownHeldCardIds.remove(initiative.id)
-        val surfaces = if (card != null && !cardAlreadyShown) {
+        val surfaces = if (card != null && !cardAlreadyShown && !isDialogueCardVisible()) {
             listOf(SurfaceRequest.Show(card, SurfaceAnchor.TURN_END))
         } else {
             emptyList()
@@ -103,6 +132,15 @@ class SystemTurnDeliverer(
     }
 
     /**
+     * True while a list or confirmation card waits for the driver; an initiative that outlasted
+     * the engine's card hold speaks without its card, which would replace the open question.
+     */
+    private fun isDialogueCardVisible(): Boolean {
+        val kind = stage.visibleCard()?.kind
+        return kind == VisibleCardKind.LIST || kind == VisibleCardKind.CONFIRMATION
+    }
+
+    /**
      * Forwards a completed SYSTEM [output] to the Stage under a fresh turn token, anchoring the
      * initiative's app-created proposal to the delivered turn first (Section 4.8.5, AV-17 (d)),
      * then playing the optional P2 chime before speech starts. When the proposal cannot be
@@ -110,12 +148,16 @@ class SystemTurnDeliverer(
      * spoken, the chime does not play: the delivery settles as dropped with
      * [UNANCHORED_PROPOSAL_REASON] instead of asking a question `confirm` could never pass. A
      * Stage refusal abandons the anchored proposal because no speech, and so no question
-     * window, follows.
+     * window, follows. A proposal-less question accepted by the Stage notifies
+     * [AssistantVoiceBridge.onSystemQuestionPresented] so older open confirmations are disarmed
+     * (HAR-16); a proposal-bearing question is disarmed by the bridge's speech-end window
+     * anchor instead.
      *
      * `engine.startTurn` has already recorded the `<system_trigger>` and assistant text in the
      * conversation before anchoring is decided, so an unanchored drop leaves the same unspoken
      * exchange in history as a Stage refusal does (the P8-U1 run-then-forward structure).
      */
+    @Suppress("CyclomaticComplexMethod") // ordered forward pipeline: anchor, stale, hold, chime, stage, voice bridge
     private fun forwardTurn(
         effective: Initiative,
         output: TurnOutput,
@@ -134,12 +176,29 @@ class SystemTurnDeliverer(
                 skippedReason = UNANCHORED_PROPOSAL_REASON,
             )
         }
+        if (effective.isStillValid?.invoke() == false) {
+            if (anchored) discardSystemProposal(gate, proposalRef)
+            return InitiativeDeliveryResult(delivered = true, late = options.late, skippedReason = STALE_ITEM_REASON)
+        }
+        // Holds are re-checked right before speaking: a composed round can take up to 5 s, and a
+        // hold that reappeared in that time returns the item to the queue instead of speaking
+        // over a call, a prompt, reverse gear or a visible confirmation (HAR-04).
+        holdCheck?.invoke(effective)?.let { reason ->
+            if (anchored) discardSystemProposal(gate, proposalRef)
+            return InitiativeDeliveryResult(delivered = false, late = options.late, requeueReason = reason)
+        }
         if (shouldChime(effective, options)) runCatching { playChime() }
         voiceBridge?.onSystemTurnStarting()
         if (anchored) armWindowAnchor(gate, proposalRef, turnId)
         val token = stage.onTurnStarted(TurnOrigin.SYSTEM)
         val accepted = stage.onTurnOutput(output, surfaces, token)
         if (!accepted && anchored) discardSystemProposal(gate, proposalRef)
+        // A proposal-less question the Stage accepted disarms older confirmations (HAR-16); a
+        // proposal-bearing question is presented by the bridge's speech-end window anchor and
+        // must not be superseded by its own presentation.
+        if (accepted && proposalRef == null && output.listening == ListeningHint.QUESTION) {
+            voiceBridge?.onSystemQuestionPresented()
+        }
         return InitiativeDeliveryResult(delivered = accepted, late = options.late)
     }
 
@@ -190,11 +249,13 @@ class SystemTurnDeliverer(
     /**
      * Delivers a message read-out (Section 4.6.4): an app phrase with a displayed placeholder
      * (AV-18), never a model turn. A cleared inbox (AV-16) is skipped without speaking and
-     * traced `dropped` (`stale_read_out`); under "be quiet" the read-out is handled silently
-     * through `onDelivered(true)` (no failure retry); otherwise delivery counts only when the
-     * Stage accepted the speech.
+     * recorded `dropped` (`stale_read_out`); an empty phrase or a Stage refusal is settled as
+     * `not_speakable` instead of blocking the queue (HAR-08); under "be quiet" the read-out is
+     * handled silently through `onDelivered(true)` (no failure retry); otherwise delivery counts
+     * only when the Stage accepted the speech.
      */
     private fun deliverReadOut(
+        initiative: Initiative,
         readOut: InitiativeReadOut,
         options: InitiativeDeliveryOptions,
     ): InitiativeDeliveryResult {
@@ -205,18 +266,53 @@ class SystemTurnDeliverer(
                 skippedReason = STALE_READ_OUT_REASON,
             )
         }
+        if (readOut.spoken.isBlank()) {
+            return InitiativeDeliveryResult(
+                delivered = true,
+                late = options.late,
+                skippedReason = UNSPEAKABLE_READ_OUT_REASON,
+            )
+        }
         if (!options.speak) {
             readOut.onDelivered?.invoke(true)
             return InitiativeDeliveryResult(delivered = true, late = options.late)
         }
+        holdCheck?.invoke(initiative)?.let { reason ->
+            return InitiativeDeliveryResult(delivered = false, late = options.late, requeueReason = reason)
+        }
         val accepted = stage.announceMessageReadOut(readOut.spoken, readOut.displayed)
-        if (accepted) readOut.onDelivered?.invoke(false)
-        return InitiativeDeliveryResult(delivered = accepted, late = options.late)
+        if (!accepted) {
+            return InitiativeDeliveryResult(
+                delivered = true,
+                late = options.late,
+                skippedReason = UNSPEAKABLE_READ_OUT_REASON,
+            )
+        }
+        readOut.onDelivered?.invoke(false)
+        return InitiativeDeliveryResult(delivered = true, late = options.late)
     }
 
     /** True on the first attempt of a P2 item while the proactive chime setting is on. */
     private fun shouldChime(initiative: Initiative, options: InitiativeDeliveryOptions): Boolean =
         initiative.priority == InitiativePriority.P2 && options.firstAttempt && chimeEnabled()
+
+    /**
+     * Marks every phrase about to be spoken/displayed as carrying phone content (D-9,
+     * HAR-15) so the online voice never caches or reuses it on disk. The mark is in-process
+     * and does not touch the initiative's text.
+     */
+    private fun markSpokenPhrases(initiative: Initiative) {
+        if (initiative.contentOrigin.isPhoneContent) {
+            PhoneContentPolicy.markSensitivePhrase(initiative.text)
+            PhoneContentPolicy.markSensitivePhrase(initiative.triggerText)
+            initiative.lateText?.let(PhoneContentPolicy::markSensitivePhrase)
+            initiative.untrustedBlocks.forEach(PhoneContentPolicy::markSensitivePhrase)
+        }
+        initiative.readOut?.let { readOut ->
+            PhoneContentPolicy.markSensitivePhrase(readOut.spoken)
+            PhoneContentPolicy.markSensitivePhrase(readOut.displayed)
+        }
+    }
 
     /**
      * Makes [card] visible without speech and starts its countdown, or returns false when the
@@ -236,7 +332,14 @@ class SystemTurnDeliverer(
     }
 
     private companion object {
+        /** Drop reason of a read-out whose AV-16 validity guard failed before speaking. */
         const val STALE_READ_OUT_REASON = "stale_read_out"
+
+        /** Drop reason of a SYSTEM item whose validity guard failed before speaking. */
+        const val STALE_ITEM_REASON = "stale"
+
+        /** Drop reason of a message read-out the Stage refused or that has no speakable text. */
+        const val UNSPEAKABLE_READ_OUT_REASON = "not_speakable"
 
         /** Trace reason of a proposal-bearing offer whose ref could not be anchored in its conversation. */
         const val UNANCHORED_PROPOSAL_REASON = "unanchored_proposal"

@@ -2,6 +2,7 @@ package com.bydmate.app.agent
 
 import com.bydmate.app.diagnostics.Trace
 import com.bydmate.app.voice.VoiceLanguage
+import com.bydmate.app.voice.weatherConditionWord
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -193,74 +194,13 @@ class WeatherClient @Inject constructor(private val http: OkHttpClient) {
         private const val HOURLY_VARIABLES =
             "temperature_2m,precipitation,precipitation_probability,weather_code,wind_gusts_10m"
 
-        private val WMO_RU = mapOf(
-            0 to "ясно",
-            1 to "малооблачно",
-            2 to "переменная облачность",
-            3 to "пасмурно",
-            45 to "туман",
-            48 to "изморозь в тумане",
-            51 to "лёгкая морось",
-            53 to "умеренная морось",
-            55 to "сильная морось",
-            56 to "лёгкая ледяная морось",
-            57 to "сильная ледяная морось",
-            61 to "небольшой дождь",
-            63 to "умеренный дождь",
-            65 to "сильный дождь",
-            66 to "лёгкий ледяной дождь",
-            67 to "сильный ледяной дождь",
-            71 to "небольшой снег",
-            73 to "умеренный снег",
-            75 to "сильный снег",
-            77 to "снежная крупа",
-            80 to "небольшие ливни",
-            81 to "умеренные ливни",
-            82 to "сильные ливни",
-            85 to "небольшой снегопад",
-            86 to "сильный снегопад",
-            95 to "гроза",
-            96 to "гроза с небольшим градом",
-            99 to "гроза с сильным градом",
-        )
+        /** [code] is the Open-Meteo WMO weather_code. Unknown codes fall back to a generic Russian label. */
+        fun wmoToRussian(code: Int): String = weatherConditionWord(VoiceLanguage.RU, code)
 
-        private val WMO_EN = mapOf(
-            0 to "clear sky",
-            1 to "mainly clear",
-            2 to "partly cloudy",
-            3 to "overcast",
-            45 to "fog",
-            48 to "depositing rime fog",
-            51 to "light drizzle",
-            53 to "moderate drizzle",
-            55 to "dense drizzle",
-            56 to "light freezing drizzle",
-            57 to "dense freezing drizzle",
-            61 to "slight rain",
-            63 to "moderate rain",
-            65 to "heavy rain",
-            66 to "light freezing rain",
-            67 to "heavy freezing rain",
-            71 to "slight snow",
-            73 to "moderate snow",
-            75 to "heavy snow",
-            77 to "snow grains",
-            80 to "slight rain showers",
-            81 to "moderate rain showers",
-            82 to "violent rain showers",
-            85 to "slight snow showers",
-            86 to "heavy snow showers",
-            95 to "thunderstorm",
-            96 to "thunderstorm with slight hail",
-            99 to "thunderstorm with heavy hail",
-        )
-
-        /** [code] is the Open-Meteo WMO weather_code. Unknown codes fall back to a generic label. */
-        fun wmoToRussian(code: Int): String = WMO_RU[code] ?: "неизвестная погода"
-
-        /** WMO weather_code label: Russian for RU, English otherwise so the LLM translates cleanly. */
-        fun wmoText(code: Int, language: VoiceLanguage): String =
-            if (language == VoiceLanguage.RU) wmoToRussian(code)
-            else WMO_EN[code] ?: "unknown weather"
+        /**
+         * WMO weather_code label in [language]. Every voice language has its own catalog words
+         * (plan PRO-07 / SET-06 / OPN-6), so there is no English fallback for another language.
+         */
+        fun wmoText(code: Int, language: VoiceLanguage): String = weatherConditionWord(language, code)
     }
 }

@@ -7,6 +7,8 @@ import com.bydmate.app.cluster.MAX_SCALE_PCT
 import com.bydmate.app.cluster.MIN_OFFSET_PCT
 import com.bydmate.app.cluster.MIN_PROJECTION_PCT
 import com.bydmate.app.cluster.MIN_SCALE_PCT
+import com.bydmate.app.assistant.core.AssistantSettingsChoices
+import com.bydmate.app.data.automation.GoogleMultistopMode
 import com.bydmate.app.data.automation.RouteNavigatorUris
 import com.bydmate.app.data.automation.RuleShareJsonLimits
 import com.bydmate.app.data.charging.ChargeConnector
@@ -562,20 +564,16 @@ private object SetupFieldValidators {
     private const val TTS_LIVELINESS_MIN = 0
     private const val TTS_LIVELINESS_MAX = 100
 
-    // Mirrors AssistantSettings.FOLLOW_UP_SECONDS / DEFAULT_FOLLOW_UP_SEC without loading Android types.
-    private val FOLLOW_UP_SECONDS = setOf(0, 5, 8, 15)
-    private const val DEFAULT_FOLLOW_UP_SEC = 8
-
     val PACKAGE_REGEX = Regex("^[a-zA-Z][a-zA-Z0-9_]*(\\.[a-zA-Z0-9_]+)+$")
 
     private val boolParser: (Any?) -> SetupValue? = { (it as? Boolean)?.let(SetupValue::Bool) }
 
-    /** Accepts the new seconds value or a legacy boolean: true became 0 s (close), false became the default 8 s. */
+    /** Accepts the new seconds value or a legacy boolean: true became 0 s (close), false became the default. */
     private val followUpSecParser: (Any?) -> SetupValue? = { raw ->
         when (raw) {
-            is Boolean -> SetupValue.IntVal(if (raw) 0 else DEFAULT_FOLLOW_UP_SEC)
+            is Boolean -> SetupValue.IntVal(if (raw) 0 else AssistantSettingsChoices.DEFAULT_FOLLOW_UP_SEC)
             else -> asStrictInt(raw)
-                ?.takeIf { it in FOLLOW_UP_SECONDS }
+                ?.takeIf { it in AssistantSettingsChoices.FOLLOW_UP_SECONDS }
                 ?.let(SetupValue::IntVal)
         }
     }
@@ -698,6 +696,7 @@ private object SetupFieldValidators {
         )
         val voiceLanguages = VoiceLanguage.entries.map { it.code }.toSet()
         val personas = AgentPersona.entries.map { it.id }.toSet()
+        val multistopModes = GoogleMultistopMode.entries.map { it.wire }.toSet()
         return mapOf(
             SetupField.HUD_ENABLED to boolParser,
             SetupField.HUD_SPEED_SIGN to boolParser,
@@ -724,7 +723,7 @@ private object SetupFieldValidators {
             SetupField.SYSTEM_KNOB_PLAY_PAUSE to boolParser,
             SetupField.SYSTEM_ADB_RESTORE_ENABLED to boolParser,
             SetupField.SYSTEM_ROUTE_NAVIGATOR to strIn(navigators),
-            SetupField.SYSTEM_GOOGLE_MULTISTOP_MODE to strIn(setOf("legs", "native")),
+            SetupField.SYSTEM_GOOGLE_MULTISTOP_MODE to strIn(multistopModes),
             SetupField.ASSISTANT_VOICE_LANGUAGE to strIn(voiceLanguages),
             SetupField.ASSISTANT_AGENT_GENDER to strIn(setOf("m", "f")),
             SetupField.ASSISTANT_AGENT_PERSONA to strIn(personas),

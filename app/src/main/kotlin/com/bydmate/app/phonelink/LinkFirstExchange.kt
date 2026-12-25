@@ -1,6 +1,8 @@
 package com.bydmate.app.phonelink
 
 import com.bydmate.app.assistant.core.AssistantSettings
+import com.bydmate.app.assistant.core.PhoneContentAccess
+import com.bydmate.app.assistant.core.PhoneContentKind
 import com.bydmate.app.phonelink.protocol.ContractFieldException
 import com.bydmate.app.phonelink.protocol.ContractNames
 import com.bydmate.app.phonelink.protocol.JsonValue
@@ -29,7 +31,11 @@ import kotlinx.coroutines.sync.withLock
  * 5. `calls.state` arrives on its own.
  *
  * Runs are serialized on [client.connectedStatus]; a failed step is traced and the next step
- * still runs.
+ * still runs. With [phoneContent] off for a kind, its steps are skipped: no `messages.active`
+ * when messages are off (D-1, SET-01) and no calendar refresh when calendar is off (SET-02).
+ *
+ * A new or removed pairing clears the state kept outside [pairingStore] that belongs to the old
+ * phone: capabilities, cached link content and the calendar choices (plan LNK-5, IOP-01).
  */
 @Suppress("LongParameterList", "SwallowedException") // collaborators plus contract failures mapped to fixed trace codes
 class LinkFirstExchange internal constructor(
@@ -41,13 +47,31 @@ class LinkFirstExchange internal constructor(
     private val calendarCache: LinkCalendarCache,
     private val trace: LinkTrace,
     private val scope: CoroutineScope,
+    private val phoneContent: PhoneContentAccess? = null,
 ) {
     private val mutex = Mutex()
     private val startLock = Any()
     private var started = false
 
     init {
+        pairingStore.addPairingChangedListener(::onPairingChanged)
         start()
+    }
+
+    /**
+     * Drops everything that belonged to the previous pairing (plan LNK-5, IOP-01): the
+     * capabilities and permissions the phone reported, the calendar choices the driver made for
+     * its calendars, and the cached link content. A reinstalled or different phone therefore
+     * starts from its defaults and receives the car's capture settings again.
+     */
+    private fun onPairingChanged() {
+        settings.setLinkCapabilities("")
+        settings.setLinkPermissions("")
+        settings.setCalendarVisibleIds(emptySet())
+        settings.setCalendarDetailLevels(emptyMap())
+        settings.setCalendarWriteId(null)
+        settings.setCalendarReminderId(null)
+        calendarCache.clearLinkContent()
     }
 
     /**
@@ -69,8 +93,13 @@ class LinkFirstExchange internal constructor(
     internal suspend fun run(status: SessionStatus) {
         pushCaptureSettingsIfChanged()
         fetchBacklog(status)
-        if (status.isReady(ContractNames.CAP_CALENDAR)) calendarCache.refresh()
+        if (status.isReady(ContractNames.CAP_CALENDAR) && allows(PhoneContentKind.CALENDAR)) {
+            calendarCache.refresh()
+        }
     }
+
+    /** True when [kind] may be used; without an injected policy every kind is allowed. */
+    private fun allows(kind: PhoneContentKind): Boolean = phoneContent?.allows(kind) ?: true
 
     /**
      * Pushes the current capture settings (`messages.apps`, `messages.saved_links` and
@@ -102,14 +131,34 @@ class LinkFirstExchange internal constructor(
         if (pairingStore.captureSettings() == canonical) return
         val body = SessionCodecs.encodeSettingsRequest(SessionSettingsRequest(values))
         when (val outcome = backend.call(null, Operation.SESSION_SETTINGS, body, write = false)) {
-            is BackendOutcome.Ok -> pairingStore.setCaptureSettings(canonical)
+            is BackendOutcome.Ok -> recordAppliedSettings(outcome.body, values)
             is BackendOutcome.Err -> trace.record(Operation.SESSION_SETTINGS.wire, LinkTraceDirection.IN, errorCode = outcome.failure.status.wire)
         }
+    }
+
+    /**
+     * Records the snapshot of settings the phone actually applied: one it lists under `ignored`
+     * is left out, so it isn't counted as applied and is offered again next time (plan LNK-5,
+     * IOP-01).
+     */
+    private fun recordAppliedSettings(body: JsonValue.Obj, values: Map<String, JsonValue>) {
+        val response = try {
+            SessionCodecs.decodeSettingsResponse(body)
+        } catch (e: ContractFieldException) {
+            trace.record(Operation.SESSION_SETTINGS.wire, LinkTraceDirection.IN, errorCode = "bad_response")
+            return
+        }
+        val ignored = response.ignored.toSet()
+        val applied = StrictJson.write(jsonObject {
+            values.forEach { (key, value) -> if (key !in ignored) put(key, value) }
+        })
+        pairingStore.setCaptureSettings(applied)
     }
 
     private suspend fun fetchBacklog(status: SessionStatus) {
         val backlogMinutes = settings.messagesBacklogMin()
         if (backlogMinutes <= 0 || !status.isReady(ContractNames.CAP_MESSAGES)) return
+        if (!allows(PhoneContentKind.MESSAGES)) return
         val body = MessagesCodecs.encodeActiveRequest(MessagesActiveRequest(backlogMinutes))
         when (val outcome = backend.call(ContractNames.CAP_MESSAGES, Operation.MESSAGES_ACTIVE, body, write = false)) {
             is BackendOutcome.Err -> trace.record(Operation.MESSAGES_ACTIVE.wire, LinkTraceDirection.IN, errorCode = outcome.failure.status.wire)

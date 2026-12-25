@@ -3,7 +3,9 @@ package com.bydmate.app.assistant.services
 import android.content.Context
 import android.location.Address
 import android.location.Geocoder
+import android.os.Build
 import android.util.Log
+import androidx.annotation.RequiresApi
 import com.bydmate.app.agent.place.AddressPrecision
 import com.bydmate.app.agent.place.GooglePlaceDetailsClient
 import com.bydmate.app.agent.place.PlaceDetails
@@ -22,8 +24,15 @@ import java.util.Locale
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 /**
  * The geocode chain of free-text address resolution (Section 4.13): Google Places text search
@@ -55,6 +64,12 @@ class GeocodeChain @Inject constructor(
     private val googlePlaces: GooglePlaceDetailsClient,
     private val location: LocationPort,
 ) : AddressLookupSource {
+
+    /**
+     * Runs the blocking platform lookup below API 33 apart from its caller, so a caller's timeout
+     * or cancellation returns at once; an abandoned lookup ends when the platform returns.
+     */
+    private val blockingLookups = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     /** Resolves [query] through Google Places, then the Android Geocoder. Blank text is unresolved. */
     suspend fun resolve(query: String): AddressResolveOutcome {
@@ -89,21 +104,35 @@ class GeocodeChain @Inject constructor(
     }
 
     /**
-     * A point for [query] only when the chain is confident (Section 4.4.4): exactly one candidate,
-     * matched at house or street precision and not approximate. Several candidates, a looser
-     * match and a failure all return null; unlike [anchor] it never picks one of several
-     * candidates.
+     * A point for [query] only when the chain has one clear match for its full text
+     * (Section 4.4.4, D-12, O-2): a single result for a house-number query at house precision
+     * whose place text covers the query, or a single named venue whose name and address cover
+     * the query's words (so a result in another town is rejected). Several candidates, a looser
+     * street or area match and a failure all return null; unlike [anchor] it never picks one of
+     * several candidates.
      */
     suspend fun resolveConfident(query: String): AddressCandidate? {
-        val outcome = resolve(query) as? AddressResolveOutcome.Resolved ?: return null
-        val coordinates = outcome.destination as? RouteDestination.Coordinates ?: return null
-        if (outcome.approximate || outcome.precision !in CONFIDENT_PRECISIONS) return null
-        return AddressCandidate(
-            formatted = coordinates.label.takeIf { it.isNotBlank() } ?: query.trim(),
-            lat = coordinates.lat,
-            lon = coordinates.lon,
-            precision = outcome.precision,
-        )
+        val text = query.trim()
+        if (text.isEmpty()) return null
+        val google = searchGoogleMatches(text)
+        if (google != null) return confidentGoogleCandidate(text, google)
+        val single = geocodeAndroid(text).singleOrNull() ?: return null
+        if (single.lat == null || single.lon == null) return null
+        if (!hasHouseNumber(text) || single.precision != AddressPrecision.HOUSE) return null
+        if (!coversQuery(text, single.formatted)) return null
+        return single
+    }
+
+    /** The single Google match for [text] when it is clear enough to be the one point; null otherwise. */
+    private fun confidentGoogleCandidate(text: String, google: List<PlaceMatch>): AddressCandidate? {
+        if (google.size > 1) return null
+        val match = google.single()
+        val candidate = match.candidate
+        if (candidate.lat == null || candidate.lon == null) return null
+        val houseMatch = hasHouseNumber(text) && candidate.precision == AddressPrecision.HOUSE &&
+            coversQuery(text, candidate.formatted)
+        if (houseMatch) return candidate
+        return candidate.takeIf { isConfidentVenueMatch(text, match) }
     }
 
     /**
@@ -140,8 +169,16 @@ class GeocodeChain @Inject constructor(
     }
 
     /** Step one: Google Places text search when a Maps key is configured; null when it yields no match. */
+    private suspend fun searchGoogle(text: String): List<AddressCandidate>? =
+        searchGoogleMatches(text)?.map { it.candidate }
+
+    /**
+     * Google Places text-search hits with their original [PlaceDetails] (kept for the venue
+     * name, address and types the confident-place rule checks), or null when the search yields
+     * nothing or no Maps key is configured.
+     */
     @Suppress("TooGenericExceptionCaught") // a failing search degrades to the next chain step
-    private suspend fun searchGoogle(text: String): List<AddressCandidate>? {
+    private suspend fun searchGoogleMatches(text: String): List<PlaceMatch>? {
         val apiKey = mapsApiKey()
         if (apiKey.isEmpty()) return null
         val places = try {
@@ -158,17 +195,109 @@ class GeocodeChain @Inject constructor(
             Log.w(TAG, "Google Places geocode failed: ${error.javaClass.simpleName}")
             null
         }
-        val candidates = places.orEmpty()
-            .mapNotNull { it.toCandidate() }
-            .distinctBy { it.formatted.lowercase(Locale.ROOT) }
+        val matches = places.orEmpty()
+            .mapNotNull { it.toMatch() }
+            .distinctBy { it.candidate.formatted.lowercase(Locale.ROOT) }
             .take(MAX_CANDIDATES)
-        return candidates.takeIf { it.isNotEmpty() }
+        return matches.takeIf { it.isNotEmpty() }
     }
 
-    /** Step two: the Android platform Geocoder on the IO dispatcher; empty when it is absent or fails. */
+    private data class PlaceMatch(val details: PlaceDetails, val candidate: AddressCandidate)
+
+    private fun PlaceDetails.toMatch(): PlaceMatch? {
+        val candidate = toCandidate() ?: return null
+        return PlaceMatch(this, candidate)
+    }
+
+    /**
+     * True when a single Google Places result is a named venue for [query] (D-12, O-2): the
+     * result is not a plain address or area (precision [AddressPrecision.UNKNOWN]), carries a
+     * name and an address, and every word of the full [query] appears in that name and address,
+     * so a query naming another town is rejected. Ambiguity is excluded by the caller requiring
+     * exactly one result.
+     */
+    private fun isConfidentVenueMatch(query: String, match: PlaceMatch): Boolean {
+        if (match.candidate.precision != AddressPrecision.UNKNOWN) return false
+        val name = match.details.name.trim()
+        val address = match.details.address?.trim().orEmpty()
+        if (name.isEmpty() || address.isEmpty()) return false
+        return coversQuery(query, "$name, $address")
+    }
+
+    /**
+     * True when every word of [query] appears in [text] (checked lowercased, word by word). A
+     * country written after the last comma of [query] is ignored, because the result may name it
+     * in another language or not at all.
+     */
+    private fun coversQuery(query: String, text: String): Boolean {
+        val wanted = wordTokens(TRAILING_COUNTRY.replace(query.lowercase(Locale.ROOT), ""))
+        if (wanted.isEmpty()) return false
+        val found = wordTokens(text)
+        return wanted.all { it in found }
+    }
+
+    /** Lowercased letter and digit words of [text]; a Dutch postcode is one word, spaced or not. */
+    private fun wordTokens(text: String): Set<String> {
+        val joined = DUTCH_POSTCODE.replace(text.lowercase(Locale.ROOT), "$1$2")
+        return TOKEN_SPLIT.split(joined).filterTo(mutableSetOf()) { it.isNotBlank() }
+    }
+
+    /**
+     * Step two: the Android platform Geocoder; empty when it is absent, fails or times out.
+     * API 33 and newer use the asynchronous listener overload, so cancellation and
+     * [GEOCODER_TIMEOUT_MS] drop the request without blocking the caller. Below API 33 the
+     * platform only has the synchronous call, which ignores interrupts: it runs detached on an IO
+     * thread and only the wait for it is cancelled or timed out.
+     */
     private suspend fun geocodeAndroid(text: String): List<AddressCandidate> {
         if (!Geocoder.isPresent()) return emptyList()
-        return withContext(Dispatchers.IO) { findPlatformAddresses(text) }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            return findPlatformAddressesAsync(text)
+        }
+        val lookup = blockingLookups.async { findPlatformAddresses(text) }
+        return withTimeoutOrNull(GEOCODER_TIMEOUT_MS) { lookup.await() } ?: run {
+            Log.w(TAG, "Android geocoder timed out after ${GEOCODER_TIMEOUT_MS}ms")
+            emptyList()
+        }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+    @Suppress("DEPRECATION", "TooGenericExceptionCaught") // platform Geocoder listener API; any failure is no match
+    private suspend fun findPlatformAddressesAsync(text: String): List<AddressCandidate> {
+        val geocoder = Geocoder(context, geocoderLocale())
+        val addresses = withTimeoutOrNull(GEOCODER_TIMEOUT_MS) {
+            withContext(Dispatchers.IO) {
+                suspendCancellableCoroutine<List<Address>> { continuation ->
+                    try {
+                        geocoder.getFromLocationName(
+                            text,
+                            MAX_CANDIDATES,
+                            object : Geocoder.GeocodeListener {
+                                override fun onGeocode(addresses: MutableList<Address>) {
+                                    if (continuation.isActive) continuation.resume(addresses)
+                                }
+
+                                override fun onError(errorMessage: String?) {
+                                    Log.w(TAG, "Android geocoder failed: ${errorMessage ?: "unknown error"}")
+                                    if (continuation.isActive) continuation.resume(emptyList())
+                                }
+                            },
+                        )
+                    } catch (cancel: CancellationException) {
+                        continuation.resumeWithException(cancel)
+                    } catch (error: Exception) {
+                        Log.w(TAG, "Android geocoder failed: ${error.javaClass.simpleName}")
+                        if (continuation.isActive) continuation.resume(emptyList())
+                    }
+                }
+            }
+        } ?: run {
+            Log.w(TAG, "Android geocoder timed out after ${GEOCODER_TIMEOUT_MS}ms")
+            emptyList()
+        }
+        return addresses
+            .mapNotNull { it.toCandidate() }
+            .distinctBy { it.formatted.lowercase(Locale.ROOT) }
     }
 
     @Suppress("DEPRECATION", "TooGenericExceptionCaught") // platform Geocoder is synchronous; any failure is no match
@@ -407,11 +536,11 @@ class GeocodeChain @Inject constructor(
         /** At most this many candidates are returned per lookup. */
         const val MAX_CANDIDATES: Int = 5
 
+        /** How long one platform Geocoder request may take before it is abandoned (no match). */
+        private const val GEOCODER_TIMEOUT_MS: Long = 5_000L
+
         /** Differently worded hits this close, with the same primary name, are the same place. */
         private const val SAME_MATCH_RADIUS_METERS: Double = 200.0
-
-        /** Map kinds accepted as a confident leave-by match (Section 4.4.4): house or street. */
-        private val CONFIDENT_PRECISIONS = setOf(AddressPrecision.HOUSE, AddressPrecision.STREET)
 
         /** Google `places.types` that name a house-level location (D3.1). */
         private val GOOGLE_HOUSE_TYPES = setOf("street_address", "premise", "subpremise")
@@ -447,6 +576,15 @@ class GeocodeChain @Inject constructor(
         private val WHITESPACE = Regex("""\s+""")
 
         private val TOKEN_SPLIT = Regex("""[^\p{L}\p{N}]+""")
+
+        /** A lowercased Dutch postcode with or without its space: `1017 ga`, `1017ga`. */
+        private val DUTCH_POSTCODE = Regex("""\b([1-9]\d{3})\s?([a-z]{2})\b""")
+
+        /** A lowercased country name as the last comma-separated part of an address. */
+        private val TRAILING_COUNTRY = Regex(
+            """,\s*(the netherlands|netherlands|nederland|holland|belgië|belgie|belgium|belgique|""" +
+                """deutschland|germany|duitsland|france|frankrijk)\s*\.?\s*$""",
+        )
 
         private const val TAG = "GeocodeChain"
     }

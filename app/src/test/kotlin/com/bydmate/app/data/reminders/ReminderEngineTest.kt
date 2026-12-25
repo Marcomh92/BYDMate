@@ -5,6 +5,7 @@ import com.bydmate.app.assistant.AssistantEngine
 import com.bydmate.app.assistant.cards.EntityCard
 import com.bydmate.app.assistant.cards.EntityCardFactory
 import com.bydmate.app.assistant.core.AssistantSettings
+import com.bydmate.app.assistant.core.ContentOrigin
 import com.bydmate.app.assistant.core.Conversation
 import com.bydmate.app.assistant.core.ConversationStore
 import com.bydmate.app.assistant.entities.EntityStore
@@ -29,6 +30,8 @@ import com.bydmate.app.phonelink.PhoneEventDraft
 import com.bydmate.app.phonelink.PhoneEventRef
 import com.bydmate.app.phonelink.PhoneEventStatus
 import com.bydmate.app.phonelink.PhoneItemKind
+import com.bydmate.app.phonelink.LinkKeyStore
+import com.bydmate.app.phonelink.LinkPairingStore
 import com.bydmate.app.phonelink.PhoneSelfStatus
 import io.mockk.coEvery
 import io.mockk.every
@@ -124,12 +127,16 @@ class ReminderEngineTest {
                 true
             }
             every { pendingSnapshot() } answers { submitted.filter { it.id in pendingIds } }
+            every { markLate(any()) } returns true
         }
 
         val assistantEngine = mockk<AssistantEngine>(relaxed = true)
+
+        /** The entity store of the live conversation; a test replaces it to model a new one. */
+        var entities = EntityStore()
         val conversationStore: ConversationStore = mockk<ConversationStore> {
             val conversation = mockk<Conversation> {
-                every { entityStore } returns EntityStore()
+                every { entityStore } answers { this@Harness.entities }
             }
             every { acquire(any<Long>(), any<Boolean>()) } returns conversation
         }
@@ -149,6 +156,10 @@ class ReminderEngineTest {
         val navStore: NavigationStateStore = mockk {
             every { current() } returns null
         }
+        val pairingStore = LinkPairingStore(
+            FakeSharedPreferences(),
+            mockk<LinkKeyStore>(relaxed = true),
+        )
 
         val provider = Provider<AssistantEngine> { assistantEngine }
         val service = ReminderService(
@@ -174,6 +185,7 @@ class ReminderEngineTest {
             cardFactory = cardFactory,
             navStore = navStore,
             clock = { now },
+            pairingStore = pairingStore,
         )
     }
 
@@ -247,7 +259,11 @@ class ReminderEngineTest {
         advanceTimeBy(1_000L)
         runCurrent()
         assertFalse(h.dao.stored(row.id)!!.pendingDelivery)
-        verify(exactly = 1) { h.assistantEngine.recordEvent(any(), any()) }
+        verify(exactly = 1) {
+            h.assistantEngine.recordSurfaceEvent(
+                match { it.text.contains("delivered late") && it.origin == ContentOrigin.CAR },
+            )
+        }
         assertEquals(1, h.submitted.size)
     }
 
@@ -276,7 +292,9 @@ class ReminderEngineTest {
         runCurrent()
         assertFalse(h.dao.stored(row.id)!!.pendingDelivery)
         verify(exactly = 1) {
-            h.assistantEngine.recordEvent(match { it.contains("delivered late") }, any())
+            h.assistantEngine.recordSurfaceEvent(
+                match { it.text.contains("delivered late") && it.origin == ContentOrigin.CAR },
+            )
         }
     }
 
@@ -301,9 +319,114 @@ class ReminderEngineTest {
         runCurrent()
         assertFalse(h.dao.stored(row.id)!!.pendingDelivery)
         verify(exactly = 1) {
-            h.assistantEngine.recordEvent(
-                match { it.contains("fired (") && !it.contains("delivered late") },
-                any(),
+            h.assistantEngine.recordSurfaceEvent(
+                match {
+                    it.text.contains("fired (") && !it.text.contains("delivered late") &&
+                        it.origin == ContentOrigin.CAR
+                },
+            )
+        }
+    }
+
+    // D3: unpairing and pairing the same phone again must not detach (and later re-push) events.
+    @Test
+    fun `unpairing and pairing the same phone again keeps the phone event links`() = runTest {
+        val h = Harness()
+        h.pairingStore.storePairing(ByteArray(32), PHONE_A, "Invented phone", "00:11:22:33:44:55")
+        val linked = h.dao.seed(
+            reminderRow(
+                kind = ReminderKind.TIME,
+                atMs = T0 + 3_600_000L,
+                calendarEventId = "evt-same-phone",
+                pendingOpKey = "op-same-phone",
+            ),
+        )
+        h.engine.start(backgroundScope)
+        runCurrent()
+
+        h.pairingStore.deletePairing()
+        runCurrent()
+        h.pairingStore.storePairing(ByteArray(32), PHONE_A, "Invented phone", "00:11:22:33:44:55")
+        runCurrent()
+
+        val kept = h.dao.stored(linked.id)!!
+        assertEquals("evt-same-phone", kept.calendarEventId)
+        assertFalse(kept.pendingCalendar)
+        assertEquals("op-same-phone", kept.pendingOpKey)
+    }
+
+    // D3: another phone detaches, but nothing is written to it without the driver asking. The
+    // previous phone is remembered across unpairing and an engine restart.
+    @Test
+    fun `pairing another phone detaches active time reminders and queues no push`() = runTest {
+        val h = Harness()
+        h.pairingStore.storePairing(ByteArray(32), PHONE_A, "Invented phone", "00:11:22:33:44:55")
+        h.pairingStore.deletePairing()
+        val active = h.dao.seed(
+            reminderRow(
+                kind = ReminderKind.TIME,
+                atMs = T0 + 3_600_000L,
+                calendarEventId = "evt-old-phone",
+                pendingOpKey = "op-old-phone",
+            ),
+        )
+        val finished = h.dao.seed(
+            reminderRow(
+                kind = ReminderKind.TIME,
+                atMs = T0 + 3_600_000L,
+                calendarEventId = "evt-finished",
+                state = ReminderState.DONE,
+            ),
+        )
+        val carOnly = h.dao.seed(reminderRow(kind = ReminderKind.CAR_START))
+        h.engine.start(backgroundScope)
+        runCurrent() // let the collectors subscribe before the first publish/emit (replay = 0)
+
+        h.pairingStore.storePairing(ByteArray(32), PHONE_B, "Other phone", "66:77:88:99:AA:BB")
+        runCurrent()
+        h.linkStateFlow.value = LinkState.Connected(phoneName = "Other phone", capabilities = LinkCapabilities())
+        runCurrent()
+
+        val detached = h.dao.stored(active.id)!!
+        assertNull(detached.calendarEventId)
+        assertFalse("the row is car only until the driver edits it", detached.pendingCalendar)
+        assertNull(detached.pendingOpKey)
+        assertEquals("nothing is written to the new phone on its own", emptyList<String>(), h.createOpKeys)
+        assertEquals(
+            "a finished row keeps its history untouched",
+            "evt-finished",
+            h.dao.stored(finished.id)!!.calendarEventId,
+        )
+        assertEquals(ReminderState.ACTIVE.wire, h.dao.stored(carOnly.id)!!.state)
+    }
+
+    @Test
+    fun `time reminder settle records the fired event with PHONE origin`() = runTest {
+        val h = Harness()
+        val row = h.dao.seed(
+            reminderRow(kind = ReminderKind.TIME, atMs = T0, calendarEventId = "evt-phone-src"),
+        )
+        h.engine.start(backgroundScope)
+        runCurrent() // let the collectors subscribe before the first publish/emit (replay = 0)
+
+        advanceTimeBy(1_000L)
+        runCurrent()
+        assertEquals(1, h.submitted.size)
+        assertTrue(h.dao.stored(row.id)!!.pendingDelivery)
+
+        // The initiative leaves the queue; the settle pass records the firing. A time
+        // reminder carries phone-calendar content, so the surface event is PHONE origin (D-9).
+        h.pendingIds.clear()
+        h.now = T0 + 2_000L
+        advanceTimeBy(1_000L)
+        runCurrent()
+        assertFalse(h.dao.stored(row.id)!!.pendingDelivery)
+        verify(exactly = 1) {
+            h.assistantEngine.recordSurfaceEvent(
+                match {
+                    it.text.contains("fired (") && !it.text.contains("delivered late") &&
+                        it.origin == ContentOrigin.PHONE
+                },
             )
         }
     }
@@ -359,7 +482,12 @@ class ReminderEngineTest {
                 data = fakeDiPars(speed = 10),
                 measuredAtElapsedMs = 0L,
                 receivedAtWallMs = T0,
-                location = com.bydmate.app.assistant.signals.CarLocation(PLACE_LAT + 0.002, PLACE_LON),
+                location = com.bydmate.app.assistant.signals.CarLocation(
+                    latitude = PLACE_LAT + 0.002,
+                    longitude = PLACE_LON,
+                    accuracyMeters = 10f,
+                    atWallMs = T0,
+                ),
             ),
         )
         runCurrent()
@@ -555,6 +683,103 @@ class ReminderEngineTest {
         assertEquals("once", refreshed.repeat)
     }
 
+    // D7: `calendar.event` answers with the next occurrence; counting COUNT from it would keep a
+    // five-day series alive past its end. The phone moved the series from 09:00 to 10:00.
+    @Test
+    fun `phone refresh of a COUNT series keeps its start date and ends on time`() = runTest {
+        val h = Harness()
+        val rule = "FREQ=DAILY;COUNT=5" // 19, 20, 21, 22 and 23 December
+        val row = h.dao.seed(
+            reminderRow(
+                kind = ReminderKind.TIME,
+                atMs = T0 - 2 * DAY_MS,
+                rrule = rule,
+                repeat = ReminderRepeat.DAILY,
+                calendarEventId = "evt-9",
+                lastFiredAt = T0 - DAY_MS + HOUR_MS,
+                firedCount = 2,
+            ),
+        )
+        h.eventResult = LinkResult.Ok(
+            phoneEvent(title = "Invented series", beginMs = T0 + DAY_MS + HOUR_MS)
+                .copy(recurring = true, rrule = rule),
+        )
+        h.engine.start(backgroundScope)
+        runCurrent()
+
+        h.linkStateFlow.value = LinkState.Connected(phoneName = "Invented phone", capabilities = LinkCapabilities())
+        runCurrent()
+        assertEquals(T0 - 2 * DAY_MS + HOUR_MS, h.dao.stored(row.id)!!.atMs)
+
+        // 21, 22, 23 December at the new time are announced; 24 December is after the series.
+        val submittedPerDay = (0..3).map { day ->
+            h.now = T0 + day * DAY_MS + HOUR_MS
+            advanceTimeBy(1_000L)
+            runCurrent()
+            h.submitted.size
+        }
+        assertEquals(listOf(1, 2, 3, 3), submittedPerDay)
+    }
+
+    // L4: a held reminder can outlive its conversation; the ref must be the live one.
+    @Test
+    fun `held reminder trigger names the ref of the conversation that is live at delivery`() = runTest {
+        val h = Harness()
+        h.dao.seed(reminderRow(kind = ReminderKind.CAR_START))
+        h.engine.start(backgroundScope)
+        runCurrent()
+        h.signals.publish(CarSignalEvent.Start(atMs = T0, firstDriveOfDay = false))
+        runCurrent()
+        val initiative = h.submitted.single()
+        assertEquals("r1", initiative.triggerAttributes["ref"])
+
+        // The conversation expired; in the new one r1 already names another reminder.
+        h.entities = EntityStore()
+        h.service.view(h.entities, reminderRow(id = 99L, text = "Other invented"), 1L)
+
+        assertEquals("r2", initiative.triggerAttributes["ref"])
+    }
+
+    // M3: the neutral labels of appointment and contact places are not third-party content.
+    @Test
+    fun `arrive reminder at a neutral label is car content and at a named place third party`() = runTest {
+        val expected = mapOf(
+            "Appointment" to ContentOrigin.CAR,
+            "Destination" to ContentOrigin.CAR,
+            "Invented Practice" to ContentOrigin.THIRD_PARTY,
+        )
+        for ((label, origin) in expected) {
+            val h = Harness()
+            h.dao.seed(
+                reminderRow(
+                    kind = ReminderKind.ARRIVE, lat = PLACE_LAT, lon = PLACE_LON, label = label,
+                    radiusM = 400, armed = true,
+                ),
+            )
+            h.signals.setSignals(CarSignals(powered = true, driveReady = true, speedKmh = 10.0))
+            h.engine.start(backgroundScope)
+            runCurrent()
+            h.ticksFlow.emit(
+                CarSignalsTick(
+                    data = fakeDiPars(speed = 10),
+                    measuredAtElapsedMs = 0L,
+                    receivedAtWallMs = T0,
+                    location = com.bydmate.app.assistant.signals.CarLocation(
+                        latitude = PLACE_LAT,
+                        longitude = PLACE_LON,
+                        accuracyMeters = 10f,
+                        atWallMs = T0,
+                    ),
+                ),
+            )
+            runCurrent()
+
+            val initiative = h.submitted.single()
+            assertEquals(label, origin, initiative.origin)
+            assertEquals(label, origin == ContentOrigin.THIRD_PARTY, initiative.untrustedBlocks.isNotEmpty())
+        }
+    }
+
     @Test
     fun `time index caches active rows until a mutating lock block runs`() = runTest {
         val h = Harness()
@@ -577,5 +802,9 @@ class ReminderEngineTest {
 
         const val PLACE_LAT = 52.09
         const val PLACE_LON = 5.12
+        const val DAY_MS = 86_400_000L
+        const val HOUR_MS = 3_600_000L
+        val PHONE_A = ByteArray(16) { 1 }
+        val PHONE_B = ByteArray(16) { 2 }
     }
 }

@@ -9,6 +9,7 @@ import android.os.Build
 import android.telecom.TelecomManager
 import android.util.Log
 import androidx.core.content.ContextCompat
+import com.bydmate.app.assistant.signals.CallActivityProbe
 import dagger.hilt.android.qualifiers.ApplicationContext
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -23,8 +24,10 @@ import kotlinx.coroutines.delay
  * this file's companion, and [CallStarterResolver] reads [PACKAGE] from here, so the two cannot
  * drift apart. `Started` is returned only for a verified call: the broadcast reached a resolving
  * receiver and, where the platform reports it, `TelecomManager` confirms an active call — otherwise
- * the honest answer is [CallOutcome.NeedsUserTap]. Its own logs carry static tags only; the agent
- * trace redacts contact tool args and results.
+ * the honest answer is [CallOutcome.NeedsUserTap]. A call already active before the dial, or
+ * reported active again after the auto-dial delay, never gets the dial broadcast (plan CLL-12):
+ * only the dial screen is opened. Its own logs carry static tags only; the agent trace redacts
+ * contact tool args and results.
  */
 @Singleton
 class BydBtCallStarter @Inject constructor(
@@ -52,13 +55,21 @@ class BydBtCallStarter @Inject constructor(
             return CallOutcome.NeedsUserTap(dialUri = DIAL_URI_TAG)
         }
         // Something else is already on the line: never auto-dial into it, and never call it ours.
-        if (wasInCall == true) {
+        // CallActivityProbe covers a call the call-state port saw on API 29, where telecom is
+        // not readable here without the READ_PHONE_STATE grant (plan CLL-12).
+        if (wasInCall == true || CallActivityProbe.inCall()) {
             Log.i(TAG, "byd bt call already active, needs tap")
             return CallOutcome.NeedsUserTap(dialUri = DIAL_URI_TAG)
         }
         // A broadcast with no receiver places nothing: the open dial screen is the honest state.
         if (!hasBroadcastReceiver()) return CallOutcome.NeedsUserTap(dialUri = DIAL_URI_TAG)
         delay(AUTO_DIAL_DELAY_MS)
+        // Re-check after the delay: a call that became active meanwhile must not receive the
+        // dial keycode broadcast (plan CLL-12); the open dial screen is the only effect then.
+        if (isCallActive() == true || CallActivityProbe.inCall()) {
+            Log.i(TAG, "byd bt call became active before dial, needs tap")
+            return CallOutcome.NeedsUserTap(dialUri = DIAL_URI_TAG)
+        }
         runCatching {
             context.sendBroadcast(
                 Intent(ACTION_DIAL_HANGUP).apply {

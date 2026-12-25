@@ -1,6 +1,7 @@
 package com.bydmate.app.assistant.capabilities.reminders
 
 import com.bydmate.app.assistant.core.AssistantSettings
+import com.bydmate.app.assistant.ports.PhoneLinkContract
 import com.bydmate.app.assistant.ports.ReminderFailure
 import com.bydmate.app.assistant.ports.ReminderPort
 import com.bydmate.app.assistant.ports.ReminderSaveResult
@@ -13,7 +14,6 @@ import com.bydmate.app.assistant.stage.Stage
 import com.bydmate.app.data.local.entity.ReminderEntity
 import com.bydmate.app.data.reminders.ReminderKind
 import com.bydmate.app.data.reminders.ReminderState
-import com.bydmate.app.phonelink.LinkOpKeys
 import javax.inject.Inject
 
 /**
@@ -41,7 +41,7 @@ class ReminderProposalHandler @Inject constructor(
     override suspend fun execute(proposal: Proposal): ProposalExecutionResult {
         val draft = ReminderProposalCodec.decode(proposal.normalizedArguments)
             ?: return ProposalExecutionResult.failed(DETAILS_LOST_HINT)
-        val opKey = proposal.opKey ?: LinkOpKeys.newOpKey()
+        val opKey = proposal.opKey ?: PhoneLinkContract.newOpKey()
         if (service.existsForOpKey(opKey)) return ProposalExecutionResult.alreadyDone()
         return if (draft.kind == ReminderKind.TIME) {
             executeTime(draft, opKey)

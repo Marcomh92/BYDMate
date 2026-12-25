@@ -1,0 +1,859 @@
+package com.bydmate.link.gen
+
+import android.Manifest
+import android.app.Application
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.os.Looper
+import android.provider.CalendarContract
+import android.provider.CallLog
+import android.provider.Settings
+import android.service.notification.NotificationListenerService
+import android.telephony.TelephonyManager
+import androidx.test.core.app.ApplicationProvider
+import com.bydmate.link.conformance.CarHandshake
+import com.bydmate.link.conformance.CarIdentity
+import com.bydmate.link.conformance.CarPairing
+import com.bydmate.link.core.FakeSharedPreferences
+import com.bydmate.link.core.FeatureRegistry
+import com.bydmate.link.core.HarnessEvents
+import com.bydmate.link.core.PushBus
+import com.bydmate.link.core.SessionEnvironment
+import com.bydmate.link.core.SessionHost
+import com.bydmate.link.core.StatusChannel
+import com.bydmate.link.core.StatusComposer
+import com.bydmate.link.core.SwitchCipher
+import com.bydmate.link.core.TestClock
+import com.bydmate.link.core.TestElapsedClock
+import com.bydmate.link.core.WakeGuard
+import com.bydmate.link.core.WriteLimiter
+import com.bydmate.link.diag.DiagCounters
+import com.bydmate.link.diag.LinkLog
+import com.bydmate.link.features.Feature
+import com.bydmate.link.features.FeatureDeps
+import com.bydmate.link.features.SetupFlags
+import com.bydmate.link.features.SetupFlagsProvider
+import com.bydmate.link.features.StatusChangeSink
+import com.bydmate.link.features.calendar.FakeCalendarProvider
+import com.bydmate.link.features.calendar.FakeInstance
+import com.bydmate.link.features.calendar.addAttendee
+import com.bydmate.link.features.calendar.addCalendar
+import com.bydmate.link.features.calendar.addDefaultCalendar
+import com.bydmate.link.features.calendar.addEvent
+import com.bydmate.link.features.calendar.addReminder
+import com.bydmate.link.features.calendar.grantCalendarPermissions
+import com.bydmate.link.features.calendar.registerFakeCalendarProvider
+import com.bydmate.link.features.calllog.addCall
+import com.bydmate.link.features.calllog.registerFakeCallLogProvider
+import com.bydmate.link.features.calls.CallMemory
+import com.bydmate.link.features.calls.CallState
+import com.bydmate.link.features.calls.dialerAction
+import com.bydmate.link.features.calls.dialerSnapshot
+import com.bydmate.link.features.calls.phoneStateIntent
+import com.bydmate.link.features.calls.registerFakePhoneLookupProvider
+import com.bydmate.link.features.calls.resetCallRuntime
+import com.bydmate.link.features.calls.setTelephonyCallState
+import com.bydmate.link.features.contacts.addContact
+import com.bydmate.link.features.contacts.registerFakeContactsProvider
+import com.bydmate.link.features.messages.ALLOWED_PKG
+import com.bydmate.link.features.messages.ConversationParser
+import com.bydmate.link.features.messages.DialerCallNotifications
+import com.bydmate.link.features.messages.MessageListenerService
+import com.bydmate.link.features.messages.MessagesRuntime
+import com.bydmate.link.features.messages.broadcastPendingIntent
+import com.bydmate.link.features.messages.markReadCompatAction
+import com.bydmate.link.features.messages.messagingNotification
+import com.bydmate.link.features.messages.mutableBroadcastPendingIntent
+import com.bydmate.link.features.messages.person
+import com.bydmate.link.features.messages.replyCompatAction
+import com.bydmate.link.features.messages.setListenerAccessGranted
+import com.bydmate.link.features.messages.statusBarNotification
+import com.bydmate.link.features.messages.styleMessage
+import com.bydmate.link.features.sms.deliverSentResult
+import com.bydmate.link.features.sms.sentMultipartParams
+import com.bydmate.link.features.sms.setSmsEnvironment
+import com.bydmate.link.features.sms.setTelephonyFeature
+import com.bydmate.link.journal.OpJournal
+import com.bydmate.link.pairing.DeviceIdentity
+import com.bydmate.link.pairing.ElapsedClock
+import com.bydmate.link.pairing.PairingController
+import com.bydmate.link.pairing.PairingMode
+import com.bydmate.link.pairing.PairingStore
+import com.bydmate.link.protocol.common.Clock
+import com.bydmate.link.protocol.common.Effect
+import com.bydmate.link.protocol.common.PairingKeyProvider
+import com.bydmate.link.protocol.common.RandomSource
+import com.bydmate.link.protocol.common.Role
+import com.bydmate.link.protocol.envelope.Envelope
+import com.bydmate.link.protocol.envelope.Message
+import com.bydmate.link.protocol.frame.FrameMode
+import com.bydmate.link.protocol.frame.FrameReader
+import com.bydmate.link.protocol.frame.FrameWriter
+import com.bydmate.link.protocol.frame.SecureFrameCodec
+import com.bydmate.link.protocol.json.JsonArray
+import com.bydmate.link.protocol.json.JsonObject
+import com.bydmate.link.protocol.json.JsonReader
+import com.bydmate.link.protocol.json.JsonValue
+import com.bydmate.link.protocol.json.JsonWriter
+import com.bydmate.link.protocol.json.jsonLong
+import com.bydmate.link.protocol.json.jsonString
+import com.bydmate.link.settings.LinkSettings
+import com.bydmate.link.transport.Connection
+import java.io.File
+import java.io.InputStream
+import java.io.OutputStream
+import java.io.PipedInputStream
+import java.io.PipedOutputStream
+import java.security.MessageDigest
+import java.time.Duration
+import java.util.TimeZone
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows
+import org.robolectric.annotation.Config
+
+private const val NOW = 1_797_638_400_000L
+private const val MIN = 60_000L
+private const val HOUR = 3_600_000L
+private const val DAY = 86_400_000L
+private const val ZONE = "Europe/Amsterdam"
+private const val CAR_NAME = "Test Car"
+private const val PHONE_NAME = "Invented Phone"
+private const val ALICE = "+31611111111"
+private const val BOB = "+31622222222"
+
+/** Reproducible "random" bytes: SHA-256 of a label and a draw counter. Records every draw. */
+private class SeededRandom(private val label: String) : RandomSource {
+    private var counter = 0
+    val draws = ArrayList<ByteArray>()
+
+    @Synchronized
+    override fun nextBytes(n: Int): ByteArray {
+        val out = ByteArray(n)
+        var filled = 0
+        while (filled < n) {
+            val block = MessageDigest.getInstance("SHA-256")
+                .digest("$label/${counter++}".toByteArray())
+            val take = minOf(block.size, n - filled)
+            block.copyInto(out, filled, 0, take)
+            filled += take
+        }
+        draws.add(out.copyOf())
+        return out
+    }
+}
+
+private class Env(
+    override val appContext: Context,
+    override val clock: Clock,
+    override val random: RandomSource,
+    override val diag: LinkLog,
+    override val identity: DeviceIdentity,
+    override val pairingStore: PairingStore,
+    override val pairingController: PairingController,
+    override val pairingMode: PairingMode,
+    override val settings: LinkSettings,
+    override val journal: OpJournal,
+    override val limiter: WriteLimiter,
+    override val pushBus: PushBus,
+    override val features: List<Feature>,
+    override val statusComposer: StatusComposer,
+    override val statusChannel: StatusChannel,
+    override val onSessionClosed: () -> Unit = {},
+) : SessionEnvironment
+
+private class PipeConnection(
+    override val inputStream: InputStream,
+    override val outputStream: OutputStream,
+) : Connection {
+    private val closed = AtomicBoolean(false)
+    override val remoteAddress: String? = null
+    override fun close() {
+        if (closed.compareAndSet(false, true)) {
+            runCatching { inputStream.close() }
+            runCatching { outputStream.close() }
+        }
+    }
+}
+
+private fun b64(bytes: ByteArray): String = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
+
+private fun parse(json: String): JsonObject = JsonReader.parse(json.toByteArray(Charsets.UTF_8))
+
+private fun text(value: JsonValue): String = String(JsonWriter.write(value), Charsets.UTF_8)
+
+private fun idle() = Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+/** Lets real host threads run while the paused main looper delivers what was posted to it. */
+private fun settle(ms: Long) {
+    val end = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(ms)
+    while (System.nanoTime() < end) {
+        idle()
+        Thread.sleep(10)
+    }
+}
+
+/** The car end of one connection over in-memory pipes; records every message both ways. */
+private class CarEnd {
+    private val hostIn = PipedInputStream(1 shl 20)
+    private val toHost = PipedOutputStream(hostIn)
+    private val carIn = PipedInputStream(1 shl 20)
+    private val toCar = PipedOutputStream(carIn)
+    val connection = PipeConnection(hostIn, toCar)
+    private val reader = FrameReader(carIn, FrameMode.PLAIN)
+    private val writer = FrameWriter(toHost, FrameMode.PLAIN)
+    private val frames = LinkedBlockingQueue<ByteArray>()
+    private var codec: SecureFrameCodec? = null
+    private var nextId = 1
+    val handshake = ArrayList<String>()
+    val pairing = ArrayList<String>()
+    val steps = ArrayList<String>()
+
+    init {
+        Thread { runCatching { while (true) frames.put(reader.read()) } }.apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    private fun nextFrame(what: String): ByteArray {
+        val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(20)
+        while (System.nanoTime() < end) {
+            idle()
+            val frame = frames.poll(10, TimeUnit.MILLISECONDS)
+            if (frame != null) return frame
+        }
+        throw AssertionError("no frame for $what")
+    }
+
+    fun sendPlain(json: JsonObject, into: MutableList<String>) {
+        into.add("""{"from":"car","body":${text(json)}}""")
+        writer.write(JsonWriter.write(json))
+    }
+
+    fun receivePlain(what: String, into: MutableList<String>): JsonObject {
+        val json = JsonReader.parse(nextFrame(what))
+        into.add("""{"from":"phone","body":${text(json)}}""")
+        return json
+    }
+
+    fun secure(kCp: ByteArray, kPc: ByteArray) {
+        codec = SecureFrameCodec(kCp.copyOf(), kPc.copyOf(), Role.CAR)
+        reader.mode = FrameMode.SECURE
+        writer.mode = FrameMode.SECURE
+    }
+
+    /** Sends one request; the step is completed by [awaitReply]. */
+    fun send(op: String, body: String): Pair<Int, JsonObject> {
+        val id = nextId++
+        val json = parse(body)
+        val envelope = Envelope.encode(Message.Request(id, op, json))
+        writer.write(checkNotNull(codec).seal(1, JsonWriter.write(envelope)))
+        return id to envelope
+    }
+
+    private fun receiveSecure(what: String): Pair<ByteArray, JsonObject> {
+        val frame = nextFrame(what)
+        val opened = checkNotNull(checkNotNull(codec).open(frame)) { "bad tag for $what" }
+        return frame to JsonReader.parse(opened.second)
+    }
+
+    private fun pushStep(name: String, frame: ByteArray, message: JsonObject): String =
+        """{"kind":"push","name":${text(jsonString(name))},"frame":"${b64(frame)}","message":${text(message)}}"""
+
+    fun awaitReply(name: String, op: String, sent: Pair<Int, JsonObject>): JsonObject {
+        while (true) {
+            val (frame, message) = receiveSecure(name)
+            if (message["id"] == null) {
+                val pushOp = (message["op"] as com.bydmate.link.protocol.json.JsonString).value
+                steps.add(pushStep("during $name: $pushOp", frame, message))
+                continue
+            }
+            steps.add(
+                """{"kind":"request","name":${text(jsonString(name))},"op":"$op","id":${sent.first},""" +
+                    """"envelope":${text(sent.second)},"frame":"${b64(frame)}","reply":${text(message)}}""",
+            )
+            println("STEP $name -> ${text(message)}")
+            return message
+        }
+    }
+
+    fun request(name: String, op: String, body: String = "{}"): JsonObject = awaitReply(name, op, send(op, body))
+
+    fun ok(name: String, op: String, body: String = "{}"): JsonObject {
+        val reply = request(name, op, body)
+        assertTrue("$name must succeed: ${text(reply)}", reply["error"] == null)
+        return reply
+    }
+
+    fun error(name: String, op: String, body: String, code: String, reason: String? = null) {
+        val reply = text(request(name, op, body))
+        assertTrue("$name expected $code: $reply", reply.contains("\"code\":\"$code\""))
+        if (reason != null) assertTrue("$name expected $reason: $reply", reply.contains("\"reason\":\"$reason\""))
+    }
+
+    fun push(name: String, op: String): JsonObject {
+        val (frame, message) = receiveSecure(name)
+        assertEquals("push for $name: ${text(message)}", op, (message["op"] as com.bydmate.link.protocol.json.JsonString).value)
+        steps.add(pushStep(name, frame, message))
+        println("PUSH $name -> ${text(message)}")
+        return message
+    }
+
+    fun expectSilence(ms: Long) {
+        settle(ms)
+        val extra = frames.peek()
+        assertTrue("unexpected frame from the phone", extra == null)
+    }
+
+    fun close() {
+        runCatching { toHost.close() }
+        connection.close()
+    }
+}
+
+/**
+ * Drives the phone app's real session host, protocol engines, dispatcher and features (fake
+ * Android data sources only) and writes the transcript the car repository replays.
+ */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34])
+class CarTranscriptGeneratorTest {
+
+    private val context: Context get() = ApplicationProvider.getApplicationContext()
+    private val app: Application get() = context.applicationContext as Application
+
+    private val wallClock = TestClock(NOW)
+    private val elapsed = TestElapsedClock(NOW)
+    private val phoneRandom = SeededRandom("phone")
+    private val carPairRandom = SeededRandom("car-pairing")
+    private val carId = SeededRandom("car-id").nextBytes(16)
+    private lateinit var env: Env
+    private lateinit var store: PairingStore
+    private lateinit var service: MessageListenerService
+    private lateinit var calendar: FakeCalendarProvider
+    private var postedSeq = 0
+
+    private fun grant(vararg permissions: String) = Shadows.shadowOf(app).grantPermissions(*permissions)
+
+    private fun deny(vararg permissions: String) = Shadows.shadowOf(app).denyPermissions(*permissions)
+
+    private fun buildEnvironment() {
+        val diag = LinkLog(wallClock, DiagCounters(File(context.filesDir, "diag_gen"), wallClock, batchSize = 1))
+        val mode = PairingMode(elapsed)
+        store = PairingStore(FakeSharedPreferences(), SwitchCipher(), companion = null, diag = diag, onNeedsAttention = {})
+        val identity = DeviceIdentity(context, phoneRandom, diag)
+        val controller = PairingController(
+            pairingMode = mode,
+            pairingStore = store,
+            identity = identity,
+            clock = wallClock,
+            random = phoneRandom,
+            diag = diag,
+            onLifecycleChanged = {},
+            elapsedClock = elapsed,
+        )
+        val settings = LinkSettings(FakeSharedPreferences())
+        val journal = OpJournal(FakeSharedPreferences(), wallClock, elapsed)
+        val limiter = WriteLimiter()
+        val pushBus = PushBus()
+        val setup = SetupFlagsProvider { SetupFlags(autoStart = true, notificationAccess = true) }
+        val features = FeatureRegistry.create(
+            FeatureDeps(context, settings, journal, limiter, pushBus, wallClock, diag, setup, StatusChangeSink { }),
+        )
+        features.forEach { settings.register(it) }
+        env = Env(
+            context, wallClock, phoneRandom, diag, identity, store, controller, mode, settings, journal, limiter,
+            pushBus, features,
+            StatusComposer(context = context, features = features, setup = setup, clock = wallClock, versionName = "1.0.0"),
+            StatusChannel(),
+        )
+    }
+
+    private fun startHost(car: CarEnd, pairingWindow: Boolean): SessionHost {
+        val host = SessionHost(
+            connection = car.connection,
+            environment = env,
+            events = HarnessEvents(),
+            wakeGuard = WakeGuard(context),
+            acceptedDuringWindow = pairingWindow,
+            elapsedClock = elapsed as ElapsedClock,
+        )
+        host.start()
+        return host
+    }
+
+    private fun pair(car: CarEnd): ByteArray {
+        val pairing = CarPairing(wallClock, carPairRandom, CarIdentity(carId.copyOf(), CAR_NAME))
+        var key: ByteArray? = null
+        fun apply(effects: List<Effect>) {
+            for (effect in effects) {
+                when (effect) {
+                    is Effect.Send -> car.sendPlain(effect.json, car.pairing)
+                    is Effect.ShowSas -> {
+                        settle(100)
+                        assertTrue(env.pairingController.confirmCode())
+                        apply(pairing.onUserDecision(true))
+                    }
+                    is Effect.Paired -> key = effect.material.k.copyOf()
+                    else -> Unit
+                }
+            }
+        }
+        apply(pairing.onTick(NOW))
+        while (key == null) apply(pairing.onMessage(car.receivePlain("pairing", car.pairing)))
+        return checkNotNull(key)
+    }
+
+    private fun handshake(car: CarEnd, key: ByteArray, random: SeededRandom) {
+        val engine = CarHandshake(wallClock, random, CarIdentity(carId.copyOf(), CAR_NAME), PairingKeyProvider { key.copyOf() })
+        engine.onTick(NOW).filterIsInstance<Effect.Send>().forEach { car.sendPlain(it.json, car.handshake) }
+        var done = false
+        while (!done) {
+            for (effect in engine.onMessage(car.receivePlain("handshake", car.handshake))) {
+                when (effect) {
+                    is Effect.Send -> car.sendPlain(effect.json, car.handshake)
+                    is Effect.SwitchSecure -> {
+                        car.secure(effect.kCp, effect.kPc)
+                        done = true
+                    }
+                    else -> Unit
+                }
+            }
+        }
+        settle(200)
+    }
+
+    private fun notification(
+        sender: String,
+        number: String,
+        message: String,
+        reply: PendingIntent?,
+        markRead: PendingIntent?,
+        id: Int,
+        group: String? = null,
+    ): android.service.notification.StatusBarNotification {
+        val actions = listOfNotNull(reply?.let { replyCompatAction(it) }, markRead?.let { markReadCompatAction(it) })
+        val who = person(name = sender, key = "$sender-key", uri = "tel:$number")
+        val posted = NOW - MIN + (postedSeq++) * 1000L
+        val built = messagingNotification(
+            context,
+            person(name = "Me Invented", key = "me-key"),
+            listOf(styleMessage(message, posted, who)),
+            group = group != null,
+            conversationTitle = group,
+            actions = actions,
+        )
+        return statusBarNotification(ALLOWED_PKG, built, postTime = posted, id = id)
+    }
+
+    private fun setUpMessages(): List<android.service.notification.StatusBarNotification> {
+        setListenerAccessGranted(context, true)
+        service = Robolectric.buildService(MessageListenerService::class.java).create().get()
+        MessagesRuntime.clock = wallClock
+        val rejected = mutableBroadcastPendingIntent(context, "gen.reply.rejected")
+        val active = listOf(
+            notification(
+                "Alice Invented", ALICE, "Invented hello",
+                mutableBroadcastPendingIntent(context, "gen.reply.alice"),
+                broadcastPendingIntent(context, "gen.read.alice"), 1,
+            ),
+            notification("Bob Invented", BOB, "Invented no reply", null, null, 2),
+            notification(
+                "Carol Invented", "+31633333333", "Invented group hello",
+                mutableBroadcastPendingIntent(context, "gen.reply.group"), null, 3, group = "Invented Group",
+            ),
+            notification("Dan Invented", "+31644444444", "Invented dead link", rejected, null, 4),
+        )
+        rejected.cancel()
+        active.forEach { Shadows.shadowOf(service).addActiveNotification(it) }
+        service.onListenerConnected()
+        settle(200)
+        return active
+    }
+
+    private fun setUpCalendar() {
+        calendar = registerFakeCalendarProvider()
+        calendar.addDefaultCalendar()
+        calendar.addCalendar {
+            id = 2L
+            name = "Invented Read Only"
+            accessLevel = CalendarContract.Calendars.CAL_ACCESS_READ
+            accountName = "owner@example.test"
+            ownerAccount = "owner@example.test"
+        }
+        calendar.addCalendar {
+            id = 3L
+            name = "Invented Unsynced"
+            accountName = "owner@example.test"
+            ownerAccount = "owner@example.test"
+            syncEvents = false
+        }
+        fun single(eventId: Long, eventTitle: String, begin: Long, block: com.bydmate.link.features.calendar.StoredEvent.() -> Unit = {}) {
+            calendar.addEvent {
+                id = eventId
+                calendarId = 1L
+                title = eventTitle
+                dtstart = begin
+                dtend = begin + HOUR
+                timezone = ZONE
+                isOrganizer = 1
+                organizerEmail = "owner@example.test"
+                block()
+            }
+        }
+        fun series(eventId: Long, eventTitle: String, begin: Long, sync: String?, block: com.bydmate.link.features.calendar.StoredEvent.() -> Unit = {}) {
+            single(eventId, eventTitle, begin) {
+                dtend = null
+                duration = "PT60M"
+                rrule = "FREQ=WEEKLY;COUNT=4"
+                syncId = sync
+                instances = listOf(FakeInstance(begin, begin + HOUR), FakeInstance(begin + 7 * DAY, begin + 7 * DAY + HOUR))
+                block()
+            }
+        }
+        single(10L, "Invented single", NOW + 10 * HOUR) {
+            location = "Invented Street 1"
+            description = "Invented notes"
+            hasAlarm = true
+        }
+        calendar.addReminder {
+            eventId = 10L
+            minutes = 15
+        }
+        series(11L, "Invented weekly", NOW + 11 * HOUR, "series-11")
+        single(12L, "Invented invitation", NOW + 12 * HOUR) {
+            isOrganizer = 0
+            organizerEmail = "other@example.test"
+        }
+        single(13L, "Invented team", NOW + 13 * HOUR)
+        calendar.addAttendee {
+            eventId = 13L
+            name = "Invented Guest"
+            email = "guest@example.test"
+            status = CalendarContract.Attendees.ATTENDEE_STATUS_ACCEPTED
+        }
+        single(14L, "Invented read only event", NOW + 14 * HOUR) { calendarId = 2L }
+        single(15L, "Invented all day", NOW + DAY) {
+            dtend = NOW + 2 * DAY
+            allDay = true
+            timezone = "UTC"
+        }
+        series(16L, "Invented unsynced series", NOW + 15 * HOUR, null)
+        series(17L, "Invented series with exception", NOW + 16 * HOUR, "series-17") { exdate = "20261226T160000Z" }
+        series(18L, "Invented extended series", NOW + 17 * HOUR, "series-18") { rdate = "20270120T170000Z" }
+    }
+
+    private fun session1(car: CarEnd, active: List<android.service.notification.StatusBarNotification>) {
+        car.ok("hello", "session.hello", """{"car_app":"BYDMate","car_version":"3.0.0","proto_minor":0,"car_name":"$CAR_NAME"}""")
+        car.ok(
+            "settings", "session.settings",
+            """{"values":{"messages.apps":["$ALLOWED_PKG"],"messages.saved_links":true,"messages.saved_link_days":7}}""",
+        )
+        car.ok("status", "session.status")
+        car.ok("ping", "session.ping")
+
+        // messages
+        val posted = notification(
+            "Erin Invented", "+31655555555", "Invented new message",
+            mutableBroadcastPendingIntent(context, "gen.reply.erin"),
+            broadcastPendingIntent(context, "gen.read.erin"), 5,
+        )
+        Shadows.shadowOf(service).addActiveNotification(posted)
+        service.onNotificationPosted(posted)
+        car.push("messages.posted", "messages.posted")
+        val list = text(car.ok("messages.active", "messages.active", """{"max_age_min":15}"""))
+        fun threadOf(sender: String): String = (active + posted)
+            .mapNotNull { ConversationParser.parse(ALLOWED_PKG, it.notification) }
+            .first { it.messages.first().from == sender }.threadId
+        val alice = threadOf("Alice Invented")
+        val bob = threadOf("Bob Invented")
+        val dan = threadOf("Dan Invented")
+        assertTrue(list.contains(alice))
+        car.ok("messages.apps", "messages.apps")
+        car.ok("messages.routes", "messages.routes", """{"name":"Alice Invented","numbers":["$ALICE"]}""")
+        val replyBody = """{"op_key":"invented-op-reply-0001","thread_id":"$alice","text":"Invented reply"}"""
+        car.ok("messages.reply", "messages.reply", replyBody)
+        car.ok("messages.reply replayed", "messages.reply", replyBody)
+        car.ok("messages.mark_read", "messages.mark_read", """{"thread_id":"$alice"}""")
+        car.error(
+            "messages.reply no_reply_action", "messages.reply",
+            """{"op_key":"invented-op-reply-0002","thread_id":"$bob","text":"Invented reply"}""",
+            "not_allowed", "no_reply_action",
+        )
+        car.error(
+            "messages.mark_read no_mark_read_action", "messages.mark_read", """{"thread_id":"$bob"}""",
+            "not_allowed", "no_mark_read_action",
+        )
+        car.error(
+            "messages.reply not_found", "messages.reply",
+            """{"op_key":"invented-op-reply-0003","thread_id":"invented-missing","text":"Invented reply"}""",
+            "not_found",
+        )
+        car.error(
+            "messages.reply link_rejected", "messages.reply",
+            """{"op_key":"invented-op-reply-0004","thread_id":"$dan","text":"Invented reply"}""",
+            "failed", "link_rejected",
+        )
+        val removed = posted
+        service.cancelNotification(removed.key)
+        service.onNotificationRemoved(
+            statusBarNotification(removed.packageName, android.app.Notification(), postTime = removed.postTime, id = removed.id),
+            null,
+            NotificationListenerService.REASON_CLICK,
+        )
+        car.push("messages.removed", "messages.removed")
+        MessagesRuntime.markListenerDisconnected()
+        car.error("messages.active listener_not_connected", "messages.active", """{"max_age_min":15}""", "unavailable", "listener_not_connected")
+        service.onListenerConnected()
+        settle(200)
+
+        smsOps(car)
+        contactsOps(car)
+        calendarOps(car)
+        callOps(car)
+    }
+
+    private fun sendSms(car: CarEnd, name: String, opKey: String, message: String, results: List<Boolean>): JsonObject {
+        val before = runCatching { sentMultipartParams(context, 1) }.getOrNull()
+        val sent = car.send("sms.send", """{"op_key":"$opKey","number":"$ALICE","text":"$message"}""")
+        val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+        var params = before
+        while (params === before && System.nanoTime() < end) {
+            settle(20)
+            params = runCatching { sentMultipartParams(context, 1) }.getOrNull()
+        }
+        val intents = checkNotNull(params).sentIntents
+        assertEquals(results.size, intents.size)
+        results.forEachIndexed { index, success -> deliverSentResult(context, intents[index], success) }
+        return car.awaitReply(name, "sms.send", sent)
+    }
+
+    private fun smsOps(car: CarEnd) {
+        sendSms(car, "sms.send", "invented-op-sms-00001", "Invented sms", listOf(true))
+        sendSms(car, "sms.send radio_error", "invented-op-sms-00002", "Invented sms", listOf(false))
+        sendSms(car, "sms.send outcome_unknown", "invented-op-sms-00003", "x".repeat(200), listOf(true, false))
+        fun body(key: String) = """{"op_key":"$key","number":"$ALICE","text":"Invented sms"}"""
+        Settings.Global.putInt(context.contentResolver, Settings.Global.AIRPLANE_MODE_ON, 1)
+        car.error("sms.send radio_off", "sms.send", body("invented-op-sms-00004"), "unavailable", "radio_off")
+        Settings.Global.putInt(context.contentResolver, Settings.Global.AIRPLANE_MODE_ON, 0)
+        context.sendBroadcast(Intent(Intent.ACTION_AIRPLANE_MODE_CHANGED))
+        car.push("session.changed", "session.changed")
+        setSmsEnvironment(context, simState = TelephonyManager.SIM_STATE_ABSENT)
+        car.error("sms.send no_sim", "sms.send", body("invented-op-sms-00005"), "unavailable", "no_sim")
+        setSmsEnvironment(context)
+        deny(Manifest.permission.SEND_SMS)
+        car.error("sms.send permission_missing", "sms.send", body("invented-op-sms-00006"), "permission_missing")
+        grant(Manifest.permission.SEND_SMS)
+        repeat(10) { env.limiter.record("sms.send", elapsed.now) }
+        car.error("sms.send rate_limited", "sms.send", body("invented-op-sms-00007"), "not_allowed", "rate_limited")
+    }
+
+    private fun contactsOps(car: CarEnd) {
+        val contacts = registerFakeContactsProvider()
+        contacts.addContact(1L, "Alice Invented", ALICE, superPrimary = 1, primary = 1)
+        car.ok("contacts.lookup", "contacts.lookup", """{"name":"Alice Invented","limit":5}""")
+        deny(Manifest.permission.READ_CONTACTS)
+        car.error("contacts.lookup permission_missing", "contacts.lookup", """{"name":"Alice Invented","limit":5}""", "permission_missing")
+        grant(Manifest.permission.READ_CONTACTS)
+    }
+
+    private fun calendarOps(car: CarEnd) {
+        setUpCalendar()
+        // The permission is reported through state(); a status read starts the observer (V-62).
+        car.ok("status with calendar", "session.status")
+        context.contentResolver.notifyChange(CalendarContract.CONTENT_URI, null)
+        idle()
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(11))
+        car.push("calendar.changed", "calendar.changed")
+
+        car.ok("calendar.calendars", "calendar.calendars")
+        car.ok("calendar.events", "calendar.events", """{"from_ms":$NOW,"to_ms":${NOW + 2 * DAY},"tz":"$ZONE","limit":50}""")
+        car.ok("calendar.event", "calendar.event", """{"event_id":"10","instance_begin_ms":${NOW + 10 * HOUR},"notes":true}""")
+        car.ok(
+            "calendar.create", "calendar.create",
+            """{"op_key":"invented-op-create-001","calendar_id":"1","title":"Invented created","begin_ms":${NOW + 20 * HOUR},""" +
+                """"end_ms":${NOW + 21 * HOUR},"all_day":false,"tz":"$ZONE","location":"Invented Street 2","alert_min":10,""" +
+                """"availability":"busy","kind":"event","description":"Invented description"}""",
+        )
+        car.ok(
+            "calendar.create repeating reminder", "calendar.create",
+            """{"op_key":"invented-op-create-002","calendar_id":"1","title":"Invented repeating reminder","begin_ms":${NOW + 22 * HOUR},""" +
+                """"end_ms":${NOW + 22 * HOUR},"all_day":false,"tz":"$ZONE","rrule":"FREQ=DAILY;COUNT=3","alert_min":0,""" +
+                """"availability":"free","kind":"reminder"}""",
+        )
+        val single = NOW + 10 * HOUR
+        car.ok(
+            "calendar.update", "calendar.update",
+            """{"op_key":"invented-op-update-001","event_id":"10","scope":"all","instance_begin_ms":$single,""" +
+                """"set":{"title":"Invented renamed","begin_ms":${single + HOUR},"end_ms":${single + 2 * HOUR},"tz":"$ZONE"},"clear":["location"]}""",
+        )
+        fun title(key: String, id: String, scope: String, begin: Long) =
+            """{"op_key":"$key","event_id":"$id","scope":"$scope","instance_begin_ms":$begin,"set":{"title":"Invented renamed"}}"""
+        car.error("calendar.update read_only_calendar", "calendar.update", title("invented-op-update-002", "14", "all", NOW + 14 * HOUR), "not_allowed", "read_only_calendar")
+        car.error("calendar.update not_organizer", "calendar.update", title("invented-op-update-003", "12", "all", NOW + 12 * HOUR), "not_allowed", "not_organizer")
+        car.error("calendar.update has_attendees", "calendar.update", title("invented-op-update-004", "13", "all", NOW + 13 * HOUR), "not_allowed", "has_attendees")
+        car.error("calendar.update series_not_synced", "calendar.update", title("invented-op-update-005", "16", "this", NOW + 15 * HOUR), "failed", "series_not_synced")
+        fun move(key: String, id: String, begin: Long) =
+            """{"op_key":"$key","event_id":"$id","scope":"all","instance_begin_ms":$begin,"set":{"begin_ms":${begin + HOUR},"end_ms":${begin + 2 * HOUR}}}"""
+        car.error("calendar.update series_has_exceptions", "calendar.update", move("invented-op-update-006", "17", NOW + 16 * HOUR), "failed", "series_has_exceptions")
+        car.error("calendar.update series_has_rdate", "calendar.update", move("invented-op-update-007", "18", NOW + 17 * HOUR), "failed", "series_has_rdate")
+        car.error(
+            "calendar.update tz on a series", "calendar.update",
+            """{"op_key":"invented-op-update-008","event_id":"11","scope":"all","instance_begin_ms":${NOW + 11 * HOUR},"set":{"title":"Invented renamed","tz":"$ZONE"}}""",
+            "bad_request",
+        )
+        car.error("calendar.update not_found", "calendar.update", title("invented-op-update-009", "999", "all", NOW), "not_found")
+        car.error(
+            "calendar.create calendar_not_synced", "calendar.create",
+            """{"op_key":"invented-op-create-003","calendar_id":"3","title":"Invented unsynced","begin_ms":${NOW + 20 * HOUR},""" +
+                """"end_ms":${NOW + 21 * HOUR},"all_day":false,"tz":"$ZONE","availability":"busy","kind":"event"}""",
+            "failed", "calendar_not_synced",
+        )
+        car.ok(
+            "calendar.delete one occurrence", "calendar.delete",
+            """{"op_key":"invented-op-delete-001","event_id":"11","scope":"this","instance_begin_ms":${NOW + 11 * HOUR}}""",
+        )
+        car.ok("calendar.delete", "calendar.delete", """{"op_key":"invented-op-delete-002","event_id":"10","scope":"all"}""")
+        car.error("calendar.event not_found", "calendar.event", """{"event_id":"999","notes":false}""", "not_found")
+        grantCalendarPermissions(context, read = false, write = false)
+        car.error("calendar.events permission_missing", "calendar.events", """{"from_ms":$NOW,"to_ms":${NOW + DAY},"limit":50}""", "permission_missing")
+        grantCalendarPermissions(context, read = true, write = true)
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(11))
+    }
+
+    private fun ring() {
+        setTelephonyCallState(context, TelephonyManager.CALL_STATE_RINGING)
+        context.sendBroadcast(phoneStateIntent(TelephonyManager.EXTRA_STATE_RINGING, ALICE))
+        idle()
+    }
+
+    private fun telephony(state: Int, extra: String) {
+        setTelephonyCallState(context, state)
+        context.sendBroadcast(phoneStateIntent(extra, ALICE))
+        idle()
+    }
+
+    private fun callOps(car: CarEnd) {
+        val log = registerFakeCallLogProvider()
+        log.addCall(1L, type = CallLog.Calls.MISSED_TYPE, number = ALICE, cachedName = "Alice Invented", date = NOW - HOUR)
+        log.addCall(2L, type = CallLog.Calls.INCOMING_TYPE, number = BOB, cachedName = "Bob Invented", date = NOW - 2 * HOUR, duration = 65L, isNew = 0)
+        car.ok("call_log.query", "call_log.query", """{"types":["missed","incoming"],"limit":20,"since_ms":${NOW - DAY}}""")
+        deny(Manifest.permission.READ_CALL_LOG)
+        car.error("call_log.query permission_missing", "call_log.query", """{"types":["missed"],"limit":20}""", "permission_missing")
+        grant(Manifest.permission.READ_CALL_LOG)
+
+        val lookup = registerFakePhoneLookupProvider()
+        lookup.contactsByNumber[ALICE] = "1" to "Alice Invented"
+        fun dialer(label: String) = dialerAction(label, broadcastPendingIntent(context, "gen.dialer.$label"))
+        fun showDialer() = DialerCallNotifications.report(
+            dialerSnapshot(title = "Alice Invented", actions = listOf(dialer("Answer"), dialer("Decline"), dialer("Hang up")), postedAtMs = NOW),
+        )
+        car.error("call_control.answer not_found", "call_control.answer", "{}", "not_found")
+
+        showDialer()
+        ring()
+        car.push("calls.state ringing", "calls.state")
+        val answer = car.send("call_control.answer", "{}")
+        settle(300)
+        // The answer is confirmed through the shared call memory first, so the reply and the
+        // off-hook push keep one order in every run.
+        CallMemory.updateState(CallState.OFFHOOK)
+        car.awaitReply("call_control.answer", "call_control.answer", answer)
+        telephony(TelephonyManager.CALL_STATE_OFFHOOK, TelephonyManager.EXTRA_STATE_OFFHOOK)
+        car.push("calls.state offhook", "calls.state")
+        showDialer()
+        car.ok("call_control.hangup", "call_control.hangup")
+        telephony(TelephonyManager.CALL_STATE_IDLE, TelephonyManager.EXTRA_STATE_IDLE)
+        car.push("calls.state idle", "calls.state")
+
+        showDialer()
+        ring()
+        car.push("calls.state ringing again", "calls.state")
+        car.ok("call_control.decline", "call_control.decline")
+        telephony(TelephonyManager.CALL_STATE_IDLE, TelephonyManager.EXTRA_STATE_IDLE)
+        car.push("calls.state idle after decline", "calls.state")
+        car.expectSilence(500)
+
+        wallClock.now += MIN
+        elapsed.now += MIN
+        showDialer()
+        ring()
+        car.push("calls.state ringing unanswered", "calls.state")
+        telephony(TelephonyManager.CALL_STATE_IDLE, TelephonyManager.EXTRA_STATE_IDLE)
+        car.push("calls.state idle unanswered", "calls.state")
+        car.push("calls.missed", "calls.missed")
+    }
+
+    private fun writeTranscript(first: CarEnd, second: CarEnd, key: ByteArray, handshakes: List<SeededRandom>) {
+        fun list(items: List<String>) = items.joinToString(",\n      ", "[\n      ", "\n    ]")
+        fun session(name: String, car: CarEnd, nonce: ByteArray) =
+            "{\n    \"name\": \"$name\",\n    \"handshake_nonce\": \"${b64(nonce)}\",\n    \"handshake\": " +
+                list(car.handshake) + ",\n    \"steps\": " + list(car.steps) + "\n  }"
+        val json = buildString {
+            append("{\n")
+            append("  \"generated\": \"by CarTranscriptGeneratorTest from the phone app's protocol engine; do not edit by hand\",\n")
+            append("  \"car_name\": \"$CAR_NAME\",\n")
+            append("  \"car_id\": \"${b64(carId)}\",\n")
+            append("  \"car_private_key\": \"${b64(carPairRandom.draws[0])}\",\n")
+            append("  \"car_pairing_nonce\": \"${b64(carPairRandom.draws[1])}\",\n")
+            append("  \"pairing_key\": \"${b64(key)}\",\n")
+            append("  \"phone_id\": \"${b64(env.identity.phoneId())}\",\n")
+            append("  \"pairing\": ${list(first.pairing)},\n")
+            append("  \"sessions\": [")
+            append(session("main", first, handshakes[0].draws[0])).append(", ")
+            append(session("unpair", second, handshakes[1].draws[0]))
+            append("]\n}\n")
+        }
+        parse(json)
+        File("../car-transcript.json").writeText(json)
+    }
+
+    @Test
+    fun generate() {
+        TimeZone.setDefault(TimeZone.getTimeZone(ZONE))
+        Settings.Global.putString(context.contentResolver, Settings.Global.DEVICE_NAME, PHONE_NAME)
+        grant(
+            Manifest.permission.READ_CONTACTS, Manifest.permission.SEND_SMS, Manifest.permission.READ_PHONE_STATE,
+            Manifest.permission.READ_CALL_LOG, Manifest.permission.ANSWER_PHONE_CALLS,
+        )
+        grantCalendarPermissions(context, read = true, write = true)
+        setTelephonyFeature(context, true)
+        setSmsEnvironment(context)
+        com.bydmate.link.features.calls.setTelephonyCountries(context, "nl", "nl")
+        resetCallRuntime(context)
+        MessagesRuntime.clear()
+        buildEnvironment()
+        val active = setUpMessages()
+
+        val first = CarEnd()
+        env.pairingMode.start()
+        val firstHost = startHost(first, pairingWindow = true)
+        val key = pair(first)
+        val hs1 = SeededRandom("car-handshake-1")
+        handshake(first, key, hs1)
+        session1(first, active)
+        firstHost.closeWithReason("shutdown")
+        first.push("session.closing", "session.closing")
+        first.close()
+
+        deny(Manifest.permission.SEND_SMS, Manifest.permission.READ_CALL_LOG)
+        val second = CarEnd()
+        startHost(second, pairingWindow = false)
+        val hs2 = SeededRandom("car-handshake-2")
+        handshake(second, key, hs2)
+        second.ok("hello with missing permissions", "session.hello", """{"car_app":"BYDMate","car_version":"3.0.0","proto_minor":0,"car_name":"$CAR_NAME"}""")
+        second.ok("session.unpair", "session.unpair")
+        second.close()
+
+        writeTranscript(first, second, key, listOf(hs1, hs2))
+    }
+}

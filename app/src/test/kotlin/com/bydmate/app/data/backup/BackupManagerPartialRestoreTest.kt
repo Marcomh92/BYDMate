@@ -169,6 +169,39 @@ class BackupManagerPartialRestoreTest {
         }
     }
 
+    /**
+     * A real schema-25 archive: from before the `reminders` table, so migrating it creates an
+     * empty one that must not replace the reminders in the car (initiative D1, REM-16).
+     */
+    private fun archiveWithoutReminders(): File {
+        migrationHelper.createDatabase("archive-25.db", 25).use { db ->
+            db.execSQL("INSERT INTO settings (key, value) VALUES ('currency', 'archive')")
+        }
+        val bytes = context.getDatabasePath("archive-25.db").readBytes()
+        return BackupFixtures.archive(bytes, parts = null, schema = 25)
+    }
+
+    private fun assertLiveRemindersSurvived() = live { db ->
+        assertEquals("the archive was restored", "archive", setting(db, "currency"))
+        assertEquals(1, count(db, "reminders"))
+        assertEquals("live reminder", text(db, "SELECT text FROM reminders"))
+    }
+
+    @Test
+    fun `settings restore of a pre-reminders archive keeps the live reminders`() {
+        manager().restore(archiveWithoutReminders(), setOf(BackupPart.SETTINGS))
+
+        assertLiveRemindersSurvived()
+    }
+
+    @Test
+    fun `full restore of a pre-reminders archive keeps the live reminders`() {
+        manager().restore(archiveWithoutReminders(), BackupPart.ALL)
+
+        assertLiveRemindersSurvived()
+        assertTrue(context.getDatabasePath("bydmate.db").parentFile!!.list()!!.none { it.endsWith(".tmp") })
+    }
+
     @Test
     fun `a part the archive does not carry is refused and the live database is untouched`() {
         val zip = BackupFixtures.archive(archiveDbBytes(setOf(BackupPart.TABLES)), setOf(BackupPart.TABLES))

@@ -1,6 +1,7 @@
 package com.bydmate.app.voice.online
 
 import android.util.Log
+import com.bydmate.app.assistant.core.PhoneContentPolicy
 import com.bydmate.app.diagnostics.Trace
 import com.bydmate.app.diagnostics.TraceArea
 import com.bydmate.app.voice.SpeechMessageEvents
@@ -375,11 +376,14 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
     private fun phraseKey(bound: BoundSpeech, gender: TtsGender, text: String): PhraseKey {
         val identity = bound.identity
         val value = "v$PHRASE_FORMAT|${bound.backendId}|$gender|${identity ?: "-"}|$text"
-        return PhraseKey(value, text, persist = identity != null)
+        // D-9: a phrase carrying phone content (names, message text, caller, appointment) is
+        // never cached, in memory or on disk.
+        return PhraseKey(value, text, persist = identity != null && !PhoneContentPolicy.isSensitivePhrase(text))
     }
 
     // Memory first; a disk hit (one small file read, on the router's IO scope) is promoted to memory.
     private fun cachedPcm(key: PhraseKey): CacheHit? {
+        if (PhoneContentPolicy.isSensitivePhrase(key.text)) return null
         synchronized(phraseCache) { phraseCache[key.value] }?.let { return CacheHit(it, TIER_MEMORY) }
         if (!key.persist || key.text.length > PHRASE_CACHE_MAX_CHARS) return null
         // runCatching: PhraseDiskCache handles IOException itself; anything else (SecurityException
@@ -395,7 +399,12 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
     // Empty audio (a provider "success" without samples) is never cached: it would pin silence.
     // The disk write runs detached, so it never delays the playback of the phrase just synthesized.
     private fun cachePhrase(key: PhraseKey, pcm: TtsPcm) {
-        if (key.text.length > PHRASE_CACHE_MAX_CHARS || pcm.samples.isEmpty()) return
+        if (PhoneContentPolicy.isSensitivePhrase(key.text) ||
+            key.text.length > PHRASE_CACHE_MAX_CHARS ||
+            pcm.samples.isEmpty()
+        ) {
+            return
+        }
         synchronized(phraseCache) { phraseCache[key.value] = pcm }
         val disk = phraseDisk ?: return
         // Detached on a scope without an exception handler: an escaping throwable would crash the app.
@@ -444,8 +453,15 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
             Result.failure(e)
         }
 
-    private fun sanitizeForSpeech(raw: String): String =
-        SpokenTextSanitizer.sanitize(raw, selectedLanguage()).ifBlank { raw.trim() }
+    /**
+     * The text sent to synthesis for [raw]. A phrase flagged as phone content stays flagged after
+     * sanitizing changed its wording, so it is never cached.
+     */
+    private fun sanitizeForSpeech(raw: String): String {
+        val spoken = SpokenTextSanitizer.sanitize(raw, selectedLanguage()).ifBlank { raw.trim() }
+        if (spoken != raw && PhoneContentPolicy.isSensitivePhrase(raw)) PhoneContentPolicy.markSensitivePhrase(spoken)
+        return spoken
+    }
 
     /** Trace: a synthesis/stream that failed, or kept the driver waiting for its first audio
      *  longer than [Trace.SLOW_CALL_MS]. A long reply streams for long by design, so a stream is
@@ -957,7 +973,9 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
 
         private fun startStreamSession(message: QueuedMessage, bound: BoundSpeech, rate: Int): MessageSession {
             val session = MessageSession(message, PcmChunkQueue(), rate)
-            session.keep = if (message.text.length <= PHRASE_CACHE_MAX_CHARS) mutableListOf() else null
+            val cachable = message.text.length <= PHRASE_CACHE_MAX_CHARS &&
+                !PhoneContentPolicy.isSensitivePhrase(message.text)
+            session.keep = if (cachable) mutableListOf() else null
             val producer = queueScope.launch(start = CoroutineStart.LAZY) { runSession(session, bound) }
             session.job = producer
             // First audio is what the driver waits for: an attempt that never produces a chunk is
@@ -1188,6 +1206,7 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
 
         private fun cacheStreamed(session: MessageSession, bound: BoundSpeech, gender: TtsGender, message: QueuedMessage) {
             if (!persistPhrases || session.failure.get() != null || message.text.length > PHRASE_CACHE_MAX_CHARS) return
+            if (PhoneContentPolicy.isSensitivePhrase(message.text)) return
             val kept = session.keep?.toList()?.takeIf { it.isNotEmpty() } ?: return
             val merged = mergeChunks(kept)
             if (merged.isEmpty()) return
@@ -1196,6 +1215,7 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
 
         private fun cachePhraseIfEligible(bound: BoundSpeech, gender: TtsGender, text: String, pcm: TtsPcm) {
             if (!persistPhrases || text.length > PHRASE_CACHE_MAX_CHARS || pcm.samples.isEmpty()) return
+            if (PhoneContentPolicy.isSensitivePhrase(text)) return
             cachePhrase(phraseKey(bound, gender, text), pcm)
         }
 
@@ -1400,6 +1420,9 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
             return merged
         }
 
+        // Bump when a privacy change makes previously persisted phrases unsafe: older builds
+        // cached names and message text on disk (D-9, HAR-15).
+        internal const val PHRASE_CACHE_VERSION = 2
         // The longest persona phrase is 37 chars; agent replies are longer (median 59).
         internal const val PHRASE_CACHE_MAX_CHARS = 40
         // Three persona pools of ~13 phrases fit with room for both genders of one pool.

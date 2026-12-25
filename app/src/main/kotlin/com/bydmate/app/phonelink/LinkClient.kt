@@ -23,6 +23,7 @@ import com.bydmate.app.phonelink.protocol.SessionStatus
 import com.bydmate.app.phonelink.protocol.StrictJson
 import java.io.IOException
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
@@ -83,7 +84,9 @@ internal sealed interface SessionReply {
  * persisted capabilities; `session.closing` ends the session with [LinkSessionEnd.Closing].
  * A late response to a request the car gave up on is discarded by the protocol client without an
  * event; the freed slot is picked up by the flush at the end of every frame or timer-tick cycle,
- * so queued requests go out without closing the session (LP.9).
+ * so queued requests go out without closing the session (LP.9). An outbound write that makes no
+ * progress within [writeTimeoutMs] closes the connection from a watchdog coroutine, so a stalled
+ * Bluetooth write cannot freeze the ping timeout.
  */
 @Suppress("TooManyFunctions", "LongParameterList", "LongMethod", "CyclomaticComplexMethod", "SwallowedException") // protocol failures map to fixed trace codes (LP.12)
 class LinkClient internal constructor(
@@ -95,6 +98,7 @@ class LinkClient internal constructor(
     private val ioDispatcher: CoroutineDispatcher,
     private val monotonic: LinkClock,
     private val wallClock: () -> Long = System::currentTimeMillis,
+    private val writeTimeoutMs: Long = WRITE_TIMEOUT_MS,
 ) {
     private val _state = MutableStateFlow<LinkState>(LinkState.Disconnected)
 
@@ -116,14 +120,6 @@ class LinkClient internal constructor(
 
     /** Emits the `session.hello` status of every accepted hello; drives [LinkFirstExchange]. */
     internal val connectedStatus: SharedFlow<SessionStatus> = _connectedStatus.asSharedFlow()
-
-    private val _sessionEnds = MutableSharedFlow<LinkSessionEnd>(
-        extraBufferCapacity = 8,
-        onBufferOverflow = BufferOverflow.DROP_OLDEST,
-    )
-
-    /** Emits how each session ended; collected by the connection manager. */
-    internal val sessionEnds: SharedFlow<LinkSessionEnd> = _sessionEnds.asSharedFlow()
 
     @Volatile
     private var activeRun: SessionRun? = null
@@ -265,6 +261,7 @@ class LinkClient internal constructor(
             trace.record(Operation.SESSION_HELLO.wire, LinkTraceDirection.OUT)
             run.session.start(now)
             flushOutbound(run)
+            if (run.session.isClosed) return
             processCommands(run)
         } finally {
             val end = resolveEnd(run)
@@ -341,14 +338,53 @@ class LinkClient internal constructor(
     private fun flushOutbound(run: SessionRun) {
         while (!run.session.isClosed) {
             val body = run.session.pollOutbound() ?: break
-            try {
-                run.writer.writeSecureFrame(body)
-            } catch (e: LinkFrameException) {
-                trace.record(OP_TRANSPORT, LinkTraceDirection.LOCAL, errorCode = "write_failed")
-                run.session.close()
-                return
+            if (!writeSecureFrame(run, body)) return
+        }
+    }
+
+    /**
+     * Writes one secure frame under the write watchdog.
+     *
+     * A Bluetooth write can block without returning, which would stall the session actor and the
+     * ping timeout with it. When the write makes no progress for [writeTimeoutMs], the watchdog
+     * closes the connection from a second coroutine (the only way to unblock the write); the
+     * session then ends as [LinkSessionEnd.TransportClosed]. The close happens before the trace
+     * entry, and a throwing trace observer is ignored, so diagnostics cannot pre-empt it. Returns
+     * false when the session closed because the write failed.
+     */
+    private fun writeSecureFrame(run: SessionRun, body: ByteArray): Boolean {
+        val guard = WriteGuard()
+        val watchdog = scope.launch(ioDispatcher) {
+            delay(writeTimeoutMs.coerceAtLeast(1L))
+            if (guard.timedOut()) {
+                run.connection.close()
+                runCatching {
+                    trace.record(OP_TRANSPORT, LinkTraceDirection.LOCAL, errorCode = ERROR_WRITE_TIMEOUT)
+                }
             }
         }
+        return try {
+            run.writer.writeSecureFrame(body)
+            true
+        } catch (e: LinkFrameException) {
+            trace.record(OP_TRANSPORT, LinkTraceDirection.LOCAL, errorCode = "write_failed")
+            run.session.close()
+            false
+        } finally {
+            guard.completed()
+            watchdog.cancel()
+        }
+    }
+
+    /** One-shot flag between a write and its watchdog; only one of them wins. */
+    private class WriteGuard {
+        private val done = AtomicBoolean(false)
+
+        fun completed() {
+            done.set(true)
+        }
+
+        fun timedOut(): Boolean = done.compareAndSet(false, true)
     }
 
     private fun handleEvents(run: SessionRun, events: List<SessionEvent>, now: Long) {
@@ -548,6 +584,10 @@ class LinkClient internal constructor(
     companion object {
         /** Timer tick period while a session runs. */
         const val TICK_MS = 200L
+
+        /** Time an outbound frame write may block before the watchdog closes the connection. */
+        const val WRITE_TIMEOUT_MS = 10_000L
+
         private const val OP_FRAME = "frame"
         private const val OP_TRANSPORT = "transport"
         private const val OP_CLOSED = "closed"
@@ -555,5 +595,6 @@ class LinkClient internal constructor(
         private const val OP_UNKNOWN_PUSH = "unknown_push"
         private const val ERROR_TIMEOUT = "timeout"
         private const val ERROR_OLD_PHONE = "old_phone"
+        private const val ERROR_WRITE_TIMEOUT = "write_timeout"
     }
 }

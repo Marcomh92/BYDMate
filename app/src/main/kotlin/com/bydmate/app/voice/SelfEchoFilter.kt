@@ -18,6 +18,12 @@ package com.bydmate.app.voice
  * - Empty transcripts (after normalization) are always treated as garbage echo.
  * - Both the 20s TTL and the 1.5s single-word window are evaluated at capture time
  *   (`now() - captureAgeMs`) so slow cloud recognition does not shift a phrase past its window.
+ * - An accepted closed-vocabulary answer ([isEcho] with [acceptedAnswer]) captured strictly
+ *   after the prompt finished playing is the driver, not echo, even when its words occur in the
+ *   prompt (plan CLL-07). Echo captured during the prompt is still dropped.
+ * - Words that are exactly the last words of a phrase, in speech that began before or right at
+ *   the end of its playback, are echo even when they are an accepted answer: the tail of "answer
+ *   or decline" heard back must not answer a call.
  *
  * Thread-safe: the TTS queue/playback thread reports phrases and the capture thread reports
  * playback ends while routing threads check transcripts.
@@ -29,12 +35,23 @@ class SelfEchoFilter(private val now: () -> Long = System::currentTimeMillis) {
         private const val SHORT_ECHO_WINDOW_MS = 1_500L
         private const val CONTAINMENT_THRESHOLD = 0.75
         private const val MAX_PLAYBACK_ENDS = 4
+        private const val TAIL_WORDS = 4
+
+        /**
+         * Speech that really started less than this after a phrase ended may still be its echo.
+         * Car check G5 tunes it to the measured output-path delay.
+         */
+        private const val TAIL_ECHO_MARGIN_MS = 300L
+
+        /** The speech detector reports speech only after this much of it was heard. */
+        private val DETECTOR_DELAY_MS = (GigaAmAsrEngine.VAD_MIN_SPEECH_SEC * 1_000).toLong()
     }
 
     private data class SpokenPhrase(
         val text: String,
         val normalizedWords: List<String>,
-        val spokenAtMs: Long
+        val spokenAtMs: Long,
+        val endedAtMs: Long? = null
     )
 
     private val phraseBuffer = mutableListOf<SpokenPhrase>()
@@ -62,7 +79,29 @@ class SelfEchoFilter(private val now: () -> Long = System::currentTimeMillis) {
      */
     @Synchronized
     fun onPlaybackEnd() {
-        playbackEnds = (playbackEnds + now()).takeLast(MAX_PLAYBACK_ENDS)
+        val atMs = now()
+        playbackEnds = (playbackEnds + atMs).takeLast(MAX_PLAYBACK_ENDS)
+        closePhrasesLocked(atMs)
+    }
+
+    /**
+     * Marks every phrase still open as ended now without opening a short-echo window. Called
+     * when a capture session starts after a prompt already finished: the capture thread never
+     * saw the audible-to-silent edge, so without this the accepted-answer exemption would treat
+     * the phrase as unfinished and drop the driver's answer (CLL-07, L-4).
+     */
+    @Synchronized
+    fun closeOpenPhrases() {
+        closePhrasesLocked(now())
+    }
+
+    private fun closePhrasesLocked(atMs: Long) {
+        for (index in phraseBuffer.indices) {
+            val phrase = phraseBuffer[index]
+            if (phrase.endedAtMs == null && phrase.spokenAtMs <= atMs) {
+                phraseBuffer[index] = phrase.copy(endedAtMs = atMs)
+            }
+        }
     }
 
     /**
@@ -75,10 +114,22 @@ class SelfEchoFilter(private val now: () -> Long = System::currentTimeMillis) {
      * - Transcript is a single word with length >= 4 chars, found in an active phrase,
      *   and within 1.5s after playback end.
      *
+     * When [acceptedAnswer] is true, a phrase whose playback ended before the capture time does
+     * not hide the transcript: the driver's accepted answer outranks the prompt's words (CLL-07).
+     *
+     * [speechStartedAgeMs] is the time since the speech detector reported speech; its own delay is
+     * added here. When known, it also rejects a phrase's last words in speech that started before
+     * or right at the end of that phrase, whatever [acceptedAnswer] says.
+     *
      * Returns false otherwise (treat as legitimate user command).
      */
     @Synchronized
-    fun isEcho(transcript: String, captureAgeMs: Long = 0L): Boolean {
+    fun isEcho(
+        transcript: String,
+        captureAgeMs: Long = 0L,
+        acceptedAnswer: Boolean = false,
+        speechStartedAgeMs: Long? = null,
+    ): Boolean {
         val transcriptWords = normalize(transcript)
 
         // Empty after normalization = garbage
@@ -87,30 +138,45 @@ class SelfEchoFilter(private val now: () -> Long = System::currentTimeMillis) {
         }
 
         val atMs = now() - captureAgeMs
+        val startedAtMs = speechStartedAgeMs?.let { now() - it - DETECTOR_DELAY_MS }
+        if (startedAtMs != null && phraseBuffer.any { isTailEcho(it, transcriptWords, startedAtMs) }) return true
         val inShortWindow = playbackEnds.any { (atMs - it) in 0L until SHORT_ECHO_WINDOW_MS }
 
         // Check each active phrase in buffer
-        for (phrase in phraseBuffer) {
-            // Phrase is active only within TTL and after it was spoken
-            if ((atMs - phrase.spokenAtMs) !in 0L..PHRASE_TTL_MS) {
-                continue
-            }
-
-            // Multi-word (2+ words) case: check containment ratio
-            if (transcriptWords.size >= 2) {
-                if (calculateContainment(transcriptWords, phrase.normalizedWords) >= CONTAINMENT_THRESHOLD) {
-                    return true
-                }
-            } else {
-                // Single-word case: check length >= 4 and within SHORT_ECHO_WINDOW
-                val word = transcriptWords[0]
-                if (inShortWindow && word.length >= 4 && phrase.normalizedWords.contains(word)) {
-                    return true
-                }
-            }
+        return phraseBuffer.any { phrase ->
+            matchesActivePhrase(phrase, transcriptWords, atMs, inShortWindow, acceptedAnswer)
         }
+    }
 
-        return false
+    /** True when [transcriptWords] are the last words of [phrase] and the speech started too soon. */
+    private fun isTailEcho(phrase: SpokenPhrase, transcriptWords: List<String>, startedAtMs: Long): Boolean {
+        val endedAtMs = phrase.endedAtMs ?: return false
+        if ((startedAtMs - phrase.spokenAtMs) !in 0L..PHRASE_TTL_MS) return false
+        if (startedAtMs - endedAtMs >= TAIL_ECHO_MARGIN_MS) return false
+        if (transcriptWords.size > TAIL_WORDS) return false
+        return phrase.normalizedWords.takeLast(transcriptWords.size) == transcriptWords
+    }
+
+    /** True when [phrase] is still active and matches the transcript under the accepted-answer rule. */
+    private fun matchesActivePhrase(
+        phrase: SpokenPhrase,
+        transcriptWords: List<String>,
+        atMs: Long,
+        inShortWindow: Boolean,
+        acceptedAnswer: Boolean,
+    ): Boolean {
+        // Phrase is active only within TTL and after it was spoken
+        if ((atMs - phrase.spokenAtMs) !in 0L..PHRASE_TTL_MS) return false
+        val promptEnded = phrase.endedAtMs
+        if (acceptedAnswer && promptEnded != null && atMs > promptEnded) return false
+
+        // Multi-word (2+ words) case: check containment ratio
+        if (transcriptWords.size >= 2) {
+            return calculateContainment(transcriptWords, phrase.normalizedWords) >= CONTAINMENT_THRESHOLD
+        }
+        // Single-word case: check length >= 4 and within SHORT_ECHO_WINDOW
+        val word = transcriptWords[0]
+        return inShortWindow && word.length >= 4 && phrase.normalizedWords.contains(word)
     }
 
     /**

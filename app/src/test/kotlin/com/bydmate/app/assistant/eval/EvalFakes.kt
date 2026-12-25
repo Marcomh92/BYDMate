@@ -227,12 +227,28 @@ class EvalPlacePort : PlaceSearchPort {
         travelMin = 11,
     )
 
+    /** W-19 S63 fixture: the rest stop on the route a two-hour break offer looks up. */
+    val restStop = PlaceRecord(
+        providerId = "rest-de-ark",
+        name = "Rest stop De Ark",
+        address = "A9 De Ark, Amsterdam",
+        lat = 52.3520,
+        lon = 4.8480,
+        phone = null,
+        hours = "00:00-24:00",
+        openNow = true,
+        closesAt = "24:00",
+        distanceKm = 6.4,
+        travelMin = 7,
+    )
+
     private val byProviderId = mapOf(
         centrals.providerId!! to centrals,
         damrak.providerId!! to damrak,
         rokin.providerId!! to rokin,
         jumbo.providerId!! to jumbo,
         lidl.providerId!! to lidl,
+        restStop.providerId!! to restStop,
     )
 
     /** S23 knob: when set, every search fails with this reason (after [delayMs]). */
@@ -255,24 +271,44 @@ class EvalPlacePort : PlaceSearchPort {
         if (delayMs > 0) delay(delayMs)
         failure?.let { return PlaceSearchOutcome.Failure(it) }
         val combined = "${request.query} ${request.area.orEmpty()}".lowercase(Locale.ROOT)
-        val all = listOf(centrals, damrak, rokin)
-        fun markers(record: PlaceRecord): List<String> =
-            record.name.lowercase(Locale.ROOT).split(" ").filter { it != "albert" && it != "heijn" }
-        val streetTokens = listOf("damrak", "rokin", "centraal", "station").filter { it in combined }
-        val brandNamed = "albert" in combined || "heijn" in combined
-        val matched = when {
-            "jumbo" in combined -> listOf(jumbo)
-            "lidl" in combined -> listOf(lidl)
-            streetTokens.isNotEmpty() ->
-                all.filter { record -> markers(record).any { it in streetTokens } && (brandNamed || markers(record).any { it in combined }) }
-            brandNamed -> all
-            else -> emptyList()
-        }
-        val places = matched
+        val places = matchPlaces(combined)
             .filter { request.openNow != true || it.openNow == true }
             .take(request.limit.coerceAtLeast(1))
         return PlaceSearchOutcome.Matches(places, places.size, BACKEND)
     }
+
+    private fun matchPlaces(combined: String): List<PlaceRecord> {
+        val all = listOf(centrals, damrak, rokin)
+        val streetTokens = listOf("damrak", "rokin", "centraal", "station").filter { it in combined }
+        val brandNamed = "albert" in combined || "heijn" in combined
+        return when {
+            "jumbo" in combined -> listOf(jumbo)
+            "lidl" in combined -> listOf(lidl)
+            // W-19 S63/S63nl: a rest-stop lookup ("rest stop", "rustplaats",
+            // "verzorgingsplaats"/"verzoringplaats") resolves to the De Ark fixture.
+            isRestStopLookup(combined) -> listOf(restStop)
+            streetTokens.isNotEmpty() -> streetMatches(all, combined, streetTokens, brandNamed)
+            brandNamed -> all
+            else -> emptyList()
+        }
+    }
+
+    private fun isRestStopLookup(combined: String): Boolean =
+        "rest" in combined || "rustplaats" in combined || "verzorgingsplaats" in combined ||
+            "verzoringplaats" in combined
+
+    private fun streetMatches(
+        all: List<PlaceRecord>,
+        combined: String,
+        streetTokens: List<String>,
+        brandNamed: Boolean,
+    ): List<PlaceRecord> = all.filter { record ->
+        val markers = placeMarkers(record)
+        markers.any { it in streetTokens } && (brandNamed || markers.any { it in combined })
+    }
+
+    private fun placeMarkers(record: PlaceRecord): List<String> =
+        record.name.lowercase(Locale.ROOT).split(" ").filter { it != "albert" && it != "heijn" }
 
     override suspend fun details(request: PlaceDetailsRequest): PlaceDetailsOutcome {
         if (delayMs > 0) delay(delayMs)

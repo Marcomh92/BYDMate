@@ -1,3 +1,5 @@
+@file:Suppress("TooManyFunctions") // one turn loop file: the live/detached paths share the runner and its result builders
+
 package com.bydmate.app.assistant.core
 
 import android.util.Log
@@ -21,7 +23,11 @@ import com.bydmate.app.assistant.llm.LlmTool
 import com.bydmate.app.assistant.llm.LlmToolCall
 import com.bydmate.app.assistant.llm.LlmToolChoice
 import com.bydmate.app.assistant.llm.LlmUsage
+import com.bydmate.app.assistant.llm.contentOrigin
 import com.bydmate.app.assistant.ports.MemoryPort
+import com.bydmate.app.assistant.safety.ActionTarget
+import com.bydmate.app.assistant.safety.AnswerEvidence
+import com.bydmate.app.assistant.safety.AnswerOrigin
 import com.bydmate.app.assistant.safety.ConfirmationStatus
 import com.bydmate.app.assistant.safety.GateDecision
 import com.bydmate.app.assistant.safety.MemoryWriteDecision
@@ -29,6 +35,7 @@ import com.bydmate.app.assistant.safety.MemoryWriteGuard
 import com.bydmate.app.assistant.safety.Proposal
 import com.bydmate.app.assistant.safety.ProposalState
 import com.bydmate.app.assistant.safety.SensitiveActionGate
+import com.bydmate.app.assistant.safety.isV3Write
 import com.bydmate.app.assistant.tools.ToolCall
 import com.bydmate.app.assistant.tools.ToolCallOutcome
 import com.bydmate.app.assistant.tools.ToolContext
@@ -117,6 +124,10 @@ class TurnRunner(
     private val defaultCardPolicy: DefaultCardPolicy = DefaultCardPolicy(),
     private val liveContext: LiveContextProvider = LiveContextProvider.Empty,
     private val clock: () -> Long = { System.nanoTime() / 1_000_000L },
+    /**
+     * The car's wall clock, only for stamps taken on the car (call start times, voice journal
+     * entries). Everything compared with phone times uses the assembler's phone-aligned clock.
+     */
     private val wallClock: () -> Long = { System.currentTimeMillis() },
     private val memory: MemoryPort? = null,
     private val transcript: SessionTranscriptRecorder? = null,
@@ -141,10 +152,10 @@ class TurnRunner(
     suspend fun run(input: TurnInput, pendingEvents: List<ConversationEvent> = emptyList()): TurnOutput {
         require(input.origin != TurnOrigin.AUTOMATION) { "Automation prompts run through runDetached." }
         val startedAt = clock()
-        val system = input is TurnInput.SystemTrigger
+        val startedCarMs = wallClock()
+        val trigger = input as? TurnInput.SystemTrigger
+        val system = trigger != null
         val conversation = store.acquire(startedAt, markActivity = !system)
-        // Reset the guard's current-turn taint before the turn's ToolContext observer is wired.
-        conversation.memoryGuard.onTurnStart()
         dropStaleMemoryChanges(conversation)
         val stager = stagerFor(conversation)
         stager.startTurn()
@@ -161,13 +172,14 @@ class TurnRunner(
             driverSource = input.driverSource(),
             confirmAllCalls = settings.confirmAllCalls(),
             tappedCard = input.tappedCard(),
+            answer = answerEvidence(input, startedAt),
         )
         val state = TurnState(
             turnId = turnId,
             origin = origin,
             trace = trace,
             startedAt = startedAt,
-            toolContext = liveToolContext(input, turnId, stager, cardsEnabled, scope),
+            toolContext = liveToolContext(input, turnId, stager, cardsEnabled, scope, startedAt),
             stager = stager,
             cardsEnabled = cardsEnabled,
             automation = false,
@@ -182,21 +194,73 @@ class TurnRunner(
         // Stable sort: engine-queued events are recorded after the store drained the screen's ones.
         val events = conversation.drainEvents().sortedBy { it.atMs }
         state.events = events
-        state.turnBuffer += LlmMessage.User(
-            assembler.turnMessage(
-                input = input.driverInput(),
-                live = liveContext.current(),
-                events = events,
-                nowMs = wallClock(),
-                entities = conversation.entityStore,
-            ),
-        )
-        if (system) {
-            runSystemTurn(state, conversation, input as TurnInput.SystemTrigger)
+        beginTurnContent(state, conversation, input, events)
+        if (trigger != null) {
+            runSystemTurn(state, conversation, trigger)
         } else {
             runRounds(state, conversation.systemMessages, conversation.history, conversation.id)
         }
-        return commitLive(conversation, state, input)
+        return commitLive(conversation, state, input, startedCarMs)
+    }
+
+    /**
+     * Marks the turn's content origin from the input and drained [events], taints the tool context
+     * when untrusted content is present and appends the driver turn message to the turn buffer.
+     */
+    private fun beginTurnContent(
+        state: TurnState,
+        conversation: Conversation,
+        input: TurnInput,
+        events: List<ConversationEvent>,
+    ) {
+        val trigger = input as? TurnInput.SystemTrigger
+        val system = trigger != null
+        // D-9: the turn's content mark is the input mark merged with every event mark. A
+        // SYSTEM turn never moves the driver-turn taint window (HAR-09, PRO-08); untrusted
+        // trigger blocks or third-party event marks taint the following driver turn instead.
+        var turnOrigin = PhoneContentPolicy.originOf(input)
+        events.forEach { event -> turnOrigin = turnOrigin.merge(event.origin) }
+        val message = assembler.turnMessage(
+            input = input.driverInput(),
+            live = liveContext.current(),
+            events = events,
+            entities = conversation.entityStore,
+            callNowMs = wallClock(),
+        )
+        // A reply can quote phone data from <context> or from earlier in the history without any
+        // tool call, so such a turn is phone content too. This never taints it.
+        val historyHoldsPhoneContent = conversation.history.any { it.contentOrigin.isPhoneContent }
+        // A message or calendar draft outlives a compaction that removed its turn from history.
+        val phoneDraftOpen = conversation.gate.proposals().any { proposal ->
+            proposal.isOpen &&
+                (proposal.target is ActionTarget.MessageWrite || proposal.target is ActionTarget.CalendarWrite)
+        }
+        if (historyHoldsPhoneContent || phoneDraftOpen || PhoneContentPolicy.contextCarriesPhoneData(message)) {
+            turnOrigin = turnOrigin.merge(ContentOrigin.PHONE)
+        }
+        state.contentOrigin = turnOrigin
+        val untrustedContent = trigger?.untrustedBlocks?.isNotEmpty() == true ||
+            trigger?.contentOrigin == ContentOrigin.THIRD_PARTY ||
+            events.any { it.origin == ContentOrigin.THIRD_PARTY }
+        if (!system) conversation.memoryGuard.onTurnStart()
+        if (untrustedContent) {
+            if (system) conversation.memoryGuard.onUntrustedTrigger() else state.toolContext.markTainted()
+        }
+        state.turnBuffer += LlmMessage.User(content = message, contentOrigin = turnOrigin)
+    }
+
+    /**
+     * The answer evidence of a live turn for D-5: a voice turn reports when its utterance
+     * started on the voice layer's clock (falling back to the turn start when unknown), and a
+     * typed turn reports its start. Other origins cannot confirm and report null.
+     */
+    private fun answerEvidence(input: TurnInput, turnStartedAt: Long): AnswerEvidence? = when (input) {
+        is TurnInput.Utterance -> when (input.origin) {
+            TurnOrigin.VOICE -> AnswerEvidence(AnswerOrigin.VOICE, input.startedAtElapsedMs ?: turnStartedAt)
+            TurnOrigin.TYPED -> AnswerEvidence(AnswerOrigin.TYPED, turnStartedAt)
+            else -> null
+        }
+        else -> null
     }
 
     /**
@@ -318,15 +382,15 @@ class TurnRunner(
             proactiveMemory = false,
             earlierTodayEnabled = false,
         )
-        state.turnBuffer += LlmMessage.User(
-            assembler.turnMessage(
-                input = TurnDriverInput.Utterance(prompt),
-                live = liveContext.current(),
-                events = emptyList(),
-                nowMs = wallClock(),
-                entities = entities,
-            ),
+        val message = assembler.turnMessage(
+            input = TurnDriverInput.Utterance(prompt),
+            live = liveContext.current(),
+            events = emptyList(),
+            entities = entities,
+            callNowMs = wallClock(),
         )
+        if (PhoneContentPolicy.contextCarriesPhoneData(message)) state.contentOrigin = ContentOrigin.PHONE
+        state.turnBuffer += LlmMessage.User(content = message, contentOrigin = state.contentOrigin)
         // One fresh session id per detached run, stable across its rounds: OpenRouter sticky
         // routing and the OpenCode Go session header follow the run without touching the live
         // conversation's id (the live session is isolated and its prefix cache stays intact).
@@ -363,6 +427,7 @@ class TurnRunner(
     private fun finishDetached(prompt: String, state: TurnState): TurnOutput {
         state.trace.turnEnded(outcomeLabel(state.outcome), clock())
         val output = buildOutput(state, emptyList())
+        PhoneContentPolicy.markOutputPhrases(TurnInput.Automation(prompt), output)
         transcript?.onTurn(TurnInput.Automation(prompt), output, output.sessionId, output.chainId)
         return output
     }
@@ -389,6 +454,13 @@ class TurnRunner(
             output.copy(sessionId = sessionId, chainId = chainId)
         }
         transcript?.onTurn(input, resolved, resolved.sessionId, resolved.chainId)
+        // A switched-off assistant never sends the words anywhere. Other fallbacks were never
+        // classified, so their journal text stays held back.
+        val disabled = resolved.failure == AssistantFailure.DISABLED
+        if (disabled && input.origin == TurnOrigin.VOICE) {
+            val phoneContent = PhoneContentPolicy.turnTouchedLinkContent(input, resolved)
+            PhoneContentPolicy.notifyTurnCommitted(wallClock(), phoneContent)
+        }
         return resolved
     }
 
@@ -415,7 +487,9 @@ class TurnRunner(
      * Builds the live turn's [ToolContext] and wires its taint observer to the conversation's
      * [MemoryWriteGuard], so an untrusted tool batch taints the guard before execution (and an
      * untrusted result immediately on return), letting earlier and later calls in the same batch
-     * see the taint (AV-09).
+     * see the taint (AV-09). Also exposes the turn's remaining hard-deadline time
+     * ([ToolContext.remainingTurnMs]) against [startedAt], so a tool waiting on a slower
+     * background write returns `pending` before the outer batch timeout fires (D-6).
      */
     private fun liveToolContext(
         input: TurnInput,
@@ -423,6 +497,7 @@ class TurnRunner(
         stager: CardStager,
         cardsEnabled: Boolean,
         scope: CapabilityScope,
+        startedAt: Long,
     ): ToolContext = ToolContext(
         origin = input.origin.toToolOrigin(),
         turnId = turnId.toString(),
@@ -433,6 +508,7 @@ class TurnRunner(
             CardAttachments.CARDS to stager,
         ),
         onTainted = { scope.memoryGuard.markTainted() },
+        turnRemainingMs = { AssistantBudgets.HARD_DEADLINE_MS - (clock() - startedAt) },
     )
 
     /**
@@ -574,7 +650,12 @@ class TurnRunner(
             val outcome = cancelledOutcome(call)
             state.trace.toolFinished(call.name, call.argumentsJson, outcome.status, outcome.ok, startedAtMs = now, atMs = now)
             state.outcomes += outcome
-            state.turnBuffer += LlmMessage.Tool(toolCallId = call.id, content = outcome.resultJson)
+            state.contentOrigin = state.contentOrigin.merge(outcome.contentOrigin)
+            state.turnBuffer += LlmMessage.Tool(
+                toolCallId = call.id,
+                content = outcome.resultJson,
+                contentOrigin = outcome.contentOrigin,
+            )
         }
         if (content.isNullOrBlank()) {
             state.failure = AssistantFailure.TIMEOUT
@@ -606,7 +687,12 @@ class TurnRunner(
             val outcome = truncatedOutcome(call)
             trace.toolFinished(call.name, call.argumentsJson, outcome.status, outcome.ok, startedAtMs = now, atMs = now)
             state.outcomes += outcome
-            state.turnBuffer += LlmMessage.Tool(toolCallId = call.id, content = outcome.resultJson)
+            state.contentOrigin = state.contentOrigin.merge(outcome.contentOrigin)
+            state.turnBuffer += LlmMessage.Tool(
+                toolCallId = call.id,
+                content = outcome.resultJson,
+                contentOrigin = outcome.contentOrigin,
+            )
         }
         state.turnBuffer += LlmMessage.User(ContextAssembler.TRUNCATED_OUTPUT_NOTE)
         return false
@@ -652,7 +738,7 @@ class TurnRunner(
 
     private fun applyBatchEffects(state: TurnState, batch: List<TurnToolOutcome>) {
         batch.forEach { outcome ->
-            if (outcome.ok && outcome.endsTurn && isTerminalResult(outcome.status)) state.endsTurn = true
+            if (outcome.endsTurn && isTerminalResult(outcome.status)) state.endsTurn = true
         }
         val callOutcome = batch.lastOrNull {
             it.ok && it.endsTurn && it.name == TOOL_CALL && isTerminalResult(it.status)
@@ -772,10 +858,12 @@ class TurnRunner(
                 return@forEach
             }
             val kind = when (proposal.state) {
-                ProposalState.CONFIRMED, ProposalState.DONE, ProposalState.UNKNOWN -> ProposalTraceKind.CONFIRMED
+                ProposalState.CONFIRMED, ProposalState.SENDING, ProposalState.DONE,
+                ProposalState.UNKNOWN -> ProposalTraceKind.CONFIRMED
                 ProposalState.CANCELLED -> ProposalTraceKind.CANCELLED
                 ProposalState.EXPIRED -> ProposalTraceKind.EXPIRED
                 ProposalState.SUPERSEDED -> ProposalTraceKind.SUPERSEDED
+                ProposalState.FAILED -> ProposalTraceKind.FAILED
                 ProposalState.STAGED, ProposalState.SHOWN -> null
             } ?: return@forEach
             trace.proposal(ref, kind, proposal.action.wire)
@@ -801,7 +889,12 @@ class TurnRunner(
             }
             batch += outcome
             state.outcomes += outcome
-            state.turnBuffer += LlmMessage.Tool(toolCallId = call.id, content = outcome.resultJson)
+            state.contentOrigin = state.contentOrigin.merge(outcome.contentOrigin)
+            state.turnBuffer += LlmMessage.Tool(
+                toolCallId = call.id,
+                content = outcome.resultJson,
+                contentOrigin = outcome.contentOrigin,
+            )
         }
         recordBatchSurfaces(state)
         // The live context's taint observer already marks the guard when an untrusted batch is
@@ -903,20 +996,25 @@ class TurnRunner(
      * [NonCancellable] so a cancellation arriving at commit time cannot leave the history
      * half-applied.
      */
-    private suspend fun commitLive(conversation: Conversation, state: TurnState, input: TurnInput): TurnOutput =
+    private suspend fun commitLive(
+        conversation: Conversation,
+        state: TurnState,
+        input: TurnInput,
+        startedCarMs: Long,
+    ): TurnOutput =
         withContext(NonCancellable) {
-            val committed = state.turnBuffer.map { message ->
-                if (message is LlmMessage.Assistant) llm.stripOnCommit(message) else message
-            }
+            val committed = committedMessages(state)
             if (state.origin == TurnOrigin.SYSTEM) {
                 conversation.appendWithoutActivity(committed)
             } else {
                 conversation.append(committed)
+                // Only a driver turn moves the taint window (HAR-09, PRO-08).
+                conversation.memoryGuard.onTurnComplete()
             }
-            conversation.memoryGuard.onTurnComplete()
             if (state.outcome == TurnOutcome.FAILED) {
                 state.failure?.let { failure ->
-                    val event = ConversationEvent.of(ConversationEvents.turnFailed(failure.key), wallClock())
+                    val line = ConversationEvents.turnFailed(failure.key)
+                    val event = ConversationEvent.of(line, assembler.phoneNowMs())
                     conversation.recordEvent(event)
                     state.suggestedEvents += event
                 }
@@ -932,9 +1030,36 @@ class TurnRunner(
             store.compactIfNeeded(clock())
             lastConversationId = store.current()?.id ?: conversation.id
             val output = buildOutput(state, surfaces)
+            // The voice layer never sees the output of a cancelled turn, so the journal is told here.
+            // Only a spoken turn has a held journal entry to release; any driver turn can redact.
+            val phoneContent = PhoneContentPolicy.turnTouchedLinkContent(input, output)
+            if (state.origin == TurnOrigin.VOICE || state.origin != TurnOrigin.SYSTEM && phoneContent) {
+                PhoneContentPolicy.notifyTurnCommitted(startedCarMs, phoneContent)
+            }
+            PhoneContentPolicy.markOutputPhrases(input, output)
             transcript?.onTurn(input, output, conversation.id, conversation.chainId)
             output
         }
+
+    /**
+     * The turn buffer as it goes into history: provider metadata stripped from assistant
+     * messages. A cancelled or failed turn was never fully classified and its words may be a message
+     * being dictated, so while messages are available it is marked phone content before history or
+     * compaction can see it.
+     */
+    private fun committedMessages(state: TurnState): List<LlmMessage> {
+        val isUnclassified = state.outcome == TurnOutcome.CANCELLED || state.outcome == TurnOutcome.FAILED
+        val isDictationCut = isUnclassified && registry.availability.messagesAvailable
+        if (isDictationCut) state.contentOrigin = state.contentOrigin.merge(ContentOrigin.PHONE)
+        return state.turnBuffer.map { message ->
+            when {
+                message is LlmMessage.Assistant -> llm.stripOnCommit(message)
+                message is LlmMessage.User && isDictationCut ->
+                    message.copy(contentOrigin = message.contentOrigin.merge(ContentOrigin.PHONE))
+                else -> message
+            }
+        }
+    }
 
     /**
      * Drops the [MemoryPort]'s leftover conversation changes when [conversation] replaced the
@@ -1071,6 +1196,7 @@ private fun truncatedOutcome(call: ToolCall): TurnToolOutcome {
         endsTurn = false,
         resultJson = result.json,
         durationMs = 0L,
+        contentOrigin = PhoneContentPolicy.toolCallOrigin(call.name, call.argumentsJson),
     )
 }
 
@@ -1089,6 +1215,7 @@ private fun cancelledOutcome(call: ToolCall): TurnToolOutcome = TurnToolOutcome(
         ),
     ),
     durationMs = 0L,
+    contentOrigin = PhoneContentPolicy.toolCallOrigin(call.name, call.argumentsJson),
 )
 
 private fun toTurnOutcome(outcome: ToolCallOutcome): TurnToolOutcome = TurnToolOutcome(
@@ -1100,16 +1227,13 @@ private fun toTurnOutcome(outcome: ToolCallOutcome): TurnToolOutcome = TurnToolO
     endsTurn = outcome.result.endsTurn,
     resultJson = outcome.result.json,
     durationMs = outcome.durationMs,
+    contentOrigin = outcome.result.origin,
 )
 
 private fun buildOutput(state: TurnState, surfaces: List<SurfaceRequest>): TurnOutput {
     val finalReply = state.finalReply
     val completed = state.outcome == TurnOutcome.COMPLETED
-    val listening = when {
-        state.startedCall || state.endConversation -> ListeningHint.CLOSE_AFTER_SPEECH
-        state.systemQuestion || finalReply != null && finalReply.trimEnd().endsWith("?") -> ListeningHint.QUESTION
-        else -> ListeningHint.STATEMENT
-    }
+    val listening = listeningHint(state, finalReply)
     return TurnOutput(
         origin = state.origin,
         turnId = state.turnId,
@@ -1136,7 +1260,23 @@ private fun buildOutput(state: TurnState, surfaces: List<SurfaceRequest>): TurnO
         trace = state.trace,
         sessionId = state.sessionId,
         chainId = state.chainId,
+        contentOrigin = state.contentOrigin,
     )
+}
+
+/**
+ * The listening window of the finished [state] for [finalReply]. A turn that asked a v3
+ * confirmation question keeps a QUESTION listening window even when the model's question does
+ * not end with a question mark or cards are off (D-5).
+ */
+private fun listeningHint(state: TurnState, finalReply: String?): ListeningHint {
+    val asksProposalQuestion = state.stagedProposals.any { it.action.isV3Write && it.ref != null }
+    return when {
+        state.startedCall || state.endConversation -> ListeningHint.CLOSE_AFTER_SPEECH
+        state.systemQuestion || asksProposalQuestion ||
+            finalReply != null && finalReply.trimEnd().endsWith("?") -> ListeningHint.QUESTION
+        else -> ListeningHint.STATEMENT
+    }
 }
 
 /** Mutable state of one turn; shared by the live and the detached paths. */
@@ -1185,6 +1325,8 @@ private class TurnState(
     var guardTainted = false
     var preferredRoute: LlmRoute? = null
     var preferredUpstream: String? = null
+    /** Combined content origin of the turn (D-9): trigger/events mark merged with tool results. */
+    var contentOrigin: ContentOrigin = ContentOrigin.CAR
 }
 
 /** A card or close request staged in [roundIndex] before its anchor is known (Section 4.10). */

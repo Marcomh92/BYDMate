@@ -1,16 +1,21 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources xmlns:tools="http://schemas.android.com/tools">
-    <!-- Debug-only head-unit spike (plan Section 6.2 P8-S2). English values. -->
+    <!-- Debug-only head-unit spike (plan Section 6.2 P8-S2 checks 1-12 and W-25 checks 13-20). English values. -->
     <string name="spike_title" tools:ignore="MissingTranslation">Head-unit spike (P8-S2)</string>
     <string name="spike_entry_button" tools:ignore="MissingTranslation">Spike</string>
     <string name="spike_results_title" tools:ignore="MissingTranslation">Recorded results (plan Section 11)</string>
+    <string name="spike_results_export" tools:ignore="MissingTranslation">Export to file</string>
     <string name="spike_results_copy" tools:ignore="MissingTranslation">Copy all</string>
     <string name="spike_results_clear" tools:ignore="MissingTranslation">Clear</string>
     <string name="spike_results_status" tools:ignore="MissingTranslation">Status: %1$s</string>
+    <string name="spike_status_exported" tools:ignore="MissingTranslation">Exported to %1$s</string>
+    <string name="spike_status_export_failed" tools:ignore="MissingTranslation">Export failed: %1$s</string>
     <string name="spike_status_copied" tools:ignore="MissingTranslation">Copied %1$d result lines to clipboard</string>
     <string name="spike_status_cleared" tools:ignore="MissingTranslation">Results cleared</string>
-    <string name="spike_results_empty" tools:ignore="MissingTranslation">No results yet. Every record button below appends one line here.</string>
+    <string name="spike_results_empty" tools:ignore="MissingTranslation">No results yet. Every record button below appends a new line under a unique id, so recordings never overwrite each other.</string>
     <string name="spike_result_label" tools:ignore="MissingTranslation">Result</string>
+    <string name="spike_verdict_label" tools:ignore="MissingTranslation">Verdict (check %1$d)</string>
+    <string name="spike_watch_active" tools:ignore="MissingTranslation">Watching: check %1$d</string>
 
     <string name="spike_tts_title" tools:ignore="MissingTranslation">1, 12 - TTS audibility, own TTS vs Maps guidance</string>
     <string name="spike_tts_speak" tools:ignore="MissingTranslation">Speak test phrase</string>
@@ -18,7 +23,7 @@
     <string name="spike_tts_not_heard" tools:ignore="MissingTranslation">Not heard</string>
     <string name="spike_tts_state_label" tools:ignore="MissingTranslation">TTS state</string>
     <string name="spike_tts_probe_label" tools:ignore="MissingTranslation">Own vs guidance (12)</string>
-    <string name="spike_tts_note" tools:ignore="MissingTranslation">Tap Speak test phrase while the phone rings and again during an active call, then tap Heard it or Not heard. For check 12, start a Google Maps direction while the phrase plays so both configurations are sampled in the same window; the verdict needs the audio session of the app to differ from the guidance sessions (entries of the own UID never count as guidance).</string>
+    <string name="spike_tts_note" tools:ignore="MissingTranslation">Check 1: while the phone rings and again during an active call, tap Speak test phrase, then Heard it or Not heard. Check 12: while Google Maps speaks a prompt, tap Speak test phrase; the app samples the playback list for 10 s. PASS: our playback is visible under our own UID while the phrase speaks and an active configuration with USAGE_ASSISTANCE_NAVIGATION_GUIDANCE belongs to another UID; FAIL: a navigation-guidance configuration from another UID was seen but was never active; COULD NOT MEASURE: the phrase was not enqueued, the list is unreadable, no own-UID playback was seen while speaking, or no foreign navigation-guidance configuration appeared during the window.</string>
 
     <string name="spike_mic_title" tools:ignore="MissingTranslation">2 - Mic level and Dutch recognizer</string>
     <string name="spike_mic_measure" tools:ignore="MissingTranslation">Measure mic 3 s</string>
@@ -28,10 +33,11 @@
     <string name="spike_mic_route_label" tools:ignore="MissingTranslation">STT route</string>
     <string name="spike_mic_last_label" tools:ignore="MissingTranslation">Last mic measure</string>
     <string name="spike_mic_stt_label" tools:ignore="MissingTranslation">Last recognizer round</string>
-    <string name="spike_mic_note" tools:ignore="MissingTranslation">Set the voice language to Dutch first. Speak the Dutch answer, decline, hang-up and be-quiet phrases (P8-U6 catalog; English equivalents: answer, yes, pick up / decline, no, not now / hang up / be quiet). Repeat while the phone rings and during a call.</string>
+    <string name="spike_mic_note" tools:ignore="MissingTranslation">Set the voice language to Dutch first. Speak the Dutch answer, decline, hang-up and be-quiet phrases (P8-U6 catalog; English equivalents: answer, yes, pick up / decline, no, not now / hang up / be quiet). Repeat while the phone rings and during a call; the during-call measurement is check 18. Decoding runs in the background, never on the main thread.</string>
 
     <string name="spike_audio_title" tools:ignore="MissingTranslation">3, 4 - Audio mode and playback configurations</string>
     <string name="spike_audio_record_configs" tools:ignore="MissingTranslation">Record playback configs (3)</string>
+    <string name="spike_audio_sample" tools:ignore="MissingTranslation">Sample playback 10 s while Maps speaks (3)</string>
     <string name="spike_audio_record_mode" tools:ignore="MissingTranslation">Record audio mode (4)</string>
     <string name="spike_audio_manager_label" tools:ignore="MissingTranslation">AudioManager</string>
     <string name="spike_audio_configs_label" tools:ignore="MissingTranslation">Active playback configs</string>
@@ -39,7 +45,7 @@
     <string name="spike_audio_configs_none" tools:ignore="MissingTranslation">none active</string>
     <string name="spike_audio_config_label" tools:ignore="MissingTranslation">Active playback config</string>
     <string name="spike_audio_nav_tag" tools:ignore="MissingTranslation">[NAV_GUIDANCE]</string>
-    <string name="spike_audio_note" tools:ignore="MissingTranslation">Record the playback configurations while Google Maps speaks a direction (expect USAGE_ASSISTANCE_NAVIGATION_GUIDANCE) and while the app speaks. Record the audio mode while the phone rings and during an HFP call.</string>
+    <string name="spike_audio_note" tools:ignore="MissingTranslation">Record playback configs (3) reads the list once; Sample playback 10 s while Maps speaks (3) polls it for 10 s during a prompt and gives the verdict itself (D-2): PASS is an active USAGE_ASSISTANCE_NAVIGATION_GUIDANCE prompt from another UID, FAIL is a foreign active configuration without the navigation usage, COULD NOT MEASURE means the list is unreadable or nothing foreign was active. Record audio mode (4) saves the mode, volumes and call sources: do it before the call, while ringing and during the HFP call.</string>
 
     <string name="spike_timeline_title" tools:ignore="MissingTranslation">5 - Start timeline (5 starts)</string>
     <string name="spike_timeline_record" tools:ignore="MissingTranslation">Record timeline summary</string>
@@ -48,7 +54,7 @@
     <string name="spike_timeline_none" tools:ignore="MissingTranslation">none</string>
     <string name="spike_timeline_events_label" tools:ignore="MissingTranslation">Timeline events</string>
     <string name="spike_timeline_events_count" tools:ignore="MissingTranslation">%1$d recorded (newest first)</string>
-    <string name="spike_timeline_note" tools:ignore="MissingTranslation">Keep the screen open across 5 car starts. powerState, TripRecorder ignition, TTS-ready and the first GPS fix are recorded as transitions; quickboot BOOT_COMPLETED comes from the boot_log preferences written by BootReceiver. The timeline summary and Copy all include the newest events. Run on EV, and on DM-i if available.</string>
+    <string name="spike_timeline_note" tools:ignore="MissingTranslation">Keep the screen open across 5 car starts. powerState, TripRecorder ignition, TTS-ready and the first GPS fix are recorded as transitions; quickboot BOOT_COMPLETED comes from the boot_log preferences written by BootReceiver. The timeline summary and the export include the newest events. Run on EV, and on DM-i if available.</string>
 
     <string name="spike_keystore_title" tools:ignore="MissingTranslation">6 - Android Keystore AES-256-GCM key</string>
     <string name="spike_keystore_run" tools:ignore="MissingTranslation">Run Keystore probe</string>
@@ -74,16 +80,71 @@
     <string name="spike_seatbelt_live_label" tools:ignore="MissingTranslation">Live</string>
     <string name="spike_seatbelt_note" tools:ignore="MissingTranslation">seatbeltFL is FID 1007/692060184 (Instrument.INSTRUMENT_DD_MAIN_SAFETYBELT_STATE). Only seatbeltFR is documented (0=unbuckled, 1=buckled): record seatbeltFL once with the belt buckled and once unbuckled, with the car on.</string>
 
-    <string name="spike_sleep_title" tools:ignore="MissingTranslation">10 - Sleep while the car is off</string>
-    <string name="spike_sleep_record" tools:ignore="MissingTranslation">Record sleep observation</string>
-    <string name="spike_sleep_observation_label" tools:ignore="MissingTranslation">Observation</string>
-    <string name="spike_sleep_empty" tools:ignore="MissingTranslation">No previous observation yet.</string>
-    <string name="spike_sleep_note" tools:ignore="MissingTranslation">Open this screen once, turn the car off for 10+ minutes, then reopen it. If elapsedRealtime kept running while uptimeMillis did not, the unit slept (sleepMs above zero). The process anchor is the first spike access, not the real app start.</string>
+    <string name="spike_wake_title" tools:ignore="MissingTranslation">10 - Sleep, waking and what the unit reports after power-on</string>
+    <string name="spike_wake_arm" tools:ignore="MissingTranslation">Arm watch</string>
+    <string name="spike_wake_disarm" tools:ignore="MissingTranslation">Disarm watch</string>
+    <string name="spike_wake_record" tools:ignore="MissingTranslation">Record observation</string>
+    <string name="spike_wake_clear" tools:ignore="MissingTranslation">Clear data</string>
+    <string name="spike_wake_state_label" tools:ignore="MissingTranslation">Watch</string>
+    <string name="spike_wake_observation_label" tools:ignore="MissingTranslation">Last observation</string>
+    <string name="spike_wake_empty" tools:ignore="MissingTranslation">No wake observation yet.</string>
+    <string name="spike_wake_events_label" tools:ignore="MissingTranslation">Watch events</string>
+    <string name="spike_wake_note" tools:ignore="MissingTranslation">Tap Arm watch and leave it armed. The watch records powerState, READY, ignition, gear and belt once a second, anchors "car off" (powerState=0) and compares the clocks after the next wake: PASS means the unit slept (uptime advanced at least 5 s less than elapsed) or rebooted; FAIL means it stayed awake for the whole gap of 2 minutes or more; COULD NOT MEASURE means there was no off anchor or the gap was shorter than 2 minutes. The watch survives leaving the screen and a process restart (debug provider): switch the car off for 10+ minutes, switch it on again and open the screen. Record observation copies the last verdict into the results. On the bench: am broadcast -a com.bydmate.app.bench.CONTROL --es cmd signals --ei power 0 ..., then power 2.</string>
 
     <string name="spike_rfcomm_title" tools:ignore="MissingTranslation">11 - Second RFCOMM channel next to PBAP</string>
     <string name="spike_rfcomm_run" tools:ignore="MissingTranslation">Run RFCOMM coexistence probe</string>
     <string name="spike_rfcomm_note" tools:ignore="MissingTranslation">Opens a second RFCOMM channel while a PBAP connection to the same phone is open and pulls on both. The real link channel is the P9-U3 link and needs a contract v1.0 phone app; without one this check moves to G6. The 30 s contacts prewarm runs on its own after the phone connects.</string>
 
+    <string name="spike_call_title" tools:ignore="MissingTranslation">13 - Call detection: Telecom, audio mode, port, link</string>
+    <string name="spike_call_start" tools:ignore="MissingTranslation">Start watch (13)</string>
+    <string name="spike_call_stop_with_call" tools:ignore="MissingTranslation">Stop — a call happened</string>
+    <string name="spike_call_stop_no_call" tools:ignore="MissingTranslation">Stop — no call</string>
+    <string name="spike_call_state_label" tools:ignore="MissingTranslation">Call state</string>
+    <string name="spike_call_note" tools:ignore="MissingTranslation">What the driver does: tap Start watch (13), call the phone and answer — first with the phone link off, then with it on — then tap Stop — a call happened. The watch samples TelecomManager.isInCall, the AudioManager mode, the call-state port and LinkCallStateSource: PASS if at least one source saw the call; FAIL if a call happened and none saw it; COULD NOT MEASURE if there was no call.</string>
+
+    <string name="spike_bt_title" tools:ignore="MissingTranslation">14 - Bluetooth profiles and connection events (LNK-1)</string>
+    <string name="spike_bt_record_profiles" tools:ignore="MissingTranslation">Record profile snapshot (14)</string>
+    <string name="spike_bt_watch_events" tools:ignore="MissingTranslation">Watch events 30 s (14)</string>
+    <string name="spike_bt_state_label" tools:ignore="MissingTranslation">Bluetooth snapshot</string>
+    <string name="spike_bt_empty" tools:ignore="MissingTranslation">No snapshot yet.</string>
+    <string name="spike_bt_note" tools:ignore="MissingTranslation">What the driver does: with the phone connected tap Record profile snapshot (14) — PASS if profile 1 (HEADSET), 2 (A2DP), 11 (A2DP_SINK) or 16 (HEADSET_CLIENT) is CONNECTED; FAIL if a phone is bonded but none is connected; COULD NOT MEASURE if no adapter, Bluetooth off or no bonded phone. Then tap Watch events 30 s (14) and reconnect the phone or toggle Bluetooth: events print with their transport (AUTO(0), BREDR(1), LE(2)) and no addresses or names; PASS if events arrived, otherwise COULD NOT MEASURE.</string>
+
+    <string name="spike_announce_title" tools:ignore="MissingTranslation">15 - Announcement and listening window during a ringing call</string>
+    <string name="spike_announce_start" tools:ignore="MissingTranslation">Start watch (15)</string>
+    <string name="spike_announce_live_label" tools:ignore="MissingTranslation">Call and TTS</string>
+    <string name="spike_announce_note" tools:ignore="MissingTranslation">What the driver does: enable Answer by voice and call control over the link, tap Start watch (15) and call the phone; the watch runs for 30 s and ends by itself. It records when speech finishes and when the listening window or voice session opens. PASS if the window opened after the speech ended (150 ms tolerance); FAIL if there was no speech or the window opened before the end; COULD NOT MEASURE if call control or voice answer is unavailable.</string>
+
+    <string name="spike_ringtone_title" tools:ignore="MissingTranslation">16 - Our speech and overlay during a ringing call</string>
+    <string name="spike_ringtone_sample" tools:ignore="MissingTranslation">Speak phrase while ringing (16)</string>
+    <string name="spike_ringtone_clean" tools:ignore="MissingTranslation">Ringtone stayed normal</string>
+    <string name="spike_ringtone_changed" tools:ignore="MissingTranslation">Ringtone was lowered or cut</string>
+    <string name="spike_overlay_state_label" tools:ignore="MissingTranslation">Overlay</string>
+    <string name="spike_overlay_no" tools:ignore="MissingTranslation">Call screen not covered</string>
+    <string name="spike_overlay_yes" tools:ignore="MissingTranslation">Call screen was covered</string>
+    <string name="spike_overlay_unknown" tools:ignore="MissingTranslation">Couldn\'t tell</string>
+    <string name="spike_ringtone_note" tools:ignore="MissingTranslation">What the driver does: while the phone rings tap Speak phrase while ringing (16) — the check remembers the ringtone configuration and volume before the speech, the minimum during it and after it, and returns FAIL if the ringtone was lowered or its configuration disappeared; then confirm by ear with one of the two buttons. For the overlay: while our overlay is shown over the car\'s call screen tap one of the three buttons - not covered is PASS, covered is FAIL, couldn\'t tell is COULD NOT MEASURE; the overlay geometry is written into the result.</string>
+
+    <string name="spike_waiting_title" tools:ignore="MissingTranslation">17 - Call waiting</string>
+    <string name="spike_waiting_start" tools:ignore="MissingTranslation">Start watch (17)</string>
+    <string name="spike_waiting_note" tools:ignore="MissingTranslation">What the driver does: during an active call tap Start watch (17) and have someone call again (second incoming call). The watch runs for 45 s: PASS if there was no speech, listening window, session or overlay while the call was active; FAIL if the assistant spoke or opened a window or overlay during the wait; COULD NOT MEASURE if there was no active call or no second call.</string>
+
+    <string name="spike_miconcall_title" tools:ignore="MissingTranslation">18 - Our microphone during a call</string>
+    <string name="spike_miconcall_measure" tools:ignore="MissingTranslation">Measure mic 3 s during a call (18)</string>
+    <string name="spike_miconcall_heard" tools:ignore="MissingTranslation">Other person heard me</string>
+    <string name="spike_miconcall_not_heard" tools:ignore="MissingTranslation">Other person did not hear me</string>
+    <string name="spike_miconcall_unknown" tools:ignore="MissingTranslation">Couldn\'t ask</string>
+    <string name="spike_miconcall_note" tools:ignore="MissingTranslation">What the driver does: during a call tap Measure mic 3 s during a call (18) and ask the other person whether they hear you. The check records the audio mode and call state before, during and after the microphone capture: FAIL if capture failed, PASS if capture worked, COULD NOT MEASURE if there was no call. Then tap the other person\'s answer: heard me is PASS, did not hear me is FAIL, couldn\'t ask is COULD NOT MEASURE.</string>
+
+    <string name="spike_chime_title" tools:ignore="MissingTranslation">19 - Chime on stream 17 (BYD Voice)</string>
+    <string name="spike_chime_play" tools:ignore="MissingTranslation">Play chime on stream 17</string>
+    <string name="spike_chime_heard" tools:ignore="MissingTranslation">Heard it</string>
+    <string name="spike_chime_not_heard" tools:ignore="MissingTranslation">Not heard</string>
+    <string name="spike_chime_note" tools:ignore="MissingTranslation">What the driver does: tap Play chime on stream 17, then Heard it or Not heard. The stream is checked with getStreamMaxVolume(17) before a ToneGenerator is created: when the stream is absent (LIVE-1) the chime is skipped without calling it and the verdict is COULD NOT MEASURE instead of a crash. The result reports the stream the chime actually used and whether the tone started: PASS only if it started on stream 17; a fallback to the music stream or a rejected start is FAIL.</string>
+
+    <string name="spike_startup_title" tools:ignore="MissingTranslation">20 - App start-up time</string>
+    <string name="spike_startup_record" tools:ignore="MissingTranslation">Record start-up time</string>
+    <string name="spike_startup_note" tools:ignore="MissingTranslation">What the driver does: after a cold start or quickboot open the spike and tap Record start-up time. The check reads the diagnostics trace (app onCreate ms=... and service-start lines) and the process start times (Process.getStartElapsedRealtime / getStartUptimeMillis): PASS if the onCreate duration is found, FAIL if the trace has lines but no onCreate line, COULD NOT MEASURE if the trace is empty.</string>
+
     <string name="spike_guide_title" tools:ignore="MissingTranslation">Run order</string>
-    <string name="spike_guide_note" tools:ignore="MissingTranslation">1. On the car: run checks 6 and 7 first (Keystore and clock, before driving). 2. Run checks 3, 4 and 12 with Google Maps and the phone ringing / on a call. 3. Run checks 1 and 2 while ringing and during a call. 4. Keep the screen open over 5 starts for check 5, and reopen after the car was off for check 10. 5. Run checks 8, 9 and 11 with the phone connected. 6. Tap Copy all and paste the block into plan Section 11. v2 open on-car checks (G2/G4 in ADR-016, Section 6.0) run in the same car session.</string>
+    <string name="spike_guide_note" tools:ignore="MissingTranslation">1. On the bench run every check on simulated signals (am broadcast com.bydmate.app.bench.CONTROL: signals, call, nav) — the export header names the device, Android version and sdk. 2. On the car: run checks 6 and 7 first (Keystore and clock, before driving). 3. Arm the wake watch (10) and leave it armed for the whole session. 4. Run checks 3, 4 and 12 with Google Maps, a ringing phone and a call; checks 1, 2, 16, 18 and 19 while ringing and during a call; checks 13, 14, 15 and 17 with the phone connected. 5. Keep the screen open over 5 starts (5); after the car was off for 10+ minutes switch it on and reopen the screen (10). 6. Run checks 8, 9 and 11 with the phone connected. 7. Tap Export to file — one file without phone content — or Copy all and paste it into plan Section 11; v2 open on-car checks (G2/G4 in ADR-016, Section 6.0) run in the same car session.</string>
 </resources>

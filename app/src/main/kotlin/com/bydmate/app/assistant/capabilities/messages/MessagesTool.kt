@@ -8,6 +8,7 @@ import com.bydmate.app.assistant.entities.EntityKind
 import com.bydmate.app.assistant.entities.EntityRef
 import com.bydmate.app.assistant.entities.ModelViews
 import com.bydmate.app.assistant.ports.MessagesPort
+import com.bydmate.app.assistant.ports.PhoneTimeSource
 import com.bydmate.app.assistant.tools.AvailabilityContext
 import com.bydmate.app.assistant.tools.Tool
 import com.bydmate.app.assistant.tools.ToolAutomation
@@ -70,6 +71,7 @@ enum class MessagesStatus {
 class MessagesTool @Inject constructor(
     private val messages: MessagesPort,
     private val settings: AssistantSettings,
+    private val phoneTime: PhoneTimeSource? = null,
 ) : Tool {
 
     override val name: String = "messages"
@@ -134,9 +136,12 @@ class MessagesTool @Inject constructor(
 
     private fun list(ctx: ToolContext): ToolResult {
         val scope = ctx.capabilityScope() ?: return ToolResult.internalError()
-        val chats = messages.list(scope.entities, scope.turnId).map { ModelViews.threadSummary(it).toPayload() }
+        val zone = phoneZone()
+        val chats = messages.list(scope.entities, scope.turnId).map { ModelViews.threadSummary(it, zone).toPayload() }
         return ToolResult.ok(MessagesStatus.MESSAGES, "chats" to chats)
     }
+
+    private fun phoneZone(): ZoneId = phoneTime?.calendarZone() ?: ZoneId.systemDefault()
 
     private fun read(args: ValidatedArgs, ctx: ToolContext): ToolResult {
         val scope = ctx.capabilityScope() ?: return ToolResult.internalError()
@@ -160,12 +165,13 @@ class MessagesTool @Inject constructor(
         messages.resolve(ref, scope.entities, scope.turnId) ?: return notFound()
         val lines = messages.textMessages(ref, settings.voiceLanguage(), settings.messagesMaskCodes())
             ?: return notFound()
+        val zone = phoneZone()
         val array = JSONArray()
         lines.forEach { line ->
             array.put(
                 JSONObject().apply {
                     put("from", line.from)
-                    if (line.atMs > 0L) put("at", TIME.format(Instant.ofEpochMilli(line.atMs).atZone(ZoneId.systemDefault())))
+                    if (line.atMs > 0L) put("at", TIME.format(Instant.ofEpochMilli(line.atMs).atZone(zone)))
                     put("text", line.text)
                 },
             )
@@ -184,13 +190,6 @@ class MessagesTool @Inject constructor(
         if (messages.resolve(ref, scope.entities, scope.turnId) == null) return notFound()
         if (!messages.dismiss(ref)) return notFound()
         return ToolResult.ok(MessagesStatus.DISMISSED, "ref" to ref.value)
-    }
-
-    private fun threadRef(args: ValidatedArgs): EntityRef? {
-        val raw = args.string("ref")?.trim().orEmpty()
-        if (raw.isEmpty()) return null
-        val ref = EntityRef.parseOrNull(raw) ?: return null
-        return ref.takeIf { it.kind == EntityKind.THREAD }
     }
 
     private fun invalidRef(): ToolResult = ToolResult.invalidArgs(REF_HINT)
@@ -213,4 +212,12 @@ class MessagesTool @Inject constructor(
 
         val TIME: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm", Locale.ENGLISH)
     }
+}
+
+/** The inbox thread ref named by the `ref` argument, or null when it is missing or not a thread. */
+private fun threadRef(args: ValidatedArgs): EntityRef? {
+    val raw = args.string("ref")?.trim().orEmpty()
+    if (raw.isEmpty()) return null
+    val ref = EntityRef.parseOrNull(raw) ?: return null
+    return ref.takeIf { it.kind == EntityKind.THREAD }
 }

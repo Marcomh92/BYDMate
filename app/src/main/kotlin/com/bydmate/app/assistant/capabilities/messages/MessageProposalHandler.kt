@@ -3,23 +3,29 @@ package com.bydmate.app.assistant.capabilities.messages
 import com.bydmate.app.assistant.AssistantEngine
 import com.bydmate.app.assistant.cards.ProposalArguments
 import com.bydmate.app.assistant.core.AssistantSettings
+import com.bydmate.app.assistant.core.ContentOrigin
 import com.bydmate.app.assistant.core.ContextSanitizer
+import com.bydmate.app.assistant.core.ConversationEvent
 import com.bydmate.app.assistant.core.ConversationEvents
+import com.bydmate.app.assistant.core.PhoneContentKind
 import com.bydmate.app.assistant.entities.EntityKind
 import com.bydmate.app.assistant.entities.EntityRef
+import com.bydmate.app.assistant.ports.LinkFailure
+import com.bydmate.app.assistant.ports.LinkMessagesSource
+import com.bydmate.app.assistant.ports.LinkResult
+import com.bydmate.app.assistant.ports.LinkSmsSource
+import com.bydmate.app.assistant.ports.LinkStatus
 import com.bydmate.app.assistant.ports.MessagesPort
+import com.bydmate.app.assistant.ports.PhoneLinkContract
+import com.bydmate.app.assistant.ports.PhoneTimeSource
+import com.bydmate.app.assistant.ports.failureOrNull
+import com.bydmate.app.assistant.ports.isReplayed
 import com.bydmate.app.assistant.safety.Proposal
 import com.bydmate.app.assistant.safety.ProposalExecutionResult
 import com.bydmate.app.assistant.safety.ProposalHandler
 import com.bydmate.app.assistant.safety.SensitiveActionKind
 import com.bydmate.app.assistant.stage.PhraseCatalog
 import com.bydmate.app.assistant.stage.Stage
-import com.bydmate.app.phonelink.LinkFailure
-import com.bydmate.app.phonelink.LinkMessagesSource
-import com.bydmate.app.phonelink.LinkOpKeys
-import com.bydmate.app.phonelink.LinkResult
-import com.bydmate.app.phonelink.LinkSmsSource
-import com.bydmate.app.phonelink.LinkStatus
 import javax.inject.Inject
 import javax.inject.Provider
 import org.json.JSONObject
@@ -29,9 +35,10 @@ import org.json.JSONObject
  *
  * The `send_message` tool stored the resolved route in the proposal's normalized arguments:
  * a reply (or a new message through a `messages.routes` thread) uses `messages.reply` with the
- * thread id; an SMS fallback uses `sms.send` with the raw stored number. Both writes carry the
- * proposal's idempotency key (`opKey`), so a retry never duplicates a sent message. A replayed
- * success reports `already_done`.
+ * thread id; an SMS fallback uses `sms.send` with the cleaned request number (IOP-02; the
+ * proposal usually stores it already, and a raw stored number is cleaned and validated here).
+ * Both writes carry the proposal's idempotency key (`opKey`), so a retry never duplicates a
+ * sent message. A replayed success reports `already_done`.
  *
  * On success the handler speaks the confirmation itself ("Sent.", Section 4.6.6), marks a
  * replied thread replied and records `reply to tN sent` or `message to <name> sent (<route>)`.
@@ -39,6 +46,7 @@ import org.json.JSONObject
  * link maps to a failed hint offering SMS; a missing chat, disconnected phone or missing
  * permission maps to a hint naming what to tell the driver.
  */
+@Suppress("LongParameterList") // injected collaborators; the clock is optional for direct tests
 class MessageProposalHandler @Inject constructor(
     private val messages: MessagesPort,
     private val linkMessages: LinkMessagesSource,
@@ -46,6 +54,8 @@ class MessageProposalHandler @Inject constructor(
     private val settings: AssistantSettings,
     private val stage: Stage,
     private val engine: Provider<AssistantEngine>,
+    /** Stamps the sent events on the phone's clock, like message events; null in direct tests. */
+    private val phoneTime: PhoneTimeSource? = null,
 ) : ProposalHandler {
 
     override val kind: SensitiveActionKind = SensitiveActionKind.MESSAGE_WRITE
@@ -53,22 +63,22 @@ class MessageProposalHandler @Inject constructor(
     private val phrases = PhraseCatalog()
 
     override suspend fun execute(proposal: Proposal): ProposalExecutionResult {
+        // A proposal staged before Messages was switched off must not send (D-1).
+        if (!settings.phoneContentPermissions().allows(PhoneContentKind.MESSAGES)) {
+            return ProposalExecutionResult.failed(MESSAGES_OFF_HINT)
+        }
         val draft = decode(proposal.normalizedArguments)
             ?: return ProposalExecutionResult.failed(DETAILS_LOST_HINT)
-        val opKey = proposal.opKey ?: LinkOpKeys.newOpKey()
+        val opKey = proposal.opKey ?: PhoneLinkContract.newOpKey()
         val result = when {
             draft.kind == MessageProposalKeys.KIND_REPLY -> sendReply(draft, opKey)
             draft.route == MessageProposalKeys.ROUTE_SMS -> sendSms(draft, opKey)
             else -> sendReply(draft, opKey)
         } ?: return ProposalExecutionResult.failed(DETAILS_LOST_HINT)
-        return when (result) {
-            is LinkResult.Ok -> {
-                if (result.replayed) return ProposalExecutionResult.alreadyDone()
-                announceSent(draft)
-                ProposalExecutionResult.done()
-            }
-            is LinkResult.Err -> failureResult(result.failure)
-        }
+        result.failureOrNull()?.let { failure -> return failureResult(failure) }
+        if (result.isReplayed) return ProposalExecutionResult.alreadyDone()
+        announceSent(draft)
+        return ProposalExecutionResult.done()
     }
 
     private suspend fun sendReply(draft: MessageDraft, opKey: String): LinkResult<*>? {
@@ -85,19 +95,20 @@ class MessageProposalHandler @Inject constructor(
         stage.announceAppPhrase(phrases.messageSent(settings.voiceLanguage()))
         val assistant = engine.get()
         val ref = draft.ref
-        if (draft.kind == MessageProposalKeys.KIND_REPLY && ref != null) {
+        val line = if (draft.kind == MessageProposalKeys.KIND_REPLY && ref != null) {
             messages.markReplied(ref)
-            assistant.recordEvent(ConversationEvents.replySent(ref))
+            ConversationEvents.replySent(ref)
         } else {
-            val recipient = draft.name.ifBlank { "?" }
-            assistant.recordEvent(ConversationEvents.messageSent(recipient, draft.route))
+            ConversationEvents.messageSent(draft.name.ifBlank { "?" }, draft.route)
         }
+        val atMs = phoneTime?.phoneNowMs() ?: System.currentTimeMillis()
+        assistant.recordSurfaceEvent(ConversationEvent.of(line, atMs, ContentOrigin.PHONE))
     }
 
     private fun failureResult(failure: LinkFailure): ProposalExecutionResult {
         val reason = failure.detailReason
         val waitMs = failure.retryAfterMs
-        return when {
+        val nonStatus = when {
             failure.status == LinkStatus.OUTCOME_UNKNOWN ->
                 ProposalExecutionResult.outcomeUnknown(OUTCOME_UNKNOWN_HINT)
             failure.status == LinkStatus.ALREADY_DONE -> ProposalExecutionResult.alreadyDone()
@@ -106,13 +117,20 @@ class MessageProposalHandler @Inject constructor(
             reason == REASON_NO_REPLY_ACTION -> ProposalExecutionResult.failed(NO_REPLY_ACTION_HINT)
             reason == REASON_RATE_LIMITED || waitMs != null ->
                 ProposalExecutionResult.failed(rateLimitedHint(waitMs))
-            failure.status == LinkStatus.NOT_FOUND -> ProposalExecutionResult.failed(NOT_FOUND_HINT)
-            failure.status == LinkStatus.PHONE_UNAVAILABLE ->
-                ProposalExecutionResult.failed(PHONE_UNAVAILABLE_HINT)
-            failure.status == LinkStatus.PERMISSION_MISSING ->
-                ProposalExecutionResult.failed(permissionMissingHint(failure.missingPermissions))
-            else -> ProposalExecutionResult.failed(FAILED_HINT)
+            else -> null
         }
+        return nonStatus ?: statusFailureResult(failure)
+    }
+
+    private fun statusFailureResult(failure: LinkFailure): ProposalExecutionResult = when (failure.status) {
+        LinkStatus.NOT_FOUND -> ProposalExecutionResult.failed(NOT_FOUND_HINT)
+        LinkStatus.PHONE_UNAVAILABLE ->
+            ProposalExecutionResult.failed(PhoneLinkContract.problemHint(failure) ?: PHONE_UNAVAILABLE_HINT)
+        LinkStatus.PERMISSION_MISSING ->
+            ProposalExecutionResult.failed(
+                PhoneLinkContract.problemHint(failure) ?: permissionMissingHint(failure.missingPermissions),
+            )
+        else -> ProposalExecutionResult.failed(PhoneLinkContract.problemHint(failure) ?: FAILED_HINT)
     }
 
     private fun rateLimitedHint(waitMs: Long?): String {
@@ -143,7 +161,10 @@ class MessageProposalHandler @Inject constructor(
             route = route,
             ref = ref,
             threadId = json.optString(MessageProposalKeys.THREAD_ID).trim().takeIf { it.isNotEmpty() },
-            number = json.optString(MessageProposalKeys.NUMBER).trim().takeIf { it.isNotEmpty() },
+            // IOP-02: a raw stored number in an older proposal is cleaned before the SMS send.
+            number = json.optString(MessageProposalKeys.NUMBER).trim()
+                .takeIf { it.isNotEmpty() }
+                ?.let { raw -> PhoneLinkContract.smsRequestNumber(raw, null) },
             name = name,
         )
     }
@@ -167,13 +188,15 @@ class MessageProposalHandler @Inject constructor(
         const val REASON_NO_REPLY_ACTION = "no_reply_action"
         const val REASON_RATE_LIMITED = "rate_limited"
 
+        const val MESSAGES_OFF_HINT =
+            "Messages are switched off in Settings. Tell the driver nothing was sent."
         const val DETAILS_LOST_HINT = "The message details were lost. Ask the driver again."
         const val OUTCOME_UNKNOWN_HINT =
             "The phone didn't answer in time; it may have been sent. Tell the driver to check the phone; don't send again."
         const val LINK_REJECTED_HINT =
             "The saved link no longer works. Offer to send it as a text message instead."
         const val NO_REPLY_ACTION_HINT =
-            "This chat can't be replied to from the car; it has to be answered on the phone."
+            "This chat can't be replied to any more. Offer to send a new message or a text message (SMS) instead."
         const val RATE_LIMITED_HINT = "The phone is limiting messages right now; wait a little and try again."
         const val NOT_FOUND_HINT = "That chat isn't on the phone any more. Ask the driver again."
         const val PHONE_UNAVAILABLE_HINT = "The phone isn't connected. Try again when it reconnects."

@@ -53,8 +53,8 @@ data class DefaultCardInput(
  * `close_card` also suppresses the card), no started call ended the turn, and no successful
  * action followed the deciding result. The deciding result is the last lookup: `place_details`,
  * `find_chargers`, `contact_details` and `get_weather` results, plus an `ok` `multiple` result
- * of `call`, `navigate` or `set_place` (its refs feed a list), and the link lookups of
- * Section 4.12 (`calendar`, `messages`, `reminders`, `call_history`).
+ * of `call`, `navigate`, `set_place` or `travel_time` (its refs feed a list), and the link
+ * lookups of Section 4.12 (`calendar`, `messages`, `reminders`, `call_history`).
  * - `found` returns its entity card (via [EntityCardFactory]); `saved` returns the reminder
  *   card of its ref.
  * - `multiple` returns a list of the first four matches titled with [CardTextProvider.whichOneTitle].
@@ -109,7 +109,7 @@ class DefaultCardPolicy(
     /**
      * A lookup result decides the default card: the lookup tools always (including the link
      * lookups `calendar`, `messages`, `reminders` and `call_history`), plus a `multiple` result
-     * of `call`, `navigate` or `set_place` with matches (its refs feed a list).
+     * of `call`, `navigate`, `set_place` or `travel_time` with matches (its refs feed a list).
      */
     private fun isLookupResult(event: TurnToolEvent): Boolean =
         event.toolName in LOOKUP_TOOLS ||
@@ -136,7 +136,8 @@ class DefaultCardPolicy(
         val payload = parsePayload(event) ?: return null
         val matched = LookupPayload.multipleRefs(payload).mapNotNull { entities.get(it) }.take(MAX_DEFAULT_LIST_ROWS)
         if (matched.isEmpty()) return null
-        val rows = matched.mapIndexed { index, entity -> factory.listRow(index + 1, entity) }
+        val showDay = factory.spansDays(matched)
+        val rows = matched.mapIndexed { index, entity -> factory.listRow(index + 1, entity, showDay) }
         return assignId(ListCard(id = PLACEHOLDER_CARD_ID, title = text.whichOneTitle(), rows = rows), stager)
     }
 
@@ -197,7 +198,8 @@ class DefaultCardPolicy(
             val ref = EntityRef.parseOrNull(items.optJSONObject(index)?.optString("ref")) ?: return@mapNotNull null
             entities.get(ref)?.takeIf { type.isInstance(it) }
         }
-        return matched.mapIndexed { position, entity -> factory.listRow(position + 1, entity) }
+        val showDay = factory.spansDays(matched.take(MAX_DEFAULT_LIST_ROWS))
+        return matched.mapIndexed { position, entity -> factory.listRow(position + 1, entity, showDay) }
     }
 
     private fun callLogRows(payload: JSONObject, entities: EntityStore): List<ListCardRow> {
@@ -276,7 +278,7 @@ private fun CardSpec.withId(id: String): CardSpec = when (this) {
 
 private val LOOKUP_TOOLS = setOf("place_details", "find_chargers", "contact_details", "get_weather")
 private val LINK_LOOKUP_TOOLS = setOf("calendar", "messages", "reminders", "call_history")
-private val MULTIPLE_LOOKUP_TOOLS = setOf("call", "navigate", "set_place")
+private val MULTIPLE_LOOKUP_TOOLS = setOf("call", "navigate", "set_place", "travel_time")
 private val CARD_TOOL_NAMES = setOf("show_card", "show_list", "show_info", "close_card")
 private val ACTION_TOOLS = setOf(
     "call",

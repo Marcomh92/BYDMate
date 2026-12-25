@@ -1,5 +1,7 @@
 package com.bydmate.app.assistant.tools
 
+import com.bydmate.app.assistant.core.ContentOrigin
+
 /**
  * Immutable model-facing result of a tool call: `{"ok":bool,"status":"<code>", ...payload...,
  * "untrusted"?, "hint"?}` (Section 4.6). Failures use `ok=false` and a status code; there is no
@@ -8,45 +10,79 @@ package com.bydmate.app.assistant.tools
  * for the remaining calls. [untrusted] taints the turn when the call returns (AV-13); a set flag
  * is also written as `"untrusted":true` so the model sees the payload marker.
  *
- * Build results with [ok] or [fail] and the framework helpers in the companion object. Payload
- * fields are written in the given order; null payload values are omitted; `ok`, `status`, `hint`
- * and `error` are reserved envelope keys. [untrusted] is written after the payload and [hint]
- * appears only when non-blank and is written last.
+ * Build results with [ok], [fail] or [pending] and the framework helpers in the companion object.
+ * Payload fields are written in the given order; null payload values are omitted; `ok`, `status`,
+ * `hint` and `error` are reserved envelope keys. [untrusted] is written after the payload and
+ * [hint] appears only when non-blank and is written last.
  */
-class ToolResult private constructor(
+class ToolResult @Suppress("LongParameterList") private constructor( // one field per model-facing envelope field
     val ok: Boolean,
     val status: String,
     val hint: String?,
     val endsTurn: Boolean,
     val untrusted: Boolean,
     val json: String,
+    /** The origin mark carried by this result (D-9). */
+    val origin: ContentOrigin = ContentOrigin.CAR,
 ) {
+    /** Returns a copy of this result marked with [origin]. */
+    fun withOrigin(origin: ContentOrigin): ToolResult =
+        if (origin == this.origin) this else ToolResult(ok, status, hint, endsTurn, untrusted, json, origin)
     /** True for `ok=false` results. */
     val isFailure: Boolean get() = !ok
 
     override fun toString(): String = json
 
+    @Suppress("TooManyFunctions") // one factory per fixed status in the model-facing status table
     companion object {
         /**
          * Successful result; [status] is converted to its snake_case wire name. [untrusted] marks
          * the result as untrusted content and taints the turn when the executor sees it.
          */
+        @Suppress("LongParameterList") // factory mirror: payload plus hint, turn and origin flags
         fun ok(
             status: Enum<*>,
             vararg payload: Pair<String, Any?>,
             hint: String? = null,
             endsTurn: Boolean = false,
             untrusted: Boolean = false,
-        ): ToolResult = create(true, ToolJson.wireName(status), Envelope(hint, endsTurn, untrusted), payload)
+            origin: ContentOrigin = ContentOrigin.CAR,
+        ): ToolResult = create(
+            true,
+            ToolJson.wireName(status),
+            Envelope(hint, endsTurn, untrusted),
+            payload,
+            origin,
+        )
 
         /** Failure result (`ok=false`); [status] is converted to its snake_case wire name. */
+        @Suppress("LongParameterList") // factory mirror: payload plus hint, turn and origin flags
         fun fail(
             status: Enum<*>,
             vararg payload: Pair<String, Any?>,
             hint: String? = null,
             endsTurn: Boolean = false,
             untrusted: Boolean = false,
-        ): ToolResult = create(false, ToolJson.wireName(status), Envelope(hint, endsTurn, untrusted), payload)
+            origin: ContentOrigin = ContentOrigin.CAR,
+        ): ToolResult = create(
+            false,
+            ToolJson.wireName(status),
+            Envelope(hint, endsTurn, untrusted),
+            payload,
+            origin,
+        )
+
+        /**
+         * Successful `pending` result (D-6): the write was accepted and runs in the background,
+         * so the turn ends without a model reply and the app speaks the outcome once it
+         * settles. Never report it as a timeout or let the model repeat the call.
+         */
+        fun pending(
+            vararg payload: Pair<String, Any?>,
+            hint: String? = null,
+            endsTurn: Boolean = true,
+            origin: ContentOrigin = ContentOrigin.CAR,
+        ): ToolResult = create(true, PENDING_STATUS, Envelope(hint, endsTurn, false), payload, origin)
 
         /** Rejects malformed or out-of-range arguments; [hint] names the problem. */
         fun invalidArgs(hint: String): ToolResult = fail(ToolFrameworkStatus.INVALID_ARGS, hint = hint)
@@ -93,6 +129,7 @@ class ToolResult private constructor(
             status: String,
             envelope: Envelope,
             payload: Array<out Pair<String, Any?>>,
+            origin: ContentOrigin = ContentOrigin.CAR,
         ): ToolResult {
             val fields = LinkedHashMap<String, Any?>()
             fields["ok"] = ok
@@ -104,9 +141,12 @@ class ToolResult private constructor(
             if (envelope.untrusted) fields["untrusted"] = true
             val cleanHint = envelope.hint?.takeIf { it.isNotBlank() }
             if (cleanHint != null) fields["hint"] = cleanHint
-            return ToolResult(ok, status, cleanHint, envelope.endsTurn, envelope.untrusted, ToolJson.encode(fields))
+            return ToolResult(ok, status, cleanHint, envelope.endsTurn, envelope.untrusted, ToolJson.encode(fields), origin)
         }
 
         private val RESERVED_KEYS = setOf("ok", "status", "hint", "error")
+
+        /** Wire status of [pending]: the write continues in its own job (D-6). */
+        const val PENDING_STATUS = "pending"
     }
 }

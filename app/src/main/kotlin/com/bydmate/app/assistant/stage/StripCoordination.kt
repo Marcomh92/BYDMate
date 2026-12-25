@@ -70,9 +70,10 @@ object StripSurfaces {
  * through its `callActive` seam, so the strip chime is held and Play is disabled during calls
  * without every strip unit having to thread the signal through the Stage constructor.
  *
- * The production publisher arrives with P12-U2 (call-state port, `calls.state` /
- * `TelecomManager.isInCall`); until it does the signal stays false and the Stage still holds the
- * chime and disables Play while it announces or dials a call itself (`pendingCall`).
+ * `CallControlService` is the production publisher: it forwards the call-state port's `busy`
+ * reading (`calls.state` push, `TelecomManager.isInCall` and the AudioManager fallback,
+ * `AudioManager` ringtone/in-call mode) on every state change. The Stage also holds the chime and
+ * disables Play while it announces or dials a call itself (`pendingCall`).
  */
 object StripCallSignals {
     @Volatile

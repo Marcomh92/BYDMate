@@ -1,11 +1,30 @@
 package com.bydmate.app.assistant.signals
 
+import android.content.Context
+import com.bydmate.app.assistant.AssistantEngine
+import com.bydmate.app.assistant.core.AssistantSettings
+import com.bydmate.app.assistant.fakes.FakeSharedPreferences
 import com.bydmate.app.assistant.testkit.FakeIgnitionSource
 import com.bydmate.app.assistant.testkit.fakeDiPars
+import com.bydmate.app.data.local.dao.LastStateDao
 import com.bydmate.app.data.remote.DiParsData
 import com.bydmate.app.data.trips.HybridIgnitionEdge
+import com.bydmate.app.data.trips.TripRecorder
+import com.bydmate.app.di.AssistantV3InitiativeModule
+import com.bydmate.app.domain.tracker.TripTracker
+import com.bydmate.app.phonelink.LinkClockSync
+import io.mockk.coEvery
+import io.mockk.every
+import io.mockk.mockk
+import io.mockk.verify
+import javax.inject.Provider
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -181,6 +200,189 @@ class IgnitionSourceTest {
         val secondOn = tick(fake.source, 23_000L, 2_522_000L, fakeDiPars(powerState = 2))
         assertTrue(secondOn.driveReady)
         assertTrue("on after a persisted real off counts as a start", secondOn.start)
+    }
+
+    @Test
+    fun `D10 two READY samples hours apart count one off and one start`() {
+        val fake = evSource()
+        val first = driveToReady(fake.source, 100_000L)
+        assertTrue(first.start)
+
+        // The unit sleeps through an off: the next sample lands more than the 2 h sample
+        // gap later, still READY. That is exactly one Off edge and one fresh Start edge,
+        // not one continuous drive and not two starts.
+        val gapElapsed = IgnitionSource.START_HOLD_MS + IgnitionSource.POWER_SAMPLE_GAP_MS + 1_000L
+        val wall = 100_000L + IgnitionSource.POWER_SAMPLE_GAP_MS + 4_000L
+        val woke = tick(fake.source, gapElapsed, wall, fakeDiPars(powerState = 2))
+        assertTrue("the slept-through off counts", woke.off)
+        assertTrue("the wake sample counts as a new start", woke.start)
+        assertTrue(woke.powered)
+        assertTrue(woke.driveReady)
+        assertEquals(
+            "off is stamped at the last sample before the gap, so the off period keeps its real length",
+            listOf(100_000L + IgnitionSource.START_HOLD_MS),
+            fake.storedLastOff,
+        )
+
+        // The following ordinary sample is neither a second off nor a second start.
+        val next = tick(fake.source, gapElapsed + 1_000L, wall + 1_000L, fakeDiPars(powerState = 2))
+        assertFalse(next.off)
+        assertFalse("one start per wake, not one per sample", next.start)
+    }
+
+    @Test
+    fun `D10 null powerState mid-drive is unknown and never counts off or a new start`() {
+        val fake = evSource()
+        val ready = driveToReady(fake.source, 100_000L)
+        assertTrue(ready.start)
+
+        // One glitchy null sample while powered and drive-ready: unknown keeps the last
+        // known powered value and fires neither edge.
+        val glitch = tick(fake.source, 4_000L, 104_000L, fakeDiPars(powerState = null))
+        assertTrue("unknown never counts as off", glitch.powered)
+        assertFalse(glitch.off)
+        assertFalse(glitch.start)
+        assertEquals(PowerState.UNKNOWN, glitch.powerState)
+
+        // READY re-rises after the hold, still in the same power-on cycle: no new start.
+        tick(fake.source, 5_000L, 105_000L, fakeDiPars(powerState = 2))
+        val reRise = tick(fake.source, 8_000L, 108_000L, fakeDiPars(powerState = 2))
+        assertTrue(reRise.driveReady)
+        assertTrue(reRise.powered)
+        assertFalse("a null sample mid-drive must not re-arm a start", reRise.start)
+        assertFalse(reRise.off)
+    }
+
+    @Test
+    fun `D10 READY dropping while power stays on does not count a new start`() {
+        val fake = evSource()
+        val ready = driveToReady(fake.source, 100_000L)
+        assertTrue(ready.start)
+
+        // powerState 1: powered but not drive-ready (READY drops, power stays on).
+        val dropped = tick(fake.source, 4_000L, 104_000L, fakeDiPars(powerState = 1))
+        assertFalse(dropped.driveReady)
+        assertTrue(dropped.powered)
+
+        tick(fake.source, 5_000L, 105_000L, fakeDiPars(powerState = 2))
+        val reRise = tick(fake.source, 8_000L, 108_000L, fakeDiPars(powerState = 2))
+        assertTrue(reRise.driveReady)
+        assertFalse("one counted start per power-on cycle (D-10)", reRise.start)
+        assertFalse(reRise.off)
+    }
+
+    // IR-D2: the DM-i edge stays on for 90 s after the last sign of life; park needs READY off now.
+    @Test
+    fun `IR-D2 drive-ready drops on the first standing non-READY sample of a latched edge`() {
+        val edge = HybridIgnitionEdge()
+        var latched = false
+        val fake = FakeIgnitionSource(driveReadyProvider = { data -> edge.update(data, 0L).also { latched = it } })
+        driveToReady(fake.source, 100_000L)
+
+        val off = tick(
+            fake.source, 4_000L, 104_000L,
+            fakeDiPars(powerState = 0, engineRpm = 0, speed = 0),
+        )
+
+        assertTrue("setup: the DM-i edge itself still says on", latched)
+        assertFalse(off.driveReady)
+
+        // Back in READY it counts again after the usual hold.
+        tick(fake.source, 5_000L, 105_000L, fakeDiPars(powerState = 2))
+        assertTrue(tick(fake.source, 8_000L, 108_000L, fakeDiPars(powerState = 2)).driveReady)
+    }
+
+    @Test
+    fun `IR-D2 a moving car or a powerState that never reported READY keeps the latched edge`() {
+        fun latchedSource(): FakeIgnitionSource {
+            val edge = HybridIgnitionEdge()
+            return FakeIgnitionSource(driveReadyProvider = { data -> edge.update(data, 0L) })
+        }
+
+        val rolling = latchedSource()
+        driveToReady(rolling.source, 100_000L)
+        assertTrue(
+            tick(rolling.source, 4_000L, 104_000L, fakeDiPars(powerState = 1, speed = 30)).driveReady,
+        )
+
+        val untrusted = latchedSource()
+        tick(untrusted.source, 0L, 10_000L, fakeDiPars(powerState = 0, engineRpm = 1_500))
+        tick(untrusted.source, 3_000L, 13_000L, fakeDiPars(powerState = 0, engineRpm = 1_500))
+        assertTrue(
+            tick(untrusted.source, 4_000L, 14_000L, fakeDiPars(powerState = 0, engineRpm = 0)).driveReady,
+        )
+    }
+
+    // IR-L8
+    @Test
+    fun `isPoweringOff is true only during the off hold`() {
+        val fake = evSource()
+        driveToReady(fake.source, 100_000L)
+        assertFalse(fake.source.isPoweringOff())
+
+        tick(fake.source, 4_000L, 104_000L, fakeDiPars(powerState = 0))
+        assertTrue(fake.source.isPoweringOff())
+
+        tick(fake.source, 14_000L, 114_000L, fakeDiPars(powerState = 0))
+        assertFalse(fake.source.isPoweringOff())
+    }
+
+    // C3: the car-off time is also kept on the phone clock, null while the offset is unknown.
+    @Test
+    fun `C3 the off edge stores the phone-aligned time and forgets it while unsynced`() {
+        val settings = AssistantSettings(FakeSharedPreferences())
+        var offset: Long? = 60_000L
+        val source = IgnitionSource(
+            driveReadyProvider = FakeIgnitionSource.evProvider,
+            phoneOffsetMs = { offset },
+            storeLastOffPhone = settings::setLastOffPhoneMs,
+        )
+        driveToReady(source, 100_000L)
+        tick(source, 4_000L, 104_000L, fakeDiPars(powerState = 0))
+        tick(source, 14_000L, 114_000L, fakeDiPars(powerState = 0))
+        assertEquals(174_000L, settings.lastOffPhoneMs())
+
+        offset = null
+        driveToReady(source, 200_000L) // elapsed restarts below the gap limit
+        tick(source, 20_000L, 220_000L, fakeDiPars(powerState = 0))
+        tick(source, 30_000L, 230_000L, fakeDiPars(powerState = 0))
+        assertNull("a stale phone stamp must not survive an unsynced off", settings.lastOffPhoneMs())
+    }
+
+    // C3 + MW-L3, through the production wiring: a slept-through off and the wake arrive in one
+    // sample, so only the edge (not the conflated power state) can clear the queued messages.
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `slept-through off stamps the pre-gap phone time and clears queued message events`() = runTest {
+        val samples = MutableSharedFlow<CarSignalsTick>(extraBufferCapacity = 16)
+        val settings = AssistantSettings(FakeSharedPreferences())
+        val assistant = mockk<AssistantEngine>(relaxed = true)
+        val clockSync = LinkClockSync(wallClock = { 1_000_000L })
+        clockSync.onPhoneTime(1_060_000L, "Europe/Amsterdam")
+        AssistantV3InitiativeModule.provideIgnitionSource(
+            context = mockk<Context>(relaxed = true),
+            tripRecorder = mockk<TripRecorder> {
+                every { driveReady(any()) } answers { firstArg<DiParsData>().powerState == 2 }
+            },
+            settings = settings,
+            feed = mockk<CarSignalsFeed> { every { this@mockk.ticks } returns samples },
+            lastStateDao = mockk<LastStateDao> { coEvery { getCurrent() } returns null },
+            callState = mockk<CallStatePort>(relaxed = true),
+            tripTrackerProvider = Provider<TripTracker> { mockk(relaxed = true) },
+            engineProvider = Provider<AssistantEngine> { assistant },
+            clockSync = clockSync,
+            scope = backgroundScope,
+        )
+        runCurrent()
+
+        val wakeElapsed = 3_000L + IgnitionSource.POWER_SAMPLE_GAP_MS + 1_000L
+        for ((elapsed, wall) in listOf(0L to 1_000_000L, 3_000L to 1_003_000L, wakeElapsed to 9_000_000L)) {
+            samples.emit(CarSignalsTick(fakeDiPars(powerState = 2), elapsed, wall))
+            runCurrent()
+        }
+
+        verify(exactly = 1) { assistant.clearQueuedMessageEvents() }
+        assertEquals(1_063_000L, settings.lastOffPhoneMs())
     }
 
     @Test

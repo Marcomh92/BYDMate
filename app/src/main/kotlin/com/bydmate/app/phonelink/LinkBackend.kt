@@ -4,9 +4,15 @@ import com.bydmate.app.BuildConfig
 import com.bydmate.app.phonelink.protocol.ContractFieldException
 import com.bydmate.app.phonelink.protocol.JsonValue
 import com.bydmate.app.phonelink.protocol.Operation
+import com.bydmate.app.phonelink.protocol.SessionCodecs
+import com.bydmate.app.phonelink.protocol.SessionHelloRequest
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /** Outcome of one operation sent through the link or the debug fake phone. */
 sealed interface BackendOutcome {
@@ -34,11 +40,19 @@ interface LinkBackend {
 /**
  * Routes every link operation either to the real phone ([real]) or, in debug builds only, to the
  * fake phone ([fake]) while [fakeActive] is on.
+ *
+ * In debug builds the fake phone keeps one session: switching fake mode on sends `session.hello`
+ * to it and switching it off sends `session.unpair`, so the strict LP.6 rule of the fake admits
+ * the operations that follow. [scope] runs those session transitions; when it is null the first
+ * fake operation opens the session itself. In release builds [fakeAvailable] is false and fake
+ * mode is ignored.
  */
 class LinkBackendRouter(
     private val real: LinkBackend,
     private val fake: LinkBackend? = null,
     private val debugEnabled: Boolean = BuildConfig.DEBUG,
+    private val scope: CoroutineScope? = null,
+    private val helloRequest: SessionHelloRequest = SessionHelloRequest(carVersion = BuildConfig.VERSION_NAME),
 ) : LinkBackend {
     private val _fakeActive = MutableStateFlow(false)
 
@@ -48,16 +62,63 @@ class LinkBackendRouter(
     /** Whether the fake phone can be switched on in this build. */
     val fakeAvailable: Boolean get() = debugEnabled && fake != null
 
-    /** Switches operations to the fake phone; ignored in release builds. */
+    /** Serializes fake-session transitions with fake operations so no operation precedes hello. */
+    private val fakeSessionMutex = Mutex()
+
+    /** Whether the router opened the fake phone's session and has not ended it yet. */
+    private var fakeSessionOpen = false
+
+    /**
+     * Switches operations to the fake phone; ignored in release builds.
+     *
+     * Turning fake mode on opens the fake phone's session with `session.hello` and turning it off
+     * ends it with `session.unpair` ([scope] runs both when set). The first fake operation also
+     * opens a still-closed session, so no operation reaches the fake before its hello.
+     */
     fun setFakeActive(enabled: Boolean) {
         if (!fakeAvailable) return
+        if (_fakeActive.value == enabled) return
         _fakeActive.value = enabled
+        scope?.launch { onFakeActiveChanged(enabled) }
     }
 
     override suspend fun call(capability: String?, op: Operation, body: JsonValue.Obj, write: Boolean): BackendOutcome {
         val fakeBackend = fake
-        if (fakeAvailable && _fakeActive.value && fakeBackend != null) return fakeBackend.call(capability, op, body, write)
-        return real.call(capability, op, body, write)
+        if (!fakeAvailable || !_fakeActive.value || fakeBackend == null) {
+            return real.call(capability, op, body, write)
+        }
+        return fakeSessionMutex.withLock {
+            if (!_fakeActive.value) return@withLock real.call(capability, op, body, write)
+            openFakeSessionLocked(fakeBackend)
+            if (op == Operation.SESSION_UNPAIR) fakeSessionOpen = false
+            fakeBackend.call(capability, op, body, write)
+        }
+    }
+
+    /** Applies the session transition of a toggle once the fake mode is still in that state. */
+    private suspend fun onFakeActiveChanged(enabled: Boolean) {
+        val fakeBackend = fake ?: return
+        fakeSessionMutex.withLock {
+            if (_fakeActive.value != enabled) return
+            if (enabled) openFakeSessionLocked(fakeBackend) else closeFakeSessionLocked(fakeBackend)
+        }
+    }
+
+    /** Sends `session.hello` to the fake phone once per opened fake session. */
+    private suspend fun openFakeSessionLocked(fakeBackend: LinkBackend) {
+        if (fakeSessionOpen) return
+        val helloBody = runCatching { SessionCodecs.encodeHelloRequest(helloRequest) }.getOrNull() ?: return
+        val outcome = fakeBackend.call(null, Operation.SESSION_HELLO, helloBody, write = false)
+        fakeSessionOpen = outcome is BackendOutcome.Ok
+    }
+
+    /** Ends the fake phone's session with `session.unpair` when the router opened one. */
+    private suspend fun closeFakeSessionLocked(fakeBackend: LinkBackend) {
+        if (!fakeSessionOpen) return
+        fakeSessionOpen = false
+        runCatching {
+            fakeBackend.call(null, Operation.SESSION_UNPAIR, SessionCodecs.encodeEmptyBody(), write = false)
+        }
     }
 
     /**

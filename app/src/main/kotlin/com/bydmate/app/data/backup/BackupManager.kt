@@ -35,6 +35,8 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 
+private const val TAG = "BackupManager"
+
 /**
  * Manifest stored inside every backup zip.
  * Contains enough metadata to guard against restoring a newer-schema backup.
@@ -76,8 +78,6 @@ class BackupManager(
 ) {
 
     companion object {
-
-        private const val TAG = "BackupManager"
 
         /**
          * Files that joined the whitelist after archives without them were already in the wild.
@@ -500,7 +500,7 @@ class BackupManager(
         val walFile = File(dbFile.parentFile, "bydmate.db-wal")
         val supportDb = appDatabase.openHelper.writableDatabase
         for (attempt in 1..3) {
-            if (!checkpointTruncate()) continue
+            if (!appDatabase.checkpointTruncate()) continue
             supportDb.beginTransaction()
             try {
                 if (walFile.length() == 0L) return block(dbFile.readBytes())
@@ -510,17 +510,6 @@ class BackupManager(
         }
         throw IllegalStateException(strings.get(R.string.backup_error_export_busy))
     }
-
-    /** Runs PRAGMA wal_checkpoint(TRUNCATE); true only when fully checkpointed (busy=0). */
-    private fun checkpointTruncate(): Boolean =
-        try {
-            appDatabase.query("PRAGMA wal_checkpoint(TRUNCATE)", null).use { c ->
-                c.moveToFirst() && c.getInt(0) == 0
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "wal_checkpoint failed: ${e.message}")
-            false
-        }
 
     // -------------------------------------------------------------------------
     // Restore
@@ -622,9 +611,12 @@ class BackupManager(
                     .use { it.execSQL("UPDATE automation_rules SET last_triggered_at = NULL") }
                 // Under the export lock: an auto backup running at this moment must not
                 // checkpoint or read the database while it is closed and swapped.
-                synchronized(exportLock) { swapIn(tmpDbFile, prefsMap) }
+                synchronized(exportLock) {
+                    if (dbSchema < BackupDatabaseFiles.REMINDERS_SCHEMA_VERSION) keepLiveReminders(tmpDbFile)
+                    swapIn(tmpDbFile, prefsMap)
+                }
             } else {
-                mergeAndSwap(tmpDbFile, selected, prefsMap.takeIf { BackupPart.SETTINGS in selected })
+                mergeAndSwap(tmpDbFile, dbSchema, selected, prefsMap.takeIf { BackupPart.SETTINGS in selected })
             }
             // Caller is responsible for restarting the process after this returns.
         }
@@ -634,12 +626,21 @@ class BackupManager(
 
     /**
      * Replaces [selected] parts of a copy of the live database with the same parts of [archiveFile],
-     * then swaps the copy in. Room migrates an older archive first, so both sides share one schema.
+     * then swaps the copy in. Room migrates an older archive first, so both sides share one schema;
+     * an archive of [archiveSchema] without reminders keeps the live ones.
      */
-    private fun mergeAndSwap(archiveFile: File, selected: Set<BackupPart>, prefsMap: Map<String, Map<String, Any?>>?) {
+    private fun mergeAndSwap(
+        archiveFile: File,
+        archiveSchema: Int,
+        selected: Set<BackupPart>,
+        prefsMap: Map<String, Map<String, Any?>>?,
+    ) {
         val mergedFile = File(archiveFile.parentFile, "bydmate.db.merge.tmp")
         try {
             BackupDatabaseFiles.migrate(context, archiveFile, strings)
+            if (archiveSchema < BackupDatabaseFiles.REMINDERS_SCHEMA_VERSION) {
+                BackupDatabaseFiles.dropReminders(archiveFile)
+            }
             synchronized(exportLock) {
                 BackupDatabaseFiles.deleteWithSideFiles(mergedFile)
                 // The write transaction of the snapshot stays open through the merge, so nothing
@@ -656,6 +657,23 @@ class BackupManager(
         } finally {
             BackupDatabaseFiles.deleteWithSideFiles(archiveFile)
             BackupDatabaseFiles.deleteWithSideFiles(mergedFile)
+        }
+    }
+
+    /**
+     * Migrates [restored], a whole archive from before reminders existed, and copies the live
+     * reminders into it, so the swap does not delete them (REM-16). Caller holds [exportLock].
+     */
+    private fun keepLiveReminders(restored: File) {
+        val liveCopy = File(restored.parentFile, "bydmate.db.live.tmp")
+        try {
+            BackupDatabaseFiles.migrate(context, restored, strings)
+            withLiveSnapshot { bytes ->
+                liveCopy.writeBytes(bytes)
+                BackupDatabaseFiles.copyReminders(restored, liveCopy, strings)
+            }
+        } finally {
+            BackupDatabaseFiles.deleteWithSideFiles(liveCopy)
         }
     }
 
@@ -719,3 +737,15 @@ class BackupManager(
         }
     }
 }
+
+/** Runs PRAGMA wal_checkpoint(TRUNCATE); true only when fully checkpointed (busy=0). */
+@Suppress("TooGenericExceptionCaught") // any database failure means "not checkpointed"; the backup reports it
+private fun AppDatabase.checkpointTruncate(): Boolean =
+    try {
+        query("PRAGMA wal_checkpoint(TRUNCATE)", null).use { c ->
+            c.moveToFirst() && c.getInt(0) == 0
+        }
+    } catch (e: Exception) {
+        Log.w(TAG, "wal_checkpoint failed: ${e.message}")
+        false
+    }

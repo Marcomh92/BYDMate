@@ -22,7 +22,5 @@
     <string name="assistant_v3_reminders_weekday_fri" tools:ignore="MissingTranslation">Пт</string>
     <string name="assistant_v3_reminders_weekday_sat" tools:ignore="MissingTranslation">Сб</string>
     <string name="assistant_v3_reminders_weekday_sun" tools:ignore="MissingTranslation">Вс</string>
-    <string name="assistant_v3_reminders_where_phone_calendar" tools:ignore="MissingTranslation">Календарь телефона</string>
-    <string name="assistant_v3_reminders_where_car_only" tools:ignore="MissingTranslation">Только в машине</string>
     <string name="assistant_v3_reminders_state_pending_calendar" tools:ignore="MissingTranslation">Ждёт телефон</string>
 </resources>

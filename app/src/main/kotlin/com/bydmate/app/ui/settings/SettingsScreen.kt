@@ -90,6 +90,7 @@ fun SettingsScreen(
     onNavigateToTariffPeriods: () -> Unit = {},
     onNavigateToSwitcherApps: () -> Unit = {},
     onOpenAssistantSetup: () -> Unit = {},
+    onOpenAutomationReminders: () -> Unit = {},
     pendingDestination: SettingsDestination? = null,
     onConsumePendingDestination: () -> Unit = {},
     showUpdateBadge: Boolean = false,
@@ -158,22 +159,28 @@ fun SettingsScreen(
     val navigateToDestination: (SettingsDestination) -> Unit = { dest ->
         selected = dest.section
         searchQuery = ""
-        when {
-            dest.section == SettingsSection.HELP_ABOUT && dest.subpage == SettingsSearchIndex.SUBPAGE_CHANGELOG -> {
-                activeSubpage = null
-                onOpenChangelog()
-            }
-            dest.section == SettingsSection.HELP_ABOUT && dest.subpage == SettingsSearchIndex.SUBPAGE_GUIDE -> {
-                activeSubpage = null
-                onOpenUserGuide()
-            }
-            dest.section == SettingsSection.HELP_ABOUT && dest.subpage == SettingsSearchIndex.SUBPAGE_YEAR_IN_REVIEW -> {
-                activeSubpage = null
-                onOpenYearInReview()
-            }
-            else -> {
-                activeSubpage = dest.subpage
-                singlePaneDetailOpen = true
+        if (dest.openAutomationReminders) {
+            activeSubpage = null
+            singlePaneDetailOpen = true
+            onOpenAutomationReminders()
+        } else {
+            when {
+                dest.section == SettingsSection.HELP_ABOUT && dest.subpage == SettingsSearchIndex.SUBPAGE_CHANGELOG -> {
+                    activeSubpage = null
+                    onOpenChangelog()
+                }
+                dest.section == SettingsSection.HELP_ABOUT && dest.subpage == SettingsSearchIndex.SUBPAGE_GUIDE -> {
+                    activeSubpage = null
+                    onOpenUserGuide()
+                }
+                dest.section == SettingsSection.HELP_ABOUT && dest.subpage == SettingsSearchIndex.SUBPAGE_YEAR_IN_REVIEW -> {
+                    activeSubpage = null
+                    onOpenYearInReview()
+                }
+                else -> {
+                    activeSubpage = dest.subpage
+                    singlePaneDetailOpen = true
+                }
             }
         }
     }
@@ -625,9 +632,6 @@ private fun SettingsDetailCard(
     modifier: Modifier = Modifier,
 ) {
     val colors = BydTheme.colors
-    // The embedded phone-link page owns its vertical scroll; nesting scrolls crashes Compose.
-    val hostsPhoneLink = selected == SettingsSection.ASSISTANT &&
-        activeSubpage == SettingsSearchIndex.SUBPAGE_ASSISTANT_PHONE_LINK
     Card(
         shape = RoundedCornerShape(16.dp),
         colors = CardDefaults.cardColors(containerColor = colors.cardSurface),
@@ -636,7 +640,7 @@ private fun SettingsDetailCard(
         Column(
             modifier = Modifier
                 .padding(horizontal = 18.dp, vertical = 14.dp)
-                .then(if (hostsPhoneLink) Modifier else Modifier.verticalScroll(paneScrollState)),
+                .verticalScroll(paneScrollState),
             verticalArrangement = Arrangement.spacedBy(11.dp),
         ) {
             when (selected) {

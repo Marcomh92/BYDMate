@@ -4,6 +4,8 @@ import android.location.Location
 import com.bydmate.app.data.loop.SharedAdaptiveLoop
 import com.bydmate.app.data.remote.DiParsData
 import com.bydmate.app.navdata.NavGuidanceHub
+import kotlin.coroutines.CoroutineContext
+import kotlin.coroutines.EmptyCoroutineContext
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -59,8 +61,9 @@ data class CarSignalsTick(
 class CarSignalsFeed constructor(
     private val loop: SharedAdaptiveLoop,
     private val nowWall: () -> Long = System::currentTimeMillis,
+    exceptionHandler: CoroutineContext = EmptyCoroutineContext,
 ) {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default + exceptionHandler)
 
     private val _ticks = MutableSharedFlow<CarSignalsTick>(
         replay = 1,

@@ -80,6 +80,11 @@ internal data class TravelEstimate(
      * the Routes backend rejected the requested departure time (Section 4.4.4).
      */
     val trafficNow: Boolean = true,
+    /**
+     * True when the Routes request failed with an HTTP 4xx answer: a final client error, so
+     * the caller must not retry the same request until the inputs change (CAL-14).
+     */
+    val clientError: Boolean = false,
 )
 
 /** Outcome of one place lookup. An empty [Found.places] is the caller's "not found" case. */

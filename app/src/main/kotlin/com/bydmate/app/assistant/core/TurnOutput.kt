@@ -79,6 +79,8 @@ data class TurnToolOutcome(
     /** The model-facing result JSON committed as the `tool` message for [callId]. */
     val resultJson: String,
     val durationMs: Long = 0L,
+    /** Provenance of the tool result's content (D-9); car-originated unless the tool reads phone data. */
+    val contentOrigin: ContentOrigin = ContentOrigin.CAR,
 )
 
 /**
@@ -161,6 +163,12 @@ data class TurnOutput(
      * setting changes. Empty means the recorder uses [sessionId] (or the active chain).
      */
     val chainId: String = "",
+    /**
+     * Combined provenance of the turn's content (D-9): the trigger mark merged with every tool
+     * result mark. Non-[ContentOrigin.CAR] means the turn touched phone content and its
+     * transcript, digest, earlier-today and journal entries are omitted.
+     */
+    val contentOrigin: ContentOrigin = ContentOrigin.CAR,
 ) {
     companion object {
         /** Defensive output for a turn cancelled before the runner produced its own. */

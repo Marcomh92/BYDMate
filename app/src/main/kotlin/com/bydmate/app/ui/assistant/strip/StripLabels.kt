@@ -6,19 +6,35 @@ import com.bydmate.app.R
 import com.bydmate.app.assistant.core.VisibleStripKind
 import com.bydmate.app.util.appLocalizedContext
 
-/** Resolved localized texts of one strip presentation (Section 4.15: RU in `values/`, EN in `values-en/`). */
+/**
+ * Resolved localized texts of one strip presentation (Section 4.15: RU in `values/`, EN in
+ * `values-en/`).
+ *
+ * [sender] is the primary title text and gets the row's width first; [secondary] (the app name
+ * or the earlier-messages headline) is only shown after the sender fits and never pushes the
+ * sender out. [detail] is the smaller second line. Blank senders render the localized fallback.
+ */
 internal data class StripLabels(
-    val title: String,
+    val sender: String,
+    val secondary: String?,
     val detail: String?,
     val action: String?,
     val closeDescription: String,
-)
+) {
+    /** Combined one-line title for accessibility and simple consumers. */
+    val title: String get() = joinParts(sender, secondary)
+}
+
+internal const val STRIP_PART_SEPARATOR = " \u00b7 "
 
 /**
  * Builds the strip texts for [view] from the app-localized resources:
- * - message: `Anna · WhatsApp` / `2 new · 14:05` with Play;
- * - earlier messages: `2 earlier messages · Anna, Jan` with Play;
- * - missed call: `Missed call · Anna · 14:05` with Call back (only when the strip offers it).
+ * - message: `Anna · WhatsApp` / `2 new · 14:05` with Play; [StripLabels.sender] is the
+ *   sender/number, [StripLabels.secondary] the app label;
+ * - earlier messages: `Anna, Jan · 2 earlier messages` (or just the headline without senders)
+ *   with Play; [StripLabels.sender] is the sender list so it gets width first;
+ * - missed call: sender/number on the first line and `Missed call · 14:05` on the detail line,
+ *   with Call back (only when the strip offers it).
  * A blank sender renders the localized "unknown sender" label on a message or missed-call strip
  * so their title is never empty; the earlier-messages summary simply omits it. The "+N" badge of
  * absorbed other-thread notifications joins the last line of each kind.
@@ -28,35 +44,39 @@ internal fun stripLabels(context: Context, view: StripView): StripLabels {
     val close = resources.getString(R.string.assistant_strip_close)
     return when (view.kind) {
         VisibleStripKind.MESSAGE -> StripLabels(
-            title = joinParts(senderLabel(resources, view.sender), view.app),
+            sender = senderLabel(resources, view.sender),
+            secondary = view.app?.takeIf { it.isNotBlank() },
             detail = messageDetail(resources, view),
             action = playLabel(resources, view),
             closeDescription = close,
         )
-        VisibleStripKind.EARLIER_MESSAGES -> StripLabels(
-            title = joinParts(earlierHeadline(resources, view.count), view.sender),
-            detail = joinParts(view.time, moreBadge(resources, view.extra)).takeIf { it.isNotEmpty() },
-            action = playLabel(resources, view),
-            closeDescription = close,
-        )
+        VisibleStripKind.EARLIER_MESSAGES -> {
+            val headline = earlierHeadline(resources, view.count)
+            val senders = view.sender.takeIf { it.isNotBlank() }
+            StripLabels(
+                sender = senders ?: headline,
+                secondary = headline.takeIf { senders != null },
+                detail = joinParts(view.time, moreBadge(resources, view.extra)).takeIf { it.isNotEmpty() },
+                action = playLabel(resources, view),
+                closeDescription = close,
+            )
+        }
         VisibleStripKind.MISSED_CALL -> StripLabels(
-            title = joinParts(
+            sender = senderLabel(resources, view.sender),
+            secondary = null,
+            detail = joinParts(
                 resources.getString(R.string.assistant_strip_missed_call),
-                senderLabel(resources, view.sender),
                 view.time,
                 moreBadge(resources, view.extra),
-            ),
-            detail = null,
+            ).takeIf { it.isNotEmpty() },
             action = if (view.hasCallBack) resources.getString(R.string.assistant_strip_call_back) else null,
             closeDescription = close,
         )
     }
 }
 
-private const val PART_SEPARATOR = " \u00b7 "
-
 private fun joinParts(vararg parts: String?): String =
-    parts.filterNotNull().filter { it.isNotEmpty() }.joinToString(PART_SEPARATOR)
+    parts.filterNotNull().filter { it.isNotEmpty() }.joinToString(STRIP_PART_SEPARATOR)
 
 private fun senderLabel(resources: Resources, sender: String): String =
     sender.ifEmpty { resources.getString(R.string.assistant_strip_unknown_sender) }

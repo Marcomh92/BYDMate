@@ -19,19 +19,28 @@ internal object OverlayClamp {
     /** Gap in dp between a card window and the pill/dialog block. */
     const val GAP_DP = 8
 
-    /** Offset in dp of the dialog window's top edge below the pill's top edge. */
+    /** Gap in dp between the pill's measured bottom edge and the dialog window's top edge. */
+    const val PILL_DIALOG_GAP_DP = GAP_DP
+
+    /**
+     * Default offset in dp of the dialog window's top edge below the pill's top edge, used by
+     * [clampPillPosition] when the caller passes no measured dialog offset (before the pill has
+     * been measured); the live overlay places the dialog [PILL_DIALOG_GAP_DP] below the pill's
+     * measured bottom edge.
+     */
     const val PILL_DIALOG_OFFSET_DP = 48
 
     private const val FALLBACK_DENSITY = 1f
 
     /**
      * Clamps the pill's top-left corner so the pill and the dialog stacked beneath it
-     * ([PILL_DIALOG_OFFSET_DP] dp lower, sharing the pill's x) stay inside the safe bounds:
-     * left/right/bottom [MARGIN_DP], top `max(MARGIN_DP, insetTopPx + MARGIN_DP)` and above
-     * [OverlayGeometry.insetBottomPx].
+     * ([dialogOffsetPx] below the pill's top edge, sharing the pill's x; defaults to
+     * [PILL_DIALOG_OFFSET_DP] dp for callers without a measured pill height) stay inside the
+     * safe bounds: left/right/bottom [MARGIN_DP], top `max(MARGIN_DP, insetTopPx + MARGIN_DP)`
+     * and above [OverlayGeometry.insetBottomPx].
      *
      * The horizontal extent is `max(pillWidthPx, dialogWidthPx)` and the vertical extent is
-     * `max(pillHeightPx, dialogOffset + dialogHeightPx)`. When the block is larger than the safe
+     * `max(pillHeightPx, dialogOffsetPx + dialogHeightPx)`. When the block is larger than the safe
      * area the top/left bound wins, keeping the pill itself visible.
      */
     @Suppress("LongParameterList") // one coordinate/size per overlay window edge
@@ -43,16 +52,16 @@ internal object OverlayClamp {
         dialogWidthPx: Int,
         dialogHeightPx: Int,
         geometry: OverlayGeometry,
+        dialogOffsetPx: Int = (PILL_DIALOG_OFFSET_DP * safeDensity(geometry.density)).roundToInt(),
     ): OverlayPosition {
         if (geometry.screenWidthPx <= 0 || geometry.screenHeightPx <= 0) return OverlayPosition(x, y)
         val density = safeDensity(geometry.density)
         val marginPx = (MARGIN_DP * density).roundToInt()
         val bounds = safeBounds(geometry, marginPx)
         val blockWidth = maxOf(pillWidthPx.coerceAtLeast(0), dialogWidthPx.coerceAtLeast(0))
-        val dialogOffsetPx = (PILL_DIALOG_OFFSET_DP * density).roundToInt()
         val blockHeight = maxOf(
             pillHeightPx.coerceAtLeast(0),
-            dialogOffsetPx + dialogHeightPx.coerceAtLeast(0),
+            dialogOffsetPx.coerceAtLeast(0) + dialogHeightPx.coerceAtLeast(0),
         )
         val maxX = maxOf(bounds.left, bounds.right - blockWidth)
         val maxY = maxOf(bounds.top, bounds.bottom - blockHeight)

@@ -11,11 +11,12 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * AV-09 same-batch pre-taint regression: `ToolExecutor.execute` marks the batch context
- * tainted before dispatch when any offered tool in the batch declares `untrustedOutput`,
- * so a memory write ordered before the untrusted tool in the same response is refused too.
- * The one-shot `onTainted` observer (wired by the live TurnRunner to the conversation's
- * MemoryWriteGuard) must fire before the first handler runs, exactly once.
+ * CAL-20 per-result taint: `ToolExecutor.execute` marks the batch context tainted only when
+ * an untrusted result returns (effective policy `untrustedOutput` or a result `untrusted`
+ * flag), not by pre-tainting before dispatch. A handler ordered before the untrusted call in
+ * the same batch therefore runs untainted; a handler after it observes the taint. The
+ * one-shot `onTainted` observer (wired by the live TurnRunner to the conversation's
+ * MemoryWriteGuard) fires exactly once, when the first untrusted result returns.
  */
 class ToolExecutorPreTaintTest {
 
@@ -66,7 +67,10 @@ class ToolExecutorPreTaintTest {
     )
 
     @Test
-    fun `batch act-then-untrusted pre-taints before the act handler runs`() = runTest {
+    fun `batch act-then-untrusted does not pre-taint before the act handler runs`() = runTest {
+        // CAL-20: no pre-dispatch taint. The act handler (ordered first) and the untrusted
+        // handler itself (taint lands only when its result returns) both see an untainted
+        // context; the observer fires once, after the untrusted result returns.
         val observer = AtomicInteger(0)
         val recorder = Recorder(observer)
         val executor = TestToolRegistry.executor(
@@ -78,9 +82,9 @@ class ToolExecutorPreTaintTest {
             ctx(observer),
         )
 
-        assertEquals(listOf(true), recorder.actSawTainted)
-        assertEquals("observer fired before the first handler", listOf(1), recorder.actSawObserverCount)
-        assertEquals(listOf(true), recorder.untrustedRan)
+        assertEquals(listOf(false), recorder.actSawTainted)
+        assertEquals("observer had not fired when the act handler ran", listOf(0), recorder.actSawObserverCount)
+        assertEquals(listOf(false), recorder.untrustedRan)
         assertEquals(1, observer.get())
         assertTrue(outcomes.all { it.ok })
     }
@@ -99,12 +103,13 @@ class ToolExecutorPreTaintTest {
         )
 
         assertEquals(listOf(true), recorder.actSawTainted)
+        assertEquals("the untrusted handler itself ran before its result tainted the ctx", listOf(false), recorder.untrustedRan)
         assertEquals(1, observer.get())
         assertTrue(outcomes.all { it.ok })
     }
 
     @Test
-    fun `unknown tool name in the batch does not pre-taint`() = runTest {
+    fun `unknown tool name in the batch does not taint`() = runTest {
         val observer = AtomicInteger(0)
         val recorder = Recorder(observer)
         val executor = TestToolRegistry.executor(TestToolRegistry.build(recorder.actTool()))
@@ -122,7 +127,7 @@ class ToolExecutorPreTaintTest {
     }
 
     @Test
-    fun `untrusted tool excluded from the offer does not pre-taint`() = runTest {
+    fun `untrusted tool excluded from the offer does not taint`() = runTest {
         // A UI-risk untrusted tool with cards off is not offered this turn, so its mere
         // presence in the batch must not taint; the call itself is refused not_allowed.
         val observer = AtomicInteger(0)
@@ -153,7 +158,7 @@ class ToolExecutorPreTaintTest {
     }
 
     @Test
-    fun `offered untrusted tool with invalid arguments still pre-taints conservatively`() = runTest {
+    fun `offered untrusted tool with invalid arguments does not taint`() = runTest {
         val observer = AtomicInteger(0)
         val recorder = Recorder(observer)
         val strictUntrusted = fakeTool(
@@ -170,13 +175,15 @@ class ToolExecutorPreTaintTest {
             ctx(observer),
         )
 
-        assertEquals(listOf(true), recorder.actSawTainted)
-        assertEquals(1, observer.get())
+        // Validation runs before dispatch and returns without running or tainting
+        // (CAL-20 per-result taint), so neither handler observes a tainted context.
+        assertEquals(listOf(false), recorder.actSawTainted)
+        assertEquals(0, observer.get())
         assertEquals("invalid_args", outcomes[1].status)
     }
 
     @Test
-    fun `offered untrusted tool skipped after a failed first call still pre-taints`() = runTest {
+    fun `offered untrusted tool skipped after a failed first call does not taint`() = runTest {
         val observer = AtomicInteger(0)
         val recorder = Recorder(observer)
         val executor = TestToolRegistry.executor(
@@ -188,8 +195,10 @@ class ToolExecutorPreTaintTest {
             ctx(observer),
         )
 
-        assertEquals(listOf(true), recorder.actSawTainted)
-        assertEquals(1, observer.get())
+        // The ordered batch stops at the failed first call: the untrusted call is skipped,
+        // never runs, and so never taints (per-result taint only).
+        assertEquals(listOf(false), recorder.actSawTainted)
+        assertEquals(0, observer.get())
         assertEquals("failed", outcomes[0].status)
         assertEquals("skipped", outcomes[1].status)
         assertTrue("the skipped untrusted handler never ran", recorder.untrustedRan.isEmpty())
@@ -220,7 +229,7 @@ class ToolExecutorPreTaintTest {
         // Both tools explicitly automation-allowed; the detached context carries no
         // onTainted observer (isolation), so taint stays local to this context object.
         // Execution evidence is asserted directly (handler counters + ok statuses), not
-        // just the taint flag pre-taint alone would set.
+        // just the final taint flag.
         val actRan = mutableListOf<Boolean>()
         val untrustedRan = mutableListOf<Boolean>()
         val act = fakeTool(
@@ -259,16 +268,19 @@ class ToolExecutorPreTaintTest {
 
         assertEquals(listOf("done", "done"), outcomes.map { it.status })
         assertTrue("both handlers actually executed", outcomes.all { it.ok })
-        assertEquals(listOf(true), actRan)
-        assertEquals(listOf(true), untrustedRan)
+        // Per-result taint (CAL-20): neither handler saw the taint while running, but the
+        // untrusted result tainted this context by the time the batch ended.
+        assertEquals(listOf(false), actRan)
+        assertEquals(listOf(false), untrustedRan)
         assertTrue(context.isTainted)
     }
 
     @Test
-    fun `parallel read-only batch with an untrusted tool pre-taints before dispatch`() = runTest {
-        // All-READ_ONLY batch takes the parallel path; pre-taint must still land before
-        // any handler starts, so the clean reader observes a tainted ctx regardless of
-        // completion order (deterministic: the mark precedes dispatch itself).
+    fun `parallel read-only batch with an untrusted tool taints only after the untrusted result returns`() = runTest {
+        // All-READ_ONLY batch takes the parallel path. There is no pre-dispatch taint
+        // (CAL-20): the clean reader is dispatched first and its handler runs before the
+        // untrusted result can land, so it observes an untainted ctx; the observer fires
+        // after the untrusted result returns, exactly once.
         val observer = AtomicInteger(0)
         val recorder = Recorder(observer)
         val cleanSawTainted = mutableListOf<Boolean>()
@@ -287,8 +299,8 @@ class ToolExecutorPreTaintTest {
             ctx(observer),
         )
 
-        assertEquals(listOf(true), cleanSawTainted)
-        assertEquals(listOf(true), recorder.untrustedRan)
+        assertEquals(listOf(false), cleanSawTainted)
+        assertEquals(listOf(false), recorder.untrustedRan)
         assertEquals(1, observer.get())
         assertTrue(outcomes.all { it.ok })
     }

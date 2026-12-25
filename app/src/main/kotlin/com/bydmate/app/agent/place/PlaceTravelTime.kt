@@ -2,6 +2,7 @@ package com.bydmate.app.agent.place
 
 import com.bydmate.app.agent.poi.GoogleRoutesDetourClient
 import com.bydmate.app.agent.poi.RouteAnchor
+import com.bydmate.app.agent.poi.isRoutesClientError
 import com.bydmate.app.data.automation.PlaceGeometry
 import java.util.Locale
 import javax.inject.Inject
@@ -29,8 +30,12 @@ class PlaceTravelTime @Inject constructor(
      * Travel estimate from [origin] to [destination]; [mapsApiKey] is read live by the caller.
      *
      * A non-null [departureEpochMs] (Section 4.4.4) asks Routes for a traffic-aware estimate at
-     * that departure time; the result then bypasses the cache and reports
-     * [TravelEstimate.trafficNow] when the backend instead answered for the current time.
+     * that departure time; the result reports [TravelEstimate.trafficNow] when the backend
+     * instead answered for the current time. A failed request whose exception is an HTTP 4xx
+     * answer is cached with [TravelEstimate.clientError] so the calendar can stop retrying it
+     * (CAL-14). Departure-time estimates share the cache with current-time ones under their own
+     * key, so a repeated call (a failed attempt included) counts as one attempt within the
+     * travel TTL (CAL-14).
      */
     internal suspend fun estimate(
         origin: RouteAnchor?,
@@ -40,48 +45,30 @@ class PlaceTravelTime @Inject constructor(
     ): TravelEstimate {
         if (origin == null) return TravelEstimate(basis = TravelBasis.DISTANCE_UNKNOWN)
         val hasKey = mapsApiKey.isNotBlank()
-        if (departureEpochMs != null && hasKey) {
-            return departureEstimate(origin, destination, mapsApiKey, departureEpochMs)
-        }
-        val key = cacheKey(origin, destination, hasKey)
+        val departureMs = departureEpochMs?.takeIf { hasKey }
+        val key = cacheKey(origin, destination, hasKey, departureMs)
         cache.getTravel(key, nowMs())?.let { return it }
         val estimate = if (hasKey) {
-            val leg = routes.measure(origin, destination, via = null, apiKey = mapsApiKey).getOrNull()
+            val measured = routes.measure(
+                origin,
+                destination,
+                via = null,
+                apiKey = mapsApiKey,
+                departureEpochMs = departureMs,
+            )
+            val leg = measured.getOrNull()
             if (leg != null) {
                 TravelEstimate(leg.seconds, leg.meters, TravelBasis.TRAFFIC_AWARE, trafficNow = leg.trafficNow)
             } else {
-                straightLine(origin, destination)
+                straightLine(origin, destination).copy(
+                    clientError = measured.exceptionOrNull().isRoutesClientError(),
+                )
             }
         } else {
             straightLine(origin, destination)
         }
         cache.putTravel(key, nowMs(), estimate)
         return estimate
-    }
-
-    private suspend fun departureEstimate(
-        origin: RouteAnchor,
-        destination: RouteAnchor,
-        mapsApiKey: String,
-        departureEpochMs: Long,
-    ): TravelEstimate {
-        val leg = routes.measure(
-            origin,
-            destination,
-            via = null,
-            apiKey = mapsApiKey,
-            departureEpochMs = departureEpochMs,
-        ).getOrNull()
-        return if (leg != null) {
-            TravelEstimate(
-                seconds = leg.seconds,
-                meters = leg.meters,
-                basis = TravelBasis.TRAFFIC_AWARE,
-                trafficNow = leg.trafficNow,
-            )
-        } else {
-            straightLine(origin, destination)
-        }
     }
 
     private fun straightLine(origin: RouteAnchor, destination: RouteAnchor): TravelEstimate {
@@ -94,9 +81,15 @@ class PlaceTravelTime @Inject constructor(
         return TravelEstimate(seconds = null, meters = meters, basis = TravelBasis.ESTIMATE)
     }
 
-    private fun cacheKey(origin: RouteAnchor, destination: RouteAnchor, hasKey: Boolean): String {
+    private fun cacheKey(
+        origin: RouteAnchor,
+        destination: RouteAnchor,
+        hasKey: Boolean,
+        departureEpochMs: Long?,
+    ): String {
         val originKey = String.format(Locale.US, "%.3f,%.3f", origin.lat, origin.lon)
         val destinationKey = String.format(Locale.US, "%.4f,%.4f", destination.lat, destination.lon)
-        return "t:${if (hasKey) "k" else "e"}:${sha256Hex("$originKey|$destinationKey")}"
+        val departureKey = departureEpochMs?.let { "|d$it" }.orEmpty()
+        return "t:${if (hasKey) "k" else "e"}:${sha256Hex("$originKey|$destinationKey$departureKey")}"
     }
 }

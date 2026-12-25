@@ -322,6 +322,36 @@ class VoiceControllerPlaybackGateTest {
         coVerify(exactly = 0) { r.dispatcher.dispatch(any<ActionDef>(), any()) }
     }
 
+    // --- H3: the controller hands the speech-start capture time to the echo filter ---
+
+    /** Plays "…, да?" and lets the driver's "да" start [quietFrames] frames after it ended. */
+    private fun Rig.answerAfterPrompt(quietFrames: Int) {
+        echoFilter.noteSpoken("Позвонить Анне, да?")
+        audible = true
+        silence()
+        audible = false
+        silence(quietFrames)
+        utter("да")
+        sync()
+        runBlocking { withTimeout(WAIT_MS) { controller.routingJobForTest()?.join() } }
+    }
+
+    @Test fun `the prompt's last word starting just after the prompt is not taken as an answer`() {
+        val r = rig()
+
+        r.answerAfterPrompt(quietFrames = 3) // speech starts 300 ms after the prompt ended
+
+        assertEquals(listOf(VoiceRefusal.ECHO), r.journal.entries.value.map { it.refusal })
+    }
+
+    @Test fun `the same word starting well after the prompt reaches the assistant`() {
+        val r = rig()
+
+        r.answerAfterPrompt(quietFrames = 10) // speech starts a second after the prompt ended
+
+        r.awaitHandedOff(listOf("да"))
+    }
+
     // --- Speech during playback never reaches the recognizer ---
 
     @Test fun `speech during playback is not routed even when it includes the agent name`() {

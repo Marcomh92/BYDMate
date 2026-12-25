@@ -120,7 +120,8 @@ class MainActivity : AppCompatActivity() {
         }
 
         val baseConfig = LocalConfiguration.current
-        val localizedConfig = remember(lang, baseConfig.uiMode) {
+        // Keyed on the whole configuration: a split-screen resize must reach the width breakpoints.
+        val localizedConfig = remember(lang, baseConfig) {
             Configuration(baseConfig).apply {
                 setLocale(Locale.forLanguageTag(lang))
             }

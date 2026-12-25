@@ -1,6 +1,7 @@
 package com.bydmate.app.assistant.llm
 
 import com.bydmate.app.agent.LlmWireProtocol
+import com.bydmate.app.assistant.core.ContentOrigin
 import org.json.JSONObject
 
 /** Connection slot, model and wire protocol that identify one provider route for metadata replay. */
@@ -50,7 +51,11 @@ sealed interface LlmMessage {
     data class System(val content: String) : LlmMessage
 
     /** User-role message, including per-turn context and driver text. */
-    data class User(val content: String) : LlmMessage
+    data class User(
+        val content: String,
+        /** Provenance of the message content (D-9); non-CAR means phone content for compaction/transcript. */
+        val contentOrigin: ContentOrigin = ContentOrigin.CAR,
+    ) : LlmMessage
 
     /**
      * Assistant response as received.
@@ -67,8 +72,24 @@ sealed interface LlmMessage {
         val toolCalls: List<LlmToolCall> = emptyList(),
         val metadata: LlmProviderMetadata? = null,
         val spoken: Boolean = true,
+        /** Provenance of the assistant reply (D-9). */
+        val contentOrigin: ContentOrigin = ContentOrigin.CAR,
     ) : LlmMessage
 
     /** Result of one tool call; follows the assistant message that requested [toolCallId]. */
-    data class Tool(val toolCallId: String, val content: String) : LlmMessage
+    data class Tool(
+        val toolCallId: String,
+        val content: String,
+        /** Provenance of the tool result (D-9); phone capability results carry a phone mark. */
+        val contentOrigin: ContentOrigin = ContentOrigin.CAR,
+    ) : LlmMessage
 }
+
+/** Provenance mark carried by every chat message (D-9). */
+val LlmMessage.contentOrigin: ContentOrigin
+    get() = when (this) {
+        is LlmMessage.System -> ContentOrigin.CAR
+        is LlmMessage.User -> contentOrigin
+        is LlmMessage.Assistant -> contentOrigin
+        is LlmMessage.Tool -> contentOrigin
+    }

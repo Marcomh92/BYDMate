@@ -7,6 +7,8 @@ import com.bydmate.app.assistant.fakes.FakePorts
 import com.bydmate.app.assistant.fakes.FakeWeatherPort
 import com.bydmate.app.assistant.fakes.RunnerFixture
 import com.bydmate.app.assistant.fakes.realTools
+import com.bydmate.app.assistant.initiative.Initiative
+import com.bydmate.app.assistant.initiative.InitiativeHoldInputs
 import com.bydmate.app.assistant.initiative.InitiativeKind
 import com.bydmate.app.assistant.ports.RouteDestination
 import com.bydmate.app.assistant.ports.WeatherHour
@@ -32,6 +34,7 @@ import io.mockk.mockk
 import java.io.IOException
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -63,6 +66,7 @@ class TripCompanionTest {
             }
         }
         val conversations = RunnerFixture(tools = realTools(FakePorts())).store
+        var hubSnapshot = com.bydmate.app.navdata.NavGuidanceHub.Snapshot()
 
         val companion = TripCompanion(
             settings = settings,
@@ -77,8 +81,16 @@ class TripCompanionTest {
             clock = { now },
             phrases = PhraseCatalog(),
             liveTrip = { live },
-            zone = P13_ZONE,
+            zone = { P13_ZONE },
+            navSnapshot = { hubSnapshot },
         )
+
+        /** Runs the route start with a voice session holding the notice, and returns that notice. */
+        suspend fun heldRouteNotice(): Initiative {
+            engine.holds = InitiativeHoldInputs(voiceSessionActive = true)
+            tickRoute(tick())
+            return engine.engine.pendingSnapshot().single()
+        }
 
         init {
             engine.startDrive(P13_T0)
@@ -178,6 +190,82 @@ class TripCompanionTest {
         }
     }
 
+    // --- D9: a held route notice dies with its route ---
+
+    @Test
+    fun `D9 closing time closed today and weather notices are invalid once the route is replaced or ended`() = runTest {
+        suspend fun case(name: String, arrange: Harness.() -> Unit) {
+            val h = Harness()
+            h.arrange()
+            h.routeTo()
+            val notice = h.heldRouteNotice()
+            assertEquals("$name while on the route", true, notice.isStillValid?.invoke())
+
+            h.routeTo(label = "Station", startedAtMs = P13_T0 + 1_000L)
+            assertEquals("$name after a new route", false, notice.isStillValid?.invoke())
+
+            h.navStore.clear()
+            assertEquals("$name after the route ended", false, notice.isStillValid?.invoke())
+        }
+
+        case("closing time") {
+            settings.setProactiveClosing(true)
+            seedPlace(openNow = true, closesAt = "09:30")
+        }
+        case("closed today") {
+            settings.setProactiveClosing(true)
+            seedPlace(openNow = false)
+        }
+        case("destination weather") {
+            settings.setProactiveWeather(true)
+            weatherReport(listOf(hourAt(epochMs = P13_T0 + 55 * 60_000L, code = 65, precipMm = 8.0)))
+        }
+    }
+
+    // --- M5: the previous route's arrival time is not this route's ---
+
+    @Test
+    fun `M5 an eta reported before the route started is replaced by a traffic estimate`() = runTest {
+        val h = Harness()
+        h.settings.setProactiveWeather(true)
+        h.weatherReport(listOf(h.hourAt(epochMs = P13_T0 + 55 * 60_000L, code = 65, precipMm = 8.0)))
+        h.routeTo()
+        h.hubSnapshot = com.bydmate.app.navdata.NavGuidanceHub.Snapshot(active = true, lastUpdateMs = P13_T0 - 1)
+        h.travelTime.minutes = 55
+
+        // One minute left on the old route would be too short a trip for a weather notice.
+        h.tickRoute(h.tick(etaSeconds = 60))
+
+        assertEquals(1, h.travelTime.requests.size)
+        assertEquals(InitiativeKind.DESTINATION_WEATHER, h.delivered().single().kind)
+    }
+
+    // --- L1: a stop without coordinates keeps its own name ---
+
+    @Test
+    fun `L1 weather for a stop without coordinates asks for that stop by name`() = runTest {
+        val h = Harness()
+        h.settings.setProactiveWeather(true)
+        h.navStore.set(
+            NavigationStateStore.Route(
+                providerId = "google-maps",
+                destination = "Museum",
+                waypoints = emptyList(),
+                startedAtMs = P13_T0,
+                destinationLat = 52.10,
+                destinationLon = 5.13,
+                currentTarget = NavigationStateStore.RouteTarget(label = "Utrecht", routingText = "Utrecht"),
+            ),
+        )
+
+        h.tickRoute(h.tick())
+
+        val request = h.weather.requests.single()
+        assertEquals("Utrecht", request.locationName)
+        assertNull("never the final destination's coordinates", request.latitude)
+        assertNull(request.longitude)
+    }
+
     // --- Break reminder ---
 
     @Test
@@ -210,6 +298,10 @@ class TripCompanionTest {
         h.carSignals(CarSignals(driveMillis = 7_200_000L))
         h.engine.engine.onQuestionWindowClosed()
         h.carSignals(CarSignals(driveMillis = 0L))
+        // Production gap (the harness default): the re-armed break is a different P2 alert,
+        // so D-3 holds it until the gap after the first break ends. Advance past the gap
+        // (both clocks) so the re-armed reminder can deliver.
+        h.moveClockTo(h.now + AssistantSettings.DEFAULT_PROACTIVE_GAP_MIN * 60_000L)
         h.carSignals(CarSignals(driveMillis = 7_200_000L))
 
         assertEquals(2, h.delivered().size)

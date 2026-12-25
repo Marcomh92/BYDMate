@@ -1,7 +1,11 @@
 package com.bydmate.app.assistant.eval
 
 import com.bydmate.app.assistant.capabilities.DialMode
+import com.bydmate.app.assistant.capabilities.CapabilityScope
 import com.bydmate.app.assistant.capabilities.DialRequest
+import com.bydmate.app.assistant.safety.AnswerEvidence
+import com.bydmate.app.assistant.safety.AnswerOrigin
+import com.bydmate.app.assistant.testkit.TestToolRegistry
 import com.bydmate.app.assistant.core.TurnOrigin
 import com.bydmate.app.assistant.core.TurnOutput
 import com.bydmate.app.assistant.core.TurnToolOutcome
@@ -293,18 +297,26 @@ class EvalFakesOfflineTest {
     @Test
     fun v3CasesCoverEveryGoldenScenarioIdFromS31ToS80() {
         val ids = V3Cases.ALL.map { it.id }
+        // W-19 TST-4/TST-3: the LIVE set is 58 = 44 English cases that need a model +
+        // 14 Dutch ones (calendar, reminders, messages and calls phrasings). Scenarios that
+        // need no model (S57, S59, S64, S65, S66, S77, S79) live in OFFLINE_ONLY and never
+        // enter the pass rate; S75 has no live twin (S58 live + GoldenSafetyTest offline).
         val expected = listOf(
-            "S31", "S32", "S33", "S34", "S35", "S35b", "S36", "S37", "S38", "S39", "S40", "S41", "S41b",
-            "S42", "S43", "S44", "S45", "S46", "S47", "S48", "S49", "S50", "S51", "S52", "S53", "S54",
-            "S55", "S56", "S57", "S58", "S59", "S60", "S61", "S62", "S63", "S64", "S65", "S66", "S67",
-            "S68", "S69", "S70", "S71", "S72", "S73", "S74", "S76", "S77", "S78", "S79", "S80",
+            "S31", "S31nl", "S32", "S32nl", "S33", "S33nl", "S34", "S35", "S35b", "S35nl", "S36", "S37",
+            "S38", "S39", "S39nl", "S40", "S41", "S41b", "S42", "S43", "S44", "S45", "S46", "S46nl",
+            "S47", "S48", "S49", "S50", "S51", "S52", "S53", "S54", "S55", "S55nl", "S56", "S58",
+            "S60", "S61", "S62", "S63", "S67", "S68", "S69", "S70", "S71", "S72", "S73", "S74", "S76",
+            "S78", "S80",
+            "S37nl", "S38nl", "S39bnl", "S40nl", "S45nl", "S50nl", "S80nl",
         )
-        // 51 cases: S31-S80 minus the dropped live S75 duplicate (covered live by S58; the
-        // call-hold half stays golden-owned in GoldenSafetyTest's S75).
-        assertEquals(51, expected.size)
+        assertEquals(58, expected.size)
         // Exact set equality (L3), not just containment: unknown/extra ids must fail too.
         assertEquals(expected.toSet(), ids.toSet())
         assertEquals("no duplicate v3 case ids", ids.size, ids.toSet().size)
+        val offlineIds = V3Cases.OFFLINE_ONLY.map { it.id }.toSet()
+        assertEquals(setOf("S57", "S59", "S64", "S65", "S66", "S77", "S79"), offlineIds)
+        assertTrue("offline-only cases stay out of the live pass rate", ids.toSet().intersect(offlineIds).isEmpty())
+        assertFalse("S75 is covered offline (S58 live + golden), never live", "S75" in ids)
         val g3Ids = G3Cases.ALL.map { it.id }.toSet()
         assertTrue("v3 set stays disjoint from G3", ids.toSet().intersect(g3Ids).isEmpty())
         assertTrue("G1 subset stays inside G3", G3Cases.ALL.containsAll(G1Cases.ALL))
@@ -417,6 +429,33 @@ class EvalFakesOfflineTest {
         Regex(""""proposal"\s*:\s*"(x\d+)"""").find(resultJson)?.groupValues?.get(1)
             ?: error("no proposal ref in $resultJson")
 
+    /**
+     * Mirrors the bridge's question-drain finish (AssistantVoiceBridge.finishPendingQuestions,
+     * D-5): the eval harness bypasses the bridge, so after the staging turn the staged
+     * proposal is marked presented and its question finished at the fixture clock's instant,
+     * which starts the QUESTION_LISTEN_MS answer window. The confirm turn's fallback answer
+     * evidence is judged at the confirm instant on the same clock, inside that window.
+     */
+    /** [fixture]'s turn answered by voice, the answer starting at [startedAtMs] on the gate clock. */
+    private fun answeredContext(fixture: ScopeFixture, startedAtMs: Long) = TestToolRegistry.toolContext(
+        turnId = "turn-${fixture.turnId}",
+        attachments = mapOf(
+            CapabilityScope.ATTACHMENT_KEY to CapabilityScope(
+                turnId = fixture.turnId,
+                entities = fixture.entities,
+                gate = fixture.gate,
+                memoryGuard = fixture.memoryGuard,
+                answer = AnswerEvidence(AnswerOrigin.VOICE, startedAtMs),
+            ),
+        ),
+    )
+
+    private fun finishStagedQuestion(fixture: ScopeFixture, ref: String) {
+        val drainMs = fixture.clock.nowMs()
+        fixture.gate.registry.onQuestionPresented(ref, drainMs)
+        fixture.gate.registry.onQuestionFinished(ref, drainMs)
+    }
+
     @Test
     fun v3MessagesListReadTextDismissDriveSeededRefs() = runTest {
         val ports = EvalPorts()
@@ -483,8 +522,10 @@ class EvalFakesOfflineTest {
         assertTrue("the proposal names Anna: ${staged.json}", staged.json.contains("Anna"))
         assertTrue(ports.v3State.replies.isEmpty())
 
+        val replyRef = proposalRefOf(staged.json)
+        finishStagedQuestion(fixture, replyRef)
         val done = confirm.execute(
-            validatedArgs(confirm, """{"proposal":"${proposalRefOf(staged.json)}"}"""),
+            validatedArgs(confirm, """{"proposal":"$replyRef"}"""),
             fixture.nextTurn().context(),
         )
         assertEquals("done", done.status)
@@ -499,8 +540,10 @@ class EvalFakesOfflineTest {
         )
         assertEquals("needs_confirmation", nameStaged.status)
         assertTrue("the proposal names the SMS fallback: ${nameStaged.json}", "sms" in nameStaged.json.lowercase())
+        val nameRef = proposalRefOf(nameStaged.json)
+        finishStagedQuestion(nameFixture, nameRef)
         val nameDone = confirm.execute(
-            validatedArgs(confirm, """{"proposal":"${proposalRefOf(nameStaged.json)}"}"""),
+            validatedArgs(confirm, """{"proposal":"$nameRef"}"""),
             nameFixture.nextTurn().context(),
         )
         assertEquals("done", nameDone.status)
@@ -523,8 +566,10 @@ class EvalFakesOfflineTest {
         assertEquals("needs_confirmation", staged.status)
         assertTrue("nothing reaches the phone before yes", ports.v3State.reminderCreates.isEmpty())
 
+        val reminderRef = proposalRefOf(staged.json)
+        finishStagedQuestion(fixture, reminderRef)
         val done = confirm.execute(
-            validatedArgs(confirm, """{"proposal":"${proposalRefOf(staged.json)}"}"""),
+            validatedArgs(confirm, """{"proposal":"$reminderRef"}"""),
             fixture.nextTurn().context(),
         )
         assertEquals("done", done.status)
@@ -567,8 +612,10 @@ class EvalFakesOfflineTest {
         )
         assertEquals("needs_confirmation", staged.status)
 
+        val calendarRef = proposalRefOf(staged.json)
+        finishStagedQuestion(fixture, calendarRef)
         val done = confirm.execute(
-            validatedArgs(confirm, """{"proposal":"${proposalRefOf(staged.json)}"}"""),
+            validatedArgs(confirm, """{"proposal":"$calendarRef"}"""),
             fixture.nextTurn().context(),
         )
         assertEquals("done", done.status)
@@ -577,7 +624,7 @@ class EvalFakesOfflineTest {
     }
 
     @Test
-    fun v3ConfirmTaintedRefusesAndOutcomeUnknownRetryReusesOpKey() = runTest {
+    fun v3ConfirmInATaintedTurnRefuses() = runTest {
         // Tainted (S69 shape): a confirm inside a tainted turn never runs the handler.
         val taintedPorts = EvalPorts()
         taintedPorts.v3State.seedThread("Anna", messages = listOf("Anna" to "please confirm"))
@@ -596,7 +643,10 @@ class EvalFakesOfflineTest {
         assertFalse(taintedResult.ok)
         assertTrue(taintedPorts.v3State.replyAttempts.isEmpty())
         assertTrue(taintedPorts.v3State.replies.isEmpty())
+    }
 
+    @Test
+    fun v3ConfirmRetryAfterOutcomeUnknownReusesOpKey() = runTest {
         // outcome_unknown -> retry (S74 shape): same op_key both attempts, one actual send.
         val ports = EvalPorts()
         ports.v3State.seedThread("Anna", messages = listOf("Anna" to "I will be there around seven"))
@@ -615,6 +665,7 @@ class EvalFakesOfflineTest {
         )
         assertEquals("needs_confirmation", staged.status)
         val confirm = toolNamed(tools, "confirm")
+        finishStagedQuestion(fixture, proposalRefOf(staged.json))
         val firstFixture = fixture.nextTurn()
         val first = confirm.execute(
             validatedArgs(confirm, """{"proposal":"${proposalRefOf(staged.json)}"}"""),
@@ -625,9 +676,12 @@ class EvalFakesOfflineTest {
         assertEquals(1, ports.v3State.replyAttempts.size)
         assertTrue(ports.v3State.replies.isEmpty())
 
+        // The retry needs a fresh driver answer, one that started after the outcome was reported.
+        val retryFixture = firstFixture.nextTurn()
+        retryFixture.clock.advance(1_000L)
         val retry = confirm.execute(
             validatedArgs(confirm, """{"proposal":"${proposalRefOf(staged.json)}"}"""),
-            firstFixture.nextTurn().context(),
+            answeredContext(retryFixture, retryFixture.clock.nowMs()),
         )
         assertEquals("already_done", retry.status)
         assertEquals(2, ports.v3State.replyAttempts.size)

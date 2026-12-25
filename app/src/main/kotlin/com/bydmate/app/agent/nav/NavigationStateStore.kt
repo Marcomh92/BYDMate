@@ -1,6 +1,7 @@
 package com.bydmate.app.agent.nav
 
 import com.bydmate.app.agent.place.AddressPrecision
+import com.bydmate.app.assistant.core.ContentOrigin
 import com.bydmate.app.data.automation.GoogleMultistopMode
 import com.bydmate.app.navdata.NavGuidanceHub
 import javax.inject.Inject
@@ -77,6 +78,8 @@ class NavigationStateStore @Inject constructor(
         val previewDeadlineMs: Long? = null,
         val restoredAtMs: Long? = null,
         val sourceRef: String? = null,
+        /** Provenance of the route data (D-9); non-CAR routes are scrubbed before persistence. */
+        val origin: ContentOrigin = ContentOrigin.CAR,
     ) {
         /** The text to geocode or re-issue the destination from: [routingQuery], else [destination]. */
         val destinationQuery: String get() = routingQuery ?: destination
@@ -150,6 +153,12 @@ class NavigationStateStore @Inject constructor(
         const val MAX_ROUTE_AGE_MS = 4 * 60 * 60 * 1000L
     }
 }
+
+/** Neutral route destination label for a calendar appointment (O-3): never its title. */
+internal const val APPOINTMENT_ROUTE_LABEL = "Appointment"
+
+/** Neutral persisted route label for a phone-originated non-appointment route (D-9). */
+internal const val DESTINATION_ROUTE_LABEL = "Destination"
 
 /** Guidance family owning this tracked route; only the Google Maps provider is Google. */
 internal fun NavigationStateStore.Route.guidanceFamily(): NavGuidanceHub.GuidanceFamily =

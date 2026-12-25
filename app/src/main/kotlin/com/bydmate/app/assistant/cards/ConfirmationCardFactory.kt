@@ -1,16 +1,20 @@
 package com.bydmate.app.assistant.cards
 
 import android.telephony.PhoneNumberUtils
+import com.bydmate.app.assistant.core.CalendarDetailLevel
 import com.bydmate.app.assistant.core.ContextSanitizer
 import com.bydmate.app.assistant.core.dialString
+import com.bydmate.app.assistant.entities.CalendarEventProjection
 import com.bydmate.app.assistant.entities.Entity
 import com.bydmate.app.assistant.entities.EntityStore
+import com.bydmate.app.assistant.entities.ProjectedEvent
 import com.bydmate.app.assistant.safety.ActionTarget
 import com.bydmate.app.assistant.safety.Proposal
 import com.bydmate.app.assistant.safety.SensitiveActionKind
 import com.bydmate.app.assistant.safety.isV3Write
 import java.time.Instant
 import java.time.ZoneId
+import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import org.json.JSONObject
@@ -34,10 +38,14 @@ import org.json.JSONObject
  *
  * A v3 write proposal ([SensitiveActionKind.isV3Write]: `calendar_change`, `reminders` and
  * `send_message`) renders the Section 4.12 system templates: the card title is the template
- * token (`@add_event`, `@move_event`, `@cancel_event`, `@save_reminder`, `@send_message`) and
+ * token (`@add_event`, `@move_event`, `@change_event` for an update that keeps the start,
+ * `@cancel_event`, `@save_reminder`, `@send_message`) and
  * the target line is newline-delimited content the view decodes
  * (`ui.assistant.ProposalCardTemplate`, `ui.assistant.proposalCardContent`):
- * - event templates: the event title, then the date and time and the place · calendar line;
+ * - event templates: the current title, then the time (for an update that moves it, from the old
+ *   to the new time; a multi-day all-day event shows its first and last day), then the changes
+ *   and schedule line: for a series first "only this one" / "the whole series", then a rename's
+ *   new title, a location or repeat change (D-7) and the calendar label;
  * - save reminder: the reminder text, then the trigger · where line;
  * - send message: the recipient (`group:<title>` for a group chat), the app (`sms` for SMS), then
  *   the outgoing text.
@@ -54,7 +62,20 @@ import org.json.JSONObject
  * fits the glance budget; an unknown entity or an invalid template yields null.
  */
 @Suppress("TooManyFunctions") // card builders and their small formatting helpers
-class ConfirmationCardFactory(private val text: CardTextProvider = EnglishCardText) {
+class ConfirmationCardFactory(
+    private val text: CardTextProvider = EnglishCardText,
+    /**
+     * Phone-aligned calendar zone supplier (D-4, CAL-16): the event-when line of a v3 write
+     * card formats in this zone. Production passes [PhoneTimeSource.calendarZone]; the default
+     * is read per call for direct constructions, never frozen at class load.
+     */
+    private val zone: () -> ZoneId = { ZoneId.systemDefault() },
+    /**
+     * Detail level of an [Entity.Event] target (D-13): the target name on a confirmation card
+     * comes from [CalendarEventProjection]. Full by default for direct constructions.
+     */
+    private val eventDetail: (Entity.Event) -> CalendarDetailLevel = { CalendarDetailLevel.FULL },
+) {
 
     /**
      * The driver-facing subject name of [proposal]: the entity's name when the target is an
@@ -151,21 +172,54 @@ class ConfirmationCardFactory(private val text: CardTextProvider = EnglishCardTe
         SensitiveActionKind.MESSAGE_WRITE -> ProposalTokens.SEND_MESSAGE
         SensitiveActionKind.REMINDER_WRITE -> ProposalTokens.SAVE_REMINDER
         else -> when (args.optString(ProposalArguments.ACTION).trim().lowercase(Locale.ROOT)) {
-            ProposalArguments.ACTION_UPDATE -> ProposalTokens.MOVE_EVENT
+            ProposalArguments.ACTION_UPDATE -> if (keepsStart(args)) {
+                ProposalTokens.CHANGE_EVENT
+            } else {
+                ProposalTokens.MOVE_EVENT
+            }
             ProposalArguments.ACTION_DELETE -> ProposalTokens.CANCEL_EVENT
             else -> ProposalTokens.ADD_EVENT
         }
     }
 
+    /** True when the update's arguments name a previous start equal to the new one. */
+    private fun keepsStart(args: JSONObject): Boolean =
+        args.has(ProposalArguments.PREVIOUS_START_MS) &&
+            args.optLong(ProposalArguments.PREVIOUS_START_MS) == args.optLong(ProposalArguments.START_MS)
+
     /** Lines of the event and reminder templates: the primary text, then at most two detail lines. */
     private fun detailLines(action: SensitiveActionKind, args: JSONObject, proposal: Proposal): List<String> {
-        val primary = primaryText(args, proposal) ?: return emptyList()
-        val details = if (action == SensitiveActionKind.REMINDER_WRITE) {
-            listOfNotNull(reminderLine(args))
-        } else {
-            listOfNotNull(eventWhenLine(args), joinParts(listOf(locationText(args), calendarText(args))))
+        if (action == SensitiveActionKind.REMINDER_WRITE) {
+            val primary = primaryText(args, proposal) ?: return emptyList()
+            return (listOf(primary) + listOfNotNull(reminderLine(args))).take(MAX_V3_DETAIL_LINES)
         }
-        return (listOf(primary) + details).take(MAX_V3_DETAIL_LINES)
+        return eventLines(args, proposal)
+    }
+
+    /**
+     * Lines of the event template (D-7): the current title, the time (old to new when an update
+     * moves it, otherwise the event's time), then the changes and schedule line with each changed
+     * field, the repeat rule, "only this one" or "the whole series", and the calendar label.
+     */
+    private fun eventLines(args: JSONObject, proposal: Proposal): List<String> {
+        val action = args.optString(ProposalArguments.ACTION).trim().lowercase(Locale.ROOT)
+        val title = eventTitle(args.optString(ProposalArguments.TITLE))
+        val previousTitle = eventTitle(args.optString(ProposalArguments.PREVIOUS_TITLE))
+        val primary = if (action == ProposalArguments.ACTION_UPDATE && previousTitle.isNotEmpty()) {
+            previousTitle
+        } else {
+            title.ifEmpty { ProposalCardText.title(proposal.summary.orEmpty()) }
+        }
+        if (primary.isEmpty()) return emptyList()
+        val whenLine = eventWhenLine(action, args)
+        val schedule = eventScheduleLine(action, args, title, previousTitle)
+        return listOfNotNull(primary, whenLine, schedule).take(MAX_V3_DETAIL_LINES)
+    }
+
+    /** A sanitized event title, with the model-facing busy label shown in the app language. */
+    private fun eventTitle(raw: String): String {
+        val title = ProposalCardText.title(raw)
+        return if (title == ProjectedEvent.BUSY_LABEL) text.busyLabel() else title
     }
 
     private fun primaryText(args: JSONObject, proposal: Proposal): String? {
@@ -175,20 +229,130 @@ class ConfirmationCardFactory(private val text: CardTextProvider = EnglishCardTe
         return ProposalCardText.title(proposal.summary.orEmpty()).takeIf { it.isNotEmpty() }
     }
 
-    private fun eventWhenLine(args: JSONObject): String? {
+    /** The event's time line: `from <old> to <new>` when an update changed the time, else its time. */
+    private fun eventWhenLine(action: String, args: JSONObject): String? {
         val start = args.optLong(ProposalArguments.START_MS, Long.MIN_VALUE)
         if (start == Long.MIN_VALUE) return null
-        val day = proposalDayFormat.format(Instant.ofEpochMilli(start))
-        if (args.optBoolean(ProposalArguments.ALL_DAY, false)) return text.eventAllDayLine(day)
-        val startTime = proposalTimeFormat.format(Instant.ofEpochMilli(start))
-        val end = args.optLong(ProposalArguments.END_MS, Long.MIN_VALUE)
-        if (end == Long.MIN_VALUE) return text.eventWhenLine(day, startTime)
-        val endTime = proposalTimeFormat.format(Instant.ofEpochMilli(end))
-        val sameDay = proposalDayFormat.format(Instant.ofEpochMilli(start)) ==
-            proposalDayFormat.format(Instant.ofEpochMilli(end))
-        val range = if (sameDay) "$startTime–$endTime" else "$startTime–${proposalDayFormat.format(Instant.ofEpochMilli(end))} $endTime"
+        val allDay = args.optBoolean(ProposalArguments.ALL_DAY, false)
+        val end = args.optLong(ProposalArguments.END_MS, Long.MIN_VALUE).takeIf { it != Long.MIN_VALUE }
+        val current = whenText(start, end, allDay)
+        val previousStart = args.optLong(ProposalArguments.PREVIOUS_START_MS, Long.MIN_VALUE)
+        if (action != ProposalArguments.ACTION_UPDATE || previousStart == Long.MIN_VALUE) return current
+        val previousAllDay = args.optBoolean(ProposalArguments.PREVIOUS_ALL_DAY, false)
+        val previousEnd = args.optLong(ProposalArguments.PREVIOUS_END_MS, Long.MIN_VALUE).takeIf { it != Long.MIN_VALUE }
+        val timeChanged = previousStart != start || previousEnd != end || previousAllDay != allDay
+        return if (timeChanged) {
+            text.eventChangedWhen(whenText(previousStart, previousEnd, previousAllDay), current)
+        } else {
+            current
+        }
+    }
+
+    /**
+     * The repeat rule and scope, changed fields and calendar label of an event card. A series
+     * statement comes first so a long line never cuts off what happens to the series.
+     */
+    private fun eventScheduleLine(
+        action: String,
+        args: JSONObject,
+        title: String,
+        previousTitle: String,
+    ): String? {
+        val repeat = ProposalCardText.name(args.optString(ProposalArguments.REPEAT)).trim()
+        val previousRepeat = ProposalCardText.name(args.optString(ProposalArguments.PREVIOUS_REPEAT)).trim()
+        val scope = args.optString(ProposalArguments.SCOPE).trim().lowercase(Locale.ROOT)
+        val repeatText = if (repeat.isEmpty()) repeat else text.eventRepeatLabel(repeat)
+        val isUpdate = action == ProposalArguments.ACTION_UPDATE
+        val parts = mutableListOf<String>()
+        if (isUpdate) {
+            addRename(parts, title, previousTitle)
+            addLocationChange(parts, args)
+            addRepeatChange(parts, repeat, previousRepeat)
+        } else {
+            locationText(args)?.let { parts += it }
+        }
+        val endsSeries = isUpdate && repeat.isEmpty() && previousRepeat.isNotEmpty()
+        val isSeries = repeat.isNotEmpty() && action != ACTION_CREATE && scope.isNotEmpty()
+        val statement = if (endsSeries) seriesEndStatement(args) else scheduleStatement(action, repeatText, scope)
+        parts.add(if (endsSeries || isSeries) 0 else parts.size, statement)
+        if (args.optBoolean(ProposalArguments.MAY_CHANGE_PAST_DAYS)) parts.add(1, text.eventMayChangePastDays())
+        calendarText(args)?.let { parts += it }
+        return joinParts(parts)
+    }
+
+    /** Adds the new-name line of an update that renames the event. */
+    private fun addRename(parts: MutableList<String>, title: String, previousTitle: String) {
+        if (previousTitle.isEmpty() || title.isEmpty() || previousTitle == title) return
+        parts += text.eventRenameTo(title)
+    }
+
+    /** Adds the repeat line of an update that sets, changes or ends the repeat rule. */
+    private fun addRepeatChange(parts: MutableList<String>, repeat: String, previousRepeat: String) {
+        if (previousRepeat == repeat) return
+        parts += if (repeat.isEmpty()) {
+            text.eventStopRepeating()
+        } else {
+            text.eventRepeat(text.eventRepeatLabel(repeat))
+        }
+    }
+
+    private fun seriesEndStatement(args: JSONObject): String {
+        val allDay = args.optBoolean(ProposalArguments.ALL_DAY, false)
+        return text.eventSeriesEnds(formatProposalDay(args.optLong(ProposalArguments.START_MS), allDay))
+    }
+
+    /** Adds the location line of an update that sets, changes or removes the location. */
+    private fun addLocationChange(parts: MutableList<String>, args: JSONObject) {
+        val changed = args.optBoolean(ProposalArguments.LOCATION_REMOVED) ||
+            args.optString(ProposalArguments.LOCATION) != args.optString(ProposalArguments.PREVIOUS_LOCATION)
+        if (!changed) return
+        val location = locationText(args)
+        parts += if (location == null) text.eventRemoveLocation() else text.eventLocation(location)
+    }
+
+    private fun scheduleStatement(action: String, repeat: String, scope: String): String = when {
+        repeat.isEmpty() -> text.eventNoRepeat()
+        action == ACTION_CREATE || scope.isEmpty() -> text.eventRepeats(repeat)
+        scope == "all" -> text.eventWholeSeries(repeat)
+        else -> text.eventOnlyOneOfSeries(repeat)
+    }
+
+    /**
+     * The event time formatted in the phone zone (CAL-16); an all-day event's UTC-midnight
+     * instants are dated in UTC (LP.8), and a multi-day one names its first and last day.
+     */
+    private fun whenText(start: Long, end: Long?, allDay: Boolean): String {
+        val day = formatProposalDay(start, allDay)
+        if (allDay) {
+            // The end is exclusive, so the instant before it lies on the last day.
+            val lastDay = end?.takeIf { it > start }?.let { formatProposalDay(it - 1, allDay = true) }
+            val days = if (lastDay == null || lastDay == day) day else "$day – $lastDay"
+            return text.eventAllDayLine(days)
+        }
+        val startTime = formatProposalTime(start)
+        if (end == null) return text.eventWhenLine(day, startTime)
+        val endTime = formatProposalTime(end)
+        val sameDay = sameLocalDay(start, end)
+        val range = if (sameDay) "$startTime–$endTime" else "$startTime–${formatProposalDay(end)} $endTime"
         return text.eventWhenLine(day, range)
     }
+
+    /**
+     * Formats [ms] as `EEE d MMM` with the app language's day and month names: in the phone
+     * zone (CAL-16), or in UTC for an [allDay] event whose instants are UTC midnights (LP.8).
+     */
+    private fun formatProposalDay(ms: Long, allDay: Boolean = false): String =
+        DateTimeFormatter.ofPattern("EEE d MMM", text.locale())
+            .format(Instant.ofEpochMilli(ms).atZone(if (allDay) ZoneOffset.UTC else zone()))
+
+    /** Formats [ms] as `HH:mm` in the phone zone (CAL-16). */
+    private fun formatProposalTime(ms: Long): String =
+        DateTimeFormatter.ofPattern("HH:mm", text.locale())
+            .format(Instant.ofEpochMilli(ms).atZone(zone()))
+
+    private fun sameLocalDay(firstMs: Long, secondMs: Long): Boolean =
+        Instant.ofEpochMilli(firstMs).atZone(zone()).toLocalDate() ==
+            Instant.ofEpochMilli(secondMs).atZone(zone()).toLocalDate()
 
     private fun locationText(args: JSONObject): String? =
         ProposalCardText.name(args.optString(ProposalArguments.LOCATION)).takeIf { it.isNotEmpty() }
@@ -197,10 +361,10 @@ class ConfirmationCardFactory(private val text: CardTextProvider = EnglishCardTe
         ProposalCardText.name(args.optString(ProposalArguments.CALENDAR)).takeIf { it.isNotEmpty() }
 
     private fun reminderLine(args: JSONObject): String? {
-        val trigger = ProposalCardText.name(args.optString(ProposalArguments.TRIGGER))
-            .takeIf { it.isNotEmpty() }
-            ?.replaceFirstChar { char -> char.titlecase(Locale.ROOT) }
-        val where = ProposalCardText.name(args.optString(ProposalArguments.WHERE)).takeIf { it.isNotEmpty() }
+        val triggerRaw = ProposalCardText.name(args.optString(ProposalArguments.TRIGGER)).takeIf { it.isNotEmpty() }
+        val trigger = triggerRaw?.let { text.reminderTriggerDisplay(it) }?.takeIf { it.isNotEmpty() }
+        val whereRaw = ProposalCardText.name(args.optString(ProposalArguments.WHERE)).takeIf { it.isNotEmpty() }
+        val where = whereRaw?.let { text.reminderWhereDisplay(it) }?.takeIf { it.isNotEmpty() }
         return joinParts(listOf(trigger, where))
     }
 
@@ -345,7 +509,8 @@ class ConfirmationCardFactory(private val text: CardTextProvider = EnglishCardTe
         is Entity.Place -> entity.name
         is Entity.Address -> entity.formatted
         is Entity.Weather -> entity.location
-        is Entity.Event -> entity.title
+        is Entity.Event ->
+            CalendarEventProjection.project(entity, eventDetail(entity), zone()).title ?: text.busyLabel()
         is Entity.Reminder -> entity.text
         is Entity.Thread -> entity.sender
     }
@@ -390,12 +555,9 @@ private const val NUMBER_GROUP_DIGITS = 3
 private const val PROPOSAL_GROUP_TOKEN_PREFIX = "group:"
 
 /** Maximum lines of an event or reminder confirmation target line: primary line plus two details. */
-private const val MAX_V3_DETAIL_LINES = 3
+private const val ACTION_CREATE = "create"
 
-private val proposalDayFormat: DateTimeFormatter =
-    DateTimeFormatter.ofPattern("EEE d MMM", Locale.ENGLISH).withZone(ZoneId.systemDefault())
-private val proposalTimeFormat: DateTimeFormatter =
-    DateTimeFormatter.ofPattern("HH:mm", Locale.ENGLISH).withZone(ZoneId.systemDefault())
+private const val MAX_V3_DETAIL_LINES = 3
 
 /**
  * Template tokens of the v3 write confirmation cards, passed in [ConfirmationCard.title] and
@@ -405,6 +567,7 @@ private val proposalTimeFormat: DateTimeFormatter =
 private object ProposalTokens {
     const val ADD_EVENT = "@add_event"
     const val MOVE_EVENT = "@move_event"
+    const val CHANGE_EVENT = "@change_event"
     const val CANCEL_EVENT = "@cancel_event"
     const val SAVE_REMINDER = "@save_reminder"
     const val SEND_MESSAGE = "@send_message"

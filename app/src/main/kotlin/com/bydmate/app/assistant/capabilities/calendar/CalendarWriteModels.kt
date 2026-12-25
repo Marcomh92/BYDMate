@@ -1,8 +1,11 @@
 package com.bydmate.app.assistant.capabilities.calendar
 
-import com.bydmate.app.phonelink.PhoneEventDraft
-import com.bydmate.app.phonelink.PhoneEventUpdateRequest
-import com.bydmate.app.phonelink.PhoneWriteScope
+import com.bydmate.app.assistant.entities.Entity
+import com.bydmate.app.assistant.entities.EntityStore
+import com.bydmate.app.assistant.ports.PhoneEvent
+import com.bydmate.app.assistant.ports.PhoneEventDraft
+import com.bydmate.app.assistant.ports.PhoneEventUpdateRequest
+import com.bydmate.app.assistant.ports.PhoneWriteScope
 
 /**
  * The card and event-line data of a calendar proposal: the summary shown on the confirmation
@@ -14,13 +17,19 @@ internal data class CalendarWriteMeta(
     val summary: String,
     val normalizedArguments: String,
     val proposalKey: String,
-    val conflicts: List<Map<String, Any?>> = emptyList(),
+    val conflicts: Conflicts = Conflicts(),
 )
 
 /** The phone operation a confirmed calendar proposal runs, with its idempotency key. */
 internal sealed interface CalendarOperation {
-    data class Create(val draft: PhoneEventDraft) : CalendarOperation
+    /** [replaceDefault] stores the chosen calendar as the new default after success (CAL-20). */
+    data class Create(
+        val draft: PhoneEventDraft,
+        val replaceDefault: Boolean = false,
+    ) : CalendarOperation
+
     data class Update(val request: PhoneEventUpdateRequest) : CalendarOperation
+
     data class Delete(
         val eventId: String,
         val instanceBeginMs: Long,
@@ -28,10 +37,21 @@ internal sealed interface CalendarOperation {
     ) : CalendarOperation
 }
 
+/**
+ * The stored event an update started from (CAL-11): on success the handler writes the event's
+ * new phone id and start back to [store] at the same ref, so a follow-up move on that ref works.
+ */
+internal data class EntityWriteTarget(
+    val store: EntityStore,
+    val event: Entity.Event,
+    val phone: PhoneEvent,
+)
+
 /** A staged calendar proposal, kept until its confirmation runs or the entry expires. */
 internal data class PendingCalendarWrite(
     val meta: CalendarWriteMeta,
     val operation: CalendarOperation,
+    val target: EntityWriteTarget? = null,
 )
 
 /** What planning a `calendar_change` call produced. */

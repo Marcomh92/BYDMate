@@ -6,6 +6,7 @@ import com.bydmate.app.assistant.capabilities.toActionOrigin
 import com.bydmate.app.assistant.core.AssistantSettings
 import com.bydmate.app.assistant.ports.CalendarPort
 import com.bydmate.app.assistant.ports.CalendarReadPort
+import com.bydmate.app.assistant.ports.LinkClockSync
 import com.bydmate.app.assistant.safety.ActionTarget
 import com.bydmate.app.assistant.safety.GateContext
 import com.bydmate.app.assistant.safety.GateDecision
@@ -20,7 +21,6 @@ import com.bydmate.app.assistant.tools.ToolResult
 import com.bydmate.app.assistant.tools.ToolRisk
 import com.bydmate.app.assistant.tools.ToolSchema
 import com.bydmate.app.assistant.tools.ValidatedArgs
-import com.bydmate.app.phonelink.LinkClockSync
 import java.util.Locale
 
 /** Wire statuses of `calendar_change` (Appendix A). */
@@ -187,8 +187,9 @@ class CalendarChangeTool internal constructor(
             CalendarChangeStatus.NEEDS_CONFIRMATION,
             "proposal" to ref,
             "summary" to meta.summary,
-            "conflicts" to meta.conflicts.takeIf { it.isNotEmpty() },
+            "conflicts" to meta.conflicts.entries.takeIf { it.isNotEmpty() },
             hint = outcome.hint,
+            untrusted = meta.conflicts.hasThirdPartyText,
         )
     }
 

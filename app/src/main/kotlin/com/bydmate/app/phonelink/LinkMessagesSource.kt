@@ -71,7 +71,7 @@ class LinkMessagesSource internal constructor(
     /**
      * One-to-one threads through which a new message can reach a person (`messages.routes`).
      *
-     * Exactly one of [name] and [numbers] is given. Sorted newest first.
+     * At least one of [name] and [numbers] is given. Sorted newest first.
      */
     suspend fun routes(name: String? = null, numbers: List<String>? = null): LinkResult<List<PhoneRoute>> =
         backend.encodeExecute(

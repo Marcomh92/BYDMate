@@ -170,7 +170,13 @@ class CardActionRunnerTest {
 
     @Test
     fun `navigate warning range_ok false starts a CARD_ACTION turn instead of the canned confirmation`() {
-        val warnTool = fakeTool("navigate", schema = ToolSchema {}) {
+        val warnTool = fakeTool(
+            "navigate",
+            schema = ToolSchema {
+                string("to")
+                string("mode")
+            },
+        ) {
             handler = { _, _ ->
                 ToolResult.ok(NavStatus.STARTED, "eta_min" to 6, "range_ok" to false)
             }
@@ -202,7 +208,13 @@ class CardActionRunnerTest {
 
     @Test
     fun `navigate tap returning multiple speaks the multiple-matches feedback and starts no model turn`() {
-        val multipleTool = fakeTool("navigate", schema = ToolSchema {}) {
+        val multipleTool = fakeTool(
+            "navigate",
+            schema = ToolSchema {
+                string("to")
+                string("mode")
+            },
+        ) {
             handler = { _, _ -> ToolResult.ok(NavStatus.MULTIPLE) }
         }
         val multipleHarness = P2Harness(navigateTool = multipleTool)
@@ -231,7 +243,13 @@ class CardActionRunnerTest {
 
     @Test
     fun `navigate tap returning preview_shown speaks the preview feedback and starts no model turn`() {
-        val previewTool = fakeTool("navigate", schema = ToolSchema {}) {
+        val previewTool = fakeTool(
+            "navigate",
+            schema = ToolSchema {
+                string("to")
+                string("mode")
+            },
+        ) {
             handler = { _, _ -> ToolResult.ok(NavStatus.PREVIEW_SHOWN) }
         }
         val previewHarness = P2Harness(navigateTool = previewTool)
@@ -303,7 +321,13 @@ class CardActionRunnerTest {
     fun `a second tap while one is in flight is ignored with an earcon and runs nothing`() {
         val entered = CompletableDeferred<Unit>()
         val release = CompletableDeferred<Unit>()
-        val slowNavigate = fakeTool("navigate", schema = ToolSchema {}) {
+        val slowNavigate = fakeTool(
+            "navigate",
+            schema = ToolSchema {
+                string("to")
+                string("mode")
+            },
+        ) {
             handler = { _, _ ->
                 entered.complete(Unit)
                 release.await()

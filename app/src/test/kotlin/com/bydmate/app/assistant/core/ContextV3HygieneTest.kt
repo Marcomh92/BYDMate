@@ -72,8 +72,10 @@ class ContextV3HygieneTest {
         screenState = null,
         powertrainProvider = { Powertrain.ELECTRIC },
         carPassportProvider = { "" },
-        wallClock = { now },
-        timeZone = utc,
+        phoneTime = com.bydmate.app.assistant.testkit.FakePhoneTimeSource.of(
+            { now },
+            java.time.ZoneId.of(utc.id),
+        ),
         upcomingEvents = UpcomingEventsSource { events },
         unreadThreads = UnreadThreadsSource { threads },
         phoneLink = PhoneLinkStatePort { phone },
@@ -104,6 +106,17 @@ class ContextV3HygieneTest {
         assertTrue(context, context.contains("Team sync"))
         assertTrue(context, context.contains("Office"))
         assertTrue(context, context.contains("leave "))
+    }
+
+    // calendar L14: an all-day event has no start time to show.
+    @Test
+    fun `next skips an all-day event in favour of the timed one after it`() {
+        val allDay = event(3, "Vakantie", startMs = now + 60_000L).copy(allDay = true)
+        val message = assembler(events = listOf(allDay, event(4, "Tandarts")))
+            .turnMessage(TurnDriverInput.Utterance("what next"), nowMs = now)
+        val context = contextOf(message)
+        assertTrue(context, context.contains("next=\"e4"))
+        assertFalse(context, context.contains("Vakantie"))
     }
 
     @Test
@@ -314,7 +327,6 @@ class ContextV3HygieneTest {
             "reminder r1 delivered late (car was off)",
             ConversationEvents.reminderDeliveredLate(r1),
         )
-        assertEquals("calendar changed on the phone", ConversationEvents.calendarChangedOnPhone)
         assertEquals("phone connected", ConversationEvents.phoneConnected)
         assertEquals("phone disconnected", ConversationEvents.phoneDisconnected)
         // Third-party names in event lines are sanitized: no newlines or bidi controls survive.
@@ -346,9 +358,11 @@ class ContextV3HygieneTest {
         )
         assertTrue(PhoneContentPolicy.isLinkContentTool("reminders", """{"at":123}""", null))
 
-        assertFalse(PhoneContentPolicy.isLinkContentExchange("messages", """{"action":"list"}""", null))
+        // D-9: classification is by origin, not by action or payload shape — every
+        // calendar/messages exchange is phone content, even a list or an empty agenda.
+        assertTrue(PhoneContentPolicy.isLinkContentExchange("messages", """{"action":"list"}""", null))
         assertTrue(PhoneContentPolicy.isLinkContentExchange("messages", """{"action":"read"}""", null))
-        assertFalse(PhoneContentPolicy.isLinkContentExchange("calendar", "{}", """{"events":[]}"""))
+        assertTrue(PhoneContentPolicy.isLinkContentExchange("calendar", "{}", """{"events":[]}"""))
         assertTrue(
             PhoneContentPolicy.isLinkContentExchange(
                 "calendar",
@@ -358,8 +372,10 @@ class ContextV3HygieneTest {
         )
         assertTrue(PhoneContentPolicy.isLinkContentExchange("calendar", """{"details":true}""", null))
 
-        assertTrue(PhoneContentPolicy.isLinkContentTrigger("message_played", false))
-        assertTrue(PhoneContentPolicy.isLinkContentTrigger("Briefing", false))
+        // D-9: trigger kind alone never marks link content; only the untrusted-block
+        // presence does here — phone marks ride on TurnInput.SystemTrigger.contentOrigin.
+        assertFalse(PhoneContentPolicy.isLinkContentTrigger("message_played", false))
+        assertFalse(PhoneContentPolicy.isLinkContentTrigger("Briefing", false))
         assertTrue(PhoneContentPolicy.isLinkContentTrigger("reminder", hasUntrusted = true))
         assertFalse(PhoneContentPolicy.isLinkContentTrigger("reminder", hasUntrusted = false))
         assertFalse(PhoneContentPolicy.isLinkContentTrigger(null, hasUntrusted = false))

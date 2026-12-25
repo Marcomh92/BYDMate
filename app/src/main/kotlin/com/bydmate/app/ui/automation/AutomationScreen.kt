@@ -60,10 +60,18 @@ import com.bydmate.app.ui.theme.BydTheme
 
 @Composable
 fun AutomationScreen(
-    viewModel: AutomationViewModel = hiltViewModel()
+    viewModel: AutomationViewModel = hiltViewModel(),
+    openReminders: Boolean = false,
+    onConsumeOpenReminders: () -> Unit = {},
 ) {
     val colors = BydTheme.colors
     var tab by rememberSaveable { mutableStateOf(AutomationTab.RULES) }
+    LaunchedEffect(openReminders) {
+        if (openReminders) {
+            tab = AutomationTab.REMINDERS
+            onConsumeOpenReminders()
+        }
+    }
     Column(
         modifier = Modifier
             .fillMaxSize()

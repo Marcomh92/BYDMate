@@ -107,7 +107,16 @@ class ProposalAnchoringP13Test {
             val ref = registerMessageProposal(conversation)
             assertEquals("x1", ref)
             val handler = RecordingMessageHandler()
-            val tool = ConfirmTool(ProposalHandlers(setOf(handler)))
+            val tool = ConfirmTool(
+                com.bydmate.app.assistant.fakes.fakeWriteRunner(
+                    ProposalHandlers(setOf(handler)),
+                    settings = harness.settings,
+                    stage = harness.stage,
+                    engine = dagger.Lazy { harness.engine },
+                    bridge = dagger.Lazy { harness.bridge },
+                    scope = harness.scope,
+                ),
+            )
             var chimes = 0
             var anchoredAtChime = false
             val deliverer = SystemTurnDeliverer(
@@ -209,7 +218,16 @@ class ProposalAnchoringP13Test {
             }
             val cancelledRef = gate.registry.byRef(ref)!!.ref!!
             val handler = RecordingMessageHandler()
-            val tool = ConfirmTool(ProposalHandlers(setOf(handler)))
+            val tool = ConfirmTool(
+                com.bydmate.app.assistant.fakes.fakeWriteRunner(
+                    ProposalHandlers(setOf(handler)),
+                    settings = harness.settings,
+                    stage = harness.stage,
+                    engine = dagger.Lazy { harness.engine },
+                    bridge = dagger.Lazy { harness.bridge },
+                    scope = harness.scope,
+                ),
+            )
             val presentedTurnId = checkNotNull(gate.registry.byRef(ref)!!.presentedTurnId)
             val confirmResult = tool.execute(
                 validatedArgs(tool, """{"proposal":"$cancelledRef"}"""),
@@ -256,7 +274,7 @@ class ProposalAnchoringP13Test {
     }
 
     @Test
-    fun `superseded proposal can no longer anchor`() = runTest {
+    fun `older proposal can no longer anchor once a newer one is registered`() = runTest {
         val harness = P2Harness()
         harness.bridge.attachSession(harness.port)
         try {
@@ -266,7 +284,10 @@ class ProposalAnchoringP13Test {
             val second = registerMessageProposal(conversation, targetKey = "route:thread-2")
             assertEquals("x1", first)
             assertEquals("x2", second)
-            assertEquals(ProposalState.SUPERSEDED, gate.registry.byRef(first)!!.state)
+            // D-8: registering the newer proposal supersedes nothing yet; the older one
+            // simply stops being the latest unresolved proposal, so it can no longer anchor.
+            assertEquals(ProposalState.SHOWN, gate.registry.byRef(first)!!.state)
+            assertEquals(second, gate.registry.latestUnresolved()?.ref)
 
             var chimes = 0
             val deliverer = SystemTurnDeliverer(
@@ -343,7 +364,10 @@ class ProposalAnchoringP13Test {
 
     @Test
     fun `engine expiry uses its injected clock, not created-at stamps`() = runTest {
-        val harness = P13EngineHarness()
+        // Explicit no-gap: this test isolates expiry against the injected clock. The
+        // production gap (the harness default) would hold the second briefing (D-3),
+        // which has its own coverage elsewhere.
+        val harness = P13EngineHarness(gapMs = 0L)
         val headNow = harness.now
         val phoneAheadMs = headNow + 10 * 60_000L
 
@@ -378,8 +402,11 @@ class ProposalAnchoringP13Test {
         harness.now += 121_000L
         harness.engine.tick()
         assertTrue(
-            "expired by the engine clock on tick: ${harness.traceText()}",
-            harness.traceText().contains("expired"),
+            "expired by the engine clock on tick: ${harness.engine.diagnostics.snapshot()}",
+            harness.engine.diagnostics.snapshot().any {
+                it is InitiativeDecision.Dropped &&
+                    it.id == "briefing-stale" && it.reason == DropReason.EXPIRED
+            },
         )
         assertEquals(
             "the stale briefing was never delivered",

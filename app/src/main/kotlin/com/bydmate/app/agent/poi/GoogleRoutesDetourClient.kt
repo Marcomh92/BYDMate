@@ -62,10 +62,11 @@ class GoogleRoutesDetourClient @Inject constructor(private val http: OkHttpClien
      * (a point across water, a closed road), not a failure. A failure is the [Result]'s exception.
      *
      * A non-null [departureEpochMs] (Section 4.4.4) asks Routes for a traffic-aware estimate at
-     * that departure time. When the backend rejects it (an HTTP error or an unusable answer,
-     * [MapBadAnswer]) the request is retried once without a departure time and the leg reports
-     * [MeasuredLeg.trafficNow]; a leg measured with the accepted departure time reports false. A
-     * network failure is returned as is and is not retried here, so the caller's budget is not
+     * that departure time. When the backend rejects it with a 400 (how it refuses a departure
+     * time), a 5xx or an unusable answer ([MapBadAnswer]) the request is retried once without a
+     * departure time and the leg reports [MeasuredLeg.trafficNow]; any other 4xx answer is not
+     * retried here (CAL-14), and a leg measured with the accepted departure time reports false.
+     * A network failure is returned as is and is not retried here, so the caller's budget is not
      * doubled by a dead connection.
      */
     suspend fun measure(
@@ -78,12 +79,17 @@ class GoogleRoutesDetourClient @Inject constructor(private val http: OkHttpClien
         if (apiKey.isBlank()) return@withContext Result.failure(IOException("Maps Platform key required in settings"))
         if (departureEpochMs == null) return@withContext measureOnce(origin, destination, via, apiKey, null)
         val requested = measureOnce(origin, destination, via, apiKey, departureEpochMs)
-        if (requested.isSuccess || requested.exceptionOrNull() !is MapBadAnswer) {
-            requested
-        } else {
+        val rejected = requested.exceptionOrNull() as? MapBadAnswer
+        if (rejected != null && rejected.mayBeAboutDeparture()) {
             measureOnce(origin, destination, via, apiKey, null)
+        } else {
+            requested
         }
     }
+
+    /** False for the 4xx answers that dropping the departure time cannot change. */
+    private fun MapBadAnswer.mayBeAboutDeparture(): Boolean =
+        message == HTTP_BAD_REQUEST || !ROUTES_HTTP_4XX.matches(message.orEmpty())
 
     @Suppress("TooGenericExceptionCaught") // any failure of the timed request falls back to current traffic
     private suspend fun measureOnce(
@@ -166,7 +172,19 @@ class GoogleRoutesDetourClient @Inject constructor(private val http: OkHttpClien
 
     private companion object {
         const val TAG = "GoogleRoutesDetour"
+        const val HTTP_BAD_REQUEST = "HTTP 400"
         const val FIELD_MASK = "routes.duration,routes.distanceMeters,routes.polyline.encodedPolyline"
         val JSON = "application/json; charset=utf-8".toMediaType()
     }
 }
+
+/**
+ * True when this Routes failure is a final HTTP 4xx answer (`MapBadAnswer` carries
+ * `HTTP <code>`) that must not be retried until the inputs change (CAL-14). A request timeout
+ * (408) and a rate limit (429) pass with time, so they are not final.
+ */
+internal fun Throwable?.isRoutesClientError(): Boolean =
+    this is MapBadAnswer && ROUTES_HTTP_4XX.matches(message.orEmpty()) && message !in ROUTES_PASSING_4XX
+
+private val ROUTES_HTTP_4XX = Regex("""HTTP 4\d\d""")
+private val ROUTES_PASSING_4XX = setOf("HTTP 408", "HTTP 429")

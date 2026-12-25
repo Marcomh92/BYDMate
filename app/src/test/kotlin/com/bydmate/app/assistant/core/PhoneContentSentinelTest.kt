@@ -77,9 +77,12 @@ class PhoneContentSentinelTest {
             ),
         )
 
+        // D-9: EarlierTodayStore drops OMITTED exchanges entirely — nothing is persisted,
+        // not even the marker.
         val storedText = prefs.values.values.joinToString("\n") { it?.toString().orEmpty() }
         assertFalse("sentinel reached the voice preferences: $storedText", storedText.contains(sentinel))
-        assertTrue("the marker must be what persisted", storedText.contains(PhoneContentPolicy.OMITTED))
+        assertFalse("the marker itself must not persist either: $storedText", storedText.contains(PhoneContentPolicy.OMITTED))
+        assertTrue("no earlier-today entry is kept", store.entries(1_785_000_000_000L).isEmpty())
         assertFalse(store.promptBlock(1_785_000_000_000L).contains(sentinel))
     }
 
@@ -180,10 +183,14 @@ class PhoneContentSentinelTest {
                 wallClock = { 1_785_000_000_000L },
             )
             val recorder = SessionTranscriptRecorder(store, clock = { 5_000L })
+            // D-9 (investigator verdict): real producers mark third-party blocks with
+            // ContentOrigin.THIRD_PARTY (BriefingComposer does when untrustedBlocks exist);
+            // an unmarked CAR turn would record the reply verbatim, so mark it here.
             val input = TurnInput.SystemTrigger(
                 text = "briefing",
                 kind = "briefing",
                 untrustedBlocks = listOf(sentinel),
+                contentOrigin = ContentOrigin.THIRD_PARTY,
             )
             recorder.onTurn(input, output(sentinel), "s1", "chain9")
 

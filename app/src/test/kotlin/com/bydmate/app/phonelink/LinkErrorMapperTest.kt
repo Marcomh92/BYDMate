@@ -134,6 +134,15 @@ class LinkErrorMapperTest {
     }
 
     @Test
+    fun `a refusal for a missing notification action keeps its reason`() {
+        for (reason in listOf(ContractNames.REASON_NO_REPLY_ACTION, ContractNames.REASON_NO_MARK_READ_ACTION)) {
+            val failure = LinkErrorMapper.map(error(ContractNames.ERROR_NOT_ALLOWED, reason))
+            assertEquals(LinkStatus.FAILED, failure.status)
+            assertEquals(reason, failure.detailReason)
+        }
+    }
+
+    @Test
     fun `an unknown error code is treated as failed`() {
         val failure = LinkErrorMapper.map(error("totally_new_code"))
         assertEquals(LinkStatus.FAILED, failure.status)
@@ -158,16 +167,34 @@ class LinkErrorMapperTest {
             for (reason in reasons) {
                 val failure = LinkErrorMapper.map(error(code, reason, retryAfterMs = 100))
                 assertFalse("code=$code reason=$reason must not yield not_allowed", failure.status.wire == "not_allowed")
-                // detailReason must be a contract wire value or the canonical kind, never peer text.
+                // CAL-17: detailReason is a canonical wire value, except that a failure keeps
+                // the phone's unknown detail.reason verbatim so callers can branch on it.
                 val detail = failure.detailReason
                 if (detail != null) {
                     assertTrue(
-                        "detailReason '$detail' for code=$code reason=$reason leaks peer text",
-                        detail in WIRE_VALUES,
+                        "detailReason '$detail' for code=$code reason=$reason is neither canonical nor the kept input",
+                        detail in WIRE_VALUES ||
+                            ((failure.status == LinkStatus.FAILED || failure.status == LinkStatus.PHONE_UNAVAILABLE) &&
+                                detail == reason),
                     )
                 }
             }
         }
+    }
+
+    @Test
+    fun `unavailable keeps an unknown phone reason verbatim and names the notification hint`() {
+        // CAL-17/IOP-04: unavailable no longer drops a reason outside the LP.9 pair. A known
+        // phone-side problem still gets its way-out hint; an unknown one gets none invented.
+        val lost = LinkErrorMapper.map(error(ContractNames.ERROR_UNAVAILABLE, "notification_access_lost"))
+        assertEquals(LinkStatus.PHONE_UNAVAILABLE, lost.status)
+        assertEquals("notification_access_lost", lost.detailReason)
+        assertTrue(lost.hint.orEmpty().contains("Notification access"))
+
+        val future = LinkErrorMapper.map(error(ContractNames.ERROR_UNAVAILABLE, "future_reason"))
+        assertEquals(LinkStatus.PHONE_UNAVAILABLE, future.status)
+        assertEquals("future_reason", future.detailReason)
+        assertNull(future.hint)
     }
 
     @Test
@@ -190,6 +217,7 @@ class LinkErrorMapperTest {
             "busy", "failed", "outcome_unknown", "internal",
             "no_reply_action", "link_rejected", "rate_limited", "no_mark_read_action", "read_only_calendar",
             "not_organizer", "has_attendees", "no_sim", "radio_off", "radio_error", "timeout", "no_session",
+            "series_not_synced", "series_has_exceptions", "series_has_rdate", "calendar_not_synced",
         )
     }
 }

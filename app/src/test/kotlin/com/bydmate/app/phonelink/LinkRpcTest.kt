@@ -98,6 +98,19 @@ class LinkRpcTest {
     }
 
     @Test
+    fun `L7 a capability that is off or unsupported on the phone does not read as not connected`() = runTest {
+        stubStatus(status)
+        val off = failureOf(rpc.call(ContractNames.CAP_CALLS, Operation.CALL_LOG_QUERY, emptyBody, write = false))
+        val unsupported = failureOf(rpc.call(ContractNames.CAP_SMS, Operation.SMS_SEND, emptyBody, write = true))
+        stubStatus(null)
+        val noSession = failureOf(rpc.call(ContractNames.CAP_CALLS, Operation.CALL_LOG_QUERY, emptyBody, write = false))
+
+        assertTrue(off.hint.orEmpty(), off.hint.orEmpty().contains("switched off on the phone"))
+        assertTrue(unsupported.hint.orEmpty(), unsupported.hint.orEmpty().contains("Update BYDMate Link"))
+        assertTrue(noSession.hint.orEmpty(), noSession.hint.orEmpty().contains("isn't connected"))
+    }
+
+    @Test
     fun `ready capability passes the response through and a null capability skips the gate`() = runTest {
         stubStatus(status)
         val body = JsonValue.Obj(mapOf("threads" to JsonValue.Arr(emptyList())))
@@ -253,6 +266,36 @@ class LinkRpcTest {
         )
         val outcome = rpc.call(ContractNames.CAP_CALENDAR, Operation.CALENDAR_DELETE, emptyBody, write = true)
         assertEquals(LinkStatus.NOT_ORGANIZER, failureOf(outcome).status)
+    }
+
+    @Test
+    fun `CAL-17 update answered series_has_exceptions keeps the reason and its hint`() = runTest {
+        // Through the real request path (not only the mapper): a calendar.update answered
+        // with failed/series_has_exceptions surfaces that detail.reason verbatim with the
+        // way-out hint, so the caller can tell the driver to edit the series on the phone.
+        stubStatus(
+            status.copy(
+                capabilities = status.capabilities +
+                    (ContractNames.CAP_CALENDAR to CapabilityInfo(1, CapabilityStatus.READY)),
+            ),
+        )
+        coEvery { client.request(any(), any()) } returns SessionReply.Error(
+            ContractError(
+                code = ContractNames.ERROR_FAILED,
+                detail = JsonValue.Obj(
+                    mapOf(ContractNames.F_REASON to JsonValue.Str(ContractNames.REASON_SERIES_HAS_EXCEPTIONS)),
+                ),
+            ),
+        )
+        val outcome = rpc.call(ContractNames.CAP_CALENDAR, Operation.CALENDAR_UPDATE, emptyBody, write = true)
+        val failure = failureOf(outcome)
+        assertEquals(LinkStatus.FAILED, failure.status)
+        assertEquals("series_has_exceptions", failure.detailReason)
+        assertTrue(
+            "known calendar refusals carry the way out: ${failure.hint}",
+            failure.hint.orEmpty().contains("phone"),
+        )
+        coVerify(exactly = 1) { client.request(Operation.CALENDAR_UPDATE, any()) }
     }
 
     @Test

@@ -297,6 +297,36 @@ class CarSignalsTrackerTest {
     }
 
     @Test
+    fun `H2 a sleep hole between samples resets the drive clock although off and start share a stamp`() {
+        val tracker = tracker()
+        tracker.onIgnition(IgnitionTransition(IgnitionEdge.START, at(8)))
+        tracker.onTick(tick(at(8), speed = 60))
+        tracker.onTick(tick(at(8, 1), speed = 60))
+        tracker.onTick(tick(at(8, 2), speed = 60))
+
+        // The unit slept; after waking the off and the start are reported with one wall time.
+        tracker.onIgnition(IgnitionTransition(IgnitionEdge.OFF, at(11)))
+        tracker.onIgnition(IgnitionTransition(IgnitionEdge.START, at(11)))
+        tracker.onTick(tick(at(11), speed = 60))
+
+        assertEquals("yesterday evening's drive must not count", 0L, tracker.current().driveMillis)
+        tracker.onTick(tick(at(11, 1), speed = 60))
+        assertEquals(60_000L, tracker.current().driveMillis)
+    }
+
+    @Test
+    fun `H2 a hole just short of fifteen minutes keeps the drive clock`() {
+        val tracker = tracker()
+        tracker.onIgnition(IgnitionTransition(IgnitionEdge.START, at(8)))
+        tracker.onTick(tick(at(8), speed = 60))
+        tracker.onTick(tick(at(8, 1), speed = 60))
+
+        tracker.onTick(tick(at(8, 16) - 1L, speed = 60))
+
+        assertEquals("one more capped sample", 120_000L, tracker.current().driveMillis)
+    }
+
+    @Test
     fun `reverse gear and belt and soc mirror the latest tick`() {
         val tracker = tracker()
         tracker.onTick(tick(at(8), gear = 2, seatbeltFL = 1, soc = 73))

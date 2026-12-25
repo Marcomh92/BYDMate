@@ -13,6 +13,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -417,6 +419,7 @@ private fun AdbStep(state: WelcomeUiState, viewModel: WelcomeViewModel) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AutoStartStep(state: WelcomeUiState, viewModel: WelcomeViewModel) {
     val colors = BydTheme.colors
@@ -554,10 +557,12 @@ private fun AutoStartStep(state: WelcomeUiState, viewModel: WelcomeViewModel) {
                     Text(state.importStatus ?: stringResource(R.string.welcome_loading_default), color = colors.textSecondary, fontSize = 14.sp)
                 }
             } else {
-                Row(
+                // The right column is narrow on a phone, so the actions wrap onto the next line
+                // instead of squeezing the assistant button past the screen edge.
+                FlowRow(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     OutlinedButton(
                         onClick = { viewModel.prevStep() },
@@ -596,7 +601,7 @@ private fun AutoStartStep(state: WelcomeUiState, viewModel: WelcomeViewModel) {
                             contentColor = colors.onAccent,
                         ),
                         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
-                        modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                        modifier = Modifier.heightIn(min = 48.dp),
                     ) {
                         Text(
                             stringResource(R.string.welcome_setup_assistant),

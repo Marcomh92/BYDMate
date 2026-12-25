@@ -1,11 +1,12 @@
 package com.bydmate.app.assistant.initiative
 
 import com.bydmate.app.assistant.cards.CardSpec
+import com.bydmate.app.assistant.core.ContentOrigin
 import com.bydmate.app.assistant.core.TurnInput
 
 /** Initiative priority (Section 4.8.2): P1 is the driver's own, P2 is proactive. */
 enum class InitiativePriority {
-    /** Reminders and automatic message reading: never dropped (AV-21). */
+    /** Reminders and automatic message reading: no drop rule applies (AV-21), only a set deadline. */
     P1,
 
     /** Proactive items: briefing, leave-time, running late, break, closing time, weather, arrival summary. */
@@ -87,7 +88,10 @@ data class Initiative(
     val offer: InitiativeOffer? = null,
     val card: CardSpec? = null,
     val createdAtMs: Long = 0L,
-    /** P2 deadline in wall-clock ms; null lets the engine apply the kind default. */
+    /**
+     * Deadline on the phone-aligned clock; the engine drops the item once it passed, a P1 item
+     * too. Null lets the engine apply the kind default to a P2 item and keeps a P1 item forever.
+     */
     val expiresAtMs: Long? = null,
     /** Dedupe key per kind and entity (Section 4.8.4); null or blank disables dedupe. */
     val dedupeKey: String? = null,
@@ -95,8 +99,28 @@ data class Initiative(
     val lateByMs: Long? = null,
     /** Opaque app-created proposal ref (`x<n>`); also taken from [offer]. */
     val proposalRef: String? = null,
-    /** True for arrive/park reminders: their navigation-guidance hold is capped at 20 s (Section 4.5.6). */
+    /**
+     * Legacy arrive/park flag. Ignored by the engine: every initiative shares the universal
+     * 20 s navigation-prompt hold cap (D-2). Kept so existing callers still compile.
+     */
     val capNavigationHold: Boolean = false,
+    /**
+     * Earliest `SystemClock.elapsedRealtime` instant the engine may deliver this item (D-3); it
+     * is held with reason `deferred` until then. Null means no caller defer.
+     */
+    val deferUntilElapsedMs: Long? = null,
+    /**
+     * Unified alert identity across phases of one event (D-3): "Leave in 10 minutes" and
+     * "Time to leave" for the same event share it, so they count as one alert toward the
+     * per-drive maximum and never block each other, and a newer pending one replaces the older.
+     * The maximum falls back to [dedupeKey], then [id].
+     */
+    val alertKey: String? = null,
+    /**
+     * Owner's freshness guard checked right before the item speaks (and by
+     * [InitiativeEngine.revalidate]); false settles the item as dropped with reason `stale`.
+     */
+    val isStillValid: (() -> Boolean)? = null,
     /**
      * "Earlier reminder: …" spoken/recorded text when a pending P1 reminder is delivered at the
      * next start after the car was off (Section 4.5.6); null keeps [text]. The phrase catalog
@@ -110,9 +134,25 @@ data class Initiative(
      * recorded SYSTEM turn (Section 4.6.4); [text], [triggerText] and [delivery] are unused.
      */
     val readOut: InitiativeReadOut? = null,
+    /** Provenance of the initiative's content (D-9); car-originated unless a producer marks phone content. */
+    val origin: ContentOrigin = ContentOrigin.CAR,
+    /** True for an alert that is worthless later: the gap between P2 alerts never holds it. */
+    val isTimeCritical: Boolean = false,
+    /**
+     * Called when the engine dropped the queued item unspoken although it was still wanted
+     * (expired, stale, car off or skipped at delivery), so the producer can release its "already
+     * given" mark and offer it again. Never called for a refused [InitiativeEngine.submit], a
+     * replaced or cancelled item, or a drop the driver or a limit asked for. Runs with the engine
+     * lock released.
+     */
+    val onDropped: (() -> Unit)? = null,
 ) {
-    /** True when the phrase asks something and opens a listening window after its audio. */
-    val asksQuestion: Boolean get() = offer != null || text.trimEnd().endsWith("?")
+    /**
+     * True when the phrase asks something and opens a listening window after its audio. A
+     * question ends in `?`, or in the Arabic or full-width question mark (plan MSG-21).
+     */
+    val asksQuestion: Boolean
+        get() = offer != null || text.trimEnd().let { it.isNotEmpty() && it.last() in QUESTION_MARKS }
 
     /**
      * Builds the SYSTEM turn recorded and spoken for this initiative. Attributes are copied so
@@ -131,6 +171,17 @@ data class Initiative(
             composed = delivery == InitiativeDeliveryMode.COMPOSED,
             asksQuestion = asksQuestion,
             untrustedBlocks = untrustedBlocks,
+            contentOrigin = contentOrigin,
         )
     }
+
+    /**
+     * Effective content origin (D-9): the explicit [origin], with a message read-out always
+     * phone content by construction (its spoken phrase carries sender and message text).
+     */
+    val contentOrigin: ContentOrigin
+        get() = if (readOut != null) ContentOrigin.PHONE.merge(origin) else origin
 }
+
+/** Question marks that end a spoken question: ASCII `?`, Arabic `؟` (U+061F) and full-width `？` (U+FF1F). */
+private val QUESTION_MARKS: Set<Char> = setOf('?', '\u061F', '\uFF1F')

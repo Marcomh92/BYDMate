@@ -10,30 +10,24 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.BatteryChargingFull
 import androidx.compose.material.icons.outlined.Bolt
@@ -41,13 +35,17 @@ import androidx.compose.material.icons.outlined.DirectionsCar
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Route
 import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarDefaults
+import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
-import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -56,21 +54,25 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.hilt.navigation.compose.hiltViewModel
-import com.bydmate.app.R
 import androidx.navigation.NavDestination
 import androidx.navigation.NavDestination.Companion.hierarchy
 import androidx.navigation.NavHostController
@@ -78,8 +80,7 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
+import com.bydmate.app.R
 import com.bydmate.app.data.docs.ChangelogBadgePolicy
 import com.bydmate.app.data.local.LocalePreferences
 import com.bydmate.app.data.local.entity.TripEntity
@@ -87,9 +88,9 @@ import com.bydmate.app.data.repository.SettingsRepository
 import com.bydmate.app.diagnostics.Trace
 import com.bydmate.app.diagnostics.TraceArea
 import com.bydmate.app.service.UpdateChecker
+import com.bydmate.app.ui.automation.AutomationScreen
 import com.bydmate.app.ui.charges.ChargesPeriod
 import com.bydmate.app.ui.charges.ChargesScreen
-import com.bydmate.app.ui.automation.AutomationScreen
 import com.bydmate.app.ui.components.BydModalHeader
 import com.bydmate.app.ui.dashboard.DashboardScreen
 import com.bydmate.app.ui.docs.ChangelogScreen
@@ -111,6 +112,10 @@ import com.bydmate.app.ui.trips.TripPeriod
 import com.bydmate.app.ui.trips.TripsScreen
 import com.bydmate.app.ui.welcome.WelcomeScreen
 import com.bydmate.app.ui.yearinreview.YearInReviewScreen
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 
 // M3 NavigationBar only sets a default minimum of 80 dp, so an explicit height lowers it; each
 // item centres its 32 dp indicator and label in that height, keeping at least 4 dp above and below.
@@ -293,28 +298,24 @@ fun AppNavigation(
     var pendingSettingsDestination by remember { mutableStateOf<SettingsDestination?>(null) }
 
     val colors = BydTheme.colors
-    if (useRail) {
-        Row(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(colors.navyDark)
-                .systemBarsPadding()
-        ) {
-            if (!hideBottomBar) {
+    val showMenu = !hideBottomBar
+    val selectTab: (Screen) -> Unit = { screen ->
+        Trace.event(TraceArea.USER, "tab", "to" to screen.route)
+        switchTab(screen.route)
+    }
+    // One tree for both menus: the content keeps its place, so an open page survives a
+    // split-screen resize that moves the menu from the side to the bottom.
+    Surface(color = colors.navyDark, modifier = Modifier.fillMaxSize()) {
+        Row(modifier = if (useRail) Modifier.systemBarsPadding() else Modifier) {
+            if (useRail && showMenu) {
                 AppNavigationRail(
                     currentDestination = currentDestination,
                     showSettingsBadge = showUpdateBadge,
-                    onSelect = { screen ->
-                        Trace.event(TraceArea.USER, "tab", "to" to screen.route)
-                        switchTab(screen.route)
-                    },
+                    onSelect = selectTab,
                 )
             }
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxHeight()
-            ) {
+            Column(modifier = Modifier.weight(1f).fillMaxHeight()) {
+                val hasBottomBar = !useRail && showMenu
                 AppNavHost(
                     navController = navController,
                     startDestination = startDestination!!,
@@ -329,76 +330,74 @@ fun AppNavigation(
                     onSetPendingSettingsDestination = { pendingSettingsDestination = it },
                     showUpdateBadge = showUpdateBadge,
                     onMarkChangelogSeen = markChangelogSeen,
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .windowInsetsPadding(
+                            // The bottom bar covers the bottom inset itself.
+                            if (hasBottomBar) {
+                                WindowInsets.systemBars.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)
+                            } else {
+                                WindowInsets.systemBars
+                            },
+                        ),
                 )
-            }
-        }
-    } else {
-        // Grows past NavBarHeight only once a large text size makes the label too tall for it.
-        // The bar pads itself by its bottom window inset inside this height, so the inset is added on top.
-        val density = LocalDensity.current
-        val navBarHeight = maxOf(
-            NavBarHeight,
-            with(density) { MaterialTheme.typography.labelMedium.lineHeight.toDp() } + NavBarItemChrome,
-        ) + with(density) { NavigationBarDefaults.windowInsets.getBottom(density).toDp() }
-
-        Scaffold(
-            containerColor = colors.navyDark,
-            bottomBar = {
-                if (!hideBottomBar) {
-                    NavigationBar(
-                        modifier = Modifier.height(navBarHeight),
-                        containerColor = colors.navBarBackground
-                    ) {
-                        Screen.entries.forEach { screen ->
-                            NavigationBarItem(
-                                icon = {
-                                    NavTabIconBox(
-                                        icon = screen.icon,
-                                        contentDescription = stringResource(screen.labelRes),
-                                        showDot = showUpdateBadge && screen == Screen.Settings,
-                                    )
-                                },
-                                label = {
-                                    Text(
-                                        stringResource(screen.labelRes),
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                },
-                                selected = currentDestination?.hierarchy?.any { it.route == screen.route } == true,
-                                onClick = {
-                                    Trace.event(TraceArea.USER, "tab", "to" to screen.route)
-                                    switchTab(screen.route)
-                                },
-                                colors = NavigationBarItemDefaults.colors(
-                                    selectedIconColor = colors.accentGreen,
-                                    selectedTextColor = colors.accentGreen,
-                                    unselectedIconColor = colors.navInactive,
-                                    unselectedTextColor = colors.navInactive,
-                                    indicatorColor = colors.navIndicator
-                                )
-                            )
-                        }
-                    }
+                if (hasBottomBar) {
+                    AppNavigationBottomBar(
+                        currentDestination = currentDestination,
+                        showSettingsBadge = showUpdateBadge,
+                        onSelect = selectTab,
+                    )
                 }
             }
-        ) { paddingValues ->
-            AppNavHost(
-                navController = navController,
-                startDestination = startDestination!!,
-                switchTab = switchTab,
-                pendingTripsPeriod = pendingTripsPeriod,
-                onSetPendingTripsPeriod = { pendingTripsPeriod = it },
-                pendingTripDetail = pendingTripDetail,
-                onSetPendingTripDetail = { pendingTripDetail = it },
-                pendingChargesPeriod = pendingChargesPeriod,
-                onSetPendingChargesPeriod = { pendingChargesPeriod = it },
-                pendingSettingsDestination = pendingSettingsDestination,
-                onSetPendingSettingsDestination = { pendingSettingsDestination = it },
-                showUpdateBadge = showUpdateBadge,
-                onMarkChangelogSeen = markChangelogSeen,
-                modifier = Modifier.padding(paddingValues),
+        }
+    }
+}
+
+@Composable
+private fun AppNavigationBottomBar(
+    currentDestination: NavDestination?,
+    showSettingsBadge: Boolean,
+    onSelect: (Screen) -> Unit,
+) {
+    val colors = BydTheme.colors
+    // Grows past NavBarHeight only once a large text size makes the label too tall for it.
+    // The bar pads itself by its bottom window inset inside this height, so the inset is added on top.
+    val density = LocalDensity.current
+    val navBarHeight = maxOf(
+        NavBarHeight,
+        with(density) { MaterialTheme.typography.labelMedium.lineHeight.toDp() } + NavBarItemChrome,
+    ) + with(density) { NavigationBarDefaults.windowInsets.getBottom(density).toDp() }
+
+    NavigationBar(
+        modifier = Modifier.height(navBarHeight),
+        containerColor = colors.navBarBackground
+    ) {
+        Screen.entries.forEach { screen ->
+            NavigationBarItem(
+                icon = {
+                    NavTabIconBox(
+                        icon = screen.icon,
+                        contentDescription = stringResource(screen.labelRes),
+                        showDot = showSettingsBadge && screen == Screen.Settings,
+                    )
+                },
+                label = {
+                    Text(
+                        stringResource(screen.labelRes),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                },
+                selected = currentDestination?.hierarchy?.any { it.route == screen.route } == true,
+                onClick = { onSelect(screen) },
+                colors = NavigationBarItemDefaults.colors(
+                    selectedIconColor = colors.accentGreen,
+                    selectedTextColor = colors.accentGreen,
+                    unselectedIconColor = colors.navInactive,
+                    unselectedTextColor = colors.navInactive,
+                    indicatorColor = colors.navIndicator
+                )
             )
         }
     }
@@ -547,6 +546,7 @@ private fun AppNavHost(
     onMarkChangelogSeen: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    var openAutomationReminders by remember { mutableStateOf(false) }
     NavHost(
         navController = navController,
         startDestination = startDestination,
@@ -624,7 +624,12 @@ private fun AppNavHost(
                 onConsumePendingPeriod = { onSetPendingChargesPeriod(null) },
             )
         }
-        composable(Screen.Automation.route) { AutomationScreen() }
+        composable(Screen.Automation.route) {
+            AutomationScreen(
+                openReminders = openAutomationReminders,
+                onConsumeOpenReminders = { openAutomationReminders = false },
+            )
+        }
         composable(Screen.Settings.route) {
             SettingsScreen(
                 onNavigateToAgentChat = { navController.navigate("agent_chat") },
@@ -638,6 +643,10 @@ private fun AppNavHost(
                 },
                 onOpenAssistantSetup = {
                     navController.navigate(ROUTE_ASSISTANT_SETUP) { launchSingleTop = true }
+                },
+                onOpenAutomationReminders = {
+                    openAutomationReminders = true
+                    switchTab(Screen.Automation.route)
                 },
                 pendingDestination = pendingSettingsDestination,
                 onConsumePendingDestination = { onSetPendingSettingsDestination(null) },

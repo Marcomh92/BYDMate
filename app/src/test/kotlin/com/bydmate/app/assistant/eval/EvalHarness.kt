@@ -17,14 +17,33 @@ import com.bydmate.app.assistant.cards.ListCardRow
 import com.bydmate.app.assistant.cards.PortDetailUpgrader
 import com.bydmate.app.assistant.core.AssistantBudgets
 import com.bydmate.app.assistant.core.AssistantSettings
+import com.bydmate.app.agent.CarPassportStore
+import com.bydmate.app.assistant.core.ActiveCallSource
 import com.bydmate.app.assistant.core.ContextAssembler
 import com.bydmate.app.assistant.core.Conversation
 import com.bydmate.app.assistant.core.ConversationStore
-import com.bydmate.app.assistant.core.DriverMemorySource
+import com.bydmate.app.assistant.core.EarlierTodayStore
+import com.bydmate.app.assistant.memory.MemoryStore
+import com.bydmate.app.assistant.safety.ProposalState
+import com.bydmate.app.assistant.safety.isV3Write
+import com.bydmate.app.assistant.services.CapabilityAvailabilityResolver
+import com.bydmate.app.data.nativestack.VehicleKind
+import com.bydmate.app.data.nativestack.VehicleKindMonitor
+import com.bydmate.app.di.AssistantModule
+import kotlinx.coroutines.flow.MutableStateFlow
 import com.bydmate.app.assistant.core.ConversationEvent
 import com.bydmate.app.assistant.core.ConversationEvents
+import com.bydmate.app.assistant.core.ActiveCall
 import com.bydmate.app.assistant.core.LiveContext
 import com.bydmate.app.assistant.core.LiveContextProvider
+import com.bydmate.app.assistant.core.PhoneContentAccess
+import com.bydmate.app.assistant.core.UnreadThreadsSource
+import com.bydmate.app.assistant.core.UpcomingEventsSource
+import com.bydmate.app.assistant.ports.PhoneContentEvictionPort
+import com.bydmate.app.assistant.ports.PhoneLinkStatePort
+import com.bydmate.app.assistant.ports.PhoneLinkStatus
+import com.bydmate.app.assistant.capabilities.calendar.CalendarEventMapper
+import com.bydmate.app.assistant.entities.Provenance
 import com.bydmate.app.assistant.core.RouteSummary
 import com.bydmate.app.assistant.core.SurfaceAnchor
 import com.bydmate.app.assistant.core.SurfaceRequest
@@ -52,12 +71,14 @@ import com.bydmate.app.assistant.safety.ActionTarget
 import com.bydmate.app.assistant.tools.Tool
 import com.bydmate.app.assistant.tools.ToolExecutor
 import com.bydmate.app.assistant.tools.ToolRegistry
+import com.bydmate.app.assistant.testkit.FakePhoneTimeSource
 import com.bydmate.app.assistant.testkit.FakeScreen
 import com.bydmate.app.data.remote.OpenRouterClient
 import com.bydmate.app.voice.VoiceLanguage
 import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
+import java.time.ZoneId
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import okhttp3.OkHttpClient
@@ -456,11 +477,13 @@ class EvalSession(
     stripPolicy: LlmStripPolicy,
     reasoningEffort: String = "minimal",
     val settingsConfig: EvalSettingsConfig = EvalSettingsConfig(),
+    /** Offline canned-model seam (W-19): a scripted client replaces the live route client. */
+    llmOverride: LlmClient? = null,
 ) {
     val ports = EvalPorts()
     val screen = FakeScreen()
     val settings: AssistantSettings = evalSettings(settingsConfig)
-    val llm: LlmClient = evalLlmClient(route, stripPolicy, reasoningEffort)
+    val llm: LlmClient = llmOverride ?: evalLlmClient(route, stripPolicy, reasoningEffort)
     val tools: List<Tool> = evalTools(ports, settings)
     val registry: ToolRegistry = ToolRegistry(tools.toSet()).also {
         // Persisted capability snapshot (AV-08/AV-22): the v3 tools are offered from the
@@ -474,6 +497,12 @@ class EvalSession(
      * [defaultEvalLiveContext].
      */
     var liveContextOverride: LiveContext? = null
+
+    /**
+     * Active-call knob for `<context call>` (W-19 TST-2): null (the default) reports no active
+     * call; a case preset sets it (name + start on the eval clock) before its first turn.
+     */
+    var activeCallOverride: ActiveCall? = null
 
     /** The live context the next turn will report. */
     fun liveContext(): LiveContext = liveContextOverride ?: defaultEvalLiveContext()
@@ -497,14 +526,51 @@ class EvalSession(
     private val store: ConversationStore
     private val engine: AssistantEngine
 
+    // W-19 TST-1: ONE clock and zone (Fri 2026-12-18 08:00 Europe/Amsterdam, EvalV3Clock)
+    // shared by the context assembler, the conversation store, the turn runner and every
+    // fake (FakePorts already pins its tools to the same EvalV3Clock). The wall clock is
+    // fixed, never System.currentTimeMillis, so `<context time>` and System[1] agree with
+    // the calendar/message fixtures on every run date.
+    internal val evalPhoneTime = FakePhoneTimeSource.of(
+        { EvalV3Clock.T0 },
+        ZoneId.of(EvalV3Clock.ZONE),
+    )
+
+    private val assembler: ContextAssembler
+
     init {
-        val assembler = ContextAssembler(
+        // W-19 TST-2: the assembler comes from the production DI provider, so a new or
+        // re-wired context seam in AssistantModule breaks the eval instead of drifting. Only
+        // the seams' backends are fakes: seeded memory, events (production
+        // CalendarEventMapper), unread threads, link state, the active-call knob and the
+        // persisted capability snapshot (shared with the registry).
+        assembler = AssistantModule.provideContextAssembler(
             settings = settings,
-            memory = DriverMemorySource { ports.memory.promptBlock() },
+            memory = mockk<MemoryStore> { every { promptBlock() } answers { ports.memory.promptBlock() } },
+            earlierToday = EarlierTodayStore(null),
             screenState = screen,
-            carPassportProvider = { "" },
+            carPassportStore = mockk<CarPassportStore> { every { current() } returns "" },
+            vehicleKind = mockk<VehicleKindMonitor> { every { kind } returns MutableStateFlow(VehicleKind.UNKNOWN) },
+            upcomingEvents = evalUpcomingEventsSource(ports),
+            unreadThreads = UnreadThreadsSource { evalUnreadThreads(ports) },
+            phoneLink = PhoneLinkStatePort {
+                if (ports.v3State.linkConnected) PhoneLinkStatus.CONNECTED else PhoneLinkStatus.OFF
+            },
+            activeCall = ActiveCallSource { activeCallOverride },
+            availability = mockk<CapabilityAvailabilityResolver> {
+                every { snapshot() } returns settingsConfig.capabilities
+            },
+            phoneTime = evalPhoneTime,
+            phoneContent = PhoneContentAccess(settings, PhoneContentEvictionPort { }),
         )
-        val store = ConversationStore(settings = settings, screenState = screen, assembler = assembler)
+        val store = ConversationStore(
+            settings = settings,
+            screenState = screen,
+            assembler = assembler,
+            wallClock = { EvalV3Clock.T0 },
+            resolveCapabilities = { settingsConfig.capabilities },
+            onSessionStart = { registry.updateAvailability(it) },
+        )
         this.store = store
         val factory = com.bydmate.app.assistant.cards.EntityCardFactory(routes = ports.routeStatus)
         engine = AssistantEngine(
@@ -517,9 +583,32 @@ class EvalSession(
                 settings = settings,
                 defaultCardPolicy = DefaultCardPolicy(factory = factory),
                 liveContext = LiveContextProvider { liveContext() },
+                wallClock = { EvalV3Clock.T0 },
                 memory = ports.memory,
             ),
         )
+    }
+
+    /** Frozen System[0] of the live conversation (created if needed), for offline pins. */
+    internal fun system0Text(): String =
+        (store.acquire().systemMessages.firstOrNull()?.content).orEmpty()
+
+    /** Frozen System[1] of the live conversation (created if needed), for offline pins. */
+    internal fun system1Text(): String =
+        (store.acquire().systemMessages.getOrNull(1)?.content).orEmpty()
+
+    /**
+     * The `<context …/>` line the next turn would send (fixed eval clock, live context and
+     * entity store), for offline pins of the next/unread/phone/call items (W-19 TST-2).
+     */
+    internal fun contextLineNow(): String {
+        val conversation = store.acquire()
+        return assembler.turnMessage(
+            input = com.bydmate.app.assistant.core.TurnDriverInput.Utterance(""),
+            live = liveContext(),
+            nowMs = EvalV3Clock.T0,
+            entities = conversation.entityStore,
+        ).lineSequence().first()
     }
 
     /** Every turn this session ran, in order (metrics and default-card accounting for the report). */
@@ -790,6 +879,7 @@ class EvalSession(
         val conversation = store.current() ?: return
         val turnId = output.turnId ?: return
         recordProposalPresentations(conversation, output)
+        finishSpokenQuestions(output)
         recordSurfacePresentations(conversation, turnId, output)
         recordSpokenSingles(conversation, turnId, output)
         output.pendingDial?.let { dial ->
@@ -810,6 +900,24 @@ class EvalSession(
         output.surfaces.filterIsInstance<SurfaceRequest.Show>()
             .mapNotNull { it.card as? ConfirmationCard }
             .forEach { card -> conversation.gate.markShown(card.action, card.target) }
+    }
+
+    /**
+     * Production mirror of `AssistantVoiceBridge.finishPendingQuestions` (D-5): the spoken
+     * question of every v3 write proposal of a completed turn counts as presented and finished,
+     * which opens the answer window the next turn's `confirm` is judged in. Without it every
+     * voice `confirm` in the eval answers `not_presented`.
+     */
+    private fun finishSpokenQuestions(output: TurnOutput) {
+        if (output.outcome != TurnOutcome.COMPLETED) return
+        val gate = output.capabilityScope?.gate ?: return
+        output.confirmationProposals.forEach { proposal ->
+            val ref = proposal.ref ?: return@forEach
+            if (!proposal.action.isV3Write || proposal.state != ProposalState.SHOWN) return@forEach
+            val atMs = gate.nowMs()
+            gate.registry.onQuestionPresented(ref, atMs)
+            gate.registry.onQuestionFinished(ref, atMs)
+        }
     }
 
     private fun recordSurfacePresentations(
@@ -939,6 +1047,46 @@ class EvalSession(
         private const val NANOS_PER_MS = 1_000_000L
     }
 }
+
+/**
+ * `<context next>` source (W-19 TST-2): the seeded phone-calendar events of [ports] mapped
+ * through the production [CalendarEventMapper] into the caller's entity store, exactly as
+ * production `CalendarService.upcoming(nowMs, store)` does; without a store it returns empty
+ * (production cannot allocate refs outside a conversation), and a down link holds nothing.
+ */
+internal fun evalUpcomingEventsSource(ports: EvalPorts): UpcomingEventsSource =
+    object : UpcomingEventsSource {
+        override fun upcoming(nowMs: Long): List<Entity.Event> = emptyList()
+
+        override fun upcoming(nowMs: Long, store: com.bydmate.app.assistant.entities.EntityStore): List<Entity.Event> {
+            if (!ports.v3State.linkConnected) return emptyList()
+            val names = ports.calendarPort.calendarsList.associate { it.calendarId to it.name }
+            // As CalendarService does: the event behind a rendered ref is stored, so tools resolve it.
+            return ports.calendarPort.events.map { phone ->
+                CalendarEventMapper.map(phone, names[phone.calendarId], store, turnId = 0L).also(store::put)
+            }
+        }
+    }
+
+/** `<context unread>` source (W-19 TST-2): seeded unread threads, oldest first, no bodies. */
+internal fun evalUnreadThreads(ports: EvalPorts): List<Entity.Thread> =
+    ports.v3State.threads
+        .filter { it.state == "not played" }
+        .sortedBy { it.lastAtMs }
+        .map { seed ->
+            Entity.Thread(
+                ref = seed.ref,
+                level = EntityLevel.DETAIL,
+                provenance = Provenance("messages", "messages_inbox", 0L),
+                sender = if (seed.group) seed.groupTitle.orEmpty() else seed.sender,
+                app = seed.appLabel,
+                isGroup = seed.group,
+                unreadCount = seed.messages.size,
+                lastAtMs = seed.lastAtMs,
+                state = seed.state,
+                messages = emptyList(),
+            )
+        }
 
 /**
  * Settings backed by an in-memory prefs map: English, cards on, proactive memory on, brief

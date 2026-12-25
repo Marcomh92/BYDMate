@@ -68,6 +68,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.bydmate.app.R
 import com.bydmate.app.agent.CheckStatus
 import com.bydmate.app.agent.LlmConnectionResolver
@@ -80,6 +82,8 @@ import com.bydmate.app.data.automation.GoogleMultistopMode
 import com.bydmate.app.data.automation.RouteNavigatorUris
 import com.bydmate.app.diagnostics.Trace
 import com.bydmate.app.diagnostics.TraceArea
+import com.bydmate.app.phonelink.LinkState
+import com.bydmate.app.phonelink.protocol.ContractNames
 import com.bydmate.app.ui.components.bydSwitchColors
 import com.bydmate.app.ui.setup.SetupSecondaryButton
 import com.bydmate.app.ui.theme.BydTheme
@@ -134,6 +138,10 @@ private fun primaryKeyBlank(state: SettingsUiState, primaryId: String): Boolean 
  * [activeSubpage] (a `SettingsSearchIndex.SUBPAGE_ASSISTANT_*` id, or null for the main page) so
  * search results and deep links land on the right page; navigation reports the new id through
  * [onSelectSubpage].
+ *
+ * The main page's phone-link section card and each phone-dependent subpage explain that phone
+ * features need the separate BYDMate Link app paired, show the link/capability status in place
+ * and open the Phone link page for pairing (SET-09).
  */
 @Composable
 internal fun VoiceSettingsContent(
@@ -148,7 +156,25 @@ internal fun VoiceSettingsContent(
     paneScrollState: ScrollState? = null,
 ) {
     val context = LocalContext.current
+    val linkModel: AssistantV3LinkViewModel = hiltViewModel()
+    val linkCapabilities by linkModel.capabilities.collectAsStateWithLifecycle()
+    val linkState by linkModel.linkState.collectAsStateWithLifecycle()
     val page = AssistantPage.forSubpage(activeSubpage) ?: AssistantPage.MAIN
+    val phoneCapabilities = listOf(
+        ContractNames.CAP_CALENDAR,
+        ContractNames.CAP_MESSAGES,
+        ContractNames.CAP_CALLS,
+    )
+    val anyPhoneReady = phoneCapabilities.any { phoneCapabilityReady(linkState, linkCapabilities, it) }
+    val anyPhoneActive = phoneCapabilities.any { phoneCapabilityActive(linkState, linkCapabilities, it) }
+    val readyCapability = phoneCapabilities.firstOrNull {
+        phoneCapabilityReady(linkState, linkCapabilities, it)
+    }
+    val phoneStatus = phoneCapabilityReason(
+        linkState,
+        linkCapabilities,
+        readyCapability ?: ContractNames.CAP_CALENDAR,
+    )
 
     // A subpage id from another section (or a stale link) must not trap the single-pane back button.
     LaunchedEffect(activeSubpage) {
@@ -197,6 +223,8 @@ internal fun VoiceSettingsContent(
         }
     }
 
+    val openPhoneLink: () -> Unit = { openPage(AssistantPage.PHONE_LINK) }
+
     when (page) {
         AssistantPage.MAIN -> {
             AssistantStatusCard(
@@ -229,6 +257,15 @@ internal fun VoiceSettingsContent(
                 onClick = { openPage(AssistantPage.MORE) },
             )
             SectionHeader(text = stringResource(R.string.settings_v3_nav_section_title))
+            PhoneLinkRequirementCard(
+                title = stringResource(R.string.settings_v3_assistant_requirement_title),
+                ready = anyPhoneReady,
+                active = anyPhoneActive,
+                status = phoneStatus,
+                onOpenPhoneLink = { openPage(AssistantPage.PHONE_LINK) },
+                explanation = stringResource(R.string.settings_v3_assistant_requirement_hint),
+                showSetupHelp = linkState is LinkState.Unpaired,
+            )
             AssistantNavRow(
                 title = stringResource(R.string.settings_v3_nav_phone_link_title),
                 hint = stringResource(R.string.settings_v3_nav_phone_link_hint),
@@ -312,21 +349,25 @@ internal fun VoiceSettingsContent(
             state = state,
             viewModel = viewModel,
             onBack = { openPage(AssistantPage.MAIN) },
+            onOpenPhoneLink = openPhoneLink,
         )
         AssistantPage.MESSAGES -> AssistantMessagesPage(
             state = state,
             viewModel = viewModel,
             onBack = { openPage(AssistantPage.MAIN) },
+            onOpenPhoneLink = openPhoneLink,
         )
         AssistantPage.CALLS -> AssistantCallsPage(
             state = state,
             viewModel = viewModel,
             onBack = { openPage(AssistantPage.MAIN) },
+            onOpenPhoneLink = openPhoneLink,
         )
         AssistantPage.PROACTIVE -> AssistantProactivePage(
             state = state,
             viewModel = viewModel,
             onBack = { openPage(AssistantPage.MAIN) },
+            onOpenPhoneLink = openPhoneLink,
         )
     }
 }

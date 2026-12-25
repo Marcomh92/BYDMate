@@ -29,9 +29,11 @@ private fun invalid(message: String): Nothing = throw ValidationError(message)
  * Validates raw JSON tool arguments against a [ToolSchema] before the tool runs (Section 4.6).
  *
  * Enforces required fields, types, enums, inclusive numeric ranges, array item limits and
- * maxLength. Strings over maxLength are truncated only on a field whose schema opted in to
- * truncation; every other over-length string is rejected with a hint naming the field and limit.
- * Each hint is a single precise English sentence naming the problem parameter or rule.
+ * maxLength, and rejects object properties the schema does not define at the root and in nested
+ * objects, with a hint naming the unknown parameter. Strings over maxLength are truncated only
+ * on a field whose schema opted in to truncation; every other over-length string is rejected
+ * with a hint naming the field and limit. Each hint is a single precise English sentence naming
+ * the problem parameter or rule.
  */
 object ToolValidator {
 
@@ -56,6 +58,11 @@ object ToolValidator {
     private fun validateObject(node: ObjectNode, raw: JSONObject, path: String?): ValidatedArgs {
         val values = LinkedHashMap<String, Any>()
         val truncated = LinkedHashSet<String>()
+        val unknown = raw.keys().asSequence().filter { it !in node.properties }.sorted().firstOrNull()
+        if (unknown != null) {
+            val unknownPath = if (path == null) unknown else "$path.$unknown"
+            invalid("Unknown parameter \"$unknownPath\".")
+        }
         for ((name, fieldNode) in node.properties) {
             val fieldPath = if (path == null) name else "$path.$name"
             if (!raw.has(name) || raw.isNull(name)) {

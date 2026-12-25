@@ -21,6 +21,33 @@ enum class EventStatus(val wire: String) {
     CANCELLED("cancelled"),
 }
 
+/**
+ * The driver's status in a calendar event as the phone reported it (LP.9 `self_status`),
+ * mirrored here so the assistant entities do not depend on the phonelink domain (CAL-05).
+ */
+enum class SelfStatus(val wire: String) {
+    /** The driver is the organizer. */
+    ORGANIZER("organizer"),
+
+    /** The driver accepted an invitation from someone else. */
+    ACCEPTED("accepted"),
+
+    /** The driver tentatively accepted an invitation from someone else. */
+    TENTATIVE("tentative"),
+
+    /** The driver declined an invitation from someone else. */
+    DECLINED("declined"),
+
+    /** The driver was invited and has not answered. */
+    INVITED("invited"),
+
+    /** No status reported. */
+    NONE("none"),
+
+    /** A status this app does not know. */
+    OTHER("other"),
+}
+
 /** Where an entity came from: the tool that produced it, its backend, and the turn it was registered in. */
 data class Provenance(
     val tool: String,
@@ -226,22 +253,53 @@ sealed interface Entity {
         val leaveByMs: Long? = null,
         /** Travel minutes used for [leaveByMs]; null when unknown. */
         val travelMin: Int? = null,
+        /** The driver's status in the event as the phone reported it; null when not known. */
+        val selfStatus: SelfStatus? = null,
+        /**
+         * True when the phone reported an organizer, even one without a name (CAL-05). When
+         * true, [organizerIsDriver] is authoritative: a reported non-driver organizer makes the
+         * event third-party even if [selfStatus] is [SelfStatus.ORGANIZER].
+         */
+        val organizerKnown: Boolean = false,
     ) : Entity {
         init {
             require(ref.kind == EntityKind.EVENT) { "an event entity requires an e ref" }
         }
 
         /**
-         * True for the driver's own events (Section 4.4.3): organized by the driver, or without
-         * other attendees. Only own events show their title, place and leave-by in `<context next>`.
+         * True when the event's organizer is the driver. A reported organizer that is not the
+         * driver wins even when [selfStatus] is [SelfStatus.ORGANIZER]; [selfStatus] only decides
+         * while the organizer's self-ness is unknown (no organizer reported).
          */
-        val isOwnEvent: Boolean get() = organizerIsDriver || attendees.isEmpty()
+        val isOrganizedByDriver: Boolean
+            get() = organizerIsDriver || (!organizerKnown && selfStatus == SelfStatus.ORGANIZER)
 
         /**
-         * True when someone else organized the event, so its fields are third-party text
-         * (Section 4.4.7): results including such an event carry `untrusted:true`.
+         * True when anything on the event shows someone other than the driver is involved: a
+         * reported organizer (with or without a name), a listed or only counted attendee, or a
+         * driver status of invited, accepted, tentative or declined. Names are never required:
+         * the phone omits them for email-only people.
          */
-        val isThirdParty: Boolean get() = !organizerIsDriver && (!organizerName.isNullOrBlank() || attendees.isNotEmpty())
+        private val hasOtherPeople: Boolean
+            get() = organizerKnown || !organizerName.isNullOrBlank() || organizerContactRef != null ||
+                attendees.isNotEmpty() || attendeeCount > 0 ||
+                selfStatus == SelfStatus.INVITED || selfStatus == SelfStatus.ACCEPTED ||
+                selfStatus == SelfStatus.TENTATIVE || selfStatus == SelfStatus.DECLINED
+
+        /**
+         * True for the driver's own events (CAL-05): organized by the driver, or with no sign
+         * that anyone else is involved. Only own events show their title, place and leave-by
+         * in `<context next>`.
+         */
+        val isOwnEvent: Boolean get() = isOrganizedByDriver || !hasOtherPeople
+
+        /**
+         * True when someone other than the driver organized the event or is involved, so its
+         * fields are third-party text (CAL-05, Section 4.4.7): results including such an event
+         * carry `untrusted:true`. An event whose organizer is not the driver is third party
+         * whatever names are present.
+         */
+        val isThirdParty: Boolean get() = !isOrganizedByDriver && hasOtherPeople
 
         /** True when the event has a physical place: not online, with coordinates or location text. */
         val isLocated: Boolean get() = !online && (lat != null && lon != null || !location.isNullOrBlank())
@@ -254,6 +312,7 @@ sealed interface Entity {
     /**
      * A reminder `r<n>` (Section 4.5): [text] as the driver said it, the model-facing [trigger]
      * (e.g. `arriving home`, `today 17:00`) and optional [where] (e.g. `phone calendar`).
+     * [rowId] is the stored row, carried onto the card's buttons only; it is never shown to the model.
      */
     data class Reminder(
         override val ref: EntityRef,
@@ -262,6 +321,7 @@ sealed interface Entity {
         val text: String,
         val trigger: String,
         val where: String? = null,
+        val rowId: Long? = null,
     ) : Entity {
         init {
             require(ref.kind == EntityKind.REMINDER) { "a reminder entity requires an r ref" }

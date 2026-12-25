@@ -22,8 +22,10 @@ class ContextAssemblerTest {
             screenState = null,
             powertrainProvider = { Powertrain.ELECTRIC },
             carPassportProvider = { "" },
-            wallClock = { fixedDayMs },
-            timeZone = utc,
+            phoneTime = com.bydmate.app.assistant.testkit.FakePhoneTimeSource.of(
+                { fixedDayMs },
+                java.time.ZoneId.of(utc.id),
+            ),
         )
 
     @Test
@@ -105,8 +107,10 @@ class ContextAssemblerTest {
             earlierToday = earlier,
             powertrainProvider = { Powertrain.ELECTRIC },
             carPassportProvider = { "" },
-            wallClock = { fixedDayMs },
-            timeZone = utc,
+            phoneTime = com.bydmate.app.assistant.testkit.FakePhoneTimeSource.of(
+                { fixedDayMs },
+                java.time.ZoneId.of(utc.id),
+            ),
         )
 
         assertTrue(
@@ -517,8 +521,10 @@ class ContextAssemblerTest {
             settings = AssistantSettings(prefs),
             powertrainProvider = { Powertrain.ELECTRIC },
             carPassportProvider = { "" },
-            wallClock = { fixedDayMs },
-            timeZone = utc,
+            phoneTime = com.bydmate.app.assistant.testkit.FakePhoneTimeSource.of(
+                { fixedDayMs },
+                java.time.ZoneId.of(utc.id),
+            ),
             capabilitiesProvider = { CapabilityAvailability(calendar = true, messages = true, linkCalls = true) },
         )
         val system0 = assembler.sessionSystem(nowMs = fixedDayMs).system0

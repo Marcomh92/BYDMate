@@ -1,8 +1,11 @@
 package com.bydmate.app.di
 
 import android.content.Context
+import android.os.SystemClock
 import com.bydmate.app.assistant.AssistantEngine
 import com.bydmate.app.assistant.core.AssistantSettings
+import com.bydmate.app.assistant.core.PhoneContentAccess
+import com.bydmate.app.assistant.core.PhoneContentKind
 import com.bydmate.app.assistant.core.ProactiveBriefing
 import com.bydmate.app.assistant.core.ScreenState
 import com.bydmate.app.assistant.core.TurnTrace
@@ -19,16 +22,21 @@ import com.bydmate.app.assistant.signals.CallStatePort
 import com.bydmate.app.assistant.signals.CarSignalsFeed
 import com.bydmate.app.assistant.signals.CarSignalsPort
 import com.bydmate.app.assistant.signals.CarSignalsTracker
+import com.bydmate.app.assistant.signals.IgnitionEdge
 import com.bydmate.app.assistant.signals.IgnitionSource
 import com.bydmate.app.assistant.stage.Stage
+import com.bydmate.app.assistant.startup.assistantV3ExceptionHandler
 import com.bydmate.app.assistant.voice.AssistantVoiceBridge
 import com.bydmate.app.data.local.dao.LastStateDao
 import com.bydmate.app.data.loop.SharedAdaptiveLoop
 import com.bydmate.app.data.trips.TripRecorder
+import com.bydmate.app.domain.tracker.TripState
+import com.bydmate.app.domain.tracker.TripTracker
 import com.bydmate.app.navdata.NavGuidanceHub
 import com.bydmate.app.phonelink.LinkClockSync
 import com.bydmate.app.service.AutostartTrace
 import com.bydmate.app.service.BootReceiver
+import com.bydmate.app.voice.TtsEngine
 import com.bydmate.app.voice.VoiceController
 import com.bydmate.app.voice.VoiceEarcon
 import com.bydmate.app.voice.VoiceUiState
@@ -42,6 +50,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import javax.inject.Named
+import javax.inject.Provider
 import javax.inject.Singleton
 
 /**
@@ -54,12 +63,15 @@ import javax.inject.Singleton
 object AssistantV3InitiativeModule {
 
     private const val SCOPE_NAME = "assistantV3InitiativeScope"
+private const val CAR_SIGNALS_SCOPE_NAME = "carSignalsFeed"
 
     /** Coroutine scope of the signal collectors and the 500 ms initiative tick. */
     @Provides
     @Singleton
     @Named(SCOPE_NAME)
-    fun provideInitiativeScope(): CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    fun provideInitiativeScope(@ApplicationContext context: Context): CoroutineScope = CoroutineScope(
+        SupervisorJob() + Dispatchers.Default + assistantV3ExceptionHandler(context, SCOPE_NAME),
+    )
 
     /**
      * The signal feed subscribes to [SharedAdaptiveLoop.samples] itself; `TrackingService`
@@ -67,7 +79,8 @@ object AssistantV3InitiativeModule {
      */
     @Provides
     @Singleton
-    fun provideCarSignalsFeed(loop: SharedAdaptiveLoop): CarSignalsFeed = CarSignalsFeed(loop)
+    fun provideCarSignalsFeed(@ApplicationContext context: Context, loop: SharedAdaptiveLoop): CarSignalsFeed =
+        CarSignalsFeed(loop, exceptionHandler = assistantV3ExceptionHandler(context, CAR_SIGNALS_SCOPE_NAME))
 
     /**
      * Ignition with the trip-semantics `driveReady` (through [TripRecorder.driveReady]) and the
@@ -87,6 +100,9 @@ object AssistantV3InitiativeModule {
         feed: CarSignalsFeed,
         lastStateDao: LastStateDao,
         callState: CallStatePort,
+        tripTrackerProvider: Provider<TripTracker>,
+        engineProvider: Provider<AssistantEngine>,
+        clockSync: LinkClockSync,
         @Named(SCOPE_NAME) scope: CoroutineScope,
     ): IgnitionSource {
         // The port's provider has already called start(scope); touch it so the eager dependency
@@ -104,8 +120,22 @@ object AssistantV3InitiativeModule {
             },
             lastOnAt = { settings.lastOnAtMs() },
             storeLastOn = { atMs -> settings.setLastOnAtMs(atMs) },
+            // D-10: a missing powerState falls back to the same motion evidence TrackingService
+            // uses (`powerState >= 1 || driving`). Resolved lazily so startup constructs no
+            // additional tracker until a snapshot actually lacks powerState.
+            motionEvidence = { tripTrackerProvider.get().state.value == TripState.DRIVING },
+            phoneOffsetMs = { clockSync.state.value.takeIf { it.synced }?.offsetMs },
+            storeLastOffPhone = { atMs -> settings.setLastOffPhoneMs(atMs) },
         )
         source.start(scope, feed, lastStateDao)
+        // MSG-11: unread-message events queued during a drive are phone content; switching the
+        // car off drops them so they never surface in the next drive's first turn (D-1, D-9).
+        // Edges, not the power state: a slept-through off and the wake arrive in one sample.
+        scope.launch {
+            source.edges.collect { transition ->
+                if (transition.edge == IgnitionEdge.OFF) engineProvider.get().clearQueuedMessageEvents()
+            }
+        }
         return source
     }
 
@@ -132,8 +162,11 @@ object AssistantV3InitiativeModule {
     /** AudioManager-backed navigation-guidance and call-audio-mode activity (Section 4.8.3). */
     @Provides
     @Singleton
-    fun provideAudioActivityPort(@ApplicationContext context: Context): AudioActivityPort =
-        AndroidAudioActivityPort(context)
+    fun provideAudioActivityPort(
+        @ApplicationContext context: Context,
+        ttsEngine: TtsEngine,
+    ): AudioActivityPort =
+        AndroidAudioActivityPort(context, ownSpeechPlaying = { ttsEngine.speaking.value })
 
     /** TelecomManager-backed active calls with the hooks P12-U2 completes for link/ringing state. */
     @Provides
@@ -165,10 +198,9 @@ object AssistantV3InitiativeModule {
      * 500 ms loop and event collector in its own scope; a failed QUESTION listening window is
      * reported back through the Stage listener so the engine records `no_listen`.
      *
-     * Clock basis: the engine runs on the phone-aligned [LinkClockSync.phoneNowMs] (plan F-21),
-     * the same clock the briefing composer, both proactive monitors and `TripCompanion` use, so
-     * an app-supplied `createdAtMs`/`expiresAtMs` and the engine's own default expiry, holds,
-     * rate-limit gap and expiry checks all compare instants on one reference.
+     * Clock basis: the engine stamps items on the phone-aligned [LinkClockSync.phoneNowMs] (plan
+     * F-21), the same clock the briefing composer, both proactive monitors and `TripCompanion`
+     * use for `createdAtMs`/`expiresAtMs`, and measures every duration on elapsed real time (D-4).
      */
     @Provides
     @Singleton
@@ -183,12 +215,16 @@ object AssistantV3InitiativeModule {
         signals: CarSignalsPort,
         screenState: ScreenState,
         clockSync: LinkClockSync,
+        phoneContent: PhoneContentAccess,
+        assistantEngine: AssistantEngine,
+        ignition: IgnitionSource,
         @Named(SCOPE_NAME) scope: CoroutineScope,
     ): InitiativeEngine {
         val engine = InitiativeEngine(
             deliverer = deliverer,
             trace = TurnTrace(ActionOrigin.SYSTEM),
             clock = { clockSync.phoneNowMs() },
+            elapsedClock = { SystemClock.elapsedRealtime() },
             maxPerDrive = { settings.proactiveMaxPerDrive() },
             gapMs = { settings.proactiveGapMin() * 60_000L },
             speakRemindersWhenQuiet = { settings.remindersSpeakWhenQuiet() },
@@ -202,12 +238,12 @@ object AssistantV3InitiativeModule {
                         voiceState is VoiceUiState.Listening || voiceState is VoiceUiState.Thinking ||
                         stage.isSpeaking(),
                     callActive = callState.current().busy,
-                    navigationGuidancePlaying = audio.isNavigationGuidancePlaying(),
-                    navigationPromptPlaying = audio.isNavigationPromptPlaying(),
+                    navigationPromptPlaying = audio.navigationPromptSignal().playing,
                     maneuverDistanceMeters = if (nav.active && nav.distanceMeters > 0) nav.distanceMeters else null,
                     reverseGear = signals.current().inReverse,
                     listOrConfirmationVisible = visibleKind == VisibleCardKind.LIST ||
                         visibleKind == VisibleCardKind.CONFIRMATION,
+                    poweringOff = ignition.isPoweringOff(),
                 )
             },
             signals = signals,
@@ -216,7 +252,41 @@ object AssistantV3InitiativeModule {
         stage.addQuestionUnavailableListener { engine.onQuestionListenUnavailable() }
         stage.addQuestionWindowClosedListener { engine.onQuestionWindowClosed() }
         scope.launch { voice.utterances.collect { engine.clearOpenQuestion() } }
+        observePhoneContentRevocation(scope, phoneContent, engine, assistantEngine, stage)
         return engine
+    }
+
+    /**
+     * D-1 revocation path: when a phone content switch turns off, clears the queued `<events>`
+     * of that kind, revalidates the initiative queue so queued calendar-derived briefings, leave
+     * alerts and running-late alerts whose `isStillValid` guard now fails are dropped, and
+     * withdraws any calendar-derived card still on screen or queued for a turn.
+     */
+    private fun observePhoneContentRevocation(
+        scope: CoroutineScope,
+        phoneContent: PhoneContentAccess,
+        engine: InitiativeEngine,
+        assistantEngine: AssistantEngine,
+        stage: Stage,
+    ) {
+        scope.launch {
+            var previous = phoneContent.permissions.value
+            phoneContent.permissions.collect { next ->
+                val prior = previous
+                previous = next
+                var revoked = false
+                var calendarRevoked = false
+                for (kind in PhoneContentKind.entries) {
+                    if (prior.allows(kind) && !next.allows(kind)) {
+                        revoked = true
+                        if (kind == PhoneContentKind.CALENDAR) calendarRevoked = true
+                        assistantEngine.clearQueuedEvents(kind)
+                    }
+                }
+                if (calendarRevoked) stage.withdrawCalendarCards()
+                if (revoked) engine.revalidate()
+            }
+        }
     }
 
     private fun proactiveEnabled(settings: AssistantSettings, kind: InitiativeKind): Boolean = when (kind) {

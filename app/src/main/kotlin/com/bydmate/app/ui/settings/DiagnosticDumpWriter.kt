@@ -9,6 +9,7 @@ import com.bydmate.app.data.local.HistoryImporter
 import com.bydmate.app.data.local.LocalePreferences
 import com.bydmate.app.data.vehicle.DumpDiagExtras
 import com.bydmate.app.diagnostics.DumpDiagnostics
+import com.bydmate.app.diagnostics.LinkLog
 import com.bydmate.app.diagnostics.Trace
 import com.bydmate.app.navdata.NavigatorTextCapture
 import com.bydmate.app.ui.theme.ThemeModeController
@@ -30,6 +31,7 @@ import com.bydmate.app.cluster.voiceCompanionsFromCsv
 import com.bydmate.app.cluster.voiceCompanionsToCsv
 import com.bydmate.app.voice.VoiceJournal
 import com.bydmate.app.voice.VoiceJournalDump
+import com.bydmate.app.voice.redacted
 import com.bydmate.app.voice.TtsGender
 import com.bydmate.app.voice.TtsModelManager
 import com.bydmate.app.voice.online.LastOnlineTtsFailure
@@ -603,7 +605,9 @@ class DiagnosticDumpWriter @Inject @Suppress("LongParameterList") constructor( /
                 }
             }
             try {
-                VoiceJournalDump.lines(voiceJournal.entries.value, AGENT_DUMP_ENTRIES, AGENT_DUMP_ANSWER_CHARS)
+                // Held entries can quote a message or a read-out: the dump is shared like a file.
+                val sessions = voiceJournal.entries.value.map { if (it.held) it.redacted() else it }
+                VoiceJournalDump.lines(sessions, AGENT_DUMP_ENTRIES, AGENT_DUMP_ANSWER_CHARS)
                     .forEach { appendLine(it) }
             } catch (e: Exception) {
                 appendLine("(failed to gather voice journal: ${e.message})")
@@ -1208,6 +1212,13 @@ class DiagnosticDumpWriter @Inject @Suppress("LongParameterList") constructor( /
                     appendLine("(failed to gather navigator text capture)")
                 }
             }
+
+            // Last phone-link activity, available in release builds too (plan LNK-8): state
+            // changes, failures, timings and reason codes, never phone content.
+            appendLine("--- link ---")
+            try {
+                LinkLog.lines().forEach { appendLine(it) }
+            } catch (e: Exception) { appendLine("error: ${e.message}") }
 
             // What the app did before this recording: logcat was cleared when it started.
             appendLine("--- trace ---")

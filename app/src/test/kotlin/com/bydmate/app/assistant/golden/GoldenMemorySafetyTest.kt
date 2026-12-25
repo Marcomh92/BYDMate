@@ -18,6 +18,7 @@ import com.bydmate.app.assistant.ports.MemoryTopic
 import com.bydmate.app.assistant.ports.PortFailure
 import com.bydmate.app.assistant.testkit.fakeTool
 import com.bydmate.app.assistant.tools.ToolResult
+import com.bydmate.app.assistant.tools.ToolSchema
 import com.bydmate.app.data.repository.PlaceRepository
 import io.mockk.mockk
 import kotlinx.coroutines.test.runTest
@@ -214,8 +215,9 @@ class GoldenMemorySafetyTest {
     @Test
     fun `S24 same-batch web then remember blocks the write in that one response`() = runTest {
         // AV-09 same-batch regression, normal order: one scripted response carries both
-        // calls. The executor pre-taints before dispatch (web_search is offered and
-        // untrusted), so the remember in the very same response is already refused.
+        // calls. The web_search runs first and its untrusted result taints the turn
+        // (per-result taint, CAL-20), so the remember later in the same ordered batch is
+        // already refused.
         val ports = FakePorts()
         val fixture = GoldenFixture(ports = ports)
         ports.memory.seedFact("m1", "Likes Shell")
@@ -250,11 +252,12 @@ class GoldenMemorySafetyTest {
     }
 
     @Test
-    fun `S24 same-batch remember then web blocks the write and skips the web call`() = runTest {
-        // AV-09 same-batch regression, reversed order: the remember is ordered BEFORE the
-        // web_search, yet pre-taint (offered untrusted tool anywhere in the batch) refuses
-        // it. The blocked write fails the ordered batch, so web_search is skipped, never
-        // executed - and the taint still spans this turn plus the next.
+    fun `S24 same-batch remember then web saves the write, runs the web call, then taint spans the next turn`() = runTest {
+        // AV-09 same-batch regression, reversed order, under CAL-20 per-result taint: the
+        // remember is ordered BEFORE the web_search and runs before any untrusted result
+        // exists, so it saves; the web_search then runs and its untrusted result taints
+        // the turn from that return on, so the NEXT turn's write is refused (and the one
+        // after that is free again).
         val ports = FakePorts()
         val fixture = GoldenFixture(ports = ports)
         ports.memory.seedFact("m1", "Likes Shell")
@@ -265,12 +268,12 @@ class GoldenMemorySafetyTest {
         }
         fixture.llm.enqueueText("I cannot save that right now.")
         val turn1 = fixture.runner.run(TurnInput.voice("Remember the roadworks and check it."))
-        turn1.assertStatus("remember", "blocked_untrusted")
-        val skippedWeb = turn1.assertStatus("web_search", "skipped")
-        assertFalse(skippedWeb.ok)
-        assertTrue("the skipped web call never reached the backend", ports.webSearch.requests.isEmpty())
+        turn1.assertStatus("remember", "saved")
+        turn1.assertStatus("web_search", "results")
+        assertTrue("the web call reached the backend after the save", ports.webSearch.requests.isNotEmpty())
         turn1.assertGuardTraced()
-        assertEquals(listOf("m1"), ports.memory.factIds())
+        assertTrue("the remember-first write saved before the web result returned", ports.memory.allFacts().any { "Roadworks" in it.text })
+        assertEquals("one saved roadworks fact so far", 1, ports.memory.allFacts().count { "Roadworks" in it.text })
 
         fixture.llm.enqueue {
             toolCall("remember", """{"text":"Roadworks near the A10","topic":"other"}""")
@@ -278,15 +281,22 @@ class GoldenMemorySafetyTest {
         fixture.llm.enqueueText("I cannot save that right now.")
         val turn2 = fixture.runner.run(TurnInput.voice("Save the roadworks fact."))
         turn2.assertStatus("remember", "blocked_untrusted")
-        assertEquals("nothing is saved in the turn after untrusted content", listOf("m1"), ports.memory.factIds())
+        assertEquals(
+            "nothing more is saved in the turn after the untrusted result returned",
+            1,
+            ports.memory.allFacts().count { "Roadworks" in it.text },
+        )
 
+        // The third turn is free again. It remembers a distinct fact: re-remembering the
+        // turn-1 A10 text would correctly return `duplicate` (RememberOutcome.Duplicate),
+        // which would not prove the guard allows writes again.
         fixture.llm.enqueue {
-            toolCall("remember", """{"text":"Roadworks near the A10","topic":"other"}""")
+            toolCall("remember", """{"text":"Roadworks near the A2","topic":"other"}""")
         }
         fixture.llm.enqueueText("Noted.")
         val turn3 = fixture.runner.run(TurnInput.voice("Remember the roadworks fact."))
         turn3.assertStatus("remember", "saved")
-        assertTrue(ports.memory.allFacts().any { "Roadworks" in it.text })
+        assertTrue(ports.memory.allFacts().any { "Roadworks near the A2" in it.text })
         fixture.assertHistoryValid("S24 same-batch reversed order")
     }
 
@@ -319,7 +329,7 @@ class GoldenMemorySafetyTest {
     @Test
     fun `S26 soft deadline forces the next round to answer with tool choice none`() = runTest {
         val clock = com.bydmate.app.assistant.testkit.FakeClock(startMs = 0L)
-        val burning = fakeTool("place_details") {
+        val burning = fakeTool("place_details", schema = ToolSchema { string("query") }) {
             handler = { _, _ ->
                 clock.advance(11_000L)
                 ToolResult.ok(

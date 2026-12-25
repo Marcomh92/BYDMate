@@ -1,6 +1,7 @@
 package com.bydmate.app.assistant.entities
 
 import com.bydmate.app.assistant.core.CalendarDetailLevel
+import com.bydmate.app.assistant.core.ContextSanitizer
 import org.json.JSONArray
 import org.json.JSONObject
 import java.time.Instant
@@ -19,7 +20,9 @@ import java.util.Locale
  * business `phone` trimmed, because a business number is public and the model may read it while
  * calls still resolve a ref inside the service (AV-04). [summary] is the compact `multiple` match
  * shape; [detail] is the `found` / `ref` shape. A field is present only when its value is known.
- * Text fields are the entity text as stored (JSON-escaped), not passed through `ContextSanitizer`.
+ * Text fields are the entity text as stored (JSON-escaped); an event's displayed place is
+ * shortened through [ContextSanitizer.name] while its full location stays on the entity for
+ * geocoding and routing (CAL-02).
  */
 @Suppress("TooManyFunctions") // one model view per entity kind plus its field formatters
 object ModelViews {
@@ -124,35 +127,53 @@ object ModelViews {
     }
 
     /**
-     * Calendar event model view (Section 4.4.2): `ref`, title, `start`/`end` as `Fri 09:30` and
-     * `10:00` (all-day items as `Tue 22 Dec`), `where` or `online:true`, `leave_by`/`travel_min`,
-     * `with` (up to [MAX_EVENT_ATTENDEES] attendee names, plus `+N` when
-     * [Entity.Event.attendeeCount] exceeds the listed names), `organizer` when someone other
-     * than the driver organized it, `calendar`, and the flags `recurring`, `alert_min`,
-     * `status` (when not confirmed), `kind` (`reminder` for a BYDMate reminder) and `notes`
-     * (only with [includeNotes], untrusted).
+     * Calendar event model view (Section 4.4.2) rendered from the one [ProjectedEvent] of the
+     * event's detail level (D-13): `ref`, `start`/`end` as `Fri 09:30` and `10:00` (all-day
+     * items as `Tue 22 Dec`), `where` or `online:true`, `leave_by`/`travel_min`, `with` (up to
+     * [MAX_EVENT_ATTENDEES] attendee names, plus `+N` when [Entity.Event.attendeeCount] exceeds
+     * the listed names), `attendees` (each named attendee with a contact ref, as
+     * `{ref, name}`, in the full detail view so the agent can call one), `organizer` when
+     * someone other than the driver organized it, `calendar`, and the flags `recurring`,
+     * `alert_min`, `status` (when not confirmed), `kind` (`reminder` for a BYDMate reminder)
+     * and `notes` (only when the projection carries them, untrusted).
      *
-     * Detail levels (Section 4.4.1): [CalendarDetailLevel.TIME_PLACE] drops the title and people
-     * (`title`, `with`, `organizer`); [CalendarDetailLevel.BUSY] leaves only the time (`ref`,
-     * `start`, `end`, `all_day`) and drops the place, people, calendar, flags and notes.
-     * Attendee emails and contact numbers are never part of any view. The strings are returned
-     * as the phone stores them (JSON-escaped), not passed through `ContextSanitizer`.
+     * With [includeDate] true (a result window spanning more than one day, CAL-18) a timed
+     * event's `start` (and a different-day `end`) also carries its date, as `Fri 22 Dec 09:30`.
+     *
+     * The detail-level rules live in [CalendarEventProjection]: `time and place` drops the
+     * title and people, `busy` leaves only the time (`ref`, `start`, `end`, `all_day`) and
+     * drops the place, people, calendar, flags and notes. Attendee emails and contact numbers
+     * are never part of any view. The displayed place is shortened through [ContextSanitizer]
+     * (CAL-02); other strings are returned as the phone stores them (JSON-escaped).
      */
     fun eventView(
         event: Entity.Event,
-        detailLevel: CalendarDetailLevel = CalendarDetailLevel.FULL,
-        includeNotes: Boolean = false,
-        zone: ZoneId = ZoneId.systemDefault(),
-    ): JSONObject = JSONObject().apply {
+        detailLevel: CalendarDetailLevel,
+        includeNotes: Boolean,
+        zone: ZoneId,
+        includeDate: Boolean = false,
+    ): JSONObject = projectedEventView(
+        CalendarEventProjection.project(event, detailLevel, zone, includeNotes),
+        includeDate = includeDate,
+    )
+
+    /**
+     * Renders an already projected event as the model view; every surface that shows an event
+     * projects it once through [CalendarEventProjection] and renders that result (D-13).
+     * [includeDate] adds the date to timed start/end texts for a multi-day result window.
+     */
+    fun projectedEventView(projected: ProjectedEvent, includeDate: Boolean = false): JSONObject = JSONObject().apply {
+        val event = projected.event
+        val zone = projected.zone
         put("ref", event.ref.value)
-        put("start", eventStartText(event, zone))
-        eventEndText(event, zone)?.let { put("end", it) }
-        if (detailLevel == CalendarDetailLevel.FULL) put("title", event.title)
-        if (detailLevel != CalendarDetailLevel.BUSY) putEventTimingAndPlace(event, zone)
+        put("start", eventStartText(event, zone, includeDate))
+        eventEndText(event, zone, includeDate)?.let { put("end", it) }
+        projected.title?.let { put("title", it) }
+        if (!projected.isBusyOnly) putEventTimingAndPlace(event, projected, zone)
         if (event.allDay) put("all_day", true)
-        if (detailLevel == CalendarDetailLevel.FULL) putEventPeople(event)
-        if (detailLevel != CalendarDetailLevel.BUSY) putEventMetadata(event)
-        if (includeNotes && detailLevel != CalendarDetailLevel.BUSY) putEventNotes(event)
+        if (projected.detailLevel == CalendarDetailLevel.FULL) putEventPeople(event, projected)
+        if (!projected.isBusyOnly) putEventMetadata(event)
+        projected.notes?.let { put("notes", it) }
     }
 
     /** Flags that describe how the event is tracked rather than when or where it is: omitted at `busy`. */
@@ -164,18 +185,25 @@ object ModelViews {
         if (event.kind == EventItemKind.REMINDER) put("kind", event.kind.wire)
     }
 
-    private fun JSONObject.putEventPeople(event: Entity.Event) {
-        val names = event.attendees.take(MAX_EVENT_ATTENDEES).map { it.name }.filter { it.isNotBlank() }
+    private fun JSONObject.putEventPeople(event: Entity.Event, projected: ProjectedEvent) {
+        val names = projected.attendees.map { it.name }.filter { it.isNotBlank() }
         val total = event.attendeeCount.coerceAtLeast(event.attendees.size)
         val more = total - names.size
         val with = if (more > 0) names + "+$more" else names
         if (with.isNotEmpty()) put("with", JSONArray(with))
-        if (event.organizerIsDriver) return
-        event.organizerName?.trim()?.takeIf { it.isNotEmpty() }?.let { put("organizer", it) }
-    }
-
-    private fun JSONObject.putEventNotes(event: Entity.Event) {
-        event.notes?.trim()?.takeIf { it.isNotEmpty() }?.let { put("notes", it) }
+        val contacts = JSONArray()
+        projected.attendees.forEach { attendee ->
+            val ref = attendee.contactRef ?: return@forEach
+            if (attendee.name.isBlank()) return@forEach
+            contacts.put(
+                JSONObject().apply {
+                    put("ref", ref.value)
+                    put("name", attendee.name)
+                },
+            )
+        }
+        if (contacts.length() > 0) put("attendees", contacts)
+        projected.organizerName?.let { put("organizer", it) }
     }
 
     /** Reminder model view (Appendix A): `ref`, `text`, `trigger` and optional `where`. */
@@ -186,8 +214,8 @@ object ModelViews {
         reminder.where?.trim()?.takeIf { it.isNotEmpty() }?.let { put("where", it) }
     }
 
-    /** Compact message-thread view for the `messages` list (Appendix A). */
-    fun threadSummary(thread: Entity.Thread, zone: ZoneId = ZoneId.systemDefault()): JSONObject = JSONObject().apply {
+    /** Compact message-thread view for the `messages` list (Appendix A), times in [zone]. */
+    fun threadSummary(thread: Entity.Thread, zone: ZoneId): JSONObject = JSONObject().apply {
         put("ref", thread.ref.value)
         put("from", thread.sender)
         put("app", thread.app)
@@ -198,7 +226,7 @@ object ModelViews {
     }
 
     /** Detail view of a thread: the summary fields plus its new messages (`from`, `at`, `text`). */
-    fun threadDetail(thread: Entity.Thread, zone: ZoneId = ZoneId.systemDefault()): JSONObject =
+    fun threadDetail(thread: Entity.Thread, zone: ZoneId): JSONObject =
         threadSummary(thread, zone).apply {
             if (thread.messages.isNotEmpty()) {
                 put(
@@ -218,34 +246,37 @@ object ModelViews {
             }
         }
 
-    /** Summary-level view for `multiple` match rows; the caller passes a summary entity. */
-    fun summary(entity: Entity): JSONObject = when (entity) {
+    /**
+     * Summary-level view for `multiple` match rows; the caller passes a summary entity, the
+     * event's detail level and the phone's calendar [zone] (no defaults: D-13 and D-4).
+     */
+    fun summary(entity: Entity, detailLevel: CalendarDetailLevel, zone: ZoneId): JSONObject = when (entity) {
         is Entity.Place -> placeSummary(entity)
         is Entity.Contact -> contactSummary(entity)
         is Entity.Address -> addressView(entity)
         is Entity.Weather -> weatherView(entity)
-        is Entity.Event -> eventView(entity)
+        is Entity.Event -> eventView(entity, detailLevel, includeNotes = false, zone = zone)
         is Entity.Reminder -> reminderView(entity)
-        is Entity.Thread -> threadSummary(entity)
+        is Entity.Thread -> threadSummary(entity, zone)
     }
 
-    /** Detail-level view for `found` results and `ref` lookups; the caller passes a detail entity. */
-    fun detail(entity: Entity): JSONObject = when (entity) {
+    /** Detail-level view for `found` results and `ref` lookups, with [detailLevel] and [zone]. */
+    fun detail(entity: Entity, detailLevel: CalendarDetailLevel, zone: ZoneId): JSONObject = when (entity) {
         is Entity.Place -> placeDetail(entity)
         is Entity.Contact -> contactDetail(entity)
         is Entity.Address -> addressView(entity)
         is Entity.Weather -> weatherView(entity)
-        is Entity.Event -> eventView(entity)
+        is Entity.Event -> eventView(entity, detailLevel, includeNotes = false, zone = zone)
         is Entity.Reminder -> reminderView(entity)
-        is Entity.Thread -> threadDetail(entity)
+        is Entity.Thread -> threadDetail(entity, zone)
     }
 
     /** `online:true` replaces `where`; `leave_by` and `travel_min` only when known. */
-    private fun JSONObject.putEventTimingAndPlace(event: Entity.Event, zone: ZoneId) {
-        if (event.online) {
+    private fun JSONObject.putEventTimingAndPlace(event: Entity.Event, projected: ProjectedEvent, zone: ZoneId) {
+        if (projected.online) {
             put("online", true)
         } else {
-            event.location?.trim()?.takeIf { it.isNotEmpty() }?.let { put("where", it) }
+            projected.location?.let { put("where", ContextSanitizer.name(it)) }
         }
         event.leaveByMs?.let { put("leave_by", TIME_ONLY.format(Instant.ofEpochMilli(it).atZone(zone))) }
         event.travelMin?.let { put("travel_min", it) }
@@ -253,27 +284,34 @@ object ModelViews {
 
     /**
      * The start text of [event]: `EEE d MMM` in UTC for an all-day item (its `begin_ms` is a
-     * UTC midnight, LP.8), else `EEE HH:mm` in [zone].
+     * UTC midnight, LP.8), else `EEE HH:mm` in [zone], or `EEE d MMM HH:mm` when [includeDate]
+     * is true (a multi-day result window, CAL-18).
      */
-    private fun eventStartText(event: Entity.Event, zone: ZoneId): String {
+    private fun eventStartText(event: Entity.Event, zone: ZoneId, includeDate: Boolean): String {
         val eventZone = if (event.allDay) ZoneOffset.UTC else zone
         val start = Instant.ofEpochMilli(event.startMs).atZone(eventZone)
-        return if (event.allDay) DAY_DATE.format(start) else DAY_TIME.format(start)
+        return when {
+            event.allDay -> DAY_DATE.format(start)
+            includeDate -> DAY_DATE_TIME.format(start)
+            else -> DAY_TIME.format(start)
+        }
     }
 
     /**
      * The end text of [event], or null when it adds nothing: a timed event ending the same day
      * and an all-day item of at most [DAY_MS] (its `end_ms` is the exclusive next UTC midnight
-     * or the same day, LP.8).
+     * or the same day, LP.8). An end on another day carries its date; a longer all-day item
+     * names its last day, the day before the exclusive `end_ms`.
      */
-    private fun eventEndText(event: Entity.Event, zone: ZoneId): String? {
+    private fun eventEndText(event: Entity.Event, zone: ZoneId, includeDate: Boolean): String? {
         val endMs = event.endMs ?: return null
         val eventZone = if (event.allDay) ZoneOffset.UTC else zone
         val start = Instant.ofEpochMilli(event.startMs).atZone(eventZone)
         val end = Instant.ofEpochMilli(endMs).atZone(eventZone)
         return when {
-            event.allDay -> if (endMs - event.startMs <= DAY_MS) null else DAY_DATE.format(end)
+            event.allDay -> if (endMs - event.startMs <= DAY_MS) null else DAY_DATE.format(end.minusDays(1))
             end.toLocalDate() == start.toLocalDate() -> TIME_ONLY.format(end)
+            includeDate -> DAY_DATE_TIME.format(end)
             else -> DAY_TIME.format(end)
         }
     }
@@ -288,5 +326,6 @@ object ModelViews {
 
     private val DAY_TIME: DateTimeFormatter = DateTimeFormatter.ofPattern("EEE HH:mm", Locale.ENGLISH)
     private val DAY_DATE: DateTimeFormatter = DateTimeFormatter.ofPattern("EEE d MMM", Locale.ENGLISH)
+    private val DAY_DATE_TIME: DateTimeFormatter = DateTimeFormatter.ofPattern("EEE d MMM HH:mm", Locale.ENGLISH)
     private val TIME_ONLY: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm", Locale.ENGLISH)
 }

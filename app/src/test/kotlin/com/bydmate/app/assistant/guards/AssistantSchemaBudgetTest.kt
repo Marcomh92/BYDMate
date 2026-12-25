@@ -13,6 +13,7 @@ import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 
 /**
  * Schema budget and provider-safety guard (plan Section 4.6, P1-T1; raised in P14-U2, Section
@@ -141,6 +142,85 @@ class AssistantSchemaBudgetTest {
 
         registry.updateAvailability(CapabilityAvailability(calendar = true, messages = true, linkCalls = true))
         assertEquals("full v3 capabilities offer all 33 tools", ALL_TOOL_NAMES, offeredVoice(registry))
+    }
+
+    @Test
+    fun `Hilt tool set equals the production tool names`() {
+        // TST-12: the budget above measures `realTools(FakePorts())`; this pins that hand-
+        // built list against the real Hilt `@IntoSet` providers in di/**, so a tool added
+        // in production wiring (or dropped from the fake mirror) fails here instead of
+        // silently escaping the 26,000-byte budget. Source scan, like the other guards:
+        // every `@IntoSet` provider returning `: Tool` contributes its pass-through
+        // parameter type (or its constructed type), mapped to the tool `name` literal
+        // declared by that class in the assistant tree.
+        val hiltNames = hiltToolNames()
+        assertEquals("Expected the 33 Hilt-bound tools, got $hiltNames", 33, hiltNames.size)
+        assertEquals(
+            "Hilt @IntoSet tool names diverged from realTools(FakePorts())",
+            allProductionTools().map { it.name }.toSet(),
+            hiltNames,
+        )
+    }
+
+    private fun sourceRoot(): File =
+        listOf(
+            File("app/src/main/kotlin/com/bydmate/app"),
+            File("src/main/kotlin/com/bydmate/app"),
+        ).firstOrNull { it.isDirectory }
+            ?: error("Could not locate main source root from user.dir=${System.getProperty("user.dir")}")
+
+    private fun kotlinFilesUnder(relativeDir: String): List<File> {
+        val dir = File(sourceRoot(), relativeDir)
+        if (!dir.isDirectory) return emptyList()
+        return dir.walkTopDown().filter { file -> file.isFile && file.extension == "kt" }.sortedBy { it.path }.toList()
+    }
+
+    /** Tool class bound by each `@IntoSet ... : Tool` provider in the di package, pass-through or constructed. */
+    private fun hiltToolClasses(): List<String> {
+        val funSignature = Regex("""fun\s+\w+\s*\(([^)]*)\)\s*:\s*([A-Za-z]+)""")
+        val classes = mutableListOf<String>()
+        for (file in kotlinFilesUnder("di")) {
+            val chunks = file.readText(Charsets.UTF_8).split("@IntoSet").drop(1)
+            for (chunk in chunks) {
+                val signature = funSignature.find(chunk)
+                if (signature == null || signature.groupValues[2] != "Tool") continue
+                val fromParams = Regex("""\b(\w+Tool)\b""").find(signature.groupValues[1])?.groupValues?.get(1)
+                // The constructed type only: the provider's own name (provideShowCardTool) also
+                // ends in "Tool" and is followed by "(", so an unanchored body scan would capture
+                // it instead of the ShowCardTool(...) construction in the return expression.
+                val fromBody = (Regex("""=\s*(\w+Tool)\s*\(""").find(chunk)
+                    ?: Regex("""return\s+(\w+Tool)\s*\(""").find(chunk))?.groupValues?.get(1)
+                val toolClass = fromParams ?: fromBody
+                assertTrue("No *Tool class found for @IntoSet provider in ${file.path}", toolClass != null)
+                classes += toolClass!!
+            }
+        }
+        return classes
+    }
+
+    /** Tool `name` literal per tool class, from the last class declaration before each literal. */
+    private fun toolNameByClass(): Map<String, String> {
+        val classDecl = Regex("""\bclass\s+(\w+)""")
+        val nameLiteral = Regex("""override val name(?:: String)?\s*=\s*"([^"]+)"""")
+        val names = mutableMapOf<String, String>()
+        for (file in kotlinFilesUnder("assistant")) {
+            val text = file.readText(Charsets.UTF_8)
+            val declarations = classDecl.findAll(text).map { it.range.first to it.groupValues[1] }.toList()
+            for (literal in nameLiteral.findAll(text)) {
+                val owner = declarations.lastOrNull { it.first < literal.range.first }?.second ?: continue
+                names[owner] = literal.groupValues[1]
+            }
+        }
+        return names
+    }
+
+    private fun hiltToolNames(): Set<String> {
+        val byClass = toolNameByClass()
+        val classes = hiltToolClasses()
+        assertTrue("Hilt tool scan looks vacuous, classes=$classes", classes.size >= 30)
+        return classes.map { toolClass ->
+            byClass[toolClass] ?: error("No tool name literal found for Hilt-bound class $toolClass")
+        }.toSet()
     }
 
     private suspend fun offeredVoice(registry: ToolRegistry): Set<String> =

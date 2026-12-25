@@ -6,6 +6,7 @@ import com.bydmate.app.agent.CarPassportStore
 import com.bydmate.app.agent.LlmConnectionResolver
 import com.bydmate.app.assistant.capabilities.automations.AutomationsTool
 import com.bydmate.app.assistant.capabilities.automations.CreateAutomationTool
+import com.bydmate.app.assistant.capabilities.calendar.effectiveCalendarDetailLevel
 import com.bydmate.app.assistant.capabilities.cardata.CarDataTool
 import com.bydmate.app.assistant.capabilities.cardata.LogChargeTool
 import com.bydmate.app.assistant.capabilities.contacts.ContactDetailsTool
@@ -53,6 +54,8 @@ import com.bydmate.app.assistant.core.ContextAssembler
 import com.bydmate.app.assistant.core.ConversationStore
 import com.bydmate.app.assistant.core.EarlierTodayStore
 import com.bydmate.app.assistant.core.LiveContextProvider
+import com.bydmate.app.assistant.core.PhoneContentAccess
+import com.bydmate.app.assistant.core.PhoneContentKind
 import com.bydmate.app.assistant.core.Powertrain
 import com.bydmate.app.assistant.core.ScreenState
 import com.bydmate.app.assistant.core.SessionTranscriptRecorder
@@ -73,6 +76,7 @@ import com.bydmate.app.assistant.ports.DialerPort
 import com.bydmate.app.assistant.ports.MemoryPort
 import com.bydmate.app.assistant.ports.PlaceSearchPort
 import com.bydmate.app.assistant.ports.PhoneLinkStatePort
+import com.bydmate.app.assistant.ports.PhoneTimeSource
 import com.bydmate.app.assistant.ports.RouteStatusPort
 import com.bydmate.app.assistant.services.CapabilityAvailabilityResolver
 import com.bydmate.app.assistant.services.DeviceLiveContextProvider
@@ -95,6 +99,9 @@ import com.bydmate.app.data.nativestack.VehicleKind
 import com.bydmate.app.data.nativestack.VehicleKindMonitor
 import com.bydmate.app.data.remote.OpenRouterClient
 import com.bydmate.app.data.repository.SettingsRepository
+import com.bydmate.app.phonelink.LinkCalendarCache
+import com.bydmate.app.phonelink.LinkContentGate
+import com.bydmate.app.phonelink.LinkContentHolder
 import com.bydmate.app.ui.assistant.AndroidCardTextProvider
 import com.bydmate.app.ui.assistant.CardWindow
 import com.bydmate.app.ui.overlay.ListeningOverlay
@@ -186,6 +193,8 @@ object AssistantModule {
         phoneLink: PhoneLinkStatePort,
         activeCall: ActiveCallSource,
         availability: CapabilityAvailabilityResolver? = null,
+        phoneTime: PhoneTimeSource,
+        phoneContent: PhoneContentAccess,
     ): ContextAssembler = ContextAssembler(
         settings = settings,
         memory = memory,
@@ -195,11 +204,13 @@ object AssistantModule {
             if (vehicleKind.kind.value == VehicleKind.HYBRID) Powertrain.HYBRID else Powertrain.ELECTRIC
         },
         carPassportProvider = { carPassportStore.current() },
+        phoneTime = phoneTime,
         upcomingEvents = upcomingEvents,
         unreadThreads = unreadThreads,
         phoneLink = phoneLink,
         activeCall = activeCall,
         capabilitiesProvider = { availability?.snapshot() ?: CapabilityAvailability() },
+        phoneContent = phoneContent,
     )
 
     @Provides
@@ -281,8 +292,20 @@ object AssistantModule {
 
     @Provides
     @Singleton
-    fun provideEntityCardFactory(routeStatus: RouteStatusPort, text: CardTextProvider): EntityCardFactory =
-        EntityCardFactory(text = text, routes = routeStatus)
+    fun provideEntityCardFactory(
+        routeStatus: RouteStatusPort,
+        text: CardTextProvider,
+        settings: AssistantSettings,
+        phoneTime: PhoneTimeSource,
+        calendarCache: LinkCalendarCache,
+    ): EntityCardFactory = EntityCardFactory(
+        text = text,
+        routes = routeStatus,
+        zone = { phoneTime.calendarZone() },
+        eventDetail = { event ->
+            effectiveCalendarDetailLevel(settings, event.calendarId, calendarCache.calendars.value)
+        },
+    )
 
     @Provides
     @Singleton
@@ -291,8 +314,18 @@ object AssistantModule {
     /** System confirmation cards built from gate proposals with the same template labels. */
     @Provides
     @Singleton
-    fun provideConfirmationCardFactory(text: CardTextProvider): ConfirmationCardFactory =
-        ConfirmationCardFactory(text)
+    fun provideConfirmationCardFactory(
+        text: CardTextProvider,
+        settings: AssistantSettings,
+        phoneTime: PhoneTimeSource,
+        calendarCache: LinkCalendarCache,
+    ): ConfirmationCardFactory = ConfirmationCardFactory(
+        text = text,
+        zone = { phoneTime.calendarZone() },
+        eventDetail = { event ->
+            effectiveCalendarDetailLevel(settings, event.calendarId, calendarCache.calendars.value)
+        },
+    )
 
     /** Upgrades a summary entity to its detail through the place and contact ports on `show_card`. */
     @Provides
@@ -465,6 +498,10 @@ object AssistantModule {
      * displayed lines at audio start or display time, and the turn's `TurnTrace` when the turn
      * finishes. [recorder] is optional only so wiring tests can call this provider without a
      * store; Hilt always injects the singleton recorder.
+     *
+     * [contentGate] registers the stage as the calendar-kind content holder so switching phone
+     * calendar off withdraws the calendar-derived cards it shows (D-1). It is optional only so
+     * wiring tests can call this provider without a phone-link graph; Hilt always injects it.
      */
     @Provides
     @Singleton
@@ -480,21 +517,31 @@ object AssistantModule {
         liveContext: LiveContextProvider,
         bridge: Provider<AssistantVoiceBridge>,
         recorder: SessionTranscriptRecorder? = null,
-    ): Stage = Stage(
-        settings = settings,
-        speech = speech,
-        cardSurface = cardSurface,
-        scheduler = CoroutineStageScheduler(scope),
-        transcript = transcript,
-        listeningOutput = listeningOutput,
-        callDialer = callDialer,
-        onSurfaceEvent = { event -> bridge.get().onSurfaceEvent(event) },
-        onReplyPresented = { event -> bridge.get().onReplyPresented(event) },
-        liveContext = liveContext,
-        onReplySpoken = { text -> recorder?.onSpokenLine(text) },
-        onStageTrace = { sessionId, trace -> recorder?.onStageTrace(sessionId, trace) },
-        onReplyDisplayed = { text -> recorder?.onDisplayedLine(text) },
-    )
+        contentGate: LinkContentGate? = null,
+    ): Stage {
+        val stage = Stage(
+            settings = settings,
+            speech = speech,
+            cardSurface = cardSurface,
+            scheduler = CoroutineStageScheduler(scope),
+            transcript = transcript,
+            listeningOutput = listeningOutput,
+            callDialer = callDialer,
+            onSurfaceEvent = { event -> bridge.get().onSurfaceEvent(event) },
+            onReplyPresented = { event -> bridge.get().onReplyPresented(event) },
+            liveContext = liveContext,
+            onReplySpoken = { text -> recorder?.onSpokenLine(text) },
+            onStageTrace = { sessionId, trace -> recorder?.onStageTrace(sessionId, trace) },
+            onReplyDisplayed = { text -> recorder?.onDisplayedLine(text) },
+        )
+        contentGate?.register(
+            object : LinkContentHolder {
+                override fun clearLinkContent() = stage.withdrawCalendarCards()
+            },
+            PhoneContentKind.CALENDAR,
+        )
+        return stage
+    }
 
     /**
      * Speech of the Stage over the voice stack's [TtsEngine] queue (Section 4.10). Each message

@@ -2,6 +2,7 @@ package com.bydmate.app.assistant.services
 
 import com.bydmate.app.assistant.AssistantEngine
 import com.bydmate.app.assistant.core.AssistantSettings
+import com.bydmate.app.assistant.core.ContentOrigin
 import com.bydmate.app.assistant.core.ContextAssembler
 import com.bydmate.app.assistant.core.ConversationEvent
 import com.bydmate.app.assistant.core.ListeningHint
@@ -82,6 +83,11 @@ abstract class MessagesServiceHarness {
     protected val submitted: MutableList<Initiative> = Collections.synchronizedList(mutableListOf())
     protected val cancelled: MutableList<String> = Collections.synchronizedList(mutableListOf())
     protected val markReadCalls: MutableList<String> = Collections.synchronizedList(mutableListOf())
+    protected val eventOrigins: MutableList<ContentOrigin> = Collections.synchronizedList(mutableListOf())
+    protected val hiddenRefs: MutableList<String> = Collections.synchronizedList(mutableListOf())
+
+    /** Runs inside the fake engine's `submit`, on the submitting thread. */
+    protected var submitHook: ((Initiative) -> Unit)? = null
 
     protected var wallNow: Long = BASE_MS
     protected lateinit var prefs: FakeSharedPreferences
@@ -99,6 +105,9 @@ abstract class MessagesServiceHarness {
         submitted.clear()
         cancelled.clear()
         markReadCalls.clear()
+        eventOrigins.clear()
+        hiddenRefs.clear()
+        submitHook = null
         wallNow = BASE_MS
         prefs = FakeSharedPreferences()
         settings = AssistantSettings(prefs).also { it.setVoiceLanguage(VoiceLanguage.EN) }
@@ -135,15 +144,18 @@ abstract class MessagesServiceHarness {
         }
         val notifier = mockk<Notifier> {
             every { show(any()) } answers { specs += firstArg<StripSpec>() }
+            every { hideMessageRef(any()) } answers { hiddenRefs += firstArg<String>() }
         }
         val engine = mockk<AssistantEngine> {
             every { recordSurfaceEvent(any()) } answers {
                 events += firstArg<ConversationEvent>().text
+                eventOrigins += firstArg<ConversationEvent>().origin
             }
         }
         val initiatives = mockk<InitiativeEngine> {
             every { submit(any()) } answers {
                 submitted += firstArg<Initiative>()
+                submitHook?.invoke(firstArg<Initiative>())
                 true
             }
             every { cancel(any(), any()) } answers {
@@ -160,7 +172,10 @@ abstract class MessagesServiceHarness {
             engine = Provider { engine },
             initiatives = Provider { initiatives },
             scope = scope,
-            wallClock = { wallNow },
+            phoneTime = com.bydmate.app.assistant.testkit.FakePhoneTimeSource(
+                { wallNow },
+                { java.time.ZoneId.systemDefault() },
+            ),
         )
     }
 
@@ -207,6 +222,19 @@ abstract class MessagesServiceHarness {
     }
 
     protected fun spokenText(): String = speech.allTexts().joinToString(" ")
+
+    /**
+     * MSG-03: [MessagesService] commits played/record/markRead/askReply only from the
+     * `onDrained` passed to `Stage.announceMessageReadOutOutcome`, which the real Stage
+     * fires when the speech queue drains. [FakeStageSpeech] never drains on its own, so a
+     * Play/read-aloud flow must fire the drain on the last handle for the commit to happen.
+     */
+    protected fun fireDrained() {
+        // The engine reports the audio start before the drain; without one nothing was heard.
+        val handle = speech.lastHandle()
+        handle.spokenTexts().indices.forEach(handle::fireStart)
+        handle.fireDrained()
+    }
 }
 
 /** Inbox, strip, backlog and group-mode tests (plan Sections 4.6.1-4.6.3). */
@@ -311,7 +339,7 @@ class MessagesServiceTest : MessagesServiceHarness() {
 
     @Test
     fun `messages at or before the last ignition off raise no strip no event and stay listable`() {
-        settings.setLastOffAtMs(BASE_MS)
+        settings.setLastOffPhoneMs(BASE_MS)
         wallNow = BASE_MS + 5 * 60_000L
         post(
             thread(
@@ -335,7 +363,7 @@ class MessagesServiceTest : MessagesServiceHarness() {
 
     @Test
     fun `a mixed batch only raises the strip for the post off message`() {
-        settings.setLastOffAtMs(BASE_MS)
+        settings.setLastOffPhoneMs(BASE_MS)
         wallNow = BASE_MS + 5 * 60_000L
         post(
             thread(
@@ -407,6 +435,8 @@ class MessagesServiceTest : MessagesServiceHarness() {
 
         // Play on the summary reads every backlog thread aloud.
         spec.onPlay?.invoke()
+        // MSG-03: the backlog threads commit as played only once the read-out drains.
+        fireDrained()
         val spoken = spokenText()
         assertTrue(spoken, spoken.contains("One") && spoken.contains("Two"))
         assertTrue(spoken, spoken.contains("Three"))
@@ -482,6 +512,8 @@ class MessagesServiceReadOutTest : MessagesServiceHarness() {
         val ref = listed().single().ref
 
         assertTrue(service.readAloud(ref))
+        // MSG-03: played/record/markRead/askReply commit on drain, not at Play time.
+        fireDrained()
 
         val spoken = spokenText()
         assertTrue("frame names sender and app: $spoken", spoken.contains("Anna on WhatsApp:"))
@@ -614,6 +646,8 @@ class MessagesServiceReadOutTest : MessagesServiceHarness() {
         val ref = listed().single().ref
 
         assertTrue(service.readAloud(ref))
+        // MSG-03: mark-read is part of the onDrained commit.
+        fireDrained()
         P2Harness.awaitTrue(deadlineMs = 5_000) { markReadCalls.contains("th1") }
     }
 
@@ -625,6 +659,7 @@ class MessagesServiceReadOutTest : MessagesServiceHarness() {
         val ref = listed().single().ref
 
         assertTrue(service.readAloud(ref))
+        fireDrained()
 
         assertEquals("played", listed().single().state)
         assertTrue("canMarkRead false must keep the phone untouched: $markReadCalls", markReadCalls.isEmpty())
@@ -665,6 +700,8 @@ class MessagesServiceReadOutTest : MessagesServiceHarness() {
         // The played event carries the masked text under always too.
         val ref = listed().single().ref
         assertTrue(service.readAloud(ref))
+        // MSG-03: the played event is recorded from the onDrained commit.
+        fireDrained()
         val played = events.single { it.startsWith("message ${ref.value} played") }
         assertTrue(played, played.contains("SENTINEL-ALPHA"))
         assertTrue(played, played.contains("a code"))
@@ -760,8 +797,10 @@ class MessagesServiceReadOutTest : MessagesServiceHarness() {
         val assembler = ContextAssembler(
             settings = settings,
             unreadThreads = UnreadThreadsSource { now -> service.unread(now) },
-            wallClock = { wallNow },
-            timeZone = TimeZone.getTimeZone("UTC"),
+            phoneTime = com.bydmate.app.assistant.testkit.FakePhoneTimeSource.of(
+                { wallNow },
+                java.time.ZoneId.of(TimeZone.getTimeZone("UTC").id),
+            ),
         )
 
         val turn = assembler.turnMessage(TurnInput.voice("Any messages?").driverInput(), nowMs = wallNow)
@@ -778,6 +817,8 @@ class MessagesServiceReadOutTest : MessagesServiceHarness() {
         awaitListed()
         val ref = listed().single().ref
         assertTrue(service.readAloud(ref))
+        // MSG-03: askReply is part of the onDrained commit.
+        fireDrained()
         val reply = submitted.single { it.kind == InitiativeKind.MESSAGE_READING && it.readOut == null }
         assertEquals(ref.value, reply.triggerAttributes["ref"])
 

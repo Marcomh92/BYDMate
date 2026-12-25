@@ -21,12 +21,16 @@ import com.bydmate.app.data.automation.triggers.LeaveDetector
 import com.bydmate.app.data.local.entity.ReminderEntity
 import com.bydmate.app.data.reminders.CalendarChoice
 import com.bydmate.app.data.reminders.ReminderCalendarGateway
+import com.bydmate.app.data.reminders.ReminderCanceller
+import com.bydmate.app.data.reminders.ReminderFixes
+import com.bydmate.app.data.reminders.ReminderInitiativeKeys
 import com.bydmate.app.data.reminders.ReminderKind
 import com.bydmate.app.data.reminders.ReminderRefs
 import com.bydmate.app.data.reminders.ReminderRepeat
 import com.bydmate.app.data.reminders.ReminderRepository
 import com.bydmate.app.data.reminders.ReminderState
 import com.bydmate.app.data.reminders.ReminderTextFormat
+import com.bydmate.app.data.reminders.isSeries
 import com.bydmate.app.data.reminders.kindEnum
 import com.bydmate.app.data.reminders.repeatEnum
 import com.bydmate.app.phonelink.LinkOpKeys
@@ -52,15 +56,29 @@ class ReminderService(
     private val feed: CarSignalsFeed,
     private val signals: CarSignalsPort,
     private val engine: Provider<AssistantEngine>,
-    private val clock: () -> Long = System::currentTimeMillis,
+    private val clock: (() -> Long)? = null,
+    private val isPhonePaired: () -> Boolean = { true },
 ) : ReminderPort {
+    @Volatile
+    private var queue: ReminderCanceller? = null
+
+    /** Binds the cancel-by-key hook used when a queued reminder is cancelled, done or latered. */
+    fun bindQueue(canceller: ReminderCanceller) {
+        queue = canceller
+    }
+
+    /** One clock for reminder timestamps and snoozes (D-4): the explicit [clock], else the phone clock. */
+    private fun serviceNow(): Long = clock?.invoke() ?: gateway.nowMs()
+
+    /** Wall-clock time of the car for comparing against a fix's wall timestamp (REM-05). */
+    private fun wallNow(): Long = clock?.invoke() ?: System.currentTimeMillis()
+
     /** The entity view of [row] in [entities], allocating or reusing its `r<n>` ref. */
     override fun view(entities: EntityStore, row: ReminderEntity, turnId: Long): Entity.Reminder {
-        val kind = row.kindEnum() ?: ReminderKind.CAR_START
         val zone = gateway.phoneZone()
-        val now = clock()
+        val now = serviceNow()
         val trigger = ReminderTextFormat.trigger(row, zone, now)
-        val where = ReminderTextFormat.where(kind)
+        val where = ReminderTextFormat.where(row)
         val ref = refs.refFor(entities, row.id) { entityRef ->
             Entity.Reminder(
                 ref = entityRef,
@@ -69,6 +87,7 @@ class ReminderService(
                 text = row.text,
                 trigger = trigger,
                 where = where,
+                rowId = row.id,
             )
         }
         return entities.reminder(ref) ?: Entity.Reminder(
@@ -78,6 +97,7 @@ class ReminderService(
             text = row.text,
             trigger = trigger,
             where = where,
+            rowId = row.id,
         )
     }
 
@@ -104,9 +124,9 @@ class ReminderService(
      * armed so crossing the threshold fires.
      */
     override suspend fun saveCarOrPlace(draft: ReminderEntity): ReminderEntity {
-        val now = clock()
+        val now = serviceNow()
         val kind = draft.kindEnum() ?: ReminderKind.CAR_START
-        val armed = initialArmed(kind, draft)
+        val armed = initialArmed(kind, draft, wallNow())
         val row = draft.copy(
             state = ReminderState.ACTIVE.wire,
             armed = armed,
@@ -118,37 +138,40 @@ class ReminderService(
         return row.copy(id = id)
     }
 
-    private fun initialArmed(kind: ReminderKind, draft: ReminderEntity): Boolean {
-        val placeLat = draft.lat
-        val placeLon = draft.lon
-        val location = feed.latestLocation() ?: signals.current().location
-        return when (kind) {
-            ReminderKind.ARRIVE -> {
-                if (location == null || placeLat == null || placeLon == null) return false
-                val radius = draft.radiusM ?: settings.remindersArriveM()
-                ApproachDetector.initialArmed(
-                    PlaceGeometry.distanceMeters(location.latitude, location.longitude, placeLat, placeLon),
-                    radius,
-                )
-            }
-            ReminderKind.LEAVE -> {
-                if (location == null || placeLat == null || placeLon == null) return false
-                val radius = LeaveDetector.effectiveRadiusM(draft.radiusM ?: settings.remindersLeaveM())
-                LeaveDetector.isInside(
-                    PlaceGeometry.distanceMeters(location.latitude, location.longitude, placeLat, placeLon),
-                    radius,
-                )
-            }
-            ReminderKind.BATTERY_BELOW, ReminderKind.ODOMETER -> true
-            ReminderKind.CAR_START, ReminderKind.PARK, ReminderKind.TIME -> false
-        }
+    private fun initialArmed(kind: ReminderKind, draft: ReminderEntity, now: Long): Boolean = when (kind) {
+        ReminderKind.ARRIVE -> arriveArmed(draft, now)
+        ReminderKind.LEAVE -> leaveArmed(draft, now)
+        ReminderKind.BATTERY_BELOW, ReminderKind.ODOMETER -> true
+        ReminderKind.CAR_START, ReminderKind.PARK, ReminderKind.TIME -> false
+    }
+
+    private fun arriveArmed(draft: ReminderEntity, now: Long): Boolean {
+        val distance = placeDistanceMeters(draft, now) ?: return false
+        val radius = draft.radiusM ?: settings.remindersArriveM()
+        return ApproachDetector.initialArmed(distance, radius)
+    }
+
+    private fun leaveArmed(draft: ReminderEntity, now: Long): Boolean {
+        val distance = placeDistanceMeters(draft, now) ?: return false
+        val radius = LeaveDetector.effectiveRadiusM(draft.radiusM ?: settings.remindersLeaveM())
+        return LeaveDetector.isInside(distance, radius)
+    }
+
+    /** Distance from the car to the reminder's place with a good GPS fix and both coordinates present. */
+    private fun placeDistanceMeters(draft: ReminderEntity, now: Long): Double? {
+        val placeLat = draft.lat ?: return null
+        val placeLon = draft.lon ?: return null
+        val location = feed.latestLocation() ?: signals.current().location ?: return null
+        if (!ReminderFixes.isGoodFix(location, now)) return null
+        return PlaceGeometry.distanceMeters(location.latitude, location.longitude, placeLat, placeLon)
     }
 
     /**
      * Saves a time reminder (Section 4.5.2). With [carOnly] it is stored immediately with
      * `pending_calendar = true` and pushed to the phone when the link reconnects; otherwise the
      * item is created in the phone calendar under the idempotency key [opKey] and the index row
-     * carries the returned event id.
+     * carries the returned event id. While phone calendar use is off (D-1) the reminder lives in
+     * the car only: nothing is read from or written to the phone, now or later.
      */
     @Suppress("CyclomaticComplexMethod", "LongMethod")
     override suspend fun saveTimeReminder(
@@ -160,7 +183,8 @@ class ReminderService(
         opKey: String,
         carOnly: Boolean,
     ): ReminderSaveResult {
-        val now = clock()
+        val now = serviceNow()
+        val calendarOn = settings.linkUseCalendar()
         val base = ReminderEntity(
             text = text,
             source = source,
@@ -174,12 +198,12 @@ class ReminderService(
             pendingDelivery = false,
             createdAt = now,
             updatedAt = now,
-            pendingCalendar = carOnly,
+            pendingCalendar = carOnly && calendarOn,
             pendingOpKey = opKey,
         )
-        if (carOnly) {
+        if (carOnly || !calendarOn) {
             val id = repository.locked { table -> table.insert(base) }
-            return ReminderSaveResult.Saved(base.copy(id = id), pendingCalendar = true)
+            return ReminderSaveResult.Saved(base.copy(id = id), pendingCalendar = base.pendingCalendar)
         }
         if (!gateway.isConnected()) {
             return ReminderSaveResult.Failed(ReminderFailure.PHONE_UNAVAILABLE, ReminderHints.PHONE_UNAVAILABLE)
@@ -227,59 +251,83 @@ class ReminderService(
     /**
      * Cancels [row]: a car or place row is deleted locally; a time reminder with a phone event
      * is first deleted from the phone calendar (the whole series) and then removed locally. A
-     * phone event that is already gone (`not_found`) counts as cancelled.
+     * phone event that is already gone (`not_found`) counts as cancelled. While no phone is
+     * paired or phone calendar use is off (D-1), only the car row is removed and the phone keeps
+     * its item.
      */
     override suspend fun cancel(row: ReminderEntity): ReminderCancelResult {
         val eventId = row.calendarEventId
-        if (row.kindEnum() == ReminderKind.TIME && eventId != null) {
-            when (val result = gateway.delete(LinkOpKeys.newOpKey(), eventId)) {
-                is LinkResult.Ok -> Unit
-                is LinkResult.Err -> when (result.failure.status) {
-                    LinkStatus.NOT_FOUND -> Unit
-                    LinkStatus.PHONE_UNAVAILABLE -> return ReminderCancelResult.Failed(
-                        ReminderFailure.PHONE_UNAVAILABLE,
-                        ReminderHints.CANCEL_PHONE_UNAVAILABLE,
-                    )
-                    LinkStatus.OUTCOME_UNKNOWN -> return ReminderCancelResult.Failed(
-                        ReminderFailure.OUTCOME_UNKNOWN,
-                        ReminderHints.CANCEL_OUTCOME_UNKNOWN,
-                    )
-                    LinkStatus.PERMISSION_MISSING -> return ReminderCancelResult.Failed(
-                        ReminderFailure.PERMISSION_MISSING,
-                        ReminderHints.PERMISSION_MISSING,
-                    )
-                    else -> return ReminderCancelResult.Failed(ReminderFailure.FAILED, ReminderHints.CANCEL_FAILED)
-                }
-            }
+        if (row.kindEnum() == ReminderKind.TIME && eventId != null && canWritePhone()) {
+            deletePhoneSeries(eventId)?.let { return it }
         }
-        repository.locked { table -> table.deleteById(row.id) }
+        val latest = repository.locked { table ->
+            val current = table.byId(row.id)
+            table.deleteById(row.id)
+            current
+        }
+        val cancelled = latest ?: row
+        queue?.cancel(
+            ReminderInitiativeKeys.forRow(cancelled.id, cancelled.firedCount),
+            ReminderInitiativeKeys.DROP_CANCELLED,
+        )
         return ReminderCancelResult.Cancelled
     }
 
+    private fun canWritePhone(): Boolean = settings.linkUseCalendar() && isPhonePaired()
+
+    /** Deletes the phone series [eventId]; null when it is gone, else why the cancel must stop. */
+    private suspend fun deletePhoneSeries(eventId: String): ReminderCancelResult.Failed? {
+        val result = gateway.delete(LinkOpKeys.newOpKey(), eventId) as? LinkResult.Err ?: return null
+        return when (result.failure.status) {
+            LinkStatus.NOT_FOUND -> null
+            LinkStatus.PHONE_UNAVAILABLE -> ReminderCancelResult.Failed(
+                ReminderFailure.PHONE_UNAVAILABLE,
+                ReminderHints.CANCEL_PHONE_UNAVAILABLE,
+            )
+            LinkStatus.OUTCOME_UNKNOWN -> ReminderCancelResult.Failed(
+                ReminderFailure.OUTCOME_UNKNOWN,
+                ReminderHints.CANCEL_OUTCOME_UNKNOWN,
+            )
+            LinkStatus.PERMISSION_MISSING -> ReminderCancelResult.Failed(
+                ReminderFailure.PERMISSION_MISSING,
+                ReminderHints.PERMISSION_MISSING,
+            )
+            else -> ReminderCancelResult.Failed(ReminderFailure.FAILED, ReminderHints.CANCEL_FAILED)
+        }
+    }
+
     /** Marks a reminder done at the service clock; the [now] overload records an explicit timestamp. */
-    override suspend fun markDone(rowId: Long): ReminderEntity? = markDone(rowId, clock())
+    override suspend fun markDone(rowId: Long): ReminderEntity? = markDone(rowId, serviceNow())
 
     /**
      * Marks a reminder done. A repeating time reminder (daily..yearly) stays active and only
      * skips the current occurrence: the phone calendar series keeps running and must remain
      * cancellable from the car; `lastFiredAt` already points at the skipped occurrence, so the
      * next occurrence is evaluated on the row's RRULE. Every other reminder becomes `done`.
+     * A queued (not yet spoken) delivery of the reminder is cancelled (REM-07).
      */
-    suspend fun markDone(rowId: Long, now: Long): ReminderEntity? = repository.locked { table ->
-        val row = table.byId(rowId) ?: return@locked null
-        val repeatingTime = row.kindEnum() == ReminderKind.TIME && row.repeatEnum().isTimeRepeat
-        val updated = row.copy(
-            state = if (repeatingTime) ReminderState.ACTIVE.wire else ReminderState.DONE.wire,
-            pendingDelivery = false,
-            snoozeUntilMs = null,
-            updatedAt = now,
+    suspend fun markDone(rowId: Long, now: Long): ReminderEntity? {
+        val result = repository.locked { table ->
+            val row = table.byId(rowId) ?: return@locked null
+            val repeatingTime = row.kindEnum() == ReminderKind.TIME && row.isSeries()
+            val updated = row.copy(
+                state = if (repeatingTime) ReminderState.ACTIVE.wire else ReminderState.DONE.wire,
+                pendingDelivery = false,
+                snoozeUntilMs = null,
+                updatedAt = now,
+            )
+            table.update(updated)
+            Pair(row, updated)
+        } ?: return null
+        queue?.cancel(
+            ReminderInitiativeKeys.forRow(result.first.id, result.first.firedCount),
+            ReminderInitiativeKeys.DROP_DONE,
         )
-        table.update(updated)
-        updated
+        return result.second
     }
 
     /** Postpones a reminder at the service clock; the [now] overload records an explicit timestamp. */
-    override suspend fun postpone(rowId: Long): ReminderEntity? = postpone(rowId, clock())
+    override suspend fun postpone(rowId: Long): ReminderEntity? = postpone(rowId, serviceNow())
 
     /**
      * Postpones a fired reminder. A time reminder is re-armed for a car-only snooze in 10 minutes
@@ -287,39 +335,47 @@ class ReminderService(
      * a `once` one fires at the next start. Other car and place reminders go back to active,
      * unarmed, for their next occurrence; a `once` odometer reminder has no second occurrence
      * once the odometer passed its threshold, so it ends as `done` instead of staying active.
+     * A queued (not yet spoken) delivery of the reminder is cancelled (REM-07).
      */
-    suspend fun postpone(rowId: Long, now: Long): ReminderEntity? = repository.locked { table ->
-        val row = table.byId(rowId) ?: return@locked null
-        val kind = row.kindEnum()
-        val updated = when {
-            kind == ReminderKind.TIME -> row.copy(
-                state = ReminderState.ACTIVE.wire,
-                pendingDelivery = false,
-                snoozeUntilMs = now + SNOOZE_MS,
-                updatedAt = now,
-            )
-            kind == ReminderKind.ODOMETER && row.repeatEnum() != ReminderRepeat.EVERY_TIME -> row.copy(
-                state = ReminderState.DONE.wire,
-                armed = false,
-                pendingDelivery = false,
-                updatedAt = now,
-            )
-            kind == ReminderKind.CAR_START -> row.copy(
-                state = ReminderState.ACTIVE.wire,
-                armed = false,
-                pendingDelivery = false,
-                firedCount = 0,
-                updatedAt = now,
-            )
-            else -> row.copy(
-                state = ReminderState.ACTIVE.wire,
-                armed = false,
-                pendingDelivery = false,
-                updatedAt = now,
-            )
-        }
-        table.update(updated)
-        updated
+    suspend fun postpone(rowId: Long, now: Long): ReminderEntity? {
+        val result = repository.locked { table ->
+            val row = table.byId(rowId) ?: return@locked null
+            val kind = row.kindEnum()
+            val updated = when {
+                kind == ReminderKind.TIME -> row.copy(
+                    state = ReminderState.ACTIVE.wire,
+                    pendingDelivery = false,
+                    snoozeUntilMs = now + SNOOZE_MS,
+                    updatedAt = now,
+                )
+                kind == ReminderKind.ODOMETER && row.repeatEnum() != ReminderRepeat.EVERY_TIME -> row.copy(
+                    state = ReminderState.DONE.wire,
+                    armed = false,
+                    pendingDelivery = false,
+                    updatedAt = now,
+                )
+                kind == ReminderKind.CAR_START -> row.copy(
+                    state = ReminderState.ACTIVE.wire,
+                    armed = false,
+                    pendingDelivery = false,
+                    firedCount = 0,
+                    updatedAt = now,
+                )
+                else -> row.copy(
+                    state = ReminderState.ACTIVE.wire,
+                    armed = false,
+                    pendingDelivery = false,
+                    updatedAt = now,
+                )
+            }
+            table.update(updated)
+            Pair(row, updated)
+        } ?: return null
+        queue?.cancel(
+            ReminderInitiativeKeys.forRow(result.first.id, result.first.firedCount),
+            ReminderInitiativeKeys.DROP_POSTPONED,
+        )
+        return result.second
     }
 
     /** Queues the `reminder rN done by the driver` event for the next turn. */

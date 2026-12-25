@@ -24,9 +24,12 @@ import java.io.File
  *   (the guard passes); the protocol constants the assistant still needs live in
  *   `assistant/ports/AssistantContract.kt`, pinned value-for-value against
  *   `ContractNames`/`Limits` by the drift test below so the ban cannot silently
- *   become wire drift. The ban covers only the protocol slice: concrete
- *   `phonelink.*` imports remain in the `assistant/capabilities` tree and
- *   the `assistant/ports` tree (a declared deviation, a wider migration tracked separately).
+ *   become wire drift. The ban in that guard covers only the protocol slice; concrete
+ *   `phonelink.*` confinement to the adapter layer is enforced by the wider guard below.
+ *
+ * W-19b / TST-12 widens the ban: no `phonelink.*` import anywhere in the assistant tree
+ * outside the adapter layer (ports signatures and services implementations), and the
+ * capability tree carries none.
  */
 class AssistantArchitectureTest {
 
@@ -128,10 +131,9 @@ class AssistantArchitectureTest {
         // contract names are contract constants, not assistant-facing port types), and it
         // currently holds: zero matching imports in the assistant tree. The mirrored constants
         // live in assistant/ports/AssistantContract.kt instead. Concrete phonelink.* types
-        // still leak into the capabilities and ports trees (e.g. calendar
-        // and messages tools importing concrete phonelink types, ports importing them for
-        // their signatures) — that wider remainder is the declared deviation tracked
-        // separately; this guard enforces only the protocol-internals slice.
+        // appear only in the adapter layer (ports signatures, services implementations);
+        // the wider confinement is enforced by the next guard — this guard enforces only
+        // the protocol-internals slice, everywhere in the assistant tree.
         val files = kotlinFiles("assistant")
         assertTrue("Expected assistant sources, found ${files.size}", files.size >= 20)
         val violations = mutableListOf<String>()
@@ -144,6 +146,32 @@ class AssistantArchitectureTest {
         }
         assertTrue(
             "Phonelink protocol imports in assistant/** (use ports):\n${violations.joinToString("\n")}",
+            violations.isEmpty(),
+        )
+    }
+
+    @Test
+    fun `assistant sources do not import phonelink outside ports and services`() {
+        // TST-12 end state: the whole phonelink package is banned outside the adapter
+        // layer (ports signatures and services implementations); capabilities and the
+        // rest of the assistant tree go through the port types.
+        val files = kotlinFiles("assistant")
+        assertTrue("Expected assistant sources, found ${files.size}", files.size >= 20)
+        val violations = mutableListOf<String>()
+        var scanned = 0
+        for (file in files) {
+            val path = file.path.replace('\\', '/')
+            if (path.contains("/assistant/ports/") || path.contains("/assistant/services/")) continue
+            scanned++
+            for (imported in importsOf(file)) {
+                if (imported.startsWith("com.bydmate.app.phonelink.")) {
+                    violations += "${file.path}: imports phonelink outside ports/services: $imported"
+                }
+            }
+        }
+        assertTrue("Non-adapter assistant scan looks vacuous, scanned $scanned files", scanned >= 20)
+        assertTrue(
+            "Phonelink imports outside ports/services (use the port types):\n${violations.joinToString("\n")}",
             violations.isEmpty(),
         )
     }

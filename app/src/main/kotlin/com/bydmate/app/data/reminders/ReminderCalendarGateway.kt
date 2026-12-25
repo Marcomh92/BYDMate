@@ -1,9 +1,13 @@
 package com.bydmate.app.data.reminders
 
 import com.bydmate.app.assistant.core.AssistantSettings
+import com.bydmate.app.assistant.core.PhoneContentAccess
+import com.bydmate.app.assistant.core.PhoneContentKind
+import com.bydmate.app.assistant.ports.PhoneTimeSource
 import com.bydmate.app.data.local.entity.ReminderEntity
 import com.bydmate.app.phonelink.LinkCalendarSource
 import com.bydmate.app.phonelink.LinkClient
+import com.bydmate.app.phonelink.LinkFailure
 import com.bydmate.app.phonelink.LinkResult
 import com.bydmate.app.phonelink.LinkState
 import com.bydmate.app.phonelink.LinkStatus
@@ -48,6 +52,8 @@ class ReminderCalendarGateway(
     private val linkClient: LinkClient,
     private val settings: AssistantSettings,
     private val defaultZone: ZoneId = ZoneId.systemDefault(),
+    private val phoneTime: PhoneTimeSource? = null,
+    private val phoneContent: PhoneContentAccess? = null,
 ) {
     /** The live link state of the paired phone; a `Connected` emission marks a new session to sync. */
     val linkState: StateFlow<LinkState> get() = linkClient.state
@@ -55,14 +61,22 @@ class ReminderCalendarGateway(
     /** True when the paired phone has a live link session. */
     fun isConnected(): Boolean = linkClient.state.value is LinkState.Connected
 
-    /** The phone's time zone when synced, else the given fallback zone. */
+    /**
+     * The phone's time zone when synced, else the given fallback zone. Uses the shared D-4
+     * [PhoneTimeSource] when supplied.
+     */
     fun phoneZone(): ZoneId {
+        phoneTime?.let { return it.calendarZone() }
         val id = linkClient.phoneTz() ?: return defaultZone
         return runCatching { ZoneId.of(id) }.getOrDefault(defaultZone)
     }
 
-    /** The phone's estimated clock time when connected, else the car's wall clock. */
+    /**
+     * The phone-aligned clock (D-4): phone now with its known clock offset when [phoneTime] is
+     * supplied, earlier the phone estimate while connected, else the car's wall clock.
+     */
     fun nowMs(): Long {
+        phoneTime?.let { return it.phoneNowMs() }
         if (isConnected()) {
             val phoneNow = runCatching { linkClient.phoneNowMs() }.getOrDefault(0L)
             if (phoneNow > 0L) return phoneNow
@@ -76,6 +90,7 @@ class ReminderCalendarGateway(
      * visible non-work calendar.
      */
     suspend fun resolveCalendarId(): CalendarChoice {
+        if (!phoneContent.allowsCalendar()) return CalendarChoice.Unavailable(LinkStatus.PERMISSION_MISSING)
         val configured = (settings.calendarReminderId() ?: settings.calendarWriteId())?.trim()?.takeIf { it.isNotEmpty() }
         if (configured != null) return CalendarChoice.Selected(configured)
         return when (val result = calendars.calendars()) {
@@ -114,21 +129,35 @@ class ReminderCalendarGateway(
     fun draft(row: ReminderEntity, calendarId: String): PhoneEventDraft =
         draft(row.text, row.atMs ?: 0L, row.rrule, calendarId)
 
-    /** Creates the reminder item on the phone with the idempotency key [opKey]. */
+    /**
+     * Creates the reminder item on the phone with the idempotency key [opKey]. Fails with
+     * `permission_missing` while calendar content is switched off (D-1), like every phone call here.
+     */
     suspend fun create(opKey: String, draft: PhoneEventDraft): LinkResult<PhoneEventRef> =
-        calendars.create(opKey, draft)
+        ifAllowed { calendars.create(opKey, draft) }
 
-    /** Reads one phone item by [eventId]; used to verify restored and indexed time reminders. */
-    suspend fun event(eventId: String): LinkResult<PhoneEvent> = calendars.event(eventId)
+    /**
+     * Reads one phone item by [eventId]; used to verify restored and indexed time reminders.
+     * While calendar content is switched off (D-1) no phone event is fetched and the call fails
+     * with `permission_missing`, so a phone event title can never be persisted into a car row.
+     */
+    suspend fun event(eventId: String): LinkResult<PhoneEvent> = ifAllowed { calendars.event(eventId) }
 
     /** Deletes the whole reminder series [eventId] with the idempotency key [opKey]. */
     suspend fun delete(opKey: String, eventId: String): LinkResult<Unit> =
-        calendars.delete(opKey, eventId, PhoneWriteScope.ALL)
+        ifAllowed { calendars.delete(opKey, eventId, PhoneWriteScope.ALL) }
 
-    private fun isWorkAccount(calendar: PhoneCalendar): Boolean {
-        val type = calendar.accountType.lowercase(Locale.ROOT)
-        val name = calendar.accountName.lowercase(Locale.ROOT)
-        return type.contains("exchange") || type.contains("work") || type.contains(".eas") ||
-            name.contains("exchange") || name.contains("work")
-    }
+    private suspend fun <T> ifAllowed(call: suspend () -> LinkResult<T>): LinkResult<T> =
+        if (phoneContent.allowsCalendar()) call() else LinkResult.Err(LinkFailure(LinkStatus.PERMISSION_MISSING))
 }
+
+/** True when [calendar] is an Exchange or work account, which reminders never use as their calendar. */
+private fun isWorkAccount(calendar: PhoneCalendar): Boolean {
+    val type = calendar.accountType.lowercase(Locale.ROOT)
+    val name = calendar.accountName.lowercase(Locale.ROOT)
+    return type.contains("exchange") || type.contains("work") || type.contains(".eas") ||
+        name.contains("exchange") || name.contains("work")
+}
+
+/** True while calendar content is switched on (D-1); assumed on for direct test callers. */
+private fun PhoneContentAccess?.allowsCalendar(): Boolean = this?.allows(PhoneContentKind.CALENDAR) ?: true

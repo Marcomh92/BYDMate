@@ -9,17 +9,27 @@ data class SmsSendResponse(val status: SendStatus, val parts: Int)
 /** Codecs for `sms.send` (LP.9). */
 object SmsCodecs {
 
-    /** Encodes `sms.send` request; validates `op_key`, the LP.8 number rule and the text range. */
+    /**
+     * The `number` of an `sms.send` request built from a contact's stored [number] and [e164]
+     * (plan IOP-02): the phone's `e164` is preferred when valid, else the cleaned `number`;
+     * null when neither is a valid request number.
+     */
+    fun requestNumber(number: String?, e164: String?): String? = LinkText.requestNumber(number, e164)
+
+    /**
+     * Encodes `sms.send` request; validates `op_key`, the LP.8 number rule and the text range, and
+     * writes the wire number with Unicode spaces and format/control characters removed (plan IOP-02).
+     */
     fun encodeSendRequest(request: SmsSendRequest): JsonValue.Obj {
-        validateSendRequest(request)
+        val number = validateSendRequest(request)
         return jsonObject {
             put(ContractNames.F_OP_KEY, request.opKey)
-            put(ContractNames.F_NUMBER, request.number)
+            put(ContractNames.F_NUMBER, number)
             put(ContractNames.F_TEXT, request.text)
         }
     }
 
-    /** Decodes `sms.send` request with the same validation. */
+    /** Decodes `sms.send` request with the same validation; returns the number as received. */
     fun decodeSendRequest(obj: JsonValue.Obj): SmsSendRequest {
         val request = SmsSendRequest(
             opKey = obj.requireString(ContractNames.F_OP_KEY),
@@ -30,12 +40,13 @@ object SmsCodecs {
         return request
     }
 
-    private fun validateSendRequest(request: SmsSendRequest) {
+    /** Validates the request and returns its wire number (plan IOP-02). */
+    private fun validateSendRequest(request: SmsSendRequest): String {
         requireValidOpKey(request.opKey)
-        if (LinkText.cleanRequestNumber(request.number) == null) {
-            throw ContractFieldException(ContractNames.F_NUMBER, "number must be + and 3-20 digits after separators are removed")
-        }
+        val number = LinkText.wireRequestNumber(request.number)
+            ?: throw ContractFieldException(ContractNames.F_NUMBER, "number must be + and 3-20 digits after separators are removed")
         requireCodePointRange(request.text, Limits.TEXT_MESSAGE_MIN, Limits.TEXT_MESSAGE_MAX, ContractNames.F_TEXT)
+        return number
     }
 
     /** Encodes `sms.send` response. */

@@ -84,6 +84,53 @@ class PlaceTravelTimeTest {
     }
 
     @Test
+    fun `routes HTTP 403 answer is cached as a terminal client error`() = runTest {
+        coEvery { routes.measure(any(), any(), any(), any()) } returns
+            Result.failure(com.bydmate.app.data.charging.MapBadAnswer("HTTP 403"))
+
+        val estimate = travel.estimate(origin, destination, "key")
+
+        assertTrue("a 4xx answer must stop calendar retries (CAL-14)", estimate.clientError)
+        assertEquals(com.bydmate.app.agent.place.TravelBasis.ESTIMATE, estimate.basis)
+        assertNull(estimate.seconds)
+
+        // The terminal answer is cached: a repeat call does not ask Routes again.
+        val again = travel.estimate(origin, destination, "key")
+        assertTrue(again.clientError)
+        coVerify(exactly = 1) { routes.measure(any(), any(), any(), any()) }
+    }
+
+    @Test
+    fun `routes HTTP 500 answer is not a terminal client error`() = runTest {
+        coEvery { routes.measure(any(), any(), any(), any()) } returns
+            Result.failure(com.bydmate.app.data.charging.MapBadAnswer("HTTP 500"))
+
+        val estimate = travel.estimate(origin, destination, "key")
+
+        assertTrue("a 5xx answer stays retryable, unlike a terminal 4xx (CAL-14)", !estimate.clientError)
+    }
+
+    @Test
+    fun `routes quota failure is not a terminal client error`() = runTest {
+        coEvery { routes.measure(any(), any(), any(), any()) } returns
+            Result.failure(java.io.IOException("quota"))
+
+        val estimate = travel.estimate(origin, destination, "key")
+
+        assertTrue(!estimate.clientError)
+    }
+
+    @Test
+    fun `routes success is not a client error`() = runTest {
+        coEvery { routes.measure(any(), any(), any(), any()) } returns
+            Result.success(com.bydmate.app.agent.poi.MeasuredLeg(300, 1500, null))
+
+        val estimate = travel.estimate(origin, destination, "key")
+
+        assertTrue(!estimate.clientError)
+    }
+
+    @Test
     fun `routes failure falls back to the straight-line estimate`() = runTest {
         coEvery { routes.measure(any(), any(), any(), any()) } returns
             Result.failure(java.io.IOException("quota"))

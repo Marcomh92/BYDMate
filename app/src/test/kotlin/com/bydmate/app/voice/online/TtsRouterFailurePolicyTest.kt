@@ -191,9 +191,15 @@ class TtsRouterFailurePolicyTest {
         val backend = FakeOnlineTtsBackend()
         delegate.streamGate = CountDownLatch(1)
         delegate.gateWaitsForQueueEnd = true
+        // BUG-041: the producer must not fail until the pump has taken (and reported) the
+        // first chunk. Without this latch the stream can die before the first chunk is
+        // heard under load, and the router then correctly treats it as an unheard
+        // failure and retries — an extra First request that is scheduling, not behavior.
+        val firstChunkHeard = CountDownLatch(1)
         backend.streamBehavior = { request, sink ->
             if (request.text.startsWith("First")) {
                 sink.onChunk(SpeechChunk(request.messageId, 0, floatArrayOf(1f), 24_000))
+                firstChunkHeard.await(10, TimeUnit.SECONDS)
                 repeat(5) { index ->
                     sink.onChunk(SpeechChunk(request.messageId, index + 1, floatArrayOf(2f), 24_000))
                 }
@@ -207,7 +213,13 @@ class TtsRouterFailurePolicyTest {
             "First message is cut in the middle of the answer.",
             "Second message still plays independently online.",
         )
+        awaitTrue { delegate.streamChunkTaken.count == 0L }
+        firstChunkHeard.countDown()
         awaitPlayed(queue)
+        // Settle every launched child before counting requests, so a late retry launched
+        // by a still-running pump coroutine cannot arrive after the assertions below
+        // and hide a real extra request (BUG-041).
+        awaitIdle(scopes.last())
         assertEquals(1, failures.size)
         assertEquals(OnlineTtsFailureOutcome.PARTIAL, failures.single().outcome)
         assertEquals("stream died mid-answer", failures.single().cause?.message)

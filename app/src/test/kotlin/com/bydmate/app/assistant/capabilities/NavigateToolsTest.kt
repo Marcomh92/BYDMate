@@ -80,6 +80,38 @@ class NavigateToolsTest {
     }
 
     @Test
+    fun `privacy L3 an address copied from a calendar event makes the route phone content`() = runTest {
+        val cache = io.mockk.mockk<com.bydmate.app.assistant.ports.LinkCalendarCache>()
+        io.mockk.every { cache.events } returns kotlinx.coroutines.flow.MutableStateFlow(
+            listOf(
+                com.bydmate.app.assistant.capabilities.calendar.phoneEvent(
+                    beginMs = 1_000L,
+                    location = "Kantoor, Kerkstraat 1, Amsterdam",
+                ),
+            ),
+        )
+        suspend fun originOf(args: String): com.bydmate.app.assistant.core.ContentOrigin {
+            val ports = FakePorts()
+            val tool = NavigateTool(
+                ports.routeLauncher,
+                ports.memory,
+                ports.savedPlaces,
+                ports.contacts,
+                settings,
+                calendarCache = cache,
+            )
+            tool.execute(validatedArgs(tool, args), ScopeFixture().context())
+            return ports.routeLauncher.launches.single().contentOrigin
+        }
+
+        val origins = com.bydmate.app.assistant.core.ContentOrigin.entries
+        assertEquals(origins.first { it.isThirdParty }, originOf("""{"to":"Kerkstraat 1, Amsterdam"}"""))
+        // A stop's address is phone content too, but never third-party: only the destination is quoted later.
+        assertEquals(com.bydmate.app.assistant.core.ContentOrigin.PHONE, originOf("""{"to":"Damrak 70","via":["kerkstraat 1 amsterdam"]}"""))
+        assertEquals(com.bydmate.app.assistant.core.ContentOrigin.CAR, originOf("""{"to":"Amsterdam"}"""))
+    }
+
+    @Test
     fun `navigate to a place ref starts with a computed eta only`() = runTest {
         val ports = FakePorts()
         val scope = ScopeFixture()

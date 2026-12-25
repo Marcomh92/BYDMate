@@ -14,7 +14,7 @@ import io.mockk.mockk
 import io.mockk.mockkConstructor
 import io.mockk.mockkStatic
 import io.mockk.unmockkAll
-import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -44,7 +44,7 @@ class GeocodeChainLogTest {
     }
 
     @Test
-    fun `resolution log carries backend and precision without the address or coordinates`() = runTest {
+    fun `resolution log carries backend and precision without the address or coordinates`() = runBlocking {
         val settings = mockk<AssistantSettings>()
         every { settings.voiceLanguage() } returns VoiceLanguage.EN
         coEvery { settings.googleMapsApiKey() } returns "key"
@@ -85,7 +85,7 @@ class GeocodeChainLogTest {
     }
 
     @Test
-    fun `android geocoder resolution log carries the geocoder backend and house precision`() = runTest {
+    fun `android geocoder resolution log carries the geocoder backend and house precision`() = runBlocking {
         // No Maps key: the chain falls through to the platform Geocoder, whose
         // sub-thoroughfare makes the match HOUSE precision (D3.1/D3.6).
         val settings = mockk<AssistantSettings>()
@@ -104,6 +104,18 @@ class GeocodeChainLogTest {
         every { Geocoder.isPresent() } returns true
         mockkConstructor(Geocoder::class)
         every { anyConstructed<Geocoder>().getFromLocationName(any<String>(), any<Int>()) } returns listOf(address)
+        // The async overload exists only from API 33; this suite pins sdk 29 (sync path), so
+        // stub it only where the runtime class actually carries it.
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+            every {
+                anyConstructed<Geocoder>().getFromLocationName(
+                    any<String>(), any<Int>(), any<Geocoder.GeocodeListener>(),
+                )
+            } answers {
+                thirdArg<Geocoder.GeocodeListener>().onGeocode(mutableListOf(address))
+                Unit
+            }
+        }
         val chain = GeocodeChain(
             mockk<Context>(relaxed = true),
             settings,

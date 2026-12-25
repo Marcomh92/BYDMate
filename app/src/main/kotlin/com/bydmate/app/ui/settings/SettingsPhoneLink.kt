@@ -1,23 +1,21 @@
-@file:Suppress("TooManyFunctions", "MatchingDeclarationName") // one settings subpage: view model, page, status, pairing, calendar, unpair and debug cards
+@file:Suppress("TooManyFunctions", "MatchingDeclarationName") // one settings subpage: view model, page, status, pairing, unpair and debug cards
 
 package com.bydmate.app.ui.settings
 
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -37,6 +35,7 @@ import com.bydmate.app.R
 import com.bydmate.app.assistant.core.AssistantSettings
 import com.bydmate.app.data.automation.PairedBluetoothDevice
 import com.bydmate.app.data.automation.pairedBluetoothDevices
+import com.bydmate.app.diagnostics.LinkLog
 import com.bydmate.app.phonelink.LinkBackendRouter
 import com.bydmate.app.phonelink.LinkCalendarCache
 import com.bydmate.app.phonelink.LinkCapabilities
@@ -50,24 +49,31 @@ import com.bydmate.app.phonelink.LinkPairingManager
 import com.bydmate.app.phonelink.LinkPairingState
 import com.bydmate.app.phonelink.LinkPairingStore
 import com.bydmate.app.phonelink.LinkState
-import com.bydmate.app.phonelink.PhoneCalendar
+import com.bydmate.app.phonelink.TcpLinkTransport
 import com.bydmate.app.phonelink.UnpairOutcome
 import com.bydmate.app.phonelink.protocol.ContractNames
+import com.bydmate.app.ui.components.AppAlertDialog
 import com.bydmate.app.ui.theme.BydTheme
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
+import javax.inject.Named
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
 /**
  * State of the Settings -> Assistant -> Phone link subpage.
  *
- * Exposes the link state, pairing progress, bonded phones, the writable calendars for the
- * write-calendar choice and the debug-only transport options. Kept separate from
- * `SettingsViewModel` so that one stays unchanged; P14-U1 attaches [SettingsPhoneLinkPage] to
- * the settings navigation and search index.
+ * Exposes the link state, the last link problem in plain words, pairing progress, the phones
+ * paired over Bluetooth, the unpair confirmation and the debug-only transport options. Kept
+ * separate from `SettingsViewModel` so that one stays unchanged. The calendar cache is only asked
+ * for a throttled refresh while connected; the calendar for new events is picked on the
+ * Calendar & reminders page (SET-17).
  */
 @HiltViewModel
 @Suppress("LongParameterList") // Hilt-injected view model: one collaborator per phone link subsystem
@@ -80,6 +86,7 @@ class SettingsPhoneLinkViewModel @Inject constructor(
     private val settings: AssistantSettings,
     private val debugOptions: LinkDebugOptions,
     private val router: LinkBackendRouter,
+    @Named("phonelink") private val linkScope: CoroutineScope,
 ) : ViewModel() {
 
     /** Current link state (Unpaired / Disconnected / Connecting / Connected / Error). */
@@ -90,9 +97,6 @@ class SettingsPhoneLinkViewModel @Inject constructor(
 
     /** Pairing progress of [LinkPairingManager]. */
     val pairingState: StateFlow<LinkPairingState> = pairingManager.state
-
-    /** The phone's calendars from the in-memory cache (for the write-calendar choice). */
-    val calendars: StateFlow<List<PhoneCalendar>> = calendarCache.calendars
 
     /** Whether the debug-only TCP transport is on; always false in release builds. */
     val useTcp: StateFlow<Boolean> = debugOptions.useTcp
@@ -113,26 +117,70 @@ class SettingsPhoneLinkViewModel @Inject constructor(
     /** Bonded phones the driver can pick for pairing. */
     val devices: StateFlow<List<PairedBluetoothDevice>> = _devices.asStateFlow()
 
-    private val _writeCalendarId = MutableStateFlow(settings.calendarWriteId())
+    private val _confirmedCode = MutableStateFlow<LinkPairingState.ShowCode?>(null)
 
-    /** The calendar chosen for new events (`calendar_write_id`), or null while unset. */
-    val writeCalendarId: StateFlow<String?> = _writeCalendarId.asStateFlow()
+    /**
+     * The code the driver last confirmed, kept on screen while the phone's own confirmation is
+     * outstanding so the person holding the phone can still compare it.
+     */
+    val confirmedCode: StateFlow<LinkPairingState.ShowCode?> = _confirmedCode.asStateFlow()
 
     private val _unpairOutcome = MutableStateFlow<UnpairOutcome?>(null)
 
-    /** Result of the last unpair action, for the disconnected-car hint. */
+    /** Result of an unpair action, for the disconnected-car hint; null once a new pairing begins. */
     val unpairOutcome: StateFlow<UnpairOutcome?> = _unpairOutcome.asStateFlow()
+
+    private val _unpairConfirmVisible = MutableStateFlow(false)
+
+    /** True while the unpair confirmation dialog is shown (SET-10: no one-tap unpair). */
+    val unpairConfirmVisible: StateFlow<Boolean> = _unpairConfirmVisible.asStateFlow()
+
+    /**
+     * Reason code of the newest link problem ([LinkLog.lastProblem]), or null when none was
+     * recorded. Content-free (reason codes only); the page resolves it to the app language
+     * through string resources (LNK-8).
+     */
+    val lastProblemReason: StateFlow<String?> = LinkLog.lastProblem
+        .map { it?.reason }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.Eagerly,
+            initialValue = LinkLog.lastProblem.value?.reason,
+        )
+
+    /**
+     * [lastProblemReason] in English plain words from [LinkLog.plainWords], or null when none
+     * was recorded; the page renders [lastProblemReason] through resources instead so its text
+     * follows the app language.
+     */
+    val lastProblem: StateFlow<String?> = lastProblemReason
+        .map { reason -> reason?.let { LinkLog.plainWords(it) } }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.Eagerly,
+            initialValue = lastProblemReason.value?.let { LinkLog.plainWords(it) },
+        )
 
     init {
         viewModelScope.launch {
             client.state.collect { state ->
                 _pairedPhoneName.value = pairingStore.record()?.phoneName
+                forgetOutdatedPairingResults(state)
                 // The first exchange fills the cache on connect; only ask for a throttled
                 // refresh here when the page opens with an empty cache while connected.
                 if (state is LinkState.Connected && calendarCache.events.value.isEmpty()) {
                     calendarCache.requestRefresh()
                 }
             }
+        }
+    }
+
+    /** An unpair hint is over once a phone is paired; a "paired" card is over once none is. */
+    private fun forgetOutdatedPairingResults(state: LinkState) {
+        if (state !is LinkState.Unpaired) {
+            _unpairOutcome.value = null
+        } else if (pairingManager.state.value is LinkPairingState.Paired) {
+            pairingManager.reset()
         }
     }
 
@@ -143,11 +191,14 @@ class SettingsPhoneLinkViewModel @Inject constructor(
 
     /** Starts pairing with the chosen bonded phone. */
     fun startPairing(device: PairedBluetoothDevice) {
+        _unpairOutcome.value = null
+        _confirmedCode.value = null
         pairingManager.start(device)
     }
 
     /** The driver confirmed that both screens show the same code. */
     fun confirmPairing() {
+        _confirmedCode.value = pairingManager.state.value as? LinkPairingState.ShowCode
         pairingManager.confirm()
     }
 
@@ -156,7 +207,7 @@ class SettingsPhoneLinkViewModel @Inject constructor(
         pairingManager.cancel()
     }
 
-    /** Dismisses a pairing failure and returns to the bonded-phone list. */
+    /** Dismisses a pairing failure or the paired confirmation and returns to the bonded-phone list. */
     fun dismissPairingFailure() {
         pairingManager.reset()
     }
@@ -166,27 +217,35 @@ class SettingsPhoneLinkViewModel @Inject constructor(
         connectionManager.requestReconnect()
     }
 
+    /** Asks the driver to confirm unpairing before anything is deleted (SET-10). */
+    fun askUnpair() {
+        _unpairConfirmVisible.value = true
+    }
+
+    /** Closes the unpair confirmation dialog without unpairing. */
+    fun dismissUnpair() {
+        _unpairConfirmVisible.value = false
+    }
+
+    /** The driver confirmed unpairing; runs it in the link's scope (LNK-13). */
+    fun confirmUnpair() {
+        _unpairConfirmVisible.value = false
+        unpair()
+    }
+
     /**
      * Unpairs the phone: sends `session.unpair` when connected, then deletes the key, the record
      * and the write-calendar choice.
+     *
+     * Runs in the phone link's own scope, not `viewModelScope`: leaving Settings during the up
+     * to 7 s phone wait must not cancel the local half of unpairing (LNK-13).
      */
     fun unpair() {
-        viewModelScope.launch {
-            _unpairOutcome.value = connectionManager.unpair()
+        linkScope.launch {
+            val outcome = connectionManager.unpair()
+            _unpairOutcome.value = outcome
             settings.setCalendarWriteId(null)
-            _writeCalendarId.value = null
         }
-    }
-
-    /** Stores the chosen calendar for new events (`calendar_write_id`). */
-    fun selectWriteCalendar(calendarId: String) {
-        settings.setCalendarWriteId(calendarId)
-        _writeCalendarId.value = calendarId
-    }
-
-    /** Requests a throttled calendar cache refresh while a session is connected. */
-    fun refreshCalendars() {
-        calendarCache.requestRefresh()
     }
 
     /** Switches the debug-only TCP transport and reconnects so it takes effect. */
@@ -203,57 +262,64 @@ class SettingsPhoneLinkViewModel @Inject constructor(
 
 /**
  * Settings -> Assistant -> Phone link (plan section 4.13): link status with the phone's setup
- * state, pairing with the 6-digit code and [Codes match]/[Cancel], the write-calendar choice,
- * unpairing, and debug-only transport options.
- *
- * P14-U1 attaches this page to the settings navigation and the search index.
+ * state, pairing with the 6-digit code and [Codes match]/[Cancel], unpairing, and debug-only
+ * transport options. The write-calendar picker lives only on the Calendar & reminders page
+ * (SET-17). The page renders directly in the settings detail pane without its own box,
+ * background or scroll so there is no box inside a box (SET-18).
  */
 @Composable
 fun SettingsPhoneLinkPage(
     onBack: () -> Unit,
     viewModel: SettingsPhoneLinkViewModel = hiltViewModel(),
 ) {
-    val colors = BydTheme.colors
     val linkState by viewModel.linkState.collectAsStateWithLifecycle()
     val capabilities by viewModel.capabilities.collectAsStateWithLifecycle()
     val pairingState by viewModel.pairingState.collectAsStateWithLifecycle()
-    val calendars by viewModel.calendars.collectAsStateWithLifecycle()
     val pairedPhoneName by viewModel.pairedPhoneName.collectAsStateWithLifecycle()
     val devices by viewModel.devices.collectAsStateWithLifecycle()
-    val writeCalendarId by viewModel.writeCalendarId.collectAsStateWithLifecycle()
     val unpairOutcome by viewModel.unpairOutcome.collectAsStateWithLifecycle()
+    val unpairConfirmVisible by viewModel.unpairConfirmVisible.collectAsStateWithLifecycle()
+    val lastProblemReason by viewModel.lastProblemReason.collectAsStateWithLifecycle()
     val useTcp by viewModel.useTcp.collectAsStateWithLifecycle()
     val fakeActive by viewModel.fakeActive.collectAsStateWithLifecycle()
+    val confirmedCode by viewModel.confirmedCode.collectAsStateWithLifecycle()
 
     LaunchedEffect(Unit) { viewModel.loadBondedDevices() }
 
     val isUnpaired = linkState is LinkState.Unpaired
-    val isConnected = linkState is LinkState.Connected
 
     Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(colors.navyDark)
-            .verticalScroll(rememberScrollState())
-            .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         AssistantBackRow(onBack = onBack)
         SectionHeader(text = stringResource(R.string.settings_phonelink_title))
+        if (isUnpaired) SettingHint(stringResource(R.string.settings_v3_phone_link_about))
 
         LinkStatusCard(
             linkState = linkState,
             capabilities = capabilities,
             pairedPhoneName = pairedPhoneName,
             unpairOutcome = unpairOutcome,
+            lastProblemReason = lastProblemReason,
             onReconnect = viewModel::requestReconnect,
         )
 
         // Always shown: a paired user can re-pair another bonded phone directly; a new pairing
-        // replaces the old one (LP.4).
+        // replaces the old one (LP.4). While the debug TCP transport is on (debug builds only),
+        // the loopback endpoint is offered as a synthetic target so TCP can be used without a
+        // bonded Bluetooth phone (LNK-9).
+        val pairingDevices = if (viewModel.debugAvailable && useTcp) {
+            devices + PairedBluetoothDevice(
+                name = stringResource(R.string.settings_phonelink_debug_tcp),
+                address = "${TcpLinkTransport.HOST}:${TcpLinkTransport.PORT}",
+            )
+        } else {
+            devices
+        }
         PairingSection(
             pairingState = pairingState,
-            devices = devices,
+            confirmedCode = confirmedCode,
+            devices = pairingDevices,
             onStart = viewModel::startPairing,
             onConfirm = viewModel::confirmPairing,
             onCancel = viewModel::cancelPairing,
@@ -261,16 +327,12 @@ fun SettingsPhoneLinkPage(
             onRefresh = viewModel::loadBondedDevices,
         )
 
-        if (isConnected || calendars.isNotEmpty()) {
-            WriteCalendarSection(
-                calendars = calendars,
-                writeCalendarId = writeCalendarId,
-                onSelect = viewModel::selectWriteCalendar,
-            )
+        if (!isUnpaired) {
+            UnpairSection(onUnpair = viewModel::askUnpair)
         }
 
-        if (!isUnpaired || unpairOutcome != null) {
-            UnpairSection(onUnpair = viewModel::unpair)
+        if (unpairConfirmVisible) {
+            UnpairConfirmDialog(onConfirm = viewModel::confirmUnpair, onDismiss = viewModel::dismissUnpair)
         }
 
         if (viewModel.debugAvailable) {
@@ -290,6 +352,7 @@ private fun LinkStatusCard(
     capabilities: LinkCapabilities,
     pairedPhoneName: String?,
     unpairOutcome: UnpairOutcome?,
+    lastProblemReason: String?,
     onReconnect: () -> Unit,
 ) {
     val colors = BydTheme.colors
@@ -308,7 +371,11 @@ private fun LinkStatusCard(
                 is LinkState.Unpaired -> stringResource(R.string.settings_phonelink_state_unpaired)
                 is LinkState.Error -> stringResource(R.string.settings_phonelink_state_error)
             }
-            val canReconnect = linkState is LinkState.Disconnected || linkState is LinkState.Error
+            // The button matches the state (LNK-13): pair-again needs a new pairing, not a
+            // reconnect that cannot succeed.
+            val errorReason = (linkState as? LinkState.Error)?.reason
+            val canReconnect = linkState is LinkState.Disconnected ||
+                (errorReason != null && errorReason != LinkErrorReason.PAIR_AGAIN)
             SettingStatusRow(
                 title = statusTitle,
                 description = null,
@@ -321,6 +388,11 @@ private fun LinkStatusCard(
                 is LinkState.Disconnected -> PhoneNameRow(pairedPhoneName)
                 is LinkState.Error -> ErrorHint(linkState.reason)
                 is LinkState.Connecting, is LinkState.Unpaired -> Unit
+            }
+            // The last link problem in plain words in the app language (LNK-8): content-free,
+            // and shown in release builds too so a driver can act on it without the debug log.
+            lastProblemReason?.takeUnless { connected }?.let { reason ->
+                SettingHint(linkProblemText(reason), color = colors.accentOrange)
             }
             // The phone's setup state from the last session stays visible while disconnected.
             if (linkState !is LinkState.Connected && linkState !is LinkState.Unpaired &&
@@ -435,6 +507,7 @@ private fun permissionLabel(permission: String): String = when (permission) {
 @Composable
 private fun PairingSection(
     pairingState: LinkPairingState,
+    confirmedCode: LinkPairingState.ShowCode?,
     devices: List<PairedBluetoothDevice>,
     onStart: (PairedBluetoothDevice) -> Unit,
     onConfirm: () -> Unit,
@@ -452,6 +525,8 @@ private fun PairingSection(
         Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
             when (pairingState) {
                 is LinkPairingState.ShowCode -> PairingCodeBlock(pairingState, onConfirm, onCancel)
+                LinkPairingState.WaitingForPhone -> PairingWaitingBlock(confirmedCode, onCancel)
+                is LinkPairingState.Paired -> PairingPairedBlock(pairingState.phoneName, onReset)
                 is LinkPairingState.Connecting -> PairingConnectingBlock(pairingState, onCancel)
                 is LinkPairingState.Failed -> PairingFailedBlock(pairingState.reason, onReset)
                 LinkPairingState.Idle -> PairingDeviceList(devices, onStart, onRefresh)
@@ -473,17 +548,7 @@ private fun PairingCodeBlock(state: LinkPairingState.ShowCode, onConfirm: () -> 
     if (peer.isNotBlank()) {
         Text(text = peer, color = colors.textSecondary, fontSize = 13.sp, modifier = Modifier.padding(top = 2.dp))
     }
-    Text(
-        text = state.code,
-        color = colors.accentGreen,
-        fontSize = 48.sp,
-        fontWeight = FontWeight.Bold,
-        letterSpacing = 4.sp,
-        textAlign = TextAlign.Center,
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = 16.dp),
-    )
+    PairingCode(state.code)
     SettingHint(stringResource(R.string.settings_phonelink_pair_code_hint))
     Row(
         modifier = Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 4.dp),
@@ -501,13 +566,48 @@ private fun PairingCodeBlock(state: LinkPairingState.ShowCode, onConfirm: () -> 
 }
 
 @Composable
+private fun PairingCode(code: String) {
+    Text(
+        text = code,
+        color = BydTheme.colors.accentGreen,
+        fontSize = 48.sp,
+        fontWeight = FontWeight.Bold,
+        letterSpacing = 4.sp,
+        textAlign = TextAlign.Center,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 16.dp),
+    )
+}
+
+@Composable
 private fun PairingConnectingBlock(state: LinkPairingState.Connecting, onCancel: () -> Unit) {
-    SettingHint(stringResource(R.string.settings_phonelink_pair_connecting, state.device.name.ifBlank { state.device.address }))
     SettingActionRow(
-        title = stringResource(R.string.settings_phonelink_pair_code_title),
+        title = stringResource(R.string.settings_phonelink_pair_connecting, state.device.name.ifBlank { state.device.address }),
         buttonLabel = stringResource(R.string.settings_phonelink_pair_cancel),
         onClick = onCancel,
         style = SettingButtonStyle.Warning,
+    )
+}
+
+@Composable
+private fun PairingWaitingBlock(confirmedCode: LinkPairingState.ShowCode?, onCancel: () -> Unit) {
+    confirmedCode?.let { PairingCode(it.code) }
+    SettingActionRow(
+        title = stringResource(R.string.settings_phonelink_pair_waiting),
+        buttonLabel = stringResource(R.string.settings_phonelink_pair_cancel),
+        onClick = onCancel,
+        style = SettingButtonStyle.Warning,
+    )
+}
+
+@Composable
+private fun PairingPairedBlock(phoneName: String, onDone: () -> Unit) {
+    SettingActionRow(
+        title = stringResource(R.string.settings_phonelink_paired, phoneName),
+        buttonLabel = stringResource(R.string.settings_phonelink_pair_done),
+        onClick = onDone,
+        style = SettingButtonStyle.Primary,
     )
 }
 
@@ -560,42 +660,6 @@ private fun PairingDeviceList(
 }
 
 @Composable
-private fun WriteCalendarSection(
-    calendars: List<PhoneCalendar>,
-    writeCalendarId: String?,
-    onSelect: (String) -> Unit,
-) {
-    val colors = BydTheme.colors
-    val writable = calendars.filter { it.writable }
-    SectionHeader(text = stringResource(R.string.settings_phonelink_calendar_header))
-    Card(
-        shape = RoundedCornerShape(12.dp),
-        colors = CardDefaults.cardColors(containerColor = colors.cardSurfaceElevated),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
-            SettingHint(stringResource(R.string.settings_phonelink_calendar_hint))
-            if (writable.isEmpty()) {
-                SettingHint(stringResource(R.string.settings_phonelink_calendar_unavailable))
-            } else {
-                writable.forEach { calendar ->
-                    SettingValueRow(
-                        title = calendar.name,
-                        description = calendar.accountName,
-                        value = if (calendar.calendarId == writeCalendarId) {
-                            stringResource(R.string.settings_phonelink_calendar_selected)
-                        } else {
-                            ""
-                        },
-                        onClick = { onSelect(calendar.calendarId) },
-                    )
-                }
-            }
-        }
-    }
-}
-
-@Composable
 private fun UnpairSection(onUnpair: () -> Unit) {
     val colors = BydTheme.colors
     SectionHeader(text = stringResource(R.string.settings_phonelink_unpair_header))
@@ -614,6 +678,36 @@ private fun UnpairSection(onUnpair: () -> Unit) {
             )
         }
     }
+}
+
+@Composable
+private fun UnpairConfirmDialog(onConfirm: () -> Unit, onDismiss: () -> Unit) {
+    val colors = BydTheme.colors
+    AppAlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                stringResource(R.string.settings_phonelink_unpair_confirm_title),
+                color = colors.textPrimary,
+            )
+        },
+        text = {
+            Text(
+                stringResource(R.string.settings_phonelink_unpair_confirm_text),
+                color = colors.textSecondary,
+            )
+        },
+        confirmButton = {
+            TextButton(onClick = onConfirm, modifier = Modifier.heightIn(min = 48.dp)) {
+                Text(stringResource(R.string.settings_phonelink_unpair_button), color = colors.accentOrange)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss, modifier = Modifier.heightIn(min = 48.dp)) {
+                Text(stringResource(R.string.settings_phonelink_pair_cancel), color = colors.textSecondary)
+            }
+        },
+    )
 }
 
 @Composable

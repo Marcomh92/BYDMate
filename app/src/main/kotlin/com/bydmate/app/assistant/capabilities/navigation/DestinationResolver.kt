@@ -4,8 +4,15 @@ package com.bydmate.app.assistant.capabilities.navigation
 
 import android.util.Log
 import com.bydmate.app.agent.place.AddressPrecision
+import com.bydmate.app.agent.nav.APPOINTMENT_ROUTE_LABEL
 import com.bydmate.app.assistant.capabilities.CapabilityScope
+import com.bydmate.app.assistant.capabilities.calendar.CalendarLeaveByResolver
+import com.bydmate.app.assistant.capabilities.calendar.effectiveCalendarDetailLevel
 import com.bydmate.app.assistant.core.AssistantBudgets
+import com.bydmate.app.assistant.core.AssistantSettings
+import com.bydmate.app.assistant.core.CalendarDetailLevel
+import com.bydmate.app.assistant.core.ContentOrigin
+import com.bydmate.app.assistant.entities.CalendarEventProjection
 import com.bydmate.app.assistant.entities.Entity
 import com.bydmate.app.assistant.entities.EntityLevel
 import com.bydmate.app.assistant.entities.EntityRef
@@ -14,6 +21,7 @@ import com.bydmate.app.assistant.ports.AddressCandidate
 import com.bydmate.app.assistant.ports.AddressResolveOutcome
 import com.bydmate.app.assistant.ports.ContactDetailsOutcome
 import com.bydmate.app.assistant.ports.ContactsPort
+import com.bydmate.app.assistant.ports.LinkCalendarCache
 import com.bydmate.app.assistant.ports.MemoryPort
 import com.bydmate.app.assistant.ports.PlaceSlot
 import com.bydmate.app.assistant.ports.PlaceSlotOutcome
@@ -31,6 +39,7 @@ import com.bydmate.app.assistant.ports.shouldRouteSlotByText
 import com.bydmate.app.data.automation.RouteNavigatorUris
 import com.bydmate.app.voice.HomeWorkPlaceKeywords
 import com.bydmate.app.voice.VoiceLanguage
+import java.time.ZoneId
 import kotlinx.coroutines.withTimeoutOrNull
 
 /** Why a destination could not be resolved before a route or travel-time request. */
@@ -70,6 +79,8 @@ internal sealed interface DestinationResolution {
         val approximate: Boolean = false,
         val candidate: AddressCandidate? = null,
         val backend: String? = null,
+        /** Provenance of the destination's source data (D-9); phone contact/event/address routes are scrubbed. */
+        val origin: ContentOrigin = ContentOrigin.CAR,
     ) : DestinationResolution
 
     data class Candidates(val candidates: List<AddressCandidate>, val backend: String) : DestinationResolution
@@ -112,7 +123,7 @@ internal sealed interface DestinationResolution {
  * non-house-number address still routes by coordinates, whose provenance (street or area match)
  * [RouteDestination.Coordinates] does not carry (BUG-032).
  */
-@Suppress("TooManyFunctions", "LongParameterList") // per-entry-point resolution order; + navigatorId seam (D3.4)
+@Suppress("TooManyFunctions", "LongParameterList") // per-entry-point resolution order; + navigatorId and eventDetail seams (D3.4, D-13)
 internal class DestinationResolver(
     private val scope: CapabilityScope,
     private val routeLauncher: RouteLauncherPort,
@@ -122,6 +133,10 @@ internal class DestinationResolver(
     private val language: () -> VoiceLanguage,
     /** Configured navigator id from `AssistantSettings.routeNavigator`; decides D3.4. */
     private val navigatorId: () -> String = { RouteNavigatorUris.GOOGLE },
+    /** Effective detail level of [Entity.Event]'s calendar (D-13): `busy` has no place to route to. */
+    private val eventDetail: (Entity.Event) -> CalendarDetailLevel = { CalendarDetailLevel.FULL },
+    /** Phone calendar zone for the event projection (D-4). */
+    private val zone: () -> ZoneId = { ZoneId.systemDefault() },
 ) {
     suspend fun resolve(raw: String): DestinationResolution {
         val text = raw.trim()
@@ -140,27 +155,43 @@ internal class DestinationResolver(
     private suspend fun resolveRef(ref: EntityRef): DestinationResolution {
         if (ref.isRoute) return DestinationResolution.Failure(DestinationFailure.NOT_FOUND)
         return when (val entity = scope.entities.get(ref)) {
-            is Entity.Place -> placeDestination(entity)
-            is Entity.Address -> addressDestination(entity)
-            is Entity.Contact -> contactDestination(entity)
-            is Entity.Event -> eventDestination(entity)
+            is Entity.Place -> placeDestination(entity).withOrigin(ContentOrigin.CAR)
+            is Entity.Address -> addressDestination(entity).withOrigin(ContentOrigin.PHONE)
+            // A contact's name and address are text someone else may have written.
+            is Entity.Contact -> contactDestination(entity).withOrigin(ContentOrigin.THIRD_PARTY)
+            is Entity.Event -> eventDestination(entity).withOrigin(ContentOrigin.PHONE)
             is Entity.Weather, is Entity.Reminder, is Entity.Thread, null ->
                 DestinationResolution.Failure(DestinationFailure.NOT_FOUND)
         }
     }
 
+    /** Stamps [origin] on a resolved destination; candidates, failures and existing marks merge. */
+    private fun DestinationResolution.withOrigin(origin: ContentOrigin): DestinationResolution = when (this) {
+        is DestinationResolution.Resolved -> copy(origin = this.origin.merge(origin))
+        else -> this
+    }
+
     /**
-     * An event ref routes to the event's resolved place (Section 4.4.4): coordinates when
-     * geocoded, otherwise its location text (approximate). An online meeting returns
-     * [DestinationFailure.NO_LOCATION].
+     * An event ref routes to the event's place as projected at its calendar's detail level
+     * (D-13, Section 4.4.4): coordinates when geocoded, otherwise its location text
+     * (approximate). A `busy` event shows only "Busy" and the time, so it returns
+     * [DestinationFailure.NO_LOCATION] like an online meeting - an event whose location is
+     * empty or just a meeting link or marker (D-11). The label is always the neutral
+     * [APPOINTMENT_ROUTE_LABEL] (O-3): the event's title never leaves the car or reaches a
+     * navigator label.
      */
     private fun eventDestination(event: Entity.Event): DestinationResolution {
-        if (event.online) return DestinationResolution.Failure(DestinationFailure.NO_LOCATION)
-        val location = event.location?.trim()?.takeIf { it.isNotEmpty() }
-        val label = event.title.trim().ifEmpty { location.orEmpty() }
-        if (event.lat != null && event.lon != null) return resolvedCoordinates(event.lat, event.lon, label)
+        val projected = CalendarEventProjection.project(event, eventDetail(event), zone())
+        if (projected.isBusyOnly) return DestinationResolution.Failure(DestinationFailure.NO_LOCATION)
+        if (CalendarLeaveByResolver.isOnline(projected.location, event.online)) {
+            return DestinationResolution.Failure(DestinationFailure.NO_LOCATION)
+        }
+        val location = projected.location?.trim()?.takeIf { it.isNotEmpty() }
+        if (event.lat != null && event.lon != null) {
+            return resolvedCoordinates(event.lat, event.lon, APPOINTMENT_ROUTE_LABEL)
+        }
         if (location == null) return DestinationResolution.Failure(DestinationFailure.NO_LOCATION)
-        return textOnly(location, label)
+        return textOnly(location, APPOINTMENT_ROUTE_LABEL)
     }
 
     private fun placeDestination(place: Entity.Place): DestinationResolution {
@@ -430,4 +461,16 @@ internal class DestinationResolver(
 
         val COORDINATES = Regex("""(-?\d{1,3}(?:\.\d+)?)\s*[,;]\s*(-?\d{1,3}(?:\.\d+)?)""")
     }
+}
+
+/**
+ * The per-event detail lookup for [DestinationResolver] from [settings]'s stored calendar
+ * levels and the cached calendars (D-13, G6). With no [cache] wired the stored levels and
+ * restricted accounts still apply, with an empty calendar list.
+ */
+internal fun eventDetailLookup(
+    settings: AssistantSettings,
+    cache: LinkCalendarCache?,
+): (Entity.Event) -> CalendarDetailLevel = { event ->
+    effectiveCalendarDetailLevel(settings, event.calendarId, cache?.calendars?.value.orEmpty())
 }

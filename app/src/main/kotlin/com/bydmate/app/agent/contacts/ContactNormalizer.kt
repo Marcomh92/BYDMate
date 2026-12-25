@@ -48,13 +48,16 @@ object ContactNormalizer {
             .trim()
 
     /**
-     * Matching/deduplication key of [number]: only digits survive; a 10-digit Russian number and
-     * an 11-digit one starting with 8 both become `+7…`. An international number (trimmed input
-     * starting with `+` or `00`) first loses its trunk-zero group `(0)`, and a leading `00` turns
-     * into `+`, so `+31 (0)6 12345678`, `0031 (0)6 12345678` and `+31612345678` all key as
-     * `+31612345678`, matching the digits `PhoneNumbers.dialString` dials; domestic forms such as
-     * `8 (916) 123-45-67` are untouched. Anything else keeps its digits with a `+` prefix, or is
-     * empty when there are no digits at all.
+     * Matching/deduplication key of [number]: only digits survive; a 10-digit Russian number
+     * starting with 3, 4, 8 or 9 and an 11-digit one starting with 8 both become `+7…`. A Dutch
+     * national number (10 digits, mobile `06…` or landline `020…`) becomes `+31…` without its
+     * trunk zero, the same key as its international forms. An
+     * international number (trimmed input starting with `+` or `00`) first loses its trunk-zero
+     * group `(0)`, and a leading `00` turns into `+`, so `+31 (0)6 12345678`,
+     * `0031 (0)6 12345678`, `06 12345678` and `+31612345678` all key as `+31612345678`, matching
+     * the digits `PhoneNumbers.dialString` dials; domestic forms such as `8 (916) 123-45-67` are
+     * untouched. Anything else keeps its digits with a `+` prefix, or is empty when there are no
+     * digits at all.
      *
      * This key is for comparisons only and is never dialed: the dialed string comes from
      * `PhoneNumbers.dialString`, which never adds or replaces a country code.
@@ -69,12 +72,17 @@ object ContactNormalizer {
         val digits = withoutTrunk.replace(NON_DIGITS, "")
         if (digits.isEmpty()) return ""
         return when {
-            digits.length == 10 -> "+7$digits"
+            // A leading "00" is an international prefix and was turned into "+" above.
+            isDutchNational(withoutTrunk, digits) -> "+31" + digits.drop(1)
+            digits.length == 10 && digits.first() in "3489" -> "+7$digits"
             digits.length == 11 && digits.startsWith("8") -> "+7" + digits.drop(1)
             digits.startsWith("7") && digits.length == 11 -> "+$digits"
             else -> "+$digits"
         }
     }
+
+    private fun isDutchNational(number: String, digits: String): Boolean =
+        digits.length == 10 && digits.startsWith("0") && !number.startsWith("+")
 
     /**
      * Stem candidates for one word: the word itself plus, for each known ending it carries, the

@@ -270,9 +270,14 @@ class ToolFrameworkTest {
     }
 
     @Test
-    fun `unknown properties are ignored by the validator`() {
-        val valid = validate("""{"code":"ab","surprise":42,"other":{"deep":true}}""")
-        assertTrue(valid is ValidationResult.Valid)
+    fun `unknown properties are rejected by the validator`() {
+        // Strict validation (BUG-021 i2): a property the schema does not define is
+        // Invalid with a hint naming the unknown parameter (first, sorted).
+        val rejected = validate("""{"code":"ab","surprise":42,"other":{"deep":true}}""") as ValidationResult.Invalid
+        assertTrue(
+            "hint names the unknown parameter: ${rejected.hint}",
+            rejected.hint.contains("Unknown parameter"),
+        )
     }
 
     // --- Envelope ------------------------------------------------------------------

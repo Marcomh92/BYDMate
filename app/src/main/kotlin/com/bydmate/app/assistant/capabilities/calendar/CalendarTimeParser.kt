@@ -68,6 +68,10 @@ internal object CalendarTimeParser {
         return endMs.takeIf { it > startMs }
     }
 
+    /** The instant of a time-only `HH:MM` text on [date] in [zone]; null for any other text. */
+    fun atClockOn(raw: String, date: LocalDate, zone: ZoneId): Long? =
+        parseTime(raw.trim())?.let { date.atTime(it).atZone(zone).toInstant().toEpochMilli() }
+
     /** A date from `YYYY-MM-DD`, or the date part of a date-time; null otherwise. */
     fun parseDateOnly(raw: String): LocalDate? {
         val text = raw.trim()
@@ -108,8 +112,9 @@ internal object CalendarTimeParser {
      * Returns null when the series carries no rule, or a rule outside the subset `calendar.create`
      * accepts (LP.9) — an unknown or lowercase part, a `COUNT`, a value or pairing the subset
      * rejects, or a `BYDAY`/`BYMONTHDAY` that does not match the series start's weekday/day in
-     * [zone] (UTC date for all-day items) — such a series can't be ended in one update and needs
-     * cancel-and-create instead.
+     * [zone] (UTC date for all-day items) — such a series needs cancel-and-create instead. A
+     * `WKST` part is harmless and dropped when the interval is 1 (it changes no occurrence, U2);
+     * with any other interval it refuses the rule because it shifts occurrences.
      */
     fun endSeriesRule(
         existingRule: String?,
@@ -129,32 +134,64 @@ internal object CalendarTimeParser {
     }
 
     /**
-     * The rule without its one `UNTIL` part, or null when it is not a rule `calendar.create`
-     * accepts for a series starting on [startDate] (LP.9): the parts come in any order (LP.9),
-     * each an uppercase `KEY=VALUE` once, at most one `UNTIL` (dropped here; a second, an empty
-     * value or a lowercase/unknown part returns null), `FREQ` in DAILY/WEEKLY/MONTHLY/YEARLY,
-     * `INTERVAL` 1–99, plain `BYDAY` codes only with `WEEKLY` and including the start weekday,
-     * `BYMONTHDAY` (single day 1–31) only with `MONTHLY` and equal to the start day.
+     * The rule without its `UNTIL` part and without a harmless `WKST`, or null when it is not a
+     * rule `calendar.create` accepts for a series starting on [startDate] (LP.9): the parts come
+     * in any order (LP.9), each an uppercase `KEY=VALUE` once, at most one `UNTIL` (dropped here;
+     * a second, an empty value or a lowercase/unknown part returns null), `FREQ` in
+     * DAILY/WEEKLY/MONTHLY/YEARLY, `INTERVAL` 1–99, plain `BYDAY` codes only with `WEEKLY` and
+     * including the start weekday, `BYMONTHDAY` (single day 1–31) only with `MONTHLY` and equal
+     * to the start day. A `WKST` code is accepted only when the interval is 1 (or omitted) and is
+     * dropped; any other interval returns null.
      */
     private fun editableRuleBase(existingRule: String?, startDate: LocalDate): String? {
         val rule = existingRule?.trim().orEmpty()
         if (rule.isEmpty()) return null
-        val values = LinkedHashMap<String, String>()
         val kept = ArrayList<String>()
-        var sawUntil = false
-        for (part in rule.split(';')) {
-            val key = part.substringBefore('=', "").trim()
-            if (key == KEY_UNTIL) {
-                if (sawUntil || part.substringAfter('=', "").trim().isEmpty()) return null
-                sawUntil = true
-                continue
-            }
-            if (!putRulePart(values, part)) return null
-            kept += part.trim()
-        }
+        val (values, sawWkst) = parseEditableParts(rule, kept) ?: return null
         if (kept.isEmpty()) return null
+        if (sawWkst && !isIntervalOne(values[KEY_INTERVAL])) return null
         return if (isEditableRule(values, startDate)) kept.joinToString(";") else null
     }
+
+    private data class EditableParts(val values: Map<String, String>, val sawWkst: Boolean)
+
+    /**
+     * Parses the `;`-separated [rule] parts into [values] and [kept] input order; null when a
+     * part is malformed, repeated or an invalid `UNTIL`/`WKST` part.
+     */
+    private fun parseEditableParts(rule: String, kept: MutableList<String>): EditableParts? {
+        val values = LinkedHashMap<String, String>()
+        var sawUntil = false
+        var sawWkst = false
+        for (part in rule.split(';')) {
+            val key = part.substringBefore('=', "").trim()
+            when (key) {
+                KEY_UNTIL -> {
+                    if (sawUntil || part.substringAfter('=', "").trim().isEmpty()) return null
+                    sawUntil = true
+                }
+                KEY_WKST -> {
+                    if (sawWkst || !isValidWkstPart(part)) return null
+                    sawWkst = true
+                }
+                else -> {
+                    if (!putRulePart(values, part)) return null
+                    kept += part.trim()
+                }
+            }
+        }
+        return EditableParts(values, sawWkst)
+    }
+
+    /** True when [part] is an uppercase `WKST=<weekday code>` rule part. */
+    private fun isValidWkstPart(part: String): Boolean {
+        val key = part.substringBefore('=', "").trim()
+        val value = part.substringAfter('=', "").trim()
+        return key == KEY_WKST && value == value.uppercase(Locale.ROOT) && value in WEEKDAY_CODES
+    }
+
+    /** True when [interval] is absent (default 1) or parses to 1; false for any other value. */
+    private fun isIntervalOne(interval: String?): Boolean = interval == null || interval.toIntOrNull() == 1
 
     /** Parses one uppercase `KEY=VALUE` part into [values]; false when malformed, unknown or repeated. */
     private fun putRulePart(values: MutableMap<String, String>, part: String): Boolean {
@@ -200,11 +237,23 @@ internal object CalendarTimeParser {
         return day in MONTH_DAY_RANGE && day == startDate.dayOfMonth
     }
 
-    /** The proposal summary's event time: `Tue 22 Dec 12:00-13:00`, or `Tue 22 Dec (all day)`. */
+    /** The `Tue 22 Dec` day of [ms]: its UTC date for an all-day item, the zoned date otherwise. */
+    fun formatDay(ms: Long, allDay: Boolean, zone: ZoneId): String =
+        DAY_FORMAT.format(dateOf(ms, allDay, zone))
+
+    /**
+     * The proposal summary's event time: `Tue 22 Dec 12:00-13:00`, `Tue 22 Dec (all day)`, or
+     * `Sat 1 Aug - Fri 14 Aug (all day)` with the last day of a multi-day all-day item ([endMs]
+     * is exclusive, LP.8).
+     */
     fun formatWhen(startMs: Long, endMs: Long?, allDay: Boolean, zone: ZoneId): String {
         if (allDay) {
-            val day = Instant.ofEpochMilli(startMs).atZone(ZoneOffset.UTC)
-            return "${DAY_FORMAT.format(day)} (all day)"
+            val first = dateOf(startMs, allDay = true, zone = zone)
+            val last = endMs?.let { dateOf(it - 1, allDay = true, zone = zone) }
+            if (last != null && last > first) {
+                return "${DAY_FORMAT.format(first)} - ${DAY_FORMAT.format(last)} (all day)"
+            }
+            return "${DAY_FORMAT.format(first)} (all day)"
         }
         val start = Instant.ofEpochMilli(startMs).atZone(zone)
         val startClock = CLOCK_FORMAT.format(start)
@@ -264,6 +313,7 @@ internal object CalendarTimeParser {
     private const val KEY_BYDAY = "BYDAY"
     private const val KEY_BYMONTHDAY = "BYMONTHDAY"
     private const val KEY_UNTIL = "UNTIL"
+    private const val KEY_WKST = "WKST"
     private const val FREQ_WEEKLY = "WEEKLY"
     private const val FREQ_MONTHLY = "MONTHLY"
 

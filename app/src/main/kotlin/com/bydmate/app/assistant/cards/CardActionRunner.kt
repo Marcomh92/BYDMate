@@ -18,15 +18,11 @@ import com.bydmate.app.assistant.ports.DialPreflight
 import com.bydmate.app.assistant.ports.DialerPort
 import com.bydmate.app.assistant.safety.ActionTarget
 import com.bydmate.app.assistant.safety.Proposal
-import com.bydmate.app.assistant.safety.ProposalEventOutcome
-import com.bydmate.app.assistant.safety.ProposalExecutionResult
-import com.bydmate.app.assistant.safety.ProposalHandlers
-import com.bydmate.app.assistant.safety.ProposalOutcome
 import com.bydmate.app.assistant.safety.ProposalRegistry
 import com.bydmate.app.assistant.safety.SensitiveActionKind
 import com.bydmate.app.assistant.safety.TappedCardAction
+import com.bydmate.app.assistant.safety.WriteRunner
 import com.bydmate.app.assistant.safety.isV3Write
-import com.bydmate.app.assistant.safety.proposalEventLine
 import com.bydmate.app.assistant.stage.ButtonConfirmation
 import com.bydmate.app.assistant.stage.CardTapListener
 import com.bydmate.app.assistant.stage.Stage
@@ -64,10 +60,11 @@ import javax.inject.Singleton
  *   guard-off command, `forget{all}`) re-runs the tool through [ToolExecutor] with origin
  *   `CARD_ACTION` and the tapped card, records the result or starts a `CARD_ACTION` turn to
  *   explain a failure. A v3 write proposal (`CALENDAR_WRITE`, `MESSAGE_WRITE`, `REMINDER_WRITE`)
- *   confirms directly on the tap (AV-17, `CARD_ACTION`): its proposal handler runs with the
- *   proposal's normalized arguments and `op_key`, records the Appendix B `proposal xN (...)
- *   confirmed by tap` line and the card result, and an uncertain or failed write starts a
- *   `CARD_ACTION` turn so the model explains. Cancel and the close control dismiss the card and
+ *   confirms directly on the tap (AV-17, `CARD_ACTION`): the proposal moves to `SENDING` and
+ *   its handler runs in its own application-scoped job ([WriteRunner.startTap], D-6), which
+ *   records the Appendix B `proposal xN (...) confirmed by tap` line and the card result and
+ *   speaks a failure or `outcome_unknown` once — no `CARD_ACTION` turn starts. Cancel and the
+ *   close control dismiss the card and
  *   the Stage observer cancels the proposal with its event line. A tap whose proposal is no
  *   longer open (already confirmed by voice, cancelled or expired) is ignored, so a stale card
  *   can never dial or execute twice.
@@ -86,7 +83,7 @@ class CardActionRunner @Inject constructor(
     private val toolExecutor: ToolExecutor,
     private val settings: AssistantSettings,
     private val dialer: DialerPort,
-    private val proposalHandlers: ProposalHandlers = ProposalHandlers.EMPTY,
+    private val writeRunner: WriteRunner,
     @AssistantApplicationScope private val scope: CoroutineScope,
 ) : CardTapListener {
 
@@ -299,8 +296,8 @@ class CardActionRunner @Inject constructor(
     /**
      * Confirms the proposal, closes the card as confirmed and runs the confirmed action:
      * - a v3 write proposal (`CALENDAR_WRITE`, `MESSAGE_WRITE`, `REMINDER_WRITE`) is confirmed
-     *   directly through [ProposalRegistry.confirmByTap] and its handler runs without a `confirm`
-     *   tool call (AV-17, `CARD_ACTION`; see [executeWriteProposal]);
+     *   directly through [ProposalRegistry.confirmByTap] and starts its handler without a
+     *   `confirm` tool call (AV-17, `CARD_ACTION`; see [startWriteTap]);
      * - a call resolves the chosen number, preflights it through the [DialerPort] and hands the
      *   announcement/dial to the Stage ([Stage.announceCall]) with the `card kN button
      *   "<label>": calling` event;
@@ -320,7 +317,7 @@ class CardActionRunner @Inject constructor(
             }
             binding.confirmed = true
             stage.closeConfirmed(card.id)
-            executeWriteProposal(card, buttonLabel, binding.gate.registry, proposal)
+            startWriteTap(card, buttonLabel, binding.gate.registry, proposal)
             return
         }
         if (!binding.gate.confirm(card.action, card.target)) {
@@ -409,17 +406,15 @@ class CardActionRunner @Inject constructor(
     }
 
     /**
-     * Runs the confirmed v3 write [proposal] through the proposal handler of its kind (the
-     * card tap is the driver's confirmation, AV-17 `CARD_ACTION`): the proposal is settled as
-     * `DONE`, `UNKNOWN` or remains `CONFIRMED` on failure. A completed or replayed write records
-     * the Appendix B `proposal xN (<summary>) confirmed by tap` line and the `card kN button
-     * "<label>": <outcome>` event, then closes the voice session; an uncertain or failed write
-     * starts a `CARD_ACTION` turn so the model explains. A confirmed proposal that cannot run
-     * here (no live conversation, no installed handler) is abandoned, so it is never confirmable
-     * again.
+     * Starts the confirmed v3 write [proposal] in its own application-scoped job (D-6). The
+     * card tap is the driver's confirmation (AV-17 `CARD_ACTION`, `confirmByTap` already moved
+     * the proposal to `SENDING`), so the handler runs through [WriteRunner.startTap] and settles
+     * the proposal later (`DONE`, `FAILED` or `UNKNOWN`), recording the `confirmed by tap` and
+     * card result events and speaking a failure or unknown outcome once. A confirmed proposal
+     * without a live conversation is abandoned and its failure event recorded, so it is never
+     * confirmable again.
      */
-    @Suppress("TooGenericExceptionCaught") // tap boundary: a handler failure becomes a failed write, never a crash
-    private suspend fun executeWriteProposal(
+    private fun startWriteTap(
         card: ConfirmationCard,
         buttonLabel: String,
         registry: ProposalRegistry,
@@ -431,45 +426,7 @@ class CardActionRunner @Inject constructor(
             failConfirmed(card, buttonLabel, "no_conversation")
             return
         }
-        val handler = proposalHandlers.handlerFor(proposal.action)
-        if (handler == null) {
-            registry.abandon(proposal.id)
-            failConfirmed(card, buttonLabel, "unsupported")
-            return
-        }
-        val execution = try {
-            handler.execute(proposal)
-        } catch (cancelled: CancellationException) {
-            // Cancelled mid-write: the write may have reached the phone; retry with the same op_key.
-            registry.settle(proposal.id, ProposalOutcome.OUTCOME_UNKNOWN)
-            throw cancelled
-        } catch (error: Exception) {
-            Log.w(TAG, "proposal handler failed for ${proposal.action.wire}", error)
-            ProposalExecutionResult.failed()
-        } catch (error: Throwable) {
-            // A Throwable mid-write may have reached the phone: settle as unknown so the in-flight
-            // marker is released and a retry reuses the op_key.
-            registry.settle(proposal.id, ProposalOutcome.OUTCOME_UNKNOWN)
-            throw error
-        }
-        registry.settle(proposal.id, execution.outcome)
-        when (execution.outcome) {
-            ProposalOutcome.DONE, ProposalOutcome.ALREADY_DONE -> {
-                val line = proposalEventLine(proposal, ProposalEventOutcome.CONFIRMED_BY_TAP)
-                if (!registry.emitEvent(line)) engine.recordEvent(line)
-                engine.recordEvent(ConversationEvents.cardButtonResult(card.id, buttonLabel, execution.outcome.wire))
-                bridge.closeVoiceSession()
-            }
-            ProposalOutcome.OUTCOME_UNKNOWN, ProposalOutcome.FAILED ->
-                bridge.startTapTurn(
-                    TurnInput.action(
-                        card.id,
-                        buttonLabel,
-                        execution.outcome.wire,
-                        TappedCardAction(card.action, card.target),
-                    ),
-                )
-        }
+        writeRunner.startTap(proposal, registry, card.id, buttonLabel)
     }
 
     /** Maps a confirmed non-call proposal target to the tool call that re-runs it. */

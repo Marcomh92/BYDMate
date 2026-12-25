@@ -189,7 +189,9 @@ class SendMessageToolTest {
 
         val args = h.proposalArgs(result)
         assertEquals("sms", args.getString("route"))
-        assertEquals("0612345678", args.getString("number"))
+        // ContactNormalizer keys a Dutch national `06...` number as `+316...` by design,
+        // and the SMS proposal carries that normalized/e164 form.
+        assertEquals("+31612345678", args.getString("number"))
     }
 
     @Test

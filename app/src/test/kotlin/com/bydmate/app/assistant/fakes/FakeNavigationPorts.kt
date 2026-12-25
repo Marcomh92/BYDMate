@@ -38,6 +38,15 @@ class FakeRouteLauncherPort : RouteLauncherPort {
 
     var failure: RouteLaunchFailure? = null
     var resolveFailure: PortFailure? = null
+
+    /**
+     * Multi-candidate geocode knob (W-10 CAL-10 / D-12): when set, [resolveAddress]
+     * answers from this list instead of the keyword rules below — one candidate
+     * resolves (coordinates when carried, text otherwise), several become
+     * [AddressResolveOutcome.Candidates], none is unresolved. Null (the default)
+     * keeps every existing call site on the keyword rules unchanged.
+     */
+    var resolveCandidates: List<AddressCandidate>? = null
     var activeRoute: Boolean = false
     var installedAppLabels: List<String> = listOf("Waze")
 
@@ -57,6 +66,21 @@ class FakeRouteLauncherPort : RouteLauncherPort {
     override suspend fun resolveAddress(query: String): AddressResolveOutcome {
         resolveQueries += query
         resolveFailure?.let { return AddressResolveOutcome.Failure(it) }
+        resolveCandidates?.let { candidates ->
+            val single = candidates.singleOrNull()
+            return when {
+                candidates.isEmpty() -> AddressResolveOutcome.Unresolved
+                single == null -> AddressResolveOutcome.Candidates(candidates, BACKEND)
+                single.lat != null && single.lon != null -> AddressResolveOutcome.Resolved(
+                    destination = RouteDestination.Coordinates(single.lat, single.lon, single.formatted),
+                    backend = BACKEND,
+                )
+                else -> AddressResolveOutcome.Resolved(
+                    destination = RouteDestination.Text(single.formatted, single.formatted),
+                    backend = BACKEND,
+                )
+            }
+        }
         val lower = query.lowercase(java.util.Locale.ROOT)
         return when {
             "ambiguous" in lower -> AddressResolveOutcome.Candidates(

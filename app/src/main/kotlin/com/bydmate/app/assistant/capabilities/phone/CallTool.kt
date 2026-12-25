@@ -46,6 +46,8 @@ import com.bydmate.app.assistant.tools.ToolResult
 import com.bydmate.app.assistant.tools.ToolRisk
 import com.bydmate.app.assistant.tools.ToolSchema
 import com.bydmate.app.assistant.tools.ValidatedArgs
+import com.bydmate.app.diagnostics.Trace
+import com.bydmate.app.diagnostics.TraceArea
 import javax.inject.Inject
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -101,7 +103,9 @@ enum class CallStatus {
  * answered with `contacts_loading` and the loading hint, without a place fallthrough (D1.2,
  * D1.4). On an open lookup (no `kind: contact`), a contacts failure for any reason other than a
  * denied permission falls through to places; a denied permission stays an honest
- * `permission_denied`. Repeated lookups for the same contact lookup key or place provider id
+ * `permission_denied`. The discarded contacts failure is recorded in the agent trace
+ * (`call-contacts-fallthrough`, with its lookup stage and reason) before the place search runs.
+ * Repeated lookups for the same contact lookup key or place provider id
  * reuse the stored entity and its ref, so a confirmation retry by name targets the ref the
  * question staged. A contact summary upgrades its numbers within
  * [AssistantBudgets.DETAIL_UPGRADE_TIMEOUT_MS] before dialing or asking; a place summary without
@@ -209,7 +213,8 @@ class CallTool @Inject constructor(
         val deadlineMs = System.currentTimeMillis() +
             (budgetMs - AssistantBudgets.CONTACT_DEADLINE_MARGIN_MS).coerceAtLeast(1L)
         return when (val outcome = contacts.search(name, MAX_MATCHES, deadlineMs)) {
-            is ContactSearchOutcome.Failure -> contactFailureOrFallThrough(outcome.reason, kind)
+            is ContactSearchOutcome.Failure ->
+                contactFailureOrFallThrough(outcome.reason, kind, CONTACT_STAGE_SEARCH)
             is ContactSearchOutcome.Matches -> contactsMatched(outcome, kind, number, scope, ctx)
             ContactSearchOutcome.Loading ->
                 ToolResult.fail(CallStatus.CONTACTS_LOADING, hint = CONTACTS_LOADING_HINT)
@@ -219,12 +224,22 @@ class CallTool @Inject constructor(
     /**
      * Returns the contacts failure result, or null when an open lookup may fall through to
      * places. A denied permission stays `permission_denied`; any other failure falls through only
-     * when [kind] is not `contact`, since a contact-only lookup has no place fallback.
+     * when [kind] is not `contact`, since a contact-only lookup has no place fallback. The
+     * fallthrough records the failure [reason] and lookup [stage] in the agent trace instead of
+     * discarding the cause.
      */
-    private fun contactFailureOrFallThrough(reason: PortFailure, kind: String?): ToolResult? = when {
+    private fun contactFailureOrFallThrough(reason: PortFailure, kind: String?, stage: String): ToolResult? = when {
         reason == PortFailure.PERMISSION_DENIED -> contactFailure(reason)
         kind == KIND_CONTACT -> contactFailure(reason)
-        else -> null
+        else -> {
+            Trace.event(
+                TraceArea.AGENT,
+                "call-contacts-fallthrough",
+                "stage" to stage,
+                "reason" to reason.name,
+            )
+            null
+        }
     }
 
     private suspend fun contactsMatched(
@@ -239,7 +254,8 @@ class CallTool @Inject constructor(
         if (matches.size > 1) return multipleContacts(matches, outcome, scope, ctx.cardsEnabled)
         val match = matches.single()
         return when (val details = contacts.details(match.providerId)) {
-            is ContactDetailsOutcome.Failure -> contactFailureOrFallThrough(details.reason, kind)
+            is ContactDetailsOutcome.Failure ->
+                contactFailureOrFallThrough(details.reason, kind, CONTACT_STAGE_DETAILS)
             is ContactDetailsOutcome.Found -> {
                 val entity = registerContact(details.contact, details.backend, scope)
                 callContact(entity, number, scope, ctx)
@@ -551,6 +567,8 @@ class CallTool @Inject constructor(
         const val MAX_MATCHES = 5
         const val KIND_CONTACT = "contact"
         const val KIND_PLACE = "place"
+        const val CONTACT_STAGE_SEARCH = "search"
+        const val CONTACT_STAGE_DETAILS = "details"
         const val NOT_FOUND_HINT = "No contact or place matched. Ask the driver which one they mean."
         const val MULTIPLE_HINT =
             "Ask which one and name the differences in one question, or show_list with these refs; " +

@@ -6,6 +6,8 @@ import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import com.bydmate.app.assistant.core.VisibleStripKind
+import com.bydmate.app.assistant.signals.IgnitionSource
+import com.bydmate.app.assistant.signals.PowerState
 import com.bydmate.app.assistant.stage.CardCountdown
 import com.bydmate.app.assistant.stage.Stage
 import com.bydmate.app.assistant.stage.StageScheduler
@@ -69,7 +71,10 @@ class Notifier internal constructor(
     private val scheduler: StageScheduler,
     private val chime: () -> Unit,
     private val clock: () -> Long,
+    isCarOff: () -> Boolean = { false },
 ) : StripTapListener {
+
+    private val carOffCheck: () -> Boolean = isCarOff
 
     @Inject
     constructor(
@@ -77,12 +82,14 @@ class Notifier internal constructor(
         stage: Stage,
         cardWindow: CardWindow,
         earcon: VoiceEarcon,
+        ignition: IgnitionSource,
     ) : this(
         host = NotificationStripWindow(context.applicationContext, cardWindow),
         gate = stage.stripGate,
         scheduler = MainThreadScheduler(),
         chime = earcon::chime,
         clock = SystemClock::elapsedRealtime,
+        isCarOff = { ignition.powerState.value == PowerState.OFF },
     )
 
     private val lock = Any()
@@ -94,9 +101,52 @@ class Notifier internal constructor(
     private var refreshTimer: StageTimer? = null
     private var retryTimer: StageTimer? = null
     private var deadlineTimer: StageTimer? = null
+    private val lastGroupChimeAtMs = HashMap<String, Long>()
 
     init {
         host.listener = this
+    }
+
+    /** True while the car is off (D-10): the strip shows no new notification and plays no chime. */
+    fun isCarOff(): Boolean = runCatching { carOffCheck() }.getOrDefault(false)
+
+    /**
+     * Hides every message strip (shown or queued) without invoking handlers: the inbox content
+     * was cleared (ignition off, link down, unpairing or two-hour/keep expiry; MSG-16).
+     */
+    fun hideMessageStrips() {
+        synchronized(lock) {
+            if (queued?.spec?.isMessageKind() == true) {
+                queued = null
+                cancelWaitTimersLocked()
+            }
+            val current = shown
+            if (current != null && current.spec.isMessageKind()) hideLocked()
+        }
+    }
+
+    /** Hides every missed-call strip (shown or queued) without invoking handlers: calls were switched off (D-1). */
+    fun hideCallStrips() {
+        synchronized(lock) {
+            if (queued?.spec?.isCallKind() == true) {
+                queued = null
+                cancelWaitTimersLocked()
+            }
+            val current = shown
+            if (current != null && current.spec.isCallKind()) hideLocked()
+        }
+    }
+
+    /** Hides the strip of thread [ref] when it is still shown or queued (read on the phone; MSG-16). */
+    fun hideMessageRef(ref: String) {
+        synchronized(lock) {
+            if (queued?.spec?.ref == ref) {
+                queued = null
+                cancelWaitTimersLocked()
+            }
+            val current = shown ?: return
+            if (current.spec.ref == ref && current.spec.isMessageKind()) hideLocked()
+        }
     }
 
     /**
@@ -106,6 +156,7 @@ class Notifier internal constructor(
      * newest spec waits behind it with the accumulated "+N".
      */
     fun show(spec: StripSpec) {
+        if (isCarOff()) return
         val normalized = spec.sanitized()
         synchronized(lock) { showLocked(normalized) }
     }
@@ -148,6 +199,7 @@ class Notifier internal constructor(
 
     /** Applies a new spec to the shown, queued or idle strip; host operations are enqueued here. */
     private fun showLocked(spec: StripSpec) {
+        if (isCarOff()) return
         val waiting = queued
         if (gate.isWaitingForDialogue()) {
             queueLocked(spec, waiting)
@@ -212,15 +264,33 @@ class Notifier internal constructor(
                 return
             }
             current.attached = true
+            if (isCarOff()) {
+                hideLocked()
+                return
+            }
+            val nowMs = clock()
             val totalMs = current.view.countdown.totalMs
-            val remainingMs = (totalMs - (clock() - current.view.startedAtMs)).coerceIn(0L, totalMs)
+            val remainingMs = (totalMs - (nowMs - current.view.startedAtMs)).coerceIn(0L, totalMs)
             expiryTimer = if (totalMs > 0L) scheduler.schedule(remainingMs) { onExpired(id) } else null
             armRefreshLocked(id)
             StripSurfaces.publish(current.spec.visibleEntry())
             playChime = current.spec.chime && !gate.isChimeHeld()
+            if (playChime && current.spec.throttleChime) {
+                val last = lastGroupChimeAtMs[current.key]
+                if (last != null && nowMs - last < GROUP_CHIME_MIN_INTERVAL_MS) {
+                    playChime = false
+                } else {
+                    lastGroupChimeAtMs[current.key] = nowMs
+                }
+            }
         }
         if (playChime) runHandler("strip chime", chime)
     }
+
+    private fun StripSpec.isMessageKind(): Boolean =
+        kind == VisibleStripKind.MESSAGE || kind == VisibleStripKind.EARLIER_MESSAGES
+
+    private fun StripSpec.isCallKind(): Boolean = kind == VisibleStripKind.MISSED_CALL
 
     private fun buildViewLocked(spec: StripSpec, id: Long): StripView {
         val countdownMs = spec.countdownSeconds * MILLIS_PER_SECOND
@@ -357,6 +427,7 @@ internal const val STRIP_REFRESH_MS = 500L
 
 private const val TAG = "NotificationStrip"
 private const val MILLIS_PER_SECOND = 1_000L
+private const val GROUP_CHIME_MIN_INTERVAL_MS = 60_000L
 
 /** Runs a spec handler or the chime, logging a failure instead of letting it break the strip. */
 private fun runHandler(what: String, action: () -> Unit) {

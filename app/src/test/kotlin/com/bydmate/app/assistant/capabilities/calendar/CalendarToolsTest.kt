@@ -63,7 +63,10 @@ class CalendarToolsTest {
             clock::nowMs,
         )
         val store = EntityStore()
-        val tool = CalendarTool(harness.service, harness.clockSync)
+        val tool = CalendarTool(
+            harness.service,
+            com.bydmate.app.assistant.testkit.FakePhoneTimeSource.overLinkClockSync(harness.clockSync),
+        )
         val changeTool = CalendarChangeTool(
             port = harness.port,
             settings = harness.settings,
@@ -189,6 +192,22 @@ class CalendarToolsTest {
     }
 
     @Test
+    fun `link L11 a switched-off calendar capability is named instead of a missing phone`() = runTest {
+        val h = ToolHarness()
+        h.harness.port.eventsResult = LinkResult.Err(LinkFailure(LinkStatus.PHONE_UNAVAILABLE))
+        val plain = payload(h.tool.execute(validatedArgs(h.tool, """{"when":"today"}"""), h.context()))
+        val disabled = LinkFailure(LinkStatus.PHONE_UNAVAILABLE, detailReason = "disabled")
+        h.harness.port.eventsResult = LinkResult.Err(disabled)
+
+        val result = payload(h.tool.execute(validatedArgs(h.tool, """{"when":"today"}"""), h.context()))
+
+        val expected = com.bydmate.app.assistant.ports.PhoneLinkContract.problemHint(disabled)
+        assertTrue("the link knows this reason", expected != null)
+        assertEquals(expected, result.getString("hint"))
+        assertTrue(result.getString("hint") != plain.getString("hint"))
+    }
+
+    @Test
     fun `ref read with details marks notes untrusted and unknown refs answer none`() = runTest {
         val h = ToolHarness()
         seedAgenda(h.harness, count = 1)
@@ -213,6 +232,68 @@ class CalendarToolsTest {
         assertEquals("none", unknown.status)
         val wrongKind = h.tool.execute(validatedArgs(h.tool, """{"ref":"r1"}"""), h.context())
         assertEquals("none", wrongKind.status)
+    }
+
+    @Test
+    fun `ref read states the event date with its start time`() = runTest {
+        val h = ToolHarness()
+        seedAgenda(h.harness, count = 1)
+        h.tool.execute(validatedArgs(h.tool, """{"when":"today"}"""), h.context())
+
+        h.harness.port.eventResult = LinkResult.Ok(
+            phoneEvent(eventId = "evt-1", beginMs = CalendarHarness.T0 + 3_600_000L),
+        )
+        val found = h.tool.execute(
+            validatedArgs(h.tool, """{"ref":"e1","details":true}"""),
+            h.context(),
+        )
+
+        val start = payload(found).getJSONObject("event").getString("start")
+        assertTrue("the date is stated, not just the clock: $start", start.contains("21 Dec"))
+        assertTrue("the start time is stated: $start", start.contains("10:00"))
+    }
+
+    @Test
+    fun `agenda tool adds the date to starts only when the window spans more than one day`() = runTest {
+        val h = ToolHarness()
+        seedAgenda(h.harness, count = 1)
+
+        val today = h.tool.execute(validatedArgs(h.tool, """{"when":"today"}"""), h.context())
+        val todayStart = payload(today).getJSONArray("events").getJSONObject(0).getString("start")
+        assertFalse("a single-day window states no date: $todayStart", todayStart.contains("Dec"))
+        assertTrue("the start time is stated: $todayStart", todayStart.contains("10:00"))
+
+        val week = h.tool.execute(validatedArgs(h.tool, """{"when":"this_week"}"""), h.context())
+        val weekStart = payload(week).getJSONArray("events").getJSONObject(0).getString("start")
+        assertTrue("a multi-day window states the date: $weekStart", weekStart.contains("21 Dec"))
+        assertTrue("the start time is stated: $weekStart", weekStart.contains("10:00"))
+    }
+
+    @Test
+    fun `agenda tool sorts all-day events first within each day over a multi-day window`() = runTest {
+        val h = ToolHarness()
+        val zone = ZoneId.of(CalendarHarness.ZONE_ID)
+        fun dayStart(dayOfMonth: Int): Long =
+            java.time.ZonedDateTime.of(2026, 12, dayOfMonth, 0, 0, 0, 0, zone).toInstant().toEpochMilli()
+        fun utcMidnight(dayOfMonth: Int): Long =
+            java.time.LocalDate.of(2026, 12, dayOfMonth).atStartOfDay(java.time.ZoneOffset.UTC)
+                .toInstant().toEpochMilli()
+        h.harness.port.eventsPage = PhoneEventsPage(
+            listOf(
+                phoneEvent(eventId = "tue-timed", title = "Tue timed", beginMs = dayStart(22) + 3_600_000L),
+                phoneEvent(eventId = "tue-allday", title = "Tue allday", beginMs = utcMidnight(22), endMs = utcMidnight(23), allDay = true),
+                phoneEvent(eventId = "mon-timed", title = "Mon timed", beginMs = dayStart(21) + 10 * 3_600_000L),
+                phoneEvent(eventId = "mon-allday", title = "Mon allday", beginMs = utcMidnight(21), endMs = utcMidnight(22), allDay = true),
+            ),
+            truncated = false,
+        )
+
+        val result = h.tool.execute(validatedArgs(h.tool, """{"when":"this_week"}"""), h.context())
+
+        assertEquals("events", result.status)
+        val events = payload(result).getJSONArray("events")
+        val titles = (0 until events.length()).map { events.getJSONObject(it).getString("title") }
+        assertEquals(listOf("Mon allday", "Mon timed", "Tue allday", "Tue timed"), titles)
     }
 
     @Test

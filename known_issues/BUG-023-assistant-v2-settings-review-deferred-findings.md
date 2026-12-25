@@ -1,6 +1,6 @@
 # BUG-023 - Assistant v2 settings/cutover review findings deferred from the follow-up plan
 
-- **Status:** OPEN — items 2 and 5 CLOSED (2026-12-20, round-3 D2); remaining items open (recorded 2026-12-19; out of scope of `plans/plan-for-review.md`)
+- **Status:** OPEN (partial, narrowed 2026-12-24) - items 2 and 5 CLOSED (2026-12-20, round-3 D2); production-readiness round (W-20, 2026-12-24): item 3 FIXED (follow-up/multistop allowed-value tables single-sourced), item 4 FIXED (`CardWindow` injects `AssistantSettings`), item 6 CLOSED by assessment (card/choice/wait tunables stay product constants; converting them to settings is a new feature outside the round), item 7 FIXED (legacy `session_resume_window_sec` excluded from backups and purged from Room after migration; the one-time migration read is kept deliberately), item 8 REFUTED, item 9 FIXED (`CardFixtureActivity` unexported in the debug manifest). Item 1 assessed the same day: no code gap found in the backup export/restore guards; the item narrows to the remaining test-coverage risk (no end-to-end round-trip pin over the real `voice` file's v3 exclusions) and stays open for that.
 - **Found by:** assistant v2 implementation review, `.opencode/temp/reports/assistant-v2-review-settings-cutover.md`
 - **Date:** 2026-12-19
 

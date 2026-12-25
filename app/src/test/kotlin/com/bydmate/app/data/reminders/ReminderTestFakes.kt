@@ -78,7 +78,9 @@ class FakeReminderDao : ReminderDao {
             .sortedWith(compareBy({ it.updatedAt }, { it.id }))
 
     override suspend fun pendingCalendar(): List<ReminderEntity> =
-        all().filter { it.pendingCalendar }
+        all().filter {
+            it.pendingCalendar && it.state == ReminderState.ACTIVE.wire && !it.pendingDelivery
+        }
 
     override suspend fun withCalendarEvent(): List<ReminderEntity> =
         rows.values
@@ -94,7 +96,7 @@ class FakeReminderDao : ReminderDao {
     override suspend fun deleteFinishedBefore(cutoffMs: Long): Int {
         val victims = rows.values.filter {
             (it.state == ReminderState.DONE.wire || it.state == ReminderState.CANCELLED.wire) &&
-                it.updatedAt < cutoffMs
+                !it.pendingDelivery && it.updatedAt < cutoffMs
         }
         victims.forEach { rows.remove(it.id) }
         return victims.size

@@ -1,12 +1,14 @@
 package com.bydmate.app.assistant.services
 
 import android.util.Log
+import com.bydmate.app.agent.nav.APPOINTMENT_ROUTE_LABEL
 import com.bydmate.app.agent.nav.GoogleMapsNavigationProvider
 import com.bydmate.app.agent.nav.NavigationStateStore
 import com.bydmate.app.agent.nav.guidanceFamily
 import com.bydmate.app.agent.nav.parseRouteCoordinates
 import com.bydmate.app.agent.place.CurrentLocationSource
 import com.bydmate.app.assistant.core.AssistantBudgets
+import com.bydmate.app.assistant.core.ContentOrigin
 import com.bydmate.app.assistant.core.ConversationEvent
 import com.bydmate.app.assistant.core.ConversationEvents
 import com.bydmate.app.assistant.ports.ActiveRoute
@@ -241,6 +243,8 @@ class RouteStatusService(
         val verdict = rangeVerdict(remainingKm)
         val resolution = resolveRouteDestination(tracked?.destination, facts.destination)
         val currentTarget = cleanDestinationLabel(tracked?.currentTarget?.label)
+        // The navigator may name another destination than the tracked one; then its place is unknown.
+        val located = tracked?.takeIf { cleanDestinationLabel(it.destination) == resolution.label }
         return ActiveRoute(
             destination = resolution.label,
             destinationReason = resolution.reason,
@@ -255,6 +259,9 @@ class RouteStatusService(
             etaScope = ETA_SCOPE_NEXT_STOP.takeIf {
                 currentTarget != null && currentTarget != resolution.label
             },
+            destinationLat = located?.destinationLat,
+            destinationLon = located?.destinationLon,
+            destinationQuery = located?.destinationQuery,
         )
     }
 
@@ -891,7 +898,7 @@ class RouteStatusService(
         resetNavdataRoute()
         NavGuidanceHub.forgetRoute(now)
         if (sameRoute(route, state.current())) state.clear()
-        if (!isSilent) emitEnded(now, cleanDestinationLabel(route.destination), arrived)
+        if (!isSilent) emitEnded(now, cleanDestinationLabel(route.destination), arrived, route.origin)
     }
 
     /**
@@ -970,14 +977,29 @@ class RouteStatusService(
         destination = null
     }
 
-    /** Queues the route-ended event for the next turn; a null [label] names no destination. */
-    private fun emitEnded(now: Long, label: String?, arrived: Boolean) {
+    /**
+     * Queues the route-ended event for the next turn; a null [label] names no destination.
+     * [labelOrigin] is third-party only when someone else wrote the label (an event place, a
+     * contact); a route the driver started elsewhere has a car label.
+     */
+    private fun emitEnded(
+        now: Long,
+        label: String?,
+        arrived: Boolean,
+        labelOrigin: ContentOrigin = ContentOrigin.CAR,
+    ) {
         val text = if (label != null) {
             ConversationEvents.routeEnded(label, arrived)
         } else {
             "route ended: ${if (arrived) "arrived" else "cancelled"}"
         }
-        events.emitSafely(ConversationEvent.of(text, atMs = now))
+        val origin = when {
+            label == null -> ContentOrigin.CAR
+            // The neutral appointment label is the app's own word: phone content that doesn't taint.
+            label == APPOINTMENT_ROUTE_LABEL && labelOrigin.isThirdParty -> ContentOrigin.PHONE
+            else -> labelOrigin
+        }
+        events.emitSafely(ConversationEvent.of(text, atMs = now, origin = origin))
     }
 
     /**

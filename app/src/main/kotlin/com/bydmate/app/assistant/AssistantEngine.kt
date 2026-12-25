@@ -6,11 +6,15 @@ import com.bydmate.app.assistant.core.AssistantSettings
 import com.bydmate.app.assistant.core.ContextAssembler
 import com.bydmate.app.assistant.core.ConversationEvent
 import com.bydmate.app.assistant.core.ConversationEvents
+import com.bydmate.app.assistant.core.PhoneContentKind
+import com.bydmate.app.assistant.core.PhoneContentPolicy
 import com.bydmate.app.assistant.core.TurnInput
 import com.bydmate.app.assistant.core.TurnOrigin
 import com.bydmate.app.assistant.core.TurnOutput
 import com.bydmate.app.assistant.core.TurnRunner
+import com.bydmate.app.assistant.initiative.InitiativeEngine
 import com.bydmate.app.assistant.memory.MemoryMigration
+import dagger.Lazy
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.CancellationException
@@ -69,10 +73,17 @@ sealed interface DetachedTurnResult {
  * [TurnRunner.recordFallbackTurn], so every turn reaches the transcript exactly once.
  */
 @Singleton
+@Suppress("TooManyFunctions") // one engine facade: turn entry points, cancellation, guards and startup migration
 class AssistantEngine @Inject constructor(
     private val runner: TurnRunner,
     private val migration: MemoryMigration? = null,
     private val settings: AssistantSettings? = null,
+    /**
+     * Initiative engine used to cancel a running SYSTEM (proactive) round when the driver
+     * speaks (HAR-04). Wrapped in [Lazy] because the engine reaches this facade through its
+     * SYSTEM turn deliverer; null in tests without initiative delivery.
+     */
+    private val initiativeEngine: Lazy<InitiativeEngine>? = null,
 ) {
     private val turnMutex = Mutex()
     private val pendingLock = Any()
@@ -98,10 +109,17 @@ class AssistantEngine @Inject constructor(
      * runs so reminders and other spoken triggers are not blocked by the switch, and a composed
      * SYSTEM turn falls back to its template branch when one is present (Section 4.8.5).
      *
+     * Driver input preempts a running SYSTEM (proactive) round before waiting on the turn lock
+     * (HAR-04): the initiative engine cancels its composed/delivered SYSTEM turn, so the driver's
+     * turn is never queued behind a briefing that would then be spoken over the answer.
+     *
      * @throws IllegalArgumentException when [input] is an automation prompt; use [runDetached].
      */
     suspend fun startTurn(input: TurnInput): TurnOutput {
         require(input.origin != TurnOrigin.AUTOMATION) { "Automation prompts run through runDetached." }
+        if (input.origin != TurnOrigin.SYSTEM) {
+            initiativeEngine?.get()?.cancelRunningSystemTurn(CANCEL_REASON_DRIVER_INPUT)
+        }
         active?.takeIf { !it.live }?.cancel()
         return turnMutex.withLock {
             val effectiveInput = if (isDisabled()) {
@@ -203,6 +221,32 @@ class AssistantEngine @Inject constructor(
         recordSurfaceEvent(ConversationEvent.of(text, atMs))
     }
 
+    /**
+     * Drops queued pending phone events (messages and calls) from the next turn's `<events>`
+     * block (MSG-11, D-1): called when car power goes OFF so phone notices of this drive never
+     * surface in the next drive's first turn.
+     */
+    fun clearQueuedMessageEvents() {
+        synchronized(pendingLock) {
+            pendingEvents.removeAll { event ->
+                event.origin.isPhoneContent || PhoneContentPolicy.isPhoneEvent(event.text)
+            }
+        }
+    }
+
+    /**
+     * Drops queued pending events carrying phone content of [kind] from the next turn's
+     * `<events>` block (D-1): called when the driver switches that phone capability off, so
+     * message or call lines never reach a later turn's context.
+     */
+    fun clearQueuedEvents(kind: PhoneContentKind) {
+        synchronized(pendingLock) {
+            pendingEvents.removeAll { event ->
+                PhoneContentPolicy.eventContentKind(event.text, event.origin) == kind
+            }
+        }
+    }
+
     /** Queues the `local command` event line of an offline NLU command for the next live turn (Section 4.17). */
     fun recordLocalCommand(text: String, outcome: String, atMs: Long = System.currentTimeMillis()) {
         recordEvent(ConversationEvents.localCommand(text, outcome), atMs)
@@ -290,9 +334,15 @@ class AssistantEngine @Inject constructor(
     private companion object {
         const val TAG = "AssistantEngine"
         const val OUTPUT_BUFFER = 8
+
+        /** Reason passed to [InitiativeEngine.cancelRunningSystemTurn] for a driver-started turn. */
+        const val CANCEL_REASON_DRIVER_INPUT = "driver_input"
     }
 }
 
 /** Records a fallback [output] for [input] and returns it with the resolved session/chain ids. */
-private fun recordFallback(runner: TurnRunner, input: TurnInput, output: TurnOutput): TurnOutput =
-    runner.recordFallbackTurn(input, output)
+private fun recordFallback(runner: TurnRunner, input: TurnInput, output: TurnOutput): TurnOutput {
+    val origin = output.contentOrigin.merge(PhoneContentPolicy.originOf(input))
+    val marked = if (origin == output.contentOrigin) output else output.copy(contentOrigin = origin)
+    return runner.recordFallbackTurn(input, marked)
+}

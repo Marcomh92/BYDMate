@@ -97,13 +97,11 @@ class ShowListTool(
         if (refs.size !in CardValidator.MIN_LIST_ROWS..CardValidator.MAX_LIST_ROWS) {
             return RowOutcome.Invalid("refs needs 2 to 4 refs; got ${refs.size}.")
         }
-        val rows = ArrayList<ListCardRow>(refs.size)
-        refs.forEachIndexed { index, rawRef ->
-            val entity = resolveRef(rawRef, store)
-                ?: return RowOutcome.Invalid(unknownRefHint(rawRef))
-            rows.add(factory.listRow(index + 1, entity))
+        val entities = refs.map { rawRef ->
+            resolveRef(rawRef, store) ?: return RowOutcome.Invalid(unknownRefHint(rawRef))
         }
-        return RowOutcome.Built(rows)
+        val showDay = factory.spansDays(entities)
+        return RowOutcome.Built(entities.mapIndexed { index, entity -> factory.listRow(index + 1, entity, showDay) })
     }
 
     private fun optionRows(

@@ -5,6 +5,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ResolveInfo
 import android.telecom.TelecomManager
+import com.bydmate.app.assistant.signals.CallActivityProbe
 import io.mockk.every
 import io.mockk.just
 import io.mockk.mockk
@@ -101,7 +102,9 @@ class BydBtCallStarterTest {
 
     @Test fun `a confirmed post-broadcast call reports Started`() = runTest {
         val telecom = mockk<TelecomManager>()
-        every { telecom.isInCall } returns false andThen true
+        // wasInCall sample, the CLL-12 post-delay re-check, then the post-broadcast
+        // confirmation polls (the last value repeats for the reporting-available read).
+        every { telecom.isInCall } returnsMany listOf(false, false, true)
         val packageManager = mockk<android.content.pm.PackageManager>()
         every { packageManager.queryBroadcastReceivers(any(), any<Int>()) } returns listOf(mockk<ResolveInfo>())
         val context = mockk<Context>()
@@ -157,5 +160,37 @@ class BydBtCallStarterTest {
         }
         verify(exactly = 0) { telecom.isInCall }
         verify(exactly = 0) { context.sendBroadcast(any()) }
+    }
+
+    // CLL-12 race: the line was free when sampled, but another call became active during
+    // the 300 ms auto-dial delay. The dial screen is already open; the keycode broadcast
+    // must not fire into that call — the honest answer is NeedsUserTap (dial screen only).
+    @Test fun `a call becoming active during the dial delay yields NeedsUserTap and sends no broadcast`() = runTest {
+        val previousProbe = CallActivityProbe.inCall
+        CallActivityProbe.inCall = { false }
+        try {
+            val telecom = mockk<TelecomManager>()
+            // wasInCall sample reads false; the post-delay re-check reads true.
+            every { telecom.isInCall } returnsMany listOf(false, true)
+            val packageManager = mockk<android.content.pm.PackageManager>()
+            every { packageManager.queryBroadcastReceivers(any(), any<Int>()) } returns listOf(mockk<ResolveInfo>())
+            val context = mockk<Context>()
+            every { context.checkSelfPermission(any()) } returns PackageManager.PERMISSION_GRANTED
+            every { context.checkPermission(any(), any(), any()) } returns PackageManager.PERMISSION_GRANTED
+            every { context.getSystemService(TelecomManager::class.java) } returns telecom
+            every { context.packageManager } returns packageManager
+            every { context.startActivity(any()) } just Runs
+            every { context.sendBroadcast(any()) } just Runs
+
+            val outcome = BydBtCallStarter(context).start("+79161234567")
+
+            assertTrue("dial screen only, never into the meanwhile-active call: $outcome", outcome is CallOutcome.NeedsUserTap)
+            verify(exactly = 1) {
+                context.startActivity(match { it.action == Intent.ACTION_DIAL })
+            }
+            verify(exactly = 0) { context.sendBroadcast(any()) }
+        } finally {
+            CallActivityProbe.inCall = previousProbe
+        }
     }
 }

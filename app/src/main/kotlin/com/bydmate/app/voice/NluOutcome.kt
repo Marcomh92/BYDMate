@@ -12,6 +12,8 @@ object VoiceRefusal {
     const val MODEL_MISSING = "asr_model_missing"
     const val ECHO = "echo"
     const val AGENT_FOLLOWUP_WINDOW = "agent_followup_window"
+    /** A call is ringing: only the ringing answer vocabulary is actionable (CLL-02). */
+    const val RINGING_CALL = "ringing_call"
     const val HARD_STOP = "hard_stop"
     const val DISPATCH_FAILED = "dispatch_failed"
     const val RULE_NOT_FOUND = "rule_not_found"

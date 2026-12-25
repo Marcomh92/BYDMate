@@ -1,4 +1,5 @@
 @file:OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+@file:Suppress("TooManyFunctions") // one edit-dialog section per field group: time, car/place, repeat and actions
 
 package com.bydmate.app.ui.automation
 
@@ -18,11 +19,16 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.KeyboardDoubleArrowLeft
+import androidx.compose.material.icons.outlined.KeyboardDoubleArrowRight
+import androidx.compose.material.icons.outlined.Remove
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
@@ -34,6 +40,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.bydmate.app.R
@@ -43,6 +50,8 @@ import com.bydmate.app.data.reminders.ReminderRepeat
 import com.bydmate.app.ui.components.AppAlertDialog
 import com.bydmate.app.ui.theme.BydTheme
 import java.time.DayOfWeek
+
+private const val DAYS_PER_WEEK = 7L
 
 /**
  * Edit dialog of the Reminders tab (Section 4.5.9): changes the text, trigger, place, distance
@@ -92,7 +101,15 @@ internal fun ReminderEditDialog(
                     modifier = Modifier.fillMaxWidth(),
                 )
                 if (draft.family == ReminderEditFamily.TIME) {
-                    ReminderTimeFields(draft, fieldColors, saving, onUpdate)
+                    ReminderTimeFields(draft, saving, onUpdate)
+                    if (draft.seriesDateChanged) {
+                        Text(
+                            text = stringResource(R.string.assistant_v3_reminders_ui_edit_series_recreate_note),
+                            fontSize = 14.sp,
+                            lineHeight = 20.sp,
+                            color = colors.accentOrange,
+                        )
+                    }
                 } else {
                     ReminderCarPlaceFields(
                         draft = draft,
@@ -139,45 +156,125 @@ internal fun ReminderEditDialog(
 @Composable
 private fun ReminderTimeFields(
     draft: ReminderEditDraft,
-    fieldColors: TextFieldColors,
     disabled: Boolean,
     onUpdate: ((ReminderEditDraft) -> ReminderEditDraft) -> Unit,
 ) {
     val colors = BydTheme.colors
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-        OutlinedTextField(
-            value = draft.dateText,
-            onValueChange = { value -> onUpdate { it.copy(dateText = value.take(10)) } },
-            label = { Text(stringResource(R.string.assistant_v3_reminders_ui_edit_date_label)) },
-            placeholder = {
-                Text(
-                    stringResource(R.string.assistant_v3_reminders_ui_edit_date_hint),
-                    fontSize = 14.sp,
-                    color = colors.textMuted,
-                )
-            },
-            singleLine = true,
+    Text(
+        text = stringResource(R.string.assistant_v3_reminders_ui_edit_date_label),
+        fontSize = 14.sp,
+        lineHeight = 18.sp,
+        color = colors.textSecondary,
+    )
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        ReminderStepperButton(
+            icon = Icons.Outlined.KeyboardDoubleArrowLeft,
+            contentDescription = stringResource(R.string.assistant_v3_reminders_ui_edit_week_prev),
             enabled = !disabled,
-            shape = RoundedCornerShape(8.dp),
-            colors = fieldColors,
-            modifier = Modifier.weight(1.2f),
-        )
-        OutlinedTextField(
-            value = draft.timeText,
-            onValueChange = { value -> onUpdate { it.copy(timeText = value.take(5)) } },
-            label = { Text(stringResource(R.string.assistant_v3_reminders_ui_edit_time_label)) },
-            placeholder = {
-                Text(
-                    stringResource(R.string.assistant_v3_reminders_ui_edit_time_hint),
-                    fontSize = 14.sp,
-                    color = colors.textMuted,
-                )
-            },
-            singleLine = true,
+        ) { onUpdate { it.shiftDate(-DAYS_PER_WEEK) } }
+        ReminderStepperButton(
+            icon = Icons.Outlined.Remove,
+            contentDescription = stringResource(R.string.assistant_v3_reminders_ui_edit_date_prev),
             enabled = !disabled,
-            shape = RoundedCornerShape(8.dp),
-            colors = fieldColors,
+        ) { onUpdate { it.shiftDate(-1) } }
+        Text(
+            text = formatReminderDraftDate(draft.dateText),
+            fontSize = 16.sp,
+            lineHeight = 22.sp,
+            color = colors.textPrimary,
             modifier = Modifier.weight(1f),
+        )
+        ReminderStepperButton(
+            icon = Icons.Outlined.Add,
+            contentDescription = stringResource(R.string.assistant_v3_reminders_ui_edit_date_next),
+            enabled = !disabled,
+        ) { onUpdate { it.shiftDate(1) } }
+        ReminderStepperButton(
+            icon = Icons.Outlined.KeyboardDoubleArrowRight,
+            contentDescription = stringResource(R.string.assistant_v3_reminders_ui_edit_week_next),
+            enabled = !disabled,
+        ) { onUpdate { it.shiftDate(DAYS_PER_WEEK) } }
+    }
+    Text(
+        text = stringResource(R.string.assistant_v3_reminders_ui_edit_time_label),
+        fontSize = 14.sp,
+        lineHeight = 18.sp,
+        color = colors.textSecondary,
+    )
+    // Hours and minutes wrap onto two lines when the dialog is too narrow for one.
+    FlowRow(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            ReminderStepperButton(
+                icon = Icons.Outlined.Remove,
+                contentDescription = stringResource(R.string.assistant_v3_reminders_ui_edit_hour_prev),
+                enabled = !disabled,
+            ) { onUpdate { it.shiftTime(hours = -1) } }
+            ReminderTimeValue(draft.timeText.substringBefore(":"))
+            ReminderStepperButton(
+                icon = Icons.Outlined.Add,
+                contentDescription = stringResource(R.string.assistant_v3_reminders_ui_edit_hour_next),
+                enabled = !disabled,
+            ) { onUpdate { it.shiftTime(hours = 1) } }
+        }
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(":", fontSize = 20.sp, lineHeight = 24.sp, color = colors.textPrimary)
+            ReminderStepperButton(
+                icon = Icons.Outlined.Remove,
+                contentDescription = stringResource(R.string.assistant_v3_reminders_ui_edit_minute_prev),
+                enabled = !disabled,
+            ) { onUpdate { it.stepMinutes(-1) } }
+            ReminderTimeValue(draft.timeText.substringAfter(":", ""))
+            ReminderStepperButton(
+                icon = Icons.Outlined.Add,
+                contentDescription = stringResource(R.string.assistant_v3_reminders_ui_edit_minute_next),
+                enabled = !disabled,
+            ) { onUpdate { it.stepMinutes(1) } }
+        }
+    }
+}
+
+@Composable
+private fun ReminderTimeValue(value: String) {
+    Text(
+        text = value.ifEmpty { "--" },
+        fontSize = 18.sp,
+        lineHeight = 24.sp,
+        textAlign = TextAlign.Center,
+        color = BydTheme.colors.textPrimary,
+        modifier = Modifier.width(28.dp),
+    )
+}
+
+@Composable
+private fun ReminderStepperButton(
+    icon: ImageVector,
+    contentDescription: String,
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
+    val colors = BydTheme.colors
+    IconButton(
+        onClick = onClick,
+        enabled = enabled,
+        modifier = Modifier.size(MIN_TOUCH),
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = contentDescription,
+            tint = if (enabled) colors.accentGreen else colors.textMuted,
         )
     }
 }
@@ -202,7 +299,7 @@ private fun ReminderCarPlaceFields(
             AutoChip(
                 label = stringResource(reminderKindRes(kind)),
                 selected = draft.kind == kind,
-                modifier = Modifier.heightIn(min = 40.dp),
+                modifier = Modifier.heightIn(min = MIN_TOUCH),
             ) { if (!disabled) onSelectKind(kind) }
         }
     }
@@ -279,7 +376,7 @@ private fun ReminderPlaceFields(
                 AutoChip(
                     label = reminderPlaceName(choice.label),
                     selected = isPlaceSelected(draft, choice),
-                    modifier = Modifier.heightIn(min = 40.dp),
+                    modifier = Modifier.heightIn(min = MIN_TOUCH),
                 ) { if (!disabled) onSelectPlace(choice) }
             }
         }
@@ -356,7 +453,7 @@ private fun ReminderRepeatSection(
             AutoChip(
                 label = stringResource(reminderRepeatRes(repeat)),
                 selected = draft.repeat == repeat,
-                modifier = Modifier.heightIn(min = 40.dp),
+                modifier = Modifier.heightIn(min = MIN_TOUCH),
             ) { if (!disabled) onSelectRepeat(repeat) }
         }
     }
@@ -382,7 +479,7 @@ private fun ReminderRepeatSection(
             AutoChip(
                 label = stringResource(reminderWeekdayRes(day)),
                 selected = (shownMask and RecurrenceEvaluator.weekdayBit(day)) != 0,
-                modifier = Modifier.heightIn(min = 40.dp),
+                modifier = Modifier.heightIn(min = MIN_TOUCH),
             ) { if (!disabled) onToggleWeekday(day) }
         }
     }
@@ -435,6 +532,7 @@ private fun ReminderDialogButton(
         shape = RoundedCornerShape(8.dp),
         contentPadding = PaddingValues(horizontal = 12.dp),
         border = BorderStroke(1.5.dp, colors.cardBorder),
+        modifier = Modifier.heightIn(min = MIN_TOUCH),
     ) {
         if (icon != null) {
             Icon(icon, null, modifier = Modifier.size(18.dp))

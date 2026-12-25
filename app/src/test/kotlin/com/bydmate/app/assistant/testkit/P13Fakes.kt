@@ -1,6 +1,7 @@
 package com.bydmate.app.assistant.testkit
 
 import com.bydmate.app.assistant.core.AssistantSettings
+import com.bydmate.app.assistant.core.CalendarDetailLevel
 import com.bydmate.app.assistant.core.TurnTrace
 import com.bydmate.app.assistant.entities.Entity
 import com.bydmate.app.assistant.entities.EntityKind
@@ -84,14 +85,19 @@ class RecordingInitiativeDeliverer : InitiativeDeliverer {
 /**
  * A real [InitiativeEngine] on a controllable clock: [now] is the injected engine clock,
  * [holds] the hold inputs, and limits/gap/feature switches are constructor knobs. The
- * default limits (10 per drive, no gap) intentionally diverge from production (3 per drive,
- * 10 min gap) so monitor tests are not throttled; the rate-limit golden passes 3 explicitly.
+ * default gap is the production gap: [AssistantSettings.DEFAULT_PROACTIVE_GAP_MIN] minutes
+ * (the settings default the production module wires as `proactiveGapMin() * 60_000L`, and
+ * the `InitiativeEngine` constructor default), so tests exercise the real D-3
+ * defer-instead-of-drop semantics unless a test passes an explicit `gapMs` (tests that
+ * deliberately need no-gap behavior pass `gapMs = 0L`). The default per-drive limit (10)
+ * still intentionally diverges from production (3) so monitor tests are not throttled; the
+ * rate-limit golden passes 3 explicitly.
  * [featureEnabled] defaults to always-on for the same reason; S59 wires the production
  * settings-derived mapping. Drive state starts powered; call [startDrive] for a fresh drive.
  */
 class P13EngineHarness(
     maxPerDrive: Int = 10,
-    gapMs: Long = 0L,
+    gapMs: Long = AssistantSettings.DEFAULT_PROACTIVE_GAP_MIN * 60_000L,
     featureEnabled: (InitiativeKind) -> Boolean = { true },
 ) {
     var now: Long = P13_T0
@@ -231,19 +237,38 @@ fun p13Place(
  * can mutate its list between ticks) and whose zone is [zone]. The monitors only read
  * `upcoming` results and match them across the evaluation and conversation stores by instance
  * key, so returning the same fabricated entities is faithful for monitor-level tests.
+ *
+ * `rebuiltFromMs` follows [events]: [P13_T0] while there are events, null while there are
+ * none. It is re-read each time the property or `upcoming` is accessed; a test that must wake
+ * an already waiting collector passes its own [rebuiltFromMs] flow and sets it itself.
  */
 fun p13CalendarService(
     events: () -> List<Entity.Event>,
     zone: ZoneId = P13_ZONE,
     calls: MutableList<Long>? = null,
+    rebuiltFromMs: MutableStateFlow<Long?>? = null,
 ): CalendarService =
     mockk<CalendarService> {
+        val followed = MutableStateFlow<Long?>(null)
+        fun follow() {
+            followed.value = if (events().isEmpty()) null else P13_T0
+        }
+        every { this@mockk.rebuiltFromMs } answers {
+            rebuiltFromMs ?: followed.also { follow() }
+        }
+        every { leaveTimesReadyFromMs } answers {
+            rebuiltFromMs ?: followed.also { follow() }
+        }
         every { upcoming(any<Long>(), any()) } answers {
             calls?.add(firstArg<Long>())
+            follow()
             events()
         }
         every { phoneZone() } returns zone
         every { calendarName(any<String>()) } returns "Personal"
+        // The monitors project events through their calendar's detail level (RunningLateMonitor /
+        // LeaveTimeMonitor); the fabricated events all live on the FULL-detail personal calendar.
+        every { detailLevel(any()) } returns CalendarDetailLevel.FULL
     }
 
 /** A `CarSignalsFeed` mock: [location] is what `latestLocation()` reports; ticks never emit. */

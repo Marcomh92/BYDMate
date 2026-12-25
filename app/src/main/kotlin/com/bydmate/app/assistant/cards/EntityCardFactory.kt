@@ -1,13 +1,17 @@
 package com.bydmate.app.assistant.cards
 
+import com.bydmate.app.assistant.core.CalendarDetailLevel
 import com.bydmate.app.assistant.core.ContextSanitizer
+import com.bydmate.app.assistant.entities.CalendarEventProjection
 import com.bydmate.app.assistant.entities.Entity
 import com.bydmate.app.assistant.entities.EntityRef
+import com.bydmate.app.assistant.entities.ProjectedEvent
 import com.bydmate.app.assistant.ports.ActiveRoute
 import com.bydmate.app.assistant.ports.RouteStatusOutcome
 import com.bydmate.app.assistant.ports.RouteStatusPort
 import java.time.Instant
 import java.time.ZoneId
+import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import kotlin.math.floor
@@ -38,6 +42,18 @@ class EntityCardFactory(
      * button, and supplies the route card content for `show_card{ref:"route"}`.
      */
     val routes: RouteStatusPort = NoActiveRoutePort,
+    /**
+     * Phone-aligned calendar zone supplier (D-4, CAL-16): every clock and date on a card is
+     * formatted in this zone. Production passes [PhoneTimeSource.calendarZone]; the default is
+     * read per call for direct constructions, never frozen at class load.
+     */
+    private val zone: () -> ZoneId = { ZoneId.systemDefault() },
+    /**
+     * Detail level of [Entity.Event]'s calendar (D-13): card titles, places, leave lines and
+     * call buttons consume the one [CalendarEventProjection]. Defaults to full for direct
+     * constructions; production resolves the configured detail level.
+     */
+    private val eventDetail: (Entity.Event) -> CalendarDetailLevel = { CalendarDetailLevel.FULL },
 ) {
     /**
      * Builds the raw entity card for [entity], or null for an address and a message thread (a
@@ -55,34 +71,49 @@ class EntityCardFactory(
     }
 
     /**
-     * Builds the Section 4.12 event card for [event]: the title; `Tue 22 Dec · 09:30–10:00`
-     * (or `· all day`); the place or `Online`; `Leave 09:05 · 24 min` when known. Buttons:
-     * Navigate when the location resolved, and `Call <name>` for the organizer, or else the
-     * first attendee with a number (a call tap satisfies AV-04 (c)). The title, place and
-     * button name are sanitized through [ContextSanitizer].
+     * Builds the Section 4.12 event card for [event]: the title (`Busy` at the `busy` detail
+     * level); `Tue 22 Dec · 09:30–10:00` (or `· all day`, dated in UTC per LP.8); the place or
+     * `Online`; `Leave 09:05 · 24 min` when known. At `busy` only the title and time are shown:
+     * no place, leave line or buttons (D-13). Otherwise the buttons are Navigate when the event
+     * has coordinates and is not online, and `Call <name>` for the organizer, or else the first
+     * attendee with a number (a call tap satisfies AV-04 (c)). The title, place and button name
+     * are sanitized through [ContextSanitizer].
      */
     fun eventCard(id: String, event: Entity.Event): EntityCard {
-        val day = eventDayFormat.format(Instant.ofEpochMilli(event.startMs))
+        val projected = projectEvent(event)
+        val day = formatDay(event.startMs, allDay = event.allDay)
         val primary = if (event.allDay) {
             text.eventAllDayLine(day)
         } else {
             text.eventWhenLine(day, eventTimeRange(event))
         }
-        val place = when {
-            event.online -> text.onlineLabel()
-            else -> ContextSanitizer.name(event.location.orEmpty()).takeIf { it.isNotEmpty() }
-        }
-        val leave = eventLeaveLine(event)
+        val place = if (projected.isBusyOnly) null else eventPlace(projected)
+        val leave = if (projected.isBusyOnly) null else eventLeaveLine(event)
         return EntityCard(
             id = id,
             subject = EntityCardSubject.EVENT,
             ref = event.ref,
-            title = ContextSanitizer.title(event.title),
+            title = eventTitle(projected),
             primaryLine = primary,
             secondaryLines = listOfNotNull(place, leave).take(CardValidator.MAX_SECONDARY_LINES),
-            buttons = eventButtons(event),
+            buttons = eventButtons(event, projected),
         )
     }
+
+    /** The sanitized title, or the app-language busy label when the detail level hides it. */
+    private fun eventTitle(projected: ProjectedEvent): String =
+        ContextSanitizer.title(projected.title ?: text.busyLabel())
+
+    /** The projected place line: `Online` or the sanitized location; null at `busy` (D-13). */
+    private fun eventPlace(projected: ProjectedEvent): String? = when {
+        projected.isBusyOnly -> null
+        projected.online -> text.onlineLabel()
+        else -> projected.location?.let { ContextSanitizer.name(it).takeIf { name -> name.isNotEmpty() } }
+    }
+
+    /** The one projection of [event] at its calendar's detail level in the phone zone (D-13). */
+    private fun projectEvent(event: Entity.Event): ProjectedEvent =
+        CalendarEventProjection.project(event, eventDetail(event), zone())
 
     /**
      * Builds the Section 4.12 reminder card: the `Reminder` title, the reminder [reminder] text
@@ -91,13 +122,14 @@ class EntityCardFactory(
      * offers [Delete].
      */
     fun reminderCard(id: String, reminder: Entity.Reminder, fired: Boolean): EntityCard {
+        fun action(kind: ReminderAction) = CardAction.Reminder(reminder.ref, kind, reminder.rowId)
         val buttons = if (fired) {
             listOf(
-                EntityCardButton(text.reminderDoneButton(), CardAction.Reminder(reminder.ref, ReminderAction.DONE), primary = true),
-                EntityCardButton(text.reminderLaterButton(), CardAction.Reminder(reminder.ref, ReminderAction.LATER)),
+                EntityCardButton(text.reminderDoneButton(), action(ReminderAction.DONE), primary = true),
+                EntityCardButton(text.reminderLaterButton(), action(ReminderAction.LATER)),
             )
         } else {
-            listOf(EntityCardButton(text.reminderDeleteButton(), CardAction.Reminder(reminder.ref, ReminderAction.CANCEL)))
+            listOf(EntityCardButton(text.reminderDeleteButton(), action(ReminderAction.CANCEL)))
         }
         return EntityCard(
             id = id,
@@ -117,7 +149,7 @@ class EntityCardFactory(
      */
     fun messageCard(id: String, thread: Entity.Thread): InfoCard {
         val sender = ContextSanitizer.name(thread.sender.ifBlank { thread.groupTitle.orEmpty() })
-        val time = thread.lastAtMs?.let { timeOnlyFormat.format(Instant.ofEpochMilli(it)) }
+        val time = thread.lastAtMs?.let { formatTime(it) }
         val count = thread.unreadCount.coerceAtLeast(thread.messages.size)
         val newValue = listOfNotNull(count.takeIf { it > 0 }?.toString(), time).joinToString(PART_SEPARATOR)
         val rows = buildList {
@@ -212,11 +244,13 @@ class EntityCardFactory(
      * Builds the list-card row for [entity] at 1-based [ordinal]: a place or charger row carries
      * `distance · open status`, a contact row its number labels, an address row its formatted
      * address, a weather row its title and primary line, an event row `09:30 Dentist` over
-     * `Zijlweg, Haarlem · leave 09:05`, a reminder row its text over the trigger line and a
-     * message thread row `Anna · WhatsApp` over `2 new · 14:05` (Section 4.12). The event,
-     * reminder and message rows are sanitized through [ContextSanitizer].
+     * `Zijlweg, Haarlem · leave 09:05` (only the title and time at `busy`), a reminder row its
+     * text over the trigger line and a message thread row `Anna · WhatsApp` over
+     * `2 new · 14:05` (Section 4.12). The event, reminder and message rows are sanitized
+     * through [ContextSanitizer]. [showDay] puts the day before an event row's time
+     * (`Tue 22 Dec 09:30 Dentist`); pass [spansDays] of the whole list.
      */
-    fun listRow(ordinal: Int, entity: Entity): ListCardRow = when (entity) {
+    fun listRow(ordinal: Int, entity: Entity, showDay: Boolean = false): ListCardRow = when (entity) {
         is Entity.Place -> ListCardRow.Ref(ordinal, entity.ref, entity.name, placeSecondary(entity, text))
         is Entity.Contact -> ListCardRow.Ref(ordinal, entity.ref, entity.name, contactSecondary(entity))
         is Entity.Address -> ListCardRow.Ref(ordinal, entity.ref, entity.formatted)
@@ -226,7 +260,7 @@ class EntityCardFactory(
             text.weatherTitle(entity.location.trim()),
             weatherLines(entity, text).first(),
         )
-        is Entity.Event -> eventRow(ordinal, entity)
+        is Entity.Event -> eventRow(ordinal, entity, showDay)
         is Entity.Reminder -> ListCardRow.Ref(ordinal, entity.ref, ContextSanitizer.title(entity.text), reminderTriggerLine(entity))
         is Entity.Thread -> ListCardRow.Ref(
             ordinal,
@@ -236,70 +270,95 @@ class EntityCardFactory(
         )
     }
 
-    private fun eventRow(ordinal: Int, event: Entity.Event): ListCardRow.Ref {
-        val start = Instant.ofEpochMilli(event.startMs)
-        val title = ContextSanitizer.title(event.title)
-        val name = if (event.allDay) {
-            title
-        } else {
-            text.eventRowName(timeOnlyFormat.format(start), title)
-        }
-        val place = when {
-            event.online -> text.onlineLabel()
-            else -> ContextSanitizer.name(event.location.orEmpty()).takeIf { it.isNotEmpty() }
-        }
-        val leave = event.leaveByMs?.let { text.leaveShort(timeOnlyFormat.format(Instant.ofEpochMilli(it))) }
+    /** True when the events among [entities] don't all start on the same day. */
+    fun spansDays(entities: List<Entity>): Boolean = entities
+        .filterIsInstance<Entity.Event>()
+        .map { formatDay(it.startMs, allDay = it.allDay) }
+        .distinct()
+        .size > 1
+
+    private fun eventRow(ordinal: Int, event: Entity.Event, showDay: Boolean): ListCardRow.Ref {
+        val projected = projectEvent(event)
+        val title = eventTitle(projected)
+        val day = if (showDay) formatDay(event.startMs, allDay = event.allDay) else null
+        val time = if (event.allDay) null else formatTime(event.startMs)
+        val moment = listOfNotNull(day, time).joinToString(" ")
+        val name = if (moment.isEmpty()) title else text.eventRowName(moment, title)
+        val place = if (projected.isBusyOnly) null else eventPlace(projected)
+        val leave = if (projected.isBusyOnly) null else event.leaveByMs?.let { text.leaveShort(formatTime(it)) }
         return ListCardRow.Ref(ordinal, event.ref, name, joinParts(listOf(place, leave)))
     }
 
     private fun threadRowSecondary(thread: Entity.Thread): String? {
         val count = thread.unreadCount.coerceAtLeast(thread.messages.size)
-        val time = thread.lastAtMs?.let { timeOnlyFormat.format(Instant.ofEpochMilli(it)) }.orEmpty()
+        val time = thread.lastAtMs?.let { formatTime(it) }.orEmpty()
         return if (count > 0) text.messageRowSecondary(count, time) else time.takeIf { it.isNotEmpty() }
     }
 
     private fun eventTimeRange(event: Entity.Event): String {
-        val startTime = timeOnlyFormat.format(Instant.ofEpochMilli(event.startMs))
+        val startTime = formatTime(event.startMs)
         val end = event.endMs ?: return startTime
-        val endTime = timeOnlyFormat.format(Instant.ofEpochMilli(end))
-        val sameDay = eventDayFormat.format(Instant.ofEpochMilli(event.startMs)) ==
-            eventDayFormat.format(Instant.ofEpochMilli(end))
-        return if (sameDay) "$startTime–$endTime" else "$startTime–${eventDayFormat.format(Instant.ofEpochMilli(end))} $endTime"
+        val endTime = formatTime(end)
+        val sameDay = sameLocalDay(event.startMs, end)
+        return if (sameDay) "$startTime–$endTime" else "$startTime–${formatDay(end)} $endTime"
     }
 
     private fun eventLeaveLine(event: Entity.Event): String? {
         val leaveBy = event.leaveByMs ?: return null
-        val leaveTime = timeOnlyFormat.format(Instant.ofEpochMilli(leaveBy))
+        val leaveTime = formatTime(leaveBy)
         val travel = event.travelMin?.let { text.travelTime(it.toString()) }
         return text.leaveLine(leaveTime, travel)
     }
 
-    private fun eventButtons(event: Entity.Event): List<EntityCardButton> = buildList {
-        if (!event.online && event.lat != null && event.lon != null) {
+    private fun eventButtons(event: Entity.Event, projected: ProjectedEvent): List<EntityCardButton> = buildList {
+        val placeShown = !projected.isBusyOnly && !projected.online
+        if (placeShown && event.lat != null && event.lon != null) {
             add(EntityCardButton(text.navigateButton(), CardAction.Navigate(event.ref), primary = true))
         }
-        eventCallTarget(event)?.let { (ref, name) ->
+        eventCallTarget(event, projected)?.let { (ref, name) ->
             add(EntityCardButton(text.callNamedButton(name), CardAction.Call(ref)))
         }
     }
 
-    /** The organizer, or else the first attendee, resolved to a contact ref and a sanitized name to call. */
-    private fun eventCallTarget(event: Entity.Event): Pair<EntityRef, String>? {
+    /**
+     * The organizer, or else the first attendee, resolved to a contact ref and a sanitized name
+     * to call. People come from [projected], so `time and place` and `busy` hide them (D-13).
+     */
+    private fun eventCallTarget(event: Entity.Event, projected: ProjectedEvent): Pair<EntityRef, String>? {
         if (!event.organizerIsDriver && event.organizerContactRef != null) {
-            val name = ContextSanitizer.name(event.organizerName.orEmpty())
+            val name = ContextSanitizer.name(projected.organizerName.orEmpty())
             if (name.isNotEmpty()) return event.organizerContactRef to name
         }
-        val attendee = event.attendees.firstOrNull { it.contactRef != null && it.name.isNotBlank() } ?: return null
+        val attendee = projected.attendees.firstOrNull { it.contactRef != null && it.name.isNotBlank() } ?: return null
         val name = ContextSanitizer.name(attendee.name)
         return if (name.isEmpty()) null else attendee.contactRef!! to name
     }
 
-    /** `Trigger · where` with both parts sanitized through [ContextSanitizer]; null when neither is known. */
+    /**
+     * Formats [ms] as `EEE d MMM` with the app language's day and month names: in the phone
+     * zone (CAL-16), or in UTC for an [allDay] event whose instants are UTC midnights (LP.8).
+     */
+    private fun formatDay(ms: Long, allDay: Boolean = false): String =
+        DateTimeFormatter.ofPattern("EEE d MMM", text.locale())
+            .format(Instant.ofEpochMilli(ms).atZone(if (allDay) ZoneOffset.UTC else zone()))
+
+    /** Formats [ms] as `HH:mm` in the phone zone (CAL-16). */
+    private fun formatTime(ms: Long): String =
+        DateTimeFormatter.ofPattern("HH:mm", text.locale())
+            .format(Instant.ofEpochMilli(ms).atZone(zone()))
+
+    private fun sameLocalDay(firstMs: Long, secondMs: Long): Boolean =
+        Instant.ofEpochMilli(firstMs).atZone(zone()).toLocalDate() ==
+            Instant.ofEpochMilli(secondMs).atZone(zone()).toLocalDate()
+
+    /** `Trigger · where` with both parts sanitized through [ContextSanitizer] and shown in the app language. */
     private fun reminderTriggerLine(reminder: Entity.Reminder): String? {
-        val trigger = ContextSanitizer.name(reminder.trigger).takeIf { it.isNotEmpty() }?.let { trigger ->
-            trigger.replaceFirstChar { char -> char.titlecase(Locale.ROOT) }
-        }
-        val where = ContextSanitizer.name(reminder.where.orEmpty()).takeIf { it.isNotEmpty() }
+        val triggerRaw = ContextSanitizer.name(reminder.trigger).takeIf { it.isNotEmpty() }
+        val trigger = triggerRaw?.let { text.reminderTriggerDisplay(ContextSanitizer.name(it)) }
+            ?.takeIf { it.isNotEmpty() }
+        val whereRaw = ContextSanitizer.name(reminder.where.orEmpty()).takeIf { it.isNotEmpty() }
+        val where = whereRaw?.let { text.reminderWhereDisplay(ContextSanitizer.name(it)) }
+            ?.takeIf { it.isNotEmpty() }
         return joinParts(listOf(trigger, where))
     }
 
@@ -369,10 +428,6 @@ class EntityCardFactory(
 
 private const val MAX_CONTACT_CALL_BUTTONS = 3
 private const val PART_SEPARATOR = " · "
-private val eventDayFormat: DateTimeFormatter =
-    DateTimeFormatter.ofPattern("EEE d MMM", Locale.ENGLISH).withZone(ZoneId.systemDefault())
-private val timeOnlyFormat: DateTimeFormatter =
-    DateTimeFormatter.ofPattern("HH:mm", Locale.ENGLISH).withZone(ZoneId.systemDefault())
 
 private fun placeLines(place: Entity.Place, text: CardTextProvider): List<String> {
     val address = place.address?.trim()?.takeIf { it.isNotEmpty() }

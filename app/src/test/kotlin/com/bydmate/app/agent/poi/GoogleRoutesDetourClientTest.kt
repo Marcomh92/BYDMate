@@ -175,6 +175,34 @@ class GoogleRoutesDetourClientTest {
     }
 
     @Test
+    fun `D10 a 400 for the departure time is retried once for current traffic`() = runTest {
+        server.enqueue(MockResponse().setResponseCode(400))
+        server.enqueue(MockResponse().setBody("""{"routes":[{"duration":"600s","distanceMeters":100}]}"""))
+
+        val leg = client.measure(origin, destination, null, "key", departureEpochMs = 4_000_000_000_000L).getOrThrow()
+
+        assertEquals(600, leg!!.seconds)
+        assertTrue(leg.trafficNow)
+        assertTrue(JSONObject(server.takeRequest(5, TimeUnit.SECONDS)!!.body.readUtf8()).has("departureTime"))
+        assertFalse(JSONObject(server.takeRequest(5, TimeUnit.SECONDS)!!.body.readUtf8()).has("departureTime"))
+    }
+
+    @Test
+    fun `L2 a request timeout or rate limit is not a final client error while 403 is`() = runTest {
+        // Two answers for 408: the HTTP client itself repeats such a request once.
+        repeat(2) { server.enqueue(MockResponse().setResponseCode(408)) }
+        val timedOut = client.measure(origin, destination, via = null, apiKey = "key").exceptionOrNull()
+        server.enqueue(MockResponse().setResponseCode(429))
+        val limited = client.measure(origin, destination, via = null, apiKey = "key").exceptionOrNull()
+        server.enqueue(MockResponse().setResponseCode(403))
+        val refused = client.measure(origin, destination, via = null, apiKey = "key").exceptionOrNull()
+
+        assertFalse("408: $timedOut", timedOut.isRoutesClientError())
+        assertFalse("429: $limited", limited.isRoutesClientError())
+        assertTrue("403: $refused", refused.isRoutesClientError())
+    }
+
+    @Test
     fun `cancellation aborts the measurement`() = runTest {
         server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
 

@@ -67,7 +67,8 @@ class BtChannelArbiterTest {
 
     @Test(timeout = 30_000)
     fun `closing a permit twice has no further effect`() {
-        val arbiter = BtChannelArbiter(pbapWaitForLinkMs = 200)
+        // The bound is far longer than the 200 ms check below, so an expired wait can't pass for a release.
+        val arbiter = BtChannelArbiter(pbapWaitForLinkMs = 20_000)
         val first = arbiter.acquireLinkSetup()
         first.close()
         first.close()

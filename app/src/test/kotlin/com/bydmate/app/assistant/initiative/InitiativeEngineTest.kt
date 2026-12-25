@@ -48,16 +48,20 @@ class InitiativeEngineTest {
     ) {
         var now = 1_000_000L
         var holds = InitiativeHoldInputs()
+        /** Fired on every engine clock read; tests arm it to land in a specific tick window. */
+        var onClock: (() -> Unit)? = null
+        /** Fired inside the tick's post-selection speak check, before the delivery job exists. */
+        var onSpeakWhenQuietCheck: (() -> Unit)? = null
         val signals = FakeCarSignals().apply { powered(now) }
         val deliverer = RecordingDeliverer()
         val trace = TurnTrace(ActionOrigin.SYSTEM) { now }
         val engine = InitiativeEngine(
             deliverer = deliverer,
             trace = trace,
-            clock = { now },
+            clock = { onClock?.invoke(); now },
             maxPerDrive = { maxPerDrive },
             gapMs = { gapMs },
-            speakRemindersWhenQuiet = { speakWhenQuiet },
+            speakRemindersWhenQuiet = { onSpeakWhenQuietCheck?.invoke(); speakWhenQuiet },
             featureEnabled = featureEnabled,
             holdInputs = { holds },
             signals = signals,
@@ -127,16 +131,33 @@ class InitiativeEngineTest {
 
         assertEquals("a", h.engine.tick()?.id)
         assertEquals("b", h.engine.tick()?.id)
-        assertFalse(h.traceText().contains("duplicate"))
+        // HAR-13: decisions live in diagnostics, not the trace timeline.
+        assertTrue(
+            "neither distinct P2 is dropped as duplicate: ${h.engine.diagnostics.snapshot()}",
+            h.engine.diagnostics.snapshot().none {
+                it is InitiativeDecision.Dropped && it.reason == DropReason.DUPLICATE
+            },
+        )
     }
 
     @Test
-    fun `same dedupe key is dropped while pending and after delivery`() = runTest {
+    fun `same dedupe key replaces the pending item and is dropped after delivery`() = runTest {
         val h = Harness()
         assertTrue(h.engine.submit(h.p2("a", dedupeKey = "same")))
-        assertFalse("second same-key P2 must be rejected", h.engine.submit(h.p2("b", dedupeKey = "same")))
+        // D-3: a pending same-key item is replaced by the new one, not rejected.
+        assertTrue(
+            "second same-key P2 replaces the pending one",
+            h.engine.submit(h.p2("b", dedupeKey = "same")),
+        )
+        assertEquals(listOf("b"), h.engine.pendingSnapshot().map { it.id })
+        assertTrue(
+            "the replaced pending item is dropped as replaced: ${h.engine.diagnostics.snapshot()}",
+            h.engine.diagnostics.snapshot().any {
+                it is InitiativeDecision.Dropped && it.id == "a" && it.reason == DropReason.REPLACED
+            },
+        )
 
-        assertEquals("a", h.engine.tick()?.id)
+        assertEquals("b", h.engine.tick()?.id)
         assertFalse(h.engine.submit(h.p2("c", dedupeKey = "same")))
         assertTrue(h.engine.submit(h.p2("d", dedupeKey = "other")))
     }
@@ -152,7 +173,12 @@ class InitiativeEngineTest {
         // Post-delivery: a fresh null-key item of the same kind is not a duplicate either.
         assertTrue(h.engine.submit(h.p2("c")))
         assertEquals("c", h.engine.tick()?.id)
-        assertFalse(h.traceText().contains("duplicate"))
+        assertTrue(
+            "no diagnostics drop as duplicate for null keys: ${h.engine.diagnostics.snapshot()}",
+            h.engine.diagnostics.snapshot().none {
+                it is InitiativeDecision.Dropped && it.reason == DropReason.DUPLICATE
+            },
+        )
     }
 
     @Test
@@ -165,7 +191,12 @@ class InitiativeEngineTest {
         assertEquals("a", h.engine.tick()?.id)
         assertEquals("b", h.engine.tick()?.id)
         assertEquals("c", h.engine.tick()?.id)
-        assertFalse(h.traceText().contains("duplicate"))
+        assertTrue(
+            "no diagnostics drop as duplicate for blank keys: ${h.engine.diagnostics.snapshot()}",
+            h.engine.diagnostics.snapshot().none {
+                it is InitiativeDecision.Dropped && it.reason == DropReason.DUPLICATE
+            },
+        )
     }
 
     @Test
@@ -187,13 +218,25 @@ class InitiativeEngineTest {
     fun `expired P2 is rejected at submit and dropped at tick`() = runTest {
         val h = Harness()
         assertFalse(h.engine.submit(h.p2("gone", expiresAtMs = h.now)))
-        assertTrue(h.traceText().contains("expired"))
+        assertTrue(
+            "submit-time expiry is Dropped(expired) in diagnostics: ${h.engine.diagnostics.snapshot()}",
+            h.engine.diagnostics.snapshot().any {
+                it is InitiativeDecision.Dropped && it.id == "gone" && it.reason == DropReason.EXPIRED
+            },
+        )
 
         assertTrue(h.engine.submit(h.p2("later", expiresAtMs = h.now + 5_000L)))
         h.now += 6_000L
         assertEquals(null, h.engine.tick())
         assertTrue(h.engine.pendingSnapshot().isEmpty())
-        assertTrue(h.traceText().contains("expired"))
+        assertTrue(
+            "tick-time expiry is Dropped(expired) in diagnostics: ${h.engine.diagnostics.snapshot()}",
+            h.engine.diagnostics.snapshot().any {
+                it is InitiativeDecision.Dropped && it.id == "later" && it.reason == DropReason.EXPIRED
+            },
+        )
+        // HAR-13: initiative decisions no longer travel through the trace timeline.
+        assertFalse(h.traceText().contains("expired"))
     }
 
     @Test
@@ -213,19 +256,42 @@ class InitiativeEngineTest {
         val gapped = Harness(gapMs = 60_000L)
         gapped.engine.submit(gapped.p2("a", dedupeKey = "a"))
         assertEquals("a", gapped.engine.tick()?.id)
-        assertFalse(
-            "a P2 inside the gap is rate limited",
+        // D-3: a P2 inside the gap is deferred (HoldReason.Gap), not dropped at submit.
+        assertTrue(
+            "a P2 inside the gap is queued and deferred",
             gapped.engine.submit(gapped.p2("b", dedupeKey = "b")),
         )
+        assertEquals(null, gapped.engine.tick())
+        assertTrue(
+            "the deferred item stays pending: ${gapped.engine.pendingSnapshot().map { it.id }}",
+            gapped.engine.pendingSnapshot().map { it.id } == listOf("b"),
+        )
+        assertTrue(
+            "the gap hold is recorded as Held(Gap): ${gapped.engine.diagnostics.snapshot()}",
+            gapped.engine.diagnostics.snapshot().any {
+                it is InitiativeDecision.Held && it.id == "b" && it.reason == HoldReason.Gap.wire
+            },
+        )
+        assertTrue(
+            "the deferred item is not dropped: ${gapped.engine.diagnostics.snapshot()}",
+            gapped.engine.diagnostics.snapshot().none {
+                it is InitiativeDecision.Dropped && it.id == "b"
+            },
+        )
         gapped.now += 61_000L
-        assertTrue(gapped.engine.submit(gapped.p2("c", dedupeKey = "c")))
+        assertEquals("b", gapped.engine.tick()?.id)
     }
 
     @Test
     fun `feature switch off rejects P2 at submit`() {
         val h = Harness(featureEnabled = { it != InitiativeKind.BRIEFING })
         assertFalse(h.engine.submit(h.p2("a")))
-        assertTrue(h.traceText().contains("setting_off"))
+        assertTrue(
+            "feature-off P2 is Dropped(setting_off) in diagnostics: ${h.engine.diagnostics.snapshot()}",
+            h.engine.diagnostics.snapshot().any {
+                it is InitiativeDecision.Dropped && it.id == "a" && it.reason == DropReason.SETTING_OFF
+            },
+        )
         assertTrue(h.engine.submit(h.p1("keep")))
     }
 
@@ -247,6 +313,70 @@ class InitiativeEngineTest {
         speaking.engine.onSignalEvent(CarSignalEvent.Start(speaking.now, firstDriveOfDay = false))
         assertFalse(speaking.engine.isBeQuiet())
         assertTrue(speaking.engine.submit(speaking.p2("p2")))
+    }
+
+    @Test
+    fun `cancel after the delivery job finished is refused and the completed outcome stands`() = runTest {
+        // The post-job gap: the job is done (deliveryJobFinished) but tick has not yet
+        // recorded the outcome (delivering still true). A cancel there must return false —
+        // acknowledging it and then discarding it was the lost-cancel bug.
+        val h = Harness()
+        assertFalse(
+            "an idle engine refuses a cancel",
+            h.engine.cancelRunningSystemTurn("driver_input"),
+        )
+        h.engine.submit(h.p1("p1"))
+        var cancelResult: Boolean? = null
+        h.onClock = {
+            if (cancelResult == null && h.deliverer.delivered.isNotEmpty()) {
+                cancelResult = h.engine.cancelRunningSystemTurn("driver_input")
+            }
+        }
+
+        val ticked = h.engine.tick()
+
+        assertEquals("the completed delivery is recorded normally", "p1", ticked?.id)
+        assertFalse("a cancel in the post-job gap is not acknowledged", cancelResult ?: true)
+        assertEquals(1, h.deliverer.delivered.size)
+        assertTrue("nothing is re-queued by the refused cancel", h.engine.pendingSnapshot().isEmpty())
+        assertFalse(
+            "the refused cancel does not poison the next delivery",
+            h.engine.cancelRunningSystemTurn("driver_input"),
+        )
+        h.engine.submit(h.p1("p2"))
+        assertEquals("p2", h.engine.tick()?.id)
+    }
+
+    @Test
+    fun `cancel between selection and job start is honoured and the item stays pending`() = runTest {
+        // The pre-start gap: the item is selected (delivering) but no delivery job is
+        // published yet. The speak-when-quiet check runs in exactly that window for a P1
+        // while be-quiet is on; a cancel there must be acknowledged AND honoured.
+        val h = Harness(speakWhenQuiet = false)
+        h.engine.setBeQuiet()
+        h.engine.submit(h.p1("p1"))
+        var cancelResult: Boolean? = null
+        h.onSpeakWhenQuietCheck = {
+            if (cancelResult == null) {
+                cancelResult = h.engine.cancelRunningSystemTurn("driver_input")
+            }
+        }
+
+        val ticked = h.engine.tick()
+
+        assertTrue("a pre-start cancel is acknowledged", cancelResult ?: false)
+        assertNull("the cancelled delivery is not recorded as delivered", ticked)
+        assertTrue("the deliverer never ran", h.deliverer.delivered.isEmpty())
+        assertEquals(
+            "the item stays queued for redelivery once the reason clears",
+            listOf("p1"),
+            h.engine.pendingSnapshot().map { it.id },
+        )
+
+        h.onSpeakWhenQuietCheck = null
+        h.engine.clearBeQuiet()
+        assertEquals("p1", h.engine.tick()?.id)
+        assertEquals(1, h.deliverer.delivered.size)
     }
 
     @Test
@@ -281,10 +411,10 @@ class InitiativeEngineTest {
     }
 
     @Test
-    fun `navigation guidance holds then waits one second`() = runTest {
+    fun `navigation prompt holds then waits one second`() = runTest {
         val h = Harness()
         h.engine.submit(h.p2("weather", kind = InitiativeKind.DESTINATION_WEATHER))
-        h.holds = InitiativeHoldInputs(navigationGuidancePlaying = true)
+        h.holds = InitiativeHoldInputs(navigationPromptPlaying = true)
         assertEquals(null, h.engine.tick())
 
         h.holds = InitiativeHoldInputs()
@@ -333,7 +463,7 @@ class InitiativeEngineTest {
         val h = Harness()
         val item = h.p1("arrive").copy(capNavigationHold = true)
         h.engine.submit(item)
-        h.holds = InitiativeHoldInputs(navigationGuidancePlaying = true)
+        h.holds = InitiativeHoldInputs(navigationPromptPlaying = true)
 
         assertEquals(null, h.engine.tick())
         h.now += 20_000L
@@ -345,22 +475,14 @@ class InitiativeEngineTest {
     }
 
     @Test
-    fun `after the nav cap only a live prompt plus its tail holds`() = runTest {
+    fun `navigation hold cap is universal at twenty seconds even while the prompt plays`() = runTest {
+        // D-2: the 20 s cap applies to every item (no per-item exceptions), so past the cap a
+        // still-playing prompt plus its tail no longer holds delivery back.
         val h = Harness()
         h.engine.submit(h.p1("arrive").copy(capNavigationHold = true))
-        h.holds = InitiativeHoldInputs(
-            navigationGuidancePlaying = true,
-            navigationPromptPlaying = true,
-        )
+        h.holds = InitiativeHoldInputs(navigationPromptPlaying = true)
         assertEquals(null, h.engine.tick())
         h.now += 25_000L
-        assertEquals(null, h.engine.tick())
-
-        h.holds = InitiativeHoldInputs(navigationGuidancePlaying = true)
-        h.engine.tick()
-        h.now += 499L
-        assertEquals(null, h.engine.tick())
-        h.now += 1L
         assertEquals("arrive", h.engine.tick()?.id)
     }
 
@@ -380,7 +502,12 @@ class InitiativeEngineTest {
 
         assertEquals("rem", h.engine.tick()?.id)
         assertTrue(h.deliverer.delivered.single().second.late)
-        assertTrue(h.traceText().contains("delivered late"))
+        assertTrue(
+            "late delivery is Delivered(rem, late=true) in diagnostics: ${h.engine.diagnostics.snapshot()}",
+            h.engine.diagnostics.snapshot().any {
+                it is InitiativeDecision.Delivered && it.id == "rem" && it.late
+            },
+        )
     }
 
     @Test
@@ -437,7 +564,12 @@ class InitiativeEngineTest {
         }
         assertEquals(null, h.engine.tick())
         assertTrue(h.engine.pendingSnapshot().isEmpty())
-        assertTrue(h.traceText().contains("failed"))
+        assertTrue(
+            "exhausted P2 is Dropped(failed) in diagnostics: ${h.engine.diagnostics.snapshot()}",
+            h.engine.diagnostics.snapshot().any {
+                it is InitiativeDecision.Dropped && it.id == "p2" && it.reason == DropReason.FAILED
+            },
+        )
     }
 
     @Test
@@ -459,7 +591,19 @@ class InitiativeEngineTest {
         h.engine.submit(h.p2("q1", offer = InitiativeOffer(question = "Reply?")))
 
         assertEquals("q1", h.engine.tick()?.id)
-        assertTrue(h.traceText().contains("no_listen"))
+        // HAR-13: no_listen during delivery records a plain Delivered in diagnostics (no tag).
+        assertTrue(
+            "no_listen delivery is a plain Delivered in diagnostics: ${h.engine.diagnostics.snapshot()}",
+            h.engine.diagnostics.snapshot().any {
+                it is InitiativeDecision.Delivered && it.id == "q1" && !it.late
+            },
+        )
+        assertTrue(
+            "the question item is not dropped after no_listen: ${h.engine.diagnostics.snapshot()}",
+            h.engine.diagnostics.snapshot().none {
+                it is InitiativeDecision.Dropped && it.id == "q1"
+            },
+        )
         assertTrue(
             "next question must not be dropped after no_listen",
             h.engine.submit(h.p2("q2", dedupeKey = "q2", offer = InitiativeOffer(question = "Again?"))),
@@ -473,6 +617,11 @@ class InitiativeEngineTest {
         h.engine.onSignalEvent(CarSignalEvent.Arrival(h.now, afterRoute = true))
 
         assertTrue(h.engine.pendingSnapshot().isEmpty())
-        assertTrue(h.traceText().contains("arrived"))
+        assertTrue(
+            "arrival drop is Dropped(arrived) in diagnostics: ${h.engine.diagnostics.snapshot()}",
+            h.engine.diagnostics.snapshot().any {
+                it is InitiativeDecision.Dropped && it.id == "close" && it.reason == DropReason.ARRIVED
+            },
+        )
     }
 }

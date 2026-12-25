@@ -9,11 +9,22 @@ import com.bydmate.app.assistant.entities.EntityRef
  *   `card k2 (place p2) closed by the driver`.
  * @property atMs Wall-clock time of the event, milliseconds since the epoch; formatted as
  *   `HH:mm:ss` in the turn message.
+ * @property origin Provenance of the event's content (D-9). Producers that build an event line
+ *   from calendar, message, call or contact data must stamp [ContentOrigin.PHONE] or
+ *   [ContentOrigin.THIRD_PARTY]; the framework's own events stay [ContentOrigin.CAR].
  */
-data class ConversationEvent(val text: String, val atMs: Long) {
+data class ConversationEvent(
+    val text: String,
+    val atMs: Long,
+    val origin: ContentOrigin = ContentOrigin.CAR,
+) {
     companion object {
-        /** Creates an event with [text] stamped at [atMs] (wall-clock milliseconds). */
-        fun of(text: String, atMs: Long = System.currentTimeMillis()): ConversationEvent = ConversationEvent(text, atMs)
+        /** Creates an event with [text] stamped at [atMs] (wall-clock milliseconds) and content [origin]. */
+        fun of(
+            text: String,
+            atMs: Long = System.currentTimeMillis(),
+            origin: ContentOrigin = ContentOrigin.CAR,
+        ): ConversationEvent = ConversationEvent(text, atMs, origin)
     }
 }
 
@@ -121,9 +132,6 @@ object ConversationEvents {
 
     /** `reminder <ref> delivered late (car was off)`. */
     fun reminderDeliveredLate(ref: EntityRef): String = "reminder ${ref.value} delivered late (car was off)"
-
-    /** `calendar changed on the phone`: the phone pushed a calendar change. */
-    const val calendarChangedOnPhone: String = "calendar changed on the phone"
 
     /** `phone connected`: the link to the paired phone came up. */
     const val phoneConnected: String = "phone connected"

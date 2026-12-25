@@ -111,7 +111,10 @@ class AssistantV3GoldenFixture(
     val settings: AssistantSettings = AssistantSettings(prefs)
 
     /** Calendar wiring from the P10 harness, re-pointed at the Friday golden instant. */
-    val calendarHarness: CalendarHarness = CalendarHarness().apply {
+    // Shares this fixture's settings instance: CalendarTool's service reads its settings
+    // (detail levels) from the harness, so a second instance would silently ignore levels
+    // set through [settings] (the D13 busy-projection case).
+    val calendarHarness: CalendarHarness = CalendarHarness(settings = settings).apply {
         wallNow = FRI_T0
         syncPhoneClock(FRI_T0)
         mapsKeyPresent = true
@@ -234,6 +237,9 @@ class AssistantV3GoldenFixture(
         every { pendingSnapshot() } answers {
             submittedInitiatives.filter { it.id in pendingInitiativeIds }
         }
+        // ReminderEngine marks late deliveries (after a late submit, and pending P1s at
+        // ignition off); the recording fake accepts the mark without queue semantics.
+        every { markLate(any()) } returns true
     }
 
     private val cardFactory: EntityCardFactory = mockk {
@@ -258,11 +264,23 @@ class AssistantV3GoldenFixture(
      * `ports.v3State`, sharing this fixture's settings and wall clock. Its events queue into
      * the real engine below, so the next turn carries them (S48/S52/S78).
      */
+    /** Kinds the D-1 off-switch eviction cleared, in order (W-19b D-1 golden). */
+    val evictedPhoneKinds = mutableListOf<com.bydmate.app.assistant.core.PhoneContentKind>()
+
+    /** The real D-1 off-switch policy over this fixture's settings, as Hilt wires it. */
+    val phoneContentAccess: com.bydmate.app.assistant.core.PhoneContentAccess =
+        com.bydmate.app.assistant.core.PhoneContentAccess(
+            settings,
+            com.bydmate.app.assistant.ports.PhoneContentEvictionPort { kind -> evictedPhoneKinds += kind },
+        )
+
     val messagesHarness: GoldenMessagesHarness = GoldenMessagesHarness(
         settings = settings,
         state = ports.v3State,
         wallClock = { wall.nowMs() },
         engineProvider = engineProvider,
+        zone = ZONE,
+        phoneContent = phoneContentAccess,
     )
 
     // `realTools` carries all 33 production tools, including the seven v3 tools over the eval
@@ -272,7 +290,10 @@ class AssistantV3GoldenFixture(
     // stays at exactly 33 unique names, `call_history` keeps its eval wiring over
     // `ports.v3State`, and the custom v3 wiring wins deterministically (no by-name dedupe).
     private val customV3Tools: List<Tool> = listOf(
-        CalendarTool(calendarHarness.service, clockSync),
+        CalendarTool(
+            calendarHarness.service,
+            com.bydmate.app.assistant.testkit.FakePhoneTimeSource.overLinkClockSync(clockSync),
+        ),
         CalendarChangeTool(
             port = calendarPort,
             settings = settings,
@@ -294,7 +315,8 @@ class AssistantV3GoldenFixture(
             settings = settings,
         ),
         ConfirmTool(
-            ProposalHandlers(
+            com.bydmate.app.assistant.fakes.fakeWriteRunner(
+                ProposalHandlers(
                 setOf(
                     CalendarWriteHandler(
                         port = calendarPort,
@@ -317,6 +339,13 @@ class AssistantV3GoldenFixture(
                         engine = engineProvider,
                     ),
                 ),
+                ),
+                settings = settings,
+                stage = stage,
+                engine = dagger.Lazy { engine },
+                bridge = dagger.Lazy {
+                    mockk<com.bydmate.app.assistant.voice.AssistantVoiceBridge>(relaxed = true)
+                },
             ),
         ),
     )
@@ -333,8 +362,7 @@ class AssistantV3GoldenFixture(
         screenState = screen,
         powertrainProvider = { Powertrain.ELECTRIC },
         carPassportProvider = { "" },
-        wallClock = { wall.nowMs() },
-        timeZone = AMSTERDAM_TZ,
+        phoneTime = com.bydmate.app.assistant.testkit.FakePhoneTimeSource.of(wall, AMSTERDAM_TZ),
         unreadThreads = messagesHarness.service,
     )
 
@@ -347,6 +375,12 @@ class AssistantV3GoldenFixture(
         clock = mono::nowMs,
         wallClock = { wall.nowMs() },
         idGenerator = { "conv-${++conversationCounter}" },
+        // Production wiring (AV-22): the frozen session snapshot feeds both System[0]'s
+        // capability lines and the registry's offered set. Without this the store resolves
+        // the empty no-phone snapshot and System[0] drops the Calendar/Messages/Calls lines
+        // even though the registry offers the tools (the EvalHarness pattern).
+        resolveCapabilities = { CapabilityAvailability(calendar = true, messages = true, linkCalls = true) },
+        onSessionStart = { registry.updateAvailability(it) },
     )
 
     val registry = TestToolRegistry.build(tools)
@@ -378,17 +412,29 @@ class AssistantV3GoldenFixture(
     fun at(day: Int, hour: Int, minute: Int = 0): Long =
         ZonedDateTime.of(2026, 12, day, hour, minute, 0, 0, ZONE).toInstant().toEpochMilli()
 
-    /** A GPS fix [meters] north of the invented home place. */
-    fun locationNorthOfHome(meters: Double): CarLocation =
-        CarLocation(HOME_LAT + meters / METERS_PER_DEGREE_LAT, HOME_LON)
+    /**
+     * A GPS fix [meters] north of the invented home place, stamped as a good REM-05 fix
+     * (accuracy 10 m, at [atWallMs]) so place triggers may arm/disarm/fire on it.
+     */
+    fun locationNorthOfHome(meters: Double, atWallMs: Long = FRI_T0): CarLocation =
+        CarLocation(
+            latitude = HOME_LAT + meters / METERS_PER_DEGREE_LAT,
+            longitude = HOME_LON,
+            accuracyMeters = 10f,
+            atWallMs = atWallMs,
+        )
 
-    /** A feed tick at [location] and virtual instant [atMs], crawling at [speedKmh]. */
+    /**
+     * A feed tick at [location] and virtual instant [atMs], crawling at [speedKmh]. The fix
+     * is re-stamped to [atMs] (accuracy 10 m) so its age at the tick is zero (REM-05), even
+     * when the tick is well after the golden T0.
+     */
     fun tickAt(location: CarLocation, atMs: Long, speedKmh: Int = 10): CarSignalsTick =
         CarSignalsTick(
             data = fakeDiPars(speed = speedKmh),
             measuredAtElapsedMs = 0L,
             receivedAtWallMs = atMs,
-            location = location,
+            location = location.copy(accuracyMeters = 10f, atWallMs = atMs),
         )
 
     /** The real reminder engine over this fixture's fakes, recording submitted initiatives. */
@@ -407,11 +453,20 @@ class AssistantV3GoldenFixture(
         clock = { reminderNow },
     )
 
-    /** Marks this turn's staged proposals shown, as the Stage does for a confirmation card. */
+    /**
+     * Marks this turn's staged proposals shown, as the Stage does for a confirmation card,
+     * then drains the spoken question (D-5): `markShown` alone leaves the listening window
+     * null, so the golden confirm turn is presented by anchoring `onQuestionFinished` at the
+     * fixture's monotonic clock, which starts the QUESTION_LISTEN_MS answer window.
+     */
     fun markProposalsShown(output: TurnOutput) {
         val conversation = store.current() ?: return
         output.confirmationProposals.forEach { proposal ->
-            conversation.gate.markShown(proposal.action, proposal.target)
+            val shown = conversation.gate.markShown(proposal.action, proposal.target)
+            val ref = shown?.ref ?: proposal.ref
+            if (ref != null) {
+                conversation.gate.registry.onQuestionFinished(ref, mono.nowMs())
+            }
         }
     }
 

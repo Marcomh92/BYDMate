@@ -25,7 +25,8 @@ data class EarlierTodayEntry(val atMs: Long, val driver: String, val answer: Str
  * "Forget everything" calls [clear].
  *
  * Link content never reaches this store: an exchange that touched phone content arrives from
- * the compactor already replaced by [PhoneContentPolicy.OMITTED] (Section 4.10, items 16 and 18).
+ * the compactor already replaced by [PhoneContentPolicy.OMITTED] and [remember] drops it
+ * (Section 4.10, items 16 and 18; D-9).
  */
 class EarlierTodayStore(
     private val prefs: SharedPreferences?,
@@ -43,6 +44,12 @@ class EarlierTodayStore(
      */
     fun remember(entry: EarlierTodayEntry) {
         if (prefs == null) return
+        // D-9: a marked exchange is represented by PhoneContentPolicy.OMITTED; keep it out of
+        // the persisted store entirely so a phone-derived question or answer (even its shape)
+        // never survives in the digest.
+        if (entry.driver.contains(PhoneContentPolicy.OMITTED) || entry.answer.contains(PhoneContentPolicy.OMITTED)) {
+            return
+        }
         val sanitized = EarlierTodayEntry(
             atMs = entry.atMs,
             driver = clip(sanitize(entry.driver)),

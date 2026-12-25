@@ -18,7 +18,7 @@ import io.mockk.mockk
 import io.mockk.mockkConstructor
 import io.mockk.mockkStatic
 import io.mockk.unmockkAll
-import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -34,6 +34,10 @@ import org.junit.Test
  * geocoder cross-check), so each case is one Google (or Android-only) hit.
  */
 class GeocodePrecisionTest {
+
+    // Both Geocoder overloads answer from this fixture on a real dispatcher (runBlocking):
+    // prod has no injected dispatcher seam, and virtual time would time out the IO mock.
+    private var androidResult: List<Address> = emptyList()
 
     private class Fixture {
         val settings = mockk<AssistantSettings>()
@@ -73,7 +77,13 @@ class GeocodePrecisionTest {
         mockkStatic(Geocoder::class)
         every { Geocoder.isPresent() } returns true
         mockkConstructor(Geocoder::class)
-        every { anyConstructed<Geocoder>().getFromLocationName(any<String>(), any<Int>()) } returns emptyList()
+        every { anyConstructed<Geocoder>().getFromLocationName(any<String>(), any<Int>()) } answers { androidResult }
+        every {
+            anyConstructed<Geocoder>().getFromLocationName(any<String>(), any<Int>(), any<Geocoder.GeocodeListener>())
+        } answers {
+            thirdArg<Geocoder.GeocodeListener>().onGeocode(androidResult.toMutableList())
+            Unit
+        }
     }
 
     @After
@@ -97,11 +107,11 @@ class GeocodePrecisionTest {
     }
 
     private fun androidReturns(addresses: List<Address>) {
-        every { anyConstructed<Geocoder>().getFromLocationName(any<String>(), any<Int>()) } returns addresses
+        androidResult = addresses
     }
 
     @Test
-    fun `google house types make a house-number query exact at house precision`() = runTest {
+    fun `google house types make a house-number query exact at house precision`() = runBlocking {
         for (type in listOf("street_address", "premise", "subpremise")) {
             val f = Fixture()
             f.apiKey = "key"
@@ -115,7 +125,7 @@ class GeocodePrecisionTest {
     }
 
     @Test
-    fun `google street area and unknown types keep a house-number query approximate`() = runTest {
+    fun `google street area and unknown types keep a house-number query approximate`() = runBlocking {
         val cases = listOf(
             "route" to AddressPrecision.STREET,
             "locality" to AddressPrecision.AREA,
@@ -146,7 +156,7 @@ class GeocodePrecisionTest {
     }
 
     @Test
-    fun `google precision precedence is house over street over area and types are normalized`() = runTest {
+    fun `google precision precedence is house over street over area and types are normalized`() = runBlocking {
         val cases = listOf(
             listOf("route", "street_address") to AddressPrecision.HOUSE,
             listOf("locality", "route") to AddressPrecision.STREET,
@@ -164,7 +174,7 @@ class GeocodePrecisionTest {
     }
 
     @Test
-    fun `no house number in the query stays approximate even at house precision`() = runTest {
+    fun `no house number in the query stays approximate even at house precision`() = runBlocking {
         val f = Fixture()
         f.apiKey = "key"
         f.googleReturns(
@@ -178,7 +188,7 @@ class GeocodePrecisionTest {
     }
 
     @Test
-    fun `hyphenated house number is exact at house and a decimal or postcode is not a house number`() = runTest {
+    fun `hyphenated house number is exact at house and a decimal or postcode is not a house number`() = runBlocking {
         val hyphenated = Fixture()
         hyphenated.apiKey = "key"
         hyphenated.googleReturns(
@@ -207,7 +217,7 @@ class GeocodePrecisionTest {
     }
 
     @Test
-    fun `android sub thoroughfare is house precision and a blank one falls through to street`() = runTest {
+    fun `android sub thoroughfare is house precision and a blank one falls through to street`() = runBlocking {
         val house = Fixture()
         androidReturns(
             listOf(
@@ -238,7 +248,7 @@ class GeocodePrecisionTest {
     }
 
     @Test
-    fun `android thoroughfare without a sub thoroughfare is street precision`() = runTest {
+    fun `android thoroughfare without a sub thoroughfare is street precision`() = runBlocking {
         val f = Fixture()
         androidReturns(
             listOf(
@@ -253,7 +263,7 @@ class GeocodePrecisionTest {
     }
 
     @Test
-    fun `android address without a thoroughfare is area precision`() = runTest {
+    fun `android address without a thoroughfare is area precision`() = runBlocking {
         val f = Fixture()
         androidReturns(listOf(platformAddress(listOf("Haarlem"))))
 
@@ -264,7 +274,7 @@ class GeocodePrecisionTest {
     }
 
     @Test
-    fun `anchor carries the match precision and lookup candidates keep it`() = runTest {
+    fun `anchor carries the match precision and lookup candidates keep it`() = runBlocking {
         val f = Fixture()
         f.apiKey = "key"
         f.googleReturns(

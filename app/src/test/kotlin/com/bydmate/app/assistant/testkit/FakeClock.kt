@@ -1,6 +1,10 @@
 package com.bydmate.app.assistant.testkit
 
+import com.bydmate.app.assistant.ports.PhoneTimeSource
 import com.bydmate.app.assistant.tools.ToolClock
+import com.bydmate.app.phonelink.LinkClockSync
+import java.time.ZoneId
+import java.util.TimeZone
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -95,5 +99,61 @@ class FakeClock(startMs: Long = 0L) : ToolClock {
 
         /** Fixed epoch default for wall clocks: 2024-01-01T00:00:00Z in milliseconds. */
         const val DEFAULT_WALL_EPOCH_MS: Long = 1_704_067_200_000L
+    }
+}
+
+/**
+ * Deterministic [PhoneTimeSource] for tests (D-4): the phone-aligned now and the calendar zone
+ * come from the supplied suppliers, so advancing the backing wall [FakeClock] (or re-syncing a
+ * [LinkClockSync]) moves the reported phone time exactly like production. The elapsed base
+ * defaults to the phone-now supplier; pass a separate monotonic [FakeClock] when a scenario
+ * needs elapsed durations independent of wall jumps.
+ */
+class FakePhoneTimeSource(
+    private val phoneNow: () -> Long,
+    private val zone: () -> ZoneId,
+    private val elapsed: () -> Long = phoneNow,
+) : PhoneTimeSource {
+
+    override fun phoneNowMs(): Long = phoneNow()
+
+    override fun elapsedRealtimeMs(): Long = elapsed()
+
+    override fun calendarZone(): ZoneId = zone()
+
+    companion object {
+        /** A source whose phone now is [wall]'s reading and whose zone is fixed at [zone]. */
+        fun of(wall: FakeClock, zone: ZoneId, elapsedClock: FakeClock? = null): FakePhoneTimeSource =
+            FakePhoneTimeSource(
+                phoneNow = { wall.nowMs() },
+                zone = { zone },
+                elapsed = { (elapsedClock ?: wall).nowMs() },
+            )
+
+        /** A source whose phone now is [wall]'s reading and whose zone is fixed at [zone]. */
+        fun of(wall: FakeClock, zone: TimeZone, elapsedClock: FakeClock? = null): FakePhoneTimeSource =
+            of(wall, ZoneId.of(zone.id), elapsedClock)
+
+        /** A source over raw suppliers, for harnesses whose wall time is a mutable `var`. */
+        fun of(phoneNow: () -> Long, zone: ZoneId): FakePhoneTimeSource =
+            FakePhoneTimeSource(phoneNow = phoneNow, zone = { zone }, elapsed = phoneNow)
+
+        /**
+         * Mirrors the production `PhoneLinkModule` wiring over a [LinkClockSync]: phone now is
+         * the synced offset applied to the local wall clock, and the zone is the phone's last
+         * reported zone (system default before any sync).
+         */
+        fun overLinkClockSync(
+            clockSync: LinkClockSync,
+            elapsed: () -> Long = { clockSync.localNowMs() },
+        ): FakePhoneTimeSource = FakePhoneTimeSource(
+            phoneNow = { clockSync.phoneNowMs() },
+            zone = {
+                clockSync.phoneTz()
+                    ?.let { tz -> runCatching { ZoneId.of(tz) }.getOrNull() }
+                    ?: ZoneId.systemDefault()
+            },
+            elapsed = elapsed,
+        )
     }
 }

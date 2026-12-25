@@ -4,6 +4,7 @@ import com.bydmate.app.assistant.capabilities.CapabilityScope
 import com.bydmate.app.assistant.capabilities.navigation.DestinationFailure
 import com.bydmate.app.assistant.capabilities.navigation.DestinationResolution
 import com.bydmate.app.assistant.capabilities.navigation.DestinationResolver
+import com.bydmate.app.assistant.core.CalendarDetailLevel
 import com.bydmate.app.assistant.entities.Entity
 import com.bydmate.app.assistant.entities.EntityKind
 import com.bydmate.app.assistant.entities.EntityLevel
@@ -37,7 +38,9 @@ import org.junit.Test
  */
 class EventNavigateResolutionTest {
 
-    private class Fixture {
+    private class Fixture(
+        detailLevel: CalendarDetailLevel = CalendarDetailLevel.FULL,
+    ) {
         val store = EntityStore()
         val clock = FakeClock(startMs = T0)
         val scope = CapabilityScope(
@@ -53,6 +56,8 @@ class EventNavigateResolutionTest {
             savedPlaces = mockk<SavedPlacesPort>(relaxed = true),
             contacts = mockk<ContactsPort>(relaxed = true),
             language = { VoiceLanguage.EN },
+            eventDetail = { detailLevel },
+            zone = { java.time.ZoneId.of("Europe/Amsterdam") },
         )
 
         fun putEvent(
@@ -92,7 +97,8 @@ class EventNavigateResolutionTest {
         assertTrue(resolution.approximate)
         val destination = resolution.destination as RouteDestination.Text
         assertEquals("Invented Street 1", destination.query)
-        assertEquals("Invented event", destination.label)
+        // O-3: the route label is always the neutral appointment label, never the event title.
+        assertEquals("Appointment", destination.label)
     }
 
     @Test
@@ -106,7 +112,7 @@ class EventNavigateResolutionTest {
         val destination = resolution.destination as RouteDestination.Coordinates
         assertEquals(52.10, destination.lat, 1e-9)
         assertEquals(5.13, destination.lon, 1e-9)
-        assertEquals("Invented event", destination.label)
+        assertEquals("Appointment", destination.label)
     }
 
     @Test
@@ -133,6 +139,59 @@ class EventNavigateResolutionTest {
             DestinationResolution.Failure(DestinationFailure.NO_LOCATION),
             resolution,
         )
+    }
+
+    @Test
+    fun `CAL-04 busy event with coordinates answers NO_LOCATION and leaks no place`() = runTest {
+        val f = Fixture(detailLevel = CalendarDetailLevel.BUSY)
+        val ref = f.putEvent(title = "Hidden title sentinel", location = "Invented Street 1", lat = 52.10, lon = 5.13)
+
+        val resolution = f.resolver.resolve(ref)
+
+        assertEquals(
+            DestinationResolution.Failure(DestinationFailure.NO_LOCATION),
+            resolution,
+        )
+    }
+
+    @Test
+    fun `CAL-04 time and place event routes to coordinates labelled Appointment`() = runTest {
+        val f = Fixture(detailLevel = CalendarDetailLevel.TIME_PLACE)
+        val ref = f.putEvent(title = "Hidden title sentinel", location = "Invented Street 1", lat = 52.10, lon = 5.13)
+
+        val resolution = f.resolver.resolve(ref) as DestinationResolution.Resolved
+
+        assertFalse(resolution.approximate)
+        val destination = resolution.destination as RouteDestination.Coordinates
+        assertEquals(52.10, destination.lat, 1e-9)
+        assertEquals(5.13, destination.lon, 1e-9)
+        assertEquals("Appointment", destination.label)
+    }
+
+    @Test
+    fun `CAL-04 busy event with only location text answers NO_LOCATION`() = runTest {
+        val f = Fixture(detailLevel = CalendarDetailLevel.BUSY)
+        val ref = f.putEvent(title = "Hidden title sentinel", location = "Invented Street 1")
+
+        val resolution = f.resolver.resolve(ref)
+
+        assertEquals(
+            DestinationResolution.Failure(DestinationFailure.NO_LOCATION),
+            resolution,
+        )
+    }
+
+    @Test
+    fun `CAL-04 time and place event with only location text routes by text labelled Appointment`() = runTest {
+        val f = Fixture(detailLevel = CalendarDetailLevel.TIME_PLACE)
+        val ref = f.putEvent(title = "Hidden title sentinel", location = "Invented Street 1")
+
+        val resolution = f.resolver.resolve(ref) as DestinationResolution.Resolved
+
+        assertTrue(resolution.approximate)
+        val destination = resolution.destination as RouteDestination.Text
+        assertEquals("Invented Street 1", destination.query)
+        assertEquals("Appointment", destination.label)
     }
 
     @Test

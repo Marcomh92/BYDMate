@@ -6,6 +6,8 @@ import androidx.annotation.StringRes
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.res.stringResource
 import com.bydmate.app.R
+import com.bydmate.app.agent.nav.APPOINTMENT_ROUTE_LABEL
+import com.bydmate.app.agent.nav.DESTINATION_ROUTE_LABEL
 import com.bydmate.app.assistant.ports.PLACE_SLOT_HOME
 import com.bydmate.app.assistant.ports.PLACE_SLOT_WORK
 import com.bydmate.app.data.local.entity.ReminderEntity
@@ -16,6 +18,7 @@ import com.bydmate.app.data.reminders.kindEnum
 import com.bydmate.app.data.reminders.repeatEnum
 import java.time.DayOfWeek
 import java.time.Instant
+import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
@@ -26,6 +29,7 @@ import java.util.Locale
 private const val DATE_TIME_PATTERN = "d MMM yyyy, HH:mm"
 private const val DATE_PATTERN = "d MMM"
 private const val TIME_PATTERN = "HH:mm"
+private const val DRAFT_DATE_PATTERN = "EEE d MMM yyyy"
 
 /** The label of [kind] in the UI language. */
 @StringRes
@@ -86,13 +90,15 @@ internal val reminderCarPlaceKinds: List<ReminderKind> = listOf(
     ReminderKind.ODOMETER,
 )
 
-/** The UI name of the Home or Work slot, or the stored name for any other place. */
+/** The UI name of the Home or Work slot or a neutral label, or the stored name for any other place. */
 @Composable
 internal fun reminderPlaceName(label: String?): String {
     val trimmed = label?.trim().orEmpty()
     return when (trimmed) {
         PLACE_SLOT_HOME -> stringResource(R.string.assistant_v3_reminders_ui_place_home)
         PLACE_SLOT_WORK -> stringResource(R.string.assistant_v3_reminders_ui_place_work)
+        APPOINTMENT_ROUTE_LABEL -> stringResource(R.string.assistant_v3_reminders_ui_place_appointment)
+        DESTINATION_ROUTE_LABEL -> stringResource(R.string.assistant_v3_reminders_ui_place_destination)
         else -> trimmed
     }
 }
@@ -113,8 +119,18 @@ internal fun reminderWeekdayNames(mask: Int): String {
 @Composable
 internal fun reminderTriggerSummary(row: ReminderEntity, zone: ZoneId): String {
     val kind = row.kindEnum() ?: return ""
-    return if (kind == ReminderKind.TIME) reminderTimeSummary(row, zone) else reminderCarPlaceSummary(row, kind)
+    if (kind != ReminderKind.TIME) return reminderCarPlaceSummary(row, kind)
+    val summary = reminderTimeSummary(row, zone)
+    if (!isRepeatLost(row)) return summary
+    return joinParts(summary, stringResource(R.string.assistant_v3_reminders_ui_summary_repeat_lost))
 }
+
+/**
+ * True for a car-only reminder whose repeat rule the car cannot evaluate: it fires once and the
+ * repeat is lost unless the driver edits it.
+ */
+private fun isRepeatLost(row: ReminderEntity): Boolean =
+    row.calendarEventId == null && !row.rrule.isNullOrBlank() && RecurrenceEvaluator.parse(row.rrule) == null
 
 @Composable
 private fun reminderTimeSummary(row: ReminderEntity, zone: ZoneId): String {
@@ -186,6 +202,15 @@ internal fun formatReminderTime(ms: Long, zone: ZoneId): String =
 /** Formats only the date of [ms] in [zone], without the year. */
 internal fun formatReminderDate(ms: Long, zone: ZoneId): String =
     formatter(DATE_PATTERN).format(Instant.ofEpochMilli(ms).atZone(zone))
+
+/**
+ * Formats the edit draft's ISO date (`uuuu-MM-dd`) with its weekday, e.g. `Thu 24 Dec 2026`.
+ * Text that is not a valid date is returned unchanged so the stepper never shows an empty label.
+ */
+internal fun formatReminderDraftDate(dateText: String): String {
+    val date = runCatching { LocalDate.parse(dateText.trim()) }.getOrNull() ?: return dateText
+    return formatter(DRAFT_DATE_PATTERN).format(date)
+}
 
 private fun formatter(pattern: String): DateTimeFormatter =
     DateTimeFormatter.ofPattern(pattern, Locale.getDefault())

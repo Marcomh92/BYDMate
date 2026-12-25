@@ -84,3 +84,9 @@ fun ReminderEntity.stateEnum(): ReminderState = ReminderState.fromWire(state) ?:
 
 /** The [ReminderRepeat] of this row, defaulting to [ReminderRepeat.ONCE] for an unknown value. */
 fun ReminderEntity.repeatEnum(): ReminderRepeat = ReminderRepeat.fromWire(repeat) ?: ReminderRepeat.ONCE
+
+/**
+ * True when this row recurs: it has a time repeat, or it keeps a phone rule the car cannot
+ * express as one, in which case [repeatEnum] may still read [ReminderRepeat.ONCE].
+ */
+fun ReminderEntity.isSeries(): Boolean = repeatEnum().isTimeRepeat || !rrule.isNullOrBlank()

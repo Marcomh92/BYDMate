@@ -8,6 +8,8 @@ import com.bydmate.app.assistant.core.AssistantSettings
 import com.bydmate.app.assistant.entities.EntityKind
 import com.bydmate.app.assistant.entities.ModelViews
 import com.bydmate.app.assistant.entities.EntityRef
+import com.bydmate.app.assistant.ports.LinkStatus
+import com.bydmate.app.assistant.ports.PhoneLinkContract
 import com.bydmate.app.assistant.ports.ReminderCancelResult
 import com.bydmate.app.assistant.ports.ReminderFailure
 import com.bydmate.app.assistant.ports.ReminderHints
@@ -17,12 +19,14 @@ import com.bydmate.app.assistant.safety.ActionTarget
 import com.bydmate.app.assistant.safety.GateContext
 import com.bydmate.app.assistant.safety.GateDecision
 import com.bydmate.app.assistant.safety.GateDenyReason
+import com.bydmate.app.assistant.safety.MemoryWriteDecision
 import com.bydmate.app.assistant.safety.Proposal
 import com.bydmate.app.assistant.safety.SensitiveActionKind
 import com.bydmate.app.assistant.tools.Tool
 import com.bydmate.app.assistant.tools.ToolAutomation
 import com.bydmate.app.assistant.tools.ToolConcurrency
 import com.bydmate.app.assistant.tools.ToolContext
+import com.bydmate.app.assistant.tools.ToolOrigin
 import com.bydmate.app.assistant.tools.ToolPolicy
 import com.bydmate.app.assistant.tools.ToolResult
 import com.bydmate.app.assistant.tools.ToolRisk
@@ -37,8 +41,6 @@ import com.bydmate.app.data.reminders.ReminderKind
 import com.bydmate.app.data.reminders.ReminderRepeat
 import com.bydmate.app.data.reminders.ReminderState
 import com.bydmate.app.data.reminders.ReminderTextFormat
-import com.bydmate.app.phonelink.LinkOpKeys
-import com.bydmate.app.phonelink.LinkStatus
 import java.time.DayOfWeek
 import java.time.Instant
 import java.time.LocalDateTime
@@ -83,7 +85,9 @@ enum class RemindersStatus {
  * Time reminders go in the phone calendar; when the phone is disconnected, `create` fails with
  * `phone_unavailable` and the model offers a car-only reminder (`car_only: true`), which is
  * stored with `pending_calendar` and pushed when the link reconnects. The card actions `done`
- * and `later` are sent by the reminder card buttons as `{"action":"done|later","ref":"r1"}`.
+ * and `later` are sent by the reminder card buttons as
+ * `{"action":"done|later","ref":"r1","row_id":42}`; `row_id` is the stored row the card was
+ * built for, so a tap resolves the right reminder even after the conversation expired (REM-04).
  */
 @Singleton
 @Suppress("TooManyFunctions")
@@ -116,6 +120,7 @@ class ReminderTool @Inject constructor(
         enumString("repeat", ReminderRepeat.entries.map { it.wire })
         array("days", enumItem(DAYS), maxItems = DAYS.size)
         string("ref")
+        integer("row_id", minimum = 1, maximum = Int.MAX_VALUE.toLong())
         boolean("car_only")
         required("action")
     }
@@ -153,9 +158,9 @@ class ReminderTool @Inject constructor(
         return when (args.enumValue("action")) {
             ACTION_CREATE -> create(args, ctx, scope)
             ACTION_LIST -> list(scope)
-            ACTION_CANCEL -> cancel(args, scope)
-            ACTION_DONE -> done(args, scope)
-            ACTION_LATER -> later(args, scope)
+            ACTION_CANCEL -> cancel(args, ctx, scope)
+            ACTION_DONE -> done(args, ctx, scope)
+            ACTION_LATER -> later(args, ctx, scope)
             else -> ToolResult.invalidArgs("Parameter \"action\" must be create, list, cancel, done or later.")
         }
     }
@@ -288,7 +293,8 @@ class ReminderTool @Inject constructor(
         val repeat = base.repeat
         val daysMask = base.daysMask
         val zone = base.zone
-        val carOnly = base.carOnly
+        // With phone calendar use off (D-1) every time reminder is a car reminder.
+        val carOnly = base.carOnly || !settings.linkUseCalendar()
         if (repeat == ReminderRepeat.EVERY_TIME) {
             return DraftParse.Invalid(
                 ToolResult.invalidArgs("Repeat every_time is only for car and place reminders; for time reminders use once, daily, weekdays, weekly, monthly or yearly."),
@@ -320,7 +326,7 @@ class ReminderTool @Inject constructor(
             source = source,
             kind = ReminderKind.TIME,
             trigger = ReminderTextFormat.capitalized(trigger),
-            where = ReminderTextFormat.proposalWhere(ReminderKind.TIME, null),
+            where = ReminderTextFormat.proposalWhere(ReminderKind.TIME, null, carOnly),
             repeat = repeat,
             atMs = atMs,
             rrule = rrule,
@@ -374,12 +380,16 @@ class ReminderTool @Inject constructor(
         }
     }
 
+    @Suppress("ReturnCount") // precondition failure, direct save, then the gate decision
     private suspend fun saveOrPropose(draft: ReminderDraft, ctx: ToolContext, scope: CapabilityScope): ToolResult {
         // A linked time reminder needs the phone's calendar now, before a question is asked.
         if (draft.kind == ReminderKind.TIME && !draft.carOnly) {
             timePreconditionFailure()?.let { return it }
         }
-        if (!settings.remindersConfirm() && !ctx.isTainted) return directSave(draft, scope)
+        // The write guard also remembers untrusted content of the previous turn.
+        val memoryDecision = scope.memoryGuard.check(ctx.origin.toActionOrigin())
+        val trusted = !ctx.isTainted && memoryDecision == MemoryWriteDecision.ALLOWED
+        if (!settings.remindersConfirm() && trusted) return directSave(draft, scope)
         val key = targetKey(draft)
         val decision = scope.gate.check(
             SensitiveActionKind.REMINDER_WRITE,
@@ -445,7 +455,7 @@ class ReminderTool @Inject constructor(
     }
 
     private suspend fun directSave(draft: ReminderDraft, scope: CapabilityScope): ToolResult {
-        val opKey = LinkOpKeys.newOpKey()
+        val opKey = PhoneLinkContract.newOpKey()
         val result = if (draft.kind == ReminderKind.TIME) {
             saveTime(draft, opKey)
         } else {
@@ -486,20 +496,25 @@ class ReminderTool @Inject constructor(
         return ToolResult.ok(RemindersStatus.REMINDERS, "reminders" to items)
     }
 
-    private suspend fun cancel(args: ValidatedArgs, scope: CapabilityScope): ToolResult =
-        when (val lookup = resolveRow(args, scope)) {
+    private suspend fun cancel(args: ValidatedArgs, ctx: ToolContext, scope: CapabilityScope): ToolResult =
+        when (val lookup = resolveRow(args, ctx, scope)) {
             is RowLookup.Invalid -> lookup.result
             is RowLookup.Found -> when (val result = service.cancel(lookup.row)) {
                 ReminderCancelResult.Cancelled -> {
                     service.forget(scope.entities, lookup.row.id)
-                    ToolResult.ok(RemindersStatus.CANCELLED, "ref" to lookup.ref.value)
+                    val keptOnPhone = lookup.row.calendarEventId != null && !settings.linkUseCalendar()
+                    ToolResult.ok(
+                        RemindersStatus.CANCELLED,
+                        "ref" to lookup.ref.value,
+                        hint = KEPT_ON_PHONE_HINT.takeIf { keptOnPhone },
+                    )
                 }
                 is ReminderCancelResult.Failed -> failureResult(result.failure, result.hint)
             }
         }
 
-    private suspend fun done(args: ValidatedArgs, scope: CapabilityScope): ToolResult =
-        when (val lookup = resolveRow(args, scope)) {
+    private suspend fun done(args: ValidatedArgs, ctx: ToolContext, scope: CapabilityScope): ToolResult =
+        when (val lookup = resolveRow(args, ctx, scope)) {
             is RowLookup.Invalid -> lookup.result
             is RowLookup.Found -> requireFired(lookup.row) ?: markDone(lookup, scope)
         }
@@ -512,8 +527,8 @@ class ReminderTool @Inject constructor(
         return ToolResult.ok(RemindersStatus.DONE, "ref" to lookup.ref.value)
     }
 
-    private suspend fun later(args: ValidatedArgs, scope: CapabilityScope): ToolResult =
-        when (val lookup = resolveRow(args, scope)) {
+    private suspend fun later(args: ValidatedArgs, ctx: ToolContext, scope: CapabilityScope): ToolResult =
+        when (val lookup = resolveRow(args, ctx, scope)) {
             is RowLookup.Invalid -> lookup.result
             is RowLookup.Found -> requireFired(lookup.row) ?: postpone(lookup, scope)
         }
@@ -534,16 +549,26 @@ class ReminderTool @Inject constructor(
             null
         }
 
-    private suspend fun resolveRow(args: ValidatedArgs, scope: CapabilityScope): RowLookup {
+    private suspend fun resolveRow(args: ValidatedArgs, ctx: ToolContext, scope: CapabilityScope): RowLookup {
+        // Only card buttons send `row_id`; the model names a reminder by its ref.
+        val rowId = args.int("row_id")?.toLong()?.takeIf { ctx.origin == ToolOrigin.CARD_ACTION }
+        if (rowId != null) {
+            val row = service.byId(rowId)
+                ?: return RowLookup.Invalid(
+                    ToolResult.fail(RemindersStatus.NOT_FOUND, hint = "That reminder isn't there any more. Call reminders{list} again."),
+                )
+            val ref = service.view(scope.entities, row, scope.turnId).ref
+            return RowLookup.Found(ref, row)
+        }
         val ref = EntityRef.parseOrNull(args.string("ref")?.trim())
         if (ref == null || ref.kind != EntityKind.REMINDER) {
             return RowLookup.Invalid(ToolResult.invalidArgs("Parameter \"ref\" must be a reminder ref like \"r1\"."))
         }
-        val rowId = service.rowIdFor(scope.entities, ref)
+        val mappedRowId = service.rowIdFor(scope.entities, ref)
             ?: return RowLookup.Invalid(
                 ToolResult.fail(RemindersStatus.NOT_FOUND, hint = "That reminder isn't in this conversation any more. Call reminders{list} again."),
             )
-        val row = service.byId(rowId)
+        val row = service.byId(mappedRowId)
             ?: return RowLookup.Invalid(
                 ToolResult.fail(RemindersStatus.NOT_FOUND, hint = "That reminder isn't there any more. Call reminders{list} again."),
             )
@@ -563,7 +588,7 @@ class ReminderTool @Inject constructor(
 
     private fun summaryOf(draft: ReminderDraft): String {
         val trigger = draft.trigger.replaceFirstChar { it.lowercase() }
-        return if (draft.kind == ReminderKind.TIME) {
+        return if (draft.kind == ReminderKind.TIME && !draft.carOnly) {
             "Reminder '${draft.text}' $trigger in the phone calendar"
         } else {
             "Reminder '${draft.text}' $trigger"
@@ -654,6 +679,8 @@ class ReminderTool @Inject constructor(
         private const val REPEAT_HINT = "Parameter \"repeat\" must be once, every_time, daily, weekdays, weekly, monthly or yearly."
         private const val DAYS_HINT = "Parameter \"days\" accepts mon, tue, wed, thu, fri, sat and sun."
         private const val ON_HINT = "Parameter \"on\" must be arrive, leave, car_start, park, battery_below or odometer."
+        private const val KEPT_ON_PHONE_HINT =
+            "Removed from the car. Phone calendar use is off, so the item is still in the phone calendar; tell the driver."
         private const val PLACE_NOT_FOUND_HINT =
             "Couldn't find that place. Ask for a full address, a saved place, or Home/Work."
     }

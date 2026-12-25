@@ -529,7 +529,7 @@ class TurnTrace(
 
     @Synchronized
     private fun recordSafety(kind: SafetyDecisionKind, subject: String, decision: String) {
-        safetyList += SafetyDecisionTrace(kind, subject, decision)
+        safetyList += SafetyDecisionTrace(kind, sanitize(subject), sanitize(decision))
     }
 
     @Synchronized
@@ -607,11 +607,11 @@ class TurnTrace(
     private fun describeTarget(target: ActionTarget): String = when (target) {
         is ActionTarget.Entity -> target.ref.value
         is ActionTarget.VehicleCommand ->
-            if (target.value != null) "${target.command} ${target.value}" else target.command
+            if (target.value != null) "${target.command} ${ContextSanitizer.maskPhoneNumbers(target.value)}" else target.command
         ActionTarget.ForgetAll -> "all"
-        is ActionTarget.CalendarWrite -> target.key
-        is ActionTarget.MessageWrite -> target.key
-        is ActionTarget.ReminderWrite -> target.key
+        is ActionTarget.CalendarWrite -> ContextSanitizer.maskPhoneNumbers(target.key)
+        is ActionTarget.MessageWrite -> ContextSanitizer.maskPhoneNumbers(target.key)
+        is ActionTarget.ReminderWrite -> ContextSanitizer.maskPhoneNumbers(target.key)
     }
 
     companion object {
@@ -686,7 +686,7 @@ class TurnTrace(
 
         /** Collapses whitespace and clips the text to [maxChars] (default [TRACE_TEXT_CHARS]) with a trailing `...`. */
         fun sanitize(text: String, maxChars: Int = TRACE_TEXT_CHARS): String {
-            val oneLine = text.replace(WHITESPACE, " ").trim()
+            val oneLine = ContextSanitizer.maskPhoneNumbers(text.replace(WHITESPACE, " ").trim())
             if (oneLine.length <= maxChars) return oneLine
             return oneLine.take((maxChars - 3).coerceAtLeast(0)).trimEnd() + "..."
         }

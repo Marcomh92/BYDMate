@@ -20,9 +20,11 @@
 # A stray GOOGLE_API_KEY adds a Google-direct route that runs and prints, but at unfiltered
 # g3 it does NOT gate acceptance (only the AGENT_EVAL_MODELS OpenRouter routes do).
 #
-# v3 live runs (P14-U4, for the G7 report: the S31-S80 set — 51 live cases, S75 has no live
-# twin and is covered by S58 — at 5 runs each, overall >= 90% and no case < 80% per
-# acceptance route; the same model defaults and overrides as G3 apply):
+# v3 live runs (P14-U4, for the G7 report: the S31-S80 LIVE set — 44 English cases plus
+# 14 Dutch twins; the no-model cases
+# S57/S59/S64/S65/S66/S77/S79 and S75 are offline-only and never enter this pass rate —
+# at 5 runs each, overall >= 90% and no case < 80% per acceptance route; the same model
+# defaults and overrides as G3 apply):
 #   OPENROUTER_API_KEY=sk-or-... ./scripts/agent-eval.sh v3
 # Comparison models: list them comma-separated (each runs the full set and prints its own
 # per-case lines and route aggregates; acceptance gates on every configured model route):
@@ -44,8 +46,15 @@
 # Each case is sent the way the app sends it (streaming, the app's OpenRouter extras), and the
 # printout gives the wait: for a tool call the whole round, for a spoken reply the first word.
 # Per route the summary prints passed/total, per-case pass counts and aggregates (mean/p50
-# first-token latency — the first-audio proxy in this harness, which has no TTS — mean rounds
-# and mean prompt/completion tokens); those `agent eval v2:` lines are the G7 report input.
+# first-token latency — the first-audio proxy in this harness, which has no TTS — mean rounds,
+# mean prompt/completion tokens and the per-route token TOTALS promptTokensTotal/
+# completionTokensTotal/cachedTokensTotal); those `agent eval v2:` lines are the G7 report input.
+#
+# W-19 TST-11: OpenRouter models run ONE AT A TIME (one Gradle invocation per model, its
+# `agent eval v2:` lines printed immediately), so a timeout loses only that model's route.
+# A configured Google-direct key runs once after the OpenRouter loop, not once per model.
+# JAVA_HOME is honored when set; otherwise it is derived from `java` on PATH (no hardcoded
+# machine path); when neither exists the Gradle wrapper finds its own java.
 #
 # The tests run only when this script starts them (AGENT_EVAL=1 below): a normal ./gradlew test
 # run skips them even with the key exported. AGENT_EVAL_MODELS defaults to meta/muse-ember-1.1.
@@ -90,7 +99,16 @@ if [ -z "${OPENROUTER_API_KEY:-}" ] && [ -z "${GOOGLE_API_KEY:-}" ] && [ -z "${G
 fi
 
 cd "$(dirname "$0")/.."
-export JAVA_HOME="${JAVA_HOME:-/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home}"
+
+# JAVA_HOME (W-19 TST-11): honor the caller's JDK; else derive it from `java` on PATH;
+# else leave it unset and let the Gradle wrapper pick up `java` itself. No hardcoded path.
+if [ -z "${JAVA_HOME:-}" ]; then
+  JAVA_BIN="$(command -v java 2>/dev/null || true)"
+  if [ -n "$JAVA_BIN" ]; then
+    JAVA_HOME="$(dirname "$(dirname "$JAVA_BIN")")"
+    export JAVA_HOME
+  fi
+fi
 
 # --rerun: results are model-dependent, so a cached "up-to-date" run would be a lie.
 # Gradle output goes to a temp log so its exit status survives the grep filter:
@@ -102,15 +120,54 @@ export AGENT_EVAL_RUNS="${AGENT_EVAL_RUNS:-5}"
 if [ -n "$TIER_ARG" ]; then
   export AGENT_EVAL_TIER="$TIER_ARG"
 fi
-# Full-set acceptance (G3 and v3): the canonical configured model list (AGENT_EVAL_MODELS,
-# default meta/muse-ember-1.1 through OpenRouter) unless the caller overrides it (or the
-# legacy AGENT_EVAL_MODEL list). The harness applies the same default when neither knob is set.
-if { [ "${AGENT_EVAL_TIER:-}" = "g3" ] || [ "${AGENT_EVAL_TIER:-}" = "v3" ]; } \
-  && [ -z "${AGENT_EVAL_MODELS:-}" ] && [ -z "${AGENT_EVAL_MODEL:-}" ]; then
-  export AGENT_EVAL_MODELS="meta/muse-ember-1.1"
+
+# Model list (comma-separated): AGENT_EVAL_MODELS, else the legacy AGENT_EVAL_MODEL, else
+# the full-set default (G3/v3 acceptance: meta/muse-ember-1.1). Empty only for a plain G1
+# run, which keeps the harness's own single default route.
+MODEL_LIST="${AGENT_EVAL_MODELS:-${AGENT_EVAL_MODEL:-}}"
+if [ -z "$MODEL_LIST" ] \
+  && { [ "${AGENT_EVAL_TIER:-}" = "g3" ] || [ "${AGENT_EVAL_TIER:-}" = "v3" ]; }; then
+  MODEL_LIST="meta/muse-ember-1.1"
 fi
-status=0
-./gradlew :app:testDebugUnitTest --tests '*AgentEvalV2LiveTest*' --rerun -i \
-  >"$LOG_FILE" 2>&1 || status=$?
-grep -E 'agent eval v2:' "$LOG_FILE" || true
-exit "$status"
+
+# One Gradle run per route (W-19 TST-11): prints that run's `agent eval v2:` lines (incl.
+# the per-route token totals) immediately, so a timeout loses only the current route.
+run_eval() {
+  local label="$1"
+  local run_status=0
+  echo "=== agent eval: $label ==="
+  ./gradlew :app:testDebugUnitTest --tests '*AgentEvalV2LiveTest*' --rerun -i \
+    >"$LOG_FILE" 2>&1 || run_status=$?
+  grep -E 'agent eval v2:' "$LOG_FILE" || true
+  echo "=== agent eval: $label done (gradle exit $run_status) ==="
+  return "$run_status"
+}
+
+overall_status=0
+if [ -n "$MODEL_LIST" ]; then
+  # Hold the Google-direct keys back during the per-model loop (one Google run at the
+  # end, not one per OpenRouter model).
+  GOOGLE_API_KEY_SAVED="${GOOGLE_API_KEY:-}"
+  GEMINI_API_KEY_SAVED="${GEMINI_API_KEY:-}"
+  unset GOOGLE_API_KEY GEMINI_API_KEY
+  IFS=',' read -r -a MODELS <<< "$MODEL_LIST"
+  for model in "${MODELS[@]}"; do
+    # Trim surrounding whitespace; skip empty entries (trailing comma).
+    model="${model#"${model%%[![:space:]]*}"}"
+    model="${model%"${model##*[![:space:]]}"}"
+    [ -z "$model" ] && continue
+    export AGENT_EVAL_MODELS="$model"
+    unset AGENT_EVAL_MODEL
+    run_eval "openrouter/$model" || overall_status=1
+  done
+  unset AGENT_EVAL_MODELS
+  if [ -n "$GOOGLE_API_KEY_SAVED" ] || [ -n "$GEMINI_API_KEY_SAVED" ]; then
+    [ -n "$GOOGLE_API_KEY_SAVED" ] && export GOOGLE_API_KEY="$GOOGLE_API_KEY_SAVED"
+    [ -n "$GEMINI_API_KEY_SAVED" ] && export GEMINI_API_KEY="$GEMINI_API_KEY_SAVED"
+    unset OPENROUTER_API_KEY
+    run_eval "google-direct" || overall_status=1
+  fi
+else
+  run_eval "default routes" || overall_status=1
+fi
+exit "$overall_status"

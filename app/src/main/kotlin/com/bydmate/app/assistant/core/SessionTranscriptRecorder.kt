@@ -302,7 +302,8 @@ class SessionTranscriptRecorder internal constructor(
         if (result.ok) return@guarded
         val name = SessionTranscriptSanitizer.sanitizeText(call.name, SessionTranscriptLimits.MAX_ID_CHARS)
         val callId = SessionTranscriptSanitizer.sanitizeText(call.id, SessionTranscriptLimits.MAX_ID_CHARS)
-        val linkContent = PhoneContentPolicy.isLinkContentTool(call.name, call.argumentsJson, result.json)
+        val linkContent = result.origin.isPhoneContent ||
+            PhoneContentPolicy.toolContentOrigin(call.name, call.argumentsJson, result.json).isPhoneContent
         val args = transcriptArguments(call.name, call.argumentsJson, linkContent)
         val status = SessionTranscriptSanitizer.sanitizeText(result.status, SessionTranscriptLimits.MAX_ID_CHARS)
         val resultText = transcriptResult(result.json, linkContent)
@@ -729,7 +730,8 @@ class SessionTranscriptRecorder internal constructor(
     private fun toTranscriptTool(outcome: TurnToolOutcome): TranscriptTool {
         val name = SessionTranscriptSanitizer.sanitizeText(outcome.name, SessionTranscriptLimits.MAX_ID_CHARS)
         val callId = SessionTranscriptSanitizer.sanitizeText(outcome.callId, SessionTranscriptLimits.MAX_ID_CHARS)
-        val linkContent = PhoneContentPolicy.isLinkContentTool(outcome.name, outcome.argumentsJson, outcome.resultJson)
+        val linkContent = outcome.contentOrigin.isPhoneContent ||
+            PhoneContentPolicy.toolContentOrigin(outcome.name, outcome.argumentsJson, outcome.resultJson).isPhoneContent
         val args = transcriptArguments(outcome.name, outcome.argumentsJson, linkContent)
         val status = SessionTranscriptSanitizer.sanitizeText(outcome.status, SessionTranscriptLimits.MAX_ID_CHARS)
         val result = transcriptResult(outcome.resultJson, linkContent)
@@ -753,7 +755,7 @@ class SessionTranscriptRecorder internal constructor(
     private fun toTraceTool(call: ToolCallTrace): TranscriptTool {
         val name = SessionTranscriptSanitizer.sanitizeText(call.name, SessionTranscriptLimits.MAX_ID_CHARS)
         val status = SessionTranscriptSanitizer.sanitizeText(call.status, SessionTranscriptLimits.MAX_ID_CHARS)
-        val linkContent = PhoneContentPolicy.isLinkContentTool(call.name, call.args, null)
+        val linkContent = PhoneContentPolicy.toolContentOrigin(call.name, call.args, null).isPhoneContent
         val args = transcriptArguments(call.name, call.args, linkContent)
         val redactedArgs = call.name.lowercase(Locale.ROOT) in SessionTranscriptSanitizer.REDACTED_ARG_TOOLS || linkContent
         val redactedText = args.redacted || name.redacted || status.redacted

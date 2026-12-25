@@ -32,4 +32,60 @@
     <string name="assistant_v3_card_call_type_incoming" tools:ignore="MissingTranslation">Incoming</string>
     <string name="assistant_v3_card_call_type_outgoing" tools:ignore="MissingTranslation">Outgoing</string>
     <string name="assistant_v3_card_call_count" tools:ignore="MissingTranslation">×%1$s</string>
+    <string name="assistant_v3_card_when_from_to" tools:ignore="MissingTranslation">From %1$s to %2$s</string>
+    <string name="assistant_v3_card_event_rename" tools:ignore="MissingTranslation">Rename to “%1$s”</string>
+    <string name="assistant_v3_card_event_remove_location" tools:ignore="MissingTranslation">Remove location</string>
+    <string name="assistant_v3_card_event_location" tools:ignore="MissingTranslation">Location: %1$s</string>
+    <string name="assistant_v3_card_event_stop_repeat" tools:ignore="MissingTranslation">Stop repeating</string>
+    <string name="assistant_v3_card_event_repeat" tools:ignore="MissingTranslation">Repeat: %1$s</string>
+    <string name="assistant_v3_card_event_no_repeat" tools:ignore="MissingTranslation">Does not repeat</string>
+    <string name="assistant_v3_card_event_repeats" tools:ignore="MissingTranslation">Repeats %1$s</string>
+    <string name="assistant_v3_card_event_whole_series" tools:ignore="MissingTranslation">The whole series (%1$s)</string>
+    <string name="assistant_v3_card_event_past_days" tools:ignore="MissingTranslation">Can also change past days</string>
+    <string name="assistant_v3_card_event_one_of_series" tools:ignore="MissingTranslation">Only this one (series: %1$s)</string>
+    <string name="assistant_v3_card_event_series_ends" tools:ignore="MissingTranslation">Whole series: no more repeats after %1$s</string>
+    <string name="assistant_v3_card_busy" tools:ignore="MissingTranslation">Busy</string>
+    <string name="assistant_v3_card_repeat_daily" tools:ignore="MissingTranslation">daily</string>
+    <string name="assistant_v3_card_repeat_weekdays" tools:ignore="MissingTranslation">weekdays</string>
+    <string name="assistant_v3_card_repeat_weekly" tools:ignore="MissingTranslation">weekly</string>
+    <string name="assistant_v3_card_repeat_monthly" tools:ignore="MissingTranslation">monthly</string>
+    <string name="assistant_v3_card_repeat_yearly" tools:ignore="MissingTranslation">yearly</string>
+    <string name="assistant_v3_card_repeat_unknown" tools:ignore="MissingTranslation">repeating</string>
+    <plurals name="assistant_v3_card_repeat_every_days" tools:ignore="MissingTranslation">
+        <item quantity="one">every %1$d day</item>
+        <item quantity="other">every %1$d days</item>
+    </plurals>
+    <plurals name="assistant_v3_card_repeat_every_weeks" tools:ignore="MissingTranslation">
+        <item quantity="one">every %1$d week</item>
+        <item quantity="other">every %1$d weeks</item>
+    </plurals>
+    <plurals name="assistant_v3_card_repeat_every_months" tools:ignore="MissingTranslation">
+        <item quantity="one">every %1$d month</item>
+        <item quantity="other">every %1$d months</item>
+    </plurals>
+    <plurals name="assistant_v3_card_repeat_every_years" tools:ignore="MissingTranslation">
+        <item quantity="one">every %1$d year</item>
+        <item quantity="other">every %1$d years</item>
+    </plurals>
+    <string name="assistant_v3_card_reminder_today" tools:ignore="MissingTranslation">Today at %1$s</string>
+    <string name="assistant_v3_card_reminder_tomorrow" tools:ignore="MissingTranslation">Tomorrow at %1$s</string>
+    <string name="assistant_v3_card_reminder_weekday" tools:ignore="MissingTranslation">On %1$s at %2$s</string>
+    <string name="assistant_v3_card_reminder_date" tools:ignore="MissingTranslation">%1$s at %2$s</string>
+    <string name="assistant_v3_card_reminder_every_day" tools:ignore="MissingTranslation">Every day at %1$s</string>
+    <string name="assistant_v3_card_reminder_weekdays" tools:ignore="MissingTranslation">Weekdays at %1$s</string>
+    <string name="assistant_v3_card_reminder_every_weekday" tools:ignore="MissingTranslation">Every %1$s at %2$s</string>
+    <string name="assistant_v3_card_reminder_every_month" tools:ignore="MissingTranslation">Every month on day %1$s at %2$s</string>
+    <string name="assistant_v3_card_reminder_every_year" tools:ignore="MissingTranslation">Every year on %1$s at %2$s</string>
+    <string name="assistant_v3_card_reminder_car_starts" tools:ignore="MissingTranslation">When the car starts</string>
+    <string name="assistant_v3_card_reminder_parked" tools:ignore="MissingTranslation">When parked</string>
+    <string name="assistant_v3_card_reminder_battery_below" tools:ignore="MissingTranslation">Battery below %1$s%%</string>
+    <string name="assistant_v3_card_reminder_at_km" tools:ignore="MissingTranslation">At %1$s km</string>
+    <string name="assistant_v3_card_reminder_arriving_place" tools:ignore="MissingTranslation">Arriving at the place</string>
+    <string name="assistant_v3_card_reminder_arriving_home" tools:ignore="MissingTranslation">Arriving home</string>
+    <string name="assistant_v3_card_reminder_arriving_work" tools:ignore="MissingTranslation">Arriving at work</string>
+    <string name="assistant_v3_card_reminder_arriving_label" tools:ignore="MissingTranslation">Arriving at %1$s</string>
+    <string name="assistant_v3_card_reminder_leaving_place" tools:ignore="MissingTranslation">Leaving the place</string>
+    <string name="assistant_v3_card_reminder_leaving_label" tools:ignore="MissingTranslation">Leaving %1$s</string>
+    <string name="assistant_v3_card_reminder_where_phone_calendar" tools:ignore="MissingTranslation">phone calendar</string>
+    <string name="assistant_v3_card_reminder_where_car_only" tools:ignore="MissingTranslation">car only</string>
 </resources>

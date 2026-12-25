@@ -45,7 +45,15 @@ interface ReminderDao {
     @Query("SELECT * FROM reminders WHERE pending_delivery = 1 ORDER BY updated_at ASC, id ASC")
     suspend fun pendingDelivery(): List<ReminderEntity>
 
-    @Query("SELECT * FROM reminders WHERE pending_calendar = 1 ORDER BY created_at ASC, id ASC")
+    /**
+     * Active time reminders waiting for the phone (`pending_calendar`, store-and-forward). Rows
+     * that already fired and are waiting to be spoken, done rows and cancelled rows are not
+     * pushed (REM-14).
+     */
+    @Query(
+        "SELECT * FROM reminders WHERE pending_calendar = 1 AND state = 'active' " +
+            "AND pending_delivery = 0 ORDER BY created_at ASC, id ASC",
+    )
     suspend fun pendingCalendar(): List<ReminderEntity>
 
     @Query("SELECT * FROM reminders WHERE kind = 'time' AND calendar_event_id IS NOT NULL ORDER BY id ASC")
@@ -57,7 +65,13 @@ interface ReminderDao {
     @Query("SELECT * FROM reminders WHERE calendar_event_id = :eventId LIMIT 1")
     suspend fun byCalendarEventId(eventId: String): ReminderEntity?
 
-    /** Removes done and cancelled rows last updated before [cutoffMs]; returns the deleted count. */
-    @Query("DELETE FROM reminders WHERE state IN ('done', 'cancelled') AND updated_at < :cutoffMs")
+    /**
+     * Removes done and cancelled rows last updated before [cutoffMs]; returns the deleted count.
+     * Rows still waiting to be announced (`pending_delivery = 1`) are never purged (REM-03).
+     */
+    @Query(
+        "DELETE FROM reminders WHERE state IN ('done', 'cancelled') " +
+            "AND pending_delivery = 0 AND updated_at < :cutoffMs",
+    )
     suspend fun deleteFinishedBefore(cutoffMs: Long): Int
 }

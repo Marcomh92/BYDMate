@@ -2,6 +2,7 @@ package com.bydmate.app.ui.assistant.strip
 
 import androidx.compose.ui.graphics.ImageBitmap
 import com.bydmate.app.assistant.core.AssistantSettings
+import com.bydmate.app.assistant.core.ContextSanitizer
 import com.bydmate.app.assistant.core.VisibleStrip
 import com.bydmate.app.assistant.core.VisibleStripKind
 
@@ -68,16 +69,21 @@ data class StripSpec(
     val onCallBack: (() -> Unit)? = null,
     val onDismiss: (() -> Unit)? = null,
     val onExpire: (() -> Unit)? = null,
+    /** True for a group message: the strip chimes at most once a minute (MSG-16). */
+    val throttleChime: Boolean = false,
 ) {
     /** Identity of the notification's thread or source for the "one strip at a time" bookkeeping. */
     internal val key: String
         get() = ref?.let(::cleanSender)?.takeIf { it.isNotEmpty() } ?: "${kind.wire}:${cleanSender(sender)}"
 
-    /** The screen-text entry this spec reports as the Stage's `ScreenState.visibleStrip`. */
+    /**
+     * The screen-text entry this spec reports as the Stage's `ScreenState.visibleStrip`. It reaches
+     * the model, so an unknown sender's number is masked here; the drawn strip keeps it (MSG-10).
+     */
     internal fun visibleEntry(): VisibleStrip = VisibleStrip(
         kind = kind,
         ref = ref?.let(::cleanShortText)?.takeIf { it.isNotEmpty() },
-        sender = cleanSender(sender),
+        sender = ContextSanitizer.maskPhoneNumbers(cleanSender(sender)),
     )
 
     /** Copy with every third-party text sanitized for display and the screen entry. */
@@ -112,6 +118,7 @@ data class StripSpec(
             onPlay: (() -> Unit)? = null,
             onDismiss: (() -> Unit)? = null,
             onExpire: (() -> Unit)? = null,
+            throttleChime: Boolean = false,
         ): StripSpec = StripSpec(
             kind = VisibleStripKind.MESSAGE,
             ref = ref,
@@ -125,6 +132,7 @@ data class StripSpec(
             onPlay = onPlay,
             onDismiss = onDismiss,
             onExpire = onExpire,
+            throttleChime = throttleChime,
         )
 
         /**

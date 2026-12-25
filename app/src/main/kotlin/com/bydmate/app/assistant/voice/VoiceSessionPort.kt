@@ -7,6 +7,21 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.StateFlow
 
+/** Outcome of [VoiceSessionPort.openSession]: a real open, a warm-up that may still open, or a refusal. */
+enum class SessionOpenResult {
+    /** The voice session opened and is listening. */
+    OPENED,
+
+    /**
+     * A warm-up was started first; the session may open when it ends, or never (for example
+     * when voice is disabled by then). [VoiceSessionPort.isSessionOpen] stays false meanwhile.
+     */
+    WARMING_UP,
+
+    /** Nothing was started: voice is off, a session or warm-up is already active, or the recognizer is not ready. */
+    REFUSED,
+}
+
 /**
  * The voice-layer session contract [AssistantVoiceBridge] maps onto the assistant engine and
  * Stage (Section 4.10).
@@ -67,13 +82,14 @@ interface VoiceSessionPort {
     /**
      * Opens a voice session that starts with a listening window of [windowMs] in [mode]: a card
      * tap after the session closed asked the driver something, so the spoken answer must be
-     * heard (the bridge calls this only while [isSessionOpen] is false). Returns whether a
-     * session was started; false (the default) when voice is off, a session is starting or the
-     * recognizer is not ready. True can also mean a warm-up was started instead: the session
-     * may then never open (for example when voice is disabled by the time the warm-up ends), and
-     * [isSessionOpen] stays false meanwhile.
+     * heard (the bridge calls this only while [isSessionOpen] is false). Returns
+     * [SessionOpenResult.OPENED] when the session is open, [SessionOpenResult.WARMING_UP] when a
+     * warm-up was started first (the session may then never open, for example when voice is
+     * disabled by the time the warm-up ends, and [isSessionOpen] stays false meanwhile), or
+     * [SessionOpenResult.REFUSED] (the default) when voice is off, a session is starting or the
+     * recognizer is not ready.
      */
-    fun openSession(mode: ListeningMode, windowMs: Long): Boolean = false
+    fun openSession(mode: ListeningMode, windowMs: Long): SessionOpenResult = SessionOpenResult.REFUSED
 
     /**
      * The driver tapped a card while another tap was still in flight (Section 4.11: a second
@@ -81,4 +97,19 @@ interface VoiceSessionPort {
      * blocking; the default is a no-op until the voice layer wires its busy earcon (P4-U2).
      */
     fun onTapIgnored() {}
+
+    /**
+     * When the latest final utterance's speech started, on the same monotonic clock as the Stage
+     * and the gate (D-5): the bridge records the answer evidence of the confirming voice turn
+     * from it. Null when the port does not know; the default reports null.
+     */
+    fun utteranceStartedAtElapsedMs(): Long? = null
+
+    /**
+     * True when this port can really open the microphone now: voice on, microphone permission
+     * granted, recognizer ready and not blocked by an active call (plan CLL-09). The bridge asks
+     * before it offers a spoke answer such as the ringing-call answer window. Ports that cannot
+     * tell report true.
+     */
+    fun canListen(): Boolean = true
 }

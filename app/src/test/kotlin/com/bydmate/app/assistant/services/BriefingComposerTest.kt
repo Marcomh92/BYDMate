@@ -5,6 +5,7 @@ import com.bydmate.app.assistant.core.AssistantBudgets
 import com.bydmate.app.assistant.core.AssistantSettings
 import com.bydmate.app.assistant.core.BriefingItem
 import com.bydmate.app.assistant.core.BriefingWhen
+import com.bydmate.app.assistant.core.PhoneContentAccess
 import com.bydmate.app.assistant.core.PhoneContentPolicy
 import com.bydmate.app.assistant.core.ProactiveBriefing
 import com.bydmate.app.assistant.core.UnreadThreadsSource
@@ -23,12 +24,17 @@ import com.bydmate.app.assistant.initiative.InitiativeDeliveryMode
 import com.bydmate.app.assistant.initiative.InitiativeKind
 import com.bydmate.app.assistant.llm.LlmToolChoice
 import com.bydmate.app.assistant.ports.AgendaOutcome
+import com.bydmate.app.assistant.ports.PhoneContentEvictionPort
+import com.bydmate.app.assistant.ports.PortFailure
 import com.bydmate.app.assistant.ports.ReadEvent
 import com.bydmate.app.assistant.ports.WeatherHour
 import com.bydmate.app.assistant.ports.WeatherReport
 import com.bydmate.app.assistant.signals.CarLocation
 import com.bydmate.app.assistant.signals.CarSignalEvent
 import com.bydmate.app.assistant.signals.CarSignals
+import com.bydmate.app.assistant.safety.ActionOrigin
+import com.bydmate.app.assistant.safety.MemoryWriteDecision
+import com.bydmate.app.assistant.safety.MemoryWriteGuard
 import com.bydmate.app.assistant.stage.PhraseCatalog
 import com.bydmate.app.assistant.testkit.FakeCarSignals
 import com.bydmate.app.assistant.testkit.ScriptedLlm
@@ -36,7 +42,14 @@ import com.bydmate.app.assistant.testkit.p13At
 import com.bydmate.app.assistant.testkit.p13Event
 import com.bydmate.app.assistant.testkit.p13Settings
 import com.bydmate.app.assistant.testkit.P13_ZONE
+import com.bydmate.app.phonelink.LinkState
 import com.bydmate.app.voice.VoiceLanguage
+import io.mockk.mockk
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -51,14 +64,21 @@ import org.junit.Test
  * fallback, the info card, and the leave-at-start merge/standalone seam. The composer runs on a
  * virtual clock; data sources are the shared fakes.
  */
+@OptIn(ExperimentalCoroutinesApi::class)
 class BriefingComposerTest {
 
     private class Harness(
         val briefing: ProactiveBriefing = ProactiveBriefing.EVERY_DRIVE,
         val items: Set<BriefingItem> = BriefingItem.entries.toSet(),
+        language: VoiceLanguage = VoiceLanguage.EN,
+        phoneData: PhoneDataReadiness? = null,
+        calendarAllowed: Boolean = true,
     ) {
         val settings: AssistantSettings = p13Settings().apply {
-            setVoiceLanguage(VoiceLanguage.EN)
+            setVoiceLanguage(language)
+            setLinkUseCalendar(calendarAllowed)
+            setLinkUseMessages(true)
+            setMessagesEnabled(true)
             setProactiveBriefing(briefing)
             setProactiveBriefingItems(items)
         }
@@ -102,6 +122,9 @@ class BriefingComposerTest {
         var leaveSource: BriefingLeaveStartSource = BriefingLeaveStartSource.NONE
         val settled = mutableListOf<Pair<Long, Boolean>>()
         val pending = mutableListOf<Long>()
+        var owedDay: String? = null
+        var delivered = true
+        var lowReserve = false
 
         val sources = BriefingSources(
             weather = weather,
@@ -122,7 +145,7 @@ class BriefingComposerTest {
                         rangeKm = 312,
                         enough = true,
                         reserveKm = 300,
-                        lowReserve = false,
+                        lowReserve = lowReserve,
                     )
                 },
             ),
@@ -141,8 +164,13 @@ class BriefingComposerTest {
                 ttsReady = { ttsReady },
                 clock = { now },
                 zone = { P13_ZONE },
+                owedDay = { owedDay },
+                storeOwedDay = { owedDay = it },
             ),
             withdraw = { withdrawn += it },
+            phoneContent = PhoneContentAccess(settings, PhoneContentEvictionPort { }),
+            phoneData = phoneData,
+            delivery = { delivered },
         ).apply {
             setLeaveStartSource(
                 object : BriefingLeaveStartSource {
@@ -173,6 +201,172 @@ class BriefingComposerTest {
             leaveByMs = p13At(9, 5),
             travelMin = 24,
         )
+
+        /** Publishes one car start and lets the composer run. */
+        fun TestScope.carStart(atMs: Long = p13At(9, 0), firstDriveOfDay: Boolean = true) {
+            composer.start(backgroundScope)
+            runCurrent()
+            signals.publish(CarSignalEvent.Start(atMs, firstDriveOfDay))
+            runCurrent()
+        }
+    }
+
+    // --- H4: the offline fallback is speech in the voice language ---
+
+    @Test
+    fun `H4 the Dutch fallback speaks the facts without refs or internal English lines`() = runTest {
+        val h = Harness(language = VoiceLanguage.NL)
+        h.agendaEvents = listOf(
+            p13Event(store = h.agendaStore, title = "Tandarts", startMs = p13At(9, 30)),
+            p13Event(
+                store = h.agendaStore,
+                eventId = "evt-invite",
+                title = "Geheim feest",
+                startMs = p13At(14, 0),
+                organizerName = "Jan",
+                organizerIsDriver = false,
+            ),
+        )
+        h.reminders = listOf(BriefingReminder("r1", "mama bellen", p13At(17, 0)))
+        h.unread = listOf(
+            Entity.Thread(
+                ref = EntityRef.of(EntityKind.THREAD, 1),
+                level = EntityLevel.SUMMARY,
+                provenance = Provenance("test", "fake", 0L),
+                sender = "Anna",
+                app = "app",
+                unreadCount = 2,
+            ),
+        )
+
+        with(h) { carStart() }
+
+        val text = h.submitted.single().text
+        assertTrue(text, text.contains("Tandarts") && text.contains("mama bellen"))
+        assertTrue(text, text.contains("graden") && text.contains("78") && text.contains("312"))
+        assertFalse("entity refs: $text", Regex("\\b[ert]\\d+\\b").containsMatchIn(text))
+        for (leak in listOf("weather:", "agenda:", "battery:", "unread:", "reminders:", "degrees", "appointment")) {
+            assertFalse("$leak in: $text", text.contains(leak, ignoreCase = true))
+        }
+        assertFalse("sender names are not read offline: $text", text.contains("Anna"))
+        assertFalse("third-party title: $text", text.contains("Geheim"))
+    }
+
+    @Test
+    fun `H4 a charge that only just covers the trips gets the range without a verdict`() = runTest {
+        suspend fun TestScope.fallback(lowReserve: Boolean): String {
+            val h = Harness(items = setOf(BriefingItem.AGENDA, BriefingItem.BATTERY))
+            h.lowReserve = lowReserve
+            h.agendaEvents = listOf(h.ownEvent())
+            with(h) { carStart() }
+            return h.submitted.single().text
+        }
+
+        assertTrue(fallback(lowReserve = false).contains("enough"))
+        val tight = fallback(lowReserve = true)
+        assertTrue(tight, tight.contains("312"))
+        assertFalse(tight, tight.contains("enough"))
+    }
+
+    // --- M3 / L5: the first drive is used up only by a spoken briefing ---
+
+    @Test
+    fun `M3 a silent first drive keeps the briefing owed for the next drive`() = runTest {
+        val h = Harness(briefing = ProactiveBriefing.FIRST_DRIVE, items = setOf(BriefingItem.WEATHER))
+        h.weather.failure = PortFailure.FAILED
+        with(h) { carStart() }
+        assertTrue("nothing to say", h.submitted.isEmpty())
+
+        h.weather.failure = null
+        h.signals.publish(CarSignalEvent.Off(p13At(9, 5)))
+        h.signals.publish(CarSignalEvent.Start(p13At(12, 0), firstDriveOfDay = false))
+        runCurrent()
+        assertEquals(1, h.submitted.size)
+
+        h.signals.publish(CarSignalEvent.Off(p13At(12, 5)))
+        h.signals.publish(CarSignalEvent.Start(p13At(15, 0), firstDriveOfDay = false))
+        runCurrent()
+        assertEquals("once spoken it is not owed any more", 1, h.submitted.size)
+    }
+
+    @Test
+    fun `L5 a briefing dropped from the queue is not settled as spoken and stays owed`() = runTest {
+        val h = Harness(briefing = ProactiveBriefing.FIRST_DRIVE)
+        h.delivered = false
+        with(h) { carStart() }
+        assertEquals(1, h.submitted.size)
+        assertEquals("the leave source may stand alone", listOf(p13At(9, 0) to false), h.settled)
+
+        h.delivered = true
+        h.signals.publish(CarSignalEvent.Off(p13At(9, 5)))
+        h.signals.publish(CarSignalEvent.Start(p13At(12, 0), firstDriveOfDay = false))
+        runCurrent()
+
+        assertEquals(2, h.submitted.size)
+    }
+
+    // --- L2: an event without any location calls for no trip ---
+
+    @Test
+    fun `L2 an event without a location does not suppress the charge verdict`() = runTest {
+        val h = Harness(items = setOf(BriefingItem.BATTERY))
+        h.agendaEvents = listOf(
+            h.ownEvent(),
+            p13Event(
+                store = h.agendaStore,
+                eventId = "evt-desk",
+                startMs = p13At(11, 0),
+                location = null,
+                lat = null,
+                lon = null,
+            ),
+        )
+
+        with(h) { carStart() }
+
+        val triggerText = h.submitted.single().triggerText
+        assertTrue(triggerText, triggerText.contains("today's trips about 10 km: enough"))
+    }
+
+    // --- L13: messages alone also wait for the phone ---
+
+    @Test
+    fun `L13 with the calendar off the briefing still waits for the phone's messages`() = runTest {
+        val arrived = CompletableDeferred<Unit>()
+        val readiness = object : PhoneDataReadiness {
+            override val calendarUpdatedAtMs = MutableStateFlow<Long?>(null)
+            override fun isPaired(): Boolean = true
+            override fun requestRefresh() = Unit
+            override suspend fun awaitMessages(timeoutMs: Long) = arrived.await()
+        }
+        val h = Harness(
+            items = setOf(BriefingItem.MESSAGES, BriefingItem.WEATHER),
+            phoneData = readiness,
+            calendarAllowed = false,
+        )
+
+        with(h) { carStart() }
+        assertTrue("messages are not here yet", h.submitted.isEmpty())
+
+        arrived.complete(Unit)
+        runCurrent()
+        assertEquals(1, h.submitted.size)
+    }
+
+    @Test
+    fun `L13 waiting for messages ends shortly after the phone connects`() = runTest {
+        val link = MutableStateFlow<LinkState>(LinkState.Disconnected)
+        val readiness = CalendarPhoneDataReadiness(mockk(), mockk(), mockk(), link)
+        val job = launch { readiness.awaitMessages(60_000L) }
+
+        advanceTimeBy(20_000L)
+        assertFalse(job.isCompleted)
+
+        link.value = LinkState.Connected("Pixel", mockk(relaxed = true))
+        advanceTimeBy(4_000L)
+        assertFalse("the phone has not handed over its messages yet", job.isCompleted)
+        advanceTimeBy(2_000L)
+        assertTrue(job.isCompleted)
     }
 
     @Test
@@ -219,7 +413,10 @@ class BriefingComposerTest {
         assertTrue(initiative.triggerText.contains("(leave 09:05, 24 min)"))
         assertTrue(initiative.triggerText.contains("reminders:"))
         assertTrue(initiative.triggerText.contains("at most 3 sentences"))
-        assertEquals("Here is your briefing.", initiative.text)
+        // D-14 fallback text: the base line plus the fact lines it has.
+        assertTrue(initiative.text.startsWith("Here is your briefing."))
+        assertTrue("weather fact in the fallback text", initiative.text.contains("cloudy"))
+        assertTrue("agenda fact in the fallback text", initiative.text.contains("Dentist"))
         assertEquals(h.now + 120_000L, initiative.expiresAtMs)
         assertEquals(listOf(p13At(9, 0) to true), h.settled)
 
@@ -318,8 +515,27 @@ class BriefingComposerTest {
             initiative.untrustedBlocks.single().contains("<now>"),
         )
         assertTrue(
-            "a briefing with untrusted blocks taints the turn",
+            "the briefing turn's origin is phone content (third-party blocks ride along)",
             PhoneContentPolicy.turnTouchedLinkContent(initiative.toTurnInput(), null),
+        )
+        // HAR-09/PRO-08: drive the guard exactly as TurnRunner does. A SYSTEM turn carrying
+        // untrusted blocks reports onUntrustedTrigger() and never moves the driver-turn
+        // window, so the following driver turn's `remember` is blocked — and stays blocked
+        // for the turn after it (D-9).
+        val guard = MemoryWriteGuard()
+        guard.onUntrustedTrigger()
+        guard.onTurnStart()
+        assertEquals(
+            "remember in the driver turn after this briefing is blocked",
+            MemoryWriteDecision.BLOCKED_UNTRUSTED,
+            guard.check(ActionOrigin.VOICE),
+        )
+        guard.onTurnComplete()
+        guard.onTurnStart()
+        assertEquals(
+            "and the turn after that is tainted too",
+            MemoryWriteDecision.BLOCKED_UNTRUSTED,
+            guard.check(ActionOrigin.VOICE),
         )
     }
 

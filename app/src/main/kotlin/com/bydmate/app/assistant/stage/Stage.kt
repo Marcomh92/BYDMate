@@ -2,7 +2,12 @@ package com.bydmate.app.assistant.stage
 
 import android.util.Log
 import com.bydmate.app.assistant.cards.CardSpec
+import com.bydmate.app.assistant.cards.ConfirmationCard
+import com.bydmate.app.assistant.cards.EntityCard
+import com.bydmate.app.assistant.cards.EntityCardSubject
+import com.bydmate.app.assistant.cards.InfoCard
 import com.bydmate.app.assistant.cards.ListCard
+import com.bydmate.app.assistant.cards.ListCardRow
 import com.bydmate.app.assistant.capabilities.DialRequest
 import com.bydmate.app.assistant.core.AssistantBudgets
 import com.bydmate.app.assistant.core.AssistantSettings
@@ -11,6 +16,8 @@ import com.bydmate.app.assistant.core.ConversationEvent
 import com.bydmate.app.assistant.core.ConversationEvents
 import com.bydmate.app.assistant.core.ListeningHint
 import com.bydmate.app.assistant.core.LiveContextProvider
+import com.bydmate.app.assistant.core.PhoneContentKind
+import com.bydmate.app.assistant.core.PhoneContentPolicy
 import com.bydmate.app.assistant.core.ScreenState
 import com.bydmate.app.assistant.core.SurfaceAnchor
 import com.bydmate.app.assistant.core.SurfaceRequest
@@ -23,9 +30,23 @@ import com.bydmate.app.assistant.core.TurnTrace
 import com.bydmate.app.assistant.core.VisibleCard
 import com.bydmate.app.assistant.core.VisibleCardKind
 import com.bydmate.app.assistant.core.VisibleStrip
+import com.bydmate.app.assistant.entities.EntityKind
 import com.bydmate.app.assistant.ports.DialOutcome
+import com.bydmate.app.assistant.safety.SensitiveActionKind
 import com.bydmate.app.voice.TtsVoiceCatalog
 import com.bydmate.app.voice.VoiceLanguage
+
+/** Outcome of asking the Stage to speak a message read-out (MSG-15, SET-12). */
+enum class MessageReadOutStart {
+    /** The read-out was queued for speech. */
+    STARTED,
+
+    /** Speech is unavailable (TTS off or no speech engine), so nothing was queued. */
+    SPEECH_UNAVAILABLE,
+
+    /** The offline voice is forced but its local voice is not available, so nothing was queued. */
+    OFFLINE_VOICE_MISSING,
+}
 
 /**
  * Stage: the speech-screen timeline of the assistant and its [ScreenState] (Section 4.10).
@@ -113,7 +134,31 @@ class Stage(
     private var turnSequence = 0L
     private var activeTurn: TurnTimeline? = null
     private var activeSpeech: SpeechBatch? = null
-    private var deferredTurnAfterReadOut: TurnTimeline? = null
+    private var deferredTurnAfterPhrase: TurnTimeline? = null
+    private var lastReadOutBatch: SpeechBatch? = null
+
+    /** App phrases waiting for a call, a question or other speech to end; spoken oldest first. */
+    private val heldPhrases = ArrayDeque<HeldPhrase>()
+    private var heldPhraseTimer: StageTimer? = null
+
+    /** Until this [clock] instant a call just dialled may not show as a call yet. */
+    private var dialSettlesAtMs = 0L
+
+    /** A listening close that waits for the app phrase being spoken. */
+    private var closeAfterPhrase = false
+
+    /** The bridge's session close that waits for the app phrase being spoken. */
+    private var sessionCloseAfterPhrase: (() -> Unit)? = null
+
+    /** Speech callbacks collected under [lock]; [locked] runs them after releasing it. */
+    private val pendingCallbacks = ArrayList<() -> Unit>()
+
+    /** Interruption callbacks of read-outs that did not drain yet, keyed by their batch. */
+    private val readOutInterruptedCallbacks = HashMap<SpeechBatch, () -> Unit>()
+
+    @Volatile
+    private var messagePlayInterrupt: (() -> Unit)? = null
+
     private var visible: VisibleEntry? = null
     private var pendingShow: PendingShow? = null
     private var showSequence = 0L
@@ -192,13 +237,21 @@ class Stage(
      * recorded as an event, and does not forward the interrupted turn's output afterwards.
      */
     fun onTurnStarted(origin: TurnOrigin): Long {
-        synchronized(lock) {
+        val token = locked {
             cancelListening()
+            closeAfterPhrase = false
+            sessionCloseAfterPhrase = null
             activeTurn?.let { abandonTurn(it, SurfaceDropReason.TURN_STARTED) }
-            activeSpeech?.let(::stopActiveSpeech)
+            activeSpeech?.let { batch ->
+                // A proactive turn is the app's own doing, so it may not swallow a write result.
+                if (origin == TurnOrigin.SYSTEM) holdAgain(batch)
+                stopActiveSpeech(batch)
+            }
             startVisibleCountdown()
             val turn = TurnTimeline(++turnSequence)
+            turn.holdsCardClock = origin != TurnOrigin.SYSTEM
             activeTurn = turn
+            syncCardPause()
             // Proactive SYSTEM speech gets no "One moment" wait cue (Section 4.8.5): it is spoken
             // as the driver hears it, and a wait cue would contradict a template pause.
             val delay = if (origin == TurnOrigin.SYSTEM) {
@@ -207,8 +260,9 @@ class Stage(
                 progressPolicy.waitCueDelay(origin, settings.waitCueEnabled())
             }
             if (delay != null) turn.waitCueTimer = scheduler.schedule(delay) { onWaitCueDue(turn) }
-            return turn.token
+            turn.token
         }
+        return token
     }
 
     /**
@@ -243,12 +297,13 @@ class Stage(
         extraSurfaces: List<SurfaceRequest> = emptyList(),
         turnToken: Long? = null,
     ): Boolean {
-        synchronized(lock) {
+        locked {
             val turn = resolveTurn(output, turnToken) ?: return false
             turnSessions[turn.token] = output.sessionId
             if (turnSessions.size > MAX_TURN_SESSIONS) turnSessions.remove(turnSessions.keys.first())
             turn.trace = output.trace
             turn.awaitingOutput = false
+            syncCardPause()
             turn.isTyped = output.origin == TurnOrigin.TYPED
             cancelWaitCue(turn)
             if (output.outcome == TurnOutcome.CANCELLED) {
@@ -291,7 +346,7 @@ class Stage(
      * open a session for the window.
      */
     fun dropListeningWindow() {
-        synchronized(lock) {
+        locked {
             val dropped = listening
             cancelListening(report = false)
             if (dropped != null && !dropped.closeOnly && dropped.mode == ListeningMode.QUESTION) {
@@ -299,6 +354,9 @@ class Stage(
                     isolated("question unavailable listener") { listener() }
                 }
             }
+            // A question nobody can answer no longer holds phrases back. A follow-up window is
+            // dropped for an offline command, which is about to speak itself.
+            if (dropped?.mode != ListeningMode.FOLLOW_UP) flushHeld()
         }
     }
 
@@ -335,6 +393,13 @@ class Stage(
 
     /** True while a speech batch (announcement, reply or card read-out) still has audio queued. */
     fun isSpeaking(): Boolean = synchronized(lock) { activeSpeech != null }
+
+    /**
+     * True while the assistant prompt is active: a speech batch (question, reply, announcement or
+     * read-out) or a listening window is open (plan SET-07/CLL-18). The voice bridge takes the
+     * short "be quiet" words only then; idle single media words reach the agent as a normal turn.
+     */
+    fun isPromptActive(): Boolean = synchronized(lock) { activeSpeech != null || listening != null }
 
     /**
      * True while the conversation idle timer must not expire: a visible list/confirmation card,
@@ -380,13 +445,47 @@ class Stage(
     }
 
     /**
+     * Registers the handler that interrupts a running turn before a strip Play read-out starts
+     * (MSG-03). Null restores the Stage-only [interrupt].
+     */
+    fun setMessagePlayInterrupt(handler: (() -> Unit)?) {
+        messagePlayInterrupt = handler
+    }
+
+    /**
+     * Stops the running turn or speech for a strip Play read-out (MSG-03) through the registered
+     * bridge handler; without one only the Stage timeline is interrupted.
+     */
+    fun interruptForMessagePlay() {
+        val handler = messagePlayInterrupt
+        if (handler != null) {
+            isolated("message play interrupt") { handler() }
+        } else {
+            interrupt()
+        }
+    }
+
+    /**
+     * Stops an active message read-out phrase that is still speaking (messages switched off or
+     * link content cleared, plan D-1/MSG-02). Returns false when no read-out is speaking. The
+     * read-out's `onDrained` never runs, so its messages stay unread (MSG-03); its interrupted
+     * callback runs instead so an in-flight auto-read clears its state and can run again.
+     */
+    fun stopMessageReadOut(): Boolean = locked {
+        val batch = activeSpeech?.takeIf { it.readOut }
+        if (batch != null) stopActiveSpeech(batch)
+        batch != null
+    }
+
+    /**
      * Interrupts the current speech and turn timeline (Section 4.10): stops TTS, drops the turn's
      * staged surfaces, keeps the visible card and a pending card candidate (their countdowns
      * start now when they awaited the anchor's audio end) and, when the model's timeline was cut
      * (a live turn or a turn's own speech), queues `your reply was interrupted after: "<heard>"`
      * with only the final-reply text the driver actually heard. Stopping a pure app phrase (a
      * button confirmation, the call announcement of a card-button call) queues no
-     * reply-interrupted line. A pending call announcement keeps its dial deadline.
+     * reply-interrupted line, and neither does a phrase that delays the listening window of a turn
+     * whose own output was already delivered. A pending call announcement keeps its dial deadline.
      *
      * After this call the bridge must not forward the interrupted turn's output: the interruption
      * is already recorded and the turn's staged surfaces are already dropped.
@@ -396,45 +495,96 @@ class Stage(
      * stays on screen, so the card-hide rule or the next turn decides whether the microphone
      * closes; a card-linked window that the tap's card action hides closes through the
      * close-on-card-hide rule before anything cancels it).
+     *
+     * A dropped non-read-out app phrase with an `onDrained` callback (the ringing-call
+     * announcement) counts as drained, so the answer window still opens after an interruption or
+     * barge-in (plan CLL-01); a dropped read-out invokes its interrupted callback instead and
+     * never marks its messages played (MSG-03).
+     *
+     * A protected app phrase ([announceAppPhrase]) that is cut by the driver is gone; with
+     * [forCall] a ringing or active call cut it, so it is held and spoken once after the call.
      */
-    fun interrupt(retainListening: Boolean = false): InterruptResult {
-        synchronized(lock) {
+    fun interrupt(retainListening: Boolean = false, forCall: Boolean = false): InterruptResult {
+        val result = locked {
+            sessionCloseAfterPhrase = null
+            closeAfterPhrase = false
             val turn = activeTurn
             val batch = activeSpeech
             val heard = heardText(batch?.takeIf { it.role == BatchRole.TURN })
-            val cutModelOutput = turn != null || batch?.role == BatchRole.TURN
+            // A turn waiting behind a held phrase was already heard in full.
+            val cutTurn = turn?.takeIf { it !== deferredTurnAfterPhrase }
+            val cutModelOutput = cutTurn != null || batch?.role == BatchRole.TURN
             val interrupted = cutModelOutput || batch != null
             if (!retainListening) cancelListening()
-            if (batch != null) stopActiveSpeech(batch)
+            if (batch != null) {
+                if (forCall) holdAgain(batch)
+                stopActiveSpeech(batch)
+            }
             if (turn != null) {
                 cancelTurnTimers(turn)
                 dropStaged(turn, turn.staged.toList(), SurfaceDropReason.INTERRUPTED)
                 turn.done = true
                 if (activeTurn === turn) activeTurn = null
-                if (deferredTurnAfterReadOut === turn) deferredTurnAfterReadOut = null
+                if (deferredTurnAfterPhrase === turn) deferredTurnAfterPhrase = null
                 emitStageTrace(turn)
             }
             startVisibleCountdown()
+            syncCardPause()
             if (cutModelOutput) queueEvent(ConversationEvents.replyInterrupted(heard))
-            return InterruptResult(interrupted, heard)
+            InterruptResult(interrupted, heard)
+        }
+        return result
+    }
+
+    /**
+     * Withdraws the calendar-derived cards on screen or still queued for the active turn when
+     * phone calendar content is switched off (D-1): leave, briefing and running-late cards,
+     * event entity and event list cards, and calendar-write or running-late offer confirmation
+     * cards. A visible card hides as [CardHideReason.CLOSED] without queueing a card event; a
+     * pending candidate and staged cards are dropped as [SurfaceDropReason.INTERRUPTED], which
+     * cancels a confirmation proposal that never rendered. Other cards are untouched.
+     */
+    fun withdrawCalendarCards() {
+        locked {
+            activeTurn?.let { turn ->
+                val due = turn.staged.filter { surface ->
+                    surface is StagedSurface.Show && surface.card.isCalendarDerived()
+                }
+                dropStaged(turn, due, SurfaceDropReason.INTERRUPTED)
+            }
+            pendingShow?.takeIf { it.card.isCalendarDerived() }?.let { candidate ->
+                dropPendingShow(candidate, CardHideReason.CLOSED, SurfaceDropReason.INTERRUPTED)
+                afterCardHidden(candidate.card.kind)
+            }
+            visible?.takeIf { it.card.isCalendarDerived() }?.let { entry ->
+                hideVisible(entry, CardHideReason.CLOSED, null)
+            }
         }
     }
 
     /**
-     * The driver dismissed the visible card (the close control or a Cancel button; Section 4.11):
-     * hides it — dropping a still-pending card candidate as unshown — and, when [emitEvent] is
-     * true, queues `card kN (<kind>) closed by the driver`.
+     * The driver dismissed the card (the close control or a Cancel button; Section 4.11):
+     * hides the visible card — dropping a still-pending card candidate as unshown — and, when
+     * [emitEvent] is true and a card was visible, queues `card kN (<kind>) closed by the driver`.
+     * A lone pending candidate with no visible card is dropped unshown the same way and nothing
+     * is queued (there is no visible card to report closed).
      *
      * P2-U4 passes false for a confirmation card whose proposal emits its own
      * `confirmation for <action> <name> cancelled` line. A card-linked listening window closes
      * through the card-hide rule as the card hides; any other open window stays for its timer.
-     * Returns the hidden card, or null when the screen is clear.
+     * Returns the hidden card, or null when no card was visible (after dropping any pending
+     * candidate).
      */
     fun closeByDriver(emitEvent: Boolean = true): VisibleCard? {
-        synchronized(lock) {
-            val entry = visible ?: return null
-            val line = if (emitEvent) ConversationEvents.cardClosedByDriver(entry.card.id, entry.visible) else null
+        locked {
+            val entry = visible
+            val line = if (entry != null && emitEvent) {
+                ConversationEvents.cardClosedByDriver(entry.card.id, entry.visible)
+            } else {
+                null
+            }
             pendingShow?.let { dropPendingShow(it, CardHideReason.CLOSED_BY_DRIVER) }
+            if (entry == null) return null
             hideVisible(entry, CardHideReason.CLOSED_BY_DRIVER, line)
             return entry.visible
         }
@@ -452,7 +602,7 @@ class Stage(
      * by the `CARD_TAP` turn whose speech opens a fresh window.
      */
     fun closeForPick(cardId: String): Boolean {
-        synchronized(lock) {
+        locked {
             val entry = visible?.takeIf { it.card.id == cardId }
             if (entry != null) {
                 cancelListening()
@@ -483,7 +633,7 @@ class Stage(
      * false when [cardId] is neither the visible card nor the pending candidate.
      */
     fun closeConfirmed(cardId: String): Boolean {
-        synchronized(lock) {
+        locked {
             val entry = visible?.takeIf { it.card.id == cardId }
             if (entry != null) {
                 cancelListening()
@@ -507,10 +657,12 @@ class Stage(
      * stops here, so that audio end never arrives).
      */
     fun onSessionEnded() {
-        synchronized(lock) {
+        locked {
             cancelListening()
+            closeAfterPhrase = false
+            sessionCloseAfterPhrase = null
             activeTurn?.let { abandonTurn(it, SurfaceDropReason.INTERRUPTED) }
-            activeSpeech?.let(::stopActiveSpeech)
+            activeSpeech?.let { stopActiveSpeech(it) }
             val entry = visible
             if (entry != null && isListOrConfirmation(entry.visible.kind)) {
                 hideVisible(
@@ -523,6 +675,7 @@ class Stage(
                 dropPendingShow(it, CardHideReason.SESSION_ENDED)
             }
             startVisibleCountdown()
+            flushHeld()
         }
     }
 
@@ -534,16 +687,10 @@ class Stage(
      * (Section 4.10).
      */
     fun onDriverSpeaking(active: Boolean) {
-        synchronized(lock) {
+        locked {
             if (driverSpeaking == active) return
             driverSpeaking = active
-            val entry = visible
-            val snapshot = entry?.ttl?.setPaused(active)
-            if (entry != null && snapshot != null && visible === entry) {
-                isolated("card surface") { cardSurface.updateCountdown(entry.card.id, snapshot) }
-            }
-            // A pending candidate's ring state is pushed to the surface when it attaches.
-            pendingShow?.ttl?.setPaused(active)
+            syncCardPause()
             val window = listening ?: return
             if (active) {
                 window.timer?.cancel()
@@ -561,7 +708,7 @@ class Stage(
      * interrupts first for a tap during speech, so this never supersedes a turn's speech.
      */
     fun announceButtonConfirmation(confirmation: ButtonConfirmation) {
-        synchronized(lock) {
+        locked {
             val language = settings.voiceLanguage()
             val text = when (confirmation) {
                 is ButtonConfirmation.RouteStarted -> phrases.routeStarted(language, confirmation.minutes)
@@ -587,12 +734,16 @@ class Stage(
      * reminder's card is visible while the hold lasts and its speech follows when the hold ends.
      * No turn, speech or listening window starts, and the card's countdown waits for the
      * delivery turn ([onTurnStarted]). Returns true when the surface accepted the show or the
-     * card is already visible.
+     * card is already visible. Returns false without touching the screen while any list or
+     * confirmation card is visible or pending (a Stage card or a system confirmation surface):
+     * whatever hold reason delivered the held card, it never replaces an open question or
+     * confirmation (HAR-03), so its proposal stays confirmable.
      */
     fun showHeldCard(card: CardSpec, trace: TurnTrace? = null): Boolean {
-        synchronized(lock) {
+        locked {
             if (!settings.cardsEnabled()) return false
             if (visible?.card?.id == card.id || pendingShow?.card?.id == card.id) return true
+            if (dialogueSurfaceVisible()) return false
             val turn = TurnTimeline(++turnSequence)
             turn.trace = trace
             present(
@@ -627,60 +778,193 @@ class Stage(
      * (Section 4.8.5). [listeningHint] `QUESTION` opens a [ListeningMode.QUESTION] window of
      * [AssistantBudgets.QUESTION_LISTEN_MS] once the phrase drained (the answer is a normal VOICE
      * turn); the voice layer opens a session when closed or the window is dropped (`no_listen`).
-     * Returns true when the phrase was queued for speech; false when speech is unavailable, in
-     * which case the phrase is displayed and the window is still planned.
+     *
+     * The phrase is protected (contract C5): it waits while a call rings, is active or was just
+     * dialled, while other speech plays and while a question waits for its answer; speech or a
+     * call that takes its place before it finished makes it wait again; and the app's own
+     * listening and session close wait until it finished. Only the driver cuts it. A phrase that
+     * stayed blocked for [HELD_PHRASE_MAX_AGE_MS] outside calls is outdated: it is only written
+     * to the transcript.
+     *
+     * Returns true when the phrase was queued or is waiting; false when [text] is blank or speech
+     * is unavailable, in which case the phrase is displayed and the window is still planned.
      */
-    fun announceAppPhrase(text: String, listeningHint: ListeningHint? = null): Boolean {
-        synchronized(lock) {
-            if (text.isBlank()) return false
-            val message = SpokenMessage(SpeechRole.APP_PHRASE, text, text)
-            val batch = startBatch(
-                BatchRole.APP_PHRASE,
-                null,
-                listOf(message),
-                listeningHint = listeningHint,
-            )
-            if (batch != null) return true
-            isolated("transcript sink") { transcript.onReplyLine(text) }
-            if (listeningHint != null) planListening(listeningHint, text.length)
-            return false
+    fun announceAppPhrase(text: String, listeningHint: ListeningHint? = null): Boolean = locked {
+        if (text.isBlank()) return@locked false
+        val phrase = HeldPhrase(text, listeningHint, heldAtMs = clock())
+        if (mustWait()) {
+            heldPhrases.addLast(phrase)
+            armHeldPhraseTimer()
+            true
+        } else {
+            speakAppPhrase(phrase)
         }
+    }
+
+    /** Drops a waiting app phrase with [text] that became outdated before it could be spoken. */
+    fun withdrawAppPhrase(text: String) {
+        synchronized(lock) {
+            heldPhrases.removeAll { it.text == text }
+            if (heldPhrases.isEmpty()) cancelHeldPhraseTimer()
+        }
+    }
+
+    /** Speaks the app phrases that waited for a call to end. */
+    fun onCallEnded() {
+        locked {
+            // Waiting out the call did not age them.
+            heldPhrases.forEach { it.heldAtMs = clock() }
+            dialSettlesAtMs = 0L
+            flushHeld(callOver = true)
+        }
+    }
+
+    /**
+     * Keeps [action] (a session close) until the protected app phrase being spoken finished.
+     * Returns false, keeping nothing, when no such phrase is playing. Driver input, a new turn
+     * and the session end discard a kept action.
+     */
+    fun deferUntilAppPhraseDone(action: () -> Unit): Boolean = locked {
+        if (activeSpeech?.protectedPhrase == null) {
+            false
+        } else {
+            sessionCloseAfterPhrase = action
+            true
+        }
+    }
+
+    /**
+     * Speaks an app phrase outside a turn and runs [onDrained] once the phrase's audio finished,
+     * or once it was displayed without speech (plan CLL-01: a ringing-call answer window opens
+     * only after the announcement ended). No listening hint is planned; the caller owns the
+     * window. Returns true when the phrase was queued for speech, false when speech is
+     * unavailable (the transcript line is written and [onDrained] runs at once).
+     */
+    fun announceAppPhrase(text: String, listeningHint: ListeningHint?, onDrained: () -> Unit): Boolean {
+        val queued = locked {
+            if (text.isBlank()) {
+                false
+            } else {
+                val message = SpokenMessage(SpeechRole.APP_PHRASE, text, text)
+                val batch = startBatch(
+                    BatchRole.APP_PHRASE,
+                    null,
+                    listOf(message),
+                    listeningHint = listeningHint,
+                    onDrained = onDrained,
+                )
+                if (batch != null) return true
+                isolated("transcript sink") { transcript.onReplyLine(text) }
+                if (listeningHint != null) planListening(listeningHint, text.length)
+                false
+            }
+        }
+        // Outside the Stage lock, matching handleDrained: the callback opens a window or a session.
+        if (!queued) isolated("onDrained") { onDrained() }
+        return queued
     }
 
     /**
      * Speaks a word-for-word message read-out as an app phrase (Sections 4.6.4, AV-18): [spoken]
      * is the phrase to read (sender, app and message text), while the dialog and transcript
      * show only [displayed] (for example `Anna · WhatsApp`), so message text never appears on
-     * screen. With "Read messages with the offline voice" on and a local voice for the assistant
-     * language, the read-out is forced onto the local engine; it always bypasses the phrase
-     * cache. Returns true when the phrase was queued for speech; false when speech is
-     * unavailable, in which case only [displayed] is written to the transcript and [listeningHint]
-     * is planned.
+     * screen. With "Read messages with the offline voice" on and a local voice for the
+     * assistant language, the read-out is forced onto the local engine and never falls back to
+     * an online voice (SET-12); it always bypasses the phrase cache. Returns
+     * [MessageReadOutStart.STARTED] when the phrase was queued for speech,
+     * [MessageReadOutStart.SPEECH_UNAVAILABLE] when speech is unavailable (the transcript line
+     * is written and [listeningHint] is planned), or
+     * [MessageReadOutStart.OFFLINE_VOICE_MISSING] when the offline voice setting is on, the
+     * language has a local voice, and that voice is not available. [onDrained] runs once the
+     * queued read-out finished, never when it was not queued or was interrupted.
      */
-    fun announceMessageReadOut(
+    fun announceMessageReadOutOutcome(
         spoken: String,
         displayed: String,
         listeningHint: ListeningHint? = null,
-    ): Boolean {
-        synchronized(lock) {
-            if (spoken.isBlank() || displayed.isBlank()) return false
+        onDrained: (() -> Unit)? = null,
+    ): MessageReadOutStart {
+        locked {
+            if (spoken.isBlank() || displayed.isBlank()) return MessageReadOutStart.SPEECH_UNAVAILABLE
             val message = SpokenMessage(SpeechRole.APP_PHRASE, spoken, displayed)
+            val readOutLocal = readOutLocalVoice()
+            lastReadOutBatch = null
             val batch = startBatch(
                 BatchRole.APP_PHRASE,
                 null,
                 listOf(message),
                 listeningHint = listeningHint,
-                readOutLocal = readOutLocalVoice(),
+                readOutLocal = readOutLocal,
                 readOut = true,
+                onDrained = onDrained,
             )
-            if (batch != null) return true
+            if (batch != null) {
+                // A read-out that already ended without any audio has nothing to attach to.
+                if (!batch.drained || batch.started.any { it }) lastReadOutBatch = batch
+                return MessageReadOutStart.STARTED
+            }
             isolated("transcript sink") { transcript.onReplyLine(displayed) }
             if (listeningHint != null) planListening(listeningHint, displayed.length)
-            return false
+            return if (readOutLocal && settings.ttsEnabled()) {
+                MessageReadOutStart.OFFLINE_VOICE_MISSING
+            } else {
+                MessageReadOutStart.SPEECH_UNAVAILABLE
+            }
         }
     }
 
-    /** True when a read-out is forced onto the local engine: the setting is on and the assistant language has a local voice. */
+    /**
+     * Speaks a message read-out without a completion callback (see [announceMessageReadOutOutcome]).
+     */
+    fun announceMessageReadOut(
+        spoken: String,
+        displayed: String,
+        listeningHint: ListeningHint? = null,
+    ): Boolean = announceMessageReadOutOutcome(spoken, displayed, listeningHint) == MessageReadOutStart.STARTED
+
+    /**
+     * Runs [callback] once the most recent read-out finished its audio; immediately when it
+     * already drained synchronously. Returns false when no read-out is active or the last
+     * read-out was interrupted before draining (MSG-03: an interrupted read-out stays unread).
+     * At most one callback is attached per read-out.
+     */
+    fun attachReadOutDrained(callback: () -> Unit): Boolean = attachReadOutDrained(callback, null)
+
+    /**
+     * Like [attachReadOutDrained], and also runs [onInterrupted] when the attached read-out is
+     * stopped before draining (a barge-in, the session end, another phrase or the read-out being
+     * cancelled because messages were switched off): an in-flight auto-read then clears its
+     * state and may run again (MSG-09). An interrupted read-out still never runs [callback], so
+     * its messages stay unread (MSG-03).
+     */
+    fun attachReadOutDrained(callback: () -> Unit, onInterrupted: (() -> Unit)?): Boolean {
+        var runNow = false
+        locked {
+            val batch = lastReadOutBatch ?: return false
+            lastReadOutBatch = null
+            if (batch.drained) {
+                runNow = true
+            } else if (activeSpeech === batch) {
+                val existing = batch.onDrained
+                if (onInterrupted != null) readOutInterruptedCallbacks[batch] = onInterrupted
+                batch.onDrained = {
+                    existing?.invoke()
+                    callback()
+                }
+                return true
+            } else {
+                return false
+            }
+        }
+        if (runNow) isolated("read-out drained") { callback() }
+        return true
+    }
+
+    /**
+     * True when a read-out is forced onto the local engine: the offline voice setting is on and
+     * the assistant language has a local voice (SET-12). Languages without one (KK, UZ) stay on
+     * the assistant voice route.
+     */
     private fun readOutLocalVoice(): Boolean =
         settings.messagesOfflineVoice() && TtsVoiceCatalog.ALL.any { it.speaks(settings.voiceLanguage()) }
 
@@ -701,10 +985,11 @@ class Stage(
      * still dials at [AssistantBudgets.CALL_DIAL_DEADLINE_MS] without an event.
      */
     fun announceCall(announcement: CallAnnouncement?, request: DialRequest) {
-        synchronized(lock) {
+        locked {
             pendingCall?.cancelTimers()
             val pending = PendingCall(request, announcement)
             pendingCall = pending
+            PhoneContentPolicy.markSensitiveName(announcement?.name, PhoneContentKind.CALLS)
             val text = if (settings.announceCalls() && announcement != null) {
                 phrases.callAnnouncement(settings.voiceLanguage(), announcement)
             } else {
@@ -739,7 +1024,12 @@ class Stage(
             DialOutcome.PermissionDenied -> REASON_PERMISSION_DENIED
             DialOutcome.Failed -> REASON_DIAL_FAILED
         }
-        synchronized(lock) { queueEvent(StageEvents.callFailed(request, reason)) }
+        synchronized(lock) {
+            dialSettlesAtMs = 0L
+            queueEvent(StageEvents.callFailed(request, reason))
+            // No call will end now, so phrases that waited for this dial are free.
+            flushHeld()
+        }
     }
 
     // --- Turn timeline ---
@@ -817,16 +1107,18 @@ class Stage(
         pendingCall?.cancelTimers()
         val pending = PendingCall(dial, output.callAnnouncement)
         pendingCall = pending
+        PhoneContentPolicy.markSensitiveName(output.callAnnouncement?.name, PhoneContentKind.CALLS)
         return pending
     }
 
     private fun finishCancelledTurn(turn: TurnTimeline) {
         cancelTurnTimers(turn)
         dropStaged(turn, turn.staged.toList(), SurfaceDropReason.INTERRUPTED)
-        activeSpeech?.takeIf { it.turn === turn }?.let(::stopActiveSpeech)
+        activeSpeech?.takeIf { it.turn === turn }?.let { stopActiveSpeech(it) }
         turn.done = true
         if (activeTurn === turn) activeTurn = null
-        if (deferredTurnAfterReadOut === turn) deferredTurnAfterReadOut = null
+        if (deferredTurnAfterPhrase === turn) deferredTurnAfterPhrase = null
+        syncCardPause()
         emitStageTrace(turn)
     }
 
@@ -851,13 +1143,13 @@ class Stage(
         // call dials at once and no `call announcement failed` line is queued (that event is
         // reserved for a queued announcement whose audio stalls).
         pending?.let(::dialNow)
-        if (activeSpeech?.readOut == true) {
-            // A message read-out is still speaking for this turn (messages{read} ended the turn
-            // with an app phrase): keep listening closed until that read-out drains, then close
-            // the session (no turn follow-up window) and finish the turn.
-            deferredTurnAfterReadOut = turn
+        if (activeSpeech?.let { it.role == BatchRole.APP_PHRASE && !it.endsInteraction } == true) {
+            // An app phrase still speaks for this turn (a read-out, or the result of a confirmed
+            // write): the listening plan waits until it drained.
+            deferredTurnAfterPhrase = turn
             return
         }
+        if (speakHeldBeforeListening(turn)) return
         val readingChars = if (readOnly) messages.sumOf { it.displayed.length } else 0
         openListening(turn, readingChars)
         finishTurn(turn)
@@ -868,7 +1160,8 @@ class Stage(
         cancelTurnTimers(turn)
         if (activeTurn === turn) activeTurn = null
         if (activeSpeech?.turn === turn) activeSpeech = null
-        if (deferredTurnAfterReadOut === turn) deferredTurnAfterReadOut = null
+        if (deferredTurnAfterPhrase === turn) deferredTurnAfterPhrase = null
+        syncCardPause()
         emitStageTrace(turn)
     }
 
@@ -877,7 +1170,8 @@ class Stage(
         dropStaged(turn, turn.staged.toList(), reason)
         turn.done = true
         if (activeTurn === turn) activeTurn = null
-        if (deferredTurnAfterReadOut === turn) deferredTurnAfterReadOut = null
+        if (deferredTurnAfterPhrase === turn) deferredTurnAfterPhrase = null
+        syncCardPause()
         emitStageTrace(turn)
     }
 
@@ -905,7 +1199,7 @@ class Stage(
     }
 
     private fun onWaitCueDue(turn: TurnTimeline) {
-        synchronized(lock) {
+        locked {
             turn.waitCueTimer = null
             if (activeTurn !== turn || !turn.awaitingOutput) return
             if (turn.waitCuePlayed || activeSpeech != null) return
@@ -919,7 +1213,7 @@ class Stage(
     private fun armStallFallback(turn: TurnTimeline) {
         turn.stallTimer?.cancel()
         turn.stallTimer = scheduler.schedule(progressPolicy.stallFallbackDelay()) {
-            synchronized(lock) { onStallFallback(turn) }
+            locked { onStallFallback(turn) }
         }
     }
 
@@ -941,17 +1235,30 @@ class Stage(
         listeningHint: ListeningHint? = null,
         readOutLocal: Boolean? = null,
         readOut: Boolean = false,
+        onDrained: (() -> Unit)? = null,
+        protectedPhrase: HeldPhrase? = null,
     ): SpeechBatch? {
         if (messages.isEmpty()) return null
         // Speech starting supersedes the listening window of the previous reply or question: the
         // driver is now hearing new speech, so the old window is cancelled (reported as Cancel)
         // and the batch's own drain opens the next one.
         cancelListening()
+        val superseded = activeSpeech
         activeSpeech = null
+        if (superseded != null) {
+            holdAgain(superseded)
+            pendingCallbacks += dropBatchCallbacks(superseded)
+        }
+        // A call announcement names the callee, so it must never reach the speech cache (D-9).
+        messages.filter { it.role == SpeechRole.CALL_ANNOUNCEMENT }
+            .forEach { PhoneContentPolicy.markSensitivePhrase(it.spoken, PhoneContentKind.CALLS) }
         val batch = SpeechBatch(role, turn, messages)
+        batch.protectedPhrase = protectedPhrase
+        batch.queuedAtMs = clock()
         batch.endsInteraction = endsInteraction
         batch.listeningHint = listeningHint
         batch.readOut = readOut
+        batch.onDrained = onDrained
         // The pending call is bound before speech.start: a listener may report a callback synchronously.
         pending?.let { call ->
             call.batch = batch
@@ -992,7 +1299,7 @@ class Stage(
     }
 
     private fun handleAudioStart(batch: SpeechBatch, index: Int) {
-        synchronized(lock) {
+        locked {
             if (activeSpeech !== batch || index !in batch.messages.indices || batch.started[index]) return
             batch.started[index] = true
             val now = clock()
@@ -1025,7 +1332,7 @@ class Stage(
     }
 
     private fun handleAudioEnd(batch: SpeechBatch, index: Int) {
-        synchronized(lock) {
+        locked {
             if (activeSpeech !== batch || index !in batch.messages.indices || batch.ended[index]) return
             batch.ended[index] = true
             val now = clock()
@@ -1038,14 +1345,33 @@ class Stage(
     }
 
     private fun handleDrained(batch: SpeechBatch) {
-        synchronized(lock) {
+        locked {
             if (activeSpeech !== batch || batch.drained) return
+            // A read-out that drained without any audio was never heard: it counts as
+            // interrupted, so its messages stay unread.
+            val unheard = batch.readOut && batch.started.none { it }
+            val interrupted = readOutInterruptedCallbacks.remove(batch)
+            if (unheard) {
+                if (lastReadOutBatch === batch) lastReadOutBatch = null
+                batch.onDrained = null
+                interrupted?.let { pendingCallbacks += it }
+            }
             batch.drained = true
             activeSpeech = null
             finishPendingCall(batch)
             handleAppPhraseDrained(batch)
             finishDrainedTurn(batch)
+            batch.onDrained?.let { pendingCallbacks += it }
+            flushHeld()
+            releaseSessionClose()
         }
+    }
+
+    /** Hands a kept session close to [locked] once no protected phrase is playing any more. */
+    private fun releaseSessionClose() {
+        if (activeSpeech?.protectedPhrase != null) return
+        sessionCloseAfterPhrase?.let { pendingCallbacks += it }
+        sessionCloseAfterPhrase = null
     }
 
     private fun finishPendingCall(batch: SpeechBatch) {
@@ -1058,30 +1384,31 @@ class Stage(
     }
 
     private fun handleAppPhraseDrained(batch: SpeechBatch) {
-        if (batch.endsInteraction) {
-            planListening(ListeningHint.CLOSE_AFTER_SPEECH)
+        if (batch.role != BatchRole.APP_PHRASE) {
+            if (batch.endsInteraction) planListening(ListeningHint.CLOSE_AFTER_SPEECH)
             return
         }
-        if (batch.role != BatchRole.APP_PHRASE) return
         // An app phrase that asks something opens its listening window once the phrase drained
         // (Section 4.8.5); other app-phrase batches derive no listening output.
         batch.listeningHint?.let { planListening(it) }
-        val deferred = deferredTurnAfterReadOut?.takeIf { it === activeTurn && !it.done }
+        val deferred = deferredTurnAfterPhrase?.takeIf { it === activeTurn && !it.done }
+        // A read-out outside any turn (strip Play) closes a session that was still open, so the
+        // "Reply?" question after it is not held back by it.
+        val strayReadOut = batch.readOut && batch.listeningHint == null && deferred == null
+        val closes = batch.endsInteraction || closeAfterPhrase || strayReadOut
+        if (flushHeld()) {
+            closeAfterPhrase = closes
+            return
+        }
         if (deferred != null) {
-            // The read-out that speaks for an ended turn drained: close after speech, so the
-            // read-out does not open an 8 s follow-up window and the queued "Reply?" question
-            // (a P1 initiative) follows right after, then finish the turn.
-            deferredTurnAfterReadOut = null
-            planListening(ListeningHint.CLOSE_AFTER_SPEECH)
+            deferredTurnAfterPhrase = null
+            // A read-out that spoke for an ended turn opens no follow-up window: the queued
+            // "Reply?" question follows right after it.
+            if (batch.readOut) planListening(ListeningHint.CLOSE_AFTER_SPEECH) else openListening(deferred)
             finishTurn(deferred)
             return
         }
-        if (batch.readOut && batch.listeningHint == null) {
-            // A read-out outside any turn (strip Play): close a voice session that was still
-            // open (for example a follow-up window cancelled by the read-out), so the "Reply?"
-            // question after it is not held by the open session.
-            planListening(ListeningHint.CLOSE_AFTER_SPEECH)
-        }
+        if (closes) planListening(ListeningHint.CLOSE_AFTER_SPEECH)
     }
 
     private fun finishDrainedTurn(batch: SpeechBatch) {
@@ -1090,13 +1417,181 @@ class Stage(
         fireStaged(turn, turn.staged.toList(), countdownAtShow = true)
         // A card whose anchor audio started must have its ring running once the queue drained.
         startVisibleCountdown()
+        if (speakHeldBeforeListening(turn)) return
         openListening(turn)
         finishTurn(turn)
     }
 
+    // --- App phrases ---
+
+    /**
+     * Speaks the waiting app phrases before [turn]'s listening window is planned, unless the turn
+     * asked something. Returns true when one started: the turn then finishes when it drained.
+     */
+    private fun speakHeldBeforeListening(turn: TurnTimeline): Boolean {
+        val asks = turn.listeningHint == ListeningHint.QUESTION && !turn.closeAfterSpeech
+        if (asks || dialogueSurfaceVisible() || !flushHeld()) return false
+        deferredTurnAfterPhrase = turn
+        cancelTurnTimers(turn)
+        return true
+    }
+
+    /** Starts [phrase] now; returns false when speech is unavailable and it was only displayed. */
+    private fun speakAppPhrase(phrase: HeldPhrase): Boolean {
+        val message = SpokenMessage(SpeechRole.APP_PHRASE, phrase.text, phrase.text)
+        val batch = startBatch(
+            BatchRole.APP_PHRASE,
+            null,
+            listOf(message),
+            listeningHint = phrase.listeningHint,
+            protectedPhrase = phrase,
+        )
+        if (batch != null) return true
+        isolated("transcript sink") { transcript.onReplyLine(phrase.text) }
+        phrase.listeningHint?.let { planListening(it, phrase.text.length) }
+        return false
+    }
+
+    /**
+     * Speaks the next waiting phrase when nothing else holds it back; [callOver] skips the call
+     * probe for the caller that just saw the call end. Returns true when a phrase started.
+     */
+    private fun flushHeld(callOver: Boolean = false): Boolean {
+        if (activeSpeech != null || answerExpected()) return false
+        if (!callOver && (callBusy() || dialSettling())) return false
+        while (heldPhrases.isNotEmpty()) {
+            val phrase = heldPhrases.removeFirst()
+            if (heldPhrases.isEmpty()) cancelHeldPhraseTimer()
+            if (speakAppPhrase(phrase)) return true
+        }
+        return false
+    }
+
+    /** True when a new app phrase has to queue instead of being spoken at once. */
+    private fun mustWait(): Boolean {
+        if (heldPhrases.isNotEmpty() || activeSpeech != null) return true
+        return callBusy() || dialSettling() || answerExpected()
+    }
+
+    private fun dialSettling(): Boolean = clock() < dialSettlesAtMs
+
+    /** Puts a protected phrase that did not finish back at the front of the waiting phrases. */
+    private fun holdAgain(batch: SpeechBatch) {
+        val phrase = batch.protectedPhrase ?: return
+        if (batch.drained) return
+        heldPhrases.addFirst(phrase)
+        armHeldPhraseTimer()
+    }
+
+    /**
+     * Looks at the waiting phrases again later, so one is spoken even when what held it never
+     * reports its end.
+     */
+    private fun armHeldPhraseTimer() {
+        if (heldPhraseTimer != null) return
+        heldPhraseTimer = scheduler.schedule(HELD_PHRASE_RECHECK_MS) {
+            locked { onHeldPhraseTimer() }
+        }
+    }
+
+    private fun cancelHeldPhraseTimer() {
+        heldPhraseTimer?.cancel()
+        heldPhraseTimer = null
+    }
+
+    /**
+     * Speaks a waiting phrase in a free moment. It never cuts audible speech, a turn, a question
+     * or a listening window.
+     */
+    private fun onHeldPhraseTimer() {
+        heldPhraseTimer = null
+        if (heldPhrases.isEmpty()) return
+        if (callBusy()) {
+            heldPhrases.forEach { it.heldAtMs = clock() }
+        } else {
+            stopSilentSpeech()
+            dropOutdatedPhrases()
+            if (isFreeMoment()) flushHeld()
+        }
+        if (heldPhrases.isNotEmpty()) armHeldPhraseTimer()
+    }
+
+    /**
+     * Stops speech outside a turn that was queued long ago and never made a sound: a speech queue
+     * stopped outside the Stage never drains.
+     */
+    private fun stopSilentSpeech() {
+        val batch = activeSpeech ?: return
+        if (batch.role == BatchRole.TURN || batch.started.any { it }) return
+        if (clock() - batch.queuedAtMs < HELD_PHRASE_RECHECK_MS) return
+        holdAgain(batch)
+        stopActiveSpeech(batch)
+    }
+
+    private fun dropOutdatedPhrases() {
+        val outdated = heldPhrases.filter { clock() - it.heldAtMs > HELD_PHRASE_MAX_AGE_MS }
+        outdated.forEach { phrase ->
+            heldPhrases.remove(phrase)
+            isolated("transcript sink") { transcript.onReplyLine(phrase.text) }
+        }
+    }
+
+    /** True when no turn is under way, no window is open and the driver is not speaking. */
+    private fun isFreeMoment(): Boolean {
+        val turnUnderWay = activeTurn != null && activeTurn !== deferredTurnAfterPhrase
+        return !turnUnderWay && listening == null && !driverSpeaking
+    }
+
+    /** True while a call rings or is active; a failing probe does not hold phrases back for ever. */
+    private fun callBusy(): Boolean = isolated("call state") { callActive() } ?: false
+
+    /** True while a question or card window waits for the driver's answer. */
+    private fun answerExpected(): Boolean =
+        listening?.let { !it.closeOnly && it.mode != ListeningMode.FOLLOW_UP } == true
+
+    /** Stops [batch]; the callbacks it owes run once [locked] released the lock. */
     private fun stopActiveSpeech(batch: SpeechBatch) {
         if (activeSpeech === batch) activeSpeech = null
+        if (lastReadOutBatch === batch) lastReadOutBatch = null
         isolated("speech stop") { speech.stop() }
+        pendingCallbacks += dropBatchCallbacks(batch)
+    }
+
+    /**
+     * Runs [block] under the Stage lock, then the callbacks it collected once this thread no
+     * longer holds the lock: they reach into the inbox and other components with locks of their own.
+     */
+    private inline fun <T> locked(block: () -> T): T {
+        try {
+            return synchronized(lock) { block() }
+        } finally {
+            runPendingCallbacks()
+        }
+    }
+
+    private fun runPendingCallbacks() {
+        if (Thread.holdsLock(lock)) return
+        val due = synchronized(lock) { pendingCallbacks.toList().also { pendingCallbacks.clear() } }
+        due.forEach { callback -> isolated("onDrained") { callback() } }
+    }
+
+    /**
+     * Callbacks owed by a batch that stopped without draining. Caller holds the Stage lock. A
+     * non-read-out app phrase with an `onDrained` callback counts as drained (ringing-call
+     * announcement, CLL-01); a read-out never runs its `onDrained` (messages stay unread, MSG-03)
+     * and runs its interrupted callback instead (MSG-09).
+     */
+    private fun dropBatchCallbacks(batch: SpeechBatch): List<() -> Unit> {
+        if (batch.drained) return emptyList()
+        batch.drained = true
+        val callbacks = ArrayList<() -> Unit>(1)
+        if (batch.readOut) {
+            readOutInterruptedCallbacks.remove(batch)?.let { callbacks += it }
+        } else {
+            batch.onDrained?.let { callbacks += it }
+        }
+        batch.onDrained = null
+        return callbacks
     }
 
     /** The model text the driver actually heard: only started [SpeechRole.REPLY] messages of [batch]. */
@@ -1172,7 +1667,7 @@ class Stage(
      * briefly; events of an attempt that is no longer pending are stale and ignored.
      */
     private fun onCardSurfaceCallback(token: Long, event: CardSurfaceEvent) {
-        synchronized(lock) {
+        locked {
             isolated("card surface callback") { applyCardSurfaceEvent(token, event) }
         }
     }
@@ -1240,14 +1735,19 @@ class Stage(
     /**
      * Drops a pending candidate the surface may already hold (its countdown expired, a newer card
      * superseded it, it was closed or the session ended): the surface is told to hide the card id
-     * and the Stage reports it dropped as [SurfaceDropReason.NOT_SHOWN], never shown.
+     * and the Stage reports it dropped as [dropReason] (default [SurfaceDropReason.NOT_SHOWN]),
+     * never shown.
      */
-    private fun dropPendingShow(candidate: PendingShow, hideReason: CardHideReason) {
+    private fun dropPendingShow(
+        candidate: PendingShow,
+        hideReason: CardHideReason,
+        dropReason: SurfaceDropReason = SurfaceDropReason.NOT_SHOWN,
+    ) {
         if (pendingShow === candidate) pendingShow = null
         candidate.ttl.cancel()
-        candidate.trace?.cardHidden(candidate.card.id, SurfaceDropReason.NOT_SHOWN.wire, clock())
+        candidate.trace?.cardHidden(candidate.card.id, dropReason.wire, clock())
         isolated("card surface") { cardSurface.hideCard(candidate.card.id, hideReason) }
-        emit(SurfaceEvent.Dropped(candidate.card, SurfaceDropReason.NOT_SHOWN, wallClock()))
+        emit(SurfaceEvent.Dropped(candidate.card, dropReason, wallClock()))
     }
 
     /** `close_card`: drops a pending candidate and hides the confirmed visible card as CLOSED. */
@@ -1288,7 +1788,7 @@ class Stage(
     }
 
     private fun onCardExpired(ttl: CardTtl) {
-        synchronized(lock) {
+        locked {
             val entry = visible?.takeIf { it.ttl === ttl }
             if (entry != null) {
                 val kind = entry.visible.kind
@@ -1313,6 +1813,26 @@ class Stage(
             if (snapshot != null) isolated("card surface") { cardSurface.updateCountdown(entry.card.id, snapshot) }
         }
         pendingShow?.ttl?.startCounting()
+    }
+
+    /**
+     * Pauses the card countdowns while the driver speaks, and a confirmation card's also while a
+     * driver turn that may answer it is still running.
+     */
+    private fun syncCardPause() {
+        val answering = activeTurn?.let { it.holdsCardClock && it.awaitingOutput } == true
+        val entry = visible
+        if (entry != null) {
+            val paused = driverSpeaking || (answering && entry.visible.kind == VisibleCardKind.CONFIRMATION)
+            val snapshot = entry.ttl.setPaused(paused)
+            if (snapshot != null && visible === entry) {
+                isolated("card surface") { cardSurface.updateCountdown(entry.card.id, snapshot) }
+            }
+        }
+        // A pending candidate's ring state is pushed to the surface when it attaches.
+        pendingShow?.let {
+            it.ttl.setPaused(driverSpeaking || (answering && it.card.kind == VisibleCardKind.CONFIRMATION))
+        }
     }
 
     private fun afterCardHidden(kind: VisibleCardKind) {
@@ -1355,7 +1875,12 @@ class Stage(
         // is planned from the card the turn presented, as it was when a main-thread surface
         // attached it inline before the plan was computed (Section 4.10 card-linked listening).
         val kind = pendingShow?.card?.kind ?: visible?.visible?.kind
-        when (val plan = listeningPolicy.plan(hint, kind, settings.followUpSeconds(), readingChars)) {
+        val plan = listeningPolicy.plan(hint, kind, settings.followUpSeconds(), readingChars)
+        // Closing now would cut the protected phrase: its drain closes instead.
+        closeAfterPhrase = plan is ListeningPlan.Close && activeSpeech?.protectedPhrase != null
+        if (closeAfterPhrase) return
+        if (plan is ListeningPlan.Listen) sessionCloseAfterPhrase = null
+        when (plan) {
             ListeningPlan.Close -> reportListening(ListeningOutput.Close)
             is ListeningPlan.CloseAfter -> {
                 val hold = ListeningWindow(ListeningMode.FOLLOW_UP, plan.delayMs, closeOnly = true)
@@ -1379,7 +1904,7 @@ class Stage(
     private fun scheduleListenTimer(window: ListeningWindow) {
         window.timer?.cancel()
         window.timer = scheduler.schedule(window.windowMs) {
-            synchronized(lock) { if (listening === window) closeListening() }
+            locked { if (listening === window) closeListening() }
         }
     }
 
@@ -1388,7 +1913,12 @@ class Stage(
         listening = null
         window.timer?.cancel()
         window.timer = null
-        reportListening(ListeningOutput.Close)
+        if (heldPhrases.isNotEmpty() && !callBusy()) {
+            reportListening(ListeningOutput.Cancel)
+            flushHeld()
+        }
+        closeAfterPhrase = activeSpeech?.protectedPhrase != null
+        if (!closeAfterPhrase) reportListening(ListeningOutput.Close)
         notifyQuestionWindowClosed(window)
     }
 
@@ -1430,7 +1960,7 @@ class Stage(
         if (pending.dialed || pending.batch !== batch) return
         pending.enqueueDeadline?.cancel()
         pending.enqueueDeadline = scheduler.schedule(AssistantBudgets.CALL_DIAL_DEADLINE_MS) {
-            synchronized(lock) { onAnnouncementStalled(pending) }
+            locked { onAnnouncementStalled(pending) }
         }
     }
 
@@ -1444,7 +1974,7 @@ class Stage(
     private fun armAudioDeadline(pending: PendingCall) {
         pending.audioDeadline?.cancel()
         pending.audioDeadline = scheduler.schedule(AssistantBudgets.CALL_DIAL_DEADLINE_MS) {
-            synchronized(lock) { dialNow(pending) }
+            locked { dialNow(pending) }
         }
     }
 
@@ -1453,8 +1983,13 @@ class Stage(
         pending.dialed = true
         pending.cancelTimers()
         if (pendingCall === pending) pendingCall = null
+        // Set before dialling: a synchronous dialer may report the failure that clears it.
+        dialSettlesAtMs = clock() + DIAL_SETTLE_MS
         val attempt = isolated("call dialer") { callDialer.dial(pending.request) }
-        if (attempt == null) queueEvent(StageEvents.callFailed(pending.request, REASON_DIAL_FAILED))
+        if (attempt == null) {
+            dialSettlesAtMs = 0L
+            queueEvent(StageEvents.callFailed(pending.request, REASON_DIAL_FAILED))
+        }
     }
 
     private fun announcementName(pending: PendingCall): String = pending.announcement?.name ?: pending.request.name
@@ -1463,6 +1998,19 @@ class Stage(
 
     private fun isListOrConfirmation(kind: VisibleCardKind): Boolean =
         kind == VisibleCardKind.LIST || kind == VisibleCardKind.CONFIRMATION
+
+    /**
+     * True when this card shows phone calendar content (D-1): event entity, event list and
+     * calendar-write confirmation cards, plus the leave, briefing and running-late cards built
+     * from calendar-derived initiatives. Those initiative producers keep these id prefixes.
+     */
+    private fun CardSpec.isCalendarDerived(): Boolean = when (this) {
+        is EntityCard -> subject == EntityCardSubject.EVENT || ref.kind == EntityKind.EVENT
+        is ListCard -> rows.any { row -> (row as? ListCardRow.Ref)?.ref?.kind == EntityKind.EVENT }
+        is ConfirmationCard ->
+            action == SensitiveActionKind.CALENDAR_WRITE || id.startsWith(LATE_CARD_ID_PREFIX)
+        is InfoCard -> id.startsWith(LEAVE_CARD_ID_PREFIX) || id.startsWith(BRIEFING_CARD_ID_PREFIX)
+    }
 
     /**
      * True while a list or confirmation card is on screen: a Stage card, a pending candidate about
@@ -1489,6 +2037,18 @@ class Stage(
         const val TAG = "AssistantStage"
         const val MAX_SPOKEN_OPTIONS = 3
         const val MAX_TURN_SESSIONS = 16
+
+        /** How often the waiting app phrases are looked at when nothing releases them. */
+        const val HELD_PHRASE_RECHECK_MS = 60_000L
+
+        /** Longest a waiting app phrase is still useful, not counting time spent in calls. */
+        const val HELD_PHRASE_MAX_AGE_MS = 5 * 60_000L
+
+        /** How long the phone may take to report a call just dialled. */
+        const val DIAL_SETTLE_MS = 15_000L
+        const val LEAVE_CARD_ID_PREFIX = "leave-card-"
+        const val BRIEFING_CARD_ID_PREFIX = "briefing-card-"
+        const val LATE_CARD_ID_PREFIX = "late-card-"
         const val REASON_AUDIO_DID_NOT_START = "audio did not start"
         const val REASON_PERMISSION_DENIED = "permission denied"
         const val REASON_DIAL_FAILED = "dial failed"

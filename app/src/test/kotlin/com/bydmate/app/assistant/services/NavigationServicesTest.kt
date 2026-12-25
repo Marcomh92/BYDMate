@@ -229,7 +229,14 @@ class NavigationServicesTest {
         val travel: PlaceTravelTime = mockk()
         val assessor: RangeAssessor = mockk()
         val settings: AssistantSettings = mockk()
-        val service = TravelTimeService(location, geocode, travel, assessor, settings)
+        val zone: java.time.ZoneId = java.time.ZoneId.of("Europe/Amsterdam")
+
+        /** Phone now: Monday 2026-12-21 09:00 in Amsterdam. */
+        val phoneNowMs: Long = java.time.ZonedDateTime.of(2026, 12, 21, 9, 0, 0, 0, zone).toInstant().toEpochMilli()
+        val service = TravelTimeService(
+            location, geocode, travel, assessor, settings,
+            com.bydmate.app.assistant.testkit.FakePhoneTimeSource.of({ phoneNowMs }, zone),
+        )
 
         init {
             coEvery { settings.googleMapsApiKey() } returns ""
@@ -296,6 +303,23 @@ class NavigationServicesTest {
                 TravelTimeRequest(RouteDestination.Text("Somewhere ambiguous", "Somewhere ambiguous")),
             ),
         )
+    }
+
+    @Test
+    fun `D10 only a departure still ahead on the phone clock is sent, in the phone's zone`() = runTest {
+        val f = TravelFixture()
+        val departures = mutableListOf<Long?>()
+        coEvery { f.travel.estimate(any(), any(), any(), any()) } coAnswers {
+            departures += arg<Long?>(3)
+            TravelEstimate(seconds = 900, meters = 12_000, basis = TravelBasis.TRAFFIC_AWARE)
+        }
+        val destination = RouteDestination.Coordinates(52.0, 5.1, "Somewhere")
+
+        f.service.estimate(TravelTimeRequest(destination, departAt = "08:00"))
+        f.service.estimate(TravelTimeRequest(destination, departAt = "10:00"))
+        f.service.estimate(TravelTimeRequest(destination, departureEpochMs = f.phoneNowMs - 60_000L))
+
+        assertEquals(listOf(null, f.phoneNowMs + 3_600_000L, null), departures)
     }
 
     @Test

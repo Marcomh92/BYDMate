@@ -1,6 +1,8 @@
 # Execution plan — Assistant v3: phone link, calendar, reminders, messages, calls, proactive assistant
 
-Status: PLANNED, revision 4. This is the design; nothing is implemented yet. Date: 2026-12-23.
+Status: IMPLEMENTED (code complete on the uncommitted tree over `ad2bea62` "Assistant v3", including the production-readiness round). Date: 2026-12-23; implemented 2026-12-24.
+
+**Implementation status.** The design in this plan is implemented. The production-readiness round (`plans/assistant-v3-production-readiness-plan.md`, units W-01..W-26) corrected the design rules D-1..D-16 (that plan wins where the two differ), added the bench/lab, the strict fake phone, golden readiness tests and named readiness suites, and fixed the older open bugs the plan listed (W-20). The unit table in §6.1 carries the status of every unit. Recorded 2026-12-24: the W-21 screenshot sweep (53 PNGs, recorded gaps, visual sign-off of the SettingRows fix), the W-22 on-emulator bench lab (7/7 scenarios PASS, baseline `ad2bea62`), the W-22 release-over-previous upgrade (fork.1/538 → fork.3/540 over DB 25→26) and the W-26 release (`5.0.0-fork.3`, versionCode 540, bench-class-free). Still pending and **not** claimed anywhere: the user-run car/phone gates G5 (head-unit spike, tooling repaired by W-25), G6 (link on the car), G7 (live paid eval) and G8 (on-car acceptance). No gate is recorded as passed.
 
 **What revision 4 changes.** The plan was checked against the project as it is now, after the v2 implementation and 11 later commits (`git log 70c8960b..27e7cd20`). Every finding and its fix is listed in Section 15. The ones that change the design:
 - SYSTEM turns are denied sensitive tools, memory writes and default cards explicitly. v2's gate didn't deny them.
@@ -1576,48 +1578,48 @@ Notation: `→` tool, «…» spoken by the model, ‹…› spoken by the app, 
 | ID | Unit | Owner | Size | Depends on | Status |
 |---|---|---|---|---|---|
 | P8-S1a, P8-S1b | Moved to the phone project (Section 14) | – | – | – | moved |
-| P8-S2 | Head-unit spike: speech and mic during ringing and calls, navigation-guidance detection, audio mode during HFP calls, ignition and quickboot timeline (EV, plus DM-i if available), TTS-ready time, Keystore AES-GCM key generation and use, clock and zone after quickboot, PBAP call history (`ich`/`och`/`mch`), seat-belt encoding, sleep when off, RFCOMM next to PBAP, own TTS versus guidance; plus v2's open on-car checks | code-implementer + user + main agent | S | – | pending |
-| G5 | Spike gate: record the results (Section 11) and adjust the units | main agent + user | S | P8-S2 | pending |
-| P8-U5 | Tool framework extensions (per-action policy threaded through the executor, result-level taint, `RequiredWhen`, capability availability from persisted state, no tools and no memory writes for SYSTEM), all v3 `AssistantSettings` keys incl. `MODEL_FACING_KEYS`, the `TurnTrace` event API and redaction list | code-implementer | M | v2 G4 | pending |
-| P8-U6 | v3 phrase catalogs (12 languages), the `AnswerMatcher` vocabulary, outgoing message templates, one-time-code keywords | code-implementer | M | v2 G4 | pending |
-| P8-U1 | Initiative core: SYSTEM turns (recorded template turns, attributes, no driver activity), the BUG-021 item 1 fix, initiatives, hold rules, rate limits, delivery, the Stage app-question window; `CarSignalsFeed` (the single `TrackingService` hook), `IgnitionSource` (`driveReady`, `powered`), signal ports and implementations | code-implementer | L | P8-U5, P8-U6, P8-U3 | pending |
-| P8-U2 | Proposals and `confirm`: the v2 `Proposal` model extended, the `ProposalRegistry` index, AV-17 rules per kind, the SYSTEM denial in the gate, the BUG-021 item 3 fix, idempotency keys, confirmation templates, CARD_ACTION execution, app phrases | code-implementer | M | P8-U5, P8-U6 | pending |
-| P8-U3 | Notification strip: window, `Notifier`/`StripSpec`, Stage coordination, `VoiceEarcon.chime()`, ring, queueing, live overlap checks against the pill and card, the `ScreenState` strip entry | code-implementer | M | v2 G4 | pending |
-| P8-U4 | New entity kinds (every exhaustive `when`), context and events, context hygiene, digest exclusion, link content kept out of transcripts, the journal and earlier-today, default cards (none in SYSTEM turns), `show_card`/`show_list` ref kinds, rows and cards for `e`, `r`, `t` | code-implementer | M | P8-U1, P8-U2 | pending |
-| P8-T1 | Tests P8 (virtual time; `FakeCarSignals`, `FakeAudioActivity`; persistence sentinel scan) | test-creator | L | P8-U1..U6 | pending |
-| P9-U1 | Contract client, car role (`phonelink/protocol/`): LP.3–LP.8 framing, envelope, crypto, `CarPairing`, `CarHandshake`, `CarSession`, contract names and limits | code-implementer | M | – | pending |
+| P8-S2 | Head-unit spike: speech and mic during ringing and calls, navigation-guidance detection, audio mode during HFP calls, ignition and quickboot timeline (EV, plus DM-i if available), TTS-ready time, Keystore AES-GCM key generation and use, clock and zone after quickboot, PBAP call history (`ich`/`och`/`mch`), seat-belt encoding, sleep when off, RFCOMM next to PBAP, own TTS versus guidance; plus v2's open on-car checks | code-implementer + user + main agent | S | – | pending (user-run gate; spike tooling repaired by readiness W-25) |
+| G5 | Spike gate: record the results (Section 11) and adjust the units | main agent + user | S | P8-S2 | pending (user-run gate) |
+| P8-U5 | Tool framework extensions (per-action policy threaded through the executor, result-level taint, `RequiredWhen`, capability availability from persisted state, no tools and no memory writes for SYSTEM), all v3 `AssistantSettings` keys incl. `MODEL_FACING_KEYS`, the `TurnTrace` event API and redaction list | code-implementer | M | v2 G4 | implemented |
+| P8-U6 | v3 phrase catalogs (12 languages), the `AnswerMatcher` vocabulary, outgoing message templates, one-time-code keywords | code-implementer | M | v2 G4 | implemented |
+| P8-U1 | Initiative core: SYSTEM turns (recorded template turns, attributes, no driver activity), the BUG-021 item 1 fix, initiatives, hold rules, rate limits, delivery, the Stage app-question window; `CarSignalsFeed` (the single `TrackingService` hook), `IgnitionSource` (`driveReady`, `powered`), signal ports and implementations | code-implementer | L | P8-U5, P8-U6, P8-U3 | implemented |
+| P8-U2 | Proposals and `confirm`: the v2 `Proposal` model extended, the `ProposalRegistry` index, AV-17 rules per kind, the SYSTEM denial in the gate, the BUG-021 item 3 fix, idempotency keys, confirmation templates, CARD_ACTION execution, app phrases | code-implementer | M | P8-U5, P8-U6 | implemented |
+| P8-U3 | Notification strip: window, `Notifier`/`StripSpec`, Stage coordination, `VoiceEarcon.chime()`, ring, queueing, live overlap checks against the pill and card, the `ScreenState` strip entry | code-implementer | M | v2 G4 | implemented |
+| P8-U4 | New entity kinds (every exhaustive `when`), context and events, context hygiene, digest exclusion, link content kept out of transcripts, the journal and earlier-today, default cards (none in SYSTEM turns), `show_card`/`show_list` ref kinds, rows and cards for `e`, `r`, `t` | code-implementer | M | P8-U1, P8-U2 | implemented |
+| P8-T1 | Tests P8 (virtual time; `FakeCarSignals`, `FakeAudioActivity`; persistence sentinel scan) | test-creator | L | P8-U1..U6 | implemented |
+| P9-U1 | Contract client, car role (`phonelink/protocol/`): LP.3–LP.8 framing, envelope, crypto, `CarPairing`, `CarHandshake`, `CarSession`, contract names and limits | code-implementer | M | – | implemented |
 | P9-U2 | Moved to the phone project (Section 14) | – | – | – | moved |
-| P9-U3 | Head-unit `phonelink/`: connection manager, `BtChannelArbiter`, `BLUETOOTH_ADMIN`, client, pairing UI, `LinkState`, `LinkCapabilities`, clock offset, error mapping, `LinkTrace`, backup exclusions, AV-16 clearing, `FakePhoneSource` injector | code-implementer | L | P9-U1, G5, v2 G4 | pending |
-| P9-U4 | Release hardening: `UpdateChecker` exact-name asset match (`BYDMate-v<version>.apk`) and English exception texts | code-implementer | S | – | pending |
-| P9-R1 | Security review of P9-U1 and P9-U3 against the contract (crypto, pairing, key storage, replay, pre-auth limits, data minimization) | code-reviewer | S | P9-U1, P9-U3 | pending |
-| P9-T1 | Tests P9: the LP.14 vectors and car-role tests, `FakePhoneServer`, the connection state machine, error mapping, `UpdateChecker` asset selection | test-creator | L | P9-U1, P9-U3, P9-U4 | pending |
-| G6 | Link on the car with a phone running a contract v1.0 phone app: pairing, 10 starts (reconnect p90 ≤ 10 s), a 2-hour drive with the phone screen off | user + main agent | S | P9-T1, P9-R1 | pending |
+| P9-U3 | Head-unit `phonelink/`: connection manager, `BtChannelArbiter`, `BLUETOOTH_ADMIN`, client, pairing UI, `LinkState`, `LinkCapabilities`, clock offset, error mapping, `LinkTrace`, backup exclusions, AV-16 clearing, `FakePhoneSource` injector | code-implementer | L | P9-U1, G5, v2 G4 | implemented |
+| P9-U4 | Release hardening: `UpdateChecker` exact-name asset match (`BYDMate-v<version>.apk`) and English exception texts | code-implementer | S | – | implemented |
+| P9-R1 | Security review of P9-U1 and P9-U3 against the contract (crypto, pairing, key storage, replay, pre-auth limits, data minimization) | code-reviewer | S | P9-U1, P9-U3 | implemented |
+| P9-T1 | Tests P9: the LP.14 vectors and car-role tests, `FakePhoneServer`, the connection state machine, error mapping, `UpdateChecker` asset selection | test-creator | L | P9-U1, P9-U3, P9-U4 | implemented |
+| G6 | Link on the car with a phone running a contract v1.0 phone app: pairing, 10 starts (reconnect p90 ≤ 10 s), a 2-hour drive with the phone screen off | user + main agent | S | P9-T1, P9-R1 | pending (user-run gate) |
 | P10-U1 | Moved to the phone project (Section 14) | – | – | – | moved |
-| P10-U2 | Head unit: calendar capability (service and cache, `calendar`/`calendar_change`, `choose_calendar`, detail levels, `e` refs in `DestinationResolver`/`NavigateTool`/`TravelTimeTool`/`GeocodeChain`/`RouteStarter`, leave-by, clock rules) | code-implementer | L | P8-U2, P8-U4 | pending |
-| P10-U3 | Reminders core: Room 25→26, store and backup part, `ReminderEngine` on `CarSignalsFeed` with the shared detectors, `RecurrenceEvaluator`, arming rules, never-dropped delivery, time reminders via calendar + index + store-and-forward, `reminders` tool | code-implementer | L | P8-U1, P8-U2, P8-U4 | pending |
-| P10-U4 | Reminders tab on Automations | code-implementer | M | P10-U3 | pending |
-| P10-U5 | (optional) Automation trigger kinds `car_start`, `place_approach`, `park` | code-implementer | M | P10-U3 | pending |
+| P10-U2 | Head unit: calendar capability (service and cache, `calendar`/`calendar_change`, `choose_calendar`, detail levels, `e` refs in `DestinationResolver`/`NavigateTool`/`TravelTimeTool`/`GeocodeChain`/`RouteStarter`, leave-by, clock rules) | code-implementer | L | P8-U2, P8-U4 | implemented |
+| P10-U3 | Reminders core: Room 25→26, store and backup part, `ReminderEngine` on `CarSignalsFeed` with the shared detectors, `RecurrenceEvaluator`, arming rules, never-dropped delivery, time reminders via calendar + index + store-and-forward, `reminders` tool | code-implementer | L | P8-U1, P8-U2, P8-U4 | implemented |
+| P10-U4 | Reminders tab on Automations | code-implementer | M | P10-U3 | implemented |
+| P10-U5 | (optional) Automation trigger kinds `car_start`, `place_approach`, `park` | code-implementer | M | P10-U3 | skipped (readiness decision O-5: not built) |
 | P10-U6 | Moved to the phone project (Section 14) | – | – | – | moved |
-| P10-T1 | Tests P10 (GPS-track approach tests, migration, backup round-trip, RRULE and DST, idempotent writes, clock skew) | test-creator | L | P10-U2..U4 | pending |
-| P10-T2 | Tests for P10-U5, when it runs | test-creator | M | P10-U5 | pending |
+| P10-T1 | Tests P10 (GPS-track approach tests, migration, backup round-trip, RRULE and DST, idempotent writes, clock skew) | test-creator | L | P10-U2..U4 | implemented |
+| P10-T2 | Tests for P10-U5, when it runs | test-creator | M | P10-U5 | skipped (P10-U5 not built, O-5) |
 | P11-U1 | Moved to the phone project (Section 14) | – | – | – | moved |
-| P11-U2 | Head unit: messages service, strip binding via `Notifier`, read-out (voice choice, the forced-local route, code masking, no phrase cache), "Reply?" flow, events and context, the restart rule, `link:` contact keys, `messages`/`send_message` (`multiple`, `choose_number`, group naming), routing, text policy, taint | code-implementer | L | P8-U1..U4 | pending |
-| P11-T1 | Tests P11 | test-creator | L | P11-U2 | pending |
+| P11-U2 | Head unit: messages service, strip binding via `Notifier`, read-out (voice choice, the forced-local route, code masking, no phrase cache), "Reply?" flow, events and context, the restart rule, `link:` contact keys, `messages`/`send_message` (`multiple`, `choose_number`, group naming), routing, text policy, taint | code-implementer | L | P8-U1..U4 | implemented |
+| P11-T1 | Tests P11 | test-creator | L | P11-U2 | implemented |
 | P12-U1 | Moved to the phone project (Section 14) | – | – | – | moved |
-| P12-U2 | Head unit: call history (link + PBAP `ich.vcf`/`och.vcf`/`mch.vcf`), `call_history` in `capabilities/phone/`, missed-call strip via `Notifier`, incoming announcer with `AnswerMatcher`, `CallStatePort`, call events | code-implementer | L | P8-U1, P8-U3, P8-U4 | pending |
-| P12-T1 | Tests P12 | test-creator | M | P12-U2 | pending |
-| P13-U0 | `WeatherClient` hourly forecast and port extension | code-implementer | S | v2 G4 | pending |
-| P13-U1 | Briefing (composer, untrusted data block, composed SYSTEM turn with template fallback, card) | code-implementer | M | P10-U2, P10-U3, P13-U0 | pending |
-| P13-U2 | Leave-time and running late (monitors, offers, app-created proposals with localized text) | code-implementer | M | P10-U2, P11-U2, P12-U2 | pending |
-| P13-U3 | Trip companion (break, closing time, destination weather, arrival summary from the live trip) | code-implementer | M | P8-U1, P13-U0 | pending |
-| P13-T1 | Tests P13 (virtual-time scenarios S59–S68) | test-creator | M | P13-U0..U3 | pending |
-| P14-U1 | Settings UI for Section 4.13 (except Phone link and the Reminders tab), search index, Phone link setup steps incl. the write-calendar choice | code-implementer | L | P9-U3, P10-U2, P11-U2, P12-U2, P13-U1..U3 | pending |
-| P14-U2 | Prompt and descriptions (Appendix D per capability, Appendix A wording), tool budget 20 → 26 KB and System[0] 4,608 → 6,144 bytes (guards changed together) | main agent + code-implementer | M | P10-U2, P10-U3, P11-U2, P12-U2 | pending |
-| P14-U3 | Golden scenarios S31–S80, live cases in `eval/EvalCases.kt`, plus guard extensions (no-Cyrillic, budget subsets, architecture, persistence scan) | test-creator | L | P14-U2 | pending |
-| P14-U4 | Live eval v3: a `v3` mode in `scripts/agent-eval.sh`, new cases, plus an S1–S30 regression on the default and comparison models | test-creator + main agent | M | P14-U2 | pending |
-| G7 | Gate: golden 100 %; live ≥ 90 % overall with no case below 80 %; S1–S30 within 5 points of G3 | main agent + user | S | P14-U3, P14-U4 | pending |
-| P14-U5 | On-car and on-phone acceptance (G8) | user + main agent | M | G7, G6 | pending |
-| P14-U6 | Docs (ADR-021/022/023, `LINK_PROTOCOL.md`, features, architecture, glossary, testing, patterns, automation, performance, README "Data & Network", VOICE_COMMANDS, CHANGELOG, ADR-009 D9) | main agent / general-purpose | M | P14-U5 | pending |
+| P12-U2 | Head unit: call history (link + PBAP `ich.vcf`/`och.vcf`/`mch.vcf`), `call_history` in `capabilities/phone/`, missed-call strip via `Notifier`, incoming announcer with `AnswerMatcher`, `CallStatePort`, call events | code-implementer | L | P8-U1, P8-U3, P8-U4 | implemented |
+| P12-T1 | Tests P12 | test-creator | M | P12-U2 | implemented |
+| P13-U0 | `WeatherClient` hourly forecast and port extension | code-implementer | S | v2 G4 | implemented |
+| P13-U1 | Briefing (composer, untrusted data block, composed SYSTEM turn with template fallback, card) | code-implementer | M | P10-U2, P10-U3, P13-U0 | implemented |
+| P13-U2 | Leave-time and running late (monitors, offers, app-created proposals with localized text) | code-implementer | M | P10-U2, P11-U2, P12-U2 | implemented |
+| P13-U3 | Trip companion (break, closing time, destination weather, arrival summary from the live trip) | code-implementer | M | P8-U1, P13-U0 | implemented |
+| P13-T1 | Tests P13 (virtual-time scenarios S59–S68) | test-creator | M | P13-U0..U3 | implemented |
+| P14-U1 | Settings UI for Section 4.13 (except Phone link and the Reminders tab), search index, Phone link setup steps incl. the write-calendar choice | code-implementer | L | P9-U3, P10-U2, P11-U2, P12-U2, P13-U1..U3 | implemented |
+| P14-U2 | Prompt and descriptions (Appendix D per capability, Appendix A wording), tool budget 20 → 26 KB and System[0] 4,608 → 6,144 bytes (guards changed together) | main agent + code-implementer | M | P10-U2, P10-U3, P11-U2, P12-U2 | implemented |
+| P14-U3 | Golden scenarios S31–S80, live cases in `eval/EvalCases.kt`, plus guard extensions (no-Cyrillic, budget subsets, architecture, persistence scan) | test-creator | L | P14-U2 | implemented |
+| P14-U4 | Live eval v3: a `v3` mode in `scripts/agent-eval.sh`, new cases, plus an S1–S30 regression on the default and comparison models | test-creator + main agent | M | P14-U2 | implemented (harness); live run pending (G7) |
+| G7 | Gate: golden 100 %; live ≥ 90 % overall with no case below 80 %; S1–S30 within 5 points of G3 | main agent + user | S | P14-U3, P14-U4 | pending (user-run gate) |
+| P14-U5 | On-car and on-phone acceptance (G8) | user + main agent | M | G7, G6 | pending (user-run gate) |
+| P14-U6 | Docs (ADR-021/022/023, `LINK_PROTOCOL.md`, features, architecture, glossary, testing, patterns, automation, performance, README "Data & Network", VOICE_COMMANDS, CHANGELOG, ADR-009 D9) | main agent / general-purpose | M | P14-U5 | implemented |
 
 **Parallel lanes** (v2's baseline is met; see Section 6.0):
 - At once: P8-S2 ∥ P9-U1 ∥ P9-U4 ∥ P8-U5 ∥ P8-U6 ∥ P8-U3 ∥ P13-U0.
@@ -3474,6 +3476,8 @@ phone → car: secure frame 5, plaintext JSON:
 Contract block SHA-256 (LP.13): `d397cf5cb6d7a157c979b6dc9f0efb796066ac11f8c729b981f88426f30089f3`
 
 ## Appendix D — System[0] additions (P14-U2 finalizes the wording)
+
+**OPN-7 (closed in implementation).** The shipped wording below was shortened in code to fit the 6,144-byte System[0] ceiling (widest variant measured 6,137 bytes; guard in `System0BudgetRound3Test`). The current, binding text is the per-capability Appendix D section built in `app/src/main/kotlin/com/bydmate/app/assistant/core/ContextAssembler.kt` — this appendix is the design source, not a verbatim copy of the shipped prompt. The readiness plan's D-rules do not change the confirmation convention stated here; D-5/D-6/D-7 (window from question end, pending write, say what will be written) are enforced in `assistant/safety/` and `assistant/voice/`, not in prompt wording.
 
 ```
 Your day and phone (included when the calendar, messages or call history are available)

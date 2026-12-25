@@ -12,7 +12,7 @@
     <string name="settings_phonelink_error_pair_again" tools:ignore="MissingTranslation">Your phone no longer knows this car. Pair again</string>
     <string name="settings_phonelink_error_update_phone" tools:ignore="MissingTranslation">Update BYDMate Link on your phone</string>
     <string name="settings_phonelink_error_keystore" tools:ignore="MissingTranslation">Secure storage is unavailable on this unit. Pairing is not possible</string>
-    <string name="settings_phonelink_setup_auto_start" tools:ignore="MissingTranslation">Open BYDMate Link on your phone and finish its setup</string>
+    <string name="settings_phonelink_setup_auto_start" tools:ignore="MissingTranslation">BYDMate Link can’t start by itself yet. Open it on your phone and finish its setup</string>
     <string name="settings_phonelink_setup_notification" tools:ignore="MissingTranslation">Allow notification access in BYDMate Link to receive messages</string>
     <string name="settings_phonelink_reconnect" tools:ignore="MissingTranslation">Reconnect</string>
 
@@ -41,7 +41,7 @@
     <string name="settings_phonelink_pair_button" tools:ignore="MissingTranslation">Pair</string>
     <string name="settings_phonelink_pair_refresh" tools:ignore="MissingTranslation">Refresh list</string>
     <string name="settings_phonelink_pair_list_title" tools:ignore="MissingTranslation">Phone list</string>
-    <string name="settings_phonelink_pair_no_devices" tools:ignore="MissingTranslation">No bonded phones found</string>
+    <string name="settings_phonelink_pair_no_devices" tools:ignore="MissingTranslation">No phones paired over Bluetooth yet. Pair your phone in the car\'s Bluetooth settings first.</string>
     <string name="settings_phonelink_pair_code_title" tools:ignore="MissingTranslation">Compare the codes</string>
     <string name="settings_phonelink_pair_code_hint" tools:ignore="MissingTranslation">Tap “Codes match” when your phone shows the same code</string>
     <string name="settings_phonelink_pair_confirm" tools:ignore="MissingTranslation">Codes match</string>
@@ -52,11 +52,9 @@
     <string name="settings_phonelink_pair_fail_failed" tools:ignore="MissingTranslation">Pairing failed. Try again</string>
     <string name="settings_phonelink_pair_fail_version" tools:ignore="MissingTranslation">Update BYDMate Link on your phone</string>
     <string name="settings_phonelink_pair_again" tools:ignore="MissingTranslation">Try again</string>
-
-    <string name="settings_phonelink_calendar_header" tools:ignore="MissingTranslation">Calendar for new events</string>
-    <string name="settings_phonelink_calendar_hint" tools:ignore="MissingTranslation">Pick the calendar that gets new events. You can also choose it at the first event.</string>
-    <string name="settings_phonelink_calendar_selected" tools:ignore="MissingTranslation">Selected</string>
-    <string name="settings_phonelink_calendar_unavailable" tools:ignore="MissingTranslation">Connect your phone to see its calendars</string>
+    <string name="settings_phonelink_pair_waiting" tools:ignore="MissingTranslation">Waiting for the phone…</string>
+    <string name="settings_phonelink_paired" tools:ignore="MissingTranslation">Phone paired: %1$s</string>
+    <string name="settings_phonelink_pair_done" tools:ignore="MissingTranslation">Done</string>
 
     <string name="settings_phonelink_unpair_header" tools:ignore="MissingTranslation">Unpair</string>
     <string name="settings_phonelink_unpair_title" tools:ignore="MissingTranslation">Unpair phone</string>
@@ -64,6 +62,48 @@
     <string name="settings_phonelink_unpair_button" tools:ignore="MissingTranslation">Unpair</string>
     <string name="settings_phonelink_unpair_hint_local" tools:ignore="MissingTranslation">Also remove the car in BYDMate Link on your phone</string>
     <string name="settings_phonelink_unpair_hint_done" tools:ignore="MissingTranslation">Phone unpaired</string>
+    <string name="settings_phonelink_unpair_confirm_title" tools:ignore="MissingTranslation">Unpair phone?</string>
+    <string name="settings_phonelink_unpair_confirm_text" tools:ignore="MissingTranslation">The pairing key on the car will be deleted. You will need to pair the phone again to restore the link.</string>
+
+    <string name="settings_phonelink_problem_keystore" tools:ignore="MissingTranslation">The car could not unlock its stored pairing key. Try pairing again.</string>
+    <string name="settings_phonelink_problem_unknown_peer" tools:ignore="MissingTranslation">This car no longer knows that phone. Pair them again.</string>
+    <string name="settings_phonelink_problem_bad_proof" tools:ignore="MissingTranslation">The phone could not prove it is the paired phone. Pair them again.</string>
+    <string name="settings_phonelink_problem_version" tools:ignore="MissingTranslation">The phone app and the car app versions do not match. Update the app on one of them.</string>
+    <string name="settings_phonelink_problem_commit_mismatch" tools:ignore="MissingTranslation">The pairing confirmation did not match. Start pairing again.</string>
+    <string name="settings_phonelink_problem_invalid_key" tools:ignore="MissingTranslation">The phone sent an unusable pairing key. Start pairing again.</string>
+    <string name="settings_phonelink_problem_user_rejected" tools:ignore="MissingTranslation">Pairing was rejected on the phone.</string>
+    <string name="settings_phonelink_problem_bad_confirm" tools:ignore="MissingTranslation">The pairing confirmation was wrong. Start pairing again.</string>
+    <string name="settings_phonelink_problem_not_in_pairing_mode" tools:ignore="MissingTranslation">BYDMate Link is not on its pairing screen. Open it on the phone and try again.</string>
+    <string name="settings_phonelink_problem_peer_refused" tools:ignore="MissingTranslation">The phone refused to link. Open BYDMate Link on the phone and try again.</string>
+    <string name="settings_phonelink_problem_protocol_error" tools:ignore="MissingTranslation">The phone and the car app did not understand each other. Update the app on both.</string>
+    <string name="settings_phonelink_problem_protocol_violation" tools:ignore="MissingTranslation">The phone sent something the car app did not understand. Update the app on the phone.</string>
+    <string name="settings_phonelink_problem_timeout" tools:ignore="MissingTranslation">The phone did not answer in time. Keep it near the car and try again.</string>
+    <string name="settings_phonelink_problem_connect_failed" tools:ignore="MissingTranslation">The phone could not be reached. Check that it is near and ready to connect.</string>
+    <string name="settings_phonelink_problem_pair_failed" tools:ignore="MissingTranslation">Pairing with the phone failed. Try again.</string>
+    <string name="settings_phonelink_problem_cancelled" tools:ignore="MissingTranslation">Pairing was cancelled.</string>
+    <string name="settings_phonelink_problem_transport" tools:ignore="MissingTranslation">The connection to the phone dropped. Keep the phone near the car; it reconnects on its own.</string>
+    <string name="settings_phonelink_problem_closed" tools:ignore="MissingTranslation">The connection to the phone dropped. Keep the phone near the car; it reconnects on its own.</string>
+    <string name="settings_phonelink_problem_transport_closed" tools:ignore="MissingTranslation">The connection to the phone dropped. Keep the phone near the car; it reconnects on its own.</string>
+    <string name="settings_phonelink_problem_write_failed" tools:ignore="MissingTranslation">A message to the phone could not be sent. Try again.</string>
+    <string name="settings_phonelink_problem_write_timeout" tools:ignore="MissingTranslation">A message to the phone could not be sent in time. Try again.</string>
+    <string name="settings_phonelink_problem_hello_failed" tools:ignore="MissingTranslation">The phone refused the session. Open BYDMate Link on the phone and try again.</string>
+    <string name="settings_phonelink_problem_liveness_timeout" tools:ignore="MissingTranslation">The phone stopped answering. Keep it near the car; the car reconnects on its own.</string>
+    <string name="settings_phonelink_problem_closed_locally" tools:ignore="MissingTranslation">The car closed the connection to the phone.</string>
+    <string name="settings_phonelink_problem_old_phone" tools:ignore="MissingTranslation">The phone app is too old for this car app. Update BYDMate Link on the phone.</string>
+    <string name="settings_phonelink_problem_unpaired" tools:ignore="MissingTranslation">The phone is no longer paired with the car. Pair them again.</string>
+    <string name="settings_phonelink_problem_replaced" tools:ignore="MissingTranslation">Another phone replaced this one as the linked phone.</string>
+    <string name="settings_phonelink_problem_shutdown" tools:ignore="MissingTranslation">The phone is shutting down, so the link closed. It reconnects on its own.</string>
+    <string name="settings_phonelink_problem_no_session" tools:ignore="MissingTranslation">The phone is not connected. Try again when it reconnects.</string>
+    <string name="settings_phonelink_problem_no_sim" tools:ignore="MissingTranslation">The phone has no SIM card. Check the SIM in the phone and try again.</string>
+    <string name="settings_phonelink_problem_radio_off" tools:ignore="MissingTranslation">The phone\'s radio is off, for example in airplane mode. Turn it on and try again.</string>
+    <string name="settings_phonelink_problem_frame_error" tools:ignore="MissingTranslation">The phone sent something unreadable. The car reconnects on its own.</string>
+    <string name="settings_phonelink_problem_io_error" tools:ignore="MissingTranslation">The phone sent something unreadable. The car reconnects on its own.</string>
+    <string name="settings_phonelink_problem_malformed_push" tools:ignore="MissingTranslation">The phone sent something unreadable. The car reconnects on its own.</string>
+    <string name="settings_phonelink_problem_bad_response" tools:ignore="MissingTranslation">The phone sent something unreadable. The car reconnects on its own.</string>
+    <string name="settings_phonelink_problem_invalid_settings" tools:ignore="MissingTranslation">The car\'s message settings could not be sent to the phone.</string>
+    <string name="settings_phonelink_problem_notification_access" tools:ignore="MissingTranslation">Notification access is off on the phone. Allow it in BYDMate Link on the phone.</string>
+    <string name="settings_phonelink_problem_no_permission" tools:ignore="MissingTranslation">The phone needs a permission for this. Allow it in BYDMate Link on the phone.</string>
+    <string name="settings_phonelink_problem_unknown" tools:ignore="MissingTranslation">The connection to the phone had a problem. The car keeps trying on its own.</string>
 
     <string name="settings_phonelink_debug_header" tools:ignore="MissingTranslation">Debug</string>
     <string name="settings_phonelink_debug_tcp" tools:ignore="MissingTranslation">Debug TCP link (127.0.0.1:47820)</string>

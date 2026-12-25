@@ -1,10 +1,10 @@
 package com.bydmate.app.assistant.core
 
-import com.bydmate.app.assistant.entities.Entity
 import com.bydmate.app.assistant.entities.EntityRef
 import com.bydmate.app.assistant.entities.EntityStore
 import com.bydmate.app.assistant.llm.LlmMessage
 import com.bydmate.app.assistant.llm.LlmToolCall
+import com.bydmate.app.assistant.llm.contentOrigin
 import com.bydmate.app.assistant.safety.ActionTarget
 import org.json.JSONObject
 
@@ -105,25 +105,31 @@ class Compactor {
 
         private fun onMessage(history: List<LlmMessage>, index: Int, message: LlmMessage) {
             when (message) {
-                is LlmMessage.User -> onUser(message.content)
+                is LlmMessage.User -> onUser(message)
                 is LlmMessage.Assistant -> onAssistant(history, index, message)
                 is LlmMessage.Tool -> onTool(message)
                 else -> Unit
             }
         }
 
-        private fun onUser(content: String) {
-            val driver = driverText(content) ?: return
+        private fun onUser(message: LlmMessage.User) {
+            val driver = driverText(message.content) ?: return
             flush()
             pendingDriver = driver
-            phoneContent = systemTriggerIsLinkContent(content)
+            val origin = message.contentOrigin
+            if (origin == ContentOrigin.THIRD_PARTY) tainted = true
+            if (origin.isPhoneContent) phoneContent = true
         }
 
         private fun onAssistant(history: List<LlmMessage>, index: Int, message: LlmMessage.Assistant) {
-            if (message.toolCalls.any { it.name in UNTRUSTED_TOOLS }) tainted = true
+            val origin = message.contentOrigin
+            if (origin == ContentOrigin.THIRD_PARTY) tainted = true
+            if (origin.isPhoneContent) phoneContent = true
             message.toolCalls.forEach { call ->
                 calls[call.id] = call
-                if (PhoneContentPolicy.isLinkContentExchange(call.name, call.arguments, null)) phoneContent = true
+                val callOrigin = PhoneContentPolicy.toolCallOrigin(call.name, call.arguments)
+                if (callOrigin == ContentOrigin.THIRD_PARTY) tainted = true
+                if (callOrigin.isPhoneContent) phoneContent = true
             }
             val content = message.content?.trim().orEmpty()
             if (pendingDriver == null || content.isEmpty()) return
@@ -135,10 +141,12 @@ class Compactor {
         private fun onTool(message: LlmMessage.Tool) {
             val content = message.content
             val call = calls[message.toolCallId]
-            if (call != null && PhoneContentPolicy.isLinkContentExchange(call.name, call.arguments, content)) {
-                phoneContent = true
+            var origin = message.contentOrigin
+            if (call != null) {
+                origin = origin.merge(PhoneContentPolicy.toolContentOrigin(call.name, call.arguments, content))
             }
-            if (pendingDriver != null && isUntrustedToolResult(content)) tainted = true
+            if (origin == ContentOrigin.THIRD_PARTY || isUntrustedToolResult(content)) tainted = true
+            if (origin.isPhoneContent) phoneContent = true
         }
 
         private fun flush() {
@@ -156,13 +164,6 @@ class Compactor {
             phoneContent = false
             calls.clear()
         }
-    }
-
-    /** True when [content] is a SYSTEM trigger that is a read-out or carries untrusted third-party text. */
-    private fun systemTriggerIsLinkContent(content: String): Boolean {
-        val attributes = TRIGGER_OPEN_TAG.find(content)?.groupValues?.get(1) ?: return false
-        val kind = ACTION_ATTR.findAll(attributes).firstOrNull { it.groupValues[1] == "kind" }?.groupValues?.get(2)
-        return PhoneContentPolicy.isLinkContentTrigger(kind, UNTRUSTED_TAG.containsMatchIn(content))
     }
 
     /** True when an assistant message with tool calls was a spoken final-when-ok reply. */
@@ -240,7 +241,9 @@ class Compactor {
         conversation.gate.proposals().filter { it.isOpen }.forEach { proposal ->
             items += "confirmation pending for " + describeProposal(proposal.action.wire, proposal.target, conversation)
         }
-        if (screen != null) items += "visible card " + screen.toScreenText()
+        // Id and kind only: a card's title and rows can come from phone data, and the digest is
+        // persisted. `<context screen>` still shows the card's text while it is visible.
+        if (screen != null) items += "visible card ${screen.id} ${screen.tag()}"
         return items
     }
 
@@ -279,7 +282,6 @@ class Compactor {
             "forget",
             "end_conversation",
         )
-        private val UNTRUSTED_TOOLS = setOf("web_search")
         private val NON_TERMINAL_STATUSES =
             setOf(
                 "needs_confirmation",
@@ -296,12 +298,16 @@ class Compactor {
                     val name = entityName(conversation.entityStore, target.ref)
                     if (name != null) "$action ${target.ref.value} \"$name\"" else "$action ${target.ref.value}"
                 }
-                is ActionTarget.VehicleCommand ->
-                    if (target.value != null) "$action ${target.command} ${target.value}" else "$action ${target.command}"
+                is ActionTarget.VehicleCommand -> {
+                    val value = target.value?.let { ContextSanitizer.maskPhoneNumbers(it) }
+                    if (value != null) "$action ${target.command} $value" else "$action ${target.command}"
+                }
                 ActionTarget.ForgetAll -> "$action all memory"
-                is ActionTarget.CalendarWrite -> "$action ${target.key}"
-                is ActionTarget.MessageWrite -> "$action ${target.key}"
-                is ActionTarget.ReminderWrite -> "$action ${target.key}"
+                // Write keys can hold phone ids or text; the persisted digest names the action only.
+                is ActionTarget.CalendarWrite,
+                is ActionTarget.MessageWrite,
+                is ActionTarget.ReminderWrite,
+                -> action
             }
 
         private fun describeRef(conversation: Conversation, ref: EntityRef): String? {
@@ -309,22 +315,17 @@ class Compactor {
             return "${ref.value} \"$name\" (${entityKindWire(ref.kind)})"
         }
 
-        private fun entityName(store: EntityStore, ref: EntityRef): String? {
-            val entity = store.get(ref) ?: return null
-            val raw = when (entity) {
-                is Entity.Place -> entity.name
-                is Entity.Contact -> entity.name
-                is Entity.Address -> entity.formatted
-                is Entity.Weather -> entity.location
-                // Link-content entities carry phone text (third-party titles, senders, reminder
-                // text): never name them in a digest (Section 4.10, item 16).
-                is Entity.Event, is Entity.Reminder, is Entity.Thread -> return null
-            }
-            val name = clip(oneLine(raw), MAX_NAME_CHARS)
-            return name.ifEmpty { null }
-        }
+        /**
+         * Entities carry phone content when they came from the calendar, contacts, messages or
+         * a route; without an entity-level origin mark no entity name is written into the
+         * persisted digest, so only the opaque ref (content-free) can be described.
+         */
+        @Suppress("FunctionOnlyReturningConstant") // entity names stay withheld until entities carry an origin mark
+        private fun entityName(@Suppress("UNUSED_PARAMETER") store: EntityStore, @Suppress("UNUSED_PARAMETER") ref: EntityRef): String? =
+            null
 
-        private fun oneLine(text: String): String = text.replace(WHITESPACE, " ").replace('"', '\'').trim()
+        private fun oneLine(text: String): String =
+            ContextSanitizer.maskPhoneNumbers(text.replace(WHITESPACE, " ").replace('"', '\'').trim())
 
         private fun clip(text: String, max: Int): String =
             if (text.length <= max) text else text.take((max - 3).coerceAtLeast(0)).trimEnd() + "..."
@@ -334,8 +335,6 @@ class Compactor {
 private val DRIVER_TAG = Regex("""<driver(?:\s[^>]*)?>(.*?)</driver>""", RegexOption.DOT_MATCHES_ALL)
 private val PICK_TAG = Regex("""<driver_pick(?:\s[^>]*)?>(.*?)</driver_pick>""", RegexOption.DOT_MATCHES_ALL)
 private val TRIGGER_TAG = Regex("""<system_trigger(?:\s[^>]*)?>(.*?)</system_trigger>""", RegexOption.DOT_MATCHES_ALL)
-private val TRIGGER_OPEN_TAG = Regex("""<system_trigger\b([^>]*)>""")
-private val UNTRUSTED_TAG = Regex("""<untrusted>""")
 private val ACTION_TAG = Regex("""<driver_action\b([^>]*)/>""", RegexOption.DOT_MATCHES_ALL)
 private val ACTION_ATTR = Regex("([A-Za-z_][A-Za-z0-9_-]*)=\"([^\"]*)\"")
 

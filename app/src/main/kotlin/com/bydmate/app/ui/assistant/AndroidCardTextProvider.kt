@@ -4,10 +4,18 @@ import android.content.Context
 import android.content.res.Resources
 import androidx.annotation.StringRes
 import com.bydmate.app.R
+import com.bydmate.app.agent.nav.APPOINTMENT_ROUTE_LABEL
+import com.bydmate.app.agent.nav.DESTINATION_ROUTE_LABEL
 import com.bydmate.app.assistant.cards.CardTextProvider
 import com.bydmate.app.util.appLanguageTag
 import com.bydmate.app.util.appLocalizedContext
 import com.bydmate.app.util.localizedContext
+import java.time.DayOfWeek
+import java.time.LocalDate
+import java.time.format.DateTimeFormatter
+import java.time.format.DateTimeFormatterBuilder
+import java.time.format.TextStyle
+import java.util.Locale
 
 /**
  * Resource-backed [CardTextProvider] for the in-app language (Sections 4.11, 4.16).
@@ -21,6 +29,34 @@ import com.bydmate.app.util.localizedContext
  */
 @Suppress("TooManyFunctions") // one override per CardTextProvider template string
 class AndroidCardTextProvider(private val context: Context) : CardTextProvider {
+
+    override fun locale(): Locale = appLocale()
+
+    override fun busyLabel(): String = text(R.string.assistant_v3_card_busy)
+
+    override fun eventRepeatLabel(label: String): String {
+        REPEAT_EVERY_RE.matchEntire(label)?.let { match ->
+            val interval = match.groupValues[1].toInt()
+            val plural = when (match.groupValues[2]) {
+                "days" -> R.plurals.assistant_v3_card_repeat_every_days
+                "weeks" -> R.plurals.assistant_v3_card_repeat_every_weeks
+                "months" -> R.plurals.assistant_v3_card_repeat_every_months
+                else -> R.plurals.assistant_v3_card_repeat_every_years
+            }
+            return resources().getQuantityString(plural, interval, interval)
+        }
+        return when (label) {
+            "daily" -> text(R.string.assistant_v3_card_repeat_daily)
+            "weekdays" -> text(R.string.assistant_v3_card_repeat_weekdays)
+            "weekly" -> text(R.string.assistant_v3_card_repeat_weekly)
+            "monthly" -> text(R.string.assistant_v3_card_repeat_monthly)
+            "yearly" -> text(R.string.assistant_v3_card_repeat_yearly)
+            "repeating" -> text(R.string.assistant_v3_card_repeat_unknown)
+            else -> label
+        }
+    }
+
+    override fun eventSeriesEnds(day: String): String = text(R.string.assistant_v3_card_event_series_ends, day)
 
     override fun whichOneTitle(): String = text(R.string.assistant_card_list_which_one)
 
@@ -212,6 +248,157 @@ class AndroidCardTextProvider(private val context: Context) : CardTextProvider {
 
     override fun callCount(count: Int): String = text(R.string.assistant_v3_card_call_count, count.toString())
 
+    override fun eventChangedWhen(from: String, to: String): String =
+        text(R.string.assistant_v3_card_when_from_to, from, to)
+
+    override fun eventRenameTo(title: String): String = text(R.string.assistant_v3_card_event_rename, title)
+
+    override fun eventRemoveLocation(): String = text(R.string.assistant_v3_card_event_remove_location)
+
+    override fun eventLocation(location: String): String = text(R.string.assistant_v3_card_event_location, location)
+
+    override fun eventStopRepeating(): String = text(R.string.assistant_v3_card_event_stop_repeat)
+
+    override fun eventRepeat(repeat: String): String = text(R.string.assistant_v3_card_event_repeat, repeat)
+
+    override fun eventNoRepeat(): String = text(R.string.assistant_v3_card_event_no_repeat)
+
+    override fun eventRepeats(repeat: String): String = text(R.string.assistant_v3_card_event_repeats, repeat)
+
+    override fun eventWholeSeries(repeat: String): String =
+        text(R.string.assistant_v3_card_event_whole_series, repeat)
+
+    override fun eventMayChangePastDays(): String = text(R.string.assistant_v3_card_event_past_days)
+
+    override fun eventOnlyOneOfSeries(repeat: String): String =
+        text(R.string.assistant_v3_card_event_one_of_series, repeat)
+
+    override fun reminderTriggerDisplay(trigger: String): String {
+        val raw = trigger.trim()
+        if (raw.isEmpty()) return raw
+        return localizedTrigger(raw) ?: raw.replaceFirstChar { char ->
+            if (char.isLowerCase()) char.titlecase(Locale.ROOT) else char.toString()
+        }
+    }
+
+    override fun reminderWhereDisplay(where: String): String {
+        val raw = where.trim()
+        return when (raw.lowercase(Locale.ROOT)) {
+            "phone calendar" -> text(R.string.assistant_v3_card_reminder_where_phone_calendar)
+            "car only" -> text(R.string.assistant_v3_card_reminder_where_car_only)
+            else -> placeName(raw)
+        }
+    }
+
+    /**
+     * The app-language word for a neutral place label the reminders code stored instead of phone
+     * text, as the Reminders tab shows it; any other place name as it is.
+     */
+    private fun placeName(label: String): String = when (val name = label.trim()) {
+        APPOINTMENT_ROUTE_LABEL -> text(R.string.assistant_v3_reminders_ui_place_appointment)
+        DESTINATION_ROUTE_LABEL -> text(R.string.assistant_v3_reminders_ui_place_destination)
+        else -> name
+    }
+
+    private fun localizedTrigger(raw: String): String? {
+        val locale = appLocale()
+        val lower = raw.lowercase(Locale.ROOT)
+        when {
+            lower == "when the car starts" -> return text(R.string.assistant_v3_card_reminder_car_starts)
+            lower == "when parked" -> return text(R.string.assistant_v3_card_reminder_parked)
+            lower == "arriving at the place" -> return text(R.string.assistant_v3_card_reminder_arriving_place)
+            lower == "arriving home" -> return text(R.string.assistant_v3_card_reminder_arriving_home)
+            lower == "arriving at work" -> return text(R.string.assistant_v3_card_reminder_arriving_work)
+            lower == "leaving the place" -> return text(R.string.assistant_v3_card_reminder_leaving_place)
+        }
+        BATTERY_BELOW_RE.matchEntire(lower)?.let { match ->
+            return text(R.string.assistant_v3_card_reminder_battery_below, match.groupValues[1])
+        }
+        AT_KM_RE.matchEntire(lower)?.let { match ->
+            return text(R.string.assistant_v3_card_reminder_at_km, match.groupValues[1])
+        }
+        ARRIVING_AT_RE.matchEntire(raw)?.let { match ->
+            return text(R.string.assistant_v3_card_reminder_arriving_label, placeName(match.groupValues[1]))
+        }
+        LEAVING_RE.matchEntire(raw)?.let { match ->
+            return text(R.string.assistant_v3_card_reminder_leaving_label, placeName(match.groupValues[1]))
+        }
+        localizeTimeTrigger(raw, locale)?.let { return it }
+        return localizeWeekdayTrigger(raw, locale)
+    }
+
+    private fun localizeTimeTrigger(raw: String, locale: Locale): String? {
+        val lower = raw.lowercase(Locale.ROOT)
+        prefixedTimeLabel(raw, lower)?.let { return it }
+        MONTHLY_RE.matchEntire(raw)?.let { match ->
+            return text(
+                R.string.assistant_v3_card_reminder_every_month,
+                match.groupValues[1],
+                match.groupValues[2],
+            )
+        }
+        YEARLY_RE.matchEntire(raw)?.let { match ->
+            val dayMonth = localizedDayMonth(match.groupValues[1], match.groupValues[2], locale) ?: return null
+            return text(R.string.assistant_v3_card_reminder_every_year, dayMonth, match.groupValues[3])
+        }
+        WEEKDAY_DATE_RE.matchEntire(raw)?.let { match ->
+            val weekday = localizeWeekday(match.groupValues[1], short = true, locale) ?: return null
+            return text(R.string.assistant_v3_card_reminder_weekday, weekday, match.groupValues[2])
+        }
+        DATE_RE.matchEntire(raw)?.let { match ->
+            val dayMonth = localizedDayMonth(match.groupValues[1], match.groupValues[2], locale) ?: return null
+            return text(R.string.assistant_v3_card_reminder_date, dayMonth, match.groupValues[3])
+        }
+        return null
+    }
+
+    /** The localized time for a `today | tomorrow | every day | weekdays HH:MM` trigger, else null. */
+    private fun prefixedTimeLabel(raw: String, lower: String): String? {
+        val prefixes = listOf(
+            "today " to R.string.assistant_v3_card_reminder_today,
+            "tomorrow " to R.string.assistant_v3_card_reminder_tomorrow,
+            "every day " to R.string.assistant_v3_card_reminder_every_day,
+            "weekdays " to R.string.assistant_v3_card_reminder_weekdays,
+        )
+        val (prefix, labelRes) = prefixes.firstOrNull { (prefix, _) -> lower.startsWith(prefix) } ?: return null
+        val time = raw.substring(prefix.length).trim()
+        return if (TIME_RE.matches(time)) text(labelRes, time) else null
+    }
+
+    private fun localizeWeekdayTrigger(raw: String, locale: Locale): String? {
+        val match = EVERY_WEEKDAY_RE.matchEntire(raw) ?: return null
+        val time = match.groupValues[2]
+        val names = match.groupValues[1].split(",").map { it.trim() }.filter { it.isNotEmpty() }
+        if (names.isEmpty()) return null
+        val localized = names.map { name ->
+            localizeWeekday(name, short = names.size > 1 || name.length <= 3, locale) ?: return null
+        }
+        return text(R.string.assistant_v3_card_reminder_every_weekday, localized.joinToString(", "), time)
+    }
+
+    private fun localizeWeekday(name: String, short: Boolean, locale: Locale): String? {
+        val pattern = if (short) "EEE" else "EEEE"
+        val parser = DateTimeFormatterBuilder()
+            .parseCaseInsensitive()
+            .appendPattern(pattern)
+            .toFormatter(Locale.ENGLISH)
+        val day = runCatching { DayOfWeek.from(parser.parse(name)) }.getOrNull() ?: return null
+        val style = if (short) TextStyle.SHORT else TextStyle.FULL
+        return day.getDisplayName(style, locale)
+    }
+
+    private fun localizedDayMonth(day: String, month: String, locale: Locale): String? {
+        val parser = DateTimeFormatterBuilder()
+            .parseCaseInsensitive()
+            .appendPattern("uuuu d MMM")
+            .toFormatter(Locale.ENGLISH)
+        val date = runCatching { LocalDate.parse("2000 $day $month", parser) }.getOrNull() ?: return null
+        return DateTimeFormatter.ofPattern("d MMM", locale).format(date)
+    }
+
+    private fun appLocale(): Locale =
+        Locale.forLanguageTag(context.appLanguageTag().ifBlank { "en" })
+
     /** Language tag and its localized resources, kept together so a reader never sees them torn. */
     private class Localized(val tag: String, val resources: Resources)
 
@@ -241,6 +428,18 @@ class AndroidCardTextProvider(private val context: Context) : CardTextProvider {
     private fun text3(@StringRes id: Int, first: String, second: String, third: String): String =
         resources().getString(id, first, second, third)
 }
+
+private val REPEAT_EVERY_RE = Regex("""^every (\d{1,4}) (days|weeks|months|years)$""")
+private val TIME_RE = Regex("""^\d{1,2}:\d{2}$""")
+private val MONTHLY_RE = Regex("""^every month on day (\d{1,2}) (\d{1,2}:\d{2})$""", RegexOption.IGNORE_CASE)
+private val YEARLY_RE = Regex("""^every year on (\d{1,2}) ([A-Za-z]{3,}) (\d{1,2}:\d{2})$""", RegexOption.IGNORE_CASE)
+private val EVERY_WEEKDAY_RE = Regex("""^every ([A-Za-z, ]+?) (\d{1,2}:\d{2})$""", RegexOption.IGNORE_CASE)
+private val WEEKDAY_DATE_RE = Regex("""^([A-Za-z]{3}) (\d{1,2}:\d{2})$""")
+private val DATE_RE = Regex("""^(\d{1,2}) ([A-Za-z]{3,}) (\d{1,2}:\d{2})$""")
+private val BATTERY_BELOW_RE = Regex("""^battery below (\d+)%$""")
+private val AT_KM_RE = Regex("""^at (\d+) km$""")
+private val ARRIVING_AT_RE = Regex("""^arriving at (.+)$""", RegexOption.IGNORE_CASE)
+private val LEAVING_RE = Regex("""^leaving (.+)$""", RegexOption.IGNORE_CASE)
 
 /** Resolves the template strings of one shown card through the in-app language at call time. */
 internal fun cardStrings(context: Context): CardStrings = CardStrings(

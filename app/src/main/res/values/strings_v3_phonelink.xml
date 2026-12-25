@@ -12,7 +12,7 @@
     <string name="settings_phonelink_error_pair_again" tools:ignore="MissingTranslation">Телефон больше не знает этот автомобиль. Привяжите телефон заново</string>
     <string name="settings_phonelink_error_update_phone" tools:ignore="MissingTranslation">Обновите BYDMate Link на телефоне</string>
     <string name="settings_phonelink_error_keystore" tools:ignore="MissingTranslation">Защищённое хранилище на этом устройстве недоступно. Привязка невозможна</string>
-    <string name="settings_phonelink_setup_auto_start" tools:ignore="MissingTranslation">Откройте BYDMate Link на телефоне и завершите настройку</string>
+    <string name="settings_phonelink_setup_auto_start" tools:ignore="MissingTranslation">BYDMate Link пока не может запускаться сам. Откройте приложение на телефоне и завершите настройку</string>
     <string name="settings_phonelink_setup_notification" tools:ignore="MissingTranslation">Разрешите доступ к уведомлениям в BYDMate Link, чтобы получать сообщения</string>
     <string name="settings_phonelink_reconnect" tools:ignore="MissingTranslation">Подключить</string>
 
@@ -41,7 +41,7 @@
     <string name="settings_phonelink_pair_button" tools:ignore="MissingTranslation">Привязать</string>
     <string name="settings_phonelink_pair_refresh" tools:ignore="MissingTranslation">Обновить список</string>
     <string name="settings_phonelink_pair_list_title" tools:ignore="MissingTranslation">Список телефонов</string>
-    <string name="settings_phonelink_pair_no_devices" tools:ignore="MissingTranslation">Сопряжённые телефоны не найдены</string>
+    <string name="settings_phonelink_pair_no_devices" tools:ignore="MissingTranslation">Нет телефонов, сопряжённых по Bluetooth. Сначала подключите телефон в настройках Bluetooth.</string>
     <string name="settings_phonelink_pair_code_title" tools:ignore="MissingTranslation">Сравните коды</string>
     <string name="settings_phonelink_pair_code_hint" tools:ignore="MissingTranslation">Нажмите «Коды совпадают», когда на телефоне показан тот же код</string>
     <string name="settings_phonelink_pair_confirm" tools:ignore="MissingTranslation">Коды совпадают</string>
@@ -52,11 +52,9 @@
     <string name="settings_phonelink_pair_fail_failed" tools:ignore="MissingTranslation">Не удалось привязать. Повторите попытку</string>
     <string name="settings_phonelink_pair_fail_version" tools:ignore="MissingTranslation">Обновите BYDMate Link на телефоне</string>
     <string name="settings_phonelink_pair_again" tools:ignore="MissingTranslation">Повторить</string>
-
-    <string name="settings_phonelink_calendar_header" tools:ignore="MissingTranslation">Календарь для новых событий</string>
-    <string name="settings_phonelink_calendar_hint" tools:ignore="MissingTranslation">Выберите календарь, в который попадают новые события. Его можно выбрать и при первом событии.</string>
-    <string name="settings_phonelink_calendar_selected" tools:ignore="MissingTranslation">Выбран</string>
-    <string name="settings_phonelink_calendar_unavailable" tools:ignore="MissingTranslation">Подключите телефон, чтобы увидеть его календари</string>
+    <string name="settings_phonelink_pair_waiting" tools:ignore="MissingTranslation">Ожидайте подтверждения на телефоне…</string>
+    <string name="settings_phonelink_paired" tools:ignore="MissingTranslation">Телефон привязан: %1$s</string>
+    <string name="settings_phonelink_pair_done" tools:ignore="MissingTranslation">Готово</string>
 
     <string name="settings_phonelink_unpair_header" tools:ignore="MissingTranslation">Отключение</string>
     <string name="settings_phonelink_unpair_title" tools:ignore="MissingTranslation">Отключить телефон</string>
@@ -64,6 +62,48 @@
     <string name="settings_phonelink_unpair_button" tools:ignore="MissingTranslation">Отключить</string>
     <string name="settings_phonelink_unpair_hint_local" tools:ignore="MissingTranslation">Также удалите автомобиль в BYDMate Link на телефоне</string>
     <string name="settings_phonelink_unpair_hint_done" tools:ignore="MissingTranslation">Телефон отключён</string>
+    <string name="settings_phonelink_unpair_confirm_title" tools:ignore="MissingTranslation">Отключить телефон?</string>
+    <string name="settings_phonelink_unpair_confirm_text" tools:ignore="MissingTranslation">Ключ привязки на автомобиле будет удалён. Для восстановления связи телефон придётся привязать заново.</string>
+
+    <string name="settings_phonelink_problem_keystore" tools:ignore="MissingTranslation">Автомобиль не смог открыть сохранённый ключ привязки. Привяжите телефон заново.</string>
+    <string name="settings_phonelink_problem_unknown_peer" tools:ignore="MissingTranslation">Этот автомобиль больше не знает этот телефон. Привяжите телефон заново.</string>
+    <string name="settings_phonelink_problem_bad_proof" tools:ignore="MissingTranslation">Телефон не смог подтвердить, что он привязан к автомобилю. Привяжите его заново.</string>
+    <string name="settings_phonelink_problem_version" tools:ignore="MissingTranslation">Версии приложений на телефоне и автомобиле не совпадают. Обновите приложение на одном из них.</string>
+    <string name="settings_phonelink_problem_commit_mismatch" tools:ignore="MissingTranslation">Подтверждение привязки не совпало. Запустите привязку заново.</string>
+    <string name="settings_phonelink_problem_invalid_key" tools:ignore="MissingTranslation">Телефон отправил непригодный ключ привязки. Запустите привязку заново.</string>
+    <string name="settings_phonelink_problem_user_rejected" tools:ignore="MissingTranslation">Привязка отклонена на телефоне.</string>
+    <string name="settings_phonelink_problem_bad_confirm" tools:ignore="MissingTranslation">Подтверждение привязки неверно. Запустите привязку заново.</string>
+    <string name="settings_phonelink_problem_not_in_pairing_mode" tools:ignore="MissingTranslation">BYDMate Link на телефоне не открыт на экране привязки. Откройте его на телефоне и повторите попытку.</string>
+    <string name="settings_phonelink_problem_peer_refused" tools:ignore="MissingTranslation">Телефон отказался подключиться. Откройте BYDMate Link на телефоне и повторите попытку.</string>
+    <string name="settings_phonelink_problem_protocol_error" tools:ignore="MissingTranslation">Приложения на телефоне и автомобиле не поняли друг друга. Обновите приложение на обоих.</string>
+    <string name="settings_phonelink_problem_protocol_violation" tools:ignore="MissingTranslation">Телефон отправил данные, которые приложение автомобиля не поняло. Обновите приложение на телефоне.</string>
+    <string name="settings_phonelink_problem_timeout" tools:ignore="MissingTranslation">Телефон не ответил вовремя. Держите его рядом с автомобилем и повторите попытку.</string>
+    <string name="settings_phonelink_problem_connect_failed" tools:ignore="MissingTranslation">Не удалось связаться с телефоном. Проверьте, что он рядом и готов к подключению.</string>
+    <string name="settings_phonelink_problem_pair_failed" tools:ignore="MissingTranslation">Не удалось привязать телефон. Повторите попытку.</string>
+    <string name="settings_phonelink_problem_cancelled" tools:ignore="MissingTranslation">Привязка отменена.</string>
+    <string name="settings_phonelink_problem_transport" tools:ignore="MissingTranslation">Соединение с телефоном прервалось. Держите телефон рядом с автомобилем — он переподключится сам.</string>
+    <string name="settings_phonelink_problem_closed" tools:ignore="MissingTranslation">Соединение с телефоном прервалось. Держите телефон рядом с автомобилем — он переподключится сам.</string>
+    <string name="settings_phonelink_problem_transport_closed" tools:ignore="MissingTranslation">Соединение с телефоном прервалось. Держите телефон рядом с автомобилем — он переподключится сам.</string>
+    <string name="settings_phonelink_problem_write_failed" tools:ignore="MissingTranslation">Не удалось отправить сообщение на телефон. Повторите попытку.</string>
+    <string name="settings_phonelink_problem_write_timeout" tools:ignore="MissingTranslation">Не удалось вовремя отправить сообщение на телефон. Повторите попытку.</string>
+    <string name="settings_phonelink_problem_hello_failed" tools:ignore="MissingTranslation">Телефон отклонил сеанс. Откройте BYDMate Link на телефоне и повторите попытку.</string>
+    <string name="settings_phonelink_problem_liveness_timeout" tools:ignore="MissingTranslation">Телефон перестал отвечать. Держите его рядом с автомобилем — автомобиль переподключится сам.</string>
+    <string name="settings_phonelink_problem_closed_locally" tools:ignore="MissingTranslation">Автомобиль закрыл соединение с телефоном.</string>
+    <string name="settings_phonelink_problem_old_phone" tools:ignore="MissingTranslation">Приложение на телефоне слишком старое для приложения автомобиля. Обновите BYDMate Link на телефоне.</string>
+    <string name="settings_phonelink_problem_unpaired" tools:ignore="MissingTranslation">Телефон больше не привязан к автомобилю. Привяжите его заново.</string>
+    <string name="settings_phonelink_problem_replaced" tools:ignore="MissingTranslation">Другой телефон заменил этот в качестве привязанного.</string>
+    <string name="settings_phonelink_problem_shutdown" tools:ignore="MissingTranslation">Телефон выключается, поэтому соединение закрыто. Оно восстановится само.</string>
+    <string name="settings_phonelink_problem_no_session" tools:ignore="MissingTranslation">Телефон не подключён. Повторите попытку, когда соединение восстановится.</string>
+    <string name="settings_phonelink_problem_no_sim" tools:ignore="MissingTranslation">В телефоне нет SIM-карты. Проверьте SIM-карту в телефоне и повторите попытку.</string>
+    <string name="settings_phonelink_problem_radio_off" tools:ignore="MissingTranslation">Радиомодуль телефона выключен, например включён режим полёта. Включите его и повторите попытку.</string>
+    <string name="settings_phonelink_problem_frame_error" tools:ignore="MissingTranslation">Телефон отправил нечитаемые данные. Автомобиль переподключится сам.</string>
+    <string name="settings_phonelink_problem_io_error" tools:ignore="MissingTranslation">Телефон отправил нечитаемые данные. Автомобиль переподключится сам.</string>
+    <string name="settings_phonelink_problem_malformed_push" tools:ignore="MissingTranslation">Телефон отправил нечитаемые данные. Автомобиль переподключится сам.</string>
+    <string name="settings_phonelink_problem_bad_response" tools:ignore="MissingTranslation">Телефон отправил нечитаемые данные. Автомобиль переподключится сам.</string>
+    <string name="settings_phonelink_problem_invalid_settings" tools:ignore="MissingTranslation">Не удалось отправить настройки сообщений автомобиля на телефон.</string>
+    <string name="settings_phonelink_problem_notification_access" tools:ignore="MissingTranslation">Доступ к уведомлениям на телефоне выключен. Разрешите его в BYDMate Link на телефоне.</string>
+    <string name="settings_phonelink_problem_no_permission" tools:ignore="MissingTranslation">Телефону нужно разрешение для этого. Разрешите его в BYDMate Link на телефоне.</string>
+    <string name="settings_phonelink_problem_unknown" tools:ignore="MissingTranslation">С подключением к телефону возникла проблема. Автомобиль продолжает попытки сам.</string>
 
     <string name="settings_phonelink_debug_header" tools:ignore="MissingTranslation">Отладка</string>
     <string name="settings_phonelink_debug_tcp" tools:ignore="MissingTranslation">Отладочное TCP-соединение (127.0.0.1:47820)</string>

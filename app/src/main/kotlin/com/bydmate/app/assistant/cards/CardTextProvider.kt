@@ -1,5 +1,7 @@
 package com.bydmate.app.assistant.cards
 
+import java.util.Locale
+
 /**
  * Driver-facing template text of the harness cards (Section 4.11; AV-11).
  *
@@ -11,6 +13,12 @@ package com.bydmate.app.assistant.cards
  */
 @Suppress("TooManyFunctions") // one template string per card text element
 interface CardTextProvider {
+    /** The language of the day and month names on cards: the one the templates are in. */
+    fun locale(): Locale = Locale.getDefault()
+
+    /** Title of a calendar event whose title the detail level hides (D-13). */
+    fun busyLabel(): String = "Busy"
+
     /** The default list title used by the default-card policy (`Which one?`). */
     fun whichOneTitle(): String = "Which one?"
 
@@ -232,6 +240,59 @@ interface CardTextProvider {
 
     /** Call-log row part for a grouped call count: `×2`. */
     fun callCount(count: Int): String = "×$count"
+
+    /** Event update time line when the time moved: `From Tue 22 Dec · 09:00 to Tue 22 Dec · 10:00`. */
+    fun eventChangedWhen(from: String, to: String): String = "From $from to $to"
+
+    /** Event schedule line when an update renames the event. */
+    fun eventRenameTo(title: String): String = "Rename to '$title'"
+
+    /** Event schedule line when an update removes the location. */
+    fun eventRemoveLocation(): String = "Remove location"
+
+    /** Event schedule line when the location is set or changed. */
+    fun eventLocation(location: String): String = "Location: $location"
+
+    /** Event schedule line when an update clears the repeat rule. */
+    fun eventStopRepeating(): String = "Stop repeating"
+
+    /** Event schedule line when an update sets a repeat rule. */
+    fun eventRepeat(repeat: String): String = "Repeat: $repeat"
+
+    /** Schedule part of an event that does not repeat. */
+    fun eventNoRepeat(): String = "Does not repeat"
+
+    /** Schedule part of a repeating event: `Repeats every day`. */
+    fun eventRepeats(repeat: String): String = "Repeats $repeat"
+
+    /**
+     * Driver-facing form of a repeat label (`daily`, `weekdays`, `weekly`, `monthly`, `yearly`,
+     * `every 2 weeks`, or `repeating` when the rule is unknown).
+     */
+    fun eventRepeatLabel(label: String): String = label
+
+    /** Schedule part of an update that ends a series after the occurrence on [day]. */
+    fun eventSeriesEnds(day: String): String = "Whole series: no more repeats after $day"
+
+    /** Scope part of a series event that changes every occurrence. */
+    fun eventWholeSeries(repeat: String): String = "The whole series ($repeat)"
+
+    /** Warning after the scope of a series that gets another repeat rule (BUG-055). */
+    fun eventMayChangePastDays(): String = "Can also change past days"
+
+    /** Scope part of a series event that changes only the selected occurrence. */
+    fun eventOnlyOneOfSeries(repeat: String): String = "Only this one of the $repeat series"
+
+    /**
+     * Driver-facing display of a model trigger phrase (`today 17:00`, `arriving home`).
+     * The default capitalizes the model phrase; the resource-backed implementation translates
+     * the phrase in the app language.
+     */
+    fun reminderTriggerDisplay(trigger: String): String =
+        trigger.trim().replaceFirstChar { char -> if (char.isLowerCase()) char.titlecase(Locale.ROOT) else char.toString() }
+
+    /** Driver-facing display of a reminder `where` value (`phone calendar`, `car only`, or a place label). */
+    fun reminderWhereDisplay(where: String): String = where.trim()
 }
 
 /** The English template text used until P2-U3 binds a resource-backed [CardTextProvider]. */

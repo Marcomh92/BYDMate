@@ -2,8 +2,8 @@ package com.bydmate.app.assistant.capabilities.calendar
 
 import com.bydmate.app.assistant.core.ContextSanitizer
 import com.bydmate.app.assistant.safety.ProposalExecutionResult
-import com.bydmate.app.phonelink.LinkFailure
-import com.bydmate.app.phonelink.LinkStatus
+import com.bydmate.app.assistant.ports.LinkFailure
+import com.bydmate.app.assistant.ports.LinkStatus
 
 /**
  * Hints and failure mappings shared by the calendar tools and the write handler (Section 4.3.4,
@@ -71,10 +71,15 @@ internal object CalendarLinkHints {
         return "The phone is limiting calendar requests; wait $waitSeconds seconds and try again."
     }
 
+    /** The hint of a failure without a status of its own: the wait, the link's reason, or plain. */
+    private fun otherFailureHint(failure: LinkFailure): String =
+        rateLimitedHint(failure) ?: failure.hint ?: WRITE_FAILED_HINT
+
     /**
      * A planning failure from a link failure (Section 4.3.4): the status of the same name for
      * `not_allowed` reasons, `phone_unavailable`, `permission_missing`, `not_found` and
-     * `clock_mismatch`; `failed` with a rate-limit wait hint, or a plain failure otherwise.
+     * `clock_mismatch`; `failed` otherwise, with a rate-limit wait hint or the link's own hint
+     * (an app constant, LP.12) when it has one.
      */
     fun writeRejection(failure: LinkFailure): PlanOutcome.Rejected = when (failure.status) {
         LinkStatus.PHONE_UNAVAILABLE ->
@@ -93,10 +98,7 @@ internal object CalendarLinkHints {
             PlanOutcome.Rejected(CalendarChangeStatus.READ_ONLY_CALENDAR, READ_ONLY_CALENDAR_HINT)
         LinkStatus.OUTCOME_UNKNOWN ->
             PlanOutcome.Rejected(CalendarChangeStatus.FAILED, OUTCOME_UNKNOWN_HINT)
-        else -> PlanOutcome.Rejected(
-            CalendarChangeStatus.FAILED,
-            rateLimitedHint(failure) ?: WRITE_FAILED_HINT,
-        )
+        else -> PlanOutcome.Rejected(CalendarChangeStatus.FAILED, otherFailureHint(failure))
     }
 
     /**
@@ -114,7 +116,7 @@ internal object CalendarLinkHints {
         LinkStatus.HAS_ATTENDEES -> ProposalExecutionResult.failed(HAS_ATTENDEES_HINT)
         LinkStatus.NOT_ORGANIZER -> ProposalExecutionResult.failed(NOT_ORGANIZER_HINT)
         LinkStatus.READ_ONLY_CALENDAR -> ProposalExecutionResult.failed(READ_ONLY_CALENDAR_HINT)
-        else -> ProposalExecutionResult.failed(rateLimitedHint(failure) ?: WRITE_FAILED_HINT)
+        else -> ProposalExecutionResult.failed(otherFailureHint(failure))
     }
 
     const val ALREADY_DONE_HINT =

@@ -9,6 +9,7 @@ import com.bydmate.app.data.vehicle.HelperClient
 import com.bydmate.app.split.fakeSplitSharedPrefs
 import com.bydmate.app.testutil.awaitTrue
 import com.bydmate.app.voice.AssistantMediaCoordinator
+import com.bydmate.app.voice.audioStreamAvailable
 import com.bydmate.app.voice.AssistantOutputRoute
 import com.bydmate.app.voice.AsrLoadGuard
 import com.bydmate.app.voice.AudioCapture
@@ -70,6 +71,28 @@ class VoiceModuleAudioWiringTest {
         return mockk {
             every { getSharedPreferences("voice", Context.MODE_PRIVATE) } returns prefs
             every { filesDir } returns File(System.getProperty("java.io.tmpdir"))
+        }
+    }
+
+    /**
+     * Earcon context (LIVE-1): `provideVoiceEarcon` now resolves the `AudioManager` from
+     * `AUDIO_SERVICE` and checks `getStreamMaxVolume(stream) > 0` BEFORE constructing a
+     * `ToneGenerator` on the requested stream. The plain [voiceContext] mock has no audio
+     * service, so every non-music stream reads as absent and the provider falls back to
+     * `STREAM_MUSIC` (3) — these stubs report [streamMaxVolume] for every stream instead.
+     */
+    private fun earconContext(
+        backing: MutableMap<String, Any?>,
+        streamMaxVolume: Int = 39,
+    ): Context {
+        val prefs: SharedPreferences = fakeSplitSharedPrefs(backing)
+        val audioManager = mockk<AudioManager> {
+            every { getStreamMaxVolume(any()) } returns streamMaxVolume
+        }
+        return mockk {
+            every { getSharedPreferences("voice", Context.MODE_PRIVATE) } returns prefs
+            every { filesDir } returns File(System.getProperty("java.io.tmpdir"))
+            every { getSystemService(Context.AUDIO_SERVICE) } returns audioManager
         }
     }
 
@@ -324,7 +347,7 @@ class VoiceModuleAudioWiringTest {
     }
 
     @Test fun `voice earcon provider wires prefs volume and route into the beep`() {
-        val earcon = VoiceModule.provideVoiceEarcon(voiceContext(mutableMapOf("assistant_volume" to 50)))
+        val earcon = VoiceModule.provideVoiceEarcon(earconContext(mutableMapOf("assistant_volume" to 50)))
         earcon.ok()
 
         // (70 * 0.5) = 35 on the legacy AUTO stream (14 at SDK 29): the gain lambda is read
@@ -337,7 +360,7 @@ class VoiceModuleAudioWiringTest {
 
         FakeToneGeneratorShadow.reset()
         val routed = VoiceModule.provideVoiceEarcon(
-            voiceContext(mutableMapOf("assistant_output_route" to "notifications")),
+            earconContext(mutableMapOf("assistant_output_route" to "notifications")),
         )
         routed.ok()
 
@@ -351,7 +374,7 @@ class VoiceModuleAudioWiringTest {
     @Test
     @Config(sdk = [32], shadows = [FakeToneGeneratorShadow::class])
     fun `voice earcon follows the modern auto stream above android 10`() {
-        val earcon = VoiceModule.provideVoiceEarcon(voiceContext(mutableMapOf("assistant_volume" to 50)))
+        val earcon = VoiceModule.provideVoiceEarcon(earconContext(mutableMapOf("assistant_volume" to 50)))
         earcon.ok()
 
         // Same prefs as the legacy test, but a modern head unit resolves AUTO to stream 17.
@@ -361,8 +384,90 @@ class VoiceModuleAudioWiringTest {
         )
     }
 
+    @Test fun `voice earcon provider falls back to the music stream when the requested stream is absent`() {
+        // LIVE-1: stream 14 (SDK 29 AUTO) reports no max volume, so the provider must check
+        // BEFORE constructing a ToneGenerator and use STREAM_MUSIC (3) instead — constructing
+        // on an absent BYD stream crashes natively (SIGFPE) where runCatching cannot help.
+        val earcon = VoiceModule.provideVoiceEarcon(earconContext(mutableMapOf(), streamMaxVolume = 0))
+        earcon.ok()
+
+        assertEquals(
+            listOf(FakeToneGeneratorShadow.Construction(AudioManager.STREAM_MUSIC, 70)),
+            FakeToneGeneratorShadow.constructions,
+        )
+    }
+
+    @Test fun `voice earcon provider falls back to the music stream when the audio service is missing`() {
+        // Null AudioManager (service absent on this unit): audioStreamAvailable counts the
+        // stream unavailable, so the beep still lands on STREAM_MUSIC and never throws.
+        val prefs: SharedPreferences = fakeSplitSharedPrefs(mutableMapOf())
+        val ctx = mockk<Context> {
+            every { getSharedPreferences("voice", Context.MODE_PRIVATE) } returns prefs
+            every { filesDir } returns File(System.getProperty("java.io.tmpdir"))
+            every { getSystemService(Context.AUDIO_SERVICE) } returns null
+        }
+        VoiceModule.provideVoiceEarcon(ctx).ok()
+
+        assertEquals(
+            listOf(FakeToneGeneratorShadow.Construction(AudioManager.STREAM_MUSIC, 70)),
+            FakeToneGeneratorShadow.constructions,
+        )
+    }
+
+    @Test fun `voice earcon provider falls back to the music stream when the stream query throws`() {
+        // A throwing getStreamMaxVolume counts as unavailable (the documented contract), not
+        // as "present": the ToneGenerator must still be built on STREAM_MUSIC only.
+        val prefs: SharedPreferences = fakeSplitSharedPrefs(mutableMapOf())
+        val boom = mockk<AudioManager> {
+            every { getStreamMaxVolume(any()) } throws IllegalStateException("audio service gone")
+        }
+        val ctx = mockk<Context> {
+            every { getSharedPreferences("voice", Context.MODE_PRIVATE) } returns prefs
+            every { filesDir } returns File(System.getProperty("java.io.tmpdir"))
+            every { getSystemService(Context.AUDIO_SERVICE) } returns boom
+        }
+        VoiceModule.provideVoiceEarcon(ctx).ok()
+
+        assertEquals(
+            listOf(FakeToneGeneratorShadow.Construction(AudioManager.STREAM_MUSIC, 70)),
+            FakeToneGeneratorShadow.constructions,
+        )
+    }
+
+    @Test
+    @Config(sdk = [32], shadows = [FakeToneGeneratorShadow::class])
+    fun `chimePlayback reports the stream actually used and the started result`() {
+        // W-25 check 19 reads this back: a present stream 17 reports (17, started=true).
+        val available = VoiceModule.provideVoiceEarcon(earconContext(mutableMapOf()))
+        val played = available.chimePlayback()
+        assertEquals(17, played.stream)
+        assertTrue(played.started)
+
+        FakeToneGeneratorShadow.reset()
+        val absent = VoiceModule.provideVoiceEarcon(earconContext(mutableMapOf(), streamMaxVolume = 0))
+        val fallback = absent.chimePlayback()
+        assertEquals(AudioManager.STREAM_MUSIC, fallback.stream)
+        assertTrue(fallback.started)
+    }
+
+    @Test fun `audioStreamAvailable answers from the manager max volume with music always present`() {
+        // LIVE-1 unit contract behind the provider wiring above.
+        assertTrue(audioStreamAvailable(null, AudioManager.STREAM_MUSIC))
+        assertFalse(audioStreamAvailable(null, 17))
+        val present = mockk<AudioManager> { every { getStreamMaxVolume(17) } returns 10 }
+        assertTrue(audioStreamAvailable(present, 17))
+        val absent = mockk<AudioManager> { every { getStreamMaxVolume(17) } returns 0 }
+        assertFalse(audioStreamAvailable(absent, 17))
+        val throwing = mockk<AudioManager> {
+            every { getStreamMaxVolume(any()) } throws IllegalStateException("boom")
+        }
+        assertFalse(audioStreamAvailable(throwing, 17))
+        // The music stream never consults the manager, so even a throwing one stays present.
+        assertTrue(audioStreamAvailable(throwing, AudioManager.STREAM_MUSIC))
+    }
+
     @Test fun `voice earcon provider assembles with prefs-backed lambdas and never throws`() {
-        val earcon = VoiceModule.provideVoiceEarcon(voiceContext(mutableMapOf("assistant_volume" to 50)))
+        val earcon = VoiceModule.provideVoiceEarcon(earconContext(mutableMapOf("assistant_volume" to 50)))
 
         // All five beeps run without throwing; the wiring itself is pinned above.
         earcon.ok()
@@ -412,6 +517,56 @@ class VoiceModuleAudioWiringTest {
         assertEquals(1f, providedGain(defaults))
         assertEquals(AssistantOutputRoute.AUTO, providedRoute(defaults))
     }
+
+    @Test fun `tts engine provider clears the outdated phrase cache once on update`() {
+        // HAR-15 / W-17: the first launch after the update wipes tts_phrases (old builds cached
+        // spoken text there) and stamps the version; the clear must not repeat on later calls.
+        com.bydmate.app.voice.DebugVoiceSeam.ttsEngine = null
+        val root = createTempDir(prefix = "phrase-cache-clear")
+        try {
+            val backing = mutableMapOf<String, Any?>()
+            val prefs: SharedPreferences = fakeSplitSharedPrefs(backing)
+            val ctx = mockk<Context> {
+                every { getSharedPreferences("voice", Context.MODE_PRIVATE) } returns prefs
+                every { filesDir } returns root
+            }
+            val engineArgs = { lang: String ->
+                provideTtsEngineForCacheTest(ctx, lang)
+            }
+            val phraseDir = File(root, "tts_phrases").apply { mkdirs() }
+            File(phraseDir, "stale-entry").writeText("old cached phrase")
+            engineArgs("mgr")
+            assertFalse("outdated phrase cache is cleared on first provide", phraseDir.exists())
+            assertEquals(
+                TtsRouter.PHRASE_CACHE_VERSION,
+                backing["tts_phrase_cache_version"],
+            )
+
+            phraseDir.mkdirs()
+            File(phraseDir, "fresh-entry").writeText("current phrase")
+            engineArgs("mgr")
+            assertTrue(
+                "cache written after the update survives later provides",
+                File(phraseDir, "fresh-entry").exists(),
+            )
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    private fun provideTtsEngineForCacheTest(ctx: Context, @Suppress("UNUSED_PARAMETER") tag: String) =
+        VoiceModule.provideTtsEngine(
+            SpeechStreamRecord(),
+            mockk<TtsModelManager>(relaxed = true),
+            RuStressMarker { null },
+            ctx,
+            mockk<OkHttpClient>(relaxed = true),
+            mockk<LlmConnectionResolver>(relaxed = true),
+            mockk<SettingsRepository>(relaxed = true),
+            { TtsVoiceCatalog.byId("dmitri") },
+            mockk<AsrLoadGuard>(relaxed = true),
+            TtsLatencyStats(),
+        )
 
     @Test fun `audio capture and firmware duck providers assemble without touching the daemon`() {
         val audioManager = mockk<AudioManager>().also { every { it.isMusicActive } returns false }

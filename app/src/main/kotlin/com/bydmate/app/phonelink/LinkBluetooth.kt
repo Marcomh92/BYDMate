@@ -43,9 +43,10 @@ interface LinkBluetooth {
     /**
      * Whether the phone at [address] is probably connected to the head unit.
      *
-     * Returns true when known connected, false when known disconnected (Bluetooth off, or an
-     * ACL disconnect was seen), and null when it can't tell. The value is only a hint: on null
-     * the manager tries one connect and, when that fails, waits for the ACL broadcast.
+     * Returns true when known connected (an ACL connect was seen, or a car-side audio profile is
+     * connected), false when known disconnected (Bluetooth off, or an ACL disconnect was seen),
+     * and null when it can't tell. The value is only a hint: null stays unknown, so the manager
+     * keeps its retry schedule until Bluetooth reports the phone gone (LNK-1).
      */
     fun connectedHint(address: String): Boolean?
 
@@ -97,6 +98,7 @@ object TcpLinkTransport {
  * Uses only [LinkBluetooth]'s surface; `cancelDiscovery` needs the install-time `BLUETOOTH_ADMIN`
  * permission that P9-U3 adds to the manifest.
  */
+@Suppress("TooManyFunctions") // the real LinkBluetooth surface: scan, connect, ACL observer and profile probes
 class AndroidLinkBluetooth(private val context: Context) : LinkBluetooth {
 
     @Volatile
@@ -109,26 +111,30 @@ class AndroidLinkBluetooth(private val context: Context) : LinkBluetooth {
     override fun bondedDevices(): List<PairedBluetoothDevice> = pairedBluetoothDevices()
 
     /**
-     * Returns true when an ACL connect was seen or an audio profile is connected, false when
-     * Bluetooth is off, and null when it can't tell (the hidden `isConnected` seed is not
-     * available): the manager treats null as a single connect attempt.
+     * Returns true when an ACL connect was seen or a car-side audio profile is connected, false
+     * when Bluetooth is off, and null when it can't tell. Null stays unknown for the manager.
      */
     override fun connectedHint(address: String): Boolean? {
-        if (normalize(address) in connectedAddresses) return true
         val adapter = adapter() ?: return false
         if (!adapter.isEnabled) return false
-        if (isAudioProfileConnected(adapter)) return true
+        if (normalize(address) in connectedAddresses) return true
+        if (isCarAudioProfileConnected(adapter)) return true
         return null
     }
 
+    /**
+     * Checks the car's side of the phone's audio profiles (sink and headset client), not the
+     * phone's own HEADSET/A2DP roles, which a head unit never takes (LNK-1). Unknown or
+     * unsupported profiles read as not connected, so the hint stays null rather than false.
+     */
     @SuppressLint("MissingPermission")
-    private fun isAudioProfileConnected(adapter: BluetoothAdapter): Boolean {
-        val headset = runCatching { adapter.getProfileConnectionState(BluetoothProfile.HEADSET) }
-            .getOrDefault(BluetoothProfile.STATE_DISCONNECTED)
-        val audio = runCatching { adapter.getProfileConnectionState(BluetoothProfile.A2DP) }
-            .getOrDefault(BluetoothProfile.STATE_DISCONNECTED)
-        return headset == BluetoothProfile.STATE_CONNECTED || audio == BluetoothProfile.STATE_CONNECTED
-    }
+    private fun isCarAudioProfileConnected(adapter: BluetoothAdapter): Boolean =
+        isProfileConnected(adapter, PROFILE_A2DP_SINK) || isProfileConnected(adapter, PROFILE_HEADSET_CLIENT)
+
+    @SuppressLint("MissingPermission")
+    private fun isProfileConnected(adapter: BluetoothAdapter, profile: Int): Boolean =
+        runCatching { adapter.getProfileConnectionState(profile) }
+            .getOrDefault(BluetoothProfile.STATE_DISCONNECTED) == BluetoothProfile.STATE_CONNECTED
 
     @SuppressLint("MissingPermission")
     override fun openRfcomm(address: String): LinkTransportConnection {
@@ -190,6 +196,11 @@ class AndroidLinkBluetooth(private val context: Context) : LinkBluetooth {
 
     companion object {
         private const val TAG = "LinkBluetooth"
+
+        // BluetoothProfile.A2DP_SINK (11) and HEADSET_CLIENT (16) are hidden from the public SDK,
+        // so the car-side profile ids are spelled out here (same values on API 29 and later).
+        private const val PROFILE_A2DP_SINK = 11
+        private const val PROFILE_HEADSET_CLIENT = 16
     }
 }
 

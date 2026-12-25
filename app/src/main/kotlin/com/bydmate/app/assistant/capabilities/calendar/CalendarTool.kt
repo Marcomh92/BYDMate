@@ -12,6 +12,8 @@ import com.bydmate.app.assistant.ports.AgendaOutcome
 import com.bydmate.app.assistant.ports.CalendarReadPort
 import com.bydmate.app.assistant.ports.EventReadOutcome
 import com.bydmate.app.assistant.ports.LeaveNotice
+import com.bydmate.app.assistant.ports.PhoneLinkContract
+import com.bydmate.app.assistant.ports.PhoneTimeSource
 import com.bydmate.app.assistant.tools.AvailabilityContext
 import com.bydmate.app.assistant.tools.Tool
 import com.bydmate.app.assistant.tools.ToolAutomation
@@ -22,9 +24,9 @@ import com.bydmate.app.assistant.tools.ToolResult
 import com.bydmate.app.assistant.tools.ToolRisk
 import com.bydmate.app.assistant.tools.ToolSchema
 import com.bydmate.app.assistant.tools.ValidatedArgs
-import com.bydmate.app.phonelink.LinkClockSync
-import com.bydmate.app.phonelink.LinkFailure
-import com.bydmate.app.phonelink.LinkStatus
+import com.bydmate.app.assistant.ports.LinkFailure
+import com.bydmate.app.assistant.ports.LinkStatus
+import java.time.Instant
 import java.time.ZoneId
 
 /** Wire statuses of `calendar` (Appendix A). */
@@ -56,16 +58,17 @@ enum class CalendarStatus {
  *
  * With `when` and an optional `query` it returns the agenda (`events`, up to [MAX_EVENTS]
  * sorted by start with all-day events first, plus `total`). With `ref` it returns one event
- * (`found`); `details:true` adds its notes, which are third-party text. Results that include
- * events organized by others carry `untrusted:true` and taint the turn; the static policy is
- * therefore `untrustedOutput` and [policyFor] clears it so the flag is set per result only.
+ * (`found`) with its date; `details:true` adds its notes, which are third-party text. Results
+ * that include events organized by others carry `untrusted:true` and taint the turn; the static
+ * policy is therefore `untrustedOutput` and [policyFor] clears it so the flag is set per result
+ * only.
  *
  * Availability follows the persisted calendar capability (AV-08, AV-22); an unreachable phone
  * mid-session returns `phone_unavailable` with the schema unchanged.
  */
 class CalendarTool internal constructor(
     private val service: CalendarReadPort,
-    private val clockSync: LinkClockSync,
+    private val phoneTime: PhoneTimeSource,
 ) : Tool {
 
     override val name: String = "calendar"
@@ -103,21 +106,36 @@ class CalendarTool internal constructor(
         val refRaw = args.string("ref")?.trim()?.takeIf { it.isNotEmpty() }
         if (refRaw != null) return readRef(refRaw, args.boolean("details") == true, scope)
         val whenText = args.string("when")?.trim()?.takeIf { it.isNotEmpty() } ?: "today"
-        val window = CalendarWindowResolver.resolve(whenText, service.phoneZone(), clockSync.phoneNowMs())
+        val window = CalendarWindowResolver.resolve(whenText, service.phoneZone(), phoneTime.phoneNowMs())
             ?: return ToolResult.invalidArgs(WHEN_HINT)
         val query = args.string("query")?.trim()?.takeIf { it.isNotEmpty() }
         val outcome = service.readAgenda(window.fromMs, window.toMs, query, MAX_EVENTS, scope.entities, scope.turnId)
         return when (outcome) {
             is AgendaOutcome.Failure -> readFailure(outcome.failure)
-            is AgendaOutcome.Events -> eventsResult(outcome)
+            is AgendaOutcome.Events -> eventsResult(outcome, includeDate = spansMoreThanOneDay(window))
         }
     }
 
-    private fun eventsResult(outcome: AgendaOutcome.Events): ToolResult {
+    /** True when the query window reaches more than one local day in the phone's zone (CAL-18). */
+    private fun spansMoreThanOneDay(window: CalendarWindow): Boolean {
+        val zone = service.phoneZone()
+        val first = Instant.ofEpochMilli(window.fromMs).atZone(zone).toLocalDate()
+        val last = Instant.ofEpochMilli(window.toMs - 1).atZone(zone).toLocalDate()
+        return first != last
+    }
+
+    private fun eventsResult(outcome: AgendaOutcome.Events, includeDate: Boolean): ToolResult {
         val zone = service.phoneZone()
         val views = outcome.events.map { read ->
             val event = read.event
-            payload(event, service.detailLevel(event.calendarId), includeNotes = false, zone, read.trafficNow)
+            payload(
+                event = event,
+                detail = service.detailLevel(event.calendarId),
+                includeNotes = false,
+                zone = zone,
+                trafficNow = read.trafficNow,
+                includeDate = includeDate,
+            )
         }
         return ToolResult.ok(
             CalendarStatus.EVENTS,
@@ -128,6 +146,11 @@ class CalendarTool internal constructor(
         )
     }
 
+    /**
+     * Reads one event by [refRaw] and renders its detail view; [details] adds its notes. The
+     * payload includes the date (the same rule as an agenda window spanning more than one
+     * day, CAL-18) because a ref names one event regardless of the queried window.
+     */
     private suspend fun readRef(refRaw: String, details: Boolean, scope: CapabilityScope): ToolResult {
         val ref = EntityRef.parseOrNull(refRaw)?.takeIf { it.kind == EntityKind.EVENT }
             ?: return ToolResult.ok(CalendarStatus.NONE, "ref" to refRaw, hint = REF_UNKNOWN_HINT)
@@ -142,6 +165,7 @@ class CalendarTool internal constructor(
                     includeNotes = details,
                     zone = service.phoneZone(),
                     trafficNow = outcome.read.trafficNow,
+                    includeDate = true,
                 )
                 ToolResult.ok(
                     CalendarStatus.FOUND,
@@ -153,20 +177,24 @@ class CalendarTool internal constructor(
         }
     }
 
+    @Suppress("LongParameterList") // one field per view input: event, detail, notes, zone, traffic and date
     private fun payload(
         event: Entity.Event,
         detail: CalendarDetailLevel,
         includeNotes: Boolean,
         zone: ZoneId,
         trafficNow: Boolean,
+        includeDate: Boolean = false,
     ): Map<String, Any?> {
-        val view = ModelViews.eventView(event, detail, includeNotes, zone).toPayload()
+        val view = ModelViews.eventView(event, detail, includeNotes, zone, includeDate).toPayload()
         return if (trafficNow && event.leaveByMs != null) view + ("traffic" to "now") else view
     }
 
     private fun readFailure(failure: LinkFailure): ToolResult = when (failure.status) {
-        LinkStatus.PHONE_UNAVAILABLE ->
-            ToolResult.fail(CalendarStatus.PHONE_UNAVAILABLE, hint = PHONE_UNAVAILABLE_HINT)
+        LinkStatus.PHONE_UNAVAILABLE -> ToolResult.fail(
+            CalendarStatus.PHONE_UNAVAILABLE,
+            hint = PhoneLinkContract.problemHint(failure) ?: PHONE_UNAVAILABLE_HINT,
+        )
         LinkStatus.PERMISSION_MISSING ->
             ToolResult.fail(CalendarStatus.PERMISSION_MISSING, hint = CalendarLinkHints.permissionHint(failure))
         LinkStatus.NOT_FOUND ->

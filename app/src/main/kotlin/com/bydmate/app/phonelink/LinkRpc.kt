@@ -1,3 +1,5 @@
+@file:Suppress("TooManyFunctions") // the RPC class plus the shared error-mapping table
+
 package com.bydmate.app.phonelink
 
 import com.bydmate.app.phonelink.protocol.CapabilityStatus
@@ -10,7 +12,6 @@ import com.bydmate.app.phonelink.protocol.LinkEnvelope
 import com.bydmate.app.phonelink.protocol.NotAllowedReason
 import com.bydmate.app.phonelink.protocol.Operation
 import com.bydmate.app.phonelink.protocol.SessionStatus
-import com.bydmate.app.phonelink.protocol.UnavailableReason
 import kotlinx.coroutines.delay
 
 /**
@@ -65,13 +66,15 @@ class LinkRpc internal constructor(
     }
 
     private fun noSessionFailure(): LinkFailure =
-        LinkFailure(LinkStatus.PHONE_UNAVAILABLE, detailReason = REASON_NO_SESSION)
+        LinkFailure(
+            LinkStatus.PHONE_UNAVAILABLE,
+            hint = LinkErrorMapper.problemHint(LinkErrorMapper.REASON_NO_SESSION),
+            detailReason = LinkErrorMapper.REASON_NO_SESSION,
+        )
 
     private fun gateFor(status: SessionStatus, capability: String): LinkFailure? {
         val info = status.capabilities[capability]
-        if (info == null || info.version < 1) {
-            return LinkFailure(LinkStatus.PHONE_UNAVAILABLE, detailReason = ContractNames.STATE_UNSUPPORTED)
-        }
+        if (info == null || info.version < 1) return capabilityOffFailure(ContractNames.STATE_UNSUPPORTED)
         return when (info.state) {
             CapabilityStatus.READY -> null
             CapabilityStatus.NEEDS_PERMISSION -> LinkFailure(
@@ -79,9 +82,12 @@ class LinkRpc internal constructor(
                 missingPermissions = info.missing,
                 hint = LinkErrorMapper.permissionHint(info.missing),
             )
-            else -> LinkFailure(LinkStatus.PHONE_UNAVAILABLE, detailReason = info.state.wire ?: ContractNames.STATE_DISABLED)
+            else -> capabilityOffFailure(info.state.wire ?: ContractNames.STATE_DISABLED)
         }
     }
+
+    private fun capabilityOffFailure(state: String): LinkFailure =
+        LinkFailure(LinkStatus.PHONE_UNAVAILABLE, hint = LinkErrorMapper.problemHint(state), detailReason = state)
 
     private fun timedOutFailure(write: Boolean): LinkFailure = if (write) {
         LinkFailure(LinkStatus.OUTCOME_UNKNOWN, detailReason = REASON_TIMEOUT)
@@ -98,7 +104,6 @@ class LinkRpc internal constructor(
     private fun busyDelayMs(retryAfterMs: Long?): Long = (retryAfterMs ?: DEFAULT_BUSY_RETRY_MS).coerceIn(0L, MAX_BUSY_RETRY_MS)
 
     companion object {
-        private const val REASON_NO_SESSION = "no_session"
         private const val REASON_TIMEOUT = "timeout"
         private const val REASON_CONNECTION_CLOSED = "connection_closed"
         private const val DEFAULT_BUSY_RETRY_MS = 500L
@@ -117,8 +122,9 @@ class LinkRpc internal constructor(
  * `failed` with a wait hint; `busy` → `failed` (LinkRpc retries once before mapping); anything
  * else → `failed`. A tool never returns `not_allowed`.
  *
- * [LinkFailure.detailReason] carries only contract-defined wire values (the error kind, or a
- * reason that is one of the LP.9 enumerations), never arbitrary peer text (LP.12).
+ * [LinkFailure.detailReason] carries the phone's `detail.reason` as received: a known LP.9 wire
+ * value, or an unknown one kept intact so a caller can still branch on it (plan CAL-17); a known
+ * reason comes with a hint naming the way out (plan CAL-17, IOP-04).
  */
 object LinkErrorMapper {
 
@@ -129,10 +135,16 @@ object LinkErrorMapper {
             missingPermissions = error.missing,
             hint = permissionHint(error.missing),
         )
-        ErrorCodeKind.UNAVAILABLE -> LinkFailure(
-            status = LinkStatus.PHONE_UNAVAILABLE,
-            detailReason = UnavailableReason.fromWire(error.reason)?.wire,
-        )
+        ErrorCodeKind.UNAVAILABLE -> {
+            // Keep detail.reason exactly as received, even when it is not a known wire value
+            // (CAL-17); problemHint only names a hint for the known phone-side problems.
+            val reason = error.reason
+            LinkFailure(
+                status = LinkStatus.PHONE_UNAVAILABLE,
+                hint = problemHint(reason),
+                detailReason = reason,
+            )
+        }
         ErrorCodeKind.NOT_FOUND -> LinkFailure(LinkStatus.NOT_FOUND)
         ErrorCodeKind.OUTCOME_UNKNOWN -> LinkFailure(LinkStatus.OUTCOME_UNKNOWN)
         ErrorCodeKind.NOT_ALLOWED -> mapNotAllowed(error)
@@ -142,21 +154,55 @@ object LinkErrorMapper {
     }
 
     /** The failure for `phone_unavailable` when there is no session. */
-    fun phoneUnavailable(): LinkFailure = LinkFailure(LinkStatus.PHONE_UNAVAILABLE, detailReason = "no_session")
+    fun phoneUnavailable(): LinkFailure = LinkFailure(
+        LinkStatus.PHONE_UNAVAILABLE,
+        hint = problemHint(REASON_NO_SESSION),
+        detailReason = REASON_NO_SESSION,
+    )
+
+    /**
+     * The hint for a `phone_unavailable` failure whose `detail.reason` names a phone-side
+     * problem (plan IOP-04): no session, a capability that is off or unsupported on the phone, no
+     * SIM, the radio off or notification access lost; null for any other reason.
+     */
+    fun problemHint(detailReason: String?): String? = when (detailReason) {
+        REASON_NO_SESSION -> NO_SESSION_HINT
+        ContractNames.STATE_DISABLED -> DISABLED_HINT
+        ContractNames.STATE_UNSUPPORTED -> UNSUPPORTED_HINT
+        ContractNames.REASON_NO_SIM -> NO_SIM_HINT
+        ContractNames.REASON_RADIO_OFF -> RADIO_OFF_HINT
+        REASON_NOTIFICATION_ACCESS, REASON_NOTIFICATION_ACCESS_LOST -> NOTIFICATION_ACCESS_HINT
+        else -> null
+    }
+
+    /**
+     * The hint for [failure] following its status and `detail.reason` (plan IOP-04), for callers
+     * that map every `phone_unavailable` to one sentence: the failure's own hint when set, else
+     * the hint of its missing permissions or phone-side problem; null when none applies.
+     */
+    fun problemHint(failure: LinkFailure): String? = failure.hint ?: when (failure.status) {
+        LinkStatus.PHONE_UNAVAILABLE -> problemHint(failure.detailReason)
+        LinkStatus.PERMISSION_MISSING -> permissionHint(failure.missingPermissions)
+        else -> null
+    }
 
     /** The failure for a refused write while the clocks differ by more than five minutes. */
     fun clockMismatch(): LinkFailure = LinkFailure(LinkStatus.CLOCK_MISMATCH, hint = CLOCK_MISMATCH_HINT)
 
-    /** The hint telling the driver what to allow in BYDMate Link on the phone for [missing]. */
+    /**
+     * The hint telling the driver what to allow in BYDMate Link on the phone for [missing];
+     * notification access alone has its own sentence naming the way out (plan IOP-04).
+     */
     fun permissionHint(missing: List<String>): String {
         if (missing.isEmpty()) return PERMISSION_HINT_GENERIC
+        if (missing.singleOrNull() == ContractNames.PERM_NOTIFICATION_ACCESS) return NOTIFICATION_ACCESS_HINT
         val words = missing.map { permissionWord(it) }.joinToString(", ")
         return "Open BYDMate Link on your phone and allow $words."
     }
 
     private fun mapNotAllowed(error: ContractError): LinkFailure {
         val reason = NotAllowedReason.fromWire(error.reason)
-            ?: return LinkFailure(LinkStatus.FAILED, detailReason = error.kind.wire)
+            ?: return LinkFailure(LinkStatus.FAILED, detailReason = error.reason ?: error.kind.wire)
         return when (reason) {
             NotAllowedReason.HAS_ATTENDEES -> LinkFailure(LinkStatus.HAS_ATTENDEES, detailReason = reason.wire)
             NotAllowedReason.NOT_ORGANIZER -> LinkFailure(LinkStatus.NOT_ORGANIZER, detailReason = reason.wire)
@@ -167,19 +213,33 @@ object LinkErrorMapper {
                 hint = rateLimitedHint(error.retryAfterMs),
                 detailReason = reason.wire,
             )
-            else -> LinkFailure(LinkStatus.FAILED, detailReason = error.kind.wire)
+            else -> LinkFailure(LinkStatus.FAILED, detailReason = reason.wire)
         }
     }
 
+    /**
+     * A `failed` or `internal` answer: the phone's `detail.reason` is kept as received, known or
+     * unknown (plan CAL-17); each known reason carries a hint naming the way out, an unknown one
+     * carries no hint of its own.
+     */
     private fun mapFailed(error: ContractError): LinkFailure {
-        val reason = FailedReason.fromWire(error.reason) ?: return LinkFailure(LinkStatus.FAILED)
-        val isLinkRejected = reason == FailedReason.LINK_REJECTED
+        val reason = FailedReason.fromWire(error.reason)
         return LinkFailure(
             status = LinkStatus.FAILED,
-            hint = if (isLinkRejected) OFFER_SMS_HINT else null,
-            offerSms = isLinkRejected,
-            detailReason = reason.wire,
+            hint = reason?.let(::failedReasonHint),
+            offerSms = reason == FailedReason.LINK_REJECTED,
+            detailReason = error.reason ?: reason?.wire,
         )
+    }
+
+    private fun failedReasonHint(reason: FailedReason): String? = when (reason) {
+        FailedReason.LINK_REJECTED -> OFFER_SMS_HINT
+        FailedReason.RADIO_ERROR -> RADIO_ERROR_HINT
+        FailedReason.TIMEOUT -> TIMEOUT_HINT
+        FailedReason.SERIES_NOT_SYNCED -> SERIES_NOT_SYNCED_HINT
+        FailedReason.SERIES_HAS_EXCEPTIONS -> SERIES_HAS_EXCEPTIONS_HINT
+        FailedReason.SERIES_HAS_RDATE -> SERIES_HAS_RDATE_HINT
+        FailedReason.CALENDAR_NOT_SYNCED -> CALENDAR_NOT_SYNCED_HINT
     }
 
     private fun rateLimitedHint(retryAfterMs: Long?): String {
@@ -199,12 +259,36 @@ object LinkErrorMapper {
         else -> permission
     }
 
+    /** `detail.reason` of a `phone_unavailable` failure when there is no session; also [LinkRpc]'s. */
+    const val REASON_NO_SESSION = "no_session"
+
     private const val REASON_BUSY = "busy"
+    private const val REASON_NOTIFICATION_ACCESS = "notification_access"
+    private const val REASON_NOTIFICATION_ACCESS_LOST = "notification_access_lost"
     private const val MILLIS_PER_SECOND = 1_000L
     private const val PERMISSION_HINT_GENERIC =
         "The phone needs permission for this. Open BYDMate Link on your phone and allow the permission."
+    private const val NOTIFICATION_ACCESS_HINT =
+        "Notification access is off on the phone. Open BYDMate Link on your phone and turn notification access on again."
+    private const val NO_SESSION_HINT = "The phone isn't connected. Try again when it reconnects."
+    private const val DISABLED_HINT =
+        "This is switched off on the phone. Open BYDMate Link on your phone and switch it on."
+    private const val UNSUPPORTED_HINT = "The phone app can't do this yet. Update BYDMate Link on your phone."
+    private const val NO_SIM_HINT ="The phone has no SIM card. Check the SIM in the phone and try again."
+    private const val RADIO_OFF_HINT = "The phone's radio is off, for example in airplane mode. Turn it on and try again."
     private const val RATE_LIMITED_HINT_GENERIC = "Too many requests were sent. Wait a while before trying again."
     private const val OFFER_SMS_HINT = "The phone's app refused the saved reply link. Offer to send this as an SMS instead."
     private const val CLOCK_MISMATCH_HINT =
         "The car's clock and the phone's clock differ by more than 5 minutes. Fix the clock and try again."
+    private const val RADIO_ERROR_HINT =
+        "The phone's mobile network didn't accept it (radio error). Check the phone's signal and SIM, then try again."
+    private const val TIMEOUT_HINT = "The phone didn't answer in time. Try again."
+    private const val SERIES_NOT_SYNCED_HINT =
+        "The phone hasn't synced this repeating event yet. Open the calendar on the phone to sync it, then try again."
+    private const val SERIES_HAS_EXCEPTIONS_HINT =
+        "This repeating event has changed occurrences on the phone. Edit it on the phone instead."
+    private const val SERIES_HAS_RDATE_HINT =
+        "This repeating event is extended on the phone. Edit it on the phone instead."
+    private const val CALENDAR_NOT_SYNCED_HINT =
+        "This calendar isn't synced on the phone. Sync the account on the phone and try again."
 }

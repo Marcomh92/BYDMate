@@ -4,7 +4,8 @@ import android.media.AudioAttributes
 import android.media.AudioManager
 
 /**
- * Reads the AudioManager state and the active playback configurations for checks 1, 3, 4 and 12.
+ * Reads the AudioManager state and the active playback configurations for checks 1, 3, 4, 12,
+ * 13, 16 and 18.
  *
  * Every call is wrapped so a vendor AudioManager that refuses a query reports an error instead
  * of taking the spike screen down.
@@ -25,6 +26,8 @@ internal class HeadUnitSpikeAudioProbe(
         musicVolumeMax = streamVolume(AudioManager.STREAM_MUSIC).second,
         voiceCallVolume = streamVolume(AudioManager.STREAM_VOICE_CALL).first,
         voiceCallVolumeMax = streamVolume(AudioManager.STREAM_VOICE_CALL).second,
+        ringVolume = streamVolume(AudioManager.STREAM_RING).first,
+        ringVolumeMax = streamVolume(AudioManager.STREAM_RING).second,
     )
 
     /**
@@ -57,6 +60,39 @@ internal class HeadUnitSpikeAudioProbe(
             emptyList<SpikePlaybackConfig>() to "${error.javaClass.simpleName}: ${error.message}"
         },
     )
+
+    /**
+     * Check 3 verdict over a playback sample taken while the navigator speaks (D-2): pass when an
+     * active navigation-guidance configuration from another UID is present, fail when another
+     * app's active playback is present but none is marked navigation guidance, and couldn't
+     * measure when no foreign active playback or no readable configuration was seen.
+     */
+    fun evaluateGuidanceSample(
+        configs: List<SpikePlaybackConfig>,
+        configsReadable: Boolean,
+        sampleMs: Long,
+        sampleError: String? = null,
+    ): SpikeProbeReport {
+        val activeGuidance = configs.filter { it.isNavigationGuidance && !it.isOwnUid && it.isActive }
+        val activeForeign = configs.filter { it.isActive && !it.isOwnUid }
+        val verdict = when {
+            !configsReadable -> SpikeVerdict.CANNOT_MEASURE
+            activeGuidance.isNotEmpty() -> SpikeVerdict.PASS
+            activeForeign.isNotEmpty() -> SpikeVerdict.FAIL
+            else -> SpikeVerdict.CANNOT_MEASURE
+        }
+        val reason = when (verdict) {
+            SpikeVerdict.PASS -> "active navigation-guidance configuration from another UID seen"
+            SpikeVerdict.FAIL -> "another player was active but no active configuration carried navigation-guidance usage"
+            SpikeVerdict.CANNOT_MEASURE -> if (!configsReadable) {
+                "playback configurations unreadable (${sampleError ?: "error"})"
+            } else {
+                "no active playback from another player seen (was a prompt playing?)"
+            }
+        }
+        val value = "durationMs=$sampleMs reason=$reason configs=[${configs.joinToString(" ; ") { it.short() }}]"
+        return SpikeProbeReport(value, verdict)
+    }
 
     private fun hiddenInt(target: Any, name: String): Int =
         runCatching { target.javaClass.getMethod(name).invoke(target) as Int }.getOrDefault(-1)

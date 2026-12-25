@@ -1,11 +1,18 @@
 package com.bydmate.app.assistant.capabilities.calendar
 
+import com.bydmate.app.assistant.core.PhoneContentKind
 import com.bydmate.app.assistant.ports.AddressCandidate
 import com.bydmate.app.assistant.ports.PlaceSlot
 import com.bydmate.app.assistant.ports.PlaceSlotOutcome
 import com.bydmate.app.assistant.ports.SavedPlace
 import com.bydmate.app.assistant.ports.TravelTimeEstimate
 import com.bydmate.app.assistant.ports.TravelTimeOutcome
+import com.bydmate.app.assistant.services.GeocodeChain
+import com.bydmate.app.assistant.testkit.FakePhoneTimeSource
+import com.bydmate.app.di.AssistantV3CalendarModule
+import com.bydmate.app.phonelink.LinkContentGate
+import io.mockk.coEvery
+import io.mockk.mockk
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -143,6 +150,48 @@ class CalendarLeaveByResolverTest {
     }
 
     @Test
+    fun `CAL-07 join-marker google meet link is online without geocoding`() = runTest {
+        val h = CalendarHarness()
+        assertEquals(
+            EventPlace.Online,
+            h.leaveBy.resolvePlace("Join with Google Meet: https://meet.google.com/abc-defg-hij", online = false),
+        )
+        assertEquals(0, h.geocodeCalls)
+    }
+
+    @Test
+    fun `D-11 phone online flag with a street address still resolves the street`() = runTest {
+        val h = CalendarHarness()
+        h.geocodeResult = AddressCandidate(formatted = "Kerkstraat 1", lat = 52.10, lon = 5.13)
+
+        val place = h.leaveBy.resolvePlace("Kerkstraat 1", online = true)
+
+        assertEquals(EventPlace.Resolved(52.10, 5.13, "Kerkstraat 1"), place)
+        assertEquals(1, h.geocodeCalls)
+    }
+
+    @Test
+    fun `D-11 Microsoft Teams Meeting marker alone is online without geocoding`() = runTest {
+        val h = CalendarHarness()
+
+        val place = h.leaveBy.resolvePlace("Microsoft Teams Meeting", online = false)
+
+        assertEquals(EventPlace.Online, place)
+        assertEquals(0, h.geocodeCalls)
+    }
+
+    @Test
+    fun `CAL-07 street address with a teams marker is not online and is geocoded`() = runTest {
+        val h = CalendarHarness()
+        h.geocodeResult = null
+        assertEquals(
+            EventPlace.Unresolved,
+            h.leaveBy.resolvePlace("Kerkstraat 1; Teams Meeting", online = false),
+        )
+        assertTrue("a street address beats the online marker, so the geocoder is asked", h.geocodeCalls >= 1)
+    }
+
+    @Test
     fun `unmatched location stays unresolved`() = runTest {
         val h = CalendarHarness()
         h.geocodeResult = null
@@ -199,7 +248,98 @@ class CalendarLeaveByResolverTest {
         assertEquals(LeaveOutcome.Unavailable, outcome)
     }
 
+    @Test
+    fun `D-1 the DI-registered resolver clears its place cache only when CALENDAR is revoked`() = runTest {
+        // The production provider registers the resolver with PhoneContentKind.CALENDAR, so a
+        // calendar switch-off (PhoneContentAccess -> gate.clearKind(CALENDAR)) empties the
+        // geocode cache at once; revoking another kind must not.
+        val h = CalendarHarness()
+        h.geocodeResult = AddressCandidate(formatted = "Invented Street 1", lat = 52.10, lon = 5.13)
+        val gate = LinkContentGate(backgroundScope, wallClock = { h.wallNow }, elapsedClock = { h.wallNow })
+        val geocode = mockk<GeocodeChain> {
+            coEvery { resolveConfident(any()) } answers {
+                h.geocodeCalls += 1
+                h.geocodeResult
+            }
+        }
+        val resolver = AssistantV3CalendarModule.provideCalendarLeaveBy(
+            settings = h.leaveBySettings,
+            savedPlaces = h.savedPlaces,
+            memory = h.memory,
+            travelTime = h.travel,
+            geocode = geocode,
+            contentGate = gate,
+            phoneTime = FakePhoneTimeSource.of({ h.wallNow }, java.time.ZoneId.of("Europe/Amsterdam")),
+        )
+
+        resolver.resolvePlace("Invented Street 1", online = false)
+        resolver.resolvePlace("Invented Street 1", online = false)
+        assertEquals(1, h.geocodeCalls)
+
+        gate.clearKind(PhoneContentKind.MESSAGES)
+        resolver.resolvePlace("Invented Street 1", online = false)
+        assertEquals("a messages revocation must not clear the calendar place cache", 1, h.geocodeCalls)
+
+        gate.clearKind(PhoneContentKind.CALENDAR)
+        resolver.resolvePlace("Invented Street 1", online = false)
+        assertEquals("calendar switch-off clears the geocode cache at once (D-1)", 2, h.geocodeCalls)
+    }
+
     private companion object {
         val T0: Long = CalendarHarness.T0
+    }
+
+    // ---------------------------------------------------------------- take-over D7, D9, L3
+
+    @Test
+    fun `D7 Dutch Teams and bare product names are online while an address beside them is not`() {
+        listOf("Microsoft Teams-vergadering", "Teams-vergadering", "Microsoft Teams", "Teams", "Online")
+            .forEach { assertTrue(it, CalendarLeaveByResolver.isOnline(it, false)) }
+        listOf("Teams, Hoofdstraat 1", "Teamsweg 4", "Onlinestraat 2")
+            .forEach { assertTrue(it, !CalendarLeaveByResolver.isOnline(it, false)) }
+    }
+
+    @Test
+    fun `D9 a lookup that found nothing is asked again after a few minutes`() = runTest {
+        val h = CalendarHarness()
+        h.geocodeResult = null
+        assertEquals(EventPlace.Unresolved, h.leaveBy.resolvePlace("Invented Street 1", online = false))
+
+        h.geocodeResult = AddressCandidate(formatted = "Invented Street 1", lat = 52.10, lon = 5.13)
+        h.wallNow += 6 * 60_000L
+
+        assertEquals(
+            EventPlace.Resolved(52.10, 5.13, "Invented Street 1"),
+            h.leaveBy.resolvePlace("Invented Street 1", online = false),
+        )
+        assertEquals(2, h.geocodeCalls)
+    }
+
+    @Test
+    fun `L3 the DI resolver stamps places with the phone clock it is pruned with`() = runTest {
+        // A phone clock years ahead of the car: a car-clock stamp would look long expired.
+        val phoneNowMs = System.currentTimeMillis() + 10L * 365 * 24 * 3_600_000L
+        val geocode = mockk<GeocodeChain>()
+        coEvery { geocode.resolveConfident(any()) } returns
+            AddressCandidate(formatted = "Invented Street 1", lat = 52.10, lon = 5.13)
+        val h = CalendarHarness()
+        val resolver = AssistantV3CalendarModule.provideCalendarLeaveBy(
+            settings = h.leaveBySettings,
+            savedPlaces = h.savedPlaces,
+            memory = h.memory,
+            travelTime = h.travel,
+            geocode = geocode,
+            contentGate = mockk<LinkContentGate>(relaxed = true),
+            phoneTime = com.bydmate.app.assistant.testkit.FakePhoneTimeSource.of(
+                { phoneNowMs },
+                java.time.ZoneId.of(CalendarHarness.ZONE_ID),
+            ),
+        )
+        resolver.resolvePlace("Invented Street 1", online = false)
+
+        resolver.pruneLinkContent(phoneNowMs, 3_600_000L)
+        resolver.resolvePlace("Invented Street 1", online = false)
+
+        io.mockk.coVerify(exactly = 1) { geocode.resolveConfident(any()) }
     }
 }

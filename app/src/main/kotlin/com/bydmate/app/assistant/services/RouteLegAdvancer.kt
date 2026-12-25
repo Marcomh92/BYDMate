@@ -408,6 +408,7 @@ class RouteLegAdvancer @Inject constructor(
             ConversationEvent.of(
                 "arrived at ${oneLine(current.label)}, guiding to ${oneLine(next.label)}",
                 atMs = nowMs,
+                origin = observed.origin,
             ),
         )
         Log.i(TAG, "leg advance: next leg started, ${remaining.size} stops remain after the new target")

@@ -56,8 +56,7 @@ class GoldenFixture(
         screenState = screen,
         powertrainProvider = { Powertrain.ELECTRIC },
         carPassportProvider = { "" },
-        wallClock = { wall.nowMs() },
-        timeZone = UTC,
+        phoneTime = com.bydmate.app.assistant.testkit.FakePhoneTimeSource.of(wall, UTC),
     )
 
     private var conversationCounter = 0

@@ -1,11 +1,11 @@
 package com.bydmate.app.assistant.capabilities.messages
 
 import com.bydmate.app.assistant.entities.Entity
+import com.bydmate.app.assistant.ports.PhoneContact
+import com.bydmate.app.assistant.ports.PhoneNumberKind
+import com.bydmate.app.assistant.ports.PhoneLinkContract
 import com.bydmate.app.assistant.ports.linkNumber
 import com.bydmate.app.assistant.ports.messageNumberKey
-import com.bydmate.app.phonelink.LinkContactKeys
-import com.bydmate.app.phonelink.PhoneContact
-import com.bydmate.app.phonelink.PhoneNumberKind
 import java.text.Normalizer
 import java.util.Locale
 
@@ -81,7 +81,7 @@ internal object MessageContacts {
                 )
             },
         ),
-        lookupKey = LinkContactKeys.lookupKey(contact.contactId),
+        lookupKey = PhoneLinkContract.contactLookupKey(contact.contactId),
         phoneContact = contact,
     )
 

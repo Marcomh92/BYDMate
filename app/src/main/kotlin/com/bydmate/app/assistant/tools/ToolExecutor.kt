@@ -1,6 +1,7 @@
 package com.bydmate.app.assistant.tools
 
 import android.util.Log
+import com.bydmate.app.assistant.core.PhoneContentPolicy
 import java.util.concurrent.atomic.AtomicReferenceArray
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
@@ -21,17 +22,15 @@ import kotlinx.coroutines.ensureActive
  * rest. A parallel batch has no remaining call to skip: every call is already in flight when the
  * first result arrives, so an `endsTurn` result there only ends the turn after the batch reports.
  * An unexpected exception while validating, checking or running a call becomes `internal_error`
- * logged with [Log]; cancellation is rethrown. A batch that contains an offered
- * [ToolPolicy.untrustedOutput] call marks the turn tainted on [ctx] before dispatch (so an
- * earlier memory write in an ordered batch is refused); this pre-taint and the parallel-batch
- * decision read the tool's static [Tool.policy]. After validation every read uses
- * [Tool.policyFor]: the automation and UI denials, the per-call timeout and retry, and the
- * post-run taint. Later calls in an ordered batch therefore observe the taint, and a parallel
- * batch starts with [ctx] already tainted before its calls run. A call whose policy has
- * [ToolPolicy.untrustedOutput] or whose [ToolResult.untrusted] is set also marks [ctx] when it
- * returns (idempotent), and any taint observer runs on the first transition. An unknown or
- * unoffered call does not pre-taint, while an offered untrusted call that later fails validation
- * or is skipped still taints the turn (conservative).
+ * logged with [Log]; cancellation is rethrown. Taint is applied per result: a call whose
+ * effective [Tool.policyFor] policy has [ToolPolicy.untrustedOutput] or whose
+ * [ToolResult.untrusted] is set marks [ctx] when it returns (CAL-20 part 1; the calendar tool
+ * returns trusted own events, so a batch is not tainted up front on its static policy). Later
+ * calls in an ordered batch therefore observe the taint of an earlier untrusted call; a
+ * parallel batch marks [ctx] as each result returns. The automation and UI denials, the
+ * per-call timeout and retry also read [Tool.policyFor]; the parallel-batch decision reads the
+ * tool's static [Tool.policy]. Validation runs before the policy, so invalid arguments return
+ * without running or tainting.
  *
  * [ToolContext] is per turn: it owns the loop guard (the third identical call in a turn returns
  * `repeated_call`; two strikes set [ToolContext.isLoopLimitReached]) and the taint mark.
@@ -71,13 +70,6 @@ class ToolExecutor(
         if (calls.isEmpty()) return emptyList()
         val report: ToolFailureReporter = onFailure ?: onToolFailure
         val offer = registry.offer(ctx.selection)
-        val preTaint = calls.any { call ->
-            val tool = registry.find(call.name)
-            tool != null && offer.offers(tool.name) && tool.policy.untrustedOutput
-        }
-        // Pre-taint so a memory write ordered before an untrusted tool in the same batch is
-        // refused too (AV-09); the observer marks the live turn's guard before execution.
-        if (preTaint) ctx.markTainted()
         return if (isParallel(calls, offer)) {
             runParallel(calls, ctx, offer, onOutcome, report)
         } else {
@@ -195,9 +187,11 @@ class ToolExecutor(
         val result = attempts.run(call, tool, args, ctx) { attempt ->
             reportAttemptFailure(report, attempt)
         }
-        if (policy.untrustedOutput || result.untrusted) ctx.markTainted()
+        val origin = PhoneContentPolicy.toolContentOrigin(tool.name, call.argumentsJson, result.json)
+        val marked = result.withOrigin(origin)
+        if (policy.untrustedOutput || marked.untrusted || origin.isThirdParty) ctx.markTainted()
         // Each failed attempt was reported by the capture above; avoid reporting the final result twice.
-        return outcome(call, result, startedAt, report = null)
+        return outcome(call, marked, startedAt, report = null)
     }
 
     private fun policyFailure(tool: Tool, policy: ToolPolicy, ctx: ToolContext, offer: ToolOffer): ToolResult? {

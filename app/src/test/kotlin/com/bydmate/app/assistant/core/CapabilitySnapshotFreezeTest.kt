@@ -64,8 +64,7 @@ class CapabilitySnapshotFreezeTest {
             screenState = screen,
             powertrainProvider = { Powertrain.ELECTRIC },
             carPassportProvider = { "" },
-            wallClock = { wall.nowMs() },
-            timeZone = utc,
+            phoneTime = com.bydmate.app.assistant.testkit.FakePhoneTimeSource.of(wall, utc),
             capabilitiesProvider = persisted,
         )
         val registry = TestToolRegistry.build(realTools(FakePorts()))

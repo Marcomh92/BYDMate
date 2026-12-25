@@ -1,27 +1,37 @@
+@file:Suppress("TooManyFunctions") // the shared write helpers of planning, loading, conflicts and proposal arguments
+
 package com.bydmate.app.assistant.capabilities.calendar
 
 import com.bydmate.app.assistant.capabilities.CapabilityScope
 import com.bydmate.app.assistant.cards.ProposalArguments
 import com.bydmate.app.assistant.core.AssistantSettings
 import com.bydmate.app.assistant.core.ContextSanitizer
+import com.bydmate.app.assistant.entities.CalendarEventProjection
 import com.bydmate.app.assistant.entities.Entity
 import com.bydmate.app.assistant.entities.EntityKind
 import com.bydmate.app.assistant.entities.EntityRef
 import com.bydmate.app.assistant.entities.EntityStore
+import com.bydmate.app.assistant.entities.ProjectedEvent
 import com.bydmate.app.assistant.ports.AssistantContract
 import com.bydmate.app.assistant.ports.CalendarEventsQuery
 import com.bydmate.app.assistant.ports.CalendarPort
 import com.bydmate.app.assistant.ports.CalendarReadPort
+import com.bydmate.app.assistant.ports.LinkClockSync
+import com.bydmate.app.assistant.ports.LinkStatus
+import com.bydmate.app.assistant.ports.PhoneAvailability
+import com.bydmate.app.assistant.ports.PhoneCalendar
+import com.bydmate.app.assistant.ports.PhoneEvent
+import com.bydmate.app.assistant.ports.PhoneEventStatus
+import com.bydmate.app.assistant.ports.PhoneSelfStatus
+import com.bydmate.app.assistant.ports.foldResult
+import com.bydmate.app.assistant.ports.valueOrNull
 import com.bydmate.app.assistant.tools.ValidatedArgs
-import com.bydmate.app.phonelink.LinkClockSync
-import com.bydmate.app.phonelink.LinkResult
-import com.bydmate.app.phonelink.LinkStatus
-import com.bydmate.app.phonelink.PhoneCalendar
-import com.bydmate.app.phonelink.PhoneEvent
-import com.bydmate.app.phonelink.PhoneEventStatus
-import com.bydmate.app.phonelink.PhoneSelfStatus
+import java.time.DayOfWeek
+import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
+import java.time.ZoneOffset
+import java.util.Locale
 import org.json.JSONObject
 
 /** The resolved times of a new or changed event; all-day values are UTC midnights. */
@@ -31,6 +41,27 @@ internal data class EventTimes(
     val allDay: Boolean,
     val startDate: LocalDate,
 )
+
+/**
+ * [times] moved to the following Monday when it starts on a weekend, keeping the clock time and
+ * length; unchanged otherwise. A `weekdays` rule must include its start day (LP.9).
+ */
+internal fun onWeekday(times: EventTimes, zone: ZoneId): EventTimes {
+    val days = when (times.startDate.dayOfWeek) {
+        DayOfWeek.SATURDAY -> 2L
+        DayOfWeek.SUNDAY -> 1L
+        else -> return times
+    }
+    // All-day instants are UTC midnights (LP.8), so their days have no daylight-saving shifts.
+    val shiftZone = if (times.allDay) ZoneOffset.UTC else zone
+    fun shifted(ms: Long): Long = Instant.ofEpochMilli(ms).atZone(shiftZone).plusDays(days).toInstant().toEpochMilli()
+    return EventTimes(
+        beginMs = shifted(times.beginMs),
+        endMs = shifted(times.endMs),
+        allDay = times.allDay,
+        startDate = times.startDate.plusDays(days),
+    )
+}
 
 /** Which writable calendar a create goes to (Section 4.4.1). */
 internal sealed interface CalendarChoice {
@@ -45,6 +76,7 @@ internal sealed interface EventLoad {
         val entity: Entity.Event,
         val phone: PhoneEvent,
         val calendar: PhoneCalendar,
+        val calendars: List<PhoneCalendar> = emptyList(),
     ) : EventLoad
 
     data class Refused(val outcome: PlanOutcome) : EventLoad
@@ -140,9 +172,11 @@ private fun resolveTimedCreate(
 
 /**
  * Picks the calendar of a create (Section 4.4.1): the named calendar when writable, else the
- * configured default, else `choose_calendar` with the writable calendar names. A default that
- * no longer exists (or is not writable) asks the driver again; a work account is never chosen
- * automatically without being the configured default.
+ * configured default, else `choose_calendar` with the writable calendars' distinct labels
+ * [CalendarWriteLabels]. A default that no longer exists (or is not writable) asks the driver
+ * again; a work account is never chosen automatically without being the configured default.
+ * `calendar` matches a distinct label (or a name only when it is unambiguous), so calendars that
+ * share a name can be chosen and two equal names never select one silently (CAL-08).
  */
 internal fun resolveWritableCalendar(
     args: ValidatedArgs,
@@ -151,10 +185,13 @@ internal fun resolveWritableCalendar(
 ): CalendarChoice {
     val writable = calendars.filter { it.writable }
     if (writable.isEmpty()) return CalendarChoice.None
-    val options = writable.map { ContextSanitizer.name(it.name) }
+    val labels = CalendarWriteLabels.labels(calendars)
+    val options = writable.map { calendar -> labels[calendar.calendarId] ?: ContextSanitizer.name(calendar.name) }
     val wanted = args.string("calendar")?.trim().orEmpty()
     if (wanted.isNotEmpty()) {
-        val match = writable.singleOrNull { it.name.equals(wanted, ignoreCase = true) }
+        val match = writable.singleOrNull { calendar ->
+            labels[calendar.calendarId]?.equals(wanted, ignoreCase = true) == true
+        } ?: writable.singleOrNull { it.name.equals(wanted, ignoreCase = true) }
         return if (match != null) {
             CalendarChoice.Selected(match)
         } else {
@@ -167,8 +204,9 @@ internal fun resolveWritableCalendar(
 
 /**
  * Computes the new times of an update (Section 4.4.5). Without any time field the result is
- * [UpdateTimesResult.Unchanged]. A start without an end keeps the original duration; an all-day
- * range uses UTC midnights and an end date that includes its last day, like a create.
+ * [UpdateTimesResult.Unchanged]. A time-only start of a timed event stays on the event's own
+ * date; a start without an end keeps the original duration; an all-day range uses UTC midnights
+ * and an end date that includes its last day, like a create.
  */
 internal fun computeUpdateTimes(input: UpdateTimesInput): UpdateTimesResult {
     val touched = input.startRaw != null || input.endRaw != null || input.newAllDay != input.phone.allDay ||
@@ -188,6 +226,10 @@ internal fun computeUpdateTimes(input: UpdateTimesInput): UpdateTimesResult {
 
 private fun resolveNewBegin(input: UpdateTimesInput, allDay: Boolean): Long? {
     input.startRaw?.let { raw ->
+        if (!allDay) {
+            val eventDate = CalendarTimeParser.dateOf(input.phone.beginMs, input.phone.allDay, input.zone)
+            CalendarTimeParser.atClockOn(raw, eventDate, input.zone)?.let { return it }
+        }
         return when (val parsed = CalendarTimeParser.parseStart(raw, allDay, input.zone, input.nowMs)) {
             is CalendarTimeParser.ParsedStart.Timed -> parsed.beginMs
             is CalendarTimeParser.ParsedStart.AllDay -> CalendarTimeParser.utcMidnight(parsed.date)
@@ -250,17 +292,17 @@ internal suspend fun loadChangeableEvent(
         ?: return EventLoad.Refused(
             PlanOutcome.Rejected(CalendarChangeStatus.NOT_FOUND, CalendarLinkHints.EVENT_GONE_HINT),
         )
-    val phone = when (val result = port.event(eventId, instanceBeginMs = entity.instanceBeginMs, notes = false)) {
-        is LinkResult.Ok -> result.value
-        is LinkResult.Err -> {
-            val outcome = if (result.failure.status == LinkStatus.NOT_FOUND) {
+    val phone = port.event(eventId, instanceBeginMs = entity.instanceBeginMs, notes = false).foldResult(
+        onOk = { it },
+        onErr = { failure ->
+            val outcome = if (failure.status == LinkStatus.NOT_FOUND) {
                 PlanOutcome.Rejected(CalendarChangeStatus.NOT_FOUND, CalendarLinkHints.EVENT_GONE_HINT)
             } else {
-                CalendarLinkHints.writeRejection(result.failure)
+                CalendarLinkHints.writeRejection(failure)
             }
             return EventLoad.Refused(outcome)
-        }
-    }
+        },
+    )
     if (phone.organizer?.takeIf { !it.self } != null) {
         return EventLoad.Refused(
             PlanOutcome.Rejected(CalendarChangeStatus.NOT_ORGANIZER, CalendarLinkHints.NOT_ORGANIZER_HINT),
@@ -271,23 +313,32 @@ internal suspend fun loadChangeableEvent(
             PlanOutcome.Rejected(CalendarChangeStatus.HAS_ATTENDEES, CalendarLinkHints.HAS_ATTENDEES_HINT),
         )
     }
-    val calendars = when (val result = service.calendars()) {
-        is LinkResult.Ok -> result.value
-        is LinkResult.Err -> return EventLoad.Refused(CalendarLinkHints.writeRejection(result.failure))
-    }
+    val calendars = service.calendars().foldResult(
+        onOk = { it },
+        onErr = { failure -> return EventLoad.Refused(CalendarLinkHints.writeRejection(failure)) },
+    )
     val calendar = calendars.firstOrNull { it.calendarId == phone.calendarId }
     if (calendar == null || !calendar.writable) {
         return EventLoad.Refused(
             PlanOutcome.Rejected(CalendarChangeStatus.READ_ONLY_CALENDAR, CalendarLinkHints.READ_ONLY_CALENDAR_HINT),
         )
     }
-    return EventLoad.Loaded(entity = entity, phone = phone, calendar = calendar)
+    return EventLoad.Loaded(entity = entity, phone = phone, calendar = calendar, calendars = calendars)
 }
 
 /**
- * Events that overlap `[beginMs, endMs)` on the visible calendars, as `{ref, title, start}`
- * entries for the proposal result (Section 4.4.5). A failed look-ahead is ignored: conflicts
- * are advisory and must not block the proposal.
+ * The overlapping events of a proposal: the `{ref, title, start}` [entries] of its result, and
+ * [hasThirdPartyText] when any listed event carries text written by someone else (D-9).
+ */
+internal data class Conflicts(
+    val entries: List<Map<String, Any?>> = emptyList(),
+    val hasThirdPartyText: Boolean = false,
+)
+
+/**
+ * Events that overlap `[beginMs, endMs)` on the visible calendars (Section 4.4.5). Only busy,
+ * timed events count as conflicts (CAL-19): all-day and free/tentative items are ignored. A
+ * failed look-ahead is ignored: conflicts are advisory and must not block the proposal.
  */
 @Suppress("LongParameterList") // the window, exclusion, zone and entity context are all distinct inputs
 internal suspend fun findConflicts(
@@ -300,8 +351,9 @@ internal suspend fun findConflicts(
     zone: ZoneId,
     store: EntityStore,
     turnId: Long,
-): List<Map<String, Any?>> {
-    if (endMs <= beginMs) return emptyList()
+    calendars: List<PhoneCalendar> = emptyList(),
+): Conflicts {
+    if (endMs <= beginMs) return Conflicts()
     val visible = settings.calendarVisibleIds()
     val result = port.events(
         CalendarEventsQuery(
@@ -312,67 +364,152 @@ internal suspend fun findConflicts(
             limit = AssistantContract.CALENDAR_EVENTS_LIMIT_MAX,
         ),
     )
-    val events = (result as? LinkResult.Ok)?.value?.events ?: return emptyList()
-    return events.asSequence()
+    val events = result.valueOrNull()?.events ?: return Conflicts()
+    var hasThirdPartyText = false
+    val entries = events.asSequence()
         .filter { it.beginMs < endMs && it.endMs > beginMs }
         .filter { it.status != PhoneEventStatus.CANCELLED && it.selfStatus != PhoneSelfStatus.DECLINED }
         .filter { visible.isEmpty() || it.calendarId in visible }
+        .filter { !it.allDay && it.availability == PhoneAvailability.BUSY }
         .filterNot { exclusion.matches(it) }
         .take(MAX_CONFLICTS)
         .map { phone ->
             val stored = CalendarEventMapper.map(phone, calendarName = null, store = store, turnId = turnId)
             store.put(stored)
+            if (stored.isThirdParty) hasThirdPartyText = true
+            val projected = CalendarEventProjection.project(
+                stored,
+                effectiveCalendarDetailLevel(settings, phone.calendarId, calendars),
+                zone,
+            )
+            val title = if (projected.isBusyOnly) {
+                ProjectedEvent.BUSY_LABEL
+            } else {
+                projected.title?.let { ContextSanitizer.title(it) }
+            }
             linkedMapOf<String, Any?>(
                 "ref" to stored.ref.value,
-                "title" to ContextSanitizer.title(phone.title),
-                "start" to if (phone.allDay) {
-                    ALL_DAY_CONFLICT_TEXT
-                } else {
-                    CalendarTimeParser.formatClock(phone.beginMs, zone)
-                },
-            )
+                "start" to CalendarTimeParser.formatClock(phone.beginMs, zone),
+            ).also { entry -> if (title != null) entry["title"] = title }
         }
         .toList()
+    return Conflicts(entries, hasThirdPartyText)
 }
 
 /**
- * The normalized card arguments of a calendar proposal (one value per key,
- * [ProposalArguments]): `action`, `title`, `start_ms`, `end_ms` for timed items, `all_day` for
- * all-day items, and `location` and `calendar` when known. The calendar id is never part of it.
- * Values keep the schema limits of the write ([WRITE_TITLE_MAX_CHARS],
- * [WRITE_LOCATION_MAX_CHARS]) with control and format characters stripped; the card factory
- * applies its own display cap.
+ * The repeat label of an existing event: its rule's [repeatLabel], or [REPEAT_UNKNOWN] for a
+ * repeating event whose rule is missing or unreadable; null when the event doesn't repeat.
  */
-@Suppress("LongParameterList") // one argument per card field (ProposalArguments keys)
-internal fun buildProposalArgs(
-    action: String,
-    title: String,
-    startMs: Long,
-    endMs: Long?,
-    allDay: Boolean,
-    location: String?,
-    calendar: String,
-): String {
+internal fun seriesLabel(phone: PhoneEvent): String? =
+    if (phone.recurring) repeatLabel(phone.rrule) ?: REPEAT_UNKNOWN else null
+
+/**
+ * Human repeat-rule label of [rrule] (`daily`, `weekdays`, `weekly`, `monthly`, `yearly`, or
+ * `every 2 weeks` for an interval above 1); null when the rule has no known frequency.
+ */
+internal fun repeatLabel(rrule: String?): String? {
+    val rule = rrule?.trim().orEmpty()
+    if (rule.isEmpty()) return null
+    val parts = rule.split(';').associate { part ->
+        part.substringBefore('=', "").trim().uppercase(Locale.ROOT) to
+            part.substringAfter('=', "").trim().uppercase(Locale.ROOT)
+    }
+    val interval = parts["INTERVAL"]?.toIntOrNull() ?: 1
+    val every = "every $interval "
+    return when (parts["FREQ"]) {
+        "DAILY" -> everyLabel(interval, "daily", "$every$DAYS")
+        "WEEKLY" -> weeklyLabel(parts["BYDAY"], interval, every)
+        "MONTHLY" -> everyLabel(interval, "monthly", "$every$MONTHS")
+        "YEARLY" -> everyLabel(interval, "yearly", "$every$YEARS")
+        else -> null
+    }
+}
+
+/** [repeated] for a rule every [interval] > 1, else [single]. */
+private fun everyLabel(interval: Int, single: String, repeated: String): String =
+    if (interval > 1) repeated else single
+
+/** WEEKLY label: weekdays only for Monday–Friday without a repeat interval. */
+private fun weeklyLabel(byDay: String?, interval: Int, every: String): String = when {
+    interval == 1 && byDay == WEEKDAYS -> "weekdays"
+    interval > 1 -> "$every$WEEKS"
+    else -> "weekly"
+}
+
+/** The structured card values of one calendar proposal, written by [buildProposalArgs]. */
+internal data class ProposalArgs(
+    val action: String,
+    val title: String,
+    val startMs: Long,
+    val endMs: Long?,
+    val allDay: Boolean,
+    val location: String?,
+    val calendar: String,
+    val repeat: String? = null,
+    val previousRepeat: String? = null,
+    val scope: String? = null,
+    val mayChangePastDays: Boolean = false,
+    val previousTitle: String? = null,
+    val previousStartMs: Long? = null,
+    val previousEndMs: Long? = null,
+    val previousAllDay: Boolean? = null,
+    val previousLocation: String? = null,
+    val locationRemoved: Boolean = false,
+    val thirdParty: Boolean = false,
+)
+
+/**
+ * The normalized card arguments of a calendar proposal (one value per key,
+ * [ProposalArguments]): `action`, `title`, `start_ms`, `end_ms` (exclusive), `all_day` for
+ * all-day items, `location`, `calendar` (the distinct label, never the calendar id), the
+ * D-7 facts: `repeat` / `previous_repeat`, `scope` (`this` = only this one, `all` = the whole
+ * series) and, for an update, the previous title, time and location, `location_removed` and
+ * `may_change_past_days` (BUG-055);
+ * `third_party` marks a change to an event with text written by someone else (D-9). Values keep
+ * the schema limits of the write ([WRITE_TITLE_MAX_CHARS], [WRITE_LOCATION_MAX_CHARS]) with
+ * control and format characters stripped; the card factory applies its own display cap.
+ */
+internal fun buildProposalArgs(args: ProposalArgs): String {
     val json = JSONObject()
-    json.put(ProposalArguments.ACTION, action)
-    json.put(ProposalArguments.TITLE, ContextSanitizer.clean(title, WRITE_TITLE_MAX_CHARS))
-    json.put(ProposalArguments.START_MS, startMs)
-    if (!allDay && endMs != null) json.put(ProposalArguments.END_MS, endMs)
-    if (allDay) json.put(ProposalArguments.ALL_DAY, true)
-    if (!location.isNullOrBlank()) {
-        val cleaned = ContextSanitizer.clean(location, WRITE_LOCATION_MAX_CHARS)
-        if (cleaned.isNotEmpty()) json.put(ProposalArguments.LOCATION, cleaned)
+    json.put(ProposalArguments.ACTION, args.action)
+    json.put(ProposalArguments.TITLE, ContextSanitizer.clean(args.title, WRITE_TITLE_MAX_CHARS))
+    json.put(ProposalArguments.START_MS, args.startMs)
+    args.endMs?.let { json.put(ProposalArguments.END_MS, it) }
+    if (args.allDay) json.put(ProposalArguments.ALL_DAY, true)
+    putCleanedText(json, ProposalArguments.LOCATION, args.location, WRITE_LOCATION_MAX_CHARS)
+    if (args.calendar.isNotBlank()) {
+        json.put(ProposalArguments.CALENDAR, ContextSanitizer.clean(args.calendar, ContextSanitizer.MAX_NAME_CHARS))
     }
-    if (calendar.isNotBlank()) {
-        json.put(ProposalArguments.CALENDAR, ContextSanitizer.clean(calendar, ContextSanitizer.MAX_NAME_CHARS))
+    if (!args.repeat.isNullOrBlank()) json.put(ProposalArguments.REPEAT, args.repeat.trim())
+    if (!args.previousRepeat.isNullOrBlank()) json.put(ProposalArguments.PREVIOUS_REPEAT, args.previousRepeat.trim())
+    if (!args.scope.isNullOrBlank()) json.put(ProposalArguments.SCOPE, args.scope.trim())
+    if (!args.previousTitle.isNullOrBlank()) {
+        json.put(ProposalArguments.PREVIOUS_TITLE, ContextSanitizer.clean(args.previousTitle, WRITE_TITLE_MAX_CHARS))
     }
+    args.previousStartMs?.let { json.put(ProposalArguments.PREVIOUS_START_MS, it) }
+    args.previousEndMs?.let { json.put(ProposalArguments.PREVIOUS_END_MS, it) }
+    args.previousAllDay?.let { json.put(ProposalArguments.PREVIOUS_ALL_DAY, it) }
+    putCleanedText(json, ProposalArguments.PREVIOUS_LOCATION, args.previousLocation, WRITE_LOCATION_MAX_CHARS)
+    if (args.locationRemoved) json.put(ProposalArguments.LOCATION_REMOVED, true)
+    if (args.mayChangePastDays) json.put(ProposalArguments.MAY_CHANGE_PAST_DAYS, true)
+    if (args.thirdParty) json.put(ProposalArguments.THIRD_PARTY, true)
     return json.toString()
 }
 
-/** The hint that tells the agent how to ask for confirmation, mentioning any conflict. */
-internal fun proposalHint(summary: String, hasConflict: Boolean): String {
+private fun putCleanedText(json: JSONObject, key: String, value: String?, maxChars: Int) {
+    if (value.isNullOrBlank()) return
+    val cleaned = ContextSanitizer.clean(value, maxChars)
+    if (cleaned.isNotEmpty()) json.put(key, cleaned)
+}
+
+/**
+ * The hint that tells the agent how to ask for confirmation, mentioning any conflict and that a
+ * new series rule can change past days (BUG-055).
+ */
+internal fun proposalHint(summary: String, hasConflict: Boolean, mayChangePastDays: Boolean = false): String {
     val conflict = if (hasConflict) "Mention the conflict. " else ""
-    return "Ask the driver to confirm: \"$summary?\". ${conflict}After a yes call confirm."
+    val pastDays = if (mayChangePastDays) "Say that past days can change too. " else ""
+    return "Ask the driver to confirm: \"$summary?\". ${conflict}${pastDays}After a yes call confirm."
 }
 
 private const val MILLIS_PER_MINUTE = 60_000L
@@ -394,6 +531,9 @@ internal const val ACTION_CREATE = "create"
 internal const val ACTION_UPDATE = "update"
 internal const val ACTION_DELETE = "delete"
 
+/** [seriesLabel] of a repeating event whose rule can't be read. */
+internal const val REPEAT_UNKNOWN = "repeating"
+
 internal const val CHOOSE_CALENDAR_HINT = "Ask which calendar; then call again with calendar."
 
 internal const val UNMATCHED_CALENDAR_HINT =
@@ -401,4 +541,8 @@ internal const val UNMATCHED_CALENDAR_HINT =
 
 private const val REF_KIND_HINT = "Parameter \"ref\" must be an event ref (e1...) from calendar."
 
-private const val ALL_DAY_CONFLICT_TEXT = "all day"
+private const val WEEKDAYS = "MO,TU,WE,TH,FR"
+private const val DAYS = "days"
+private const val WEEKS = "weeks"
+private const val MONTHS = "months"
+private const val YEARS = "years"

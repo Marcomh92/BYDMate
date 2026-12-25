@@ -14,8 +14,8 @@ import org.junit.Test
  *
  * Logic verified: entries round trip their fields in order; the ring drops the oldest
  * entry at capacity 500; clear empties it; and a sentinel-bearing peer error driven through
- * [LinkErrorMapper] into the trace (the [LinkClient] error path) leaves no sentinel content
- * in any recorded field. The full sentinel push path through a real client is covered in
+ * [LinkErrorMapper] into the trace (the [LinkClient] error path, canonical status wire only)
+ * leaves no sentinel content in any recorded field. The full sentinel push path through a real client is covered in
  * LinkClientIntegrationTest.
  * Bugs documented: none.
  */
@@ -73,10 +73,10 @@ class LinkTraceTest {
                 detail = JsonValue.Obj(mapOf(ContractNames.F_REASON to JsonValue.Str(sentinel))),
             )
             val failure = LinkErrorMapper.map(peerError)
-            assertFalse("raw peer reason must not survive mapping: $sentinel", failure.detailReason == sentinel)
+            // CAL-17 keeps an unknown detail.reason verbatim on the in-memory failure, but the
+            // trace must record only the canonical status wire value, never that peer text.
             assertFalse("raw peer reason must not survive in the hint: $sentinel", failure.hint?.contains(sentinel) == true)
             trace.record("messages.reply", LinkTraceDirection.IN, bytes = 88, latencyMs = 12, errorCode = failure.status.wire)
-            trace.record("messages.reply", LinkTraceDirection.IN, errorCode = failure.detailReason)
         }
         val entry = trace.snapshot().joinToString("\n") {
             "${it.op}|${it.direction.wire}|${it.bytes}|${it.latencyMs}|${it.errorCode}"

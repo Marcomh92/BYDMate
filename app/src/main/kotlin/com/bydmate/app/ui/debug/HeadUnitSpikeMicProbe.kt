@@ -29,7 +29,7 @@ internal data class SpikeMicCapture(
 }
 
 /**
- * Raw 16 kHz mono AudioRecord capture for checks 2 and 12.
+ * Raw 16 kHz mono AudioRecord capture for checks 2 and 18.
  *
  * Tries the same input sources as [com.bydmate.app.voice.AudioCapture] in the same order and
  * reports which source actually opened: a firmware that blocks the mic during a call must show

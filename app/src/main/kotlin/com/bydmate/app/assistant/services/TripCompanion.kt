@@ -19,6 +19,7 @@ import com.bydmate.app.assistant.ports.WeatherHours
 import com.bydmate.app.assistant.ports.WeatherOutcome
 import com.bydmate.app.assistant.ports.WeatherPort
 import com.bydmate.app.assistant.ports.WeatherRequest
+import com.bydmate.app.assistant.core.ContentOrigin
 import com.bydmate.app.assistant.signals.CarSignalEvent
 import com.bydmate.app.assistant.signals.CarSignals
 import com.bydmate.app.assistant.signals.CarSignalsFeed
@@ -27,9 +28,10 @@ import com.bydmate.app.assistant.signals.CarSignalsTick
 import com.bydmate.app.assistant.stage.PhraseCatalog
 import com.bydmate.app.data.automation.PlaceGeometry
 import com.bydmate.app.data.repository.TripRepository
+import com.bydmate.app.navdata.NavGuidanceHub
 import com.bydmate.app.service.TrackingService
 import com.bydmate.app.voice.VoiceLanguage
-import com.bydmate.app.voice.assistantPhrases
+import com.bydmate.app.voice.weatherWords
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
@@ -61,18 +63,19 @@ import kotlin.math.roundToLong
  *   time, when the ETA is at or after the closing time or less than 10 minutes before it. A place
  *   that is closed for the rest of the day at route start counts as after closing, while a place
  *   that opens later today is checked against that next closing; an overnight closing clock
- *   (earlier than the route-start clock) resolves to the next day.
+ *   (earlier than the route-start clock) resolves to the next day. A place known closed for the
+ *   rest of the day with no closing clock warns "closed today" instead (PRO-18).
  * - **Destination weather** (`proactive_weather`): at route start, with an ETA of at least 20
- *   minutes and a known destination (coordinates, or a label that [WeatherPort] resolves), using
- *   hourly data around the arrival instant ([WeatherHours.around]). Heavy rain, snow,
- *   thunderstorms, at most 0 C with precipitation and gusts of at least 60 km/h are notable;
- *   light rain is not.
+ *   minutes and a known destination, using the current stop's coordinates and label so the place
+ *   and arrival time stay together and a bare country name is never geocoded (PRO-06); hourly
+ *   data around the arrival instant ([WeatherHours.around]). Heavy rain, snow, thunderstorms, at
+ *   most 0 C with precipitation and gusts of at least 60 km/h are notable; light rain is not.
  * - **Arrival summary** (`proactive_arrival_summary`): on [CarSignalEvent.Park] after a drive
  *   clock of at least 10 minutes, from the live trip distance and energy ([LiveTripValues]): the
  *   last non-null snapshot retained from the signal stream (by default read from
  *   [TrackingService]'s session flows, which are rewritten and may be cleared on the park sample
  *   itself), otherwise the value read at park, compared with
- *   [TripRepository.getEmaConsumption].
+ *   [TripRepository.getEmaConsumption]. At most one arrival summary per drive (PRO-05).
  *
  * The collectors are [CarSignalsPort.signals], [CarSignalsPort.events] and
  * [CarSignalsFeed.ticks]; there is no polling loop. The route-start checks run on a feed tick when
@@ -100,10 +103,18 @@ class TripCompanion(
     private val phrases: PhraseCatalog = PhraseCatalog(),
     private val liveTrip: () -> LiveTripValues? = { readTrackingLiveTrip() },
     /**
-     * Zone of clock-text formatting and opening-hours comparison; production passes the
-     * phone-reported zone, matching the phone-aligned [clock] (plan F-21).
+     * Zone of clock-text formatting and opening-hours comparison; production passes a supplier
+     * over the phone-reported zone, matching the phone-aligned [clock] (plan F-21, PRO-17).
      */
-    private val zone: ZoneId = ZoneId.systemDefault(),
+    private val zone: () -> ZoneId = { ZoneId.systemDefault() },
+    /**
+     * Per-drive alert ledger shared with the proactive monitors. Stores only hashes of
+     * content-free keys so an alert already given on this drive is not repeated after an app
+     * restart mid-drive.
+     */
+    private val alertLedger: ProactiveAlertLedger = ProactiveAlertLedger(),
+    /** Says when the hub last reported its ETA, so a replaced route's figure is not used. */
+    private val navSnapshot: () -> NavGuidanceHub.Snapshot = { NavGuidanceHub.snapshot() },
 ) {
 
     /**
@@ -151,6 +162,7 @@ class TripCompanion(
 
     @Volatile
     private var lastLiveTrip: LiveTripValues? = null
+    private var arrivalSummaryDone = false
 
     /**
      * Subscribes to the signal state, signal events and feed ticks in [scope] for the process
@@ -200,12 +212,23 @@ class TripCompanion(
     }
 
     /**
-     * Applies one car signal event: a [CarSignalEvent.Park] evaluates the arrival summary.
-     * Public for tests and direct drivers.
+     * Applies one car signal event: a [CarSignalEvent.Park] evaluates the arrival summary at most
+     * once per drive; a new drive start or car off re-arms it. Public for tests and direct drivers.
      */
     suspend fun onSignalEvent(event: CarSignalEvent) {
-        if (event !is CarSignalEvent.Park) return
-        onPark(clock())
+        when (event) {
+            is CarSignalEvent.Start -> {
+                synchronized(routeLock) {
+                    arrivalSummaryDone = false
+                }
+                alertLedger.clearDrive(event.atMs)
+            }
+            is CarSignalEvent.Off -> synchronized(routeLock) {
+                arrivalSummaryDone = false
+            }
+            is CarSignalEvent.Park -> onPark(clock())
+            is CarSignalEvent.Arrival -> Unit
+        }
     }
 
     /**
@@ -255,18 +278,19 @@ class TripCompanion(
             // One per threshold crossing; the cycle changes after a stop reset, so the engine's
             // per-drive dedupe does not drop the next crossing of the same drive.
             dedupeKey = "break:$cycle",
+            onDropped = { rearmBreak(cycle) },
         )
         initiativeEngine.submit(initiative)
     }
 
-    private fun breakReminderText(language: VoiceLanguage, hours: Float): String {
-        val whole = hours.roundToInt()
-        if (abs(hours - whole) < WHOLE_HOURS_EPSILON) return phrases.breakReminder(language, whole)
-        // The catalog accessor takes an Int; fractional settings (1.5, 2.5) fill the same
-        // per-language template with the decimal value instead of rounding the driving time.
-        val formatted = String.format(Locale.ROOT, "%.1f", hours)
-        return assistantPhrases(language).breakReminder.replace(HOURS_PLACEHOLDER, formatted)
+    /** Lets the next signal snapshot offer the break of [cycle] again while it is still due. */
+    private fun rearmBreak(cycle: Int) {
+        synchronized(breakLock) { if (breakCycle == cycle) breakFired = false }
     }
+
+    /** Break reminder for [hours] of driving; the catalog formats a fractional value in the language's decimal style. */
+    private fun breakReminderText(language: VoiceLanguage, hours: Float): String =
+        phrases.breakReminder(language, hours)
 
     /**
      * Evaluates the route-start features once the arrival time is known. Returns false while the
@@ -294,8 +318,14 @@ class TripCompanion(
         arrivalMs: Long,
     ) {
         val place = findPlace(target) ?: return
-        val closing = closingOf(place, now) ?: return
+        val closing = closingOf(place, now)
+        if (closing == null) {
+            if (isClosedToday(place, now)) submitClosedToday(route, place, now)
+            return
+        }
         if (!isClosingWarningDue(closing, now, arrivalMs)) return
+        val alertKey = "closing:${place.ref.value}"
+        if (alertLedger.wasAlerted(alertKey)) return
         val text = phrases.closingTime(
             language = settings.voiceLanguage(),
             place = place.name,
@@ -309,8 +339,52 @@ class TripCompanion(
             triggerAttributes = mapOf(ATTR_REF to place.ref.value),
             createdAtMs = now,
             dedupeKey = "closing:${place.ref.value}",
+            // D-9: the place name can come from a phone/calendar-backed place or route.
+            origin = ContentOrigin.PHONE,
+            isStillValid = { isStillOnRoute(route) },
+            onDropped = { alertLedger.forget(alertKey) },
         )
-        initiativeEngine.submit(initiative)
+        if (initiativeEngine.submit(initiative)) alertLedger.markAlerted(alertKey)
+    }
+
+    /** Warns that [place] is closed for the rest of today when no closing clock is available. */
+    private fun submitClosedToday(
+        route: NavigationStateStore.Route,
+        place: Entity.Place,
+        now: Long,
+    ) {
+        val alertKey = "closed:${place.ref.value}"
+        if (alertLedger.wasAlerted(alertKey)) return
+        val text = phrases.closedToday(settings.voiceLanguage(), place.name)
+        val initiative = Initiative(
+            id = "trip-closed-${route.startedAtMs}-$now",
+            kind = InitiativeKind.CLOSING_TIME,
+            text = text,
+            triggerAttributes = mapOf(ATTR_REF to place.ref.value),
+            createdAtMs = now,
+            dedupeKey = "closed:${place.ref.value}",
+            origin = ContentOrigin.PHONE,
+            isStillValid = { isStillOnRoute(route) },
+            onDropped = { alertLedger.forget(alertKey) },
+        )
+        if (initiativeEngine.submit(initiative)) alertLedger.markAlerted(alertKey)
+    }
+
+    /**
+     * True when [place] is known to be closed now with no later opening today and no closing
+     * clock to report, so the warning is "closed today" rather than a closing time (PRO-18).
+     */
+    private fun isClosedToday(place: Entity.Place, now: Long): Boolean {
+        val nowMinutes = minuteOfDay(now)
+        val direct = place.closesAt?.trim()?.takeIf { it.isNotEmpty() }
+        val hours = place.hours?.trim()?.takeIf { it.isNotEmpty() }
+        if (hours != null) {
+            val state = PlaceOpeningHours.read(hours, nowMinutes)
+            if (state.openNow == false && state.opensAt == null && state.closesAt == null) return true
+        }
+        return place.openNow == false &&
+            direct == null &&
+            place.opensAt.isNullOrBlank()
     }
 
     @Suppress("TooGenericExceptionCaught") // a failed weather read skips the notice instead of killing the tick collector
@@ -322,7 +396,7 @@ class TripCompanion(
     ) {
         if (arrivalMs - now < WEATHER_MIN_ETA_MS) return
         val outcome = try {
-            weather.report(WeatherRequest(where = WHERE_DESTINATION))
+            weather.report(weatherRequestFor(target))
         } catch (cancel: CancellationException) {
             throw cancel
         } catch (_: Exception) {
@@ -335,15 +409,47 @@ class TripCompanion(
         val condition = notableCondition(hours, language) ?: return
         val place = report.location.trim().ifEmpty { target.label.trim() }
         val text = phrases.destinationWeather(language, place, condition)
+        val alertKey = "weather:${weatherDedupeKey(target)}"
+        if (alertLedger.wasAlerted(alertKey)) return
         val initiative = Initiative(
             id = "trip-weather-${route.startedAtMs}-$now",
             kind = InitiativeKind.DESTINATION_WEATHER,
             text = text,
             createdAtMs = now,
-            dedupeKey = "weather:${weatherDedupeKey(target)}",
+            dedupeKey = alertKey,
+            origin = ContentOrigin.PHONE,
+            isStillValid = { isStillOnRoute(route) },
+            onDropped = { alertLedger.forget(alertKey) },
         )
-        initiativeEngine.submit(initiative)
+        if (initiativeEngine.submit(initiative)) alertLedger.markAlerted(alertKey)
     }
+
+    /**
+     * Weather request for [target]'s own stop: explicit coordinates and label when known, else
+     * the stop's name to geocode, so the report's place and the arrival hour evaluated for that
+     * stop stay together (PRO-06).
+     */
+    private fun weatherRequestFor(target: Target): WeatherRequest {
+        val lat = target.lat
+        val lon = target.lon
+        if (lat != null && lon != null) {
+            return WeatherRequest(
+                where = WHERE_DESTINATION,
+                latitude = lat,
+                longitude = lon,
+                locationName = target.label.trim(),
+            )
+        }
+        return WeatherRequest(
+            where = WHERE_DESTINATION,
+            locationName = target.label.trim(),
+            routingText = target.routingText,
+        )
+    }
+
+    /** False once [route] ended or was replaced, so a held notice about it is not spoken. */
+    private fun isStillOnRoute(route: NavigationStateStore.Route): Boolean =
+        navStore.current()?.startedAtMs == route.startedAtMs
 
     /**
      * The arrival instant of the route, from the tick's live navigation ETA when guidance is
@@ -357,7 +463,9 @@ class TripCompanion(
         now: Long,
     ): Long? {
         val navEtaSeconds = tick.nav.etaSeconds
-        if (tick.nav.guidanceActive && navEtaSeconds > 0) return now + navEtaSeconds * 1_000L
+        if (tick.nav.guidanceActive && navEtaSeconds > 0 && isEtaOfRoute(route, navSnapshot())) {
+            return now + navEtaSeconds * 1_000L
+        }
         val key = RouteKey(route.providerId, route.startedAtMs)
         synchronized(routeLock) {
             if (travelTimeTriedKey == key) return null
@@ -391,6 +499,15 @@ class TripCompanion(
         // The park sample itself can rewrite or clear TrackingService's session flows; prefer the
         // value read now and fall back to the snapshot retained from the preceding signal stream.
         val live = liveTrip() ?: retained ?: return
+        val firstPark = synchronized(routeLock) {
+            if (arrivalSummaryDone) {
+                false
+            } else {
+                arrivalSummaryDone = true
+                true
+            }
+        }
+        if (!firstPark) return
         submitArrivalSummary(live, now)
     }
 
@@ -403,16 +520,16 @@ class TripCompanion(
         } else {
             phrases.arrivalSummaryWorse(language, summary.distanceKm, consumptionText, summary.percent)
         }
+        val alertKey = "arrival:${live.sessionStartedAtMs ?: 0L}"
+        if (alertLedger.wasAlerted(alertKey)) return
         val initiative = Initiative(
             id = "trip-arrival-$now",
             kind = InitiativeKind.ARRIVAL_SUMMARY,
             text = text,
             createdAtMs = now,
-            // One per park occurrence: a powered session can hold several parks (stop, continue,
-            // park again), and the engine's per-drive limits bound repeats.
             dedupeKey = "arrival:${live.sessionStartedAtMs ?: 0L}:$now",
         )
-        initiativeEngine.submit(initiative)
+        if (initiativeEngine.submit(initiative)) alertLedger.markAlerted(alertKey)
     }
 
     /** The rounded distance, consumption and deviation of [live] against the EMA average, when usable. */
@@ -600,30 +717,30 @@ class TripCompanion(
      * midnight). `24:00` closes at the following midnight.
      */
     private fun closingEpochMs(now: Long, closingMinutes: Int): Long {
-        val today = Instant.ofEpochMilli(now).atZone(zone).toLocalDate()
+        val today = Instant.ofEpochMilli(now).atZone(zone()).toLocalDate()
         val closeDate = if (closingMinutes < minuteOfDay(now)) today.plusDays(1) else today
         return instantAt(closeDate, closingMinutes)
     }
 
     /** [closingMinutes] on [now]'s local date; `24:00` is the following midnight. */
     private fun closingInstantTodayMs(now: Long, closingMinutes: Int): Long =
-        instantAt(Instant.ofEpochMilli(now).atZone(zone).toLocalDate(), closingMinutes)
+        instantAt(Instant.ofEpochMilli(now).atZone(zone()).toLocalDate(), closingMinutes)
 
     private fun instantAt(date: LocalDate, closingMinutes: Int): Long {
         if (closingMinutes >= MINUTES_PER_DAY) {
-            return date.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
+            return date.plusDays(1).atStartOfDay(zone()).toInstant().toEpochMilli()
         }
         val local = date.atTime(closingMinutes / MINUTES_PER_HOUR, closingMinutes % MINUTES_PER_HOUR)
-        return local.atZone(zone).toInstant().toEpochMilli()
+        return local.atZone(zone()).toInstant().toEpochMilli()
     }
 
     private fun minuteOfDay(now: Long): Int {
-        val time = Instant.ofEpochMilli(now).atZone(zone).toLocalTime()
+        val time = Instant.ofEpochMilli(now).atZone(zone()).toLocalTime()
         return time.hour * MINUTES_PER_HOUR + time.minute
     }
 
     private fun formatArrivalClock(atMs: Long): String =
-        CLOCK_FORMAT.format(Instant.ofEpochMilli(atMs).atZone(zone))
+        CLOCK_FORMAT.format(Instant.ofEpochMilli(atMs).atZone(zone()))
 
     private fun weatherDedupeKey(target: Target): String {
         val label = target.label.trim().lowercase(Locale.ROOT)
@@ -672,12 +789,12 @@ private fun notableConditionOf(hour: WeatherHour, language: VoiceLanguage): Nota
             SEVERITY_FREEZING_PRECIPITATION,
             freezingCondition(code, hour, language),
         )
-        isGusty(hour) -> Notable(SEVERITY_GUSTS, sentenceCase(GUST_CONDITION, language))
+        isGusty(hour) -> Notable(SEVERITY_GUSTS, sentenceCase(weatherWords(language).gust, language))
         else -> null
     }
 }
 
-/** Existing WMO mapping of [WeatherClient]; [hour] text is the fallback when no code is present. */
+/** Localized WMO label for [language]; [hour] text is the fallback when no code is present. */
 private fun wmoCondition(code: Int?, hour: WeatherHour, language: VoiceLanguage): String {
     val label = if (code != null) WeatherClient.wmoText(code, language) else hour.text.trim()
     return sentenceCase(label, language)
@@ -685,7 +802,7 @@ private fun wmoCondition(code: Int?, hour: WeatherHour, language: VoiceLanguage)
 
 private fun freezingCondition(code: Int?, hour: WeatherHour, language: VoiceLanguage): String {
     val label = if (code != null) WeatherClient.wmoText(code, language) else hour.text.trim()
-    return sentenceCase(label.ifEmpty { ICY_CONDITION }, language)
+    return sentenceCase(label.ifEmpty { weatherWords(language).ice }, language)
 }
 
 private fun isFreezingPrecipitation(hour: WeatherHour): Boolean {
@@ -738,12 +855,8 @@ private const val PLACE_MATCH_RADIUS_M = 150.0
 private const val GUST_KMH = 60.0
 private const val KMH_PER_MS = 3.6
 private const val FREEZING_MAX_TEMP_C = 0.0
-private const val WHOLE_HOURS_EPSILON = 0.01f
 private const val ATTR_REF = "ref"
 private const val WHERE_DESTINATION = "destination"
-private const val HOURS_PLACEHOLDER = "{hours}"
-private const val GUST_CONDITION = "strong wind gusts"
-private const val ICY_CONDITION = "wintry precipitation"
 
 private const val SEVERITY_GUSTS = 1
 private const val SEVERITY_FREEZING_PRECIPITATION = 2

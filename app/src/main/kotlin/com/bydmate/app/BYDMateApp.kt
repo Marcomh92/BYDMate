@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.res.Configuration as AndroidConfiguration
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.provider.Settings
 import org.lsposed.hiddenapibypass.HiddenApiBypass
 import androidx.hilt.work.HiltWorkerFactory
@@ -19,14 +20,8 @@ import androidx.core.os.LocaleListCompat
 import com.bydmate.app.agent.LlmConnectionMigration
 import com.bydmate.app.assistant.core.AssistantSettings
 import com.bydmate.app.assistant.memory.MemoryMigration
-import com.bydmate.app.assistant.services.BriefingComposer
-import com.bydmate.app.assistant.services.CallControlService
 import com.bydmate.app.assistant.services.ContactsPrewarmer
-import com.bydmate.app.assistant.services.IncomingCallAnnouncer
-import com.bydmate.app.assistant.services.LeaveTimeMonitor
-import com.bydmate.app.assistant.services.MessagesService
-import com.bydmate.app.assistant.services.RunningLateMonitor
-import com.bydmate.app.assistant.services.TripCompanion
+import com.bydmate.app.assistant.startup.AssistantV3Startup
 import com.bydmate.app.data.local.DataThinningWorker
 import com.bydmate.app.data.local.HistoryImporter
 import com.bydmate.app.data.local.LocalePreferences
@@ -36,15 +31,10 @@ import com.bydmate.app.data.automation.PowerStateRuleMigration
 import com.bydmate.app.data.automation.TrunkRuleMigration
 import com.bydmate.app.data.local.dao.ChargeDao
 import com.bydmate.app.data.remote.InsightsManager
-import com.bydmate.app.data.reminders.ReminderEngine
 import com.bydmate.app.data.repository.SettingsRepository
 import com.bydmate.app.diagnostics.Trace
 import com.bydmate.app.diagnostics.TraceArea
 import com.bydmate.app.diagnostics.TraceJournal
-import com.bydmate.app.phonelink.LinkCalendarCache
-import com.bydmate.app.phonelink.LinkCallStateSource
-import com.bydmate.app.phonelink.LinkConnectionManager
-import com.bydmate.app.phonelink.LinkFirstExchange
 import com.bydmate.app.ui.theme.ThemeModeController
 import com.bydmate.app.ui.widget.WidgetController
 import com.bydmate.app.ui.widget.WidgetPreferences
@@ -62,7 +52,6 @@ import org.osmdroid.util.MapTileIndex
 import java.io.File
 import java.util.concurrent.TimeUnit
 import javax.inject.Inject
-import javax.inject.Provider
 
 @HiltAndroidApp
 class BYDMateApp : Application(), Configuration.Provider {
@@ -82,30 +71,11 @@ class BYDMateApp : Application(), Configuration.Provider {
     // Eager at app start so PbapContactsSource (its dependency) is constructed and its Bluetooth
     // ACL receiver registers for the contacts prewarm triggers (D1.5).
     @Inject lateinit var contactsPrewarmer: ContactsPrewarmer
-    // Phone link connection manager (plan section 4.3.2): started in onCreate when paired.
-    @Inject lateinit var linkConnectionManager: LinkConnectionManager
-    // Self-starting link singletons. Hilt providers are lazy, so these are injected and started
-    // here; otherwise the first exchange, the calendar cache and call-state pushes would only
-    // come alive once Settings -> Phone link is opened.
-    @Inject lateinit var linkFirstExchange: LinkFirstExchange
-    @Inject lateinit var linkCalendarCache: LinkCalendarCache
-    @Inject lateinit var linkCallStateSource: LinkCallStateSource
-    // Assistant v3 batch-3 self-starting services. Hilt singletons are lazy, so they are
-    // injected and started here; otherwise message pushes, reminders, the active-call context
-    // and incoming-call announcements would only come alive at the first voice session.
-    @Inject lateinit var messagesService: MessagesService
-    @Inject lateinit var callControlService: CallControlService
-    @Inject lateinit var incomingCallAnnouncer: IncomingCallAnnouncer
-    // Constructed and started in its reminders scope by its Hilt provider when injected.
-    @Inject lateinit var reminderEngine: ReminderEngine
-    // Assistant v3 batch-4 proactive services. Hilt singletons are lazy and the car-signal flow
-    // has no replay, so their providers (which start the collectors and install the briefing's
-    // leave-start source) are resolved at launch before the first car start. Resolved through
-    // Providers so one failing service is logged without skipping the others.
-    @Inject lateinit var briefingComposer: Provider<BriefingComposer>
-    @Inject lateinit var tripCompanion: Provider<TripCompanion>
-    @Inject lateinit var leaveTimeMonitor: Provider<LeaveTimeMonitor>
-    @Inject lateinit var runningLateMonitor: Provider<RunningLateMonitor>
+    // Phone link and assistant v3 self-starting services stay behind lazy providers in this
+    // holder: nothing v3 is constructed during super.onCreate, before the crash handler exists.
+    // `start` runs after installCrashHandler and logs a failing service to CrashLog and the
+    // voice journal without stopping the rest of launch (LNK-12).
+    @Inject lateinit var assistantV3Startup: AssistantV3Startup
     @Inject lateinit var assistantSettings: AssistantSettings
     @Inject lateinit var traceJournal: TraceJournal
     @Inject lateinit var themeModeController: ThemeModeController
@@ -119,6 +89,7 @@ class BYDMateApp : Application(), Configuration.Provider {
 
     @Suppress("LongMethod") // app launch sequence: settings, migrations, link and v3 service starts
     override fun onCreate() {
+        val startedAtMs = SystemClock.elapsedRealtime()
         super.onCreate()
         Trace.install(traceJournal)
         Trace.event(TraceArea.APP, "start", "version" to BuildConfig.VERSION_CODE, "name" to BuildConfig.VERSION_NAME)
@@ -193,60 +164,11 @@ class BYDMateApp : Application(), Configuration.Provider {
         registerActivityLifecycleCallbacks(WidgetLifecycleCallbacks(this, splitOverlayController))
         // Start split-screen overlay observers (mirrors WidgetController init pattern).
         splitOverlayController.start(appScope)
-        // Phone link: connect on ACL connect / at start when paired (no-op in release when unpaired).
-        // start() is idempotent on the self-starting singletons as well.
-        runCatching {
-            linkConnectionManager.start()
-            linkFirstExchange.start()
-            linkCalendarCache.start()
-            linkCallStateSource.start()
-        }.onFailure {
-            android.util.Log.w("BYDMateApp", "phone link start failed: ${it.javaClass.simpleName}")
-        }
-        startAssistantV3Services()
-        startAssistantV3ProactiveServices()
-    }
-
-    /**
-     * Starts the assistant v3 batch-3 self-starting services at launch: message pushes, the
-     * active-call context and incoming-call announcements. `start()` is idempotent where the
-     * Hilt provider already starts the service; [reminderEngine] is started by its provider
-     * during injection. Each service is started in its own guard so one failure does not skip
-     * the others; a failure is logged and never crashes launch.
-     */
-    private fun startAssistantV3Services() {
-        runCatching { messagesService.start() }.onFailure {
-            android.util.Log.w("BYDMateApp", "messages start failed: ${it.javaClass.simpleName}")
-        }
-        runCatching { callControlService.start() }.onFailure {
-            android.util.Log.w("BYDMateApp", "call control start failed: ${it.javaClass.simpleName}")
-        }
-        runCatching { incomingCallAnnouncer.start() }.onFailure {
-            android.util.Log.w("BYDMateApp", "incoming call announcer start failed: ${it.javaClass.simpleName}")
-        }
-    }
-
-    /**
-     * Resolves the assistant v3 batch-4 proactive services at launch: the drive-start briefing,
-     * the trip companion, the leave-time monitor and the running-late monitor. Their Hilt
-     * providers start the signal collectors and install the briefing's leave-start source;
-     * lazy singletons would otherwise only come alive at the first voice session, after the
-     * first car start. Each service is resolved in its own guard so one failure does not skip
-     * the others; a failure is logged and never crashes launch.
-     */
-    private fun startAssistantV3ProactiveServices() {
-        runCatching { briefingComposer.get() }.onFailure {
-            android.util.Log.w("BYDMateApp", "briefing composer start failed: ${it.javaClass.simpleName}")
-        }
-        runCatching { tripCompanion.get() }.onFailure {
-            android.util.Log.w("BYDMateApp", "trip companion start failed: ${it.javaClass.simpleName}")
-        }
-        runCatching { leaveTimeMonitor.get() }.onFailure {
-            android.util.Log.w("BYDMateApp", "leave time monitor start failed: ${it.javaClass.simpleName}")
-        }
-        runCatching { runningLateMonitor.get() }.onFailure {
-            android.util.Log.w("BYDMateApp", "running late monitor start failed: ${it.javaClass.simpleName}")
-        }
+        // Phone link and assistant v3 services: resolved and started lazily here, after the
+        // crash handler exists. Each start step is guarded inside the holder; one failing
+        // service is logged to CrashLog and the voice journal and the rest keep running.
+        assistantV3Startup.start()
+        Trace.event(TraceArea.APP, "onCreate", "ms" to (SystemClock.elapsedRealtime() - startedAtMs))
     }
 
     override fun onConfigurationChanged(newConfig: AndroidConfiguration) {

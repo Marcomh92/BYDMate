@@ -6,7 +6,9 @@ import com.bydmate.app.assistant.capabilities.toPayload
 import com.bydmate.app.assistant.core.AssistantSettings
 import com.bydmate.app.assistant.entities.ModelViews
 import com.bydmate.app.assistant.ports.ContactsPort
+import com.bydmate.app.assistant.ports.LinkCalendarCache
 import com.bydmate.app.assistant.ports.MemoryPort
+import com.bydmate.app.assistant.ports.PhoneTimeSource
 import com.bydmate.app.assistant.ports.PortFailure
 import com.bydmate.app.assistant.ports.RouteLauncherPort
 import com.bydmate.app.assistant.ports.SavedPlacesPort
@@ -22,6 +24,7 @@ import com.bydmate.app.assistant.tools.ToolResult
 import com.bydmate.app.assistant.tools.ToolRisk
 import com.bydmate.app.assistant.tools.ToolSchema
 import com.bydmate.app.assistant.tools.ValidatedArgs
+import java.time.ZoneId
 import javax.inject.Inject
 import java.util.Locale
 
@@ -44,8 +47,11 @@ enum class TravelTimeStatus {
  * plus the battery verdict when the service can assess it (Section 4.7, Appendix A).
  *
  * `to` uses the same forms as `navigate` (resolved by [DestinationResolver]); an ambiguous spoken
- * address returns `multiple` with `a<n>` refs. `depart_at` is an optional `HH:MM` today.
+ * address returns `multiple` with `a<n>` refs. `depart_at` is an optional `HH:MM` today. An
+ * event ref obeys its calendar's detail level (D-13): a `busy` event has no place, so the
+ * result is `no_location`.
  */
+@Suppress("LongParameterList") // injected tool collaborators; the optional calendar projection ports default to null in direct tests
 class TravelTimeTool @Inject constructor(
     private val travelTime: TravelTimePort,
     private val routeLauncher: RouteLauncherPort,
@@ -53,6 +59,10 @@ class TravelTimeTool @Inject constructor(
     private val savedPlaces: SavedPlacesPort,
     private val contacts: ContactsPort,
     private val settings: AssistantSettings,
+    /** Cached phone calendars for an event's effective detail level (D-13); null in direct tests. */
+    private val calendarCache: LinkCalendarCache? = null,
+    /** Phone calendar zone for that projection (D-4); null uses the default zone in direct tests. */
+    private val phoneTime: PhoneTimeSource? = null,
 ) : Tool {
     override val name: String = "travel_time"
 
@@ -86,6 +96,8 @@ class TravelTimeTool @Inject constructor(
             scope, routeLauncher, memory, savedPlaces, contacts,
             language = settings::voiceLanguage,
             navigatorId = settings::routeNavigator,
+            eventDetail = eventDetailLookup(settings, calendarCache),
+            zone = { phoneTime?.calendarZone() ?: ZoneId.systemDefault() },
         )
         val destination = when (val resolved = resolver.resolve(rawTo)) {
             is DestinationResolution.Resolved -> resolved.destination

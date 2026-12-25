@@ -3,10 +3,14 @@ package com.bydmate.app.data.reminders
 import java.time.DayOfWeek
 import java.time.Instant
 import java.time.LocalDate
+import java.time.LocalDateTime
 import java.time.LocalTime
+import java.time.MonthDay
 import java.time.YearMonth
 import java.time.ZoneId
+import java.time.ZoneOffset
 import java.time.ZonedDateTime
+import java.time.temporal.ChronoUnit
 import java.util.Locale
 
 /**
@@ -28,13 +32,17 @@ object RecurrenceEvaluator {
     enum class Frequency { DAILY, WEEKLY, MONTHLY, YEARLY }
 
     /**
-     * The parsed parts of an RRULE the app writes: the frequency, the `BYDAY` weekdays (empty
-     * for frequencies that do not use them) and the `BYMONTHDAY` day (only for monthly).
+     * The parsed parts of an RRULE: the frequency, the `BYDAY` weekdays (empty for frequencies
+     * that do not use them), the `BYMONTHDAY` day (only for monthly), and the optional
+     * `INTERVAL`, `COUNT` and `UNTIL` limits (LP.9 repeat rules).
      */
     data class ParsedRule(
         val frequency: Frequency,
         val byDay: Set<DayOfWeek>,
         val byMonthDay: Int?,
+        val interval: Int = 1,
+        val count: Int? = null,
+        val until: String? = null,
     )
 
     /** Bit of [day] in a weekday mask: bit 0 is Monday, bit 6 is Sunday. */
@@ -104,14 +112,24 @@ object RecurrenceEvaluator {
         }
     }
 
-    /** Parses an RRULE of the forms the app writes, or returns null when it is absent or unsupported. */
+    /**
+     * Parses an RRULE of the contract subset: `FREQ` (daily..yearly), optional `INTERVAL`
+     * (1..99), `BYDAY` (weekly only), `BYMONTHDAY` (1..31, monthly only), and at most one of
+     * `COUNT` (1..999) or `UNTIL`. `WKST`, which phone calendars add, is accepted when it cannot
+     * change the occurrences (the car's weeks start on Monday). Returns null when the rule is
+     * absent, malformed or uses anything outside that subset — including a weekday or month-day
+     * on a frequency the evaluator does not honour it for — so an unsupported rule is never
+     * evaluated as a simpler rule (REM-12).
+     */
     fun parse(rrule: String?): ParsedRule? {
         val rule = rrule?.trim().orEmpty()
         if (rule.isEmpty()) return null
         val builder = RuleBuilder()
-        for (part in rule.split(';')) builder.applyPart(part)
-        val parsedFrequency = builder.frequency ?: return null
-        return ParsedRule(parsedFrequency, builder.byDay, builder.byMonthDay)
+        for (part in rule.split(';')) {
+            if (part.isBlank()) continue
+            if (!builder.applyPart(part)) return null
+        }
+        return builder.toParsedRule()
     }
 
     /** Collects the parts of an RRULE as [parse] walks its `KEY=VALUE` segments. */
@@ -119,20 +137,119 @@ object RecurrenceEvaluator {
         var frequency: Frequency? = null
         val byDay = LinkedHashSet<DayOfWeek>()
         var byMonthDay: Int? = null
+        var interval: Int = 1
+        var count: Int? = null
+        var until: String? = null
+        var weekStart: DayOfWeek = DayOfWeek.MONDAY
+        var byDayInvalid: Boolean = false
+        var byMonthDayInvalid: Boolean = false
 
-        fun applyPart(part: String) {
+        /** Applies one `KEY=VALUE` part; returns false when the key or value is unsupported. */
+        @Suppress("CyclomaticComplexMethod") // a flat dispatch with one line per RRULE key
+        fun applyPart(part: String): Boolean {
             val equals = part.indexOf('=')
-            if (equals <= 0) return
+            if (equals <= 0) return false
             val key = part.substring(0, equals).trim().uppercase(Locale.ROOT)
             val value = part.substring(equals + 1).trim().uppercase(Locale.ROOT)
-            when (key) {
-                "FREQ" -> frequency = parseFrequency(value)
-                "BYDAY" -> value.split(',').forEach { code -> dayFromCode(code.trim())?.let { byDay += it } }
-                "BYMONTHDAY" -> byMonthDay = value.toIntOrNull()?.takeIf { it in 1..31 }
-                else -> Unit
+            return when (key) {
+                "FREQ" -> parseFrequency(value)?.also { frequency = it } != null
+                "BYDAY" -> applyByDay(value)
+                "BYMONTHDAY" -> numberIn(value, 1..31)?.also { byMonthDay = it } != null
+                "INTERVAL" -> numberIn(value, 1..99)?.also { interval = it } != null
+                "COUNT" -> numberIn(value, 1..999)?.also { count = it } != null
+                "UNTIL" -> isValidUntil(value).also { if (it) until = value }
+                "WKST" -> dayFromCode(value)?.also { weekStart = it } != null
+                else -> false
             }
         }
+
+        private fun numberIn(value: String, range: IntRange): Int? = value.toIntOrNull()?.takeIf { it in range }
+
+        private fun applyByDay(value: String): Boolean {
+            val codes = value.split(',').map { it.trim() }
+            if (codes.isEmpty() || codes.any { it.isEmpty() }) {
+                byDayInvalid = true
+                return false
+            }
+            for (code in codes) {
+                val day = dayFromCode(code)
+                if (day == null) {
+                    byDayInvalid = true
+                    return false
+                }
+                byDay += day
+            }
+            return true
+        }
+
+        /**
+         * The parsed rule, or null when the frequency is missing or a part contradicts the
+         * frequency (`BYDAY` weekly only, `BYMONTHDAY` monthly only) or another limit (`COUNT`
+         * with `UNTIL`).
+         */
+        fun toParsedRule(): ParsedRule? {
+            val parsedFrequency = frequency ?: return null
+            if (count != null && until != null) return null
+            if (byMonthDayInvalid || byDayInvalid) return null
+            if (byDay.isNotEmpty() && parsedFrequency != Frequency.WEEKLY) return null
+            if (byMonthDay != null && parsedFrequency != Frequency.MONTHLY) return null
+            // The week start only matters when several days are grouped into skipped weeks.
+            val weekStartMatters = parsedFrequency == Frequency.WEEKLY && interval > 1 && byDay.size > 1
+            if (weekStartMatters && weekStart != DayOfWeek.MONDAY) return null
+            return ParsedRule(
+                frequency = parsedFrequency,
+                byDay = byDay,
+                byMonthDay = byMonthDay,
+                interval = interval,
+                count = count,
+                until = until,
+            )
+        }
     }
+
+    private fun isValidUntil(value: String): Boolean {
+        if (UNTIL_DATE.matches(value)) {
+            return runCatching {
+                LocalDate.of(
+                    value.substring(0, 4).toInt(),
+                    value.substring(4, 6).toInt(),
+                    value.substring(6, 8).toInt(),
+                )
+            }.isSuccess
+        }
+        if (UNTIL_TIMED.matches(value)) {
+            return runCatching {
+                LocalDateTime.of(
+                    value.substring(0, 4).toInt(),
+                    value.substring(4, 6).toInt(),
+                    value.substring(6, 8).toInt(),
+                    value.substring(9, 11).toInt(),
+                    value.substring(11, 13).toInt(),
+                    value.substring(13, 15).toInt(),
+                )
+            }.isSuccess
+        }
+        return false
+    }
+
+    private fun untilEpochMs(until: String, zone: ZoneId): Long? = runCatching {
+        if (UNTIL_TIMED.matches(until)) {
+            LocalDateTime.of(
+                until.substring(0, 4).toInt(),
+                until.substring(4, 6).toInt(),
+                until.substring(6, 8).toInt(),
+                until.substring(9, 11).toInt(),
+                until.substring(11, 13).toInt(),
+                until.substring(13, 15).toInt(),
+            ).toInstant(ZoneOffset.UTC).toEpochMilli()
+        } else {
+            LocalDate.of(
+                until.substring(0, 4).toInt(),
+                until.substring(4, 6).toInt(),
+                until.substring(6, 8).toInt(),
+            ).atTime(LocalTime.MAX).atZone(zone).toInstant().toEpochMilli()
+        }
+    }.getOrNull()
 
     private fun parseFrequency(value: String): Frequency? = when (value) {
         "DAILY" -> Frequency.DAILY
@@ -144,25 +261,30 @@ object RecurrenceEvaluator {
 
     /**
      * The first occurrence strictly after [afterMs] of the series anchored at [baseMs] with
-     * [rrule], or null when [rrule] is absent, unparseable or has no later occurrence.
+     * [rrule], or null when [rrule] is absent, unparseable, unsupported or has no later
+     * occurrence. Honours `INTERVAL`, `COUNT` and `UNTIL`.
      *
      * Occurrences fall on the series' wall-clock time of day in [zone], resolved at each
      * occurrence's local date, so daylight-saving gaps and overlaps never drift the local time.
      */
+    @Suppress("CyclomaticComplexMethod", "LongMethod")
     fun nextOccurrence(baseMs: Long, rrule: String?, afterMs: Long, zone: ZoneId): Long? {
         val rule = parse(rrule) ?: return null
         val baseZoned = Instant.ofEpochMilli(baseMs).atZone(zone)
         val baseDate = baseZoned.toLocalDate()
         val timeOfDay = baseZoned.toLocalTime()
-        val afterDate = Instant.ofEpochMilli(afterMs).atZone(zone).toLocalDate()
-        val firstDate = if (afterDate.isBefore(baseDate)) baseDate else afterDate
-        val search = SeriesSearch(baseDate, timeOfDay, afterMs, zone)
-        return when (rule.frequency) {
-            Frequency.DAILY -> firstDaily(firstDate, search)
-            Frequency.WEEKLY -> firstWeekly(rule.byDay.ifEmpty { setOf(baseDate.dayOfWeek) }, firstDate, search)
-            Frequency.MONTHLY -> firstMonthly(rule.byMonthDay ?: baseDate.dayOfMonth, firstDate, search)
-            Frequency.YEARLY -> firstYearly(baseDate, firstDate, search)
-        }
+        val search = SeriesSearch(baseDate, timeOfDay, afterMs, zone, rule.interval)
+        val found = when (rule.frequency) {
+            Frequency.DAILY -> firstDaily(search)
+            Frequency.WEEKLY -> firstWeekly(rule.byDay.ifEmpty { setOf(baseDate.dayOfWeek) }, search)
+            Frequency.MONTHLY -> firstMonthly(rule.byMonthDay ?: baseDate.dayOfMonth, search)
+            Frequency.YEARLY -> firstYearly(search)
+        } ?: return null
+        val untilMs = rule.until?.let { untilEpochMs(it, zone) }
+        if (untilMs != null && found > untilMs) return null
+        val count = rule.count
+        if (count != null && occurrenceNumber(rule, baseDate, found, zone) > count) return null
+        return found
     }
 
     /** Shared constants of a series walk: the anchor date, wall-clock time, lower bound and zone. */
@@ -171,6 +293,7 @@ object RecurrenceEvaluator {
         val time: LocalTime,
         val afterMs: Long,
         val zone: ZoneId,
+        val interval: Int,
     )
 
     /**
@@ -182,31 +305,50 @@ object RecurrenceEvaluator {
         return nextOccurrence(atMs, rrule, afterMs, zone)
     }
 
-    private fun firstDaily(start: LocalDate, search: SeriesSearch): Long? {
-        var date = start
+    private fun firstDaily(search: SeriesSearch): Long? {
+        val afterDate = Instant.ofEpochMilli(search.afterMs).atZone(search.zone).toLocalDate()
+        val offsetDays = ChronoUnit.DAYS.between(search.baseDate, afterDate)
+        var step = if (offsetDays > 0) offsetDays / search.interval else 0L
+        if (step * search.interval < offsetDays) step += 1
         repeat(MAX_STEPS) {
+            val date = search.baseDate.plusDays(step * search.interval)
             val occurrence = occurrenceAt(date, search.time, search.zone)
             if (occurrence > search.afterMs) return occurrence
-            date = date.plusDays(1)
+            step += 1
         }
         return null
     }
 
-    private fun firstWeekly(byDay: Set<DayOfWeek>, start: LocalDate, search: SeriesSearch): Long? {
-        var date = start
+    private fun firstWeekly(byDay: Set<DayOfWeek>, search: SeriesSearch): Long? {
+        val baseWeek = mondayOf(search.baseDate)
+        val afterDate = Instant.ofEpochMilli(search.afterMs).atZone(search.zone).toLocalDate()
+        val targetDate = if (afterDate.isBefore(search.baseDate)) search.baseDate else afterDate
+        var weeks = maxOf(0L, ChronoUnit.WEEKS.between(baseWeek, mondayOf(targetDate)))
+        val remainder = weeks % search.interval
+        if (remainder != 0L) weeks += search.interval - remainder
+        val sortedDays = DayOfWeek.entries.filter { it in byDay }
         repeat(MAX_STEPS) {
-            if (date.dayOfWeek in byDay && !date.isBefore(search.baseDate)) {
+            val weekStart = baseWeek.plusWeeks(weeks)
+            for (day in sortedDays) {
+                val date = weekStart.plusDays((day.value - 1).toLong())
+                if (date.isBefore(search.baseDate)) continue
                 val occurrence = occurrenceAt(date, search.time, search.zone)
                 if (occurrence > search.afterMs) return occurrence
             }
-            date = date.plusDays(1)
+            weeks += search.interval
         }
         return null
     }
 
-    private fun firstMonthly(dayOfMonth: Int, start: LocalDate, search: SeriesSearch): Long? {
-        var month = YearMonth.from(start)
+    private fun firstMonthly(dayOfMonth: Int, search: SeriesSearch): Long? {
+        val baseMonth = YearMonth.from(search.baseDate)
+        val afterDate = Instant.ofEpochMilli(search.afterMs).atZone(search.zone).toLocalDate()
+        val targetDate = if (afterDate.isBefore(search.baseDate)) search.baseDate else afterDate
+        var months = maxOf(0L, ChronoUnit.MONTHS.between(baseMonth, YearMonth.from(targetDate)))
+        val remainder = months % search.interval
+        if (remainder != 0L) months += search.interval - remainder
         repeat(MAX_STEPS) {
+            val month = baseMonth.plusMonths(months)
             if (dayOfMonth <= month.lengthOfMonth()) {
                 val date = month.atDay(dayOfMonth)
                 if (!date.isBefore(search.baseDate)) {
@@ -214,13 +356,17 @@ object RecurrenceEvaluator {
                     if (occurrence > search.afterMs) return occurrence
                 }
             }
-            month = month.plusMonths(1)
+            months += search.interval
         }
         return null
     }
 
-    private fun firstYearly(baseDate: LocalDate, start: LocalDate, search: SeriesSearch): Long? {
-        var year = maxOf(baseDate.year, start.year)
+    private fun firstYearly(search: SeriesSearch): Long? {
+        val baseDate = search.baseDate
+        val afterDate = Instant.ofEpochMilli(search.afterMs).atZone(search.zone).toLocalDate()
+        var year = maxOf(baseDate.year, afterDate.year)
+        val remainder = (year - baseDate.year) % search.interval
+        if (remainder != 0) year += search.interval - remainder
         repeat(MAX_STEPS) {
             // A 29 February series only occurs in leap years; other years are skipped.
             val date = runCatching { LocalDate.of(year, baseDate.month, baseDate.dayOfMonth) }.getOrNull()
@@ -228,10 +374,62 @@ object RecurrenceEvaluator {
                 val occurrence = occurrenceAt(date, search.time, search.zone)
                 if (occurrence > search.afterMs) return occurrence
             }
-            year += 1
+            year += search.interval
         }
         return null
     }
+
+    /**
+     * The 1-based index of [occurrence] in the series anchored at [baseDate], for `COUNT`. Months
+     * and years without the series day (day 31, 29 February) are not occurrences.
+     */
+    private fun occurrenceNumber(rule: ParsedRule, baseDate: LocalDate, occurrence: Long, zone: ZoneId): Long {
+        val date = Instant.ofEpochMilli(occurrence).atZone(zone).toLocalDate()
+        return when (rule.frequency) {
+            Frequency.DAILY -> ChronoUnit.DAYS.between(baseDate, date) / rule.interval + 1
+            Frequency.WEEKLY -> weekOccurrenceNumber(rule, baseDate, date)
+            Frequency.MONTHLY -> monthOccurrenceNumber(rule, baseDate, date)
+            Frequency.YEARLY -> yearOccurrenceNumber(rule, baseDate, date)
+        }
+    }
+
+    private fun monthOccurrenceNumber(rule: ParsedRule, baseDate: LocalDate, date: LocalDate): Long {
+        val baseMonth = YearMonth.from(baseDate)
+        val dayOfMonth = rule.byMonthDay ?: baseDate.dayOfMonth
+        val months = ChronoUnit.MONTHS.between(baseMonth, YearMonth.from(date))
+        return (0L..months step rule.interval.toLong()).count { offset ->
+            dayOfMonth <= baseMonth.plusMonths(offset).lengthOfMonth()
+        }.toLong()
+    }
+
+    private fun yearOccurrenceNumber(rule: ParsedRule, baseDate: LocalDate, date: LocalDate): Long =
+        (baseDate.year..date.year step rule.interval).count { year ->
+            MonthDay.from(baseDate).isValidYear(year)
+        }.toLong()
+
+    private fun weekOccurrenceNumber(rule: ParsedRule, baseDate: LocalDate, date: LocalDate): Long {
+        val baseWeek = mondayOf(baseDate)
+        val weeks = ChronoUnit.WEEKS.between(baseWeek, mondayOf(date))
+        val fullWeeks = weeks / rule.interval
+        val byDay = rule.byDay.ifEmpty { setOf(baseDate.dayOfWeek) }
+        val sortedDays = DayOfWeek.entries.filter { it in byDay }
+        val activeInWeek0 = sortedDays.filter { day ->
+            !baseWeek.plusDays((day.value - 1).toLong()).isBefore(baseDate)
+        }
+        val inWeek = if (fullWeeks == 0L) {
+            activeInWeek0.count { it.value <= date.dayOfWeek.value }
+        } else {
+            sortedDays.count { it.value <= date.dayOfWeek.value }
+        }
+        val before = if (fullWeeks == 0L) {
+            0L
+        } else {
+            activeInWeek0.size.toLong() + (fullWeeks - 1) * sortedDays.size
+        }
+        return before + inWeek
+    }
+
+    private fun mondayOf(date: LocalDate): LocalDate = date.minusDays((date.dayOfWeek.value - 1).toLong())
 
     private fun occurrenceAt(date: LocalDate, time: LocalTime, zone: ZoneId): Long =
         ZonedDateTime.of(date, time, zone).toInstant().toEpochMilli()
@@ -249,4 +447,6 @@ object RecurrenceEvaluator {
 
     private val DAY_CODES = listOf("MO", "TU", "WE", "TH", "FR", "SA", "SU")
     private val DAY_NAMES = listOf("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+    private val UNTIL_TIMED = Regex("\\d{8}T\\d{6}Z")
+    private val UNTIL_DATE = Regex("\\d{8}")
 }

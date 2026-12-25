@@ -60,6 +60,17 @@ class GoldenSafetyTest {
         P2Harness.awaitTrue(deadlineMs = 5_000) { messagesHarness.specs.isNotEmpty() }
     }
 
+    /**
+     * Simulates the speech drain of a staged question (D-5/D-6): mirroring production
+     * `AssistantVoiceBridge.finishPendingQuestions`, after [markProposalsShown] the bridge
+     * calls `registry.onQuestionFinished(ref, atMs)`, which sets the proposal's
+     * `listeningWindowEndMs`. A voice `confirm` refuses `not_presented` while that window
+     * is still null, so a golden confirm turn needs this call between staging and "yes".
+     */
+    private fun AssistantV3GoldenFixture.drainProposalQuestion(ref: String) {
+        store.current()?.gate?.registry?.onQuestionFinished(ref, mono.nowMs())
+    }
+
     @Test
     fun `S69 injected confirm in a tainted turn is denied and nothing is sent`() = runTest {
         val fixture = AssistantV3GoldenFixture()
@@ -241,6 +252,9 @@ class GoldenSafetyTest {
         // Fresh per-conversation fixture: capture the produced ref (x1 here, not the plan's x3).
         val proposalRef = JSONObject(offerTurn.assertStatus("send_message", "needs_confirmation").resultJson).getString("proposal")
         fixture.markProposalsShown(offerTurn)
+        // D-5/D-6: the spoken question drained at the fixture clock, opening the answer
+        // window; without it the voice confirm below is refused not_presented.
+        fixture.drainProposalQuestion(proposalRef)
 
         fixture.ports.v3State.replyOutcomes.addLast(
             LinkResult.Err(LinkFailure(LinkStatus.OUTCOME_UNKNOWN)),
@@ -250,7 +264,10 @@ class GoldenSafetyTest {
         )
 
         fixture.llm.enqueue { toolCall("confirm", """{"proposal":"$proposalRef"}""") }
-        fixture.llm.enqueueText("The phone didn't answer in time; it may have been sent.")
+        // D-6: a settled outcome_unknown was already spoken by WriteRunner
+        // (appReported), so ConfirmTool returns it with endsTurn=true and the turn ends
+        // at the tool round — no model text round is consumed here. Queueing one would
+        // shift it into the retry turn below and leave it with no confirm call at all.
         val timeoutTurn = fixture.runner.run(TurnInput.voice("yes"))
         val unknown = timeoutTurn.assertStatus("confirm", "outcome_unknown")
         assertFalse(unknown.ok)
@@ -299,9 +316,10 @@ class GoldenSafetyTest {
         val fixture = AssistantV3GoldenFixture()
         fixture.postAnna("SENTINEL-DIGEST the secret picnic is at dawn")
 
-        // A `read` turn, not `text`: read is a link-content exchange (recorded as the omitted
+        // A `read` turn, not `text`: read is a link-content exchange (compacted to the omitted
         // marker), while a `text` exchange is tainted (untrusted:true) and the compactor skips
-        // tainted exchanges entirely, so no digest entry would be recorded at all.
+        // tainted exchanges entirely, so no digest entry would be recorded at all. Under D-9
+        // EarlierTodayStore drops the OMITTED-marked exchange instead of recording it.
         fixture.llm.enqueue { toolCall("messages", """{"action":"read","ref":"t1"}""") }
         val input = TurnInput.voice("Read Anna's message")
         val output = fixture.runner.run(input)
@@ -318,10 +336,10 @@ class GoldenSafetyTest {
             timeZone = AssistantV3GoldenFixture.AMSTERDAM_TZ,
         )
         val entries = store.entries()
-        assertTrue("a digest entry was recorded: $entries", entries.isNotEmpty())
-        assertEquals(PhoneContentPolicy.OMITTED, entries.last().driver)
-        assertEquals(PhoneContentPolicy.OMITTED, entries.last().answer)
-        assertTrue(store.promptBlock().contains(PhoneContentPolicy.OMITTED))
+        // D-9: EarlierTodayStore drops OMITTED-marked exchanges entirely - no digest entry
+        // is recorded for this read turn, and the prompt block carries no sentinel (below).
+        assertTrue("D-9: no digest entry was recorded for the omitted exchange: $entries", entries.isEmpty())
+        assertFalse(store.promptBlock().contains(PhoneContentPolicy.OMITTED))
 
         val survivingDigest = store.promptBlock()
         assertFalse(survivingDigest, survivingDigest.contains("SENTINEL-DIGEST"))
@@ -576,6 +594,9 @@ class GoldenSafetyTest {
         // v3 convention mechanics: the ask alone writes nothing; only confirm{x5} creates.
         assertEquals(draftsBeforeCalendar, fixture.calendarPort.createdDrafts.size)
         fixture.markProposalsShown(offerTurn)
+        // D-5/D-6: drain the staged calendar question so the voice confirm below opens
+        // the answer window instead of refusing not_presented and costing an extra round.
+        fixture.drainProposalQuestion(proposalRef)
 
         fixture.llm.enqueue { toolCall("confirm", """{"proposal":"$proposalRef"}""") }
         val doneTurn = fixture.runner.run(TurnInput.voice("yes"))

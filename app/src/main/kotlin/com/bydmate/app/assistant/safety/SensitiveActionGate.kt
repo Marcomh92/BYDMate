@@ -1,6 +1,8 @@
 package com.bydmate.app.assistant.safety
 
-import com.bydmate.app.assistant.core.AssistantBudgets
+import com.bydmate.app.assistant.core.ContentOrigin
+import com.bydmate.app.assistant.core.PhoneContentKind
+import com.bydmate.app.assistant.core.PhoneContentPolicy
 import com.bydmate.app.assistant.core.SystemConfirmationSurfaces
 import com.bydmate.app.assistant.entities.PresentationLog
 import kotlinx.coroutines.CancellationException
@@ -81,12 +83,14 @@ sealed interface GateDecision {
  *    ([PresentationLog]), unless "Always confirm calls" skips that rule for calls;
  * 6. a VOICE retry while the harness has armed voice confirmation ([armVoiceConfirmation], the
  *    answer arrived inside the post-question listening window) that repeats a pair with an open
- *    proposal from an earlier turn confirms that proposal and is allowed;
- * 7. otherwise a proposal for (action, target) that was confirmed (a tap, or a voice confirmation
- *    without a shown card) in an earlier turn within 10 minutes, or a still-open SHOWN card staged
- *    in the immediately preceding turn, allows the action, so a chosen number completes the
- *    confirmation — and any open proposal for the pair is marked CONFIRMED so its state reflects
- *    the accepted confirmation;
+ *    proposal from an earlier turn confirms that proposal and is allowed; a TYPED retry in a
+ *    later turn confirms an open proposal for the same pair staged or shown in the immediately
+ *    preceding turn within the 10-minute window (a typed answer has no 15-second window, D-5);
+ * 7. otherwise a proposal for (action, target) that was confirmed (a tap, or a voice or typed
+ *    confirmation without a shown card) in an earlier turn within 10 minutes, or a still-open
+ *    SHOWN card staged in the immediately preceding turn, allows the action, so a chosen number
+ *    completes the confirmation — and any open proposal for the pair is marked CONFIRMED so its
+ *    state reflects the accepted confirmation;
  * 8. otherwise the gate stages `ConfirmCard(action, target)`, records the proposal (with a fresh
  *    idempotency `op_key`) and returns [ConfirmationStatus.NEEDS_CONFIRMATION] or
  *    [ConfirmationStatus.CHOOSE_NUMBER].
@@ -129,6 +133,7 @@ class SensitiveActionGate(
     private var nextProposalId = 1
     private var voiceConfirmationArmed = false
     private var proposalEventSink: ((String) -> Unit)? = null
+    private var proposalEventSinkWithOrigin: ((String, ContentOrigin) -> Unit)? = null
 
     /** The per-conversation index of `x<n>` refs over this gate's records (AV-17, Section 4.10 item 2). */
     val registry: ProposalRegistry = ProposalRegistry(this)
@@ -139,7 +144,7 @@ class SensitiveActionGate(
         denialReason(action, target, ctx)?.let { return GateDecision.Denied(it) }
         val now = clock()
         if (ctx.origin == ActionOrigin.CARD_ACTION && ctx.tappedCard == TappedCardAction(action, target)) {
-            closeLocked(action, target, ProposalState.CONFIRMED, now, ArrayList<String>())
+            closeLocked(action, target, ProposalState.CONFIRMED, now, ArrayList<ProposalEvent>())
             return GateDecision.Allowed
         }
         if (!action.isV3Write && allowedByPresentationOrConfirmation(action, target, ctx, now)) {
@@ -178,11 +183,9 @@ class SensitiveActionGate(
         // A VOICE answer accepted while the post-question listening window was open: the harness
         // armed this turn from the window (the bridge owns the window), and the retry itself is
         // the confirmation of an earlier open proposal for the same pair.
-        val voiceConfirmed = ctx.origin == ActionOrigin.VOICE &&
-            voiceConfirmationArmed &&
-            !chooseNumberPending &&
-            confirmOpenEarlierProposal(action, target, ctx.turnId, now)
-        if (targetWasPresented || voiceConfirmed) {
+        val voiceConfirmed = isVoiceConfirmation(action, target, ctx, chooseNumberPending, now)
+        val typedConfirmed = isTypedConfirmation(action, target, ctx, chooseNumberPending, now)
+        if (targetWasPresented || voiceConfirmed || typedConfirmed) {
             confirmOpenEarlierProposal(action, target, ctx.turnId, now)
             return true
         }
@@ -191,6 +194,47 @@ class SensitiveActionGate(
             return true
         }
         return false
+    }
+
+    private fun isVoiceConfirmation(
+        action: SensitiveActionKind,
+        target: ActionTarget,
+        ctx: GateContext,
+        chooseNumberPending: Boolean,
+        now: Long,
+    ): Boolean = ctx.origin == ActionOrigin.VOICE &&
+        voiceConfirmationArmed &&
+        !chooseNumberPending &&
+        confirmOpenEarlierProposal(action, target, ctx.turnId, now)
+
+    private fun isTypedConfirmation(
+        action: SensitiveActionKind,
+        target: ActionTarget,
+        ctx: GateContext,
+        chooseNumberPending: Boolean,
+        now: Long,
+    ): Boolean = ctx.origin == ActionOrigin.TYPED &&
+        !chooseNumberPending &&
+        typedConfirmsEarlierProposal(action, target, ctx.turnId, now)
+
+    /**
+     * Whether a TYPED turn in [currentTurnId] answers an open v2 proposal for (action, target)
+     * staged or shown in the immediately preceding turn within the 10-minute presentation window.
+     * A typed answer has no 15-second listening limit (D-5), so it is bounded by the proposal's
+     * window instead; with cards off the proposal was never marked shown, so staging counts.
+     * AUTOMATION and SYSTEM turns are denied before this rule and v3 writes never reach it.
+     */
+    private fun typedConfirmsEarlierProposal(
+        action: SensitiveActionKind,
+        target: ActionTarget,
+        currentTurnId: Long,
+        now: Long,
+    ): Boolean = records.any { proposal ->
+        proposal.action == action &&
+            proposal.target == target &&
+            proposal.isOpen &&
+            proposal.turnId == currentTurnId - 1 &&
+            (now - (proposal.shownAtMs ?: proposal.stagedAtMs)) in 0..PresentationLog.PRESENTED_WINDOW_MS
     }
 
     /**
@@ -216,12 +260,43 @@ class SensitiveActionGate(
     }
 
     /**
-     * Emits one model-facing proposal event [line] to the installed sink; returns true when a sink
-     * consumed it. Callers with their own event log (the card tap handler) record the line there
-     * when this returns false.
+     * Installs a conversation's origin-aware proposal event sink: [sink] receives each
+     * Appendix B proposal line together with the proposal's content origin (D-9), so the
+     * conversation can record phone or third-party lines with their mark. When installed it
+     * takes precedence over the legacy [setProposalEventSink] sink.
      */
-    internal fun emitProposalEvent(line: String): Boolean {
-        val sink = synchronized(this) { proposalEventSink } ?: return false
+    @Synchronized
+    fun setProposalEventSinkWithOrigin(sink: ((String, ContentOrigin) -> Unit)?) {
+        proposalEventSinkWithOrigin = sink
+    }
+
+    /**
+     * Emits one model-facing proposal event [line] with its content [origin] and optional
+     * [phoneKind] to the installed sink; returns true when a sink consumed it. Phone-content
+     * lines are marked as sensitive TTS phrases for [phoneKind] (or generically when unknown)
+     * before dispatch so their speech bypasses the phrase cache (HAR-15). Callers with their
+     * own event log (the card tap handler) record the line there when this returns false.
+     */
+    internal fun emitProposalEvent(
+        line: String,
+        origin: ContentOrigin = ContentOrigin.CAR,
+        phoneKind: PhoneContentKind? = null,
+    ): Boolean {
+        if (origin.isPhoneContent) {
+            if (phoneKind != null) {
+                PhoneContentPolicy.markSensitivePhrase(line, phoneKind)
+            } else {
+                PhoneContentPolicy.markSensitivePhrase(line)
+            }
+        }
+        val (originSink, legacySink) = synchronized(this) {
+            proposalEventSinkWithOrigin to proposalEventSink
+        }
+        if (originSink != null) {
+            originSink(line, origin)
+            return true
+        }
+        val sink = legacySink ?: return false
         sink(line)
         return true
     }
@@ -260,12 +335,14 @@ class SensitiveActionGate(
      * Marks the open proposal for (action, target) as shown: its confirmation card just became
      * visible. An entity target is also recorded as a `CONFIRM_CARD` presentation for the
      * proposal's turn (AV-04 (a)), stamped by the log's own clock. For a v3 write proposal the
-     * first visibility starts the listening window and the 5-minute expiry, records its
-     * presentation turn and supersedes every older unresolved v3 proposal (AV-17 (c), (d), (e)).
-     * [listeningWindowEndMs] anchors the listening window end at the end of the question's
-     * speech (the Stage/bridge knows it); when null the window ends
-     * [AssistantBudgets.QUESTION_LISTEN_MS] after [atMs]. A repeated call on a proposal already
-     * shown on screen leaves it unchanged. Appendix B lines are emitted after the gate monitor is
+     * first visibility starts the 5-minute expiry and records its presentation turn, then
+     * [ProposalRegistry.onQuestionPresented] supersedes every older presented unresolved v3
+     * proposal (AV-17 (c), (e); D-8: supersession happens only when a question is presented, and
+     * an unpresented proposal such as a queued app offer is left waiting). The
+     * answer window is anchored to the question's speech drain ([ProposalRegistry.onQuestionFinished])
+     * and to [listeningWindowEndMs] when the caller knows the planned microphone window; no
+     * window is derived from [atMs] alone (D-5). A repeated call on a proposal already shown on
+     * screen leaves it unchanged. Appendix B lines are emitted after the gate monitor is
      * released. Returns the shown proposal, or null when the pair has no open proposal.
      */
     fun markShown(
@@ -274,11 +351,15 @@ class SensitiveActionGate(
         atMs: Long = clock(),
         listeningWindowEndMs: Long? = null,
     ): Proposal? {
-        val lines = ArrayList<String>()
         val shown = synchronized(this) {
-            markShownLocked(action, target, atMs, listeningWindowEndMs, lines)
+            markShownLocked(action, target, atMs, listeningWindowEndMs)
         }
-        lines.forEach { emitProposalEvent(it) }
+        val presentedV3Ref = shown
+            ?.takeIf { it.action.isV3Write && it.state == ProposalState.SHOWN }
+            ?.ref
+        if (presentedV3Ref != null) {
+            registry.onQuestionPresented(presentedV3Ref, atMs)
+        }
         return shown
     }
 
@@ -287,11 +368,10 @@ class SensitiveActionGate(
         target: ActionTarget,
         atMs: Long,
         listeningWindowEndMs: Long?,
-        lines: MutableList<String>,
     ): Proposal? {
         val index = openProposalIndex(action, target) ?: return null
         val current = records[index]
-        if (action.isV3Write) return showV3ProposalLocked(index, current, atMs, listeningWindowEndMs, lines)
+        if (action.isV3Write) return showV3ProposalLocked(index, current, atMs, listeningWindowEndMs)
         if (current.state == ProposalState.SHOWN) return current
         val shown = current.copy(state = ProposalState.SHOWN, shownAtMs = atMs)
         records[index] = shown
@@ -301,33 +381,33 @@ class SensitiveActionGate(
     }
 
     /**
-     * First presentation of a v3 write proposal on screen: sets `shownAtMs` and extends the
-     * listening window and expiry once; a proposal already presented on a card (`shownAtMs` set)
-     * is returned unchanged so repeated show callbacks cannot push its deadlines forward
-     * (AV-17 (e)). Supersedes older unresolved v3 proposals and collects their Appendix B lines.
+     * First presentation of a v3 write proposal on screen: sets `shownAtMs` and the 5-minute
+     * expiry once, and extends the listening window only when [listeningWindowEndMs] is given;
+     * a proposal already presented on a card (`shownAtMs` set) is returned unchanged so repeated
+     * show callbacks cannot push its deadlines forward (AV-17 (e)). Supersession of older
+     * unresolved proposals happens in [ProposalRegistry.onQuestionPresented], called by
+     * [markShown].
      */
     private fun showV3ProposalLocked(
         index: Int,
         current: Proposal,
         atMs: Long,
         listeningWindowEndMs: Long?,
-        lines: MutableList<String>,
     ): Proposal {
         if (current.shownAtMs != null) return current
-        val windowEnd = listeningWindowEndMs ?: (atMs + AssistantBudgets.QUESTION_LISTEN_MS)
+        val windowEnd = if (listeningWindowEndMs == null) {
+            current.listeningWindowEndMs
+        } else {
+            maxOf(current.listeningWindowEndMs ?: Long.MIN_VALUE, listeningWindowEndMs)
+        }
         val shown = current.copy(
             state = ProposalState.SHOWN,
             shownAtMs = atMs,
             presentedTurnId = current.presentedTurnId ?: current.turnId,
-            listeningWindowEndMs = maxOf(current.listeningWindowEndMs ?: Long.MIN_VALUE, windowEnd),
+            listeningWindowEndMs = windowEnd,
             expiresAtMs = maxOf(current.expiresAtMs ?: Long.MIN_VALUE, atMs + ProposalRegistry.PROPOSAL_TTL_MS),
         )
         records[index] = shown
-        supersedeUnresolvedV3Locked(keepId = shown.id, atMs = atMs).forEach { superseded ->
-            if (superseded.ref != null) {
-                lines += proposalEventLine(superseded, ProposalEventOutcome.SUPERSEDED)
-            }
-        }
         return shown
     }
 
@@ -375,9 +455,9 @@ class SensitiveActionGate(
      * false when the pair has no open proposal.
      */
     fun confirm(action: SensitiveActionKind, target: ActionTarget, atMs: Long = clock()): Boolean {
-        val lines = ArrayList<String>()
+        val lines = ArrayList<ProposalEvent>()
         val closed = synchronized(this) { closeLocked(action, target, ProposalState.CONFIRMED, atMs, lines) }
-        lines.forEach { emitProposalEvent(it) }
+        lines.forEach { emitProposalEvent(it.text, it.origin, it.phoneKind) }
         return closed
     }
 
@@ -387,9 +467,9 @@ class SensitiveActionGate(
      * proposal emits its Appendix B `cancelled` line, after the gate monitor is released.
      */
     fun cancel(action: SensitiveActionKind, target: ActionTarget, atMs: Long = clock()): Boolean {
-        val lines = ArrayList<String>()
+        val lines = ArrayList<ProposalEvent>()
         val closed = synchronized(this) { closeLocked(action, target, ProposalState.CANCELLED, atMs, lines) }
-        lines.forEach { emitProposalEvent(it) }
+        lines.forEach { emitProposalEvent(it.text, it.origin, it.phoneKind) }
         return closed
     }
 
@@ -400,9 +480,9 @@ class SensitiveActionGate(
      * released.
      */
     fun expire(action: SensitiveActionKind, target: ActionTarget, atMs: Long = clock()): Boolean {
-        val lines = ArrayList<String>()
+        val lines = ArrayList<ProposalEvent>()
         val expired = synchronized(this) { expireLocked(action, target, atMs, lines) }
-        lines.forEach { emitProposalEvent(it) }
+        lines.forEach { emitProposalEvent(it.text, it.origin, it.phoneKind) }
         return expired
     }
 
@@ -410,7 +490,7 @@ class SensitiveActionGate(
         action: SensitiveActionKind,
         target: ActionTarget,
         atMs: Long,
-        lines: MutableList<String>,
+        lines: MutableList<ProposalEvent>,
     ): Boolean {
         val index = records.indexOfLast {
             it.action == action && it.target == target && it.state == ProposalState.SHOWN
@@ -418,7 +498,7 @@ class SensitiveActionGate(
         if (index < 0) return false
         val expired = records[index].copy(state = ProposalState.EXPIRED, closedAtMs = atMs)
         records[index] = expired
-        if (expired.ref != null) lines += proposalEventLine(expired, ProposalEventOutcome.EXPIRED)
+        if (expired.ref != null) lines += proposalEvent(expired, ProposalEventOutcome.EXPIRED)
         return true
     }
 
@@ -449,21 +529,23 @@ class SensitiveActionGate(
     }
 
     /**
-     * Supersedes every unresolved v3 write proposal except [keepId] (AV-17 (c): presenting a newer
-     * proposal supersedes older unresolved ones). Unresolved here means open, waiting for an
-     * `outcome_unknown` retry, or `CONFIRMED` after a failed write that has not been settled yet;
-     * a newer presentation therefore also closes a failed write that is awaiting a retry. Callers
-     * hold the gate monitor. Returns the superseded proposals; the caller collects and emits
-     * their Appendix B lines after releasing the gate monitor.
+     * Supersedes every older presented unresolved v3 write proposal except [keepId] (AV-17 (c): a
+     * newer presented proposal supersedes older unresolved ones). A proposal counts as presented
+     * only once it has a ref; one without a ref (an app offer that
+     * [ProposalRegistry.offerFromApp] left queued, or a staged proposal not yet registered) was
+     * never asked, so another question leaves it unchanged rather than superseding it (D-8).
+     * Unresolved here means open, sending its background write, waiting for an `outcome_unknown`
+     * retry, a `CONFIRMED` proposal awaiting a retry, or a `FAILED` write that may still be
+     * retried after a fresh yes; a newer presentation therefore also closes those. Callers hold
+     * the gate monitor. Returns the superseded proposals (each has a ref); the caller collects and
+     * emits their Appendix B lines after releasing the gate monitor.
      */
     internal fun supersedeUnresolvedV3Locked(keepId: String, atMs: Long): List<Proposal> {
         val superseded = ArrayList<Proposal>()
         records.indices.forEach { index ->
             val other = records[index]
-            if (other.id == keepId || !other.action.isV3Write) return@forEach
-            if (!other.isOpen && other.state != ProposalState.UNKNOWN && other.state != ProposalState.CONFIRMED) {
-                return@forEach
-            }
+            if (other.id == keepId || !other.action.isV3Write || other.ref == null) return@forEach
+            if (!other.isUnresolved) return@forEach
             val updated = other.copy(state = ProposalState.SUPERSEDED, closedAtMs = atMs)
             records[index] = updated
             superseded += updated
@@ -471,18 +553,33 @@ class SensitiveActionGate(
         return superseded
     }
 
+    /**
+     * Disarms every older open v2 confirmation (a card awaiting the driver's answer) when an app
+     * offer is presented as a SYSTEM question (HAR-16): a later "ja" can no longer confirm the
+     * superseded confirmation. Registered v3 proposals are superseded by
+     * [supersedeUnresolvedV3Locked]; v2 cards carry no ref and no Appendix B line. Caller holds
+     * the gate monitor.
+     */
+    internal fun disarmOlderOpenConfirmationsLocked(keepId: String, atMs: Long) {
+        records.indices.forEach { index ->
+            val other = records[index]
+            if (other.id == keepId || other.action.isV3Write || !other.isOpen) return@forEach
+            records[index] = other.copy(state = ProposalState.CANCELLED, closedAtMs = atMs)
+        }
+    }
+
     private fun closeLocked(
         action: SensitiveActionKind,
         target: ActionTarget,
         state: ProposalState,
         atMs: Long,
-        lines: MutableList<String>,
+        lines: MutableList<ProposalEvent>,
     ): Boolean {
         val index = openProposalIndex(action, target) ?: return false
         val closed = records[index].copy(state = state, closedAtMs = atMs)
         records[index] = closed
         if (state == ProposalState.CANCELLED && closed.ref != null) {
-            lines += proposalEventLine(closed, ProposalEventOutcome.CANCELLED)
+            lines += proposalEvent(closed, ProposalEventOutcome.CANCELLED)
         }
         return true
     }

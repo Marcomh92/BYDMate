@@ -8,6 +8,7 @@ import com.bydmate.app.assistant.ports.AddressResolveOutcome
 import com.bydmate.app.assistant.ports.GeoFix
 import com.bydmate.app.assistant.ports.LocationOutcome
 import com.bydmate.app.assistant.ports.LocationPort
+import com.bydmate.app.assistant.ports.PhoneTimeSource
 import com.bydmate.app.assistant.ports.PortFailure
 import com.bydmate.app.assistant.ports.RouteDestination
 import com.bydmate.app.assistant.ports.TravelTimeEstimate
@@ -15,8 +16,7 @@ import com.bydmate.app.assistant.ports.TravelTimeOutcome
 import com.bydmate.app.assistant.ports.TravelTimePort
 import com.bydmate.app.assistant.ports.TravelTimeRequest
 import com.bydmate.app.data.automation.PlaceGeometry
-import java.time.LocalDate
-import java.time.ZoneId
+import java.time.Instant
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.CancellationException
@@ -35,10 +35,12 @@ import kotlin.math.roundToInt
  * because [TravelTimeOutcome] carries no candidate list (`navigate` lets the driver pick).
  *
  * A departure time is honoured when the request carries one (Section 4.4.4): an explicit
- * [TravelTimeRequest.departureEpochMs] from the calendar leave-by, or `depart_at` (`HH:MM` today,
- * local time) resolved to today's instant. Routes then estimates traffic at that departure; when
- * the backend rejects it, or no departure was requested, the estimate is for the current traffic
- * and [TravelTimeEstimate.trafficNow] is true.
+ * [TravelTimeRequest.departureEpochMs] from the calendar leave-by, or `depart_at` (`HH:MM` today
+ * in the phone's calendar zone) resolved to today's instant. Routes then estimates traffic at
+ * that departure; when it is not in the future on the phone-aligned clock, the backend rejects
+ * it, or no departure was requested, the estimate is for the current traffic and
+ * [TravelTimeEstimate.trafficNow] is true. A final HTTP 4xx answer is forwarded as
+ * [TravelTimeEstimate.clientError] so the calendar leave-by stops retrying it (CAL-14).
  */
 @Singleton
 class TravelTimeService @Inject constructor(
@@ -47,6 +49,7 @@ class TravelTimeService @Inject constructor(
     private val travelTime: PlaceTravelTime,
     private val rangeAssessor: RangeAssessor,
     private val settings: AssistantSettings,
+    private val phoneTime: PhoneTimeSource,
 ) : TravelTimePort {
 
     @Suppress("TooGenericExceptionCaught") // any unexpected failure is reported as a typed failure
@@ -69,7 +72,7 @@ class TravelTimeService @Inject constructor(
             origin = RouteAnchor(origin.lat, origin.lon),
             destination = RouteAnchor(target.lat, target.lon),
             mapsApiKey = mapsApiKey(),
-            departureEpochMs = departureEpochMs(request),
+            departureEpochMs = departureEpochMs(request)?.takeIf { it > phoneTime.phoneNowMs() },
         )
         val straightKm = PlaceGeometry.distanceMeters(origin.lat, origin.lon, target.lat, target.lon) / 1000.0
         val trafficAware = measured.basis.wire == WIRE_TRAFFIC_AWARE
@@ -85,13 +88,14 @@ class TravelTimeService @Inject constructor(
                 rangeOk = verdict?.enough,
                 arrivalBatteryPct = verdict?.arrivalBatteryPct,
                 trafficNow = measured.trafficNow,
+                clientError = measured.clientError,
             ),
         )
     }
 
     /**
      * The departure instant of [request] in epoch milliseconds: an explicit
-     * [TravelTimeRequest.departureEpochMs], else `HH:MM` today in the car's local time zone;
+     * [TravelTimeRequest.departureEpochMs], else `HH:MM` today in the phone's calendar zone;
      * null when neither is given or `depart_at` is malformed.
      */
     private fun departureEpochMs(request: TravelTimeRequest): Long? {
@@ -102,8 +106,9 @@ class TravelTimeService @Inject constructor(
         val hour = match.groupValues[1].toIntOrNull() ?: return null
         val minute = match.groupValues[2].toIntOrNull() ?: return null
         if (hour !in 0..23 || minute !in 0..59) return null
-        val zone = ZoneId.systemDefault()
-        return LocalDate.now(zone).atTime(hour, minute).atZone(zone).toInstant().toEpochMilli()
+        val zone = phoneTime.calendarZone()
+        val today = Instant.ofEpochMilli(phoneTime.phoneNowMs()).atZone(zone).toLocalDate()
+        return today.atTime(hour, minute).atZone(zone).toInstant().toEpochMilli()
     }
 
     /** Coordinates of [destination]; text destinations go through the geocode chain first. */

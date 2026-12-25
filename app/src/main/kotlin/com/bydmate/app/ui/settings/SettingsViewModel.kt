@@ -20,6 +20,7 @@ import com.bydmate.app.agent.LlmWireProtocol
 import com.bydmate.app.agent.OpenCodeGoModel
 import com.bydmate.app.agent.OpenCodeGoModels
 import com.bydmate.app.assistant.AssistantEngine
+import com.bydmate.app.assistant.capabilities.calendar.effectiveCalendarDetailLevel
 import com.bydmate.app.assistant.core.AssistantCardPosition
 import com.bydmate.app.assistant.core.AssistantFailure
 import com.bydmate.app.assistant.core.AssistantSettings
@@ -50,6 +51,7 @@ import com.bydmate.app.assistant.ports.normalizeCoordPrecision
 import com.bydmate.app.assistant.services.MemoryService
 import com.bydmate.app.assistant.services.SavedPlacesService
 import com.bydmate.app.phonelink.LinkFirstExchange
+import com.bydmate.app.phonelink.PhoneCalendar
 import com.bydmate.app.cluster.ClusterEntryPoint
 import com.bydmate.app.navdata.NavigatorTextCapture
 import com.bydmate.app.data.backup.AutoBackupPeriod
@@ -470,8 +472,10 @@ data class SettingsUiState(
     val linkUseCalls: Boolean = AssistantSettings.DEFAULT_LINK_USE_CALLS,
     /** Visible phone calendar ids; empty means every phone calendar is visible. */
     val calendarVisibleIds: Set<String> = emptySet(),
-    /** Per-calendar detail level; a missing calendar is [CalendarDetailLevel.FULL]. */
+    /** Per-calendar detail level; a missing calendar is [CalendarDetailLevel.FULL] unless G6 makes it BUSY. */
     val calendarDetailLevels: Map<String, CalendarDetailLevel> = emptyMap(),
+    /** Opaque account keys that have at least one restricted calendar detail level (G6). */
+    val calendarRestrictedAccounts: Set<String> = emptySet(),
     val calendarWriteId: String? = null,
     /** Effective reminder calendar: the stored choice, else [calendarWriteId]. */
     val calendarReminderId: String? = null,
@@ -1073,6 +1077,7 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
                 linkUseCalls = assistantSettings.linkUseCalls(),
                 calendarVisibleIds = assistantSettings.calendarVisibleIds(),
                 calendarDetailLevels = assistantSettings.calendarDetailLevels(),
+                calendarRestrictedAccounts = assistantSettings.calendarRestrictedAccounts(),
                 calendarWriteId = assistantSettings.calendarWriteId(),
                 calendarReminderId = assistantSettings.calendarReminderId(),
                 calendarContextNext = assistantSettings.calendarContextNext(),
@@ -2209,16 +2214,31 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
         _uiState.update { it.copy(calendarVisibleIds = assistantSettings.calendarVisibleIds()) }
     }
 
-    /** Stores [level] for [calendarId] in `assistant_calendar_detail_levels`; [CalendarDetailLevel.FULL] removes the entry. */
-    fun setCalendarDetailLevel(calendarId: String, level: CalendarDetailLevel) {
-        val next = assistantSettings.calendarDetailLevels().toMutableMap()
-        if (level == CalendarDetailLevel.FULL) {
-            next.remove(calendarId)
-        } else {
-            next[calendarId] = level
+    /**
+     * Stores [level] for [calendarId] in `assistant_calendar_detail_levels`, [CalendarDetailLevel.FULL]
+     * included. Every other calendar of [calendars] that shows as full is stored as full too, so
+     * restricting one does not restrict the rest of its account: the G6 rule then applies only to
+     * calendar ids that appear later.
+     */
+    fun setCalendarDetailLevel(calendarId: String, level: CalendarDetailLevel, calendars: List<PhoneCalendar>) {
+        val stored = assistantSettings.calendarDetailLevels()
+        val restrictedAccounts = assistantSettings.calendarRestrictedAccounts()
+        val next = stored.toMutableMap()
+        for (calendar in calendars) {
+            val shown = effectiveCalendarDetailLevel(stored, restrictedAccounts, calendars, calendar.calendarId)
+            if (shown == CalendarDetailLevel.FULL) next[calendar.calendarId] = shown
         }
+        next[calendarId] = level
         assistantSettings.setCalendarDetailLevels(next)
         _uiState.update { it.copy(calendarDetailLevels = assistantSettings.calendarDetailLevels()) }
+    }
+
+    /** Records whether [accountKey] still has a restricted detail level (G6). */
+    fun setCalendarAccountRestricted(accountKey: String, restricted: Boolean) {
+        val next = assistantSettings.calendarRestrictedAccounts().toMutableSet()
+        if (restricted) next += accountKey else next -= accountKey
+        assistantSettings.setCalendarRestrictedAccounts(next)
+        _uiState.update { it.copy(calendarRestrictedAccounts = assistantSettings.calendarRestrictedAccounts()) }
     }
 
     /** Stores `assistant_calendar_write_id` (null clears it) and re-reads the reminder-calendar fallback. */
@@ -2302,6 +2322,17 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
     fun setMessagesEnabled(enabled: Boolean) {
         assistantSettings.setMessagesEnabled(enabled)
         _uiState.update { it.copy(messagesEnabled = enabled) }
+    }
+
+    /**
+     * Stores `assistant_link_use_messages` and `assistant_messages_enabled` together for the
+     * Messages page's single main switch (SET-17); both are model-facing and apply from the
+     * next conversation.
+     */
+    fun setMessagesMainSwitch(enabled: Boolean) {
+        assistantSettings.setLinkUseMessages(enabled)
+        assistantSettings.setMessagesEnabled(enabled)
+        _uiState.update { it.copy(linkUseMessages = enabled, messagesEnabled = enabled) }
     }
 
     /**

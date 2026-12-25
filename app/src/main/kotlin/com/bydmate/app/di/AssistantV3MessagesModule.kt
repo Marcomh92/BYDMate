@@ -1,15 +1,19 @@
 package com.bydmate.app.di
 
+import android.content.Context
 import com.bydmate.app.assistant.AssistantEngine
 import com.bydmate.app.assistant.capabilities.messages.MessageProposalHandler
 import com.bydmate.app.assistant.capabilities.messages.MessagesTool
 import com.bydmate.app.assistant.capabilities.messages.SendMessageTool
 import com.bydmate.app.assistant.core.AssistantSettings
+import com.bydmate.app.assistant.core.PhoneContentAccess
 import com.bydmate.app.assistant.initiative.InitiativeEngine
 import com.bydmate.app.assistant.safety.ProposalHandler
 import com.bydmate.app.assistant.ports.MessagesPort
+import com.bydmate.app.assistant.ports.PhoneTimeSource
 import com.bydmate.app.assistant.services.MessagesService
 import com.bydmate.app.assistant.stage.Stage
+import com.bydmate.app.assistant.startup.assistantV3ExceptionHandler
 import com.bydmate.app.assistant.tools.Tool
 import com.bydmate.app.phonelink.LinkBackendRouter
 import com.bydmate.app.phonelink.LinkContentGate
@@ -19,6 +23,7 @@ import com.bydmate.app.ui.assistant.strip.Notifier
 import dagger.Module
 import dagger.Provides
 import dagger.hilt.InstallIn
+import dagger.hilt.android.qualifiers.ApplicationContext
 import dagger.hilt.components.SingletonComponent
 import dagger.multibindings.IntoSet
 import javax.inject.Named
@@ -47,7 +52,9 @@ object AssistantV3MessagesModule {
     @Provides
     @Singleton
     @Named(SCOPE_NAME)
-    fun provideMessagesScope(): CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    fun provideMessagesScope(@ApplicationContext context: Context): CoroutineScope = CoroutineScope(
+        SupervisorJob() + Dispatchers.Default + assistantV3ExceptionHandler(context, SCOPE_NAME),
+    )
 
     /** The phone's `sms.send` write behind the SMS fallback of `send_message`. */
     @Provides
@@ -67,6 +74,8 @@ object AssistantV3MessagesModule {
         engine: Provider<AssistantEngine>,
         initiatives: Provider<InitiativeEngine>,
         @Named(SCOPE_NAME) scope: CoroutineScope,
+        phoneTime: PhoneTimeSource,
+        phoneContent: PhoneContentAccess,
     ): MessagesService = MessagesService(
         settings = settings,
         linkMessages = linkMessages,
@@ -76,6 +85,8 @@ object AssistantV3MessagesModule {
         engine = engine,
         initiatives = initiatives,
         scope = scope,
+        phoneTime = phoneTime,
+        phoneContent = phoneContent,
     ).also { it.start() }
 
     /** The messages port the tools and proposal handler see, over the singleton service. */

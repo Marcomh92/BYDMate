@@ -3,6 +3,7 @@ package com.bydmate.app.assistant.capabilities.messages
 import com.bydmate.app.assistant.AssistantEngine
 import com.bydmate.app.assistant.cards.ProposalArguments
 import com.bydmate.app.assistant.core.AssistantSettings
+import com.bydmate.app.assistant.core.ContentOrigin
 import com.bydmate.app.assistant.entities.EntityKind
 import com.bydmate.app.assistant.entities.EntityRef
 import com.bydmate.app.assistant.fakes.FakeSharedPreferences
@@ -37,8 +38,9 @@ import org.junit.Test
 
 /**
  * P11-T1 confirmed message sends (plan Sections 4.6.6-4.6.8, AV-17): a reply goes through
- * `messages.reply` with the proposal `op_key`, an SMS through `sms.send` with the number
- * exactly as stored, success speaks "Sent." and records the event, a timeout answers
+ * `messages.reply` with the proposal `op_key`, an SMS through `sms.send` with the cleaned
+ * request number (IOP-02: a raw stored number is cleaned before the send, an invalid one
+ * never sends), success speaks "Sent." and records the event, a timeout answers
  * `outcome_unknown`, a rejected saved link offers SMS, and a replayed write answers
  * `already_done` without speaking or re-marking the thread.
  */
@@ -49,12 +51,15 @@ class MessageProposalHandlerTest {
     private val replyCalls: MutableList<Triple<String, String, String>> = Collections.synchronizedList(mutableListOf())
     private val smsCalls: MutableList<Triple<String, String, String>> = Collections.synchronizedList(mutableListOf())
 
+    private val eventOrigins: MutableList<ContentOrigin> = Collections.synchronizedList(mutableListOf())
+
     private fun handler(
         replyResult: LinkResult<PhoneSendStatus>,
         smsResult: LinkResult<PhoneSendStatus> = LinkResult.Ok(PhoneSendStatus.SUBMITTED),
         speech: FakeStageSpeech,
+        settings: AssistantSettings = AssistantSettings(FakeSharedPreferences()),
     ): MessageProposalHandler {
-        val settings = AssistantSettings(FakeSharedPreferences()).also { it.setVoiceLanguage(VoiceLanguage.EN) }
+        settings.setVoiceLanguage(VoiceLanguage.EN)
         val mono = FakeClock(startMs = 0L)
         val stage = Stage(
             settings = settings,
@@ -75,7 +80,11 @@ class MessageProposalHandlerTest {
         }
         val engine = mockk<AssistantEngine> {
             every { recordEvent(any(), any()) } answers { engineEvents += firstArg<String>() }
-            every { recordSurfaceEvent(any()) } answers { engineEvents += firstArg<com.bydmate.app.assistant.core.ConversationEvent>().text }
+            every { recordSurfaceEvent(any()) } answers {
+                val event = firstArg<com.bydmate.app.assistant.core.ConversationEvent>()
+                engineEvents += event.text
+                eventOrigins += event.origin
+            }
         }
         val linkMessages = mockk<LinkMessagesSource> {
             coEvery { reply(any(), any(), any()) } answers {
@@ -118,11 +127,11 @@ class MessageProposalHandlerTest {
         ),
     )
 
-    private fun smsProposal(): Proposal = proposal(
+    private fun smsProposal(number: String = "06-12345678"): Proposal = proposal(
         mapOf(
             MessageProposalKeys.KIND to MessageProposalKeys.KIND_NEW,
             MessageProposalKeys.ROUTE to MessageProposalKeys.ROUTE_SMS,
-            MessageProposalKeys.NUMBER to "06-12345678",
+            MessageProposalKeys.NUMBER to number,
             MessageProposalKeys.NAME to "Anna de Vries",
             ProposalArguments.TEXT to "Running late",
             ProposalArguments.RECIPIENT to "Anna de Vries",
@@ -147,7 +156,7 @@ class MessageProposalHandlerTest {
     }
 
     @Test
-    fun `confirmed sms sends the stored number unchanged and records the route event`() = runTest {
+    fun `confirmed sms sends the cleaned stored number and records the route event`() = runTest {
         engineEvents.clear(); repliedRefs.clear(); replyCalls.clear(); smsCalls.clear()
         val speech = FakeStageSpeech()
         val handler = handler(LinkResult.Ok(PhoneSendStatus.SENT), speech = speech)
@@ -155,12 +164,67 @@ class MessageProposalHandlerTest {
         val result = handler.execute(smsProposal())
 
         assertEquals(ProposalOutcome.DONE, result.outcome)
-        assertEquals(listOf(Triple("op-stable-1", "06-12345678", "Running late")), smsCalls.toList())
+        // IOP-02: the raw stored number "06-12345678" is cleaned to its request form.
+        assertEquals(listOf(Triple("op-stable-1", "0612345678", "Running late")), smsCalls.toList())
         assertTrue("a new sms must not mark any thread replied", repliedRefs.isEmpty())
         assertTrue(
             engineEvents.toString(),
             engineEvents.contains("message to Anna de Vries sent (sms)"),
         )
+    }
+
+    // C4: the app's own "sent" lines name a person but quote nothing, so they never taint.
+    @Test
+    fun `C4 sent lines of a reply and a new sms are phone content and not third-party text`() = runTest {
+        val handler = handler(LinkResult.Ok(PhoneSendStatus.SENT), speech = FakeStageSpeech())
+
+        handler.execute(replyProposal())
+        handler.execute(smsProposal())
+
+        assertEquals(listOf(ContentOrigin.PHONE, ContentOrigin.PHONE), eventOrigins.toList())
+    }
+
+    // L5 (D-1): a proposal staged before Messages was switched off must not send.
+    @Test
+    fun `L5 a confirmed send is refused once messages are switched off`() = runTest {
+        replyCalls.clear(); smsCalls.clear()
+        val settings = AssistantSettings(FakeSharedPreferences())
+        val speech = FakeStageSpeech()
+        val handler = handler(LinkResult.Ok(PhoneSendStatus.SENT), speech = speech, settings = settings)
+        settings.setLinkUseMessages(false)
+
+        val reply = handler.execute(replyProposal())
+        val sms = handler.execute(smsProposal())
+
+        assertEquals(ProposalOutcome.FAILED, reply.outcome)
+        assertEquals(ProposalOutcome.FAILED, sms.outcome)
+        assertTrue("nothing reaches the phone", replyCalls.isEmpty() && smsCalls.isEmpty())
+        assertTrue("and nothing says it was sent", speech.allTexts().isEmpty())
+    }
+
+    @Test
+    fun `confirmed sms strips unicode spaces and direction marks from the stored number`() = runTest {
+        // IOP-02: a contact number pasted with a non-breaking space (U+00A0) and a
+        // left-to-right mark (U+200E) must still send, in cleaned request form.
+        engineEvents.clear(); repliedRefs.clear(); replyCalls.clear(); smsCalls.clear()
+        val handler = handler(LinkResult.Ok(PhoneSendStatus.SENT), speech = FakeStageSpeech())
+
+        val result = handler.execute(smsProposal(number = "+31\u00A06-1234\u200E5678"))
+
+        assertEquals(ProposalOutcome.DONE, result.outcome)
+        assertEquals(listOf(Triple("op-stable-1", "+31612345678", "Running late")), smsCalls.toList())
+    }
+
+    @Test
+    fun `confirmed sms with an unusable stored number fails without touching the phone`() = runTest {
+        // IOP-02: cleaning leaves nothing dialable, so no sms.send is attempted at all.
+        engineEvents.clear(); repliedRefs.clear(); replyCalls.clear(); smsCalls.clear()
+        val handler = handler(LinkResult.Ok(PhoneSendStatus.SENT), speech = FakeStageSpeech())
+
+        val result = handler.execute(smsProposal(number = "not-a-number"))
+
+        assertEquals(ProposalOutcome.FAILED, result.outcome)
+        assertTrue(replyCalls.isEmpty() && smsCalls.isEmpty())
     }
 
     @Test

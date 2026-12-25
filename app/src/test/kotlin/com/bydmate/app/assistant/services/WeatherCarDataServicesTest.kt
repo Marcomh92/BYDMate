@@ -219,6 +219,25 @@ class WeatherCarDataServicesTest {
     }
 
     @Test
+    fun `weather at an appointment uses the place of the route and never the word itself`() = runTest {
+        val f = WeatherFixture()
+        f.routeStatus.showRoute(
+            ActiveRoute(destination = "Appointment", destinationLat = 52.09, destinationLon = 5.12),
+        )
+        assertTrue(f.service.report(WeatherRequest(where = "destination")) is WeatherOutcome.Found)
+        assertEquals(52.09, f.forecastLat!!, 1e-9)
+
+        val byText = WeatherFixture()
+        byText.routeStatus.showRoute(
+            ActiveRoute(destination = "Appointment", destinationQuery = "Kerkstraat 12, Utrecht"),
+        )
+        coEvery { byText.client.geocode("Kerkstraat 12, Utrecht", any()) } returns
+            Result.success(WeatherClient.GeoPoint(52.10, 5.13, "Utrecht"))
+        assertTrue(byText.service.report(WeatherRequest(where = "destination")) is WeatherOutcome.Found)
+        assertEquals(52.10, byText.forecastLat!!, 1e-9)
+    }
+
+    @Test
     fun `weather destination falls back to the address tail of an ungeocodable current target`() = runTest {
         val f = WeatherFixture()
         val label = "Stop \u00B7 Kerkstraat 12, Utrecht"
@@ -232,6 +251,23 @@ class WeatherCarDataServicesTest {
 
         assertEquals(52.09, f.forecastLat!!, 1e-9)
         assertEquals("Utrecht", outcome.report.location)
+    }
+
+    @Test
+    fun `PRO-06 weather for a named stop uses that stop and not the route destination`() = runTest {
+        val f = WeatherFixture()
+        f.routeStatus.showRoute(ActiveRoute(destination = "Amsterdam", currentTarget = "Amsterdam"))
+        coEvery { f.client.geocode("Utrecht Centraal", any()) } returns
+            Result.success(WeatherClient.GeoPoint(52.09, 5.12, "Utrecht Centraal"))
+        coEvery { f.client.geocode("Amsterdam", any()) } returns
+            Result.success(WeatherClient.GeoPoint(52.37, 4.89, "Amsterdam"))
+
+        val outcome = f.service.report(
+            WeatherRequest(where = "destination", locationName = "Utrecht Centraal"),
+        ) as WeatherOutcome.Found
+
+        assertEquals("Utrecht Centraal", outcome.report.location)
+        assertEquals(52.09, f.forecastLat!!, 1e-9)
     }
 
     @Test

@@ -9,6 +9,8 @@ import com.bydmate.app.assistant.entities.Provenance
 import com.bydmate.app.assistant.safety.ActionTarget
 import com.bydmate.app.assistant.safety.Proposal
 import com.bydmate.app.assistant.safety.SensitiveActionKind
+import java.time.LocalDateTime
+import java.time.ZoneId
 import java.util.Locale
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -397,6 +399,88 @@ class ConfirmationCardFactoryTest {
             "a stored national number is never displayed as +7: ${card.targetLine}",
             card.targetLine.orEmpty().contains("+7"),
         )
+    }
+
+    // --- D-7: the v3 event card states the repeat rule, the scope and each changed field. ---
+
+    private fun atAmsterdam(hour: Int): Long = LocalDateTime.of(2026, 12, 22, hour, 0)
+        .atZone(ZoneId.of("Europe/Amsterdam"))
+        .toInstant()
+        .toEpochMilli()
+
+    private fun calendarWriteCard(args: String): ConfirmationCard {
+        val proposal = Proposal(
+            id = "p-d7",
+            action = SensitiveActionKind.CALENDAR_WRITE,
+            target = ActionTarget.CalendarWrite(key = "Weekly invented"),
+            turnId = 1L,
+            stagedAtMs = 0L,
+            normalizedArguments = args,
+            summary = "Weekly invented",
+        )
+        val factory = ConfirmationCardFactory(zone = { ZoneId.of("Europe/Amsterdam") })
+        return factory.card("k-d7", proposal, EntityStore())!!
+    }
+
+    private fun deleteArgs(scope: String): String =
+        """{"${ProposalArguments.ACTION}":"delete","${ProposalArguments.TITLE}":"Weekly invented",""" +
+            """"${ProposalArguments.START_MS}":${atAmsterdam(10)},"${ProposalArguments.END_MS}":${atAmsterdam(11)},""" +
+            """"${ProposalArguments.REPEAT}":"weekly","${ProposalArguments.SCOPE}":"$scope",""" +
+            """"${ProposalArguments.CALENDAR}":"Personal"}"""
+
+    @Test
+    fun `D-7 delete-one-occurrence card says only this one of the series`() {
+        val card = calendarWriteCard(deleteArgs("this"))
+
+        assertEquals("@cancel_event", card.title)
+        val line = card.targetLine.orEmpty()
+        assertTrue("title on the card: $line", line.contains("Weekly invented"))
+        assertTrue("repeat rule and scope on the card: $line", line.contains("Only this one of the weekly series"))
+        assertTrue("calendar label on the card: $line", line.contains("Personal"))
+        assertFalse("a single-occurrence delete never reads as the series: $line", line.contains("whole series"))
+    }
+
+    @Test
+    fun `D-7 delete-whole-series card says the whole series`() {
+        val card = calendarWriteCard(deleteArgs("all"))
+
+        assertEquals("@cancel_event", card.title)
+        val line = card.targetLine.orEmpty()
+        assertTrue("title on the card: $line", line.contains("Weekly invented"))
+        assertTrue("repeat rule and scope on the card: $line", line.contains("The whole series (weekly)"))
+        assertFalse("a series delete never reads as one occurrence: $line", line.contains("Only this one"))
+    }
+
+    @Test
+    fun `D-7 rename card shows the current title and the rename to the new title`() {
+        val start = atAmsterdam(10)
+        val end = atAmsterdam(11)
+        val args = """{"${ProposalArguments.ACTION}":"update","${ProposalArguments.TITLE}":"New dentist name",""" +
+            """"${ProposalArguments.PREVIOUS_TITLE}":"Dentist","${ProposalArguments.START_MS}":$start,""" +
+            """"${ProposalArguments.END_MS}":$end,"${ProposalArguments.PREVIOUS_START_MS}":$start,""" +
+            """"${ProposalArguments.PREVIOUS_END_MS}":$end}"""
+        val card = calendarWriteCard(args)
+
+        assertEquals("@change_event", card.title)
+        val line = card.targetLine.orEmpty()
+        assertTrue("current title is the primary line: $line", line.contains("Dentist"))
+        assertTrue("changed field names the new title: $line", line.contains("Rename to 'New dentist name'"))
+        assertFalse("an unchanged time is not shown as a move: $line", line.contains("From "))
+    }
+
+    @Test
+    fun `D-7 move card shows from the old time to the new time`() {
+        val args = """{"${ProposalArguments.ACTION}":"update","${ProposalArguments.TITLE}":"Dentist",""" +
+            """"${ProposalArguments.PREVIOUS_TITLE}":"Dentist","${ProposalArguments.START_MS}":${atAmsterdam(11)},""" +
+            """"${ProposalArguments.END_MS}":${atAmsterdam(12)},"${ProposalArguments.PREVIOUS_START_MS}":${atAmsterdam(10)},""" +
+            """"${ProposalArguments.PREVIOUS_END_MS}":${atAmsterdam(11)}}"""
+        val card = calendarWriteCard(args)
+
+        assertEquals("@move_event", card.title)
+        val line = card.targetLine.orEmpty()
+        assertTrue("moved-from time on the card: $line", line.contains("From "))
+        assertTrue("old time on the card: $line", line.contains("10:00"))
+        assertTrue("new time on the card: $line", line.contains("11:00"))
     }
 
     @Test

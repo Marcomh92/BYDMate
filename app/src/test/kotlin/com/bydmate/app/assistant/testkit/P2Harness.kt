@@ -11,6 +11,8 @@ import com.bydmate.app.assistant.core.ConversationStore
 import com.bydmate.app.assistant.core.EarlierTodayStore
 import com.bydmate.app.assistant.core.LiveContextProvider
 import com.bydmate.app.assistant.core.Powertrain
+import com.bydmate.app.assistant.core.SessionTranscriptRecorder
+import com.bydmate.app.assistant.core.SessionTranscriptStore
 import com.bydmate.app.assistant.core.TurnRunner
 import com.bydmate.app.assistant.entities.Entity
 import com.bydmate.app.assistant.entities.EntityKind
@@ -21,6 +23,8 @@ import com.bydmate.app.assistant.fakes.FakePorts
 import com.bydmate.app.assistant.fakes.FakeSharedPreferences
 import com.bydmate.app.assistant.fakes.RunnerFixture
 import com.bydmate.app.assistant.fakes.realTools
+import com.bydmate.app.assistant.safety.WriteRunner
+import dagger.Lazy
 import com.bydmate.app.assistant.stage.CallDialer
 import com.bydmate.app.assistant.stage.CardCountdown
 import com.bydmate.app.assistant.stage.CardHideReason
@@ -36,6 +40,7 @@ import com.bydmate.app.assistant.stage.StageScheduler
 import com.bydmate.app.assistant.stage.StageSpeech
 import com.bydmate.app.assistant.stage.StageTimer
 import com.bydmate.app.assistant.stage.TranscriptSink
+import com.bydmate.app.assistant.tools.CapabilityAvailability
 import com.bydmate.app.assistant.tools.Tool
 import com.bydmate.app.assistant.voice.AssistantVoiceBridge
 import com.bydmate.app.assistant.voice.VoiceSessionPort
@@ -47,6 +52,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.Assert.assertTrue
+import java.util.concurrent.Executor
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -335,11 +341,24 @@ class FakeVoiceSessionPort : VoiceSessionPort {
      */
     var openSessionHook: ((com.bydmate.app.assistant.stage.ListeningMode, Long) -> Boolean)? = null
 
-    override fun openSession(mode: com.bydmate.app.assistant.stage.ListeningMode, windowMs: Long): Boolean {
+    override fun openSession(
+        mode: com.bydmate.app.assistant.stage.ListeningMode,
+        windowMs: Long,
+    ): com.bydmate.app.assistant.voice.SessionOpenResult {
         openSessionCalls += mode to windowMs
-        openSessionHook?.let { return it(mode, windowMs) }
+        openSessionHook?.let { hook ->
+            return if (hook(mode, windowMs)) {
+                com.bydmate.app.assistant.voice.SessionOpenResult.OPENED
+            } else {
+                com.bydmate.app.assistant.voice.SessionOpenResult.REFUSED
+            }
+        }
         if (openSessionResult) sessionOpen = true
-        return openSessionResult
+        return if (openSessionResult) {
+            com.bydmate.app.assistant.voice.SessionOpenResult.OPENED
+        } else {
+            com.bydmate.app.assistant.voice.SessionOpenResult.REFUSED
+        }
     }
 
     override fun applyListening(output: ListeningOutput) {
@@ -372,6 +391,18 @@ class P2Harness(
     val ports: FakePorts = FakePorts(),
     val llm: ScriptedLlm = ScriptedLlm(),
     navigateTool: Tool? = null,
+    /**
+     * Persisted capability snapshot frozen into every new conversation ([ConversationStore]
+     * resolves it once per session) and pushed into the tool registry at session start and up
+     * front, mirroring the production wiring in `AssistantV3GoldenFixture`/`EvalHarness`
+     * (paired phone: calendar, messages and link calls available). Tests that need an
+     * unavailable capability pass a snapshot here or call [updateCapabilities].
+     */
+    var capabilities: CapabilityAvailability = CapabilityAvailability(
+        calendar = true,
+        messages = true,
+        linkCalls = true,
+    ),
 ) {
     // The [RunnerFixture] binds a FakeScreen as the store's ScreenState; the P2 wire needs the
     // real Stage there so Stage-queued event lines (session end, call failure, interruption)
@@ -380,6 +411,14 @@ class P2Harness(
     val mono = FakeClock(startMs = 0L)
     val wall = FakeClock(startMs = WALL_EPOCH_MS)
     private val prefs = FakeSharedPreferences()
+
+    /** The preferences behind [settings] and the earlier-today store, for persistence scans. */
+    val voicePrefs: FakeSharedPreferences get() = prefs
+
+    // The one settings instance for the whole wire (production has a single AssistantSettings):
+    // Stage, assembler, store, bridge, turn runner and card runner below all read this instance,
+    // and [realToolsWired] passes it into the tool set, so the proposal handlers behind `confirm`
+    // speak in the language this harness sets (e.g. `dutch()`), never a second default instance.
     val settings: AssistantSettings = AssistantSettings(prefs)
     val scheduler = VirtualStageScheduler(mono)
     val speech = FakeStageSpeech()
@@ -420,9 +459,17 @@ class P2Harness(
         screenState = stage,
         powertrainProvider = { Powertrain.ELECTRIC },
         carPassportProvider = { "" },
-        wallClock = { wall.nowMs() },
-        timeZone = UTC,
+        phoneTime = FakePhoneTimeSource.of(wall, UTC),
     )
+
+    // In-memory persisted session transcript (no file): the real recorder wired into the
+    // store and the turn runner exactly as production wires them, so tests can assert what
+    // the persisted transcript holds (e.g. the phone-content omission marker) separately
+    // from the overlay [RecordingTranscript] sink above.
+    val transcriptStore: SessionTranscriptStore =
+        SessionTranscriptStore(file = null, executor = Executor { it.run() })
+    val transcriptRecorder: SessionTranscriptRecorder =
+        SessionTranscriptRecorder(transcriptStore, clock = { wall.nowMs() })
 
     private var conversationCounter = 0
     val store: ConversationStore = ConversationStore(
@@ -433,12 +480,37 @@ class P2Harness(
         clock = mono::nowMs,
         wallClock = { wall.nowMs() },
         idGenerator = { "conv-${++conversationCounter}" },
+        // Production session wiring (AV-08/AV-22): the frozen snapshot feeds both System[0]'s
+        // capability lines and the registry's offered set. Without it the store resolves the
+        // empty no-phone snapshot, so calendar/messages/call tools and proposals are refused
+        // as unavailable even though the fakes behind them are ready.
+        resolveCapabilities = { capabilities },
+        onSessionStart = { registry.updateAvailability(it) },
+        transcript = transcriptRecorder,
+    )
+
+    // Late-bound collaborators for the WriteRunner inside the v3 tool set (D-6): the same
+    // runner instance serves `confirm` and confirmation-card taps, as in production.
+    private lateinit var writeEngine: AssistantEngine
+    private lateinit var writeBridge: AssistantVoiceBridge
+    lateinit var writeRunner: WriteRunner
+        private set
+
+    private fun realToolsWired(): List<Tool> = realTools(
+        ports,
+        settings = settings,
+        stage = stage,
+        engineLazy = Lazy { writeEngine },
+        bridgeLazy = Lazy { writeBridge },
+        writeScope = scope,
+        writeIo = Dispatchers.Unconfined,
+        onWriteRunner = { writeRunner = it },
     )
 
     private val tools: List<Tool> = if (navigateTool == null) {
-        realTools(ports)
+        realToolsWired()
     } else {
-        realTools(ports).filterNot { it.name == "navigate" } + navigateTool
+        realToolsWired().filterNot { it.name == "navigate" } + navigateTool
     }
     val registry = TestToolRegistry.build(tools)
     val executor = TestToolRegistry.executor(registry, clock = mono)
@@ -451,6 +523,7 @@ class P2Harness(
         settings = settings,
         clock = mono::nowMs,
         wallClock = { wall.nowMs() },
+        transcript = transcriptRecorder,
     )
     val engine = AssistantEngine(turnRunner)
 
@@ -461,7 +534,10 @@ class P2Harness(
         confirmationCards = ConfirmationCardFactory(),
         settings = settings,
         scope = scope,
-    )
+    ).also {
+        writeEngine = engine
+        writeBridge = it
+    }
 
     val runner: CardActionRunner = CardActionRunner(
         bridge = bridge,
@@ -471,12 +547,26 @@ class P2Harness(
         toolExecutor = executor,
         settings = settings,
         dialer = ports.dialer,
+        writeRunner = writeRunner,
         scope = scope,
     )
 
     init {
         bridgeRef = bridge
         settings.setVoiceLanguage(VoiceLanguage.EN)
+        // Up-front snapshot so direct executor calls (which bypass the store's session start)
+        // see the same availability a first turn would freeze.
+        registry.updateAvailability(capabilities)
+    }
+
+    /**
+     * Replaces the persisted capability snapshot: new conversations freeze [snapshot] and the
+     * registry's offered set refreshes immediately. For tests modelling an unavailable
+     * capability (no paired phone, a capability switched off).
+     */
+    fun updateCapabilities(snapshot: CapabilityAvailability) {
+        capabilities = snapshot
+        registry.updateAvailability(snapshot)
     }
 
     /** The live conversation, created through the store exactly like a first turn would. */

@@ -1,5 +1,6 @@
 package com.bydmate.app.phonelink
 
+import com.bydmate.app.assistant.core.PhoneContentKind
 import com.bydmate.app.phonelink.protocol.ContactsCodecs
 import com.bydmate.app.phonelink.protocol.ContactsLookupRequest
 import com.bydmate.app.phonelink.protocol.ContractNames
@@ -27,6 +28,16 @@ class LinkContactsSource internal constructor(
 
     init {
         contentGate.register(this)
+        // The held contacts serve messages and calls, so switching either off drops them (D-1).
+        // The gate takes one kind per holder, hence one delegate for each.
+        listOf(PhoneContentKind.MESSAGES, PhoneContentKind.CALLS).forEach { kind ->
+            contentGate.register(
+                object : LinkContentHolder {
+                    override fun clearLinkContent() = remembered.clear()
+                },
+                kind,
+            )
+        }
     }
 
     /** Contacts whose name matches [name], best match first (`contacts.lookup` by name). */

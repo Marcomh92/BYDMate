@@ -46,6 +46,14 @@ data class ActiveRoute(
      * not expose it); null whenever [destination] is known.
      */
     val destinationReason: String? = null,
+    /**
+     * Where the tracked route to [destination] ends, for lookups about that place only: never part
+     * of a tool result or the context. Null when the route isn't tracked or has no coordinates.
+     */
+    val destinationLat: Double? = null,
+    val destinationLon: Double? = null,
+    /** Routing text of the tracked route to [destination]; for lookups only, like the coordinates. */
+    val destinationQuery: String? = null,
 )
 
 /** Outcome of reading the active route state. */

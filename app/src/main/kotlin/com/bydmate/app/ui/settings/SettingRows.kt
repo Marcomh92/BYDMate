@@ -4,7 +4,6 @@ import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -12,8 +11,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -24,7 +21,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -53,6 +49,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.Placeable
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontWeight
@@ -60,6 +58,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.BorderStroke
@@ -75,6 +74,18 @@ enum class SettingButtonStyle { Primary, Secondary, Warning }
 
 /** Below this width slider, chip and action rows stack their label above the control/buttons. */
 private val COMPACT_ROW_BREAKPOINT = 480.dp
+
+/**
+ * Wide chip rows leave at least this much width to the label column (title, hint and the 48dp
+ * help badge when present) so its text never wraps per glyph.
+ */
+private val CHIP_ROW_LABEL_MIN_WIDTH = 240.dp
+
+/** Space between chips, and between lines of chips. */
+private val CHIP_SPACING = 6.dp
+
+/** Space between the label and the chips below it. */
+private val CHIP_LABEL_GAP = 4.dp
 
 /** Title (14sp Medium) + optional description (12sp) column shared by all rows. */
 @Composable
@@ -93,6 +104,7 @@ private fun RowLabel(
                 color = if (enabled) colors.textPrimary else colors.textMuted,
                 fontSize = 14.sp,
                 fontWeight = FontWeight.Medium,
+                modifier = Modifier.weight(1f, fill = false),
             )
             // Optional "?" next to the title (not the switch) — the badge explains the feature.
             if (onHelp != null) SettingHelpBadge(onHelp)
@@ -475,7 +487,7 @@ private fun SettingRowButton(
     }
 }
 
-/** Row "title + hint + current value with chevron", opens a dialog/picker. */
+/** Row "title + hint + current value with chevron", opens a dialog/picker. The value takes at most half the row. */
 @Composable
 fun SettingValueRow(
     title: String,
@@ -485,35 +497,41 @@ fun SettingValueRow(
     enabled: Boolean = true,
 ) {
     val colors = BydTheme.colors
-    Row(
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(min = 48.dp)
             .clickable(enabled = enabled, onClick = onClick)
             .padding(vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
+        contentAlignment = Alignment.CenterStart,
     ) {
-        RowLabel(title, description, enabled, Modifier.weight(1f))
-        Text(
-            text = value,
-            color = if (enabled) colors.accentGreen else colors.textMuted,
-            fontSize = 13.sp,
-            fontWeight = FontWeight.Medium,
-        )
-        Text(
-            text = "›",
-            color = colors.textMuted,
-            fontSize = 18.sp,
-            modifier = Modifier.padding(start = 8.dp),
-        )
+        val valueMaxWidth = maxWidth / 2
+        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            RowLabel(title, description, enabled, Modifier.weight(1f))
+            Text(
+                text = value,
+                color = if (enabled) colors.accentGreen else colors.textMuted,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium,
+                textAlign = TextAlign.End,
+                modifier = Modifier.widthIn(max = valueMaxWidth),
+            )
+            Text(
+                text = "›",
+                color = colors.textMuted,
+                fontSize = 18.sp,
+                modifier = Modifier.padding(start = 8.dp),
+            )
+        }
     }
 }
 
 /**
  * Row "title + hint + UnitChip group".
  *
- * At 480dp and wider the chips sit on the right and scroll horizontally when long. Below 480dp
- * the label and hint sit above the chip group, which wraps across lines.
+ * The chips sit on the right of the label when the row is at least [COMPACT_ROW_BREAKPOINT] wide
+ * and all of them fit in one line while the label keeps [CHIP_ROW_LABEL_MIN_WIDTH]. Otherwise
+ * they sit below the label and hint and wrap across lines, so no option is ever hidden.
  */
 @Composable
 fun SettingChipRow(
@@ -526,75 +544,81 @@ fun SettingChipRow(
     onHelp: (() -> Unit)? = null,
     selectedLabelColor: Color = BydTheme.colors.onAccent,
 ) {
-    // Same narrow-width rule as SettingSliderRow: the chip group needs its own line so the
-    // label is not squeezed into a one-character column.
-    BoxWithConstraints(
+    val chips: @Composable () -> Unit = {
+        SettingChipItems(options, selectedIndex, onSelect, enabled, selectedLabelColor)
+    }
+    val label: @Composable (Modifier) -> Unit = { modifier ->
+        Row(modifier = modifier, verticalAlignment = Alignment.CenterVertically) {
+            RowLabel(title, description, enabled, Modifier.weight(1f))
+            if (onHelp != null) SettingHelpBadge(onHelp)
+        }
+    }
+    AdaptiveChipLayout(
+        label = label,
+        chips = chips,
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(min = 48.dp)
             .padding(vertical = 10.dp),
-    ) {
-        if (maxWidth < COMPACT_ROW_BREAKPOINT) {
-            Column {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    RowLabel(title, description, enabled, Modifier.weight(1f))
-                    if (onHelp != null) SettingHelpBadge(onHelp)
-                }
-                Spacer(modifier = Modifier.height(4.dp))
-                SettingChipOptions(
-                    options = options,
-                    selectedIndex = selectedIndex,
-                    onSelect = onSelect,
-                    enabled = enabled,
-                    selectedLabelColor = selectedLabelColor,
-                    wrap = true,
-                )
-            }
-        } else {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                RowLabel(title, description, enabled, Modifier.weight(1f))
-                if (onHelp != null) SettingHelpBadge(onHelp)
-                SettingChipOptions(
-                    options = options,
-                    selectedIndex = selectedIndex,
-                    onSelect = onSelect,
-                    enabled = enabled,
-                    selectedLabelColor = selectedLabelColor,
-                    wrap = false,
-                )
-            }
-        }
-    }
+    )
 }
 
-@OptIn(ExperimentalLayoutApi::class)
+/** Places [chips] beside [label] when they fit in one line, else wrapped below it. */
 @Composable
-private fun SettingChipOptions(
-    options: List<String>,
-    selectedIndex: Int,
-    onSelect: (Int) -> Unit,
-    enabled: Boolean,
-    selectedLabelColor: Color,
-    wrap: Boolean,
+private fun AdaptiveChipLayout(
+    label: @Composable (Modifier) -> Unit,
+    chips: @Composable () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
-    if (wrap) {
-        FlowRow(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            SettingChipItems(options, selectedIndex, onSelect, enabled, selectedLabelColor)
+    val contents = listOf<@Composable () -> Unit>({ label(Modifier) }, chips)
+    Layout(contents = contents, modifier = modifier) { (labels, chipItems), constraints ->
+        val width = constraints.maxWidth
+        val gap = CHIP_SPACING.roundToPx()
+        val placedChips = chipItems.map { it.measure(Constraints(maxWidth = width)) }
+        val stripWidth = placedChips.sumOf { it.width + gap } - gap
+        val isBeside = width >= COMPACT_ROW_BREAKPOINT.roundToPx() &&
+            stripWidth <= width - CHIP_ROW_LABEL_MIN_WIDTH.roundToPx()
+        val labelWidth = if (isBeside) width - stripWidth else width
+        val placedLabel = labels.single().measure(Constraints.fixedWidth(labelWidth))
+        val lines = if (isBeside) listOf(placedChips) else wrapChips(placedChips, width, gap)
+        val lineHeights = lines.map { line -> line.maxOfOrNull { it.height } ?: 0 }
+        val chipsHeight = lineHeights.sumOf { it + gap } - gap
+        val contentHeight = if (isBeside) {
+            maxOf(placedLabel.height, chipsHeight)
+        } else {
+            placedLabel.height + CHIP_LABEL_GAP.roundToPx() + chipsHeight
         }
-        return
-    }
-    Row(
-        modifier = Modifier.horizontalScroll(rememberScrollState()),
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        SettingChipItems(options, selectedIndex, onSelect, enabled, selectedLabelColor)
+        val height = maxOf(contentHeight, constraints.minHeight)
+        layout(width, height) {
+            placedLabel.placeRelative(0, if (isBeside) (height - placedLabel.height) / 2 else 0)
+            var y = if (isBeside) (height - chipsHeight) / 2 else contentHeight - chipsHeight
+            lines.forEachIndexed { index, line ->
+                var x = if (isBeside) labelWidth else 0
+                line.forEach { chip ->
+                    chip.placeRelative(x, y + (lineHeights[index] - chip.height) / 2)
+                    x += chip.width + gap
+                }
+                y += lineHeights[index] + gap
+            }
+        }
     }
 }
 
+/** Splits [chips] into lines no wider than [width]; a chip wider than that gets its own line. */
+private fun wrapChips(chips: List<Placeable>, width: Int, gap: Int): List<List<Placeable>> {
+    val lines = mutableListOf<MutableList<Placeable>>()
+    var used = 0
+    chips.forEach { chip ->
+        if (lines.isEmpty() || used + gap + chip.width > width) {
+            lines += mutableListOf(chip)
+            used = chip.width
+        } else {
+            lines.last() += chip
+            used += gap + chip.width
+        }
+    }
+    return lines
+}
 @Composable
 private fun SettingChipItems(
     options: List<String>,
@@ -609,6 +633,7 @@ private fun SettingChipItems(
             selected = index == selectedIndex,
             onClick = { if (enabled) onSelect(index) },
             selectedLabelColor = selectedLabelColor,
+            enabled = enabled,
         )
     }
 }
@@ -634,7 +659,7 @@ fun SettingHelpBadge(onClick: () -> Unit) {
     }
 }
 
-/** Row with a green/orange status dot + optional button on the right. */
+/** Row with a green/orange status dot + optional button on the right, or below the text under 480dp. */
 @Composable
 fun SettingStatusRow(
     title: String,
@@ -644,22 +669,31 @@ fun SettingStatusRow(
     onClick: (() -> Unit)? = null,
 ) {
     val colors = BydTheme.colors
-    Row(
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(min = 48.dp)
             .padding(vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
+        contentAlignment = Alignment.CenterStart,
     ) {
-        Box(
-            modifier = Modifier
-                .size(8.dp)
-                .background(if (ok) colors.accentGreen else colors.accentOrange, CircleShape),
-        )
-        Spacer(modifier = Modifier.width(10.dp))
-        RowLabel(title, description, enabled = true, Modifier.weight(1f))
-        if (buttonLabel != null && onClick != null) {
-            SettingRowButton(buttonLabel, onClick, SettingButtonStyle.Secondary, enabled = true)
+        val compact = maxWidth < COMPACT_ROW_BREAKPOINT
+        val button: @Composable () -> Unit = {
+            if (buttonLabel != null && onClick != null) {
+                SettingRowButton(buttonLabel, onClick, SettingButtonStyle.Secondary, enabled = true, compact)
+            }
+        }
+        Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    modifier = Modifier
+                        .size(8.dp)
+                        .background(if (ok) colors.accentGreen else colors.accentOrange, CircleShape),
+                )
+                Spacer(modifier = Modifier.width(10.dp))
+                RowLabel(title, description, enabled = true, Modifier.weight(1f))
+                if (!compact) button()
+            }
+            if (compact) button()
         }
     }
 }
@@ -776,6 +810,8 @@ internal fun UnitChip(
     selected: Boolean,
     onClick: () -> Unit,
     selectedLabelColor: Color = BydTheme.colors.onAccent,
+    enabled: Boolean = true,
+    modifier: Modifier = Modifier,
 ) {
     val colors = BydTheme.colors
     val interactionSource = remember { MutableInteractionSource() }
@@ -784,23 +820,27 @@ internal fun UnitChip(
     FilterChip(
         selected = selected,
         onClick = onClick,
+        enabled = enabled,
         label = {
             Text(text = label, fontSize = 14.sp, fontWeight = FontWeight.Medium)
         },
-        modifier = Modifier.then(
-            if (focused) Modifier.border(2.dp, focusBorderColor, RoundedCornerShape(8.dp)) else Modifier,
+        modifier = modifier.then(
+            if (focused && enabled) Modifier.border(2.dp, focusBorderColor, RoundedCornerShape(8.dp)) else Modifier,
         ),
         shape = RoundedCornerShape(8.dp),
         colors = FilterChipDefaults.filterChipColors(
             selectedContainerColor = colors.accentGreen,
             selectedLabelColor = selectedLabelColor,
             containerColor = colors.cardSurfaceElevated,
-            labelColor = colors.textSecondary
+            labelColor = colors.textSecondary,
+            disabledContainerColor = colors.cardSurfaceElevated,
+            disabledLabelColor = colors.textMuted,
+            disabledSelectedContainerColor = colors.accentGreen.copy(alpha = 0.4f),
         ),
         border = FilterChipDefaults.filterChipBorder(
             borderColor = Color.Transparent,
             selectedBorderColor = Color.Transparent,
-            enabled = true,
+            enabled = enabled,
             selected = selected
         ),
         interactionSource = interactionSource,

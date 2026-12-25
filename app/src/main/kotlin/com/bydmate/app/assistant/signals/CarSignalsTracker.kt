@@ -24,11 +24,12 @@ import java.time.ZoneId
  *   day is persisted through [firstDriveDate]/[storeFirstDriveDate], so a process restart on the
  *   same service day does not report the next start as the first drive again.
  * - **Drive clock**: time accumulates while `speed > 5 km/h`; a stop of at least 15 minutes resets
- *   it. An off period resets it the same way at the next start.
- * - **Park**: in gear P after at least 2 minutes of driving, at the first of the driver's seat
- *   belt unbuckled (behind [beltRuleEnabled], off until P8-S2 confirms the encoding), ignition
- *   off, or P held for 60 seconds. Leaving P resets the candidate, so short pick-up stops use no
- *   park event.
+ *   it. An off period resets it the same way at the next start, and so does a hole of that length
+ *   between samples (the unit slept).
+ * - **Park**: in gear P after at least 2 minutes of driving, at the first of READY going off
+ *   (D-15), ignition off, P held for 60 seconds, or the driver's seat belt unbuckled (behind
+ *   [beltRuleEnabled], off until P8-S2 confirms the encoding). Leaving P resets the candidate, so
+ *   short pick-up stops use no park event.
  * - **Arrival**: a route reaches the navigation arrive maneuver, or the car parks after a route
  *   was seen in this drive.
  */
@@ -58,6 +59,7 @@ class CarSignalsTracker(
 
     private var driveMillis: Long = 0L
     private var lastTickWallMs: Long? = null
+    private var lastTickElapsedMs: Long? = null
     private var stoppedSinceWallMs: Long? = null
     private var lastGear: Int? = null
     private var lastFirstDriveDate: String? = runCatching(firstDriveDate).getOrNull()
@@ -173,8 +175,20 @@ class CarSignalsTracker(
             val driveReady = ignition.isDriveReady()
             val powered = ignition.isPowered()
 
+            val previousElapsed = lastTickElapsedMs
+            lastTickElapsedMs = tick.measuredAtElapsedMs
+            // No samples for a whole stop's length: the unit slept, so the earlier drive is over.
+            // The ignition edges of that gap carry one shared stamp and cannot show it.
+            val isAfterHole = previousElapsed != null &&
+                tick.measuredAtElapsedMs - previousElapsed >= STOP_RESET_MS
+            if (isAfterHole) driveMillis = 0L
+
             val previousWall = lastTickWallMs
-            val delta = if (previousWall == null) 0L else (wall - previousWall).coerceIn(0L, MAX_TICK_DELTA_MS)
+            val delta = if (previousWall == null || isAfterHole) {
+                0L
+            } else {
+                (wall - previousWall).coerceIn(0L, MAX_TICK_DELTA_MS)
+            }
             lastTickWallMs = wall
             // A null speed or gear is unknown, not zero: leave the timers and prior state alone.
             if (speed != null) {
@@ -205,7 +219,20 @@ class CarSignalsTracker(
                 )
             }
 
+            val readyWentOff = current.driveReady && !driveReady
             if (gear != null) lastGear = gear
+            if (readyWentOff && gearP && driveMillis >= MIN_PARK_DRIVE_MS && !parkedThisStop) {
+                parkedThisStop = true
+                if (routeSeenThisDrive && !arrivalEmittedForRoute) {
+                    arrivalEmittedForRoute = true
+                    out += CarSignalEvent.Arrival(
+                        atMs = wall,
+                        afterRoute = true,
+                        destination = lastRouteDestination.takeIf { it.isNotBlank() },
+                    )
+                }
+                out += CarSignalEvent.Park(wall, ParkCause.IGNITION_OFF)
+            }
             if (gear != null && !gearP) {
                 parkHeldSinceWallMs = null
                 parkedThisStop = false

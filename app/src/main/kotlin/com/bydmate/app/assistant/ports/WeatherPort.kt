@@ -3,12 +3,23 @@ package com.bydmate.app.assistant.ports
 import com.bydmate.app.assistant.entities.Entity
 import kotlin.math.abs
 
-/** A weather request; both fields are optional and default to here and now. */
+/** A weather request; all fields are optional and default to here and now. */
 data class WeatherRequest(
     /** `here`, `destination`, `home`, `work` or a place name; null means here. */
     val where: String? = null,
     /** `now`, `today`, `tonight`, `tomorrow`, a weekday or a date; null means now. */
     val whenText: String? = null,
+    /** Explicit latitude of the place; takes precedence over [where] when paired with [longitude]. */
+    val latitude: Double? = null,
+    /** Explicit longitude of the place; takes precedence over [where] when paired with [latitude]. */
+    val longitude: Double? = null,
+    /** Display name of the explicitly located place; blank lets the service resolve a saved name. */
+    val locationName: String? = null,
+    /**
+     * Text a route stop without coordinates is routed by. A `destination` request geocodes it in
+     * preference to [locationName], which is only the name the driver knows the stop by.
+     */
+    val routingText: String? = null,
 )
 
 /**

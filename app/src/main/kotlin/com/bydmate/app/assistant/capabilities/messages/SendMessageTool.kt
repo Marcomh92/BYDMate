@@ -13,7 +13,18 @@ import com.bydmate.app.assistant.entities.EntityLevel
 import com.bydmate.app.assistant.entities.EntityRef
 import com.bydmate.app.assistant.entities.ModelViews
 import com.bydmate.app.assistant.entities.Provenance
+import com.bydmate.app.assistant.ports.LinkContactsSource
+import com.bydmate.app.assistant.ports.LinkFailure
+import com.bydmate.app.assistant.ports.LinkMessagesSource
+import com.bydmate.app.assistant.ports.LinkStatus
 import com.bydmate.app.assistant.ports.MessagesPort
+import com.bydmate.app.assistant.ports.PhoneContactNumber
+import com.bydmate.app.assistant.ports.PhoneLinkContract
+import com.bydmate.app.assistant.ports.PhoneNumberKind
+import com.bydmate.app.assistant.ports.PhoneRoute
+import com.bydmate.app.assistant.ports.PhoneRouteKind
+import com.bydmate.app.assistant.ports.failureOrNull
+import com.bydmate.app.assistant.ports.valueOrNull
 import com.bydmate.app.assistant.safety.ActionTarget
 import com.bydmate.app.assistant.safety.GateContext
 import com.bydmate.app.assistant.safety.GateDecision
@@ -29,14 +40,7 @@ import com.bydmate.app.assistant.tools.ToolResult
 import com.bydmate.app.assistant.tools.ToolRisk
 import com.bydmate.app.assistant.tools.ToolSchema
 import com.bydmate.app.assistant.tools.ValidatedArgs
-import com.bydmate.app.phonelink.LinkContactKeys
-import com.bydmate.app.phonelink.LinkContactsSource
-import com.bydmate.app.phonelink.LinkFailure
-import com.bydmate.app.phonelink.LinkMessagesSource
-import com.bydmate.app.phonelink.LinkResult
-import com.bydmate.app.phonelink.LinkStatus
-import com.bydmate.app.phonelink.PhoneRoute
-import com.bydmate.app.phonelink.PhoneRouteKind
+import java.security.MessageDigest
 import java.util.Locale
 import javax.inject.Inject
 import org.json.JSONObject
@@ -120,6 +124,7 @@ class SendMessageTool @Inject constructor(
     override val schema: ToolSchema = ToolSchema {
         string("reply_to")
         string("to", maxLength = 80)
+        string("number", maxLength = 20)
         string("text", maxLength = 500)
         enumString("app", listOf("whatsapp", "sms", "signal", "telegram", "other"))
         required("text")
@@ -143,6 +148,7 @@ class SendMessageTool @Inject constructor(
         }
         val replyTo = args.string("reply_to")?.trim()
         val to = args.string("to")?.trim()
+        val chosenNumber = args.string("number")?.trim()?.takeIf { it.isNotEmpty() }
         val hasReply = !replyTo.isNullOrEmpty()
         val hasTo = !to.isNullOrEmpty()
         if (hasReply == hasTo) {
@@ -156,7 +162,7 @@ class SendMessageTool @Inject constructor(
         return if (hasReply) {
             reply(replyTo.orEmpty(), messageText, scope, ctx)
         } else {
-            sendNew(to.orEmpty(), messageText, requestedApp, scope, ctx)
+            sendNew(to.orEmpty(), messageText, requestedApp, chosenNumber, scope, ctx)
         }
     }
 
@@ -207,16 +213,18 @@ class SendMessageTool @Inject constructor(
         )
     }
 
+    @Suppress("LongParameterList") // one recipient lookup: target, body, app/number request and turn scope
     private suspend fun sendNew(
         to: String,
         text: String,
         requestedApp: String?,
+        chosenNumber: String?,
         scope: CapabilityScope,
         ctx: ToolContext,
     ): ToolResult = when (val resolution = resolveContact(to, scope)) {
         is ContactResolution.Failed -> ToolResult.fail(resolution.status, hint = resolution.hint)
         is ContactResolution.Multiple -> multiple(resolution.contacts, to, scope)
-        is ContactResolution.One -> routeAndPropose(resolution.contact, text, requestedApp, scope, ctx)
+        is ContactResolution.One -> routeAndPropose(resolution.contact, text, requestedApp, chosenNumber, scope, ctx)
     }
 
     private suspend fun resolveContact(to: String, scope: CapabilityScope): ContactResolution {
@@ -228,7 +236,7 @@ class SendMessageTool @Inject constructor(
             val entity = scope.entities.contact(parsed)
                 ?: return ContactResolution.Failed(SendMessageStatus.NOT_FOUND, CONTACT_NOT_FOUND_HINT)
             var candidate = MessageContacts.fromEntity(entity)
-            val contactId = entity.lookupKey?.let { LinkContactKeys.contactIdOf(it) }
+            val contactId = entity.lookupKey?.let { PhoneLinkContract.contactIdOf(it) }
             if (contactId != null) {
                 linkContacts.rememberedContact(contactId)?.let { remembered ->
                     candidate = MessageContacts.merge(candidate, MessageContacts.fromPhone(remembered))
@@ -240,17 +248,15 @@ class SendMessageTool @Inject constructor(
             .filterIsInstance<Entity.Contact>()
             .filter { MessageContacts.matchesName(to, it.name) }
             .map { MessageContacts.fromEntity(it) }
-        val phone = when (val result = linkContacts.lookupByName(to, CONTACT_LOOKUP_LIMIT)) {
-            is LinkResult.Ok -> result.value.map { MessageContacts.fromPhone(it) }
-            is LinkResult.Err -> {
-                if (local.isEmpty()) {
-                    return ContactResolution.Failed(
-                        lookupFailureStatus(result.failure),
-                        lookupFailureHint(result.failure),
-                    )
-                }
-                emptyList()
-            }
+        val result = linkContacts.lookupByName(to, CONTACT_LOOKUP_LIMIT)
+        val lookupFailure = result.failureOrNull()
+        val phone = when {
+            lookupFailure == null -> result.valueOrNull().orEmpty().map { MessageContacts.fromPhone(it) }
+            local.isEmpty() -> return ContactResolution.Failed(
+                lookupFailureStatus(lookupFailure),
+                lookupFailureHint(lookupFailure),
+            )
+            else -> emptyList()
         }
         val combined = MessageContacts.combine(local, phone)
         return when {
@@ -299,26 +305,35 @@ class SendMessageTool @Inject constructor(
         return contact.copy(ref = entity)
     }
 
+    @Suppress("LongParameterList") // one recipient route: contact, body, app/number request and turn scope
     private suspend fun routeAndPropose(
         contact: SendContact,
         text: String,
         requestedApp: String?,
+        chosenNumber: String?,
         scope: CapabilityScope,
         ctx: ToolContext,
     ): ToolResult {
-        if (requestedApp == APP_SMS) return proposeSms(contact, text, scope, ctx, explicit = true)
-        val numbers = contact.numbers.map { it.raw }.filter { it.isNotBlank() }.distinct().take(MAX_ROUTE_NUMBERS)
+        if (requestedApp == APP_SMS) return proposeSms(contact, text, scope, ctx, explicit = true, chosenNumber = chosenNumber)
+        val numbers = PhoneLinkContract.routeRequestNumbers(
+            contact.numbers.map { number ->
+                PhoneContactNumber(
+                    number = number.raw,
+                    kind = number.kind ?: PhoneNumberKind.OTHER,
+                    primary = number.primary,
+                    e164 = number.e164,
+                )
+            },
+        ).take(MAX_ROUTE_NUMBERS)
         val name = contact.name.takeIf { it.isNotBlank() }
         val response = if (name == null && numbers.isEmpty()) {
-            null
+            return ToolResult.fail(SendMessageStatus.NO_ROUTE, hint = noRouteHint(contact.name, requestedApp))
         } else {
             linkMessages.routes(name = name, numbers = numbers.takeIf { it.isNotEmpty() })
         }
-        val routes = when (response) {
-            null -> return ToolResult.fail(SendMessageStatus.NO_ROUTE, hint = noRouteHint(contact.name, requestedApp))
-            is LinkResult.Ok -> response.value
-            is LinkResult.Err -> return routeFailure(response.failure)
-        }
+        response.failureOrNull()?.let { failure -> return routeFailure(failure) }
+        val routes = response.valueOrNull()
+            ?: return ToolResult.fail(SendMessageStatus.NO_ROUTE, hint = noRouteHint(contact.name, requestedApp))
         val sorted = routes.sortedBy { it.ageMin }
         val matching = if (requestedApp == null || requestedApp == APP_OTHER) {
             sorted
@@ -327,7 +342,9 @@ class SendMessageTool @Inject constructor(
         }
         val chosen = matching.firstOrNull()
         if (chosen != null) return proposeRoute(contact, chosen, text, scope, ctx)
-        if (settings.messagesSmsFallback()) return proposeSms(contact, text, scope, ctx, explicit = false)
+        if (settings.messagesSmsFallback()) {
+            return proposeSms(contact, text, scope, ctx, explicit = false, chosenNumber = chosenNumber)
+        }
         return ToolResult.fail(SendMessageStatus.NO_ROUTE, hint = noRouteHint(contact.name, requestedApp))
     }
 
@@ -365,29 +382,40 @@ class SendMessageTool @Inject constructor(
         )
     }
 
+    @Suppress("LongParameterList") // one SMS proposal: contact, body, turn scope, explicitness and chosen number
     private fun proposeSms(
         contact: SendContact,
         text: String,
         scope: CapabilityScope,
         ctx: ToolContext,
         explicit: Boolean,
+        chosenNumber: String? = null,
     ): ToolResult {
         val name = ContextSanitizer.name(contact.name).ifBlank { "?" }
         val numbers = MessageContacts.smsNumbers(contact)
         if (numbers.isEmpty()) {
             return ToolResult.fail(SendMessageStatus.NO_ROUTE, hint = noSmsNumberHint(name, explicit))
         }
-        if (numbers.size > 1) {
+        val selected = chooseNumber(numbers, chosenNumber)
+        if (chosenNumber != null && selected == null) {
+            return ToolResult.fail(
+                SendMessageStatus.CHOOSE_NUMBER,
+                hint = "That number isn't one of the options; use an option's index or label from the earlier result.",
+            )
+        }
+        if (numbers.size > 1 && selected == null) {
             val withRef = ensureContactEntity(contact, scope)
             return ToolResult.ok(
                 SendMessageStatus.CHOOSE_NUMBER,
                 "name" to name,
                 "ref" to withRef.ref?.ref?.value,
                 "options" to ModelViews.contactNumbers(numbers.map { it.entity }).toPayload(),
-                hint = "Ask which number for $name (the list shows labels and last digits); don't guess.",
+                hint = "Ask which number for $name (the list shows labels and last digits); then call send_message again with the contact ref and number set to the option's index or label.",
             )
         }
-        val number = numbers.first()
+        val number = numbers[selected ?: 0]
+        val requestNumber = PhoneLinkContract.smsRequestNumber(number.raw, number.e164).orEmpty()
+        if (requestNumber.isEmpty()) return ToolResult.fail(SendMessageStatus.NO_ROUTE, hint = noSmsNumberHint(name, explicit))
         val summary = "Message to $name as a text message"
         val arguments = linkedMapOf<String, Any?>(
             MessageProposalKeys.KIND to MessageProposalKeys.KIND_NEW,
@@ -395,7 +423,7 @@ class SendMessageTool @Inject constructor(
             ProposalArguments.APP to ProposalArguments.APP_SMS,
             ProposalArguments.TEXT to text,
             MessageProposalKeys.ROUTE to MessageProposalKeys.ROUTE_SMS,
-            MessageProposalKeys.NUMBER to number.raw,
+            MessageProposalKeys.NUMBER to requestNumber,
             MessageProposalKeys.NAME to name,
         )
         val hint = askHint(
@@ -406,13 +434,39 @@ class SendMessageTool @Inject constructor(
         return confirmProposal(
             scope = scope,
             ctx = ctx,
-            targetKey = "sms:${number.key}",
+            targetKey = safeSmsTargetKey(number),
             summary = summary,
             arguments = arguments,
             toName = name,
             route = MessageProposalKeys.ROUTE_SMS,
             hint = hint,
         )
+    }
+
+    /** 1-based option index, label, last four digits or exact stored number; mirrors `call`'s choice (MSG-05). */
+    private fun chooseNumber(numbers: List<SendNumber>, numberArg: String?): Int? {
+        if (numberArg == null) return if (numbers.size == 1) 0 else null
+        // Only a short in-range number is an index; a four-digit selector ("4321", "0001") and
+        // anything out of range falls through to the label, last-digits and raw-number matches.
+        numberArg.takeIf { it.length < LAST4_CHARS }?.toIntOrNull()?.let { index ->
+            (index - 1).takeIf { it in numbers.indices }?.let { return it }
+        }
+        numbers.indexOfFirst { it.label?.trim().equals(numberArg, ignoreCase = true) }.takeIf { it >= 0 }?.let { return it }
+        numbers.indexOfFirst { ModelViews.last4(it.raw).equals(numberArg, ignoreCase = true) }.takeIf { it >= 0 }?.let { return it }
+        return numbers.indexOfFirst { it.raw == numberArg || it.e164 == numberArg }.takeIf { it >= 0 }
+    }
+
+    /** Opaque SMS target key: SHA-256 of the stored number key rendered with letters only, never the raw digits (MSG-10). */
+    private fun safeSmsTargetKey(number: SendNumber): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(number.key.toByteArray(Charsets.UTF_8))
+        val letters = buildString(digest.size * 2) {
+            digest.forEach { value ->
+                val byte = value.toInt() and 0xFF
+                append('a' + ((byte ushr 4) and 0x0F))
+                append('a' + (byte and 0x0F))
+            }
+        }
+        return "sms:${letters.take(24)}"
     }
 
     @Suppress("LongParameterList") // one parameter per fact of a staged proposal
@@ -466,10 +520,13 @@ class SendMessageTool @Inject constructor(
 
     private fun routeFailure(failure: LinkFailure): ToolResult = when (failure.status) {
         LinkStatus.PHONE_UNAVAILABLE ->
-            ToolResult.fail(SendMessageStatus.PHONE_UNAVAILABLE, hint = PHONE_UNAVAILABLE_HINT)
+            ToolResult.fail(SendMessageStatus.PHONE_UNAVAILABLE, hint = PhoneLinkContract.problemHint(failure) ?: PHONE_UNAVAILABLE_HINT)
         LinkStatus.PERMISSION_MISSING ->
-            ToolResult.fail(SendMessageStatus.PERMISSION_MISSING, hint = permissionMissingHint(failure.missingPermissions))
-        else -> ToolResult.fail(SendMessageStatus.FAILED, hint = ROUTE_FAILED_HINT)
+            ToolResult.fail(
+                SendMessageStatus.PERMISSION_MISSING,
+                hint = PhoneLinkContract.problemHint(failure) ?: permissionMissingHint(failure.missingPermissions),
+            )
+        else -> ToolResult.fail(SendMessageStatus.FAILED, hint = PhoneLinkContract.problemHint(failure) ?: ROUTE_FAILED_HINT)
     }
 
     private fun lookupFailureStatus(failure: LinkFailure): SendMessageStatus = when (failure.status) {
@@ -479,9 +536,9 @@ class SendMessageTool @Inject constructor(
     }
 
     private fun lookupFailureHint(failure: LinkFailure): String = when (failure.status) {
-        LinkStatus.PHONE_UNAVAILABLE -> PHONE_UNAVAILABLE_HINT
-        LinkStatus.PERMISSION_MISSING -> permissionMissingHint(failure.missingPermissions)
-        else -> CONTACT_LOOKUP_FAILED_HINT
+        LinkStatus.PHONE_UNAVAILABLE -> PhoneLinkContract.problemHint(failure) ?: PHONE_UNAVAILABLE_HINT
+        LinkStatus.PERMISSION_MISSING -> PhoneLinkContract.problemHint(failure) ?: permissionMissingHint(failure.missingPermissions)
+        else -> PhoneLinkContract.problemHint(failure) ?: CONTACT_LOOKUP_FAILED_HINT
     }
 
     private fun matchesApp(route: PhoneRoute, requestedApp: String): Boolean {
@@ -540,13 +597,14 @@ class SendMessageTool @Inject constructor(
         const val LINK_BACKEND = "link_contacts"
         const val CONTACT_LOOKUP_LIMIT = 5
         const val MAX_ROUTE_NUMBERS = 5
+        const val LAST4_CHARS = 4
         const val APP_SMS = "sms"
         const val APP_OTHER = "other"
 
         const val THREAD_NOT_FOUND_HINT =
             "That message thread isn't in the inbox. Call messages{list} to see the current refs."
         const val REPLY_UNAVAILABLE_HINT =
-            "This chat can't be replied to from the car; it has to be answered on the phone."
+            "This chat can't be replied to from the car; offer to send a new message or a text message (SMS) instead."
         const val CONTACT_NOT_FOUND_HINT =
             "No contact matched. Ask the driver for the full name or a contact ref."
         const val CONTACT_LOOKUP_FAILED_HINT =

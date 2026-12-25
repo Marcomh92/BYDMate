@@ -18,6 +18,7 @@ import com.bydmate.app.assistant.ports.TravelTimeOutcome
 import com.bydmate.app.assistant.ports.TravelTimeRequest
 import com.bydmate.app.assistant.ports.WeatherOutcome
 import com.bydmate.app.assistant.ports.WeatherRequest
+import com.bydmate.app.assistant.testkit.FakePhoneTimeSource
 import com.bydmate.app.data.repository.PlaceRepository
 import com.bydmate.app.service.TrackingService
 import com.bydmate.app.voice.VoiceLanguage
@@ -25,6 +26,7 @@ import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
+import java.time.ZoneId
 import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -201,7 +203,10 @@ class LocationServiceLivenessTest {
         coEvery { assessor.forDistance(any()) } returns null
         val settings = mockk<AssistantSettings>()
         coEvery { settings.googleMapsApiKey() } returns ""
-        val travelTime = TravelTimeService(service, mockk(), travel, assessor, settings)
+        val travelTime = TravelTimeService(
+            service, mockk(), travel, assessor, settings,
+            FakePhoneTimeSource.of({ nowMs }, ZoneId.of("Europe/Amsterdam")),
+        )
         val request = TravelTimeRequest(RouteDestination.Coordinates(52.0, 5.1, "Somewhere"))
 
         setFix(TrackingService.LocationFix(location = fixAt(ageMs = 3_600_000L), isLive = false))

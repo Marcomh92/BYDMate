@@ -9,7 +9,9 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
@@ -26,8 +28,10 @@ import com.bydmate.app.util.appLocalizedContext
 
 /**
  * System confirmation template (gate only, Sections 4.9 and 4.12): the title, an optional target
- * panel that shows the exact subject of the action on up to three lines, and the gate's confirm
- * buttons plus a Cancel. Confirm buttons use the accent fill; Cancel uses the raised surface.
+ * panel that shows the exact subject of the action, and the gate's confirm buttons plus a Cancel.
+ * Confirm buttons use the accent fill; Cancel uses the raised surface. When the card doesn't fit
+ * its height cap the panel shrinks and scrolls, so the buttons stay visible; the caller must
+ * therefore measure this view with a bounded height.
  *
  * With a single confirm the confirm and Cancel share one row; with two or three confirms they
  * share one row and Cancel takes a full-width row below. Taps report the button; the window's
@@ -36,11 +40,12 @@ import com.bydmate.app.util.appLocalizedContext
  * For a v3 write proposal ([isV3Write]) the view renders the Section 4.12 templates:
  * - calendar add, move and cancel and save reminder: the first target line is the primary line
  *   (event title or reminder text) and up to two following lines are details (date and time,
- *   place and calendar or trigger and where);
+ *   place and calendar or trigger and where), the primary line on up to three lines and each
+ *   detail on up to six;
  * - send message: the first line is the recipient (`group:<title>` marks a group chat and is
  *   shown as the localized "group <title>"), the second is the app (`sms` marks the SMS route
  *   and is shown as the localized "SMS"), and the remaining lines are the outgoing text, shown
- *   in up to three lines.
+ *   in up to six lines.
  * The card factory passes a [ProposalCardTemplate] token as the card title for a v3 write card;
  * the view then resolves the localized template title and confirm-button label, so the strings
  * stay in the UI layer (RU in `values/`, EN in `values-en/`) and the card keeps the validator's
@@ -74,11 +79,12 @@ internal fun ConfirmCardView(
     ) {
         if (content != null) {
             Spacer(Modifier.height(CardDimens.TitleBodyGap))
-            ProposalContentPanel(content = content, resources = resources)
+            ProposalContentPanel(content = content, resources = resources, modifier = Modifier.weight(1f, fill = false))
         } else if (targetLine != null) {
             Spacer(Modifier.height(CardDimens.TitleBodyGap))
             Box(
                 modifier = Modifier
+                    .weight(1f, fill = false)
                     .fillMaxWidth()
                     .background(colors.cardSurfaceElevated, shape)
                     .cardOutline(CardDimens.BorderWidth, colors.cardBorder, shape)
@@ -115,6 +121,11 @@ internal enum class ProposalCardTemplate(
 ) {
     ADD_EVENT("@add_event", R.string.assistant_proposal_title_add_event, R.string.assistant_proposal_action_add),
     MOVE_EVENT("@move_event", R.string.assistant_proposal_title_move_event, R.string.assistant_proposal_action_move),
+    CHANGE_EVENT(
+        "@change_event",
+        R.string.assistant_proposal_title_change_event,
+        R.string.assistant_proposal_action_change,
+    ),
     CANCEL_EVENT(
         "@cancel_event",
         R.string.assistant_proposal_title_cancel_event,
@@ -169,7 +180,7 @@ internal fun proposalCardContent(card: ConfirmationCard): ProposalCardContent? {
     }
     val lines = raw.filter { it.isNotEmpty() }
     val primary = lines.getOrNull(0) ?: return null
-    return ProposalCardContent.Details(primary, lines.drop(1).take(CONFIRM_DETAIL_MAX_LINES))
+    return ProposalCardContent.Details(primary, lines.drop(1).take(CONFIRM_DETAIL_COUNT_MAX))
 }
 
 /** Shows a `group:<title>` recipient as the localized group label; any other recipient stays as is. */
@@ -185,14 +196,17 @@ internal fun formatProposalApp(raw: String, smsLabel: String): String =
     if (raw.equals(PROPOSAL_SMS_TOKEN, ignoreCase = true)) smsLabel else raw
 
 @Composable
-private fun ProposalContentPanel(content: ProposalCardContent, resources: Resources) {
+private fun ProposalContentPanel(content: ProposalCardContent, resources: Resources, modifier: Modifier) {
     val colors = BydTheme.colors
     val shape = RoundedCornerShape(CardDimens.ControlRadius)
+    val scroll = rememberScrollState()
     Column(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .background(colors.cardSurfaceElevated, shape)
             .cardOutline(CardDimens.BorderWidth, colors.cardBorder, shape)
+            // Disabled while everything fits, so a drag on the panel still moves the card.
+            .verticalScroll(scroll, enabled = scroll.canScrollForward || scroll.canScrollBackward)
             .padding(
                 horizontal = CardDimens.PanelPaddingHorizontal,
                 vertical = CardDimens.PanelPaddingVertical,
@@ -204,7 +218,7 @@ private fun ProposalContentPanel(content: ProposalCardContent, resources: Resour
                     text = content.primary,
                     style = CardType.Primary,
                     color = colors.textPrimary,
-                    maxLines = 1,
+                    maxLines = CONFIRM_PRIMARY_MAX_LINES,
                     overflow = TextOverflow.Ellipsis,
                 )
                 content.detailLines.forEach { line ->
@@ -212,7 +226,7 @@ private fun ProposalContentPanel(content: ProposalCardContent, resources: Resour
                         text = line,
                         style = CardType.Secondary,
                         color = colors.textSecondary,
-                        maxLines = 1,
+                        maxLines = CONFIRM_DETAIL_LINE_MAX_LINES,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
@@ -249,7 +263,7 @@ private fun MessageContent(content: ProposalCardContent.Message, resources: Reso
             text = content.text,
             style = CardType.Secondary,
             color = colors.textSecondary,
-            maxLines = CONFIRM_TARGET_MAX_LINES,
+            maxLines = CONFIRM_MESSAGE_MAX_LINES,
             overflow = TextOverflow.Ellipsis,
         )
     }
@@ -297,4 +311,7 @@ private fun ConfirmationButtons(
 }
 
 private const val CONFIRM_TARGET_MAX_LINES = 3
-private const val CONFIRM_DETAIL_MAX_LINES = 2
+private const val CONFIRM_PRIMARY_MAX_LINES = 3
+private const val CONFIRM_DETAIL_LINE_MAX_LINES = 6
+private const val CONFIRM_MESSAGE_MAX_LINES = 6
+private const val CONFIRM_DETAIL_COUNT_MAX = 2

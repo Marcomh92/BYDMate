@@ -1,21 +1,27 @@
 package com.bydmate.app.di
 
+import android.content.Context
 import com.bydmate.app.assistant.capabilities.calendar.CalendarChangeTool
 import com.bydmate.app.assistant.capabilities.calendar.CalendarLeaveByResolver
 import com.bydmate.app.assistant.capabilities.calendar.CalendarTool
 import com.bydmate.app.assistant.capabilities.calendar.CalendarWriteHandler
 import com.bydmate.app.assistant.capabilities.calendar.CalendarWriteStore
-import com.bydmate.app.assistant.capabilities.calendar.LinkCalendarPort
 import com.bydmate.app.assistant.core.AssistantSettings
+import com.bydmate.app.assistant.core.PhoneContentAccess
+import com.bydmate.app.assistant.core.PhoneContentKind
 import com.bydmate.app.assistant.ports.CalendarPort
+import com.bydmate.app.assistant.ports.CalendarReadPort
 import com.bydmate.app.assistant.ports.MemoryPort
+import com.bydmate.app.assistant.ports.PhoneTimeSource
 import com.bydmate.app.assistant.ports.SavedPlacesPort
 import com.bydmate.app.assistant.ports.TravelTimePort
 import com.bydmate.app.assistant.safety.ProposalHandler
 import com.bydmate.app.assistant.services.CalendarService
 import com.bydmate.app.assistant.services.GeocodeChain
+import com.bydmate.app.assistant.services.LinkCalendarPort
 import com.bydmate.app.assistant.signals.IgnitionSource
 import com.bydmate.app.assistant.stage.Stage
+import com.bydmate.app.assistant.startup.assistantV3ExceptionHandler
 import com.bydmate.app.assistant.tools.Tool
 import com.bydmate.app.phonelink.LinkCalendarCache
 import com.bydmate.app.phonelink.LinkCalendarSource
@@ -24,6 +30,7 @@ import com.bydmate.app.phonelink.LinkContentGate
 import dagger.Module
 import dagger.Provides
 import dagger.hilt.InstallIn
+import dagger.hilt.android.qualifiers.ApplicationContext
 import dagger.hilt.components.SingletonComponent
 import dagger.multibindings.IntoSet
 import javax.inject.Named
@@ -52,7 +59,9 @@ object AssistantV3CalendarModule {
     @Provides
     @Singleton
     @Named(SCOPE_NAME)
-    fun provideCalendarScope(): CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    fun provideCalendarScope(@ApplicationContext context: Context): CoroutineScope = CoroutineScope(
+        SupervisorJob() + Dispatchers.Default + assistantV3ExceptionHandler(context, SCOPE_NAME),
+    )
 
     /** The phone calendar behind the v3 port, with the busy retry of Section 4.3.4. */
     @Provides
@@ -61,7 +70,8 @@ object AssistantV3CalendarModule {
 
     /**
      * Leave-by resolution: saved places, Home/Work/memory labels, confident geocode, travel time.
-     * Registered with [LinkContentGate] as AV-16 content holder for its geocode cache.
+     * Registered with [LinkContentGate] as AV-16 content holder for its geocode cache, with the
+     * calendar kind so switching phone calendar off clears it at once (D-1).
      */
     @Provides
     @Singleton
@@ -73,13 +83,15 @@ object AssistantV3CalendarModule {
         travelTime: TravelTimePort,
         geocode: GeocodeChain,
         contentGate: LinkContentGate,
+        phoneTime: PhoneTimeSource,
     ): CalendarLeaveByResolver = CalendarLeaveByResolver(
         settings = settings,
         savedPlaces = savedPlaces,
         memory = memory,
         travelTime = travelTime,
         resolveAddress = geocode::resolveConfident,
-    ).also(contentGate::register)
+        wallClock = phoneTime::phoneNowMs,
+    ).also { contentGate.register(it, PhoneContentKind.CALENDAR) }
 
     /** The calendar service, started eagerly so its snapshot and AV-16 clearing are registered. */
     @Provides
@@ -89,7 +101,8 @@ object AssistantV3CalendarModule {
         port: CalendarPort,
         cache: LinkCalendarCache,
         settings: AssistantSettings,
-        clockSync: LinkClockSync,
+        phoneTime: PhoneTimeSource,
+        phoneContent: PhoneContentAccess,
         contentGate: LinkContentGate,
         leaveBy: CalendarLeaveByResolver,
         ignition: IgnitionSource,
@@ -98,12 +111,21 @@ object AssistantV3CalendarModule {
         port = port,
         cache = cache,
         settings = settings,
-        clockSync = clockSync,
+        phoneTime = phoneTime,
         contentGate = contentGate,
         leaveBy = leaveBy,
         powered = ignition.powered,
         scope = scope,
+        phoneContent = phoneContent,
     ).also { it.start() }
+
+    /**
+     * The calendar read seam over the singleton [CalendarService]: capability callers that need
+     * the phone zone or an event's effective detail level depend on the port, never the service.
+     */
+    @Provides
+    @Singleton
+    fun provideCalendarReadPort(service: CalendarService): CalendarReadPort = service
 
     /** The staged calendar writes behind their proposals' `opKey`s. */
     @Provides
@@ -141,8 +163,8 @@ object AssistantV3CalendarModule {
     /** Provides `calendar` through Hilt (its constructor is internal to the capability). */
     @Provides
     @Singleton
-    fun provideCalendarTool(service: CalendarService, clockSync: LinkClockSync): CalendarTool =
-        CalendarTool(service, clockSync)
+    fun provideCalendarTool(service: CalendarService, phoneTime: PhoneTimeSource): CalendarTool =
+        CalendarTool(service, phoneTime)
 
     /** Offers `calendar` to VOICE and TYPED turns when the calendar capability is available. */
     @Provides

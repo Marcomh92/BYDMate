@@ -7,7 +7,11 @@ import com.bydmate.app.assistant.core.ActiveCall
 import com.bydmate.app.assistant.core.ActiveCallSource
 import com.bydmate.app.assistant.core.AssistantSettings
 import com.bydmate.app.assistant.core.ContextSanitizer
+import com.bydmate.app.assistant.core.ContentOrigin
 import com.bydmate.app.assistant.core.ConversationEvents
+import com.bydmate.app.assistant.core.PhoneContentAccess
+import com.bydmate.app.assistant.core.PhoneContentKind
+import com.bydmate.app.assistant.entities.Entity
 import com.bydmate.app.assistant.entities.ModelViews
 import com.bydmate.app.assistant.ports.AssistantContract
 import com.bydmate.app.assistant.signals.AndroidCallStatePort
@@ -37,9 +41,35 @@ import javax.inject.Named
 /** Fallback caller label for call events when the phone gave no contact name or number. */
 internal const val UNKNOWN_CALLER = "unknown caller"
 
-/** Harness event sink for call events (Appendix B); `AssistantEngine.recordEvent` in production. */
+/** Harness event sink for call events (Appendix B); `AssistantEngine.recordSurfaceEvent` in production. */
 fun interface CallEventSink {
     fun record(text: String)
+
+    /**
+     * Records a call event [text] with its content [origin] (D-9): an event naming only the
+     * caller and the call state is [ContentOrigin.PHONE]. Sinks without content marks fall back
+     * to [record].
+     */
+    fun record(text: String, origin: ContentOrigin) {
+        record(text)
+    }
+
+    /**
+     * Records a missed-call event together with its caller [contact] (plan CLL-13): the production
+     * sink registers the contact in the conversation that receives the event, so the event and its
+     * contact ref never land in different conversations. Defaults to a plain [record].
+     */
+    fun recordMissedCall(text: String, contact: Entity.Contact) {
+        record(text)
+    }
+
+    /** Origin-aware missed-call event (D-9); delegates to the two-argument form by default. */
+    fun recordMissedCall(text: String, contact: Entity.Contact, origin: ContentOrigin) {
+        recordMissedCall(text, contact)
+    }
+
+    /** Drops missed calls queued but not yet part of a conversation (D-1 withdrawal). */
+    fun dropPending() {}
 }
 
 /** The `call_control.*` operations (LP.9); `LinkCallsSource` adapts to this in production. */
@@ -60,11 +90,13 @@ interface LinkCallControlGateway {
  * **State.** While the link is connected with the `calls` capability ready, the phone's
  * `calls.state` pushes drive [CallStatePort] through [AndroidCallStatePort.onLinkState]
  * (`ringing` → ringing, `offhook` → active, `idle` → neither) and take precedence over the
- * fallbacks; otherwise [AndroidCallStatePort.clearLinkState] leaves an active call to
- * `TelecomManager.isInCall` inside the port. The AudioManager-mode ringing source is wired
- * through [AndroidCallStatePort.onCallAudioMode] only when [audioModeRingingEnabled] is set:
- * it stays off by default until the P8-S2 spike confirms that the mode reflects Bluetooth calls
- * (Section 4.7.4), so ringing comes from the link push unless that gate turns it on.
+ * fallbacks; otherwise [AndroidCallStatePort.clearLinkState] leaves the state to the port's
+ * `TelecomManager.isInCall` and AudioManager-mode readings. The AudioManager-mode
+ * ringing/in-call source is fed through [AndroidCallStatePort.onCallAudioMode] when
+ * [audioModeRingingEnabled] is set; Hilt turns it on (plan CLL-06) and gate G5 decides which of
+ * the two fallbacks the car really supports (Section 4.7.4). A `ringing` push wins over those
+ * fallbacks ([applyRingingPush]). One that arrives during a call the link reports as active (call
+ * waiting) is ignored: that call stays active and is not recorded as ended (plan CLL-03).
  *
  * **Effects.** Every call-state change publishes [StripCallSignals.publishCallActive] (the strip
  * and Stage call hold), and active-call transitions record the Appendix B events
@@ -76,7 +108,8 @@ interface LinkCallControlGateway {
  * **Control.** [answer], [decline] and [hangup] send `call_control.answer|decline|hangup` only
  * while `link_use_calls` is on, the link is connected and the persisted `call_control`
  * capability is ready (Section 4.7.3). On success the answering events of Appendix B are
- * recorded; a rejection is logged without content.
+ * recorded; a rejection is logged without content. [answer] and [decline] report the outcome to
+ * an optional callback so the announcer can tell the driver and allow another try (plan CLL-10).
  *
  * The service starts its collectors when constructed; it is a Hilt singleton, so the app entry
  * point must touch it at launch (see P12-U2 report) for push-driven state before the first
@@ -95,11 +128,21 @@ class CallControlService(
     @ApplicationContext private val appContext: Context,
     private val clock: () -> Long = System::currentTimeMillis,
     /**
-     * Enables the AudioManager-mode ringing/in-call source. Off by default: the mode is wired
-     * only where P8-S2 confirms that it reflects Bluetooth calls (Section 4.7.4, G5).
+     * Enables the AudioManager-mode ringing/in-call source. Hilt passes `true` (plan CLL-06); it
+     * defaults to off only for direct test construction. Gate G5 decides whether the car's mode
+     * reflects Bluetooth calls (Section 4.7.4).
      */
     private val audioModeRingingEnabled: Boolean = false,
+    /**
+     * Off-switch policy (D-1, CLL-14): when calls are off, caller details, call events and
+     * control are gated while knowing that a call is active stays allowed (blank name).
+     * Null treats calls as allowed for direct test calls; Hilt injects the singleton.
+     */
+    private val phoneContent: PhoneContentAccess? = null,
 ) : ActiveCallSource {
+
+    /** True while the driver allows phone calls (D-1); direct test calls fall back to the stored switch. */
+    fun allowsCalls(): Boolean = phoneContent?.allows(PhoneContentKind.CALLS) ?: settings.linkUseCalls()
 
     private val started = AtomicBoolean(false)
     private val androidPort: AndroidCallStatePort? get() = callState as? AndroidCallStatePort
@@ -127,26 +170,54 @@ class CallControlService(
         if (audioModeRingingEnabled) scope.launch { pollAudioMode() }
     }
 
+    /** Drops remembered caller details when calls are off (D-1); the active flag stays known. */
+    private fun dropCallerDetails() {
+        callerName = null
+        activeCall = activeCall?.let { call -> if (call.name.isEmpty()) call else call.copy(name = "") }
+    }
+
     /**
      * The active call for `<context call>`, or null while no call is active. [nowMs] is unused:
-     * the elapsed time is rendered from [ActiveCall.startedAtMs] by the caller.
+     * the elapsed time is rendered from [ActiveCall.startedAtMs] by the caller. With calls off
+     * the call is still reported active (so the assistant keeps quiet) but without a name.
      */
-    override fun active(nowMs: Long): ActiveCall? = activeCall
+    override fun active(nowMs: Long): ActiveCall? {
+        val call = activeCall ?: return null
+        // Knowing that a call is active stays allowed with calls off, without caller details.
+        return if (allowsCalls()) call else ActiveCall(name = "", startedAtMs = call.startedAtMs)
+    }
 
     /** True when voice control is possible: calls enabled, link connected, `call_control` ready. */
     fun canControl(): Boolean =
-        settings.linkUseCalls() &&
+        allowsCalls() &&
             linkStates.value.isConnected &&
             capabilities.value.isReady(LinkCallsSource.CONTROL_CAPABILITY)
 
     /** True while the phone reports or the fallback detects an active (off-hook) call. */
     fun isCallActive(): Boolean = callState.current().active
 
-    /** Sends `call_control.answer` for the ringing call; no-op without the control capability. */
-    fun answer() = submit(OP_ANSWER) { control.answer() }
+    /**
+     * Puts a `ringing` push on the call state, so that it wins over telecom and audio mode before
+     * anyone asks [isCallActive] about it. Every consumer of ringing pushes calls this first,
+     * because their collectors run in no fixed order. No-op while the link does not drive the
+     * call state.
+     */
+    fun applyRingingPush() {
+        if (linkDrivesNow()) androidPort?.onLinkRinging()
+    }
 
-    /** Sends `call_control.decline` for the ringing call; no-op without the control capability. */
-    fun decline() = submit(OP_DECLINE) { control.decline() }
+    /**
+     * Sends `call_control.answer` for the ringing call. No-op without the control capability;
+     * [onResult] receives `true` only when the phone accepted the answer, `false` when the
+     * control was not possible, failed or was rejected (invoked on the calls scope).
+     */
+    fun answer(onResult: (Boolean) -> Unit = {}) = submit(OP_ANSWER, onResult) { control.answer() }
+
+    /**
+     * Sends `call_control.decline` for the ringing call; [onResult] reports the outcome like
+     * [answer].
+     */
+    fun decline(onResult: (Boolean) -> Unit = {}) = submit(OP_DECLINE, onResult) { control.decline() }
 
     /** Sends `call_control.hangup` for the active call; no-op without the control capability. */
     fun hangup() = submit(OP_HANGUP) { control.hangup() }
@@ -162,6 +233,12 @@ class CallControlService(
 
     private suspend fun collectPhoneCallState() {
         phoneCallState.collect { event ->
+            // A second call ringing while a call is active stays invisible: the active call keeps
+            // its caller and is not recorded as ended (plan CLL-03).
+            if (event.state == PhoneCallState.RINGING) {
+                applyRingingPush()
+                if (isCallActive()) return@collect
+            }
             rememberCaller(event)
             if (linkDrivesNow()) androidPort?.let { applyPhoneCallState(it, event) }
         }
@@ -175,9 +252,14 @@ class CallControlService(
      * Remembers the caller for the active-call events and `<context call>`. A ringing push
      * replaces it (the phone omits caller fields it cannot see, LP.9); an off-hook push only
      * updates it when it carries caller fields, so a following push without them keeps the
-     * ringing caller; idle and other states clear it.
+     * ringing caller; idle and other states clear it. With calls off it drops remembered caller
+     * details instead, including on the blank state emitted when calls switch off (D-1).
      */
     private fun rememberCaller(event: PhoneCallStateEvent) {
+        if (!allowsCalls()) {
+            dropCallerDetails()
+            return
+        }
         when (event.state) {
             PhoneCallState.RINGING -> callerName = callerOf(event)
             PhoneCallState.OFFHOOK -> callerOf(event)?.let { callerName = it }
@@ -198,7 +280,7 @@ class CallControlService(
 
     private fun applyPhoneCallState(port: AndroidCallStatePort, event: PhoneCallStateEvent) {
         when (event.state) {
-            PhoneCallState.RINGING -> port.onLinkState(active = false, ringing = true)
+            PhoneCallState.RINGING -> port.onLinkRinging()
             PhoneCallState.OFFHOOK -> port.onLinkState(active = true, ringing = false)
             PhoneCallState.IDLE -> port.onLinkState(active = false, ringing = false)
             PhoneCallState.OTHER -> port.clearLinkState()
@@ -214,9 +296,10 @@ class CallControlService(
     }
 
     private fun onActiveStarted() {
-        val name = callerName.orEmpty()
+        val allowed = allowsCalls()
+        val name = if (allowed) callerName.orEmpty() else ""
         activeCall = ActiveCall(name = name, startedAtMs = clock())
-        events.record(ConversationEvents.callStarted(name.ifBlank { UNKNOWN_CALLER }))
+        if (allowed) events.record(ConversationEvents.callStarted(name.ifBlank { UNKNOWN_CALLER }), ContentOrigin.PHONE)
     }
 
     private fun onActiveEnded() {
@@ -227,32 +310,44 @@ class CallControlService(
         } else {
             0L
         }
+        if (!allowsCalls()) return
         val name = finished?.name?.takeIf { it.isNotBlank() } ?: UNKNOWN_CALLER
-        events.record(ConversationEvents.callEnded(name, durationSeconds))
+        events.record(ConversationEvents.callEnded(name, durationSeconds), ContentOrigin.PHONE)
     }
 
-    private fun submit(op: String, call: suspend () -> LinkResult<Unit>) {
-        if (!canControl()) return
+    private fun submit(op: String, onResult: (Boolean) -> Unit = {}, call: suspend () -> LinkResult<Unit>) {
+        if (!canControl()) {
+            onResult(false)
+            return
+        }
         val caller = callerName
         scope.launch {
             val result = runCatching { call() }.getOrElse { error ->
                 if (error is CancellationException) throw error
                 Log.w(TAG, "call_control.$op failed: ${error.javaClass.simpleName}")
+                onResult(false)
                 return@launch
             }
             when (result) {
-                is LinkResult.Ok -> onControlSuccess(op, caller)
-                is LinkResult.Err -> Log.w(TAG, "call_control.$op rejected: ${result.failure.status.wire}")
+                is LinkResult.Ok -> {
+                    onControlSuccess(op, caller)
+                    onResult(true)
+                }
+                is LinkResult.Err -> {
+                    Log.w(TAG, "call_control.$op rejected: ${result.failure.status.wire}")
+                    onResult(false)
+                }
             }
         }
     }
 
     /** Records the answered/declined event with the caller captured when the control was sent. */
     private fun onControlSuccess(op: String, caller: String?) {
+        if (!allowsCalls()) return
         val name = caller ?: UNKNOWN_CALLER
         when (op) {
-            OP_ANSWER -> events.record(ConversationEvents.incomingCallAnswered(name))
-            OP_DECLINE -> events.record(ConversationEvents.incomingCallDeclinedByVoice(name))
+            OP_ANSWER -> events.record(ConversationEvents.incomingCallAnswered(name), ContentOrigin.PHONE)
+            OP_DECLINE -> events.record(ConversationEvents.incomingCallDeclinedByVoice(name), ContentOrigin.PHONE)
         }
     }
 

@@ -5,6 +5,7 @@ import com.bydmate.app.assistant.entities.EntityRef
 import com.bydmate.app.assistant.entities.EntityStore
 import com.bydmate.app.phonelink.PhoneCallType
 import java.time.Instant
+import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
@@ -44,9 +45,14 @@ data class CallHistoryEntry(
 sealed interface CallHistoryQueryResult {
     /**
      * Calls were read (possibly none). [asOfMs] is the wall-clock time a PBAP listing was read,
-     * which the result carries as `as_of`; it is null when the link answered.
+     * which the result carries as `as_of`; it is null when the link answered. [partial] is true
+     * when a PBAP listing returned some call types and failed others (plan CLL-16).
      */
-    data class Loaded(val entries: List<CallHistoryEntry>, val asOfMs: Long? = null) : CallHistoryQueryResult
+    data class Loaded(
+        val entries: List<CallHistoryEntry>,
+        val asOfMs: Long? = null,
+        val partial: Boolean = false,
+    ) : CallHistoryQueryResult
 
     /** Neither the link nor PBAP could be read; `call_history` reports `phone_unavailable`. */
     data object Unavailable : CallHistoryQueryResult
@@ -74,7 +80,22 @@ interface CallHistoryPort {
 }
 
 private val CLOCK_TIME_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm", Locale.ROOT)
+private val DAY_TIME_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("EEE HH:mm", Locale.ENGLISH)
 
 /** Formats an epoch-ms instant as local `HH:mm` (Appendix A `at` and `as_of`). */
 internal fun formatClockTime(atMs: Long): String =
-    CLOCK_TIME_FORMAT.format(Instant.ofEpochMilli(atMs).atZone(ZoneId.systemDefault()))
+    formatClockTime(atMs, ZoneId.systemDefault())
+
+/** Formats an epoch-ms instant as `HH:mm` in [zone] (Appendix A `as_of`, D-4 phone zone). */
+internal fun formatClockTime(atMs: Long, zone: ZoneId): String =
+    CLOCK_TIME_FORMAT.format(Instant.ofEpochMilli(atMs).atZone(zone))
+
+/**
+ * Formats a call timestamp for `call_history` `at` in [zone] (plan CLL-15): `HH:mm` for a call
+ * on the same local day as [nowMs], otherwise `EEE HH:mm` so an older call names its day.
+ */
+internal fun formatCallTime(atMs: Long, nowMs: Long, zone: ZoneId): String {
+    val at = Instant.ofEpochMilli(atMs).atZone(zone)
+    val today: LocalDate = Instant.ofEpochMilli(nowMs).atZone(zone).toLocalDate()
+    return if (at.toLocalDate() == today) CLOCK_TIME_FORMAT.format(at) else DAY_TIME_FORMAT.format(at)
+}

@@ -1,4 +1,4 @@
-@file:Suppress("TooManyFunctions") // one debug screen: a card composable per check of Section 6.2 P8-S2
+@file:Suppress("TooManyFunctions") // one debug screen: a card composable per check of Section 6.2 P8-S2 and W-25
 
 package com.bydmate.app.ui.debug
 
@@ -56,15 +56,18 @@ import com.bydmate.app.ui.theme.BydTheme
 import dagger.hilt.android.EntryPointAccessors
 
 /**
- * Debug-only head-unit spike screen (plan Section 6.2 P8-S2, checks 1-12).
+ * Debug-only head-unit spike screen (plan Section 6.2 P8-S2 checks 1-12 plus the W-25 checks
+ * 13-20).
  *
  * Reached from the debug entry on the session-transcripts screen when `BuildConfig.DEBUG` is set;
- * nothing on this screen is part of a production feature. Each card shows the live readout of one
- * check and records a result line that the user can copy into plan Section 11.
+ * nothing on this screen is part of a production feature. Each card states what the driver does,
+ * shows the live readout of one check, records results by itself and shows that check's verdict:
+ * PASS (green), FAIL (red) or COULD NOT MEASURE (muted). Results append under unique ids and the
+ * export button writes them as one file without phone content.
  *
  * Polling is bound to the screen lifecycle: [HeadUnitSpikeViewModel.pollWhileVisible] runs while
- * the lifecycle is at least STARTED, so the last-seen anchor of check 10 is stored when the screen
- * goes away and a fresh sleep observation is computed the next time it is shown.
+ * the lifecycle is at least STARTED and feeds the timeline of check 5. The wake watch of check 10
+ * runs on its own, so it also keeps observing while the screen is closed or after a restart.
  *
  * The view model is built through [HeadUnitSpikeEntryPoint] rather than `hiltViewModel()` so no
  * Hilt view-model binding for the debug-only class exists in the release component.
@@ -95,6 +98,14 @@ fun HeadUnitSpikeScreen(
                 style = MaterialTheme.typography.headlineLarge,
                 modifier = Modifier.weight(1f),
             )
+            state.activeWatch?.let { check ->
+                Text(
+                    text = stringResource(R.string.spike_watch_active, check),
+                    color = colors.accentGreen,
+                    fontSize = 11.sp,
+                )
+                Spacer(Modifier.width(8.dp))
+            }
             if (state.busy != SpikeBusy.NONE) {
                 Text(text = state.busy.name, color = colors.textSecondary, fontSize = 11.sp)
                 Spacer(Modifier.width(8.dp))
@@ -121,8 +132,16 @@ fun HeadUnitSpikeScreen(
             item(key = "clock") { ClockCheckCard(state, viewModel) }
             item(key = "pbap") { PbapCheckCard(state, viewModel) }
             item(key = "seatbelt") { SeatbeltCheckCard(state, viewModel) }
-            item(key = "sleep") { SleepCheckCard(state, viewModel) }
+            item(key = "wake") { WakeCheckCard(state, viewModel) }
             item(key = "rfcomm") { RfcommCheckCard(state, viewModel) }
+            item(key = "call") { CallCheckCard(state, viewModel) }
+            item(key = "bluetooth") { BluetoothCheckCard(state, viewModel) }
+            item(key = "announce") { AnnounceCheckCard(state, viewModel) }
+            item(key = "ringtone") { RingtoneOverlayCheckCard(state, viewModel) }
+            item(key = "waiting") { CallWaitingCheckCard(state, viewModel) }
+            item(key = "miconcall") { MicOnCallCheckCard(state, viewModel) }
+            item(key = "chime") { ChimeCheckCard(state, viewModel) }
+            item(key = "startup") { StartupCheckCard(state, viewModel) }
             item(key = "guide") { GuideCard() }
         }
     }
@@ -145,14 +164,33 @@ private fun spikeViewModelFactory(context: Context): ViewModelProvider.Factory {
     val entryPoint = EntryPointAccessors.fromApplication(appContext, HeadUnitSpikeEntryPoint::class.java)
     return viewModelFactory {
         initializer {
-            HeadUnitSpikeViewModel(
-                context = appContext,
-                ttsEngine = entryPoint.ttsEngine(),
-                continuousAsr = entryPoint.continuousAsr(),
-                tripRecorder = entryPoint.tripRecorder(),
-                pbapContactsSource = entryPoint.pbapContactsSource(),
-            )
+            HeadUnitSpikeViewModel(context = appContext, entryPoint = entryPoint)
         }
+    }
+}
+
+/** Shows the verdict of one check: PASS, FAIL, COULD NOT MEASURE, or "-" when not measured yet. */
+@Composable
+private fun VerdictLine(check: Int, verdict: SpikeVerdict?) {
+    val colors = BydTheme.colors
+    val color = when (verdict) {
+        SpikeVerdict.PASS -> colors.accentGreen
+        SpikeVerdict.FAIL -> colors.socRed
+        SpikeVerdict.CANNOT_MEASURE, null -> colors.textMuted
+    }
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(
+            text = stringResource(R.string.spike_verdict_label, check),
+            color = colors.textMuted,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Medium,
+            modifier = Modifier.weight(1f),
+        )
+        Text(text = verdict?.label ?: "-", color = color, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
     }
 }
 
@@ -160,8 +198,14 @@ private fun spikeViewModelFactory(context: Context): ViewModelProvider.Factory {
 @Composable
 private fun ResultsCard(state: HeadUnitSpikeViewModel.UiState, viewModel: HeadUnitSpikeViewModel) {
     val colors = BydTheme.colors
+    val idle = state.busy == SpikeBusy.NONE
     SpikeCard(title = stringResource(R.string.spike_results_title)) {
         FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            SpikeButton(
+                text = stringResource(R.string.spike_results_export),
+                onClick = viewModel::exportToFile,
+                enabled = idle,
+            )
             SpikeButton(
                 text = stringResource(R.string.spike_results_copy),
                 onClick = viewModel::copyResults,
@@ -180,8 +224,11 @@ private fun ResultsCard(state: HeadUnitSpikeViewModel.UiState, viewModel: HeadUn
         if (state.results.isEmpty()) {
             SpikeNote(stringResource(R.string.spike_results_empty))
         } else {
-            state.results.forEach { result ->
-                SpikeLine(label = result.item, value = result.value)
+            state.results.asReversed().forEach { result ->
+                SpikeLine(
+                    label = "${result.id} ${formatDateTime(result.wallMs)} ${result.verdict?.label ?: "-"}",
+                    value = "${result.item}: ${result.value}",
+                )
             }
         }
     }
@@ -204,6 +251,8 @@ private fun TtsCheckCard(state: HeadUnitSpikeViewModel.UiState, viewModel: HeadU
                 onClick = { viewModel.recordTtsHeard(false) },
             )
         }
+        VerdictLine(check = 1, verdict = state.verdicts[1])
+        VerdictLine(check = 12, verdict = state.verdicts[12])
         SpikeLine(
             label = stringResource(R.string.spike_tts_state_label),
             value = "ready=${state.ttsReady} speaking=${state.ttsSpeaking}",
@@ -232,6 +281,7 @@ private fun MicCheckCard(state: HeadUnitSpikeViewModel.UiState, viewModel: HeadU
                 enabled = idle,
             )
         }
+        VerdictLine(check = 2, verdict = state.verdicts[2])
         SpikeLine(
             label = stringResource(R.string.spike_mic_live_label),
             value = state.micLevelDbfs?.let { formatDb(it) } ?: stringResource(R.string.spike_mic_not_measured),
@@ -257,6 +307,7 @@ private fun MicCheckCard(state: HeadUnitSpikeViewModel.UiState, viewModel: HeadU
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AudioCheckCard(state: HeadUnitSpikeViewModel.UiState, viewModel: HeadUnitSpikeViewModel) {
+    val idle = state.busy == SpikeBusy.NONE
     SpikeCard(title = stringResource(R.string.spike_audio_title)) {
         FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             SpikeButton(
@@ -264,11 +315,19 @@ private fun AudioCheckCard(state: HeadUnitSpikeViewModel.UiState, viewModel: Hea
                 onClick = viewModel::recordPlaybackConfigs,
             )
             SpikeButton(
+                text = stringResource(R.string.spike_audio_sample),
+                onClick = viewModel::samplePlaybackWhileNavigating,
+                enabled = idle,
+            )
+            SpikeButton(
                 text = stringResource(R.string.spike_audio_record_mode),
                 onClick = viewModel::recordAudioMode,
             )
         }
+        VerdictLine(check = 3, verdict = state.verdicts[3])
+        VerdictLine(check = 4, verdict = state.verdicts[4])
         SpikeLine(label = stringResource(R.string.spike_audio_manager_label), value = state.audio.describe())
+        SpikeLine(label = stringResource(R.string.spike_call_state_label), value = state.call.describe())
         val configsError = state.configsError
         if (configsError != null) {
             SpikeLine(
@@ -309,6 +368,7 @@ private fun TimelineCheckCard(state: HeadUnitSpikeViewModel.UiState, viewModel: 
                 accent = BydTheme.colors.socRed,
             )
         }
+        VerdictLine(check = 5, verdict = state.verdicts[5])
         SpikeLine(
             label = stringResource(R.string.spike_timeline_live_label),
             value = "powerState=${state.powerState} tripIgnition=${state.tripIgnition} " +
@@ -341,6 +401,7 @@ private fun KeystoreCheckCard(state: HeadUnitSpikeViewModel.UiState, viewModel: 
                 enabled = state.busy == SpikeBusy.NONE,
             )
         }
+        VerdictLine(check = 6, verdict = state.verdicts[6])
         state.keystore?.let { outcome ->
             SpikeLine(
                 label = stringResource(R.string.spike_result_label),
@@ -358,6 +419,7 @@ private fun ClockCheckCard(state: HeadUnitSpikeViewModel.UiState, viewModel: Hea
         FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             SpikeButton(text = stringResource(R.string.spike_clock_record), onClick = viewModel::recordClock)
         }
+        VerdictLine(check = 7, verdict = state.verdicts[7])
         SpikeLine(label = stringResource(R.string.spike_clock_now_label), value = formatDateTime(state.clock.nowMs))
         SpikeLine(
             label = stringResource(R.string.spike_clock_tz_label),
@@ -388,6 +450,7 @@ private fun PbapCheckCard(state: HeadUnitSpikeViewModel.UiState, viewModel: Head
                 enabled = state.busy == SpikeBusy.NONE,
             )
         }
+        VerdictLine(check = 8, verdict = state.verdicts[8])
         SpikeLine(
             label = stringResource(R.string.spike_pbap_phone_label),
             value = state.phoneConnected.toString(),
@@ -417,6 +480,7 @@ private fun SeatbeltCheckCard(state: HeadUnitSpikeViewModel.UiState, viewModel: 
                 onClick = { viewModel.recordSeatbelt(false) },
             )
         }
+        VerdictLine(check = 9, verdict = state.verdicts[9])
         SpikeLine(
             label = stringResource(R.string.spike_seatbelt_live_label),
             value = "seatbeltFL=${state.seatbeltFL} seatbeltFR=${state.seatbeltFR} " +
@@ -428,18 +492,52 @@ private fun SeatbeltCheckCard(state: HeadUnitSpikeViewModel.UiState, viewModel: 
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun SleepCheckCard(state: HeadUnitSpikeViewModel.UiState, viewModel: HeadUnitSpikeViewModel) {
-    SpikeCard(title = stringResource(R.string.spike_sleep_title)) {
+private fun WakeCheckCard(state: HeadUnitSpikeViewModel.UiState, viewModel: HeadUnitSpikeViewModel) {
+    val colors = BydTheme.colors
+    SpikeCard(title = stringResource(R.string.spike_wake_title)) {
         FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             SpikeButton(
-                text = stringResource(R.string.spike_sleep_record),
-                onClick = viewModel::recordSleep,
+                text = stringResource(R.string.spike_wake_arm),
+                onClick = viewModel::armWakeWatch,
+                enabled = !state.watchArmed,
+            )
+            SpikeButton(
+                text = stringResource(R.string.spike_wake_disarm),
+                onClick = viewModel::disarmWakeWatch,
+                enabled = state.watchArmed,
+                accent = colors.socRed,
+            )
+            SpikeButton(text = stringResource(R.string.spike_wake_record), onClick = viewModel::recordSleep)
+            SpikeButton(
+                text = stringResource(R.string.spike_wake_clear),
+                onClick = viewModel::clearWakeWatchData,
+                accent = colors.socRed,
             )
         }
-        state.sleep?.let { observation ->
-            SpikeLine(label = stringResource(R.string.spike_sleep_observation_label), value = observation.describe())
-        } ?: SpikeNote(stringResource(R.string.spike_sleep_empty))
-        SpikeNote(stringResource(R.string.spike_sleep_note))
+        VerdictLine(check = 10, verdict = state.verdicts[10])
+        SpikeLine(
+            label = stringResource(R.string.spike_wake_state_label),
+            value = "armed=${state.watchArmed} running=${state.watchRunning}",
+        )
+        state.wake?.let { wake ->
+            SpikeLine(
+                label = stringResource(R.string.spike_wake_observation_label),
+                value = "${wake.verdict.label} ${formatDateTime(wake.wallMs)} ${wake.text}",
+            )
+        } ?: SpikeNote(stringResource(R.string.spike_wake_empty))
+        if (state.watchEvents.isNotEmpty()) {
+            SpikeLine(
+                label = stringResource(R.string.spike_wake_events_label),
+                value = stringResource(R.string.spike_timeline_events_count, state.watchEvents.size),
+            )
+            state.watchEvents.take(MAX_WAKE_EVENT_ROWS).forEach { event ->
+                SpikeLine(
+                    label = formatClock(event.wallMs),
+                    value = "+${event.elapsedMs / 1000}s ${event.source}: ${event.detail}",
+                )
+            }
+        }
+        SpikeNote(stringResource(R.string.spike_wake_note))
     }
 }
 
@@ -454,10 +552,231 @@ private fun RfcommCheckCard(state: HeadUnitSpikeViewModel.UiState, viewModel: He
                 enabled = state.busy == SpikeBusy.NONE,
             )
         }
+        VerdictLine(check = 11, verdict = state.verdicts[11])
         state.rfcomm?.let { report ->
             SpikeLine(label = stringResource(R.string.spike_result_label), value = report.describe())
         }
         SpikeNote(stringResource(R.string.spike_rfcomm_note))
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun CallCheckCard(state: HeadUnitSpikeViewModel.UiState, viewModel: HeadUnitSpikeViewModel) {
+    val idle = state.busy == SpikeBusy.NONE
+    val watching = state.activeWatch == CALL_CHECK
+    SpikeCard(title = stringResource(R.string.spike_call_title)) {
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            SpikeButton(
+                text = stringResource(R.string.spike_call_start),
+                onClick = viewModel::startCallDetectionWatch,
+                enabled = idle,
+            )
+            SpikeButton(
+                text = stringResource(R.string.spike_call_stop_with_call),
+                onClick = { viewModel.stopCallDetectionWatch(true) },
+                enabled = watching,
+            )
+            SpikeButton(
+                text = stringResource(R.string.spike_call_stop_no_call),
+                onClick = { viewModel.stopCallDetectionWatch(false) },
+                enabled = watching,
+                accent = BydTheme.colors.socRed,
+            )
+        }
+        VerdictLine(check = CALL_CHECK, verdict = state.verdicts[CALL_CHECK])
+        SpikeLine(label = stringResource(R.string.spike_call_state_label), value = state.call.describe())
+        SpikeNote(stringResource(R.string.spike_call_note))
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun BluetoothCheckCard(state: HeadUnitSpikeViewModel.UiState, viewModel: HeadUnitSpikeViewModel) {
+    val idle = state.busy == SpikeBusy.NONE
+    SpikeCard(title = stringResource(R.string.spike_bt_title)) {
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            SpikeButton(
+                text = stringResource(R.string.spike_bt_record_profiles),
+                onClick = viewModel::recordBluetoothProfiles,
+                enabled = idle,
+            )
+            SpikeButton(
+                text = stringResource(R.string.spike_bt_watch_events),
+                onClick = viewModel::watchBluetoothEvents,
+                enabled = idle,
+            )
+        }
+        VerdictLine(check = 14, verdict = state.verdicts[14])
+        SpikeLine(
+            label = stringResource(R.string.spike_bt_state_label),
+            value = state.bluetooth?.describe() ?: stringResource(R.string.spike_bt_empty),
+        )
+        SpikeNote(stringResource(R.string.spike_bt_note))
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun AnnounceCheckCard(state: HeadUnitSpikeViewModel.UiState, viewModel: HeadUnitSpikeViewModel) {
+    val idle = state.busy == SpikeBusy.NONE
+    SpikeCard(title = stringResource(R.string.spike_announce_title)) {
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            SpikeButton(
+                text = stringResource(R.string.spike_announce_start),
+                onClick = viewModel::startRingAnnounceWatch,
+                enabled = idle,
+            )
+        }
+        VerdictLine(check = 15, verdict = state.verdicts[15])
+        SpikeLine(
+            label = stringResource(R.string.spike_announce_live_label),
+            value = "${state.call.describe()} tts ready=${state.ttsReady} speaking=${state.ttsSpeaking}",
+        )
+        SpikeNote(stringResource(R.string.spike_announce_note))
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun RingtoneOverlayCheckCard(state: HeadUnitSpikeViewModel.UiState, viewModel: HeadUnitSpikeViewModel) {
+    val colors = BydTheme.colors
+    val idle = state.busy == SpikeBusy.NONE
+    SpikeCard(title = stringResource(R.string.spike_ringtone_title)) {
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            SpikeButton(
+                text = stringResource(R.string.spike_ringtone_sample),
+                onClick = viewModel::sampleRingtoneDuringSpeech,
+                enabled = idle,
+            )
+        }
+        VerdictLine(check = 16, verdict = state.verdicts[16])
+        SpikeLine(label = stringResource(R.string.spike_audio_manager_label), value = state.audio.describe())
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            SpikeButton(
+                text = stringResource(R.string.spike_ringtone_clean),
+                onClick = { viewModel.recordRingtoneHeard(true) },
+            )
+            SpikeButton(
+                text = stringResource(R.string.spike_ringtone_changed),
+                onClick = { viewModel.recordRingtoneHeard(false) },
+                accent = colors.socRed,
+            )
+        }
+        SpikeLine(
+            label = stringResource(R.string.spike_overlay_state_label),
+            value = "showing=${state.overlayShowing} geometry=${state.overlayGeometry ?: "-"}",
+        )
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            SpikeButton(
+                text = stringResource(R.string.spike_overlay_no),
+                onClick = { viewModel.recordOverlayOverCallScreen(false) },
+            )
+            SpikeButton(
+                text = stringResource(R.string.spike_overlay_yes),
+                onClick = { viewModel.recordOverlayOverCallScreen(true) },
+                accent = colors.socRed,
+            )
+            SpikeButton(
+                text = stringResource(R.string.spike_overlay_unknown),
+                onClick = { viewModel.recordOverlayOverCallScreen(null) },
+            )
+        }
+        SpikeNote(stringResource(R.string.spike_ringtone_note))
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun CallWaitingCheckCard(state: HeadUnitSpikeViewModel.UiState, viewModel: HeadUnitSpikeViewModel) {
+    val idle = state.busy == SpikeBusy.NONE
+    SpikeCard(title = stringResource(R.string.spike_waiting_title)) {
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            SpikeButton(
+                text = stringResource(R.string.spike_waiting_start),
+                onClick = viewModel::startCallWaitingWatch,
+                enabled = idle,
+            )
+        }
+        VerdictLine(check = 17, verdict = state.verdicts[17])
+        SpikeNote(stringResource(R.string.spike_waiting_note))
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun MicOnCallCheckCard(state: HeadUnitSpikeViewModel.UiState, viewModel: HeadUnitSpikeViewModel) {
+    val colors = BydTheme.colors
+    val idle = state.busy == SpikeBusy.NONE
+    SpikeCard(title = stringResource(R.string.spike_miconcall_title)) {
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            SpikeButton(
+                text = stringResource(R.string.spike_miconcall_measure),
+                onClick = viewModel::measureMicOnCall,
+                enabled = idle,
+            )
+        }
+        VerdictLine(check = 18, verdict = state.verdicts[18])
+        SpikeLine(label = stringResource(R.string.spike_call_state_label), value = state.call.condition)
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            SpikeButton(
+                text = stringResource(R.string.spike_miconcall_heard),
+                onClick = { viewModel.recordOtherPartyHeard(true) },
+            )
+            SpikeButton(
+                text = stringResource(R.string.spike_miconcall_not_heard),
+                onClick = { viewModel.recordOtherPartyHeard(false) },
+                accent = colors.socRed,
+            )
+            SpikeButton(
+                text = stringResource(R.string.spike_miconcall_unknown),
+                onClick = { viewModel.recordOtherPartyHeard(null) },
+            )
+        }
+        SpikeNote(stringResource(R.string.spike_miconcall_note))
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ChimeCheckCard(state: HeadUnitSpikeViewModel.UiState, viewModel: HeadUnitSpikeViewModel) {
+    val idle = state.busy == SpikeBusy.NONE
+    SpikeCard(title = stringResource(R.string.spike_chime_title)) {
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            SpikeButton(
+                text = stringResource(R.string.spike_chime_play),
+                onClick = viewModel::runChime,
+                enabled = idle,
+            )
+            SpikeButton(
+                text = stringResource(R.string.spike_chime_heard),
+                onClick = { viewModel.recordChimeHeard(true) },
+            )
+            SpikeButton(
+                text = stringResource(R.string.spike_chime_not_heard),
+                onClick = { viewModel.recordChimeHeard(false) },
+                accent = BydTheme.colors.socRed,
+            )
+        }
+        VerdictLine(check = 19, verdict = state.verdicts[19])
+        SpikeNote(stringResource(R.string.spike_chime_note))
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun StartupCheckCard(state: HeadUnitSpikeViewModel.UiState, viewModel: HeadUnitSpikeViewModel) {
+    val idle = state.busy == SpikeBusy.NONE
+    SpikeCard(title = stringResource(R.string.spike_startup_title)) {
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            SpikeButton(
+                text = stringResource(R.string.spike_startup_record),
+                onClick = viewModel::recordStartupTime,
+                enabled = idle,
+            )
+        }
+        VerdictLine(check = 20, verdict = state.verdicts[20])
+        SpikeNote(stringResource(R.string.spike_startup_note))
     }
 }
 
@@ -525,4 +844,6 @@ private fun SpikeNote(text: String) {
     Text(text = text, color = BydTheme.colors.textMuted, fontSize = 11.sp, lineHeight = 15.sp)
 }
 
+private const val CALL_CHECK = 13
 private const val MAX_TIMELINE_ROWS = 30
+private const val MAX_WAKE_EVENT_ROWS = 15

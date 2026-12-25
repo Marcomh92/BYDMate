@@ -1,7 +1,9 @@
 package com.bydmate.app.assistant.capabilities.calendar
 
+import com.bydmate.app.agent.place.AddressPrecision
 import com.bydmate.app.assistant.core.AssistantSettings
 import com.bydmate.app.assistant.fakes.FakeSharedPreferences
+import com.bydmate.app.assistant.ports.AddressCandidate
 import com.bydmate.app.assistant.ports.AddressLookupOutcome
 import com.bydmate.app.assistant.ports.CalendarEventsQuery
 import com.bydmate.app.assistant.ports.CalendarPort
@@ -12,6 +14,7 @@ import com.bydmate.app.assistant.ports.TravelTimeRequest
 import com.bydmate.app.assistant.ports.TravelTimeOutcome
 import com.bydmate.app.assistant.ports.MemoryPort
 import com.bydmate.app.assistant.ports.PlaceSlotOutcome
+import com.bydmate.app.assistant.ports.hasHouseNumber
 import com.bydmate.app.assistant.services.CalendarService
 import com.bydmate.app.phonelink.LinkCalendarCache
 import com.bydmate.app.phonelink.LinkClockSync
@@ -204,11 +207,17 @@ fun phoneEvent(
  * [FakeCalendarPort], a flow-driven cache mock and stubbed memory/places/travel ports. The phone
  * clock starts synced at [wallNow] in Europe/Amsterdam; tests move [wallNow] and re-sync.
  */
-class CalendarHarness {
+class CalendarHarness(
+    /**
+     * The settings the calendar service reads (detail levels, write calendar). Callers that
+     * also drive a surrounding fixture pass their own instance so both sides read one
+     * settings object, as production wires a single `AssistantSettings`.
+     */
+    val settings: AssistantSettings = AssistantSettings(FakeSharedPreferences()),
+) {
 
     var wallNow: Long = T0
     val port = FakeCalendarPort()
-    val settings = AssistantSettings(FakeSharedPreferences())
     val clockSync = LinkClockSync(wallClock = { wallNow }, logWarn = {})
 
     val cacheEvents = MutableStateFlow<List<PhoneEvent>>(emptyList())
@@ -232,6 +241,17 @@ class CalendarHarness {
     val travel = FakeTravelTimePort()
 
     var geocodeResult: com.bydmate.app.assistant.ports.AddressCandidate? = null
+
+    /**
+     * Multi-candidate geocode knob (W-10 CAL-10 / D-12 golden): when set, it replaces
+     * [geocodeResult] and answers like the production `GeocodeChain.resolveConfident`
+     * seam the leave-by resolver consumes — the single candidate only when it covers
+     * every word of the query (a house-precision match for a house-number query, or a
+     * named-venue match at [AddressPrecision.UNKNOWN]); several candidates, a
+     * non-covering (other-town) candidate and a coordinate-less candidate answer null.
+     * Null (the default) keeps every existing call site on [geocodeResult] unchanged.
+     */
+    var geocodeCandidates: List<AddressCandidate>? = null
     var geocodeCalls = 0
 
     /** Settings seam for the leave-by resolver: key and buffer stubbed separately. */
@@ -247,9 +267,9 @@ class CalendarHarness {
         savedPlaces = savedPlaces,
         memory = memory,
         travelTime = travel,
-        resolveAddress = {
+        resolveAddress = { text ->
             geocodeCalls += 1
-            geocodeResult
+            geocodeCandidates?.let { confidentSingle(text, it) } ?: geocodeResult
         },
         wallClock = { wallNow },
     )
@@ -258,10 +278,9 @@ class CalendarHarness {
         port = port,
         cache = cache,
         settings = settings,
-        clockSync = clockSync,
+        phoneTime = com.bydmate.app.assistant.testkit.FakePhoneTimeSource.overLinkClockSync(clockSync),
         contentGate = mockk<LinkContentGate>(relaxed = true),
         leaveBy = leaveBy,
-        wallClock = { wallNow },
     )
 
     init {
@@ -271,6 +290,24 @@ class CalendarHarness {
     /** Moves the phone clock to [phoneNowMs] (the wall clock stays at [wallNow]). */
     fun syncPhoneClock(phoneNowMs: Long) {
         clockSync.onPhoneTime(phoneNowMs, ZONE_ID)
+    }
+
+    /** The single confident candidate for [text] among [candidates], or null (D-12). */
+    private fun confidentSingle(text: String, candidates: List<AddressCandidate>): AddressCandidate? {
+        val single = candidates.singleOrNull() ?: return null
+        if (single.lat == null || single.lon == null) return null
+        if (!coversQuery(text, single.formatted)) return null
+        val houseMatch = hasHouseNumber(text) && single.precision == AddressPrecision.HOUSE
+        val venueMatch = single.precision == AddressPrecision.UNKNOWN
+        return single.takeIf { houseMatch || venueMatch }
+    }
+
+    /** True when every word of [query] appears in [text] (lowercased, word by word). */
+    private fun coversQuery(query: String, text: String): Boolean {
+        val wanted = query.lowercase().split(Regex("[^\\p{L}\\p{N}]+")).filter { it.isNotBlank() }
+        if (wanted.isEmpty()) return false
+        val found = text.lowercase().split(Regex("[^\\p{L}\\p{N}]+")).filter { it.isNotBlank() }.toSet()
+        return wanted.all { it in found }
     }
 
     companion object {

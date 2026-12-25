@@ -2,6 +2,7 @@
 
 package com.bydmate.app.ui.automation
 
+import androidx.annotation.StringRes
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -61,6 +62,7 @@ import com.bydmate.app.R
 import com.bydmate.app.data.local.entity.ReminderEntity
 import com.bydmate.app.data.reminders.ReminderKind
 import com.bydmate.app.data.reminders.ReminderState
+import com.bydmate.app.data.reminders.isSeries
 import com.bydmate.app.data.reminders.kindEnum
 import com.bydmate.app.data.reminders.stateEnum
 import com.bydmate.app.ui.components.AppAlertDialog
@@ -75,9 +77,9 @@ private val REMINDER_ROW_COMPACT_BREAKPOINT = 480.dp
 private val REMINDER_LIST_BOTTOM_PADDING = 72.dp
 
 /**
- * The Reminders tab of the Automations screen (Section 4.5.9): upcoming time reminders, car and
- * place reminders, and reminders done in the last 7 days. The view model owns all state; this
- * screen only draws it and forwards taps.
+ * The Reminders tab of the Automations screen (Section 4.5.9): upcoming time reminders, reminders
+ * waiting to be announced, car and place reminders, and reminders done in the last 7 days. The
+ * view model owns all state; this screen only draws it and forwards taps.
  */
 @Composable
 internal fun RemindersTab(
@@ -145,6 +147,7 @@ internal fun RemindersTab(
     state.deleting?.let { row ->
         ReminderDeleteDialog(
             row = row,
+            phoneCalendarOn = state.phoneCalendarOn,
             busy = state.deleteBusy,
             onConfirm = viewModel::confirmDelete,
             onDismiss = viewModel::cancelDelete,
@@ -249,6 +252,16 @@ private fun RemindersList(
             }
         }
 
+        if (state.waitingToAnnounce.isNotEmpty()) {
+            item(key = "header-waiting") {
+                Spacer(Modifier.height(4.dp))
+                SectionHeader(stringResource(R.string.assistant_v3_reminders_ui_section_waiting))
+            }
+            items(state.waitingToAnnounce, key = { "waiting-${it.id}" }) { row ->
+                ReminderRow(row, zone, editable = false, onEdit = {}, onDelete = { onDelete(row) })
+            }
+        }
+
         item(key = "header-car-place") {
             Spacer(Modifier.height(4.dp))
             SectionHeader(stringResource(R.string.assistant_v3_reminders_ui_section_car_place))
@@ -260,6 +273,11 @@ private fun RemindersList(
         } else {
             items(state.carAndPlace, key = { "car-place-${it.id}" }) { row ->
                 ReminderRow(row, zone, editable = true, onEdit = { onEdit(row) }, onDelete = { onDelete(row) })
+            }
+        }
+        if (state.upcomingTime.isEmpty() && state.carAndPlace.isEmpty()) {
+            item(key = "empty-voice-hint") {
+                ReminderEmpty(stringResource(R.string.assistant_v3_reminders_ui_empty_voice_hint))
             }
         }
 
@@ -383,6 +401,14 @@ private fun ReminderRowText(row: ReminderEntity, zone: ZoneId, modifier: Modifie
         if (summary.isNotEmpty()) {
             Text(summary, fontSize = 14.sp, lineHeight = 18.sp, color = colors.textSecondary)
         }
+        if (row.pendingDelivery) {
+            Text(
+                text = stringResource(R.string.assistant_v3_reminders_ui_state_waiting_announce),
+                fontSize = 12.sp,
+                lineHeight = 16.sp,
+                color = colors.accentOrange,
+            )
+        }
         if (row.pendingCalendar) {
             Text(
                 text = stringResource(R.string.assistant_v3_reminders_state_pending_calendar),
@@ -418,21 +444,32 @@ private fun ReminderActionCell(
     }
 }
 
+/** What the delete dialog warns about: a whole series goes, and where it goes from. */
+@StringRes
+private fun reminderDeleteTextRes(row: ReminderEntity, phoneCalendarOn: Boolean): Int {
+    // A done reminder of the last 7 days is local; deleting it makes no phone call.
+    val active = row.stateEnum() != ReminderState.DONE
+    val linked = active && row.calendarEventId != null
+    val series = active && row.kindEnum() == ReminderKind.TIME && row.isSeries()
+    return when {
+        linked && !phoneCalendarOn -> R.string.assistant_v3_reminders_ui_delete_calendar_off_text
+        linked && series -> R.string.assistant_v3_reminders_ui_delete_series_time_text
+        linked -> R.string.assistant_v3_reminders_ui_delete_time_text
+        series -> R.string.assistant_v3_reminders_ui_delete_series_text
+        else -> R.string.assistant_v3_reminders_ui_delete_text
+    }
+}
+
 @Composable
 private fun ReminderDeleteDialog(
     row: ReminderEntity,
+    phoneCalendarOn: Boolean,
     busy: Boolean,
     onConfirm: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val colors = BydTheme.colors
-    // A done reminder of the last 7 days is local; deleting it makes no phone call.
-    val onPhone = row.calendarEventId != null && row.stateEnum() != ReminderState.DONE
-    val textRes = if (onPhone) {
-        R.string.assistant_v3_reminders_ui_delete_time_text
-    } else {
-        R.string.assistant_v3_reminders_ui_delete_text
-    }
+    val textRes = reminderDeleteTextRes(row, phoneCalendarOn)
     AppAlertDialog(
         onDismissRequest = onDismiss,
         containerColor = colors.cardSurfaceElevated,

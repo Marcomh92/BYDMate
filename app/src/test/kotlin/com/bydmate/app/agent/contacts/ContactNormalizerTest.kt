@@ -73,6 +73,15 @@ class ContactNormalizerTest {
         assertEquals("+79161234567", ContactNormalizer.normalizeNumber("8 (916) 123-45-67"))
     }
 
+    // BUG-029: a Dutch landline written nationally is the same number as its +31 form.
+    @Test fun `dutch national landline keys like its international form`() {
+        assertEquals("+31201234567", ContactNormalizer.normalizeNumber("020 1234567"))
+        assertEquals(
+            ContactNormalizer.normalizeNumber("+31 20 123 4567"),
+            ContactNormalizer.normalizeNumber("020-1234567"),
+        )
+    }
+
     @Test fun `empty and digitless numbers canonicalize to empty`() {
         assertEquals("", ContactNormalizer.normalizeNumber(""))
         assertEquals("", ContactNormalizer.normalizeNumber("—"))

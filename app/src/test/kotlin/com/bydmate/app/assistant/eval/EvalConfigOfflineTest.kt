@@ -178,7 +178,7 @@ class EvalConfigOfflineTest {
         assertTrue(v3.isFullSet)
         val v3Selected = selectEvalCases(v3)
         assertEquals(V3Cases.ALL.map { it.id }, v3Selected.map { it.id })
-        assertEquals(51, v3Selected.size)
+        assertEquals(58, v3Selected.size)
         assertEquals("S31", v3Selected.first().id)
         assertEquals("S80", v3Selected.last().id)
         assertTrue(v3Selected.none { it.id == "S75" })
@@ -234,24 +234,32 @@ class EvalConfigOfflineTest {
     @Test
     fun filterCasesByIdsExpandsInclusiveRangesMixedWithIds() {
         // Ranges are inclusive on the scenario number, so suffix variants inside the
-        // numeric span run too (S35b inside S31-S35) — unlike an exact id (see below).
+        // numeric span run too (S35b and the Dutch S35nl inside S31-S35) — unlike an
+        // exact id (see below). The Dutch twins (S31nl etc., W-19 TST-3) carry the same
+        // scenario number as their English base, so ranges pull them in as well.
         val ranged = filterCasesByIds(V3Cases.ALL, setOf("S31-S35"))
-        assertEquals(listOf("S31", "S32", "S33", "S34", "S35", "S35b"), ranged.map { it.id })
+        assertEquals(
+            listOf("S31", "S31nl", "S32", "S32nl", "S33", "S33nl", "S34", "S35", "S35nl", "S35b"),
+            ranged.map { it.id },
+        )
 
         // Mixed ids + ranges keep set order (not filter order) and never duplicate.
         val mixed = filterCasesByIds(V3Cases.ALL, setOf("S80", "s41-s42", "S31-S33", "S32"))
-        assertEquals(listOf("S31", "S32", "S33", "S41", "S41b", "S42", "S80"), mixed.map { it.id })
+        assertEquals(
+            listOf("S31", "S31nl", "S32", "S32nl", "S33", "S33nl", "S41", "S41b", "S42", "S80"),
+            mixed.map { it.id },
+        )
 
-        // An exact id stays exact: S35 never pulls in S35b.
+        // An exact id stays exact: S35 never pulls in S35b (or S35nl).
         assertEquals(listOf("S35"), filterCasesByIds(V3Cases.ALL, setOf("S35")).map { it.id })
 
         // The `..` separator and whitespace inside a token parse the same as `-`.
         assertEquals(
-            listOf("S31", "S32"),
+            listOf("S31", "S31nl", "S32", "S32nl"),
             filterCasesByIds(V3Cases.ALL, setOf("S31..S32")).map { it.id },
         )
         assertEquals(
-            listOf("S31", "S32", "S33"),
+            listOf("S31", "S31nl", "S32", "S32nl", "S33", "S33nl"),
             filterCasesByIds(V3Cases.ALL, setOf(" S31 - S33 ")).map { it.id },
         )
 
@@ -276,10 +284,11 @@ class EvalConfigOfflineTest {
             )
         }
 
-        // Suffix endpoints parse by scenario number: S35b-S36 spans 35..36 inclusive.
+        // Suffix endpoints parse by scenario number: S35b-S36 spans 35..36 inclusive
+        // (and pulls in the Dutch S35nl, whose scenario number is 35).
         assertEquals(35 to 36, evalCaseRangeBounds("S35b-S36"))
         assertEquals(
-            listOf("S35", "S35b", "S36"),
+            listOf("S35", "S35nl", "S35b", "S36"),
             filterCasesByIds(V3Cases.ALL, setOf("S35b-S36")).map { it.id },
         )
 
@@ -308,8 +317,13 @@ class EvalConfigOfflineTest {
             ),
         )
         // The env token keeps its (upper-cased) range shape; selection resolves it.
+        // The range pulls in the Dutch twins (same scenario numbers); the exact S46
+        // stays exact and does not pull in S46nl.
         assertEquals(setOf("S31 - S33", "S46"), ranged.caseIds)
-        assertEquals(listOf("S31", "S32", "S33", "S46"), selectEvalCases(ranged).map { it.id })
+        assertEquals(
+            listOf("S31", "S31nl", "S32", "S32nl", "S33", "S33nl", "S46"),
+            selectEvalCases(ranged).map { it.id },
+        )
 
         // The same filter against a v2 tier matches only that tier's set: v3 ids select
         // nothing in G1 (the live run then breaches on the empty selection, never passes).

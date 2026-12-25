@@ -22,7 +22,5 @@
     <string name="assistant_v3_reminders_weekday_fri" tools:ignore="MissingTranslation">Fri</string>
     <string name="assistant_v3_reminders_weekday_sat" tools:ignore="MissingTranslation">Sat</string>
     <string name="assistant_v3_reminders_weekday_sun" tools:ignore="MissingTranslation">Sun</string>
-    <string name="assistant_v3_reminders_where_phone_calendar" tools:ignore="MissingTranslation">Phone calendar</string>
-    <string name="assistant_v3_reminders_where_car_only" tools:ignore="MissingTranslation">Car only</string>
     <string name="assistant_v3_reminders_state_pending_calendar" tools:ignore="MissingTranslation">Waiting for phone</string>
 </resources>

@@ -6,6 +6,7 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import android.widget.Toast
+import com.bydmate.app.BuildConfig
 import com.bydmate.app.R
 import com.bydmate.app.agent.LlmConnectionResolver
 import com.bydmate.app.assistant.core.AssistantSettings
@@ -145,6 +146,7 @@ object VoiceModule {
         stt: OpenRouterSttClient,
         googleStt: GoogleAiStudioSttClient,
     ): ContinuousAsr {
+        if (BuildConfig.DEBUG) DebugVoiceSeam.recognizer?.let { return it }
         val prefs = { ctx.getSharedPreferences("voice", Context.MODE_PRIVATE) }
         val language = { VoiceLanguage.fromCode(prefs().getString(VoiceLanguage.PREF_KEY, null)) }
         // Live reads: engines are cached per SttEngineKey, so every lambda is read per session or
@@ -242,7 +244,10 @@ object VoiceModule {
         @Named("ttsLoadGuard") ttsGuard: AsrLoadGuard,
         latencyStats: TtsLatencyStats,
     ): TtsEngine {
+        if (BuildConfig.DEBUG) DebugVoiceSeam.ttsEngine?.let { return ReplyTrackedTtsEngine(it) }
         val prefs = { ctx.getSharedPreferences("voice", Context.MODE_PRIVATE) }
+        val phraseDir = File(ctx.filesDir, "tts_phrases")
+        clearOutdatedPhraseCache(prefs(), phraseDir)
         val offline = SherpaTtsEngine(
             mm,
             selectedVoice = selectedTtsVoice,
@@ -291,12 +296,28 @@ object VoiceModule {
                     val gender = if (p.getString("agent_gender", "m") == "f") TtsGender.FEMALE else TtsGender.MALE
                     lang.outcomePhrases(persona, gender)
                 },
-                phraseDir = File(ctx.filesDir, "tts_phrases"),
+                phraseDir = phraseDir,
                 onOnlineFailure = failureNotifier::onFailure,
                 latencyStats = latencyStats,
             ),
         )
     }
+
+    /**
+     * One-time clear of the persisted online phrase cache on the first launch after update
+     * (D-9, HAR-15): builds before the version flag cached names and message text up to 40
+     * characters on disk. The flag lives in the `voice` prefs so the clear runs once.
+     */
+    private fun clearOutdatedPhraseCache(
+        prefs: android.content.SharedPreferences,
+        phraseDir: File,
+    ) {
+        if (prefs.getInt(KEY_TTS_PHRASE_CACHE_VERSION, 0) >= TtsRouter.PHRASE_CACHE_VERSION) return
+        runCatching { phraseDir.deleteRecursively() }
+        prefs.edit().putInt(KEY_TTS_PHRASE_CACHE_VERSION, TtsRouter.PHRASE_CACHE_VERSION).apply()
+    }
+
+    private const val KEY_TTS_PHRASE_CACHE_VERSION = "tts_phrase_cache_version"
 
     private fun onlineVoiceFor(
         prefs: () -> android.content.SharedPreferences,
@@ -415,6 +436,7 @@ object VoiceModule {
     @Provides @Singleton
     fun provideVoiceEarcon(@ApplicationContext ctx: Context): VoiceEarcon {
         val prefs = { ctx.getSharedPreferences(VoiceAudioPrefs.PREFS_NAME, Context.MODE_PRIVATE) }
+        val audioManager = runCatching { ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager }.getOrNull()
         return VoiceEarcon(
             gain = { VoiceAudioPrefs.gainFraction(VoiceAudioPrefs.volumePercent(prefs())) },
             stream = {
@@ -423,6 +445,7 @@ object VoiceModule {
                     LegacyHeadUnit.isAndroid10,
                 )
             },
+            streamAvailable = { stream -> audioStreamAvailable(audioManager, stream) },
         )
     }
 

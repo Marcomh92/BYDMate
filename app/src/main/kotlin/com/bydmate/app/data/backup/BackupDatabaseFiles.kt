@@ -15,11 +15,18 @@ import java.io.File
  * SQL on detached copies of the database (#238): trimming an export to its parts and merging the
  * chosen parts of an archive into a copy of the live database. Never touches the live file.
  */
+@Suppress("TooManyFunctions") // one SQL helper per archive part, table and settings-key operation
 internal object BackupDatabaseFiles {
 
     // Tables every BYDMate database has had since backups exist (schema 15): a file without
     // them is some other SQLite database.
     private val CORE_TABLES = listOf("trips", "charges", "automation_rules", "settings", "places", "last_state")
+
+    /** The reminder index table; a pre-v3 archive without the table keeps the live one (REM-16). */
+    private const val REMINDERS_TABLE = "reminders"
+
+    /** The first schema with the `reminders` table; older archives say nothing about reminders. */
+    const val REMINDERS_SCHEMA_VERSION = 26
 
     /**
      * [snapshot] without runtime state and without the parts outside [parts]. Deleted rows must not
@@ -58,7 +65,10 @@ internal object BackupDatabaseFiles {
 
     /**
      * Replaces [selected] parts of [target] with the same parts of [archive]; both share one schema.
-     * The runtime tables and keys of [target] stay as they are.
+     * The runtime tables and keys of [target] stay as they are, and so do live reminders when the
+     * archive predates the `reminders` table (REM-16). An archive whose `reminders` table exists
+     * with no rows still replaces the live table, so restoring a cleared-reminders backup clears
+     * the car too.
      */
     fun merge(target: File, archive: File, selected: Set<BackupPart>, strings: AppStrings) {
         SQLiteDatabase.openDatabase(target.path, null, SQLiteDatabase.OPEN_READWRITE).use { db ->
@@ -83,20 +93,74 @@ internal object BackupDatabaseFiles {
     /** Tables and settings keys of [part] in `main` become exactly those of `archive`. */
     private fun replacePart(db: SQLiteDatabase, part: BackupPart) {
         val tables = BackupParts.tablesOf(part)
-        tables.asReversed().forEach { db.execSQL("DELETE FROM main.`$it`") }
+        val keepLive = keepLiveTable(db, part, REMINDERS_TABLE)
+        tables.asReversed().forEach { table ->
+            if (table != REMINDERS_TABLE || !keepLive) db.execSQL("DELETE FROM main.`$table`")
+        }
         for (table in tables) {
-            // Named columns: a migrated database appends added columns, a fresh one has them in
-            // entity order, so the two may list the same columns in a different order.
-            val columns = db.rawQuery("PRAGMA main.table_info(`$table`)", null).use { c ->
-                val name = c.getColumnIndexOrThrow("name")
-                buildList { while (c.moveToNext()) add("`${c.getString(name)}`") }
-            }.joinToString(",")
-            db.execSQL("INSERT INTO main.`$table` ($columns) SELECT $columns FROM archive.`$table`")
+            if (table == REMINDERS_TABLE && keepLive) continue
+            copyRows(db, table)
         }
         val (where, args) = BackupParts.settingsKeyFilter(part)
         db.execSQL("DELETE FROM main.settings WHERE $where", args)
         db.execSQL("INSERT INTO main.settings (key, value) SELECT key, value FROM archive.settings WHERE $where", args)
     }
+
+    /** Appends the rows of `archive.[table]` to `main.[table]`. */
+    private fun copyRows(db: SQLiteDatabase, table: String) {
+        // Named columns: a migrated database appends added columns, a fresh one has them in
+        // entity order, so the two may list the same columns in a different order.
+        val columns = db.rawQuery("PRAGMA main.table_info(`$table`)", null).use { c ->
+            val name = c.getColumnIndexOrThrow("name")
+            buildList { while (c.moveToNext()) add("`${c.getString(name)}`") }
+        }.joinToString(",")
+        db.execSQL("INSERT INTO main.`$table` ($columns) SELECT $columns FROM archive.`$table`")
+    }
+
+    /**
+     * Makes the reminders of [target] those of [live]; both have the current schema. Used when a
+     * whole archive older than [REMINDERS_SCHEMA_VERSION] replaces the database (REM-16).
+     */
+    fun copyReminders(target: File, live: File, strings: AppStrings) {
+        SQLiteDatabase.openDatabase(target.path, null, SQLiteDatabase.OPEN_READWRITE).use { db ->
+            // Attached under the alias copyRows reads from; here it is the live copy.
+            db.execSQL("ATTACH DATABASE ? AS archive", arrayOf(live.path))
+            inTransaction(db) {
+                db.execSQL("DELETE FROM main.`$REMINDERS_TABLE`")
+                copyRows(db, REMINDERS_TABLE)
+            }
+            db.execSQL("DETACH DATABASE archive")
+            check(quickCheck(db)) { strings.get(R.string.backup_error_merge_integrity) }
+        }
+    }
+
+    /**
+     * Removes the empty `reminders` table that migrating a pre-v3 archive created, so [merge]
+     * sees that the archive never had one.
+     */
+    fun dropReminders(archive: File) {
+        SQLiteDatabase.openDatabase(archive.path, null, SQLiteDatabase.OPEN_READWRITE)
+            .use { it.execSQL("DROP TABLE IF EXISTS `$REMINDERS_TABLE`") }
+    }
+
+    /**
+     * True when [table] of [part] keeps the live rows instead of the archive's (REM-16): an
+     * archive without a `reminders` table says nothing about reminders, and replacing the live
+     * table would delete every reminder stored in the car. An archive that has the table — even
+     * with no rows, because all reminders were deleted before backing up — replaces the live
+     * table, so the restore reproduces the backed-up state.
+     */
+    private fun keepLiveTable(db: SQLiteDatabase, part: BackupPart, table: String): Boolean {
+        if (part != BackupPart.SETTINGS || table != REMINDERS_TABLE) return false
+        return !archiveHasTable(db, table)
+    }
+
+    /** True when the attached `archive` database has a table named [table]. */
+    private fun archiveHasTable(db: SQLiteDatabase, table: String): Boolean =
+        db.rawQuery(
+            "SELECT COUNT(*) FROM archive.sqlite_master WHERE type = 'table' AND name = ?",
+            arrayOf(table),
+        ).use { it.moveToFirst() && it.getInt(0) > 0 }
 
     /**
      * Brings [archive] (a file in the app's database folder) of an older schema to the current one

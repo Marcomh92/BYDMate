@@ -34,4 +34,68 @@
     <string name="assistant_v3_card_call_type_incoming" tools:ignore="MissingTranslation">Входящий</string>
     <string name="assistant_v3_card_call_type_outgoing" tools:ignore="MissingTranslation">Исходящий</string>
     <string name="assistant_v3_card_call_count" tools:ignore="MissingTranslation">×%1$s</string>
+    <string name="assistant_v3_card_when_from_to" tools:ignore="MissingTranslation">С %1$s на %2$s</string>
+    <string name="assistant_v3_card_event_rename" tools:ignore="MissingTranslation">Переименовать в «%1$s»</string>
+    <string name="assistant_v3_card_event_remove_location" tools:ignore="MissingTranslation">Убрать место</string>
+    <string name="assistant_v3_card_event_location" tools:ignore="MissingTranslation">Место: %1$s</string>
+    <string name="assistant_v3_card_event_stop_repeat" tools:ignore="MissingTranslation">Остановить повтор</string>
+    <string name="assistant_v3_card_event_repeat" tools:ignore="MissingTranslation">Повтор: %1$s</string>
+    <string name="assistant_v3_card_event_no_repeat" tools:ignore="MissingTranslation">Не повторяется</string>
+    <string name="assistant_v3_card_event_repeats" tools:ignore="MissingTranslation">Повторяется: %1$s</string>
+    <string name="assistant_v3_card_event_whole_series" tools:ignore="MissingTranslation">Весь ряд (%1$s)</string>
+    <string name="assistant_v3_card_event_past_days" tools:ignore="MissingTranslation">Может изменить и прошедшие дни</string>
+    <string name="assistant_v3_card_event_one_of_series" tools:ignore="MissingTranslation">Только этот из ряда (%1$s)</string>
+    <string name="assistant_v3_card_event_series_ends" tools:ignore="MissingTranslation">Весь ряд: без повторов после %1$s</string>
+    <string name="assistant_v3_card_busy" tools:ignore="MissingTranslation">Занято</string>
+    <string name="assistant_v3_card_repeat_daily" tools:ignore="MissingTranslation">ежедневно</string>
+    <string name="assistant_v3_card_repeat_weekdays" tools:ignore="MissingTranslation">по будням</string>
+    <string name="assistant_v3_card_repeat_weekly" tools:ignore="MissingTranslation">еженедельно</string>
+    <string name="assistant_v3_card_repeat_monthly" tools:ignore="MissingTranslation">ежемесячно</string>
+    <string name="assistant_v3_card_repeat_yearly" tools:ignore="MissingTranslation">ежегодно</string>
+    <string name="assistant_v3_card_repeat_unknown" tools:ignore="MissingTranslation">повторяется</string>
+    <plurals name="assistant_v3_card_repeat_every_days" tools:ignore="MissingTranslation">
+        <item quantity="one">каждый %1$d день</item>
+        <item quantity="few">каждые %1$d дня</item>
+        <item quantity="many">каждые %1$d дней</item>
+        <item quantity="other">каждые %1$d дня</item>
+    </plurals>
+    <plurals name="assistant_v3_card_repeat_every_weeks" tools:ignore="MissingTranslation">
+        <item quantity="one">каждую %1$d неделю</item>
+        <item quantity="few">каждые %1$d недели</item>
+        <item quantity="many">каждые %1$d недель</item>
+        <item quantity="other">каждые %1$d недели</item>
+    </plurals>
+    <plurals name="assistant_v3_card_repeat_every_months" tools:ignore="MissingTranslation">
+        <item quantity="one">каждый %1$d месяц</item>
+        <item quantity="few">каждые %1$d месяца</item>
+        <item quantity="many">каждые %1$d месяцев</item>
+        <item quantity="other">каждые %1$d месяца</item>
+    </plurals>
+    <plurals name="assistant_v3_card_repeat_every_years" tools:ignore="MissingTranslation">
+        <item quantity="one">каждый %1$d год</item>
+        <item quantity="few">каждые %1$d года</item>
+        <item quantity="many">каждые %1$d лет</item>
+        <item quantity="other">каждые %1$d года</item>
+    </plurals>
+    <string name="assistant_v3_card_reminder_today" tools:ignore="MissingTranslation">Сегодня в %1$s</string>
+    <string name="assistant_v3_card_reminder_tomorrow" tools:ignore="MissingTranslation">Завтра в %1$s</string>
+    <string name="assistant_v3_card_reminder_weekday" tools:ignore="MissingTranslation">В %1$s, %2$s</string>
+    <string name="assistant_v3_card_reminder_date" tools:ignore="MissingTranslation">%1$s в %2$s</string>
+    <string name="assistant_v3_card_reminder_every_day" tools:ignore="MissingTranslation">Каждый день в %1$s</string>
+    <string name="assistant_v3_card_reminder_weekdays" tools:ignore="MissingTranslation">По будням в %1$s</string>
+    <string name="assistant_v3_card_reminder_every_weekday" tools:ignore="MissingTranslation">Каждую неделю: %1$s, %2$s</string>
+    <string name="assistant_v3_card_reminder_every_month" tools:ignore="MissingTranslation">Каждый месяц %1$s-го числа в %2$s</string>
+    <string name="assistant_v3_card_reminder_every_year" tools:ignore="MissingTranslation">Каждый год %1$s в %2$s</string>
+    <string name="assistant_v3_card_reminder_car_starts" tools:ignore="MissingTranslation">При включении автомобиля</string>
+    <string name="assistant_v3_card_reminder_parked" tools:ignore="MissingTranslation">При остановке</string>
+    <string name="assistant_v3_card_reminder_battery_below" tools:ignore="MissingTranslation">Когда заряд ниже %1$s%%</string>
+    <string name="assistant_v3_card_reminder_at_km" tools:ignore="MissingTranslation">На пробеге %1$s км</string>
+    <string name="assistant_v3_card_reminder_arriving_place" tools:ignore="MissingTranslation">По прибытии в место</string>
+    <string name="assistant_v3_card_reminder_arriving_home" tools:ignore="MissingTranslation">По прибытии домой</string>
+    <string name="assistant_v3_card_reminder_arriving_work" tools:ignore="MissingTranslation">По прибытии на работу</string>
+    <string name="assistant_v3_card_reminder_arriving_label" tools:ignore="MissingTranslation">Прибытие: %1$s</string>
+    <string name="assistant_v3_card_reminder_leaving_place" tools:ignore="MissingTranslation">При выезде из места</string>
+    <string name="assistant_v3_card_reminder_leaving_label" tools:ignore="MissingTranslation">Выезд: %1$s</string>
+    <string name="assistant_v3_card_reminder_where_phone_calendar" tools:ignore="MissingTranslation">календарь телефона</string>
+    <string name="assistant_v3_card_reminder_where_car_only" tools:ignore="MissingTranslation">только в машине</string>
 </resources>

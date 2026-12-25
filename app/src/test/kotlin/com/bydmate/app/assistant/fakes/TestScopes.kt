@@ -14,16 +14,27 @@ import com.bydmate.app.assistant.entities.EntityRef
 import com.bydmate.app.assistant.entities.EntityStore
 import com.bydmate.app.assistant.entities.PresentationLog
 import com.bydmate.app.assistant.safety.MemoryWriteGuard
+import com.bydmate.app.assistant.safety.ProposalHandlers
 import com.bydmate.app.assistant.safety.SensitiveActionGate
 import com.bydmate.app.assistant.safety.TappedCardAction
+import com.bydmate.app.assistant.safety.WriteRunner
+import com.bydmate.app.assistant.stage.Stage
 import com.bydmate.app.assistant.testkit.FakeClock
+import com.bydmate.app.assistant.testkit.FakePhoneTimeSource
 import com.bydmate.app.assistant.testkit.FakeScreen
 import com.bydmate.app.assistant.testkit.ScriptedLlm
 import com.bydmate.app.assistant.testkit.TestToolRegistry
 import com.bydmate.app.assistant.tools.Tool
 import com.bydmate.app.assistant.tools.ToolContext
 import com.bydmate.app.assistant.tools.ToolOrigin
+import com.bydmate.app.assistant.voice.AssistantVoiceBridge
+import dagger.Lazy
+import io.mockk.mockk
 import java.util.TimeZone
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 
 /**
  * One capability turn's harness state: entity store, presentation log, gate, memory guard
@@ -121,8 +132,7 @@ class RunnerFixture(
         screenState = screen,
         powertrainProvider = { Powertrain.ELECTRIC },
         carPassportProvider = { "" },
-        wallClock = { wall.nowMs() },
-        timeZone = UTC,
+        phoneTime = FakePhoneTimeSource.of(wall, UTC),
     )
 
     private var conversationCounter = 0
@@ -161,3 +171,29 @@ class RunnerFixture(
         val UTC: TimeZone = TimeZone.getTimeZone("UTC")
     }
 }
+
+/**
+ * A real [WriteRunner] over test [handlers] (D-6): confirmed writes run in their own job on
+ * [scope]/[io] exactly as production, while the engine, bridge and stage collaborators default
+ * to relaxed sinks unless the harness supplies its real ones. With the default unconfined
+ * scope and dispatcher a handler settles synchronously inside `await`, so tool tests stay
+ * deterministic; pass a test scope/dispatcher to observe the pending path.
+ */
+@Suppress("LongParameterList") // fixture wiring: shared collaborators with defaults
+fun fakeWriteRunner(
+    handlers: ProposalHandlers,
+    settings: AssistantSettings = AssistantSettings(FakeSharedPreferences()),
+    stage: Stage = mockk(relaxed = true),
+    engine: Lazy<AssistantEngine> = Lazy { mockk(relaxed = true) },
+    bridge: Lazy<AssistantVoiceBridge> = Lazy { mockk(relaxed = true) },
+    scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
+    io: CoroutineDispatcher = Dispatchers.Unconfined,
+): WriteRunner = WriteRunner(
+    handlers = handlers,
+    stage = stage,
+    engine = engine,
+    bridge = bridge,
+    settings = settings,
+    scope = scope,
+    io = io,
+)

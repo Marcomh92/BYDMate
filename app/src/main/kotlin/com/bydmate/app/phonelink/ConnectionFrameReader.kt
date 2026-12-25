@@ -18,7 +18,10 @@ import kotlinx.coroutines.withTimeoutOrNull
  * The reader only reads when [read] asks for the next frame, so the consumer can switch from
  * plain to secure framing (or hand the untouched stream to the session client) right after a
  * frame was delivered, without a pending read racing for the same bytes. Cancelling after a
- * delivered frame (no pending read) leaves the stream ready for the next phase.
+ * delivered frame (no pending read) leaves the stream ready for the next phase. A reader that
+ * still has a pending read after a timed-out [read] owns the next frame on the socket: hand it to
+ * the next phase (pairing through handshake, LNK-2) instead of cancelling it, or close the
+ * connection first.
  */
 internal class ConnectionFrameReader(
     connection: LinkTransportConnection,
@@ -60,7 +63,10 @@ internal class ConnectionFrameReader(
         return item
     }
 
-    /** Stops the reader; call only when no [read] is pending, or after closing the connection. */
+    /**
+     * Stops the reader. Call only when no [read] is pending or after closing the connection; a
+     * blocked pending read keeps consuming socket bytes until the connection closes.
+     */
     fun cancel() {
         job.cancel()
     }

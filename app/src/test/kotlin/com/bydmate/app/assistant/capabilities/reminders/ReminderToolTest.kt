@@ -2,6 +2,8 @@ package com.bydmate.app.assistant.capabilities.reminders
 
 import com.bydmate.app.assistant.AssistantEngine
 import com.bydmate.app.assistant.capabilities.CapabilityScope
+import com.bydmate.app.assistant.cards.CardAction
+import com.bydmate.app.assistant.cards.EntityCardFactory
 import com.bydmate.app.assistant.core.AssistantSettings
 import com.bydmate.app.assistant.entities.EntityStore
 import com.bydmate.app.assistant.entities.PresentationLog
@@ -29,6 +31,7 @@ import com.bydmate.app.phonelink.PhoneAvailability
 import com.bydmate.app.phonelink.PhoneEventDraft
 import com.bydmate.app.phonelink.PhoneItemKind
 import io.mockk.coEvery
+import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import java.time.ZoneId
@@ -108,7 +111,7 @@ class ReminderToolTest {
             settings = settings,
         )
 
-        fun context(): ToolContext = ToolContext(
+        fun context(memoryGuard: MemoryWriteGuard = MemoryWriteGuard()): ToolContext = ToolContext(
             origin = ToolOrigin.VOICE,
             turnId = "1",
             attachments = mapOf(
@@ -116,7 +119,7 @@ class ReminderToolTest {
                     turnId = 1L,
                     entities = store,
                     gate = gate,
-                    memoryGuard = MemoryWriteGuard(),
+                    memoryGuard = memoryGuard,
                     driverSource = "invented utterance",
                 ),
             ),
@@ -259,6 +262,102 @@ class ReminderToolTest {
         assertEquals("cancelled", cancelled.status)
         assertEquals(1, h.dao.count())
         assertEquals("Second invented", h.dao.all().single().text)
+    }
+
+    // L2: `row_id` is for card buttons; a model turn must not reach a row the ref does not name.
+    @Test
+    fun `row_id from a voice turn is ignored in favour of the ref`() = runTest {
+        val h = Harness()
+        h.dao.seed(reminderRow(text = "First invented", kind = ReminderKind.CAR_START))
+        val second = h.dao.seed(reminderRow(text = "Second invented", kind = ReminderKind.PARK))
+        h.tool.execute(validatedArgs(h.tool, """{"action":"list"}"""), h.context())
+
+        val result = h.tool.execute(
+            validatedArgs(h.tool, """{"action":"cancel","ref":"r1","row_id":${second.id}}"""),
+            h.context(),
+        )
+
+        assertEquals("cancelled", result.status)
+        assertEquals("Second invented", h.dao.all().single().text)
+
+        val rowIdOnly = h.tool.execute(
+            validatedArgs(h.tool, """{"action":"cancel","row_id":${second.id}}"""),
+            h.context(),
+        )
+        assertEquals("invalid_args", rowIdOnly.status)
+        assertEquals(1, h.dao.count())
+    }
+
+    // L3: Delete on a listed reminder card still removes its row after the conversation expired.
+    @Test
+    fun `listed card delete resolves its row in a new conversation`() = runTest {
+        val h = Harness()
+        h.dao.seed(reminderRow(text = "First invented", kind = ReminderKind.CAR_START))
+        val second = h.dao.seed(reminderRow(text = "Second invented", kind = ReminderKind.PARK))
+        val card = EntityCardFactory().reminderCard("k1", h.service.view(h.store, second, 1L), fired = false)
+        val delete = card.buttons.single().action as CardAction.Reminder
+        assertEquals(second.id, delete.rowId)
+
+        val fresh = CapabilityScope(
+            turnId = 2L,
+            entities = EntityStore(),
+            gate = h.gate,
+            memoryGuard = MemoryWriteGuard(),
+            driverSource = "card tap",
+        )
+        val result = h.tool.execute(
+            validatedArgs(h.tool, delete.argumentsJson),
+            ToolContext(
+                origin = ToolOrigin.CARD_ACTION,
+                turnId = "2",
+                attachments = mapOf(CapabilityScope.ATTACHMENT_KEY to fresh),
+            ),
+        )
+
+        assertEquals("cancelled", result.status)
+        assertEquals("First invented", h.dao.all().single().text)
+    }
+
+    // Privacy L2: with "confirm" off, untrusted content of the previous turn still asks first.
+    @Test
+    fun `create after a tainted previous turn proposes instead of saving`() = runTest {
+        val h = Harness()
+        h.settings.setRemindersConfirm(false)
+        val guard = MemoryWriteGuard().apply {
+            markTainted() // the previous turn read a message
+            onTurnComplete()
+            onTurnStart()
+        }
+
+        val result = h.tool.execute(
+            validatedArgs(h.tool, """{"action":"create","text":"Invented text","on":"car_start"}"""),
+            h.context(guard),
+        )
+
+        assertEquals("needs_confirmation", result.status)
+        assertEquals(0, h.dao.count())
+    }
+
+    // Deferred M1: with phone calendar use off a time reminder is a car reminder, phone or not.
+    @Test
+    fun `time create with phone calendar use off saves in the car only`() = runTest {
+        for (connected in listOf(false, true)) {
+            val h = Harness()
+            h.connected = connected
+            h.settings.setRemindersConfirm(false)
+            h.settings.setLinkUseCalendar(false)
+
+            val result = h.tool.execute(
+                validatedArgs(h.tool, """{"action":"create","text":"Bel de garage","in_min":30}"""),
+                h.context(),
+            )
+
+            assertEquals("saved", result.status)
+            val row = h.dao.all().single()
+            assertNull(row.calendarEventId)
+            assertFalse(row.pendingCalendar)
+            coVerify(exactly = 0) { h.gateway.create(any(), any()) }
+        }
     }
 
     @Test

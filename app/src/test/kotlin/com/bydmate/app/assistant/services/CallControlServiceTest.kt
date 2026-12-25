@@ -3,6 +3,7 @@ package com.bydmate.app.assistant.services
 import android.content.Context
 import android.media.AudioManager
 import com.bydmate.app.assistant.core.AssistantSettings
+import com.bydmate.app.assistant.core.ContentOrigin
 import com.bydmate.app.assistant.fakes.FakeSharedPreferences
 import com.bydmate.app.assistant.fakes.RunnerFixture
 import com.bydmate.app.assistant.testkit.fakeTool
@@ -201,6 +202,44 @@ class CallControlServiceTest {
         runCurrent()
         assertEquals(listOf("answer", "decline"), gateway.calls)
         assertEquals("incoming call from Jan Bakker declined by voice", events.last())
+    }
+
+    @Test
+    fun `M7 call events are PHONE content so they do not block a spoken yes`() = runTest {
+        val context = RuntimeEnvironment.getApplication() as Context
+        val port = AndroidCallStatePort(context)
+        val phoneState = MutableStateFlow(event(PhoneCallState.IDLE))
+        val origins = mutableListOf<ContentOrigin>()
+        CallControlService(
+            callState = port,
+            linkStates = MutableStateFlow<LinkState>(
+                LinkState.Connected(phoneName = "Phone", capabilities = caps(ContractNames.CAP_CALLS)),
+            ),
+            phoneCallState = phoneState,
+            capabilities = MutableStateFlow(caps(ContractNames.CAP_CALLS)),
+            control = FakeControlGateway(),
+            events = object : CallEventSink {
+                // The origin-less form would be recorded as CAR.
+                override fun record(text: String) {
+                    origins += ContentOrigin.CAR
+                }
+
+                override fun record(text: String, origin: ContentOrigin) {
+                    origins += origin
+                }
+            },
+            settings = AssistantSettings(FakeSharedPreferences()),
+            scope = backgroundScope,
+            appContext = context,
+        )
+        runCurrent()
+
+        phoneState.value = event(PhoneCallState.OFFHOOK, name = "Anna de Vries")
+        runCurrent()
+        phoneState.value = event(PhoneCallState.IDLE)
+        runCurrent()
+
+        assertEquals(listOf(ContentOrigin.PHONE, ContentOrigin.PHONE), origins)
     }
 
     @Test

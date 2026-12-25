@@ -1,5 +1,7 @@
 package com.bydmate.app.phonelink
 
+import com.bydmate.app.assistant.signals.PowerState
+import com.bydmate.app.diagnostics.LinkLog
 import com.bydmate.app.phonelink.protocol.CarHandshake
 import com.bydmate.app.phonelink.protocol.ClosingReason
 import com.bydmate.app.phonelink.protocol.FrameWriter
@@ -27,12 +29,15 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
- * The ignition power signal the link observes: the content gate clears on its falling edge and
- * the connection manager connects only while the car is powered (AV-16, plan section 4.3.2).
+ * The ignition power signal the link observes (D-10): ON, OFF or UNKNOWN.
+ *
+ * The content gate clears on the fall to [PowerState.OFF] and the connection manager connects
+ * unless the car is known [PowerState.OFF]; [PowerState.UNKNOWN] never blocks the link or pairing
+ * and never counts as off (AV-16, plan section 4.3.2).
  */
-fun interface LinkPowerSignal {
-    /** Ignition power state; a falling edge means the car switched off. */
-    fun powered(): StateFlow<Boolean>
+interface LinkPowerSignal {
+    /** Current ignition power state. */
+    val power: StateFlow<PowerState>
 }
 
 /** What [LinkConnectionManager.unpair] could tell the phone. */
@@ -49,10 +54,16 @@ class LinkTransportFactory(
     private val bluetooth: LinkBluetooth,
     private val debugOptions: LinkDebugOptions,
 ) {
+    /**
+     * True while the debug TCP transport is enabled (debug builds only); the link then needs no
+     * Bluetooth ACL connection and the Bluetooth presence hint is unknown (LNK-9).
+     */
+    fun usesTcp(): Boolean = debugOptions.isTcpActive()
+
     /** Opens a connection to [address]; uses the debug TCP transport only in debug builds. */
     @Throws(IOException::class)
     fun open(address: String?): LinkTransportConnection {
-        if (debugOptions.isTcpActive()) return TcpLinkTransport.connect()
+        if (usesTcp()) return TcpLinkTransport.connect()
         val target = address ?: throw IOException("No paired Bluetooth address")
         return bluetooth.openRfcomm(target)
     }
@@ -62,13 +73,21 @@ class LinkTransportFactory(
  * Owns the phone link's connection lifecycle on the head unit (plan section 4.3.2, LP.11):
  *
  * - connects when the paired phone's Bluetooth comes up (`ACTION_ACL_CONNECTED`, or at service
- *   start when the phone is already connected); the connectivity check is only a hint — when it
- *   can't tell, one connect is tried;
- * - retries after 2, 5, 15 and 30 s, then every 60 s while the phone stays connected;
+ *   start); the connectivity check is only a hint — `null` (unknown) stays unknown and only
+ *   Bluetooth reporting the phone gone (ACL disconnected, Bluetooth off) stops connecting;
+ * - retries after 2, 5, 15 and 30 s, then every 60 s until Bluetooth reports the phone gone
+ *   (LNK-1); an accepted hello or a finished pairing marks the phone present;
+ * - treats ignition power as ON, OFF or UNKNOWN (D-10): UNKNOWN never blocks the link or pairing
+ *   and never counts as off, and a driver-started pairing always completes its handshake (LNK-3);
+ *   once a confirmed OFF is latched, only a confirmed ON resumes automatic connecting, so an
+ *   OFF→UNKNOWN report cannot restart the link while the car is off;
+ * - with the debug TCP transport enabled (debug builds only) the Bluetooth presence hint is
+ *   ignored for connecting and connection hints, since TCP needs no Bluetooth ACL link (LNK-9);
  * - stops automatic reconnecting after `unknown_peer` / `bad_proof` (state
  *   [LinkErrorReason.PAIR_AGAIN]: pair again) and after `version` (state
  *   [LinkErrorReason.UPDATE_PHONE_APP]: until an app is updated);
- * - holds an exclusive pairing lock: while a pairing attempt runs, no other connection opens;
+ * - holds an exclusive pairing lock: while a pairing attempt runs, no other connection opens,
+ *   and a failed or cancelled pairing resumes the old pairing's connect schedule (LNK-4);
  * - runs the handshake (LP.5) and then the session through [LinkClient], and decides the next
  *   step from `session.closing`: `unpaired` deletes the local pairing, `replaced` and `shutdown`
  *   reconnect per the schedule;
@@ -95,13 +114,14 @@ class LinkConnectionManager internal constructor(
 ) {
     private sealed interface Event {
         data object Init : Event
-        data class Powered(val on: Boolean) : Event
+        data class PowerChanged(val state: PowerState) : Event
         data class AclConnected(val address: String) : Event
         data class AclDisconnected(val address: String) : Event
         data object HelloAccepted : Event
         data object RetryDue : Event
         data class SessionEnded(val end: LinkSessionEnd) : Event
         data object ReconnectRequested : Event
+        data object PairingEnded : Event
         data class AttemptFailed(val generation: Long) : Event
     }
 
@@ -118,13 +138,24 @@ class LinkConnectionManager internal constructor(
 
     // Actor-owned fields (touched only by [runActor]) unless marked volatile.
     @Volatile
-    private var powered: Boolean? = null
+    private var power: PowerState = PowerState.UNKNOWN
+
+    /** Latched once a confirmed [PowerState.OFF] is seen; cleared only by a confirmed ON (LNK-3). */
+    @Volatile
+    private var knownOff = false
+
+    @Volatile
     private var hintConnected: Boolean? = null
+    @Volatile
     private var retryAttempt = 0
     private var retryJob: Job? = null
 
     @Volatile
     private var pairingActive = false
+
+    /** True once [completePairing] took the pairing connection; touched by the pairing coroutine. */
+    @Volatile
+    private var pairingHandedOver = false
 
     @Volatile
     private var unpairing = false
@@ -147,20 +178,37 @@ class LinkConnectionManager internal constructor(
     /** Incremented whenever an in-flight attempt must be abandoned (power off, ACL drop, pairing). */
     private val attemptGeneration = AtomicLong(0L)
 
-    /** Starts observing power, ACL broadcasts, session ends and hello accepts; safe to call once. */
+    init {
+        // LNK-5: a new pairing (or a pairing cleared from the store) owns none of the old
+        // phone's in-memory capabilities, held content or clock offset.
+        pairingStore.addPairingChangedListener(::onPairingChanged)
+    }
+
+    private fun onPairingChanged() {
+        client.clearCapabilities()
+        contentGate.clearAll()
+        clockSync.reset()
+        // A problem of the previous pairing says nothing about this one.
+        LinkLog.resetProblem()
+    }
+
+    /** Starts observing power, ACL broadcasts and hello accepts; safe to call once. */
     @Synchronized
     fun start() {
         if (started) return
         started = true
         events.trySend(Event.Init)
-        scope.launch { client.sessionEnds.collect { events.trySend(Event.SessionEnded(it)) } }
         scope.launch { client.connectedStatus.collect { events.trySend(Event.HelloAccepted) } }
-        scope.launch { powerSignal.powered().collect { events.trySend(Event.Powered(it)) } }
+        scope.launch { powerSignal.power.collect { events.trySend(Event.PowerChanged(it)) } }
         bluetooth.registerAclObserver(
             onConnected = { address -> events.trySend(Event.AclConnected(address)) },
             onDisconnected = { address -> events.trySend(Event.AclDisconnected(address)) },
         )
-        contentGate.start(powerSignal.powered(), client.state.map { it is LinkState.Connected }.distinctUntilChanged())
+        // UNKNOWN never counts as off; only a fall to OFF clears link content (AV-16, D-10).
+        contentGate.start(
+            powerSignal.power.map { it != PowerState.OFF }.distinctUntilChanged(),
+            client.state.map { it is LinkState.Connected }.distinctUntilChanged(),
+        )
         scope.launch { runActor() }
     }
 
@@ -207,14 +255,23 @@ class LinkConnectionManager internal constructor(
     fun tryBeginPairing(): Boolean {
         if (pairingActive) return false
         pairingActive = true
+        pairingHandedOver = false
         cancelRetry()
         invalidateAttempts()
+        markDisconnected()
         return true
     }
 
-    /** Releases the pairing lock. */
+    /**
+     * Releases the pairing lock.
+     *
+     * Unless [completePairing] took the connection over, the old pairing's connect schedule
+     * resumes (LNK-4): a failed or cancelled pairing must not leave the link down.
+     */
     fun endPairing() {
         pairingActive = false
+        if (!pairingHandedOver) events.trySend(Event.PairingEnded)
+        pairingHandedOver = false
     }
 
     /**
@@ -228,23 +285,30 @@ class LinkConnectionManager internal constructor(
      * Hands a pairing connection that completed LP.4 to the manager: clears the stop blocks and
      * runs the handshake and session (LP.4 Finishing) on the same connection.
      *
-     * A connection handed over while the car is powered off or an unpair is running is closed
-     * without a handshake (AV-16: the ignition-off content clear must not be followed by a fresh
-     * session).
+     * [reader] is the pairing reader that owns the connection: the handshake reuses it, so no
+     * second reader starts over the same socket and no buffered frame is swallowed (LNK-2).
+     *
+     * A driver-started pairing always completes its handshake, even while the car reports
+     * [PowerState.OFF] (LNK-3); the session itself is not opened while the car is off (AV-16). A
+     * connection handed over while an unpair is running is closed without a handshake.
      */
-    fun completePairing(connection: LinkTransportConnection) {
+    internal fun completePairing(connection: LinkTransportConnection, reader: ConnectionFrameReader? = null) {
+        pairingHandedOver = true
         pairingStore.clearVersionBlock()
         blockedVersion = false
         blockedPhoneTooOld = false
         blockedPairAgain = false
         retryAttempt = 0
-        if (powered == false || unpairing) {
+        if (unpairing) {
             pairingActive = false
             trace.record(OP_CONNECT, LinkTraceDirection.LOCAL, errorCode = "stale_attempt")
+            reader?.cancel()
             connection.close()
-            if (pairingStore.isPaired() && !unpairing) markDisconnected()
+            if (pairingStore.isPaired()) markDisconnected()
             return
         }
+        // A finished pairing marks the phone as present (LNK-1).
+        hintConnected = true
         val generation = attemptGeneration.incrementAndGet()
         client.setState(LinkState.Connecting)
         // Install the handover connection before releasing the pairing lock: the actor checks
@@ -253,8 +317,9 @@ class LinkConnectionManager internal constructor(
         pairingActive = false
         connectionJob = scope.launch {
             try {
-                runHandshakeAndSession(connection, generation)
+                runHandshakeAndSession(connection, generation, reader)
             } finally {
+                reader?.cancel()
                 if (activeConnection === connection) activeConnection = null
                 connection.close()
                 if (connectionJob === coroutineContext[Job]) connectionJob = null
@@ -268,13 +333,14 @@ class LinkConnectionManager internal constructor(
         for (event in events) {
             when (event) {
                 Event.Init -> onInit()
-                is Event.Powered -> onPowered(event.on)
+                is Event.PowerChanged -> onPowerChanged(event.state)
                 is Event.AclConnected -> onAclConnected(event.address)
                 is Event.AclDisconnected -> onAclDisconnected(event.address)
-                Event.HelloAccepted -> retryAttempt = 0
+                Event.HelloAccepted -> onHelloAccepted()
                 Event.RetryDue -> onRetryDue()
                 is Event.SessionEnded -> onSessionEnded(event.end)
                 Event.ReconnectRequested -> onReconnectRequested()
+                Event.PairingEnded -> onPairingEnded()
                 is Event.AttemptFailed -> onAttemptFailed(event.generation)
             }
         }
@@ -292,48 +358,91 @@ class LinkConnectionManager internal constructor(
             return
         }
         client.setState(LinkState.Disconnected)
-        if (powered == false || pairingActive) return
-        val address = pairingStore.record()?.deviceAddress
-        val hint = address?.let { bluetooth.connectedHint(it) }
-        hintConnected = hint
-        if (hint != false) {
-            resetBackoff()
-            launchAttempt()
+        if (isKnownOff() || pairingActive) return
+        launchFromHint(resetBackoffFirst = true)
+    }
+
+    /**
+     * Handles one ignition power state change. A confirmed OFF latches the known-off state and
+     * only a confirmed ON clears it: an OFF→UNKNOWN report never resumes connecting (LNK-3).
+     * UNKNOWN otherwise neither blocks nor counts as off (D-10).
+     */
+    private fun onPowerChanged(state: PowerState) {
+        power = state
+        when (state) {
+            PowerState.OFF -> {
+                knownOff = true
+                stopForPowerOff()
+            }
+            PowerState.ON -> {
+                // A confirmed drive start: restart the connect schedule from scratch.
+                knownOff = false
+                resetBackoff()
+                resumeConnection()
+            }
+            PowerState.UNKNOWN -> Unit
         }
     }
 
-    private fun onPowered(on: Boolean) {
-        powered = on
-        if (!on) {
-            cancelRetry()
-            invalidateAttempts()
-            hintConnected = null
-            if (pairingStore.isPaired() && client.state.value !is LinkState.Error) {
-                client.setState(LinkState.Disconnected)
-            }
-            return
+    private fun isKnownOff(): Boolean = power == PowerState.OFF || knownOff
+
+    private fun stopForPowerOff() {
+        cancelRetry()
+        invalidateAttempts()
+        hintConnected = null
+        if (pairingStore.isPaired() && client.state.value !is LinkState.Error) {
+            client.setState(LinkState.Disconnected)
         }
+    }
+
+    /** Tries to connect when no attempt is running, the link is not blocked and the hint isn't false. */
+    private fun resumeConnection() {
         if (!pairingStore.isPaired() || isBlocked()) return
+        if (connectionJob?.isActive == true || activeConnection != null) return
+        launchFromHint(resetBackoffFirst = false)
+    }
+
+    private fun launchFromHint(resetBackoffFirst: Boolean) {
         val address = pairingStore.record()?.deviceAddress
-        val hint = address?.let { bluetooth.connectedHint(it) }
+        val hint = currentHint(address)
         hintConnected = hint
-        if (hint != false) {
-            resetBackoff()
-            launchAttempt()
-        }
+        if (hint == false) return
+        if (resetBackoffFirst) resetBackoff()
+        launchAttempt()
+    }
+
+    /**
+     * The Bluetooth presence hint for [address]: unknown (null) while the debug TCP transport is
+     * active, because TCP needs no Bluetooth ACL link (LNK-9); otherwise the phone's Bluetooth
+     * state.
+     */
+    private fun currentHint(address: String?): Boolean? =
+        if (transportFactory.usesTcp()) null else address?.let { bluetooth.connectedHint(it) }
+
+    /**
+     * An accepted hello proves the phone is present: the retry schedule restarts (LNK-1) and
+     * earlier link problems are over.
+     */
+    private fun onHelloAccepted() {
+        hintConnected = true
+        retryAttempt = 0
+        LinkLog.resetProblem()
     }
 
     private fun onAclConnected(address: String) {
         val pairedAddress = pairingStore.record()?.deviceAddress ?: return
         if (!address.equals(pairedAddress, ignoreCase = true)) return
         hintConnected = true
-        if (powered == false || isBlocked()) return
+        if (isKnownOff() || isBlocked()) return
         if (!pairingStore.isPaired()) return
         resetBackoff()
         launchAttempt()
     }
 
     private fun onAclDisconnected(address: String) {
+        // With TCP the link does not use Bluetooth: an ACL drop must not clear the hint or
+        // abandon the loopback connection (LNK-9).
+        if (transportFactory.usesTcp()) return
         val pairedAddress = pairingStore.record()?.deviceAddress ?: return
         if (!address.equals(pairedAddress, ignoreCase = true)) return
         hintConnected = false
@@ -360,7 +469,7 @@ class LinkConnectionManager internal constructor(
         blockedVersion = false
         blockedPhoneTooOld = false
         resetBackoff()
-        if (powered == false) {
+        if (isKnownOff()) {
             client.setState(LinkState.Disconnected)
             return
         }
@@ -368,8 +477,20 @@ class LinkConnectionManager internal constructor(
         // A live session or an in-flight attempt is abandoned so the retry starts from scratch.
         invalidateAttempts()
         val address = pairingStore.record()?.deviceAddress
-        hintConnected = address?.let { bluetooth.connectedHint(it) } ?: true
+        hintConnected = if (transportFactory.usesTcp()) {
+            null
+        } else {
+            address?.let { bluetooth.connectedHint(it) } ?: true
+        }
         launchAttempt()
+    }
+
+    /** A failed or cancelled pairing resumes the old pairing's connect schedule (LNK-4). */
+    private fun onPairingEnded() {
+        if (pairingActive || unpairing) return
+        if (!pairingStore.isPaired()) return
+        markDisconnected()
+        if (canConnect()) scheduleRetry()
     }
 
     private fun onSessionEnded(end: LinkSessionEnd) {
@@ -406,9 +527,12 @@ class LinkConnectionManager internal constructor(
     private fun onSessionClosing(reason: ClosingReason) {
         when (reason) {
             ClosingReason.UNPAIRED -> {
-                trace.record(OP_SESSION, LinkTraceDirection.LOCAL, errorCode = "unpaired")
+                // Only a removal by the phone is news to the driver; it is recorded after the
+                // delete, which resets the shown problem.
+                val removedByPhone = !unpairing && pairingStore.isPaired()
                 cancelRetry()
                 deleteLocalPairing()
+                if (removedByPhone) trace.record(OP_SESSION, LinkTraceDirection.LOCAL, errorCode = "unpaired")
                 client.setState(LinkState.Unpaired)
             }
             ClosingReason.REPLACED -> {
@@ -450,7 +574,10 @@ class LinkConnectionManager internal constructor(
     private fun canConnect(): Boolean {
         if (!pairingStore.isPaired()) return false
         if (isBlocked()) return false
-        if (powered == false) return false
+        // UNKNOWN never blocks connecting and never counts as off (D-10, LNK-3); after a
+        // confirmed OFF only a confirmed ON resumes (LNK-3).
+        if (isKnownOff()) return false
+        // Only a known-disconnected hint stops connecting; null stays unknown (LNK-1).
         return hintConnected != false
     }
 
@@ -518,7 +645,11 @@ class LinkConnectionManager internal constructor(
         }
     }
 
-    private suspend fun runHandshakeAndSession(connection: LinkTransportConnection, generation: Long) {
+    private suspend fun runHandshakeAndSession(
+        connection: LinkTransportConnection,
+        generation: Long,
+        suppliedReader: ConnectionFrameReader? = null,
+    ) {
         val record = pairingStore.record()
         if (record == null) {
             handleLocalUnpaired()
@@ -537,7 +668,7 @@ class LinkConnectionManager internal constructor(
             return
         }
         val outcome = try {
-            runHandshake(connection, key, pairingStore.carId(), record.phoneId)
+            runHandshake(connection, key, pairingStore.carId(), record.phoneId, suppliedReader)
         } finally {
             wipeBytes(key)
         }
@@ -547,8 +678,23 @@ class LinkConnectionManager internal constructor(
                 events.trySend(Event.AttemptFailed(generation))
             }
             is HandshakeOutcome.Failed -> onHandshakeFailed(outcome.failure, generation)
-            is HandshakeOutcome.Ready -> runSession(connection, outcome.keys)
+            is HandshakeOutcome.Ready -> onHandshakeReady(connection, outcome.keys)
         }
+    }
+
+    /**
+     * Starts the session after a ready handshake, unless the car is known off: a driver-started
+     * pairing completes its handshake even then, but the ignition-off content clear must not be
+     * followed by a fresh session (AV-16, LNK-3).
+     */
+    private suspend fun onHandshakeReady(connection: LinkTransportConnection, keys: SessionKeys) {
+        if (isKnownOff()) {
+            trace.record(OP_CONNECT, LinkTraceDirection.LOCAL, errorCode = "stale_attempt")
+            keys.clear()
+            markDisconnected()
+            return
+        }
+        runSession(connection, keys)
     }
 
     private suspend fun runHandshake(
@@ -556,10 +702,13 @@ class LinkConnectionManager internal constructor(
         key: ByteArray,
         carId: ByteArray,
         phoneId: ByteArray,
+        suppliedReader: ConnectionFrameReader? = null,
     ): HandshakeOutcome {
         val handshake = CarHandshake(key, carId, phoneId)
         val writer = FrameWriter(connection.output)
-        val reader = ConnectionFrameReader(connection, scope, ioDispatcher)
+        // The pairing reader may already hold a pending read on this socket; reuse it so the
+        // phone's first handshake frame is not swallowed (LNK-2).
+        val reader = suppliedReader ?: ConnectionFrameReader(connection, scope, ioDispatcher)
         try {
             handshake.start(monotonic.nowMs())
             if (!drainPlainOutbound({ handshake.pollOutbound() }, writer)) return HandshakeOutcome.TransportClosed
@@ -629,11 +778,8 @@ class LinkConnectionManager internal constructor(
 
     private fun onAttemptFailed(generation: Long) {
         if (generation != attemptGeneration.get()) return
-        if (hintConnected == null) {
-            // The connectivity hint was unknown: the attempt was the plan's "try one connect".
-            // Wait for ACTION_ACL_CONNECTED instead of retrying blindly (section 4.3.2).
-            hintConnected = false
-        }
+        // An unknown hint stays unknown: retries continue on the 2/5/15/30/60 s schedule until
+        // Bluetooth reports the phone gone (LNK-1).
         markDisconnected()
         scheduleRetry()
     }

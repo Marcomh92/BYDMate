@@ -1,6 +1,8 @@
 package com.bydmate.app.assistant.services
 
 import com.bydmate.app.agent.WeatherClient
+import com.bydmate.app.agent.nav.APPOINTMENT_ROUTE_LABEL
+import com.bydmate.app.agent.nav.DESTINATION_ROUTE_LABEL
 import com.bydmate.app.assistant.core.AssistantSettings
 import com.bydmate.app.assistant.entities.Entity
 import com.bydmate.app.assistant.ports.LocationOutcome
@@ -51,12 +53,20 @@ data class WeatherSources @Inject constructor(
  *
  * `where` resolves `here` (default), `destination` (the active route's destination, or the route's
  * current target when the navigator hides the destination), `home`, `work` or a place name through
- * the memory slots, saved places and the geocoder. A `destination` request with neither a
- * destination nor a current target fails with [PortFailure.DESTINATION_UNKNOWN]; with no active
- * route it fails with [PortFailure.NO_ROUTE]. A location with no saved Place around it is named
- * `here` rather than left blank. `when` narrows the returned forecast to the asked day; an unknown
- * day or unrecognised `when` text fails with [PortFailure.NOT_FOUND] instead of returning another
- * day's weather. The hourly series is passed through unfiltered on [WeatherReport.hourly].
+ * the memory slots, saved places and the geocoder. An explicit [WeatherRequest.latitude] and
+ * [WeatherRequest.longitude] pair takes precedence and skips geocoding, using
+ * [WeatherRequest.locationName] as the report's place unless it is a bare country name or a
+ * neutral route label. A `destination` request without coordinates that names a stop geocodes its
+ * [WeatherRequest.routingText], else its [WeatherRequest.locationName], so a stop of a route never
+ * gets the final destination's weather. Neutral route labels are never geocoded.
+ * A `destination` request with neither a destination nor a current target fails with
+ * [PortFailure.DESTINATION_UNKNOWN]; with no active route it fails with [PortFailure.NO_ROUTE].
+ * Its label candidates try the full label, then the address tail when it is not a bare country
+ * name, and never geocode a bare country name such as "Netherlands". A location with no saved
+ * Place around it is named `here` rather than left blank. `when` narrows the returned forecast to
+ * the asked day; an unknown day or unrecognised `when` text fails with [PortFailure.NOT_FOUND]
+ * instead of returning another day's weather. The hourly series is passed through unfiltered on
+ * [WeatherReport.hourly].
  */
 @Singleton
 class WeatherService @Inject constructor(
@@ -72,13 +82,15 @@ class WeatherService @Inject constructor(
 
     override suspend fun report(request: WeatherRequest): WeatherOutcome {
         val language = sources.assistantSettings.voiceLanguage()
-        val whereKey = request.where?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }
-        val resolved = when (whereKey) {
-            null, WHERE_HERE -> resolveHere()
-            WHERE_DESTINATION -> resolveDestination(language)
-            WHERE_HOME -> resolveHomeWork(LABEL_HOME, language)
-            WHERE_WORK -> resolveHomeWork(LABEL_WORK, language)
-            else -> geocode(request.where?.trim().orEmpty(), language)
+        val explicitLat = request.latitude
+        val explicitLon = request.longitude
+        val resolved = if (explicitLat != null && explicitLon != null) {
+            val name = request.locationName?.trim().orEmpty()
+                .takeUnless { isBareCountry(it) || it in NEUTRAL_ROUTE_LABELS }
+                .orEmpty()
+            LocationResult.Resolved(explicitLat, explicitLon, name)
+        } else {
+            resolveRequestedLocation(request, language)
         }
         val target = when (resolved) {
             is LocationResult.Failed -> return WeatherOutcome.Failure(resolved.reason)
@@ -99,6 +111,33 @@ class WeatherService @Inject constructor(
                 hourly = parsed.hourly,
             ),
         )
+    }
+
+    /** The point of [request], which carries no coordinates. */
+    private suspend fun resolveRequestedLocation(request: WeatherRequest, language: VoiceLanguage): LocationResult {
+        val where = request.where
+        val whereKey = where?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }
+        return when (whereKey) {
+            null, WHERE_HERE -> resolveHere()
+            WHERE_DESTINATION -> resolveStop(request, language) ?: resolveDestination(language)
+            WHERE_HOME -> resolveHomeWork(LABEL_HOME, language)
+            WHERE_WORK -> resolveHomeWork(LABEL_WORK, language)
+            else -> geocode(where?.trim().orEmpty(), language)
+        }
+    }
+
+    /**
+     * The stop [request] names, by its routing text before its label; null when it names none. A
+     * named stop never falls back to the route's final destination.
+     */
+    private suspend fun resolveStop(request: WeatherRequest, language: VoiceLanguage): LocationResult? {
+        val names = listOfNotNull(request.routingText, request.locationName)
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+        if (names.isEmpty()) return null
+        val name = names.firstOrNull { it !in NEUTRAL_ROUTE_LABELS }
+            ?: return LocationResult.Failed(PortFailure.NOT_FOUND)
+        return geocodeLabel(name, language)
     }
 
     private suspend fun resolveHere(): LocationResult {
@@ -123,14 +162,28 @@ class WeatherService @Inject constructor(
                 val label = destination
                     ?: route.currentTarget?.trim()?.takeIf { it.isNotEmpty() }
                     ?: return LocationResult.Failed(PortFailure.DESTINATION_UNKNOWN)
-                val direct = geocode(label, language)
-                if (direct !is LocationResult.Failed) return direct
-                // A route label reads "Label \u00B7 Street, City": retry with the address tail when
-                // the whole label does not geocode.
-                val tail = label.substringAfterLast('\u00B7').substringAfterLast(',').trim()
-                if (tail.isEmpty() || tail == label) direct else geocode(tail, language)
+                val lat = route.destinationLat
+                val lon = route.destinationLon
+                if (destination != null && lat != null && lon != null) {
+                    LocationResult.Resolved(lat, lon, label.takeUnless { it in NEUTRAL_ROUTE_LABELS }.orEmpty())
+                } else {
+                    // A neutral label such as "Appointment" names no place; the routing text does.
+                    val query = route.destinationQuery?.trim()?.takeIf { it.isNotEmpty() }
+                    geocodeLabel(if (label in NEUTRAL_ROUTE_LABELS && query != null) query else label, language)
+                }
             }
         }
+    }
+
+    /** The first of [label]'s [destinationCandidates] that geocodes, else the last failure. */
+    private suspend fun geocodeLabel(label: String, language: VoiceLanguage): LocationResult {
+        var failure: LocationResult.Failed = LocationResult.Failed(PortFailure.NOT_FOUND)
+        for (candidate in destinationCandidates(label)) {
+            val outcome = geocode(candidate, language)
+            if (outcome !is LocationResult.Failed) return outcome
+            failure = outcome
+        }
+        return failure
     }
 
     private suspend fun resolveHomeWork(label: String, language: VoiceLanguage): LocationResult {
@@ -186,6 +239,56 @@ class WeatherService @Inject constructor(
         const val LABEL_WORK = "work"
         const val DEFAULT_LOCATION = "here"
     }
+}
+
+/** App-made route labels that name no place. */
+private val NEUTRAL_ROUTE_LABELS = setOf(APPOINTMENT_ROUTE_LABEL, DESTINATION_ROUTE_LABEL)
+
+/** English country names; a bare country is never geocoded as a destination. */
+private val COUNTRY_NAMES: Set<String> = Locale.getISOCountries()
+    .mapNotNull { code ->
+        Locale("", code).getDisplayCountry(Locale.ENGLISH)
+            .takeIf { it.isNotBlank() }
+            ?.trim()
+            ?.lowercase(Locale.ROOT)
+    }
+    .toSet()
+
+/**
+ * Geocoding candidates for a route label. The full label is tried first, then the old
+ * address tail (after `·` and the last comma) when it is not a bare country name. Only
+ * when that tail is missing or a bare country (the PRO-06 "Netherlands" fallback) are the
+ * address without the trailing country and the label before `·` tried instead. Bare
+ * country names are never candidates.
+ */
+private fun destinationCandidates(label: String): List<String> {
+    val normalizedLabel = label.trim()
+    val tail = normalizedLabel.substringAfterLast('\u00B7').substringAfterLast(',').trim()
+    val validTail = tail.isNotEmpty() && tail != normalizedLabel && !isBareCountry(tail)
+    val candidates = mutableListOf<String>()
+    if (normalizedLabel.isNotEmpty() && !isBareCountry(normalizedLabel)) candidates += normalizedLabel
+    if (validTail) {
+        candidates += tail
+    } else {
+        val afterSeparator = normalizedLabel.substringAfter('\u00B7', "").trim()
+        val address = afterSeparator.ifEmpty { normalizedLabel }
+        val segments = address.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+        if (segments.size >= 2 && isBareCountry(segments.last())) {
+            candidates += segments.dropLast(1).joinToString(", ")
+        }
+        if (afterSeparator.isNotEmpty()) candidates += afterSeparator
+        val beforeSeparator = normalizedLabel.substringBefore('\u00B7').trim()
+        if (beforeSeparator.isNotEmpty()) candidates += beforeSeparator
+    }
+    return candidates
+        .filter { it.isNotEmpty() && !isBareCountry(it) && it !in NEUTRAL_ROUTE_LABELS }
+        .distinct()
+}
+
+private fun isBareCountry(text: String): Boolean {
+    val normalized = normalizePlaceText(text)
+    if (normalized.isEmpty()) return false
+    return normalized in COUNTRY_NAMES
 }
 
 /** Maps [WeatherClient] failures to typed port failures. */

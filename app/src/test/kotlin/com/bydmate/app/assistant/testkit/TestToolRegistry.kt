@@ -182,8 +182,16 @@ object TestToolRegistry {
         attachments = attachments,
     )
 
-    /** A parameterless READ tool answering `found` — the smallest useful lookup double. */
-    fun readTool(name: String): FakeTool = fakeTool(name, policy = ToolPolicy(ToolRisk.READ))
+    /**
+     * A READ tool answering `found` — the smallest useful lookup double. Declares the optional
+     * integer `q` parameter the loop-guard tests pass (`{"q":1}` repeated three times), since
+     * the strict validator rejects properties the schema does not define.
+     */
+    fun readTool(name: String): FakeTool = fakeTool(
+        name,
+        schema = ToolSchema { integer("q") },
+        policy = ToolPolicy(ToolRisk.READ),
+    )
 
     /** A parameterless ACT tool (exclusive, ordered batching) answering `found`. */
     fun actTool(name: String): FakeTool = fakeTool(

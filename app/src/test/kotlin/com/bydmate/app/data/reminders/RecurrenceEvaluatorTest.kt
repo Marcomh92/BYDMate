@@ -71,6 +71,71 @@ class RecurrenceEvaluatorTest {
         assertNull(RecurrenceEvaluator.parse("FREQ=MONTHLY;BYMONTHDAY=32")?.byMonthDay)
     }
 
+    // D8: phone calendars add WKST. It only matters when several weekdays are grouped into
+    // skipped weeks, and the car's weeks start on Monday.
+    @Test
+    fun `parse accepts WKST unless it would change the occurrences`() {
+        for (rule in listOf(
+            "FREQ=WEEKLY;BYDAY=MO;WKST=SU",
+            "FREQ=WEEKLY;WKST=MO;INTERVAL=2;BYDAY=MO,SU",
+            "FREQ=WEEKLY;WKST=SU;INTERVAL=2;BYDAY=TU",
+            "FREQ=DAILY;WKST=SU",
+        )) {
+            assertTrue(rule, RecurrenceEvaluator.parse(rule) != null)
+        }
+        assertNull(RecurrenceEvaluator.parse("FREQ=WEEKLY;WKST=SU;INTERVAL=2;BYDAY=MO,SU"))
+        assertNull(RecurrenceEvaluator.parse("FREQ=WEEKLY;BYDAY=MO;WKST=XX"))
+    }
+
+    // L7: a month or year without the series day is not an occurrence and does not use up COUNT.
+    @Test
+    fun `COUNT on day 31 and on 29 February counts only real occurrences`() {
+        fun series(start: Long, rule: String): List<Long> =
+            generateSequence(start) { RecurrenceEvaluator.nextOccurrence(start, rule, it, zone) }
+                .take(10)
+                .toList()
+
+        assertEquals(
+            listOf(at(2026, 1, 31), at(2026, 3, 31), at(2026, 5, 31)),
+            series(at(2026, 1, 31), "FREQ=MONTHLY;BYMONTHDAY=31;COUNT=3"),
+        )
+        assertEquals(
+            listOf(at(2028, 2, 29), at(2032, 2, 29), at(2036, 2, 29)),
+            series(at(2028, 2, 29), "FREQ=YEARLY;COUNT=3"),
+        )
+    }
+
+    @Test
+    fun `parse rejects BYDAY and BYMONTHDAY on frequencies that cannot honour them`() {
+        // REM-12: a rule the car cannot evaluate faithfully must parse to null so the engine
+        // relies on the phone's occurrences instead of simplifying the series (a daily rule
+        // with BYDAY would otherwise fire on weekends too).
+        assertNull(RecurrenceEvaluator.parse("FREQ=DAILY;BYDAY=MO,TU,WE,TH,FR"))
+        assertNull(RecurrenceEvaluator.parse("FREQ=MONTHLY;BYDAY=FR"))
+        assertNull(RecurrenceEvaluator.parse("FREQ=WEEKLY;BYMONTHDAY=15"))
+        assertNull(RecurrenceEvaluator.parse("FREQ=YEARLY;BYDAY=MO"))
+        assertNull(RecurrenceEvaluator.parse("FREQ=YEARLY;BYMONTHDAY=15"))
+        assertNull(RecurrenceEvaluator.parse("FREQ=DAILY;BYMONTHDAY=15"))
+
+        // The supported combinations and bare frequencies still parse.
+        assertEquals(
+            RecurrenceEvaluator.Frequency.WEEKLY,
+            RecurrenceEvaluator.parse("FREQ=WEEKLY;BYDAY=MO")?.frequency,
+        )
+        assertEquals(
+            RecurrenceEvaluator.Frequency.MONTHLY,
+            RecurrenceEvaluator.parse("FREQ=MONTHLY;BYMONTHDAY=15")?.frequency,
+        )
+        assertEquals(
+            RecurrenceEvaluator.Frequency.DAILY,
+            RecurrenceEvaluator.parse("FREQ=DAILY")?.frequency,
+        )
+        assertEquals(
+            RecurrenceEvaluator.Frequency.YEARLY,
+            RecurrenceEvaluator.parse("FREQ=YEARLY")?.frequency,
+        )
+    }
+
     @Test
     fun `daily next occurrence is strictly after the bound`() {
         val base = at(2026, 12, 21, 7, 30)

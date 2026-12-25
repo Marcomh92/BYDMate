@@ -25,6 +25,7 @@ import com.bydmate.app.assistant.cards.CardValidator
 import com.bydmate.app.assistant.cards.ConfirmationAction
 import com.bydmate.app.assistant.cards.ConfirmationCard
 import com.bydmate.app.assistant.cards.ConfirmationCardButton
+import com.bydmate.app.assistant.cards.ConfirmationCardFactory
 import com.bydmate.app.assistant.cards.EntityCard
 import com.bydmate.app.assistant.cards.EntityCardButton
 import com.bydmate.app.assistant.cards.EntityCardSubject
@@ -39,7 +40,9 @@ import com.bydmate.app.assistant.core.AssistantSettings
 import com.bydmate.app.assistant.core.CardTextSize
 import com.bydmate.app.assistant.entities.EntityKind
 import com.bydmate.app.assistant.entities.EntityRef
+import com.bydmate.app.assistant.entities.EntityStore
 import com.bydmate.app.assistant.safety.ActionTarget
+import com.bydmate.app.assistant.safety.Proposal
 import com.bydmate.app.assistant.safety.SensitiveActionKind
 import com.bydmate.app.assistant.stage.CardCountdown
 import com.bydmate.app.assistant.stage.CardTapListener
@@ -53,6 +56,7 @@ import com.bydmate.app.util.appLocalizedContext
 import dagger.hilt.android.AndroidEntryPoint
 import javax.inject.Inject
 import kotlin.math.roundToInt
+import org.json.JSONObject
 
 /**
  * Debug-only QA harness for the P2-U3 card window and templates. It exists only in debug builds.
@@ -226,8 +230,59 @@ private fun buildFixtureCard(fixture: String, text: CardTextProvider, res: Resou
     FIXTURE_INFO_ROWS -> infoRowsCard(res)
     FIXTURE_CONFIRM_CALL -> confirmCallCard(res)
     FIXTURE_CONFIRM_NUMBERS -> confirmNumbersCard(text, res)
+    in WRITE_FIXTURES -> writeCard(text, WRITE_FIXTURES.getValue(fixture))
     else -> entityPlaceCard(text, res)
 }
+
+/** A proposed phone write with invented content: the action, its target and the normalized arguments. */
+private class WriteFixture(val action: SensitiveActionKind, val target: ActionTarget, val arguments: String)
+
+private val WRITE_FIXTURES: Map<String, WriteFixture> = mapOf(
+    "event_add" to eventFixture(
+        """{"action":"create","title":"Lunch with Jan","start_ms":1798282800000,"end_ms":1798286400000,""" +
+            """"location":"Stationsplein 1, Utrecht","calendar":"Personal"}""",
+    ),
+    "event_series" to eventFixture(
+        """{"action":"update","title":"Team meeting","previous_title":"Team meeting","start_ms":1798282800000,""" +
+            """"end_ms":1798286400000,"previous_start_ms":1798282800000,"previous_end_ms":1798286400000,""" +
+            """"repeat":"monthly","previous_repeat":"weekly","scope":"all","may_change_past_days":true,""" +
+            """"calendar":"Personal"}""",
+    ),
+    "event_delete" to eventFixture(
+        """{"action":"delete","title":"Dentist appointment","start_ms":1798282800000,"end_ms":1798286400000,""" +
+            """"repeat":"weekly","scope":"one","calendar":"Personal"}""",
+    ),
+    "reminder_save" to WriteFixture(
+        SensitiveActionKind.REMINDER_WRITE,
+        ActionTarget.ReminderWrite(CARD_ID),
+        """{"text":"Take the laptop inside","trigger":"arriving home","where":"car only"}""",
+    ),
+    "message_send" to WriteFixture(
+        SensitiveActionKind.MESSAGE_WRITE,
+        ActionTarget.MessageWrite(CARD_ID),
+        """{"recipient":"Anna de Vries","app":"WhatsApp","text":"I am stuck in traffic and will be there """ +
+            """around ten past six. Could you put the oven on already?"}""",
+    ),
+)
+
+private fun eventFixture(arguments: String) =
+    WriteFixture(SensitiveActionKind.CALENDAR_WRITE, ActionTarget.CalendarWrite(CARD_ID), arguments)
+
+/** Builds the card the way a real proposal does, so the picture shows the production lines. */
+private fun writeCard(text: CardTextProvider, fixture: WriteFixture): ConfirmationCard = requireNotNull(
+    ConfirmationCardFactory(text).card(
+        CARD_ID,
+        Proposal(
+            id = CARD_ID,
+            action = fixture.action,
+            target = fixture.target,
+            turnId = 1L,
+            stagedAtMs = 0L,
+            normalizedArguments = JSONObject(fixture.arguments).toString(),
+        ),
+        EntityStore(),
+    ),
+)
 
 private fun entityPlaceCard(text: CardTextProvider, res: Resources): EntityCard {
     val place = EntityRef.of(EntityKind.PLACE, 1)

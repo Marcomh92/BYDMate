@@ -52,6 +52,9 @@ enum class AnswerIntent {
  * Stateless apart from a per-language cache of normalized vocabularies; safe to share between
  * threads.
  *
+ * [match] serves the general closed questions and takes the short "be quiet" words only with
+ * `duringPrompt`; [matchRinging] serves a ringing call from its own vocabulary.
+ *
  * @constructor Reads the vocabulary of the driver's language from [phrases].
  */
 class AnswerMatcher(private val phrases: PhraseCatalog = PhraseCatalog()) {
@@ -60,13 +63,31 @@ class AnswerMatcher(private val phrases: PhraseCatalog = PhraseCatalog()) {
      * Maps the final [utterance] as spoken in [language] to its vocabulary intent.
      *
      * Blank input, filler-only input and words outside the closed vocabulary return `null`;
-     * callers must not treat `null` as a refusal.
+     * callers must not treat `null` as a refusal. The ambiguous short "be quiet" words (Dutch
+     * "stil", German "leise", English "mute") match [AnswerIntent.BE_QUIET] only when
+     * [duringPrompt] is true, for example while an assistant question or announcement is active
+     * or the driver answers one; otherwise they fall through as a normal turn to the agent.
      */
-    fun match(language: VoiceLanguage, utterance: String): AnswerIntent? {
+    fun match(language: VoiceLanguage, utterance: String, duringPrompt: Boolean = false): AnswerIntent? {
         val vocabulary = prepared(language)
         val words = stripFillers(normalizeTokens(utterance), vocabulary.fillers)
         if (words.isEmpty()) return null
-        return vocabulary.intents[words.joinToString(" ")]
+        val key = words.joinToString(" ")
+        vocabulary.intents[key]?.let { return it }
+        return if (duringPrompt) vocabulary.promptIntents[key] else null
+    }
+
+    /**
+     * Maps [utterance] against the separate ringing-call vocabulary of [language] (plan CLL-08 /
+     * SET-15): [AnswerIntent.ANSWER] or [AnswerIntent.DECLINE], or `null` for anything else. A
+     * bare acknowledgement such as `okay`, `prima`, `klopt` or `graag` is not part of it, so it
+     * neither answers nor declines a ringing call.
+     */
+    fun matchRinging(language: VoiceLanguage, utterance: String): AnswerIntent? {
+        val vocabulary = prepared(language)
+        val words = stripFillers(normalizeTokens(utterance), vocabulary.fillers)
+        if (words.isEmpty()) return null
+        return vocabulary.ringing[words.joinToString(" ")]
     }
 
     private fun prepared(language: VoiceLanguage): PreparedVocabulary =
@@ -75,10 +96,12 @@ class AnswerMatcher(private val phrases: PhraseCatalog = PhraseCatalog()) {
     private val preparedCache = ConcurrentHashMap<VoiceLanguage, PreparedVocabulary>()
 }
 
-/** Normalized vocabulary of one language: filler word sequences and full-phrase to intent map. */
+/** Normalized vocabulary of one language: filler word sequences and full-phrase to intent maps. */
 private class PreparedVocabulary(
     val fillers: List<List<String>>,
     val intents: Map<String, AnswerIntent>,
+    val promptIntents: Map<String, AnswerIntent>,
+    val ringing: Map<String, AnswerIntent>,
 ) {
     companion object {
         fun of(vocabulary: AnswerVocabulary): PreparedVocabulary {
@@ -94,7 +117,12 @@ private class PreparedVocabulary(
             addAll(intents, vocabulary.yes, AnswerIntent.YES)
             addAll(intents, vocabulary.no, AnswerIntent.NO)
             addAll(intents, vocabulary.beQuiet, AnswerIntent.BE_QUIET)
-            return PreparedVocabulary(fillers, intents)
+            val promptIntents = LinkedHashMap<String, AnswerIntent>()
+            addAll(promptIntents, vocabulary.beQuietShort, AnswerIntent.BE_QUIET)
+            val ringing = LinkedHashMap<String, AnswerIntent>()
+            addAll(ringing, vocabulary.ringing.answer, AnswerIntent.ANSWER)
+            addAll(ringing, vocabulary.ringing.decline, AnswerIntent.DECLINE)
+            return PreparedVocabulary(fillers, intents, promptIntents, ringing)
         }
 
         private fun addAll(

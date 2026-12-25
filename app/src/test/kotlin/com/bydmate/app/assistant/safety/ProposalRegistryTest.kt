@@ -1,6 +1,9 @@
 package com.bydmate.app.assistant.safety
 
 import com.bydmate.app.assistant.core.AssistantBudgets
+import com.bydmate.app.assistant.core.ContentOrigin
+import com.bydmate.app.assistant.core.PhoneContentKind
+import com.bydmate.app.assistant.core.PhoneContentPolicy
 import com.bydmate.app.assistant.entities.EntityKind
 import com.bydmate.app.assistant.entities.EntityRef
 import com.bydmate.app.assistant.entities.PresentationLog
@@ -9,6 +12,8 @@ import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.After
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -18,6 +23,7 @@ import org.junit.Test
  * invariants — stale SHOWN/EXPIRED proposals no longer authorize, v3 targets never pass the
  * presentation rule, SYSTEM/AUTOMATION/CARD_TAP never create or confirm.
  */
+@Suppress("LargeClass") // the whole confirm decision table over one registry
 class ProposalRegistryTest {
 
     private val clock = FakeClock(startMs = 1_000_000L)
@@ -43,17 +49,43 @@ class ProposalRegistryTest {
         return (decision as GateDecision.ConfirmationRequired).proposal
     }
 
-    private fun register(proposal: Proposal, atMs: Long = clock.nowMs(), windowEndMs: Long? = null): Proposal {
-        val registered = registry.register(proposal, "summary", "{}", atMs, windowEndMs)
+    private fun register(
+        proposal: Proposal,
+        atMs: Long = clock.nowMs(),
+        windowEndMs: Long? = atMs + AssistantBudgets.QUESTION_LISTEN_MS,
+        summary: String = "summary",
+        argumentsJson: String = "{}",
+    ): Proposal {
+        val registered = registry.register(proposal, summary, argumentsJson, atMs, windowEndMs)
         assertNotNull(registered)
         return registered!!
     }
+
+    @After
+    fun clearSensitivePhrases() {
+        PhoneContentPolicy.clearSensitivePhrases()
+    }
+
+    /** A staged calendar-write proposal quoting a phone-calendar event (D-9). */
+    private fun stageCalendarWrite(key: String = "cal-1", turnId: Long = 1L): Proposal = stageV3(
+        turnId = turnId,
+        key = key,
+        kind = SensitiveActionKind.CALENDAR_WRITE,
+        target = ActionTarget.CalendarWrite(key),
+    )
+
+    private val calendarSummary =
+        "Add 'SecretDentistTitle9', tomorrow 10:00, does not repeat, calendar Personal"
+
+    /** A voice answer that started at [atMs] on the gate clock (D-5). */
+    private fun voiceEvidence(atMs: Long = clock.nowMs()) =
+        AnswerEvidence(AnswerOrigin.VOICE, startedAtElapsedMs = atMs)
 
     private fun voiceOk(ref: String, turnId: Long = 2L, atMs: Long = clock.nowMs()) =
         registry.evaluateConfirm(ref, ActionOrigin.VOICE, turnId, tainted = false, atMs = atMs)
 
     @Test
-    fun `register assigns x refs supersedes older and stamps expiry and window`() {
+    fun `register assigns x refs stamps expiry and window and supersedes only when presented`() {
         val first = register(stageV3(key = "a"))
         assertEquals("x1", first.ref)
         assertEquals(ProposalState.SHOWN, first.state)
@@ -68,8 +100,12 @@ class ProposalRegistryTest {
         clock.advance(1_000L)
         val second = register(stageV3(key = "b", turnId = 2L))
         assertEquals("x2", second.ref)
-        assertEquals(ProposalState.SUPERSEDED, registry.byRef("x1")!!.state)
+        // D-8: registering alone supersedes nothing; the older proposal is replaced only
+        // when the new question is actually presented to the driver.
+        assertEquals(ProposalState.SHOWN, registry.byRef("x1")!!.state)
         assertEquals(second.id, registry.latestUnresolved()?.id)
+        registry.onQuestionPresented("x2")
+        assertEquals(ProposalState.SUPERSEDED, registry.byRef("x1")!!.state)
         assertTrue(events.any { it.contains("x1") && it.contains("superseded") })
     }
 
@@ -134,6 +170,54 @@ class ProposalRegistryTest {
     }
 
     @Test
+    fun `HAR-02 typed answer has no listening-window limit and is bounded only by expiry`() {
+        val presented = register(stageV3(turnId = 5L))
+        val windowEnd = presented.listeningWindowEndMs!!
+        val afterWindow = windowEnd + 60_000L
+
+        // A typed answer well past the 15 s voice window (but inside the 5 min TTL)
+        // still confirms: typing is unbounded (D-5).
+        val decision = registry.evaluateConfirm(
+            "x1",
+            AnswerEvidence(AnswerOrigin.TYPED, startedAtElapsedMs = afterWindow),
+            currentTurnId = 6L,
+            tainted = false,
+            atMs = afterWindow,
+        )
+        assertTrue("typed answer past the voice window must confirm: $decision", decision is ConfirmDecision.Ready)
+    }
+
+    @Test
+    fun `HAR-02 voice answer is judged by its start inside the window not by confirm time`() {
+        val presented = register(stageV3(turnId = 5L))
+        val windowEnd = presented.listeningWindowEndMs!!
+
+        // The driver started speaking at the window's last instant; the model only
+        // invokes confirm 60 s later (still inside the TTL). The start decides (D-5).
+        val decision = registry.evaluateConfirm(
+            "x1",
+            AnswerEvidence(AnswerOrigin.VOICE, startedAtElapsedMs = windowEnd),
+            currentTurnId = 6L,
+            tainted = false,
+            atMs = windowEnd + 60_000L,
+        )
+        assertTrue("answer started inside the window must confirm: $decision", decision is ConfirmDecision.Ready)
+
+        // One millisecond later than the window end is too late, whenever confirm runs.
+        val late = registry.evaluateConfirm(
+            "x1",
+            AnswerEvidence(AnswerOrigin.VOICE, startedAtElapsedMs = windowEnd + 1),
+            currentTurnId = 6L,
+            tainted = false,
+            atMs = windowEnd + 2,
+        )
+        assertEquals(
+            ConfirmDecision.Refused(ProposalRefusal.NOT_PRESENTED),
+            late,
+        )
+    }
+
+    @Test
     fun `rule e expiry after five minutes marks expired and refuses`() {
         val presented = register(stageV3())
         val afterExpiry = presented.expiresAtMs!! + 1
@@ -166,24 +250,29 @@ class ProposalRegistryTest {
         val staged = stageV3()
         register(staged)
         val confirmed = registry.confirmByTap(staged.id)
-        assertEquals(ProposalState.CONFIRMED, confirmed!!.state)
+        assertEquals(ProposalState.SENDING, confirmed!!.state)
         // A tap for a different/unknown id confirms nothing.
         assertNull(registry.confirmByTap("nope"))
-        // The in-flight tap blocks a voice confirm of the same proposal.
-        assertEquals(
-            ConfirmDecision.Refused(ProposalRefusal.NOT_PRESENTED),
-            voiceOk("x1"),
-        )
+        // D-6: the tap's write is already SENDING (it outlives the tool call), so a voice
+        // confirm of the same proposal answers Pending instead of running the handler again.
+        val decision = voiceOk("x1")
+        assertTrue("expected Pending while SENDING, got $decision", decision is ConfirmDecision.Pending)
+        assertEquals(staged.id, (decision as ConfirmDecision.Pending).proposal.id)
+        assertEquals(ProposalState.SENDING, (decision as ConfirmDecision.Pending).proposal.state)
     }
 
     @Test
     fun `beginConfirm is atomic so a double confirm runs once`() {
         val staged = stageV3()
         register(staged)
-        val first = registry.beginConfirm("x1", ActionOrigin.VOICE, 2L, false, clock.nowMs())
+        val first = registry.beginConfirm("x1", voiceEvidence(), 2L, false, clock.nowMs())
         assertTrue(first is ConfirmDecision.Ready)
-        val second = registry.beginConfirm("x1", ActionOrigin.VOICE, 2L, false, clock.nowMs())
-        assertEquals(ConfirmDecision.Refused(ProposalRefusal.NOT_PRESENTED), second)
+        val second = registry.beginConfirm("x1", voiceEvidence(), 2L, false, clock.nowMs())
+        // D-6: the first beginConfirm already moved the proposal to SENDING, so the second
+        // confirm answers Pending (the write runs once) instead of Refused(NOT_PRESENTED).
+        assertTrue("expected Pending for the in-flight write, got $second", second is ConfirmDecision.Pending)
+        assertEquals(staged.id, (second as ConfirmDecision.Pending).proposal.id)
+        assertEquals(ProposalState.SENDING, registry.byRef("x1")!!.state)
 
         registry.settle(staged.id, ProposalOutcome.DONE)
         assertEquals(ProposalState.DONE, registry.byRef("x1")!!.state)
@@ -194,12 +283,12 @@ class ProposalRegistryTest {
     fun `outcome unknown keeps the op key and retries only while latest (S74)`() {
         val staged = stageV3()
         val presented = register(staged)
-        val begun = registry.beginConfirm("x1", ActionOrigin.VOICE, 2L, false, clock.nowMs())
+        val begun = registry.beginConfirm("x1", voiceEvidence(), 2L, false, clock.nowMs())
         assertTrue(begun is ConfirmDecision.Ready)
         registry.settle(staged.id, ProposalOutcome.OUTCOME_UNKNOWN)
         assertEquals(ProposalState.UNKNOWN, registry.byRef("x1")!!.state)
 
-        val retry = registry.beginConfirm("x1", ActionOrigin.VOICE, 3L, false, clock.nowMs())
+        val retry = registry.beginConfirm("x1", voiceEvidence(), 3L, false, clock.nowMs())
         assertTrue(retry is ConfirmDecision.Ready)
         assertEquals(presented.opKey, (retry as ConfirmDecision.Ready).proposal.opKey)
 
@@ -217,9 +306,10 @@ class ProposalRegistryTest {
     fun `a superseded write stays superseded when its handler settles unknown or failed`() {
         val first = stageV3(key = "a")
         register(first)
-        assertTrue(registry.beginConfirm("x1", ActionOrigin.VOICE, 2L, false, clock.nowMs()) is ConfirmDecision.Ready)
+        assertTrue(registry.beginConfirm("x1", voiceEvidence(), 2L, false, clock.nowMs()) is ConfirmDecision.Ready)
         clock.advance(100L)
         register(stageV3(key = "b", turnId = 3L))
+        registry.onQuestionPresented("x2")
         assertEquals(ProposalState.SUPERSEDED, registry.byRef("x1")!!.state)
 
         registry.settle(first.id, ProposalOutcome.OUTCOME_UNKNOWN)
@@ -234,9 +324,10 @@ class ProposalRegistryTest {
     fun `a superseded write settled FAILED also stays superseded`() {
         val first = stageV3(key = "a")
         register(first)
-        assertTrue(registry.beginConfirm("x1", ActionOrigin.VOICE, 2L, false, clock.nowMs()) is ConfirmDecision.Ready)
+        assertTrue(registry.beginConfirm("x1", voiceEvidence(), 2L, false, clock.nowMs()) is ConfirmDecision.Ready)
         clock.advance(100L)
         register(stageV3(key = "b", turnId = 3L))
+        registry.onQuestionPresented("x2")
         assertEquals(ProposalState.SUPERSEDED, registry.byRef("x1")!!.state)
 
         registry.settle(first.id, ProposalOutcome.FAILED)
@@ -248,14 +339,20 @@ class ProposalRegistryTest {
     }
 
     @Test
-    fun `failed confirmed proposal retries with same op key while latest`() {
+    fun `failed proposal retries with same op key only after a fresh answer (D-8)`() {
         val staged = stageV3()
         val presented = register(staged)
-        registry.beginConfirm("x1", ActionOrigin.VOICE, 2L, false, clock.nowMs())
+        registry.beginConfirm("x1", voiceEvidence(), 2L, false, clock.nowMs())
         registry.settle(staged.id, ProposalOutcome.FAILED)
-        assertEquals(ProposalState.CONFIRMED, registry.byRef("x1")!!.state)
+        assertEquals(ProposalState.FAILED, registry.byRef("x1")!!.state)
 
-        val retry = registry.beginConfirm("x1", ActionOrigin.VOICE, 3L, false, clock.nowMs())
+        // The answer that produced the failed write cannot replay it: a fresh driver
+        // answer that started after the failure was reported is required.
+        val stale = registry.beginConfirm("x1", voiceEvidence(), 3L, false, clock.nowMs())
+        assertEquals(ConfirmDecision.Refused(ProposalRefusal.NOT_CONFIRMED), stale)
+
+        clock.advance(1_000L)
+        val retry = registry.beginConfirm("x1", voiceEvidence(), 3L, false, clock.nowMs())
         assertTrue(retry is ConfirmDecision.Ready)
         assertEquals(presented.opKey, (retry as ConfirmDecision.Ready).proposal.opKey)
     }
@@ -264,7 +361,7 @@ class ProposalRegistryTest {
     fun `abandon closes a staged v3 proposal so it can never confirm`() {
         val staged = stageV3()
         register(staged)
-        registry.beginConfirm("x1", ActionOrigin.VOICE, 2L, false, clock.nowMs())
+        registry.beginConfirm("x1", voiceEvidence(), 2L, false, clock.nowMs())
         registry.abandon(staged.id)
         assertEquals(ProposalState.CANCELLED, registry.byRef("x1")!!.state)
     }
@@ -439,5 +536,250 @@ class ProposalRegistryTest {
         )
         val bare = withSummary.copy(summary = null)
         assertEquals("proposal x3 cancelled", proposalEventLine(bare, ProposalEventOutcome.CANCELLED))
+    }
+
+    // ---------- D-9 proposal content origin (calendar writes quote phone-calendar text) ----------
+    // Calendar-write proposals are PHONE, not THIRD_PARTY: their lines stay out of persisted
+    // stores and are CALENDAR-phrase-tagged, but they must not taint the confirming turn
+    // (AV-17(b)); only real third-party text is THIRD_PARTY/untrusted.
+
+    @Test
+    fun `D-9 calendar write with a calendar summary is PHONE and its cancel line carries the origin`() {
+        val originEvents = mutableListOf<Pair<String, ContentOrigin>>()
+        gate.setProposalEventSinkWithOrigin { line, origin -> originEvents += line to origin }
+
+        val registered = register(stageCalendarWrite(), summary = calendarSummary)
+        assertEquals(ContentOrigin.PHONE, registered.contentOrigin)
+        assertEquals(ContentOrigin.PHONE, registry.byRef("x1")!!.contentOrigin)
+
+        registry.cancel("x1")
+
+        val cancelled = originEvents.single { it.first.contains("cancelled") }
+        assertEquals(ContentOrigin.PHONE, cancelled.second)
+        assertTrue(cancelled.first.contains("SecretDentistTitle9"))
+        // The origin-aware sink takes precedence: the legacy string sink got nothing.
+        assertTrue("legacy sink must stay silent when the origin sink is set: $events", events.isEmpty())
+        // The line is a CALENDAR-tagged sensitive phrase: still protected after a MESSAGES
+        // clear, gone only when CALENDAR is revoked.
+        assertTrue(PhoneContentPolicy.isSensitivePhrase(cancelled.first))
+        PhoneContentPolicy.clearSensitivePhrases(PhoneContentKind.MESSAGES)
+        assertTrue(PhoneContentPolicy.isSensitivePhrase(cancelled.first))
+        PhoneContentPolicy.clearSensitivePhrases(PhoneContentKind.CALENDAR)
+        assertFalse(PhoneContentPolicy.isSensitivePhrase(cancelled.first))
+    }
+
+    @Test
+    fun `D-9 calendar write payload in the arguments alone also marks the proposal PHONE`() {
+        val registered = register(
+            stageCalendarWrite(),
+            summary = "Add the appointment",
+            argumentsJson = """{"title":"SecretDentistTitle9","location":"SecretStreet 9","calendar":"Personal"}""",
+        )
+        assertEquals(ContentOrigin.PHONE, registered.contentOrigin)
+    }
+
+    @Test
+    fun `D-9 expired calendar proposal emits its expired line with PHONE origin`() {
+        val originEvents = mutableListOf<Pair<String, ContentOrigin>>()
+        gate.setProposalEventSinkWithOrigin { line, origin -> originEvents += line to origin }
+
+        val presented = register(stageCalendarWrite(), summary = calendarSummary)
+        val decision = voiceOk("x1", turnId = 2L, atMs = presented.expiresAtMs!! + 1)
+
+        assertEquals(ConfirmDecision.Refused(ProposalRefusal.EXPIRED), decision)
+        val expired = originEvents.single { it.first.contains("expired") }
+        assertEquals(ContentOrigin.PHONE, expired.second)
+        assertTrue(expired.first.contains("SecretDentistTitle9"))
+    }
+
+    @Test
+    fun `D-9 settlement and tap events of a calendar proposal carry PHONE and the CALENDAR kind`() {
+        val registered = register(stageCalendarWrite(), summary = calendarSummary)
+
+        val settlement = proposalSettlementEvent(registered, ProposalOutcome.DONE)
+        assertEquals(ContentOrigin.PHONE, settlement.origin)
+        assertEquals(PhoneContentKind.CALENDAR, settlement.phoneKind)
+        assertTrue(settlement.text.contains("SecretDentistTitle9"))
+        assertTrue(settlement.text.endsWith("done"))
+
+        val tap = proposalEvent(registered, ProposalEventOutcome.CONFIRMED_BY_TAP)
+        assertEquals(ContentOrigin.PHONE, tap.origin)
+        assertEquals(PhoneContentKind.CALENDAR, tap.phoneKind)
+        assertTrue(tap.text.endsWith("confirmed by tap"))
+    }
+
+    @Test
+    fun `D-9 proposals without a calendar payload stay CAR`() {
+        // The synthetic-handler shape (ConfirmReadinessW09 SlowLink): a calendar write whose
+        // summary and args carry no calendar payload is not phone content.
+        val bare = register(stageCalendarWrite(key = "bare"), summary = "Write", argumentsJson = """{"text":"hi"}""")
+        assertEquals("bare calendar write", ContentOrigin.CAR, bare.contentOrigin)
+        assertEquals(ContentOrigin.CAR, proposalSettlementEvent(bare, ProposalOutcome.DONE).origin)
+
+        // A plain reminder carries no phone data.
+        val reminder = register(
+            stageV3(
+                key = "rem",
+                turnId = 2L,
+                kind = SensitiveActionKind.REMINDER_WRITE,
+                target = ActionTarget.ReminderWrite("rem"),
+            ),
+            summary = "Remind 'call mom' at 17:00",
+            argumentsJson = """{"text":"call mom"}""",
+        )
+        assertEquals("plain reminder", ContentOrigin.CAR, reminder.contentOrigin)
+        assertNull(proposalEvent(reminder, ProposalEventOutcome.CANCELLED).phoneKind)
+
+        // An empty calendar write (no summary, no args) stays CAR.
+        val empty = register(
+            stageCalendarWrite(key = "empty", turnId = 3L),
+            summary = "",
+            argumentsJson = "",
+        )
+        assertEquals("empty calendar write", ContentOrigin.CAR, empty.contentOrigin)
+    }
+
+    // ---------- take-over: BUG-052 / BUG-051 ----------
+
+    @Test
+    fun `BUG-052 a message write is phone content of the MESSAGES kind`() {
+        val message = register(
+            stageV3(key = "msg"),
+            summary = "Message to Anna: On my way",
+            argumentsJson = """{"text":"On my way"}""",
+        )
+
+        val cancelled = proposalEvent(message, ProposalEventOutcome.CANCELLED)
+
+        assertEquals(ContentOrigin.PHONE, cancelled.origin)
+        assertEquals(PhoneContentKind.MESSAGES, cancelled.phoneKind)
+    }
+
+    @Test
+    fun `BUG-052 a reminder quoting a place label or the phone calendar is phone content`() {
+        fun reminder(key: String, summary: String, args: String): Proposal = register(
+            stageV3(key = key, kind = SensitiveActionKind.REMINDER_WRITE, target = ActionTarget.ReminderWrite(key)),
+            summary = summary,
+            argumentsJson = args,
+        )
+
+        val labelled = reminder("r1", "Remind 'milk' near SecretPlace", """{"text":"milk","label":"SecretPlace"}""")
+        val inCalendar = reminder("r2", "Remind 'milk' in the phone calendar", """{"text":"milk"}""")
+
+        assertEquals(ContentOrigin.PHONE, labelled.contentOrigin)
+        assertEquals(ContentOrigin.PHONE, inCalendar.contentOrigin)
+    }
+
+    @Test
+    fun `BUG-051 lifecycle lines of calendar changes never carry the event title`() {
+        val cases = listOf(
+            """{"action":"delete","title":"SecretDentistTitle9"}""" to "cancel",
+            """{"action":"update","title":"SecretDentistTitle9"}""" to "change",
+            """{"action":"create","title":"SecretDentistTitle9","third_party":true}""" to "change",
+        )
+        cases.forEachIndexed { index, (args, verb) ->
+            val registered = register(
+                stageCalendarWrite(key = "c$index", turnId = index + 1L),
+                summary = calendarSummary,
+                argumentsJson = args,
+            )
+            val expected = "proposal ${registered.ref} ($verb the appointment in the phone calendar) "
+
+            val cancelled = proposalEvent(registered, ProposalEventOutcome.CANCELLED)
+            val settled = proposalSettlementEvent(registered, ProposalOutcome.DONE)
+
+            assertEquals(args, expected + "cancelled", cancelled.text)
+            assertEquals(args, expected + "done", settled.text)
+            assertEquals(ContentOrigin.PHONE, cancelled.origin)
+            assertEquals("the question and card keep the title", calendarSummary, registered.summary)
+        }
+    }
+
+    @Test
+    fun `BUG-051 a create of the driver's own words keeps its title`() {
+        val registered = register(
+            stageCalendarWrite(),
+            summary = calendarSummary,
+            argumentsJson = """{"action":"create","title":"SecretDentistTitle9"}""",
+        )
+
+        assertTrue(proposalEvent(registered, ProposalEventOutcome.CANCELLED).text.contains("SecretDentistTitle9"))
+    }
+
+    // ---------- take-over: confirm-calls M8/L2 and L1 ----------
+
+    private fun stageOffer(key: String = "offer"): Proposal = stageCalendarWrite(key = key, turnId = 9L)
+
+    private fun offer(proposal: Proposal): AppOfferResult =
+        registry.offerFromApp(proposal, "Tell them you are late?", "{}", clock.nowMs())
+
+    @Test
+    fun `M8 an ignored question stops blocking app offers once its answer window passed`() {
+        register(stageV3())
+        registry.onQuestionFinished("x1", clock.nowMs())
+        val offered = stageOffer()
+        assertEquals("still askable", AppOfferResult.Queued, offer(offered))
+
+        clock.advance(AssistantBudgets.QUESTION_LISTEN_MS + 1L)
+
+        assertTrue(offer(offered) is AppOfferResult.Presented)
+    }
+
+    @Test
+    fun `M8 a write still being sent blocks app offers`() {
+        val staged = stageV3()
+        register(staged)
+        assertNotNull(registry.confirmByTap(staged.id))
+        clock.advance(AssistantBudgets.QUESTION_LISTEN_MS + 1L)
+
+        assertEquals(AppOfferResult.Queued, offer(stageOffer()))
+    }
+
+    @Test
+    fun `L2 a failed write keeps its retry ahead of app offers until it expires`() {
+        val staged = stageV3()
+        register(staged)
+        registry.confirmByTap(staged.id)
+        registry.settle(staged.id, ProposalOutcome.FAILED)
+        clock.advance(AssistantBudgets.QUESTION_LISTEN_MS + 1L)
+        assertEquals(AppOfferResult.Queued, offer(stageOffer()))
+
+        clock.advance(ProposalRegistry.PROPOSAL_TTL_MS)
+
+        assertTrue(offer(stageOffer("later-offer")) is AppOfferResult.Presented)
+    }
+
+    @Test
+    fun `L1 an unknown write is not retried by an answer that started before it was reported`() {
+        val staged = stageV3()
+        register(staged)
+        registry.beginConfirm("x1", voiceEvidence(), 2L, false, clock.nowMs())
+        clock.advance(5_000L)
+        registry.settle(staged.id, ProposalOutcome.OUTCOME_UNKNOWN)
+
+        val earlier = registry.beginConfirm(
+            "x1",
+            voiceEvidence(atMs = clock.nowMs() - 2_000L),
+            3L,
+            false,
+            clock.nowMs(),
+        )
+        assertEquals(ConfirmDecision.Refused(ProposalRefusal.NOT_CONFIRMED), earlier)
+
+        clock.advance(1_000L)
+        assertTrue(registry.beginConfirm("x1", voiceEvidence(), 4L, false, clock.nowMs()) is ConfirmDecision.Ready)
+    }
+
+    @Test
+    fun `D-9 clearing the origin sink restores the legacy string sink`() {
+        val originEvents = mutableListOf<String>()
+        gate.setProposalEventSinkWithOrigin { line, _ -> originEvents += line }
+        gate.setProposalEventSinkWithOrigin(null)
+
+        register(stageV3())
+        registry.cancel("x1")
+
+        assertTrue(originEvents.isEmpty())
+        assertTrue("legacy sink receives the line again: $events", events.any { it.contains("x1") && it.contains("cancelled") })
     }
 }

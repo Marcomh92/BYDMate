@@ -56,17 +56,64 @@ object LinkText {
     /**
      * A number from a request with the separators LP.8 allows removed, or null when what remains
      * is not an optional `+` followed by 3–20 digits.
+     *
+     * Every Unicode space (a non-breaking space pasted from a contact, say), other white space,
+     * and format or control characters (direction marks around a number) are removed as well, so
+     * such a contact number is accepted instead of refused (plan IOP-02).
      */
     fun cleanRequestNumber(raw: String): String? {
         val cleaned = buildString(raw.length) {
-            for (c in raw) {
-                when (c) {
-                    ' ', '-', '.', '(', ')', '/' -> Unit
-                    else -> append(c)
-                }
+            var index = 0
+            while (index < raw.length) {
+                val codePoint = raw.codePointAt(index)
+                if (!isIgnoredInNumber(codePoint)) appendCodePoint(codePoint)
+                index += Character.charCount(codePoint)
             }
         }
         return cleaned.takeIf { REQUEST_NUMBER.matches(it) }
+    }
+
+    /**
+     * The request form of one contact number (plan IOP-02): the phone's [e164] when a request
+     * accepts it, else the cleaned [number]; null when neither is a valid request number.
+     */
+    fun requestNumber(number: String?, e164: String?): String? =
+        e164?.let(::cleanRequestNumber) ?: number?.let(::cleanRequestNumber)
+
+    /**
+     * [raw] as a wire request number (plan IOP-02): the LP.8-allowed separators and ASCII space
+     * are kept, while every other Unicode space, white space, format or control character
+     * (non-breaking spaces, direction marks pasted from a contact) is removed; null when what
+     * remains is not an optional `+` followed by 3-20 digits.
+     */
+    fun wireRequestNumber(raw: String): String? {
+        val cleaned = buildString(raw.length) {
+            var index = 0
+            while (index < raw.length) {
+                val codePoint = raw.codePointAt(index)
+                if (isKeptInWireNumber(codePoint)) appendCodePoint(codePoint)
+                index += Character.charCount(codePoint)
+            }
+        }
+        return cleaned.takeIf { cleanRequestNumber(it) != null }
+    }
+
+    /** LP.8 separators, ASCII space, `+` and digits survive; other Unicode spaces and format/control chars do not. */
+    private fun isKeptInWireNumber(codePoint: Int): Boolean = when (codePoint) {
+        '-'.code, '.'.code, '('.code, ')'.code, '/'.code, ' '.code -> true
+        else -> !Character.isWhitespace(codePoint) &&
+            !Character.isSpaceChar(codePoint) &&
+            Character.getType(codePoint) != Character.FORMAT.toInt() &&
+            Character.getType(codePoint) != Character.CONTROL.toInt()
+    }
+
+    /** LP.8 separators plus every Unicode space, other white space and format or control character. */
+    private fun isIgnoredInNumber(codePoint: Int): Boolean = when (codePoint) {
+        '-'.code, '.'.code, '('.code, ')'.code, '/'.code -> true
+        else -> Character.isWhitespace(codePoint) ||
+            Character.isSpaceChar(codePoint) ||
+            Character.getType(codePoint) == Character.FORMAT.toInt() ||
+            Character.getType(codePoint) == Character.CONTROL.toInt()
     }
 
     /** The ASCII digits of [raw], ignoring every other character. */

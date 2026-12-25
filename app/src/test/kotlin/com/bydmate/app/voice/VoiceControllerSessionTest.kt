@@ -7,8 +7,10 @@ import com.bydmate.app.data.automation.DispatchResult
 import com.bydmate.app.data.automation.VoiceFireResult
 import com.bydmate.app.R
 import com.bydmate.app.agent.LlmConnectionPrewarmer
+import com.bydmate.app.assistant.signals.CallActivityProbe
 import com.bydmate.app.assistant.stage.ListeningMode
 import com.bydmate.app.assistant.stage.ListeningOutput
+import com.bydmate.app.assistant.voice.SessionOpenResult
 import com.bydmate.app.data.local.entity.ActionDef
 import com.bydmate.app.util.appStringsOver
 import io.mockk.clearMocks
@@ -2105,14 +2107,14 @@ class VoiceControllerSessionTest {
 
     // --- Round 3: card-answer openSession and suspended-window resume ---
 
-    @Test fun `openSession returns false while a session is running and leaves it untouched`() {
+    @Test fun `openSession returns REFUSED while a session is running and leaves it untouched`() {
         val fakeAsr = FakeContinuousAsr(ready = true)
         val controller = makeController(fakeAsr, mockk(relaxed = true))
 
         startSession(controller, fakeAsr)
 
-        assertFalse(
-            "a lost busy gate must report false, not a session that never opened",
+        assertEquals(
+            SessionOpenResult.REFUSED,
             controller.openSession(ListeningMode.QUESTION, 15_000L),
         )
         assertTrue(controller.listening.value)
@@ -2121,12 +2123,145 @@ class VoiceControllerSessionTest {
         assertTrue(controller.listening.value)
     }
 
-    @Test fun `openSession returns false when the recognizer is not ready`() {
+    @Test fun `openSession returns REFUSED when the recognizer is not ready`() {
         val fakeAsr = FakeContinuousAsr(ready = false)
         val controller = makeController(fakeAsr, mockk(relaxed = true))
 
-        assertFalse(controller.openSession(ListeningMode.CARD, 30_000L))
+        assertEquals(SessionOpenResult.REFUSED, controller.openSession(ListeningMode.CARD, 30_000L))
         assertFalse(controller.listening.value)
+    }
+
+    // CLL-01 (real controller seam, plan F3): a programmatic answer-window open must not
+    // stop TTS — on the real engine stop() drops queued speech, which is exactly how the
+    // ringing announcement used to be cut. The double's stop() clears its queue, so a
+    // stopSpeech=true regression empties it observably here.
+    @Test fun `CLL-01 openSession while an announcement is queued never stops speech`() {
+        val previousInCall = CallActivityProbe.inCall
+        CallActivityProbe.inCall = { false }
+        try {
+            val fakeAsr = FakeContinuousAsr(ready = true)
+            val queued = Collections.synchronizedList(mutableListOf<String>())
+            val stopCalls = AtomicInteger(0)
+            val ttsEngine = mockk<TtsEngine>(relaxed = true) {
+                every { speaking } returns MutableStateFlow(false)
+                every { audible() } returns false
+                every { stop() } answers { stopCalls.incrementAndGet(); queued.clear() }
+            }
+            val controller = makeController(fakeAsr, mockk(relaxed = true), ttsEngine = ttsEngine)
+            queued += "Anna de Vries is calling. Answer?"
+
+            assertEquals(
+                SessionOpenResult.OPENED,
+                controller.openSession(ListeningMode.QUESTION, 20_000L),
+            )
+            awaitTrue { controller.listening.value }
+
+            assertEquals("openSession must not stop the queued announcement", 0, stopCalls.get())
+            assertEquals(
+                "the queued announcement must still be there to play to its end",
+                listOf("Anna de Vries is calling. Answer?"),
+                queued.toList(),
+            )
+        } finally {
+            CallActivityProbe.inCall = previousInCall
+        }
+    }
+
+    // CLL-04 (real controller seam): while a call is active no programmatic session opens.
+    @Test fun `CLL-04 openSession is refused while a call is active`() {
+        val previousInCall = CallActivityProbe.inCall
+        CallActivityProbe.inCall = { true }
+        try {
+            val fakeAsr = FakeContinuousAsr(ready = true)
+            val controller = makeController(fakeAsr, mockk(relaxed = true))
+
+            assertEquals(SessionOpenResult.REFUSED, controller.openSession(ListeningMode.QUESTION, 20_000L))
+            assertFalse(controller.listening.value)
+        } finally {
+            CallActivityProbe.inCall = previousInCall
+        }
+    }
+
+    // CLL-04 (real controller seam): a session still warming up is closed by the Stage
+    // Close output (what the bridge sends when a call becomes active) and never opens.
+    @Test fun `CLL-04 closing during warm-up means the session never opens`() {
+        val previousInCall = CallActivityProbe.inCall
+        CallActivityProbe.inCall = { false }
+        try {
+            val asr = WarmingAsr(requiresWarm = true)
+            val controller = makeController(asr, mockk(relaxed = true))
+
+            assertEquals(
+                SessionOpenResult.WARMING_UP,
+                controller.openSession(ListeningMode.QUESTION, 20_000L),
+            )
+            awaitIoTrue { asr.warmUps.get() == 1 }
+            assertFalse(controller.listening.value)
+
+            controller.applyListening(ListeningOutput.Close)
+            asr.warmGate.countDown()
+
+            awaitIoTrue { controller.warmupJobForTest()?.isActive != true }
+            assertFalse("a session closed while warming up must never open", controller.listening.value)
+            assertEquals(
+                "nothing was forwarded to the recognizer",
+                0,
+                asr.events.subscriptionCount.value,
+            )
+        } finally {
+            CallActivityProbe.inCall = previousInCall
+        }
+    }
+
+    // CLL-04 (real controller seam): an already-open session is closed by the Stage Close
+    // output the bridge applies when a call becomes active.
+    @Test fun `CLL-04 an open session closes on the stage close output`() {
+        val fakeAsr = FakeContinuousAsr(ready = true)
+        val controller = makeController(fakeAsr, mockk(relaxed = true))
+
+        startSession(controller, fakeAsr)
+        controller.applyListening(ListeningOutput.Close)
+
+        awaitTrue { !controller.listening.value }
+        fakeAsr.events.tryEmit(ContinuousAsrEvent.Utterance("закрой окна"))
+        assertFalse(controller.listening.value)
+    }
+
+    // CLL-02 (real controller seam): while the phone rings (probe ringing, not in a call)
+    // local resolvers are bypassed — a phrase they would claim is handed to the bridge
+    // instead of dispatched; once ringing ends the same phrase dispatches locally again.
+    @Test fun `CLL-02 while ringing local resolvers are bypassed and dispatch resumes after`() {
+        val previousActive = CallActivityProbe.active
+        val previousInCall = CallActivityProbe.inCall
+        try {
+            val fakeAsr = FakeContinuousAsr(ready = true)
+            val dispatcher = mockk<ActionDispatcher>(relaxed = true)
+            coEvery { dispatcher.dispatch(any<ActionDef>(), any()) } returns DispatchResult(true)
+            val journal = VoiceJournal()
+            val controller = makeController(fakeAsr, dispatcher, journal = journal)
+            val handedOff = Collections.synchronizedList(mutableListOf<String>())
+            CoroutineScope(StandardTestDispatcher(testScheduler)).launch {
+                controller.utterances.collect { handedOff += it }
+            }
+
+            startSession(controller, fakeAsr)
+
+            CallActivityProbe.active = { true }
+            CallActivityProbe.inCall = { false }
+            fakeAsr.events.tryEmit(ContinuousAsrEvent.Utterance("закрой окна"))
+            awaitTrue { handedOff.toList() == listOf("закрой окна") }
+            coVerify(exactly = 0) { dispatcher.dispatch(any(), any()) }
+            awaitTrue {
+                journal.entries.value.any { it.refusal == VoiceRefusal.RINGING_CALL }
+            }
+
+            CallActivityProbe.active = { false }
+            fakeAsr.events.tryEmit(ContinuousAsrEvent.Utterance("закрой окна"))
+            awaitVerify { coVerify(exactly = 1) { dispatcher.dispatch(match { it.command == "车窗关闭" }, any()) } }
+        } finally {
+            CallActivityProbe.active = previousActive
+            CallActivityProbe.inCall = previousInCall
+        }
     }
 
     @Test fun `card answer window starts at the first capture frame not at session open`() {
@@ -2136,7 +2271,7 @@ class VoiceControllerSessionTest {
         audioCapture.stubFrames(rawFrames)
         val controller = makeController(fakeAsr, mockk(relaxed = true), audioCapture = audioCapture)
 
-        assertTrue(controller.openSession(ListeningMode.CARD, 5_000L))
+        assertEquals(SessionOpenResult.OPENED, controller.openSession(ListeningMode.CARD, 5_000L))
         awaitTrue { controller.listening.value }
         awaitSubscribed(rawFrames)
 

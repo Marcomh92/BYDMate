@@ -39,11 +39,21 @@ class CarAuditBatch2UiTest {
     @Test
     fun `AppNavigation applies systemBarsPadding or safeDrawingPadding in useRail container`() {
         val src = stripComments(readAppSource("ui/navigation/AppNavigation.kt"))
-        val useRailBlock = sliceBetween(src, "if (useRail) {", "} else {")
-        val railContainerHeader = useRailBlock.substringBefore("if (!hideBottomBar)")
+        val railContainerHeader = sliceBetween(src, "Row(modifier = if (useRail)", "AppNavigationRail(")
         assertTrue(
             "useRail container must apply systemBarsPadding() or safeDrawingPadding()",
             Regex("""\b(?:systemBarsPadding|safeDrawingPadding)\s*\(\s*\)""").containsMatchIn(railContainerHeader),
+        )
+    }
+
+    @Test
+    fun `a split-screen resize switches the menu and keeps the open page`() {
+        val navigation = stripComments(readAppSource("ui/navigation/AppNavigation.kt"))
+        val hosts = Regex("""(?<!fun )\bAppNavHost\(""").findAll(navigation).count()
+        assertEquals("both menus must share one AppNavHost, or a resize loses the open page", 1, hosts)
+        assertTrue(
+            "the width breakpoints must see every configuration change",
+            stripComments(readAppSource("MainActivity.kt")).contains("remember(lang, baseConfig)"),
         )
     }
 

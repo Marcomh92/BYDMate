@@ -4,6 +4,7 @@ import com.bydmate.app.agent.nav.NavigationStateStore
 import com.bydmate.app.assistant.capabilities.session.ConfirmTool
 import com.bydmate.app.assistant.capabilities.CapabilityScope
 import com.bydmate.app.assistant.cards.InfoCard
+import com.bydmate.app.assistant.core.AssistantSettings
 import com.bydmate.app.assistant.core.ProactiveBriefing
 import com.bydmate.app.assistant.core.TurnTrace
 import com.bydmate.app.assistant.core.UnreadThreadsSource
@@ -14,7 +15,9 @@ import com.bydmate.app.assistant.fakes.FakeWeatherPort
 import com.bydmate.app.assistant.fakes.RunnerFixture
 import com.bydmate.app.assistant.fakes.realTools
 import com.bydmate.app.assistant.fakes.validatedArgs
+import com.bydmate.app.assistant.initiative.DropReason
 import com.bydmate.app.assistant.initiative.Initiative
+import com.bydmate.app.assistant.initiative.InitiativeDecision
 import com.bydmate.app.assistant.initiative.InitiativeDeliveryOptions
 import com.bydmate.app.assistant.initiative.InitiativeEngine
 import com.bydmate.app.assistant.initiative.InitiativeHoldInputs
@@ -98,10 +101,34 @@ import org.junit.Test
  */
 class GoldenProactiveTest {
 
-    @Suppress("LongMethod") // golden scenario wiring: one monitor per feature on one engine
     @Test
     fun `S59 all proactive features off by default produce nothing`() = runTest {
-        val settings = p13Settings().apply { setVoiceLanguage(VoiceLanguage.EN) }
+        val engine = driveWithEveryMonitor(p13Settings().apply { setVoiceLanguage(VoiceLanguage.EN) })
+        engine.pump()
+
+        assertTrue("S59: everything off means silence", engine.deliverer.delivered.isEmpty())
+        assertTrue(engine.engine.pendingSnapshot().isEmpty())
+    }
+
+    @Test
+    fun `S59 control the same drive with the features on does produce alerts`() = runTest {
+        val settings = p13Settings().apply {
+            setVoiceLanguage(VoiceLanguage.EN)
+            setProactiveLeave(true)
+            setProactiveBreak(true)
+        }
+        val engine = driveWithEveryMonitor(settings)
+        engine.pump()
+
+        val kinds = engine.deliverer.delivered.map { it.first.kind } +
+            engine.engine.pendingSnapshot().map { it.kind }
+        assertTrue("leave alert: $kinds", InitiativeKind.LEAVE_TIME in kinds)
+        assertTrue("break offer: $kinds", InitiativeKind.BREAK in kinds)
+    }
+
+    /** One scripted drive that gives every proactive monitor something to say. */
+    @Suppress("LongMethod") // golden scenario wiring: one monitor per feature on one engine
+    private suspend fun driveWithEveryMonitor(settings: AssistantSettings): P13EngineHarness {
         // The production settings-derived feature gate (AssistantV3InitiativeModule), so S59
         // exercises both the monitor-side switches and the engine-side setting_off layer.
         val engine = P13EngineHarness(
@@ -131,16 +158,14 @@ class GoldenProactiveTest {
         )
         val calendar = p13CalendarService(events = { listOf(event) })
         val navStore = NavigationStateStore()
-        navStore.set(
-            NavigationStateStore.Route(
-                providerId = "assistant",
-                destination = event.location.orEmpty(),
-                waypoints = emptyList(),
-                startedAtMs = P13_T0,
-                destinationLat = event.lat,
-                destinationLon = event.lon,
-                sourceRef = eventKey(event),
-            ),
+        val routeToEvent = NavigationStateStore.Route(
+            providerId = "assistant",
+            destination = event.location.orEmpty(),
+            waypoints = emptyList(),
+            startedAtMs = P13_T0,
+            destinationLat = event.lat,
+            destinationLon = event.lon,
+            sourceRef = eventKey(event),
         )
         val conversations = RunnerFixture(tools = realTools(FakePorts())).store
         val leave = LeaveTimeMonitor(
@@ -185,22 +210,25 @@ class GoldenProactiveTest {
             clock = { P13_T0 },
             phrases = PhraseCatalog(),
             liveTrip = { TripCompanion.LiveTripValues(distanceKm = 25.0, kwhConsumed = 4.0) },
-            zone = P13_ZONE,
+            zone = { P13_ZONE },
         )
 
         engine.startDrive(P13_T0)
         leave.onSignalEvent(CarSignalEvent.Start(P13_T0, firstDriveOfDay = true))
         late.onSignalEvent(CarSignalEvent.Start(P13_T0, firstDriveOfDay = true))
+        // The leave alert is for a car not yet heading there: give it before guidance starts.
         leave.onBriefingSettled(P13_T0, accepted = false)
+        engine.pump()
+        // The driver's answer window for the leave question ran out: it no longer blocks offers.
+        engine.engine.onQuestionWindowClosed()
+        navStore.set(routeToEvent)
         leave.onTick(p13Tick(nav = NavSignals(guidanceActive = true, destination = "Dentist Practice 1", etaSeconds = 2400)))
         late.onTick(p13Tick(nav = NavSignals(guidanceActive = true, destination = "Dentist Practice 1", etaSeconds = 2400)))
         trip.onCarSignals(CarSignals(driveMillis = 10_800_000L))
         trip.onTick(p13Tick(nav = NavSignals(guidanceActive = true, destination = "Dentist Practice 1", etaSeconds = 3600)))
         engine.signals.update { it.copy(driveMillis = 600_000L) }
         trip.onSignalEvent(CarSignalEvent.Park(P13_T0, ParkCause.DRIVER_SEATBELT_UNBUCKLED))
-
-        assertTrue("S59: everything off means silence", engine.deliverer.delivered.isEmpty())
-        assertTrue(engine.engine.pendingSnapshot().isEmpty())
+        return engine
     }
 
     @Test
@@ -242,8 +270,9 @@ class GoldenProactiveTest {
             P2Harness.awaitTrue(deadlineMs = 10_000) { harness.ports.routeLauncher.launches.isNotEmpty() }
             val launch = harness.ports.routeLauncher.launches.single()
             assertEquals(eventKey(event), launch.sourceRef)
+            // O-3/D-9: an event route always carries the neutral label, never the event title.
             assertEquals(
-                RouteDestination.Coordinates(event.lat!!, event.lon!!, event.title),
+                RouteDestination.Coordinates(event.lat!!, event.lon!!, "Appointment"),
                 launch.destination,
             )
             assertTrue(
@@ -299,7 +328,9 @@ class GoldenProactiveTest {
         val standalone = seam.engine.deliverer.delivered.map { it.first }.single()
         assertEquals(InitiativeKind.LEAVE_TIME, standalone.kind)
         assertEquals("start:${eventKey(seam.event)}", standalone.dedupeKey)
-        assertEquals("Secret Party at 09:30 is 24 minutes away. Navigate?", standalone.text)
+        // D-9: the third-party title never enters the trusted spoken sentence; it rides
+        // only in the untrusted blocks, so the standalone text uses the neutral label.
+        assertEquals("Your appointment at 09:30 is 24 minutes away. Navigate?", standalone.text)
     }
 
     @Suppress("LongMethod") // golden scenario wiring: monitor, engine, bridge and confirm in one drive
@@ -391,7 +422,16 @@ class GoldenProactiveTest {
                     return ProposalExecutionResult.done()
                 }
             }
-            val tool = ConfirmTool(ProposalHandlers(setOf(handler)))
+            val tool = ConfirmTool(
+                com.bydmate.app.assistant.fakes.fakeWriteRunner(
+                    ProposalHandlers(setOf(handler)),
+                    settings = harness.settings,
+                    stage = harness.stage,
+                    engine = dagger.Lazy { harness.engine },
+                    bridge = dagger.Lazy { harness.bridge },
+                    scope = harness.scope,
+                ),
+            )
             val result = tool.execute(
                 validatedArgs(tool, """{"proposal":"x1"}"""),
                 ToolContext(
@@ -445,7 +485,7 @@ class GoldenProactiveTest {
                 conversationStore = harness.store,
                 clock = { P13_T0 },
                 phrases = PhraseCatalog(),
-                zone = P13_ZONE,
+                zone = { P13_ZONE },
             )
             initiativeEngine.onSignalEvent(CarSignalEvent.Start(P13_T0, firstDriveOfDay = false))
 
@@ -492,7 +532,7 @@ class GoldenProactiveTest {
             conversationStore = RunnerFixture(tools = realTools(FakePorts())).store,
             clock = { engine.now },
             phrases = PhraseCatalog(),
-            zone = P13_ZONE,
+            zone = { P13_ZONE },
         )
         engine.startDrive(P13_T0)
 
@@ -502,7 +542,13 @@ class GoldenProactiveTest {
         engine.holds = InitiativeHoldInputs()
         engine.now += 24 * 3_600_000L
         engine.engine.tick()
-        assertTrue("stale P2 dropped: ${engine.traceText()}", engine.traceText().contains("expired"))
+        // HAR-13: drop decisions live in the diagnostics log, not the trace text.
+        assertTrue(
+            "stale P2 dropped expired: ${engine.engine.diagnostics.snapshot()}",
+            engine.engine.diagnostics.snapshot().any {
+                it is InitiativeDecision.Dropped && it.reason == DropReason.EXPIRED
+            },
+        )
         assertTrue(engine.deliverer.delivered.isEmpty())
 
         companion.onCarSignals(CarSignals(driveMillis = 0L))
@@ -531,11 +577,17 @@ class GoldenProactiveTest {
             conversationStore = RunnerFixture(tools = realTools(FakePorts())).store,
             clock = { engine.now },
             phrases = PhraseCatalog(),
-            zone = P13_ZONE,
+            zone = { P13_ZONE },
         )
         engine.startDrive(P13_T0)
 
-        repeat(4) {
+        // Production gap (the harness default): each re-armed break is a different P2 alert,
+        // so D-3 holds it until the gap after the previous break ends. Advance the clock by
+        // the production gap between crossings so each break in turn can deliver, and only
+        // the per-drive maximum (3) drops the fourth.
+        val productionGapMs = AssistantSettings.DEFAULT_PROACTIVE_GAP_MIN * 60_000L
+        repeat(4) { iteration ->
+            if (iteration > 0) engine.now += productionGapMs
             companion.onCarSignals(CarSignals(driveMillis = 7_200_000L))
             engine.pump()
             engine.engine.onQuestionWindowClosed()
@@ -543,9 +595,13 @@ class GoldenProactiveTest {
         }
 
         assertEquals(3, engine.deliverer.delivered.size)
+        // HAR-13: the per-drive cap drops at submit and records Dropped(max_per_drive)
+        // in the diagnostics log (the gap's Held(rate_limited) is a different decision).
         assertTrue(
-            "the fourth is rate limited: ${engine.traceText()}",
-            engine.traceText().contains("rate_limited"),
+            "the fourth exceeds the per-drive maximum: ${engine.engine.diagnostics.snapshot()}",
+            engine.engine.diagnostics.snapshot().any {
+                it is InitiativeDecision.Dropped && it.reason == DropReason.MAX_PER_DRIVE
+            },
         )
     }
 

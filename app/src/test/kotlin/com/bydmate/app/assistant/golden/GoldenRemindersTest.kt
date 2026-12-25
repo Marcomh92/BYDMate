@@ -314,8 +314,10 @@ class GoldenRemindersTest {
     fun `S42 leave reminder fires when the car starts at work, once only`() = runTest {
         val fixture = AssistantV3GoldenFixture()
         fixture.latestLocation = CarLocation(
-            AssistantV3GoldenFixture.WORK_LAT,
-            AssistantV3GoldenFixture.WORK_LON,
+            latitude = AssistantV3GoldenFixture.WORK_LAT,
+            longitude = AssistantV3GoldenFixture.WORK_LON,
+            accuracyMeters = 10f,
+            atWallMs = AssistantV3GoldenFixture.FRI_T0,
         )
         val saved = fixture.reminderService.saveCarOrPlace(
             reminderRow(
@@ -401,6 +403,40 @@ class GoldenRemindersTest {
         assertEquals(1, fixture.submittedInitiatives.size)
         assertTrue(fixture.submittedInitiatives.single().text.contains("take my laptop"))
         assertEquals(ReminderState.DONE.wire, fixture.reminderDao.stored(saved.id)!!.state)
+    }
+
+    @Test
+    fun `D-15 a park reminder fires at READY off ten seconds after P while the power is still on`() = runTest {
+        val fixture = AssistantV3GoldenFixture()
+        val saved = fixture.reminderService.saveCarOrPlace(
+            reminderRow(kind = ReminderKind.PARK, text = "take my laptop"),
+        )
+        fixture.carSignals.setSignals(
+            CarSignals(powered = true, driveReady = true, gear = 4, driveMillis = 120_000L),
+        )
+        fixture.reminderEngine().start(backgroundScope)
+        fun seconds(count: Int) = repeat(count) {
+            fixture.reminderNow += 1_000L
+            advanceTimeBy(1_000L)
+            runCurrent()
+        }
+        runCurrent()
+        seconds(5)
+
+        fixture.carSignals.update { it.copy(gear = 1) }
+        seconds(10)
+        assertTrue("P alone for ten seconds stays quiet", fixture.submittedInitiatives.isEmpty())
+
+        // The driver switches READY off; the car can still talk until the power goes.
+        fixture.carSignals.update { it.copy(driveReady = false) }
+        seconds(2)
+        assertEquals(1, fixture.submittedInitiatives.size)
+        assertTrue(fixture.submittedInitiatives.single().text.contains("take my laptop"))
+        assertEquals(ReminderState.DONE.wire, fixture.reminderDao.stored(saved.id)!!.state)
+
+        fixture.carSignals.update { it.copy(powered = false) }
+        seconds(2)
+        assertEquals("switching the power off does not repeat it", 1, fixture.submittedInitiatives.size)
     }
 
     @Test

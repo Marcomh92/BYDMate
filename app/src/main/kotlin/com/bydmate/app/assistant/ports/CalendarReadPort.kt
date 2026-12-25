@@ -70,7 +70,10 @@ interface CalendarReadPort {
     /** The phone's time zone when the link reported one; the car's zone otherwise. */
     fun phoneZone(): ZoneId
 
-    /** The detail level chosen for [calendarId]; full when none is configured. */
+    /**
+     * The effective detail level of [calendarId] (D-13, G6): a stored level wins and an
+     * unconfigured id on a restricted account starts as busy.
+     */
     fun detailLevel(calendarId: String?): CalendarDetailLevel
 
     /** The phone's calendars, with writability and visibility flags. */
