@@ -22,9 +22,10 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 /**
- * Show-time image-slot budget of [CardImageBudget]: the tier is 120 dp when the worst-case
- * card height without an image plus 120 dp plus the 12 dp section gap fits the placed height,
- * else 72 dp when that fits, else 0. All expected heights below are hand-derived from
+ * Show-time image-slot budget of [CardImageBudget]: the tier is 200 dp when the worst-case
+ * card height without an image plus 200 dp plus the 12 dp section gap fits the height cap,
+ * else 120 dp even when that overflows (the body scrolls). All expected heights below are
+ * hand-derived from
  * CardTokens (title 34 sp/line, header top 12 dp, title top 8 dp, 64 dp close ring dominating
  * a 1-line title, bottom padding 14 dp, metric tile max(96, 24+42s+2+28s), row panel
  * 16+28s+2+34s, button row max(76, 20+56s)) at scale s.
@@ -87,34 +88,31 @@ class CardImageBudgetTest {
     @Test
     fun `minimal info card worst case is 90dp and tiers flip exactly at the fit boundaries`() {
         // Header: 12 + max(8 + 34, 64) = 76; body 0; bottom 14 -> worst 90.
-        // 90 + 120 + 12 = 222 fits standard; 90 + 72 + 12 = 174 fits compact.
+        // 90 + 200 + 12 = 302 fits standard; anything lower keeps the compact slot.
         val card = info()
         assertEquals(90f, CardImageBudget.worstCaseHeightDp(card, titleMaxLines = 1, effectiveTextScale = 1f), 0.001f)
-        assertEquals(120f, CardImageBudget.slotHeightDp(card, 1, 1f, 222f), 0.001f)
-        assertEquals(72f, CardImageBudget.slotHeightDp(card, 1, 1f, 221f), 0.001f)
-        assertEquals(72f, CardImageBudget.slotHeightDp(card, 1, 1f, 174f), 0.001f)
-        assertEquals(0f, CardImageBudget.slotHeightDp(card, 1, 1f, 173f), 0.001f)
+        assertEquals(200f, CardImageBudget.slotHeightDp(card, 1, 1f, 302f), 0.001f)
+        assertEquals(120f, CardImageBudget.slotHeightDp(card, 1, 1f, 301f), 0.001f)
+        // Smaller than the card itself: the slot is never dropped because of height.
+        assertEquals(120f, CardImageBudget.slotHeightDp(card, 1, 1f, 1f), 0.001f)
+        // A non-positive cap means there is no card at all.
         assertEquals(0f, CardImageBudget.slotHeightDp(card, 1, 1f, 0f), 0.001f)
         assertEquals(0f, CardImageBudget.slotHeightDp(card, 1, 1f, -10f), 0.001f)
-        // A roomy placed height (e.g. a 1920x1200-class display cap) always grants the 120 tier.
-        assertEquals(120f, CardImageBudget.slotHeightDp(card, 1, 1f, 542f), 0.001f)
     }
 
     @Test
     fun `info metrics rows and buttons accumulate into the worst case`() {
         // Metrics body: 4 + max(96, 24+42+2+28) = 100. Rows: 8 + (16+28+2+34) = 88.
         // Buttons: 12 + max(76, 20+56) = 88. Body 276; worst = 76 + 276 + 14 = 366.
-        // 366 + 120 + 12 = 498 fits standard; 366 + 72 + 12 = 450 fits compact.
+        // 366 + 200 + 12 = 578 fits standard.
         val card = info(
             metrics = listOf(InfoMetric("SoC", "80")),
             rows = listOf(InfoRow("Range", "300 km")),
             buttons = listOf(InfoCardButton("OK", "ok")),
         )
         assertEquals(366f, CardImageBudget.worstCaseHeightDp(card, 1, 1f), 0.001f)
-        assertEquals(120f, CardImageBudget.slotHeightDp(card, 1, 1f, 498f), 0.001f)
-        assertEquals(72f, CardImageBudget.slotHeightDp(card, 1, 1f, 497f), 0.001f)
-        assertEquals(72f, CardImageBudget.slotHeightDp(card, 1, 1f, 450f), 0.001f)
-        assertEquals(0f, CardImageBudget.slotHeightDp(card, 1, 1f, 449f), 0.001f)
+        assertEquals(200f, CardImageBudget.slotHeightDp(card, 1, 1f, 578f), 0.001f)
+        assertEquals(120f, CardImageBudget.slotHeightDp(card, 1, 1f, 577f), 0.001f)
     }
 
     @Test
@@ -122,10 +120,8 @@ class CardImageBudgetTest {
         // Lines body: 4 + (34 + 2*28) + 2 gaps * 2 = 98; worst = 76 + 98 + 14 = 188.
         val withLines = entity(primaryLine = "Open now", secondaryLines = listOf("Street 1", "City"))
         assertEquals(188f, CardImageBudget.worstCaseHeightDp(withLines, 1, 1f), 0.001f)
-        assertEquals(120f, CardImageBudget.slotHeightDp(withLines, 1, 1f, 320f), 0.001f)
-        assertEquals(72f, CardImageBudget.slotHeightDp(withLines, 1, 1f, 319f), 0.001f)
-        assertEquals(72f, CardImageBudget.slotHeightDp(withLines, 1, 1f, 272f), 0.001f)
-        assertEquals(0f, CardImageBudget.slotHeightDp(withLines, 1, 1f, 271f), 0.001f)
+        assertEquals(200f, CardImageBudget.slotHeightDp(withLines, 1, 1f, 400f), 0.001f)
+        assertEquals(120f, CardImageBudget.slotHeightDp(withLines, 1, 1f, 399f), 0.001f)
 
         val blankLines = entity(primaryLine = "  ", secondaryLines = listOf("", "   "))
         assertEquals(90f, CardImageBudget.worstCaseHeightDp(blankLines, 1, 1f), 0.001f)
@@ -208,8 +204,8 @@ class CardImageBudgetTest {
  * LARGE, with non-positive/non-finite font scales falling back to 1.0 before the multiplier;
  * worstCaseHeightDp reproduces the hand-derived header (close-ring dominated at 1 title line,
  * 2-line and scaled titles grow it), info metric/row/button bodies and entity line bodies
- * (blank lines ignored); slotHeightDp grants 120dp exactly at worst+132, 72dp exactly at
- * worst+84, else 0, never grants a tier without a non-blank image ref or on list/confirmation
+ * (blank lines ignored); slotHeightDp grants 200dp exactly at worst+212, else 120dp for any
+ * positive cap, never grants a tier without a non-blank image ref or on list/confirmation
  * cards, and grants nothing for non-positive maxHeight; cardButtonRowCount (the rule shared
  * with CardButtonGrid) matches the grid table including the leading-primary third-button split
  * and negative counts, and the budget consumes that same rule.

@@ -1,3 +1,5 @@
+@file:Suppress("TooManyFunctions")
+
 package com.bydmate.app.ui.assistant
 
 import android.content.Context
@@ -77,7 +79,9 @@ internal enum class CardLayoutProfile(val titleMaxLines: Int) {
 }
 
 /**
- * Window rectangle of one shown card in pixels; the height is the upper bound of the content.
+ * Window rectangle of one shown card in pixels. [maxHeightPx] is the upper bound of the content,
+ * beyond which the card body scrolls; [heightPx] is the height the card occupies, which [yPx] was
+ * derived from and the drag clamp uses (equal to [maxHeightPx] while the content is unmeasured).
  * [position] is the side of the pill/dialog block the card was placed on, defaulting to
  * [AssistantCardPosition.BELOW] for layouts built without placement information.
  */
@@ -87,6 +91,7 @@ internal data class CardWindowLayout(
     val widthPx: Int,
     val maxHeightPx: Int,
     val position: AssistantCardPosition = AssistantCardPosition.BELOW,
+    val heightPx: Int = maxHeightPx,
 )
 
 /** Minimum card width in dp (Section 4.11). */
@@ -97,8 +102,12 @@ internal const val CARD_MAX_WIDTH_DP = 640f
 
 private const val CARD_WIDTH_FRACTION = 0.40f
 private const val CARD_MIN_AVAILABLE_DP = 120f
-private const val ENTITY_INFO_MAX_HEIGHT_FRACTION = 0.45f
-private const val LIST_CONFIRM_MAX_HEIGHT_FRACTION = 0.60f
+
+// Room a side needs before a taller card scrolls there instead of overlapping the pill/dialog:
+// header, a few body lines and one button row.
+private const val CARD_COMFORT_HEIGHT_DP = 320f
+private const val ENTITY_INFO_MAX_HEIGHT_FRACTION = 0.90f
+private const val LIST_CONFIRM_MAX_HEIGHT_FRACTION = 1.0f
 private const val ROOMY_MIN_HEIGHT_DP = 1000f
 private const val FALLBACK_DENSITY = 1f
 
@@ -122,13 +131,15 @@ internal fun OverlayRect.overlaps(other: OverlayRect): Boolean {
 
 /**
  * Inputs of one card placement: the published overlay [geometry], the measured display [profile],
- * the [kind] of card being shown and the user's [preferred] side relative to the pill/dialog.
+ * the [kind] of card being shown, the user's [preferred] side relative to the pill/dialog and
+ * [contentHeightPx], the natural (unscrolled) content height, or null before it was measured.
  */
 internal data class CardPlacementRequest(
     val geometry: OverlayGeometry,
     val profile: CardDisplayProfile,
     val kind: VisibleCardKind,
     val preferred: AssistantCardPosition,
+    val contentHeightPx: Int? = null,
 )
 
 /**
@@ -171,34 +182,42 @@ internal fun computeAssistantCardLayout(
  * (Section 4.11).
  *
  * The width is 40 % of the screen width clamped to [CARD_MIN_WIDTH_DP]..[CARD_MAX_WIDTH_DP] and
- * never wider than the screen minus the side margins; the height is capped at 45 % of the screen
- * height for entity/info cards and 60 % for lists and confirmations. The card sits [CARD_GAP_DP]
- * dp away from the anchor block inside [CARD_MARGIN_DP] dp margins and the system-bar insets:
- * below/above take the anchor's left edge, left/right align with the anchor's top edge. A
- * candidate fits when at least [CARD_MIN_AVAILABLE_DP] dp remain on its growth axis, its rectangle
+ * never wider than the screen minus the side margins; the height is capped at 90 % of the screen
+ * height for entity/info cards and 100 % for lists and confirmations, and always by the safe
+ * area. The card sits [CARD_GAP_DP] dp away from the anchor block inside [CARD_MARGIN_DP] dp
+ * margins and the system-bar insets: below/above take the anchor's left edge and grow away from
+ * it; left/right align with the anchor's top edge and slide up when the content needs the room.
+ * A side is a candidate when at least [CARD_MIN_AVAILABLE_DP] dp remain there, its rectangle
  * stays inside the safe area and it overlaps neither the measured pill nor the dialog rectangle.
  *
- * The preferred position wins when it fits; otherwise the feasible candidate with the largest
- * free area wins, ties broken in [FALLBACK_ORDER] (BELOW, ABOVE, LEFT, RIGHT). Returns null when no
- * candidate fits, which tells the window to dismiss the card. A legacy geometry without measured
+ * The preferred position wins when the content (the cap, or [CARD_COMFORT_HEIGHT_DP] dp while
+ * unmeasured) fits there; otherwise the candidate with the most room wins, ties broken in
+ * [FALLBACK_ORDER] (BELOW, ABOVE, LEFT, RIGHT). When even that one has less than
+ * [CARD_COMFORT_HEIGHT_DP] dp for a taller card, the card overlaps the anchor inside the safe
+ * area instead of being squeezed. Returns null when there is no candidate, which tells the window
+ * to dismiss the card. A legacy geometry without measured
  * [OverlayGeometry.pillRect]/[OverlayGeometry.dialogRect] only offers BELOW, because the top and
  * side edges of an unmeasured anchor are unknown.
  */
 internal fun computeAssistantCardLayout(request: CardPlacementRequest): CardWindowLayout? {
     val frame = frameOf(request)
     if (!frame.fitsHorizontally) return null
-    frame.candidate(request.preferred)?.let { return it }
-    var best: CardWindowLayout? = null
-    var bestArea = -1L
-    for (position in FALLBACK_ORDER) {
-        val candidate = frame.candidate(position) ?: continue
-        val area = candidate.widthPx.toLong() * candidate.maxHeightPx
-        if (area > bestArea) {
-            best = candidate
-            bestArea = area
-        }
+    val preferred = frame.candidate(request.preferred)
+    if (preferred != null && preferred.maxHeightPx >= frame.neededPx) return preferred
+    val roomiest = FALLBACK_ORDER.mapNotNull { frame.candidate(it) }
+        .maxByOrNull { it.maxHeightPx }
+        ?: return null
+    if (roomiest.maxHeightPx >= minOf(frame.neededPx, frame.comfortPx)) return roomiest
+    return frame.overlapping(roomiest)
+}
+
+/** Height cap in pixels of a [kind] card on a screen [screenHeightPx] tall, before the safe area. */
+internal fun cardHeightCapPx(screenHeightPx: Int, kind: VisibleCardKind): Int {
+    val fraction = when (kind) {
+        VisibleCardKind.ENTITY, VisibleCardKind.INFO -> ENTITY_INFO_MAX_HEIGHT_FRACTION
+        VisibleCardKind.LIST, VisibleCardKind.CONFIRMATION -> LIST_CONFIRM_MAX_HEIGHT_FRACTION
     }
-    return best
+    return (screenHeightPx * fraction).roundToInt().coerceAtLeast(0)
 }
 
 /**
@@ -229,7 +248,7 @@ internal fun placeCardLayout(
         x = requestedX,
         y = requestedY,
         widthPx = base.widthPx,
-        heightPx = base.maxHeightPx,
+        heightPx = base.heightPx,
         geometry = clampGeometry,
     )
     return CardPlacement(
@@ -252,9 +271,15 @@ private fun frameOf(request: CardPlacementRequest): CardFrame {
         right = screenWidthPx - marginPx,
         bottom = screenHeightPx - marginPx - geometry.insetBottomPx.coerceAtLeast(0),
     )
+    val capPx = minOf(cardHeightCapPx(screenHeightPx, request.kind), area.bottom - area.top).coerceAtLeast(0)
     return CardFrame(
         geometry = geometry,
-        size = cardSizeOf(screenWidthPx, screenHeightPx, request.kind, density),
+        size = CardSizePx(
+            widthPx = cardWidthPx(screenWidthPx, density),
+            heightCapPx = capPx,
+            contentHeightPx = request.contentHeightPx?.coerceIn(0, capPx),
+            comfortHeightPx = px(CARD_COMFORT_HEIGHT_DP, density),
+        ),
         area = area,
         gapPx = px(CARD_GAP_DP, density),
         minAvailablePx = px(CARD_MIN_AVAILABLE_DP, density),
@@ -262,25 +287,13 @@ private fun frameOf(request: CardPlacementRequest): CardFrame {
     )
 }
 
-private fun cardSizeOf(
-    screenWidthPx: Int,
-    screenHeightPx: Int,
-    kind: VisibleCardKind,
-    density: Float,
-): CardSizePx {
+private fun cardWidthPx(screenWidthPx: Int, density: Float): Int {
     val screenWidthDp = screenWidthPx / density
     val availableWidthDp = (screenWidthDp - 2 * CARD_MARGIN_DP).coerceAtLeast(1f)
     val widthDp = (screenWidthDp * CARD_WIDTH_FRACTION)
         .coerceIn(CARD_MIN_WIDTH_DP, CARD_MAX_WIDTH_DP)
         .coerceAtMost(availableWidthDp)
-    val fraction = when (kind) {
-        VisibleCardKind.ENTITY, VisibleCardKind.INFO -> ENTITY_INFO_MAX_HEIGHT_FRACTION
-        VisibleCardKind.LIST, VisibleCardKind.CONFIRMATION -> LIST_CONFIRM_MAX_HEIGHT_FRACTION
-    }
-    return CardSizePx(
-        widthPx = px(widthDp, density).coerceAtLeast(1),
-        heightCapPx = (screenHeightPx * fraction).roundToInt().coerceAtLeast(0),
-    )
+    return px(widthDp, density).coerceAtLeast(1)
 }
 
 /**
@@ -310,8 +323,16 @@ private fun anchorRectOf(geometry: OverlayGeometry): OverlayRect? {
 
 private fun px(dp: Float, density: Float): Int = (dp * density).roundToInt()
 
-/** Card width and height cap in pixels, derived from the screen size and card kind. */
-private data class CardSizePx(val widthPx: Int, val heightCapPx: Int)
+/**
+ * Card width and height cap in pixels, derived from the screen size and card kind, plus the
+ * measured content height (already within the cap) once known and the comfortable side height.
+ */
+private data class CardSizePx(
+    val widthPx: Int,
+    val heightCapPx: Int,
+    val contentHeightPx: Int?,
+    val comfortHeightPx: Int,
+)
 
 /** Safe screen rectangle in pixels: margins plus system-bar insets. */
 private data class SafeAreaPx(val left: Int, val top: Int, val right: Int, val bottom: Int)
@@ -330,6 +351,11 @@ private class CardFrame(
 ) {
     val widthPx: Int get() = size.widthPx
 
+    val comfortPx: Int get() = size.comfortHeightPx
+
+    /** Height a side must offer to take the card without scrolling; a guess until measured. */
+    val neededPx: Int get() = size.contentHeightPx ?: minOf(comfortPx, size.heightCapPx)
+
     /** True when the card width fits between the safe left and right edges. */
     val fitsHorizontally: Boolean get() = widthPx <= area.right - area.left
 
@@ -339,48 +365,51 @@ private class CardFrame(
     fun candidate(position: AssistantCardPosition): CardWindowLayout? = when (position) {
         AssistantCardPosition.BELOW -> below()
         AssistantCardPosition.ABOVE -> above()
-        AssistantCardPosition.LEFT -> leftSide()
-        AssistantCardPosition.RIGHT -> rightSide()
+        AssistantCardPosition.LEFT -> anchor?.let { sideAt(it.x - gapPx - widthPx, it.y, position) }
+        AssistantCardPosition.RIGHT -> anchor?.let { sideAt(it.right + gapPx, it.y, position) }
     }
 
     private fun below(): CardWindowLayout? {
         val anchorBottom = anchor?.bottom ?: maxOf(geometry.dialogBottomY, geometry.pillBottomY)
         val x = (anchor?.x ?: geometry.x).coerceIn(area.left, maxX)
         val y = anchorBottom + gapPx
-        val heightPx = availableHeight(area.bottom - y) ?: return null
-        return layoutAt(x, y, heightPx, AssistantCardPosition.BELOW)
+        val maxHeightPx = availableHeight(area.bottom - y) ?: return null
+        return layoutAt(CardWindowLayout(x, y, widthPx, maxHeightPx, AssistantCardPosition.BELOW, heightIn(maxHeightPx)))
     }
 
     private fun above(): CardWindowLayout? {
         val anchorTop = anchor?.y ?: 0
-        val heightPx = availableHeight(anchorTop - gapPx - area.top) ?: return null
+        val maxHeightPx = availableHeight(anchorTop - gapPx - area.top) ?: return null
+        val heightPx = heightIn(maxHeightPx)
         val y = anchorTop - gapPx - heightPx
         val x = (anchor?.x ?: geometry.x).coerceIn(area.left, maxX)
-        return layoutAt(x, y, heightPx, AssistantCardPosition.ABOVE)
-    }
-
-    private fun leftSide(): CardWindowLayout? {
-        val rect = anchor ?: return null
-        return sideAt(rect.x - gapPx - widthPx, rect.y, AssistantCardPosition.LEFT)
-    }
-
-    private fun rightSide(): CardWindowLayout? {
-        val rect = anchor ?: return null
-        return sideAt(rect.right + gapPx, rect.y, AssistantCardPosition.RIGHT)
+        return layoutAt(CardWindowLayout(x, y, widthPx, maxHeightPx, AssistantCardPosition.ABOVE, heightPx))
     }
 
     /**
-     * Side placements align with the anchor top, clamped into the safe vertical range so at
-     * least [minAvailablePx] remain above the bottom margin when the screen has that much room.
+     * [side] grown to the full cap and clamped into the safe area, covering part of the anchor:
+     * used when no side has comfortable room. An ABOVE card keeps its bottom edge when it can.
      */
-    private fun sideAt(x: Int, anchorTop: Int, position: AssistantCardPosition): CardWindowLayout? {
-        val maxY = maxOf(area.top, area.bottom - minAvailablePx)
-        val y = anchorTop.coerceIn(area.top, maxY)
-        val heightPx = availableHeight(area.bottom - y) ?: return null
-        return layoutAt(x, y, heightPx, position)
+    fun overlapping(side: CardWindowLayout): CardWindowLayout {
+        val heightPx = heightIn(size.heightCapPx)
+        val wantedY = if (side.position == AssistantCardPosition.ABOVE) side.yPx + side.heightPx - heightPx else side.yPx
+        return side.copy(yPx = clampedY(wantedY, heightPx), maxHeightPx = size.heightCapPx, heightPx = heightPx)
     }
 
-    /** Height of a candidate growing into [availablePx], or null when under [minAvailablePx]. */
+    /** Side placements align with the anchor top and slide up as far as the card height needs. */
+    private fun sideAt(x: Int, anchorTop: Int, position: AssistantCardPosition): CardWindowLayout? {
+        val maxHeightPx = availableHeight(area.bottom - area.top) ?: return null
+        val heightPx = heightIn(maxHeightPx)
+        val y = clampedY(anchorTop, heightPx)
+        return layoutAt(CardWindowLayout(x, y, widthPx, maxHeightPx, position, heightPx))
+    }
+
+    private fun clampedY(y: Int, heightPx: Int): Int = y.coerceIn(area.top, maxOf(area.top, area.bottom - heightPx))
+
+    /** Height the card occupies under a [maxHeightPx] bound: its content, or the bound while unmeasured. */
+    private fun heightIn(maxHeightPx: Int): Int = minOf(size.contentHeightPx ?: maxHeightPx, maxHeightPx)
+
+    /** Upper height bound of a side with [availablePx] of room, or null when under [minAvailablePx]. */
     private fun availableHeight(availablePx: Int): Int? {
         if (availablePx < minAvailablePx) return null
         val heightPx = minOf(size.heightCapPx, availablePx)
@@ -388,17 +417,10 @@ private class CardFrame(
     }
 
     /** Checks the candidate rectangle against the safe horizontal and vertical bounds. */
-    private fun layoutAt(x: Int, y: Int, heightPx: Int, position: AssistantCardPosition): CardWindowLayout? {
-        if (!fitsHorizontally || heightPx <= 0) return null
-        if (x < area.left || x + widthPx > area.right) return null
-        if (y < area.top || y + heightPx > area.bottom) return null
-        val layout = CardWindowLayout(
-            xPx = x,
-            yPx = y,
-            widthPx = widthPx,
-            maxHeightPx = heightPx,
-            position = position,
-        )
+    private fun layoutAt(layout: CardWindowLayout): CardWindowLayout? {
+        if (!fitsHorizontally) return null
+        if (layout.xPx < area.left || layout.xPx + widthPx > area.right) return null
+        if (layout.yPx < area.top || layout.yPx + layout.heightPx > area.bottom) return null
         // Candidates sit a gap outside the anchor union, so measured rects cannot overlap one;
         // kept as a defensive invariant in case an anchor ever publishes rects outside its union.
         return layout.takeUnless { overlapsAnchor(it, geometry) }
@@ -407,6 +429,6 @@ private class CardFrame(
 
 /** True when [layout] intersects a measured pill or dialog rectangle of [geometry]. */
 private fun overlapsAnchor(layout: CardWindowLayout, geometry: OverlayGeometry): Boolean {
-    val rect = OverlayRect(layout.xPx, layout.yPx, layout.widthPx, layout.maxHeightPx)
+    val rect = OverlayRect(layout.xPx, layout.yPx, layout.widthPx, layout.heightPx)
     return geometry.pillRect.overlaps(rect) || geometry.dialogRect.overlaps(rect)
 }

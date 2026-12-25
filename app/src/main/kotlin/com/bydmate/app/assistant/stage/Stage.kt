@@ -28,6 +28,7 @@ import com.bydmate.app.assistant.core.TurnOutput
 import com.bydmate.app.assistant.signals.CallActivityProbe
 import com.bydmate.app.assistant.core.TurnTrace
 import com.bydmate.app.assistant.core.VisibleCard
+import com.bydmate.app.assistant.core.VisibleCardCloser
 import com.bydmate.app.assistant.core.VisibleCardKind
 import com.bydmate.app.assistant.core.VisibleStrip
 import com.bydmate.app.assistant.entities.EntityKind
@@ -123,7 +124,7 @@ class Stage(
     private val callActive: () -> Boolean = {
         CallActivityProbe.active() || StripCallSignals.isCallActive()
     },
-) : ScreenState {
+) : ScreenState, VisibleCardCloser {
     private val lock = Any()
     private val speechPolicy = SpeechPolicy(phrases)
     private val listeningPolicy = ListeningPolicy()
@@ -403,10 +404,12 @@ class Stage(
 
     /**
      * True while the conversation idle timer must not expire: a visible list/confirmation card,
-     * a call in progress (ringing or active, Section 4.10 item 12), or the Stage's own rule.
+     * a call in progress (ringing or active, Section 4.10 item 12), or a visible card the driver
+     * held: its buttons name entity refs of this conversation, which a new one would reuse.
      */
     override fun isIdleExpirySuspended(): Boolean =
-        super<ScreenState>.isIdleExpirySuspended() || synchronized(lock) { callInProgress() }
+        super<ScreenState>.isIdleExpirySuspended() ||
+            synchronized(lock) { callInProgress() || visible?.ttl?.wasHeld == true }
 
     /**
      * Records [output] on [turn], plans its speech into [messages] and stages its surfaces plus
@@ -632,18 +635,87 @@ class Stage(
      * A pending candidate (this card or a newer one still attaching) is dropped unshown; returns
      * false when [cardId] is neither the visible card nor the pending candidate.
      */
-    fun closeConfirmed(cardId: String): Boolean {
+    fun closeConfirmed(cardId: String): Boolean = closeForOwnAction(cardId, CardHideReason.CLOSED)
+
+    /**
+     * The driver tapped an action on the card: the card closes before the action runs, exactly as
+     * [closeConfirmed] does (no card event line, no session `Close`; the action or its
+     * `CARD_ACTION` turn owns what happens to the voice session). A harness-owned card removal
+     * (AV-02). Returns false when [cardId] is neither the visible card nor the pending candidate.
+     */
+    fun closeForTappedAction(cardId: String): Boolean = closeForOwnAction(cardId, CardHideReason.ACTION)
+
+    /**
+     * A tool is about to start a route or has claimed a call (AV-02, harness-owned removal): the
+     * visible card and a pending candidate close, and `card kN (<kind>) closed for the action` is
+     * queued for a visible one. A confirmation card stays with its own flow. The listening window
+     * is left alone.
+     */
+    override fun closeForAction() {
+        locked {
+            if (visible?.card is ConfirmationCard) return
+            pendingShow?.takeIf { it.card !is ConfirmationCard }?.let { dropPendingShow(it, CardHideReason.ACTION) }
+            val entry = visible ?: return
+            val line = StageEvents.cardClosedForAction(entry.card.id, entry.visible.kind)
+            hideVisible(entry, CardHideReason.ACTION, line, applyCardHideRule = false)
+        }
+    }
+
+    /**
+     * `close_card` while its tool runs: closes the visible card and a pending candidate at once.
+     * Returns false, closing nothing, when either is a confirmation card; that close is applied at
+     * the turn's reply.
+     */
+    override fun closeForRequest(): Boolean = locked {
+        if (visible?.card is ConfirmationCard || pendingShow?.card is ConfirmationCard) return@locked false
+        closeAllCards()
+        true
+    }
+
+    /**
+     * Holds or releases the countdown of [cardId] for the driver's pause toggle. The hold lasts
+     * until it is released or the card goes, across turns and interrupts; a confirmation card
+     * ignores it. Stops no speech and no turn. Ignored for a card neither visible nor pending.
+     */
+    fun setDriverPause(cardId: String, paused: Boolean) {
+        locked {
+            val countdown = countdownOf(cardId) ?: return
+            countdown.heldByDriver = paused
+            syncCardPause()
+        }
+    }
+
+    /**
+     * Holds the countdown of [cardId] while its image viewer is [open]. Stops no speech and no
+     * turn. Ignored for a card neither visible nor pending.
+     */
+    fun setImageViewerOpen(cardId: String, open: Boolean) {
+        locked {
+            val countdown = countdownOf(cardId) ?: return
+            countdown.heldByViewer = open
+            syncCardPause()
+        }
+    }
+
+    private fun countdownOf(cardId: String): CardTtl? =
+        visible?.takeIf { it.card.id == cardId }?.ttl ?: pendingShow?.takeIf { it.card.id == cardId }?.ttl
+
+    /**
+     * Closes [cardId] for an action that owns the voice session's end: the listening window is
+     * cancelled and the card-hide rule is skipped.
+     */
+    private fun closeForOwnAction(cardId: String, reason: CardHideReason): Boolean {
         locked {
             val entry = visible?.takeIf { it.card.id == cardId }
             if (entry != null) {
                 cancelListening()
-                pendingShow?.let { dropPendingShow(it, CardHideReason.CLOSED) }
-                hideVisible(entry, CardHideReason.CLOSED, null, applyCardHideRule = false)
+                pendingShow?.let { dropPendingShow(it, reason) }
+                hideVisible(entry, reason, null, applyCardHideRule = false)
                 return true
             }
             val candidate = pendingShow?.takeIf { it.card.id == cardId } ?: return false
             cancelListening()
-            dropPendingShow(candidate, CardHideReason.CLOSED)
+            dropPendingShow(candidate, reason)
             return true
         }
     }
@@ -651,7 +723,8 @@ class Stage(
     /**
      * The voice session ended (Section 4.10): the open listening window is cancelled (reported as
      * [ListeningOutput.Cancel]) and the turn timeline abandoned; a visible list or confirmation
-     * closes with `card kN (list|confirmation) closed: voice session ended` and a pending list or
+     * closes with `card kN (list|confirmation) closed: voice session ended`, except a list the
+     * driver paused, and a pending list or
      * confirmation candidate is dropped unshown; an entity or info card expires normally on its
      * own timer, its countdown starting now when it still awaited the anchor's audio end (speech
      * stops here, so that audio end never arrives).
@@ -664,7 +737,8 @@ class Stage(
             activeTurn?.let { abandonTurn(it, SurfaceDropReason.INTERRUPTED) }
             activeSpeech?.let { stopActiveSpeech(it) }
             val entry = visible
-            if (entry != null && isListOrConfirmation(entry.visible.kind)) {
+            val isKept = entry?.visible?.kind == VisibleCardKind.LIST && entry.ttl.heldByDriver
+            if (entry != null && isListOrConfirmation(entry.visible.kind) && !isKept) {
                 hideVisible(
                     entry,
                     CardHideReason.SESSION_ENDED,
@@ -1768,7 +1842,7 @@ class Stage(
         isolated("card surface") { cardSurface.hideCard(entry.card.id, reason) }
         emit(SurfaceEvent.Hidden(entry.card, entry.visible, reason, wallClock()))
         if (eventLine != null) queueEvent(eventLine)
-        // Only a confirmed card skips the rule: its action owns the session's end (closeConfirmed).
+        // A card closed for an action skips the rule: the action owns the session's end.
         if (applyCardHideRule && reason != CardHideReason.REPLACED) afterCardHidden(entry.visible.kind)
     }
 
@@ -1789,6 +1863,8 @@ class Stage(
 
     private fun onCardExpired(ttl: CardTtl) {
         locked {
+            // A timer that fired while a pause was taking the lock must not close the paused card.
+            if (ttl.paused) return
             val entry = visible?.takeIf { it.ttl === ttl }
             if (entry != null) {
                 val kind = entry.visible.kind
@@ -1816,23 +1892,28 @@ class Stage(
     }
 
     /**
-     * Pauses the card countdowns while the driver speaks, and a confirmation card's also while a
-     * driver turn that may answer it is still running.
+     * Applies every reason to hold a card's countdown: the driver speaking, the card's own holds
+     * ([setDriverPause], [setImageViewerOpen]) and, for a confirmation card, a driver turn that may
+     * answer it still running.
      */
     private fun syncCardPause() {
         val answering = activeTurn?.let { it.holdsCardClock && it.awaitingOutput } == true
         val entry = visible
         if (entry != null) {
-            val paused = driverSpeaking || (answering && entry.visible.kind == VisibleCardKind.CONFIRMATION)
-            val snapshot = entry.ttl.setPaused(paused)
+            val snapshot = applyPause(entry.ttl, entry.visible.kind, answering)
             if (snapshot != null && visible === entry) {
                 isolated("card surface") { cardSurface.updateCountdown(entry.card.id, snapshot) }
             }
         }
         // A pending candidate's ring state is pushed to the surface when it attaches.
-        pendingShow?.let {
-            it.ttl.setPaused(driverSpeaking || (answering && it.card.kind == VisibleCardKind.CONFIRMATION))
-        }
+        pendingShow?.let { applyPause(it.ttl, it.card.kind, answering) }
+    }
+
+    private fun applyPause(ttl: CardTtl, kind: VisibleCardKind, answering: Boolean): CardCountdown? {
+        val isConfirmation = kind == VisibleCardKind.CONFIRMATION
+        val byDriver = ttl.heldByDriver && !isConfirmation
+        val paused = driverSpeaking || byDriver || ttl.heldByViewer || (answering && isConfirmation)
+        return ttl.setPaused(paused, byDriver)
     }
 
     private fun afterCardHidden(kind: VisibleCardKind) {

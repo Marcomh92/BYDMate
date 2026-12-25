@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="assistant_image_viewer_close">Zamknij obraz</string>
+    <string name="assistant_image_viewer_image">Obraz</string>
+    <string name="assistant_image_viewer_unavailable">Obraz niedostępny</string>
+</resources>

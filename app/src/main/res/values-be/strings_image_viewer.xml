@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="assistant_image_viewer_close">Закрыць выяву</string>
+    <string name="assistant_image_viewer_image">Выява</string>
+    <string name="assistant_image_viewer_unavailable">Выява недаступная</string>
+</resources>

@@ -32,9 +32,10 @@ import com.bydmate.app.ui.theme.BydTheme
  * Info card template: the title, then up to three metric tiles or up to two label/value panels,
  * then the optional image slot, then up to three secondary buttons (Section 4.11). A card with
  * neither metrics nor rows shows the title and its buttons only. The image slot renders only
- * when the card carries an image ref and [imageSlotHeight] is positive, after the metrics/rows
- * and before the buttons; [imageState] is passed straight to the slot, never loaded here.
- * Buttons report the tapped button; the view never reads `say`.
+ * when the card carries an image ref and [imageSlotHeight] is positive, after the metrics/rows;
+ * [imageState] is passed straight to the slot, never loaded here. Metrics, rows and image
+ * scroll; the buttons are pinned below them. Buttons report the tapped button; the view never
+ * reads `say`.
  */
 @Composable
 internal fun InfoCardView(
@@ -47,6 +48,7 @@ internal fun InfoCardView(
     modifier: Modifier = Modifier,
     imageState: State<CardImageState?>? = null,
     imageSlotHeight: Dp = 0.dp,
+    hooks: CardFrameHooks = CardFrameHooks(),
 ) {
     val hasMetrics = card.metrics.isNotEmpty()
     val hasRows = card.rows.isNotEmpty()
@@ -60,6 +62,17 @@ internal fun InfoCardView(
         strings = strings,
         onClose = onClose,
         modifier = modifier,
+        hooks = hooks,
+        footer = {
+            if (card.buttons.isNotEmpty()) {
+                Spacer(Modifier.height(if (hasBody || hasImage) CardDimens.SectionGap else CardDimens.TitleBodyGap))
+                CardButtonGrid(
+                    buttons = card.buttons.map { button ->
+                        CardButtonItem(label = button.label, primary = false, onClick = { onButtonTap(button) })
+                    },
+                )
+            }
+        },
     ) {
         if (hasMetrics) {
             Spacer(Modifier.height(CardDimens.TitleBodyGap))
@@ -77,14 +90,7 @@ internal fun InfoCardView(
                 imageState = imageState,
                 slotHeight = imageSlotHeight,
                 title = card.title,
-            )
-        }
-        if (card.buttons.isNotEmpty()) {
-            Spacer(Modifier.height(if (hasBody || hasImage) CardDimens.SectionGap else CardDimens.TitleBodyGap))
-            CardButtonGrid(
-                buttons = card.buttons.map { button ->
-                    CardButtonItem(label = button.label, primary = false, onClick = { onButtonTap(button) })
-                },
+                onOpen = hooks.onOpenImage,
             )
         }
     }
@@ -106,7 +112,7 @@ private fun MetricRow(metrics: List<InfoMetric>) {
 
 /**
  * One metric tile: a tinted surface with a 4 dp tone rail, the value on the text-primary ink with
- * its unit on the same baseline, and a single-line label underneath. The tone is carried by the
+ * its unit on the same baseline, and a label of up to two lines underneath. The tone is carried by the
  * tile fill and rail only — never by text colour.
  */
 @Composable
@@ -164,7 +170,7 @@ private fun MetricTile(metric: InfoMetric, modifier: Modifier = Modifier) {
                     text = metric.label,
                     style = CardType.Secondary,
                     color = colors.textSecondary,
-                    maxLines = 1,
+                    maxLines = INFO_LABEL_MAX_LINES,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
@@ -172,7 +178,7 @@ private fun MetricTile(metric: InfoMetric, modifier: Modifier = Modifier) {
     }
 }
 
-/** One label/value panel: the label in secondary ink above the value, each on a single line. */
+/** One label/value panel: the label in secondary ink above the value, each wrapping as needed. */
 @Composable
 private fun InfoRowPanel(row: InfoRow) {
     val colors = BydTheme.colors
@@ -191,7 +197,7 @@ private fun InfoRowPanel(row: InfoRow) {
             text = row.label,
             style = CardType.Secondary,
             color = colors.textSecondary,
-            maxLines = 1,
+            maxLines = INFO_LABEL_MAX_LINES,
             overflow = TextOverflow.Ellipsis,
         )
         Spacer(Modifier.height(CardDimens.LineGap))
@@ -199,8 +205,11 @@ private fun InfoRowPanel(row: InfoRow) {
             text = row.value,
             style = CardType.Primary,
             color = colors.textPrimary,
-            maxLines = 1,
+            maxLines = INFO_VALUE_MAX_LINES,
             overflow = TextOverflow.Ellipsis,
         )
     }
 }
+
+private const val INFO_LABEL_MAX_LINES = 2
+private const val INFO_VALUE_MAX_LINES = 4

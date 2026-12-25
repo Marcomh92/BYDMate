@@ -131,6 +131,7 @@ class TurnRunner(
     private val wallClock: () -> Long = { System.currentTimeMillis() },
     private val memory: MemoryPort? = null,
     private val transcript: SessionTranscriptRecorder? = null,
+    private val visibleCardCloser: VisibleCardCloser = VisibleCardCloser.None,
 ) {
     private val stagerLock = Any()
     private var stagerEntityStore: EntityStore? = null
@@ -173,6 +174,7 @@ class TurnRunner(
             confirmAllCalls = settings.confirmAllCalls(),
             tappedCard = input.tappedCard(),
             answer = answerEvidence(input, startedAt),
+            screenCards = turnCardCloser(stager),
         )
         val state = TurnState(
             turnId = turnId,
@@ -202,6 +204,18 @@ class TurnRunner(
         }
         return commitLive(conversation, state, input, startedCarMs)
     }
+
+    /**
+     * The closer of one live turn: an action that closes the card also keeps the turn's automatic
+     * card from putting the acted-on place or contact back.
+     */
+    private fun turnCardCloser(stager: CardStager): VisibleCardCloser =
+        object : VisibleCardCloser by visibleCardCloser {
+            override fun closeForAction() {
+                stager.suppressDefaultCard()
+                visibleCardCloser.closeForAction()
+            }
+        }
 
     /**
      * Marks the turn's content origin from the input and drained [events], taints the tool context
@@ -467,13 +481,14 @@ class TurnRunner(
     /**
      * The conversation's [CardStager], keyed on its [EntityStore]: the store survives compaction
      * and model-facing settings changes (Section 4.14), so card ids keep advancing while a
-     * successor session still carries events or a visible card naming them. The [ToolRegistry]
+     * successor session still carries events or a visible card naming them. A new store gets a new
+     * stager that continues the ids. The [ToolRegistry]
      * offer cache resets whenever the conversation id changes (a new session, AV-08).
      */
     private fun stagerFor(conversation: Conversation): CardStager = synchronized(stagerLock) {
         if (stagerEntityStore !== conversation.entityStore) {
             stagerEntityStore = conversation.entityStore
-            conversationStager = CardStager()
+            conversationStager = conversationStager.successor()
         }
         if (cacheConversationId != conversation.id) {
             cacheConversationId = conversation.id

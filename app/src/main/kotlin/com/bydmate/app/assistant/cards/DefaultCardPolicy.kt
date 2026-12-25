@@ -34,7 +34,7 @@ data class DefaultCardInput(
     val cardsEnabled: Boolean,
     /** True when the turn failed or was cancelled. */
     val failed: Boolean = false,
-    /** True when `close_card` suppressed the automatic card for this turn. */
+    /** True when `close_card` or an action that closed the card suppressed this turn's automatic card. */
     val defaultCardSuppressed: Boolean = false,
     /** Executed tool outcomes of the turn in call order. */
     val events: List<TurnToolEvent> = emptyList(),

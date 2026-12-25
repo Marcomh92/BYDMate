@@ -8,11 +8,15 @@ import com.bydmate.app.cluster.ClusterVoiceControl
 import com.bydmate.app.data.local.entity.ActionDef
 import com.bydmate.app.data.vehicle.HelperClient
 import com.bydmate.app.data.vehicle.VehicleApi
+import com.bydmate.app.navdata.NavGuidanceHub
+import com.bydmate.app.navdata.NavRouteFacts
 import io.mockk.mockk
 import kotlinx.coroutines.test.runTest
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -32,6 +36,8 @@ class ActionDispatcherNavigateMapsTest {
 
     private fun actionDef(payload: String) =
         ActionDef(command = "", displayName = "navi", kind = "navigate", payload = payload)
+
+    @Before @After fun resetHub() = NavGuidanceHub.reset()
 
     @Test fun `route goes to maps from the current position`() = runTest {
         val res = dispatcher.dispatch(actionDef("""{"lat":57.0,"lon":36.0,"app":"maps"}"""), null)
@@ -109,6 +115,31 @@ class ActionDispatcherNavigateMapsTest {
         dispatcher.dispatch(actionDef("""{"lat":57.0,"lon":36.0,"app":"2gis"}"""), null)
         assertEquals("https://www.google.com/maps/dir/?api=1&destination=57.0,36.0&travelmode=driving&dir_action=navigate",
             shadowOf(app).nextStartedActivity.dataString)
+    }
+
+    @Test fun `a Google route link records its label, or unknown without one`() = runTest {
+        for ((payload, expected) in listOf(
+            """{"lat":57.0,"lon":36.0,"label":"Museumstraat 1"}""" to "Museumstraat 1",
+            """{"lat":57.0,"lon":36.0}""" to "",
+        )) {
+            NavGuidanceHub.reset()
+            try {
+                // A place browsed just before must not name the launched route.
+                NavGuidanceHub.sightGoogleDestination("Browsed place")
+
+                assertTrue(dispatcher.dispatch(actionDef(payload), null).success)
+
+                val at = System.currentTimeMillis()
+                NavGuidanceHub.updateRouteFacts(
+                    NavRouteFacts(remainingDistanceMeters = 3_000),
+                    NavGuidanceHub.GuidanceFamily.GOOGLE,
+                    nowMs = at,
+                )
+                assertEquals(payload, expected, NavGuidanceHub.snapshot(at).routeFacts.destination)
+            } finally {
+                NavGuidanceHub.reset()
+            }
+        }
     }
 
     @Test fun `the shortcut failure text tells the driver what to do`() {

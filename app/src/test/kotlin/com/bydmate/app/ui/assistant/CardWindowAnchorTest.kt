@@ -3,9 +3,18 @@ package com.bydmate.app.ui.assistant
 import android.content.Context
 import android.content.ContextWrapper
 import android.os.Looper
+import android.view.View
 import android.view.WindowManager
 import androidx.test.core.app.ApplicationProvider
 import com.bydmate.app.assistant.cards.CardAction
+import com.bydmate.app.assistant.cards.ConfirmationAction
+import com.bydmate.app.assistant.cards.ConfirmationCard
+import com.bydmate.app.assistant.cards.ConfirmationCardButton
+import com.bydmate.app.assistant.safety.ActionTarget
+import com.bydmate.app.assistant.safety.SensitiveActionKind
+import com.bydmate.app.assistant.stage.CardTapListener
+import io.mockk.mockk
+import io.mockk.verify
 import com.bydmate.app.assistant.cards.EntityCard
 import com.bydmate.app.assistant.cards.EntityCardButton
 import com.bydmate.app.assistant.cards.EntityCardSubject
@@ -70,6 +79,9 @@ class CardWindowAnchorTest {
 
     private lateinit var context: Context
 
+    /** Every view handed to `addView`; the first one is the card window's. */
+    private val addedViews: MutableList<View> = ArrayList()
+
     private fun recordingWindowContext(base: Context): Context = object : ContextWrapper(base) {
         override fun getSystemService(name: String): Any {
             if (name != Context.WINDOW_SERVICE) return super.getSystemService(name)
@@ -78,6 +90,7 @@ class CardWindowAnchorTest {
                 if (method.name == "addView") {
                     addViewCalls.incrementAndGet()
                     capturedParams.set(args?.getOrNull(1) as? WindowManager.LayoutParams)
+                    addedViews += args!![0] as View
                     if (throwOnAddView.get()) throw UnsupportedOperationException("addView boom")
                     null
                 } else {
@@ -332,6 +345,67 @@ class CardWindowAnchorTest {
         assertEquals(456, settings.pillY())
     }
 
+    @Test
+    fun `the card is gone while the camera is on, also one shown then, and comes back`() {
+        val window = CardWindow(context)
+        window.onAnchor(roomy)
+        assertTrue(window.showCard(entityCard("k1"), countdown()) {})
+        val view = addedViews.single()
+
+        window.onCameraActive(true)
+        assertEquals(View.GONE, view.visibility)
+        assertTrue(window.showCard(entityCard("k2"), countdown()) {})
+        assertEquals("shown while the camera is on", View.GONE, view.visibility)
+
+        window.onCameraActive(false)
+        assertEquals(View.VISIBLE, view.visibility)
+    }
+
+    @Test
+    fun `a confirmation card stays visible while the camera is on`() {
+        val confirmation = ConfirmationCard(
+            id = "k9",
+            title = "Call Anna de Vries?",
+            buttons = listOf(ConfirmationCardButton("Cancel", ConfirmationAction.Cancel)),
+            action = SensitiveActionKind.CALL,
+            target = ActionTarget.Entity(EntityRef.of(EntityKind.CONTACT, 1)),
+        )
+        val window = CardWindow(context)
+        window.onAnchor(roomy)
+        assertTrue(window.showCard(entityCard("k1"), countdown()) {})
+        window.onCameraActive(true)
+
+        assertTrue(window.showCard(confirmation, countdown()) {})
+        assertEquals("replacing a covered card", View.VISIBLE, addedViews.single().visibility)
+
+        window.onCameraActive(true)
+        assertEquals(View.VISIBLE, addedViews.single().visibility)
+    }
+
+    @Test
+    fun `the camera closes an open image viewer`() {
+        val card = entityCard("k1")
+        val tapListener = mockk<CardTapListener>(relaxed = true)
+        val window = CardWindow(context)
+        window.listener = tapListener
+        window.onAnchor(roomy)
+        assertTrue(window.showCard(card, countdown()) {})
+        openImageViewer(window, card)
+        verify(exactly = 1) { tapListener.onImageViewerChanged(card, true) }
+
+        window.onCameraActive(true)
+
+        verify(exactly = 1) { tapListener.onImageViewerChanged(card, false) }
+    }
+
+    /** Opens the viewer as the image tap of the composed card would (no composition runs here). */
+    private fun openImageViewer(window: CardWindow, card: EntityCard) {
+        val field = CardWindow::class.java.getDeclaredField("imageViewing").apply { isAccessible = true }
+        val viewing = field.get(window)!!
+        val open = viewing.javaClass.declaredMethods.single { it.name == "open" }.apply { isAccessible = true }
+        open.invoke(viewing, card, "img1", null)
+    }
+
     /**
      * Seeds the private in-memory drag offset the way the Compose `cardDrag` gesture would
      * (reflection only, no production visibility change), so the reset/preserve wiring in
@@ -349,6 +423,72 @@ class CardWindowAnchorTest {
     private fun dragField(name: String): Field =
         CardWindow::class.java.getDeclaredField(name).apply { isAccessible = true }
 
+    /**
+     * Reports the natural content size the way the composed card would (no composition runs
+     * here). The private method takes an `IntSize`, an inline class, so its JVM name is mangled
+     * and its parameter is the packed width/height long.
+     */
+    private fun measureContent(window: CardWindow, cardId: String, heightPx: Int) {
+        val method = CardWindow::class.java.declaredMethods.single { it.name.startsWith("onContentMeasured") }
+        method.isAccessible = true
+        method.invoke(window, cardId, (480L shl 32) or heightPx.toLong())
+    }
+
+    @Test
+    fun `measured short card moves next to the anchor and a tall one moves to the roomier side`() {
+        AssistantSettings.from(context.applicationContext).setCardPosition(AssistantCardPosition.ABOVE)
+        val window = CardWindow(context)
+        window.onAnchor(measuredAnchor)
+        assertTrue(window.showCard(entityCard("k1"), countdown()) {})
+
+        // Anchor top 400, gap 8: a 200 px card starts at 192.
+        measureContent(window, "k1", 200)
+        assertEquals(192, capturedParams.get()?.y)
+
+        // 500 px does not fit the 376 px above; a right card can use the full safe height,
+        // more than the 806 px below.
+        measureContent(window, "k1", 500)
+        assertEquals(224, capturedParams.get()?.x)
+        assertEquals(400, capturedParams.get()?.y)
+    }
+
+    @Test
+    fun `dragged card keeps its place when the content grows and is clamped with the real height`() {
+        val window = CardWindow(context)
+        window.onAnchor(measuredAnchor)
+        assertTrue(window.showCard(entityCard("k1"), countdown()) {})
+        measureContent(window, "k1", 300)
+        seedDragOffset(window, 40f, 100f)
+        window.onAnchor(measuredAnchor)
+        assertEquals(558, capturedParams.get()?.y)
+
+        measureContent(window, "k1", 400)
+        assertEquals("still fits where the driver put it", 558, capturedParams.get()?.y)
+        assertEquals(56, capturedParams.get()?.x)
+
+        measureContent(window, "k1", 800)
+        assertEquals("bottom edge stops at 1264", 464, capturedParams.get()?.y)
+        assertEquals(56, capturedParams.get()?.x)
+    }
+
+    @Test
+    fun `dragged above card does not jump on an unchanged anchor after its content height changed`() {
+        AssistantSettings.from(context.applicationContext).setCardPosition(AssistantCardPosition.ABOVE)
+        val window = CardWindow(context)
+        window.onAnchor(measuredAnchor)
+        assertTrue(window.showCard(entityCard("k1"), countdown()) {})
+        measureContent(window, "k1", 200)
+        seedDragOffset(window, 0f, 300f)
+        window.onAnchor(measuredAnchor)
+        assertEquals(492, capturedParams.get()?.y)
+        measureContent(window, "k1", 300)
+        assertEquals(492, capturedParams.get()?.y)
+
+        window.onAnchor(measuredAnchor)
+
+        assertEquals(492, capturedParams.get()?.y)
+    }
+
     @Test
     fun `drag offset is preserved across anchor updates and reset on show and dismiss`() {
         val window = CardWindow(context)
@@ -356,6 +496,8 @@ class CardWindowAnchorTest {
         assertTrue(window.showCard(entityCard("k1"), countdown()) {})
         assertEquals(16, capturedParams.get()?.x)
         assertEquals(458, capturedParams.get()?.y)
+        // A realistic card height; an unmeasured card fills the room below and cannot move down.
+        measureContent(window, "k1", 300)
 
         // A seeded drag offset survives an anchor update: onAnchor reapplies it to the
         // (unchanged) base and writes the renormalized offset back.
@@ -401,9 +543,10 @@ class CardWindowAnchorTest {
  * card position or a pre-seeded pill position. Drag wiring: a reflection-seeded drag
  * offset is preserved/reapplied across onAnchor, reset by a new showCard, and cleared by
  * the no-room dismissal — the gesture itself needs a live composition and its math is
- * covered at the pure placeCardLayout seam (CardPlaceLayoutTest); no existing assertion
- * changed.
- * Bugs Documented: none (no production defect found while writing these tests).
+ * covered at the pure placeCardLayout seam (CardPlaceLayoutTest). Content measurement is
+ * reported by reflection: placement next to the anchor, side switching and a dragged card
+ * keeping its place under a height change.
+ * Bugs Documented: dragged ABOVE card jumps on an anchor update after a content resize.
  * Fakes Updated: none shared (recording WindowManager proxy local to this file).
  * Review Status: reviewed round 1; findings fixed in the fix round.
  */

@@ -99,6 +99,28 @@ internal class NavigateSplitFlow(
          * called when the press fails or is never attempted.
          */
         val onGoPressed: ((pressedAtMs: Long) -> Unit)? = null,
+        /**
+         * Set for a navigator that replaces a preview in place, so the old button may never
+         * leave: instead of failing as a stale route after [staleGoneTimeoutMs], the flow goes
+         * on once the preview is replaced or has settled. Null keeps the stale-route failure.
+         */
+        val staleSettle: StaleSettle? = null,
+        /**
+         * While true, the button wait treats the button as not there yet, so a button that may
+         * not belong to the new route is not pressed.
+         */
+        val isButtonHeld: () -> Boolean = { false },
+    )
+
+    /**
+     * A preview that was already on screen gives way when [isReplaced] turns true, and is taken
+     * for the new route's [settleMs] after the launch at the latest.
+     */
+    data class StaleSettle(
+        val settleMs: Long,
+        /** False when an unchanged preview must not be taken as the new route's after [settleMs]. */
+        val acceptsUnchanged: Boolean = true,
+        val isReplaced: () -> Boolean,
     )
 
     /**
@@ -230,13 +252,14 @@ internal class NavigateSplitFlow(
         }
         val buttonTimeoutMs = clampWait(cfg.buttonTimeoutMs, actionDeadlineMs)
         var waited = 0L
-        while (waited < buttonTimeoutMs && !env.goButtonVisible()) {
+        val isButtonReady = { !cfg.isButtonHeld() && env.goButtonVisible() }
+        while (waited < buttonTimeoutMs && !isButtonReady()) {
             val step = clampWait(minOf(cfg.pollMs, buttonTimeoutMs - waited), actionDeadlineMs)
             if (step <= 0L) break
             env.wait(step)
             waited += step
         }
-        if (!env.goButtonVisible()) {
+        if (!isButtonReady()) {
             env.log("auto-go: button not found in ${buttonTimeoutMs}ms")
             return env.text(R.string.dispatch_navigate_go_not_found, maxOf(1L, (buttonTimeoutMs + 999L) / 1000L))
         }
@@ -244,22 +267,32 @@ internal class NavigateSplitFlow(
         return if (go) pressGo() else null
     }
 
-    /** A preview was on screen before the intent: wait for it to give way. False = it never did. */
+    /**
+     * A preview was on screen before the intent: wait for it to give way, or with
+     * [Config.staleSettle] for it to be replaced or to settle. False = the button on screen may
+     * still belong to the old preview.
+     */
     private suspend fun awaitStaleGone(): Boolean {
-        val timeoutMs = clampWait(cfg.staleGoneTimeoutMs, actionDeadlineMs)
+        val settle = cfg.staleSettle
+        val timeoutMs = clampWait(settle?.settleMs ?: cfg.staleGoneTimeoutMs, actionDeadlineMs)
         var waited = 0L
-        while (waited < timeoutMs && env.goButtonVisible()) {
+        while (waited < timeoutMs && env.goButtonVisible() && settle?.isReplaced?.invoke() != true) {
             val step = clampWait(minOf(cfg.pollMs, timeoutMs - waited), actionDeadlineMs)
             if (step <= 0L) break
             env.wait(step)
             waited += step
         }
         val gone = !env.goButtonVisible()
+        val replaced = settle != null &&
+            ((settle.acceptsUnchanged && waited >= settle.settleMs) || settle.isReplaced())
         env.log(
-            if (gone) "auto-go: stale preview gone after ${waited}ms"
-            else "auto-go: stale preview still on screen after ${waited}ms"
+            when {
+                gone -> "auto-go: stale preview gone after ${waited}ms"
+                replaced -> "auto-go: preview taken as the new one after ${waited}ms"
+                else -> "auto-go: stale preview still on screen after ${waited}ms"
+            }
         )
-        return gone
+        return gone || replaced
     }
 
     /** Presses «Поехали» and reads the press back: the button is gone on the guidance screen. */

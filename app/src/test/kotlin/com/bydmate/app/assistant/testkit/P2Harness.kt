@@ -403,6 +403,8 @@ class P2Harness(
         messages = true,
         linkCalls = true,
     ),
+    /** Tools that take the place of the real tool of the same name (scripted outcomes). */
+    replacedTools: List<Tool> = emptyList(),
 ) {
     // The [RunnerFixture] binds a FakeScreen as the store's ScreenState; the P2 wire needs the
     // real Stage there so Stage-queued event lines (session end, call failure, interruption)
@@ -507,11 +509,9 @@ class P2Harness(
         onWriteRunner = { writeRunner = it },
     )
 
-    private val tools: List<Tool> = if (navigateTool == null) {
-        realToolsWired()
-    } else {
-        realToolsWired().filterNot { it.name == "navigate" } + navigateTool
-    }
+    private val replacements: List<Tool> = replacedTools + listOfNotNull(navigateTool)
+    private val tools: List<Tool> =
+        realToolsWired().filterNot { real -> replacements.any { it.name == real.name } } + replacements
     val registry = TestToolRegistry.build(tools)
     val executor = TestToolRegistry.executor(registry, clock = mono)
     val turnRunner = TurnRunner(
@@ -524,6 +524,8 @@ class P2Harness(
         clock = mono::nowMs,
         wallClock = { wall.nowMs() },
         transcript = transcriptRecorder,
+        // Production wiring: a tool closes the card on the Stage while it runs.
+        visibleCardCloser = stage,
     )
     val engine = AssistantEngine(turnRunner)
 

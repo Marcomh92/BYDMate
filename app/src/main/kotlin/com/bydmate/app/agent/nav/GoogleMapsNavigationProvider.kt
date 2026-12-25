@@ -1,5 +1,6 @@
 package com.bydmate.app.agent.nav
 
+import com.bydmate.app.navdata.NavGuidanceHub
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -50,7 +51,7 @@ class GoogleMapsNavigationProvider @Inject constructor(
     private fun issue(destination: String, waypoints: List<String>): NavigationResult {
         val built = GoogleMapsUris.route(destination, waypoints)
             ?: return NavigationResult.Failed(FAILED_URL)
-        launchRoute(built.url)?.let { return NavigationResult.Failed(it) }
+        launchRoute(built.url, destination)?.let { return NavigationResult.Failed(it) }
         setTrackedRoute(destination, built.usedWaypoints, state.current())
         return if (built.droppedWaypoints > 0) {
             // Still honest: the route started, but without every stop the driver asked for.
@@ -66,7 +67,7 @@ class GoogleMapsNavigationProvider @Inject constructor(
     private fun reissue(destination: String, waypoints: List<String>): NavigationResult {
         val built = GoogleMapsUris.route(destination, waypoints)
             ?: return NavigationResult.Failed(FAILED_URL)
-        launchRoute(built.url)?.let { return NavigationResult.Failed(it) }
+        launchRoute(built.url, destination)?.let { return NavigationResult.Failed(it) }
         setTrackedRoute(destination, built.usedWaypoints, state.current())
         return if (built.droppedWaypoints > 0) {
             NavigationResult.Degraded(
@@ -126,11 +127,14 @@ class GoogleMapsNavigationProvider @Inject constructor(
      * Launches [url] in the installed Maps variants in preference order. Returns the failure tag
      * when no variant is installed or none accepted the intent, or null when a launch succeeded.
      */
-    private fun launchRoute(url: String): String? {
+    private fun launchRoute(url: String, destination: String): String? {
         val candidates = googlePackages.installedPackages()
         if (candidates.isEmpty()) return FAILED_LAUNCH
         val launched = candidates.any { launcher.launch(url, it) }
-        return if (launched) null else FAILED_LAUNCH_REFUSED
+        if (!launched) return FAILED_LAUNCH_REFUSED
+        // The route link starts guidance without a screen that names the destination.
+        NavGuidanceHub.noteGoogleLaunch(destination.takeIf { parseRouteCoordinates(it) == null }, nowMs())
+        return null
     }
 
     companion object {

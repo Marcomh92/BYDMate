@@ -60,8 +60,10 @@ fun interface CardAvailability {
  * turn begins, and after the turn reads [stagedCards], [isCloseRequested] and
  * [isDefaultCardSuppressed].
  */
-class CardStager {
-    private var nextCardNumber = 1
+@Suppress("TooManyFunctions") // one small record or read per card fact of the turn
+class CardStager private constructor(private var nextCardNumber: Int) {
+    constructor() : this(nextCardNumber = 1)
+
     private var staged: MutableList<CardSpec> = ArrayList()
     private var cardToolCalled = false
     private var closeRequested = false
@@ -76,7 +78,11 @@ class CardStager {
         defaultSuppressed = false
     }
 
-    /** Allocates the next card id `k<n>`; ids are never reused within the conversation. */
+    /** The stager of the next conversation: its card ids go on from here, as an old card may still show. */
+    @Synchronized
+    fun successor(): CardStager = CardStager(nextCardNumber)
+
+    /** Allocates the next card id `k<n>`; ids are never reused, not even by a later conversation. */
     @Synchronized
     fun nextCardId(): String = "k${nextCardNumber++}"
 
@@ -94,13 +100,20 @@ class CardStager {
     }
 
     /**
-     * Records `close_card`: the Stage closes the visible card for this turn, and the default-card
-     * policy skips this turn's automatic card.
+     * Records `close_card`: the default-card policy skips this turn's automatic card, and a close
+     * is requested at the turn's reply unless the card was [appliedNow] closed and no card staged
+     * earlier in this turn is still waiting to show.
      */
     @Synchronized
-    fun closeVisibleCard() {
+    fun closeVisibleCard(appliedNow: Boolean = false) {
         cardToolCalled = true
-        closeRequested = true
+        defaultSuppressed = true
+        if (!appliedNow || staged.isNotEmpty()) closeRequested = true
+    }
+
+    /** Skips this turn's automatic card; cards the agent stages itself are unaffected. */
+    @Synchronized
+    fun suppressDefaultCard() {
         defaultSuppressed = true
     }
 
@@ -112,11 +125,11 @@ class CardStager {
     @Synchronized
     fun isCardToolCalled(): Boolean = cardToolCalled
 
-    /** True when `close_card` asked to close the visible card this turn. */
+    /** True when a `close_card` of this turn still has to be applied at the reply. */
     @Synchronized
     fun isCloseRequested(): Boolean = closeRequested
 
-    /** True when `close_card` suppressed this turn's default card. */
+    /** True when `close_card` or an action that closed the card suppressed this turn's default card. */
     @Synchronized
     fun isDefaultCardSuppressed(): Boolean = defaultSuppressed
 }

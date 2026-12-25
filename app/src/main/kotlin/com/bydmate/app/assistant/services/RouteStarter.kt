@@ -4,6 +4,7 @@ import android.app.usage.UsageStatsManager
 import android.content.Context
 import android.content.Intent
 import android.util.Log
+import android.view.accessibility.AccessibilityNodeInfo
 import com.bydmate.app.agent.nav.GoogleMapsNavigationProvider
 import com.bydmate.app.agent.nav.GoogleMapsPackageResolver
 import com.bydmate.app.agent.nav.GoogleMapsUris
@@ -44,6 +45,8 @@ import com.bydmate.app.data.automation.GoogleMultistopMode
 import com.bydmate.app.data.automation.NavigateSplitFlow
 import com.bydmate.app.data.automation.RouteNavigatorUris
 import com.bydmate.app.data.camera.CameraStateMonitor
+import com.bydmate.app.media.GoogleMapsScreen
+import com.bydmate.app.media.GoogleMapsScreenReader
 import com.bydmate.app.media.GoogleMapsStartButton
 import com.bydmate.app.media.NaviGoButton
 import com.bydmate.app.navdata.NavGuidanceHub
@@ -149,8 +152,8 @@ import kotlinx.coroutines.withTimeoutOrNull
  * D3.4 slot routing rule and the starter uses its own [RoutePlanLock]).
  * [nowMs], [foregroundPackagesSince], [shortcutIntentLauncher], [autoGoAccessibilityConnected],
  * [autoGoButtonVisible], [autoGoClick], [googleStartButtonVisible], [googleStartButtonClick],
- * [routeLaunchWait], [splitActivePair], [splitExit] and [splitRestore] are seams for
- * deterministic tests.
+ * [googleScreen], [routeLaunchWait], [lateStartWait], [splitActivePair], [splitExit] and
+ * [splitRestore] are seams for deterministic tests.
  */
 @Suppress("LongParameterList", "TooManyFunctions", "LargeClass") // DI dependencies and one helper per resolution step, strategy and navigator family
 class RouteStarter(
@@ -210,16 +213,26 @@ class RouteStarter(
 
     /** Test seam: Google Maps' directions preview with its Start button is on screen. */
     internal var googleStartButtonVisible: () -> Boolean = {
-        withNavigatorRoot { GoogleMapsStartButton.visible(it) }
+        withGoogleMapsRoots { roots -> roots.any { GoogleMapsStartButton.visible(it) } }
     }
 
     /** Test seam: presses Google Maps' Start button; false when absent or refused. */
     internal var googleStartButtonClick: () -> Boolean = {
-        withNavigatorRoot { GoogleMapsStartButton.click(it) }
+        withGoogleMapsRoots { roots ->
+            GoogleMapsStartButton.click(roots.firstOrNull { GoogleMapsStartButton.visible(it) })
+        }
     }
 
     /** Test seam: the pause the split-aware launch and auto-go wait use. */
     internal var routeLaunchWait: suspend (Long) -> Unit = { delay(it) }
+
+    /** Test seam: what the Google Maps windows show, wherever they are (split pane included). */
+    internal var googleScreen: () -> GoogleMapsScreen = {
+        withGoogleMapsRoots { GoogleMapsScreenReader.read(it) }
+    }
+
+    /** Test seam: the pause between two looks of the late Start presser. */
+    internal var lateStartWait: suspend (Long) -> Unit = { delay(it) }
 
     /** Test seam: the split pair standing before a route launch, or null when none is active. */
     internal var splitActivePair: () -> SplitPair? = {
@@ -241,6 +254,24 @@ class RouteStarter(
     internal var splitRestore: suspend (SplitPair) -> Boolean = { pair ->
         splitSession?.start(pair) == SplitStartResult.OK
     }
+
+    /** Presses Google Maps' Start after a `native` preview was already reported as shown. */
+    private val lateStart = GoogleStartPresser(
+        scope = scope,
+        nowMs = { nowMs() },
+        state = state,
+        env = object : GoogleStartPresser.Env {
+            override fun a11yConnected(): Boolean = autoGoAccessibilityConnected()
+
+            override fun screen(): GoogleMapsScreen = googleScreen()
+
+            override fun buttonVisible(): Boolean = googleStartButtonVisible()
+
+            override fun click(): Boolean = googleStartButtonClick()
+
+            override suspend fun wait(ms: Long) = lateStartWait(ms)
+        },
+    )
 
     /** Google Maps multi-stop planning, plan recording and Google `add_stop` paths. */
     private val googlePlan = GoogleRoutePlan(
@@ -291,6 +322,7 @@ class RouteStarter(
             override fun restoreTrackedLabel(providerId: String, label: String) =
                 restoreTrackedDestinationLabel(providerId, label)
         },
+        lateStart = lateStart,
     )
 
     @Suppress("TooGenericExceptionCaught") // a failing geocode chain falls back to the text itself
@@ -570,7 +602,7 @@ class RouteStarter(
      * deterministic tests keep a deterministic clock. A launch that returns
      * [RouteLaunchOutcome.Failure] keeps its typed failure; a launched route whose auto-go or
      * split restore then fails clears any tracked route the launch committed and becomes
-     * [RouteLaunchFailure.FAILED].
+     * [RouteLaunchFailure.FAILED]. Every launch ends the late Start presses of an earlier one.
      */
     @Suppress("TooGenericExceptionCaught") // a refused launch is reported typed; provider failures come as exceptions
     private suspend fun launchWithSplit(
@@ -581,6 +613,7 @@ class RouteStarter(
         cfg: NavigateSplitFlow.Config = NavigateSplitFlow.Config(),
         launch: suspend () -> RouteLaunchOutcome,
     ): RouteLaunchOutcome {
+        lateStart.cancel()
         var launched: RouteLaunchOutcome? = null
         val flow = NavigateSplitFlow(object : NavigateSplitFlow.Env {
             override fun activeSplitPair(): SplitPair? = splitActivePair()
@@ -1067,7 +1100,7 @@ class RouteStarter(
 
     /** Runs [block] on the present Navigator accessibility root and recycles it. */
     private fun withNavigatorRoot(
-        block: (android.view.accessibility.AccessibilityNodeInfo?) -> Boolean,
+        block: (AccessibilityNodeInfo?) -> Boolean,
     ): Boolean {
         val root = SteeringWheelKeyService.instance?.findNavigatorRoot() ?: return false
         return try {
@@ -1075,6 +1108,22 @@ class RouteStarter(
         } finally {
             @Suppress("DEPRECATION")
             runCatching { root.recycle() }
+        }
+    }
+
+    /**
+     * Runs [block] on the roots of every Google Maps window on any display, so Maps is found in a
+     * split pane while another app is in front, and recycles them; empty when it has none.
+     */
+    private fun <T> withGoogleMapsRoots(block: (List<AccessibilityNodeInfo>) -> T): T {
+        val service = SteeringWheelKeyService.instance ?: return block(emptyList())
+        val roots = service.navigatorWindowRoots()?.takeIf { it.isNotEmpty() }
+            ?: listOfNotNull(service.findNavigatorRoot())
+        return try {
+            block(roots.filter { it.packageName?.toString() in NavPackages.GOOGLE_MAPS })
+        } finally {
+            @Suppress("DEPRECATION")
+            roots.forEach { root -> runCatching { root.recycle() } }
         }
     }
 

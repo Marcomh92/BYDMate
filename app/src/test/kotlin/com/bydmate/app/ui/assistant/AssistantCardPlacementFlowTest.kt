@@ -59,12 +59,14 @@ class AssistantCardPlacementFlowTest {
         settings: AssistantSettings,
         geometry: OverlayGeometry,
         displayProfile: CardDisplayProfile,
+        contentHeightPx: Int? = null,
     ): CardWindowLayout = computeAssistantCardLayout(
         CardPlacementRequest(
             geometry = geometry,
             profile = displayProfile,
             kind = VisibleCardKind.ENTITY,
             preferred = settings.cardPosition(),
+            contentHeightPx = contentHeightPx,
         ),
     ) ?: error("no feasible card placement for geometry=$geometry")
 
@@ -81,7 +83,7 @@ class AssistantCardPlacementFlowTest {
         )
         assertTrue(
             "bottom edge outside safe area in $layout for $geometry",
-            layout.yPx + layout.maxHeightPx <= bottomPx,
+            layout.yPx + layout.heightPx <= bottomPx,
         )
     }
 
@@ -109,8 +111,8 @@ class AssistantCardPlacementFlowTest {
         val expected = mapOf(
             AssistantCardPosition.BELOW to CardWindowLayout(700, 666, 640, 518, AssistantCardPosition.BELOW),
             AssistantCardPosition.ABOVE to CardWindowLayout(700, 16, 640, 476, AssistantCardPosition.ABOVE),
-            AssistantCardPosition.LEFT to CardWindowLayout(52, 500, 640, 540, AssistantCardPosition.LEFT),
-            AssistantCardPosition.RIGHT to CardWindowLayout(1008, 500, 640, 540, AssistantCardPosition.RIGHT),
+            AssistantCardPosition.LEFT to CardWindowLayout(52, 104, 640, 1080, AssistantCardPosition.LEFT),
+            AssistantCardPosition.RIGHT to CardWindowLayout(1008, 104, 640, 1080, AssistantCardPosition.RIGHT),
         )
 
         for ((position, want) in expected) {
@@ -132,7 +134,7 @@ class AssistantCardPlacementFlowTest {
     fun `missing unknown and non-string wires place below exactly like the legacy overload`() {
         val legacy = OverlayGeometry(x = 16, pillBottomY = 200, dialogBottomY = 320, screenHeightPx = 1280)
         val legacyLayout = computeAssistantCardLayout(legacy, profile(1000, 1280), VisibleCardKind.ENTITY)
-        assertEquals(CardWindowLayout(16, 328, 480, 576, AssistantCardPosition.BELOW), legacyLayout)
+        assertEquals(CardWindowLayout(16, 328, 480, 936, AssistantCardPosition.BELOW), legacyLayout)
 
         val cases = listOf(
             "absent" to FakeSharedPreferences(),
@@ -152,17 +154,18 @@ class AssistantCardPlacementFlowTest {
     }
 
     @Test
-    fun `infeasible preferred left falls back above without persisting the fallback`() {
+    fun `infeasible preferred left falls back to the roomiest side without persisting the fallback`() {
         val prefs = FakeSharedPreferences()
         val settings = AssistantSettings(prefs)
         settings.setCardPosition(AssistantCardPosition.LEFT)
-        // Anchor at (100,600) on 1000x1000: left is off-screen, above has the largest free area.
+        // Anchor at (100,600) on 1000x1000: left is off-screen; a right card can use 900 px,
+        // more than the 576 px above and the 326 px below.
         val geometry = measuredGeometry(1000, 1000, OverlayRect(100, 600, 200, 50))
         val displayProfile = profile(1000, 1000)
 
         val layout = layoutFor(settings, geometry, displayProfile)
 
-        assertEquals(CardWindowLayout(100, 142, 480, 450, AssistantCardPosition.ABOVE), layout)
+        assertEquals(CardWindowLayout(308, 84, 480, 900, AssistantCardPosition.RIGHT), layout)
         assertWithinSafeArea(layout, geometry)
         assertNoOverlap(layout, geometry)
         // The clamp must not move a zero-offset placement: placement and clamp share margins/gap.
@@ -182,19 +185,19 @@ class AssistantCardPlacementFlowTest {
         settings.setCardPosition(AssistantCardPosition.RIGHT)
         settings.setPillPosition(123, 456)
         val displayProfile = profile(2000, 1200)
-        val base = layoutFor(settings, wideGeometry, displayProfile)
-        assertEquals(CardWindowLayout(1008, 500, 640, 540, AssistantCardPosition.RIGHT), base)
+        val base = layoutFor(settings, wideGeometry, displayProfile, contentHeightPx = 540)
+        assertEquals(CardWindowLayout(1008, 500, 640, 1080, AssistantCardPosition.RIGHT, 540), base)
         val storedBefore = prefs.values
 
         // Two drag ticks as cardDrag accumulates them: in-bounds, then far past the safe corner
         // (max corner (1984-640, 1184-540) = (1344,644); offsets renormalize to (336,144)).
         val first = placeCardLayout(base, wideGeometry, displayProfile, 40f, 20f)
-        assertEquals(CardWindowLayout(1048, 520, 640, 540, AssistantCardPosition.RIGHT), first.layout)
+        assertEquals(CardWindowLayout(1048, 520, 640, 1080, AssistantCardPosition.RIGHT, 540), first.layout)
         val dragged = placeCardLayout(
             base, wideGeometry, displayProfile,
             first.offsetXPx + 1000f, first.offsetYPx + 1000f,
         )
-        assertEquals(CardWindowLayout(1344, 644, 640, 540, AssistantCardPosition.RIGHT), dragged.layout)
+        assertEquals(CardWindowLayout(1344, 644, 640, 1080, AssistantCardPosition.RIGHT, 540), dragged.layout)
         assertEquals(336f, dragged.offsetXPx, 0.001f)
         assertEquals(144f, dragged.offsetYPx, 0.001f)
         assertWithinSafeArea(dragged.layout, wideGeometry)
@@ -207,7 +210,7 @@ class AssistantCardPlacementFlowTest {
         assertEquals(AssistantCardPosition.RIGHT, reloaded.cardPosition())
         assertEquals(123, reloaded.pillX())
         assertEquals(456, reloaded.pillY())
-        assertEquals(base, layoutFor(reloaded, wideGeometry, displayProfile))
+        assertEquals(base, layoutFor(reloaded, wideGeometry, displayProfile, contentHeightPx = 540))
     }
 
     @Test
@@ -239,9 +242,9 @@ class AssistantCardPlacementFlowTest {
         assertEquals(-50, settings.pillY())
 
         // Card placement and a clamped drag against the same geometry leave the pill keys alone.
-        val base = layoutFor(settings, wideGeometry, displayProfile)
+        val base = layoutFor(settings, wideGeometry, displayProfile, contentHeightPx = 540)
         val dragged = placeCardLayout(base, wideGeometry, displayProfile, 1000f, 1000f)
-        assertEquals(CardWindowLayout(1344, 644, 640, 540, AssistantCardPosition.RIGHT), dragged.layout)
+        assertEquals(CardWindowLayout(1344, 644, 640, 1080, AssistantCardPosition.RIGHT, 540), dragged.layout)
         assertEquals(10_000, prefs.getInt(AssistantSettings.KEY_ORB_X_ABS, -1))
         assertEquals(-50, prefs.getInt(AssistantSettings.KEY_ORB_Y, -1))
         assertEquals("right", prefs.getString(AssistantSettings.KEY_CARD_POSITION, null))
@@ -252,7 +255,7 @@ class AssistantCardPlacementFlowTest {
  * Logic Verified: stored preference -> fresh AssistantSettings reload -> preferred-side exact
  * rects for all four positions inside the safe area and clear of pill/dialog; absent, unknown,
  * blank and non-string wires -> BELOW placement identical to the legacy 3-arg overload;
- * infeasible LEFT (via settings) -> best-feasible ABOVE that is clamp-stable at zero offset and
+ * infeasible LEFT (via settings) -> roomiest side (RIGHT) that is clamp-stable at zero offset and
  * never persisted back over the preference; accumulated drag offsets clamp/renormalize through
  * placeCardLayout, reset to the base on a new card, and write neither the card-position nor the
  * pill keys; the saved pill position clamps separately through clampPillPosition while its raw

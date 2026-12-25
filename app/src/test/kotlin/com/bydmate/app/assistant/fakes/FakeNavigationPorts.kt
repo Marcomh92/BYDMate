@@ -60,6 +60,9 @@ class FakeRouteLauncherPort : RouteLauncherPort {
     var previewStopCount: Int = 0
     var previewMode: String? = null
 
+    /** Runs as a launch begins: lets a test capture what was on screen at that moment. */
+    var onLaunch: (() -> Unit)? = null
+
     val launches: MutableList<RouteLaunchRequest> = mutableListOf()
     val resolveQueries: MutableList<String> = mutableListOf()
 
@@ -108,6 +111,7 @@ class FakeRouteLauncherPort : RouteLauncherPort {
     }
 
     override suspend fun launch(request: RouteLaunchRequest): RouteLaunchOutcome {
+        onLaunch?.invoke()
         launches += request
         failure?.let { return RouteLaunchOutcome.Failure(it) }
         val app = request.app?.trim()?.takeIf { it.isNotEmpty() }

@@ -8,6 +8,21 @@ Full releases with APK builds: <https://github.com/AndyShaman/BYDMate/releases>.
 
 ## [Unreleased]
 
+## [5.0.0-fork.4] - 2026-12-25
+
+### Added
+- Voice assistant: tap the picture on a card to see it fullscreen: zoom with two fingers or a double tap, close it with the button or by swiping it away.
+- Voice assistant: a card can be paused so it stays on screen — with the new button next to close, by tapping an empty part of the card, or by scrolling it. Confirmation cards cannot be paused.
+- Voice assistant: the assistant knows the destination of a route you start yourself in Google Maps from a route preview or a place page. When it is not sure, it says the destination is unknown. Needs the accessibility service.
+
+### Changed
+- Voice assistant: cards fit their content, may be up to twice as tall as before, and scroll when the text is longer. The title and the buttons stay in place.
+- Voice assistant: a card closes before its navigation or call starts, whether you tap the button or ask by voice.
+- Voice assistant: cards and the fullscreen picture get out of the way while the parking camera is on; confirmation cards stay visible.
+
+### Fixed
+- Google Maps trips with several stops (native mode): the app presses Start itself, also when Maps takes longer to calculate the route, and does not press it on another trip that is still on screen.
+
 ## [5.0.0-fork.3] - 2026-12-24
 
 ### Added

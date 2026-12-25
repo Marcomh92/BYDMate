@@ -3,6 +3,7 @@ package com.bydmate.app.assistant.stage
 import com.bydmate.app.assistant.capabilities.DialRequest
 import com.bydmate.app.assistant.cards.CardSpec
 import com.bydmate.app.assistant.core.VisibleCard
+import com.bydmate.app.assistant.core.VisibleCardKind
 
 /** Why the Stage dropped a staged card that never became visible (Section 4.10). */
 enum class SurfaceDropReason(val wire: String) {
@@ -85,6 +86,10 @@ sealed interface SurfaceEvent {
 
 /** Model-facing event lines the Stage produces that have no factory in `ConversationEvents` (Appendix B). */
 internal object StageEvents {
+    /** `card kN (<kind>) closed for the action`: a tool started a route or claimed a call. */
+    fun cardClosedForAction(cardId: String, kind: VisibleCardKind): String =
+        "card $cardId (${kind.wire}) closed for the action"
+
     /** `call to <name> failed: <reason>`: the dial after the announcement failed. */
     fun callFailed(request: DialRequest, reason: String): String =
         "call to ${oneLine(request.name)} failed: ${oneLine(reason)}"

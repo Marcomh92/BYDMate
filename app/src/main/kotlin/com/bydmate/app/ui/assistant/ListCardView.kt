@@ -30,8 +30,9 @@ import com.bydmate.app.ui.theme.BydTheme
 
 /**
  * List card template: the question title and 2–4 numbered rows (Section 4.11). Ref rows show the
- * app-written name and optional detail line; option rows show their text on up to two lines. The
- * whole row is the touch target (at least 76 dp high) and reports the tapped row.
+ * app-written name (up to two lines) and optional detail (up to three); option rows show their
+ * text on up to four lines. The whole row is the touch target (at least 76 dp high) and reports
+ * the tapped row. The rows scroll when they exceed the card's height.
  */
 @Composable
 internal fun ListCardView(
@@ -42,6 +43,7 @@ internal fun ListCardView(
     onRowTap: (ListCardRow) -> Unit,
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
+    hooks: CardFrameHooks = CardFrameHooks(),
 ) {
     CardFrame(
         title = card.title,
@@ -50,6 +52,7 @@ internal fun ListCardView(
         strings = strings,
         onClose = onClose,
         modifier = modifier,
+        hooks = hooks,
     ) {
         Spacer(Modifier.height(CardDimens.TitleBodyGap))
         Column(verticalArrangement = Arrangement.spacedBy(CardDimens.RowGap)) {
@@ -102,7 +105,7 @@ private fun ListCardRowView(row: ListCardRow, onClick: () -> Unit) {
                         text = row.name,
                         style = CardType.Primary,
                         color = colors.textPrimary,
-                        maxLines = 1,
+                        maxLines = LIST_NAME_MAX_LINES,
                         overflow = TextOverflow.Ellipsis,
                     )
                     row.secondary?.takeIf { it.isNotBlank() }?.let { secondary ->
@@ -110,7 +113,7 @@ private fun ListCardRowView(row: ListCardRow, onClick: () -> Unit) {
                             text = secondary,
                             style = CardType.Secondary,
                             color = colors.textSecondary,
-                            maxLines = 1,
+                            maxLines = LIST_SECONDARY_MAX_LINES,
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
@@ -120,7 +123,7 @@ private fun ListCardRowView(row: ListCardRow, onClick: () -> Unit) {
                         text = row.text,
                         style = CardType.Primary,
                         color = colors.textPrimary,
-                        maxLines = 2,
+                        maxLines = LIST_OPTION_MAX_LINES,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
@@ -128,3 +131,7 @@ private fun ListCardRowView(row: ListCardRow, onClick: () -> Unit) {
         }
     }
 }
+
+private const val LIST_NAME_MAX_LINES = 2
+private const val LIST_SECONDARY_MAX_LINES = 3
+private const val LIST_OPTION_MAX_LINES = 4

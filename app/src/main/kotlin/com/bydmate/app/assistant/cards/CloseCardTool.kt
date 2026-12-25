@@ -1,5 +1,6 @@
 package com.bydmate.app.assistant.cards
 
+import com.bydmate.app.assistant.capabilities.capabilityScope
 import com.bydmate.app.assistant.tools.AvailabilityContext
 import com.bydmate.app.assistant.tools.Tool
 import com.bydmate.app.assistant.tools.ToolAutomation
@@ -21,10 +22,12 @@ enum class CloseCardStatus {
  * `close_card`: closes the visible card and skips the automatic default card for this turn
  * (Sections 4.7 and 4.11; Appendix A).
  *
- * The call only records the request on the conversation's [CardStager]
- * ([CardStager.closeVisibleCard]): the TurnRunner closes the visible card on the Stage for this
- * turn ([CardStager.isCloseRequested]) and passes the suppression to [DefaultCardPolicy]
- * ([CardStager.isDefaultCardSuppressed]). Success is `{"ok":true,"status":"closed"}`.
+ * The card on screen closes while the tool runs, through the turn's
+ * [com.bydmate.app.assistant.core.VisibleCardCloser], so a following action finds it gone. The
+ * request is recorded on the conversation's [CardStager] ([CardStager.closeVisibleCard]), which
+ * passes the suppression to [DefaultCardPolicy] and keeps a close for the turn's reply when one is
+ * still due (a confirmation card, or a card staged earlier in this turn). Success is
+ * `{"ok":true,"status":"closed"}`.
  *
  * The card stager is read from the [ToolContext] attachment [CardAttachments.CARDS]. The tool is
  * unavailable while cards are off ([availability]).
@@ -50,7 +53,8 @@ class CloseCardTool(
 
     override suspend fun execute(args: ValidatedArgs, ctx: ToolContext): ToolResult {
         val stager = ctx.cardStager() ?: return ToolResult.internalError()
-        stager.closeVisibleCard()
+        val appliedNow = ctx.capabilityScope()?.screenCards?.closeForRequest() == true
+        stager.closeVisibleCard(appliedNow)
         return ToolResult.ok(CloseCardStatus.CLOSED)
     }
 }

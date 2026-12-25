@@ -1,6 +1,7 @@
 package com.bydmate.app.ui.overlay
 
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -8,6 +9,10 @@ import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -29,6 +34,47 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.bydmate.app.ui.theme.BydTheme
+
+/**
+ * The 64 dp pause toggle beside [CardCloseRing]: a pause glyph while the countdown runs and an
+ * accent play glyph once the driver paused it ([isPaused]). Pressed and focused looks match the
+ * close ring.
+ */
+@Composable
+internal fun CardPauseButton(
+    isPaused: Boolean,
+    contentDescription: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = BydTheme.colors
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    var focused by remember { mutableStateOf(false) }
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = modifier
+            .size(64.dp)
+            .then(if (focused) Modifier.border(3.dp, colors.accentGreen, CircleShape) else Modifier)
+            .onFocusChanged { focused = it.isFocused }
+            .clickable(interactionSource = interaction, indication = null, role = Role.Button, onClick = onClick)
+            .semantics { this.contentDescription = contentDescription },
+    ) {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .size(48.dp)
+                .then(if (pressed) Modifier.background(colors.accentGreenBg, CircleShape) else Modifier),
+        ) {
+            Icon(
+                imageVector = if (isPaused) Icons.Filled.PlayArrow else Icons.Filled.Pause,
+                contentDescription = null,
+                tint = if (isPaused) colors.accentGreen else colors.textSecondary,
+                modifier = Modifier.size(28.dp),
+            )
+        }
+    }
+}
 
 /**
  * The 64 dp dismiss target of an assistant v3 card: a 22 sp close glyph inside a 48 dp progress

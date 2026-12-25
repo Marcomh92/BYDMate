@@ -13,6 +13,10 @@ import kotlin.math.roundToInt
  * provenance: when two lanes merge into one record, the last merging lane owns the label while the
  * fields remain independently optional). Fields from two apps are never mixed because guidance
  * family switching clears the previous route.
+ *
+ * [replacedRouteStartedMs] is set when the driver started this route from a Google Maps screen over
+ * a running one: the time the replaced route's guidance began, else 0. A route the app tracks that
+ * started at or before it is no longer the one being driven.
  */
 data class NavRouteFacts(
     val destination: String = "",
@@ -21,6 +25,7 @@ data class NavRouteFacts(
     val arrivalTime: String = "",
     val source: String = "",
     val updatedAtMs: Long = 0L,
+    val replacedRouteStartedMs: Long = 0L,
 ) {
     /** True when at least one route fact is known. */
     val hasData: Boolean

@@ -36,10 +36,12 @@ import java.util.Locale
  * Google Maps plans, and [GooglePlanCommit] owns the plan records written into
  * [NavigationStateStore], so the starter stays a single dispatcher over its helpers (PAT-009).
  */
+@Suppress("TooManyFunctions") // one small step per function of the two multi-stop strategies
 internal class GoogleRoutePlan(
     private val state: NavigationStateStore,
     private val nowMs: () -> Long,
     private val host: GoogleRoutePlanHost,
+    private val lateStart: GoogleStartPresser,
 ) {
 
     private val plans = GooglePlanCommit(state, nowMs, host)
@@ -148,9 +150,9 @@ internal class GoogleRoutePlan(
      * presses Google Maps' Start button. A confirmed guidance returns
      * [RouteLaunchOutcome.Started] with `mode = "native"` and the plan recorded; a missed press
      * or unconfirmed start returns [RouteLaunchOutcome.PreviewShown] with the plan recorded and
-     * a preview deadline, never a failure. A launch that never showed the preview (not
-     * installed, refused, URL too long) keeps its typed [RouteLaunchOutcome.Failure] and writes
-     * no plan.
+     * a preview deadline, never a failure, and leaves [GoogleStartPresser] pressing Start. A
+     * launch that never showed the preview (not installed, refused, URL too long) keeps its typed
+     * [RouteLaunchOutcome.Failure] and writes no plan.
      */
     suspend fun nativeStart(
         provider: NavigationProvider,
@@ -203,6 +205,7 @@ internal class GoogleRoutePlan(
                     ),
                     deadlineMs,
                 )
+                lateStart.watch(preview.lateStart)
                 RouteLaunchOutcome.PreviewShown(
                     provider = GOOGLE_MAPS_PROVIDER_NAME,
                     destination = destination.label,
@@ -259,8 +262,16 @@ internal class GoogleRoutePlan(
         /** Google guidance became active within the confirm window; [outcome] is the success result. */
         data class Confirmed(val outcome: RouteLaunchOutcome, val startedAtMs: Long) : NativePreview
 
-        /** The preview is on screen with [stopCount] intermediate stops, but guidance was not confirmed. */
-        data class Shown(val stopCount: Int, val startedAtMs: Long) : NativePreview
+        /**
+         * The preview is on screen with [stopCount] intermediate stops, but guidance was not
+         * confirmed; [lateStart] is what [GoogleStartPresser] goes on with once the plan is
+         * recorded.
+         */
+        data class Shown(
+            val stopCount: Int,
+            val startedAtMs: Long,
+            val lateStart: GoogleStartPresser.Launch,
+        ) : NativePreview
     }
 
     /**
@@ -427,6 +438,7 @@ internal class GoogleRoutePlan(
                     ),
                     deadlineMs,
                 )
+                lateStart.watch(preview.lateStart)
                 RouteLaunchOutcome.PreviewShown(
                     provider = GOOGLE_MAPS_PROVIDER_NAME,
                     destination = finalLabel,
@@ -442,7 +454,10 @@ internal class GoogleRoutePlan(
      * (`GoogleMapsUris.route` with `startGuidance = false`: all stops shown, no `dir_action`)
      * and presses Start through the split-aware flow with the Google start-button seams. The
      * flow receives [deadlineMs] so all its waits are clamped to the tool budget with the
-     * restore reserve kept free.
+     * restore reserve kept free. A preview already on screen does not fail the launch: Maps
+     * replaces it in place, so the flow waits for its header to change. An unchanged header is
+     * pressed only when that preview was of this same trip, after
+     * [GoogleStartPresser.STALE_SETTLE_MS].
      *
      * The confirmation window of [AssistantBudgets.NATIVE_START_CONFIRM_MS] is measured from
      * the actual Start-button press, captured through [NavigateSplitFlow.Config.onGoPressed]
@@ -466,22 +481,35 @@ internal class GoogleRoutePlan(
         buildOutcome: (dropped: Int) -> RouteLaunchOutcome,
     ): NativePreview {
         val confirmCapMs = postLaunchBudgetMs(nowMs, deadlineMs, AssistantBudgets.NATIVE_START_CONFIRM_MS)
+        val isSameTrip = isShownPreviewOf(waypoints + destinationRouting)
         var launched: RouteLaunchOutcome? = null
         var launchStartedAtMs = 0L
         var pressedAtMs: Long? = null
         var shownStops = waypoints.size
+        var hold: GoogleStartPresser.PreviewHold? = null
+        var generation = lateStart.generation
         val flowOutcome = host.previewLaunch(
             NavigateSplitFlow.Config(
                 buttonTimeoutMs = confirmCapMs,
                 deadlineMs = deadlineMs,
                 onGoPressed = { pressedAtMs = it },
+                staleSettle = NavigateSplitFlow.StaleSettle(
+                    settleMs = GoogleStartPresser.STALE_SETTLE_MS,
+                    acceptsUnchanged = isSameTrip,
+                ) {
+                    isReplacedPreview(hold?.staleKey)
+                },
+                isButtonHeld = { lateStart.isHeld(hold) },
             ),
         ) {
             val built = GoogleMapsUris.route(destinationRouting, waypoints, startGuidance = false)
                 ?: return@previewLaunch RouteLaunchOutcome.Failure(RouteLaunchFailure.FAILED)
+            generation = lateStart.generation
+            val staleKey = lateStart.previewKey()
             val failure = host.launchUri(built.url)
             if (failure != null) return@previewLaunch failure
             launchStartedAtMs = nowMs()
+            hold = GoogleStartPresser.PreviewHold(launchStartedAtMs, staleKey, isSameTrip)
             shownStops = built.usedWaypoints.size
             val outcome = buildOutcome(built.droppedWaypoints)
             launched = outcome
@@ -491,17 +519,34 @@ internal class GoogleRoutePlan(
             flowOutcome as? RouteLaunchOutcome.Failure ?: RouteLaunchOutcome.Failure(RouteLaunchFailure.FAILED),
         )
         if (claimed is RouteLaunchOutcome.Failure) return NativePreview.Failed(claimed)
+        val shown = NativePreview.Shown(
+            shownStops,
+            launchStartedAtMs,
+            GoogleStartPresser.Launch(
+                generation,
+                hold ?: GoogleStartPresser.PreviewHold(launchStartedAtMs, staleKey = null),
+                pressedAtMs,
+            ),
+        )
         if (flowOutcome is RouteLaunchOutcome.Failure) {
             Log.i(TAG, "native preview: start not confirmed (${flowOutcome.reason})")
-            return NativePreview.Shown(shownStops, launchStartedAtMs)
+            return shown
         }
         val confirmed = awaitGoogleGuidance(host, nowMs, deadlineMs, pressedAtMs ?: launchStartedAtMs)
         Log.i(TAG, "native preview: stopCount=$shownStops confirmed=$confirmed")
-        return if (confirmed) {
-            NativePreview.Confirmed(claimed, launchStartedAtMs)
-        } else {
-            NativePreview.Shown(shownStops, launchStartedAtMs)
-        }
+        return if (confirmed) NativePreview.Confirmed(claimed, launchStartedAtMs) else shown
+    }
+
+    /** True when the tracked plan is a still unconfirmed preview of exactly [stops], in order. */
+    private fun isShownPreviewOf(stops: List<String>): Boolean {
+        val plan = state.current()?.takeIf { it.previewDeadlineMs != null } ?: return false
+        return (listOfNotNull(plan.currentTarget) + plan.remainingStops).map { it.routingText } == stops
+    }
+
+    /** True once the preview on screen reads differently from [staleKey], the one before the launch. */
+    private fun isReplacedPreview(staleKey: String?): Boolean {
+        val key = lateStart.previewKey()
+        return staleKey != null && key != null && key != staleKey
     }
 
     private companion object {
@@ -810,7 +855,7 @@ private suspend fun awaitGoogleGuidance(
 }
 
 /** True when the hub holds Google Maps guidance evidence updated at or after [sinceMs]. */
-private fun isGoogleGuidanceSince(nowMs: () -> Long, sinceMs: Long): Boolean {
+internal fun isGoogleGuidanceSince(nowMs: () -> Long, sinceMs: Long): Boolean {
     val hub = NavGuidanceHub.snapshot(nowMs())
     return hub.guidanceSeenSince(NavGuidanceHub.GuidanceFamily.GOOGLE, NavGuidanceHub.activeFamily(), sinceMs)
 }

@@ -3382,6 +3382,9 @@
 
     <!-- Assistant v3 cards (P2-U3): template labels, RU + EN only. Never prefix these with card_: that namespace is guarded. -->
     <string name="assistant_card_close" tools:ignore="MissingTranslation">Закрыть карточку</string>
+    <string name="assistant_card_pause" tools:ignore="MissingTranslation">Не закрывать карточку</string>
+    <string name="assistant_card_resume" tools:ignore="MissingTranslation">Возобновить отсчёт</string>
+    <string name="assistant_card_open_image" tools:ignore="MissingTranslation">Открыть изображение на весь экран</string>
     <string name="assistant_card_list_which_one" tools:ignore="MissingTranslation">Какой вариант?</string>
     <string name="assistant_card_action_navigate" tools:ignore="MissingTranslation">Маршрут</string>
     <string name="assistant_card_action_add_stop" tools:ignore="MissingTranslation">Добавить стоп</string>

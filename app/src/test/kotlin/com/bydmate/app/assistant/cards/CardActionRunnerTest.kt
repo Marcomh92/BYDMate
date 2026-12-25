@@ -31,6 +31,10 @@ class CardActionRunnerTest {
 
     private enum class NavStatus { STARTED, STOP_ADDED, MULTIPLE, PREVIEW_SHOWN }
 
+    private enum class ReminderStatus { DONE }
+
+    private enum class PendingStatus { NEEDS_CONFIRMATION }
+
     private lateinit var harness: P2Harness
 
     @Before
@@ -105,6 +109,181 @@ class CardActionRunnerTest {
         val card = harness.surface.shownCards.filterIsInstance<ConfirmationCard>().single()
         harness.speech.lastHandle().fireEnd(0)
         return card
+    }
+
+    /** Puts [card] on screen without any turn, so no conversation is created by it. */
+    private fun putOnScreen(target: P2Harness, card: CardSpec) {
+        assertTrue(target.stage.showHeldCard(card))
+        assertEquals(card.id, target.stage.visibleCard()?.id)
+    }
+
+    @Test
+    fun `entity button tap has closed the card when the tool runs, on success and on failure`() {
+        listOf(null, RouteLaunchFailure.LAUNCH_FAILED).forEach { failure ->
+            val target = P2Harness()
+            try {
+                target.bridge.attachSession(target.port)
+                val ref = target.seedPlace("Albert Heijn Damrak", phone = null)
+                val button = EntityCardButton("Navigate", CardAction.Navigate(ref))
+                val card = entityCard("k1", ref, listOf(button))
+                putOnScreen(target, card)
+                var hiddenAtLaunch: List<Pair<String, CardHideReason>>? = null
+                target.ports.routeLauncher.failure = failure
+                target.ports.routeLauncher.onLaunch = { hiddenAtLaunch = target.surface.hidden.toList() }
+                target.llm.enqueueText("I could not start the route.")
+
+                target.runner.onEntityButtonTapped(card, button)
+
+                P2Harness.awaitTrue { hiddenAtLaunch != null }
+                assertEquals("failure=$failure", listOf("k1" to CardHideReason.ACTION), hiddenAtLaunch)
+            } finally {
+                target.close()
+            }
+        }
+    }
+
+    @Test
+    fun `entity button tap without a live conversation still closes the card and runs nothing`() {
+        val ref = com.bydmate.app.assistant.entities.EntityRef.of(
+            com.bydmate.app.assistant.entities.EntityKind.PLACE,
+            1,
+        )
+        val button = EntityCardButton("Navigate", CardAction.Navigate(ref))
+        val card = entityCard("k1", ref, listOf(button))
+        putOnScreen(harness, card)
+
+        harness.runner.onEntityButtonTapped(card, button)
+
+        assertEquals(listOf("k1" to CardHideReason.ACTION), harness.surface.hidden.toList())
+        assertTrue(harness.ports.routeLauncher.launches.isEmpty())
+        assertEquals(0, harness.llm.requestCount)
+    }
+
+    @Test
+    fun `info say button has closed the card when its turn starts`() {
+        val card = InfoCard("k1", "Battery", buttons = listOf(InfoCardButton("Details", "Tell me more")))
+        putOnScreen(harness, card)
+        var hiddenAtRequest: List<Pair<String, CardHideReason>>? = null
+        harness.llm.onExhausted = {
+            hiddenAtRequest = harness.surface.hidden.toList()
+            com.bydmate.app.assistant.testkit.ScriptedResponse.text("OK.")
+        }
+
+        harness.runner.onInfoButtonTapped(card, card.buttons.single())
+
+        P2Harness.awaitTrue { hiddenAtRequest != null }
+        assertEquals(listOf("k1" to CardHideReason.ACTION), hiddenAtRequest)
+    }
+
+    @Test
+    fun `pause toggle and image viewer hold the card without interrupting the speaking reply`() {
+        val ref = harness.seedPlace("Albert Heijn Damrak", phone = null)
+        harness.llm.enqueue {
+            text("Here is the place.")
+            toolCall("show_card", """{"ref":"${ref.value}"}""")
+        }
+        harness.port.say("Show Albert Heijn.")
+        P2Harness.awaitTrue { harness.speech.handles.isNotEmpty() }
+        harness.speech.lastHandle().fireStart(0)
+        P2Harness.awaitTrue { harness.surface.shownCards.any { it is EntityCard } }
+        val card = harness.surface.shownCards.filterIsInstance<EntityCard>().single()
+        val stopsBefore = harness.speech.stopCalls
+
+        harness.runner.onPauseToggled(card, true)
+        assertTrue(harness.surface.countdowns.last().second.pausedByDriver)
+        harness.runner.onImageViewerChanged(card, true)
+        harness.runner.onPauseToggled(card, false)
+
+        assertTrue("the open viewer still holds", harness.surface.countdowns.last().second.paused)
+        assertEquals(stopsBefore, harness.speech.stopCalls)
+        assertTrue(harness.stage.drainEvents().isEmpty())
+    }
+
+    @Test
+    fun `pause toggle and image viewer are not refused while a tap is in flight`() {
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val slowNavigate = fakeTool("navigate", schema = ToolSchema { string("to") }) {
+            handler = { _, _ ->
+                entered.complete(Unit)
+                release.await()
+                ToolResult.ok(NavStatus.STARTED)
+            }
+        }
+        val slow = P2Harness(navigateTool = slowNavigate)
+        try {
+            slow.bridge.attachSession(slow.port)
+            val ref = slow.seedPlace("Albert Heijn Damrak", phone = null)
+            val button = EntityCardButton("Navigate", CardAction.Navigate(ref))
+            slow.runner.onEntityButtonTapped(entityCard("k1", ref, listOf(button)), button)
+            P2Harness.awaitTrue { entered.isCompleted }
+            val info = InfoCard("k2", "Battery")
+            putOnScreen(slow, info)
+
+            slow.runner.onPauseToggled(info, true)
+            assertTrue(slow.surface.countdowns.last().second.pausedByDriver)
+            slow.runner.onImageViewerChanged(info, true)
+
+            assertEquals(0, slow.port.tapIgnoredCount)
+            release.complete(Unit)
+        } finally {
+            slow.close()
+        }
+    }
+
+    @Test
+    fun `reminder button success closes the voice session and starts no model turn`() {
+        val reminders = fakeTool(
+            "reminders",
+            schema = ToolSchema {
+                string("action")
+                string("ref")
+            },
+        ) {
+            handler = { _, _ -> ToolResult.ok(ReminderStatus.DONE) }
+        }
+        val target = P2Harness(replacedTools = listOf(reminders))
+        try {
+            target.bridge.attachSession(target.port)
+            target.conversation()
+            val ref = com.bydmate.app.assistant.entities.EntityRef.of(
+                com.bydmate.app.assistant.entities.EntityKind.REMINDER,
+                1,
+            )
+            val button = EntityCardButton("Done", CardAction.Reminder(ref, ReminderAction.DONE))
+
+            target.runner.onEntityButtonTapped(entityCard("k1", ref, listOf(button)), button)
+
+            P2Harness.awaitTrue { target.port.listeningOutputs.any { it is ListeningOutput.Close } }
+            assertTrue(reminders.wasExecuted)
+            assertEquals(0, target.llm.requestCount)
+        } finally {
+            target.close()
+        }
+    }
+
+    @Test
+    fun `call returning ok without starting gets a CARD_ACTION turn and no announcement`() {
+        val call = fakeTool("call", schema = ToolSchema { string("ref") }) {
+            handler = { _, _ -> ToolResult.ok(PendingStatus.NEEDS_CONFIRMATION) }
+        }
+        val target = P2Harness(replacedTools = listOf(call))
+        try {
+            target.bridge.attachSession(target.port)
+            val ref = target.seedPlace("Albert Heijn Damrak", phone = "+31 20 555 0102")
+            val button = EntityCardButton("Call", CardAction.Call(ref))
+            target.llm.enqueueText("Please confirm the call.")
+
+            target.runner.onEntityButtonTapped(entityCard("k1", ref, listOf(button)), button)
+
+            P2Harness.awaitTrue { target.llm.requestCount > 0 }
+            assertTrue(target.lastRequestText().contains("driver_action"))
+            assertTrue(target.lastRequestText().contains("failed: needs_confirmation"))
+            assertTrue(target.dialerRequests.isEmpty())
+            assertFalse(target.speech.allTexts().any { it.contains("Calling") })
+        } finally {
+            target.close()
+        }
     }
 
     @Test

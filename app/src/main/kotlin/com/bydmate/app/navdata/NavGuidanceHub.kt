@@ -31,7 +31,11 @@ import com.bydmate.app.diagnostics.TraceArea
  *    route marked stale for [STALE_ROUTE_MS]; [forgetRoute] drops it once an end was decided and
  *    ignores evidence stamped at or before that moment; the removal stamp
  *    ([noteNotificationRemoved]) records that a family's guidance notification is gone, the
- *    end signal for the route watcher.
+ *    end signal for the route watcher;
+ *  - a Google route's destination is not part of its guidance: it is captured from the screen
+ *    before it ([GoogleDestinationTracker]) and laid over the facts on read, never stored in them.
+ *    It outlives silence and ends with the route (notification removed, [forgetRoute], a Yandex
+ *    route, a new start). A destination a source reports itself wins.
  *
  *  A route's start and end are one HUD trace line each, the end followed by one route-summary
  *  line of [NavRouteStats] counters: reads and frames are counted, never traced one by one. */
@@ -120,6 +124,7 @@ object NavGuidanceHub {
     private var notificationRemovedFamily: GuidanceFamily? = null
     @Volatile private var lastA11yMs = 0L
     private var lastNotifMs = 0L
+    private val destinations = GoogleDestinationTracker()
     private val stats = NavRouteStats()
     private var a11yBlindNow = false
     /** The last genuine next street, apart from the displayed road a current-street fallback
@@ -215,8 +220,46 @@ object NavGuidanceHub {
             if (!s.active) family = null
             current = s
         }
-        return s
+        if (family != GuidanceFamily.GOOGLE || (!s.active && !s.routeFacts.hasData)) return s
+        return s.copy(routeFacts = withCapturedDestination(s.routeFacts, nowMs))
     }
+
+    /** [facts] with the captured Google destination, unless a source reported one itself. */
+    private fun withCapturedDestination(facts: NavRouteFacts, nowMs: Long): NavRouteFacts = facts.copy(
+        destination = facts.destination.ifBlank { destinations.destination(nowMs) },
+        replacedRouteStartedMs = destinations.replacedRouteStartedMs(nowMs),
+    )
+
+    /**
+     * A Google Maps screen shows [destination]: a directions preview with [stops] destinations, or
+     * a place page when [isPreview] is false. A candidate only, see [GoogleDestinationTracker].
+     */
+    @Synchronized
+    fun sightGoogleDestination(
+        destination: String,
+        nowMs: Long = System.currentTimeMillis(),
+        stops: Int = 1,
+        isPreview: Boolean = true,
+    ) {
+        destinations.sight(destination, nowMs, stops, isPreview)
+    }
+
+    /** The driver clicked a Start control in Google Maps. */
+    @Synchronized
+    fun noteGoogleStart(nowMs: Long = System.currentTimeMillis()) {
+        destinations.startClicked(nowMs)
+    }
+
+    /** The app launched a guided Google route; a null [destination] means it has no readable name. */
+    @Synchronized
+    fun noteGoogleLaunch(destination: String?, nowMs: Long = System.currentTimeMillis()) {
+        destinations.launched(GoogleMapsDestinationReader.sanitize(destination.orEmpty()), nowMs)
+    }
+
+    /** True while a Google route with guidance or facts has not ended. */
+    @Synchronized
+    fun isGoogleRouteEstablished(nowMs: Long = System.currentTimeMillis()): Boolean =
+        destinations.isEstablished(nowMs)
 
     /** Which navigator family currently owns the hub snapshot, or null when none is active. */
     @Synchronized
@@ -242,7 +285,12 @@ object NavGuidanceHub {
             return ReportedRoute(s.routeFacts, family ?: lastRouteFamily, isStale = false)
         }
         if (lastRouteSeenMs <= 0L || nowMs - lastRouteSeenMs > STALE_ROUTE_MS) return null
-        return ReportedRoute(lastRouteFacts, lastRouteFamily, isStale = true)
+        val facts = if (lastRouteFamily == GuidanceFamily.GOOGLE) {
+            withCapturedDestination(lastRouteFacts, nowMs)
+        } else {
+            lastRouteFacts
+        }
+        return ReportedRoute(facts, lastRouteFamily, isStale = true)
     }
 
     /** When [forFamily]'s route was last seen (active guidance or facts), 0 when it never was or was forgotten. */
@@ -263,6 +311,7 @@ object NavGuidanceHub {
     fun noteNotificationRemoved(forFamily: GuidanceFamily, nowMs: Long = System.currentTimeMillis()) {
         notificationRemovedFamily = forFamily
         notificationRemovedMs = nowMs
+        if (forFamily == GuidanceFamily.GOOGLE) destinations.notificationRemoved(nowMs)
     }
 
     /** Drops the remembered route after its end was decided, so the same route is not reported or ended twice. */
@@ -271,6 +320,7 @@ object NavGuidanceHub {
         routeForgottenMs = nowMs
         lastRouteSeenMs = 0L
         lastRouteFacts = NavRouteFacts()
+        destinations.routeEnded()
     }
 
     /** Remembers the newest route evidence of [s] (not older than the last [forgetRoute]). */
@@ -323,6 +373,7 @@ object NavGuidanceHub {
         // A facts-only read from another family must never deactivate/reset an active route.
         if (existingFamily != null && existingFamily != family && current.active) return
         switchFamily(family, nowMs)
+        if (family == GuidanceFamily.GOOGLE) destinations.routeEvidence(nowMs, facts.remainingDistanceMeters)
         current = current.copy(routeFacts = mergeRouteFacts(current.routeFacts, facts, nowMs))
     }
 
@@ -353,6 +404,7 @@ object NavGuidanceHub {
         factsSource: String,
     ) {
         switchFamily(targetFamily, nowMs)
+        noteGoogleGuidance(data, targetFamily, nowMs)
         val prev = dropOnDistanceJump(
             dropOnStreetChange(current, data.maneuverGaode, if (data.roadIsNextStreet) data.road else "", source),
             data.maneuverGaode, data.distanceMeters, source, nowMs,
@@ -386,6 +438,12 @@ object NavGuidanceHub {
             lastA11yUndescribed = data.maneuverUndescribed
             noteNotifManeuverLane()
         }
+    }
+
+    private fun noteGoogleGuidance(data: NavGuidance, targetFamily: GuidanceFamily, nowMs: Long) {
+        if (targetFamily != GuidanceFamily.GOOGLE) return
+        val remainingMeters = data.routeFacts.remainingDistanceMeters.takeIf { it > 0 } ?: data.totalDistMeters
+        destinations.routeEvidence(nowMs, remainingMeters)
     }
 
     private fun withDerivedFacts(
@@ -423,6 +481,7 @@ object NavGuidanceHub {
     private fun switchFamily(target: GuidanceFamily, nowMs: Long) {
         val old = family
         if (old == target) return
+        if (target == GuidanceFamily.YANDEX) destinations.routeEnded()
         if (old != null) {
             val prev = current
             if (prev.active) {
@@ -624,6 +683,7 @@ object NavGuidanceHub {
         maneuverExpiryArmed = true
         val s = current
         if (!s.active || nowMs - s.lastUpdateMs > ACTIVE_TIMEOUT_MS) return
+        if (family == GuidanceFamily.GOOGLE) destinations.routeEvidence(nowMs)
         stats.kept++
         stats.refreshed(nowMs - s.lastUpdateMs)
         current = s.copy(lastUpdateMs = nowMs)
@@ -735,6 +795,7 @@ object NavGuidanceHub {
         lastA11yUndescribed = false
         notifManeuverLane = false
         family = null
+        destinations.reset()
         stats.reset(0L)
     }
 

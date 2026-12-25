@@ -5,11 +5,15 @@ import android.content.ComponentName
 import android.content.Intent
 import android.content.IntentFilter
 import androidx.test.core.app.ApplicationProvider
+import com.bydmate.app.navdata.NavGuidanceHub
 import com.bydmate.app.navdata.NavPackages
+import com.bydmate.app.navdata.NavRouteFacts
 import kotlinx.coroutines.test.runTest
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -35,6 +39,43 @@ class GoogleMapsNavigationProviderTest {
     }
     private val state = NavigationStateStore()
     private val provider = GoogleMapsNavigationProvider(launcher, state, googlePackages)
+
+    @Before @After fun resetHub() = NavGuidanceHub.reset()
+
+    /** The destination the hub reports for the Google route once evidence arrives at [atMs]. */
+    private fun hubDestination(atMs: Long): String {
+        NavGuidanceHub.updateRouteFacts(
+            NavRouteFacts(remainingDistanceMeters = 3_000),
+            NavGuidanceHub.GuidanceFamily.GOOGLE,
+            nowMs = atMs,
+        )
+        return NavGuidanceHub.snapshot(atMs).routeFacts.destination
+    }
+
+    @Test fun `a guided launch reports its destination and a coordinate launch replaces it with unknown`() = runTest {
+        install(NavPackages.GOOGLE_MAPS_MICROG)
+        provider.nowMs = { 100_000L }
+        provider.execute(NavigationCommand.Start("Dam 1", emptyList()))
+        assertEquals("Dam 1", hubDestination(101_000L))
+
+        provider.nowMs = { 200_000L }
+        provider.execute(NavigationCommand.Start("55.75,37.62", emptyList()))
+
+        assertEquals("", hubDestination(201_000L))
+    }
+
+    @Test fun `a refused launch reports no destination`() = runTest {
+        install(NavPackages.GOOGLE_MAPS_MICROG)
+        provider.nowMs = { 100_000L }
+        provider.execute(NavigationCommand.Start("Dam 1", emptyList()))
+        assertEquals("Dam 1", hubDestination(101_000L))
+        accept = { false }
+
+        provider.nowMs = { 200_000L }
+        provider.execute(NavigationCommand.Start("Centraal", emptyList()))
+
+        assertEquals("Dam 1", hubDestination(201_000L))
+    }
 
     @Test fun `start with both variants installed launches the microG build`() = runTest {
         install(NavPackages.GOOGLE_MAPS_MICROG)

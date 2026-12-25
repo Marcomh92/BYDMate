@@ -1341,7 +1341,7 @@ class AssistantVoiceBridge @Inject constructor(
                 cancelProposal(binding)
                 emitConfirmation(binding, expired = false)
             }
-            CardHideReason.CLOSED, CardHideReason.PICKED, CardHideReason.REPLACED,
+            CardHideReason.CLOSED, CardHideReason.ACTION, CardHideReason.PICKED, CardHideReason.REPLACED,
             CardHideReason.SESSION_ENDED, CardHideReason.SURFACE_DISMISSED ->
                 cancelProposal(binding)
         }

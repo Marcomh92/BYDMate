@@ -516,6 +516,236 @@ class StageTest {
         assertEquals(listOf("k1"), hiddenIds(f))
     }
 
+    // --- Driver pause, image viewer, action close ---
+
+    /** Shows [card] with speech off (counting at once) and returns the fixture. */
+    private fun countingCard(card: com.bydmate.app.assistant.cards.CardSpec = entityCard()): Fixture {
+        val f = Fixture()
+        f.speech.enabled = false
+        val token = f.stage.onTurnStarted(TurnOrigin.VOICE)
+        f.stage.onTurnOutput(f.output(surfaces = listOf(SurfaceRequest.Show(card, SurfaceAnchor.FINAL_REPLY))), turnToken = token)
+        return f
+    }
+
+    private fun ring(f: Fixture): CardCountdown = f.surface.countdowns.last().second
+
+    @Test
+    fun `driver pause outlives interrupt, another turn and driver speech and resumes the remaining time`() {
+        val f = countingCard()
+        f.advance(5_000)
+
+        f.stage.setDriverPause("k1", true)
+        assertTrue(ring(f).paused)
+        assertTrue(ring(f).pausedByDriver)
+        f.advance(60_000)
+
+        f.stage.interrupt()
+        val token = f.stage.onTurnStarted(TurnOrigin.VOICE)
+        f.stage.onTurnOutput(f.output(turnId = 2L), turnToken = token)
+        f.stage.onDriverSpeaking(true)
+        f.stage.onDriverSpeaking(false)
+        f.advance(60_000)
+        assertTrue("a paused card never expires", f.surface.hidden.isEmpty())
+        assertTrue(ring(f).pausedByDriver)
+
+        f.stage.setDriverPause("k1", false)
+        assertFalse(ring(f).paused)
+        assertFalse(ring(f).pausedByDriver)
+        assertEquals(10_000L, ring(f).remainingMs)
+        f.advance(9_999)
+        assertTrue(f.surface.hidden.isEmpty())
+        f.advance(1)
+        assertEquals(listOf("k1" to CardHideReason.EXPIRED), f.surface.hidden.toList())
+    }
+
+    @Test
+    fun `image viewer and driver toggle hold independently and only the toggle marks pausedByDriver`() {
+        val f = countingCard()
+
+        f.stage.onDriverSpeaking(true)
+        assertFalse("speech is not the driver's toggle", ring(f).pausedByDriver)
+        f.stage.onDriverSpeaking(false)
+
+        f.stage.setImageViewerOpen("k1", true)
+        assertTrue(ring(f).paused)
+        assertFalse(ring(f).pausedByDriver)
+
+        f.stage.setDriverPause("k1", true)
+        f.stage.setImageViewerOpen("k1", false)
+        assertTrue("closing the viewer keeps the driver's pause", ring(f).paused)
+
+        f.stage.setImageViewerOpen("k1", true)
+        f.stage.setDriverPause("k1", false)
+        assertTrue("releasing the toggle keeps the viewer's hold", ring(f).paused)
+        assertFalse(ring(f).pausedByDriver)
+        f.advance(60_000)
+        assertTrue(f.surface.hidden.isEmpty())
+
+        f.stage.setImageViewerOpen("k1", false)
+        assertFalse(ring(f).paused)
+        f.advance(15_000)
+        assertEquals(listOf("k1"), hiddenIds(f))
+    }
+
+    @Test
+    fun `a pause set before the audio ends survives the countdown start`() {
+        val f = Fixture()
+        showFinalReply(f, entityCard())
+
+        f.stage.setDriverPause("k1", true)
+        f.speech.lastHandle().fireEnd(0)
+        f.advance(60_000)
+
+        assertTrue(f.surface.hidden.isEmpty())
+        assertTrue(ring(f).counting)
+        assertTrue(ring(f).pausedByDriver)
+        f.stage.setDriverPause("k1", false)
+        f.advance(14_999)
+        assertTrue(f.surface.hidden.isEmpty())
+        f.advance(1)
+        assertEquals(listOf("k1"), hiddenIds(f))
+    }
+
+    @Test
+    fun `a pause on a still pending card holds after it attaches`() {
+        val f = Fixture()
+        f.surface.deferAttach = true
+        f.speech.enabled = false
+        val token = f.stage.onTurnStarted(TurnOrigin.VOICE)
+        f.stage.onTurnOutput(f.output(surfaces = listOf(SurfaceRequest.Show(entityCard(), SurfaceAnchor.FINAL_REPLY))), turnToken = token)
+
+        f.stage.setDriverPause("k1", true)
+        f.surface.fireAttached("k1")
+        f.advance(60_000)
+
+        assertEquals("k1", f.stage.visibleCard()?.id)
+        assertTrue(ring(f).pausedByDriver)
+    }
+
+    @Test
+    fun `the pause ends with its card and a stale toggle does not hold the replacement`() {
+        val f = countingCard()
+        f.stage.setDriverPause("k1", true)
+
+        val token = f.stage.onTurnStarted(TurnOrigin.VOICE)
+        f.stage.onTurnOutput(
+            f.output(turnId = 2L, surfaces = listOf(SurfaceRequest.Show(entityCard("k2"), SurfaceAnchor.FINAL_REPLY))),
+            turnToken = token,
+        )
+        f.stage.setDriverPause("k1", true)
+
+        assertFalse(ring(f).paused)
+        assertFalse(ring(f).pausedByDriver)
+        f.advance(15_000)
+        assertEquals(listOf("k1" to CardHideReason.REPLACED, "k2" to CardHideReason.EXPIRED), f.surface.hidden.toList())
+    }
+
+    @Test
+    fun `a confirmation card ignores the pause toggle`() {
+        val f = countingCard(directConfirmationCard("k9"))
+
+        f.stage.setDriverPause("k9", true)
+
+        assertFalse(f.surface.countdowns.any { it.second.paused || it.second.pausedByDriver })
+        f.advance(25_000)
+        assertEquals(listOf("k9" to CardHideReason.EXPIRED), f.surface.hidden.toList())
+    }
+
+    @Test
+    fun `a card held once suspends idle expiry even after it resumed, until it is gone`() {
+        val holds: Map<String, (Stage, Boolean) -> Unit> = mapOf(
+            "driver pause" to { stage, on -> stage.setDriverPause("k1", on) },
+            "image viewer" to { stage, on -> stage.setImageViewerOpen("k1", on) },
+        )
+        for ((name, hold) in holds) {
+            val f = countingCard()
+            assertFalse("$name: an entity card never held", f.stage.isIdleExpirySuspended())
+
+            hold(f.stage, true)
+            assertTrue("$name: held", f.stage.isIdleExpirySuspended())
+            hold(f.stage, false)
+            assertTrue("$name: resumed", f.stage.isIdleExpirySuspended())
+
+            f.advance(15_000)
+            assertNull(name, f.stage.visibleCard())
+            assertFalse("$name: the card is gone", f.stage.isIdleExpirySuspended())
+        }
+    }
+
+    @Test
+    fun `an info card never held does not suspend idle expiry`() {
+        val f = countingCard(com.bydmate.app.assistant.cards.InfoCard("k1", "Battery"))
+
+        assertEquals("k1", f.stage.visibleCard()?.id)
+        assertFalse(f.stage.isIdleExpirySuspended())
+    }
+
+    @Test
+    fun `session end keeps a list the driver paused`() {
+        val f = countingCard(listCard())
+        f.stage.setDriverPause("k1", true)
+
+        f.stage.onSessionEnded()
+        f.advance(60_000)
+
+        assertEquals("k1", f.stage.visibleCard()?.id)
+        assertTrue(f.surface.hidden.isEmpty())
+        assertTrue(f.stage.drainEvents().isEmpty())
+    }
+
+    @Test
+    fun `session end closes a resumed list and a confirmation with a pause toggle`() {
+        val resumed = countingCard(listCard())
+        resumed.stage.setDriverPause("k1", true)
+        resumed.stage.setDriverPause("k1", false)
+        val confirmation = countingCard(directConfirmationCard("k9"))
+        confirmation.stage.setDriverPause("k9", true)
+
+        resumed.stage.onSessionEnded()
+        confirmation.stage.onSessionEnded()
+
+        assertEquals(listOf("k1" to CardHideReason.SESSION_ENDED), resumed.surface.hidden.toList())
+        assertEquals(listOf("k9" to CardHideReason.SESSION_ENDED), confirmation.surface.hidden.toList())
+    }
+
+    @Test
+    fun `closeForTappedAction hides as ACTION with no Close and no event line`() {
+        val f = Fixture()
+        f.runToDrain(
+            f.output(
+                listening = ListeningHint.QUESTION,
+                surfaces = listOf(SurfaceRequest.Show(listCard("k1"), SurfaceAnchor.FINAL_REPLY)),
+            ),
+        )
+        assertEquals(listOf(ListeningOutput.Listen(ListeningMode.CARD, 30_000L)), f.listening.outputs.toList())
+
+        assertTrue(f.stage.closeForTappedAction("k1"))
+        assertFalse(f.stage.closeForTappedAction("k1"))
+        f.advance(60_000)
+
+        assertEquals(listOf("k1" to CardHideReason.ACTION), f.surface.hidden.toList())
+        assertFalse(f.listening.outputs.any { it is ListeningOutput.Close })
+        assertTrue(f.stage.drainEvents().isEmpty())
+    }
+
+    @Test
+    fun `closeForAction drops the pending candidate with the visible card and queues one event`() {
+        val f = countingCard()
+        f.surface.deferAttach = true
+        val token = f.stage.onTurnStarted(TurnOrigin.VOICE)
+        f.stage.onTurnOutput(
+            f.output(turnId = 2L, surfaces = listOf(SurfaceRequest.Show(listCard("k2"), SurfaceAnchor.FINAL_REPLY))),
+            turnToken = token,
+        )
+
+        f.stage.closeForAction()
+        f.surface.redeliverAttached("k2")
+
+        assertNull(f.stage.visibleCard())
+        assertEquals(listOf("k2" to CardHideReason.ACTION, "k1" to CardHideReason.ACTION), f.surface.hidden.toList())
+        assertEquals(listOf("card k1 (entity) closed for the action"), f.stage.drainEvents().map { it.text })
+    }
+
     // --- Replacement, supersede, interruptions ---
 
     @Test

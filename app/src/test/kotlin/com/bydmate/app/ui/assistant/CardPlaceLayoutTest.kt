@@ -90,6 +90,16 @@ class CardPlaceLayoutTest {
     }
 
     @Test
+    fun `drag clamp uses the occupied height of a short card, not its height cap`() {
+        val short = CardWindowLayout(100, 400, 480, 900, AssistantCardPosition.BELOW, heightPx = 200)
+
+        val placement = place(0f, 1000f, baseLayout = short)
+
+        assertEquals(784, placement.layout.yPx)
+        assertEquals(384f, placement.offsetYPx, 0.001f)
+    }
+
+    @Test
     fun `offset beyond the left and top edges clamps to the margins and renormalizes`() {
         val placement = place(-1000f, -1000f)
 

@@ -17,6 +17,7 @@ import com.bydmate.app.data.repository.SettingsRepository
 import com.bydmate.app.diagnostics.Trace
 import com.bydmate.app.diagnostics.TraceArea
 import com.bydmate.app.media.KnobPlayPause
+import com.bydmate.app.navdata.GoogleDestinationCapture
 import com.bydmate.app.navdata.NavA11yFeed
 import com.bydmate.app.service.TrackingService
 import com.bydmate.app.ui.widget.toggleSplitByUser
@@ -367,8 +368,10 @@ class SteeringWheelKeyService : AccessibilityService() {
         } else windows
     }.getOrNull()
 
-    // Single volatile read when the HUD feature is off - see NavA11yFeed.enabled.
+    // With the HUD feature off the guidance feed costs one volatile read; the destination capture
+    // does nothing for events of other packages than Google Maps.
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        GoogleDestinationCapture.onEvent(this, event)
         NavA11yFeed.onEvent(this, event)
         // Whoever just took the MAIN screen, reported the moment it happens: the blind-spot
         // window has to be gone before the native 360 view is drawn, and the UsageStats poll is

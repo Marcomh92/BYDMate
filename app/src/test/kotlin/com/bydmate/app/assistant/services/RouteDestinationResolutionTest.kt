@@ -84,6 +84,20 @@ class RouteDestinationResolutionTest {
     }
 
     @Test
+    fun `facts replace a tracked route only when the replaced guidance ran since its launch`() {
+        val tracked = com.bydmate.app.agent.nav.NavigationStateStore.Route(
+            providerId = "google",
+            destination = "Home street",
+            waypoints = emptyList(),
+            startedAtMs = 1_000L,
+        )
+        for ((replacedMs, expected) in listOf(0L to false, 999L to false, 1_000L to true, 1_001L to true)) {
+            val facts = com.bydmate.app.navdata.NavRouteFacts(replacedRouteStartedMs = replacedMs)
+            assertEquals("replacedMs=$replacedMs", expected, facts.replaces(tracked))
+        }
+    }
+
+    @Test
     fun `cleanDestinationLabel trims and rejects blank and coordinate shapes only`() {
         assertNull(cleanDestinationLabel(null))
         assertNull(cleanDestinationLabel(""))

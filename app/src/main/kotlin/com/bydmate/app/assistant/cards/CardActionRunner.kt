@@ -69,9 +69,13 @@ import javax.inject.Singleton
  *   longer open (already confirmed by voice, cancelled or expired) is ignored, so a stale card
  *   can never dial or execute twice.
  *
+ * An entity or info card button closes its card before anything runs
+ * ([Stage.closeForTappedAction]).
+ *
  * One tap is in flight at a time: a second tap while the first is still being handled is
- * logged and ignored. Every tap interrupts the Stage first (Section 4.10: a tap during speech
- * stops TTS, cancels the turn and drops staged surfaces).
+ * logged and ignored. Every such tap interrupts the Stage first (Section 4.10: a tap during speech
+ * stops TTS, cancels the turn and drops staged surfaces). The pause toggle and the image viewer
+ * are not such taps: they only hold the card's countdown.
  */
 @Suppress("TooManyFunctions", "LongParameterList") // one handler per card template plus the action/dial helpers; ports are the constructor
 @Singleton
@@ -101,7 +105,10 @@ class CardActionRunner @Inject constructor(
     }
 
     override fun onInfoButtonTapped(card: InfoCard, button: InfoCardButton) {
-        launchTap { bridge.startTapTurn(TurnInput.button(card.id, button.say)) }
+        launchTap {
+            stage.closeForTappedAction(card.id)
+            bridge.startTapTurn(TurnInput.button(card.id, button.say))
+        }
     }
 
     override fun onEntityButtonTapped(card: EntityCard, button: EntityCardButton) {
@@ -128,6 +135,14 @@ class CardActionRunner @Inject constructor(
                 else -> stage.closeByDriver(emitEvent = true)
             }
         }
+    }
+
+    override fun onPauseToggled(card: CardSpec, paused: Boolean) {
+        stage.setDriverPause(card.id, paused)
+    }
+
+    override fun onImageViewerChanged(card: CardSpec, open: Boolean) {
+        stage.setImageViewerOpen(card.id, open)
     }
 
     /**
@@ -161,7 +176,12 @@ class CardActionRunner @Inject constructor(
 
     // --- Entity card buttons ---
 
+    /**
+     * Closes [card] and runs [button]'s action. A failure, a warning or a call that did not start
+     * gets a `CARD_ACTION` turn; an action with nothing to announce closes the voice session.
+     */
     private suspend fun runEntityAction(card: EntityCard, button: EntityCardButton) {
+        stage.closeForTappedAction(card.id)
         val conversation = store.current() ?: run {
             Log.i(TAG, "entity button tap ignored: no live conversation")
             return
@@ -176,8 +196,12 @@ class CardActionRunner @Inject constructor(
         )
         val result = execution.result
         val warnings = warningsOf(result, action.toolName)
-        if (!result.ok || warnings.isNotEmpty()) {
-            val reason = if (!result.ok) "failed: ${result.status}" else "warnings: ${warnings.joinToString("; ")}"
+        val isCallNotStarted = action.toolName == CALL_TOOL && result.status !in CALL_STARTED_STATUSES
+        if (!result.ok || warnings.isNotEmpty() || isCallNotStarted) {
+            // Only a successful result carries warnings.
+            val reason = warnings.takeIf { it.isNotEmpty() }
+                ?.let { "warnings: ${it.joinToString("; ")}" }
+                ?: "failed: ${result.status}"
             bridge.startTapTurn(TurnInput.action(card.id, button.label, reason, tappedAction(action)))
             return
         }
@@ -227,9 +251,10 @@ class CardActionRunner @Inject constructor(
     private fun announce(toolName: String, result: ToolResult, dial: DialRequest?) {
         when (toolName) {
             NAVIGATE_TOOL -> announceNavigation(result)
-            CALL_TOOL -> if (dial != null && result.status in CALL_STARTED_STATUSES) {
+            CALL_TOOL -> if (dial != null) {
                 stage.announceCall(CallAnnouncement(dial.name, dial.label), dial)
             }
+            else -> bridge.closeVoiceSession()
         }
     }
 

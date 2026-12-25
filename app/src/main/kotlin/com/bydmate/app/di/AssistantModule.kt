@@ -62,6 +62,7 @@ import com.bydmate.app.assistant.core.SessionTranscriptRecorder
 import com.bydmate.app.assistant.core.TurnRunner
 import com.bydmate.app.assistant.core.UnreadThreadsSource
 import com.bydmate.app.assistant.core.UpcomingEventsSource
+import com.bydmate.app.assistant.core.VisibleCardCloser
 import com.bydmate.app.assistant.llm.LlmClient
 import com.bydmate.app.assistant.llm.LlmStripPolicy
 import com.bydmate.app.assistant.llm.OpenAiCompatLlmClient
@@ -102,6 +103,7 @@ import com.bydmate.app.data.repository.SettingsRepository
 import com.bydmate.app.phonelink.LinkCalendarCache
 import com.bydmate.app.phonelink.LinkContentGate
 import com.bydmate.app.phonelink.LinkContentHolder
+import com.bydmate.app.service.TrackingService
 import com.bydmate.app.ui.assistant.AndroidCardTextProvider
 import com.bydmate.app.ui.assistant.CardWindow
 import com.bydmate.app.ui.overlay.ListeningOverlay
@@ -473,7 +475,9 @@ object AssistantModule {
         memory: MemoryPort,
         liveContext: LiveContextProvider,
         transcript: SessionTranscriptRecorder,
+        stage: Provider<Stage>,
     ): TurnRunner = TurnRunner(
+        visibleCardCloser = LazyVisibleCardCloser(stage),
         store = store,
         assembler = assembler,
         llm = llmClient,
@@ -623,6 +627,7 @@ object AssistantModule {
         window.listener = LazyCardTapListener(runner)
         window.onAnchor(ListeningOverlay.overlayGeometry.value)
         scope.launch { ListeningOverlay.overlayGeometry.collect { window.onAnchor(it) } }
+        scope.launch { TrackingService.cameraActive.collect { window.onCameraActive(it) } }
         return window
     }
 
@@ -693,6 +698,23 @@ object AssistantModule {
 
         override fun onCloseTapped(card: CardSpec) {
             runner.get().onCloseTapped(card)
+        }
+
+        override fun onPauseToggled(card: CardSpec, paused: Boolean) {
+            runner.get().onPauseToggled(card, paused)
+        }
+
+        override fun onImageViewerChanged(card: CardSpec, open: Boolean) {
+            runner.get().onImageViewerChanged(card, open)
+        }
+    }
+
+    /** Resolves the [Stage] on the first close: the turn runner is built without it. */
+    private class LazyVisibleCardCloser(private val stage: Provider<Stage>) : VisibleCardCloser {
+        override fun closeForRequest(): Boolean = stage.get().closeForRequest()
+
+        override fun closeForAction() {
+            stage.get().closeForAction()
         }
     }
 

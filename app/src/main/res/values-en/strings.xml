@@ -3201,6 +3201,9 @@
 
     <!-- Assistant v3 cards (P2-U3): template labels, RU + EN only. Never prefix these with card_: that namespace is guarded. -->
     <string name="assistant_card_close" tools:ignore="MissingTranslation">Close card</string>
+    <string name="assistant_card_pause" tools:ignore="MissingTranslation">Keep card open</string>
+    <string name="assistant_card_resume" tools:ignore="MissingTranslation">Resume countdown</string>
+    <string name="assistant_card_open_image" tools:ignore="MissingTranslation">Show image full screen</string>
     <string name="assistant_card_list_which_one" tools:ignore="MissingTranslation">Which one?</string>
     <string name="assistant_card_action_navigate" tools:ignore="MissingTranslation">Navigate</string>
     <string name="assistant_card_action_add_stop" tools:ignore="MissingTranslation">Add stop</string>

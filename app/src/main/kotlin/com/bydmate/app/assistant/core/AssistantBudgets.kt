@@ -52,6 +52,12 @@ object AssistantBudgets {
     const val NATIVE_START_CONFIRM_MS = 8_000L
 
     /**
+     * How long after a `native` preview launch Start keeps being looked for and pressed once the
+     * tool has reported the preview; inside [PREVIEW_CONFIRM_WINDOW_MS] (D2.4).
+     */
+    const val NATIVE_LATE_START_WINDOW_MS = 55_000L
+
+    /**
      * Distance from an intermediate stop at which a `legs` route plan advances to its next leg:
      * guidance removed within it counts as arrival, farther away as the driver's cancellation (D2.3).
      */

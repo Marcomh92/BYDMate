@@ -1,9 +1,16 @@
 package com.bydmate.app.assistant.capabilities.navigation
 
+import com.bydmate.app.agent.nav.NavigationStateStore
 import com.bydmate.app.assistant.fakes.FakePorts
 import com.bydmate.app.assistant.fakes.ScopeFixture
 import com.bydmate.app.assistant.fakes.validatedArgs
 import com.bydmate.app.assistant.ports.ActiveRoute
+import com.bydmate.app.assistant.services.NavigationEventSink
+import com.bydmate.app.assistant.services.RangeAssessor
+import com.bydmate.app.assistant.services.RouteStatusService
+import com.bydmate.app.navdata.NavGuidanceHub
+import com.bydmate.app.navdata.NavRouteFacts
+import io.mockk.mockk
 import kotlinx.coroutines.test.runTest
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -80,6 +87,35 @@ class RouteStatusDestinationTest {
         assertFalse(body.getBoolean("destination_known"))
         assertFalse(body.has("destination_reason"))
         assertNull(result.hint)
+    }
+
+    @Test
+    fun `a route started by hand in Maps reports the captured destination as known`() = runTest {
+        val now = 1_700_000_000_000L
+        NavGuidanceHub.reset()
+        try {
+            NavGuidanceHub.sightGoogleDestination("Dam 1", now)
+            NavGuidanceHub.updateRouteFacts(
+                NavRouteFacts(arrivalTime = "14:15", source = "google_notification"),
+                NavGuidanceHub.GuidanceFamily.GOOGLE,
+                nowMs = now,
+            )
+            val service = RouteStatusService(
+                NavigationStateStore(),
+                mockk<RangeAssessor>(),
+                NavigationEventSink { },
+                backgroundScope,
+            )
+            service.nowMs = { now }
+            val tool = RouteStatusTool(service)
+
+            val body = json(tool.execute(validatedArgs(tool, """{}"""), ScopeFixture().context()))
+
+            assertEquals("Dam 1", body.getString("destination"))
+            assertTrue(body.getBoolean("destination_known"))
+        } finally {
+            NavGuidanceHub.reset()
+        }
     }
 
     @Test

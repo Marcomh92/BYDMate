@@ -29,6 +29,7 @@ import com.bydmate.app.assistant.cards.ConfirmationCardFactory
 import com.bydmate.app.assistant.cards.EntityCard
 import com.bydmate.app.assistant.cards.EntityCardButton
 import com.bydmate.app.assistant.cards.EntityCardSubject
+import com.bydmate.app.assistant.cards.ImageRefStore
 import com.bydmate.app.assistant.cards.InfoCard
 import com.bydmate.app.assistant.cards.InfoCardButton
 import com.bydmate.app.assistant.cards.InfoMetric
@@ -67,8 +68,10 @@ import org.json.JSONObject
  * `ring=counting` starts the close ring full and drains it in real time, `ring=paused` holds it
  * at half as a paused countdown, and the default `ring=half` starts at half and keeps counting.
  * The activity applies the in-app language, the "Card text size" setting and the theme, shows one
- * validator-limit fixture card through the real [CardWindow] below the anchor a voice overlay
- * would use, and logs `P2U3 FIXTURE ...` with the measured window and content sizes.
+ * fixture card through the real [CardWindow] below the anchor a voice overlay would use, and logs
+ * `P2U3 FIXTURE ...` with the measured window and content sizes. Fixtures are validator-limit
+ * cards, except `info_long` (unvalidated, long enough to scroll); `info_short` is a one-button
+ * card and `info_image` carries a picture, taken from `--es image <https url>` when given.
  */
 @AndroidEntryPoint
 class CardFixtureActivity : ComponentActivity() {
@@ -80,6 +83,9 @@ class CardFixtureActivity : ComponentActivity() {
 
     @Inject
     lateinit var localePreferences: LocalePreferences
+
+    @Inject
+    lateinit var imageRefStore: ImageRefStore
 
     private val cardWindow by lazy { CardWindow(applicationContext) }
 
@@ -112,20 +118,9 @@ class CardFixtureActivity : ComponentActivity() {
         }
 
         val appContext = applicationContext
-        val text = AndroidCardTextProvider(appContext)
-        val card = when (val validation = CardValidator.validate(buildFixtureCard(fixture, text, appContext.appLocalizedContext().resources))) {
-            is CardValidation.Valid -> {
-                if (validation.warnings.isNotEmpty()) {
-                    Log.w(TAG, "P2U3 FIXTURE $fixture validator warnings: ${validation.warnings}")
-                }
-                validation.card
-            }
-            is CardValidation.Invalid -> {
-                Log.e(TAG, "P2U3 FIXTURE $fixture invalid: ${validation.hint}")
-                return
-            }
-        }
-        cardWindow.listener = loggingListener()
+        val card = validatedFixtureCard(fixture) ?: return
+        val countdown = fixtureCountdown(ring)
+        cardWindow.listener = loggingListener(countdown) { id, next -> cardWindow.updateCountdown(id, next) }
         val metrics = appContext.resources.displayMetrics
         val density = metrics.density
         cardWindow.onAnchor(
@@ -136,7 +131,6 @@ class CardFixtureActivity : ComponentActivity() {
                 screenHeightPx = metrics.heightPixels,
             ),
         )
-        val countdown = fixtureCountdown(ring)
         cardWindow.showCard(card, countdown) {}
         if (ring == RING_PAUSED) {
             cardWindow.updateCountdown(card.id, countdown)
@@ -147,6 +141,35 @@ class CardFixtureActivity : ComponentActivity() {
     override fun onDestroy() {
         cardWindow.onAnchor(null)
         super.onDestroy()
+    }
+
+    /**
+     * The card of [fixture] after validation, or null (logged) when the validator rejects it. The
+     * long fixture skips validation: the limits keep every validated card too short to scroll.
+     */
+    private fun validatedFixtureCard(fixture: String): CardSpec? {
+        val appContext = applicationContext
+        val text = AndroidCardTextProvider(appContext)
+        val res = appContext.appLocalizedContext().resources
+        if (fixture == FIXTURE_INFO_LONG) return infoLongCard(res)
+        val spec = if (fixture == FIXTURE_INFO_IMAGE) {
+            val imageUrl = intent.getStringExtra(EXTRA_IMAGE) ?: DEFAULT_IMAGE_URL
+            infoRowsCard(res).copy(imageRef = imageRefStore.register(imageUrl))
+        } else {
+            buildFixtureCard(fixture, text, res)
+        }
+        return when (val validation = CardValidator.validate(spec, imageRefStore)) {
+            is CardValidation.Valid -> {
+                if (validation.warnings.isNotEmpty()) {
+                    Log.w(TAG, "P2U3 FIXTURE $fixture validator warnings: ${validation.warnings}")
+                }
+                validation.card
+            }
+            is CardValidation.Invalid -> {
+                Log.e(TAG, "P2U3 FIXTURE $fixture invalid: ${validation.hint}")
+                null
+            }
+        }
     }
 
     private fun logMetrics(fixture: String, lang: String, size: String, theme: String, appFont: String) {
@@ -184,6 +207,12 @@ private const val FIXTURE_INFO_METRICS = "info_3metrics"
 private const val FIXTURE_INFO_ROWS = "info_2rows"
 private const val FIXTURE_CONFIRM_CALL = "confirm_call"
 private const val FIXTURE_CONFIRM_NUMBERS = "confirm_numbers"
+private const val FIXTURE_INFO_LONG = "info_long"
+private const val FIXTURE_INFO_SHORT = "info_short"
+private const val FIXTURE_INFO_IMAGE = "info_image"
+private const val EXTRA_IMAGE = "image"
+private const val DEFAULT_IMAGE_URL = "https://www.gstatic.com/webp/gallery/1.jpg"
+private const val LONG_ROW_COUNT = 10
 private const val FIXTURE_X_DP = 48f
 private const val FIXTURE_PILL_BOTTOM_DP = 92f
 private const val FIXTURE_DIALOG_BOTTOM_DP = 108f
@@ -199,7 +228,23 @@ private fun fixtureCountdown(ring: String): CardCountdown {
     }
 }
 
-private fun loggingListener(): CardTapListener = object : CardTapListener {
+/**
+ * Logs every tap; a pause toggle is also fed back through [updateCountdown] the way the Stage
+ * would, so the header button and ring follow.
+ */
+private fun loggingListener(
+    countdown: CardCountdown,
+    updateCountdown: (String, CardCountdown) -> Unit,
+): CardTapListener = object : CardTapListener {
+    override fun onPauseToggled(card: CardSpec, paused: Boolean) {
+        Log.i(TAG, "P2U3 TAP pause card=${card.id} paused=$paused")
+        updateCountdown(card.id, countdown.copy(paused = paused, pausedByDriver = paused))
+    }
+
+    override fun onImageViewerChanged(card: CardSpec, open: Boolean) {
+        Log.i(TAG, "P2U3 TAP imageViewer card=${card.id} open=$open")
+    }
+
     override fun onListRowTapped(card: ListCard, row: ListCardRow) {
         Log.i(TAG, "P2U3 TAP listRow card=${card.id} ordinal=${row.ordinal}")
     }
@@ -228,6 +273,7 @@ private fun buildFixtureCard(fixture: String, text: CardTextProvider, res: Resou
     FIXTURE_LIST_OPTIONS -> listOptionsCard(res)
     FIXTURE_INFO_METRICS -> infoMetricsCard(res)
     FIXTURE_INFO_ROWS -> infoRowsCard(res)
+    FIXTURE_INFO_SHORT -> infoShortCard(res)
     FIXTURE_CONFIRM_CALL -> confirmCallCard(res)
     FIXTURE_CONFIRM_NUMBERS -> confirmNumbersCard(text, res)
     in WRITE_FIXTURES -> writeCard(text, WRITE_FIXTURES.getValue(fixture))
@@ -441,6 +487,26 @@ private fun infoRowsCard(res: Resources): InfoCard {
             InfoCardButton(climate, climate),
             InfoCardButton(findCharger, findCharger),
         ),
+    )
+}
+
+private fun infoShortCard(res: Resources): InfoCard {
+    val climate = res.getString(R.string.assistant_fixture_button_climate)
+    return InfoCard(
+        id = CARD_ID,
+        title = res.getString(R.string.assistant_fixture_rows_title),
+        buttons = listOf(InfoCardButton(climate, climate)),
+    )
+}
+
+/** Many numbered rows with long values: taller than any screen, so the body scrolls. */
+private fun infoLongCard(res: Resources): InfoCard {
+    val base = infoRowsCard(res)
+    val value = List(3) { res.getString(R.string.assistant_fixture_row_value1) }.joinToString(" ")
+    return base.copy(
+        rows = List(LONG_ROW_COUNT) { index ->
+            InfoRow(label = "${index + 1}. ${res.getString(R.string.assistant_fixture_row_label1)}", value = value)
+        },
     )
 }
 

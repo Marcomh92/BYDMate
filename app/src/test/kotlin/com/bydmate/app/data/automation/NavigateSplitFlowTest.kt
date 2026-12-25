@@ -304,6 +304,62 @@ class NavigateSplitFlowTest {
         assertTrue(env.log.contains("auto-go: stale preview still on screen after 5000ms"))
     }
 
+    // Google Maps replaces a preview in place: with staleSettle the old button never leaving is
+    // not a failure, the press waits for the replacement or for the settle time.
+    @Test
+    fun `stale settle presses once the preview is replaced or has settled`() = runTest {
+        listOf(1_000L to 1_000L, Long.MAX_VALUE to 3_500L).forEach { (replacedAt, expectedPress) ->
+            val env = FakeEnv(visibleBeforeSend = true, staleHoldMs = null)
+            val cfg = NavigateSplitFlow.Config(
+                staleSettle = NavigateSplitFlow.StaleSettle(3_500L) { env.elapsed >= replacedAt },
+            )
+
+            NavigateSplitFlow(env, cfg).run(go = true, autoGoSupported = true)
+
+            assertEquals(1, env.clicks)
+            assertEquals(expectedPress, env.clickedAt)
+        }
+    }
+
+    @Test
+    fun `stale settle cut short by the deadline does not press the old preview`() = runTest {
+        val env = FakeEnv(visibleBeforeSend = true, staleHoldMs = null)
+        val cfg = NavigateSplitFlow.Config(
+            deadlineMs = 2_000L,
+            staleSettle = NavigateSplitFlow.StaleSettle(3_500L) { false },
+        )
+
+        val result = NavigateSplitFlow(env, cfg).run(go = true, autoGoSupported = true)
+
+        assertFalse(result.success)
+        assertEquals(0, env.clicks)
+    }
+
+    @Test
+    fun `an unchanged preview is not pressed after the settle when it is not accepted`() = runTest {
+        val env = FakeEnv(visibleBeforeSend = true, staleHoldMs = null)
+        val cfg = NavigateSplitFlow.Config(
+            staleSettle = NavigateSplitFlow.StaleSettle(3_500L, acceptsUnchanged = false) { false },
+        )
+
+        val result = NavigateSplitFlow(env, cfg).run(go = true, autoGoSupported = true)
+
+        assertFalse(result.success)
+        assertEquals(0, env.clicks)
+        assertEquals(3_500L, env.elapsed)
+    }
+
+    @Test
+    fun `a held button is not pressed until the hold is released`() = runTest {
+        val env = FakeEnv()
+        val cfg = NavigateSplitFlow.Config(isButtonHeld = { env.elapsed < 2_000L })
+
+        val result = NavigateSplitFlow(env, cfg).run(go = true, autoGoSupported = true)
+
+        assertTrue(result.success)
+        assertEquals(2_000L, env.clickedAt)
+    }
+
     @Test
     fun `a route failure and a split that does not come back are both named`() = runTest {
         val env = FakeEnv(pair = pair, buttonAfterMs = null).apply { restoreFailure = "не удалось запустить окна" }

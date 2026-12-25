@@ -1,8 +1,13 @@
+@file:Suppress("TooManyFunctions")
+
 package com.bydmate.app.ui.assistant
 
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -18,24 +23,38 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.material3.Text
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import com.bydmate.app.R
 import com.bydmate.app.assistant.cards.CardSpec
 import com.bydmate.app.assistant.cards.ConfirmationCard
 import com.bydmate.app.assistant.cards.ConfirmationCardButton
@@ -46,7 +65,9 @@ import com.bydmate.app.assistant.cards.InfoCardButton
 import com.bydmate.app.assistant.cards.ListCard
 import com.bydmate.app.assistant.cards.ListCardRow
 import com.bydmate.app.ui.overlay.CardCloseRing
+import com.bydmate.app.ui.overlay.CardPauseButton
 import com.bydmate.app.ui.theme.BydTheme
+import com.bydmate.app.util.appLocalizedContext
 
 /** Visual weight of a card button: [PRIMARY] uses the accent fill, [SECONDARY] the raised surface. */
 internal enum class CardButtonStyle { PRIMARY, SECONDARY }
@@ -60,12 +81,34 @@ internal class CardButtonItem(
 )
 
 /**
+ * The driver's auto-dismiss pause of one card: [isPausedByDriver] drives the header toggle and
+ * [onPauseChange] requests the wanted state, which comes back through [isPausedByDriver].
+ */
+internal class CardPauseControl(val isPausedByDriver: Boolean, val onPauseChange: (Boolean) -> Unit)
+
+/**
+ * What the hosting window plugs into a card: the [pause] control (null hides it, as on a
+ * confirmation), the [dragModifier] that moves the window, [onMeasured] with the card width and
+ * its natural (unscrolled) height in pixels, and [onOpenImage] for a tap on a ready image.
+ */
+internal class CardFrameHooks(
+    val pause: CardPauseControl? = null,
+    val dragModifier: Modifier = Modifier,
+    val onMeasured: (IntSize) -> Unit = {},
+    val onOpenImage: ((description: String?) -> Unit)? = null,
+)
+
+/**
  * Shared chrome of every card template (Section 4.11): a `cardSurface` column with a 1 dp border,
- * the title beside the 64 dp close ring, and the template body below.
+ * the title beside the 64 dp pause toggle and close ring, the scrollable template body
+ * [content] and the pinned [footer] for action buttons.
  *
  * [titleMaxLines] is 2 on a roomy display and 1 on a compact one; [ringProgress] supplies the
  * visual countdown 0..1 and is only invoked in the draw phase, so a draining ring never
- * recomposes the card. The body never scrolls: each template bounds its own lines.
+ * recomposes the card. The card wraps its content; inside a bounded height only the body
+ * scrolls, with a bottom fade while more is below. The header always drags the window, the rest
+ * only while the body does not scroll. A tap on non-interactive space toggles the pause, and
+ * dragging the body scroll pauses it.
  */
 @Composable
 internal fun CardFrame(
@@ -75,49 +118,151 @@ internal fun CardFrame(
     strings: CardStrings,
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
+    hooks: CardFrameHooks = CardFrameHooks(),
+    footer: @Composable ColumnScope.() -> Unit = {},
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val colors = BydTheme.colors
     val shape = RoundedCornerShape(CardDimens.CardRadius)
+    val scroll = rememberScrollState()
+    val isScrollable = scroll.canScrollForward || scroll.canScrollBackward
+    var size by remember { mutableStateOf(IntSize.Zero) }
+    ReportNaturalSize(scroll, { size }, hooks.onMeasured)
+    PauseOnScroll(scroll, hooks.pause)
     Column(
         modifier = modifier
             .fillMaxWidth()
+            .onSizeChanged { size = it }
             .background(colors.cardSurface, shape)
-            .cardOutline(CardDimens.BorderWidth, colors.cardBorder, shape),
+            .cardOutline(CardDimens.BorderWidth, colors.cardBorder, shape)
+            .tapToPause(hooks.pause)
+            .then(if (isScrollable) Modifier else hooks.dragModifier),
     ) {
-        Row(
-            verticalAlignment = Alignment.Top,
+        CardHeader(
+            title = title,
+            titleMaxLines = titleMaxLines,
+            ringProgress = ringProgress,
+            strings = strings,
+            onClose = onClose,
+            pause = hooks.pause,
+            modifier = if (isScrollable) hooks.dragModifier else Modifier,
+        )
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f, fill = false)
+                .bottomFade(scroll, colors.cardSurface)
+                .verticalScroll(scroll, enabled = isScrollable)
+                .padding(horizontal = CardDimens.CardPaddingHorizontal),
+            content = content,
+        )
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(
                     start = CardDimens.CardPaddingHorizontal,
-                    end = CardDimens.HeaderEndPadding,
-                    top = CardDimens.CardPaddingTop,
+                    end = CardDimens.CardPaddingHorizontal,
+                    bottom = CardDimens.CardPaddingBottom,
                 ),
-        ) {
-            Text(
-                text = title,
-                style = CardType.Title,
-                color = colors.textPrimary,
-                maxLines = titleMaxLines,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier
-                    .weight(1f)
-                    .padding(top = CardDimens.TitleTopPadding),
-            )
-            CardCloseRing(
-                progress = ringProgress,
-                contentDescription = strings.closeDescription,
-                onClick = onClose,
-            )
-        }
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = CardDimens.CardPaddingHorizontal, end = CardDimens.CardPaddingHorizontal, bottom = CardDimens.CardPaddingBottom),
-            content = content,
+            content = footer,
         )
     }
+}
+
+@Composable
+private fun CardHeader(
+    title: String,
+    titleMaxLines: Int,
+    ringProgress: () -> Float,
+    strings: CardStrings,
+    onClose: () -> Unit,
+    pause: CardPauseControl?,
+    modifier: Modifier = Modifier,
+) {
+    val resources = LocalContext.current.appLocalizedContext().resources
+    Row(
+        verticalAlignment = Alignment.Top,
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(
+                start = CardDimens.CardPaddingHorizontal,
+                end = CardDimens.HeaderEndPadding,
+                top = CardDimens.CardPaddingTop,
+            ),
+    ) {
+        Text(
+            text = title,
+            style = CardType.Title,
+            color = BydTheme.colors.textPrimary,
+            maxLines = titleMaxLines,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier
+                .weight(1f)
+                .padding(top = CardDimens.TitleTopPadding),
+        )
+        if (pause != null) {
+            val description = if (pause.isPausedByDriver) R.string.assistant_card_resume else R.string.assistant_card_pause
+            CardPauseButton(
+                isPaused = pause.isPausedByDriver,
+                contentDescription = resources.getString(description),
+                onClick = { pause.onPauseChange(!pause.isPausedByDriver) },
+            )
+        }
+        CardCloseRing(
+            progress = ringProgress,
+            contentDescription = strings.closeDescription,
+            onClick = onClose,
+        )
+    }
+}
+
+/**
+ * Reports the card's width and natural height — the laid-out [size] plus what the body still
+ * scrolls — whenever either changes, so the window can place a card by what it would show.
+ */
+@Composable
+private fun ReportNaturalSize(scroll: ScrollState, size: () -> IntSize, onMeasured: (IntSize) -> Unit) {
+    val report by rememberUpdatedState(onMeasured)
+    LaunchedEffect(scroll) {
+        snapshotFlow { size() to scroll.maxValue }.collect { (laidOut, overflow) ->
+            // maxValue is Int.MAX_VALUE until the scroll container has been measured once.
+            if (laidOut != IntSize.Zero && overflow != Int.MAX_VALUE) {
+                report(IntSize(laidOut.width, laidOut.height + overflow))
+            }
+        }
+    }
+}
+
+/** Pauses the countdown when the driver drags the body to scroll it. */
+@Composable
+private fun PauseOnScroll(scroll: ScrollState, pause: CardPauseControl?) {
+    val isDragged by scroll.interactionSource.collectIsDraggedAsState()
+    val current by rememberUpdatedState(pause)
+    LaunchedEffect(isDragged) {
+        val control = current ?: return@LaunchedEffect
+        if (isDragged && !control.isPausedByDriver) control.onPauseChange(true)
+    }
+}
+
+/** Toggles the pause on a tap that no child (button, row, image) consumed; no semantics of its own. */
+private fun Modifier.tapToPause(pause: CardPauseControl?): Modifier {
+    if (pause == null) return this
+    return pointerInput(pause.isPausedByDriver) {
+        detectTapGestures(onTap = { pause.onPauseChange(!pause.isPausedByDriver) })
+    }
+}
+
+/** Fades the bottom edge of the scroll viewport into [surface] while content remains below it. */
+private fun Modifier.bottomFade(scroll: ScrollState, surface: Color): Modifier = drawWithContent {
+    drawContent()
+    if (!scroll.canScrollForward) return@drawWithContent
+    val fadeHeight = CardDimens.ScrollFadeHeight.toPx()
+    val top = size.height - fadeHeight
+    drawRect(
+        brush = Brush.verticalGradient(listOf(surface.copy(alpha = 0f), surface), startY = top, endY = size.height),
+        topLeft = Offset(0f, top),
+        size = Size(size.width, fadeHeight),
+    )
 }
 
 /**
@@ -285,9 +430,9 @@ internal fun OrdinalBadge(ordinal: Int) {
  * Entity card template (place, charger, contact, weather, route): the title, an optional primary
  * line, up to two secondary lines, the optional image slot and the harness buttons the factory
  * attached. Blank lines are omitted; the slot renders only when the card carries an image ref
- * and [imageSlotHeight] is positive, after the lines and before the buttons, and [imageState]
- * is passed straight to the slot; the button block is omitted entirely when there are no
- * buttons.
+ * and [imageSlotHeight] is positive, after the lines, and [imageState] is passed straight to the
+ * slot. Lines and image scroll; the buttons are pinned below them and omitted entirely when
+ * there are none.
  */
 @Composable
 internal fun EntityCardView(
@@ -300,6 +445,7 @@ internal fun EntityCardView(
     modifier: Modifier = Modifier,
     imageState: State<CardImageState?>? = null,
     imageSlotHeight: Dp = 0.dp,
+    hooks: CardFrameHooks = CardFrameHooks(),
 ) {
     val colors = BydTheme.colors
     val primaryLine = card.primaryLine?.takeIf { it.isNotBlank() }
@@ -314,6 +460,21 @@ internal fun EntityCardView(
         strings = strings,
         onClose = onClose,
         modifier = modifier,
+        hooks = hooks,
+        footer = {
+            if (card.buttons.isNotEmpty()) {
+                Spacer(Modifier.height(if (hasLines || hasImage) CardDimens.SectionGap else CardDimens.TitleBodyGap))
+                CardButtonGrid(
+                    buttons = card.buttons.map { button ->
+                        CardButtonItem(
+                            label = button.label,
+                            primary = button.primary,
+                            onClick = { onButtonTap(button) },
+                        )
+                    },
+                )
+            }
+        },
     ) {
         if (hasLines) {
             Spacer(Modifier.height(CardDimens.TitleBodyGap))
@@ -323,7 +484,7 @@ internal fun EntityCardView(
                         text = line,
                         style = CardType.Primary,
                         color = colors.textPrimary,
-                        maxLines = 1,
+                        maxLines = ENTITY_PRIMARY_MAX_LINES,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
@@ -332,7 +493,7 @@ internal fun EntityCardView(
                         text = line,
                         style = CardType.Secondary,
                         color = colors.textSecondary,
-                        maxLines = 1,
+                        maxLines = ENTITY_SECONDARY_MAX_LINES,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
@@ -344,18 +505,7 @@ internal fun EntityCardView(
                 imageState = imageState,
                 slotHeight = imageSlotHeight,
                 title = card.title,
-            )
-        }
-        if (card.buttons.isNotEmpty()) {
-            Spacer(Modifier.height(if (hasLines || hasImage) CardDimens.SectionGap else CardDimens.TitleBodyGap))
-            CardButtonGrid(
-                buttons = card.buttons.map { button ->
-                    CardButtonItem(
-                        label = button.label,
-                        primary = button.primary,
-                        onClick = { onButtonTap(button) },
-                    )
-                },
+                onOpen = hooks.onOpenImage,
             )
         }
     }
@@ -363,8 +513,9 @@ internal fun EntityCardView(
 
 /**
  * Draws [card] with the template of its kind. Stateless: ring progress, resolved strings, the
- * title line budget and the hoisted image state/slot height come in, and taps leave through the
- * per-kind callbacks. Only entity and info cards forward the image slot parameters.
+ * title line budget, the hoisted image state/slot height and the window [hooks] come in, and taps
+ * leave through the per-kind callbacks. Only entity and info cards forward the image slot
+ * parameters.
  */
 @Composable
 internal fun AssistantCardView(
@@ -379,6 +530,7 @@ internal fun AssistantCardView(
     onClose: () -> Unit,
     imageState: State<CardImageState?>? = null,
     imageSlotHeight: Dp = 0.dp,
+    hooks: CardFrameHooks = CardFrameHooks(),
 ) {
     when (card) {
         is EntityCard -> EntityCardView(
@@ -390,6 +542,7 @@ internal fun AssistantCardView(
             onClose = onClose,
             imageState = imageState,
             imageSlotHeight = imageSlotHeight,
+            hooks = hooks,
         )
         is ListCard -> ListCardView(
             card = card,
@@ -398,6 +551,7 @@ internal fun AssistantCardView(
             titleMaxLines = titleMaxLines,
             onRowTap = onListRow,
             onClose = onClose,
+            hooks = hooks,
         )
         is InfoCard -> InfoCardView(
             card = card,
@@ -408,6 +562,7 @@ internal fun AssistantCardView(
             onClose = onClose,
             imageState = imageState,
             imageSlotHeight = imageSlotHeight,
+            hooks = hooks,
         )
         is ConfirmationCard -> ConfirmCardView(
             card = card,
@@ -416,6 +571,10 @@ internal fun AssistantCardView(
             titleMaxLines = titleMaxLines,
             onButtonTap = onConfirmationButton,
             onClose = onClose,
+            hooks = hooks,
         )
     }
 }
+
+private const val ENTITY_PRIMARY_MAX_LINES = 3
+private const val ENTITY_SECONDARY_MAX_LINES = 4

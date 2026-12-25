@@ -82,9 +82,10 @@ internal object CardDimens {
     val RailWidth = 4.dp
     val RailRadius = 2.dp
     val TileMinHeight = 96.dp
-    val ImageSlotHeight = 120.dp
-    val ImageSlotCompactHeight = 72.dp
+    val ImageSlotHeight = 200.dp
+    val ImageSlotCompactHeight = 120.dp
     val ImageSlotIconSize = 32.dp
+    val ScrollFadeHeight = 32.dp
     val TilePadding = 12.dp
     val ButtonPaddingHorizontal = 12.dp
     val ButtonPaddingVertical = 10.dp

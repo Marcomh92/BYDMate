@@ -16,16 +16,27 @@ data class CardCountdown(
     val totalMs: Long,
     /** Time left on the ring; equals [totalMs] until the anchor's audio ends. */
     val remainingMs: Long,
-    /** True while the countdown is paused because the driver is speaking. */
+    /**
+     * True while the countdown is held for any reason: the driver is speaking, a confirmation waits
+     * for a running turn, the driver paused the card, or its image viewer is open.
+     */
     val paused: Boolean,
     /** True once the countdown is running: the anchor's audio ended, or the card has no speech anchor. */
     val counting: Boolean,
+    /**
+     * True while the driver's own pause toggle holds this card ([CardTapListener.onPauseToggled]);
+     * the other pause reasons do not set it. Never true for a confirmation card.
+     */
+    val pausedByDriver: Boolean = false,
 )
 
 /** Why the Stage hid a visible card (Section 4.11); the wire value is the `TurnTrace` hide reason. */
 enum class CardHideReason(val wire: String) {
     /** `close_card` closed it. */
     CLOSED("closed"),
+
+    /** An action chosen on it, or a route start or call by voice, closed it first. */
+    ACTION("action"),
 
     /** The driver dismissed it (the close control or a Cancel button). */
     CLOSED_BY_DRIVER("closed_by_driver"),
@@ -134,4 +145,16 @@ interface CardTapListener {
 
     /** A tap on the card's close control: the bridge dismisses the card (see [Stage.closeByDriver]). */
     fun onCloseTapped(card: CardSpec)
+
+    /**
+     * The driver paused or resumed the card's auto-dismissal; [paused] is the requested state. Unlike
+     * the other taps it never interrupts speech or a turn (see [Stage.setDriverPause]).
+     */
+    fun onPauseToggled(card: CardSpec, paused: Boolean)
+
+    /**
+     * The card's full-size image viewer opened or closed; the countdown is held while it is [open].
+     * Never interrupts speech or a turn (see [Stage.setImageViewerOpen]).
+     */
+    fun onImageViewerChanged(card: CardSpec, open: Boolean)
 }

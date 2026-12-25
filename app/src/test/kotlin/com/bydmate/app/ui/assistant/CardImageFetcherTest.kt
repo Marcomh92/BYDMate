@@ -162,6 +162,24 @@ class CardImageFetcherTest {
     }
 
     @Test
+    fun `fetch honours a custom byte cap for declared and streamed bodies`() = runBlocking {
+        MockWebServer().use { server ->
+            server.start()
+            val fetcher = CardImageFetcher(OkHttpClient(), systemDns, maxBytes = 16)
+            val exact = ByteArray(16).also { byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte()).copyInto(it) }
+            val over = exact.copyOf(17)
+            val jpegResponse = MockResponse().setHeader("Content-Type", "image/jpeg")
+            server.enqueue(jpegResponse.clone().setBody(Buffer().write(exact)))
+            server.enqueue(jpegResponse.clone().setBody(Buffer().write(over)))
+            server.enqueue(jpegResponse.clone().setChunkedBody(Buffer().write(over), 4))
+
+            assertArrayEquals(exact, fetcher.fetch("http://localhost:${server.port}/exact"))
+            assertNull("declared over cap", fetcher.fetch("http://localhost:${server.port}/declared"))
+            assertNull("streamed over cap", fetcher.fetch("http://localhost:${server.port}/streamed"))
+        }
+    }
+
+    @Test
     fun `fetch follows same-host redirects up to three hops and rejects a fourth cross-host and literal`() =
         runBlocking {
             MockWebServer().use { server ->

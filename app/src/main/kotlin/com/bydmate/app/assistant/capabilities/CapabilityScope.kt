@@ -1,5 +1,6 @@
 package com.bydmate.app.assistant.capabilities
 
+import com.bydmate.app.assistant.core.VisibleCardCloser
 import com.bydmate.app.assistant.entities.EntityStore
 import com.bydmate.app.assistant.safety.ActionOrigin
 import com.bydmate.app.assistant.safety.AnswerEvidence
@@ -65,6 +66,8 @@ data class DialRequest(
  * @property answer when this turn carries the driver's answer to a confirmation question (D-5):
  *   its origin (voice or typed) and the instant the answer started on the gate's clock; null for
  *   turns that cannot confirm or whose answer time is unknown.
+ * @property screenCards closes the card on screen while the tool runs (`close_card`, a route start,
+ *   a claimed call).
  */
 @Suppress("LongParameterList") // the scope deliberately exposes every turn fact a tool may read
 class CapabilityScope(
@@ -76,6 +79,7 @@ class CapabilityScope(
     val confirmAllCalls: Boolean = false,
     val tappedCard: TappedCardAction? = null,
     val answer: AnswerEvidence? = null,
+    val screenCards: VisibleCardCloser = VisibleCardCloser.None,
 ) {
     private val dialClaimed = AtomicBoolean(false)
 

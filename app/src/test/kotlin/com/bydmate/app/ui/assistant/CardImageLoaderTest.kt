@@ -32,11 +32,13 @@ import okio.Buffer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 
 /**
  * [CardImageLoader] outcome mapping: unknown, blank, cleared and guard-refused refs resolve to
@@ -197,6 +199,90 @@ class CardImageLoaderTest {
             )
             assertTrue("a fresh load after cancellation succeeds", loader.load(ref) is CardImageState.Ready)
             assertEquals("the fresh load issued a new request", 2, server.requestCount)
+        }
+    }
+
+    @Test(timeout = 15_000)
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun `loadFullscreen leaves the card cache alone and cached returns only the card bitmap`() = runBlocking {
+        MockWebServer().use { server ->
+            server.start()
+            val store = ImageRefStore()
+            val loader = CardImageLoader(store, OkHttpClient(), systemDns)
+            val ref = checkNotNull(store.register("http://localhost:${server.port}/cat.png", title = "Cat"))
+            val png = syntheticPngBytes(1024, 512)
+            repeat(3) {
+                server.enqueue(MockResponse().setHeader("Content-Type", "image/png").setBody(Buffer().write(png)))
+            }
+            val bounds = PixelSize(1920, 1080)
+
+            assertEquals(1024, loader.loadFullscreen(ref, bounds)?.width)
+            assertNull("a fullscreen load is not cached", loader.cached(ref))
+
+            val card = loader.load(ref) as CardImageState.Ready
+            assertEquals("the card load fetches its own decode", 2, server.requestCount)
+            assertEquals(800, card.bitmap.width)
+
+            assertEquals(1024, loader.loadFullscreen(ref, bounds)?.width)
+            assertSame("the card bitmap is not replaced", card.bitmap, loader.cached(ref))
+            assertEquals(3, server.requestCount)
+            assertNull("unknown ref", loader.cached("i999"))
+        }
+    }
+
+    @Test(timeout = 15_000)
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun `loadFullscreen accepts images above the card byte cap up to 3 MB`() = runBlocking {
+        MockWebServer().use { server ->
+            server.start()
+            val store = ImageRefStore()
+            val loader = CardImageLoader(store, OkHttpClient(), systemDns)
+            val ref = checkNotNull(store.register("http://localhost:${server.port}/big.png", title = "Big"))
+            // Bytes after the PNG end chunk are ignored by the decoder, so padding sets the size.
+            val png = syntheticPngBytes(64, 48)
+            for (size in listOf(3 * 1024 * 1024, 3 * 1024 * 1024 + 1)) {
+                server.enqueue(
+                    MockResponse().setHeader("Content-Type", "image/png").setBody(Buffer().write(png.copyOf(size))),
+                )
+            }
+
+            assertEquals(64, loader.loadFullscreen(ref, PixelSize(1920, 1080))?.width)
+            assertNull("over 3 MB", loader.loadFullscreen(ref, PixelSize(1920, 1080)))
+        }
+    }
+
+    @Test(timeout = 15_000)
+    fun `loadFullscreen refuses a private host, a cross-host redirect and wrong magic bytes`() = runBlocking {
+        MockWebServer().use { server ->
+            server.start()
+            // Every name resolves to the test server, so only the guards can stop the other host.
+            val anyNameDns = object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> =
+                    listOf(InetAddress.getByName("127.0.0.1"))
+            }
+            val store = ImageRefStore()
+            val ref = checkNotNull(store.register("http://localhost:${server.port}/cat.png", title = "Cat"))
+            val bounds = PixelSize(1920, 1080)
+            val png = syntheticPngBytes(32, 32)
+            val image = MockResponse().setHeader("Content-Type", "image/png").setBody(Buffer().write(png))
+
+            assertNull("private host", CardImageLoader(store, OkHttpClient()).loadFullscreen(ref, bounds))
+            assertEquals(0, server.requestCount)
+
+            val loader = CardImageLoader(store, OkHttpClient(), anyNameDns)
+            server.enqueue(
+                MockResponse().setResponseCode(302)
+                    .setHeader("Location", "http://other.example.com:${server.port}/x.png"),
+            )
+            server.enqueue(image)
+            assertNull("cross-host redirect", loader.loadFullscreen(ref, bounds))
+            assertEquals("the redirect target is not requested", 1, server.requestCount)
+
+            // The queued image is still pending; consume it to prove the same loader can succeed.
+            assertNotNull(loader.loadFullscreen(ref, bounds))
+            server.enqueue(MockResponse().setHeader("Content-Type", "image/png").setBody("<html/>"))
+            assertNull("wrong magic bytes", loader.loadFullscreen(ref, bounds))
+            assertEquals(3, server.requestCount)
         }
     }
 

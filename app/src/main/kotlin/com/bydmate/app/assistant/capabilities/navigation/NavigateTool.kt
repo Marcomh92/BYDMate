@@ -181,6 +181,7 @@ class NavigateTool @Inject constructor(
                 stops = via.origin.merge(copiedTextOrigin(args.strings("via").orEmpty(), scope)),
             ),
         )
+        scope.screenCards.closeForAction()
         return launchResult(routeLauncher.launch(request), destination, destinationApproximate, via, stopRef)
     }
 

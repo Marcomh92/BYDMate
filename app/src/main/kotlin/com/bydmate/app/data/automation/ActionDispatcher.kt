@@ -50,6 +50,7 @@ import com.bydmate.app.diagnostics.TraceArea
 import com.bydmate.app.helper.HelperBinderProtocol
 import com.bydmate.app.media.KnobPlayPause
 import com.bydmate.app.media.MediaSessionListenerService
+import com.bydmate.app.navdata.NavGuidanceHub
 import com.bydmate.app.navdata.NavPackages
 import com.bydmate.app.service.TrackingService
 import com.bydmate.app.split.MEDIACENTER_PKG
@@ -1661,11 +1662,16 @@ class ActionDispatcher @Inject @Suppress("LongParameterList") constructor( // Hi
                 "navigate_show:$lat,$lon", fallbackReason,
             )
         }
-        return startNavigate(
+        val result = startNavigate(
             navigator, RouteNavigatorUris.MODE_ROUTE,
             RouteNavigatorUris.route(navigator, lat, lon),
             "navigate:$lat,$lon", fallbackReason,
         )
+        // Google's route link starts guidance without a screen that names the destination.
+        if (result.success && navigator == RouteNavigatorUris.GOOGLE) {
+            NavGuidanceHub.noteGoogleLaunch(payload.optString("label"))
+        }
+        return result
     }
 
     private fun DispatchResult.withNavigation(outcome: NavigationOutcome?): DispatchResult =

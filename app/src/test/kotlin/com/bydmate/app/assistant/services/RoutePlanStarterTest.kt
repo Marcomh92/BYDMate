@@ -21,6 +21,8 @@ import com.bydmate.app.assistant.ports.RouteLaunchRequest
 import com.bydmate.app.assistant.ports.RouteMode
 import com.bydmate.app.data.automation.GoogleMultistopMode
 import com.bydmate.app.data.automation.RouteNavigatorUris
+import com.bydmate.app.media.GoogleMapsScreen
+import kotlinx.coroutines.test.runCurrent
 import com.bydmate.app.assistant.ports.AddressResolveOutcome
 import com.bydmate.app.assistant.ports.RouteLauncherPort
 import com.bydmate.app.navdata.NavGuidance
@@ -56,6 +58,7 @@ import org.junit.Assert.assertTrue
  * pin the D2.1 invariant at the provider boundary. Robolectric because the preview URL is
  * built through android.net.Uri.
  */
+@Suppress("LargeClass") // one route-plan scenario per test over one shared fixture
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [29])
@@ -560,6 +563,107 @@ class RoutePlanStarterTest {
         assertEquals("Stop one", tracked?.currentTarget?.label)
         assertEquals(listOf("Home street"), tracked?.remainingStops?.map { it.label })
         assertEquals(NOW + 121_750L, tracked?.previewDeadlineMs)
+    }
+
+    // A route that takes Maps 15 s to calculate: the tool reports the preview, the late presser
+    // presses once the button shows. An ignored press never turns into a claimed start.
+    @Test fun `native start on a slow route reports the preview and presses later`() = runTest {
+        NavGuidanceHub.reset()
+        val f = Fixture(backgroundScope, GoogleMultistopMode.NATIVE)
+        f.advanceClockOnWait = true
+        f.confirmGuidanceOnClick = false
+        val pressedAt = mutableListOf<Long>()
+        f.starter.googleScreen = {
+            val shown = f.launchedUris.isNotEmpty()
+            GoogleMapsScreen(windowFound = true, preview = shown, previewKey = "new".takeIf { shown })
+        }
+        f.starter.googleStartButtonVisible = { f.launchedUris.isNotEmpty() && f.clockMs - NOW >= 15_000L }
+        f.starter.googleStartButtonClick = {
+            pressedAt += f.clockMs - NOW
+            true
+        }
+        f.starter.lateStartWait = { ms -> f.clockMs += ms }
+
+        val outcome = f.starter.launch(
+            RouteLaunchRequest(homeCoords, via = listOf(stopOneCoords)),
+        )
+
+        assertEquals(RouteLaunchOutcome.PreviewShown::class, outcome::class)
+        assertTrue("the button was not there while the tool ran", pressedAt.isEmpty())
+        runCurrent()
+        assertEquals(listOf(15_000L, 17_000L, 19_000L), pressedAt)
+        assertTrue("still only a preview", f.state.current()?.previewDeadlineMs != null)
+    }
+
+    /**
+     * A preview with a header is up before the launch and stays up, Start included; the launch
+     * changes its header only when [headerAfterLaunch] differs. Returns the press times.
+     */
+    private fun Fixture.previewAlreadyUp(headerAfterLaunch: String = "OLD"): List<Long> {
+        val pressedAt = mutableListOf<Long>()
+        advanceClockOnWait = true
+        starter.googleScreen = {
+            val key = if (launchedUris.isEmpty()) "OLD" else headerAfterLaunch
+            GoogleMapsScreen(windowFound = true, preview = true, previewKey = key)
+        }
+        starter.googleStartButtonVisible = { pressedAt.isEmpty() }
+        starter.googleStartButtonClick = {
+            pressedAt += clockMs - NOW
+            confirmGuidanceInHub()
+            true
+        }
+        starter.lateStartWait = { ms -> clockMs += ms }
+        return pressedAt
+    }
+
+    /** The tracked plan is a preview of stop one and home; [previewDeadlineMs] null once confirmed. */
+    private fun Fixture.seedPreview(stop: String, previewDeadlineMs: Long?) {
+        seedPlan(target("Stop one", stop), listOf(finalTarget), GoogleMultistopMode.NATIVE)
+        state.set(state.current()!!.copy(previewDeadlineMs = previewDeadlineMs))
+    }
+
+    @Test fun `an unchanged preview that is not this trip's is never pressed`() = runTest {
+        val plans: Map<String, (Fixture) -> Unit> = mapOf(
+            "no tracked plan" to { _ -> },
+            "preview of other stops" to { it.seedPreview("52.9,5.9", NOW + 60_000L) },
+            "same stops already confirmed" to { it.seedPreview("52.2,5.2", null) },
+        )
+        for ((name, seed) in plans) {
+            NavGuidanceHub.reset()
+            val f = Fixture(backgroundScope, GoogleMultistopMode.NATIVE)
+            val pressedAt = f.previewAlreadyUp()
+            seed(f)
+
+            val outcome = f.starter.launch(RouteLaunchRequest(homeCoords, via = listOf(stopOneCoords)))
+            runCurrent()
+
+            assertEquals(name, RouteLaunchOutcome.PreviewShown::class, outcome::class)
+            assertTrue("$name: the late presser ran to its end", f.clockMs - NOW >= 55_000L)
+            assertEquals(name, emptyList<Long>(), pressedAt)
+        }
+    }
+
+    @Test fun `an unchanged preview of exactly the same stops is pressed after the settle`() = runTest {
+        NavGuidanceHub.reset()
+        val f = Fixture(backgroundScope, GoogleMultistopMode.NATIVE)
+        val pressedAt = f.previewAlreadyUp()
+        f.seedPreview("52.2,5.2", NOW + 60_000L)
+
+        val outcome = f.starter.launch(RouteLaunchRequest(homeCoords, via = listOf(stopOneCoords)))
+
+        assertEquals(RouteLaunchOutcome.Started::class, outcome::class)
+        assertEquals(listOf(3_500L), pressedAt)
+    }
+
+    @Test fun `a preview whose header the launch changed is pressed`() = runTest {
+        NavGuidanceHub.reset()
+        val f = Fixture(backgroundScope, GoogleMultistopMode.NATIVE)
+        val pressedAt = f.previewAlreadyUp(headerAfterLaunch = "NEW")
+
+        val outcome = f.starter.launch(RouteLaunchRequest(homeCoords, via = listOf(stopOneCoords)))
+
+        assertEquals(RouteLaunchOutcome.Started::class, outcome::class)
+        assertEquals(listOf(0L), pressedAt)
     }
 
     @Test fun `native launch failure when maps is not installed is a failure not a preview`() = runTest {

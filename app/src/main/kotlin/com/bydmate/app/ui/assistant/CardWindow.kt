@@ -1,3 +1,5 @@
+@file:Suppress("TooManyFunctions")
+
 package com.bydmate.app.ui.assistant
 
 import android.content.Context
@@ -10,6 +12,7 @@ import android.util.DisplayMetrics
 import android.util.Log
 import android.view.Display
 import android.view.Gravity
+import android.view.View
 import android.view.WindowManager
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -18,22 +21,21 @@ import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.withFrameNanos
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.ViewCompositionStrategy
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.setViewTreeLifecycleOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
@@ -75,14 +77,21 @@ import javax.inject.Singleton
  * Stage's remaining time; a paused countdown holds the ring where it is.
  *
  * [showCard] places the card at the user's preferred side of the pill/dialog
- * ([AssistantSettings.cardPosition]) and falls back to the side that fits best, with the card
- * draggable by touch; the drag offset lives in memory only and is clamped inside the safe screen
- * area on every move and anchor update.
+ * ([AssistantSettings.cardPosition]) and falls back to the side with more room. The window wraps
+ * the card's content up to the height cap, beyond which the card body scrolls; the side and
+ * position are re-evaluated once the content is measured. The card is draggable by touch (by its
+ * header while the body scrolls); the drag offset lives in memory only, is clamped inside the safe
+ * screen area on every move, size change and anchor update, and keeps a dragged card where the
+ * driver put it when its content height changes.
+ *
+ * Every card but a confirmation offers the driver a pause of the auto-dismiss countdown, reported
+ * through [CardTapListener.onPauseToggled].
  *
  * Entity and info cards carrying an `imageRef` show a fixed-height image slot whose tier is
  * frozen when the card is shown; the window content loads the image off the main thread, and
  * image state changes never move the window, re-attach the view, restart the fade or ring, or
- * emit surface events.
+ * emit surface events. A tap on a ready image opens the fullscreen [CardImageViewer], reported
+ * through [CardTapListener.onImageViewerChanged] and closed when the card is hidden or replaced.
  *
  * [onAnchor] is fed the current overlay geometry by the voice overlay. [showCard] checks the
  * card surface's preconditions synchronously on the calling thread — a known anchor, the
@@ -155,6 +164,15 @@ class CardWindow @Inject constructor(
     private var dragOffsetXPx = 0f
     private var dragOffsetYPx = 0f
 
+    /** Natural content height of the current card once composed, or null before; main thread only. */
+    private var contentHeightPx: Int? = null
+
+    /** The car's camera view is on screen, see [onCameraActive]; main thread only. */
+    private var isCameraActive = false
+
+    /** Owner of the one fullscreen image viewer; main thread only. */
+    private val imageViewing = CardImageViewing(context) { listener }
+
     /** Callback of the card attached (or being shown) in the window; main thread only. */
     private var surfaceCallback: SurfaceCallback? = null
 
@@ -219,13 +237,14 @@ class CardWindow @Inject constructor(
             val current = state.value ?: return@onMain
             if (current.card.id != cardId || current.hidden) return@onMain
             Log.d(TAG, "hideCard($cardId, ${reason.wire})")
+            imageViewing.close()
             state.value = current.copy(hidden = true)
         }
     }
 
     /**
      * Places the card at the user's preferred side of the overlay anchor (below, above, left or
-     * right, falling back to the side with the most free room), clamped to the safe screen area;
+     * right, falling back to the side with the most room), clamped to the safe screen area;
      * the last drag offset is re-applied on top of the new anchor placement and re-normalized when
      * the new bounds clamp it. [geometry] is remembered as the last-known anchor: a `null` (the
      * voice overlay hid when the voice session ended) is ignored and never dismisses a visible
@@ -249,7 +268,7 @@ class CardWindow @Inject constructor(
         lastAnchor = geometry
         val current = state.value ?: return@onMain
         val profile = displayProfileOf(context)
-        val base = cardLayoutFor(settings, geometry, profile, current.card.kind) ?: run {
+        val base = cardLayoutFor(settings, geometry, profile, current.card.kind, contentHeightPx) ?: run {
             if (!current.hidden) {
                 val callback = surfaceCallback?.takeIf { it.cardId == current.card.id }
                 surfaceCallback = null
@@ -258,9 +277,38 @@ class CardWindow @Inject constructor(
             dismiss()
             return@onMain
         }
+        applyPlacement(current, base, geometry, profile)
+    }
+
+    /**
+     * The car's camera view opened or closed. While it is open the image viewer is closed and the
+     * card is out of the way; it returns afterwards. A confirmation card stays: a spoken answer may
+     * act on it, so the driver must be able to see it.
+     */
+    internal fun onCameraActive(active: Boolean) = onMain(main) {
+        isCameraActive = active
+        if (active) imageViewing.close()
+        applyCameraVisibility(state.value?.card ?: return@onMain)
+    }
+
+    private fun applyCameraVisibility(card: CardSpec) {
+        val isCovered = isCameraActive && card.kind != VisibleCardKind.CONFIRMATION
+        window?.view?.visibility = if (isCovered) View.GONE else View.VISIBLE
+    }
+
+    /**
+     * Moves the window to [base] plus the drag offset, clamped to the safe area, and hands the
+     * resulting height cap and title budget to the content. Main thread only.
+     */
+    private fun applyPlacement(
+        current: CardPresentation,
+        base: CardWindowLayout,
+        anchor: OverlayGeometry,
+        profile: CardDisplayProfile,
+    ) {
         baseLayout = base
         activeProfile = profile
-        val placement = placeCardLayout(base, geometry, profile, dragOffsetXPx, dragOffsetYPx)
+        val placement = placeCardLayout(base, anchor, profile, dragOffsetXPx, dragOffsetYPx)
         dragOffsetXPx = placement.offsetXPx
         dragOffsetYPx = placement.offsetYPx
         val nextLayout = placement.layout
@@ -270,6 +318,30 @@ class CardWindow @Inject constructor(
         if (current.maxHeightPx != nextLayout.maxHeightPx || current.titleMaxLines != titleMaxLines) {
             state.value = current.copy(maxHeightPx = nextLayout.maxHeightPx, titleMaxLines = titleMaxLines)
         }
+    }
+
+    /**
+     * Records the measured size of the card [cardId] and, when its natural height changed, places
+     * the window again: on the side that now suits it, or, once dragged, where the driver left it.
+     */
+    private fun onContentMeasured(cardId: String, size: IntSize) {
+        val current = state.value ?: return
+        if (current.card.id != cardId || current.hidden) return
+        measured = CardContentMeasure(cardId, size.width, size.height)
+        if (size.height == contentHeightPx) return
+        contentHeightPx = size.height
+        val anchor = lastAnchor ?: return
+        val profile = activeProfile ?: return
+        val base = cardLayoutFor(settings, anchor, profile, current.card.kind, size.height) ?: return
+        val shown = windowLayout
+        val isDragged = dragOffsetXPx != 0f || dragOffsetYPx != 0f
+        if (isDragged && shown != null) {
+            // The base depends on the height: re-express the position on screen against the new
+            // base, so neither this measure nor the next anchor update moves the card.
+            dragOffsetXPx = (shown.xPx - base.xPx).toFloat()
+            dragOffsetYPx = (shown.yPx - base.yPx).toFloat()
+        }
+        applyPlacement(current, base, anchor, profile)
     }
 
     /**
@@ -319,7 +391,10 @@ class CardWindow @Inject constructor(
         }
         val placement = placeCardLayout(targetLayout, anchor, profile, 0f, 0f)
         val placed = placement.layout
-        if (window == null && !attachWindow(placed)) return false
+        if (window == null) window = attachCardWindow(context, placed) { CardWindowContent() } ?: return false
+        applyCameraVisibility(card)
+        imageViewing.close()
+        contentHeightPx = null
         dragOffsetXPx = 0f
         dragOffsetYPx = 0f
         baseLayout = targetLayout
@@ -340,7 +415,8 @@ class CardWindow @Inject constructor(
             card = card,
             titleMaxLines = titleMaxLines,
             effectiveTextScale = textScale,
-            maxHeightDp = placed.maxHeightPx / density,
+            // The screen cap, not this side's room: the card may change sides once measured.
+            maxHeightDp = cardHeightCapPx(profile.heightPx, card.kind) / density,
         )
         state.value = CardPresentation(
             card = card,
@@ -359,6 +435,8 @@ class CardWindow @Inject constructor(
     }
 
     private fun dismiss() {
+        imageViewing.close()
+        contentHeightPx = null
         window?.destroy()
         window = null
         windowLayout = null
@@ -369,46 +447,6 @@ class CardWindow @Inject constructor(
         surfaceCallback = null
         measured = null
         state.value = null
-    }
-
-    @Suppress("TooGenericExceptionCaught") // window-manager boundary: an attach failure leaves no window
-    private fun attachWindow(target: CardWindowLayout): Boolean {
-        if (!Settings.canDrawOverlays(context)) {
-            Log.w(TAG, "SYSTEM_ALERT_WINDOW is not granted; card stays hidden")
-            return false
-        }
-        var owner: OverlayLifecycleOwner? = null
-        return try {
-            val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
-            val params = WindowManager.LayoutParams(
-                target.widthPx,
-                WindowManager.LayoutParams.WRAP_CONTENT,
-                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-                PixelFormat.TRANSLUCENT,
-            ).apply {
-                gravity = Gravity.TOP or Gravity.START
-                x = target.xPx
-                y = target.yPx
-            }
-            val lifecycleOwner = OverlayLifecycleOwner().also { it.onCreate() }
-            owner = lifecycleOwner
-            val view = ComposeView(context).apply {
-                setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnDetachedFromWindowOrReleasedFromPool)
-                setViewTreeLifecycleOwner(lifecycleOwner)
-                setViewTreeSavedStateRegistryOwner(lifecycleOwner)
-                setContent { CardWindowContent() }
-            }
-            windowManager.addView(view, params)
-            window = WindowHandle(windowManager, view, lifecycleOwner, params)
-            true
-        } catch (e: RuntimeException) {
-            Log.e(TAG, "card window attach failed", e)
-            owner?.onDestroy()
-            false
-        }
     }
 
     /**
@@ -462,30 +500,14 @@ class CardWindow @Inject constructor(
                 }
             }
             val maxHeightDp = with(LocalDensity.current) { current.maxHeightPx.toDp() }
-            // A confirmation shrinks into the cap to keep its buttons; other cards are clipped by it.
-            val heightMeasure = if (current.card is ConfirmationCard) {
-                Modifier
-            } else {
-                Modifier.wrapContentHeight(unbounded = true, align = Alignment.Top)
-            }
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(max = maxHeightDp)
-                    .cardDrag(current.card.id)
                     .graphicsLayer { this.alpha = alpha.value },
             ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .then(heightMeasure)
-                        .onGloballyPositioned { coordinates ->
-                            val shown = state.value
-                            if (shown != null && shown.card.id == current.card.id) {
-                                measured = CardContentMeasure(shown.card.id, coordinates.size.width, coordinates.size.height)
-                            }
-                        },
-                ) {
+                // Keyed so a replacing card starts unscrolled and reports its own size.
+                key(current.card.id) {
                     CardScale(current.cardTextSize) {
                         AssistantCardView(
                             card = current.card,
@@ -499,11 +521,32 @@ class CardWindow @Inject constructor(
                             onClose = taps.onClose,
                             imageState = imageState,
                             imageSlotHeight = current.imageSlotHeightDp.dp,
+                            hooks = frameHooks(current, taps.onPauseChange),
                         )
                     }
                 }
             }
         }
+    }
+
+    @Composable
+    private fun frameHooks(presentation: CardPresentation, onPauseChange: (Boolean) -> Unit): CardFrameHooks {
+        val card = presentation.card
+        // A confirmation's safety proposal has its own lifetime, so it cannot be paused.
+        val pause = if (card is ConfirmationCard) {
+            null
+        } else {
+            CardPauseControl(presentation.countdown.pausedByDriver, onPauseChange)
+        }
+        val openImage: ((String?) -> Unit)? = card.imageRefOrNull()?.let { imageRef ->
+            { description -> forwardTap(state, card.id) { imageViewing.open(card, imageRef, description) } }
+        }
+        return CardFrameHooks(
+            pause = pause,
+            dragModifier = Modifier.cardDrag(card.id),
+            onMeasured = { size -> onContentMeasured(card.id, size) },
+            onOpenImage = openImage,
+        )
     }
 }
 
@@ -528,7 +571,75 @@ private class WindowHandle(
     }
 }
 
-/** Measured size of the visible card; `fits` compares the content height with the height cap. */
+/**
+ * Adds the card's overlay window showing [content] at [target]; null when the overlay permission
+ * is missing or the window manager refuses the view (both logged). Main thread only.
+ */
+@Suppress("TooGenericExceptionCaught") // window-manager boundary: an attach failure leaves no window
+private fun attachCardWindow(
+    context: Context,
+    target: CardWindowLayout,
+    content: @Composable () -> Unit,
+): WindowHandle? {
+    if (!Settings.canDrawOverlays(context)) {
+        Log.w(TAG, "SYSTEM_ALERT_WINDOW is not granted; card stays hidden")
+        return null
+    }
+    var owner: OverlayLifecycleOwner? = null
+    return try {
+        val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        val params = WindowManager.LayoutParams(
+            target.widthPx,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT,
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = target.xPx
+            y = target.yPx
+        }
+        val lifecycleOwner = OverlayLifecycleOwner().also { it.onCreate() }
+        owner = lifecycleOwner
+        val view = ComposeView(context).apply {
+            setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnDetachedFromWindowOrReleasedFromPool)
+            setViewTreeLifecycleOwner(lifecycleOwner)
+            setViewTreeSavedStateRegistryOwner(lifecycleOwner)
+            setContent(content)
+        }
+        windowManager.addView(view, params)
+        WindowHandle(windowManager, view, lifecycleOwner, params)
+    } catch (e: RuntimeException) {
+        Log.e(TAG, "card window attach failed", e)
+        owner?.onDestroy()
+        null
+    }
+}
+
+/**
+ * Opens and closes the one fullscreen [CardImageViewer] of the card window, created on the first
+ * image tap, and reports each opening and closing to [listener]. Main thread only.
+ */
+private class CardImageViewing(private val context: Context, private val listener: () -> CardTapListener?) {
+    private var viewer: CardImageViewer? = null
+
+    /** Shows the image [imageRef] of [card]; ignored while the viewer is already open. */
+    fun open(card: CardSpec, imageRef: String, description: String?) {
+        val current = viewer ?: CardImageViewer(context).also { viewer = it }
+        if (current.isShowing) return
+        val isShown = current.show(imageRef, description) { listener()?.onImageViewerChanged(card, false) }
+        if (isShown) listener()?.onImageViewerChanged(card, true)
+    }
+
+    /** Closes the viewer when it is open. */
+    fun close() {
+        viewer?.dismiss()
+    }
+}
+
+/** Measured size of the visible card: its window rectangle and its natural (unscrolled) content size. */
 internal data class CardWindowMetrics(
     val cardId: String,
     val screenWidthPx: Int,
@@ -543,7 +654,7 @@ internal data class CardWindowMetrics(
     val contentHeightPx: Int,
     val titleMaxLines: Int,
 ) {
-    /** True when the natural card content fits inside the height cap (no clipping). */
+    /** True when the natural card content fits inside the height cap (no scrolling). */
     val fits: Boolean get() = contentHeightPx <= maxHeightPx
 }
 
@@ -574,6 +685,7 @@ private class CardTapCallbacks(
     val onListRow: (ListCardRow) -> Unit,
     val onConfirmationButton: (ConfirmationCardButton) -> Unit,
     val onClose: () -> Unit,
+    val onPauseChange: (Boolean) -> Unit,
 )
 
 private const val TAG = "CardWindow"
@@ -610,19 +722,22 @@ private fun readCardTextSize(settings: AssistantSettings): CardTextSize = settin
 
 /**
  * Computes the card placement for [kind] around [anchor] at the user's preferred side from
- * [AssistantSettings.cardPosition], falling back to the best side that fits.
+ * [AssistantSettings.cardPosition], falling back to the side with more room; [contentHeightPx]
+ * is the measured natural height, null before the card was composed.
  */
 private fun cardLayoutFor(
     settings: AssistantSettings,
     anchor: OverlayGeometry,
     profile: CardDisplayProfile,
     kind: VisibleCardKind,
+    contentHeightPx: Int? = null,
 ): CardWindowLayout? = computeAssistantCardLayout(
     CardPlacementRequest(
         geometry = anchor,
         profile = profile,
         kind = kind,
         preferred = settings.cardPosition(),
+        contentHeightPx = contentHeightPx,
     ),
 )
 
@@ -660,7 +775,7 @@ private fun ringProgressOf(totalMs: Long, remainingMs: Long): Float {
 private fun rememberRingProgress(presentation: CardPresentation): () -> Float {
     val cardId = presentation.card.id
     val countdown = presentation.countdown
-    val running = countdown.counting && !countdown.paused && !presentation.hidden
+    val running = countdown.counting && !countdown.paused && !countdown.pausedByDriver && !presentation.hidden
     val progress = remember(cardId) {
         mutableFloatStateOf(ringProgressOf(countdown.totalMs, countdown.remainingMs))
     }
@@ -715,6 +830,11 @@ private fun rememberCardTapCallbacks(
         onClose = {
             state.value?.card?.let { card ->
                 forwardTap(state, card.id) { listener()?.onCloseTapped(card) }
+            }
+        },
+        onPauseChange = { paused ->
+            state.value?.card?.let { card ->
+                forwardTap(state, card.id) { listener()?.onPauseToggled(card, paused) }
             }
         },
     )

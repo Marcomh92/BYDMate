@@ -49,6 +49,23 @@ class GoogleMapsStartButtonTest {
         every { findAccessibilityNodeInfosByText(any()) } returns byText
     }
 
+    @Test fun `a clicked control counts by id, start navigation description or bare label, not a replay`() {
+        fun clicked(id: String? = null, text: String? = null, description: String? = null): Boolean {
+            val control = node(text = text, description = description)
+            every { control.viewIdResourceName } returns id?.let { "$googlePkg:id/$it" }
+            return GoogleMapsStartButton.isStartControl(control)
+        }
+
+        assertTrue("directions list id", clicked(id = "start_button_directions_list"))
+        assertTrue("navigation id", clicked(id = "navigation_start_button"))
+        assertTrue("en description", clicked(description = "Start navigation"))
+        assertTrue("nl description", clicked(description = "Navigatie starten"))
+        assertTrue("nl bare label", clicked(text = "Starten"))
+        assertFalse("simulate", clicked(id = "start_button", text = "Simulate"))
+        assertFalse("preview", clicked(id = "start_button", description = "Preview"))
+        assertFalse("another control", clicked(id = "cancel_button", text = "Cancel"))
+    }
+
     @Test fun `null root is neither visible nor clickable`() {
         assertFalse(GoogleMapsStartButton.visible(null))
         assertFalse(GoogleMapsStartButton.click(null))

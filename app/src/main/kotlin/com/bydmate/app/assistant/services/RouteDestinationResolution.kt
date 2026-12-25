@@ -1,7 +1,9 @@
 package com.bydmate.app.assistant.services
 
+import com.bydmate.app.agent.nav.NavigationStateStore
 import com.bydmate.app.assistant.ports.DESTINATION_REASON_NOT_EXPOSED as PORT_DESTINATION_REASON_NOT_EXPOSED
 import com.bydmate.app.assistant.ports.DESTINATION_UNKNOWN_HINT as PORT_DESTINATION_UNKNOWN_HINT
+import com.bydmate.app.navdata.NavRouteFacts
 
 /**
  * Services-package forwarder of the canonical `DESTINATION_REASON_NOT_EXPOSED` in
@@ -48,6 +50,14 @@ internal fun resolveRouteDestination(
         reason = DESTINATION_REASON_NOT_EXPOSED.takeIf { label == null },
     )
 }
+
+/**
+ * True when the driver started the route of these facts in Google Maps over the guidance of
+ * [tracked], so the tracked plan's destination and stops no longer describe the drive. The app's
+ * own preview, started before any guidance of it ran, does not count.
+ */
+internal fun NavRouteFacts.replaces(tracked: NavigationStateStore.Route): Boolean =
+    replacedRouteStartedMs > 0L && replacedRouteStartedMs >= tracked.startedAtMs
 
 /**
  * Trims [raw] to a readable destination label, or null when it is blank or only a `lat,lon` /

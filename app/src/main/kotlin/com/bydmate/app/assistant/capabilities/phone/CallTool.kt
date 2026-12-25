@@ -515,6 +515,7 @@ class CallTool @Inject constructor(
      * Checks dialability, claims the turn's single call slot and hands the harness a [DialRequest].
      * The harness announces and then dials (Section 4.9); the tool itself never dials. The stored
      * [rawNumber] is passed unchanged to [DialerPort]; the dialer applies the dial rule (D6.2).
+     * A claimed dial closes the card on screen.
      */
     private suspend fun placeCall(name: String, rawNumber: String, label: String?, scope: CapabilityScope): ToolResult {
         if (dialString(rawNumber) == null) {
@@ -530,6 +531,7 @@ class CallTool @Inject constructor(
         if (!scope.claimDial(request)) {
             return ToolResult.fail(CallStatus.ALREADY_CALLED, hint = ALREADY_CALLED_HINT)
         }
+        scope.screenCards.closeForAction()
         val status = if (mode == DialMode.DIAL_SCREEN) CallStatus.DIAL_OPENED else CallStatus.CALLING
         return ToolResult.ok(status, "name" to name, "number" to label, endsTurn = true)
     }

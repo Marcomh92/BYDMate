@@ -9,9 +9,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
@@ -30,8 +28,8 @@ import com.bydmate.app.util.appLocalizedContext
  * System confirmation template (gate only, Sections 4.9 and 4.12): the title, an optional target
  * panel that shows the exact subject of the action, and the gate's confirm buttons plus a Cancel.
  * Confirm buttons use the accent fill; Cancel uses the raised surface. When the card doesn't fit
- * its height cap the panel shrinks and scrolls, so the buttons stay visible; the caller must
- * therefore measure this view with a bounded height.
+ * its height cap the panel scrolls in the card body while the buttons stay pinned; the caller
+ * must therefore measure this view with a bounded height. The card offers no pause control.
  *
  * With a single confirm the confirm and Cancel share one row; with two or three confirms they
  * share one row and Cancel takes a full-width row below. Taps report the button; the window's
@@ -60,6 +58,7 @@ internal fun ConfirmCardView(
     onButtonTap: (ConfirmationCardButton) -> Unit,
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
+    hooks: CardFrameHooks = CardFrameHooks(),
 ) {
     val colors = BydTheme.colors
     val shape = RoundedCornerShape(CardDimens.ControlRadius)
@@ -76,15 +75,25 @@ internal fun ConfirmCardView(
         strings = strings,
         onClose = onClose,
         modifier = modifier,
+        hooks = hooks,
+        footer = {
+            if (buttons.isNotEmpty()) {
+                Spacer(
+                    Modifier.height(
+                        if (content != null || targetLine != null) CardDimens.SectionGap else CardDimens.TitleBodyGap,
+                    ),
+                )
+                ConfirmationButtons(buttons = buttons, onButtonTap = onButtonTap)
+            }
+        },
     ) {
         if (content != null) {
             Spacer(Modifier.height(CardDimens.TitleBodyGap))
-            ProposalContentPanel(content = content, resources = resources, modifier = Modifier.weight(1f, fill = false))
+            ProposalContentPanel(content = content, resources = resources)
         } else if (targetLine != null) {
             Spacer(Modifier.height(CardDimens.TitleBodyGap))
             Box(
                 modifier = Modifier
-                    .weight(1f, fill = false)
                     .fillMaxWidth()
                     .background(colors.cardSurfaceElevated, shape)
                     .cardOutline(CardDimens.BorderWidth, colors.cardBorder, shape)
@@ -101,14 +110,6 @@ internal fun ConfirmCardView(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-        }
-        if (buttons.isNotEmpty()) {
-            Spacer(
-                Modifier.height(
-                    if (content != null || targetLine != null) CardDimens.SectionGap else CardDimens.TitleBodyGap,
-                ),
-            )
-            ConfirmationButtons(buttons = buttons, onButtonTap = onButtonTap)
         }
     }
 }
@@ -196,17 +197,14 @@ internal fun formatProposalApp(raw: String, smsLabel: String): String =
     if (raw.equals(PROPOSAL_SMS_TOKEN, ignoreCase = true)) smsLabel else raw
 
 @Composable
-private fun ProposalContentPanel(content: ProposalCardContent, resources: Resources, modifier: Modifier) {
+private fun ProposalContentPanel(content: ProposalCardContent, resources: Resources) {
     val colors = BydTheme.colors
     val shape = RoundedCornerShape(CardDimens.ControlRadius)
-    val scroll = rememberScrollState()
     Column(
-        modifier = modifier
+        modifier = Modifier
             .fillMaxWidth()
             .background(colors.cardSurfaceElevated, shape)
             .cardOutline(CardDimens.BorderWidth, colors.cardBorder, shape)
-            // Disabled while everything fits, so a drag on the panel still moves the card.
-            .verticalScroll(scroll, enabled = scroll.canScrollForward || scroll.canScrollBackward)
             .padding(
                 horizontal = CardDimens.PanelPaddingHorizontal,
                 vertical = CardDimens.PanelPaddingVertical,

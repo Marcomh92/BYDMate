@@ -6,6 +6,7 @@ import android.graphics.BitmapFactory
 import android.util.Log
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -29,10 +30,13 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
+import com.bydmate.app.R
 import com.bydmate.app.assistant.cards.CardSpec
 import com.bydmate.app.assistant.cards.EntityCard
 import com.bydmate.app.assistant.cards.ImageRefEntry
@@ -41,6 +45,7 @@ import com.bydmate.app.assistant.cards.InfoCard
 import com.bydmate.app.assistant.core.AssistantSettings
 import com.bydmate.app.assistant.core.CardTextSize
 import com.bydmate.app.ui.theme.BydTheme
+import com.bydmate.app.util.appLocalizedContext
 import dagger.hilt.EntryPoint
 import dagger.hilt.InstallIn
 import dagger.hilt.android.EntryPointAccessors
@@ -53,7 +58,6 @@ import java.net.UnknownHostException
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
-import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -113,10 +117,11 @@ internal object CardImageBudget {
     }
 
     /**
-     * Height in dp of the image slot tier for [card] shown with [maxHeightDp] of height
-     * available: [CardDimens.ImageSlotHeight] or [CardDimens.ImageSlotCompactHeight] when the
-     * worst-case card height without an image plus the tier plus one [CardDimens.SectionGap]
-     * fits, else 0 (no slot). A card without an image ref never gets a tier.
+     * Height in dp of the image slot tier for [card] under a height cap of [maxHeightDp]:
+     * [CardDimens.ImageSlotHeight] when the estimated card height without an image plus that tier
+     * and one [CardDimens.SectionGap] fits, else [CardDimens.ImageSlotCompactHeight], even when
+     * that overflows because the card body scrolls. 0 (no slot) without an image ref or with a
+     * non-positive cap.
      */
     fun slotHeightDp(
         card: CardSpec,
@@ -128,14 +133,13 @@ internal object CardImageBudget {
         val worst = worstCaseHeightDp(card, titleMaxLines, effectiveTextScale)
         val gap = CardDimens.SectionGap.value
         val standard = CardDimens.ImageSlotHeight.value
-        if (worst + standard + gap <= maxHeightDp) return standard
-        val compact = CardDimens.ImageSlotCompactHeight.value
-        return if (worst + compact + gap <= maxHeightDp) compact else 0f
+        return if (worst + standard + gap <= maxHeightDp) standard else CardDimens.ImageSlotCompactHeight.value
     }
 
     /**
-     * Worst-case height in dp of [card] rendered without an image slot: header, body
-     * (metrics or rows / lines and the button grid) and the frame's bottom padding.
+     * Estimated height in dp of [card] rendered without an image slot, counting one line per
+     * text: header, body (metrics or rows / lines and the button grid) and the frame's bottom
+     * padding.
      */
     fun worstCaseHeightDp(card: CardSpec, titleMaxLines: Int, effectiveTextScale: Float): Float {
         val body = when (card) {
@@ -241,7 +245,7 @@ internal fun rememberCardImageState(
     }
     LaunchedEffect(cardId, imageRef, slotHeightDp) {
         val ref = imageRef
-        if (!hasSlot || ref == null) {
+        if (!hasSlot) {
             state.value = null
             return@LaunchedEffect
         }
@@ -255,10 +259,11 @@ internal fun rememberCardImageState(
  * The fixed-height card image slot: one full-width rounded [slotHeight] box on the raised
  * card surface with a 1 dp outline. [imageState] is read here so only the slot recomposes
  * when the image becomes ready or unavailable; every state keeps the same box, so the card
- * height never changes. Loading and Unavailable show a decorative 32 dp icon; Ready draws the
- * bitmap cropped to fill. A non-blank description that differs from [title] becomes the
- * slot's accessibility description, otherwise the slot is decorative; the image URL and
- * source host are never part of the semantics tree. The slot is not interactive.
+ * height never changes. Loading and Unavailable show a decorative 32 dp icon; Ready fits the
+ * whole bitmap inside the box at its own aspect ratio. With [onOpen], a Ready slot is a button
+ * that passes it the image description. A non-blank description that differs from [title]
+ * becomes part of the slot's accessibility description; a slot with neither that nor a tap
+ * action is decorative. The image URL and source host are never part of the semantics tree.
  */
 @Composable
 internal fun CardImageSlot(
@@ -266,15 +271,28 @@ internal fun CardImageSlot(
     slotHeight: Dp,
     title: String,
     modifier: Modifier = Modifier,
+    onOpen: ((description: String?) -> Unit)? = null,
 ) {
     val colors = BydTheme.colors
     val shape = RoundedCornerShape(CardDimens.ControlRadius)
     val state = imageState?.value ?: CardImageState.Loading
     val description = (state as? CardImageState.Ready)?.description?.trim()
         ?.takeIf { it.isNotEmpty() && it != title.trim() }
-    val semanticsModifier = description?.let { text ->
-        Modifier.semantics { contentDescription = text }
-    } ?: Modifier.clearAndSetSemantics {}
+    val open = onOpen?.takeIf { state is CardImageState.Ready }
+    val openLabel = open?.let {
+        LocalContext.current.appLocalizedContext().resources.getString(R.string.assistant_card_open_image)
+    }
+    val spoken = listOfNotNull(description, openLabel).joinToString(". ")
+    val semanticsModifier = if (spoken.isEmpty()) {
+        Modifier.clearAndSetSemantics {}
+    } else {
+        Modifier.semantics { contentDescription = spoken }
+    }
+    val tapModifier = if (open == null) {
+        Modifier
+    } else {
+        Modifier.clickable(role = Role.Button) { open(description) }
+    }
     Box(
         contentAlignment = Alignment.Center,
         modifier = modifier
@@ -283,13 +301,14 @@ internal fun CardImageSlot(
             .clip(shape)
             .background(colors.cardSurfaceElevated, shape)
             .cardOutline(CardDimens.BorderWidth, colors.cardBorder, shape)
+            .then(tapModifier)
             .then(semanticsModifier),
     ) {
         when (state) {
             is CardImageState.Ready -> Image(
                 bitmap = state.bitmap,
                 contentDescription = null,
-                contentScale = ContentScale.Crop,
+                contentScale = ContentScale.Fit,
                 alignment = Alignment.Center,
                 modifier = Modifier
                     .fillMaxSize()
@@ -352,32 +371,56 @@ internal object CardImageFormats {
 /**
  * Decodes card image bytes into a bitmap capped at [MAX_WIDTH_PX] by [MAX_HEIGHT_PX] pixels:
  * payloads without an allowlisted magic signature or shorter than that format's mandatory
- * header are rejected before decoding; bounds are read first and the decode uses a
- * power-of-two `inSampleSize`, so a small compressed payload cannot expand into a huge
- * allocation.
+ * header are rejected before decoding; bounds are read first and the decode shrinks while
+ * reading, so a small compressed payload cannot expand into a huge allocation. The cap covers
+ * the card's image slot at the head unit's density.
  */
 internal object CardImageDecoder {
-    const val MAX_WIDTH_PX = 512
-    const val MAX_HEIGHT_PX = 256
-    private const val MAX_SAMPLE_SIZE = 1024
+    const val MAX_WIDTH_PX = 960
+    const val MAX_HEIGHT_PX = 400
+    private const val MAX_SAMPLED_AREA_FACTOR = 4L
     private const val JPEG_HEADER_BYTES = 6
     private const val PNG_HEADER_BYTES = 33
     private const val WEBP_HEADER_BYTES = 20
 
-    /** Returns the downsampled bitmap, or null when [bytes] are not a decodable image within the bounds cap. */
-    fun decode(bytes: ByteArray): ImageBitmap? {
+    /** Returns the bitmap shrunk to fit the card cap, or null when [bytes] are not a decodable image. */
+    fun decode(bytes: ByteArray): ImageBitmap? =
+        decodeFitted(bytes, PixelSize(MAX_WIDTH_PX, MAX_HEIGHT_PX), Bitmap.Config.ARGB_8888)
+
+    /**
+     * Decodes [bytes] for the fullscreen viewer: shrunk to fit [maxSize] (never upscaled), in
+     * RGB_565 unless the image has transparency, in which case the platform keeps 4 bytes per
+     * pixel. Returns null when [bytes] are not a decodable image, or its proportions are so
+     * extreme that the sampled decode would still exceed four times the pixel count of [maxSize].
+     */
+    fun decodeFullscreen(bytes: ByteArray, maxSize: PixelSize): ImageBitmap? =
+        decodeFitted(bytes, maxSize, Bitmap.Config.RGB_565)
+
+    private fun decodeFitted(bytes: ByteArray, maxSize: PixelSize, config: Bitmap.Config): ImageBitmap? {
         if (!hasCompleteHeader(bytes)) return null
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-        val width = bounds.outWidth
-        val height = bounds.outHeight
-        if (width <= 0 || height <= 0) return null
-        val sample = sampleSize(width, height)
-        if (sample == 0) return null
-        val options = BitmapFactory.Options().apply { inSampleSize = sample }
-        val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options) ?: return null
-        if (bitmap.width <= MAX_WIDTH_PX && bitmap.height <= MAX_HEIGHT_PX) return bitmap.asImageBitmap()
-        return scaledToFit(bitmap)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        val source = PixelSize(bounds.outWidth, bounds.outHeight)
+        val target = ViewerDecodeSize.target(source, maxSize)
+        val sample = ViewerDecodeSize.sampleSize(source, target)
+        val sampledPixels = (source.width / sample).toLong() * (source.height / sample)
+        if (sampledPixels > MAX_SAMPLED_AREA_FACTOR * maxSize.width * maxSize.height) return null
+        val options = BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inPreferredConfig = config
+            // Density scaling closes the gap between the power-of-two sample and the target. It
+            // follows the longer side: the shorter one of a very narrow image rounds too coarsely.
+            val isWide = source.width >= source.height
+            val sampledSide = (if (isWide) source.width else source.height) / sample
+            val targetSide = if (isWide) target.width else target.height
+            if (sampledSide > targetSide) {
+                inScaled = true
+                inDensity = sampledSide
+                inTargetDensity = targetSide
+            }
+        }
+        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)?.asImageBitmap()
     }
 
     /**
@@ -395,24 +438,6 @@ internal object CardImageDecoder {
             null -> return false
         }
         return bytes.size >= minimumBytes
-    }
-
-    /** Power-of-two sample factor keeping both sides inside the cap, or 0 when it exceeds [MAX_SAMPLE_SIZE]. */
-    private fun sampleSize(width: Int, height: Int): Int {
-        var sample = 1
-        while (width / sample > MAX_WIDTH_PX || height / sample > MAX_HEIGHT_PX) {
-            if (sample >= MAX_SAMPLE_SIZE) return 0
-            sample *= 2
-        }
-        return sample
-    }
-
-    /** Scales a decoded bitmap that still exceeds the cap, preserving its aspect ratio. */
-    private fun scaledToFit(bitmap: Bitmap): ImageBitmap {
-        val ratio = minOf(MAX_WIDTH_PX.toFloat() / bitmap.width, MAX_HEIGHT_PX.toFloat() / bitmap.height)
-        val targetWidth = (bitmap.width * ratio).roundToInt().coerceIn(1, MAX_WIDTH_PX)
-        val targetHeight = (bitmap.height * ratio).roundToInt().coerceIn(1, MAX_HEIGHT_PX)
-        return Bitmap.createScaledBitmap(bitmap, targetWidth, targetHeight, true).asImageBitmap()
     }
 }
 
@@ -591,7 +616,7 @@ internal object CardImageHostGuard {
  * Bounded image downloader over the app's shared OkHttp client: a 3 s total budget enforced by
  * `withTimeoutOrNull` around the whole redirect chain plus OkHttp's 3 s connect/read/call
  * timeouts, redirects followed manually only to HTTP(S) URLs on the same host (at most
- * [MAX_REDIRECTS] hops), bodies streamed to at most [MAX_BYTES] bytes, and an allowlisted
+ * [MAX_REDIRECTS] hops), bodies streamed to at most [maxBytes] bytes, and an allowlisted
  * content type whose magic bytes match. Connection-failure retries stay enabled so a route
  * that a cancelled call recorded as failed is retried on the next address within the same
  * call; the 3 s budget still bounds the whole fetch because the call is cancelled when it
@@ -604,6 +629,7 @@ internal object CardImageHostGuard {
 internal class CardImageFetcher(
     http: OkHttpClient,
     dns: Dns = CardImageHostGuard.publicOnlyDns,
+    private val maxBytes: Int = MAX_BYTES,
 ) {
     private val client: OkHttpClient = http.newBuilder()
         .connectTimeout(TOTAL_TIMEOUT_MS, TimeUnit.MILLISECONDS)
@@ -679,7 +705,7 @@ internal class CardImageFetcher(
     private fun readImageBody(response: Response): HopResult {
         val declared = CardImageFormats.declaredFormat(response.header("Content-Type")) ?: return HopResult.Failed
         val body = response.body ?: return HopResult.Failed
-        if (body.contentLength() > MAX_BYTES) return HopResult.Failed
+        if (body.contentLength() > maxBytes) return HopResult.Failed
         val bytes = body.byteStream().use { readLimited(it) } ?: return HopResult.Failed
         if (CardImageFormats.sniff(bytes) != declared) return HopResult.Failed
         return HopResult.Body(bytes)
@@ -693,7 +719,7 @@ internal class CardImageFetcher(
             val read = stream.read(buffer)
             if (read < 0) break
             total += read
-            if (total > MAX_BYTES) return null
+            if (total > maxBytes) return null
             out.write(buffer, 0, read)
         }
         return if (total == 0) null else out.toByteArray()
@@ -723,7 +749,27 @@ internal class CardImageLoader(
 ) {
     private val cache = CardImageMemoryCache()
     private val fetcher = CardImageFetcher(http, dns)
+    private val fullscreenFetcher = CardImageFetcher(http, dns, maxBytes = FULLSCREEN_MAX_BYTES)
     private val flights = HashMap<String, CompletableDeferred<CardImageState>>()
+
+    /** The card-sized bitmap of [ref] when it is still in the memory cache, else null. */
+    fun cached(ref: String): ImageBitmap? = imageRefs.resolve(ref)?.let { cache.get(it.url)?.bitmap }
+
+    /**
+     * Fetches the image behind [ref] again and decodes it to fit [maxSize], with the same URL,
+     * redirect, content and timeout guards as [load] but a byte cap of 3 MB. The result is not
+     * cached; the caller holds the only reference. Returns null on any failure.
+     */
+    @Suppress("TooGenericExceptionCaught", "SwallowedException") // decode failures are an unavailable image
+    suspend fun loadFullscreen(ref: String, maxSize: PixelSize): ImageBitmap? = withContext(Dispatchers.IO) {
+        val entry = imageRefs.resolve(ref) ?: return@withContext null
+        val bytes = fullscreenFetcher.fetch(entry.url) ?: return@withContext null
+        try {
+            CardImageDecoder.decodeFullscreen(bytes, maxSize)
+        } catch (ignored: RuntimeException) {
+            null
+        }
+    }
 
     /** Loads the image registered under [ref]; failures map to [CardImageState.Unavailable]. */
     @Suppress("TooGenericExceptionCaught", "SwallowedException") // an unexpected leader failure still resolves waiters
@@ -772,6 +818,10 @@ internal class CardImageLoader(
             if (flights[url] === flight) flights.remove(url)
         }
     }
+
+    private companion object {
+        const val FULLSCREEN_MAX_BYTES = 3 * 1024 * 1024
+    }
 }
 
 /**
@@ -790,7 +840,7 @@ interface CardImageEntryPoint {
  * changes. Built lazily from [CardImageEntryPoint]; null when Hilt is unavailable (plain test
  * harnesses), in which case the slot renders [CardImageState.Unavailable] instead of crashing.
  */
-private object CardImageLoaderHolder {
+internal object CardImageLoaderHolder {
     @Volatile
     private var loader: CardImageLoader? = null
 

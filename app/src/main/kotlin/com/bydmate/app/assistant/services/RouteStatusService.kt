@@ -93,7 +93,7 @@ import kotlin.math.roundToInt
  * there is no advancer) so its plan update is serialized with `add_stop`. [nowMs] is the seam
  * for deterministic tests.
  */
-@Suppress("TooManyFunctions") // one small helper per status field of the active route
+@Suppress("TooManyFunctions", "LargeClass") // one small helper per status field of the active route
 class RouteStatusService(
     private val state: NavigationStateStore,
     private val rangeAssessor: RangeAssessor,
@@ -145,6 +145,10 @@ class RouteStatusService(
     private var hasDrivenSinceRouteStart = false
     private var parkedSinceMs = 0L
 
+    /** The launch stamp of the tracked route the driver replaced in Google Maps (0 none), and when seen. */
+    private var replacedRouteStampMs = 0L
+    private var replacedSeenMs = 0L
+
     /** Set when an app-started route ended, so the hub's leftover guidance of it is not followed again. */
     private var suppressNavdataRoute = false
 
@@ -191,14 +195,22 @@ class RouteStatusService(
     /**
      * Marks the app-started [route] stale and adds the arrival clock of the tracked route's own
      * navigator's last report, when there is one and it was seen at or after the route started:
-     * the hub went silent, so nothing else is current.
+     * the hub went silent, so nothing else is current. When that report [replaces] the tracked
+     * route, its destination is reported instead of the plan's.
      */
     private fun withStaleEta(now: Long, tracked: NavigationStateStore.Route, route: ActiveRoute): ActiveRoute {
         val reported = NavGuidanceHub.reportedRoute(now)?.takeIf { it.isStale } ?: return route
         if (reported.family != tracked.guidanceFamily()) return route
         if (NavGuidanceHub.routeLastSeenMs(reported.family) < tracked.startedAtMs) return route
         val eta = reported.facts.arrivalTime.trim().takeIf { it.isNotEmpty() }
-        return route.copy(eta = eta, isStale = true)
+        if (!reported.facts.replaces(tracked)) return route.copy(eta = eta, isStale = true)
+        val resolution = resolveRouteDestination(null, reported.facts.destination)
+        return ActiveRoute(
+            destination = resolution.label,
+            destinationReason = resolution.reason,
+            eta = eta,
+            isStale = true,
+        )
     }
 
     /**
@@ -241,10 +253,11 @@ class RouteStatusService(
         val remainingKm = remainingDistanceKm(hub, facts)
         val remainingSec = remainingTimeSec(hub, facts)
         val verdict = rangeVerdict(remainingKm)
-        val resolution = resolveRouteDestination(tracked?.destination, facts.destination)
-        val currentTarget = cleanDestinationLabel(tracked?.currentTarget?.label)
+        val planned = tracked?.takeUnless { facts.replaces(it) }
+        val resolution = resolveRouteDestination(planned?.destination, facts.destination)
+        val currentTarget = cleanDestinationLabel(planned?.currentTarget?.label)
         // The navigator may name another destination than the tracked one; then its place is unknown.
-        val located = tracked?.takeIf { cleanDestinationLabel(it.destination) == resolution.label }
+        val located = planned?.takeIf { cleanDestinationLabel(it.destination) == resolution.label }
         return ActiveRoute(
             destination = resolution.label,
             destinationReason = resolution.reason,
@@ -252,7 +265,7 @@ class RouteStatusService(
             remainingMin = remainingMinutes(remainingSec),
             remainingKm = remainingKm,
             nextManeuver = nextManeuver(hub),
-            stops = planStops(tracked),
+            stops = planStops(planned),
             arrivalBatteryPct = verdict?.arrivalBatteryPct,
             rangeOk = verdict?.enough,
             currentTarget = currentTarget,
@@ -364,6 +377,10 @@ class RouteStatusService(
      * four-hour ceiling once the car stands (silent). Navdata silence and another navigator's
      * guidance leave it running.
      *
+     * A route the driver replaced in Google Maps ([replaces]) stops acting at once: no leg launch,
+     * stop progress or end gate runs for it, and after [REPLACED_ROUTE_GRACE_MS] it ends as
+     * cancelled ([endIfStillReplaced]) and the navdata lane follows the new route.
+     *
      * A restored plan is kept only when its navigator's guidance evidence (active guidance or
      * route facts) is seen within [AssistantBudgets.RESTORED_ROUTE_CONFIRM_MS] of the restore
      * stamp, and a native preview plan only until its preview deadline without guidance;
@@ -395,6 +412,7 @@ class RouteStatusService(
      * @return the tracked route still being followed, or null when there is none, the route was
      * replaced or ended, or the snapshot was superseded while waiting for [planLock].
      */
+    @Suppress("CyclomaticComplexMethod") // one linear tick: every step may end or replace the route
     private suspend fun watchTrackedRoute(
         now: Long,
         hub: NavGuidanceHub.Snapshot,
@@ -417,6 +435,7 @@ class RouteStatusService(
             trackedSinceMs = current.startedAtMs
             resetParkedTracking()
         }
+        if (isReplacedByDriver(now, current, hub)) return endIfStillReplaced(now, current)
         current = confirmTrackedPlan(now, current, hub, hubFamily) ?: return null
         val progress = progressNativeStops(current, hub, hubFamily) ?: return null
         current = progress.route
@@ -443,6 +462,43 @@ class RouteStatusService(
             watched = current
             watchEndGates(now, current, hub, hubFamily, hold)
         }
+    }
+
+    /** Latches that the facts [replaces] the Google [route]; the latch lasts as long as its launch stamp. */
+    private fun isReplacedByDriver(
+        now: Long,
+        route: NavigationStateStore.Route,
+        hub: NavGuidanceHub.Snapshot,
+    ): Boolean {
+        if (replacedRouteStampMs == route.startedAtMs) return true
+        if (route.guidanceFamily() != NavGuidanceHub.GuidanceFamily.GOOGLE) return false
+        if (!hub.routeFacts.replaces(route)) return false
+        replacedRouteStampMs = route.startedAtMs
+        replacedSeenMs = now
+        return true
+    }
+
+    /**
+     * Ends a replaced [route] as cancelled once [REPLACED_ROUTE_GRACE_MS] passed with it still in
+     * the store: the app's own `native` launch presses Start before it records its new plan. The
+     * hub's route stays, as it is the new one. Returns [route] while it waits, else null.
+     */
+    private suspend fun endIfStillReplaced(
+        now: Long,
+        route: NavigationStateStore.Route,
+    ): NavigationStateStore.Route? = planLock.mutex.withLock {
+        if (state.current() != route) return@withLock null
+        watched = route
+        if (now - replacedSeenMs < REPLACED_ROUTE_GRACE_MS) return@withLock route
+        Log.i(TAG, "route end gate: the driver started another route in Google Maps")
+        watched = null
+        trackedSinceMs = 0L
+        replacedRouteStampMs = 0L
+        suppressNavdataRoute = false
+        resetNavdataRoute()
+        state.clear()
+        emitEnded(now, cleanDestinationLabel(route.destination), arrived = false, route.origin)
+        null
     }
 
     /**
@@ -930,7 +986,9 @@ class RouteStatusService(
             resetParkedTracking()
         }
         if (isLive) {
-            destination = resolveRouteDestination(null, facts.destination).label ?: destination
+            // A running Google route without a name stays unnamed: it may have replaced a named one.
+            val reported = resolveRouteDestination(null, facts.destination).label
+            if (reported != null || NavGuidanceHub.isGoogleRouteEstablished(now)) destination = reported
             followLiveNavdataRoute(now, hub)
         } else {
             followSilentNavdataRoute(now)
@@ -1039,6 +1097,9 @@ class RouteStatusService(
          * ends the route; a notification removed and posted again within it keeps the route.
          */
         const val REMOVAL_GRACE_MS: Long = 10_000L
+
+        /** How long a replaced tracked route may wait for the app's own launch to record its plan. */
+        const val REPLACED_ROUTE_GRACE_MS: Long = 20_000L
 
         /**
          * Age beyond which the cached drive sample carries no information about the car's state.

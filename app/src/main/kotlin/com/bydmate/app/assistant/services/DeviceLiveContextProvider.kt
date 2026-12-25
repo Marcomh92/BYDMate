@@ -39,7 +39,8 @@ import kotlin.math.roundToInt
  *   when the hub's guidance family names another navigator; the hub's guidance, facts, ETA and
  *   distance are then ignored instead of being mixed with the tracked route's destination. The
  *   destination is resolved by [resolveRouteDestination] (tracked plan label first, route-facts
- *   destination second; coordinate-only and blank labels are rejected) and is null when neither
+ *   destination second, the plan ignored once the facts [replaces] it; coordinate-only and blank
+ *   labels are rejected) and is null when neither
  *   names one, so `<context route>` omits it (INV-308); `eta` comes from the route facts' arrival
  *   clock, else is computed from the remaining minutes at the snapshot time; `distanceKm` is the
  *   remaining distance rounded to 0.1 km.
@@ -80,7 +81,8 @@ class DeviceLiveContextProvider @Inject constructor(
         val stale = if (!hasLiveRoute && !foreignHub) staleHubRoute(now, tracked) else null
         if (!hasLiveRoute && tracked == null && stale == null) return null
         val facts = stale?.facts ?: liveFacts
-        val label = resolveRouteDestination(tracked?.destination, facts.destination).label
+        val planned = tracked?.takeUnless { facts.replaces(it) }
+        val label = resolveRouteDestination(planned?.destination, facts.destination).label
         if (stale != null) {
             // Same as route_status: an old sample's distance and remaining time would read as current.
             return RouteSummary(
