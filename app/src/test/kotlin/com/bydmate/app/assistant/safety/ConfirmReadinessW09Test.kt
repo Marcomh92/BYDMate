@@ -625,6 +625,80 @@ class ConfirmReadinessW09Test {
         assertEquals(1, harness.ports.v3State.replies.size)
     }
 
+    /** The driver corrects the message while its first card is on screen; returns the new card. */
+    private fun correctedMessageCard(first: ConfirmationCard): ConfirmationCard {
+        harness.speech.lastHandle().fireDrained()
+        harness.llm.enqueue { toolCall("send_message", """{"reply_to":"t1","text":"On my way at seven"}""") }
+        harness.llm.enqueueText("Send that you're coming at seven?")
+        harness.port.say("No, say at seven")
+        P2Harness.awaitTrue { harness.speech.allTexts().contains("Send that you're coming at seven?") }
+        harness.speech.lastHandle().fireStart(0)
+        P2Harness.awaitTrue { harness.surface.shownCards.filterIsInstance<ConfirmationCard>().any { it.id != first.id } }
+        val card = harness.surface.shownCards.filterIsInstance<ConfirmationCard>().last()
+        harness.speech.lastHandle().fireEnd(0)
+        return card
+    }
+
+    @Test
+    fun `a correction while the first card is visible is sent by a tap on the new card`() {
+        val corrected = correctedMessageCard(messageConfirmationCard())
+        val (old, new) = harness.conversation().gate.proposals()
+        assertEquals("the replaced card cancels its own proposal", ProposalState.CANCELLED, old.state)
+        assertEquals("the corrected proposal stays open", ProposalState.SHOWN, new.state)
+
+        harness.runner.onConfirmationButtonTapped(corrected, confirmButton(corrected))
+
+        P2Harness.awaitTrue { harness.ports.v3State.replies.isNotEmpty() }
+        assertEquals("On my way at seven", harness.ports.v3State.replies.single().third)
+    }
+
+    @Test
+    fun `a correction while the first card is visible is sent by a spoken yes`() {
+        correctedMessageCard(messageConfirmationCard())
+        harness.speech.lastHandle().fireDrained()
+        val ref = harness.conversation().gate.proposals().last().ref!!
+        harness.llm.enqueue { toolCall("confirm", """{"proposal":"$ref"}""") }
+        harness.port.say("yes")
+
+        P2Harness.awaitTrue { harness.ports.v3State.replies.isNotEmpty() }
+        assertEquals("On my way at seven", harness.ports.v3State.replies.single().third)
+    }
+
+    private fun closes(): Int = harness.port.listeningOutputs.count { it == ListeningOutput.Close }
+
+    /** Taps Send while the phone is slow, runs [meanwhile], lets the phone answer; returns the new closes. */
+    private fun closesAfterSlowTap(meanwhile: () -> Unit): Int {
+        val phoneAnswers = CompletableDeferred<Unit>()
+        harness.ports.v3State.replyGate = phoneAnswers
+        val card = messageConfirmationCard()
+        harness.runner.onConfirmationButtonTapped(card, confirmButton(card))
+        P2Harness.awaitTrue { harness.ports.v3State.replyAttempts.isNotEmpty() }
+        meanwhile()
+        val before = closes()
+        phoneAnswers.complete(Unit)
+        P2Harness.awaitTrue { proposal().state == ProposalState.DONE }
+        // The sent phrase is protected: the close waits until it was spoken.
+        harness.speech.lastHandle().fireStart(0)
+        harness.speech.lastHandle().fireEnd(0)
+        harness.speech.lastHandle().fireDrained()
+        return closes() - before
+    }
+
+    @Test
+    fun `a slow tap write closes its own untouched voice session`() {
+        assertEquals(1, closesAfterSlowTap { })
+    }
+
+    @Test
+    fun `a slow tap write never closes a voice session opened after the tap`() {
+        assertEquals(0, closesAfterSlowTap { harness.port.endSession() })
+    }
+
+    @Test
+    fun `a slow tap write never cuts off what the driver says meanwhile`() {
+        assertEquals(0, closesAfterSlowTap { harness.port.driverSpeaking.value = true })
+    }
+
     @Test
     fun `TST-7 expired v3 confirmation tap writes nothing`() {
         val card = messageConfirmationCard()

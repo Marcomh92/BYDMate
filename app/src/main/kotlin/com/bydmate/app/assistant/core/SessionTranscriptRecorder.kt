@@ -609,8 +609,9 @@ class SessionTranscriptRecorder internal constructor(
 
     private fun buildTurn(input: TurnInput, output: TurnOutput, pending: PendingForTurn, now: Long): TranscriptTurn {
         val trace = output.trace
-        val tools = mergeTools(output, pending.tools)
-        val linkContent = PhoneContentPolicy.turnTouchedLinkContent(input, output) || tools.any(::isLinkContentToolRecord)
+        val merged = mergeTools(output, pending.tools)
+        val linkContent = PhoneContentPolicy.turnTouchedLinkContent(input, output) || merged.any(::isLinkContentToolRecord)
+        val tools = if (linkContent) merged.map(::withoutCardText) else merged
         val inputBlock = redactIfLinkContent(buildInput(input, pending.userLine, pending.userLineRedacted), linkContent)
         val llmOutput = redactIfLinkContent(buildLlmOutput(output, pending.rounds), linkContent)
         val errors = buildErrors(output, pending.rounds, pending.errors, now)
@@ -907,6 +908,18 @@ class SessionTranscriptRecorder internal constructor(
     /** True when a stored tool record was a link-content call (its arguments or result hold the marker). */
     private fun isLinkContentToolRecord(tool: TranscriptTool): Boolean =
         tool.argumentsJson.startsWith(PhoneContentPolicy.OMITTED) || tool.resultJson.startsWith(PhoneContentPolicy.OMITTED)
+
+    /** [tool] of a link-content turn: a card's own text may quote phone data, so only the marker is stored. */
+    private fun withoutCardText(tool: TranscriptTool): TranscriptTool =
+        if (!PhoneContentPolicy.isCardTool(tool.name) || isLinkContentToolRecord(tool)) {
+            tool
+        } else {
+            tool.copy(
+                argumentsJson = PhoneContentPolicy.omittedWithLength(tool.argumentsJson),
+                resultJson = PhoneContentPolicy.omittedWithLength(tool.resultJson),
+                redacted = true,
+            )
+        }
 
     /** True when the turn touched link content and its text fields were replaced by the marker. */
     private fun isLinkContentTurn(turn: TranscriptTurn): Boolean =

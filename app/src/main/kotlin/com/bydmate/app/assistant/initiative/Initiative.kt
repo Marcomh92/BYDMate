@@ -139,6 +139,12 @@ data class Initiative(
     /** True for an alert that is worthless later: the gap between P2 alerts never holds it. */
     val isTimeCritical: Boolean = false,
     /**
+     * True for an item about parking the car (the park reminder, the arrival summary): it may still
+     * be spoken right after the car is switched off, while the driver is in the seat. Every other
+     * item waits as soon as the car reports power off.
+     */
+    val belongsToParking: Boolean = false,
+    /**
      * Called when the engine dropped the queued item unspoken although it was still wanted
      * (expired, stale, car off or skipped at delivery), so the producer can release its "already
      * given" mark and offer it again. Never called for a refused [InitiativeEngine.submit], a

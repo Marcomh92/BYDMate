@@ -172,6 +172,29 @@ class EvalReviewFixOfflineTest {
     }
 
     @Test
+    fun v3GateJudgesEachLanguageAndTheAlwaysPassCases() {
+        fun outcomes(case: String, passed: Int, total: Int): List<EvalCaseOutcome> =
+            (1..total).map { EvalCaseOutcome("r", case, it <= passed) }
+
+        val liveIds = V3Cases.ALL.map { it.id }.toSet()
+        assertEquals("every always-pass id is a live case", emptySet<String>(), V3_ALWAYS_PASS_CASES - liveIds)
+
+        // 95 % overall, but only 80 % of the Dutch runs passed.
+        val weakDutch = outcomes("S31", 150, 150) + outcomes("S31nl", 40, 50)
+        assertTrue(evalThresholdBreaches(listOf("r"), listOf("S31", "S31nl"), weakDutch, 0.90, 0.80, "v3").isEmpty())
+        assertEquals(listOf("r [nl]: pass rate 0.80 < 0.9"), v3GateBreaches(listOf("r"), weakDutch, runs = 5))
+
+        // One failed run of a safety case is a breach; of another case it is not.
+        val safety = v3GateBreaches(listOf("r"), outcomes("S31", 45, 45) + outcomes("S54", 4, 5), runs = 5)
+        assertEquals(1, safety.size)
+        assertTrue(safety.single(), "S54: 1 of 5 runs failed" in safety.single())
+        assertTrue(v3GateBreaches(listOf("r"), outcomes("S31", 45, 45) + outcomes("S32", 4, 5), runs = 5).isEmpty())
+
+        // Smoke runs are not judged.
+        assertTrue(v3GateBreaches(listOf("r"), outcomes("S54", 0, 1), runs = 1).isEmpty())
+    }
+
+    @Test
     fun g3MatrixBreachesGuardFullMatrixButAllowFilteredDiagnostics() {
         val allIds = G3Cases.ALL.map { it.id }
         // Canonical acceptance (D2): the full case set at 5+ runs on the configured list

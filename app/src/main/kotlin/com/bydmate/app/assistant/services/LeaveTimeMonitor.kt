@@ -5,6 +5,7 @@ import com.bydmate.app.agent.nav.NavigationStateStore
 import com.bydmate.app.assistant.capabilities.calendar.CalendarEventMapper
 import com.bydmate.app.assistant.capabilities.calendar.CalendarLeaveByResolver
 import com.bydmate.app.assistant.capabilities.calendar.CalendarTimeParser
+import com.bydmate.app.assistant.capabilities.calendar.effectiveVisibleCalendarIds
 import com.bydmate.app.assistant.capabilities.calendar.eventInstanceKey
 import com.bydmate.app.assistant.cards.CardSpec
 import com.bydmate.app.assistant.cards.InfoCard
@@ -222,7 +223,7 @@ internal fun loadRunningLateEvents(
     val byKey = LinkedHashMap<String, Entity.Event>()
     calendarService.upcoming(nowMs, store).forEach { event -> byKey[eventKey(event)] = event }
     if (cache != null) {
-        val visibleCalendars = settings.calendarVisibleIds()
+        val visibleCalendars = effectiveVisibleCalendarIds(settings.calendarVisibleIds(), cache.calendars.value)
         val existing = store.all().filterIsInstance<Entity.Event>()
         cache.events.value
             .filter { isCacheCandidate(it, visibleCalendars, nowMs) }

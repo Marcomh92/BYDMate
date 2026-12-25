@@ -19,6 +19,7 @@ import com.bydmate.app.assistant.ports.PhoneItemKind
 import com.bydmate.app.assistant.ports.PhoneWriteScope
 import com.bydmate.app.assistant.ports.foldResult
 import com.bydmate.app.assistant.tools.ValidatedArgs
+import java.time.LocalDate
 import java.time.ZoneId
 
 /**
@@ -49,6 +50,7 @@ internal class CalendarWritePlanner(
         val zone = service.phoneZone()
         val times = createTimings(args, startRaw, zone)
             ?: return PlanOutcome.Rejected(CalendarChangeStatus.INVALID_TIME, CalendarLinkHints.INVALID_TIME_HINT)
+        pastDateRefusal(times.startDate, zone)?.let { return it }
         val calendars = service.calendars().foldResult(
             onOk = { it },
             onErr = { failure -> return CalendarLinkHints.writeRejection(failure) },
@@ -79,7 +81,9 @@ internal class CalendarWritePlanner(
         val replaceDefault = defaultId != null && calendars.none { it.writable && it.calendarId == defaultId }
         val meta = CalendarWriteMeta(
             summary = summary,
-            normalizedArguments = buildProposalArgs(createProposalArgs(writeTitle, times, draft, calendarLabel, repeat)),
+            normalizedArguments = buildProposalArgs(
+                createProposalArgs(writeTitle, times, draft, calendarLabel, repeat).copy(zone = zone),
+            ),
             proposalKey = "create:${times.beginMs}:${calendar.calendarId.hashCode()}",
             conflicts = conflicts,
         )
@@ -90,6 +94,17 @@ internal class CalendarWritePlanner(
             ),
             hint = proposalHint(summary, conflicts.entries.isNotEmpty()),
         )
+    }
+
+    /**
+     * Refuses a start on a day before today in the phone's zone (a wrong year or month from the
+     * model would otherwise be written unnoticed); an earlier time today stays allowed. Null
+     * when [startDate] is today or later.
+     */
+    private fun pastDateRefusal(startDate: LocalDate, zone: ZoneId): PlanOutcome? {
+        val today = CalendarTimeParser.dateOf(clockSync.phoneNowMs(), allDay = false, zone = zone)
+        if (startDate >= today) return null
+        return PlanOutcome.Rejected(CalendarChangeStatus.INVALID_TIME, CalendarLinkHints.pastDateHint(today))
     }
 
     private fun createTimings(args: ValidatedArgs, startRaw: String, zone: ZoneId): EventTimes? {
@@ -263,7 +278,7 @@ internal class CalendarWritePlanner(
             requestedChange
         }
         val seriesAll = phone.recurring && (fields.scopeRaw == SCOPE_ALL || rrule != null)
-        seriesDayRefusal(phone, changed, seriesAll, zone)?.let { return UpdateHead.Refused(it) }
+        dayChangeRefusal(phone, changed, seriesAll, zone)?.let { return UpdateHead.Refused(it) }
         return UpdateHead.Ready(phone, zone, newAllDay, changed, rrule, seriesAll)
     }
 
@@ -296,17 +311,18 @@ internal class CalendarWritePlanner(
 
     /**
      * Refuses a change that moves a series told `scope:all` (or given a new rule) off the named
-     * occurrence's local date; null when the series stays on its day or is not being moved.
+     * occurrence's local date, and one that moves an event to a day before today. Null when the
+     * event keeps its own day, also when that day has passed.
      */
-    private fun seriesDayRefusal(
+    private fun dayChangeRefusal(
         phone: PhoneEvent,
         changed: UpdateTimesResult.Changed?,
         seriesAll: Boolean,
         zone: ZoneId,
     ): PlanOutcome? {
-        if (changed == null || !seriesAll) return null
         val instanceDate = CalendarTimeParser.dateOf(phone.beginMs, phone.allDay, zone)
-        if (changed.startDate == instanceDate) return null
+        if (changed == null || changed.startDate == instanceDate) return null
+        if (!seriesAll) return pastDateRefusal(changed.startDate, zone)
         return PlanOutcome.Rejected(CalendarChangeStatus.INVALID_TIME, CalendarLinkHints.SERIES_DAY_MOVE_HINT)
     }
 
@@ -601,6 +617,7 @@ internal class CalendarWritePlanner(
                     repeat = repeat,
                     scope = deleteScope.wire,
                     thirdParty = mapped.isThirdParty,
+                    zone = zone,
                 ),
             ),
             proposalKey = "delete:${phone.eventId}@${phone.beginMs}",
@@ -699,6 +716,7 @@ internal class CalendarWritePlanner(
             previousLocation = previousLocation,
             locationRemoved = locationChanged && finalLocation == null,
             thirdParty = mapped.isThirdParty,
+            zone = zone,
         )
     }
 

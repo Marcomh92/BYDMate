@@ -144,7 +144,7 @@ class SensitiveActionGate(
         denialReason(action, target, ctx)?.let { return GateDecision.Denied(it) }
         val now = clock()
         if (ctx.origin == ActionOrigin.CARD_ACTION && ctx.tappedCard == TappedCardAction(action, target)) {
-            closeLocked(action, target, ProposalState.CONFIRMED, now, ArrayList<ProposalEvent>())
+            closeLocked(openProposalIndex(action, target), ProposalState.CONFIRMED, now, ArrayList<ProposalEvent>())
             return GateDecision.Allowed
         }
         if (!action.isV3Write && allowedByPresentationOrConfirmation(action, target, ctx, now)) {
@@ -344,15 +344,22 @@ class SensitiveActionGate(
      * window is derived from [atMs] alone (D-5). A repeated call on a proposal already shown on
      * screen leaves it unchanged. Appendix B lines are emitted after the gate monitor is
      * released. Returns the shown proposal, or null when the pair has no open proposal.
+     *
+     * A correction stages a second proposal for the same pair while the first card is still on
+     * screen, so the pair alone does not say which one a card belongs to: a card passes its own
+     * [proposalId] here and to [anchorListeningWindow], [confirm], [cancel] and [expire]. Without
+     * an id the latest open proposal of the pair is used.
      */
     fun markShown(
         action: SensitiveActionKind,
         target: ActionTarget,
         atMs: Long = clock(),
         listeningWindowEndMs: Long? = null,
+        proposalId: String? = null,
     ): Proposal? {
         val shown = synchronized(this) {
-            markShownLocked(action, target, atMs, listeningWindowEndMs)
+            val index = openProposalIndex(action, target, proposalId) ?: return@synchronized null
+            markShownLocked(index, target, atMs, listeningWindowEndMs)
         }
         val presentedV3Ref = shown
             ?.takeIf { it.action.isV3Write && it.state == ProposalState.SHOWN }
@@ -364,14 +371,13 @@ class SensitiveActionGate(
     }
 
     private fun markShownLocked(
-        action: SensitiveActionKind,
+        index: Int,
         target: ActionTarget,
         atMs: Long,
         listeningWindowEndMs: Long?,
-    ): Proposal? {
-        val index = openProposalIndex(action, target) ?: return null
+    ): Proposal {
         val current = records[index]
-        if (action.isV3Write) return showV3ProposalLocked(index, current, atMs, listeningWindowEndMs)
+        if (current.action.isV3Write) return showV3ProposalLocked(index, current, atMs, listeningWindowEndMs)
         if (current.state == ProposalState.SHOWN) return current
         val shown = current.copy(state = ProposalState.SHOWN, shownAtMs = atMs)
         records[index] = shown
@@ -419,10 +425,15 @@ class SensitiveActionGate(
      * the window early. Only ever extends the deadline (`max`), so repeated calls and a proposal
      * not yet shown leave it unchanged. Returns the updated proposal, or null when none changed.
      */
-    fun anchorListeningWindow(action: SensitiveActionKind, target: ActionTarget, listeningWindowEndMs: Long): Proposal? {
+    fun anchorListeningWindow(
+        action: SensitiveActionKind,
+        target: ActionTarget,
+        listeningWindowEndMs: Long,
+        proposalId: String? = null,
+    ): Proposal? {
         if (!action.isV3Write) return null
         return synchronized(this) {
-            val index = openProposalIndex(action, target) ?: return@synchronized null
+            val index = openProposalIndex(action, target, proposalId) ?: return@synchronized null
             val current = records[index]
             if (current.shownAtMs == null) return@synchronized null
             val windowEnd = maxOf(current.listeningWindowEndMs ?: Long.MIN_VALUE, listeningWindowEndMs)
@@ -454,9 +465,16 @@ class SensitiveActionGate(
      * marks its open proposal CONFIRMED inside [check] when voice confirmation is armed. Returns
      * false when the pair has no open proposal.
      */
-    fun confirm(action: SensitiveActionKind, target: ActionTarget, atMs: Long = clock()): Boolean {
+    fun confirm(
+        action: SensitiveActionKind,
+        target: ActionTarget,
+        atMs: Long = clock(),
+        proposalId: String? = null,
+    ): Boolean {
         val lines = ArrayList<ProposalEvent>()
-        val closed = synchronized(this) { closeLocked(action, target, ProposalState.CONFIRMED, atMs, lines) }
+        val closed = synchronized(this) {
+            closeLocked(openProposalIndex(action, target, proposalId), ProposalState.CONFIRMED, atMs, lines)
+        }
         lines.forEach { emitProposalEvent(it.text, it.origin, it.phoneKind) }
         return closed
     }
@@ -466,9 +484,16 @@ class SensitiveActionGate(
      * a staged card that was dropped or superseded before it became visible. A registered v3
      * proposal emits its Appendix B `cancelled` line, after the gate monitor is released.
      */
-    fun cancel(action: SensitiveActionKind, target: ActionTarget, atMs: Long = clock()): Boolean {
+    fun cancel(
+        action: SensitiveActionKind,
+        target: ActionTarget,
+        atMs: Long = clock(),
+        proposalId: String? = null,
+    ): Boolean {
         val lines = ArrayList<ProposalEvent>()
-        val closed = synchronized(this) { closeLocked(action, target, ProposalState.CANCELLED, atMs, lines) }
+        val closed = synchronized(this) {
+            closeLocked(openProposalIndex(action, target, proposalId), ProposalState.CANCELLED, atMs, lines)
+        }
         lines.forEach { emitProposalEvent(it.text, it.origin, it.phoneKind) }
         return closed
     }
@@ -479,22 +504,24 @@ class SensitiveActionGate(
      * registered v3 proposal emits its Appendix B `expired` line, after the gate monitor is
      * released.
      */
-    fun expire(action: SensitiveActionKind, target: ActionTarget, atMs: Long = clock()): Boolean {
+    fun expire(
+        action: SensitiveActionKind,
+        target: ActionTarget,
+        atMs: Long = clock(),
+        proposalId: String? = null,
+    ): Boolean {
         val lines = ArrayList<ProposalEvent>()
-        val expired = synchronized(this) { expireLocked(action, target, atMs, lines) }
+        val expired = synchronized(this) {
+            val index = records.indexOfLast {
+                it.isFor(action, target, proposalId) && it.state == ProposalState.SHOWN
+            }
+            expireLocked(index, atMs, lines)
+        }
         lines.forEach { emitProposalEvent(it.text, it.origin, it.phoneKind) }
         return expired
     }
 
-    private fun expireLocked(
-        action: SensitiveActionKind,
-        target: ActionTarget,
-        atMs: Long,
-        lines: MutableList<ProposalEvent>,
-    ): Boolean {
-        val index = records.indexOfLast {
-            it.action == action && it.target == target && it.state == ProposalState.SHOWN
-        }
+    private fun expireLocked(index: Int, atMs: Long, lines: MutableList<ProposalEvent>): Boolean {
         if (index < 0) return false
         val expired = records[index].copy(state = ProposalState.EXPIRED, closedAtMs = atMs)
         records[index] = expired
@@ -569,13 +596,12 @@ class SensitiveActionGate(
     }
 
     private fun closeLocked(
-        action: SensitiveActionKind,
-        target: ActionTarget,
+        index: Int?,
         state: ProposalState,
         atMs: Long,
         lines: MutableList<ProposalEvent>,
     ): Boolean {
-        val index = openProposalIndex(action, target) ?: return false
+        if (index == null) return false
         val closed = records[index].copy(state = state, closedAtMs = atMs)
         records[index] = closed
         if (state == ProposalState.CANCELLED && closed.ref != null) {
@@ -584,8 +610,11 @@ class SensitiveActionGate(
         return true
     }
 
-    private fun openProposalIndex(action: SensitiveActionKind, target: ActionTarget): Int? =
-        records.indexOfLast { it.action == action && it.target == target && it.isOpen }.takeIf { it >= 0 }
+    private fun openProposalIndex(action: SensitiveActionKind, target: ActionTarget, proposalId: String? = null): Int? =
+        records.indexOfLast { it.isFor(action, target, proposalId) && it.isOpen }.takeIf { it >= 0 }
+
+    private fun Proposal.isFor(action: SensitiveActionKind, target: ActionTarget, proposalId: String?): Boolean =
+        this.action == action && this.target == target && (proposalId == null || id == proposalId)
 
     /**
      * Whether an earlier proposal allows the action. A CONFIRMED proposal allows within the

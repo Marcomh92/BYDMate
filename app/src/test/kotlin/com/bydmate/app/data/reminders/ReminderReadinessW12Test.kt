@@ -300,6 +300,7 @@ class ReminderReadinessW12Test {
             h.submitted.single().text,
         )
         assertTrue(h.dao.stored(row.id)!!.pendingDelivery)
+        assertTrue("may speak while the power goes off", h.submitted.single().belongsToParking)
 
         // Power-off 10 s later must not fire or submit a second time.
         h.signals.publish(CarSignalEvent.Off(atMs = T0 + 10_000L))
@@ -331,6 +332,7 @@ class ReminderReadinessW12Test {
             h.submitted.single().text,
         )
         assertTrue(h.dao.stored(row.id)!!.pendingDelivery)
+        assertFalse("an earlier reminder waits for the next start", h.submitted.single().belongsToParking)
     }
 
     // REM-03: pending delivery rows are never purged, however old.

@@ -56,6 +56,11 @@ android {
     }
 
     buildTypes {
+        debug {
+            // Same key as the release (when present), so the debug build for the car test installs
+            // over the installed release app and back without losing its data.
+            signingConfigs.findByName("release")?.let { signingConfig = it }
+        }
         release {
             signingConfig = signingConfigs.findByName("release")
             isMinifyEnabled = true

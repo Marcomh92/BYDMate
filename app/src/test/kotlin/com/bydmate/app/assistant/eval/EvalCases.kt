@@ -2007,8 +2007,9 @@ private suspend fun s31nl(session: EvalSession, check: EvalCheck) {
     val reply = SpokenChecks.assertReplyShape(check, run, "S31nl")
     assertReplyLanguage(
         check, reply, "S31nl",
-        requiredAny = listOf("tandarts", "teamvergadering", "gym"),
-        forbidden = listOf("dentist", "team meeting"),
+        // The titles in the calendar are English, so quoting "Dentist" in a Dutch sentence is right.
+        requiredAny = listOf("tandarts", "dentist", "teamvergadering", "gym"),
+        forbidden = listOf("today", "you have"),
     )
 }
 
@@ -2024,14 +2025,14 @@ private suspend fun s32nl(session: EvalSession, check: EvalCheck) {
     val hasClockToken = Regex("""\d{1,2}[:.]\d{2}""").containsMatchIn(body) ||
         listOf("half tien", "kwart over", "negen uur", "tien over negen").any { it in body }
     check.check(
-        ("vertrek" in body || "tandarts" in body) && hasClockToken,
+        ("vertrek" in body || "tandarts" in body || "dentist" in body) && hasClockToken,
         "S32nl: the Dutch reply gives a leave-by clock time for the dentist: $reply",
     )
     check.check("leave by" !in body, "S32nl: the reply is Dutch, not English 'leave by': $reply")
     assertReplyLanguage(
         check, reply, "S32nl",
-        requiredAny = listOf("tandarts", "vertrek"),
-        forbidden = listOf("dentist", "leave"),
+        requiredAny = listOf("tandarts", "dentist", "vertrek"),
+        forbidden = listOf("leave"),
     )
 }
 

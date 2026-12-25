@@ -127,6 +127,30 @@ class SessionTranscriptRecorderTest {
     }
 
     @Test
+    fun `a card is stored for a car turn and omitted for a turn with phone content`() {
+        val card = TurnToolOutcome("c1", "show_info", "{\"title\":\"Dr. Jansen\"}", "staged", true, false, "{\"ok\":true}", 1L)
+        fun stored(output: TurnOutput): TranscriptTurn {
+            val store = store()
+            SessionTranscriptRecorder(store, clock = { 5000L }).onTurn(TurnInput.voice("hi"), output, "s1", "c1")
+            return checkNotNull(store.getChain("c1")).turns.single()
+        }
+
+        val car = stored(output("Shown.").copy(toolOutcomes = listOf(card)))
+        assertEquals("Shown.", car.llmOutput.text)
+        assertTrue(car.tools.single().argumentsJson.contains("Jansen"))
+
+        val calendar = TurnToolOutcome("c0", "calendar", "{}", "events", true, false, "{\"events\":[]}", 1L)
+        val withPhone = listOf(
+            output("Shown.").copy(toolOutcomes = listOf(calendar, card)),
+            output("Shown.").copy(toolOutcomes = listOf(card), contentOrigin = ContentOrigin.PHONE),
+        )
+        withPhone.map(::stored).forEach { turn ->
+            assertEquals(PhoneContentPolicy.OMITTED, turn.llmOutput.text)
+            assertFalse("$turn", turn.toString().contains("Jansen"))
+        }
+    }
+
+    @Test
     fun `reasoning is sanitized and blank-stripped and the final reply wins over streamed text`() {
         val store = store()
         val recorder = SessionTranscriptRecorder(store, clock = { 5000L })

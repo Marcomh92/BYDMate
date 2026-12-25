@@ -410,6 +410,9 @@ class EvalV3State {
     /** Every `messages.reply` attempt's opKey, including the failed first try of S74. */
     val replyAttempts = ArrayList<String>()
 
+    /** When set, `messages.reply` answers only after this completes: a slow phone. */
+    var replyGate: kotlinx.coroutines.CompletableDeferred<Unit>? = null
+
     /** Queued reply outcomes for S74: consumed in order; an exhausted queue succeeds fresh. */
     val replyOutcomes = ArrayDeque<LinkResult<PhoneSendStatus>>()
 
@@ -978,9 +981,10 @@ private fun evalLinkMessages(state: EvalV3State): LinkMessagesSource = mockk {
             LinkResult.Err(LinkFailure(LinkStatus.PHONE_UNAVAILABLE))
         }
     }
-    coEvery { reply(any(), any(), any()) } answers {
+    coEvery { reply(any(), any(), any()) } coAnswers {
         val opKey = firstArg<String>()
         state.replyAttempts += opKey
+        state.replyGate?.await()
         if (!state.linkConnected) {
             LinkResult.Err(LinkFailure(LinkStatus.PHONE_UNAVAILABLE))
         } else if (state.replyOutcomes.isNotEmpty()) {

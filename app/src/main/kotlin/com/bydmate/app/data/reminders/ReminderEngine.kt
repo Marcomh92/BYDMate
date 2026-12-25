@@ -376,6 +376,7 @@ class ReminderEngine(
             lateText = latePhrase,
             untrustedBlocks = reminderUntrustedBlocks(row, kind),
             origin = origin,
+            belongsToParking = kind == ReminderKind.PARK && !late,
         )
         if (!initiativeEngine.submit(initiative)) return
         // Register the in-flight bookkeeping first so a failing markLate cannot strand the row.

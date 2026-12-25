@@ -23,8 +23,9 @@
 # v3 live runs (P14-U4, for the G7 report: the S31-S80 LIVE set — 44 English cases plus
 # 14 Dutch twins; the no-model cases
 # S57/S59/S64/S65/S66/S77/S79 and S75 are offline-only and never enter this pass rate —
-# at 5 runs each, overall >= 90% and no case < 80% per acceptance route; the same model
-# defaults and overrides as G3 apply):
+# at 5 runs each, overall >= 90% in each language, no case < 80%, and no failed run at all in
+# the safety and confirmation cases (V3_ALWAYS_PASS_CASES) per acceptance route; the same
+# model defaults and overrides as G3 apply):
 #   OPENROUTER_API_KEY=sk-or-... ./scripts/agent-eval.sh v3
 # Comparison models: list them comma-separated (each runs the full set and prints its own
 # per-case lines and route aggregates; acceptance gates on every configured model route):

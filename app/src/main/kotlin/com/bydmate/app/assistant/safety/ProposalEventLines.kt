@@ -95,10 +95,16 @@ private fun appointmentStart(args: JSONObject): String {
     val allDay = args.optBoolean(allDayKey)
     val pattern = if (allDay) "yyyy-MM-dd" else "yyyy-MM-dd HH:mm"
     // All-day instants are UTC midnights.
-    val zone = if (allDay) ZoneOffset.UTC else ZoneId.systemDefault()
+    val zone = if (allDay) ZoneOffset.UTC else phoneZone(args)
     val start = Instant.ofEpochMilli(args.optLong(startKey)).atZone(zone)
     return " on " + DateTimeFormatter.ofPattern(pattern, Locale.ROOT).format(start)
 }
+
+/** The phone zone the times were resolved in; the head unit's zone when [args] name none. */
+private fun phoneZone(args: JSONObject): ZoneId =
+    args.optString(ProposalArguments.ZONE).takeIf { it.isNotEmpty() }
+        ?.let { id -> runCatching { ZoneId.of(id) }.getOrNull() }
+        ?: ZoneId.systemDefault()
 
 private fun proposalLine(proposal: Proposal, wire: String): String {
     val ref = proposal.ref ?: proposal.id

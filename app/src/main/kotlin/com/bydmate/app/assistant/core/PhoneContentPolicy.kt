@@ -54,7 +54,9 @@ object PhoneContentPolicy {
     /**
      * The origin of data a tool call reads or writes, by the capability source it is backed by
      * (phone calendar, messages, calls, contacts). Third-party marked results are
-     * [ContentOrigin.THIRD_PARTY]; other capability results are [ContentOrigin.PHONE].
+     * [ContentOrigin.THIRD_PARTY]; other capability results are [ContentOrigin.PHONE]. A card has
+     * no source of its own: it is phone content when it names a phone ref. Card text the model
+     * wrote from phone data is covered by the mark of its turn ([isCardTool]).
      */
     fun toolContentOrigin(
         name: String,
@@ -65,12 +67,19 @@ object PhoneContentPolicy {
         val key = name.trim().lowercase(Locale.ROOT)
         return when (key) {
             "calendar", "calendar_change", "messages", "send_message", "call_history", "confirm",
-            "contact_details", "contacts", "call", "show_card", "show_list", "show_info" ->
-                ContentOrigin.PHONE
+            "contact_details", "contacts", "call" -> ContentOrigin.PHONE
+            in CARD_TOOLS -> if (cardNamesPhoneData(argumentsJson)) ContentOrigin.PHONE else ContentOrigin.CAR
             "reminders" -> if (hasCalendarLink(argumentsJson, resultJson)) ContentOrigin.PHONE else ContentOrigin.CAR
             else -> ContentOrigin.CAR
         }
     }
+
+    /** True for the tools that only show what the model passes them, so they take their turn's mark. */
+    fun isCardTool(name: String): Boolean = name.trim().lowercase(Locale.ROOT) in CARD_TOOLS
+
+    /** True when card arguments name an event, contact, thread or reminder, or are unknown. */
+    private fun cardNamesPhoneData(argumentsJson: String?): Boolean =
+        argumentsJson.isNullOrBlank() || PHONE_REF.containsMatchIn(argumentsJson)
 
     /** The origin of a tool call that never ran (cancelled, skipped) from its source capability. */
     fun toolCallOrigin(name: String, argumentsJson: String?): ContentOrigin = toolContentOrigin(name, argumentsJson, null)
@@ -323,6 +332,8 @@ object PhoneContentPolicy {
 
     private const val PHONE_CALENDAR = "phone calendar"
 
+    private val CARD_TOOLS = setOf("show_card", "show_list", "show_info")
+    private val PHONE_REF = Regex("""(?<![\p{L}\p{N}])[ectr][1-9]\d*(?![\p{L}\p{N}])""")
     private val PHONE_CONTEXT_ATTRIBUTES = listOf("next", "unread", "call")
     private val STRIP_ON_SCREEN = Regex(""" screen="(?:[^"]*; )?strip """)
     private val PHONE_REF_ON_SCREEN = Regex(""" screen="[^"]*(?<![\p{L}\p{N}])[ect][1-9]\d*(?![\p{L}\p{N}])""")

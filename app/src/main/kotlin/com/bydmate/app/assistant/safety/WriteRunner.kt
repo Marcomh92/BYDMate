@@ -129,7 +129,8 @@ class WriteRunner @Inject constructor(
      * Starts the handler of the confirmed v3 proposal [proposal] tapped on the confirmation card
      * [cardId] (button [buttonLabel]) in its own job. The proposal was already settled into
      * `SENDING` by [ProposalRegistry.confirmByTap]; when the write settles it records the tap's
-     * events, speaks a failure or unknown outcome once and closes the voice session. When no
+     * events, speaks a failure or unknown outcome once and closes the voice session of the tap
+     * unless the driver used it, or opened another one, in the meantime. When no
      * handler is installed the proposal is abandoned and the failed card event is recorded.
      */
     fun startTap(proposal: Proposal, registry: ProposalRegistry, cardId: String, buttonLabel: String) {
@@ -140,14 +141,21 @@ class WriteRunner @Inject constructor(
             return
         }
         val completion = WriteCompletion()
-        launchWrite(proposal, registry, handler, completion, ReportTarget.Tap(cardId, buttonLabel))
+        val target = ReportTarget.Tap(cardId, buttonLabel, sessionToken = openSessionToken())
+        launchWrite(proposal, registry, handler, completion, target)
     }
 
     /** The kind of result reporting a write needs: a voice confirmation or a card tap. */
     private sealed interface ReportTarget {
         data object Voice : ReportTarget
-        data class Tap(val cardId: String, val buttonLabel: String) : ReportTarget
+
+        /** [sessionToken] is the voice session open at the tap, the only one this write may close. */
+        data class Tap(val cardId: String, val buttonLabel: String, val sessionToken: Long?) : ReportTarget
     }
+
+    private fun openSessionToken(): Long? = runCatching { bridge.get().voiceSessionToken() }
+        .onFailure { error -> Log.w(TAG, "read voice session failed", error) }
+        .getOrNull()
 
     /** The handler result returned to an awaiting caller and completed for pending callers. */
     private class CompletedWrite(val outcome: ProposalOutcome, val hint: String?)
@@ -224,7 +232,7 @@ class WriteRunner @Inject constructor(
         }
         closeCard(proposal)
         if (target is ReportTarget.Tap) {
-            runCatching { bridge.get().closeVoiceSession() }
+            runCatching { bridge.get().closeVoiceSession(target.sessionToken) }
                 .onFailure { error -> Log.w(TAG, "close voice session after tap failed", error) }
         }
     }

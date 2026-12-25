@@ -143,6 +143,18 @@ internal object CalendarWriteLabels {
 }
 
 /**
+ * The calendars the assistant may show, as the settings page shows them: the [stored] ids the
+ * phone still reports in [calendars]. Empty means every phone calendar, which is also the answer
+ * when none of the stored calendars exists any more. Without a known calendar list the stored
+ * ids are returned unchanged. The phone answers `not_found` for a whole request that names one
+ * calendar it doesn't know, so a removed calendar must never be sent.
+ */
+internal fun effectiveVisibleCalendarIds(stored: Set<String>, calendars: List<PhoneCalendar>): Set<String> {
+    if (stored.isEmpty() || calendars.isEmpty()) return stored
+    return calendars.mapTo(LinkedHashSet()) { it.calendarId }.intersect(stored)
+}
+
+/**
  * Detail level of [calendarId] with the G6 rule applied: a stored level wins, a stored
  * [CalendarDetailLevel.FULL] included; an unconfigured (unknown) calendar id on an account that
  * had a restricted level — including after the phone's calendar ids changed on an account re-add —

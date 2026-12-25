@@ -17,8 +17,10 @@ import com.bydmate.app.assistant.fakes.validatedArgs
 import com.bydmate.app.assistant.ports.CalendarPort
 import com.bydmate.app.assistant.safety.MemoryWriteGuard
 import com.bydmate.app.assistant.safety.Proposal
+import com.bydmate.app.assistant.safety.ProposalEventOutcome
 import com.bydmate.app.assistant.safety.ProposalOutcome
 import com.bydmate.app.assistant.safety.SensitiveActionGate
+import com.bydmate.app.assistant.safety.proposalEventLine
 import com.bydmate.app.assistant.stage.PhraseCatalog
 import com.bydmate.app.assistant.stage.Stage
 import com.bydmate.app.assistant.testkit.FakeClock
@@ -151,6 +153,68 @@ class CalendarWriteTakeoverTest {
     private fun summaryOf(result: ToolResult): String {
         assertEquals(result.json, "needs_confirmation", result.status)
         return JSONObject(result.json).getString("summary")
+    }
+
+    // ---------------------------------------------------------------- go-live review
+
+    @Test
+    fun `an appointment on a day before today is refused with today's date`() = runTest {
+        val h = Harness()
+
+        // 09:00 on Monday 21 December 2026: a year too early, then yesterday.
+        listOf("2025-12-22T10:00", "2026-12-20T10:00").forEach { start ->
+            val refused = h.change("""{"action":"create","title":"Kapper","start":"$start","calendar":"Personal"}""")
+            assertEquals(refused.json, "invalid_time", refused.status)
+            assertTrue(refused.json, refused.json.contains("2026-12-21"))
+        }
+        assertTrue(h.gate.proposals().isEmpty())
+
+        val earlierToday = h.change(
+            """{"action":"create","title":"Kapper","start":"2026-12-21T08:00","calendar":"Personal"}""",
+        )
+        assertEquals("needs_confirmation", earlierToday.status)
+    }
+
+    @Test
+    fun `an appointment is not moved to a day before today but may change on its own past day`() = runTest {
+        val h = Harness()
+        val ref = h.seed(phoneEvent(beginMs = local(20, 10)))
+
+        val refused = h.change("""{"action":"update","ref":"${ref.value}","start":"2026-12-19T10:00"}""")
+        assertEquals(refused.json, "invalid_time", refused.status)
+
+        summaryOf(h.change("""{"action":"update","ref":"${ref.value}","start":"2026-12-20T11:00"}"""))
+    }
+
+    @Test
+    fun `the conflict check does not ask for a calendar removed on the phone`() = runTest {
+        val h = Harness()
+        h.calendar.settings.setCalendarVisibleIds(setOf("cal-1", "cal-removed"))
+        h.calendar.port.knownCalendarIds = setOf("cal-1")
+        h.calendar.port.eventsPage = PhoneEventsPage(
+            listOf(phoneEvent(eventId = "evt-busy", title = "Gym", beginMs = local(22, 10))),
+            truncated = false,
+        )
+
+        val result = h.change("""{"action":"create","title":"Kapper","start":"2026-12-22T10:00","calendar":"Personal"}""")
+
+        assertTrue("the overlap is told: ${result.json}", result.json.contains("Gym"))
+    }
+
+    @Test
+    fun `an event line names the start in the phone's zone`() = runTest {
+        val h = Harness()
+        val ref = h.seed(phoneEvent(beginMs = local(22, 10)))
+        h.change("""{"action":"delete","ref":"${ref.value}"}""")
+
+        val systemZone = java.util.TimeZone.getDefault()
+        try {
+            java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone("Asia/Shanghai"))
+            val line = proposalEventLine(h.proposal(), ProposalEventOutcome.CANCELLED)
+            assertTrue(line, line.contains("2026-12-22 10:00"))
+        } finally {
+            java.util.TimeZone.setDefault(systemZone)
+        }
     }
 
     // ---------------------------------------------------------------- D3

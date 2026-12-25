@@ -52,8 +52,11 @@ failure stack trace), and `ANDROID_HOME` / `ANDROID_SDK_ROOT` (otherwise `adb` f
   Bluetooth is broken; `lab.ps1` tries to turn it on and stops with an error when the
   emulator's Bluetooth state does not become `ON`. Enable Bluetooth in the emulator's
   Settings if the radio is stuck.
-- If another emulator lab is already running, give this emulator its own `LOCALAPPDATA`
-  and `TEMP` directories so the two emulators do not share console or temp state.
+- If another emulator lab is already running, give this emulator its own port and its own
+  `TEMP` directory on a drive with enough space. Leave `LOCALAPPDATA` alone: with a separate
+  one the emulator failed to start.
+- Keep the normal phone screen size while the lab runs; at 1920x1080 it cannot find the TCP
+  listener button on the phone's Diagnostics page.
 - Turn the phone's heads-up notifications off: on a shared screen they cover the strip.
   `lab.ps1` also sets `heads_up_notifications_enabled 0` during its device preparation.
 - Car debug APK: `bash ./gradlew :app:assembleDebug` (default: newest APK in

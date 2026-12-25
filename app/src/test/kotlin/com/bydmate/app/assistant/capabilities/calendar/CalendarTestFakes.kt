@@ -59,6 +59,10 @@ class FakeCalendarPort : CalendarPort {
 
     var calendarsCalls = 0
     var eventsCalls = 0
+    val eventQueries = mutableListOf<CalendarEventsQuery>()
+
+    /** When set, the phone answers `not_found` for a query naming any other calendar id. */
+    var knownCalendarIds: Set<String>? = null
     val eventCalls = mutableListOf<Pair<String, Long?>>()
     val createdDrafts = mutableListOf<Pair<String, PhoneEventDraft>>()
     val updatedRequests = mutableListOf<Pair<String, PhoneEventUpdateRequest>>()
@@ -71,6 +75,11 @@ class FakeCalendarPort : CalendarPort {
 
     override suspend fun events(query: CalendarEventsQuery): LinkResult<PhoneEventsPage> {
         eventsCalls += 1
+        eventQueries += query
+        val known = knownCalendarIds
+        if (known != null && query.calendarIds.orEmpty().any { it !in known }) {
+            return LinkResult.Err(com.bydmate.app.phonelink.LinkFailure(com.bydmate.app.phonelink.LinkStatus.NOT_FOUND))
+        }
         return eventsResult ?: LinkResult.Ok(eventsPage)
     }
 

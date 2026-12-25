@@ -9,6 +9,8 @@ import com.bydmate.app.assistant.entities.Entity
 import com.bydmate.app.assistant.safety.ActionOrigin
 import com.bydmate.app.assistant.signals.CarSignalEvent
 import com.bydmate.app.assistant.testkit.FakeCarSignals
+import com.bydmate.app.assistant.testkit.FakeIgnitionSource
+import com.bydmate.app.assistant.testkit.fakeDiPars
 import com.bydmate.app.assistant.testkit.P13EngineHarness
 import com.bydmate.app.assistant.testkit.P2Harness
 import dagger.Lazy
@@ -597,6 +599,29 @@ class InitiativeReadinessW08Test {
             h.engine.diagnostics.snapshot().filterIsInstance<InitiativeDecision.Held>()
                 .any { it.id == "rem" && it.reason == "car_off" },
         )
+    }
+
+    @Test
+    fun `a parking item is spoken in the ten seconds after switching off and held after that`() = runTest {
+        val ignition = FakeIgnitionSource().source
+        // READY for 5 s, then the power goes straight from 2 to 0.
+        ignition.onTick(fakeDiPars(powerState = 2, gear = 1), measuredAtElapsedMs = 1_000L, wallMs = 1_000L)
+        ignition.onTick(fakeDiPars(powerState = 2, gear = 1), measuredAtElapsedMs = 6_000L, wallMs = 6_000L)
+        ignition.onTick(fakeDiPars(powerState = 0, gear = 1), measuredAtElapsedMs = 7_000L, wallMs = 7_000L)
+        assertTrue("the off hold is running", ignition.isPoweringOff())
+
+        val h = EngineHarness()
+        h.holds = InitiativeHoldInputs(poweringOff = ignition.isPoweringOff())
+        h.engine.submit(h.p1("ordinary"))
+        h.engine.submit(h.p1("park").copy(belongsToParking = true))
+
+        assertEquals("park", h.engine.tick()?.id)
+        assertNull("an ordinary item stays held", h.engine.tick())
+
+        h.engine.submit(h.p1("park-late").copy(belongsToParking = true))
+        h.now += 10_001L
+        assertNull("the driver may be gone", h.engine.tick())
+        assertEquals(listOf("ordinary", "park-late"), h.engine.pendingSnapshot().map { it.id }.sorted())
     }
 
     @Test

@@ -354,7 +354,7 @@ internal suspend fun findConflicts(
     calendars: List<PhoneCalendar> = emptyList(),
 ): Conflicts {
     if (endMs <= beginMs) return Conflicts()
-    val visible = settings.calendarVisibleIds()
+    val visible = effectiveVisibleCalendarIds(settings.calendarVisibleIds(), calendars)
     val result = port.events(
         CalendarEventsQuery(
             fromMs = beginMs,
@@ -456,6 +456,7 @@ internal data class ProposalArgs(
     val previousLocation: String? = null,
     val locationRemoved: Boolean = false,
     val thirdParty: Boolean = false,
+    val zone: ZoneId? = null,
 )
 
 /**
@@ -465,7 +466,8 @@ internal data class ProposalArgs(
  * D-7 facts: `repeat` / `previous_repeat`, `scope` (`this` = only this one, `all` = the whole
  * series) and, for an update, the previous title, time and location, `location_removed` and
  * `may_change_past_days` (BUG-055);
- * `third_party` marks a change to an event with text written by someone else (D-9). Values keep
+ * `third_party` marks a change to an event with text written by someone else (D-9) and `zone` is
+ * the phone zone the times were resolved in. Values keep
  * the schema limits of the write ([WRITE_TITLE_MAX_CHARS], [WRITE_LOCATION_MAX_CHARS]) with
  * control and format characters stripped; the card factory applies its own display cap.
  */
@@ -493,6 +495,7 @@ internal fun buildProposalArgs(args: ProposalArgs): String {
     if (args.locationRemoved) json.put(ProposalArguments.LOCATION_REMOVED, true)
     if (args.mayChangePastDays) json.put(ProposalArguments.MAY_CHANGE_PAST_DAYS, true)
     if (args.thirdParty) json.put(ProposalArguments.THIRD_PARTY, true)
+    json.putOpt(ProposalArguments.ZONE, args.zone?.id)
     return json.toString()
 }
 

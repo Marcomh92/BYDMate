@@ -128,6 +128,9 @@ class InitiativeEngine(
     /** Expiry of each pending item on [elapsedClock]; absent for an item without a deadline. */
     private val deadlinesElapsedMs = mutableMapOf<String, Long>()
 
+    /** When each pending item was submitted, on [elapsedClock]. */
+    private val submittedElapsedMs = mutableMapOf<String, Long>()
+
     private var voiceWasActive = false
     private var voiceFreeAtMs: Long? = null
     private var callWasActive = false
@@ -202,6 +205,7 @@ class InitiativeEngine(
             }
             replacePendingLocked(effective, now)
             pending += effective
+            submittedElapsedMs[effective.id] = elapsed
             deadline?.let { deadlinesElapsedMs[effective.id] = it }
             return true
         }
@@ -338,6 +342,7 @@ class InitiativeEngine(
         activeHolds.remove(id)
         navHoldSinceMs.remove(id)
         deadlinesElapsedMs.remove(id)
+        submittedElapsedMs.remove(id)
     }
 
     private fun replacePendingLocked(newer: Initiative, now: Long) {
@@ -839,8 +844,18 @@ class InitiativeEngine(
         }
         val car = signals?.current()
         val carOff = car != null && !car.powered && !car.driveReady
-        if (inputs.poweringOff || carOff) return HoldReason.CarOff
+        if (carOff || (inputs.poweringOff && !isParkingMomentLocked(item, now))) return HoldReason.CarOff
         return null
+    }
+
+    /**
+     * Whether [item] may still speak while the car is powering off (D-15): the switch-off itself is
+     * the usual park moment. Bounded from its submission, because a powering-off car can stay in
+     * that state long after the driver left, and speech nobody hears would count as delivered.
+     */
+    private fun isParkingMomentLocked(item: Initiative, now: Long): Boolean {
+        val submittedAt = submittedElapsedMs[item.id] ?: return false
+        return item.belongsToParking && now - submittedAt in 0 until PARKING_MOMENT_MS
     }
 
     /**
@@ -896,6 +911,9 @@ class InitiativeEngine(
         private const val DEFAULT_GAP_MS = 10 * 60_000L
 
         private val RELEASING_DROP_REASONS = setOf(DropReason.EXPIRED, DropReason.STALE, DropReason.CAR_OFF)
+
+        /** How long after its submission an item about parking may speak in a car powering off. */
+        const val PARKING_MOMENT_MS = 10_000L
 
         /** P2 arrival-summary expiry. */
         const val ARRIVAL_SUMMARY_TTL_MS = 60_000L

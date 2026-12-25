@@ -522,6 +522,7 @@ class RunningLateMonitorTest {
 
         fun cacheOf(events: List<PhoneEvent>): LinkCalendarCache = mockk {
             every { this@mockk.events } returns MutableStateFlow(events)
+            every { calendars } returns MutableStateFlow(emptyList())
         }
 
         val declined = Harness(cache = cacheOf(listOf(cacheEvent(PhoneSelfStatus.DECLINED))))

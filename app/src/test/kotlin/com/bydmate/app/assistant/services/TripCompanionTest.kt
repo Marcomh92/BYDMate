@@ -652,6 +652,7 @@ class TripCompanionTest {
             initiative.text,
         )
         assertEquals("arrival:${P13_T0}:${P13_T0}", initiative.dedupeKey)
+        assertTrue("may speak while the power goes off", initiative.belongsToParking)
 
         val worse = arrivalHarness(distanceKm = 25.0, kwh = 6.0, ema = 20.0)
         worse.park(driveMillis = 600_000L)

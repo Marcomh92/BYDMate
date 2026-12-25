@@ -197,9 +197,12 @@ class Compactor {
         return UNTRUSTED_RESULT_PATTERN.containsMatchIn(content)
     }
 
-    /** The last exchange of [history] with a non-blank answer, or null; used for "earlier today". */
+    /**
+     * The last exchange of [history] with a non-blank answer and without phone content, or null;
+     * used for "earlier today", where an omitted exchange would say nothing.
+     */
     fun lastExchange(history: List<LlmMessage>): Exchange? =
-        exchanges(history).lastOrNull { it.driver.isNotBlank() && it.answer.isNotBlank() }
+        exchanges(history).lastOrNull { !it.phoneContent && it.driver.isNotBlank() && it.answer.isNotBlank() }
 
     private fun exchangeLines(exchanges: List<Exchange>): String =
         if (exchanges.isEmpty()) {

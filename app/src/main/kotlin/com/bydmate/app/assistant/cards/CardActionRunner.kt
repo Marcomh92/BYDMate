@@ -320,7 +320,7 @@ class CardActionRunner @Inject constructor(
             startWriteTap(card, buttonLabel, binding.gate.registry, proposal)
             return
         }
-        if (!binding.gate.confirm(card.action, card.target)) {
+        if (!binding.gate.confirm(card.action, card.target, proposalId = binding.proposal.id)) {
             stage.closeConfirmed(card.id)
             return
         }

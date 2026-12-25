@@ -356,6 +356,20 @@ class ReminderServiceTest {
     }
 
     @Test
+    fun `markDone keeps an every-time place or park reminder active`() = runTest {
+        val h = Harness()
+        listOf(ReminderKind.PARK, ReminderKind.ARRIVE).forEach { kind ->
+            val row = h.dao.seed(reminderRow(kind = kind, repeat = ReminderRepeat.EVERY_TIME, pendingDelivery = true))
+            val done = h.service.markDone(row.id, now = T0)!!
+            assertEquals("$kind", ReminderState.ACTIVE.wire, done.state)
+            assertFalse("$kind", done.pendingDelivery)
+
+            val once = h.dao.seed(reminderRow(kind = kind, repeat = ReminderRepeat.ONCE))
+            assertEquals("$kind once", ReminderState.DONE.wire, h.service.markDone(once.id, now = T0)!!.state)
+        }
+    }
+
+    @Test
     fun `postpone snoozes a time reminder ten minutes and finishes a passed once odometer`() = runTest {
         val h = Harness()
         val timeRow = h.dao.seed(

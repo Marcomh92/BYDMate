@@ -40,6 +40,19 @@ class PhoneContentOriginGuardTest {
     }
 
     @Test
+    fun `a card is phone content only when it names a phone ref`() {
+        fun origin(tool: String, args: String) = PhoneContentPolicy.toolContentOrigin(tool, args, """{"ok":true}""")
+        listOf("""{"ref":"p1"}""", """{"ref":"route"}""", """{"title":"A2, E35 and 12 km","rows":["w1"]}""").forEach { args ->
+            assertEquals(args, ContentOrigin.CAR, origin("show_card", args))
+            assertEquals(args, ContentOrigin.CAR, origin("show_info", args))
+        }
+        listOf("""{"ref":"e2"}""", """{"ref":"c1"}""", """{"refs":["p1","t3"]}""", """{"ref":"r12"}""").forEach { args ->
+            assertEquals(args, ContentOrigin.PHONE, origin("show_card", args))
+            assertEquals(args, ContentOrigin.PHONE, origin("show_list", args))
+        }
+    }
+
+    @Test
     fun `car-only tools stay CAR`() {
         for (tool in listOf("vehicle_status", "media", "get_weather", "navigate", "route_status", "remember", "")) {
             assertEquals(

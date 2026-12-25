@@ -528,6 +528,7 @@ class TripCompanion(
             text = text,
             createdAtMs = now,
             dedupeKey = "arrival:${live.sessionStartedAtMs ?: 0L}:$now",
+            belongsToParking = true,
         )
         if (initiativeEngine.submit(initiative)) alertLedger.markAlerted(alertKey)
     }

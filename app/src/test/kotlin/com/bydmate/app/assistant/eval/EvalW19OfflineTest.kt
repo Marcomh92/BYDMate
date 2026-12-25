@@ -115,7 +115,7 @@ class EvalW19OfflineTest {
         val session = plainSession()
         val line = session.contextLineNow()
         // Fri 18 Dec 08:00 Europe/Amsterdam regardless of the run date/zone (TST-1).
-        assertTrue("clock pinned to the fixture morning: $line", line.contains("time=\"Fri 18 Dec 08:00\""))
+        assertTrue("clock pinned to the fixture morning: $line", line.contains("time=\"Fri 18 Dec 2026 08:00\""))
         assertTrue("next names the 09:30 dentist within 3h: $line", line.contains("next=\"") && "09:30" in line)
         assertTrue("phone connected reported: $line", line.contains("phone=\"connected\""))
         // Flipping the fake link flips only the phone item (paired assumed in eval fixtures).

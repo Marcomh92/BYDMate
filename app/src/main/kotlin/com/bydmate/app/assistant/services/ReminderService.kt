@@ -303,15 +303,21 @@ class ReminderService(
      * Marks a reminder done. A repeating time reminder (daily..yearly) stays active and only
      * skips the current occurrence: the phone calendar series keeps running and must remain
      * cancellable from the car; `lastFiredAt` already points at the skipped occurrence, so the
-     * next occurrence is evaluated on the row's RRULE. Every other reminder becomes `done`.
+     * next occurrence is evaluated on the row's RRULE. An `every_time` car or place reminder also
+     * stays active: "done" answers this occurrence, only a cancel ends the reminder. Every other
+     * reminder becomes `done`.
      * A queued (not yet spoken) delivery of the reminder is cancelled (REM-07).
      */
     suspend fun markDone(rowId: Long, now: Long): ReminderEntity? {
         val result = repository.locked { table ->
             val row = table.byId(rowId) ?: return@locked null
-            val repeatingTime = row.kindEnum() == ReminderKind.TIME && row.isSeries()
+            val recurs = if (row.kindEnum() == ReminderKind.TIME) {
+                row.isSeries()
+            } else {
+                row.repeatEnum() == ReminderRepeat.EVERY_TIME
+            }
             val updated = row.copy(
-                state = if (repeatingTime) ReminderState.ACTIVE.wire else ReminderState.DONE.wire,
+                state = if (recurs) ReminderState.ACTIVE.wire else ReminderState.DONE.wire,
                 pendingDelivery = false,
                 snoozeUntilMs = null,
                 updatedAt = now,

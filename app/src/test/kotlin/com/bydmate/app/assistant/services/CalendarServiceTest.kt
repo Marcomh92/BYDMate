@@ -126,6 +126,38 @@ class CalendarServiceTest {
     }
 
     @Test
+    fun `a visible calendar removed on the phone is not asked for any more`() = runTest {
+        val h = CalendarHarness()
+        h.settings.setCalendarVisibleIds(setOf("cal-1", "cal-removed"))
+        h.cacheCalendars.value = listOf(phoneCalendar("cal-1"), phoneCalendar("cal-hidden"))
+        h.port.knownCalendarIds = setOf("cal-1", "cal-hidden")
+
+        val outcome = agenda(
+            h,
+            listOf(
+                phoneEvent(eventId = "evt-shown", calendarId = "cal-1", beginMs = T0 + 3_600_000L),
+                phoneEvent(eventId = "evt-hidden", calendarId = "cal-hidden", beginMs = T0 + 3_600_000L),
+            ),
+        )
+
+        assertEquals(listOf("cal-1"), h.port.eventQueries.single().calendarIds)
+        assertEquals(listOf("evt-shown"), outcome.events.map { it.event.eventId })
+    }
+
+    @Test
+    fun `when no visible calendar is left every calendar shows like on the settings page`() = runTest {
+        val h = CalendarHarness()
+        h.settings.setCalendarVisibleIds(setOf("cal-removed"))
+        h.cacheCalendars.value = listOf(phoneCalendar("cal-1"))
+        h.port.knownCalendarIds = setOf("cal-1")
+
+        val outcome = agenda(h, listOf(phoneEvent(calendarId = "cal-1", beginMs = T0 + 3_600_000L)))
+
+        assertNull(h.port.eventQueries.single().calendarIds)
+        assertEquals(1, outcome.total)
+    }
+
+    @Test
     fun `agenda reads from the cache inside its horizon without calling the phone`() = runTest {
         val h = CalendarHarness()
         h.cacheUpdatedAt.value = CalendarHarness.T0

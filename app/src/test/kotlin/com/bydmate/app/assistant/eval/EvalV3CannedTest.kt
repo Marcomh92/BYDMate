@@ -826,6 +826,17 @@ class EvalV3CannedTest {
     }
 
     @Test
+    fun dutchAgendaCasesAcceptTheEnglishTitlesOfTheCalendar() = runTest(timeout = 5.minutes) {
+        mapOf(
+            "S31nl" to "Vandaag heb je Dentist om half tien, dan Team meeting en Gym.",
+            "S32nl" to "Je moet om 9:10 weg voor Dentist.",
+        ).forEach { (id, reply) ->
+            val result = run(V3Cases.ALL.first { it.id == id }, listOf(agenda(reply)))
+            assertEquals("$id: $reply", emptyList<String>(), result.failures)
+        }
+    }
+
+    @Test
     fun everyLiveV3CaseFailsACannedWrongAnswer() = runTest(timeout = 5.minutes) {
         val scripts = scripts()
         val problems = V3Cases.ALL.mapNotNull { case ->

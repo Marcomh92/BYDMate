@@ -8,6 +8,7 @@ import com.bydmate.app.assistant.capabilities.calendar.CalendarWriteLabels
 import com.bydmate.app.assistant.capabilities.calendar.EventPlace
 import com.bydmate.app.assistant.capabilities.calendar.LeaveOutcome
 import com.bydmate.app.assistant.capabilities.calendar.effectiveCalendarDetailLevel
+import com.bydmate.app.assistant.capabilities.calendar.effectiveVisibleCalendarIds
 import com.bydmate.app.assistant.capabilities.calendar.eventInstanceKey
 import com.bydmate.app.assistant.core.AssistantSettings
 import com.bydmate.app.assistant.core.BriefingItem
@@ -235,6 +236,10 @@ class CalendarService internal constructor(
     /** The cached phone calendars used for read-side detail levels and labels without a port read. */
     override fun cachedCalendars(): List<PhoneCalendar> = cache.calendars.value
 
+    /** The visible calendars the phone still has (empty: all of them); see [effectiveVisibleCalendarIds]. */
+    internal fun visibleCalendarIds(): Set<String> =
+        effectiveVisibleCalendarIds(settings.calendarVisibleIds(), cache.calendars.value)
+
     /** The distinct label of a cached calendar (CAL-08), or null when the cache does not list it. */
     fun calendarName(calendarId: String): String? =
         CalendarWriteLabels.labelFor(cache.calendars.value, calendarId)
@@ -247,7 +252,7 @@ class CalendarService internal constructor(
      */
     override fun upcoming(nowMs: Long, store: EntityStore): List<Entity.Event> {
         if (!allowsCalendar()) return emptyList()
-        val visible = settings.calendarVisibleIds()
+        val visible = visibleCalendarIds()
         val snapshot = contextSnapshot.filter { visible.isEmpty() || it.phone.calendarId in visible }
         if (snapshot.isEmpty()) {
             if (cache.updatedAtMs.value == 0L) cache.requestRefresh()
@@ -477,7 +482,7 @@ class CalendarService internal constructor(
         }
         val zone = phoneZone()
         val nowMs = phoneTime.phoneNowMs()
-        val visible = settings.calendarVisibleIds()
+        val visible = visibleCalendarIds()
         val phones = cache.events.value
             .asSequence()
             .filter { visible.isEmpty() || it.calendarId in visible }
@@ -674,7 +679,7 @@ class CalendarService internal constructor(
     private suspend fun queryEvents(fromMs: Long, toMs: Long, query: String?): LinkResult<List<PhoneEvent>> {
         val zone = phoneTime.calendarZone()
         val endMs = minOf(toMs, fromMs + AssistantContract.CALENDAR_WINDOW_MAX_MS)
-        val visible = settings.calendarVisibleIds()
+        val visible = visibleCalendarIds()
         val raw: List<PhoneEvent> = if (cacheCovers(fromMs, endMs)) {
             cache.events.value
         } else {

@@ -4,6 +4,7 @@ import com.bydmate.app.assistant.core.ContextSanitizer
 import com.bydmate.app.assistant.safety.ProposalExecutionResult
 import com.bydmate.app.assistant.ports.LinkFailure
 import com.bydmate.app.assistant.ports.LinkStatus
+import java.time.LocalDate
 
 /**
  * Hints and failure mappings shared by the calendar tools and the write handler (Section 4.3.4,
@@ -48,6 +49,11 @@ internal object CalendarLinkHints {
 
     const val INVALID_TIME_HINT =
         "The start or end time isn't valid. Ask the driver for the day, date and time."
+
+    /** The refusal of a start on a day before [today]; names today's date so the year can be corrected. */
+    fun pastDateHint(today: LocalDate): String =
+        "That day is in the past; today is $today. Check the day and the year and call again, or ask the driver " +
+            "for the date. Appointments can only be added on or moved to today or later."
 
     const val PROPOSAL_FAILED_HINT = "The proposal could not be created. Ask again."
 

@@ -15,7 +15,8 @@ package com.bydmate.app.assistant.cards
  *   UTC midnight for all-day), [ALL_DAY], [LOCATION] (place text), [CALENDAR] (distinct calendar
  *   label), [REPEAT] (repeat rule label of the series, e.g. `daily`; omitted when it does not
  *   repeat), [SCOPE] (`this` = only this one, `all` = the whole series), [THIRD_PARTY] (true when
- *   the changed event carries text written by someone else, D-9) and, for an update,
+ *   the changed event carries text written by someone else, D-9), [ZONE] (the phone's zone id, for
+ *   event lines that name the start) and, for an update,
  *   [PREVIOUS_TITLE], [PREVIOUS_START_MS], [PREVIOUS_END_MS], [PREVIOUS_ALL_DAY],
  *   [PREVIOUS_LOCATION] and [PREVIOUS_REPEAT] with the event's values before the change (D-7),
  *   plus [LOCATION_REMOVED] (true when the update clears the location, even one the calendar's
@@ -46,6 +47,7 @@ object ProposalArguments {
     const val LOCATION_REMOVED = "location_removed"
     const val MAY_CHANGE_PAST_DAYS = "may_change_past_days"
     const val THIRD_PARTY = "third_party"
+    const val ZONE = "zone"
     const val TEXT = "text"
     const val TRIGGER = "trigger"
     const val WHERE = "where"

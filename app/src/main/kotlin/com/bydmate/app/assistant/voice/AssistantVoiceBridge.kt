@@ -234,6 +234,9 @@ class AssistantVoiceBridge @Inject constructor(
      */
     private val closeEpoch = AtomicLong()
 
+    /** Counts what the driver does with the voice session: a turn, speech, a barge-in or its end. */
+    private val sessionActivity = AtomicLong()
+
     init {
         stage.addQuestionUnavailableListener(::onQuestionWindowUnavailable)
         stage.setMessagePlayInterrupt(::interruptForMessagePlay)
@@ -352,6 +355,25 @@ class AssistantVoiceBridge @Inject constructor(
     fun closeVoiceSession() {
         if (stage.deferUntilAppPhraseDone(::closeVoiceSessionImmediately)) return
         closeVoiceSessionImmediately()
+    }
+
+    /**
+     * Identifies the open voice session and what the driver did in it so far, for a later
+     * [closeVoiceSession] with this token; null when no session is open.
+     */
+    fun voiceSessionToken(): Long? {
+        val session = synchronized(portLock) { port } ?: return null
+        return if (session.isSessionOpen) sessionActivity.get() else null
+    }
+
+    /**
+     * Closes the voice session [token] was taken from ([voiceSessionToken]). Does nothing when
+     * none was open then, or when it ended or the driver used it since, so work that finishes
+     * late never cuts off a newer session or turn.
+     */
+    fun closeVoiceSession(token: Long?) {
+        if (token == null || token != sessionActivity.get()) return
+        closeVoiceSession()
     }
 
     /**
@@ -671,7 +693,12 @@ class AssistantVoiceBridge @Inject constructor(
         bindings.forEach { binding ->
             val card = binding.card
             if (!card.action.isV3Write) return@forEach
-            binding.gate.anchorListeningWindow(card.action, card.target, binding.gate.nowMs() + listen.windowMs)
+            binding.gate.anchorListeningWindow(
+                card.action,
+                card.target,
+                binding.gate.nowMs() + listen.windowMs,
+                proposalId = binding.proposal.id,
+            )
         }
     }
 
@@ -998,6 +1025,7 @@ class AssistantVoiceBridge @Inject constructor(
      * being spoken is treated as finished (D-5), so a barge-in answer such as "ja" can confirm it.
      */
     private fun onBargeIn() {
+        sessionActivity.incrementAndGet()
         interruptStage(finishQuestions = true)
     }
 
@@ -1007,6 +1035,7 @@ class AssistantVoiceBridge @Inject constructor(
      * lets the Stage close its cards and cancel its listening window.
      */
     private fun onSessionEnded() {
+        sessionActivity.incrementAndGet()
         revokeDirectWindow()
         synchronized(turnLock) {
             cancelActiveTurn()
@@ -1020,6 +1049,7 @@ class AssistantVoiceBridge @Inject constructor(
     }
 
     private fun onDriverSpeaking(active: Boolean) {
+        if (active) sessionActivity.incrementAndGet()
         stage.onDriverSpeaking(active)
     }
 
@@ -1035,6 +1065,7 @@ class AssistantVoiceBridge @Inject constructor(
         userLine: String?,
         voiceConfirmationGate: SensitiveActionGate? = null,
     ) {
+        sessionActivity.incrementAndGet()
         synchronized(turnLock) {
             // A spoken barge-in over a question that is still being asked finishes the question
             // at this instant (D-5), so the answer window is anchored before the turn evaluates.
@@ -1208,7 +1239,7 @@ class AssistantVoiceBridge @Inject constructor(
         for (proposal in proposals) {
             val card = confirmationCards.card(stager.nextCardId(), proposal, capability.entities)
             if (card == null) {
-                capability.gate.cancel(proposal.action, proposal.target)
+                capability.gate.cancel(proposal.action, proposal.target, proposalId = proposal.id)
                 continue
             }
             val binding = ConfirmationBinding(
@@ -1236,7 +1267,7 @@ class AssistantVoiceBridge @Inject constructor(
             bindings.forEach { confirmations.remove(it.card.id) }
         }
         bindings.forEach { binding ->
-            if (!binding.confirmed) binding.gate.cancel(binding.card.action, binding.card.target)
+            if (!binding.confirmed) cancelProposal(binding)
         }
     }
 
@@ -1250,7 +1281,7 @@ class AssistantVoiceBridge @Inject constructor(
         val card = event.card
         if (card is ConfirmationCard) {
             val binding = synchronized(surfaceLock) { confirmations[card.id] } ?: return
-            binding.gate.markShown(card.action, card.target)
+            binding.gate.markShown(card.action, card.target, proposalId = binding.proposal.id)
             return
         }
         val turnId = event.turnId ?: return
@@ -1282,7 +1313,7 @@ class AssistantVoiceBridge @Inject constructor(
         val card = event.card as? ConfirmationCard ?: return
         val binding = synchronized(surfaceLock) { confirmations.remove(card.id) } ?: return
         if (event.reason == SurfaceDropReason.NOT_SHOWN) return
-        if (!binding.confirmed) binding.gate.cancel(card.action, card.target)
+        if (!binding.confirmed) cancelProposal(binding)
     }
 
     /**
@@ -1292,23 +1323,32 @@ class AssistantVoiceBridge @Inject constructor(
      * cancels silently — only an expired card emits `confirmation for <action> <name> expired`
      * and only a driver dismissal emits `confirmation for <action> <name> cancelled` (a card the
      * surface dismissed because no room was left is not a driver action). A dropped card is
-     * settled by [onDropped].
+     * settled by [onDropped]. Settles only the card's own proposal: a corrected message or
+     * appointment replaces the old card while a newer proposal for the same target is waiting.
      */
     private fun settleHidden(binding: ConfirmationBinding, reason: CardHideReason) {
-        val action = binding.card.action
-        val target = binding.card.target
-        val gate = binding.gate
         if (binding.confirmed) return
         when (reason) {
-            CardHideReason.EXPIRED -> if (gate.expire(action, target)) emitConfirmation(binding, expired = true)
+            CardHideReason.EXPIRED -> {
+                val expired = binding.gate.expire(
+                    binding.card.action,
+                    binding.card.target,
+                    proposalId = binding.proposal.id,
+                )
+                if (expired) emitConfirmation(binding, expired = true)
+            }
             CardHideReason.CLOSED_BY_DRIVER -> {
-                gate.cancel(action, target)
+                cancelProposal(binding)
                 emitConfirmation(binding, expired = false)
             }
             CardHideReason.CLOSED, CardHideReason.PICKED, CardHideReason.REPLACED,
             CardHideReason.SESSION_ENDED, CardHideReason.SURFACE_DISMISSED ->
-                gate.cancel(action, target)
+                cancelProposal(binding)
         }
+    }
+
+    private fun cancelProposal(binding: ConfirmationBinding) {
+        binding.gate.cancel(binding.card.action, binding.card.target, proposalId = binding.proposal.id)
     }
 
     /**
